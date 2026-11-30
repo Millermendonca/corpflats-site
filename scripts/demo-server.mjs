@@ -125,6 +125,8 @@ import {
   hasGuestPhysicallyCheckedIn,
   buildTodayCheckoutsSummaryForRestockers,
   sendRestockerWorkWhatsappCheckoutSummary,
+  sendRestockerWorkWhatsappPriorityAlert,
+  normalizeReservationChannel,
   resolveWhatsAppTags,
   detectAndRecordUnmetDemand,
   classifyUnmetDemand,
@@ -6540,11 +6542,34 @@ export function reconcileUniversalIntegrity(incomingState = null) {
               }
             }
           }
+          const existingHistory = Array.isArray(existing.cycleHistory) ? existing.cycleHistory : [];
+          const incomingHistory = Array.isArray(incOrder.cycleHistory) ? incOrder.cycleHistory : [];
+          let mergedCycleHistory = existingHistory;
+          if (incomingHistory.length > 0) {
+            const byCycleKey = new Map();
+            for (const cyc of [...existingHistory, ...incomingHistory]) {
+              if (!cyc) continue;
+              const k = cyc.cycleId || `cyc_${cyc.cycleNumber}_${cyc.endedAt || ""}`;
+              if (!byCycleKey.has(k)) byCycleKey.set(k, cyc);
+            }
+            mergedCycleHistory = Array.from(byCycleKey.values())
+              .sort((a, b) => (Number(b.cycleNumber) || 0) - (Number(a.cycleNumber) || 0))
+              .slice(0, 50);
+          }
           if (incDate > curDate) {
-            db.serviceOrders[existingIdx] = { ...existing, ...incOrder, flats: mergedFlats };
+            db.serviceOrders[existingIdx] = {
+              ...existing,
+              ...incOrder,
+              flats: mergedFlats,
+              cycleHistory: mergedCycleHistory
+            };
             changed = true;
           } else {
             existing.flats = mergedFlats;
+            if (mergedCycleHistory.length > existingHistory.length) {
+              existing.cycleHistory = mergedCycleHistory;
+              changed = true;
+            }
           }
         }
       });
@@ -6965,6 +6990,11 @@ export function reconcileUniversalIntegrity(incomingState = null) {
 
   // 2.6. Autocorreção de pré-reservas expiradas que possam ter sido marcadas como completed/checkoutDone
   if (typeof sweepExpiredPreReservations === "function" && sweepExpiredPreReservations(db, null) > 0) {
+    changed = true;
+  }
+
+  // 2.7. Saneamento de IDs inválidos/duplicados e bloqueios órfãos em db.roomBlocks
+  if (typeof sanitizeRoomBlocks === "function" && sanitizeRoomBlocks(db)) {
     changed = true;
   }
 
@@ -10019,7 +10049,9 @@ export async function reconcileFromAuditLogs(db, pgPool) {
             "allowedRoomStatuses", "allowSimultaneousCleaning", "maxSimultaneousFlats",
             "maxFlatsPerDay", "requirePhotos", "estimatedDurationHours", "instructionFormat",
             "notificationRecipients", "blockFlats", "interdictFlats", "blockStartDate",
-            "blockEndDate", "workerName", "workerCpf", "workerPhone"
+            "blockEndDate", "workerName", "workerCpf", "workerPhone",
+            "companyManagerName", "companyManagerPhone", "recurrence",
+            "currentCycleNumber", "cycleStartedAt", "cycleHistory"
           ];
           for (const k of scalarKeys) {
             if (snapOrder[k] !== undefined) order[k] = snapOrder[k];
@@ -10047,6 +10079,72 @@ export async function reconcileFromAuditLogs(db, pgPool) {
           );
           if (wIdx === -1) db.serviceWorkers.push({ ...snapWorker });
           else db.serviceWorkers[wIdx] = { ...db.serviceWorkers[wIdx], ...snapWorker };
+          changed = true;
+        }
+        continue;
+      }
+
+      if (rawAction === "cycle_rollover") {
+        const curOrdTs = order.updatedAt || order.createdAt || "";
+        const resolvedRolloverAt = meta.rolloverAt || tsStr;
+        if (!curOrdTs || resolvedRolloverAt >= curOrdTs) {
+          if (meta.currentCycleNumber !== undefined) order.currentCycleNumber = meta.currentCycleNumber;
+          if (meta.cycleStartedAt) order.cycleStartedAt = meta.cycleStartedAt;
+          if (meta.recurrence) order.recurrence = meta.recurrence;
+          order.status = "active";
+          if (meta.archivedCycle && typeof meta.archivedCycle === "object") {
+            if (!Array.isArray(order.cycleHistory)) order.cycleHistory = [];
+            const existsHist = order.cycleHistory.some(
+              c => (meta.archivedCycle.cycleId && c.cycleId === meta.archivedCycle.cycleId) ||
+                   Number(c.cycleNumber) === Number(meta.archivedCycle.cycleNumber)
+            );
+            if (!existsHist) {
+              order.cycleHistory.unshift(meta.archivedCycle);
+              order.cycleHistory = order.cycleHistory.slice(0, 50);
+            }
+          }
+          const prioritySet = new Set(Array.isArray(meta.priorityFlatIds) ? meta.priorityFlatIds.map(Number) : []);
+          for (const fl of (order.flats || [])) {
+            const lastAct = [fl.finishedAt, fl.startedAt, fl.resetAt, fl.returnedAt].filter(Boolean).sort().pop() || "";
+            if (!lastAct || resolvedRolloverAt >= lastAct) {
+              const isPrio = prioritySet.has(Number(fl.flatId));
+              if (fl.status === "done" && fl.finishedAt) {
+                fl.lastCompletedAt = fl.finishedAt;
+                fl.lastCompletedBy = fl.workerName || order.workerName || null;
+              }
+              fl.status = "pending";
+              fl.startedAt = null;
+              fl.finishedAt = null;
+              fl.resetAt = resolvedRolloverAt;
+              fl.workerName = null;
+              fl.workerCpf = null;
+              fl.estimatedFinishAt = null;
+              fl.observations = null;
+              fl.photos = [];
+              fl.uploadedPhotos = [];
+              fl.needsCleaning = null;
+              fl.wasCleanWhenStarted = null;
+              fl.entryRequested = false;
+              fl.entryRequestedAt = null;
+              fl.returnedAt = null;
+              fl.delayNotified = false;
+              fl.forceReleased = false;
+              fl.forceReleasedDate = null;
+              fl.forceReleasedScenario = null;
+              fl.workerNotifiedAvailable = false;
+              fl.workerNotifiedAvailableAt = null;
+              fl.carryOverPriority = isPrio;
+              if (!isPrio) {
+                fl.missedCyclesCount = 0;
+                fl.missedFromCycle = null;
+              } else if (!fl.missedCyclesCount) {
+                fl.missedCyclesCount = 1;
+                fl.missedFromCycle = Math.max(1, (Number(meta.currentCycleNumber) || 2) - 1);
+              }
+            }
+          }
+          order.updatedAt = resolvedRolloverAt;
+          affectedServiceOrders.add(order);
           changed = true;
         }
         continue;
@@ -12535,6 +12633,227 @@ export function ensureB2bSeedData(targetDb = db) {
     changed = true;
   }
 
+  // Garante configuração padrão da Goal Prime (Diária R$ 200 + Limpeza R$ 20 + Faturado 30 dias) e backfill de faturamento CRM
+  if (ensureGoalPrimeAndCorporateBillingDefaults(targetDb)) {
+    changed = true;
+  }
+
+  return changed;
+}
+
+function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
+  if (!targetDb) return false;
+  if (!Array.isArray(targetDb.companies)) targetDb.companies = [];
+  const reservations = Array.isArray(targetDb.reservations) ? targetDb.reservations : [];
+  let changed = false;
+
+  const goalRegex = /goal\s*prime/i;
+  let goalComp = targetDb.companies.find(
+    c =>
+      c &&
+      (goalRegex.test(String(c.tradeName || "")) ||
+        goalRegex.test(String(c.corporateName || "")) ||
+        goalRegex.test(String(c.nomeFantasia || "")) ||
+        goalRegex.test(String(c.razaoSocial || "")))
+  );
+
+  const goalReservations = reservations
+    .filter(
+      r =>
+        r &&
+        ((goalComp && Number(r.companyId) === Number(goalComp.id)) ||
+          goalRegex.test(String(r.companyName || "")) ||
+          goalRegex.test(String(r.requesterName || "")))
+    )
+    .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+
+  const latestGoalRes = goalReservations[0] || null;
+
+  if (!goalComp) {
+    const nextCompId =
+      targetDb.companies.length > 0
+        ? Math.max(...targetDb.companies.map(c => Number(c?.id) || 0)) + 1
+        : 1;
+    const inferredEmails = Array.isArray(latestGoalRes?.nfDeliveryEmails)
+      ? latestGoalRes.nfDeliveryEmails.filter(Boolean).join("; ")
+      : String(latestGoalRes?.companyEmail || latestGoalRes?.requesterEmail || "").trim();
+    const inferredPhone = String(
+      latestGoalRes?.requesterPhone || latestGoalRes?.requesterInfo?.phone || ""
+    ).trim();
+    const inferredContact = String(
+      latestGoalRes?.requesterInfo?.name || latestGoalRes?.requesterName || ""
+    ).trim();
+    const g1Nm = String(latestGoalRes?.guestName || "").trim();
+    const safeContact =
+      inferredContact &&
+      !goalRegex.test(inferredContact) &&
+      (!g1Nm || inferredContact.toLowerCase() !== g1Nm.toLowerCase())
+        ? inferredContact
+        : "";
+
+    goalComp = {
+      id: nextCompId,
+      corporateName: String(latestGoalRes?.companyName || "Goal Prime").trim() || "Goal Prime",
+      razaoSocial: String(latestGoalRes?.companyName || "Goal Prime").trim() || "Goal Prime",
+      tradeName: "Goal Prime",
+      nomeFantasia: "Goal Prime",
+      cnpj: String(latestGoalRes?.companyCnpj || "Isento / Não informado").trim(),
+      stateRegistration: "",
+      municipalRegistration: "",
+      financialEmail: inferredEmails,
+      emailFinanceiro: inferredEmails,
+      phone: inferredPhone,
+      telefone: inferredPhone,
+      contactPerson: safeContact,
+      contato: safeContact,
+      companyRole: "booking_partner",
+      allowsDirectReservations: true,
+      isInvoiceOnly: false,
+      billingEnabled: true,
+      defaultPaymentMode: "faturado_boleto",
+      billingTerms: "30 dias",
+      defaultBoletoTermDays: 30,
+      defaultBoletoConsumptionMode: latestGoalRes?.boletoConsumptionMode
+        ? normalizeBoletoConsumptionMode(latestGoalRes.boletoConsumptionMode)
+        : "not_billed",
+      defaultBoletoPayerType: "company",
+      hasFixedRate: true,
+      fixedDailyRate: 200,
+      fixedCleaningFee: 20,
+      fixedDailyRateDouble: null,
+      fixedBreakfastAddon: null,
+      autoEmitInvoice: true,
+      financialResponsible: latestGoalRes?.financialResponsible || {
+        name: "",
+        email: inferredEmails,
+        phone: inferredPhone,
+        document: ""
+      },
+      defaultBillingRecipients: latestGoalRes?.billingRecipients || {
+        guest: false,
+        requester: true,
+        company: true,
+        financialResponsible: true,
+        sendEmail: true,
+        sendWhatsapp: true,
+        sendWhatsApp: true
+      },
+      address: "",
+      number: "",
+      complement: "",
+      neighborhood: "",
+      cep: "",
+      city: "Campos dos Goytacazes",
+      cidade: "Campos dos Goytacazes",
+      state: "RJ",
+      uf: "RJ",
+      ibgeCode: "3301009",
+      codigoMunicipio: "3301009",
+      notes: "Acordo corporativo fixo: Diária R$ 200,00 + Taxa de Limpeza R$ 20,00 • Faturamento 30 dias.",
+      _goalPrimeDefaultsInitializedV1: true,
+      createdAt: new Date().toISOString()
+    };
+    targetDb.companies.push(goalComp);
+    changed = true;
+  } else if (!goalComp._goalPrimeDefaultsInitializedV1) {
+    goalComp.allowsDirectReservations = true;
+    goalComp.companyRole = "booking_partner";
+    goalComp.isInvoiceOnly = false;
+    goalComp.billingEnabled = true;
+    goalComp.defaultPaymentMode = "faturado_boleto";
+    goalComp.defaultBoletoTermDays = 30;
+    goalComp.billingTerms = "30 dias";
+    goalComp.hasFixedRate = true;
+    goalComp.fixedDailyRate = 200;
+    goalComp.fixedCleaningFee = 20;
+    if (goalComp.autoEmitInvoice === undefined) goalComp.autoEmitInvoice = true;
+
+    if (latestGoalRes) {
+      const resNfEmails = Array.isArray(latestGoalRes.nfDeliveryEmails)
+        ? latestGoalRes.nfDeliveryEmails.filter(Boolean).join("; ")
+        : String(latestGoalRes.nfDeliveryEmails || latestGoalRes.companyEmail || "").trim();
+      if (!goalComp.financialEmail && resNfEmails) {
+        goalComp.financialEmail = resNfEmails;
+        goalComp.emailFinanceiro = resNfEmails;
+      }
+      if (!goalComp.phone && (latestGoalRes.requesterPhone || latestGoalRes.requesterInfo?.phone)) {
+        goalComp.phone = String(latestGoalRes.requesterPhone || latestGoalRes.requesterInfo?.phone).trim();
+        goalComp.telefone = goalComp.phone;
+      }
+      if (
+        latestGoalRes.financialResponsible &&
+        (latestGoalRes.financialResponsible.name ||
+          latestGoalRes.financialResponsible.email ||
+          latestGoalRes.financialResponsible.phone) &&
+        !(goalComp.financialResponsible?.name || goalComp.financialResponsible?.email || goalComp.financialResponsible?.phone)
+      ) {
+        goalComp.financialResponsible = { ...latestGoalRes.financialResponsible };
+      }
+      if (latestGoalRes.billingRecipients && !goalComp.defaultBillingRecipients) {
+        goalComp.defaultBillingRecipients = { ...latestGoalRes.billingRecipients };
+      }
+      if (latestGoalRes.boletoConsumptionMode && !goalComp.defaultBoletoConsumptionMode) {
+        goalComp.defaultBoletoConsumptionMode = normalizeBoletoConsumptionMode(latestGoalRes.boletoConsumptionMode);
+      }
+    }
+
+    goalComp._goalPrimeDefaultsInitializedV1 = true;
+    changed = true;
+  }
+
+  // Vincula reservas antigas da Goal Prime sem companyId ao registro oficial
+  if (goalComp) {
+    for (const r of goalReservations) {
+      if (!r.companyId) {
+        r.companyId = goalComp.id;
+        if (!r.companyName) r.companyName = goalComp.tradeName || goalComp.corporateName;
+        changed = true;
+      }
+    }
+  }
+
+  // Backfill único para outras empresas que já tiveram reservas faturadas salvas mas ficaram sem os dados no CRM
+  for (const comp of targetDb.companies) {
+    if (!comp || comp._crmBillingBackfilledFromResV1) continue;
+    const compResList = reservations
+      .filter(r => r && Number(r.companyId) === Number(comp.id) && r.status !== "cancelada")
+      .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+    const latestFat = compResList.find(r => Boolean(r.isFaturadoBoleto || String(r.paymentMethod || "").includes("boleto") || String(r.paymentMethod || "").includes("faturado")));
+    if (latestFat && !comp.isInvoiceOnly) {
+      if (comp.billingEnabled === undefined) {
+        comp.billingEnabled = true;
+        comp.defaultPaymentMode = "faturado_boleto";
+        changed = true;
+      }
+      if (!comp.defaultBoletoTermDays && latestFat.boletoTermDays) {
+        comp.defaultBoletoTermDays = Number(latestFat.boletoTermDays);
+        if (!comp.billingTerms) comp.billingTerms = `${comp.defaultBoletoTermDays} dias`;
+        changed = true;
+      }
+      const fatEmails = Array.isArray(latestFat.nfDeliveryEmails)
+        ? latestFat.nfDeliveryEmails.filter(Boolean).join("; ")
+        : String(latestFat.nfDeliveryEmails || "").trim();
+      if (!comp.financialEmail && fatEmails) {
+        comp.financialEmail = fatEmails;
+        comp.emailFinanceiro = fatEmails;
+        changed = true;
+      }
+      if (
+        latestFat.financialResponsible &&
+        (latestFat.financialResponsible.name || latestFat.financialResponsible.email || latestFat.financialResponsible.phone) &&
+        !(comp.financialResponsible?.name || comp.financialResponsible?.email || comp.financialResponsible?.phone)
+      ) {
+        comp.financialResponsible = { ...latestFat.financialResponsible };
+        changed = true;
+      }
+      if (latestFat.billingRecipients && !comp.defaultBillingRecipients) {
+        comp.defaultBillingRecipients = { ...latestFat.billingRecipients };
+        changed = true;
+      }
+    }
+    comp._crmBillingBackfilledFromResV1 = true;
+  }
+
   return changed;
 }
 
@@ -13008,6 +13327,7 @@ async function _loadDatabaseImpl() {
       Object.assign(db, loaded);
       db.broadcastCampaigns = mergeBroadcastCampaignsPreservingActive(memCampaignsBeforeDisk, loaded.broadcastCampaigns);
       if (!Array.isArray(db.flats) || db.flats.length === 0) db.flats = DEFAULT_FLATS.map(f => ({ ...f }));
+      sanitizeAllFlatsTagsAndAmenities(db);
       if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
       if (!Array.isArray(db.serviceWorkers)) db.serviceWorkers = [];
       if (!Array.isArray(db.faqItems)) db.faqItems = [];
@@ -13242,6 +13562,7 @@ async function _loadDatabaseImpl() {
           if (db.adSettings) {
             sanitizeTrackingSettings(db.adSettings);
           }
+          const didSanitizeFlatsTags = sanitizeAllFlatsTagsAndAmenities(db);
           pgHydratedSuccessfully = true;
           bumpPmsStateVersion();
           if (hydrationRetryTimer) {
@@ -13251,7 +13572,7 @@ async function _loadDatabaseImpl() {
           console.log("[PostgreSQL] Hidratação e reconciliação concluídas com sucesso!");
           const didSanitizeFatBoletos = sanitizeFaturadoBoletoReservations(db);
           const didSanitizeCompanyRequesters = sanitizePollutedCompanyContactsAndRequesters(db);
-          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters);
+          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters || didSanitizeFlatsTags);
           if (hadReconcileChanges) {
             console.log("[PostgreSQL] Estado universal reconciliado sem perdas e sincronizado na nuvem!");
           }
@@ -24003,7 +24324,7 @@ function getEffectiveForceReleased(order, flat, scenario, realtime, todayStr = g
   return true;
 }
 
-function evaluateServiceFlatFilter(order, flat, scenario, realtime, todayStr = getTodayStr()) {
+function evaluateServiceFlatFilter(order, flat, scenario, realtime, todayStr = getTodayStr(), evalOpts = {}) {
   const allowedStatuses = getAllowedRoomStatuses(order);
   const rt = realtime || (flat ? getFlatRealtimeStatus(flat.flatId, flat.flatNumber, todayStr) : null);
   const sc = scenario || (flat ? getFlatOperationalScenario(flat.flatId, flat.flatNumber, todayStr) : "vago_limpo");
@@ -24079,6 +24400,31 @@ function evaluateServiceFlatFilter(order, flat, scenario, realtime, todayStr = g
     }
   }
 
+  // 7. Trava de Prioridade Obrigatória de Apartamentos Não Concluídos no Ciclo Anterior (carryOverPriority)
+  let blockedByCarryOverPriority = false;
+  if (
+    !evalOpts?.skipCarryOverCheck &&
+    flat &&
+    !flat.carryOverPriority &&
+    order?.recurrence?.prioritizeMissedFlats !== false
+  ) {
+    const readyPriorityFlats = (order?.flats || []).filter(otherF => {
+      if (!otherF || Number(otherF.flatId) === Number(flat.flatId)) return false;
+      if (otherF.status !== "pending" || !otherF.carryOverPriority) return false;
+      const otherRt = getFlatRealtimeStatus(otherF.flatId, otherF.flatNumber, todayStr);
+      const otherSc = getFlatOperationalScenario(otherF.flatId, otherF.flatNumber, todayStr);
+      const otherEval = evaluateServiceFlatFilter(order, otherF, otherSc, otherRt, todayStr, { skipCarryOverCheck: true });
+      return otherEval.allowed;
+    });
+    if (readyPriorityFlats.length > 0) {
+      blockedByCarryOverPriority = true;
+      const prioNums = readyPriorityFlats.map(pf => `Flat ${pf.flatNumber}`).join(", ");
+      const reason = `🚨 Prioridade Obrigatória: execute primeiro ${readyPriorityFlats.length === 1 ? "o apartamento pendente" : "os apartamentos pendentes"} do ciclo anterior já liberado${readyPriorityFlats.length === 1 ? "" : "s"} agora (${prioNums}).`;
+      if (!blockReason) blockReason = reason;
+      violations.push(`Existem apartamentos não concluídos no período anterior que já estão liberados agora (${prioNums}) e possuem prioridade obrigatória.`);
+    }
+  }
+
   const filterAllowed = violations.length === 0 && !blockReason;
   const allowed = filterAllowed || forceReleased;
 
@@ -24086,6 +24432,7 @@ function evaluateServiceFlatFilter(order, flat, scenario, realtime, todayStr = g
     filterAllowed,
     forceReleased,
     allowed,
+    blockedByCarryOverPriority,
     scenario: sc,
     blockReason: filterAllowed ? null : blockReason,
     violations
@@ -24291,6 +24638,7 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
       if (ev === "entry_request") return list.includes("entry_request") || list.includes("solicitacao_entrada") || list.includes("liberacao");
       if (ev === "start") return list.includes("start") || list.includes("inicio");
       if (ev === "finish") return list.includes("finish") || list.includes("fim") || list.includes("finalizacao");
+      if (ev === "cycle_start") return list.includes("cycle_start") || list.includes("novo_ciclo") || list.includes("recorrencia");
       if (ev === "delay" || ev === "overdue_alert") {
         return list.includes("delay") || list.includes("atraso") || list.includes("previsao") || list.includes("start") || list.includes("inicio") || list.includes("finish") || list.includes("fim") || list.includes("finalizacao");
       }
@@ -24608,10 +24956,18 @@ function checkAndNotifyAvailableServiceFlats(targetOrderId = null, options = {})
         order.lastRegistrationWelcomePhone = cleanWp;
         updated = true;
 
+        newlyAvailableFlats.sort((a, b) => {
+          const aPrio = a.flat?.carryOverPriority ? 1 : 0;
+          const bPrio = b.flat?.carryOverPriority ? 1 : 0;
+          if (bPrio !== aPrio) return bPrio - aPrio;
+          return (parseInt(String(a.flat?.flatNumber), 10) || 0) - (parseInt(String(b.flat?.flatNumber), 10) || 0);
+        });
+
         const flatLines = newlyAvailableFlats.map(item => {
+          const prioBadge = item.flat.carryOverPriority ? " 🚨 *PRIORIDADE (Pendente do ciclo anterior)* ·" : "";
           const forceBadge = item.flat.forceReleased ? " _(🔓 Liberado pela Administração)_" : "";
           const arrivalNote = item.hasCheckinToday ? ` · Entrada prevista: ${item.expectedArrival || "14:00"}` : "";
-          return `• *Flat ${item.flat.flatNumber}* — ${item.scenarioIcon} ${item.scenarioLabel}${forceBadge}${arrivalNote}`;
+          return `• *Flat ${item.flat.flatNumber}* —${prioBadge} ${item.scenarioIcon} ${item.scenarioLabel}${forceBadge}${arrivalNote}`;
         });
 
         const msgText = [
@@ -24747,10 +25103,553 @@ function checkAndNotifyAvailableServiceFlats(targetOrderId = null, options = {})
   }
 }
 
+const SERVICE_RECURRENCE_FREQUENCIES = {
+  weekly: { days: 7, months: 0, label: "Semanal (a cada 7 dias)", shortLabel: "Semanal" },
+  biweekly: { days: 15, months: 0, label: "Quinzenal (a cada 15 dias)", shortLabel: "Quinzenal" },
+  monthly: { days: 30, months: 1, label: "Mensal (todo mês)", shortLabel: "Mensal" },
+  bimonthly: { days: 60, months: 2, label: "Bimestral (a cada 2 meses)", shortLabel: "Bimestral" },
+  quarterly: { days: 90, months: 3, label: "Trimestral (a cada 3 meses)", shortLabel: "Trimestral" },
+  semiannual: { days: 180, months: 6, label: "Semestral (a cada 6 meses)", shortLabel: "Semestral" },
+  annual: { days: 365, months: 12, label: "Anual (a cada 12 meses)", shortLabel: "Anual" },
+  custom: { days: null, months: 0, label: "Personalizado", shortLabel: "Personalizado" }
+};
+
+function addMonthsClampedToDateStr(dateStr, monthsToAdd) {
+  const parts = String(dateStr).substring(0, 10).split("-").map(Number);
+  if (parts.length < 3 || isNaN(parts[0])) return String(dateStr).substring(0, 10);
+  const [year, month, day] = parts;
+  const totalMonths = (year * 12 + (month - 1)) + Number(monthsToAdd);
+  const targetYear = Math.floor(totalMonths / 12);
+  const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+  const maxDayInTargetMonth = new Date(Date.UTC(targetYear, targetMonthIdx + 1, 0, 12, 0, 0)).getUTCDate();
+  const clampedDay = Math.min(day, maxDayInTargetMonth);
+  return `${String(targetYear).padStart(4, "0")}-${String(targetMonthIdx + 1).padStart(2, "0")}-${String(clampedDay).padStart(2, "0")}`;
+}
+
+function computeNextServiceCycleDate(baseDateStr, recurrence, minAfterDateStr = null) {
+  const freqKey = SERVICE_RECURRENCE_FREQUENCIES[recurrence?.frequency] ? recurrence.frequency : "custom";
+  const freqMeta = SERVICE_RECURRENCE_FREQUENCIES[freqKey];
+  const intervalDays = Math.min(730, Math.max(1, Number(recurrence?.intervalDays) || freqMeta.days || 30));
+  const cleanBase = /^\d{4}-\d{2}-\d{2}$/.test(String(baseDateStr || "").substring(0, 10))
+    ? String(baseDateStr).substring(0, 10)
+    : getTodayStr();
+
+  const stepForward = (fromDate) => {
+    if (freqMeta.months > 0) {
+      return addMonthsClampedToDateStr(fromDate, freqMeta.months);
+    }
+    return addDaysToDateStr(fromDate, intervalDays);
+  };
+
+  let nextDate = stepForward(cleanBase);
+  if (minAfterDateStr && /^\d{4}-\d{2}-\d{2}$/.test(String(minAfterDateStr).substring(0, 10))) {
+    const floorStr = String(minAfterDateStr).substring(0, 10);
+    let guard = 0;
+    while (nextDate <= floorStr && guard < 36) {
+      nextDate = stepForward(nextDate);
+      guard++;
+    }
+    if (nextDate <= floorStr) {
+      nextDate = stepForward(floorStr);
+    }
+  }
+  return nextDate;
+}
+
+function getServiceRecurrenceLabel(rec) {
+  if (!rec || !rec.enabled) return "Serviço único (sem recorrência)";
+  const freqKey = SERVICE_RECURRENCE_FREQUENCIES[rec.frequency] ? rec.frequency : "custom";
+  if (freqKey === "custom") {
+    return `A cada ${Number(rec.intervalDays) || 30} dias`;
+  }
+  return SERVICE_RECURRENCE_FREQUENCIES[freqKey].label;
+}
+
+function normalizeServiceOrderRecurrence(raw, existingRec = null, todayStr = getTodayStr()) {
+  if (raw === undefined) return existingRec || null;
+  if (raw === null || raw === false) {
+    return existingRec ? { ...existingRec, enabled: false } : null;
+  }
+  if (typeof raw !== "object") return existingRec || null;
+
+  const enabled = Boolean(raw.enabled);
+  const rawFreq = String(raw.frequency || existingRec?.frequency || "weekly").trim().toLowerCase();
+  const frequency = SERVICE_RECURRENCE_FREQUENCIES[rawFreq] ? rawFreq : "custom";
+  const freqMeta = SERVICE_RECURRENCE_FREQUENCIES[frequency];
+  const rawInterval = Number(raw.intervalDays ?? existingRec?.intervalDays ?? freqMeta.days ?? 7);
+  const intervalDays = freqMeta.days || Math.min(730, Math.max(1, Number.isFinite(rawInterval) ? Math.round(rawInterval) : 30));
+
+  const rawHour = Number(raw.alertHour ?? existingRec?.alertHour ?? 8);
+  const alertHour = Number.isFinite(rawHour) ? Math.min(22, Math.max(5, Math.round(rawHour))) : 8;
+
+  const prioritizeMissedFlats = raw.prioritizeMissedFlats !== undefined
+    ? Boolean(raw.prioritizeMissedFlats)
+    : (existingRec?.prioritizeMissedFlats !== undefined ? Boolean(existingRec.prioritizeMissedFlats) : true);
+
+  const notifyOnCycleStart = raw.notifyOnCycleStart !== undefined
+    ? Boolean(raw.notifyOnCycleStart)
+    : (existingRec?.notifyOnCycleStart !== undefined ? Boolean(existingRec.notifyOnCycleStart) : true);
+
+  const candidateNext = String(raw.nextCycleDate || existingRec?.nextCycleDate || "").substring(0, 10);
+  const nextCycleDate = /^\d{4}-\d{2}-\d{2}$/.test(candidateNext)
+    ? candidateNext
+    : computeNextServiceCycleDate(todayStr, { frequency, intervalDays });
+
+  return {
+    enabled,
+    frequency,
+    intervalDays,
+    nextCycleDate,
+    alertHour,
+    prioritizeMissedFlats,
+    notifyOnCycleStart,
+    lastRolloverAt: existingRec?.lastRolloverAt || null,
+    lastRolloverDate: existingRec?.lastRolloverDate || null
+  };
+}
+
+function sortServiceOrderFlatsForPriority(flats = []) {
+  return [...flats].sort((a, b) => {
+    const aPrio = a.status !== "done" && Boolean(a.carryOverPriority) ? 1 : 0;
+    const bPrio = b.status !== "done" && Boolean(b.carryOverPriority) ? 1 : 0;
+    if (bPrio !== aPrio) return bPrio - aPrio;
+    if (aPrio && bPrio) {
+      const aMissed = Number(a.missedCyclesCount) || 0;
+      const bMissed = Number(b.missedCyclesCount) || 0;
+      if (bMissed !== aMissed) return bMissed - aMissed;
+    }
+    const numA = parseInt(String(a.flatNumber), 10) || 0;
+    const numB = parseInt(String(b.flatNumber), 10) || 0;
+    return numA - numB;
+  });
+}
+
+function dispatchServiceCycleStartNotifications(order, archivedCycle, options = {}) {
+  const sentPhones = new Set();
+  try {
+    if (options.sendWhatsAppAlert === false) return { notifiedPhones: [] };
+
+    const todayStr = getTodayStr();
+    const nowIso = new Date().toISOString();
+    const worker = (db.serviceWorkers || []).find(
+      w => w.token === order.token || w.serviceOrderId === order.id
+    ) || null;
+
+    const rawWorkerPhone = worker?.mainWorker?.phone || order.workerPhone || "";
+    const cleanWorkerPhone = rawWorkerPhone
+      ? (cleanWhatsAppPhone ? cleanWhatsAppPhone(rawWorkerPhone) : String(rawWorkerPhone).replace(/\D/g, ""))
+      : "";
+    const workerName = (worker?.mainWorker?.name || order.workerName || "Prestador").trim();
+
+    const rawManagerPhone = order.companyManagerPhone || "";
+    const cleanManagerPhone = rawManagerPhone
+      ? (cleanWhatsAppPhone ? cleanWhatsAppPhone(rawManagerPhone) : String(rawManagerPhone).replace(/\D/g, ""))
+      : "";
+    const managerName = String(order.companyManagerName || "Gestor").trim();
+
+    const serverBaseUrl = process.env.SERVER_BASE_URL || process.env.APP_BASE_URL || db.settings?.serverBaseUrl || db.siteConfig?.branding?.siteUrl || db.zapiConfig?.publicOrigin || "https://corpflats.com.br";
+    const portalUrl = `${serverBaseUrl.replace(/\/+$/, "")}/servico/${order.token}`;
+
+    const flats = Array.isArray(order.flats) ? order.flats : [];
+    const priorityFlats = flats.filter(f => f.status === "pending" && f.carryOverPriority);
+    const availableNowFlats = [];
+
+    for (const flat of flats) {
+      if (flat.status !== "pending") continue;
+      const rt = getFlatRealtimeStatus(flat.flatId, flat.flatNumber, todayStr);
+      const sc = getFlatOperationalScenario(flat.flatId, flat.flatNumber, todayStr);
+      const evalRes = evaluateServiceFlatFilter(order, flat, sc, rt, todayStr);
+      if (evalRes.allowed) {
+        availableNowFlats.push(flat);
+      }
+    }
+
+    const cycleNum = Number(order.currentCycleNumber) || 1;
+    const freqLabel = getServiceRecurrenceLabel(order.recurrence);
+    const nextDateFormatted = order.recurrence?.nextCycleDate
+      ? order.recurrence.nextCycleDate.split("-").reverse().join("/")
+      : null;
+
+    const priorityBlock = priorityFlats.length > 0
+      ? [
+          ``,
+          `🚨 *PRIORIDADE OBRIGATÓRIA (${priorityFlats.length} não concluído${priorityFlats.length !== 1 ? "s" : ""} no período anterior):*`,
+          `${priorityFlats.map(f => `• *Flat ${f.flatNumber}*${(Number(f.missedCyclesCount) || 1) > 1 ? ` _(${f.missedCyclesCount} ciclos pendente)_` : ""}`).join("\n")}`,
+          `_Estes apartamentos devem ser executados antes dos demais assim que estiverem vagos/liberados._`
+        ].join("\n")
+      : "";
+
+    const availableBlock = availableNowFlats.length > 0
+      ? `✅ *Liberados agora para início imediato (${availableNowFlats.length}):* ${availableNowFlats.map(f => `Flat ${f.flatNumber}`).join(", ")}`
+      : `⏳ *Status dos quartos:* Assim que um apartamento atingir o critério de liberação, enviaremos aviso automático no WhatsApp.`;
+
+    // 1. Alerta para o Prestador Cadastrado
+    if (cleanWorkerPhone && cleanWorkerPhone.length >= 10 && typeof sendZapiMessage === "function") {
+      const workerMsg = [
+        `🔄 *Dia de Execução do Serviço Recorrente* — *${order.title}*`,
+        `Olá, *${workerName}*! Chegou a data programada para iniciar o *Ciclo #${cycleNum}* (${freqLabel}) no *CorpFlats*.`,
+        ``,
+        `📋 *Total de apartamentos no ciclo:* ${flats.length}`,
+        priorityBlock,
+        availableBlock,
+        ``,
+        `🔗 *Acesse o Portal do Serviço para solicitar entrada e registrar execução:*`,
+        portalUrl
+      ].filter(Boolean).join("\n");
+
+      // Evita disparo duplicado imediato de worker_room_available para os quartos já listados nesta mensagem
+      for (const avFlat of availableNowFlats) {
+        avFlat.workerNotifiedAvailable = true;
+        avFlat.workerNotifiedAvailableAt = nowIso;
+        avFlat.workerLastNotifiedPhone = cleanWorkerPhone;
+      }
+
+      sentPhones.add(cleanWorkerPhone);
+      sendZapiMessage(db.zapiConfig, {
+        phone: cleanWorkerPhone,
+        message: workerMsg,
+        channelId: "service_providers",
+        recipientRole: "service_worker",
+        triggerEvent: "service_order_cycle_start",
+        db
+      }).then(waRes => {
+        if (!db.whatsappHistory) db.whatsappHistory = [];
+        db.whatsappHistory.push({
+          id: `svc_cyc_w_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          guestName: workerName,
+          guestPhone: cleanWorkerPhone,
+          triggerEvent: "service_order_cycle_start",
+          message: workerMsg,
+          sentAt: new Date().toISOString(),
+          status: waRes?.success ? "sent" : "failed",
+          method: waRes?.simulated ? "simulated" : "zapi",
+          error: waRes?.error || null
+        });
+      }).catch(err => console.warn(`[ServiceOrder] Falha no alerta de novo ciclo ao prestador ${cleanWorkerPhone}:`, err.message));
+    }
+
+    // 2. Alerta para o Gestor da Empresa Prestadora (se informado e diferente do telefone do prestador)
+    if (cleanManagerPhone && cleanManagerPhone.length >= 10 && !sentPhones.has(cleanManagerPhone) && typeof sendZapiMessage === "function") {
+      const prevSummary = archivedCycle
+        ? `📊 *Resumo do ciclo anterior (#${archivedCycle.cycleNumber}):* ${archivedCycle.stats?.done ?? 0}/${archivedCycle.stats?.total ?? flats.length} concluídos (${archivedCycle.stats?.percentage ?? 0}%).`
+        : null;
+
+      const managerMsg = [
+        `🔄 *Aviso de Novo Ciclo de Serviço* — *${order.title}*`,
+        `Olá, *${managerName}*! Hoje inicia um novo ciclo programado (*Ciclo #${cycleNum}* • ${freqLabel}) deste serviço no *CorpFlats*.`,
+        prevSummary,
+        `👷 *Profissional vinculado:* ${workerName}${cleanWorkerPhone ? ` (${cleanWorkerPhone})` : " _(ainda não identificado no link)_"}`,
+        `📋 *Apartamentos programados:* ${flats.length}`,
+        priorityBlock,
+        availableBlock,
+        nextDateFormatted ? `📅 *Próximo ciclo previsto após este:* ${nextDateFormatted}` : null,
+        ``,
+        `🔗 *Link do Portal de Execução da Equipe:*`,
+        portalUrl
+      ].filter(Boolean).join("\n");
+
+      sentPhones.add(cleanManagerPhone);
+      sendZapiMessage(db.zapiConfig, {
+        phone: cleanManagerPhone,
+        message: managerMsg,
+        channelId: "service_providers",
+        recipientRole: "service_company_manager",
+        triggerEvent: "service_order_cycle_start",
+        db
+      }).then(waRes => {
+        if (!db.whatsappHistory) db.whatsappHistory = [];
+        db.whatsappHistory.push({
+          id: `svc_cyc_m_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          guestName: `${managerName} (Gestor - ${order.title})`,
+          guestPhone: cleanManagerPhone,
+          triggerEvent: "service_order_cycle_start",
+          message: managerMsg,
+          sentAt: new Date().toISOString(),
+          status: waRes?.success ? "sent" : "failed",
+          method: waRes?.simulated ? "simulated" : "zapi",
+          error: waRes?.error || null
+        });
+      }).catch(err => console.warn(`[ServiceOrder] Falha no alerta de novo ciclo ao gestor ${cleanManagerPhone}:`, err.message));
+    }
+
+    // 3. Destinatários internos que marcaram o evento 'cycle_start' (ex: Miller / Admin / Recepção)
+    if (Array.isArray(order.notificationRecipients) && typeof sendZapiMessage === "function") {
+      for (const rec of order.notificationRecipients) {
+        if (!rec || rec.enabled === false || !Array.isArray(rec.events)) continue;
+        const evList = rec.events.map(e => String(e).toLowerCase().trim());
+        if (!evList.includes("cycle_start") && !evList.includes("all") && !evList.includes("todos")) continue;
+        const recPhone = cleanWhatsAppPhone ? cleanWhatsAppPhone(rec.phone) : String(rec.phone || "").replace(/\D/g, "");
+        if (!recPhone || recPhone.length < 10 || sentPhones.has(recPhone)) continue;
+
+        const internalMsg = [
+          `🔄 *Ordem Recorrente Reaberta (Ciclo #${cycleNum})* — *${order.title}*`,
+          `• Periodicidade: ${freqLabel}`,
+          archivedCycle ? `• Ciclo anterior (#${archivedCycle.cycleNumber}): ${archivedCycle.stats?.done ?? 0}/${archivedCycle.stats?.total ?? flats.length} concluídos` : null,
+          priorityFlats.length > 0
+            ? `• 🚨 Prioridade máxima herdada (${priorityFlats.length}): ${priorityFlats.map(f => `Flat ${f.flatNumber}`).join(", ")}`
+            : `• ✅ Todos os flats foram concluídos no ciclo anterior (sem pendências acumuladas)`,
+          `• Prestador avisado: ${cleanWorkerPhone ? `Sim (${workerName})` : "Sem telefone cadastrado"}`,
+          cleanManagerPhone ? `• Gestor da empresa avisado: Sim (${managerName})` : null,
+          nextDateFormatted ? `• Próxima reabertura automática: ${nextDateFormatted}` : null
+        ].filter(Boolean).join("\n");
+
+        sentPhones.add(recPhone);
+        sendZapiMessage(db.zapiConfig, {
+          phone: recPhone,
+          message: internalMsg,
+          channelId: "reception",
+          recipientRole: "reception",
+          triggerEvent: "service_order_cycle_start",
+          db
+        }).then(waRes => {
+          if (!db.whatsappHistory) db.whatsappHistory = [];
+          db.whatsappHistory.push({
+            id: `svc_cyc_i_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            guestName: `${rec.name || "Equipe"} (${order.title})`,
+            guestPhone: recPhone,
+            triggerEvent: "service_order_cycle_start",
+            message: internalMsg,
+            sentAt: new Date().toISOString(),
+            status: waRes?.success ? "sent" : "failed",
+            method: waRes?.simulated ? "simulated" : "zapi",
+            error: waRes?.error || null
+          });
+        }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn("[ServiceOrder] Erro ao disparar alertas de início de ciclo:", err?.message || err);
+  }
+  return { notifiedPhones: Array.from(sentPhones) };
+}
+
+function rolloverServiceOrderCycle(order, options = {}) {
+  const nowIso = new Date().toISOString();
+  const todayStr = getTodayStr();
+  const triggerSource = options.triggerSource || "automatic_schedule";
+  const actorName = options.actorName || "Automação Recorrente";
+
+  if (!Array.isArray(order.flats)) order.flats = [];
+  if (!Array.isArray(order.cycleHistory)) order.cycleHistory = [];
+
+  const prevCycleNumber = Number(order.currentCycleNumber) || (
+    order.cycleHistory.length > 0
+      ? Math.max(...order.cycleHistory.map(c => Number(c.cycleNumber) || 0)) + 1
+      : 1
+  );
+
+  const totalFlats = order.flats.length;
+  const doneFlatsList = order.flats.filter(f => f.status === "done");
+  const missedFlatsList = order.flats.filter(f => f.status !== "done");
+  const prioritizeMissed = order.recurrence?.prioritizeMissedFlats !== false;
+
+  const archivedCycle = {
+    cycleId: `cyc_${order.id}_${prevCycleNumber}_${Date.now()}`,
+    cycleNumber: prevCycleNumber,
+    startedAt: order.cycleStartedAt || order.createdAt || nowIso,
+    endedAt: nowIso,
+    triggerSource,
+    triggeredBy: actorName,
+    stats: {
+      total: totalFlats,
+      done: doneFlatsList.length,
+      missed: missedFlatsList.length,
+      percentage: totalFlats > 0 ? Math.round((doneFlatsList.length / totalFlats) * 100) : 0
+    },
+    missedFlatNumbers: missedFlatsList.map(f => String(f.flatNumber)),
+    flats: order.flats.map(f => ({
+      flatId: f.flatId,
+      flatNumber: f.flatNumber,
+      status: f.status,
+      wasCarryOverPriority: Boolean(f.carryOverPriority),
+      startedAt: f.startedAt || null,
+      finishedAt: f.finishedAt || null,
+      workerName: f.workerName || null,
+      workerCpf: f.workerCpf || null,
+      observations: f.observations || null,
+      photos: Array.isArray(f.photos) ? f.photos.filter(p => typeof p === "string" && p.length < 4096) : [],
+      needsCleaning: typeof f.needsCleaning === "boolean" ? f.needsCleaning : null,
+      returnedAt: f.returnedAt || null,
+      returnReason: f.returnReason || null
+    }))
+  };
+
+  order.cycleHistory.unshift(archivedCycle);
+  if (order.cycleHistory.length > 50) {
+    order.cycleHistory = order.cycleHistory.slice(0, 50);
+  }
+
+  const priorityFlatIds = [];
+
+  for (const flat of order.flats) {
+    const wasDone = flat.status === "done";
+    if (wasDone) {
+      flat.lastCompletedAt = flat.finishedAt || nowIso;
+      flat.lastCompletedBy = flat.workerName || order.workerName || null;
+      flat.carryOverPriority = false;
+      flat.missedCyclesCount = 0;
+      flat.missedFromCycle = null;
+    } else if (prioritizeMissed) {
+      flat.carryOverPriority = true;
+      flat.missedCyclesCount = (Number(flat.missedCyclesCount) || 0) + 1;
+      flat.missedFromCycle = prevCycleNumber;
+      priorityFlatIds.push(Number(flat.flatId));
+    } else {
+      flat.carryOverPriority = false;
+      flat.missedCyclesCount = 0;
+      flat.missedFromCycle = null;
+    }
+
+    flat.status = "pending";
+    flat.startedAt = null;
+    flat.finishedAt = null;
+    flat.resetAt = nowIso;
+    flat.workerName = null;
+    flat.workerCpf = null;
+    flat.estimatedFinishAt = null;
+    flat.observations = null;
+    flat.photos = [];
+    flat.uploadedPhotos = [];
+    flat.needsCleaning = null;
+    flat.wasCleanWhenStarted = null;
+    flat.entryRequested = false;
+    flat.entryRequestedAt = null;
+    flat.returnedAt = null;
+    flat.returnedByWorkerName = null;
+    flat.returnedByWorkerCpf = null;
+    flat.returnedFromStatus = null;
+    flat.returnedAccessedRoom = null;
+    flat.returnedNeedsCleaning = null;
+    flat.returnReason = null;
+    flat.delayNotified = false;
+    flat.forceReleased = false;
+    flat.forceReleasedUpdatedAt = nowIso;
+    flat.forceReleasedDate = null;
+    flat.forceReleasedScenario = null;
+    flat.workerNotifiedAvailable = false;
+    flat.workerNotifiedAvailableAt = null;
+    flat.workerLastNotifiedPhone = null;
+    flat.blockDismissed = false;
+    flat.customBlockStartDate = null;
+    flat.customBlockEndDate = null;
+  }
+
+  order.currentCycleNumber = prevCycleNumber + 1;
+  order.cycleStartedAt = nowIso;
+  order.status = "active";
+  order.updatedAt = nowIso;
+
+  if (order.recurrence && typeof order.recurrence === "object") {
+    const baseForNext = order.recurrence.nextCycleDate && order.recurrence.nextCycleDate <= todayStr
+      ? order.recurrence.nextCycleDate
+      : todayStr;
+    order.recurrence.nextCycleDate = options.customNextCycleDate && /^\d{4}-\d{2}-\d{2}$/.test(String(options.customNextCycleDate))
+      ? String(options.customNextCycleDate)
+      : computeNextServiceCycleDate(baseForNext, order.recurrence, todayStr);
+    order.recurrence.lastRolloverAt = nowIso;
+    order.recurrence.lastRolloverDate = todayStr;
+  }
+
+  syncServiceOrderRoomBlocks(order);
+
+  const shouldSendWa = options.sendWhatsAppAlert !== undefined
+    ? Boolean(options.sendWhatsAppAlert)
+    : (order.recurrence?.notifyOnCycleStart !== false);
+
+  const dispatchRes = dispatchServiceCycleStartNotifications(order, archivedCycle, {
+    sendWhatsAppAlert: shouldSendWa
+  });
+
+  saveDatabase("service_order_cycle_rollover");
+
+  try {
+    const prioSummary = priorityFlatIds.length > 0
+      ? ` • 🚨 ${priorityFlatIds.length} flat(s) com prioridade herdada`
+      : "";
+    createNotification({
+      category: "service_order",
+      title: `🔄 Novo Ciclo #${order.currentCycleNumber} iniciado — ${order.title}`,
+      message: `Ciclo #${prevCycleNumber} arquivado (${doneFlatsList.length}/${totalFlats} feitos)${prioSummary}. Flats reabertos para execução.`,
+      severity: priorityFlatIds.length > 0 ? "warning" : "info",
+      metadata: {
+        serviceOrderId: order.id,
+        action: "cycle_rollover",
+        rolloverAt: nowIso,
+        currentCycleNumber: order.currentCycleNumber,
+        cycleStartedAt: order.cycleStartedAt,
+        recurrence: order.recurrence || null,
+        priorityFlatIds,
+        archivedCycle
+      },
+      targetUrl: `/servicos`
+    });
+  } catch (_) {}
+
+  logAuditEvent({
+    level: "info",
+    category: "cleaning",
+    action: "SERVICE_ORDER_CYCLE_ROLLOVER",
+    actor: { name: actorName, role: triggerSource === "manual_admin" ? "admin" : "system" },
+    details: {
+      serviceOrderId: order.id,
+      token: order.token,
+      action: "cycle_rollover",
+      rolloverAt: nowIso,
+      currentCycleNumber: order.currentCycleNumber,
+      cycleStartedAt: order.cycleStartedAt,
+      recurrence: order.recurrence || null,
+      priorityFlatIds,
+      archivedCycle,
+      notifiedPhones: dispatchRes.notifiedPhones
+    }
+  });
+
+  return {
+    archivedCycle,
+    currentCycleNumber: order.currentCycleNumber,
+    priorityFlatsCount: priorityFlatIds.length,
+    notifiedPhones: dispatchRes.notifiedPhones
+  };
+}
+
+function checkRecurringServiceOrders() {
+  try {
+    if (pgPool && !pgHydratedSuccessfully) return;
+    if (!Array.isArray(db.serviceOrders)) return;
+
+    const bNow = getBrasiliaNow();
+    const todayStr = bNow.date;
+    const currentHour = bNow.hour;
+
+    for (const order of db.serviceOrders) {
+      if (!order || order.status !== "active") continue;
+      const rec = order.recurrence;
+      if (!rec || !rec.enabled || !rec.nextCycleDate) continue;
+      if (rec.lastRolloverDate === todayStr) continue;
+
+      const targetHour = Number.isFinite(Number(rec.alertHour)) ? Number(rec.alertHour) : 8;
+      // Se a data programada já é anterior a hoje, roda imediatamente; se é hoje, aguarda o horário configurado (padrão 08:00 BRT)
+      const isDuePastDay = todayStr > rec.nextCycleDate;
+      const isDueTodayAtHour = todayStr === rec.nextCycleDate && currentHour >= targetHour;
+
+      if (isDuePastDay || isDueTodayAtHour) {
+        rolloverServiceOrderCycle(order, {
+          triggerSource: "automatic_schedule",
+          actorName: "Automação Recorrente",
+          sendWhatsAppAlert: rec.notifyOnCycleStart !== false
+        });
+      }
+    }
+  } catch (err) {
+    console.warn("[ServiceOrder] Erro ao processar recorrência automática de OS:", err?.message || err);
+  }
+}
+
 function checkOverdueServiceFlats() {
   try {
     if (pgPool && !pgHydratedSuccessfully) return;
     if (!Array.isArray(db.serviceOrders)) return;
+    checkRecurringServiceOrders();
     const now = new Date();
     let updated = false;
 
@@ -24822,9 +25721,11 @@ app.post("/api/flats", (req, res) => {
     colIndex: -1,
     colName: `Apt ${number}`,
     isOccupied: false,
+    hasMicrowave: false,
     updatedAt: new Date().toISOString(),
   };
   db.flats.push(newFlat);
+  invalidateFlatsCache();
   saveDatabase();
   res.status(201).json(newFlat);
 });
@@ -24838,6 +25739,7 @@ app.put("/api/flats/:id", (req, res) => {
   if (req.body.receptionEmail !== undefined) flat.receptionEmail = String(req.body.receptionEmail).trim();
   if (typeof req.body.isOccupied === "boolean") flat.isOccupied = req.body.isOccupied;
   flat.updatedAt = new Date().toISOString();
+  invalidateFlatsCache();
   saveDatabase();
   res.json(flat);
 });
@@ -24845,6 +25747,7 @@ app.put("/api/flats/:id", (req, res) => {
 app.delete("/api/flats/:id", (req, res) => {
   const id = Number(req.params.id);
   db.flats = db.flats.filter(f => f.id !== id);
+  invalidateFlatsCache();
   saveDatabase();
   res.json({ success: true });
 });
@@ -24927,9 +25830,140 @@ app.patch("/api/flats/:id", (req, res) => {
       });
     }
   }
+  invalidateFlatsCache();
   saveDatabase();
   res.json(f);
 });
+
+function sanitizeFlatTagsAndAmenities(flat) {
+  if (!flat || typeof flat !== "object") return false;
+  let changed = false;
+
+  const normTag = (s) =>
+    String(s || "")
+      .trim()
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[–—]/g, "-")
+      .replace(/\s+/g, " ");
+
+  const isCasalAlias = (n) =>
+    n === "casal" || n === "1 casal" || n === "cama casal" || n === "cama de casal" || n === "cama inteira" || n === "cama_casal";
+  const isSolteiroAlias = (n) =>
+    n === "2 solteiro" || n === "2 camas solteiro" || n === "2 camas de solteiro" || n === "camas de solteiro" ||
+    n === "solteiro" || n === "solteiro_duplo" || n === "2_solteiro" || n === "twin" || n === "2_camas_solteiro";
+  const isSplitAlias = (n) =>
+    n === "split" || n === "ar split" || n === "ar-condicionado split" || n === "ar condicionado split" || n === "ar_split";
+  const isJanelaAlias = (n) =>
+    n === "janela" || n === "ar janela" || n === "ar de janela" || n === "ar parede" || n === "ar_janela";
+  const isMicroAlias = (n) =>
+    n === "microondas" || n === "micro-ondas" || n === "micro ondas";
+  const isNegMicro = (n) => /^(sem|nao\s+possui|nao\s+tem)\s+micro/.test(n);
+
+  // Normaliza hasMicrowave (false por padrão se nunca configurado)
+  if (flat.hasMicrowave === undefined) {
+    const rawTags = Array.isArray(flat.tags) ? flat.tags : [];
+    const hasPosMicro = rawTags.some((t) => isMicroAlias(normTag(t)));
+    flat.hasMicrowave = Boolean(hasPosMicro);
+    changed = true;
+  } else if (typeof flat.hasMicrowave !== "boolean") {
+    flat.hasMicrowave = Boolean(flat.hasMicrowave);
+    changed = true;
+  }
+
+  if (flat.hasMicrowave === false) {
+    const microRegex = /micro[-–—\s]?ondas/i;
+    if (Array.isArray(flat.features) && flat.features.some((x) => microRegex.test(String(x || "")))) {
+      flat.features = flat.features.filter((x) => !microRegex.test(String(x || "")));
+      changed = true;
+    }
+    if (Array.isArray(flat.amenities) && flat.amenities.some((x) => microRegex.test(String(x || "")))) {
+      flat.amenities = flat.amenities.filter((x) => !microRegex.test(String(x || "")));
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(flat.tags)) {
+    const prevSerialized = JSON.stringify(flat.tags);
+    const rawBed = normTag(flat.bedType ?? "");
+    const rawAir = normTag(flat.airConditionerType ?? "");
+
+    let resolvedBed = "";
+    if (flat.bedType === "" || rawBed === "none") {
+      resolvedBed = "";
+    } else if (isSolteiroAlias(rawBed)) {
+      resolvedBed = "solteiro_duplo";
+    } else if (isCasalAlias(rawBed)) {
+      resolvedBed = "casal";
+    } else if (flat.tags.some((t) => isSolteiroAlias(normTag(t)))) {
+      resolvedBed = "solteiro_duplo";
+    } else if (flat.tags.some((t) => isCasalAlias(normTag(t)))) {
+      resolvedBed = "casal";
+    }
+
+    let resolvedAir = "";
+    if (flat.airConditionerType === "" || rawAir === "none") {
+      resolvedAir = "";
+    } else if (isJanelaAlias(rawAir)) {
+      resolvedAir = "janela";
+    } else if (isSplitAlias(rawAir)) {
+      resolvedAir = "split";
+    } else if (flat.tags.some((t) => isJanelaAlias(normTag(t)))) {
+      resolvedAir = "janela";
+    } else if (flat.tags.some((t) => isSplitAlias(normTag(t)))) {
+      resolvedAir = "split";
+    }
+
+    const otherTags = [];
+    for (const raw of flat.tags) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) continue;
+      const n = normTag(trimmed);
+      if (isCasalAlias(n) || isSolteiroAlias(n) || isSplitAlias(n) || isJanelaAlias(n) || isMicroAlias(n) || isNegMicro(n)) {
+        continue;
+      }
+      if (!otherTags.some((existing) => normTag(existing) === n)) {
+        otherTags.push(trimmed);
+      }
+    }
+
+    const nextTags = [];
+    if (resolvedBed === "casal") nextTags.push("Cama de Casal");
+    else if (resolvedBed === "solteiro_duplo") nextTags.push("2 Camas de Solteiro");
+
+    if (resolvedAir === "split") nextTags.push("Ar Split");
+    else if (resolvedAir === "janela") nextTags.push("Ar Janela");
+
+    if (flat.hasMicrowave === true) nextTags.push("Micro-ondas");
+
+    nextTags.push(...otherTags);
+
+    if (JSON.stringify(nextTags) !== prevSerialized) {
+      flat.tags = nextTags;
+      changed = true;
+    }
+    if (flat.bedType !== undefined && flat.bedType !== resolvedBed) {
+      flat.bedType = resolvedBed;
+      changed = true;
+    }
+    if (flat.airConditionerType !== undefined && flat.airConditionerType !== resolvedAir) {
+      flat.airConditionerType = resolvedAir;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+function sanitizeAllFlatsTagsAndAmenities(targetDb) {
+  if (!targetDb || !Array.isArray(targetDb.flats)) return false;
+  let anyChanged = false;
+  for (const f of targetDb.flats) {
+    if (sanitizeFlatTagsAndAmenities(f)) anyChanged = true;
+  }
+  return anyChanged;
+}
 
 // ── Atualização de Tags, Particularidades e Ficha Técnica do Flat ───────────
 app.put("/api/flats/:id/tags", (req, res) => {
@@ -24951,9 +25985,11 @@ app.put("/api/flats/:id/tags", (req, res) => {
       ...technicalSheet
     };
   }
+  sanitizeFlatTagsAndAmenities(flat);
   flat.updatedAt = new Date().toISOString();
 
-  saveDatabase();
+  invalidateFlatsCache();
+  saveDatabase("update_flat_tags");
   console.log(`[Flats] Particularidades e Ficha Técnica do Apt ${flat.number} atualizadas: ${(flat.tags || []).join(", ") || "Sem tags"}`);
   res.json({ success: true, flat });
 });
@@ -27108,6 +28144,32 @@ app.get("/api/reservations/checkouts", (req, res) => {
       ? (stayoverRes ? isReservationB2bDndActiveForDate(stayoverRes, dateStr) : Boolean(req_.doNotDisturb))
       : false;
 
+    const arrivingChannelNorm = (!isInst && !isStayover && hasCheckinToday && arrivingTodayRes)
+      ? normalizeReservationChannel(arrivingTodayRes.channel || arrivingTodayRes.source || "site")
+      : null;
+    const hasDirect10hCheckinToday = Boolean(
+      arrivingChannelNorm && !["booking", "airbnb", "b2b"].includes(arrivingChannelNorm)
+    );
+    const isEarlyCheckinAuthorized = Boolean(
+      !isInst &&
+      !isStayover &&
+      hasCheckinToday &&
+      arrivingTodayRes &&
+      (arrivingTodayRes.earlyCheckinAuthorized || arrivingTodayRes.pendingEarlyCheckin?.status === "paid")
+    );
+    const isMinibarPendingForCheckin = Boolean(
+      !isInst &&
+      !isStayover &&
+      req_.status === "clean" &&
+      dateStr === getTodayStr() &&
+      hasCheckinToday &&
+      arrivingTodayRes &&
+      evaluateFlatCheckinReadiness(db, arrivingTodayRes).isMinibarPendingForEarlyCheckin
+    );
+    const effectiveCardPriority = req_.status === "clean"
+      ? false
+      : Boolean(req_.isPriority || arrivingTodayRes?.isPriority);
+
     return {
       flatId: flat.id,
       flatNumber: flat.number,
@@ -27121,9 +28183,13 @@ app.get("/api/reservations/checkouts", (req, res) => {
       serviceInProgress: getFlatServiceInProgress(flat.id, flat.number),
       checkoutDate: req_.requestDate,
       hasCheckinToday: isInst || isStayover ? false : hasCheckinToday,
+      arrivingChannel: arrivingChannelNorm,
+      hasDirect10hCheckinToday,
+      isEarlyCheckinAuthorized,
+      isMinibarPendingForCheckin,
       isOccupied: isInst ? false : isOccupied,
       isVacant: isInst ? true : isVacant,
-      isPriority: req_.status === "clean" ? false : Boolean(req_.isPriority),
+      isPriority: effectiveCardPriority,
       isExtended: (isInst || isServiceCleaning) ? false : (req_.isExtended || req_.status === "extended"),
       isPendingFromPreviousDay: Boolean(req_.isPendingFromPreviousDay),
       originalRequestDate: req_.originalRequestDate || null,
@@ -27211,7 +28277,11 @@ app.get("/api/reservations/checkouts", (req, res) => {
         linenTracking: linenTracking,
         towelsChanged: Boolean(req_.towelsChanged),
         beddingChanged: Boolean(req_.beddingChanged),
-        isPriority: req_.status === "clean" ? false : Boolean(req_.isPriority),
+        isPriority: effectiveCardPriority,
+        isMinibarPendingForCheckin,
+        hasDirect10hCheckinToday,
+        isEarlyCheckinAuthorized,
+        arrivingChannel: arrivingChannelNorm,
         isExtended: req_.isExtended || req_.status === "extended",
         isPendingFromPreviousDay: Boolean(req_.isPendingFromPreviousDay),
         originalRequestDate: req_.originalRequestDate || null,
@@ -27234,8 +28304,14 @@ app.get("/api/reservations/checkouts", (req, res) => {
   result.sort((a, b) => {
     if (a.isPriority && !b.isPriority) return -1;
     if (!a.isPriority && b.isPriority) return 1;
+    const aEarlyAuth = a.cleaningRequest?.status !== "clean" && Boolean(a.isEarlyCheckinAuthorized);
+    const bEarlyAuth = b.cleaningRequest?.status !== "clean" && Boolean(b.isEarlyCheckinAuthorized);
+    if (aEarlyAuth && !bEarlyAuth) return -1;
+    if (!aEarlyAuth && bEarlyAuth) return 1;
     if (a.isPendingFromPreviousDay && !b.isPendingFromPreviousDay) return -1;
     if (!a.isPendingFromPreviousDay && b.isPendingFromPreviousDay) return 1;
+    if (a.hasDirect10hCheckinToday && !b.hasDirect10hCheckinToday) return -1;
+    if (!a.hasDirect10hCheckinToday && b.hasDirect10hCheckinToday) return 1;
     if (a.hasCheckinToday && !b.hasCheckinToday) return -1;
     if (!a.hasCheckinToday && b.hasCheckinToday) return 1;
     return a.flatNumber.localeCompare(b.flatNumber, undefined, { numeric: true });
@@ -27448,6 +28524,147 @@ app.get("/api/dashboard/summary", (req, res) => {
   });
 });
 
+// ── Alerta Urgente Anserve (Voz Modo Rádio + Web Push + WhatsApp Trabalho) ──
+function triggerRestockerMinibarUrgentAlert(flatId, flatNumber, alertKind = "clean_checkin_ready", extraOpts = {}) {
+  try {
+    const todayStr = getTodayStr();
+    const flatObj = (db.flats || []).find(f =>
+      (flatId !== null && flatId !== undefined && Number(f.id) === Number(flatId)) ||
+      (flatNumber && String(f.number) === String(flatNumber))
+    );
+    const cleanFlat = String(flatObj ? flatObj.number : (flatNumber || flatId || "")).trim();
+    if (!cleanFlat) return;
+
+    const validActiveRes = (db.reservations || []).filter(r => {
+      if (!r) return false;
+      const st = String(r.status || "").toLowerCase().trim();
+      if (["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(st)) {
+        return false;
+      }
+      const rFlat = String(r.flatNumber || (db.flats.find(fl => Number(fl.id) === Number(r.flatId))?.number || "")).trim();
+      return (flatObj && Number(r.flatId) === Number(flatObj.id)) || rFlat === cleanFlat;
+    });
+
+    const checkinTodayRes = validActiveRes.find(r => r.checkinDate === todayStr && r.checkoutDate > todayStr);
+    const checkoutTodayRes = validActiveRes.find(r => r.checkoutDate === todayStr || r.earlyCheckoutDate === todayStr);
+
+    // Se for alerta de limpeza concluída, só dispara se houver hóspede entrando hoje e faltar conferência de frigobar
+    if (alertKind === "clean_checkin_ready" && !checkinTodayRes) return;
+    if (checkinTodayRes && hasGuestPhysicallyCheckedIn(db, checkinTodayRes)) return;
+
+    // Verifica se o frigobar ainda está pendente hoje
+    const minibarAlreadyDone = checkinTodayRes
+      ? isFlatMinibarInspectedTodayOnCheckinDay(db, checkinTodayRes, todayStr)
+      : (checkoutTodayRes ? hasReservationCompletedPostCheckoutMinibarInspection(checkoutTodayRes, cleanFlat, todayStr) : true);
+    if (minibarAlreadyDone) return;
+
+    // Se for alerta de prioridade, exige que o flat já esteja desocupado para a repositora poder entrar
+    const todayCleanCard = (db.cleaningRequests || []).find(c =>
+      c &&
+      !c.isDeleted &&
+      c.status !== "deleted" &&
+      !c.isInstructionOnly &&
+      c.requestDate === todayStr &&
+      ((flatObj && Number(c.flatId) === Number(flatObj.id)) || String(c.flatNumber) === cleanFlat)
+    );
+    const isFlatClean = checkinTodayRes
+      ? !isFlatStillBeingCleanedOnCheckinDay(db, checkinTodayRes, todayStr)
+      : Boolean(todayCleanCard?.status === "clean");
+    const isFlatVacantNow = Boolean(
+      isFlatClean ||
+      todayCleanCard?.isVacant ||
+      todayCleanCard?.status === "cleaning_now" ||
+      todayCleanCard?.status === "in_progress" ||
+      (checkoutTodayRes && isReservationOrFlatCheckedOut(db, checkoutTodayRes, checkoutTodayRes.flatId, cleanFlat)) ||
+      !checkoutTodayRes
+    );
+    if (alertKind === "priority_vacant" && !isFlatVacantNow) return;
+
+    if (!db.minibarSettings) db.minibarSettings = {};
+    if (!db.minibarSettings._sentRestockerVoiceAlerts || typeof db.minibarSettings._sentRestockerVoiceAlerts !== "object") {
+      db.minibarSettings._sentRestockerVoiceAlerts = {};
+    }
+    for (const k of Object.keys(db.minibarSettings._sentRestockerVoiceAlerts)) {
+      if (!k.startsWith(`${todayStr}:`)) {
+        delete db.minibarSettings._sentRestockerVoiceAlerts[k];
+      }
+    }
+    const effectiveKind = isFlatClean && checkinTodayRes ? "clean_checkin_ready" : alertKind;
+    const dedupeKey = `${todayStr}:${cleanFlat}:${effectiveKind}`;
+    if (db.minibarSettings._sentRestockerVoiceAlerts[dedupeKey] && !extraOpts.force) return;
+    db.minibarSettings._sentRestockerVoiceAlerts[dedupeKey] = new Date().toISOString();
+
+    const incomingChan = checkinTodayRes
+      ? normalizeReservationChannel(checkinTodayRes.channel || checkinTodayRes.source || "site")
+      : "";
+    const isDirect10h = Boolean(checkinTodayRes && !["booking", "airbnb", "b2b"].includes(incomingChan));
+    const isPriority = Boolean(
+      extraOpts.isPriority ||
+      checkinTodayRes?.isPriority ||
+      checkinTodayRes?.earlyCheckinAuthorized ||
+      checkinTodayRes?.pendingEarlyCheckin?.status === "paid" ||
+      todayCleanCard?.isPriority ||
+      todayCleanCard?.hadPriorityForCheckin
+    );
+    const priorityReason = String(
+      extraOpts.reason ||
+      checkinTodayRes?.priorityReason ||
+      todayCleanCard?.priorityReason ||
+      (checkinTodayRes?.earlyCheckinAuthorized ? "Early Check-in autorizado" : "") ||
+      ""
+    ).trim();
+
+    let speakText = `Flat ${cleanFlat} limpo, conferir frigobar`;
+    let title = `🧊 Flat ${cleanFlat} Limpo • Conferir Frigobar`;
+    if (effectiveKind === "priority_vacant" && !isFlatClean) {
+      speakText = `Prioridade frigobar flat ${cleanFlat}`;
+      title = `🔥 Prioridade Frigobar • Flat ${cleanFlat}`;
+    } else if (isPriority || isDirect10h) {
+      speakText = `Prioridade frigobar flat ${cleanFlat}, flat limpo`;
+      title = `🚨 Prioridade Frigobar • Flat ${cleanFlat} Limpo!`;
+    }
+
+    const guestLabel = checkinTodayRes?.guestName || checkoutTodayRes?.guestName || "Hóspede";
+    const message = isFlatClean
+      ? `Limpeza concluída no Flat ${cleanFlat} (check-in hoje: ${guestLabel}${isDirect10h ? " • WhatsApp/Site 10h" : ""}). Falta só a conferência do frigobar para liberar o apartamento!`
+      : `Flat ${cleanFlat} desocupado e marcado como Prioridade (${guestLabel}). Priorize a conferência do frigobar!`;
+
+    createNotification({
+      category: "minibar",
+      severity: "warning",
+      title,
+      message,
+      targetUrl: "/frigobar-reposicao",
+      metadata: {
+        flatId: flatObj?.id || flatId || null,
+        flatNumber: cleanFlat,
+        code: checkinTodayRes?.code || checkoutTodayRes?.code || null,
+        reservationCode: checkinTodayRes?.code || checkoutTodayRes?.code || null,
+        guestName: guestLabel,
+        isRestockerVoiceAlert: true,
+        voiceAlertKind: effectiveKind,
+        speakText,
+        isPriority,
+        isDirect10h,
+        isFlatClean
+      }
+    });
+
+    sendRestockerWorkWhatsappPriorityAlert(db, saveDatabase, {
+      todayStr,
+      flatNumber: cleanFlat,
+      alertKind: effectiveKind,
+      guestName: guestLabel,
+      isDirect10h,
+      isPriority,
+      isFlatClean,
+      priorityReason
+    }).catch(e => console.warn("[Restocker Priority WhatsApp Error]:", e?.message || e));
+  } catch (err) {
+    console.warn("[triggerRestockerMinibarUrgentAlert Error]:", err?.message || err);
+  }
+}
+
 // ── Priority Toggle Endpoint ────────────────────────────────────────────────
 app.patch("/api/cleaning/assignments/:requestId/priority", (req, res) => {
   const reqId = Number(req.params.requestId);
@@ -27455,20 +28672,35 @@ app.patch("/api/cleaning/assignments/:requestId/priority", (req, res) => {
   const item = findOrUpsertCleaningRequest(reqId, flatNumber, flatId, requestDate);
   if (!item) return res.status(404).json({ error: "Solicitação não encontrada" });
 
+  const targetDate = requestDate || item.requestDate || getTodayStr();
+  const nextPriorityVal = typeof isPriority === "boolean"
+    ? isPriority
+    : !(item.status === "clean" ? Boolean(item.hadPriorityForCheckin) : Boolean(item.isPriority));
+
   if (item.status === "clean") {
     item.isPriority = false;
-    delete item.priorityReason;
+    item.hadPriorityForCheckin = nextPriorityVal;
+    if (!nextPriorityVal) delete item.priorityReason;
   } else {
-    item.isPriority = typeof isPriority === "boolean" ? isPriority : !item.isPriority;
+    item.isPriority = nextPriorityVal;
+    item.hadPriorityForCheckin = nextPriorityVal;
     if (!item.isPriority) {
       delete item.priorityReason;
     }
   }
-  if (!item.isPriority) {
-    const targetDate = requestDate || item.requestDate || getTodayStr();
-    for (const r of (db.reservations || [])) {
-      if (
-        (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber)) &&
+
+  for (const r of (db.reservations || [])) {
+    if (
+      r &&
+      r.status !== "cancelada" &&
+      r.status !== "cancelled" &&
+      (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber))
+    ) {
+      if (nextPriorityVal && r.checkinDate === targetDate) {
+        r.isPriority = true;
+        r.priorityReason = r.priorityReason || "Prioridade marcada pela Administração";
+      } else if (
+        !nextPriorityVal &&
         (r.checkoutDate === targetDate || r.checkinDate === targetDate || (r.checkinDate <= targetDate && r.checkoutDate >= targetDate)) &&
         r.isPriority
       ) {
@@ -27477,8 +28709,19 @@ app.patch("/api/cleaning/assignments/:requestId/priority", (req, res) => {
       }
     }
   }
+
   item.updatedAt = new Date().toISOString();
   saveDatabase();
+
+  if (nextPriorityVal && targetDate === getTodayStr()) {
+    triggerRestockerMinibarUrgentAlert(
+      item.flatId,
+      item.flatNumber,
+      item.status === "clean" ? "clean_checkin_ready" : "priority_vacant",
+      { isPriority: true, reason: item.priorityReason || "Prioridade marcada pela Administração" }
+    );
+  }
+
   res.json(item);
 });
 
@@ -27838,13 +29081,15 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
 
   const now = new Date().toISOString();
   item.status = "clean";
+  const hadPriorityBeforeResolve = Boolean(item.isPriority || item.hadPriorityForCheckin);
   item.isPriority = false;
-  delete item.priorityReason;
+  if (hadPriorityBeforeResolve) item.hadPriorityForCheckin = true;
   const targetDate = item.requestDate || item.effectiveDate || getTodayStr();
   for (const r of (db.reservations || [])) {
     if (
       (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber)) &&
-      (r.checkoutDate === targetDate || r.checkinDate === targetDate || (r.checkinDate <= targetDate && r.checkoutDate >= targetDate)) &&
+      r.checkoutDate === targetDate &&
+      r.checkinDate !== targetDate &&
       r.isPriority
     ) {
       r.isPriority = false;
@@ -27868,6 +29113,10 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
     triggerRoomReadyWhatsApp(db, saveDatabase, item.flatId, flatNum, reqBaseUrl).catch(e =>
       console.warn("[Room Ready WhatsApp - Resolve Issue] Erro ao notificar:", e.message)
     );
+    triggerRestockerMinibarUrgentAlert(item.flatId, flatNum, "clean_checkin_ready", {
+      isPriority: hadPriorityBeforeResolve,
+      reason: item.priorityReason
+    });
   }
 
   res.json({
@@ -28697,16 +29946,19 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
       item.pendingObservation = status === "pending_issue" ? (observation || "Pendência registrada") : null;
 
       if (status === "clean") {
+        const hadPriorityBeforeClean = Boolean(item.isPriority || item.hadPriorityForCheckin);
         item.isPriority = false;
-        delete item.priorityReason;
+        if (hadPriorityBeforeClean) item.hadPriorityForCheckin = true;
         if (stayoverActiveRes && stayoverActiveRes.isPriority) {
           stayoverActiveRes.isPriority = false;
           delete stayoverActiveRes.priorityReason;
         }
+        // Limpa prioridade apenas da reserva que está saindo hoje; preserva na reserva que entra hoje até a Anserve conferir o frigobar
         for (const r of (db.reservations || [])) {
           if (
             (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber)) &&
-            (r.checkoutDate === targetDate || r.checkinDate === targetDate || (r.checkinDate <= targetDate && r.checkoutDate >= targetDate)) &&
+            r.checkoutDate === targetDate &&
+            r.checkinDate !== targetDate &&
             r.isPriority
           ) {
             r.isPriority = false;
@@ -28922,13 +30174,17 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
     source: "cleaning_dashboard"
   });
 
-  // ── WhatsApp: Notificar hóspedes que chegam hoje neste flat ─────────────────
-  if (status === "clean" && !isStayover) {
+  // ── WhatsApp: Notificar hóspedes que chegam hoje neste flat + Alertar Anserve se faltar frigobar ──
+  if (status === "clean" && !isStayover && !isInstructionRequest) {
     const flatNum = flat ? flat.number : (item.flatNumber || String(item.flatId));
     const reqBaseUrl = resolvePublicBaseUrl(req);
     triggerRoomReadyWhatsApp(db, saveDatabase, item.flatId, flatNum, reqBaseUrl).catch(e =>
       console.warn("[Room Ready WhatsApp] Erro ao notificar:", e.message)
     );
+    triggerRestockerMinibarUrgentAlert(item.flatId, flatNum, "clean_checkin_ready", {
+      isPriority: Boolean(item.hadPriorityForCheckin),
+      reason: item.priorityReason
+    });
   }
 
   // ── Sincronização Reativa do Extrato da Camareira ───────────────────────────
@@ -30038,6 +31294,7 @@ app.get("/api/service-orders", (req, res) => {
   if (ensureServiceCatalogAndReconcileOrders()) {
     saveDatabase("auto_reconcile_service_catalog");
   }
+  checkRecurringServiceOrders();
 
   const list = [...db.serviceOrders].sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime()).map(o => {
     const worker = (db.serviceWorkers || []).find(w => w.token === o.token || w.serviceOrderId === o.id);
@@ -30049,6 +31306,12 @@ app.get("/api/service-orders", (req, res) => {
       serviceCategory: catalogItem?.categoryLabel || "Serviço Geral",
       allowedRoomStatuses: getAllowedRoomStatuses(o),
       allowSimultaneousCleaning: Boolean(o.allowSimultaneousCleaning),
+      currentCycleNumber: Number(o.currentCycleNumber) || 1,
+      cycleStartedAt: o.cycleStartedAt || o.createdAt || null,
+      recurrence: o.recurrence || null,
+      cycleHistory: Array.isArray(o.cycleHistory) ? o.cycleHistory : [],
+      companyManagerName: o.companyManagerName || null,
+      companyManagerPhone: o.companyManagerPhone || null,
       workerName: worker?.mainWorker?.name || o.workerName || null,
       workerCpf: worker?.mainWorker?.cpf || o.workerCpf || null,
       workerPhone: worker?.mainWorker?.phone || o.workerPhone || null,
@@ -30062,7 +31325,7 @@ app.get("/api/service-orders", (req, res) => {
 // Calcula o período ativo de bloqueio de um apartamento com serviço em andamento (in_progress).
 // Enquanto o serviço não for finalizado, o bloqueio permanece estendido pelo menos até a data atual (todayStr).
 function getActiveServiceFlatBlockRange(oflat, todayStr = getTodayStr()) {
-  if (!oflat || oflat.status !== "in_progress") return null;
+  if (!oflat || oflat.status !== "in_progress" || oflat.blockDismissed) return null;
   const startDate = oflat.customBlockStartDate || (oflat.startedAt ? getExecutionDateStr(oflat.startedAt) : todayStr);
   const estDate = oflat.customBlockEndDate || (oflat.estimatedFinishAt ? getExecutionDateStr(oflat.estimatedFinishAt) : startDate);
   const endDate = oflat.customBlockEndDate
@@ -30079,9 +31342,10 @@ function getActiveServiceFlatBlockRange(oflat, todayStr = getTodayStr()) {
 function syncServiceOrderRoomBlocks(order, isDeleted = false, targetDb = db) {
   if (!order || !order.id || !targetDb) return;
   if (!Array.isArray(targetDb.roomBlocks)) targetDb.roomBlocks = [];
-  targetDb.roomBlocks = targetDb.roomBlocks.filter(b => b.serviceOrderId !== order.id);
+  targetDb.roomBlocks = targetDb.roomBlocks.filter(b => String(b.serviceOrderId) !== String(order.id));
 
   if (isDeleted || order.status !== "active" || (!order.blockFlats && !order.interdictFlats)) {
+    bumpPmsStateVersion();
     return;
   }
 
@@ -30090,7 +31354,7 @@ function syncServiceOrderRoomBlocks(order, isDeleted = false, targetDb = db) {
   const baseEndDate = order.blockEndDate || getOffsetDateStr(1);
 
   for (const f of (order.flats || [])) {
-    if (f.status === "done" || (f.status === "pending" && f.returnedAt)) continue;
+    if (f.status === "done" || f.blockDismissed || (f.status === "pending" && f.returnedAt)) continue;
     const flatStartDate = f.startedAt ? getExecutionDateStr(f.startedAt) : baseStartDate;
     const startDate = f.customBlockStartDate || (flatStartDate < baseStartDate ? flatStartDate : baseStartDate);
     const estEndDate = f.customBlockEndDate || (f.estimatedFinishAt ? getExecutionDateStr(f.estimatedFinishAt) : baseEndDate);
@@ -30099,7 +31363,9 @@ function syncServiceOrderRoomBlocks(order, isDeleted = false, targetDb = db) {
       : (f.status === "in_progress"
         ? [startDate, baseEndDate, estEndDate, todayStr].filter(Boolean).sort().pop()
         : (baseEndDate >= todayStr ? baseEndDate : todayStr));
-    const nextBlockId = targetDb.roomBlocks.length > 0 ? Math.max(...targetDb.roomBlocks.map(b => Number(b.id) || 0)) + 1 : 1;
+    const nextBlockId = targetDb.roomBlocks.length > 0
+      ? Math.max(0, ...targetDb.roomBlocks.map(b => { const n = Number(b?.id); return Number.isFinite(n) ? n : 0; })) + 1
+      : 1;
     targetDb.roomBlocks.push({
       id: nextBlockId,
       flatId: Number(f.flatId),
@@ -30111,6 +31377,7 @@ function syncServiceOrderRoomBlocks(order, isDeleted = false, targetDb = db) {
       createdAt: new Date().toISOString()
     });
   }
+  bumpPmsStateVersion();
 }
 
 // POST /api/service-orders — Cria nova ordem de serviço (Admin)
@@ -30188,6 +31455,13 @@ app.post("/api/service-orders", (req, res) => {
     ? (db.serviceCatalog || []).find(c => c.id === requestedServiceTypeId)
     : inferServiceTypeFromText(title);
 
+  const nowOrderIso = new Date().toISOString();
+  const rawMgrPhone = String(req.body?.companyManagerPhone || "").replace(/\D/g, "");
+  const cleanedMgrPhone = rawMgrPhone ? (cleanWhatsAppPhone ? cleanWhatsAppPhone(rawMgrPhone) : rawMgrPhone) : null;
+  const normalizedRecurrence = req.body?.recurrence
+    ? normalizeServiceOrderRecurrence(req.body.recurrence, null, getTodayStr())
+    : null;
+
   const newOrder = {
     id: `so_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     title: String(title).trim(),
@@ -30195,8 +31469,14 @@ app.post("/api/service-orders", (req, res) => {
     serviceTypeName: matchedCatalog ? matchedCatalog.name : String(title).trim(),
     token,
     status: req.body.status || "active",
-    createdAt: new Date().toISOString(),
+    createdAt: nowOrderIso,
     createdBy: userAuth.name || userAuth.username || "admin",
+    currentCycleNumber: 1,
+    cycleStartedAt: nowOrderIso,
+    recurrence: normalizedRecurrence,
+    cycleHistory: [],
+    companyManagerName: String(req.body?.companyManagerName || "").trim() || null,
+    companyManagerPhone: cleanedMgrPhone || null,
     cleanFlatMode,
     allowedRoomStatuses,
     allowSimultaneousCleaning: Boolean(
@@ -30209,6 +31489,7 @@ app.post("/api/service-orders", (req, res) => {
     requirePhotos: typeof requirePhotos === "boolean" ? requirePhotos : true,
     estimatedDurationHours: estimatedDurationHours ? Number(estimatedDurationHours) : null,
     instructionFormat: instructionFormat === "list" ? "list" : "text",
+    defaultInstructions: String(defaultInstructions || "").trim(),
     notificationRecipients: Array.isArray(notificationRecipients) ? notificationRecipients : [],
     blockFlats: Boolean(blockFlats || interdictFlats),
     interdictFlats: Boolean(blockFlats || interdictFlats),
@@ -30304,6 +31585,12 @@ app.get("/api/service-orders/:id", (req, res) => {
   const worker = (db.serviceWorkers || []).find(w => w.token === order.token || w.serviceOrderId === order.id);
   res.json({
     ...order,
+    currentCycleNumber: Number(order.currentCycleNumber) || 1,
+    cycleStartedAt: order.cycleStartedAt || order.createdAt || null,
+    recurrence: order.recurrence || null,
+    cycleHistory: Array.isArray(order.cycleHistory) ? order.cycleHistory : [],
+    companyManagerName: order.companyManagerName || null,
+    companyManagerPhone: order.companyManagerPhone || null,
     allowSimultaneousCleaning: Boolean(order.allowSimultaneousCleaning),
     allowedRoomStatuses: getAllowedRoomStatuses(order),
     workerName: worker?.mainWorker?.name || order.workerName || null,
@@ -30363,7 +31650,25 @@ app.patch("/api/service-orders/:id", (req, res) => {
   if (body.estimatedDurationHours !== undefined) order.estimatedDurationHours = body.estimatedDurationHours ? Number(body.estimatedDurationHours) : null;
   const previousOrderPhone = order.workerPhone || "";
   if (body.instructionFormat !== undefined) order.instructionFormat = body.instructionFormat === "list" ? "list" : "text";
+  if (body.defaultInstructions !== undefined) order.defaultInstructions = String(body.defaultInstructions || "").trim();
   if (body.notificationRecipients !== undefined) order.notificationRecipients = Array.isArray(body.notificationRecipients) ? body.notificationRecipients : [];
+  if (body.companyManagerName !== undefined) {
+    order.companyManagerName = String(body.companyManagerName || "").trim() || null;
+  }
+  if (body.companyManagerPhone !== undefined) {
+    const rawMp = String(body.companyManagerPhone || "").replace(/\D/g, "");
+    order.companyManagerPhone = rawMp ? (cleanWhatsAppPhone ? cleanWhatsAppPhone(rawMp) : rawMp) : null;
+  }
+  if (body.recurrence !== undefined) {
+    const prevEnabled = Boolean(order.recurrence?.enabled);
+    order.recurrence = normalizeServiceOrderRecurrence(body.recurrence, order.recurrence, getTodayStr());
+    if (!order.currentCycleNumber) order.currentCycleNumber = 1;
+    if (!order.cycleStartedAt) order.cycleStartedAt = order.createdAt || new Date().toISOString();
+    if (!Array.isArray(order.cycleHistory)) order.cycleHistory = [];
+    if (order.recurrence?.enabled && !prevEnabled && order.status === "closed" && body.status === undefined) {
+      order.status = "active";
+    }
+  }
   if (body.workerPhone !== undefined) {
     const rawWp = String(body.workerPhone || "").replace(/\D/g, "");
     order.workerPhone = rawWp ? (cleanWhatsAppPhone ? cleanWhatsAppPhone(rawWp) : rawWp) : null;
@@ -30648,7 +31953,7 @@ app.get("/api/service-orders/:id/progress", (req, res) => {
   const worker = (db.serviceWorkers || []).find(w => w.serviceOrderId === order.id || w.token === order.token) || null;
   const todayStr = getTodayStr();
   const allowedStatuses = getAllowedRoomStatuses(order);
-  const enrichedFlats = flats.map(f => {
+  const enrichedFlatsRaw = flats.map(f => {
     const realtime = getFlatRealtimeStatus(f.flatId, f.flatNumber, todayStr);
     const scenario = getFlatOperationalScenario(f.flatId, f.flatNumber, todayStr);
     const scenarioInfo = OPERATIONAL_SCENARIOS[scenario] || {};
@@ -30656,6 +31961,12 @@ app.get("/api/service-orders/:id/progress", (req, res) => {
     const isAllowed = filterEval.allowed;
     return {
       ...f,
+      carryOverPriority: Boolean(f.carryOverPriority),
+      missedCyclesCount: Number(f.missedCyclesCount) || 0,
+      missedFromCycle: f.missedFromCycle || null,
+      lastCompletedAt: f.lastCompletedAt || null,
+      lastCompletedBy: f.lastCompletedBy || null,
+      blockedByCarryOverPriority: Boolean(filterEval.blockedByCarryOverPriority),
       forceReleased: filterEval.forceReleased,
       isFilterAllowed: filterEval.filterAllowed,
       filterViolations: filterEval.violations || [],
@@ -30679,11 +31990,20 @@ app.get("/api/service-orders/:id/progress", (req, res) => {
     };
   });
 
+  const enrichedFlats = sortServiceOrderFlatsForPriority(enrichedFlatsRaw);
+  const priorityPendingCount = enrichedFlats.filter(f => f.status !== "done" && f.carryOverPriority).length;
+
   res.json({
     orderId: order.id,
     title: order.title,
     token: order.token,
     status: order.status,
+    currentCycleNumber: Number(order.currentCycleNumber) || 1,
+    cycleStartedAt: order.cycleStartedAt || order.createdAt || null,
+    recurrence: order.recurrence || null,
+    cycleHistory: Array.isArray(order.cycleHistory) ? order.cycleHistory : [],
+    companyManagerName: order.companyManagerName || null,
+    companyManagerPhone: order.companyManagerPhone || null,
     cleanFlatMode: order.cleanFlatMode,
     allowSimultaneousCleaning: Boolean(order.allowSimultaneousCleaning),
     allowedRoomStatuses: allowedStatuses,
@@ -30693,10 +32013,42 @@ app.get("/api/service-orders/:id/progress", (req, res) => {
       done,
       inProgress,
       pending,
-      percentage
+      percentage,
+      priorityPendingCount
     },
     worker,
     flats: enrichedFlats
+  });
+});
+
+// POST /api/service-orders/:id/rollover-cycle — Arquiva o ciclo atual no histórico, prioriza flats que faltaram e reabre para novo ciclo (Admin)
+app.post("/api/service-orders/:id/rollover-cycle", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth) return res.status(401).json({ error: "Não autenticado." });
+  if (userAuth.role !== "admin" && userAuth.role !== "dev") return res.status(403).json({ error: "Acesso negado." });
+
+  const { id } = req.params;
+  const order = (db.serviceOrders || []).find(o => String(o.id) === String(id) || String(o.token) === String(id));
+  if (!order) return res.status(404).json({ error: "Ordem de serviço não encontrada." });
+
+  const sendWhatsAppAlert = req.body?.sendWhatsAppAlert !== undefined
+    ? Boolean(req.body.sendWhatsAppAlert)
+    : (order.recurrence?.notifyOnCycleStart !== false);
+
+  const customNextCycleDate = req.body?.nextCycleDate ? String(req.body.nextCycleDate).substring(0, 10) : null;
+
+  const result = rolloverServiceOrderCycle(order, {
+    triggerSource: "manual_admin",
+    actorName: userAuth.name || userAuth.username || "Admin",
+    sendWhatsAppAlert,
+    customNextCycleDate
+  });
+
+  res.json({
+    success: true,
+    order,
+    ...result,
+    message: `Novo Ciclo #${result.currentCycleNumber} iniciado com sucesso!`
   });
 });
 
@@ -30744,6 +32096,9 @@ app.post("/api/service-orders/:id/flats/:flatId/reset", (req, res) => {
   flat.workerNotifiedAvailable = false;
   flat.workerNotifiedAvailableAt = null;
   flat.workerLastNotifiedPhone = null;
+  flat.blockDismissed = false;
+  flat.customBlockStartDate = null;
+  flat.customBlockEndDate = null;
   order.updatedAt = nowIso;
 
   syncServiceOrderRoomBlocks(order);
@@ -30980,7 +32335,11 @@ app.get("/api/service-catalog", (req, res) => {
   if (ensureServiceCatalogAndReconcileOrders()) {
     saveDatabase("init_service_catalog");
   }
-  res.json(db.serviceCatalog || DEFAULT_SERVICE_CATALOG);
+  const rawList = db.serviceCatalog || DEFAULT_SERVICE_CATALOG;
+  res.json(rawList.map(item => ({
+    ...item,
+    recommendedIntervalDays: item.recommendedIntervalDays ?? item.suggestedCycleDays ?? null
+  })));
 });
 
 app.post("/api/service-catalog", (req, res) => {
@@ -30989,10 +32348,11 @@ app.post("/api/service-catalog", (req, res) => {
     return res.status(403).json({ error: "Apenas administradores podem gerenciar o catálogo de serviços." });
   }
   ensureServiceCatalogAndReconcileOrders();
-  const { name, category = "geral", categoryLabel = "Geral", icon = "Wrench", color = "indigo", suggestedCycleDays = null, supportsItemRemoval = false, description = "" } = req.body || {};
+  const { name, category = "geral", categoryLabel = "Geral", icon = "Wrench", color = "indigo", suggestedCycleDays = null, recommendedIntervalDays = null, supportsItemRemoval = false, tracksRemovedItem = false, description = "" } = req.body || {};
   if (!name || !String(name).trim()) {
     return res.status(400).json({ error: "O nome do serviço é obrigatório." });
   }
+  const resolvedCycleDays = recommendedIntervalDays ?? suggestedCycleDays;
   const cleanId = `srv_${normalizeTextForMatch(name).replace(/[^a-z0-9]+/g, "_")}_${Date.now().toString(36).slice(-4)}`;
   const newItem = {
     id: cleanId,
@@ -31001,8 +32361,10 @@ app.post("/api/service-catalog", (req, res) => {
     categoryLabel: String(categoryLabel || category).trim(),
     icon: String(icon || "Wrench").trim(),
     color: String(color || "indigo").trim(),
-    suggestedCycleDays: suggestedCycleDays ? Number(suggestedCycleDays) : null,
-    supportsItemRemoval: Boolean(supportsItemRemoval),
+    suggestedCycleDays: resolvedCycleDays ? Number(resolvedCycleDays) : null,
+    recommendedIntervalDays: resolvedCycleDays ? Number(resolvedCycleDays) : null,
+    supportsItemRemoval: Boolean(supportsItemRemoval || tracksRemovedItem),
+    tracksRemovedItem: Boolean(supportsItemRemoval || tracksRemovedItem),
     description: String(description || "").trim(),
     isSystemDefault: false,
     createdAt: new Date().toISOString()
@@ -31208,16 +32570,16 @@ app.get("/api/flats/xray", (req, res) => {
     // 1. Timeline Unificada do Flat (Diário + Ordens de Serviço + Preventivas + Ocorrências + Vistorias)
     const timeline = [];
 
-    // 1a. Eventos de Ordens de Serviço (Campanhas Externas/Internas) neste Flat
+    // 1a. Eventos de Ordens de Serviço (Campanhas Externas/Internas + Histórico de Ciclos Anteriores) neste Flat
     for (const order of allOrders) {
-      const oflat = (order.flats || []).find(f => Number(f.flatId) === flatId || String(f.flatNumber) === flatNumber);
-      if (!oflat) continue;
       const catItem = order.serviceTypeId ? catalog.find(c => c.id === order.serviceTypeId) : inferServiceTypeFromText(order.title);
-      if (oflat.status === "done" || oflat.status === "in_progress") {
+      const oflat = (order.flats || []).find(f => Number(f.flatId) === flatId || String(f.flatNumber) === flatNumber);
+      if (oflat && (oflat.status === "done" || oflat.status === "in_progress")) {
         timeline.push({
           id: `os_${order.id}_${flatId}`,
           source: "service_order",
           orderId: order.id,
+          cycleNumber: Number(order.currentCycleNumber) || 1,
           serviceTypeId: order.serviceTypeId || catItem?.id || null,
           serviceTypeName: order.serviceTypeName || catItem?.name || order.title,
           title: order.title,
@@ -31229,6 +32591,28 @@ app.get("/api/flats/xray", (req, res) => {
           description: oflat.observations || oflat.instructions || "",
           photos: Array.isArray(oflat.photos) ? oflat.photos : []
         });
+      }
+      if (Array.isArray(order.cycleHistory)) {
+        for (const cyc of order.cycleHistory) {
+          const cflat = (cyc?.flats || []).find(f => Number(f.flatId) === flatId || String(f.flatNumber) === flatNumber);
+          if (!cflat || cflat.status !== "done") continue;
+          timeline.push({
+            id: `os_${order.id}_cyc${cyc.cycleNumber}_${flatId}`,
+            source: "service_order",
+            orderId: order.id,
+            cycleNumber: cyc.cycleNumber,
+            serviceTypeId: order.serviceTypeId || catItem?.id || null,
+            serviceTypeName: order.serviceTypeName || catItem?.name || order.title,
+            title: `${order.title} (Ciclo #${cyc.cycleNumber})`,
+            status: "done",
+            date: cflat.finishedAt || cflat.startedAt || cyc.endedAt || order.createdAt,
+            startedAt: cflat.startedAt || null,
+            finishedAt: cflat.finishedAt || null,
+            actor: cflat.workerName || order.workerName || "Prestador",
+            description: cflat.observations || "",
+            photos: Array.isArray(cflat.photos) ? cflat.photos : []
+          });
+        }
       }
     }
 
@@ -31438,7 +32822,7 @@ app.get("/api/service/public/:token", (req, res) => {
   const todayStr = getTodayStr();
   const allowedStatuses = getAllowedRoomStatuses(order);
 
-  const enrichedFlats = (order.flats || []).map(f => {
+  const enrichedFlatsRaw = (order.flats || []).map(f => {
     const realtime = getFlatRealtimeStatus(f.flatId, f.flatNumber, todayStr);
     const scenario = getFlatOperationalScenario(f.flatId, f.flatNumber, todayStr);
     const scenarioInfo = OPERATIONAL_SCENARIOS[scenario] || {};
@@ -31446,6 +32830,10 @@ app.get("/api/service/public/:token", (req, res) => {
     const isAllowed = filterEval.allowed;
     return {
       ...f,
+      carryOverPriority: Boolean(f.carryOverPriority),
+      missedCyclesCount: Number(f.missedCyclesCount) || 0,
+      missedFromCycle: f.missedFromCycle || null,
+      blockedByCarryOverPriority: Boolean(filterEval.blockedByCarryOverPriority),
       forceReleased: filterEval.forceReleased,
       isFilterAllowed: filterEval.filterAllowed,
       filterViolations: filterEval.violations || [],
@@ -31470,6 +32858,8 @@ app.get("/api/service/public/:token", (req, res) => {
     };
   });
 
+  const enrichedFlats = sortServiceOrderFlatsForPriority(enrichedFlatsRaw);
+
   res.json({
     success: true,
     order: {
@@ -31479,6 +32869,16 @@ app.get("/api/service/public/:token", (req, res) => {
       status: order.status,
       createdAt: order.createdAt,
       createdBy: order.createdBy,
+      currentCycleNumber: Number(order.currentCycleNumber) || 1,
+      recurrence: order.recurrence
+        ? {
+            enabled: Boolean(order.recurrence.enabled),
+            frequency: order.recurrence.frequency,
+            intervalDays: order.recurrence.intervalDays,
+            nextCycleDate: order.recurrence.nextCycleDate || null,
+            prioritizeMissedFlats: order.recurrence.prioritizeMissedFlats !== false
+          }
+        : null,
       cleanFlatMode: order.cleanFlatMode,
       allowedRoomStatuses: allowedStatuses,
       maxSimultaneousFlats: order.maxSimultaneousFlats,
@@ -31787,6 +33187,7 @@ app.post("/api/service/public/:token/flats/:flatId/start", async (req, res) => {
   flat.forceReleased = false;
   flat.forceReleasedDate = null;
   flat.forceReleasedScenario = null;
+  flat.blockDismissed = false;
 
   if (req.body?.estimatedFinishAt) {
     const customEst = new Date(req.body.estimatedFinishAt);
@@ -32612,7 +34013,7 @@ function enrichObservationWithLiveStatus(obs, todayStr = getTodayStr()) {
 }
 
 function getActiveMaintenanceObservationBlockRange(obs, todayStr = getTodayStr()) {
-  if (!obs || obs.status === "resolvida" || obs.workflowStage === "resolvida") return null;
+  if (!obs || obs.status === "resolvida" || obs.workflowStage === "resolvida" || obs.manualBlockDismissed) return null;
 
   const isImpeditive = Boolean(obs.isRentalBlocker);
   const isInProgress = obs.workflowStage === "in_progress";
@@ -32662,14 +34063,18 @@ function syncMaintenanceObservationBlocks(obs, isDeleted = false, targetDb = db)
   );
 
   if (isDeleted || obs.status === "resolvida" || obs.workflowStage === "resolvida") {
+    bumpPmsStateVersion();
     return;
   }
 
   const range = getActiveMaintenanceObservationBlockRange(obs, getTodayStr());
-  if (!range) return;
+  if (!range) {
+    bumpPmsStateVersion();
+    return;
+  }
 
   const nextBlockId = targetDb.roomBlocks.length > 0
-    ? Math.max(...targetDb.roomBlocks.map(b => Number(b.id) || 0)) + 1
+    ? Math.max(0, ...targetDb.roomBlocks.map(b => { const n = Number(b?.id); return Number.isFinite(n) ? n : 0; })) + 1
     : 1;
 
   const specLabel = SPECIALTY_LABELS[obs.specialty] || "🔧 Manutenção";
@@ -32693,6 +34098,7 @@ function syncMaintenanceObservationBlocks(obs, isDeleted = false, targetDb = db)
     estimatedFinishAt: obs.estimatedFinishAt || null,
     createdAt: obs.createdAt || new Date().toISOString()
   });
+  bumpPmsStateVersion();
 }
 
 function getServerBaseUrl() {
@@ -33158,8 +34564,14 @@ app.patch("/api/observations/:id/triage", (req, res) => {
 
   if (isRentalBlocker !== undefined) {
     obs.isRentalBlocker = Boolean(isRentalBlocker);
-    if (obs.isRentalBlocker && !obs.blockStartDate) {
-      obs.blockStartDate = todayStr;
+    if (obs.isRentalBlocker) {
+      obs.manualBlockDismissed = false;
+      if (!obs.blockStartDate) {
+        obs.blockStartDate = todayStr;
+      }
+    } else {
+      obs.manualBlockDismissed = true;
+      obs.blockWhenScheduled = false;
     }
   }
 
@@ -38863,7 +40275,7 @@ export function calculateFairShareStats(checkinDate, checkoutDate, excludeResId 
       }
       if (Array.isArray(order.flats) && order.flats.length > 0) {
         return order.flats.some(oflat => {
-          if (!oflat) return false;
+          if (!oflat || oflat.blockDismissed) return false;
           const oflatSt = String(oflat.status || "").toLowerCase();
           if (Number(oflat.flatId) !== flatIdNum && String(oflat.flatNumber) !== fNum) return false;
           if (oflatSt === "in_progress" || oflatSt === "em_andamento") {
@@ -40604,6 +42016,23 @@ function computeCalendarStateVersion({ start, end, normFocusCode, todayStr, isMo
       mixStr(so.updatedAt);
     }
   }
+  for (const f of (db.flats || [])) {
+    if (f && f.isActive !== false) {
+      mixStr(f.id);
+      mixStr(f.bedType);
+      mixStr(f.airConditionerType);
+      mixStr(f.hasMicrowave ? 1 : 0);
+      mixStr(f.notes);
+      mixStr(f.updatedAt);
+      if (Array.isArray(f.tags)) mixStr(f.tags.join(","));
+    }
+  }
+  for (const de of (db.flatDiaryEntries || [])) {
+    if (de && de.status === "in_progress_outside") {
+      mixStr(de.id);
+      mixStr(de.updatedAt || de.createdAt);
+    }
+  }
   return `v1_${pmsStateVersion}_${h.toString(36)}`;
 }
 
@@ -40650,6 +42079,9 @@ app.get("/api/pms/calendar", (req, res) => {
   const sinceVersion = typeof req.query.sinceVersion === "string" ? req.query.sinceVersion.trim() : "";
 
   const todayStr = getTodayStr();
+  if (sanitizeRoomBlocks(db)) {
+    setImmediate(() => saveDatabase("sanitize_room_blocks"));
+  }
   // Expira e sanea pré-reservas ANTES de gerar os cards de governança do dia (evitando contaminação de check-out em pré-reservas expiradas)
   sweepExpiredPreReservations(db, saveDatabase);
   const cleaningRequestsToday = getRequestsForDate(todayStr);
@@ -40688,8 +42120,15 @@ app.get("/api/pms/calendar", (req, res) => {
     return res.json({ unchanged: true, version: currentCalendarVersion });
   }
 
+  const activeDiaryItemsOutside = isModalOnlyMode
+    ? []
+    : (db.flatDiaryEntries || []).filter(e => e && e.status === "in_progress_outside");
+
   const flats = (db.flats || []).filter(f => f.isActive !== false).sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true })).map(f => {
     const fNum = String(f.number);
+    const itemsOutside = activeDiaryItemsOutside.filter(
+      e => Number(e.flatId) === Number(f.id) || String(e.flatNumber) === fNum
+    );
     const req = cleaningRequestsToday.find(r =>
       (String(r.flatNumber) === fNum || r.flatId === f.id) &&
       !r.isInstructionOnly &&
@@ -40725,12 +42164,32 @@ app.get("/api/pms/calendar", (req, res) => {
       ? (db.observations || []).some(o => isRealMaintenanceObservation(o) && o.status === "aberta" && Boolean(o.isRentalBlocker) && (Number(o.flatId) === Number(f.id) || String(o.flatNumber) === fNum))
       : openMaintenanceIssues.some(o => Boolean(o.isRentalBlocker));
 
+    const arrivingTodayInCalendar = !isModalOnlyMode && cleaningStatus === "clean"
+      ? rawReservations.find(r =>
+          r &&
+          r.checkinDate === todayStr &&
+          r.status !== "cancelada" &&
+          r.status !== "cancelled" &&
+          r.status !== "pre_reserva" &&
+          r.status !== "pendente" &&
+          r.status !== "no_show" &&
+          (Number(r.flatId) === Number(f.id) || String(r.flatNumber) === fNum)
+        )
+      : null;
+    const isMinibarPendingForCheckin = Boolean(
+      arrivingTodayInCalendar &&
+      !hasGuestPhysicallyCheckedIn(db, arrivingTodayInCalendar) &&
+      evaluateFlatCheckinReadiness(db, arrivingTodayInCalendar).isMinibarPendingForEarlyCheckin
+    );
+
     return {
       ...f,
       cleaningStatus,
       cleaningLabel,
+      isMinibarPendingForCheckin,
       openMaintenanceIssues,
-      hasImpeditiveMaintenance
+      hasImpeditiveMaintenance,
+      itemsOutside
     };
   });
 
@@ -43435,6 +44894,16 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     createdReservations.push(newRes);
   }
 
+  if (createdReservations.length > 0 && typeof syncReservationBillingAndTariffToCrm === "function") {
+    try {
+      syncReservationBillingAndTariffToCrm(db, createdReservations[0], payload, {
+        company: resolvedCompany
+      });
+    } catch (syncPkgCrmErr) {
+      console.warn("[PMS Package CRM Sync] Aviso ao sincronizar faturamento/tarifa no CRM:", syncPkgCrmErr?.message || syncPkgCrmErr);
+    }
+  }
+
   if (typeof ensureRequesterPortalToken === "function" && createdReservations.length > 0) {
     try {
       ensureRequesterPortalToken(db, createdReservations[0]);
@@ -44988,6 +46457,15 @@ app.post("/api/pms/reservations", async (req, res) => {
     newReservation.isOverbooking = true;
     newReservation.conflictWarning = `Conflito de reserva no Flat ${flat.number}`;
     newReservation.conflictDetails = overbookingConflicts;
+  }
+
+  try {
+    syncReservationBillingAndTariffToCrm(db, newReservation, req.body, {
+      company: resolvedCompany,
+      guest
+    });
+  } catch (syncCrmErr) {
+    console.warn("[PMS Create CRM Sync] Aviso ao sincronizar faturamento/tarifa no CRM:", syncCrmErr?.message || syncCrmErr);
   }
 
   db.reservations.unshift(newReservation);
@@ -47911,6 +49389,45 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     }
   }
 
+  // Sincroniza dados de faturamento e tarifa fixa de volta ao CRM (Empresa PJ ou Hóspede PF) ao editar reserva
+  if (!isCancellingOrClosingOnPut && typeof syncReservationBillingAndTariffToCrm === "function") {
+    try {
+      let targetCompForPut = r.companyId && db.companies
+        ? db.companies.find(c => c && Number(c.id) === Number(r.companyId))
+        : null;
+      if (!targetCompForPut && (req.body.companyData || req.body.companyCnpj || req.body.companyName) && typeof resolveOrUpsertReservationCompanyAndAgency === "function") {
+        const upRes = resolveOrUpsertReservationCompanyAndAgency(db, {
+          companyId: r.companyId,
+          companyName: r.companyName || req.body.companyName,
+          companyCnpj: r.companyCnpj || req.body.companyCnpj,
+          companyData: req.body.companyData,
+          companyEmail: req.body.companyEmail,
+          costCenter: r.costCenter,
+          nfDeliveryEmails: r.nfDeliveryEmails,
+          isB2b: isB2bGuestSync,
+          isFaturado: Boolean(r.isFaturadoBoleto),
+          boletoTermDays: r.boletoTermDays,
+          isInvoiceOnly: r.requesterType !== "company" && !isB2bGuestSync && !r.isFaturadoBoleto
+        });
+        if (upRes?.resolvedCompany) {
+          targetCompForPut = upRes.resolvedCompany;
+          r.companyId = targetCompForPut.id;
+          r.companyName = targetCompForPut.tradeName || targetCompForPut.corporateName || r.companyName;
+          r.companyCnpj = targetCompForPut.cnpj || r.companyCnpj;
+        }
+      }
+      const targetGuestForPut = r.guestId && db.guests
+        ? db.guests.find(g => g && Number(g.id) === Number(r.guestId))
+        : matchedGuest;
+      syncReservationBillingAndTariffToCrm(db, r, req.body, {
+        company: targetCompForPut,
+        guest: targetGuestForPut
+      });
+    } catch (putCrmSyncErr) {
+      console.warn("[PMS Update CRM Sync] Aviso ao sincronizar faturamento/tarifa no CRM:", putCrmSyncErr?.message || putCrmSyncErr);
+    }
+  }
+
   // RFC 5546: Incrementa SEQUENCE ao remarcar datas ou alterar flat/status
   if (oldCheckin !== r.checkinDate || oldCheckout !== r.checkoutDate || oldFlatId !== r.flatId || oldStatus !== r.status) {
     r.calendarSequence = (r.calendarSequence || 0) + 1;
@@ -48788,7 +50305,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       }
     };
 
-    // Sincroniza diffs com os valores finais normalizados (ex.: quando totalAmount ou paymentStatus foram recalculados por dailyRates/extensão)
+    // Sincroniza diffs com os valores finais normalizados (ex.: quando totalAmount, paidAmount ou paymentStatus foram recalculados por dailyRates/extensão)
     if (Math.abs(totalAmt - oldTotalAmount) > 0.01) {
       const fmtOldTot = `R$ ${oldTotalAmount.toFixed(2).replace(".", ",")}`;
       const fmtNewTot = `R$ ${totalAmt.toFixed(2).replace(".", ",")}`;
@@ -48798,6 +50315,17 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         existingTotDiff.newValue = fmtNewTot;
       } else {
         diffs.push({ field: "totalAmount", label: "Valor Total", oldValue: fmtOldTot, newValue: fmtNewTot });
+      }
+    }
+    if (Math.abs(paidAmt - oldPaidAmount) > 0.01) {
+      const fmtOldPaid = `R$ ${oldPaidAmount.toFixed(2).replace(".", ",")}`;
+      const fmtNewPaid = `R$ ${paidAmt.toFixed(2).replace(".", ",")}`;
+      const existingPaidDiff = diffs.find(d => d.field === "paidAmount");
+      if (existingPaidDiff) {
+        existingPaidDiff.oldValue = fmtOldPaid;
+        existingPaidDiff.newValue = fmtNewPaid;
+      } else {
+        diffs.push({ field: "paidAmount", label: "Valor Pago", oldValue: fmtOldPaid, newValue: fmtNewPaid });
       }
     }
     if (pendingAmt <= 0.01) {
@@ -48831,6 +50359,21 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     // Filtra apenas as alterações voltadas ao hóspede (ex: quarto, datas, valor, hóspedes, café, cama)
     const guestFacingDiffs = filterGuestFacingDiffs(diffs);
     const hasNonFinChanges = hasNonFinancialChanges(guestFacingDiffs);
+    const totalDeltaOnPut = Math.round((totalAmt - oldTotalAmount) * 100) / 100;
+    const paidDeltaOnPut = Math.round((paidAmt - oldPaidAmount) * 100) / 100;
+    const hasPositivePaidIncreaseOnPut = paidDeltaOnPut > 0.01 && (totalDeltaOnPut > 0.01 || oldPendingAmount > 0.01);
+    const hasPositiveFaturadoIncreaseOnPut = Boolean(isFaturadoPut && totalDeltaOnPut > 0.01);
+    const hasCorporateTermChangeOnPut = Boolean(
+      isFaturadoPut &&
+      guestFacingDiffs.some(d => d && (d.field === "boletoTermDays" || d.field === "boletoCustomDueDate" || d.field === "isFaturadoBoleto"))
+    );
+    const hasActionableUpdateForGuest = Boolean(
+      hasNonFinChanges ||
+      isDatesOrFlatChanged ||
+      hasPositivePaidIncreaseOnPut ||
+      hasPositiveFaturadoIncreaseOnPut ||
+      hasCorporateTermChangeOnPut
+    );
 
     const now = new Date();
     const nowUtc = now.getTime() + (now.getTimezoneOffset() * 60000);
@@ -49346,7 +50889,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         }).catch(err => {
           console.warn("[WhatsApp Trigger] Erro ao disparar confirmação de pagamento de extensão na edição:", err.message);
         });
-      } else if (!wasUnpaidExtensionManuallyRemovedOnPut && !isOnlyCompanionRegistrationDiff && (guestFacingDiffs.length > 0 || isDatesOrFlatChanged)) {
+      } else if (!wasUnpaidExtensionManuallyRemovedOnPut && !isOnlyCompanionRegistrationDiff && hasActionableUpdateForGuest) {
         if (isDatesOrFlatChanged && r.needsReSignature) {
           const originHeader = req.headers["origin"] || (req.headers["host"] ? `${req.protocol || "https"}://${req.headers["host"]}` : "https://corpflats.com.br");
           dispatchReservationReSignatureNotifications(r, guestFacingDiffs.length > 0 ? guestFacingDiffs : (changes.length > 0 ? changes : diffs), {
@@ -49354,7 +50897,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
             source: "pms_admin_edit",
             actor: { name: (getAuthUser(req)?.username || getAuthUser(req)?.name || "Administrador"), role: "admin", type: "user" }
           });
-        } else if (guestFacingDiffs.length > 0 || isDatesOrFlatChanged) {
+        } else if (hasActionableUpdateForGuest) {
           console.log(`[WhatsApp Trigger] Disparando aviso de alteração de reserva (${r.code} - ${r.guestName}) com ${guestFacingDiffs.length} itens modificados.`);
           const resvForTrigger = {
             ...r,
@@ -54947,30 +56490,38 @@ export async function commitPendingModification(r, pending, {
 
   // 10. Disparo de Notificações ao Hóspede (Re-Assinatura apenas se já tinha check-in assinado)
   const modChanges = [
-    {
+    ...(oldCheckin !== targetCheckin ? [{
       field: "checkinDate",
       label: "Data de Entrada (Check-in)",
       oldValue: oldCheckin,
       newValue: targetCheckin
-    },
-    {
+    }] : []),
+    ...(oldCheckout !== targetCheckout ? [{
       field: "checkoutDate",
       label: "Data de Saída (Check-out)",
       oldValue: oldCheckout,
       newValue: targetCheckout
-    },
+    }] : []),
     ...(oldFlatNumber !== targetFlatNumber ? [{
       field: "flatNumber",
       label: "Apartamento",
       oldValue: `Flat ${oldFlatNumber}`,
       newValue: `Flat ${targetFlatNumber}`
     }] : []),
-    ...(additionalPaid > 0 ? [{
-      field: "totalAmount",
-      label: "Valor Total",
-      oldValue: `R$ ${oldTotalAmount.toFixed(2)}`,
-      newValue: `R$ ${(oldTotalAmount + additionalPaid).toFixed(2)} (+R$ ${additionalPaid.toFixed(2)})`
-    }] : [])
+    ...(additionalPaid > 0 ? [
+      {
+        field: "totalAmount",
+        label: "Valor Total",
+        oldValue: `R$ ${oldTotalAmount.toFixed(2).replace(".", ",")}`,
+        newValue: `R$ ${(oldTotalAmount + additionalPaid).toFixed(2).replace(".", ",")}`
+      },
+      {
+        field: "paidAmount",
+        label: "Valor Pago",
+        oldValue: `R$ ${oldPaidAmount.toFixed(2).replace(".", ",")}`,
+        newValue: `R$ ${(oldPaidAmount + additionalPaid).toFixed(2).replace(".", ",")}`
+      }
+    ] : [])
   ];
 
   if (r.needsReSignature) {
@@ -56382,18 +57933,18 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
 
   // Disparo de Comunicação ao Hóspede (com Link de Re-Assinatura apenas se já havia ficha assinada)
   const directModChanges = [
-    {
+    ...(oldCheckin !== newCheckinDate ? [{
       field: "checkinDate",
       label: "Data de Entrada (Check-in)",
       oldValue: oldCheckin,
       newValue: newCheckinDate
-    },
-    {
+    }] : []),
+    ...(oldCheckout !== newCheckoutDate ? [{
       field: "checkoutDate",
       label: "Data de Saída (Check-out)",
       oldValue: oldCheckout,
       newValue: newCheckoutDate
-    },
+    }] : []),
     ...(targetFlatNumber !== String(oldFlatNumber) ? [{
       field: "flatNumber",
       label: "Apartamento",
@@ -57385,7 +58936,8 @@ app.get("/api/tts/checkout", async (req, res) => {
     if (!flat) {
       return res.status(400).end();
     }
-    const mp3Buf = await synthesizeCheckoutAudioMp3(flat);
+    const customText = req.query.text ? String(req.query.text).trim() : "";
+    const mp3Buf = await synthesizeCheckoutAudioMp3(flat, { customText });
     if (!mp3Buf) {
       return res.status(204).end();
     }
@@ -61388,26 +62940,165 @@ app.delete("/api/pms/guests/:id", async (req, res) => {
   }
 });
 
+// Saneia IDs nulos/NaN/duplicados e bloqueios órfãos em db.roomBlocks
+export function sanitizeRoomBlocks(targetDb = db) {
+  if (!targetDb) return false;
+  if (!Array.isArray(targetDb.roomBlocks)) {
+    targetDb.roomBlocks = [];
+    return false;
+  }
+
+  let changed = false;
+  const flatsList = Array.isArray(targetDb.flats) ? targetDb.flats : [];
+  const flatsById = new Map();
+  const flatsByNum = new Map();
+  for (const f of flatsList) {
+    if (!f) continue;
+    flatsById.set(Number(f.id), f);
+    flatsByNum.set(String(f.number), f);
+  }
+
+  const obsById = new Map();
+  for (const o of (targetDb.observations || [])) {
+    if (o && o.id != null) obsById.set(Number(o.id), o);
+  }
+
+  const ordersById = new Map();
+  for (const so of (targetDb.serviceOrders || [])) {
+    if (so && so.id != null) ordersById.set(String(so.id), so);
+  }
+
+  let maxNumId = 0;
+  for (const b of targetDb.roomBlocks) {
+    if (!b || typeof b !== "object") continue;
+    const n = Number(b.id);
+    if (Number.isFinite(n) && n > maxNumId && String(b.id).trim() !== "") {
+      maxNumId = Math.floor(n);
+    }
+  }
+
+  const seenIds = new Set();
+  const cleaned = [];
+
+  for (const b of targetDb.roomBlocks) {
+    if (!b || typeof b !== "object") {
+      changed = true;
+      continue;
+    }
+    if (String(b.flatNumber) === "502" || Number(b.flatId) === 9) {
+      changed = true;
+      continue;
+    }
+
+    // Remove bloqueios órfãos de manutenção já resolvida ou dispensada manualmente
+    if (b.observationId != null) {
+      const linkedObs = obsById.get(Number(b.observationId));
+      if (!linkedObs || linkedObs.status === "resolvida" || linkedObs.workflowStage === "resolvida" || linkedObs.manualBlockDismissed) {
+        changed = true;
+        continue;
+      }
+    }
+
+    // Remove bloqueios órfãos de OS inativa, concluída ou cujo bloqueio do flat foi dispensado
+    if (b.serviceOrderId != null) {
+      const linkedOrder = ordersById.get(String(b.serviceOrderId));
+      if (!linkedOrder || linkedOrder.status !== "active" || (!linkedOrder.blockFlats && !linkedOrder.interdictFlats)) {
+        changed = true;
+        continue;
+      }
+      const oflat = (linkedOrder.flats || []).find(
+        f => Number(f.flatId) === Number(b.flatId) || String(f.flatNumber) === String(b.flatNumber)
+      );
+      if (!oflat || oflat.status === "done" || oflat.blockDismissed || (oflat.status === "pending" && oflat.returnedAt)) {
+        changed = true;
+        continue;
+      }
+    }
+
+    const matchedFlat =
+      (b.flatId != null ? flatsById.get(Number(b.flatId)) : null) ||
+      (b.flatNumber != null ? flatsByNum.get(String(b.flatNumber)) : null);
+    if (matchedFlat) {
+      if (b.flatId !== matchedFlat.id) {
+        b.flatId = matchedFlat.id;
+        changed = true;
+      }
+      if (String(b.flatNumber) !== String(matchedFlat.number)) {
+        b.flatNumber = String(matchedFlat.number);
+        changed = true;
+      }
+    }
+
+    const rawStr = b.id === null || b.id === undefined ? "" : String(b.id).trim();
+    const parsedNum = rawStr !== "" ? Number(rawStr) : NaN;
+    const isInvalidId =
+      !rawStr ||
+      rawStr === "null" ||
+      rawStr === "undefined" ||
+      rawStr === "NaN" ||
+      (typeof b.id === "number" && (!Number.isFinite(b.id) || b.id <= 0));
+
+    let canonicalKey = "";
+    if (!isInvalidId) {
+      if (Number.isFinite(parsedNum) && parsedNum > 0 && /^\d+$/.test(rawStr)) {
+        if (b.id !== parsedNum) {
+          b.id = parsedNum;
+          changed = true;
+        }
+        canonicalKey = `num:${parsedNum}`;
+      } else {
+        canonicalKey = `str:${rawStr}`;
+      }
+    }
+
+    if (isInvalidId || !canonicalKey || seenIds.has(canonicalKey)) {
+      maxNumId += 1;
+      b.id = maxNumId;
+      canonicalKey = `num:${maxNumId}`;
+      changed = true;
+    }
+    seenIds.add(canonicalKey);
+    cleaned.push(b);
+  }
+
+  if (cleaned.length !== targetDb.roomBlocks.length) {
+    changed = true;
+  }
+  if (changed) {
+    targetDb.roomBlocks = cleaned;
+    bumpPmsStateVersion();
+  }
+  return changed;
+}
+
 // Room Blocks (Manutenção / Proprietário)
 app.post("/api/pms/blocks", (req, res) => {
-  const { flatId, startDate, endDate, reason = "manutencao", notes = "" } = req.body;
+  const { flatId, startDate, endDate, reason = "manutencao", notes = "" } = req.body || {};
   if (!flatId || !startDate || !endDate) return res.status(400).json({ error: "Preencha quarto e período." });
-  const flat = db.flats.find(f => f.id === Number(flatId));
+  const flat = (db.flats || []).find(f => f.id === Number(flatId) || String(f.number) === String(flatId));
   if (!flat) return res.status(404).json({ error: "Quarto não encontrado." });
 
-  if (!db.roomBlocks) db.roomBlocks = [];
+  sanitizeRoomBlocks(db);
+  if (!Array.isArray(db.roomBlocks)) db.roomBlocks = [];
+  const normalizedStart = startDate <= endDate ? startDate : endDate;
+  const normalizedEnd = startDate <= endDate ? endDate : startDate;
+  const nextId = db.roomBlocks.length > 0
+    ? Math.max(0, ...db.roomBlocks.map(b => { const n = Number(b?.id); return Number.isFinite(n) ? n : 0; })) + 1
+    : 1;
+
   const newBlock = {
-    id: db.roomBlocks.length > 0 ? Math.max(...db.roomBlocks.map(b => b.id)) + 1 : 1,
+    id: nextId,
     flatId: flat.id,
-    flatNumber: flat.number,
-    startDate,
-    endDate,
+    flatNumber: String(flat.number),
+    startDate: normalizedStart,
+    endDate: normalizedEnd,
     reason,
     notes,
     createdAt: new Date().toISOString()
   };
   db.roomBlocks.push(newBlock);
-  saveDatabase();
+  bumpPmsStateVersion();
+  saveDatabase("create_room_block");
   try {
     notifyPmsMutation(db, {
       type: "block_created",
@@ -61420,7 +63111,7 @@ app.post("/api/pms/blocks", (req, res) => {
 
 const handleUpdateRoomBlock = (req, res) => {
   const rawId = String(req.params.id || "").trim();
-  const numId = Number(rawId);
+  const numId = rawId !== "" ? Number(rawId) : NaN;
   const { flatId, startDate, endDate, reason, notes } = req.body || {};
 
   if (!startDate || !endDate) {
@@ -61442,10 +63133,13 @@ const handleUpdateRoomBlock = (req, res) => {
     const oldStart = oflat?.customBlockStartDate || order.blockStartDate || normalizedStart;
     const oldEnd = oflat?.customBlockEndDate || order.blockEndDate || normalizedEnd;
     if (oflat) {
+      oflat.blockDismissed = false;
       oflat.customBlockStartDate = normalizedStart;
       oflat.customBlockEndDate = normalizedEnd;
     }
+    order.updatedAt = new Date().toISOString();
     syncServiceOrderRoomBlocks(order);
+    bumpPmsStateVersion();
     saveDatabase("update_service_room_block");
     try {
       notifyPmsMutation(db, {
@@ -61466,8 +63160,16 @@ const handleUpdateRoomBlock = (req, res) => {
     });
   }
 
-  if (!db.roomBlocks) db.roomBlocks = [];
-  const block = db.roomBlocks.find(b => b.id === numId || String(b.id) === rawId);
+  sanitizeRoomBlocks(db);
+  if (!Array.isArray(db.roomBlocks)) db.roomBlocks = [];
+  let block = db.roomBlocks.find(
+    b => (Number.isFinite(numId) && Number(b.id) === numId) || (rawId && String(b.id) === rawId)
+  );
+  if (!block && flatId != null) {
+    block = db.roomBlocks.find(
+      b => Number(b.flatId) === Number(flatId) && b.startDate <= normalizedEnd && b.endDate >= normalizedStart
+    );
+  }
   if (!block) return res.status(404).json({ error: "Bloqueio não encontrado." });
 
   const oldStart = block.startDate || normalizedStart;
@@ -61490,14 +63192,16 @@ const handleUpdateRoomBlock = (req, res) => {
   if (block.serviceOrderId) {
     const linkedOrder = (db.serviceOrders || []).find(o => String(o.id) === String(block.serviceOrderId));
     if (linkedOrder) {
-      const oflat = (linkedOrder.flats || []).find(f => Number(f.flatId) === Number(block.flatId));
+      const oflat = (linkedOrder.flats || []).find(f => Number(f.flatId) === Number(block.flatId) || String(f.flatNumber) === String(block.flatNumber));
       if (oflat) {
         oflat.customBlockStartDate = normalizedStart;
         oflat.customBlockEndDate = normalizedEnd;
       }
+      linkedOrder.updatedAt = new Date().toISOString();
     }
   }
 
+  bumpPmsStateVersion();
   saveDatabase("update_room_block");
   try {
     notifyPmsMutation(db, {
@@ -61513,22 +63217,262 @@ const handleUpdateRoomBlock = (req, res) => {
 app.put("/api/pms/blocks/:id", handleUpdateRoomBlock);
 app.patch("/api/pms/blocks/:id", handleUpdateRoomBlock);
 
-app.delete("/api/pms/blocks/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const block = (db.roomBlocks || []).find(b => b.id === id);
-  db.roomBlocks = (db.roomBlocks || []).filter(b => b.id !== id);
-  saveDatabase();
-  if (block) {
+const handleDeleteRoomBlock = (req, res) => {
+  const rawId = String(req.params.id || "").trim();
+  const isNullishId = !rawId || rawId === "null" || rawId === "undefined" || rawId === "NaN";
+  const numId = !isNullishId ? Number(rawId) : NaN;
+
+  const qFlatId = req.query?.flatId ?? req.body?.flatId ?? null;
+  const qFlatNumber = req.query?.flatNumber ?? req.body?.flatNumber ?? null;
+  const qStartDate = String(req.query?.startDate ?? req.body?.startDate ?? "").trim();
+  const qEndDate = String(req.query?.endDate ?? req.body?.endDate ?? "").trim();
+  const qServiceOrderId = req.query?.serviceOrderId ?? req.body?.serviceOrderId ?? null;
+  const qObservationId = req.query?.observationId ?? req.body?.observationId ?? null;
+
+  const nowIso = new Date().toISOString();
+  const todayStr = getTodayStr();
+  let minMutDate = qStartDate || todayStr;
+  let maxMutDate = qEndDate || todayStr;
+  let removedCount = 0;
+  let dismissedServiceBlocks = 0;
+
+  const matchesTargetFlat = (itemFlatId, itemFlatNum) => {
+    if (qFlatId != null && String(qFlatId).trim() !== "" && Number.isFinite(Number(qFlatId))) {
+      if (Number(itemFlatId) === Number(qFlatId)) return true;
+    }
+    if (qFlatNumber != null && String(qFlatNumber).trim() !== "") {
+      if (String(itemFlatNum) === String(qFlatNumber).trim()) return true;
+    }
+    return false;
+  };
+
+  // 1. Caso seja bloqueio dinâmico de Ordem de Serviço (service_block_<orderId>_<flatId>)
+  if (rawId.startsWith("service_block_")) {
+    const withoutPrefix = rawId.replace(/^service_block_/, "");
+    const lastUnderscore = withoutPrefix.lastIndexOf("_");
+    const parsedOrderId = lastUnderscore > 0 ? withoutPrefix.slice(0, lastUnderscore) : (qServiceOrderId || withoutPrefix);
+    const parsedFlatId = lastUnderscore > 0 ? Number(withoutPrefix.slice(lastUnderscore + 1)) : Number(qFlatId);
+
+    for (const order of (db.serviceOrders || [])) {
+      if (!order || String(order.id) !== String(parsedOrderId)) continue;
+      for (const oflat of (order.flats || [])) {
+        if (
+          (Number.isFinite(parsedFlatId) && Number(oflat.flatId) === parsedFlatId) ||
+          matchesTargetFlat(oflat.flatId, oflat.flatNumber)
+        ) {
+          const oldRange = getActiveServiceFlatBlockRange(oflat, todayStr);
+          if (oldRange) {
+            if (oldRange.startDate < minMutDate) minMutDate = oldRange.startDate;
+            if (oldRange.endDate > maxMutDate) maxMutDate = oldRange.endDate;
+          }
+          oflat.blockDismissed = true;
+          oflat.customBlockStartDate = null;
+          oflat.customBlockEndDate = null;
+          dismissedServiceBlocks += 1;
+        }
+      }
+      order.updatedAt = nowIso;
+    }
+
+    if (Array.isArray(db.roomBlocks)) {
+      const beforeLen = db.roomBlocks.length;
+      db.roomBlocks = db.roomBlocks.filter(b => {
+        if (!b || String(b.serviceOrderId) !== String(parsedOrderId)) return true;
+        const sameF =
+          (Number.isFinite(parsedFlatId) && Number(b.flatId) === parsedFlatId) ||
+          matchesTargetFlat(b.flatId, b.flatNumber);
+        return !sameF;
+      });
+      removedCount += beforeLen - db.roomBlocks.length;
+    }
+
+    sanitizeRoomBlocks(db);
+    bumpPmsStateVersion();
+    saveDatabase("delete_service_room_block");
     try {
       notifyPmsMutation(db, {
         type: "block_deleted",
-        minDate: block.startDate,
-        maxDate: block.endDate
+        minDate: minMutDate,
+        maxDate: maxMutDate
+      });
+    } catch (_) {}
+
+    return res.json({ success: true, removedCount, dismissedServiceBlocks });
+  }
+
+  // 2. Bloqueios em db.roomBlocks (com suporte a IDs numéricos, strings, e fallback composto caso o cliente estivesse com ID null/NaN em cache)
+  if (!Array.isArray(db.roomBlocks)) db.roomBlocks = [];
+
+  const matchedBlocks = db.roomBlocks.filter(b => {
+    if (!b) return false;
+    if (!isNullishId) {
+      if (String(b.id) === rawId) return true;
+      if (Number.isFinite(numId) && Number(b.id) === numId && String(b.id).trim() !== "") return true;
+    } else {
+      const bIdNullish =
+        b.id === null ||
+        b.id === undefined ||
+        b.id === "" ||
+        (typeof b.id === "number" && !Number.isFinite(b.id));
+      if (bIdNullish && matchesTargetFlat(b.flatId, b.flatNumber)) {
+        if (!qStartDate || !qEndDate || (b.startDate === qStartDate && b.endDate === qEndDate)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  });
+
+  // Fallback composto se o ID foi recém-saneado no servidor (ex: cliente tinha id=null no cache local e servidor já atribuiu id numérico)
+  if (matchedBlocks.length === 0 && (qFlatId != null || qFlatNumber != null)) {
+    const exactFlatDateMatches = db.roomBlocks.filter(b => {
+      if (!b || !matchesTargetFlat(b.flatId, b.flatNumber)) return false;
+      if (qStartDate && qEndDate) {
+        return b.startDate === qStartDate && b.endDate === qEndDate;
+      }
+      return true;
+    });
+    if (exactFlatDateMatches.length > 0) {
+      matchedBlocks.push(...exactFlatDateMatches);
+    } else if (qStartDate && qEndDate) {
+      const overlappingFlatMatches = db.roomBlocks.filter(b =>
+        b &&
+        matchesTargetFlat(b.flatId, b.flatNumber) &&
+        b.startDate <= qEndDate &&
+        b.endDate >= qStartDate
+      );
+      if (overlappingFlatMatches.length === 1) {
+        matchedBlocks.push(overlappingFlatMatches[0]);
+      }
+    }
+  }
+
+  const matchedSet = new Set(matchedBlocks);
+  if (matchedSet.size > 0) {
+    db.roomBlocks = db.roomBlocks.filter(b => !matchedSet.has(b));
+    removedCount += matchedSet.size;
+  }
+
+  // Sincroniza vínculos (OS ou Chamado de Manutenção) para impedir que o bloqueio ressuscite automaticamente
+  const affectedFlatIds = new Set();
+  const affectedFlatNums = new Set();
+  if (qFlatId != null && String(qFlatId).trim() !== "" && Number.isFinite(Number(qFlatId))) {
+    affectedFlatIds.add(Number(qFlatId));
+  }
+  if (qFlatNumber != null && String(qFlatNumber).trim() !== "") {
+    affectedFlatNums.add(String(qFlatNumber).trim());
+  }
+
+  const obsIdsToDismiss = new Set();
+  if (qObservationId != null && Number.isFinite(Number(qObservationId))) {
+    obsIdsToDismiss.add(Number(qObservationId));
+  }
+  if (rawId.startsWith("obs_block_")) {
+    const parsedObs = Number(rawId.replace(/^obs_block_/, ""));
+    if (Number.isFinite(parsedObs)) obsIdsToDismiss.add(parsedObs);
+  }
+
+  const serviceOrderIdsToDismiss = new Set();
+  if (qServiceOrderId != null && String(qServiceOrderId).trim() !== "") {
+    serviceOrderIdsToDismiss.add(String(qServiceOrderId).trim());
+  }
+
+  for (const blk of matchedBlocks) {
+    if (blk.startDate && blk.startDate < minMutDate) minMutDate = blk.startDate;
+    if (blk.endDate && blk.endDate > maxMutDate) maxMutDate = blk.endDate;
+    if (blk.flatId != null && Number.isFinite(Number(blk.flatId))) affectedFlatIds.add(Number(blk.flatId));
+    if (blk.flatNumber != null) affectedFlatNums.add(String(blk.flatNumber));
+    if (blk.observationId != null && Number.isFinite(Number(blk.observationId))) {
+      obsIdsToDismiss.add(Number(blk.observationId));
+    }
+    if (blk.serviceOrderId != null && String(blk.serviceOrderId).trim() !== "") {
+      serviceOrderIdsToDismiss.add(String(blk.serviceOrderId).trim());
+    }
+  }
+
+  if (obsIdsToDismiss.size > 0) {
+    for (const obs of (db.observations || [])) {
+      if (!obs) continue;
+      if (obsIdsToDismiss.has(Number(obs.id))) {
+        obs.isRentalBlocker = false;
+        obs.blockWhenScheduled = false;
+        obs.manualBlockDismissed = true;
+        obs.updatedAt = nowIso;
+      }
+    }
+  }
+
+  // Se nenhum roomBlock estático bateu mas há bloqueio dinâmico de OS ativo naquele flat/período, dispensa também
+  if (serviceOrderIdsToDismiss.size > 0 || (removedCount === 0 && (affectedFlatIds.size > 0 || affectedFlatNums.size > 0))) {
+    for (const order of (db.serviceOrders || [])) {
+      if (!order || order.status !== "active") continue;
+      const matchOrder = serviceOrderIdsToDismiss.size === 0 || serviceOrderIdsToDismiss.has(String(order.id));
+      if (!matchOrder) continue;
+      let touchedOrder = false;
+      for (const oflat of (order.flats || [])) {
+        if (!oflat) continue;
+        const sameF = affectedFlatIds.has(Number(oflat.flatId)) || affectedFlatNums.has(String(oflat.flatNumber));
+        if (!sameF) continue;
+        if (serviceOrderIdsToDismiss.size > 0 || (oflat.status === "in_progress" && !oflat.blockDismissed)) {
+          oflat.blockDismissed = true;
+          oflat.customBlockStartDate = null;
+          oflat.customBlockEndDate = null;
+          dismissedServiceBlocks += 1;
+          touchedOrder = true;
+        }
+      }
+      if (touchedOrder) order.updatedAt = nowIso;
+    }
+  }
+
+  // Limpa flags legadas de bloqueio direto no cadastro do flat caso não haja mais bloqueios ativos hoje para ele
+  let flatsChanged = false;
+  for (const flat of (db.flats || [])) {
+    if (!flat) continue;
+    const isTarget = affectedFlatIds.has(Number(flat.id)) || affectedFlatNums.has(String(flat.number));
+    if (!isTarget) continue;
+    const stillHasBlock = (db.roomBlocks || []).some(
+      b =>
+        (Number(b.flatId) === Number(flat.id) || String(b.flatNumber) === String(flat.number)) &&
+        b.startDate <= todayStr &&
+        b.endDate >= todayStr
+    );
+    if (!stillHasBlock) {
+      if (flat.isBlocked) { flat.isBlocked = false; flatsChanged = true; }
+      if (flat.maintenanceBlocked) { flat.maintenanceBlocked = false; flatsChanged = true; }
+      if (flat.status === "bloqueado" || flat.status === "manutencao_bloqueada" || flat.status === "em_manutencao") {
+        flat.status = "disponivel";
+        flatsChanged = true;
+      }
+      if (flat.maintenanceStatus === "em_manutencao" || flat.maintenanceStatus === "manutencao_bloqueada") {
+        flat.maintenanceStatus = null;
+        flatsChanged = true;
+      }
+    }
+  }
+  if (flatsChanged) {
+    invalidateFlatsCache();
+  }
+
+  sanitizeRoomBlocks(db);
+  bumpPmsStateVersion();
+  saveDatabase("delete_room_block");
+
+  if (removedCount > 0 || dismissedServiceBlocks > 0 || flatsChanged) {
+    try {
+      notifyPmsMutation(db, {
+        type: "block_deleted",
+        minDate: minMutDate,
+        maxDate: maxMutDate
       });
     } catch (_) {}
   }
-  res.json({ success: true });
-});
+
+  res.json({ success: true, removedCount, dismissedServiceBlocks });
+};
+
+app.delete("/api/pms/blocks/:id", handleDeleteRoomBlock);
+app.post("/api/pms/blocks/:id/delete", handleDeleteRoomBlock);
 
 // ── Reception Tablet & Portaria Endpoints (Open Operational Mode — Sanitized) ─
 function formatReceptionChannelLabel(r) {
@@ -62362,6 +64306,18 @@ app.patch("/api/pms/reservations/:id/early-checkin", (req, res) => {
   }
   r.updatedAt = new Date().toISOString();
   saveDatabase();
+
+  if (newEarly && r.checkinDate === getTodayStr()) {
+    const reqBaseUrl = resolvePublicBaseUrl(req);
+    triggerRoomReadyWhatsApp(db, saveDatabase, r.flatId, r.flatNumber, reqBaseUrl).catch(e =>
+      console.warn("[Room Ready WhatsApp - Early Checkin Auth] Erro ao notificar:", e.message)
+    );
+    triggerRestockerMinibarUrgentAlert(r.flatId, r.flatNumber, "priority_vacant", {
+      isPriority: true,
+      reason: r.earlyCheckinTime ? `Early Check-in autorizado (${r.earlyCheckinTime})` : "Early Check-in autorizado"
+    });
+  }
+
   res.json({ success: true, earlyCheckinAuthorized: r.earlyCheckinAuthorized });
 });
 
@@ -70916,7 +72872,7 @@ app.get("/api/bot-actions/availability", verifyBotActionPermission("checkAvailab
           bedType: info?.bedType || "casal",
           bedLabel: info?.bedLabel || "Cama de Casal 🛏️",
           bed: info?.bedType || "casal",
-          hasMicrowave: info?.hasMicrowave ?? true,
+          hasMicrowave: Boolean(info?.hasMicrowave),
           features: info?.features || []
         };
       })
@@ -81725,9 +83681,7 @@ app.post("/api/companies", (req, res) => {
       existingCompByCnpj.billingEnabled = true;
       if (!existingCompByCnpj.billingTerms) existingCompByCnpj.billingTerms = resolvedBilling;
     }
-    if (resolvedBillingEnabled) {
-      applyCrmBillingConfigFields(existingCompByCnpj, req.body);
-    }
+    applyCrmBillingConfigFields(existingCompByCnpj, req.body);
     existingCompByCnpj.updatedAt = new Date().toISOString();
     saveDatabase("company_reused_" + existingCompByCnpj.id);
     return res.status(200).json(existingCompByCnpj);
@@ -94541,13 +96495,96 @@ function isReservationConsumptionFaturado(r, targetDb = db) {
   return resolveReservationBoletoConsumptionMode(r, targetDb) !== "not_billed";
 }
 
+function normalizeCrmDefaultPaymentMode(val, fallback = undefined) {
+  const s = String(val ?? "").trim().toLowerCase();
+  if (!s) return fallback;
+  if (
+    s === "faturado_boleto" ||
+    s === "boleto_faturado" ||
+    s === "faturado" ||
+    s === "boleto" ||
+    s === "faturado_pj"
+  ) {
+    return "faturado_boleto";
+  }
+  if (
+    s === "collect_at_checkin" ||
+    s === "checkin" ||
+    s === "balcao" ||
+    s === "no_checkin" ||
+    s === "cobrar_checkin"
+  ) {
+    return "collect_at_checkin";
+  }
+  if (s === "pix_antecipado" || s === "pix" || s === "a_vista" || s === "antecipado") {
+    return "pix_antecipado";
+  }
+  return fallback;
+}
+
 function applyCrmBillingConfigFields(entity, body = {}) {
   if (!entity || !body || typeof body !== "object") return entity;
 
+  // Modalidade de pagamento/faturamento pré-definida (Empresa PJ e Hóspede PF)
+  const incomingPayMode = normalizeCrmDefaultPaymentMode(body.defaultPaymentMode);
+  if (incomingPayMode) {
+    entity.defaultPaymentMode = incomingPayMode;
+    entity.billingEnabled = incomingPayMode === "faturado_boleto";
+  } else if (body.billingEnabled !== undefined) {
+    entity.billingEnabled = Boolean(body.billingEnabled);
+    if (entity.billingEnabled) {
+      entity.defaultPaymentMode = "faturado_boleto";
+    } else if (entity.defaultPaymentMode === "faturado_boleto" || !entity.defaultPaymentMode) {
+      entity.defaultPaymentMode = "pix_antecipado";
+    }
+  }
+
   if (body.defaultBoletoTermDays !== undefined || body.boletoTermDays !== undefined) {
     const val = Number(body.defaultBoletoTermDays ?? body.boletoTermDays);
-    if (!Number.isNaN(val) && val >= 0) entity.defaultBoletoTermDays = val;
+    if (!Number.isNaN(val) && val >= 0) {
+      entity.defaultBoletoTermDays = val;
+      if (
+        entity.corporateName !== undefined &&
+        entity.billingEnabled &&
+        body.billingTerms === undefined &&
+        body.condicaoFaturamento === undefined &&
+        (!entity.billingTerms || /^\d+\s*dias?$/i.test(String(entity.billingTerms).trim()))
+      ) {
+        entity.billingTerms = `${val} dias`;
+      }
+    }
   }
+
+  // Tarifa Fixa Acordada (Diária + Limpeza + Opcionais 2+ hóspedes / Café)
+  if (body.hasFixedRate !== undefined) {
+    entity.hasFixedRate = Boolean(body.hasFixedRate);
+  }
+  const parseNullableMoney = (v) => {
+    if (v === null || v === "") return null;
+    const n = Number(String(v).replace(",", "."));
+    return Number.isNaN(n) ? undefined : Math.max(0, Math.round(n * 100) / 100);
+  };
+  if (body.fixedDailyRate !== undefined) {
+    const parsed = parseNullableMoney(body.fixedDailyRate);
+    if (parsed !== undefined) entity.fixedDailyRate = parsed;
+  }
+  if (body.fixedCleaningFee !== undefined) {
+    const parsed = parseNullableMoney(body.fixedCleaningFee);
+    if (parsed !== undefined) entity.fixedCleaningFee = parsed;
+  }
+  if (body.fixedDailyRateDouble !== undefined) {
+    const parsed = parseNullableMoney(body.fixedDailyRateDouble);
+    if (parsed !== undefined) entity.fixedDailyRateDouble = parsed;
+  }
+  if (body.fixedBreakfastAddon !== undefined) {
+    const parsed = parseNullableMoney(body.fixedBreakfastAddon);
+    if (parsed !== undefined) entity.fixedBreakfastAddon = parsed;
+  }
+
+  if (body.defaultAutoEmitInvoice !== undefined) {
+    entity.autoEmitInvoice = Boolean(body.defaultAutoEmitInvoice);
+  }
+
   if (body.isConsumptionFaturado === false && body.defaultBoletoConsumptionMode === undefined && body.boletoConsumptionMode === undefined) {
     entity.defaultBoletoConsumptionMode = "not_billed";
   } else if (body.defaultBoletoConsumptionMode !== undefined || body.boletoConsumptionMode !== undefined) {
@@ -94601,7 +96638,7 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     const rawFrEmail = String(body.financialResponsibleEmail ?? inFr.email ?? prevFr.email ?? entity.financialResponsibleEmail ?? "").trim();
     const frEmailCheck = validateEmailList(rawFrEmail);
     const email = frEmailCheck.valid && frEmailCheck.emails.length > 0 ? frEmailCheck.emails.join("; ") : rawFrEmail;
-    const phone = String(body.financialResponsiblePhone ?? inFr.phone ?? prevFr.phone ?? entity.financialResponsiblePhone ?? "").trim();
+    const phone = String(body.financialResponsiblePhone ?? inFr.phone ?? inFr.whatsapp ?? prevFr.phone ?? entity.financialResponsiblePhone ?? "").trim();
     const document = String(body.financialResponsibleDocument ?? inFr.document ?? prevFr.document ?? entity.financialResponsibleDocument ?? "").trim();
     entity.financialResponsible = { name, email, phone, document };
     entity.financialResponsibleName = name;
@@ -94630,6 +96667,187 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     }
   }
   return entity;
+}
+
+/**
+ * Sincroniza automaticamente os dados de faturamento (e opcionalmente Tarifa Fixa quando marcado)
+ * da reserva para o cadastro da Empresa (PJ) ou Hóspede (PF) no CRM.
+ */
+function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {}, entities = {}) {
+  if (!currentDb || !reservation || !body || typeof body !== "object") return;
+  const chanLower = String(reservation.channel || body.channel || "").toLowerCase();
+  const isOta = chanLower.includes("booking") || chanLower.includes("airbnb");
+  const isB2b = chanLower.includes("b2b") || reservation.requesterType === "agency_b2b";
+
+  let company =
+    entities.company ||
+    (reservation.companyId && Array.isArray(currentDb.companies)
+      ? currentDb.companies.find(c => c && Number(c.id) === Number(reservation.companyId))
+      : null);
+  let guest =
+    entities.guest ||
+    (reservation.guestId && Array.isArray(currentDb.guests)
+      ? currentDb.guests.find(g => g && Number(g.id) === Number(reservation.guestId))
+      : null);
+
+  const shouldSaveBilling = body.saveBillingDefaultsToCrm !== false;
+  const hasExplicitBillingFormPayload = Boolean(
+    body.saveBillingDefaultsToCrm === true ||
+    body.isFaturadoBoleto !== undefined ||
+    body.boletoTermDays !== undefined ||
+    body.financialResponsible !== undefined ||
+    body.billingRecipients !== undefined ||
+    body.nfDeliveryEmails !== undefined
+  );
+
+  let updatedAny = false;
+
+  if (shouldSaveBilling && hasExplicitBillingFormPayload) {
+    const rawNfEmails = Array.isArray(reservation.nfDeliveryEmails)
+      ? reservation.nfDeliveryEmails.filter(Boolean).join("; ")
+      : String(body.nfDeliveryEmails || body.companyEmail || "").trim();
+    const nfEmailCheck = validateEmailList(rawNfEmails);
+    const formattedNfEmails = nfEmailCheck.valid && nfEmailCheck.emails.length > 0 ? nfEmailCheck.emails.join("; ") : "";
+
+    if (company) {
+      // Se tiver e-mail fiscal informado na reserva e a empresa for o tomador/solicitante, grava no CRM da empresa
+      if (
+        formattedNfEmails &&
+        (reservation.requesterType === "company" || reservation.invoiceRecipientType === "company")
+      ) {
+        company.financialEmail = formattedNfEmails;
+        company.emailFinanceiro = formattedNfEmails;
+      }
+
+      if (reservation.costCenter && String(reservation.costCenter).trim()) {
+        company.defaultCostCenter = String(reservation.costCenter).trim();
+      }
+
+      if (reservation.requesterType === "company" && !reservation.requesterIsGuest1) {
+        const reqNm = String(reservation.requesterInfo?.name || reservation.requesterName || "").trim();
+        const g1Nm = String(reservation.guestName || "").trim();
+        const compNamesLower = [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
+          .map(x => String(x || "").trim().toLowerCase())
+          .filter(Boolean);
+        if (
+          reqNm &&
+          (!g1Nm || reqNm.toLowerCase() !== g1Nm.toLowerCase()) &&
+          !compNamesLower.includes(reqNm.toLowerCase())
+        ) {
+          company.contactPerson = reqNm;
+          company.contato = reqNm;
+        }
+        const reqPh = String(reservation.requesterInfo?.phone || reservation.requesterPhone || "").trim();
+        if (reqPh) {
+          company.phone = reqPh;
+          company.telefone = reqPh;
+        }
+      }
+
+      if (!isOta && !isB2b) {
+        const isFat = Boolean(reservation.isFaturadoBoleto || isFaturadoBoletoMethod(reservation.paymentMethod));
+        const isCollectCheckin = Boolean(
+          reservation.collectAtCheckin ||
+          String(body.defaultPaymentMode || "").toLowerCase() === "collect_at_checkin" ||
+          String(reservation.paymentMethod || "").toLowerCase() === "checkin"
+        );
+        if (reservation.requesterType === "company" || isFat) {
+          company.allowsDirectReservations = true;
+          company.companyRole = "booking_partner";
+          company.isInvoiceOnly = false;
+          const nextMode = isFat
+            ? "faturado_boleto"
+            : isCollectCheckin
+              ? "collect_at_checkin"
+              : "pix_antecipado";
+          company.defaultPaymentMode = nextMode;
+          company.billingEnabled = isFat;
+          const termDays = Number(reservation.boletoTermDays || company.defaultBoletoTermDays || 30) || 30;
+          company.defaultBoletoTermDays = termDays;
+          company.billingTerms = isFat ? `${termDays} dias` : "";
+
+          const incomingFr = reservation.financialResponsible || {};
+          const hasIncomingFr = Boolean(incomingFr.name || incomingFr.email || incomingFr.phone || incomingFr.document);
+
+          applyCrmBillingConfigFields(company, {
+            defaultPaymentMode: nextMode,
+            billingEnabled: isFat,
+            defaultBoletoTermDays: termDays,
+            defaultBoletoConsumptionMode: reservation.boletoConsumptionMode,
+            defaultConsumptionSamePayerAndDue: reservation.consumptionSamePayerAndDue,
+            defaultConsumptionPayerType: reservation.consumptionPayerType,
+            defaultConsumptionTermDays: reservation.consumptionTermDays,
+            defaultBoletoPayerType: reservation.boletoPayerType || "company",
+            defaultBoletoFinePct: reservation.boletoFinePct,
+            defaultBoletoInterestPct: reservation.boletoInterestPct,
+            defaultAutoEmitBoletoOnCheckout: reservation.autoEmitBoletoOnCheckout,
+            defaultAutoReminderEnabled: reservation.autoReminderEnabled,
+            ...(hasIncomingFr || !company.financialResponsible ? { financialResponsible: incomingFr } : {}),
+            ...(reservation.billingRecipients ? { defaultBillingRecipients: reservation.billingRecipients } : {}),
+            defaultAutoEmitInvoice: Boolean(reservation.autoEmitInvoice)
+          });
+        }
+      }
+      company.updatedAt = new Date().toISOString();
+      updatedAny = true;
+    } else if (guest && !isOta && !isB2b) {
+      const isFat = Boolean(reservation.isFaturadoBoleto || isFaturadoBoletoMethod(reservation.paymentMethod));
+      const isCollectCheckin = Boolean(
+        reservation.collectAtCheckin ||
+        String(body.defaultPaymentMode || "").toLowerCase() === "collect_at_checkin" ||
+        String(reservation.paymentMethod || "").toLowerCase() === "checkin"
+      );
+      if (isFat || isCollectCheckin || guest.billingEnabled || guest.defaultPaymentMode === "collect_at_checkin") {
+        const nextMode = isFat
+          ? "faturado_boleto"
+          : isCollectCheckin
+            ? "collect_at_checkin"
+            : "pix_antecipado";
+        const incomingFr = reservation.financialResponsible || {};
+        const hasIncomingFr = Boolean(incomingFr.name || incomingFr.email || incomingFr.phone || incomingFr.document);
+        applyCrmBillingConfigFields(guest, {
+          defaultPaymentMode: nextMode,
+          billingEnabled: isFat,
+          ...(isFat ? { defaultBoletoTermDays: Number(reservation.boletoTermDays || guest.defaultBoletoTermDays || 15) || 15 } : {}),
+          defaultBoletoConsumptionMode: reservation.boletoConsumptionMode,
+          defaultBoletoPayerType: reservation.boletoPayerType || "guest",
+          defaultBoletoFinePct: reservation.boletoFinePct,
+          defaultBoletoInterestPct: reservation.boletoInterestPct,
+          defaultAutoEmitBoletoOnCheckout: reservation.autoEmitBoletoOnCheckout,
+          defaultAutoReminderEnabled: reservation.autoReminderEnabled,
+          ...(hasIncomingFr ? { financialResponsible: incomingFr } : {}),
+          ...(isFat && reservation.billingRecipients ? { defaultBillingRecipients: reservation.billingRecipients } : {}),
+          defaultAutoEmitInvoice: Boolean(reservation.autoEmitInvoice)
+        });
+        guest.updatedAt = new Date().toISOString();
+        updatedAny = true;
+      }
+    }
+  }
+
+  // Grava Tarifa Fixa Acordada SOMENTE quando explicitamente solicitado na reserva (saveFixedRateToCrm === true)
+  if (body.saveFixedRateToCrm === true && !isOta) {
+    const rateTarget = (company && (reservation.requesterType === "company" || reservation.invoiceRecipientType === "company" || reservation.isFaturadoBoleto))
+      ? company
+      : (company || guest);
+    if (rateTarget) {
+      const resolvedDaily = Number(reservation.dailyRate);
+      const resolvedClean = Number(reservation.cleaningFee ?? 0);
+      if (!Number.isNaN(resolvedDaily) && resolvedDaily >= 0) {
+        rateTarget.hasFixedRate = true;
+        rateTarget.fixedDailyRate = Math.round(resolvedDaily * 100) / 100;
+        rateTarget.fixedCleaningFee = !Number.isNaN(resolvedClean) && resolvedClean >= 0
+          ? Math.round(resolvedClean * 100) / 100
+          : 0;
+        rateTarget.updatedAt = new Date().toISOString();
+        updatedAny = true;
+      }
+    }
+  }
+
+  if (updatedAny && typeof invalidateGuestCache === "function") {
+    try { invalidateGuestCache(); } catch (_) {}
+  }
 }
 
 function getBrasiliaDateStr(dateObj = new Date()) {
@@ -104213,14 +106431,48 @@ function hasReservationCompletedPostCheckoutMinibarInspection(resv, flatStr, tod
   }
   const resCode = String(resv.code || (resv.id ? `RES-${resv.id}` : "")).trim();
   const actualOutIso = getReservationCanonicalActualCheckoutIso(resv);
+  const wasCheckoutAutoStampedByCleaning = Boolean(
+    resv.checkoutMethod === "cleaning_completed" ||
+    resv.checkoutMethod === "cleaning_started" ||
+    resv.checkoutMethod === "card_desocupado"
+  );
+  const targetDay = todayStr || getBrasiliaNow().date;
+  const earliestVacatedIso = flatStr
+    ? ((db.cleaningRequests || [])
+        .filter(c =>
+          c &&
+          !c.isDeleted &&
+          c.status !== "deleted" &&
+          !c.isInstructionOnly &&
+          String(c.flatNumber || "").trim() === String(flatStr).trim() &&
+          c.requestDate === targetDay &&
+          (c.isVacant || c.status === "cleaning_now" || c.status === "in_progress" || c.status === "clean")
+        )
+        .flatMap(c => [c.vacantSetAt, c.cleaningStartedAt, c.completedAt])
+        .map(v => String(v || "").trim())
+        .filter(Boolean)
+        .sort()[0] || "")
+    : "";
+
   return (db.minibarInspections || []).some(i => {
     if (!i || i.status === "nq" || i.status === "np" || i.isSkipMark || i.isCourtesyCorrectionOnly) return false;
     if (flatStr && i.flatNumber && String(i.flatNumber).trim() !== String(flatStr).trim()) return false;
+    const iDate = String(i.launchDate || String(i.inspectedAt || "").slice(0, 10));
     const matchRes =
       (resCode && i.reservationCode && String(i.reservationCode).trim() === resCode) ||
       (resv.id && i.reservationId && String(i.reservationId) === String(resv.id));
-    if (!matchRes) return false;
-    return isCompletedPostCheckoutMinibarInspectionRecord(i, resv, actualOutIso);
+    if (matchRes && isCompletedPostCheckoutMinibarInspectionRecord(i, resv, actualOutIso)) {
+      return true;
+    }
+    if (
+      iDate === targetDay &&
+      (!resv._checkoutUndoneAt || !i.inspectedAt || String(i.inspectedAt) > String(resv._checkoutUndoneAt)) &&
+      ((earliestVacatedIso && i.inspectedAt && String(i.inspectedAt) >= earliestVacatedIso) ||
+        (wasCheckoutAutoStampedByCleaning && (i.status === "ok" || i.noActiveGuestInFlat === true || Boolean(i.unoccupiedLaunchMode))))
+    ) {
+      return true;
+    }
+    return false;
   });
 }
 
@@ -105652,6 +107904,114 @@ function getVisibleReservationMinibarOrders(reservation) {
   }));
 }
 
+function getReservationPriorMinibarWhatsAppInfo(reservation, flatStrOverride = "") {
+  if (!reservation) {
+    return {
+      hadPriorMessage: false,
+      lastNotificationType: null,
+      notifiedPhones: [],
+      lastSentAt: null
+    };
+  }
+
+  const billingRes = reservation.isRoomMoveHistoricalSegment
+    ? getActiveRoomMoveReservation(db, reservation) || reservation
+    : reservation;
+
+  const candidateCodes = new Set(
+    [
+      reservation.code,
+      reservation.id ? `RES-${reservation.id}` : "",
+      billingRes?.code,
+      billingRes?.id ? `RES-${billingRes.id}` : ""
+    ]
+      .map(v => String(v || "").trim())
+      .filter(Boolean)
+  );
+  const candidateIds = new Set(
+    [reservation.id, billingRes?.id]
+      .filter(v => v !== undefined && v !== null && String(v).trim() !== "")
+      .map(v => String(v).trim())
+  );
+  const rmgId = String(reservation.roomMoveGroupId || billingRes?.roomMoveGroupId || "").trim();
+
+  const notifiedPhonesSet = new Set();
+  let hadPriorMessage = false;
+  let lastNotificationType = null;
+  let lastSentAt = null;
+
+  const trackSentTime = (iso, typeLabel) => {
+    hadPriorMessage = true;
+    if (iso && (!lastSentAt || String(iso) > String(lastSentAt))) {
+      lastSentAt = String(iso);
+      if (typeLabel) lastNotificationType = typeLabel;
+    } else if (!lastNotificationType && typeLabel) {
+      lastNotificationType = typeLabel;
+    }
+  };
+
+  for (const insp of db.minibarInspections || []) {
+    if (!insp) continue;
+    const inspCode = String(insp.reservationCode || "").trim();
+    const inspId =
+      insp.reservationId !== undefined && insp.reservationId !== null ? String(insp.reservationId).trim() : "";
+    const matchesRes =
+      (inspCode && candidateCodes.has(inspCode)) ||
+      (inspId && candidateIds.has(inspId)) ||
+      (rmgId && insp.roomMoveGroupId && String(insp.roomMoveGroupId).trim() === rmgId);
+    if (!matchesRes) continue;
+
+    const sentMsgs = Array.isArray(insp.whatsappMessagesSent) ? insp.whatsappMessagesSent : [];
+    const phones = Array.isArray(insp.notifiedPhones) ? insp.notifiedPhones : [];
+    if (insp.whatsappSofiaAlertSent || sentMsgs.length > 0 || phones.length > 0) {
+      const notifType =
+        insp.postCheckoutNotificationType && insp.postCheckoutNotificationType !== "none_needed"
+          ? insp.postCheckoutNotificationType
+          : sentMsgs[0]?.type || "minibar_notification";
+      trackSentTime(insp.updatedAt || insp.inspectedAt || insp.createdAt, notifType);
+      for (const p of phones) {
+        if (p) notifiedPhonesSet.add(String(p).trim());
+      }
+      for (const m of sentMsgs) {
+        if (m?.phone) notifiedPhonesSet.add(String(m.phone).trim());
+      }
+    }
+  }
+
+  for (const rObj of [reservation, billingRes]) {
+    if (!rObj) continue;
+    if (rObj.minibarCourtesyOnlyWhatsappSentAt) {
+      trackSentTime(rObj.minibarCourtesyOnlyWhatsappSentAt, "courtesy_only_no_charge");
+      if (rObj.minibarCourtesyOnlyWhatsappPhone) {
+        notifiedPhonesSet.add(String(rObj.minibarCourtesyOnlyWhatsappPhone).trim());
+      }
+    }
+    if (rObj.minibarCorrectionWhatsappSentAt) {
+      trackSentTime(rObj.minibarCorrectionWhatsappSentAt, "consumption_correction");
+    }
+    if (rObj.minibarReminderState && typeof rObj.minibarReminderState === "object") {
+      for (const st of Object.values(rObj.minibarReminderState)) {
+        if (!st || typeof st !== "object") continue;
+        const hist = Array.isArray(st.history) ? st.history : [];
+        const hadWaReminder =
+          Number(st.reminderCount || 0) > 0 ||
+          Boolean(st.lastSentAt) ||
+          hist.some(h => h && (h.whatsappSent || (Array.isArray(h.channels) && h.channels.includes("whatsapp"))));
+        if (hadWaReminder) {
+          trackSentTime(st.lastSentAt || hist[hist.length - 1]?.sentAt || null, "collection_reminder");
+        }
+      }
+    }
+  }
+
+  return {
+    hadPriorMessage,
+    lastNotificationType,
+    notifiedPhones: Array.from(notifiedPhonesSet),
+    lastSentAt
+  };
+}
+
 function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
   const flatStr = String(flatStrOverride || reservation?.flatNumber || reservation?.flatId || "").trim();
   const resCode = reservation?.code || (reservation?.id ? `RES-${reservation.id}` : "");
@@ -106132,11 +108492,16 @@ function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
     });
   }
 
+  const priorWaInfo = getReservationPriorMinibarWhatsAppInfo(reservation, flatStr);
+
   return {
     isCheckedOut,
     hasFinalCheckoutInspection,
     isConsumptionFaturado,
     consumptionBillingMode,
+    hadPriorConsumptionWhatsapp: priorWaInfo.hadPriorMessage,
+    lastConsumptionWhatsappType: priorWaInfo.lastNotificationType,
+    lastConsumptionWhatsappAt: priorWaInfo.lastSentAt,
     checkoutTime: checkoutTime || null,
     dailyLaunches,
     pendingLaunchedItems,
@@ -108027,6 +110392,9 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
         pausedAt: remState.pausedAt || null,
         pausedReason: remState.pausedReason || "",
         crmTagged: hasCrmGuestTag(crmGuest, MINIBAR_CRM_PENDING_TAG),
+        hadPriorConsumptionWhatsapp: Boolean(
+          statement?.hadPriorConsumptionWhatsapp || reminderCount > 0 || remState.lastSentAt
+        ),
         paymentUrl,
         pendingOrderId: pendingOrdId,
         history: Array.isArray(remState.history) ? remState.history : []
@@ -112178,6 +114546,31 @@ app.post("/api/minibar/inspections", async (req, res) => {
     // ── WhatsApp: Dispara ou agenda "Quarto Pronto" se o flat já está limpo e aguardava apenas a conferência de frigobar ──
     if (!isSkipMark) {
       const flatObjForRoomReady = (db.flats || []).find(f => String(f.number) === flatStr);
+      // Limpa flags de prioridade de frigobar agora que a conferência real foi concluída (se o flat já estiver limpo)
+      for (const cReq of (db.cleaningRequests || [])) {
+        if (
+          cReq &&
+          cReq.requestDate === todayStr &&
+          String(cReq.flatNumber) === flatStr &&
+          cReq.status === "clean" &&
+          cReq.hadPriorityForCheckin
+        ) {
+          cReq.hadPriorityForCheckin = false;
+        }
+      }
+      for (const rItem of (db.reservations || [])) {
+        if (
+          rItem &&
+          rItem.checkinDate === todayStr &&
+          (String(rItem.flatNumber) === flatStr || (flatObjForRoomReady && Number(rItem.flatId) === Number(flatObjForRoomReady.id))) &&
+          rItem.isPriority &&
+          !isFlatStillBeingCleanedOnCheckinDay(db, rItem, todayStr)
+        ) {
+          rItem.isPriority = false;
+          delete rItem.priorityReason;
+        }
+      }
+      saveDatabase();
       const reqBaseUrlForRoomReady = resolvePublicBaseUrl(req);
       triggerRoomReadyWhatsApp(db, saveDatabase, flatObjForRoomReady?.id ?? null, flatStr, reqBaseUrlForRoomReady).catch(e =>
         console.warn("[Room Ready WhatsApp - Minibar Inspection] Erro ao notificar:", e.message)
@@ -112415,6 +114808,1579 @@ app.post("/api/minibar/inspections/courtesy-correction", handleCourtesyCorrectio
 app.post("/api/minibar/courtesy-correction", handleCourtesyCorrection);
 app.patch("/api/minibar/courtesy-correction", handleCourtesyCorrection);
 
+function clearStalePendingMinibarOrderPaymentArtifacts(ord) {
+  if (!ord || ord.paymentStatus === "pago") return;
+  if (ord.pixTxId) {
+    if (!Array.isArray(ord.pixTxIdHistory)) ord.pixTxIdHistory = [];
+    if (!ord.pixTxIdHistory.includes(ord.pixTxId)) {
+      ord.pixTxIdHistory.push(ord.pixTxId);
+    }
+  }
+  ord.pixTxId = null;
+  ord.pixQrCode = null;
+  ord.pixCopiaECola = null;
+  ord.pixExpiresAt = null;
+  ord.mpPreferenceId = null;
+  ord.mpInitPoint = null;
+  if (ord.paymentMethod === "pix" || ord.paymentMethod === "credit_card" || ord.paymentMethod === "cartao_credito") {
+    ord.paymentMethod = "pendente";
+  }
+}
+
+function formatMinibarAdjustmentItemsInline(items = []) {
+  const valid = (Array.isArray(items) ? items : []).filter(it => it && Number(it.quantity || 0) > 0);
+  if (valid.length === 0) {
+    return "Nenhum item cobrável (R$ 0,00)";
+  }
+  return valid
+    .map(it => {
+      const q = Number(it.quantity) || 0;
+      const tot = Number(it.totalPrice ?? q * (Number(it.unitPrice) || 0));
+      return `${q}x ${it.productName || it.name || it.productId} (R$ ${tot.toFixed(2)})`;
+    })
+    .join(", ");
+}
+
+async function dispatchMinibarConsumptionCorrectionWhatsApp({
+  reservation,
+  billingTargetRes,
+  flatStr,
+  launchDateStr,
+  launchDateBr,
+  previousDayItems,
+  newDayItems,
+  previousDayTotal,
+  newDayTotal,
+  updatedStatement,
+  autoSplitOrders = [],
+  priorWaInfo = null
+}) {
+  const targetRes = billingTargetRes || reservation;
+  if (!targetRes) {
+    return { sent: false, notifiedPhones: [], messagesSent: [] };
+  }
+
+  const resCode = String(targetRes.code || (targetRes.id ? `RES-${targetRes.id}` : "")).trim();
+  const effectiveFlat = String(flatStr || targetRes.flatNumber || targetRes.flatId || "").trim();
+  const dateLabel = launchDateBr || formatMinibarDateBr(launchDateStr || getBrasiliaNow().date);
+  const serverBaseUrl = (process.env.SERVER_BASE_URL || db.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
+
+  const beforeSummaryStr = formatMinibarAdjustmentItemsInline(previousDayItems);
+  const afterSummaryStr = formatMinibarAdjustmentItemsInline(newDayItems);
+
+  const totalPendingNow = Number(updatedStatement?.pendingBalance || 0);
+  const totalPaidPreviously = Number(updatedStatement?.totalPaidAmount || 0);
+  const totalStayAmount = Number(updatedStatement?.totalLaunchedAmount || 0);
+  const isEffectiveCheckedOut = Boolean(updatedStatement?.isCheckedOut && updatedStatement?.hasFinalCheckoutInspection);
+  const isConsumptionFaturado = Boolean(updatedStatement?.isConsumptionFaturado);
+  const splitBreakdown = updatedStatement?.splitBreakdown || null;
+  const splitMode = splitBreakdown?.mode || "titular";
+
+  const allGuestsInFlat = getReservationAllGuests(targetRes);
+  const defaultGuestsList =
+    allGuestsInFlat.length > 0
+      ? allGuestsInFlat
+      : [
+          {
+            index: 1,
+            name: targetRes.guestName || "Hóspede",
+            firstName: (targetRes.guestName || "Hóspede").trim().split(/\s+/)[0] || "Hóspede",
+            phone: targetRes.guestPhone || "",
+            document: targetRes.guestDocument || ""
+          }
+        ];
+
+  const isPhoneAllowed = candidatePhone => {
+    const clean = cleanWhatsAppPhone(candidatePhone);
+    if (clean.length < 8) return false;
+    if (typeof evaluateStayContactEligibility === "function") {
+      const elig = evaluateStayContactEligibility(targetRes, db, {
+        targetType: "guest",
+        candidatePhone: clean
+      });
+      if (elig && elig.phoneAllowedForStay === false) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const sentCleanPhones = new Set();
+  const notifiedPhones = [];
+  const messagesSent = [];
+
+  const sendToGuestPhone = async ({ rawPhone, guestIndex = 1, guestName = "Hóspede", message, amount = 0, orderId = "", paymentUrl = null, type = "consumption_correction" }) => {
+    const trimmedPhone = String(rawPhone || "").trim();
+    const cleanPhone = cleanWhatsAppPhone(trimmedPhone);
+    if (!trimmedPhone || !isPhoneAllowed(trimmedPhone) || sentCleanPhones.has(cleanPhone)) {
+      return false;
+    }
+    sentCleanPhones.add(cleanPhone);
+
+    try {
+      const waRes = await _callMinibarSendZapiMessage(zapiConfig, {
+        phone: trimmedPhone,
+        message,
+        channelId: "guest",
+        recipientRole: "guest",
+        triggerEvent: "minibar_consumption_correction",
+        db
+      });
+      if (!waRes || waRes.success !== false) {
+        notifiedPhones.push(trimmedPhone);
+        _callMinibarAppendConversation(db, {
+          phone: trimmedPhone,
+          text: message,
+          type: "text",
+          sender: "Sofia (IA)"
+        });
+        messagesSent.push({
+          guestIndex,
+          guestName,
+          phone: trimmedPhone,
+          amount,
+          totalStayAmount,
+          orderId,
+          paymentUrl,
+          link: paymentUrl,
+          message,
+          type
+        });
+        return true;
+      }
+    } catch (err) {
+      console.warn("[Minibar Consumption Correction WA] Erro ao enviar:", err?.message || err);
+    }
+    return false;
+  };
+
+  // Cenário 1: Saldo pendente zerou completamente (R$ 0,00 a pagar)
+  if (totalPendingNow <= 0.01) {
+    for (const guestSlot of defaultGuestsList) {
+      const rawPhone = String(
+        guestSlot.phone || (guestSlot.index === 1 ? targetRes.guestPhone : "") || ""
+      ).trim();
+      const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+      const zeroExplanation =
+        totalPaidPreviously > 0.01
+          ? `Não resta nenhum valor pendente (o consumo válido de R$ ${totalPaidPreviously.toFixed(2)} já consta quitado).`
+          : `Por favor, desconsidere o aviso de cobrança anterior — *não há nenhum valor a pagar*.`;
+
+      const msg =
+        `🧊 *Retificação de Consumo do Frigobar — Flat ${effectiveFlat}*\n\n` +
+        `Olá, ${firstName}! Passando para informar que realizamos uma correção no lançamento de frigobar do seu apartamento (referente a *${dateLabel}*):\n\n` +
+        `❌ *Antes:* ${beforeSummaryStr}\n` +
+        `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+        `💚 *Saldo pendente atualizado: R$ 0,00*\n` +
+        `${zeroExplanation}\n\n` +
+        `Pedimos desculpas pelo equívoco e permanecemos à disposição! ✨`;
+
+      await sendToGuestPhone({
+        rawPhone,
+        guestIndex: guestSlot.index || 1,
+        guestName: guestSlot.name || "Hóspede",
+        message: msg,
+        amount: 0,
+        type: "consumption_correction_zeroed"
+      });
+    }
+  } else if (!isEffectiveCheckedOut) {
+    // Cenário 2: Hóspede ainda hospedado no flat (atualização do resumo em estadia)
+    for (const guestSlot of defaultGuestsList) {
+      const rawPhone = String(
+        guestSlot.phone || (guestSlot.index === 1 ? targetRes.guestPhone : "") || ""
+      ).trim();
+      const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+      const portalUrl = `${serverBaseUrl}/minha-reserva/${resCode}/frigobar${
+        guestSlot.index > 1 ? `?guestIndex=${guestSlot.index}` : ""
+      }`;
+
+      const msg =
+        `🧊 *Retificação no Resumo de Consumo — Flat ${effectiveFlat}*\n\n` +
+        `Olá, ${firstName}! Realizamos uma correção no lançamento de frigobar do dia *${dateLabel}* para que seu extrato fique certinho:\n\n` +
+        `❌ *Antes:* ${beforeSummaryStr}\n` +
+        `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+        `💰 *Novo total acumulado no quarto:* R$ ${totalStayAmount.toFixed(2)}\n\n` +
+        `📱 *Confira seu extrato atualizado pelo link:*\n` +
+        `🔗 ${portalUrl}\n\n` +
+        (isConsumptionFaturado
+          ? `_Este consumo segue vinculado à modalidade faturada da sua reserva._`
+          : `_O pagamento permanece liberado somente ao final da estadia, após o check-out._`);
+
+      await sendToGuestPhone({
+        rawPhone,
+        guestIndex: guestSlot.index || 1,
+        guestName: guestSlot.name || "Hóspede",
+        message: msg,
+        amount: newDayTotal,
+        orderId: updatedStatement?.primaryPendingOrder?.id || "",
+        paymentUrl: portalUrl,
+        type: "consumption_correction_in_stay"
+      });
+    }
+  } else if (isConsumptionFaturado) {
+    // Cenário 3: Pós-check-out com Consumo Faturado
+    for (const guestSlot of defaultGuestsList) {
+      const rawPhone = String(
+        guestSlot.phone || (guestSlot.index === 1 ? targetRes.guestPhone : "") || ""
+      ).trim();
+      const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+
+      const msg =
+        `🧊 *Retificação de Conferência de Frigobar — Flat ${effectiveFlat}*\n\n` +
+        `Olá, ${firstName}! Realizamos uma correção no demonstrativo de consumo de frigobar da sua estadia (lançamento de *${dateLabel}*):\n\n` +
+        `❌ *Antes:* ${beforeSummaryStr}\n` +
+        `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+        `💰 *Novo total apurado:* R$ ${totalPendingNow.toFixed(2)}\n` +
+        `🏢 *Modalidade de Cobrança:* Consumo Faturado — este valor segue a condição faturada da sua reserva/empresa, sem necessidade de pagamento avulso.\n\n` +
+        `Caso tenha qualquer dúvida, estamos à disposição! ✨`;
+
+      await sendToGuestPhone({
+        rawPhone,
+        guestIndex: guestSlot.index || 1,
+        guestName: guestSlot.name || "Hóspede",
+        message: msg,
+        amount: totalPendingNow,
+        type: "consumption_correction_faturado"
+      });
+    }
+  } else if (splitMode === "half_and_half" || splitMode === "by_item") {
+    // Cenário 4A: Pós-check-out com divisão entre hóspedes (Meio a Meio ou Por Item)
+    const allShares = Array.isArray(splitBreakdown?.shares) ? splitBreakdown.shares : [];
+    const modeTitle =
+      splitMode === "half_and_half" ? "Divisão Meio a Meio" : "Divisão por Item Consumido";
+
+    for (const share of allShares) {
+      const shareAmt = Number(share.amount || 0);
+      const targetPhone = String(share.phone || (share.guestIndex === 1 ? targetRes.guestPhone : "") || "").trim();
+      if (!targetPhone) continue;
+
+      const firstName = share.firstName || (share.guestName || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+      const splitOrd =
+        autoSplitOrders.find(o => Number(o.guestIndex) === Number(share.guestIndex)) ||
+        (share.pendingOrderId ? (db.minibarOrders || []).find(o => o && o.id === share.pendingOrderId) : null);
+      const targetOrdId = splitOrd?.id || updatedStatement?.primaryPendingOrder?.id || "";
+
+      if (shareAmt <= 0.01) {
+        // Se este hóspede já havia sido notificado antes e a cota dele agora ficou zerada, avisa que não há nada a pagar para ele
+        const cleanCand = cleanWhatsAppPhone(targetPhone);
+        const wasPreviouslyNotified =
+          Array.isArray(priorWaInfo?.notifiedPhones) &&
+          priorWaInfo.notifiedPhones.some(p => cleanWhatsAppPhone(p) === cleanCand);
+        if (!wasPreviouslyNotified && Number(share.paidAmount || 0) <= 0.01) continue;
+
+        const msgZeroShare =
+          `🧊 *Retificação de Consumo do Frigobar — Flat ${effectiveFlat}*\n\n` +
+          `Olá, ${firstName}! Realizamos uma correção no lançamento de frigobar referente a *${dateLabel}*:\n\n` +
+          `❌ *Antes:* ${beforeSummaryStr}\n` +
+          `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+          `💚 *Sua cota individual (${share.guestName}): R$ 0,00*\n` +
+          (Number(share.paidAmount || 0) > 0.01
+            ? `Sua parte já consta quitada, sem nenhum saldo adicional a pagar.`
+            : `Não há nenhum valor pendente para pagamento na sua cota individual.`) +
+          `\n\nPedimos desculpas pelo equívoco e estamos à disposição! ✨`;
+
+        await sendToGuestPhone({
+          rawPhone: targetPhone,
+          guestIndex: share.guestIndex || 1,
+          guestName: share.guestName || "Hóspede",
+          message: msgZeroShare,
+          amount: 0,
+          type: "consumption_correction_split_zeroed"
+        });
+      } else {
+        const paymentUrl = `${serverBaseUrl}/minha-reserva/${resCode}/frigobar?guestIndex=${share.guestIndex}${
+          targetOrdId ? `&ord=${targetOrdId}` : ""
+        }`;
+        const msgSplit =
+          `🧊 *Retificação de Consumo do Frigobar — Flat ${effectiveFlat}*\n\n` +
+          `Olá, ${firstName}! Realizamos uma correção no lançamento de frigobar referente a *${dateLabel}* (${modeTitle}):\n\n` +
+          `❌ *Antes:* ${beforeSummaryStr}\n` +
+          `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+          `💰 *Novo valor da sua parte (${share.guestName}): R$ ${shareAmt.toFixed(2)}* (Total pendente do flat: R$ ${totalPendingNow.toFixed(2)})\n\n` +
+          `Para quitar o valor atualizado via PIX ou Cartão e receber sua Nota Fiscal, utilize o link atualizado abaixo:\n` +
+          `🔗 ${paymentUrl}\n\n` +
+          `Pedimos desculpas pelo ajuste e permanecemos à disposição! ✨`;
+
+        await sendToGuestPhone({
+          rawPhone: targetPhone,
+          guestIndex: share.guestIndex || 1,
+          guestName: share.guestName || "Hóspede",
+          message: msgSplit,
+          amount: shareAmt,
+          orderId: targetOrdId,
+          paymentUrl,
+          type: "consumption_correction_split"
+        });
+      }
+    }
+  } else {
+    // Cenário 4B: Pós-check-out padrão (100% Titular) com saldo > R$ 0
+    const linkedOrderId =
+      autoSplitOrders[0]?.id || updatedStatement?.primaryPendingOrder?.id || "";
+    const ordQuery = linkedOrderId ? `?ord=${linkedOrderId}` : "";
+    const paymentUrl = `${serverBaseUrl}/minha-reserva/${resCode}/frigobar${ordQuery}`;
+
+    for (const guestSlot of defaultGuestsList) {
+      const targetPhone = String(
+        guestSlot.phone || (guestSlot.index === 1 ? targetRes.guestPhone : "") || ""
+      ).trim();
+      const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+
+      const priorPaidNote =
+        totalPaidPreviously > 0.01
+          ? `✅ *Já pago anteriormente:* R$ ${totalPaidPreviously.toFixed(2)}\n`
+          : "";
+
+      const msgPost =
+        `🧊 *Retificação de Consumo do Frigobar — Flat ${effectiveFlat}*\n\n` +
+        `Olá, ${firstName}! Realizamos uma correção no lançamento de frigobar da sua estadia (referente a *${dateLabel}*):\n\n` +
+        `❌ *Antes:* ${beforeSummaryStr}\n` +
+        `✅ *Corrigido para:* ${afterSummaryStr}\n\n` +
+        priorPaidNote +
+        `💰 *Novo valor atualizado para pagamento: R$ ${totalPendingNow.toFixed(2)}*\n\n` +
+        `Para efetuar o pagamento do valor corrigido via PIX ou Cartão (com emissão da Nota Fiscal), acesse o link atualizado abaixo:\n` +
+        `🔗 ${paymentUrl}\n\n` +
+        `Pedimos desculpas pelo ajuste e permanecemos à disposição! ✨`;
+
+      await sendToGuestPhone({
+        rawPhone: targetPhone,
+        guestIndex: guestSlot.index || 1,
+        guestName: guestSlot.name || "Hóspede",
+        message: msgPost,
+        amount: totalPendingNow,
+        orderId: linkedOrderId,
+        paymentUrl,
+        type: "consumption_correction_post_checkout"
+      });
+    }
+  }
+
+  if (messagesSent.length > 0) {
+    const sentIso = new Date().toISOString();
+    targetRes.minibarCorrectionWhatsappSentAt = sentIso;
+    if (reservation && reservation !== targetRes) {
+      reservation.minibarCorrectionWhatsappSentAt = sentIso;
+    }
+  }
+
+  return {
+    sent: messagesSent.length > 0,
+    notifiedPhones,
+    messagesSent
+  };
+}
+
+const handleGetConsumptionCorrectionContext = (req, res) => {
+  try {
+    const user = getAuthUser(req);
+    const pinHeader = req.headers["x-anserve-pin"];
+    const tokenHeader = req.headers["x-anserve-token"];
+    const pinStr = pinHeader ? String(pinHeader).trim() : "";
+    const matchedPinUser = pinStr
+      ? (db.users || []).find(
+          u =>
+            u.active !== false &&
+            (u.role === "anserve_repositora" || u.role === "anserve_gestor") &&
+            u.pin &&
+            String(u.pin).trim() === pinStr
+        )
+      : null;
+    const isPinValid = Boolean(matchedPinUser) || (pinStr && pinStr === String(db.minibarSettings?.anservePin || "1234"));
+    const testToken = req.headers["x-test-token"] || req.headers["authorization"];
+    const isTestAuthorized = testToken === "test-token" || testToken === "Bearer test-token";
+    const todayStr = getBrasiliaNow().date;
+    const decodedAnsToken = tokenHeader ? verifyAuthToken(String(tokenHeader).trim()) : null;
+    const isAnsTokenShiftExpired = Boolean(
+      decodedAnsToken &&
+        decodedAnsToken.role === "anserve_repositora" &&
+        decodedAnsToken.shiftDate &&
+        String(decodedAnsToken.shiftDate) !== String(todayStr)
+    );
+    const isValidAnsToken = Boolean(tokenHeader) && !isAnsTokenShiftExpired;
+    const isStaff = isMinibarStaff(user) || isPinValid || isValidAnsToken || isTestAuthorized;
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+
+    if (!isStaff && !isTestBypass) {
+      return res.status(401).json({ success: false, error: "Autenticação obrigatória para consultar consumo." });
+    }
+
+    const reservationCode = String(req.query?.reservationCode || "").trim();
+    const flatStr = String(req.query?.flatNumber || "").trim();
+    const orderId = String(req.query?.orderId || "").trim();
+    const requestedDate = String(req.query?.launchDate || "").trim().slice(0, 10);
+
+    let matchedOrder = null;
+    if (orderId) {
+      matchedOrder = (db.minibarOrders || []).find(o => o && String(o.id) === orderId) || null;
+    }
+
+    const effectiveCode = reservationCode || String(matchedOrder?.reservationCode || "").trim();
+    let reservation = null;
+    if (effectiveCode) {
+      reservation =
+        (db.reservations || []).find(r => r && (r.code === effectiveCode || String(r.id) === effectiveCode)) ||
+        findReservationByLocatorOrContact(effectiveCode, { preserveHistoricalSegment: true });
+    }
+    if (!reservation && matchedOrder?.reservationId) {
+      reservation = (db.reservations || []).find(r => r && String(r.id) === String(matchedOrder.reservationId)) || null;
+    }
+    if (!reservation && flatStr) {
+      reservation = findActiveOrRecentReservationForFlat(flatStr, {
+        onlyActiveToday: true,
+        forRestockerStatus: true
+      });
+    }
+
+    if (!reservation) {
+      return res.status(404).json({ success: false, error: "Reserva vinculada não encontrada para ajustar o consumo." });
+    }
+
+    const billingTargetRes = reservation.isRoomMoveHistoricalSegment
+      ? getActiveRoomMoveReservation(db, reservation) || reservation
+      : reservation;
+    const resolvedFlat =
+      flatStr ||
+      String(matchedOrder?.flatNumber || "").trim() ||
+      resolveCanonicalReservationFlatNumber(billingTargetRes) ||
+      String(billingTargetRes.flatNumber || "").trim();
+
+    const statement = buildReservationMinibarStatement(billingTargetRes, resolvedFlat);
+    const priorWaInfo = getReservationPriorMinibarWhatsAppInfo(billingTargetRes, resolvedFlat);
+    const paidDays = (statement.dailyLaunches || []).filter(g =>
+      Array.isArray(g.items) && g.items.some(it => !it.isCourtesy && !it.isInternalAdjustment)
+    );
+
+    const matchedOrderDate = matchedOrder
+      ? String(matchedOrder.launchDate || matchedOrder.createdAt || "").slice(0, 10)
+      : "";
+    const defaultDateYmd =
+      (requestedDate && paidDays.some(d => d.dateYmd === requestedDate) && requestedDate) ||
+      (matchedOrderDate && paidDays.some(d => d.dateYmd === matchedOrderDate) && matchedOrderDate) ||
+      paidDays[paidDays.length - 1]?.dateYmd ||
+      requestedDate ||
+      matchedOrderDate ||
+      todayStr;
+
+    const paidCatalog = (db.minibarProducts || []).filter(p => p && p.active !== false && !p.isCourtesy);
+
+    return res.json({
+      success: true,
+      flatNumber: resolvedFlat,
+      reservation: {
+        id: billingTargetRes.id,
+        code: billingTargetRes.code || `RES-${billingTargetRes.id}`,
+        guestName: billingTargetRes.guestName || "Hóspede",
+        guestPhone: billingTargetRes.guestPhone || "",
+        checkIn: billingTargetRes.checkinDate || "",
+        checkOut: billingTargetRes.checkoutDate || "",
+        isCheckedOut: statement.isCheckedOut
+      },
+      hadPriorConsumptionWhatsapp: priorWaInfo.hadPriorMessage,
+      lastConsumptionWhatsappType: priorWaInfo.lastNotificationType,
+      defaultDateYmd,
+      statement,
+      products: paidCatalog
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+app.get("/api/minibar/consumption-correction/context", handleGetConsumptionCorrectionContext);
+app.get("/api/minibar/inspections/consumption-correction/context", handleGetConsumptionCorrectionContext);
+
+// Correção direta do consumo pago do frigobar (por dia/pedido, com trava de itens já pagos e aviso de retificação no WhatsApp quando já houve mensagem anterior)
+const handleConsumptionCorrection = async (req, res) => {
+  try {
+    const user = getAuthUser(req);
+    const pinHeader = req.headers["x-anserve-pin"];
+    const tokenHeader = req.headers["x-anserve-token"];
+    const pinStr = pinHeader ? String(pinHeader).trim() : "";
+    const matchedPinUser = pinStr
+      ? (db.users || []).find(
+          u =>
+            u.active !== false &&
+            (u.role === "anserve_repositora" || u.role === "anserve_gestor") &&
+            u.pin &&
+            String(u.pin).trim() === pinStr
+        )
+      : null;
+    const isPinValid = Boolean(matchedPinUser) || (pinStr && pinStr === String(db.minibarSettings?.anservePin || "1234"));
+    const testToken = req.headers["x-test-token"] || req.headers["authorization"];
+    const isTestAuthorized = testToken === "test-token" || testToken === "Bearer test-token";
+    const todayStr = getBrasiliaNow().date;
+    const decodedAnsToken = tokenHeader ? verifyAuthToken(String(tokenHeader).trim()) : null;
+    const isAnsTokenShiftExpired = Boolean(
+      decodedAnsToken &&
+        decodedAnsToken.role === "anserve_repositora" &&
+        decodedAnsToken.shiftDate &&
+        String(decodedAnsToken.shiftDate) !== String(todayStr)
+    );
+    const isValidAnsToken = Boolean(tokenHeader) && !isAnsTokenShiftExpired;
+    const isStaff = isMinibarStaff(user) || isPinValid || isValidAnsToken || isTestAuthorized;
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+
+    if (!isStaff && !isTestBypass) {
+      if (isAnsTokenShiftExpired && !user) {
+        return res.status(401).json({
+          success: false,
+          code: "SHIFT_EXPIRED",
+          error:
+            "O turno anterior encerrou na virada do dia. Selecione a operadora e digite seu PIN para iniciar o turno de hoje."
+        });
+      }
+      if (!user && !pinHeader && !tokenHeader) {
+        return res.status(401).json({ success: false, error: "Autenticação obrigatória para ajustar o consumo do frigobar." });
+      }
+      return res.status(403).json({ success: false, error: "Acesso restrito à equipe de reposição, gestão Anserve e administração." });
+    }
+
+    const {
+      flatNumber,
+      reservationCode,
+      targetLastReservationCode,
+      orderId,
+      unoccupiedLaunchMode,
+      inspectedBy,
+      inspectorId: bodyInspectorId,
+      launchDate: bodyLaunchDate,
+      items: bodyItems,
+      consumedItems: bodyConsumedItems,
+      reason: bodyReason,
+      notes: bodyNotes,
+      sendCorrectionWhatsApp
+    } = req.body || {};
+
+    const resolvedActorUser =
+      user ||
+      matchedPinUser ||
+      (decodedAnsToken?.id ? (db.users || []).find(u => Number(u.id) === Number(decodedAnsToken.id)) : null) ||
+      (bodyInspectorId ? (db.users || []).find(u => Number(u.id) === Number(bodyInspectorId)) : null) ||
+      (inspectedBy
+        ? (db.users || []).find(
+            u =>
+              (u.name && u.name.trim().toLowerCase() === String(inspectedBy).trim().toLowerCase()) ||
+              (u.username && u.username.trim().toLowerCase() === String(inspectedBy).trim().toLowerCase())
+          )
+        : null);
+
+    const resolvedActorRole = String(
+      user?.role || decodedAnsToken?.role || matchedPinUser?.role || resolvedActorUser?.role || req.body?.callerRole || ""
+    ).trim();
+    const isAdminOrGestorCaller =
+      isMinibarAdmin(user) ||
+      resolvedActorRole === "admin" ||
+      resolvedActorRole === "dev" ||
+      resolvedActorRole === "anserve_gestor" ||
+      (isTestBypass && resolvedActorRole !== "anserve_repositora");
+    const isRepositoraOnlyCaller = !isAdminOrGestorCaller;
+
+    const resolvedActorName =
+      inspectedBy ||
+      resolvedActorUser?.name ||
+      resolvedActorUser?.username ||
+      (isAdminOrGestorCaller ? "Gestão / Admin" : "Repositora Anserve");
+
+    const cleanReason = String(bodyReason ?? bodyNotes ?? "").trim();
+    const flatStr = String(flatNumber || "").trim();
+    const rawItemsInput = Array.isArray(bodyItems)
+      ? bodyItems
+      : Array.isArray(bodyConsumedItems)
+      ? bodyConsumedItems
+      : [];
+
+    const productsCatalog = db.minibarProducts || [];
+    const requestedRawQtyByProd = new Map();
+    for (const rawIt of rawItemsInput) {
+      if (!rawIt || !rawIt.productId) continue;
+      const pid = String(rawIt.productId).trim();
+      if (!pid) continue;
+      const prod = productsCatalog.find(p => p && p.id === pid);
+      if (prod?.isCourtesy) continue;
+      const cleanQty = Math.max(0, Math.round(Number(rawIt.quantity ?? rawIt.qty) || 0));
+      if (cleanQty > 0) {
+        requestedRawQtyByProd.set(pid, (requestedRawQtyByProd.get(pid) || 0) + cleanQty);
+      }
+    }
+    const targetQtyByProd = new Map();
+    for (const [pid, cleanQty] of requestedRawQtyByProd.entries()) {
+      const prod = productsCatalog.find(p => p && p.id === pid);
+      if (prod && !prod.isCourtesy) {
+        targetQtyByProd.set(pid, cleanQty);
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+
+    // MODO A: Correção de Baixa Interna em Flat Sem Hóspede (sem cobrança e sem WhatsApp)
+    if (unoccupiedLaunchMode === "internal_adjustment") {
+      if (!flatStr) {
+        return res.status(400).json({
+          success: false,
+          error: "Número do flat é obrigatório para ajustar baixa interna de frigobar."
+        });
+      }
+      const launchDateStr = String(bodyLaunchDate || todayStr).slice(0, 10);
+      const launchDateBr = formatMinibarDateBr(launchDateStr);
+
+      const matchingInternal = (db.minibarInspections || [])
+        .filter(
+          i =>
+            i &&
+            !i.isSkipMark &&
+            String(i.flatNumber || "").trim() === flatStr &&
+            String(i.launchDate || i.inspectedAt || "").slice(0, 10) === launchDateStr &&
+            isUnlinkedInternalMinibarInspection(i)
+        )
+        .sort((a, b) => String(a.inspectedAt || "").localeCompare(String(b.inspectedAt || "")));
+
+      const prevInternalByProd = new Map();
+      for (const insp of matchingInternal) {
+        for (const adj of insp.internalAdjustmentItems || []) {
+          if (!adj || !adj.productId) continue;
+          const q = Math.max(0, Number(adj.quantity) || 0);
+          if (q > 0) {
+            prevInternalByProd.set(adj.productId, (prevInternalByProd.get(adj.productId) || 0) + q);
+          }
+        }
+      }
+
+      const allProdIds = new Set([...prevInternalByProd.keys(), ...targetQtyByProd.keys()]);
+      let hasInternalDiff = false;
+      for (const pid of allProdIds) {
+        if ((prevInternalByProd.get(pid) || 0) !== (targetQtyByProd.get(pid) || 0)) {
+          hasInternalDiff = true;
+          break;
+        }
+      }
+      if (!hasInternalDiff) {
+        return res.status(400).json({
+          success: false,
+          error: "Nenhuma alteração foi identificada nos itens desta baixa interna."
+        });
+      }
+
+      const previousDayItems = [];
+      let previousDayTotal = 0;
+      for (const [pid, q] of prevInternalByProd.entries()) {
+        const prod = productsCatalog.find(p => p && p.id === pid);
+        const uPrice = Number(prod?.price) || 0;
+        const tPrice = Number((q * uPrice).toFixed(2));
+        previousDayTotal = Number((previousDayTotal + tPrice).toFixed(2));
+        previousDayItems.push({
+          productId: pid,
+          productName: prod?.name || pid,
+          quantity: q,
+          unitPrice: uPrice,
+          totalPrice: tPrice
+        });
+      }
+
+      const newInternalItems = [];
+      const newRestockedPaid = [];
+      let newInternalTotalAmount = 0;
+      let newRestockedPaidTotalCost = 0;
+
+      for (const [pid, q] of targetQtyByProd.entries()) {
+        if (q <= 0) continue;
+        const prod = productsCatalog.find(p => p && p.id === pid);
+        if (!prod) continue;
+        const unitPrice = Number(prod.price) || 0;
+        const unitCost = Number(prod.cost) || 0;
+        const totalPrice = Number((q * unitPrice).toFixed(2));
+        const totalCost = Number((q * unitCost).toFixed(2));
+        newInternalTotalAmount = Number((newInternalTotalAmount + totalPrice).toFixed(2));
+        newRestockedPaidTotalCost = Number((newRestockedPaidTotalCost + totalCost).toFixed(2));
+
+        newInternalItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          quantity: q,
+          unitPrice,
+          totalPrice,
+          unitCost,
+          totalCost,
+          launchDate: launchDateStr,
+          launchDateBr
+        });
+        newRestockedPaid.push({
+          productId: prod.id,
+          productName: prod.name,
+          quantity: q,
+          isCourtesy: false,
+          unitCost,
+          totalCost
+        });
+      }
+
+      let primaryInternal = matchingInternal[matchingInternal.length - 1] || null;
+      for (const extra of matchingInternal) {
+        if (extra === primaryInternal) continue;
+        extra.internalAdjustmentItems = [];
+        extra.internalAdjustmentTotalAmount = 0;
+        extra.restockedItems = (extra.restockedItems || []).filter(r => r && r.isCourtesy);
+        extra.restockedPaidItemsTotalCost = 0;
+        const w = Number(extra.welcomeKitConsumption?.waterCups) || 0;
+        const p = Number(extra.welcomeKitConsumption?.mendoratoPeanuts) || 0;
+        if (w === 0 && p === 0) {
+          extra.hasInternalAdjustment = false;
+          if (extra.status === "ocorrencia_interna") extra.status = "conforme";
+        }
+        extra.updatedAt = nowIso;
+      }
+
+      if (primaryInternal) {
+        const preservedCourtesyRestocked = (primaryInternal.restockedItems || []).filter(r => r && r.isCourtesy);
+        primaryInternal.internalAdjustmentItems = newInternalItems;
+        primaryInternal.missingItems = newInternalItems;
+        primaryInternal.internalAdjustmentTotalAmount = newInternalTotalAmount;
+        primaryInternal.restockedItems = [...preservedCourtesyRestocked, ...newRestockedPaid];
+        primaryInternal.restockedPaidItemsTotalCost = newRestockedPaidTotalCost;
+        const w = Number(primaryInternal.welcomeKitConsumption?.waterCups) || 0;
+        const p = Number(primaryInternal.welcomeKitConsumption?.mendoratoPeanuts) || 0;
+        const stillHasInternal = newInternalItems.length > 0 || w > 0 || p > 0;
+        primaryInternal.hasInternalAdjustment = stillHasInternal;
+        primaryInternal.status = stillHasInternal ? "ocorrencia_interna" : "conforme";
+        if (cleanReason) {
+          primaryInternal.notes = cleanReason;
+        }
+        if (!Array.isArray(primaryInternal.consumptionAdjustmentHistory)) {
+          primaryInternal.consumptionAdjustmentHistory = [];
+        }
+        primaryInternal.consumptionAdjustmentHistory.push({
+          adjustedAt: nowIso,
+          adjustedBy: resolvedActorName,
+          reason: cleanReason || "Ajuste de baixa interna",
+          previousItems: previousDayItems,
+          newItems: newInternalItems,
+          previousDayTotal,
+          newDayTotal: newInternalTotalAmount
+        });
+        primaryInternal.updatedAt = nowIso;
+      } else if (newInternalItems.length > 0) {
+        if (!Array.isArray(db.minibarInspections)) db.minibarInspections = [];
+        primaryInternal = {
+          id: `INSP-MB-INTADJ-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          flatNumber: flatStr,
+          reservationId: null,
+          reservationCode: "",
+          guestName: null,
+          guestPhone: null,
+          unoccupiedLaunchMode: "internal_adjustment",
+          noActiveGuestInFlat: true,
+          inspectorName: resolvedActorName,
+          inspectedAt: nowIso,
+          launchDate: launchDateStr,
+          launchDateBr,
+          isFinalCheckoutInspection: false,
+          postCheckoutNotificationType: "suppressed_unoccupied_flat",
+          status: "ocorrencia_interna",
+          isSkipMark: false,
+          hasDiscrepancy: false,
+          hasInternalAdjustment: true,
+          discrepancyPaid: false,
+          discrepancyResolved: true,
+          missingItems: newInternalItems,
+          discrepancyItems: [],
+          discrepancyTotalAmount: 0,
+          internalAdjustmentItems: newInternalItems,
+          internalAdjustmentTotalAmount: newInternalTotalAmount,
+          restockedItems: newRestockedPaid,
+          restockedCourtesyTotalCost: 0,
+          restockedPaidItemsTotalCost: newRestockedPaidTotalCost,
+          photos: [],
+          notes: cleanReason || "Ajuste manual de baixa interna em flat sem hóspede",
+          welcomeKitConsumption: null,
+          chargeOrderId: null,
+          autoSplitOrderIds: [],
+          whatsappSofiaAlertSent: false,
+          notifiedPhones: [],
+          whatsappMessagesSent: [],
+          createdAt: nowIso,
+          updatedAt: nowIso
+        };
+        db.minibarInspections.push(primaryInternal);
+      }
+
+      logAuditEvent({
+        level: "info",
+        category: "financial",
+        action: "MINIBAR_INTERNAL_CONSUMPTION_CORRECTED",
+        actor: resolvedActorUser
+          ? { id: resolvedActorUser.id, name: resolvedActorName, role: resolvedActorUser.role || "staff" }
+          : { id: 0, name: resolvedActorName, role: resolvedActorRole || "staff" },
+        details: {
+          flatNumber: flatStr,
+          launchDate: launchDateStr,
+          reason: cleanReason,
+          previousDayItems,
+          newItems: newInternalItems
+        }
+      });
+
+      saveDatabase("minibar_internal_consumption_corrected");
+
+      return res.json({
+        success: true,
+        flatNumber: flatStr,
+        reservationCode: "",
+        launchDate: launchDateStr,
+        launchDateBr,
+        unoccupiedLaunchMode: "internal_adjustment",
+        hadPriorConsumptionWhatsapp: false,
+        whatsappCorrectionSent: false,
+        notifiedPhones: [],
+        whatsappMessagesSent: [],
+        correction: {
+          launchDate: launchDateStr,
+          launchDateBr,
+          previousDayItems,
+          newDayItems: newInternalItems,
+          previousDayTotal,
+          newDayTotal: newInternalTotalAmount
+        }
+      });
+    }
+
+    // MODO B: Correção de Consumo Vinculado a Reserva (Ativa, Pós-Checkout, Última Reserva ou Painel Admin)
+    let matchedOrder = null;
+    if (orderId) {
+      matchedOrder = (db.minibarOrders || []).find(o => o && String(o.id) === String(orderId).trim()) || null;
+    }
+
+    const targetCode = String(
+      targetLastReservationCode || reservationCode || matchedOrder?.reservationCode || ""
+    ).trim();
+
+    let reservation = null;
+    if (targetCode) {
+      reservation =
+        (db.reservations || []).find(r => r && (r.code === targetCode || String(r.id) === targetCode)) ||
+        findReservationByLocatorOrContact(targetCode, { preserveHistoricalSegment: true });
+    }
+    if (!reservation && matchedOrder?.reservationId) {
+      reservation =
+        (db.reservations || []).find(r => r && String(r.id) === String(matchedOrder.reservationId)) || null;
+    }
+    if (!reservation && unoccupiedLaunchMode === "link_last_reservation" && flatStr) {
+      reservation = findLastDepartedReservationForFlat(flatStr, todayStr);
+    }
+    if (!reservation && !targetCode && flatStr) {
+      const candidateToday = findActiveOrRecentReservationForFlat(flatStr, {
+        onlyActiveToday: true,
+        forRestockerStatus: true
+      });
+      const isUnarrivedSameDayCheckin =
+        candidateToday &&
+        candidateToday.checkinDate === todayStr &&
+        !isReservationCheckoutToday(candidateToday, todayStr) &&
+        !hasSameDayArrivalBecomeOccupied(candidateToday, getBrasiliaNow());
+      reservation = isUnarrivedSameDayCheckin ? null : candidateToday;
+    }
+
+    if (!reservation) {
+      return res.status(400).json({
+        success: false,
+        error: "Nenhuma reserva vinculada foi encontrada para ajustar o consumo do frigobar."
+      });
+    }
+
+    const billingTargetRes = reservation.isRoomMoveHistoricalSegment
+      ? getActiveRoomMoveReservation(db, reservation) || reservation
+      : reservation;
+    const effectiveResCode = String(
+      billingTargetRes.code || (billingTargetRes.id ? `RES-${billingTargetRes.id}` : reservation.code || "")
+    ).trim();
+    const effectiveFlat =
+      flatStr ||
+      String(matchedOrder?.flatNumber || "").trim() ||
+      resolveCanonicalReservationFlatNumber(billingTargetRes) ||
+      String(billingTargetRes.flatNumber || reservation.flatNumber || "").trim();
+
+    const matchedOrderDate = matchedOrder
+      ? String(matchedOrder.launchDate || matchedOrder.createdAt || "").slice(0, 10)
+      : "";
+    const launchDateStr = String(bodyLaunchDate || matchedOrderDate || todayStr).slice(0, 10);
+    const launchDateBr = formatMinibarDateBr(launchDateStr);
+
+    // Captura estado anterior ANTES da mutação (incluindo se o hóspede já recebeu WhatsApp anteriormente)
+    const beforeStatement = buildReservationMinibarStatement(billingTargetRes, effectiveFlat);
+    const priorWaInfo = getReservationPriorMinibarWhatsAppInfo(reservation, effectiveFlat);
+
+    if (!Array.isArray(db.minibarOrders)) db.minibarOrders = [];
+    const allResOrders = db.minibarOrders.filter(
+      o =>
+        o &&
+        o.paymentStatus !== "cancelado" &&
+        (doesMinibarOrderMatchReservation(o, billingTargetRes) || doesMinibarOrderMatchReservation(o, reservation))
+    );
+
+    const dayLaunchOrders = allResOrders.filter(o => {
+      if (!isMinibarLaunchOrderRecord(o)) return false;
+      const d = String(o.launchDate || o.createdAt || todayStr).slice(0, 10);
+      return d === launchDateStr;
+    });
+
+    const directPaidOrdersOnDay = allResOrders.filter(o => {
+      if (isMinibarLaunchOrderRecord(o) || o.settlesLaunchOrders || o.isAutoSplitCheckoutOrder) return false;
+      if (o.paymentStatus !== "pago" && o.invoice?.status !== "anexada" && !o.invoice?.invoiceFileUrl) return false;
+      const d = String(o.launchDate || o.paidAt || o.createdAt || todayStr).slice(0, 10);
+      return d === launchDateStr;
+    });
+
+    const previousQtyByProd = new Map();
+    const settledQtyByProd = new Map();
+    const partialPaidOnPendingByProd = new Map();
+    const paidByGuestByProd = new Map();
+    const fallbackProdMetaById = new Map();
+
+    const settledLaunchOrdersOnDay = [];
+    const pendingLaunchOrdersOnDay = [];
+
+    for (const dOrd of directPaidOrdersOnDay) {
+      for (const it of dOrd.items || []) {
+        if (!it || !it.productId || it.isCourtesy) continue;
+        const q = Math.max(0, Number(it.quantity) || 0);
+        if (q <= 0) continue;
+        if (!fallbackProdMetaById.has(it.productId)) {
+          fallbackProdMetaById.set(it.productId, {
+            id: it.productId,
+            name: it.productName || it.name || it.productId,
+            price: Number(it.unitPrice) || 0,
+            cost: Number(it.unitCost) || 0
+          });
+        }
+        previousQtyByProd.set(it.productId, (previousQtyByProd.get(it.productId) || 0) + q);
+        settledQtyByProd.set(it.productId, (settledQtyByProd.get(it.productId) || 0) + q);
+      }
+    }
+
+    for (const lOrd of dayLaunchOrders) {
+      const isOrdSettled =
+        lOrd.paymentStatus === "pago" ||
+        lOrd.paymentStatus === "lancamento_quitado" ||
+        (lOrd.remainingAmount !== undefined && Number(lOrd.remainingAmount) <= 0.01);
+
+      if (isOrdSettled) {
+        settledLaunchOrdersOnDay.push(lOrd);
+      } else {
+        pendingLaunchOrdersOnDay.push(lOrd);
+      }
+
+      for (const it of lOrd.items || []) {
+        if (!it || !it.productId || it.isCourtesy) continue;
+        const q = Math.max(0, Number(it.quantity) || 0);
+        if (q <= 0) continue;
+        if (!fallbackProdMetaById.has(it.productId)) {
+          fallbackProdMetaById.set(it.productId, {
+            id: it.productId,
+            name: it.productName || it.name || it.productId,
+            price: Number(it.unitPrice) || 0,
+            cost: Number(it.unitCost) || 0
+          });
+        }
+        previousQtyByProd.set(it.productId, (previousQtyByProd.get(it.productId) || 0) + q);
+
+        if (isOrdSettled) {
+          settledQtyByProd.set(it.productId, (settledQtyByProd.get(it.productId) || 0) + q);
+        } else {
+          const pQty = Math.min(q, Math.max(0, Number(it.paidQuantity) || 0));
+          if (pQty > 0) {
+            partialPaidOnPendingByProd.set(
+              it.productId,
+              (partialPaidOnPendingByProd.get(it.productId) || 0) + pQty
+            );
+          }
+          if (it.paidByGuest && typeof it.paidByGuest === "object") {
+            const curMap = paidByGuestByProd.get(it.productId) || {};
+            for (const [gKey, gVal] of Object.entries(it.paidByGuest)) {
+              curMap[gKey] = (Number(curMap[gKey]) || 0) + (Number(gVal) || 0);
+            }
+            paidByGuestByProd.set(it.productId, curMap);
+          }
+        }
+      }
+    }
+
+    // Permite manter/ajustar também produtos históricos já existentes no pedido mesmo se removidos do catálogo atual
+    for (const [pid, reqQty] of requestedRawQtyByProd.entries()) {
+      if (!targetQtyByProd.has(pid) && fallbackProdMetaById.has(pid)) {
+        targetQtyByProd.set(pid, reqQty);
+      }
+    }
+
+    const resolveProdMeta = pid =>
+      productsCatalog.find(p => p && p.id === pid) || fallbackProdMetaById.get(pid) || null;
+
+    // Trava Determinística Q3: Proíbe reduzir qualquer produto abaixo da quantidade já paga naquele dia
+    const allInvolvedProdIds = new Set([
+      ...previousQtyByProd.keys(),
+      ...targetQtyByProd.keys(),
+      ...settledQtyByProd.keys(),
+      ...partialPaidOnPendingByProd.keys()
+    ]);
+
+    let hasAnyQtyChange = false;
+    for (const pid of allInvolvedProdIds) {
+      const prevQty = previousQtyByProd.get(pid) || 0;
+      const targetQty = targetQtyByProd.get(pid) || 0;
+      const lockedPaidQty = (settledQtyByProd.get(pid) || 0) + (partialPaidOnPendingByProd.get(pid) || 0);
+
+      if (targetQty < lockedPaidQty) {
+        const prod = resolveProdMeta(pid);
+        const pName = prod?.name || pid;
+        return res.status(422).json({
+          success: false,
+          code: "PAID_ITEM_LOCKED",
+          error:
+            `Não é permitido reduzir "${pName}" para ${targetQty} un. no dia ${launchDateBr} porque ${lockedPaidQty} un. ` +
+            `já consta(m) como paga(s). Para alterar itens já pagos, o Admin deve reabrir o pedido primeiro.`
+        });
+      }
+
+      if (prevQty !== targetQty) {
+        hasAnyQtyChange = true;
+      }
+    }
+
+    if (!hasAnyQtyChange) {
+      return res.status(400).json({
+        success: false,
+        error: `Nenhuma alteração foi identificada nas quantidades do dia ${launchDateBr}.`
+      });
+    }
+
+    const previousDayItems = [];
+    let previousDayTotal = 0;
+    for (const [pid, q] of previousQtyByProd.entries()) {
+      if (q <= 0) continue;
+      const prod = resolveProdMeta(pid);
+      const unitPrice = Number(prod?.price) || 0;
+      const totalPrice = Number((q * unitPrice).toFixed(2));
+      previousDayTotal = Number((previousDayTotal + totalPrice).toFixed(2));
+      previousDayItems.push({
+        productId: pid,
+        productName: prod?.name || pid,
+        quantity: q,
+        unitPrice,
+        totalPrice,
+        launchDate: launchDateStr,
+        launchDateBr
+      });
+    }
+
+    const newDayItems = [];
+    const newRestockedPaidItems = [];
+    let newDayTotal = 0;
+    let newRestockedPaidCost = 0;
+
+    for (const [pid, q] of targetQtyByProd.entries()) {
+      if (q <= 0) continue;
+      const prod = resolveProdMeta(pid);
+      if (!prod) continue;
+      const unitPrice = Number(prod.price) || 0;
+      const unitCost = Number(prod.cost) || 0;
+      const totalPrice = Number((q * unitPrice).toFixed(2));
+      const totalCost = Number((q * unitCost).toFixed(2));
+      newDayTotal = Number((newDayTotal + totalPrice).toFixed(2));
+      newRestockedPaidCost = Number((newRestockedPaidCost + totalCost).toFixed(2));
+
+      newDayItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        quantity: q,
+        unitPrice,
+        totalPrice,
+        launchDate: launchDateStr,
+        launchDateBr
+      });
+      newRestockedPaidItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        quantity: q,
+        isCourtesy: false,
+        unitCost,
+        totalCost
+      });
+    }
+
+    // Trava extra de integridade financeira da reserva (caso tenha tido pagamento parcial por valor customizado ou 50/50)
+    const projectedStayTotal = Number(
+      (beforeStatement.totalLaunchedAmount - previousDayTotal + newDayTotal).toFixed(2)
+    );
+    if (
+      beforeStatement.totalPaidAmount > 0.01 &&
+      projectedStayTotal + 0.01 < beforeStatement.totalPaidAmount
+    ) {
+      return res.status(422).json({
+        success: false,
+        code: "BELOW_PAID_TOTAL",
+        error:
+          `Não é possível reduzir o total da reserva para R$ ${projectedStayTotal.toFixed(2)} porque ` +
+          `R$ ${beforeStatement.totalPaidAmount.toFixed(2)} já foi pago. Reabra primeiro o pagamento em Vendas/Cobranças (Admin).`
+      });
+    }
+
+    // Monta os itens que devem permanecer no pedido de lançamento pendente deste dia
+    const nextPendingOrderItems = [];
+    let nextPendingOrderTotal = 0;
+    let nextPendingOrderRemaining = 0;
+
+    for (const pid of allInvolvedProdIds) {
+      const targetQty = targetQtyByProd.get(pid) || 0;
+      const settledQty = settledQtyByProd.get(pid) || 0;
+      const pendingOrdQty = Math.max(0, targetQty - settledQty);
+      if (pendingOrdQty <= 0) continue;
+
+      const prod = resolveProdMeta(pid);
+      if (!prod) continue;
+      const unitPrice = Number(prod.price) || 0;
+      const partialPaidQty = Math.min(pendingOrdQty, partialPaidOnPendingByProd.get(pid) || 0);
+      const remQty = Math.max(0, pendingOrdQty - partialPaidQty);
+      const totalPrice = Number((pendingOrdQty * unitPrice).toFixed(2));
+      const remPrice = Number((remQty * unitPrice).toFixed(2));
+
+      nextPendingOrderTotal = Number((nextPendingOrderTotal + totalPrice).toFixed(2));
+      nextPendingOrderRemaining = Number((nextPendingOrderRemaining + remPrice).toFixed(2));
+
+      nextPendingOrderItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        declaredQuantity: settledQty + partialPaidQty,
+        countedQuantity: targetQty,
+        quantity: pendingOrdQty,
+        paidQuantity: partialPaidQty,
+        remainingQuantity: remQty,
+        ...(paidByGuestByProd.has(pid) ? { paidByGuest: paidByGuestByProd.get(pid) } : {}),
+        unitPrice,
+        totalPrice,
+        launchDate: launchDateStr,
+        launchDateBr
+      });
+    }
+
+    // Preserva mapeamentos de divisão "por item" (itemAssignments) quando os itens são ajustados
+    const oldItemAssignByProd = {};
+    if (
+      billingTargetRes.minibarSplitConfig &&
+      typeof billingTargetRes.minibarSplitConfig.itemAssignments === "object" &&
+      billingTargetRes.minibarSplitConfig.itemAssignments
+    ) {
+      const assignMap = billingTargetRes.minibarSplitConfig.itemAssignments;
+      for (const pOrd of pendingLaunchOrdersOnDay) {
+        for (const [idx, it] of (pOrd.items || []).entries()) {
+          if (!it || !it.productId) continue;
+          const kFull = `${pOrd.id}::${it.productId}::${idx}`;
+          const kShort = `${pOrd.id}::${it.productId}`;
+          const existingAssign = assignMap[kFull] ?? assignMap[kShort];
+          if (existingAssign !== undefined) {
+            oldItemAssignByProd[it.productId] = existingAssign;
+            delete assignMap[kFull];
+            delete assignMap[kShort];
+          }
+        }
+      }
+    }
+
+    let keptOrderId = null;
+    if (nextPendingOrderItems.length === 0) {
+      for (const pOrd of pendingLaunchOrdersOnDay) {
+        clearStalePendingMinibarOrderPaymentArtifacts(pOrd);
+        pOrd.paymentStatus = "cancelado";
+        pOrd.remainingAmount = 0;
+        pOrd.cancelledAt = nowIso;
+        pOrd.cancelReason = cleanReason || `Consumo zerado por correção em ${launchDateBr}`;
+        pOrd.updatedAt = nowIso;
+      }
+    } else if (pendingLaunchOrdersOnDay.length > 0) {
+      const primaryOrd = pendingLaunchOrdersOnDay[0];
+      const prevRem = Number(primaryOrd.remainingAmount ?? primaryOrd.totalAmount ?? 0);
+      primaryOrd.items = nextPendingOrderItems;
+      primaryOrd.totalAmount = nextPendingOrderTotal;
+      primaryOrd.remainingAmount = nextPendingOrderRemaining;
+      primaryOrd.launchDate = launchDateStr;
+      primaryOrd.launchDateBr = launchDateBr;
+      primaryOrd.paymentStatus = nextPendingOrderRemaining <= 0.01 ? "lancamento_quitado" : "pendente";
+      if (Math.abs(prevRem - nextPendingOrderRemaining) > 0.009) {
+        clearStalePendingMinibarOrderPaymentArtifacts(primaryOrd);
+      }
+      if (cleanReason) {
+        primaryOrd.notes = `Corrigido (${launchDateBr}): ${cleanReason}`;
+      }
+      primaryOrd.adjustedAt = nowIso;
+      primaryOrd.adjustedBy = resolvedActorName;
+      primaryOrd.updatedAt = nowIso;
+      keptOrderId = primaryOrd.id;
+
+      for (const extraOrd of pendingLaunchOrdersOnDay.slice(1)) {
+        clearStalePendingMinibarOrderPaymentArtifacts(extraOrd);
+        extraOrd.paymentStatus = "cancelado";
+        extraOrd.remainingAmount = 0;
+        extraOrd.cancelledAt = nowIso;
+        extraOrd.cancelReason = `Consolidado na correção do pedido ${primaryOrd.id}`;
+        extraOrd.updatedAt = nowIso;
+      }
+    } else {
+      keptOrderId = `ORD-MB-DIV-${Date.now()}`;
+      const newPendingOrd = {
+        id: keptOrderId,
+        flatNumber: effectiveFlat,
+        reservationId: billingTargetRes.id || reservation.id || null,
+        reservationCode: effectiveResCode,
+        guestIndex: 1,
+        guestRole: "titular",
+        guestName: billingTargetRes.guestName || reservation.guestName || "Hóspede CorpFlats",
+        guestPhone: billingTargetRes.guestPhone || reservation.guestPhone || "",
+        guestDocument: billingTargetRes.guestDocument || reservation.guestDocument || "",
+        guestEmail: billingTargetRes.guestEmail || reservation.guestEmail || "",
+        launchDate: launchDateStr,
+        launchDateBr,
+        inspectorName: resolvedActorName,
+        items: nextPendingOrderItems,
+        totalAmount: nextPendingOrderTotal,
+        remainingAmount: nextPendingOrderRemaining,
+        paymentMethod: "pendente",
+        paymentStatus: nextPendingOrderRemaining <= 0.01 ? "lancamento_quitado" : "pendente",
+        source: "restocker_launch",
+        unoccupiedCorrection: unoccupiedLaunchMode === "link_last_reservation",
+        fiscalPreferences: {
+          invoiceDescriptionType: "detailed",
+          documentType: "cpf",
+          documentNumber: String(billingTargetRes.guestDocument || reservation.guestDocument || "").replace(/\D/g, ""),
+          email: billingTargetRes.guestEmail || reservation.guestEmail || "",
+          phone: billingTargetRes.guestPhone || reservation.guestPhone || "",
+          payerName: billingTargetRes.guestName || reservation.guestName || "Hóspede CorpFlats"
+        },
+        invoice: { status: "pendente" },
+        notes: cleanReason
+          ? `Ajuste de consumo (${launchDateBr}): ${cleanReason}`
+          : `Ajuste de consumo lançado em ${launchDateBr}`,
+        adjustedAt: nowIso,
+        adjustedBy: resolvedActorName,
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      db.minibarOrders.push(newPendingOrd);
+    }
+
+    if (
+      keptOrderId &&
+      billingTargetRes.minibarSplitConfig &&
+      typeof billingTargetRes.minibarSplitConfig.itemAssignments === "object" &&
+      billingTargetRes.minibarSplitConfig.itemAssignments
+    ) {
+      for (const [idx, it] of nextPendingOrderItems.entries()) {
+        if (oldItemAssignByProd[it.productId] !== undefined) {
+          billingTargetRes.minibarSplitConfig.itemAssignments[`${keptOrderId}::${it.productId}::${idx}`] =
+            oldItemAssignByProd[it.productId];
+        }
+      }
+    }
+
+    // Sincroniza registro(s) de inspeção do dia para manter relatórios e produtividade Anserve 100% fiéis
+    if (!Array.isArray(db.minibarInspections)) db.minibarInspections = [];
+    const matchingResDayInspections = db.minibarInspections
+      .filter(i => {
+        if (!i || i.isSkipMark || i.isCourtesyCorrectionOnly) return false;
+        const iDate = String(i.launchDate || i.inspectedAt || "").slice(0, 10);
+        if (iDate !== launchDateStr) return false;
+        const matchesRes =
+          (effectiveResCode && i.reservationCode === effectiveResCode) ||
+          (reservation.code && i.reservationCode === reservation.code) ||
+          (billingTargetRes.id && String(i.reservationId) === String(billingTargetRes.id)) ||
+          (reservation.id && String(i.reservationId) === String(reservation.id));
+        return Boolean(matchesRes);
+      })
+      .sort((a, b) => String(a.inspectedAt || "").localeCompare(String(b.inspectedAt || "")));
+
+    let targetInsp = matchingResDayInspections[matchingResDayInspections.length - 1] || null;
+    for (const extraInsp of matchingResDayInspections) {
+      if (extraInsp === targetInsp) continue;
+      extraInsp.discrepancyItems = [];
+      extraInsp.missingItems = [];
+      extraInsp.discrepancyTotalAmount = 0;
+      extraInsp.restockedItems = (extraInsp.restockedItems || []).filter(r => r && r.isCourtesy);
+      extraInsp.restockedPaidItemsTotalCost = 0;
+      extraInsp.hasDiscrepancy = false;
+      extraInsp.discrepancyResolved = true;
+      if (extraInsp.status === "divergencia" || extraInsp.status === "lancamento_diario") {
+        extraInsp.status = "conforme";
+      }
+      extraInsp.updatedAt = nowIso;
+    }
+
+    if (targetInsp) {
+      const preservedCourtesyRestock = (targetInsp.restockedItems || []).filter(r => r && r.isCourtesy);
+      targetInsp.discrepancyItems = newDayItems;
+      targetInsp.missingItems = newDayItems;
+      targetInsp.discrepancyTotalAmount = newDayTotal;
+      targetInsp.restockedItems = [...preservedCourtesyRestock, ...newRestockedPaidItems];
+      targetInsp.restockedPaidItemsTotalCost = newRestockedPaidCost;
+      targetInsp.hasDiscrepancy = newDayTotal > 0;
+      targetInsp.chargeOrderId = keptOrderId || (newDayTotal > 0 ? targetInsp.chargeOrderId : null);
+      if (newDayTotal > 0) {
+        if (targetInsp.status === "conforme") {
+          targetInsp.status = targetInsp.isDailyLaunch ? "lancamento_diario" : "divergencia";
+        }
+      } else {
+        targetInsp.status = "conforme";
+        targetInsp.discrepancyResolved = true;
+      }
+      if (cleanReason) {
+        targetInsp.notes = `Corrigido: ${cleanReason}`;
+      }
+      if (!Array.isArray(targetInsp.consumptionAdjustmentHistory)) {
+        targetInsp.consumptionAdjustmentHistory = [];
+      }
+      targetInsp.consumptionAdjustmentHistory.push({
+        adjustedAt: nowIso,
+        adjustedBy: resolvedActorName,
+        reason: cleanReason || "Correção de consumo",
+        previousItems: previousDayItems,
+        newItems: newDayItems,
+        previousDayTotal,
+        newDayTotal
+      });
+      targetInsp.updatedAt = nowIso;
+    } else if (newDayTotal > 0) {
+      targetInsp = {
+        id: `INSP-MB-ADJ-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        flatNumber: effectiveFlat,
+        reservationId: billingTargetRes.id || reservation.id || null,
+        reservationCode: effectiveResCode,
+        guestName: billingTargetRes.guestName || reservation.guestName || null,
+        guestPhone: billingTargetRes.guestPhone || reservation.guestPhone || null,
+        unoccupiedLaunchMode: unoccupiedLaunchMode === "link_last_reservation" ? "link_last_reservation" : null,
+        noActiveGuestInFlat: false,
+        inspectorId: resolvedActorUser?.id || bodyInspectorId || null,
+        inspectorUsername: resolvedActorUser?.username || null,
+        inspectorName: resolvedActorName,
+        inspectedAt: nowIso,
+        launchDate: launchDateStr,
+        launchDateBr,
+        isDailyLaunch: !beforeStatement.isCheckedOut,
+        isFinalCheckoutInspection: Boolean(beforeStatement.isCheckedOut && beforeStatement.hasFinalCheckoutInspection),
+        postCheckoutNotificationType: "none_needed",
+        status: beforeStatement.isCheckedOut ? "divergencia" : "lancamento_diario",
+        isSkipMark: false,
+        hasDiscrepancy: true,
+        hasInternalAdjustment: false,
+        discrepancyPaid: false,
+        discrepancyResolved: nextPendingOrderRemaining <= 0.01,
+        missingItems: newDayItems,
+        discrepancyItems: newDayItems,
+        discrepancyTotalAmount: newDayTotal,
+        internalAdjustmentItems: [],
+        internalAdjustmentTotalAmount: 0,
+        restockedItems: newRestockedPaidItems,
+        restockedCourtesyTotalCost: 0,
+        restockedPaidItemsTotalCost: newRestockedPaidCost,
+        photos: [],
+        notes: cleanReason ? `Corrigido: ${cleanReason}` : `Ajuste de consumo em ${launchDateBr}`,
+        welcomeKitConsumption: null,
+        chargeOrderId: keptOrderId,
+        autoSplitOrderIds: [],
+        whatsappSofiaAlertSent: false,
+        notifiedPhones: [],
+        whatsappMessagesSent: [],
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      db.minibarInspections.push(targetInsp);
+    }
+
+    // Recalcula o extrato completo da reserva e ressincroniza cotas pós-checkout / régua de cobrança
+    let updatedStatement = buildReservationMinibarStatement(billingTargetRes, effectiveFlat);
+    let autoSplitOrders = [];
+
+    if (
+      updatedStatement.isCheckedOut &&
+      updatedStatement.hasFinalCheckoutInspection &&
+      !updatedStatement.isConsumptionFaturado
+    ) {
+      const prevSplitAmounts = new Map();
+      for (const sOrd of db.minibarOrders) {
+        if (
+          sOrd &&
+          sOrd.isAutoSplitCheckoutOrder &&
+          sOrd.paymentStatus === "pendente" &&
+          doesMinibarOrderMatchReservation(sOrd, billingTargetRes)
+        ) {
+          prevSplitAmounts.set(sOrd.id, Number(sOrd.totalAmount || 0));
+        }
+      }
+      autoSplitOrders = syncReservationAutoSplitOrders(billingTargetRes, effectiveFlat, updatedStatement);
+      for (const sOrd of autoSplitOrders) {
+        const oldAmt = prevSplitAmounts.get(sOrd.id);
+        if (oldAmt !== undefined && Math.abs(oldAmt - Number(sOrd.totalAmount || 0)) > 0.009) {
+          clearStalePendingMinibarOrderPaymentArtifacts(sOrd);
+        }
+      }
+      updatedStatement = buildReservationMinibarStatement(billingTargetRes, effectiveFlat);
+    }
+
+    if (updatedStatement.pendingBalance <= 0.01) {
+      // Marca inspeções pendentes da reserva como resolvidas e limpa régua de cobrança + tag CRM caso zerado
+      for (const insp of db.minibarInspections) {
+        if (
+          insp &&
+          insp.hasDiscrepancy &&
+          !insp.discrepancyResolved &&
+          ((effectiveResCode && insp.reservationCode === effectiveResCode) ||
+            (billingTargetRes.id && String(insp.reservationId) === String(billingTargetRes.id)))
+        ) {
+          insp.discrepancyResolved = true;
+          insp.updatedAt = nowIso;
+        }
+      }
+      for (const sOrd of db.minibarOrders) {
+        if (
+          sOrd &&
+          sOrd.isAutoSplitCheckoutOrder &&
+          sOrd.paymentStatus === "pendente" &&
+          doesMinibarOrderMatchReservation(sOrd, billingTargetRes)
+        ) {
+          clearStalePendingMinibarOrderPaymentArtifacts(sOrd);
+          sOrd.paymentStatus = "cancelado";
+          sOrd.updatedAt = nowIso;
+        }
+      }
+      if (billingTargetRes.minibarReminderState && typeof billingTargetRes.minibarReminderState === "object") {
+        for (const st of Object.values(billingTargetRes.minibarReminderState)) {
+          if (st && typeof st === "object") {
+            st.paused = false;
+            st.formalNoticeSentAt = null;
+          }
+        }
+      }
+      if (Array.isArray(db.guests)) {
+        for (const gSlot of getReservationAllGuests(billingTargetRes)) {
+          const gCrm = findOrCreateCrmGuestForMinibarTarget({
+            guestId: gSlot.guestId,
+            guestName: gSlot.name,
+            guestPhone: gSlot.phone,
+            guestEmail: gSlot.email,
+            guestDocument: gSlot.document || gSlot.cpf,
+            createIfMissing: false
+          });
+          if (gCrm) removeCrmGuestTag(gCrm, MINIBAR_CRM_PENDING_TAG);
+        }
+      }
+    }
+
+    // Regra Q4: Disparo do WhatsApp informando a correção
+    // - Só envia se o hóspede JÁ recebeu alguma mensagem anterior de consumo (priorWaInfo.hadPriorMessage === true)
+    // - Para Repositora: 100% automático e obrigatório quando já houve msg anterior
+    // - Para Admin/Gestor: marcado por padrão, podendo passar sendCorrectionWhatsApp === false em casos específicos
+    const shouldSendCorrectionWa = Boolean(
+      priorWaInfo.hadPriorMessage &&
+        (isRepositoraOnlyCaller ? true : sendCorrectionWhatsApp !== false)
+    );
+
+    let waCorrectionResult = { sent: false, notifiedPhones: [], messagesSent: [] };
+    if (shouldSendCorrectionWa) {
+      waCorrectionResult = await dispatchMinibarConsumptionCorrectionWhatsApp({
+        reservation,
+        billingTargetRes,
+        flatStr: effectiveFlat,
+        launchDateStr,
+        launchDateBr,
+        previousDayItems,
+        newDayItems,
+        previousDayTotal,
+        newDayTotal,
+        updatedStatement,
+        autoSplitOrders,
+        priorWaInfo
+      });
+
+      if (waCorrectionResult.sent && targetInsp) {
+        if (!Array.isArray(targetInsp.notifiedPhones)) targetInsp.notifiedPhones = [];
+        for (const p of waCorrectionResult.notifiedPhones) {
+          if (!targetInsp.notifiedPhones.includes(p)) targetInsp.notifiedPhones.push(p);
+        }
+        if (!Array.isArray(targetInsp.whatsappMessagesSent)) targetInsp.whatsappMessagesSent = [];
+        targetInsp.whatsappMessagesSent.push(...waCorrectionResult.messagesSent);
+        targetInsp.whatsappSofiaAlertSent = true;
+      }
+    }
+
+    // Reconstrução pós-envio para refletir hadPriorConsumptionWhatsapp atualizado
+    updatedStatement = buildReservationMinibarStatement(billingTargetRes, effectiveFlat);
+
+    logAuditEvent({
+      level: "info",
+      category: "financial",
+      action: "MINIBAR_CONSUMPTION_CORRECTED",
+      actor: resolvedActorUser
+        ? { id: resolvedActorUser.id, name: resolvedActorName, role: resolvedActorUser.role || "staff" }
+        : { id: 0, name: resolvedActorName, role: resolvedActorRole || "staff" },
+      details: {
+        flatNumber: effectiveFlat,
+        reservationCode: effectiveResCode,
+        launchDate: launchDateStr,
+        reason: cleanReason,
+        previousDayItems,
+        newDayItems,
+        previousDayTotal,
+        newDayTotal,
+        newPendingBalance: updatedStatement.pendingBalance,
+        hadPriorConsumptionWhatsapp: priorWaInfo.hadPriorMessage,
+        whatsappCorrectionSent: waCorrectionResult.sent,
+        notifiedPhones: waCorrectionResult.notifiedPhones
+      }
+    });
+
+    if (Array.isArray(billingTargetRes.timeline)) {
+      billingTargetRes.timeline.unshift({
+        id: `tl_mb_corr_${Date.now()}`,
+        type: "minibar_correction",
+        title: `✏️ Consumo de Frigobar Ajustado (${launchDateBr})`,
+        description:
+          `Antes: ${formatMinibarAdjustmentItemsInline(previousDayItems)} → ` +
+          `Corrigido: ${formatMinibarAdjustmentItemsInline(newDayItems)} (por ${resolvedActorName})` +
+          (cleanReason ? ` • Motivo: ${cleanReason}` : "") +
+          (waCorrectionResult.sent ? " • Aviso de retificação enviado no WhatsApp." : ""),
+        timestamp: nowIso
+      });
+    }
+
+    saveDatabase("minibar_consumption_corrected");
+
+    return res.json({
+      success: true,
+      flatNumber: effectiveFlat,
+      reservationCode: effectiveResCode,
+      launchDate: launchDateStr,
+      launchDateBr,
+      keptOrderId,
+      hadPriorConsumptionWhatsapp: priorWaInfo.hadPriorMessage,
+      whatsappCorrectionSent: waCorrectionResult.sent,
+      notifiedPhones: waCorrectionResult.notifiedPhones,
+      whatsappMessagesSent: waCorrectionResult.messagesSent,
+      correction: {
+        launchDate: launchDateStr,
+        launchDateBr,
+        previousDayItems,
+        newDayItems,
+        previousDayTotal,
+        newDayTotal,
+        previousPendingBalance: beforeStatement.pendingBalance,
+        newPendingBalance: updatedStatement.pendingBalance
+      },
+      statement: updatedStatement
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+app.post("/api/minibar/inspections/consumption-correction", handleConsumptionCorrection);
+app.post("/api/minibar/consumption-correction", handleConsumptionCorrection);
+app.patch("/api/minibar/consumption-correction", handleConsumptionCorrection);
+
 // Desfazer marcação rápida de NQ / NP do dia atual pela repositora ou supervisão
 app.post("/api/minibar/inspections/undo-skip", (req, res) => {
   try {
@@ -112636,6 +116602,7 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
             checkOutBr: formatMinibarDateBr(lastDepartedRaw.earlyCheckoutDate || lastDepartedRaw.checkoutDate),
             totalLaunchedAmount: lastDepartedStatement ? lastDepartedStatement.totalLaunchedAmount : 0,
             pendingBalance: lastDepartedStatement ? lastDepartedStatement.pendingBalance : 0,
+            hadPriorConsumptionWhatsapp: Boolean(lastDepartedStatement?.hadPriorConsumptionWhatsapp),
             dailyLaunches: lastDepartedStatement ? lastDepartedStatement.dailyLaunches : [],
             consumedCourtesyItems: lastDepartedStatement ? lastDepartedStatement.consumedCourtesyItems : [],
             welcomeKitSummary: lastDepartedStatement
@@ -112871,6 +116838,66 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
       const defaultTemplate = db.minibarDefaultStock?.flatOverrides?.[flatNum] || db.minibarDefaultStock?.globalTemplate || [];
       const reservationGuests = resActive ? getReservationAllGuests(resActive) : [];
 
+      // Sinais operacionais de Prioridade, Canal 10h (WhatsApp/Site) e Limpeza Concluída para a fila da Anserve
+      const todayCleanCardForAns = (db.cleaningRequests || []).find(
+        c =>
+          c &&
+          !c.isDeleted &&
+          c.status !== "deleted" &&
+          !c.isInstructionOnly &&
+          c.requestDate === todayStr &&
+          (String(c.flatNumber) === flatNum || Number(c.flatId) === Number(f.id))
+      );
+      const isFlatCleanToday = checkinTodayRes
+        ? !isFlatStillBeingCleanedOnCheckinDay(db, checkinTodayRes, todayStr)
+        : Boolean(todayCleanCardForAns?.status === "clean");
+      const cleanCompletedAtIso = todayCleanCardForAns?.completedAt || null;
+      const incomingChannel = checkinTodayRes
+        ? normalizeReservationChannel(checkinTodayRes.channel || checkinTodayRes.source || "site")
+        : null;
+      const isDirect10hCheckinToday = Boolean(
+        checkinTodayRes && incomingChannel && !["booking", "airbnb", "b2b"].includes(incomingChannel)
+      );
+      const isPriorityCheckinToday = Boolean(
+        !realInspectionToday &&
+          (checkinTodayRes?.isPriority ||
+            checkinTodayRes?.earlyCheckinAuthorized ||
+            checkinTodayRes?.pendingEarlyCheckin?.status === "paid" ||
+            checkoutTodayRes?.isPriority ||
+            todayCleanCardForAns?.isPriority ||
+            todayCleanCardForAns?.hadPriorityForCheckin)
+      );
+      const priorityReason = isPriorityCheckinToday
+        ? String(
+            checkinTodayRes?.priorityReason ||
+              todayCleanCardForAns?.priorityReason ||
+              (checkinTodayRes?.earlyCheckinAuthorized
+                ? `Early Check-in autorizado${checkinTodayRes.earlyCheckinTime ? ` (${checkinTodayRes.earlyCheckinTime})` : ""}`
+                : "") ||
+              ""
+          ).trim() || null
+        : null;
+      const isCleanAwaitingMinibarForCheckin = Boolean(
+        checkinTodayRes &&
+          !hasGuestPhysicallyCheckedIn(db, checkinTodayRes) &&
+          isFlatCleanToday &&
+          !realInspectionToday &&
+          (isCheckedOutToday || !checkoutTodayRes)
+      );
+
+      if (nextCheckinTodayReservation && checkinTodayRes) {
+        nextCheckinTodayReservation = {
+          ...nextCheckinTodayReservation,
+          channel: incomingChannel,
+          isDirect10h: isDirect10hCheckinToday,
+          isPriority: isPriorityCheckinToday,
+          earlyCheckinAuthorized: Boolean(
+            checkinTodayRes.earlyCheckinAuthorized || checkinTodayRes.pendingEarlyCheckin?.status === "paid"
+          ),
+          priorityReason
+        };
+      }
+
       return {
         flatNumber: flatNum,
         colName: f.colName || `Flat ${flatNum}`,
@@ -112878,6 +116905,14 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         scheduledCheckinTime,
         isCheckedOut: isCheckedOutToday,
         checkoutTime: resolvedCheckoutTime,
+        hasCheckinToday: Boolean(checkinTodayRes),
+        incomingChannel,
+        isDirect10hCheckinToday,
+        isFlatCleanToday,
+        cleanCompletedAt: cleanCompletedAtIso,
+        isCleanAwaitingMinibarForCheckin,
+        isPriorityCheckinToday,
+        priorityReason,
         previousCheckoutInspectedToday,
         nextCheckinTodayReservation,
         lastDepartedReservation,
@@ -112907,6 +116942,7 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         pendingBalance: statement ? statement.pendingBalance : 0,
         totalLaunchedAmount: statement ? statement.totalLaunchedAmount : 0,
         totalPaidAmount: statement ? statement.totalPaidAmount : declaredAmount,
+        hadPriorConsumptionWhatsapp: Boolean(statement?.hadPriorConsumptionWhatsapp),
         splitConfig: statement ? statement.splitConfig : null,
         splitBreakdown: statement ? statement.splitBreakdown : null,
         isRoomTransferOut: Boolean(resActive?.isRoomMoveHistoricalSegment),
@@ -115612,6 +119648,7 @@ app.get("/api/minibar/anserve-reports", (req, res) => {
       return {
         id: ord.id,
         date: ord.paidAt || ord.createdAt,
+        launchDate: String(ord.launchDate || ord.createdAt || "").slice(0, 10),
         flatNumber: ord.flatNumber,
         reservationCode: ord.reservationCode || "",
         guestName: ord.guestName || "Hóspede",

@@ -52,21 +52,148 @@ import {
   Car,
   Phone,
   Lock,
-  Unlock
+  Unlock,
+  Repeat,
+  Calendar,
+  History
 } from "lucide-react";
 
 export type CleanFlatMode = "never" | "priority" | "always";
 export type OrderStatus = "draft" | "active" | "closed";
 export type FlatServiceStatus = "pending" | "in_progress" | "done";
 export type InstructionFormat = "text" | "list";
-export type NotificationEvent = "entry_request" | "start" | "finish" | "delay";
+export type NotificationEvent = "entry_request" | "start" | "finish" | "delay" | "cycle_start";
+export type RecurrenceFrequency =
+  | "weekly"
+  | "biweekly"
+  | "monthly"
+  | "bimonthly"
+  | "quarterly"
+  | "semiannual"
+  | "annual"
+  | "custom";
 
 export const NOTIFICATION_EVENT_LABELS: Record<string, string> = {
   start: "Início",
   finish: "Conclusão",
   entry_request: "Pedido de Entrada",
   delay: "Atraso",
+  cycle_start: "Novo Ciclo",
 };
+
+export interface RecurrencePresetMeta {
+  id: RecurrenceFrequency;
+  label: string;
+  shortLabel: string;
+  days: number | null;
+  months: number;
+}
+
+export const RECURRENCE_PRESETS: RecurrencePresetMeta[] = [
+  { id: "weekly", label: "Semanal (7 dias)", shortLabel: "Semanal", days: 7, months: 0 },
+  { id: "biweekly", label: "Quinzenal (15 dias)", shortLabel: "Quinzenal", days: 15, months: 0 },
+  { id: "monthly", label: "Mensal (todo mês)", shortLabel: "Mensal", days: 30, months: 1 },
+  { id: "bimonthly", label: "Bimestral (2 meses)", shortLabel: "Bimestral", days: 60, months: 2 },
+  { id: "quarterly", label: "Trimestral (3 meses)", shortLabel: "Trimestral", days: 90, months: 3 },
+  { id: "semiannual", label: "Semestral (6 meses)", shortLabel: "Semestral", days: 180, months: 6 },
+  { id: "annual", label: "Anual (12 meses)", shortLabel: "Anual", days: 365, months: 12 },
+  { id: "custom", label: "Personalizado (dias)", shortLabel: "Personalizado", days: null, months: 0 },
+];
+
+export interface ServiceOrderRecurrence {
+  enabled: boolean;
+  frequency: RecurrenceFrequency;
+  intervalDays: number;
+  nextCycleDate: string;
+  alertHour?: number;
+  prioritizeMissedFlats?: boolean;
+  notifyOnCycleStart?: boolean;
+  lastRolloverAt?: string | null;
+  lastRolloverDate?: string | null;
+}
+
+export interface ServiceCycleArchiveFlat {
+  flatId: number;
+  flatNumber: string | number;
+  status: FlatServiceStatus;
+  wasCarryOverPriority?: boolean;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  workerName?: string | null;
+  workerCpf?: string | null;
+  observations?: string | null;
+  photos?: string[];
+  needsCleaning?: boolean | null;
+  returnedAt?: string | null;
+  returnReason?: string | null;
+}
+
+export interface ServiceCycleArchive {
+  cycleId: string;
+  cycleNumber: number;
+  startedAt: string;
+  endedAt: string;
+  triggerSource?: string;
+  triggeredBy?: string;
+  stats: {
+    total: number;
+    done: number;
+    missed: number;
+    percentage: number;
+  };
+  missedFlatNumbers?: string[];
+  flats: ServiceCycleArchiveFlat[];
+}
+
+export function getTodayIsoLocal(): string {
+  const now = new Date();
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(now);
+}
+
+export function computeClientNextCycleDate(
+  frequency: RecurrenceFrequency,
+  intervalDays: number,
+  baseDateStr?: string
+): string {
+  const base = baseDateStr && /^\d{4}-\d{2}-\d{2}$/.test(baseDateStr) ? baseDateStr : getTodayIsoLocal();
+  const [year, month, day] = base.split("-").map(Number);
+  const preset = RECURRENCE_PRESETS.find((p) => p.id === frequency);
+  if (preset && preset.months > 0) {
+    const totalMonths = year * 12 + (month - 1) + preset.months;
+    const targetYear = Math.floor(totalMonths / 12);
+    const targetMonthIdx = ((totalMonths % 12) + 12) % 12;
+    const maxDay = new Date(Date.UTC(targetYear, targetMonthIdx + 1, 0, 12, 0, 0)).getUTCDate();
+    const clampedDay = Math.min(day, maxDay);
+    return `${String(targetYear).padStart(4, "0")}-${String(targetMonthIdx + 1).padStart(2, "0")}-${String(clampedDay).padStart(2, "0")}`;
+  }
+  const days = Math.max(1, Number(preset?.days || intervalDays) || 7);
+  const dt = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+  dt.setUTCDate(dt.getUTCDate() + days);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function formatRecurrenceShort(rec?: ServiceOrderRecurrence | null): string {
+  if (!rec || !rec.enabled) return "";
+  const preset = RECURRENCE_PRESETS.find((p) => p.id === rec.frequency);
+  if (!preset || rec.frequency === "custom") {
+    return `A cada ${rec.intervalDays || 30}d`;
+  }
+  return preset.shortLabel;
+}
+
+export function formatIsoDateBr(dateStr?: string | null): string {
+  if (!dateStr) return "-";
+  const clean = String(dateStr).slice(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+    return clean.split("-").reverse().join("/");
+  }
+  return formatDateTime(dateStr).split(" ")[0];
+}
 
 export type OperationalScenarioId =
   | "vago_limpo"
@@ -200,6 +327,12 @@ export interface ServiceFlat {
   returnedAccessedRoom?: boolean | null;
   returnedNeedsCleaning?: boolean | null;
   returnReason?: string | null;
+  carryOverPriority?: boolean;
+  missedCyclesCount?: number;
+  missedFromCycle?: number | null;
+  lastCompletedAt?: string | null;
+  lastCompletedBy?: string | null;
+  blockedByCarryOverPriority?: boolean;
 }
 
 export interface ServiceCatalogItem {
@@ -208,6 +341,7 @@ export interface ServiceCatalogItem {
   category: string;
   icon: string;
   recommendedIntervalDays?: number | null;
+  suggestedCycleDays?: number | null;
   requiresExternalPortal?: boolean;
   tracksRemovedItem?: boolean;
   description?: string;
@@ -222,6 +356,12 @@ export interface ServiceOrder {
   status: OrderStatus;
   createdAt: string;
   createdBy?: string;
+  currentCycleNumber?: number;
+  cycleStartedAt?: string | null;
+  recurrence?: ServiceOrderRecurrence | null;
+  cycleHistory?: ServiceCycleArchive[];
+  companyManagerName?: string | null;
+  companyManagerPhone?: string | null;
   cleanFlatMode: CleanFlatMode;
   allowedRoomStatuses?: string[];
   allowSimultaneousCleaning?: boolean;
@@ -238,7 +378,7 @@ export interface ServiceOrder {
 
 export interface ProgressWorker {
   id?: string;
-  mainWorker?: { name: string; cpf: string };
+  mainWorker?: { name: string; cpf: string; phone?: string };
   collaborators?: Array<{ name: string; cpf: string }>;
   vehicle?: {
     needsGarage: boolean;
@@ -253,6 +393,12 @@ export interface ServiceOrderProgressResponse {
   title: string;
   token: string;
   status: OrderStatus;
+  currentCycleNumber?: number;
+  cycleStartedAt?: string | null;
+  recurrence?: ServiceOrderRecurrence | null;
+  cycleHistory?: ServiceCycleArchive[];
+  companyManagerName?: string | null;
+  companyManagerPhone?: string | null;
   notificationRecipients?: ServiceNotificationRecipient[];
   allowedRoomStatuses?: string[];
   allowSimultaneousCleaning?: boolean;
@@ -263,6 +409,7 @@ export interface ServiceOrderProgressResponse {
     inProgress: number;
     pending: number;
     percentage: number;
+    priorityPendingCount?: number;
   };
   worker: ProgressWorker | null;
   flats: ServiceFlat[];
@@ -427,7 +574,58 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
   const [formWorkerName, setFormWorkerName] = useState("");
   const [formWorkerCpf, setFormWorkerCpf] = useState("");
   const [formWorkerPhone, setFormWorkerPhone] = useState("");
+  const [formCompanyManagerName, setFormCompanyManagerName] = useState("");
+  const [formCompanyManagerPhone, setFormCompanyManagerPhone] = useState("");
   const [formWorkerCollaborators, setFormWorkerCollaborators] = useState<Array<{ name: string; cpf: string }>>([]);
+
+  // Recorrência no formulário principal (Criar / Editar)
+  const [formRecurrenceEnabled, setFormRecurrenceEnabled] = useState<boolean>(false);
+  const [formRecurrenceFrequency, setFormRecurrenceFrequency] = useState<RecurrenceFrequency>("weekly");
+  const [formRecurrenceIntervalDays, setFormRecurrenceIntervalDays] = useState<number>(7);
+  const [formRecurrenceNextDate, setFormRecurrenceNextDate] = useState<string>(() =>
+    computeClientNextCycleDate("weekly", 7)
+  );
+  const [formRecurrenceAlertHour, setFormRecurrenceAlertHour] = useState<number>(8);
+  const [formRecurrencePrioritizeMissed, setFormRecurrencePrioritizeMissed] = useState<boolean>(true);
+  const [formRecurrenceNotifyWhatsApp, setFormRecurrenceNotifyWhatsApp] = useState<boolean>(true);
+
+  // Modal Rápido de Recorrência para OS já criadas
+  const [quickRecOrder, setQuickRecOrder] = useState<ServiceOrder | null>(null);
+  const [quickRecEnabled, setQuickRecEnabled] = useState<boolean>(true);
+  const [quickRecFrequency, setQuickRecFrequency] = useState<RecurrenceFrequency>("weekly");
+  const [quickRecIntervalDays, setQuickRecIntervalDays] = useState<number>(7);
+  const [quickRecNextDate, setQuickRecNextDate] = useState<string>(() =>
+    computeClientNextCycleDate("weekly", 7)
+  );
+  const [quickRecAlertHour, setQuickRecAlertHour] = useState<number>(8);
+  const [quickRecPrioritizeMissed, setQuickRecPrioritizeMissed] = useState<boolean>(true);
+  const [quickRecNotifyWhatsApp, setQuickRecNotifyWhatsApp] = useState<boolean>(true);
+  const [quickRecManagerName, setQuickRecManagerName] = useState<string>("");
+  const [quickRecManagerPhone, setQuickRecManagerPhone] = useState<string>("");
+  const [quickRecWorkerPhone, setQuickRecWorkerPhone] = useState<string>("");
+
+  // Modal de Confirmação de Virada Manual de Ciclo (Iniciar Novo Ciclo Agora)
+  const [rolloverModalOpen, setRolloverModalOpen] = useState<boolean>(false);
+  const [rolloverSendWhatsApp, setRolloverSendWhatsApp] = useState<boolean>(true);
+  const [rolloverCustomNextDate, setRolloverCustomNextDate] = useState<string>("");
+
+  const openQuickRecurrenceModal = (order: ServiceOrder) => {
+    const rec = order.recurrence;
+    const freq: RecurrenceFrequency = rec?.frequency || "weekly";
+    const presetDays = RECURRENCE_PRESETS.find((p) => p.id === freq)?.days || 7;
+    const interval = rec?.intervalDays || presetDays;
+    setQuickRecOrder(order);
+    setQuickRecEnabled(rec ? Boolean(rec.enabled) : true);
+    setQuickRecFrequency(freq);
+    setQuickRecIntervalDays(interval);
+    setQuickRecNextDate(rec?.nextCycleDate || computeClientNextCycleDate(freq, interval));
+    setQuickRecAlertHour(rec?.alertHour ?? 8);
+    setQuickRecPrioritizeMissed(rec?.prioritizeMissedFlats !== false);
+    setQuickRecNotifyWhatsApp(rec?.notifyOnCycleStart !== false);
+    setQuickRecManagerName(order.companyManagerName || "");
+    setQuickRecManagerPhone(formatSmartPhone(order.companyManagerPhone || ""));
+    setQuickRecWorkerPhone(formatSmartPhone((order as any).workerPhone || ""));
+  };
   const [formCleanFlatMode, setFormCleanFlatMode] = useState<CleanFlatMode>("always");
   const [formAllowedStatuses, setFormAllowedStatuses] = useState<OperationalScenarioId[]>(DEFAULT_ALLOWED_ROOM_STATUSES);
   const [formAllowSimultaneousCleaning, setFormAllowSimultaneousCleaning] = useState<boolean>(false);
@@ -502,7 +700,7 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
       name: "Miller",
       phone: "22998505276",
       role: "custom",
-      events: ["start", "finish"],
+      events: ["start", "finish", "cycle_start"],
     },
   ];
   const [formRecipients, setFormRecipients] = useState<ServiceNotificationRecipient[]>(DEFAULT_NOTIFICATION_RECIPIENTS);
@@ -551,7 +749,16 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
     setFormWorkerName("");
     setFormWorkerCpf("");
     setFormWorkerPhone("");
+    setFormCompanyManagerName("");
+    setFormCompanyManagerPhone("");
     setFormWorkerCollaborators([]);
+    setFormRecurrenceEnabled(false);
+    setFormRecurrenceFrequency("weekly");
+    setFormRecurrenceIntervalDays(7);
+    setFormRecurrenceNextDate(computeClientNextCycleDate("weekly", 7));
+    setFormRecurrenceAlertHour(8);
+    setFormRecurrencePrioritizeMissed(true);
+    setFormRecurrenceNotifyWhatsApp(true);
     setFormCleanFlatMode("always");
     setFormAllowedStatuses(["vago_limpo", "vago_sujo"]);
     setFormAllowSimultaneousCleaning(false);
@@ -578,6 +785,18 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
     setFormWorkerName((order as any).workerName || "");
     setFormWorkerCpf(formatCpfInput((order as any).workerCpf || ""));
     setFormWorkerPhone(formatSmartPhone((order as any).workerPhone || ""));
+    setFormCompanyManagerName(order.companyManagerName || "");
+    setFormCompanyManagerPhone(formatSmartPhone(order.companyManagerPhone || ""));
+    const rec = order.recurrence;
+    const freq: RecurrenceFrequency = rec?.frequency || "weekly";
+    const interval = rec?.intervalDays || RECURRENCE_PRESETS.find((p) => p.id === freq)?.days || 7;
+    setFormRecurrenceEnabled(Boolean(rec?.enabled));
+    setFormRecurrenceFrequency(freq);
+    setFormRecurrenceIntervalDays(interval);
+    setFormRecurrenceNextDate(rec?.nextCycleDate || computeClientNextCycleDate(freq, interval));
+    setFormRecurrenceAlertHour(rec?.alertHour ?? 8);
+    setFormRecurrencePrioritizeMissed(rec?.prioritizeMissedFlats !== false);
+    setFormRecurrenceNotifyWhatsApp(rec?.notifyOnCycleStart !== false);
     const rawCollabs = Array.isArray((order as any).workerCollaborators) ? (order as any).workerCollaborators : [];
     setFormWorkerCollaborators(
       rawCollabs.map((c: any) => ({
@@ -768,6 +987,23 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
 
       const selectedCatalogItem = serviceCatalog.find((c) => c.id === formServiceTypeId);
 
+      const trimmedManagerName = formCompanyManagerName.trim();
+      const cleanedManagerPhone = formCompanyManagerPhone ? formCompanyManagerPhone.replace(/\D/g, "") : "";
+      const recurrencePayload: ServiceOrderRecurrence | null =
+        formRecurrenceEnabled || editingOrderId
+          ? {
+              enabled: Boolean(formRecurrenceEnabled),
+              frequency: formRecurrenceFrequency,
+              intervalDays: Number(formRecurrenceIntervalDays) || 7,
+              nextCycleDate:
+                formRecurrenceNextDate ||
+                computeClientNextCycleDate(formRecurrenceFrequency, Number(formRecurrenceIntervalDays) || 7),
+              alertHour: Number(formRecurrenceAlertHour) || 8,
+              prioritizeMissedFlats: Boolean(formRecurrencePrioritizeMissed),
+              notifyOnCycleStart: Boolean(formRecurrenceNotifyWhatsApp),
+            }
+          : null;
+
       const bodyPayload = {
         title: formTitle.trim(),
         serviceTypeId: formServiceTypeId || undefined,
@@ -787,6 +1023,9 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
         workerCpf: cleanedWorkerCpf,
         workerPhone: cleanedWorkerPhone,
         workerCollaborators: cleanedCollabs,
+        companyManagerName: trimmedManagerName,
+        companyManagerPhone: cleanedManagerPhone,
+        ...(recurrencePayload ? { recurrence: recurrencePayload } : {}),
         flats: flatsPayload,
       };
 
@@ -1026,6 +1265,109 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
     },
   });
 
+  // Mutation: Configurar Recorrência Rápida em Ordem já criada
+  const saveQuickRecurrenceMutation = useMutation({
+    mutationFn: async () => {
+      if (!quickRecOrder) throw new Error("Ordem não selecionada.");
+      const payload = {
+        companyManagerName: quickRecManagerName.trim(),
+        companyManagerPhone: quickRecManagerPhone.replace(/\D/g, ""),
+        ...(quickRecWorkerPhone.trim()
+          ? { workerPhone: quickRecWorkerPhone.replace(/\D/g, "") }
+          : {}),
+        recurrence: {
+          enabled: Boolean(quickRecEnabled),
+          frequency: quickRecFrequency,
+          intervalDays: Number(quickRecIntervalDays) || 7,
+          nextCycleDate:
+            quickRecNextDate ||
+            computeClientNextCycleDate(quickRecFrequency, Number(quickRecIntervalDays) || 7),
+          alertHour: Number(quickRecAlertHour) || 8,
+          prioritizeMissedFlats: Boolean(quickRecPrioritizeMissed),
+          notifyOnCycleStart: Boolean(quickRecNotifyWhatsApp),
+        },
+      };
+      const res = await fetch(`/api/service-orders/${quickRecOrder.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "Falha ao salvar recorrência.");
+      }
+      return res.json();
+    },
+    onSuccess: (saved) => {
+      queryClient.invalidateQueries({ queryKey: ["service-orders"] });
+      queryClient.invalidateQueries({ queryKey: ["service-order-progress", saved.id] });
+      setQuickRecOrder(null);
+      toast({
+        title: saved.recurrence?.enabled
+          ? "🔄 Serviço recorrente ativado!"
+          : "Recorrência desativada",
+        description: saved.recurrence?.enabled
+          ? `Próxima reabertura programada para ${formatIsoDateBr(saved.recurrence.nextCycleDate)} às ${String(saved.recurrence.alertHour ?? 8).padStart(2, "0")}:00.`
+          : "Esta ordem não abrirá novos ciclos automaticamente.",
+      });
+    },
+    onError: (err: any) => {
+      toast({
+        title: "Erro ao salvar recorrência",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  // Mutation: Iniciar Novo Ciclo Agora (arquiva ciclo atual + prioriza pendentes + reabre flats)
+  const rolloverCycleMutation = useMutation({
+    mutationFn: async ({
+      orderId,
+      sendWhatsAppAlert,
+      nextCycleDate,
+    }: {
+      orderId: string;
+      sendWhatsAppAlert: boolean;
+      nextCycleDate?: string;
+    }) => {
+      const res = await fetch(`/api/service-orders/${orderId}/rollover-cycle`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          sendWhatsAppAlert,
+          ...(nextCycleDate ? { nextCycleDate } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "Falha ao iniciar novo ciclo.");
+      }
+      return res.json();
+    },
+    onSuccess: (data, vars) => {
+      setRolloverModalOpen(false);
+      queryClient.invalidateQueries({ queryKey: ["service-orders"] });
+      queryClient.invalidateQueries({ queryKey: ["service-order-progress", vars.orderId] });
+      queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] });
+      const waCount = Array.isArray(data.notifiedPhones) ? data.notifiedPhones.length : 0;
+      const prioCount = Number(data.priorityFlatsCount) || 0;
+      toast({
+        title: `🔄 Ciclo #${data.currentCycleNumber} iniciado com sucesso!`,
+        description: `Ciclo anterior salvo no histórico.${prioCount > 0 ? ` ${prioCount} flat(s) pendente(s) entraram como PRIORIDADE.` : ""}${waCount > 0 ? ` Alerta WhatsApp enviado (${waCount}).` : ""}`,
+      });
+    },
+    onError: (err: any) => {
+      toast({
+        title: "Erro ao iniciar novo ciclo",
+        description: err.message,
+        variant: "destructive",
+      });
+    },
+  });
+
   // Copy portal link helper
   const copyPortalLink = (token: string) => {
     const origin = typeof window !== "undefined" ? window.location.origin : "";
@@ -1086,6 +1428,9 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
   const trackingFlats = useMemo(() => {
     if (!progressData?.flats) return [];
     if (trackingStatusFilter === "all") return progressData.flats;
+    if (trackingStatusFilter === "priority") {
+      return progressData.flats.filter((f) => f.status !== "done" && Boolean(f.carryOverPriority));
+    }
     return progressData.flats.filter((f) => f.status === trackingStatusFilter);
   }, [progressData, trackingStatusFilter]);
 
@@ -1235,6 +1580,11 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                     const doneFlats = (order.flats || []).filter((f) => f.status === "done").length;
                     const inProgressFlats = (order.flats || []).filter((f) => f.status === "in_progress").length;
                     const pendingFlats = (order.flats || []).filter((f) => f.status === "pending").length;
+                    const priorityFlatsCount = (order.flats || []).filter(
+                      (f) => f.status !== "done" && Boolean(f.carryOverPriority)
+                    ).length;
+                    const historyCount = Array.isArray(order.cycleHistory) ? order.cycleHistory.length : 0;
+                    const currentCycle = order.currentCycleNumber || 1;
                     const percent = totalFlats > 0 ? Math.round((doneFlats / totalFlats) * 100) : 0;
                     const origin = typeof window !== "undefined" ? window.location.origin : "";
                     const portalUrl = `${origin}/servico/${order.token}`;
@@ -1276,6 +1626,11 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                                     {order.serviceTypeName || serviceCatalog.find((c) => c.id === order.serviceTypeId)?.name}
                                   </Badge>
                                 )}
+                                {order.recurrence?.enabled && (
+                                  <Badge className="text-[10px] font-bold px-2 py-0.5 bg-violet-600/15 text-violet-700 dark:text-violet-300 border border-violet-400/40">
+                                    🔄 {formatRecurrenceShort(order.recurrence)} • Ciclo #{currentCycle}
+                                  </Badge>
+                                )}
                               </div>
                               <CardTitle className="text-base font-bold text-foreground leading-snug line-clamp-2 pt-1">
                                 {order.title}
@@ -1285,6 +1640,35 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                               {formatDateTime(order.createdAt).split(" ")[0]}
                             </span>
                           </div>
+
+                          {/* Faixa de Recorrência / Prioridades / Histórico no Card */}
+                          {(order.recurrence?.enabled || priorityFlatsCount > 0 || historyCount > 0) && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {order.recurrence?.enabled && order.recurrence.nextCycleDate && (
+                                <Badge variant="outline" className="text-[10px] font-semibold py-0.5 px-2 border-violet-300 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 text-violet-800 dark:text-violet-200">
+                                  📅 Próx. ciclo: {formatIsoDateBr(order.recurrence.nextCycleDate)}
+                                </Badge>
+                              )}
+                              {priorityFlatsCount > 0 && (
+                                <Badge className="text-[10px] font-bold py-0.5 px-2 bg-rose-600 text-white">
+                                  🚨 {priorityFlatsCount} prioridade{priorityFlatsCount !== 1 ? "s" : ""} do ciclo anterior
+                                </Badge>
+                              )}
+                              {historyCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTrackingOrderId(order.id);
+                                    setActiveTab("tracking");
+                                  }}
+                                  className="inline-flex items-center gap-1 text-[10px] font-semibold py-0.5 px-2 rounded-md border border-sky-300 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30 text-sky-800 dark:text-sky-200 hover:bg-sky-100 dark:hover:bg-sky-900/40 transition-colors"
+                                >
+                                  <History className="w-3 h-3 shrink-0" />
+                                  <span>{historyCount} ciclo{historyCount !== 1 ? "s" : ""} no histórico</span>
+                                </button>
+                              )}
+                            </div>
+                          )}
 
                           {/* Chips de Regras */}
                           <div className="flex flex-wrap gap-1.5 pt-1">
@@ -1379,7 +1763,7 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                         </CardContent>
 
                         {/* Botões de Ação do Card */}
-                        <CardFooter className="pt-2 pb-3 px-4 bg-muted/20 border-t flex items-center justify-between gap-2">
+                        <CardFooter className="pt-2 pb-3 px-4 bg-muted/20 border-t flex items-center justify-between gap-1.5 flex-wrap">
                           <Button
                             variant="default"
                             size="sm"
@@ -1387,11 +1771,36 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                               setSelectedTrackingOrderId(order.id);
                               setActiveTab("tracking");
                             }}
-                            className="flex-1 h-8 text-xs font-semibold gap-1.5"
+                            className="flex-1 min-w-[115px] h-8 text-xs font-semibold gap-1.5"
                           >
                             <Eye className="w-3.5 h-3.5" />
                             <span>Ver Progresso</span>
                           </Button>
+
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={() => openQuickRecurrenceModal(order)}
+                                className={`h-8 px-2.5 text-xs gap-1 font-semibold ${
+                                  order.recurrence?.enabled
+                                    ? "border-violet-400 text-violet-700 dark:text-violet-300 bg-violet-500/10 hover:bg-violet-500/20"
+                                    : ""
+                                }`}
+                              >
+                                <Repeat className="w-3.5 h-3.5" />
+                                <span className="hidden sm:inline">
+                                  {order.recurrence?.enabled ? "Recorrente" : "Recorrência"}
+                                </span>
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent>
+                              {order.recurrence?.enabled
+                                ? `Editar recorrência (${formatRecurrenceShort(order.recurrence)} • Próx: ${formatIsoDateBr(order.recurrence.nextCycleDate)})`
+                                : "Tornar esta Ordem de Serviço recorrente (semanal, trimestral, etc.)"}
+                            </TooltipContent>
+                          </Tooltip>
 
                           <Button
                             variant="outline"
@@ -1601,6 +2010,156 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                     </p>
                   </div>
 
+                  {/* 1B. Serviço Recorrente (Reabertura Automática na Mesma OS + Prioridade + WhatsApp) */}
+                  <div className="p-4 rounded-xl border border-violet-300/70 dark:border-violet-800/70 bg-violet-500/5 space-y-4">
+                    <div className="flex items-start sm:items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <Label
+                          htmlFor="toggle-recurrence-form"
+                          className="text-sm font-bold flex items-center gap-1.5 text-foreground cursor-pointer"
+                        >
+                          <Repeat className="w-4 h-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                          <span>Serviço Recorrente (Reabertura Automática de Ciclos)</span>
+                        </Label>
+                        <p className="text-xs text-muted-foreground leading-relaxed">
+                          Ex.: Limpeza de filtro de A/C toda semana ou Dedetização trimestral. Reabre os flats na mesma OS, salva o histórico do ciclo anterior, prioriza quem faltou e avisa o prestador/gestor no WhatsApp.
+                        </p>
+                      </div>
+                      <Switch
+                        id="toggle-recurrence-form"
+                        checked={formRecurrenceEnabled}
+                        onCheckedChange={(checked) => {
+                          setFormRecurrenceEnabled(checked);
+                          if (checked && !formRecurrenceNextDate) {
+                            setFormRecurrenceNextDate(
+                              computeClientNextCycleDate(formRecurrenceFrequency, formRecurrenceIntervalDays)
+                            );
+                          }
+                        }}
+                      />
+                    </div>
+
+                    {formRecurrenceEnabled && (
+                      <div className="space-y-4 pt-3 border-t border-violet-200/70 dark:border-violet-800/60">
+                        <div className="space-y-2">
+                          <Label className="text-xs font-bold block">Periodicidade do Serviço *</Label>
+                          <div className="flex flex-wrap gap-1.5">
+                            {RECURRENCE_PRESETS.map((preset) => {
+                              const isSelected = formRecurrenceFrequency === preset.id;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setFormRecurrenceFrequency(preset.id);
+                                    const nextDays = preset.days || formRecurrenceIntervalDays || 30;
+                                    if (preset.days) setFormRecurrenceIntervalDays(preset.days);
+                                    setFormRecurrenceNextDate(
+                                      computeClientNextCycleDate(preset.id, nextDays)
+                                    );
+                                  }}
+                                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+                                    isSelected
+                                      ? "bg-violet-600 text-white border-violet-600 shadow-xs"
+                                      : "bg-background hover:bg-muted border-border text-foreground"
+                                  }`}
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          {formRecurrenceFrequency === "custom" && (
+                            <div className="space-y-1">
+                              <Label className="text-xs font-semibold">Repetir a cada quantos dias? *</Label>
+                              <Input
+                                type="number"
+                                min={1}
+                                max={730}
+                                value={formRecurrenceIntervalDays}
+                                onChange={(e) => {
+                                  const val = Math.min(730, Math.max(1, parseInt(e.target.value, 10) || 7));
+                                  setFormRecurrenceIntervalDays(val);
+                                  setFormRecurrenceNextDate(computeClientNextCycleDate("custom", val));
+                                }}
+                                className="h-9 text-xs font-bold bg-background"
+                              />
+                            </div>
+                          )}
+
+                          <div className="space-y-1">
+                            <Label className="text-xs font-semibold flex items-center gap-1">
+                              <Calendar className="w-3.5 h-3.5 text-violet-600" />
+                              <span>Data do Próximo Ciclo *</span>
+                            </Label>
+                            <Input
+                              type="date"
+                              value={formRecurrenceNextDate}
+                              onChange={(e) => setFormRecurrenceNextDate(e.target.value)}
+                              className="h-9 text-xs font-bold bg-background"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <Label className="text-xs font-semibold">Horário de Reabertura & Alerta</Label>
+                            <Select
+                              value={String(formRecurrenceAlertHour)}
+                              onValueChange={(v) => setFormRecurrenceAlertHour(Number(v))}
+                            >
+                              <SelectTrigger className="h-9 text-xs font-semibold bg-background">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="7">07:00 (Manhã)</SelectItem>
+                                <SelectItem value="8">08:00 (Padrão)</SelectItem>
+                                <SelectItem value="9">09:00 (Comercial)</SelectItem>
+                                <SelectItem value="10">10:00</SelectItem>
+                                <SelectItem value="12">12:00</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <label className="flex items-start gap-2.5 p-3 rounded-xl border bg-background cursor-pointer">
+                            <Checkbox
+                              checked={formRecurrencePrioritizeMissed}
+                              onCheckedChange={(v) => setFormRecurrencePrioritizeMissed(Boolean(v))}
+                              className="mt-0.5"
+                            />
+                            <div className="space-y-0.5 text-xs">
+                              <span className="font-bold text-foreground block">
+                                🚨 Prioridade obrigatória para flats não feitos no ciclo anterior
+                              </span>
+                              <span className="text-[11px] text-muted-foreground block leading-snug">
+                                Se algum flat ficar sem execução no período, ele entra no topo do próximo ciclo e bloqueia o início de outros enquanto estiver vago/liberado.
+                              </span>
+                            </div>
+                          </label>
+
+                          <label className="flex items-start gap-2.5 p-3 rounded-xl border bg-background cursor-pointer">
+                            <Checkbox
+                              checked={formRecurrenceNotifyWhatsApp}
+                              onCheckedChange={(v) => setFormRecurrenceNotifyWhatsApp(Boolean(v))}
+                              className="mt-0.5"
+                            />
+                            <div className="space-y-0.5 text-xs">
+                              <span className="font-bold text-foreground block">
+                                📲 Alertar no WhatsApp no dia de executar novamente
+                              </span>
+                              <span className="text-[11px] text-muted-foreground block leading-snug">
+                                Envia aviso automático no WhatsApp para o Prestador cadastrado e para o Gestor da Empresa com o link e a lista de prioridades.
+                              </span>
+                            </div>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   {/* Prestador / Responsável (Opcional - Pré-atribuição) */}
                   <div className="p-4 rounded-xl bg-muted/30 border space-y-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -1676,6 +2235,47 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                           onChange={(e) => setFormWorkerPhone(formatSmartPhone(e.target.value))}
                           className="h-9 text-xs"
                         />
+                      </div>
+                    </div>
+
+                    {/* Gestor da Empresa Prestadora (Opcional - Avisos de Novo Ciclo Recorrente) */}
+                    <div className="pt-2.5 border-t space-y-2">
+                      <div className="space-y-0.5">
+                        <Label className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                          <Phone className="w-3.5 h-3.5 text-violet-600" />
+                          <span>Gestor / Empresa Prestadora (Opcional — Alerta de Ciclo Recorrente)</span>
+                        </Label>
+                        <p className="text-[11px] text-muted-foreground">
+                          Caso a empresa terceirizada tenha um gestor/supervisor além do técnico de campo, cadastre abaixo para ele também receber alerta no WhatsApp quando chegar o dia de executar o serviço novamente.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <Label htmlFor="company-manager-name" className="text-xs font-semibold">
+                            Nome do Gestor / Empresa
+                          </Label>
+                          <Input
+                            id="company-manager-name"
+                            placeholder="Ex: Roberto — ClimaFrio / Dedetizadora"
+                            value={formCompanyManagerName}
+                            onChange={(e) => setFormCompanyManagerName(e.target.value)}
+                            className="h-9 text-xs"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor="company-manager-phone" className="text-xs font-semibold">
+                            WhatsApp do Gestor / Empresa
+                          </Label>
+                          <Input
+                            id="company-manager-phone"
+                            type="tel"
+                            inputMode="tel"
+                            placeholder="Ex: (22) 99999-0000"
+                            value={formCompanyManagerPhone}
+                            onChange={(e) => setFormCompanyManagerPhone(formatSmartPhone(e.target.value))}
+                            className="h-9 text-xs"
+                          />
+                        </div>
                       </div>
                     </div>
 
@@ -2341,7 +2941,7 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                               <span className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider block">
                                 Notificações que este destinatário recebe:
                               </span>
-                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-0.5">
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 pt-0.5">
                                 <label
                                   className={`flex items-center gap-2 p-2 rounded-lg border text-xs cursor-pointer select-none transition-colors ${
                                     rec.events.includes("entry_request")
@@ -2396,6 +2996,20 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                                     onCheckedChange={() => handleToggleRecipientEvent(rec.id, "delay")}
                                   />
                                   <span>⏱️ Atraso / Previsão</span>
+                                </label>
+
+                                <label
+                                  className={`flex items-center gap-2 p-2 rounded-lg border text-xs cursor-pointer select-none transition-colors ${
+                                    rec.events.includes("cycle_start")
+                                      ? "bg-violet-500/10 border-violet-500/40 font-semibold text-foreground"
+                                      : "bg-muted/30 border-transparent text-muted-foreground hover:bg-muted/50"
+                                  }`}
+                                >
+                                  <Checkbox
+                                    checked={rec.events.includes("cycle_start")}
+                                    onCheckedChange={() => handleToggleRecipientEvent(rec.id, "cycle_start")}
+                                  />
+                                  <span>🔄 Novo Ciclo</span>
                                 </label>
                               </div>
                             </div>
@@ -2824,6 +3438,75 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                       </div>
                   )}
 
+                  {/* Painel de Recorrência, Ciclo Atual e Virada de Ciclo */}
+                  <div className="p-3.5 sm:p-4 rounded-2xl border border-violet-300/70 dark:border-violet-800/70 bg-violet-500/5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge className="bg-violet-600 text-white text-[11px] font-bold gap-1">
+                          <Repeat className="w-3 h-3" />
+                          <span>Ciclo Atual #{progressData.currentCycleNumber || 1}</span>
+                        </Badge>
+                        {progressData.recurrence?.enabled ? (
+                          <Badge variant="outline" className="text-[11px] font-semibold border-violet-400 text-violet-800 dark:text-violet-200 bg-background">
+                            🔄 Recorrente: {formatRecurrenceShort(progressData.recurrence)} • Próxima reabertura:{" "}
+                            {formatIsoDateBr(progressData.recurrence.nextCycleDate)} às{" "}
+                            {String(progressData.recurrence.alertHour ?? 8).padStart(2, "0")}:00
+                          </Badge>
+                        ) : (
+                          <Badge variant="outline" className="text-[11px] text-muted-foreground bg-background">
+                            Ordem avulsa (sem recorrência automática)
+                          </Badge>
+                        )}
+                        {(progressData.stats.priorityPendingCount || 0) > 0 && (
+                          <Badge className="bg-rose-600 text-white text-[11px] font-bold">
+                            🚨 {progressData.stats.priorityPendingCount} flat(s) com Prioridade do Ciclo Anterior
+                          </Badge>
+                        )}
+                      </div>
+
+                      <p className="text-xs text-muted-foreground leading-snug">
+                        {progressData.recurrence?.enabled
+                          ? `Quando chegar a data programada, os apartamentos serão reabertos nesta mesma OS, o ciclo atual será salvo no histórico abaixo, quem faltou virará prioridade e o WhatsApp do prestador${progressData.companyManagerPhone ? ` e do gestor (${progressData.companyManagerName || progressData.companyManagerPhone})` : ""} será avisado.`
+                          : "Você pode tornar esta Ordem de Serviço recorrente (ex.: toda semana ou trimestral) ou iniciar manualmente um novo ciclo preservando o histórico anterior."}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          const foundOrd = orders.find((o) => o.id === progressData.orderId);
+                          if (foundOrd) {
+                            openQuickRecurrenceModal(foundOrd);
+                          }
+                        }}
+                        className="h-8 text-xs font-semibold gap-1.5 border-violet-300 dark:border-violet-700 bg-background"
+                      >
+                        <Repeat className="w-3.5 h-3.5 text-violet-600" />
+                        <span>{progressData.recurrence?.enabled ? "Editar Recorrência" : "Tornar Recorrente"}</span>
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          const rec = progressData.recurrence;
+                          const freq = rec?.frequency || "weekly";
+                          const days = rec?.intervalDays || 7;
+                          setRolloverCustomNextDate(computeClientNextCycleDate(freq, days));
+                          setRolloverSendWhatsApp(rec?.notifyOnCycleStart !== false);
+                          setRolloverModalOpen(true);
+                        }}
+                        className="h-8 text-xs font-bold gap-1.5 bg-violet-600 hover:bg-violet-700 text-white"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Iniciar Novo Ciclo Agora</span>
+                      </Button>
+                    </div>
+                  </div>
+
                   {/* Filtro por Status da Tabela */}
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 min-w-0">
                     <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-1 sm:gap-1.5 bg-muted p-1 rounded-xl w-full sm:w-auto">
@@ -2835,6 +3518,20 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                       >
                         <span className="truncate">Todos ({progressData.flats.length})</span>
                       </Button>
+                      {(progressData.stats.priorityPendingCount || 0) > 0 && (
+                        <Button
+                          variant={trackingStatusFilter === "priority" ? "default" : "ghost"}
+                          size="sm"
+                          onClick={() => setTrackingStatusFilter("priority")}
+                          className={`h-8 text-[11px] sm:text-xs font-bold px-2 sm:px-3 rounded-lg min-w-0 ${
+                            trackingStatusFilter === "priority"
+                              ? "bg-rose-600 hover:bg-rose-700 text-white"
+                              : "text-rose-700 dark:text-rose-300"
+                          }`}
+                        >
+                          <span className="truncate">🚨 Prioridades ({progressData.stats.priorityPendingCount})</span>
+                        </Button>
+                      )}
                       <Button
                         variant={trackingStatusFilter === "pending" ? "default" : "ghost"}
                         size="sm"
@@ -2881,12 +3578,21 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                           <div
                             key={flat.flatId}
                             onClick={() => setDetailModalFlat(flat)}
-                            className="p-3.5 rounded-2xl border bg-card shadow-2xs space-y-2.5 active:scale-[0.99] transition-all cursor-pointer min-w-0"
+                            className={`p-3.5 rounded-2xl border bg-card shadow-2xs space-y-2.5 active:scale-[0.99] transition-all cursor-pointer min-w-0 ${
+                              flat.carryOverPriority && flat.status !== "done"
+                                ? "border-rose-400 bg-rose-500/5 ring-1 ring-rose-400/30"
+                                : ""
+                            }`}
                           >
                             {/* Linha 1: Flat + Status do Serviço */}
                             <div className="flex items-start justify-between gap-2 min-w-0">
                               <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                                 <span className="font-black text-sm text-foreground">Flat {flat.flatNumber}</span>
+                                {flat.carryOverPriority && flat.status !== "done" && (
+                                  <Badge className="bg-rose-600 text-white text-[9.5px] px-1.5 py-0 font-bold">
+                                    🚨 PRIORIDADE{flat.missedFromCycle ? ` (Ciclo #${flat.missedFromCycle})` : ""}
+                                  </Badge>
+                                )}
                                 {flat.operationalScenarioIcon && flat.operationalScenarioLabel && (
                                   <Badge
                                     variant="outline"
@@ -3113,12 +3819,21 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                               <TableRow
                                 key={flat.flatId}
                                 onClick={() => setDetailModalFlat(flat)}
-                                className="cursor-pointer hover:bg-muted/50 transition-colors"
+                                className={`cursor-pointer hover:bg-muted/50 transition-colors ${
+                                  flat.carryOverPriority && flat.status !== "done"
+                                    ? "bg-rose-500/5 hover:bg-rose-500/10"
+                                    : ""
+                                }`}
                               >
                                 {/* Flat */}
                                 <TableCell className="font-bold text-sm text-foreground min-w-[220px] align-top py-3">
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     <span className="whitespace-nowrap">Flat {flat.flatNumber}</span>
+                                    {flat.carryOverPriority && flat.status !== "done" && (
+                                      <Badge className="text-[9.5px] px-1.5 py-0.5 rounded-md bg-rose-600 text-white font-bold whitespace-nowrap shrink-0">
+                                        🚨 PRIORIDADE{flat.missedFromCycle ? ` (Faltou Ciclo #${flat.missedFromCycle})` : ""}
+                                      </Badge>
+                                    )}
                                     {flat.operationalScenarioIcon && flat.operationalScenarioLabel && (
                                       <Badge
                                         variant="outline"
@@ -3416,10 +4131,450 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                       </TableBody>
                     </Table>
                   </div>
+
+                  {/* ── HISTÓRICO DE CICLOS ANTERIORES DESTA ORDEM DE SERVIÇO ── */}
+                  <section
+                    aria-labelledby="cycle-history-heading"
+                    className="rounded-2xl border bg-card p-4 sm:p-5 space-y-3 shadow-xs"
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="space-y-0.5">
+                        <h3 id="cycle-history-heading" className="text-sm sm:text-base font-bold flex items-center gap-2 text-foreground">
+                          <History className="w-4 h-4 text-violet-600 shrink-0" />
+                          <span>
+                            Histórico de Ciclos Anteriores ({progressData.cycleHistory?.length || 0})
+                          </span>
+                        </h3>
+                        <p className="text-xs text-muted-foreground">
+                          Cada vez que a Ordem de Serviço reabre para um novo período, o ciclo anterior fica salvo abaixo com fotos, prestadores e indicação de quais flats faltaram.
+                        </p>
+                      </div>
+                    </div>
+
+                    {!progressData.cycleHistory || progressData.cycleHistory.length === 0 ? (
+                      <div className="p-5 rounded-xl border border-dashed text-center text-xs text-muted-foreground">
+                        Esta ordem está no <strong>Ciclo #{progressData.currentCycleNumber || 1}</strong>. Assim que o próximo ciclo iniciar (automaticamente na data agendada ou clicando em "Iniciar Novo Ciclo Agora"), o histórico completo aparecerá aqui.
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {progressData.cycleHistory.map((cyc) => {
+                          const totalPhotosInCycle = (cyc.flats || []).reduce(
+                            (sum, f) => sum + (Array.isArray(f.photos) ? f.photos.length : 0),
+                            0
+                          );
+                          return (
+                            <details
+                              key={cyc.cycleId || `cyc_${cyc.cycleNumber}`}
+                              className="group rounded-xl border bg-muted/20 open:bg-background open:shadow-2xs transition-colors overflow-hidden"
+                            >
+                              <summary className="list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none p-3.5 flex flex-wrap items-center justify-between gap-2 hover:bg-muted/40 transition-colors">
+                                <span className="flex items-center gap-2 min-w-0 flex-wrap">
+                                  <ChevronRight className="w-4 h-4 text-muted-foreground shrink-0 transition-transform duration-200 group-open:rotate-90" />
+                                  <span className="font-bold text-xs sm:text-sm text-foreground">
+                                    Ciclo #{cyc.cycleNumber}
+                                  </span>
+                                  <span className="text-xs text-muted-foreground">
+                                    ({formatDateTime(cyc.startedAt).split(" ")[0]} → {formatDateTime(cyc.endedAt)})
+                                  </span>
+                                  <Badge
+                                    variant="outline"
+                                    className={`text-[10px] font-bold ${
+                                      cyc.stats.missed === 0
+                                        ? "border-emerald-300 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                        : "border-amber-300 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                                    }`}
+                                  >
+                                    ✓ {cyc.stats.done}/{cyc.stats.total} feitos ({cyc.stats.percentage}%)
+                                  </Badge>
+                                  {cyc.stats.missed > 0 && (
+                                    <Badge className="bg-rose-600/15 text-rose-700 dark:text-rose-300 border border-rose-300 text-[10px] font-bold">
+                                      ⚠️ Faltaram {cyc.stats.missed}: Flat {(cyc.missedFlatNumbers || []).join(", ")}
+                                    </Badge>
+                                  )}
+                                  {totalPhotosInCycle > 0 && (
+                                    <Badge variant="outline" className="text-[10px] bg-primary/5 text-primary border-primary/25">
+                                      📷 {totalPhotosInCycle} foto(s)
+                                    </Badge>
+                                  )}
+                                </span>
+                                <span className="text-[11px] text-muted-foreground">
+                                  {cyc.triggerSource === "manual_admin" ? "Virada manual" : "Reabertura automática"}
+                                </span>
+                              </summary>
+
+                              <div className="p-3.5 pt-0 border-t bg-background">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-3">
+                                  {(cyc.flats || []).map((cf) => {
+                                    const cfDone = cf.status === "done";
+                                    const cfPhotos = Array.isArray(cf.photos) ? cf.photos : [];
+                                    return (
+                                      <div
+                                        key={`${cyc.cycleNumber}_${cf.flatId}`}
+                                        className={`p-3 rounded-xl border text-xs space-y-1.5 ${
+                                          cfDone
+                                            ? "border-emerald-200 dark:border-emerald-900/60 bg-emerald-500/5"
+                                            : "border-rose-300 dark:border-rose-900/70 bg-rose-500/5"
+                                        }`}
+                                      >
+                                        <div className="flex items-center justify-between gap-2">
+                                          <span className="font-bold text-foreground flex items-center gap-1.5">
+                                            <span>Flat {cf.flatNumber}</span>
+                                            {cf.wasCarryOverPriority && (
+                                              <span className="text-[9.5px] px-1.5 py-0 rounded bg-amber-500/15 text-amber-800 dark:text-amber-300 font-semibold">
+                                                Era prioridade
+                                              </span>
+                                            )}
+                                          </span>
+                                          {cfDone ? (
+                                            <Badge className="bg-emerald-600 text-white text-[10px] py-0 px-1.5">
+                                              ✓ Concluído
+                                            </Badge>
+                                          ) : (
+                                            <Badge className="bg-rose-600 text-white text-[10px] py-0 px-1.5">
+                                              Não feito → Prioridade
+                                            </Badge>
+                                          )}
+                                        </div>
+
+                                        {cfDone ? (
+                                          <div className="text-[11px] text-muted-foreground space-y-0.5">
+                                            <div>
+                                              👤 <strong className="text-foreground">{cf.workerName || "Prestador"}</strong>
+                                            </div>
+                                            <div>
+                                              🕒 {formatDateTime(cf.finishedAt || cf.startedAt)}
+                                              {cf.startedAt && cf.finishedAt
+                                                ? ` (${formatDuration(cf.startedAt, cf.finishedAt)})`
+                                                : ""}
+                                            </div>
+                                            {cf.observations && (
+                                              <div className="italic text-foreground/90 pt-0.5">"{cf.observations}"</div>
+                                            )}
+                                            {cfPhotos.length > 0 && (
+                                              <div className="flex items-center gap-1.5 flex-wrap pt-1">
+                                                {cfPhotos.map((pUrl, pIdx) => (
+                                                  <button
+                                                    key={pIdx}
+                                                    type="button"
+                                                    onClick={() => setZoomPhotoUrl(pUrl)}
+                                                    className="w-9 h-9 rounded-lg overflow-hidden border border-emerald-300 hover:scale-105 transition-transform"
+                                                    title="Ampliar foto"
+                                                  >
+                                                    <img
+                                                      src={pUrl}
+                                                      alt={`Ciclo ${cyc.cycleNumber} Flat ${cf.flatNumber}`}
+                                                      className="w-full h-full object-cover"
+                                                    />
+                                                  </button>
+                                                ))}
+                                              </div>
+                                            )}
+                                          </div>
+                                        ) : (
+                                          <p className="text-[11px] text-rose-700 dark:text-rose-300 font-medium">
+                                            Não foi executado neste período e entrou com prioridade máxima no Ciclo #{cyc.cycleNumber + 1}.
+                                          </p>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            </details>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
                 </div>
               )}
             </TabsContent>
           </Tabs>
+
+          {/* ════════════════════════════════════════════════════════════════
+              MODAL RÁPIDO: CONFIGURAR RECORRÊNCIA EM ORDEM JÁ CRIADA
+             ════════════════════════════════════════════════════════════════ */}
+          <Dialog open={Boolean(quickRecOrder)} onOpenChange={(open) => !open && setQuickRecOrder(null)}>
+            <DialogContent className="w-[calc(100vw-1rem)] max-w-lg max-h-[90dvh] overflow-y-auto rounded-2xl p-5">
+              <DialogHeader className="space-y-1.5">
+                <DialogTitle className="flex items-center gap-2 text-base sm:text-lg font-bold">
+                  <Repeat className="w-5 h-5 text-violet-600 shrink-0" />
+                  <span>Serviço Recorrente — {quickRecOrder?.title}</span>
+                </DialogTitle>
+                <DialogDescription className="text-xs leading-relaxed">
+                  Configure de quanto em quanto tempo esta Ordem de Serviço deve reabrir automaticamente mantendo o mesmo link, salvando o histórico anterior e avisando no WhatsApp.
+                </DialogDescription>
+              </DialogHeader>
+
+              {quickRecOrder && (
+                <div className="space-y-4 py-2 text-xs">
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl border bg-violet-500/5 border-violet-300/60">
+                    <div>
+                      <span className="font-bold text-sm text-foreground block">
+                        Ativar Recorrência Automática
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        Ciclo atual: #{quickRecOrder.currentCycleNumber || 1}
+                      </span>
+                    </div>
+                    <Switch checked={quickRecEnabled} onCheckedChange={setQuickRecEnabled} />
+                  </div>
+
+                  {quickRecEnabled && (
+                    <>
+                      <div className="space-y-2">
+                        <Label className="text-xs font-bold block">Periodicidade *</Label>
+                        <div className="flex flex-wrap gap-1.5">
+                          {RECURRENCE_PRESETS.map((preset) => {
+                            const active = quickRecFrequency === preset.id;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => {
+                                  setQuickRecFrequency(preset.id);
+                                  const d = preset.days || quickRecIntervalDays || 30;
+                                  if (preset.days) setQuickRecIntervalDays(preset.days);
+                                  setQuickRecNextDate(computeClientNextCycleDate(preset.id, d));
+                                }}
+                                className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all ${
+                                  active
+                                    ? "bg-violet-600 text-white border-violet-600 shadow-xs"
+                                    : "bg-muted/40 hover:bg-muted border-border text-foreground"
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {quickRecFrequency === "custom" && (
+                          <div className="space-y-1 sm:col-span-2">
+                            <Label className="text-xs font-semibold">Intervalo personalizado (em dias) *</Label>
+                            <Input
+                              type="number"
+                              min={1}
+                              max={730}
+                              value={quickRecIntervalDays}
+                              onChange={(e) => {
+                                const val = Math.min(730, Math.max(1, parseInt(e.target.value, 10) || 7));
+                                setQuickRecIntervalDays(val);
+                                setQuickRecNextDate(computeClientNextCycleDate("custom", val));
+                              }}
+                              className="h-9 text-xs font-bold"
+                            />
+                          </div>
+                        )}
+
+                        <div className="space-y-1">
+                          <Label className="text-xs font-semibold">Data da Próxima Reabertura *</Label>
+                          <Input
+                            type="date"
+                            value={quickRecNextDate}
+                            onChange={(e) => setQuickRecNextDate(e.target.value)}
+                            className="h-9 text-xs font-bold"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label className="text-xs font-semibold">Horário do Alerta no Dia</Label>
+                          <Select
+                            value={String(quickRecAlertHour)}
+                            onValueChange={(v) => setQuickRecAlertHour(Number(v))}
+                          >
+                            <SelectTrigger className="h-9 text-xs font-semibold">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="7">07:00</SelectItem>
+                              <SelectItem value="8">08:00 (Padrão)</SelectItem>
+                              <SelectItem value="9">09:00</SelectItem>
+                              <SelectItem value="10">10:00</SelectItem>
+                              <SelectItem value="12">12:00</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+
+                      <div className="p-3 rounded-xl border bg-muted/30 space-y-2.5">
+                        <span className="font-bold text-foreground block">
+                          📲 Contatos para Alerta no WhatsApp no Dia do Serviço:
+                        </span>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-semibold">
+                            WhatsApp do Prestador ({(quickRecOrder as any).workerName || "Técnico"})
+                          </Label>
+                          <Input
+                            type="tel"
+                            placeholder="Ex: (22) 99850-5276"
+                            value={quickRecWorkerPhone}
+                            onChange={(e) => setQuickRecWorkerPhone(formatSmartPhone(e.target.value))}
+                            className="h-8 text-xs bg-background"
+                          />
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="space-y-1">
+                            <Label className="text-[11px] font-semibold">Nome do Gestor / Empresa (Opcional)</Label>
+                            <Input
+                              placeholder="Ex: Gestor Empresa"
+                              value={quickRecManagerName}
+                              onChange={(e) => setQuickRecManagerName(e.target.value)}
+                              className="h-8 text-xs bg-background"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[11px] font-semibold">WhatsApp do Gestor / Empresa</Label>
+                            <Input
+                              type="tel"
+                              placeholder="Ex: (22) 99999-0000"
+                              value={quickRecManagerPhone}
+                              onChange={(e) => setQuickRecManagerPhone(formatSmartPhone(e.target.value))}
+                              className="h-8 text-xs bg-background"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer">
+                          <Checkbox
+                            checked={quickRecPrioritizeMissed}
+                            onCheckedChange={(v) => setQuickRecPrioritizeMissed(Boolean(v))}
+                            className="mt-0.5"
+                          />
+                          <div>
+                            <span className="font-bold text-foreground block">
+                              🚨 Priorizar obrigatoriamente flats não concluídos no período anterior
+                            </span>
+                            <span className="text-[11px] text-muted-foreground">
+                              Quem faltar entra no topo do próximo ciclo e não pode ser pulado quando estiver liberado.
+                            </span>
+                          </div>
+                        </label>
+
+                        <label className="flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer">
+                          <Checkbox
+                            checked={quickRecNotifyWhatsApp}
+                            onCheckedChange={(v) => setQuickRecNotifyWhatsApp(Boolean(v))}
+                            className="mt-0.5"
+                          />
+                          <div>
+                            <span className="font-bold text-foreground block">
+                              📲 Enviar alerta automático no WhatsApp ao iniciar cada novo ciclo
+                            </span>
+                            <span className="text-[11px] text-muted-foreground">
+                              Avisa o prestador e o gestor da empresa que chegou o dia de executar os serviços novamente.
+                            </span>
+                          </div>
+                        </label>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              <DialogFooter className="gap-2">
+                <Button variant="outline" size="sm" onClick={() => setQuickRecOrder(null)}>
+                  Cancelar
+                </Button>
+                <Button
+                  size="sm"
+                  onClick={() => saveQuickRecurrenceMutation.mutate()}
+                  disabled={saveQuickRecurrenceMutation.isPending}
+                  className="bg-violet-600 hover:bg-violet-700 text-white font-bold gap-1.5"
+                >
+                  {saveQuickRecurrenceMutation.isPending ? "Salvando..." : "Salvar Recorrência"}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
+          {/* ════════════════════════════════════════════════════════════════
+              MODAL DE CONFIRMAÇÃO: INICIAR NOVO CICLO AGORA (MANUAL)
+             ════════════════════════════════════════════════════════════════ */}
+          <Dialog open={rolloverModalOpen} onOpenChange={setRolloverModalOpen}>
+            <DialogContent className="w-[calc(100vw-1rem)] max-w-md rounded-2xl p-5">
+              <DialogHeader className="space-y-2">
+                <DialogTitle className="flex items-center gap-2 text-violet-700 dark:text-violet-300">
+                  <Repeat className="w-5 h-5 shrink-0" />
+                  <span>Iniciar Novo Ciclo (#{(progressData?.currentCycleNumber || 1) + 1}) Agora?</span>
+                </DialogTitle>
+                <DialogDescription className="text-xs leading-relaxed">
+                  O ciclo atual (<strong>Ciclo #{progressData?.currentCycleNumber || 1}</strong>) será arquivado no histórico desta Ordem de Serviço e todos os apartamentos voltarão para <strong>Pendente</strong>.
+                </DialogDescription>
+              </DialogHeader>
+
+              {progressData && (
+                <div className="space-y-3 py-2 text-xs">
+                  <div className="p-3 rounded-xl border bg-muted/40 space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-muted-foreground">Concluídos no ciclo atual:</span>
+                      <strong className="text-emerald-600">
+                        {progressData.stats.done} de {progressData.stats.total} flats
+                      </strong>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-muted-foreground">Faltaram fazer (virarão 🚨 Prioridade):</span>
+                      <strong className={progressData.stats.total - progressData.stats.done > 0 ? "text-rose-600" : "text-foreground"}>
+                        {progressData.stats.total - progressData.stats.done} flat(s)
+                      </strong>
+                    </div>
+                  </div>
+
+                  {progressData.recurrence?.enabled && (
+                    <div className="space-y-1">
+                      <Label className="text-xs font-semibold">Data da próxima reabertura após esta:</Label>
+                      <Input
+                        type="date"
+                        value={rolloverCustomNextDate}
+                        onChange={(e) => setRolloverCustomNextDate(e.target.value)}
+                        className="h-9 text-xs font-bold"
+                      />
+                    </div>
+                  )}
+
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl border bg-violet-500/5 cursor-pointer">
+                    <Checkbox
+                      checked={rolloverSendWhatsApp}
+                      onCheckedChange={(v) => setRolloverSendWhatsApp(Boolean(v))}
+                      className="mt-0.5"
+                    />
+                    <div>
+                      <span className="font-bold text-foreground block">
+                        📲 Disparar alerta no WhatsApp agora
+                      </span>
+                      <span className="text-[11px] text-muted-foreground">
+                        Avisa o prestador / gestor da empresa que o novo ciclo foi aberto para execução.
+                      </span>
+                    </div>
+                  </label>
+                </div>
+              )}
+
+              <DialogFooter className="gap-2">
+                <Button variant="outline" size="sm" onClick={() => setRolloverModalOpen(false)}>
+                  Cancelar
+                </Button>
+                <Button
+                  size="sm"
+                  disabled={rolloverCycleMutation.isPending || !effectiveTrackingOrderId}
+                  onClick={() =>
+                    rolloverCycleMutation.mutate({
+                      orderId: effectiveTrackingOrderId,
+                      sendWhatsAppAlert: rolloverSendWhatsApp,
+                      nextCycleDate: progressData?.recurrence?.enabled ? rolloverCustomNextDate : undefined,
+                    })
+                  }
+                  className="bg-violet-600 hover:bg-violet-700 text-white font-bold gap-1.5"
+                >
+                  {rolloverCycleMutation.isPending ? "Reabrindo Ciclo..." : "Confirmar e Iniciar Novo Ciclo"}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
 
           {/* ════════════════════════════════════════════════════════════════
               MODAL DE DETALHES DO FLAT (CLICK NA LINHA DA TABELA)

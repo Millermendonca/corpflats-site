@@ -31,6 +31,7 @@ import {
   type SimpleDailyRateItem,
   type SimpleChargeItem,
   type PmsTariffQuoteResponse,
+  type ResolvedFixedTariff,
 } from "@/lib/simplified-reservation-pricing";
 import {
   evaluateSimpleFlatAvailability,
@@ -47,8 +48,28 @@ export interface SimplePhoneVerificationEntry {
 
 export interface SimplifiedReservationFormProps {
   channel: string;
-  onSelectChannel: (channel: "booking" | "airbnb") => void;
+  onSelectChannel: (channel: "booking" | "airbnb" | "whatsapp", mode?: "direct" | "company") => void;
   onSwitchToAdvanced: () => void;
+
+  requesterType?: "guest" | "other_person" | "company" | "agency_b2b";
+  companies?: any[];
+  companyId?: string;
+  companyName?: string;
+  onSelectCompany?: (companyId: string) => void;
+  onUnlinkCompany?: () => void;
+  isFaturadoBoleto?: boolean;
+  boletoTermDays?: number;
+  onChangeBoletoTermDays?: (days: number) => void;
+  onToggleFaturadoBoleto?: (enabled: boolean) => void;
+  collectAtCheckin?: boolean;
+  informGuestsLater?: boolean;
+  onChangeInformGuestsLater?: (val: boolean) => void;
+  activeFixedTariff?: ResolvedFixedTariff | null;
+  onReapplyFixedTariff?: () => void;
+  saveBillingToCrm?: boolean;
+  onChangeSaveBillingToCrm?: (val: boolean) => void;
+  saveFixedRateToCrm?: boolean;
+  onChangeSaveFixedRateToCrm?: (val: boolean) => void;
 
   checkinDate: string;
   checkoutDate: string;
@@ -178,6 +199,25 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   channel,
   onSelectChannel,
   onSwitchToAdvanced,
+  requesterType = "guest",
+  companies = [],
+  companyId = "",
+  companyName = "",
+  onSelectCompany,
+  onUnlinkCompany,
+  isFaturadoBoleto = false,
+  boletoTermDays = 30,
+  onChangeBoletoTermDays,
+  onToggleFaturadoBoleto,
+  collectAtCheckin = false,
+  informGuestsLater = false,
+  onChangeInformGuestsLater,
+  activeFixedTariff = null,
+  onReapplyFixedTariff,
+  saveBillingToCrm = true,
+  onChangeSaveBillingToCrm,
+  saveFixedRateToCrm = false,
+  onChangeSaveFixedRateToCrm,
   checkinDate,
   checkoutDate,
   onDatesChange,
@@ -225,6 +265,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   const channelErrorId = `${uid}-channel-error`;
   const channelBookingId = `${uid}-channel-booking`;
   const channelAirbnbId = `${uid}-channel-airbnb`;
+  const channelWhatsappId = `${uid}-channel-whatsapp`;
+  const channelCompanyId = `${uid}-channel-company`;
   const checkinId = `${uid}-checkin`;
   const checkoutId = `${uid}-checkout`;
   const datesErrorId = `${uid}-dates-error`;
@@ -372,11 +414,33 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   const isTotalBelowCharges = totalDraft !== null && totalDraft < totalCharges - 0.001;
 
   // Validation error visibility (never premature before interaction or submit!)
-  const showChannelError = submitAttempted && channel !== "booking" && channel !== "airbnb";
-  const showNameError = (submitAttempted || (nameEdited && nameBlurred)) && !guest1.name.trim();
+  const isValidSimpleChannel = channel === "booking" || channel === "airbnb" || channel === "whatsapp";
+  const isCompanyMode = channel === "whatsapp" && requesterType === "company";
+  const isDirectWhatsappMode = channel === "whatsapp" && requesterType !== "company";
+  const missingCompanySelection = isCompanyMode && !String(companyId || "").trim();
+  const showChannelError = submitAttempted && (!isValidSimpleChannel || missingCompanySelection);
+  const canDeferGuestName = isCompanyMode && Boolean(informGuestsLater);
+  const showNameError = (submitAttempted || (nameEdited && nameBlurred)) && !guest1.name.trim() && !canDeferGuestName;
   const showTotalBelowError = (submitAttempted || totalBlurred) && isTotalBelowCharges;
 
   const isOtaChannel = channel === "booking" || channel === "airbnb";
+  const isTariffQuotedChannel = channel === "booking" || channel === "airbnb" || channel === "whatsapp";
+
+  const sortedBookingCompanies = useMemo(() => {
+    return [...(companies || [])].sort((a: any, b: any) => {
+      const aDirect = a?.allowsDirectReservations !== false && !a?.isInvoiceOnly ? 1 : 0;
+      const bDirect = b?.allowsDirectReservations !== false && !b?.isInvoiceOnly ? 1 : 0;
+      if (aDirect !== bDirect) return bDirect - aDirect;
+      return String(a?.tradeName || a?.corporateName || "").localeCompare(
+        String(b?.tradeName || b?.corporateName || "")
+      );
+    });
+  }, [companies]);
+
+  const selectedCompanyObj = useMemo(
+    () => (companyId ? (companies || []).find((c: any) => String(c.id) === String(companyId)) || null : null),
+    [companies, companyId]
+  );
 
   return (
     <div className="space-y-3.5 py-1">
@@ -384,13 +448,15 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
       <div role="status" aria-live="polite" className="sr-only">
         {showFullOccupancyAlert
           ? "Lotação total neste período: nenhum apartamento disponível."
-          : !loadingTariffQuote && isOtaChannel && tariffQuote && !isManualPrice
-            ? `Tarifário aplicado: ${nights} diária(s), total de R$ ${formatBrl(computedTotal)}.`
-            : ""}
+          : activeFixedTariff && !isManualPrice
+            ? `Tarifa fixa acordada aplicada (${activeFixedTariff.sourceLabel}): diária R$ ${formatBrl(activeFixedTariff.dailyRate)}, total R$ ${formatBrl(computedTotal)}.`
+            : !loadingTariffQuote && isTariffQuotedChannel && tariffQuote && !isManualPrice
+              ? `Tarifário aplicado: ${nights} diária(s), total de R$ ${formatBrl(computedTotal)}.`
+              : ""}
       </div>
 
       {/* ========================================================= */}
-      {/* 1. CANAL DE ORIGEM (Booking / Airbnb)                     */}
+      {/* 1. CANAL DE ORIGEM (Booking / Airbnb / Direto / Empresa)  */}
       {/* ========================================================= */}
       <fieldset
         className={cn(
@@ -418,16 +484,16 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             className="text-[11px] font-bold text-primary hover:underline flex items-center gap-1 cursor-pointer"
           >
             <SlidersHorizontal className="w-3 h-3" aria-hidden="true" />
-            <span>Outro canal? Abrir Avançado</span>
+            <span>Pacote / B2B / Mais opções? Avançado</span>
           </button>
         </div>
 
-        <div className="grid grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-2 gap-2">
           {/* Booking.com */}
           <label
             htmlFor={channelBookingId}
             className={cn(
-              "relative flex items-center justify-between gap-2 px-3.5 py-3 min-h-[48px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+              "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
               channel === "booking"
                 ? "border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-950 dark:text-sky-100 shadow-xs ring-2 ring-sky-500/25"
                 : "border-border bg-background hover:border-sky-400/70 text-foreground"
@@ -445,12 +511,12 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               aria-invalid={showChannelError ? "true" : "false"}
               aria-describedby={showChannelError ? channelErrorId : undefined}
             />
-            <span className="flex items-center gap-2 font-extrabold text-sm sm:text-xs">
-              <span className="w-3 h-3 rounded-full bg-sky-600 shrink-0" aria-hidden="true" />
+            <span className="flex items-center gap-2 font-extrabold text-xs">
+              <span className="w-2.5 h-2.5 rounded-full bg-sky-600 shrink-0" aria-hidden="true" />
               <span>Booking.com</span>
             </span>
             {channel === "booking" && (
-              <span className="w-5 h-5 rounded-full bg-sky-600 text-white flex items-center justify-center shrink-0">
+              <span className="w-4.5 h-4.5 rounded-full bg-sky-600 text-white flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
             )}
@@ -460,7 +526,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
           <label
             htmlFor={channelAirbnbId}
             className={cn(
-              "relative flex items-center justify-between gap-2 px-3.5 py-3 min-h-[48px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+              "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
               channel === "airbnb"
                 ? "border-rose-600 bg-rose-50 dark:bg-rose-950/50 text-rose-950 dark:text-rose-100 shadow-xs ring-2 ring-rose-500/25"
                 : "border-border bg-background hover:border-rose-400/70 text-foreground"
@@ -477,17 +543,191 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               aria-invalid={showChannelError ? "true" : "false"}
               aria-describedby={showChannelError ? channelErrorId : undefined}
             />
-            <span className="flex items-center gap-2 font-extrabold text-sm sm:text-xs">
-              <span className="w-3 h-3 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />
+            <span className="flex items-center gap-2 font-extrabold text-xs">
+              <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />
               <span>Airbnb</span>
             </span>
             {channel === "airbnb" && (
-              <span className="w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0">
+              <span className="w-4.5 h-4.5 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0">
+                <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
+              </span>
+            )}
+          </label>
+
+          {/* WhatsApp / Direto */}
+          <label
+            htmlFor={channelWhatsappId}
+            className={cn(
+              "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+              isDirectWhatsappMode
+                ? "border-emerald-600 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-950 dark:text-emerald-100 shadow-xs ring-2 ring-emerald-500/25"
+                : "border-border bg-background hover:border-emerald-400/70 text-foreground"
+            )}
+          >
+            <input
+              id={channelWhatsappId}
+              type="radio"
+              name="simplified_channel"
+              value="whatsapp_direct"
+              checked={isDirectWhatsappMode}
+              onChange={() => onSelectChannel("whatsapp", "direct")}
+              className="sr-only peer"
+            />
+            <span className="flex items-center gap-2 font-extrabold text-xs">
+              <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true" />
+              <span>WhatsApp / Direto</span>
+            </span>
+            {isDirectWhatsappMode && (
+              <span className="w-4.5 h-4.5 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
+              </span>
+            )}
+          </label>
+
+          {/* Empresa (PJ) */}
+          <label
+            htmlFor={channelCompanyId}
+            className={cn(
+              "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+              isCompanyMode
+                ? "border-indigo-600 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-950 dark:text-indigo-100 shadow-xs ring-2 ring-indigo-500/25"
+                : "border-border bg-background hover:border-indigo-400/70 text-foreground"
+            )}
+          >
+            <input
+              id={channelCompanyId}
+              type="radio"
+              name="simplified_channel"
+              value="whatsapp_company"
+              checked={isCompanyMode}
+              onChange={() => onSelectChannel("whatsapp", "company")}
+              className="sr-only peer"
+            />
+            <span className="flex items-center gap-2 font-extrabold text-xs">
+              <Building2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" aria-hidden="true" />
+              <span>Empresa (PJ)</span>
+            </span>
+            {isCompanyMode && (
+              <span className="w-4.5 h-4.5 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
             )}
           </label>
         </div>
+
+        {/* Seletor Rápido de Empresa Parceira (ex: Goal Prime) */}
+        {(isCompanyMode || (isDirectWhatsappMode && Boolean(companyId))) && onSelectCompany && (
+          <div className="p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/70 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[11px] font-extrabold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                <Building2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span>Empresa Parceira</span>
+              </span>
+              <div className="flex items-center gap-2">
+                {companyId && onUnlinkCompany && (
+                  <button
+                    type="button"
+                    onClick={onUnlinkCompany}
+                    className="text-[10.5px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                  >
+                    Estadia particular (desvincular empresa)
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSelectCompany("__NEW_COMPANY__")}
+                  className="text-[10.5px] font-bold text-indigo-600 dark:text-indigo-300 hover:underline flex items-center gap-0.5 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>Nova Empresa</span>
+                </button>
+              </div>
+            </div>
+
+            <Select value={companyId || ""} onValueChange={onSelectCompany}>
+              <SelectTrigger className="h-9 text-xs font-bold bg-background">
+                <SelectValue placeholder="Selecione a Empresa (ex: Goal Prime)..." />
+              </SelectTrigger>
+              <SelectContent className="max-h-64">
+                <SelectItem value="__NEW_COMPANY__" className="text-indigo-600 font-bold">
+                  ➕ Cadastrar Nova Empresa...
+                </SelectItem>
+                {sortedBookingCompanies.map((c: any) => {
+                  const hasBill = c.billingEnabled === true || c.defaultPaymentMode === "faturado_boleto";
+                  const daysLbl = c.defaultBoletoTermDays || 30;
+                  const rateLbl =
+                    c.hasFixedRate && c.fixedDailyRate != null
+                      ? ` • 💎 R$ ${Number(c.fixedDailyRate).toFixed(0)}/d + R$ ${Number(c.fixedCleaningFee ?? 0).toFixed(0)}`
+                      : "";
+                  return (
+                    <SelectItem key={c.id} value={String(c.id)}>
+                      <span className="font-bold">{c.tradeName || c.corporateName}</span>
+                      <span className="text-[10px] opacity-80">
+                        {hasBill ? ` • 🏦 Faturado (${daysLbl}d)` : " • À Vista"}
+                        {rateLbl}
+                      </span>
+                    </SelectItem>
+                  );
+                })}
+              </SelectContent>
+            </Select>
+
+            {/* Resumo instantâneo de Faturamento + Prazo da Empresa selecionada */}
+            {(selectedCompanyObj || companyName) && (
+              <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-indigo-200/60 dark:border-indigo-800/50 text-[11px]">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {isFaturadoBoleto ? (
+                    <Badge className="bg-amber-600 text-white text-[10px] font-bold">
+                      🏦 Faturado • {boletoTermDays} dias pós check-out
+                    </Badge>
+                  ) : collectAtCheckin ? (
+                    <Badge variant="outline" className="text-[10px] font-bold border-amber-500 text-amber-800 dark:text-amber-300">
+                      🏨 Cobrar no Check-in
+                    </Badge>
+                  ) : (
+                    <Badge variant="secondary" className="text-[10px] font-semibold">
+                      ⚡ Pagamento À Vista (PIX)
+                    </Badge>
+                  )}
+                  {activeFixedTariff && activeFixedTariff.sourceKind === "company" && (
+                    <Badge className="bg-emerald-600 text-white text-[10px] font-bold">
+                      💎 R$ {formatBrl(activeFixedTariff.dailyRate)}/dia + R$ {formatBrl(activeFixedTariff.cleaningFee)} limp.
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1">
+                  {onToggleFaturadoBoleto && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleFaturadoBoleto(!isFaturadoBoleto)}
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-border bg-background hover:border-amber-500 cursor-pointer"
+                    >
+                      {isFaturadoBoleto ? "Usar À Vista" : "Ativar Boleto"}
+                    </button>
+                  )}
+                  {isFaturadoBoleto &&
+                    onChangeBoletoTermDays &&
+                    [7, 15, 28, 30].map((d) => (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => onChangeBoletoTermDays(d)}
+                        className={cn(
+                          "px-1.5 py-0.5 rounded text-[10px] font-black border cursor-pointer",
+                          Number(boletoTermDays) === d
+                            ? "bg-amber-600 text-white border-amber-600"
+                            : "bg-background text-muted-foreground border-border hover:border-amber-500"
+                        )}
+                      >
+                        {d}d
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {showChannelError && (
           <div
@@ -495,7 +735,11 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             className="text-xs font-semibold text-rose-700 dark:text-rose-300 flex items-center gap-1.5"
           >
             <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            <span>Selecione Booking.com ou Airbnb (ou clique em Avançado para WhatsApp, Site ou B2B).</span>
+            <span>
+              {missingCompanySelection
+                ? "Selecione a Empresa Parceira (ex: Goal Prime) ou clique em + Nova Empresa."
+                : "Selecione Booking.com, Airbnb, WhatsApp / Direto ou Empresa (PJ)."}
+            </span>
           </div>
         )}
       </fieldset>
@@ -938,15 +1182,28 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             )}
           </div>
 
-          {guest1.guestId && guest1.guestId !== "manual" && (
-            <button
-              type="button"
-              onClick={() => onMarkGuest1Manual(true)}
-              className="text-[11px] text-muted-foreground hover:text-rose-600 underline font-semibold cursor-pointer"
-            >
-              Desvincular CRM
-            </button>
-          )}
+          <div className="flex items-center gap-3">
+            {isCompanyMode && onChangeInformGuestsLater && (
+              <label className="flex items-center gap-1.5 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(informGuestsLater)}
+                  onChange={(e) => onChangeInformGuestsLater(e.target.checked)}
+                  className="rounded border-indigo-400"
+                />
+                <span>Definir hóspede depois</span>
+              </label>
+            )}
+            {guest1.guestId && guest1.guestId !== "manual" && (
+              <button
+                type="button"
+                onClick={() => onMarkGuest1Manual(true)}
+                className="text-[11px] text-muted-foreground hover:text-rose-600 underline font-semibold cursor-pointer"
+              >
+                Desvincular CRM
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-start">
@@ -1248,6 +1505,10 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
                 <RefreshCw className="w-2.5 h-2.5 animate-spin" />
                 Tarifário...
               </Badge>
+            ) : activeFixedTariff && !isManualPrice ? (
+              <Badge className="text-[10px] font-bold bg-amber-600 text-white">
+                💎 Tarifa Fixa ({activeFixedTariff.sourceLabel})
+              </Badge>
             ) : isManualPrice ? (
               <Badge
                 variant="outline"
@@ -1255,7 +1516,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               >
                 Editado manualmente
               </Badge>
-            ) : isOtaChannel && tariffQuote ? (
+            ) : isTariffQuotedChannel && tariffQuote ? (
               <Badge
                 variant="outline"
                 className="text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
@@ -1265,27 +1526,40 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             ) : null}
           </div>
 
-          {isOtaChannel && (
-            <Button
-              type="button"
-              size="sm"
-              variant={isManualPrice ? "default" : "outline"}
-              disabled={loadingTariffQuote}
-              onClick={onRecalculateTariff}
-              className="h-7 px-2.5 text-[11px] font-bold gap-1 cursor-pointer"
-              title="Recalcular diária, taxa de limpeza e total pelo Tarifário atual"
-            >
-              <RefreshCw className={cn("w-3 h-3", loadingTariffQuote && "animate-spin")} />
-              <span>Recalcular pelo Tarifário</span>
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {activeFixedTariff && isManualPrice && onReapplyFixedTariff && (
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                onClick={onReapplyFixedTariff}
+                className="h-7 px-2.5 text-[11px] font-bold gap-1 bg-amber-600 hover:bg-amber-700 text-white cursor-pointer"
+              >
+                <span>💎 Reaplicar Tarifa Fixa</span>
+              </Button>
+            )}
+            {isTariffQuotedChannel && !activeFixedTariff && (
+              <Button
+                type="button"
+                size="sm"
+                variant={isManualPrice ? "default" : "outline"}
+                disabled={loadingTariffQuote}
+                onClick={onRecalculateTariff}
+                className="h-7 px-2.5 text-[11px] font-bold gap-1 cursor-pointer"
+                title="Recalcular diária, taxa de limpeza e total pelo Tarifário atual"
+              >
+                <RefreshCw className={cn("w-3 h-3", loadingTariffQuote && "animate-spin")} />
+                <span>Recalcular pelo Tarifário</span>
+              </Button>
+            )}
+          </div>
         </div>
 
-        {!isOtaChannel && (
+        {!isTariffQuotedChannel && !activeFixedTariff && (
           <div className="text-[11px] text-muted-foreground bg-background/80 border border-border/70 rounded-xl px-2.5 py-2 flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             <span>
-              Selecione <strong>Booking.com</strong> ou <strong>Airbnb</strong> no passo 1 para preencher os valores automaticamente pelo Tarifário.
+              Selecione o canal de origem no passo 1 para preencher os valores automaticamente (ou aplicar a Tarifa Fixa da Empresa/Cliente).
             </span>
           </div>
         )}
@@ -1446,6 +1720,34 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             Total: R$ {formatBrl(displayedTotal)}
           </span>
         </div>
+
+        {/* Opções de gravação automática no CRM (Faturamento marcado por padrão; Tarifa Fixa opcional) */}
+        {!isOtaChannel && (isCompanyMode || Boolean(guest1.name.trim())) && (onChangeSaveBillingToCrm || onChangeSaveFixedRateToCrm) && (
+          <div className="pt-2 border-t border-border/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+            {onChangeSaveBillingToCrm && (
+              <label className="flex items-center gap-1.5 cursor-pointer text-foreground font-semibold">
+                <input
+                  type="checkbox"
+                  checked={Boolean(saveBillingToCrm)}
+                  onChange={(e) => onChangeSaveBillingToCrm(e.target.checked)}
+                  className="rounded"
+                />
+                <span>Salvar faturamento como padrão no CRM</span>
+              </label>
+            )}
+            {onChangeSaveFixedRateToCrm && (
+              <label className="flex items-center gap-1.5 cursor-pointer text-amber-800 dark:text-amber-300 font-semibold">
+                <input
+                  type="checkbox"
+                  checked={Boolean(saveFixedRateToCrm)}
+                  onChange={(e) => onChangeSaveFixedRateToCrm(e.target.checked)}
+                  className="rounded border-amber-500"
+                />
+                <span>💎 Fixar esta tarifa (diária + limpeza) no cadastro</span>
+              </label>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

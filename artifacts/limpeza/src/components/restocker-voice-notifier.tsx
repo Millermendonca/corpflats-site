@@ -101,7 +101,7 @@ export function RestockerVoiceNotifier() {
       const payload = customEv?.detail;
       if (payload) {
         const handled = handleIncomingCheckoutPushPayload(payload, user);
-        if (!handled && payload.category === "checkout") {
+        if (!handled && (payload.category === "checkout" || payload.category === "minibar")) {
           triggerSync();
         }
       }

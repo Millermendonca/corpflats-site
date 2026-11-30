@@ -80,6 +80,8 @@ export interface DailyLaunchGroup {
     productId: string;
     productName: string;
     quantity: number;
+    paidQuantity?: number;
+    remainingQuantity?: number;
     unitPrice: number;
     totalPrice: number;
     nominalValue?: number;
@@ -129,6 +131,14 @@ export interface FlatStatusItem {
   scheduledCheckinTime?: string | null;
   isCheckedOut?: boolean;
   checkoutTime?: string;
+  hasCheckinToday?: boolean;
+  incomingChannel?: string | null;
+  isDirect10hCheckinToday?: boolean;
+  isFlatCleanToday?: boolean;
+  cleanCompletedAt?: string | null;
+  isCleanAwaitingMinibarForCheckin?: boolean;
+  isPriorityCheckinToday?: boolean;
+  priorityReason?: string | null;
   isRoomTransferOut?: boolean;
   transferredToFlatNumber?: string | null;
   activeReservationCode?: string | null;
@@ -143,6 +153,11 @@ export interface FlatStatusItem {
     code: string;
     guestName: string;
     scheduledCheckinTime?: string;
+    channel?: string | null;
+    isDirect10h?: boolean;
+    isPriority?: boolean;
+    earlyCheckinAuthorized?: boolean;
+    priorityReason?: string | null;
   } | null;
   lastDepartedReservation?: {
     id?: number | string;
@@ -153,6 +168,7 @@ export interface FlatStatusItem {
     checkOutBr?: string;
     totalLaunchedAmount?: number;
     pendingBalance?: number;
+    hadPriorConsumptionWhatsapp?: boolean;
     dailyLaunches?: DailyLaunchGroup[];
     consumedCourtesyItems?: ConsumedCourtesyItem[];
     welcomeKitSummary?: {
@@ -190,6 +206,7 @@ export interface FlatStatusItem {
   totalLaunchedAmount?: number;
   totalPaidAmount?: number;
   pendingBalance?: number;
+  hadPriorConsumptionWhatsapp?: boolean;
   dailyLaunches?: DailyLaunchGroup[];
   consumedCourtesyItems?: ConsumedCourtesyItem[];
   welcomeKitSummary?: {
@@ -452,15 +469,32 @@ export default function AnserveRestockPage() {
   const [welcomeKitWaterConsumed, setWelcomeKitWaterConsumed] = useState<number>(0);
   const [welcomeKitPeanutsConsumed, setWelcomeKitPeanutsConsumed] = useState<number>(0);
   const [launchCourtesyCorrectionMode, setLaunchCourtesyCorrectionMode] = useState<boolean>(false);
+  const [launchPaidCorrectionMode, setLaunchPaidCorrectionMode] = useState<boolean>(false);
+  const [launchSendCorrectionWa, setLaunchSendCorrectionWa] = useState<boolean>(true);
   const [launchNotes, setLaunchNotes] = useState("");
 
-  // Edição rápida de cortesia dentro da janelinha "Ver Consumo"
+  // Edição rápida de cortesia e de consumo pago dentro da janelinha "Ver Consumo"
   const [viewModalEditingTarget, setViewModalEditingTarget] = useState<
     "current" | "internal" | "last_departed" | null
   >(null);
   const [viewModalEditWater, setViewModalEditWater] = useState<number>(0);
   const [viewModalEditPeanuts, setViewModalEditPeanuts] = useState<number>(0);
   const [savingCourtesyCorrection, setSavingCourtesyCorrection] = useState<boolean>(false);
+
+  const [viewModalPaidEditing, setViewModalPaidEditing] = useState<{
+    targetMode: "current" | "internal" | "last_departed";
+    dateYmd: string;
+    dateBr: string;
+    originalProductIds: string[];
+    originalQtyMap: Record<string, number>;
+    lockedPaidMap: Record<string, number>;
+    originalTotal: number;
+  } | null>(null);
+  const [viewModalPaidQuantities, setViewModalPaidQuantities] = useState<Record<string, number>>({});
+  const [viewModalPaidReason, setViewModalPaidReason] = useState<string>("");
+  const [viewModalAddProductId, setViewModalAddProductId] = useState<string>("");
+  const [viewModalSendWa, setViewModalSendWa] = useState<boolean>(true);
+  const [savingPaidCorrection, setSavingPaidCorrection] = useState<boolean>(false);
   const [capturedPhotos, setCapturedPhotos] = useState<string[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [radioModeOn, setRadioModeOn] = useState<boolean>(() => isRadioModeEnabled());
@@ -1026,14 +1060,35 @@ export default function AnserveRestockPage() {
     const getPriorityRank = (f: FlatStatusItem): number => {
       const doneToday = isInspectedToday(f);
       const dndLocked = isGuestDndLocked(f);
-      // 0: Checked out today & awaiting final inspection (sempre máxima prioridade!)
-      if (f.isCheckedOut && !doneToday) return 0;
-      // 1: Scheduled checkout today & not yet resolved today
-      if (f.status === "checkout_hoje" && !doneToday && !dndLocked) return 1;
+      // -4: Prioridade / Early Check-in + Já Limpo aguardando SÓ frigobar p/ liberar hóspede!
+      if (!doneToday && f.isPriorityCheckinToday && f.isCleanAwaitingMinibarForCheckin) return -4;
+      // -3: Prioridade / Early Check-in já desocupado (ainda em limpeza)
+      if (!doneToday && f.isCheckedOut && f.isPriorityCheckinToday) return -3;
+      // -2: Já Limpo aguardando SÓ frigobar + Entrada Hoje Direta 10h (WhatsApp / Site)
+      if (!doneToday && f.isCleanAwaitingMinibarForCheckin && f.isDirect10hCheckinToday) return -2;
+      // -1: Já Limpo aguardando SÓ frigobar + Entrada Hoje OTA / B2B (12h)
+      if (!doneToday && f.isCleanAwaitingMinibarForCheckin) return -1;
+      // 0..0.6: Checked out today & awaiting final inspection (Direta 10h > OTA/B2B 12h > sem entrada hoje)
+      if (f.isCheckedOut && !doneToday) {
+        if (f.isDirect10hCheckinToday) return 0;
+        if (f.hasCheckinToday || f.nextCheckinTodayReservation) return 0.3;
+        return 0.6;
+      }
+      // 1..1.6: Scheduled checkout today & not yet resolved today (Prioridade > Direta 10h > OTA/B2B 12h > sem entrada)
+      if (f.status === "checkout_hoje" && !doneToday && !dndLocked) {
+        if (f.isPriorityCheckinToday) return 1.0;
+        if (f.isDirect10hCheckinToday) return 1.2;
+        if (f.hasCheckinToday || f.nextCheckinTodayReservation) return 1.4;
+        return 1.6;
+      }
       // 2: Occupied & awaiting daily pass today
       if (f.status === "ocupado" && !doneToday && !dndLocked) return 2;
-      // 3: Entrada Hoje & awaiting preventive pass today
-      if (f.status === "entrada_hoje" && !doneToday) return 3;
+      // 3..3.4: Entrada Hoje & awaiting preventive pass today
+      if (f.status === "entrada_hoje" && !doneToday) {
+        if (f.isPriorityCheckinToday) return 3.0;
+        if (f.isDirect10hCheckinToday) return 3.2;
+        return 3.4;
+      }
       // 4: Livre & awaiting preventive pass today
       if (f.status === "livre" && !doneToday) return 4;
       // 5: Guest DND Active (visível mas dispensado de entrada hoje)
@@ -1124,13 +1179,206 @@ export default function AnserveRestockPage() {
     setWelcomeKitWaterConsumed(0);
     setWelcomeKitPeanutsConsumed(0);
     setLaunchCourtesyCorrectionMode(false);
+    setLaunchPaidCorrectionMode(false);
+    setLaunchSendCorrectionWa(true);
     setLaunchNotes("");
     setCapturedPhotos([]);
   };
 
   useEffect(() => {
     setViewModalEditingTarget(null);
+    setViewModalPaidEditing(null);
+    setViewModalPaidQuantities({});
+    setViewModalPaidReason("");
+    setViewModalAddProductId("");
   }, [viewConsumptionModalFlat?.flatNumber]);
+
+  const extractGroupPaidSnapshot = (
+    group: DailyLaunchGroup | undefined,
+    isInternalMode: boolean
+  ) => {
+    const qtyMap: Record<string, number> = {};
+    const paidMap: Record<string, number> = {};
+    const productIds: string[] = [];
+    const summaryParts: string[] = [];
+    let totalAmount = 0;
+
+    if (group && Array.isArray(group.items)) {
+      for (const it of group.items) {
+        if (!it || !it.productId || it.isCourtesy) continue;
+        const itIsInternal = Boolean(it.isInternalAdjustment || it.paymentStatus === "ajuste_interno");
+        if (isInternalMode ? !itIsInternal : itIsInternal) continue;
+        const q = Math.max(0, Number(it.quantity) || 0);
+        if (q <= 0) continue;
+        if (!qtyMap[it.productId]) productIds.push(it.productId);
+        qtyMap[it.productId] = (qtyMap[it.productId] || 0) + q;
+        if (!isInternalMode) {
+          const itemPaid =
+            it.paymentStatus === "pago"
+              ? q
+              : Math.min(q, Math.max(0, Number(it.paidQuantity) || 0));
+          if (itemPaid > 0) {
+            paidMap[it.productId] = (paidMap[it.productId] || 0) + itemPaid;
+          }
+          totalAmount += Number(it.totalPrice ?? q * (Number(it.unitPrice) || 0));
+        } else {
+          totalAmount += Number(it.nominalValue ?? q * (Number(it.unitPrice) || 0));
+        }
+      }
+    }
+
+    for (const pid of productIds) {
+      const prod = products.find((p) => p.id === pid);
+      const itemSample = group?.items?.find((x) => x.productId === pid && !x.isCourtesy);
+      const name = prod?.name || itemSample?.productName || pid;
+      summaryParts.push(`${qtyMap[pid]}x ${name}`);
+    }
+
+    const totalLockedPaidUnits = Object.values(paidMap).reduce((s, n) => s + n, 0);
+    const totalUnits = Object.values(qtyMap).reduce((s, n) => s + n, 0);
+
+    return {
+      qtyMap,
+      paidMap,
+      productIds,
+      summaryText: summaryParts.join(", "),
+      totalAmount: Number(totalAmount.toFixed(2)),
+      totalUnits,
+      totalLockedPaidUnits,
+      hasAnyItems: productIds.length > 0,
+      isFullyPaidLocked: !isInternalMode && totalUnits > 0 && totalLockedPaidUnits >= totalUnits
+    };
+  };
+
+  const handleStartViewModalPaidEdit = (
+    group: DailyLaunchGroup,
+    targetMode: "current" | "internal" | "last_departed"
+  ) => {
+    const snap = extractGroupPaidSnapshot(group, targetMode === "internal");
+    setViewModalPaidQuantities({ ...snap.qtyMap });
+    setViewModalPaidReason("");
+    setViewModalAddProductId("");
+    setViewModalSendWa(true);
+    setViewModalPaidEditing({
+      targetMode,
+      dateYmd: group.dateYmd,
+      dateBr: group.dateBr,
+      originalProductIds: snap.productIds,
+      originalQtyMap: snap.qtyMap,
+      lockedPaidMap: snap.paidMap,
+      originalTotal: snap.totalAmount
+    });
+  };
+
+  const handleSaveViewModalPaidCorrection = async () => {
+    if (!viewConsumptionModalFlat || !viewModalPaidEditing) return;
+    const { targetMode, dateYmd, dateBr } = viewModalPaidEditing;
+    const lastDep = viewConsumptionModalFlat.lastDepartedReservation;
+    if (targetMode === "last_departed" && !lastDep?.code) return;
+
+    setSavingPaidCorrection(true);
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (localToken) headers["x-anserve-token"] = localToken;
+
+      const itemsPayload = Object.entries(viewModalPaidQuantities)
+        .filter(([, q]) => Number(q) > 0)
+        .map(([productId, quantity]) => ({ productId, quantity: Number(quantity) }));
+
+      const payload: Record<string, unknown> = {
+        flatNumber: viewConsumptionModalFlat.flatNumber,
+        inspectedBy: inspectorName || user?.name || "Repositora Anserve",
+        inspectorId: selectedRestockerId || user?.id || undefined,
+        launchDate: dateYmd,
+        items: itemsPayload,
+        reason: viewModalPaidReason.trim() || undefined,
+        sendCorrectionWhatsApp: isManagerRole ? viewModalSendWa : true
+      };
+
+      if (targetMode === "internal") {
+        payload.unoccupiedLaunchMode = "internal_adjustment";
+        payload.reservationCode = "";
+      } else if (targetMode === "last_departed" && lastDep) {
+        payload.unoccupiedLaunchMode = "link_last_reservation";
+        payload.reservationCode = lastDep.code;
+        payload.targetLastReservationCode = lastDep.code;
+      } else {
+        payload.reservationCode = viewConsumptionModalFlat.currentReservation?.code || "";
+      }
+
+      const res = await fetch("/api/minibar/inspections/consumption-correction", {
+        method: "POST",
+        headers,
+        credentials: "include",
+        body: JSON.stringify(payload)
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        setViewConsumptionModalFlat((prev) => {
+          if (!prev) return null;
+          if (targetMode === "last_departed" && prev.lastDepartedReservation && data.statement) {
+            return {
+              ...prev,
+              lastDepartedReservation: {
+                ...prev.lastDepartedReservation,
+                totalLaunchedAmount: data.statement.totalLaunchedAmount,
+                pendingBalance: data.statement.pendingBalance,
+                hadPriorConsumptionWhatsapp: Boolean(data.statement.hadPriorConsumptionWhatsapp),
+                dailyLaunches: data.statement.dailyLaunches
+              }
+            };
+          }
+          if (targetMode === "current" && data.statement) {
+            return {
+              ...prev,
+              totalLaunchedAmount: data.statement.totalLaunchedAmount,
+              totalPaidAmount: data.statement.totalPaidAmount,
+              pendingBalance: data.statement.pendingBalance,
+              hadPriorConsumptionWhatsapp: Boolean(data.statement.hadPriorConsumptionWhatsapp),
+              dailyLaunches: data.statement.dailyLaunches
+            };
+          }
+          return prev;
+        });
+
+        setViewModalPaidEditing(null);
+        setViewModalPaidQuantities({});
+        setViewModalPaidReason("");
+
+        const newDayTot = Number(data.correction?.newDayTotal ?? 0);
+        toast({
+          title:
+            targetMode === "internal"
+              ? `Baixa interna corrigida no Flat ${viewConsumptionModalFlat.flatNumber}! ✅`
+              : newDayTot <= 0.01
+              ? `Consumo do dia ${dateBr} zerado no Flat ${viewConsumptionModalFlat.flatNumber}! ✅`
+              : `Consumo do dia ${dateBr} corrigido no Flat ${viewConsumptionModalFlat.flatNumber}! ✅`,
+          description: data.whatsappCorrectionSent
+            ? `Novo valor do dia: R$ ${newDayTot.toFixed(2)} • Mensagem informando a correção enviada no WhatsApp do hóspede!`
+            : `Novo valor do dia: R$ ${newDayTot.toFixed(2)} (atualizado no sistema).`
+        });
+        fetchData();
+      } else if (res.status === 401 || data?.code === "SHIFT_EXPIRED") {
+        setViewConsumptionModalFlat(null);
+        await handleSwitchRestocker({ expired: true });
+      } else {
+        toast({
+          title: "Não foi possível ajustar o consumo",
+          description: data.error || "Verifique os dados e tente novamente.",
+          variant: "destructive"
+        });
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro de comunicação",
+        description: err.message || "Falha na conexão com o servidor.",
+        variant: "destructive"
+      });
+    } finally {
+      setSavingPaidCorrection(false);
+    }
+  };
 
   const handleSaveViewModalCourtesyCorrection = async (
     targetMode: "current" | "internal" | "last_departed" = "current"
@@ -1502,7 +1750,69 @@ export default function AnserveRestockPage() {
     }
   };
 
-  // Submit "Lançar Consumo do Dia"
+  // Snapshot do que já consta lançado no dia selecionado dentro do modal "Lançar Consumo"
+  const launchSavedDaySnapshot = useMemo(() => {
+    if (!launchModalFlat) {
+      return {
+        qtyMap: {} as Record<string, number>,
+        paidMap: {} as Record<string, number>,
+        productIds: [] as string[],
+        summaryText: "",
+        totalAmount: 0,
+        totalUnits: 0,
+        totalLockedPaidUnits: 0,
+        hasAnyItems: false,
+        isFullyPaidLocked: false,
+        hadPriorWa: false
+      };
+    }
+    const isUnocc = launchModalFlat.status === "livre" || launchModalFlat.status === "entrada_hoje";
+    const isIntMode = isUnocc && unoccupiedLaunchMode === "internal_adjustment";
+    const sourceGroups = isUnocc
+      ? unoccupiedLaunchMode === "link_last_reservation"
+        ? launchModalFlat.lastDepartedReservation?.dailyLaunches || []
+        : launchModalFlat.dailyLaunches || []
+      : launchModalFlat.dailyLaunches || [];
+    const matchedGroup = sourceGroups.find((g) => g.dateYmd === launchDateYmd);
+    const snap = extractGroupPaidSnapshot(matchedGroup, isIntMode);
+    const hadPriorWa = isIntMode
+      ? false
+      : isUnocc && unoccupiedLaunchMode === "link_last_reservation"
+      ? Boolean(launchModalFlat.lastDepartedReservation?.hadPriorConsumptionWhatsapp)
+      : Boolean(launchModalFlat.hadPriorConsumptionWhatsapp);
+
+    return {
+      ...snap,
+      hadPriorWa
+    };
+  }, [launchModalFlat, launchDateYmd, unoccupiedLaunchMode, products]);
+
+  // Se mudar a data ou modo dentro do modal "Lançar Consumo" enquanto estiver em modo correção, sincroniza ou sai do modo correção
+  useEffect(() => {
+    if (!launchPaidCorrectionMode) return;
+    if (launchSavedDaySnapshot.hasAnyItems) {
+      setLaunchedQuantities({ ...launchSavedDaySnapshot.qtyMap });
+    } else {
+      setLaunchPaidCorrectionMode(false);
+      setLaunchedQuantities({});
+    }
+  }, [launchDateYmd, unoccupiedLaunchMode]);
+
+  const hasLaunchPaidCorrectionDiff = useMemo(() => {
+    if (!launchPaidCorrectionMode) return false;
+    const allIds = new Set([
+      ...Object.keys(launchSavedDaySnapshot.qtyMap),
+      ...Object.keys(launchedQuantities)
+    ]);
+    for (const pid of allIds) {
+      if ((Number(launchSavedDaySnapshot.qtyMap[pid]) || 0) !== (Number(launchedQuantities[pid]) || 0)) {
+        return true;
+      }
+    }
+    return false;
+  }, [launchPaidCorrectionMode, launchSavedDaySnapshot.qtyMap, launchedQuantities]);
+
+  // Submit "Lançar Consumo do Dia" (ou Correção do Dia quando launchPaidCorrectionMode estiver ativo)
   const handleSubmitLaunchConsumo = async () => {
     if (!launchModalFlat) return;
 
@@ -1527,6 +1837,121 @@ export default function AnserveRestockPage() {
       (welcomeKitWaterConsumed !== savedLaunchWater || welcomeKitPeanutsConsumed !== savedLaunchPeanuts);
 
     const hasCourtesyConsumed = welcomeKitWaterConsumed > 0 || welcomeKitPeanutsConsumed > 0;
+
+    // Caminho de Correção do Consumo Salvo do Dia (Q6)
+    if (launchPaidCorrectionMode) {
+      if (!hasLaunchPaidCorrectionDiff && !hasCourtesyCorrection && !hasCourtesyConsumed) {
+        toast({
+          title: "Nenhuma alteração feita",
+          description: "Altere a quantidade de algum item para salvar a correção do dia.",
+          variant: "destructive"
+        });
+        return;
+      }
+
+      setSubmittingInspection(true);
+      try {
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (localToken) headers["x-anserve-token"] = localToken;
+
+        const targetResCode = isUnoccupied
+          ? unoccupiedLaunchMode === "link_last_reservation"
+            ? launchModalFlat.lastDepartedReservation?.code || ""
+            : ""
+          : launchModalFlat.currentReservation?.code || "";
+
+        if (hasLaunchPaidCorrectionDiff) {
+          const resCorr = await fetch("/api/minibar/inspections/consumption-correction", {
+            method: "POST",
+            headers,
+            credentials: "include",
+            body: JSON.stringify({
+              flatNumber: launchModalFlat.flatNumber,
+              reservationCode: targetResCode,
+              targetLastReservationCode:
+                isUnoccupied && unoccupiedLaunchMode === "link_last_reservation"
+                  ? launchModalFlat.lastDepartedReservation?.code || ""
+                  : undefined,
+              unoccupiedLaunchMode: isUnoccupied ? unoccupiedLaunchMode : undefined,
+              inspectedBy: inspectorName || user?.name || "Repositora Anserve",
+              inspectorId: selectedRestockerId || user?.id || undefined,
+              launchDate: launchDateYmd || getTodayYmdBr(),
+              items: consumedItemsList,
+              reason: launchNotes.trim() || undefined,
+              sendCorrectionWhatsApp: isManagerRole ? launchSendCorrectionWa : true
+            })
+          });
+          const dataCorr = await resCorr.json().catch(() => ({}));
+          if (resCorr.status === 401 || dataCorr?.code === "SHIFT_EXPIRED") {
+            setLaunchModalFlat(null);
+            await handleSwitchRestocker({ expired: true });
+            return;
+          }
+          if (!resCorr.ok || !dataCorr.success) {
+            toast({
+              title: "Erro ao corrigir consumo",
+              description: dataCorr.error || "Tente novamente.",
+              variant: "destructive"
+            });
+            return;
+          }
+
+          if (hasCourtesyCorrection || hasCourtesyConsumed) {
+            const nextWaterTotal = launchCourtesyCorrectionMode
+              ? welcomeKitWaterConsumed
+              : Math.min(2, savedLaunchWater + welcomeKitWaterConsumed);
+            const nextPeanutsTotal = launchCourtesyCorrectionMode
+              ? welcomeKitPeanutsConsumed
+              : Math.min(2, savedLaunchPeanuts + welcomeKitPeanutsConsumed);
+            await fetch("/api/minibar/inspections/courtesy-correction", {
+              method: "POST",
+              headers,
+              credentials: "include",
+              body: JSON.stringify({
+                flatNumber: launchModalFlat.flatNumber,
+                reservationCode: targetResCode,
+                targetLastReservationCode:
+                  isUnoccupied && unoccupiedLaunchMode === "link_last_reservation"
+                    ? launchModalFlat.lastDepartedReservation?.code || ""
+                    : undefined,
+                unoccupiedLaunchMode: isUnoccupied ? unoccupiedLaunchMode : undefined,
+                inspectedBy: inspectorName || user?.name || "Repositora Anserve",
+                inspectorId: selectedRestockerId || user?.id || undefined,
+                launchDate: launchDateYmd || getTodayYmdBr(),
+                welcomeKitConsumption: {
+                  waterCups: nextWaterTotal,
+                  mendoratoPeanuts: nextPeanutsTotal
+                }
+              })
+            }).catch(() => {});
+          }
+
+          const newTot = Number(dataCorr.correction?.newDayTotal ?? dailyLaunchCalculation.totalAmount);
+          toast({
+            title:
+              newTot <= 0.01
+                ? `Consumo do dia ${formatYmdToBr(launchDateYmd)} zerado! ✅`
+                : `Consumo do dia ${formatYmdToBr(launchDateYmd)} corrigido! ✅`,
+            description: dataCorr.whatsappCorrectionSent
+              ? `Novo total do dia: R$ ${newTot.toFixed(2)} • Mensagem explicando a correção enviada ao WhatsApp do hóspede!`
+              : `Novo total do dia: R$ ${newTot.toFixed(2)} atualizado no sistema.`
+          });
+          setLaunchModalFlat(null);
+          fetchData();
+          return;
+        }
+      } catch (err: any) {
+        toast({
+          title: "Erro de comunicação",
+          description: err.message || "Falha na conexão com o servidor.",
+          variant: "destructive"
+        });
+        return;
+      } finally {
+        setSubmittingInspection(false);
+      }
+    }
+
     if (consumedItemsList.length === 0 && !hasCourtesyConsumed && !hasCourtesyCorrection) {
       toast({
         title: "Nenhum consumo informado",
@@ -2379,6 +2804,8 @@ export default function AnserveRestockPage() {
                   className={`rounded-3xl border transition-all duration-200 overflow-hidden ${
                     guestDndLocked
                       ? "border-2 border-rose-600 bg-rose-500/10 shadow-md shadow-rose-500/15"
+                      : !doneToday && (flat.isPriorityCheckinToday || flat.isCleanAwaitingMinibarForCheckin)
+                      ? "border-2 border-red-600 bg-red-500/10 shadow-lg shadow-red-500/20"
                       : flat.isCheckedOut && !doneToday
                       ? "border-rose-500/60 bg-rose-500/5 shadow-md shadow-rose-500/10"
                       : flat.isCheckedOut && doneToday
@@ -2442,6 +2869,30 @@ export default function AnserveRestockPage() {
                         ) : (
                           <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30 text-[10px] font-bold">
                             ⏳ Pendente Hoje
+                          </Badge>
+                        )}
+                        {!doneToday && flat.isPriorityCheckinToday && (
+                          <Badge
+                            className="bg-red-600 text-white border-none text-[10px] font-black animate-pulse"
+                            title={flat.priorityReason || "Prioridade máxima para liberar entrada antecipada"}
+                          >
+                            🔥 PRIORIDADE
+                          </Badge>
+                        )}
+                        {!doneToday && flat.isCleanAwaitingMinibarForCheckin && (
+                          <Badge
+                            className="bg-emerald-600 text-white border-none text-[10px] font-black"
+                            title="A limpeza já foi concluída! Falta apenas a conferência do frigobar para liberar o WhatsApp de Flat Pronto ao hóspede."
+                          >
+                            🧹✅ JÁ LIMPO • LIBERAR CHECK-IN
+                          </Badge>
+                        )}
+                        {!doneToday && flat.isDirect10hCheckinToday && (
+                          <Badge
+                            className="bg-sky-600 text-white border-none text-[10px] font-black"
+                            title="Reserva WhatsApp / Site Oficial com direito a Early Check-in a partir das 10:00"
+                          >
+                            ⚡ Entrada 10h
                           </Badge>
                         )}
                         {flat.isRoomTransferOut && (
@@ -3062,225 +3513,559 @@ export default function AnserveRestockPage() {
                   </div>
 
                   {/* Lista Rolável Separada por Dia */}
-                  <div className="max-h-[46dvh] overflow-y-auto overscroll-contain pr-1 space-y-2.5">
-                    {modalGroups.length === 0 ? (
-                      <div className="p-5 rounded-2xl bg-muted/40 border border-border text-center text-muted-foreground">
-                        Nenhum consumo lançado por dia até o momento neste flat.
-                      </div>
-                    ) : (
-                      modalGroups.map((group) => {
-                        const dayTotal = Number(group.totalDayAmount || 0);
-                        const groupItems = Array.isArray(group.items) ? group.items : [];
-                        const isAllInternalGroup =
-                          dayTotal === 0 &&
-                          groupItems.length > 0 &&
-                          groupItems.every((x) => x.isInternalAdjustment || x.paymentStatus === "ajuste_interno");
-                        return (
-                          <div
-                            key={group.dateYmd}
-                            className="rounded-2xl border border-border bg-card overflow-hidden"
-                          >
-                            <div className="px-3 py-2 bg-muted/50 border-b border-border flex items-center justify-between">
-                              <span className="font-black text-xs text-foreground flex items-center gap-1.5">
-                                <Calendar className="w-3.5 h-3.5 text-sky-500" />
-                                <span>Dia {group.dateBr}</span>
-                              </span>
-                              <span className="font-black font-mono text-xs text-sky-600 dark:text-sky-400">
-                                {dayTotal > 0
-                                  ? `Subtotal: R$ ${dayTotal.toFixed(2)}`
-                                  : isAllInternalGroup
-                                  ? "Ajuste Interno / R$ 0,00"
-                                  : "Cortesia / R$ 0,00"}
-                              </span>
-                            </div>
+                  {(() => {
+                    const renderInlinePaidDayEditor = (
+                      hadPriorWaForTarget: boolean,
+                      targetModeLabel: "current" | "internal" | "last_departed"
+                    ) => {
+                      if (!viewModalPaidEditing) return null;
+                      const nonCourtesyCatalog = products.filter((p) => !p.isCourtesy);
+                      const visibleProdIds = Array.from(
+                        new Set([
+                          ...viewModalPaidEditing.originalProductIds,
+                          ...Object.keys(viewModalPaidQuantities).filter(
+                            (pid) => Number(viewModalPaidQuantities[pid]) > 0
+                          )
+                        ])
+                      );
+                      const availableToAdd = nonCourtesyCatalog.filter(
+                        (p) => !visibleProdIds.includes(p.id)
+                      );
 
-                            <div className="divide-y divide-border px-3">
-                              {groupItems.map((it, idx) => (
+                      let nextTotal = 0;
+                      let hasDiff = false;
+                      const allCheckIds = new Set([
+                        ...Object.keys(viewModalPaidEditing.originalQtyMap),
+                        ...Object.keys(viewModalPaidQuantities)
+                      ]);
+                      for (const pid of allCheckIds) {
+                        const prevQ = Number(viewModalPaidEditing.originalQtyMap[pid] || 0);
+                        const curQ = Math.max(0, Number(viewModalPaidQuantities[pid] || 0));
+                        if (prevQ !== curQ) hasDiff = true;
+                        if (curQ > 0) {
+                          const prod = products.find((x) => x.id === pid);
+                          nextTotal += curQ * (Number(prod?.price) || 0);
+                        }
+                      }
+                      nextTotal = Number(nextTotal.toFixed(2));
+                      const totalLockedUnits = Object.values(viewModalPaidEditing.lockedPaidMap).reduce(
+                        (s, n) => s + n,
+                        0
+                      );
+
+                      return (
+                        <div className="p-3 bg-sky-500/5 border-t border-sky-500/30 space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[10px] font-black text-foreground">
+                              {targetModeLabel === "internal"
+                                ? `Ajuste os itens da baixa interna de ${viewModalPaidEditing.dateBr}:`
+                                : `Ajuste o consumo real do dia ${viewModalPaidEditing.dateBr}:`}
+                            </span>
+                            {totalLockedUnits === 0 && Object.values(viewModalPaidQuantities).some((v) => v > 0) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const zeroed: Record<string, number> = {};
+                                  for (const pid of visibleProdIds) zeroed[pid] = 0;
+                                  setViewModalPaidQuantities(zeroed);
+                                }}
+                                className="px-2 py-0.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[10px] font-black"
+                              >
+                                Zerar tudo do dia
+                              </button>
+                            )}
+                          </div>
+
+                          <div className="space-y-1.5">
+                            {visibleProdIds.map((pid) => {
+                              const prod = products.find((x) => x.id === pid);
+                              const curQty = Math.max(0, Number(viewModalPaidQuantities[pid] || 0));
+                              const minLocked = Math.max(0, Number(viewModalPaidEditing.lockedPaidMap[pid] || 0));
+                              const origQty = Math.max(0, Number(viewModalPaidEditing.originalQtyMap[pid] || 0));
+                              const uPrice = Number(prod?.price) || 0;
+
+                              return (
                                 <div
-                                  key={`${it.orderId}-${it.productId}-${idx}`}
-                                  className="py-2 flex items-center justify-between gap-2"
+                                  key={pid}
+                                  className={`p-2 rounded-xl border flex items-center justify-between gap-2 ${
+                                    curQty === 0
+                                      ? "bg-rose-500/5 border-rose-500/30 opacity-85"
+                                      : curQty !== origQty
+                                      ? "bg-amber-500/10 border-amber-500/40"
+                                      : "bg-card border-border"
+                                  }`}
                                 >
                                   <div className="min-w-0">
-                                    <div className="font-bold text-foreground flex items-center gap-1.5 flex-wrap">
-                                      <span>
-                                        {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
-                                          ? "🛠️ "
-                                          : it.isCourtesy
-                                          ? "🎁 "
-                                          : ""}
-                                        {it.quantity}x {it.productName}
+                                    <div className="font-bold text-[11px] text-foreground flex items-center gap-1.5 flex-wrap">
+                                      <span className={curQty === 0 ? "line-through text-muted-foreground" : ""}>
+                                        {prod?.name || pid}
                                       </span>
-                                      <Badge
-                                        className={`text-[9px] px-1.5 py-0 h-4 ${
-                                          it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
-                                            ? "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30"
-                                            : it.isCourtesy
-                                            ? "bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30"
-                                            : it.paymentStatus === "pago"
-                                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
-                                            : "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
-                                        }`}
-                                      >
-                                        {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
-                                          ? "Ajuste Interno"
-                                          : it.isCourtesy
-                                          ? "Cortesia"
-                                          : it.paymentStatus === "pago"
-                                          ? "Pago"
-                                          : "A pagar"}
-                                      </Badge>
+                                      {minLocked > 0 && (
+                                        <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 text-[9px] px-1.5 py-0 h-4">
+                                          ✓ {minLocked} pago
+                                        </Badge>
+                                      )}
                                     </div>
                                     <span className="text-[10px] text-muted-foreground block">
-                                      {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
-                                        ? it.isCourtesy
-                                          ? "Baixa interna sem cobrança (Cortesia)"
-                                          : `Baixa interna sem cobrança (valor ref. R$ ${Number(it.nominalValue || 0).toFixed(2)})`
-                                        : it.isCourtesy
-                                        ? "Kit de Boas-Vindas (Gratuito)"
-                                        : `R$ ${Number(it.unitPrice || 0).toFixed(2)} un.`}
-                                      {it.launchedByName ? ` • por ${it.launchedByName.split(" ")[0]}` : ""}
+                                      R$ {uPrice.toFixed(2)} un.
+                                      {origQty !== curQty ? ` • Antes: ${origQty}x` : ""}
                                     </span>
                                   </div>
 
-                                  <strong className="font-mono font-black text-xs shrink-0 text-foreground">
-                                    {it.isCourtesy || it.isInternalAdjustment
-                                      ? "R$ 0,00"
-                                      : `R$ ${Number(it.totalPrice || 0).toFixed(2)}`}
-                                  </strong>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        );
-                      })
-                    )}
-
-                    {/* Se houve correção vinculada à última reserva hoje (ou saída anterior em dobradinha), mostra o extrato e permite corrigir cortesia dela */}
-                    {showLastDepSection && lastDep && (
-                      <div className="p-3 rounded-2xl bg-indigo-500/5 border border-indigo-500/30 space-y-2">
-                        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-black text-indigo-700 dark:text-indigo-300">
-                          <span>🔄 Extrato da Última Reserva ({lastDep.guestName} • {lastDep.code})</span>
-                          <span>R$ {Number(lastDep.totalLaunchedAmount || 0).toFixed(2)}</span>
-                        </div>
-
-                        <div className="p-2 rounded-xl bg-card border border-border space-y-2">
-                          <div className="flex items-center justify-between gap-2 flex-wrap text-[10px]">
-                            <span className="font-bold text-foreground">
-                              🎁 Cortesias ({lastDep.code}): 💧 {lastDepWater}/2 Água • 🥜 {lastDepPeanuts}/2 Amendoim
-                            </span>
-                            <button
-                              type="button"
-                              aria-pressed={isEditingLastDepCourtesy}
-                              onClick={() => {
-                                if (isEditingLastDepCourtesy) {
-                                  setViewModalEditingTarget(null);
-                                } else {
-                                  setViewModalEditWater(lastDepWater);
-                                  setViewModalEditPeanuts(lastDepPeanuts);
-                                  setViewModalEditingTarget("last_departed");
-                                }
-                              }}
-                              className="px-2 py-0.5 rounded-lg border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 font-black flex items-center gap-1"
-                            >
-                              {isEditingLastDepCourtesy ? (
-                                <>
-                                  <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                  <span>Cancelar</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Pencil className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                  <span>{lastDepWater > 0 || lastDepPeanuts > 0 ? "Corrigir cortesia" : "Ajustar cortesia"}</span>
-                                </>
-                              )}
-                            </button>
-                          </div>
-
-                          {isEditingLastDepCourtesy && (
-                            <div className="pt-1.5 border-t border-border space-y-2">
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                                <div className="p-1.5 rounded-lg bg-muted/40 border border-border flex items-center justify-between gap-1.5">
-                                  <span className="font-bold text-[10px] truncate">💧 Copo d'Água</span>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    {[0, 1, 2].map((num) => (
-                                      <button
-                                        key={num}
-                                        type="button"
-                                        aria-label={`${num} Copo d'Água (${lastDep.code})`}
-                                        aria-pressed={viewModalEditWater === num}
-                                        onClick={() => setViewModalEditWater(num)}
-                                        className={`w-6 h-6 rounded-md text-[11px] font-black transition-all ${
-                                          viewModalEditWater === num
-                                            ? "bg-sky-600 text-white"
-                                            : "bg-card text-foreground border border-border hover:bg-muted"
-                                        }`}
-                                      >
-                                        {num}
-                                      </button>
-                                    ))}
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <span className="font-mono font-black text-[11px] text-sky-600 dark:text-sky-400 mr-1">
+                                      R$ {(curQty * uPrice).toFixed(2)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Diminuir ${prod?.name || pid}`}
+                                      disabled={curQty <= minLocked}
+                                      title={
+                                        curQty <= minLocked && minLocked > 0
+                                          ? `${minLocked} unidade(s) já paga(s)`
+                                          : "Diminuir quantidade"
+                                      }
+                                      onClick={() =>
+                                        setViewModalPaidQuantities((prev) => ({
+                                          ...prev,
+                                          [pid]: Math.max(minLocked, curQty - 1)
+                                        }))
+                                      }
+                                      className="w-7 h-7 rounded-lg bg-muted/70 hover:bg-muted disabled:opacity-30 flex items-center justify-center border border-border"
+                                    >
+                                      <Minus className="w-3 h-3" />
+                                    </button>
+                                    <span className="font-black text-xs min-w-[20px] text-center">{curQty}</span>
+                                    <button
+                                      type="button"
+                                      aria-label={`Aumentar ${prod?.name || pid}`}
+                                      onClick={() =>
+                                        setViewModalPaidQuantities((prev) => ({
+                                          ...prev,
+                                          [pid]: curQty + 1
+                                        }))
+                                      }
+                                      className="w-7 h-7 rounded-lg bg-sky-600 hover:bg-sky-500 text-white flex items-center justify-center font-bold"
+                                    >
+                                      <Plus className="w-3 h-3" />
+                                    </button>
                                   </div>
                                 </div>
-                                <div className="p-1.5 rounded-lg bg-muted/40 border border-border flex items-center justify-between gap-1.5">
-                                  <span className="font-bold text-[10px] truncate">🥜 Amendoim</span>
-                                  <div className="flex items-center gap-1 shrink-0">
-                                    {[0, 1, 2].map((num) => (
-                                      <button
-                                        key={num}
-                                        type="button"
-                                        aria-label={`${num} Amendoim Mendorato (${lastDep.code})`}
-                                        aria-pressed={viewModalEditPeanuts === num}
-                                        onClick={() => setViewModalEditPeanuts(num)}
-                                        className={`w-6 h-6 rounded-md text-[11px] font-black transition-all ${
-                                          viewModalEditPeanuts === num
-                                            ? "bg-amber-600 text-white"
-                                            : "bg-card text-foreground border border-border hover:bg-muted"
-                                        }`}
-                                      >
-                                        {num}
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="flex items-center justify-end">
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  disabled={
-                                    savingCourtesyCorrection ||
-                                    (viewModalEditWater === lastDepWater && viewModalEditPeanuts === lastDepPeanuts)
-                                  }
-                                  onClick={() => handleSaveViewModalCourtesyCorrection("last_departed")}
-                                  className="h-7 px-3 rounded-xl text-[10px] font-black bg-indigo-600 hover:bg-indigo-700 text-white"
-                                >
-                                  {savingCourtesyCorrection ? "Salvando..." : "Salvar Correção"}
-                                </Button>
-                              </div>
+                              );
+                            })}
+                          </div>
+
+                          {/* + Trocar / Incluir outro produto do catálogo na mesma correção */}
+                          {availableToAdd.length > 0 && (
+                            <div className="flex items-center gap-1.5 pt-0.5">
+                              <select
+                                aria-label="Incluir outro produto na correção deste dia"
+                                value={viewModalAddProductId}
+                                onChange={(e) => {
+                                  const selectedId = e.target.value;
+                                  if (!selectedId) return;
+                                  setViewModalPaidQuantities((prev) => ({
+                                    ...prev,
+                                    [selectedId]: (Number(prev[selectedId]) || 0) + 1
+                                  }));
+                                  setViewModalAddProductId("");
+                                }}
+                                className="flex-1 h-8 rounded-xl border border-border bg-card px-2.5 text-[11px] font-bold text-foreground outline-none"
+                              >
+                                <option value="">+ Incluir / trocar por outro produto...</option>
+                                {availableToAdd.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.name} — R$ {Number(p.price).toFixed(2)}
+                                  </option>
+                                ))}
+                              </select>
                             </div>
                           )}
-                        </div>
 
-                        {(lastDep.dailyLaunches || []).map((dg) => (
-                          <div key={`lastdep-${dg.dateYmd}`} className="p-2 rounded-xl bg-card border border-border space-y-1">
-                            <div className="flex items-center justify-between text-[10px] font-bold">
-                              <span>📅 Dia {dg.dateBr}</span>
-                              <span>R$ {Number(dg.totalDayAmount || 0).toFixed(2)}</span>
-                            </div>
-                            <div className="flex flex-wrap gap-1">
-                              {(dg.items || []).map((dit, didx) => (
-                                <span
-                                  key={`${dit.orderId}-${dit.productId}-${didx}`}
-                                  className="px-1.5 py-0.5 rounded bg-muted text-[10px] font-bold"
-                                >
-                                  {dit.isCourtesy ? "🎁 " : ""}{dit.quantity}x {dit.productName}
-                                </span>
-                              ))}
+                          <Input
+                            value={viewModalPaidReason}
+                            onChange={(e) => setViewModalPaidReason(e.target.value)}
+                            placeholder="Motivo do ajuste (opcional, ex: item trocado / lançado por engano)"
+                            className="h-8 text-[11px] rounded-xl bg-card"
+                          />
+
+                          {/* Regra WhatsApp (Q4): só envia se já houve mensagem anterior */}
+                          {targetModeLabel !== "internal" &&
+                            (hadPriorWaForTarget ? (
+                              isManagerRole ? (
+                                <label className="p-2 rounded-xl bg-sky-500/10 border border-sky-500/30 flex items-start gap-2 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={viewModalSendWa}
+                                    onChange={(e) => setViewModalSendWa(e.target.checked)}
+                                    className="mt-0.5 rounded accent-sky-600"
+                                  />
+                                  <span className="text-[10px] font-semibold text-foreground leading-snug">
+                                    📲 Enviar WhatsApp informando a correção ao hóspede (já recebeu mensagem anterior de consumo)
+                                  </span>
+                                </label>
+                              ) : (
+                                <div className="p-2 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[10px] font-semibold text-sky-900 dark:text-sky-200 leading-snug">
+                                  📲 O hóspede já recebeu aviso de consumo antes: ao salvar, enviaremos uma mensagem explicando a correção automaticamente.
+                                </div>
+                              )
+                            ) : (
+                              <div className="p-2 rounded-xl bg-muted/50 border border-border text-[10px] text-muted-foreground leading-snug">
+                                🔕 O hóspede ainda não recebeu mensagem anterior de consumo — o ajuste atualizará apenas o sistema.
+                              </div>
+                            ))}
+
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/60 flex-wrap">
+                            <span className="text-[10px] font-bold text-muted-foreground">
+                              {targetModeLabel === "internal"
+                                ? `Ref. antes: R$ ${viewModalPaidEditing.originalTotal.toFixed(2)} → Novo: R$ ${nextTotal.toFixed(2)}`
+                                : `Antes: R$ ${viewModalPaidEditing.originalTotal.toFixed(2)} → Novo: R$ ${nextTotal.toFixed(2)}`}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => setViewModalPaidEditing(null)}
+                                className="h-7 px-2.5 rounded-xl text-[10px] font-bold"
+                              >
+                                Cancelar
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={savingPaidCorrection || !hasDiff}
+                                onClick={handleSaveViewModalPaidCorrection}
+                                className="h-7 px-3 rounded-xl text-[11px] font-black bg-emerald-600 hover:bg-emerald-700 text-white"
+                              >
+                                {savingPaidCorrection
+                                  ? "Salvando..."
+                                  : nextTotal <= 0.01 && targetModeLabel !== "internal"
+                                  ? "Zerar Consumo do Dia"
+                                  : "Salvar Correção"}
+                              </Button>
                             </div>
                           </div>
-                        ))}
+                        </div>
+                      );
+                    };
+
+                    return (
+                      <div className="max-h-[46dvh] overflow-y-auto overscroll-contain pr-1 space-y-2.5">
+                        {modalGroups.length === 0 ? (
+                          <div className="p-5 rounded-2xl bg-muted/40 border border-border text-center text-muted-foreground">
+                            Nenhum consumo lançado por dia até o momento neste flat.
+                          </div>
+                        ) : (
+                          modalGroups.map((group) => {
+                            const dayTotal = Number(group.totalDayAmount || 0);
+                            const groupItems = Array.isArray(group.items) ? group.items : [];
+                            const isAllInternalGroup =
+                              dayTotal === 0 &&
+                              groupItems.length > 0 &&
+                              groupItems.every((x) => x.isInternalAdjustment || x.paymentStatus === "ajuste_interno");
+                            const groupTargetMode: "current" | "internal" = isUnoccupiedModal ? "internal" : "current";
+                            const groupSnap = extractGroupPaidSnapshot(group, groupTargetMode === "internal");
+                            const isEditingThisDay =
+                              viewModalPaidEditing?.targetMode === groupTargetMode &&
+                              viewModalPaidEditing?.dateYmd === group.dateYmd;
+
+                            return (
+                              <div
+                                key={group.dateYmd}
+                                className="rounded-2xl border border-border bg-card overflow-hidden"
+                              >
+                                <div className="px-3 py-2 bg-muted/50 border-b border-border flex items-center justify-between gap-2 flex-wrap">
+                                  <span className="font-black text-xs text-foreground flex items-center gap-1.5">
+                                    <Calendar className="w-3.5 h-3.5 text-sky-500" />
+                                    <span>Dia {group.dateBr}</span>
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    {groupSnap.hasAnyItems && !isGuestDndLocked(viewConsumptionModalFlat) && (
+                                      <button
+                                        type="button"
+                                        aria-pressed={isEditingThisDay}
+                                        disabled={groupSnap.isFullyPaidLocked && !isEditingThisDay}
+                                        title={
+                                          groupSnap.isFullyPaidLocked
+                                            ? "Todos os itens deste dia já foram pagos (reabra pelo Admin se necessário)"
+                                            : "Ajustar ou corrigir itens lançados neste dia"
+                                        }
+                                        onClick={() => {
+                                          if (isEditingThisDay) {
+                                            setViewModalPaidEditing(null);
+                                          } else {
+                                            handleStartViewModalPaidEdit(group, groupTargetMode);
+                                          }
+                                        }}
+                                        className={`px-2 py-0.5 rounded-lg text-[10px] font-black flex items-center gap-1 border transition-all disabled:opacity-45 ${
+                                          isEditingThisDay
+                                            ? "bg-muted text-foreground border-border"
+                                            : "bg-card text-sky-700 dark:text-sky-300 border-sky-500/40 hover:bg-sky-500/15"
+                                        }`}
+                                      >
+                                        {isEditingThisDay ? (
+                                          <>
+                                            <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                            <span>Cancelar</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Pencil className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                            <span>{groupSnap.isFullyPaidLocked ? "Pago" : "Corrigir"}</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    )}
+                                    <span className="font-black font-mono text-xs text-sky-600 dark:text-sky-400">
+                                      {dayTotal > 0
+                                        ? `Subtotal: R$ ${dayTotal.toFixed(2)}`
+                                        : isAllInternalGroup
+                                        ? "Ajuste Interno / R$ 0,00"
+                                        : "Cortesia / R$ 0,00"}
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="divide-y divide-border px-3">
+                                  {groupItems.map((it, idx) => (
+                                    <div
+                                      key={`${it.orderId}-${it.productId}-${idx}`}
+                                      className="py-2 flex items-center justify-between gap-2"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="font-bold text-foreground flex items-center gap-1.5 flex-wrap">
+                                          <span>
+                                            {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
+                                              ? "🛠️ "
+                                              : it.isCourtesy
+                                              ? "🎁 "
+                                              : ""}
+                                            {it.quantity}x {it.productName}
+                                          </span>
+                                          <Badge
+                                            className={`text-[9px] px-1.5 py-0 h-4 ${
+                                              it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
+                                                ? "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30"
+                                                : it.isCourtesy
+                                                ? "bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30"
+                                                : it.paymentStatus === "pago"
+                                                ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                                                : "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30"
+                                            }`}
+                                          >
+                                            {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
+                                              ? "Ajuste Interno"
+                                              : it.isCourtesy
+                                              ? "Cortesia"
+                                              : it.paymentStatus === "pago"
+                                              ? "Pago"
+                                              : "A pagar"}
+                                          </Badge>
+                                        </div>
+                                        <span className="text-[10px] text-muted-foreground block">
+                                          {it.isInternalAdjustment || it.paymentStatus === "ajuste_interno"
+                                            ? it.isCourtesy
+                                              ? "Baixa interna sem cobrança (Cortesia)"
+                                              : `Baixa interna sem cobrança (valor ref. R$ ${Number(it.nominalValue || 0).toFixed(2)})`
+                                            : it.isCourtesy
+                                            ? "Kit de Boas-Vindas (Gratuito)"
+                                            : `R$ ${Number(it.unitPrice || 0).toFixed(2)} un.`}
+                                          {it.launchedByName ? ` • por ${it.launchedByName.split(" ")[0]}` : ""}
+                                        </span>
+                                      </div>
+
+                                      <strong className="font-mono font-black text-xs shrink-0 text-foreground">
+                                        {it.isCourtesy || it.isInternalAdjustment
+                                          ? "R$ 0,00"
+                                          : `R$ ${Number(it.totalPrice || 0).toFixed(2)}`}
+                                      </strong>
+                                    </div>
+                                  ))}
+                                </div>
+
+                                {isEditingThisDay &&
+                                  renderInlinePaidDayEditor(
+                                    Boolean(viewConsumptionModalFlat.hadPriorConsumptionWhatsapp),
+                                    groupTargetMode
+                                  )}
+                              </div>
+                            );
+                          })
+                        )}
+
+                        {/* Se houve correção vinculada à última reserva hoje (ou saída anterior em dobradinha), mostra o extrato e permite corrigir cortesia e consumo pago dela */}
+                        {showLastDepSection && lastDep && (
+                          <div className="p-3 rounded-2xl bg-indigo-500/5 border border-indigo-500/30 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] font-black text-indigo-700 dark:text-indigo-300">
+                              <span>🔄 Extrato da Última Reserva ({lastDep.guestName} • {lastDep.code})</span>
+                              <span>R$ {Number(lastDep.totalLaunchedAmount || 0).toFixed(2)}</span>
+                            </div>
+
+                            <div className="p-2 rounded-xl bg-card border border-border space-y-2">
+                              <div className="flex items-center justify-between gap-2 flex-wrap text-[10px]">
+                                <span className="font-bold text-foreground">
+                                  🎁 Cortesias ({lastDep.code}): 💧 {lastDepWater}/2 Água • 🥜 {lastDepPeanuts}/2 Amendoim
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-pressed={isEditingLastDepCourtesy}
+                                  onClick={() => {
+                                    if (isEditingLastDepCourtesy) {
+                                      setViewModalEditingTarget(null);
+                                    } else {
+                                      setViewModalEditWater(lastDepWater);
+                                      setViewModalEditPeanuts(lastDepPeanuts);
+                                      setViewModalEditingTarget("last_departed");
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 font-black flex items-center gap-1"
+                                >
+                                  {isEditingLastDepCourtesy ? (
+                                    <>
+                                      <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                      <span>Cancelar</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pencil className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                      <span>{lastDepWater > 0 || lastDepPeanuts > 0 ? "Corrigir cortesia" : "Ajustar cortesia"}</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+
+                              {isEditingLastDepCourtesy && (
+                                <div className="pt-1.5 border-t border-border space-y-2">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    <div className="p-1.5 rounded-lg bg-muted/40 border border-border flex items-center justify-between gap-1.5">
+                                      <span className="font-bold text-[10px] truncate">💧 Copo d'Água</span>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {[0, 1, 2].map((num) => (
+                                          <button
+                                            key={num}
+                                            type="button"
+                                            aria-label={`${num} Copo d'Água (${lastDep.code})`}
+                                            aria-pressed={viewModalEditWater === num}
+                                            onClick={() => setViewModalEditWater(num)}
+                                            className={`w-6 h-6 rounded-md text-[11px] font-black transition-all ${
+                                              viewModalEditWater === num
+                                                ? "bg-sky-600 text-white"
+                                                : "bg-card text-foreground border border-border hover:bg-muted"
+                                            }`}
+                                          >
+                                            {num}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                    <div className="p-1.5 rounded-lg bg-muted/40 border border-border flex items-center justify-between gap-1.5">
+                                      <span className="font-bold text-[10px] truncate">🥜 Amendoim</span>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        {[0, 1, 2].map((num) => (
+                                          <button
+                                            key={num}
+                                            type="button"
+                                            aria-label={`${num} Amendoim Mendorato (${lastDep.code})`}
+                                            aria-pressed={viewModalEditPeanuts === num}
+                                            onClick={() => setViewModalEditPeanuts(num)}
+                                            className={`w-6 h-6 rounded-md text-[11px] font-black transition-all ${
+                                              viewModalEditPeanuts === num
+                                                ? "bg-amber-600 text-white"
+                                                : "bg-card text-foreground border border-border hover:bg-muted"
+                                            }`}
+                                          >
+                                            {num}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center justify-end">
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      disabled={
+                                        savingCourtesyCorrection ||
+                                        (viewModalEditWater === lastDepWater && viewModalEditPeanuts === lastDepPeanuts)
+                                      }
+                                      onClick={() => handleSaveViewModalCourtesyCorrection("last_departed")}
+                                      className="h-7 px-3 rounded-xl text-[10px] font-black bg-indigo-600 hover:bg-indigo-700 text-white"
+                                    >
+                                      {savingCourtesyCorrection ? "Salvando..." : "Salvar Correção"}
+                                    </Button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+
+                            {(lastDep.dailyLaunches || []).map((dg) => {
+                              const depSnap = extractGroupPaidSnapshot(dg, false);
+                              const isEditingLastDepDay =
+                                viewModalPaidEditing?.targetMode === "last_departed" &&
+                                viewModalPaidEditing?.dateYmd === dg.dateYmd;
+
+                              return (
+                                <div key={`lastdep-${dg.dateYmd}`} className="rounded-xl bg-card border border-border overflow-hidden">
+                                  <div className="p-2 space-y-1">
+                                    <div className="flex items-center justify-between gap-2 text-[10px] font-bold">
+                                      <span>📅 Dia {dg.dateBr}</span>
+                                      <div className="flex items-center gap-1.5">
+                                        {depSnap.hasAnyItems && (
+                                          <button
+                                            type="button"
+                                            aria-pressed={isEditingLastDepDay}
+                                            disabled={depSnap.isFullyPaidLocked && !isEditingLastDepDay}
+                                            onClick={() => {
+                                              if (isEditingLastDepDay) {
+                                                setViewModalPaidEditing(null);
+                                              } else {
+                                                handleStartViewModalPaidEdit(dg, "last_departed");
+                                              }
+                                            }}
+                                            className="px-2 py-0.5 rounded-lg border border-indigo-500/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/10 font-black flex items-center gap-1 disabled:opacity-45"
+                                          >
+                                            {isEditingLastDepDay ? (
+                                              <>
+                                                <RotateCcw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                                <span>Cancelar</span>
+                                              </>
+                                            ) : (
+                                              <>
+                                                <Pencil className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                                <span>{depSnap.isFullyPaidLocked ? "Pago" : "Corrigir"}</span>
+                                              </>
+                                            )}
+                                          </button>
+                                        )}
+                                        <span>R$ {Number(dg.totalDayAmount || 0).toFixed(2)}</span>
+                                      </div>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1">
+                                      {(dg.items || []).map((dit, didx) => (
+                                        <span
+                                          key={`${dit.orderId}-${dit.productId}-${didx}`}
+                                          className="px-1.5 py-0.5 rounded bg-muted text-[10px] font-bold"
+                                        >
+                                          {dit.isCourtesy ? "🎁 " : ""}
+                                          {dit.quantity}x {dit.productName}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                  {isEditingLastDepDay &&
+                                    renderInlinePaidDayEditor(
+                                      Boolean(lastDep.hadPriorConsumptionWhatsapp),
+                                      "last_departed"
+                                    )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
@@ -3960,67 +4745,192 @@ export default function AnserveRestockPage() {
                 />
               </div>
 
+              {/* Aviso Anti-Duplicidade + Botão "Corrigir Consumo Salvo" (Q6 — igual à cortesia) */}
+              {(launchSavedDaySnapshot.hasAnyItems || launchPaidCorrectionMode) && (
+                <div
+                  className={`p-3 rounded-2xl border text-xs space-y-2 ${
+                    launchPaidCorrectionMode
+                      ? "bg-amber-500/15 border-amber-500/45 text-amber-950 dark:text-amber-100"
+                      : "bg-emerald-500/10 border-emerald-500/35 text-emerald-950 dark:text-emerald-100"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="min-w-0 space-y-0.5">
+                      <span className="font-black text-[11px] block">
+                        {launchPaidCorrectionMode
+                          ? `✏️ Corrigindo consumo do dia ${formatYmdToBr(launchDateYmd)} (Antes: R$ ${launchSavedDaySnapshot.totalAmount.toFixed(2)} → Novo: R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)})`
+                          : `✓ Já lançado em ${formatYmdToBr(launchDateYmd)}: ${launchSavedDaySnapshot.summaryText} (R$ ${launchSavedDaySnapshot.totalAmount.toFixed(2)})`}
+                      </span>
+                      <span className="text-[10px] opacity-85 block">
+                        {launchPaidCorrectionMode
+                          ? "Ajuste abaixo a quantidade exata consumida no dia (ou deixe em 0 para zerar lançamento feito por engano)."
+                          : "Marcar produtos abaixo irá ADICIONAR novos itens ao dia. Para corrigir um erro anterior, clique no botão ao lado:"}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {launchPaidCorrectionMode &&
+                        launchSavedDaySnapshot.totalLockedPaidUnits === 0 &&
+                        dailyLaunchCalculation.totalUnits > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setLaunchedQuantities({})}
+                            className="px-2 py-1 rounded-lg bg-rose-600 text-white hover:bg-rose-700 font-black text-[10px]"
+                          >
+                            Zerar dia
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        aria-pressed={launchPaidCorrectionMode}
+                        disabled={launchSavedDaySnapshot.isFullyPaidLocked && !launchPaidCorrectionMode}
+                        onClick={() => {
+                          if (launchPaidCorrectionMode) {
+                            setLaunchPaidCorrectionMode(false);
+                            setLaunchedQuantities({});
+                          } else {
+                            setLaunchPaidCorrectionMode(true);
+                            setLaunchSendCorrectionWa(true);
+                            setLaunchedQuantities({ ...launchSavedDaySnapshot.qtyMap });
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-card border border-border text-foreground hover:bg-muted font-black text-[10px] flex items-center gap-1 disabled:opacity-45"
+                      >
+                        {launchPaidCorrectionMode ? (
+                          <>
+                            <RotateCcw className="w-3 h-3 shrink-0" />
+                            <span>Cancelar correção</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pencil className="w-3 h-3 shrink-0" />
+                            <span>
+                              {launchSavedDaySnapshot.isFullyPaidLocked
+                                ? "Dia já pago"
+                                : "Corrigir consumo salvo"}
+                            </span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {launchPaidCorrectionMode &&
+                    !(
+                      (launchModalFlat?.status === "livre" || launchModalFlat?.status === "entrada_hoje") &&
+                      unoccupiedLaunchMode === "internal_adjustment"
+                    ) &&
+                    (launchSavedDaySnapshot.hadPriorWa ? (
+                      isManagerRole ? (
+                        <label className="p-2 rounded-xl bg-card/80 border border-border flex items-start gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={launchSendCorrectionWa}
+                            onChange={(e) => setLaunchSendCorrectionWa(e.target.checked)}
+                            className="mt-0.5 rounded accent-sky-600"
+                          />
+                          <span className="text-[10px] font-semibold text-foreground leading-snug">
+                            📲 Enviar mensagem de WhatsApp informando a correção ao hóspede (já recebeu aviso anterior)
+                          </span>
+                        </label>
+                      ) : (
+                        <div className="p-2 rounded-xl bg-card/80 border border-border text-[10px] font-semibold text-foreground leading-snug">
+                          📲 Como o hóspede já recebeu mensagem anterior de consumo, enviaremos uma mensagem automática explicando a correção!
+                        </div>
+                      )
+                    ) : (
+                      <div className="p-2 rounded-xl bg-card/60 border border-border text-[10px] text-muted-foreground leading-snug">
+                        🔕 Nenhuma mensagem anterior foi enviada ao hóspede — o ajuste atualizará apenas o sistema.
+                      </div>
+                    ))}
+                </div>
+              )}
+
               {/* Lista de Produtos para Lançar Quantidade Consumida no Dia */}
               <div className="border border-border rounded-2xl overflow-hidden bg-card">
                 <div className="divide-y divide-border max-h-[42vh] overflow-y-auto overscroll-contain">
-                  {dailyLaunchCalculation.rows.map(({ product: prod, qty, subtotal }) => (
-                    <div
-                      key={prod.id}
-                      className={`p-3 flex items-center justify-between gap-3 transition-colors ${
-                        qty > 0 ? "bg-sky-500/10" : "bg-card"
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <span className="font-bold text-xs sm:text-sm text-foreground block truncate">
-                          {prod.name}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          R$ {Number(prod.price).toFixed(2)} un. • Padrão no flat: <strong>{prod.defaultQuantity ?? 2} un.</strong>
-                        </span>
-                      </div>
+                  {dailyLaunchCalculation.rows.map(({ product: prod, qty, subtotal }) => {
+                    const minLockedQty = launchPaidCorrectionMode
+                      ? Math.max(0, Number(launchSavedDaySnapshot.paidMap[prod.id] || 0))
+                      : 0;
+                    const savedPrevQty = launchPaidCorrectionMode
+                      ? Math.max(0, Number(launchSavedDaySnapshot.qtyMap[prod.id] || 0))
+                      : 0;
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {qty > 0 && (
-                          <span className="text-xs font-black font-mono text-sky-600 dark:text-sky-400 mr-1">
-                            R$ {subtotal.toFixed(2)}
+                    return (
+                      <div
+                        key={prod.id}
+                        className={`p-3 flex items-center justify-between gap-3 transition-colors ${
+                          launchPaidCorrectionMode && qty !== savedPrevQty
+                            ? "bg-amber-500/10"
+                            : qty > 0
+                            ? "bg-sky-500/10"
+                            : "bg-card"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-xs sm:text-sm text-foreground block truncate">
+                              {prod.name}
+                            </span>
+                            {minLockedQty > 0 && (
+                              <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 text-[9px] px-1.5 py-0 h-4">
+                                ✓ {minLockedQty} pago
+                              </Badge>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-muted-foreground">
+                            R$ {Number(prod.price).toFixed(2)} un. • Padrão no flat:{" "}
+                            <strong>{prod.defaultQuantity ?? 2} un.</strong>
+                            {launchPaidCorrectionMode && savedPrevQty > 0
+                              ? ` • Salvo: ${savedPrevQty}x`
+                              : ""}
                           </span>
-                        )}
+                        </div>
 
-                        <button
-                          type="button"
-                          aria-label={`Diminuir ${prod.name}`}
-                          disabled={qty <= 0}
-                          onClick={() =>
-                            setLaunchedQuantities((prev) => ({
-                              ...prev,
-                              [prod.id]: Math.max(0, qty - 1)
-                            }))
-                          }
-                          className="w-8 h-8 rounded-xl bg-muted/70 hover:bg-muted active:scale-95 disabled:opacity-30 flex items-center justify-center text-foreground border border-border"
-                        >
-                          <Minus className="w-3.5 h-3.5" aria-hidden="true" />
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {qty > 0 && (
+                            <span className="text-xs font-black font-mono text-sky-600 dark:text-sky-400 mr-1">
+                              R$ {subtotal.toFixed(2)}
+                            </span>
+                          )}
 
-                        <span className="font-black text-sm text-foreground text-center min-w-[24px]">
-                          {qty}
-                        </span>
+                          <button
+                            type="button"
+                            aria-label={`Diminuir ${prod.name}`}
+                            disabled={qty <= minLockedQty}
+                            onClick={() =>
+                              setLaunchedQuantities((prev) => ({
+                                ...prev,
+                                [prod.id]: Math.max(minLockedQty, qty - 1)
+                              }))
+                            }
+                            className="w-8 h-8 rounded-xl bg-muted/70 hover:bg-muted active:scale-95 disabled:opacity-30 flex items-center justify-center text-foreground border border-border"
+                          >
+                            <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
 
-                        <button
-                          type="button"
-                          aria-label={`Aumentar ${prod.name}`}
-                          onClick={() =>
-                            setLaunchedQuantities((prev) => ({
-                              ...prev,
-                              [prod.id]: qty + 1
-                            }))
-                          }
-                          className="w-8 h-8 rounded-xl bg-sky-600 hover:bg-sky-500 text-white active:scale-95 flex items-center justify-center font-bold shadow-xs"
-                        >
-                          <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                        </button>
+                          <span className="font-black text-sm text-foreground text-center min-w-[24px]">
+                            {qty}
+                          </span>
+
+                          <button
+                            type="button"
+                            aria-label={`Aumentar ${prod.name}`}
+                            onClick={() =>
+                              setLaunchedQuantities((prev) => ({
+                                ...prev,
+                                [prod.id]: qty + 1
+                              }))
+                            }
+                            className="w-8 h-8 rounded-xl bg-sky-600 hover:bg-sky-500 text-white active:scale-95 flex items-center justify-center font-bold shadow-xs"
+                          >
+                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {/* Rodapé Total do Dia */}
@@ -4140,7 +5050,12 @@ export default function AnserveRestockPage() {
                   <Button
                     disabled={
                       submittingInspection ||
-                      (launchCourtesyCorrectionMode
+                      (launchPaidCorrectionMode
+                        ? !hasLaunchPaidCorrectionDiff &&
+                          !footerHasCourtesyCorrection &&
+                          welcomeKitWaterConsumed === 0 &&
+                          welcomeKitPeanutsConsumed === 0
+                        : launchCourtesyCorrectionMode
                         ? dailyLaunchCalculation.totalUnits === 0 && !footerHasCourtesyCorrection
                         : dailyLaunchCalculation.totalUnits === 0 &&
                           welcomeKitWaterConsumed === 0 &&
@@ -4150,10 +5065,20 @@ export default function AnserveRestockPage() {
                         !launchModalFlat?.lastDepartedReservation)
                     }
                     onClick={handleSubmitLaunchConsumo}
-                    className="rounded-xl text-xs font-bold bg-sky-600 hover:bg-sky-700 text-white"
+                    className={`rounded-xl text-xs font-bold text-white ${
+                      launchPaidCorrectionMode
+                        ? "bg-amber-600 hover:bg-amber-700"
+                        : "bg-sky-600 hover:bg-sky-700"
+                    }`}
                   >
                     {submittingInspection
-                      ? "Salvando Lançamento..."
+                      ? launchPaidCorrectionMode
+                        ? "Salvando Correção..."
+                        : "Salvando Lançamento..."
+                      : launchPaidCorrectionMode
+                      ? dailyLaunchCalculation.totalUnits === 0
+                        ? "Zerar Consumo do Dia (R$ 0,00)"
+                        : `Salvar Correção do Dia (R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)})`
                       : launchModalFlat &&
                         (launchModalFlat.status === "livre" || launchModalFlat.status === "entrada_hoje") &&
                         unoccupiedLaunchMode === "internal_adjustment"

@@ -104,6 +104,10 @@ export interface ServiceFlat {
   returnedAccessedRoom?: boolean | null;
   returnedNeedsCleaning?: boolean | null;
   returnReason?: string | null;
+  carryOverPriority?: boolean;
+  missedCyclesCount?: number;
+  missedFromCycle?: number | null;
+  blockedByCarryOverPriority?: boolean;
 }
 
 export interface ServiceOrderData {
@@ -113,6 +117,14 @@ export interface ServiceOrderData {
   status: "draft" | "active" | "closed";
   createdAt: string;
   createdBy?: string;
+  currentCycleNumber?: number;
+  recurrence?: {
+    enabled: boolean;
+    frequency: string;
+    intervalDays: number;
+    nextCycleDate?: string | null;
+    prioritizeMissedFlats?: boolean;
+  } | null;
   cleanFlatMode: "never" | "priority" | "always";
   allowedRoomStatuses?: string[];
   maxSimultaneousFlats: number;
@@ -1049,6 +1061,11 @@ export default function ServiceWorkerPortal({ params: propsParams }: ServiceWork
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs font-bold uppercase tracking-wider text-primary">CorpFlats</span>
                 <span className="text-[10px] text-muted-foreground font-semibold">Portal do Prestador</span>
+                {(order.recurrence?.enabled || (order.currentCycleNumber || 1) > 1) && (
+                  <Badge variant="outline" className="text-[10px] py-0 px-1.5 border-violet-300 bg-violet-50 text-violet-700 dark:bg-violet-950/40 dark:text-violet-300 font-bold">
+                    🔄 Ciclo #{order.currentCycleNumber || 1}
+                  </Badge>
+                )}
               </div>
               <h1 className="text-sm font-bold break-words leading-tight">
                 {order.title}
@@ -1463,14 +1480,27 @@ export default function ServiceWorkerPortal({ params: propsParams }: ServiceWork
             return false;
           };
 
-          const inProgressGroup = order.flats.filter((f) => f.status === "in_progress");
-          const availableGroup = order.flats.filter(
-            (f) => f.status === "pending" && !isFlatBlockedByModeOrStatus(f)
+          const sortByCarryOverPriority = (list: ServiceFlat[]) =>
+            [...list].sort((a, b) => {
+              const aP = a.carryOverPriority && a.status !== "done" ? 1 : 0;
+              const bP = b.carryOverPriority && b.status !== "done" ? 1 : 0;
+              if (bP !== aP) return bP - aP;
+              if (aP && bP) {
+                const diffMissed = (b.missedCyclesCount || 0) - (a.missedCyclesCount || 0);
+                if (diffMissed !== 0) return diffMissed;
+              }
+              return (parseInt(String(a.flatNumber), 10) || 0) - (parseInt(String(b.flatNumber), 10) || 0);
+            });
+
+          const inProgressGroup = sortByCarryOverPriority(order.flats.filter((f) => f.status === "in_progress"));
+          const availableGroup = sortByCarryOverPriority(
+            order.flats.filter((f) => f.status === "pending" && !isFlatBlockedByModeOrStatus(f))
           );
-          const blockedGroup = order.flats.filter(
-            (f) => f.status === "pending" && isFlatBlockedByModeOrStatus(f)
+          const blockedGroup = sortByCarryOverPriority(
+            order.flats.filter((f) => f.status === "pending" && isFlatBlockedByModeOrStatus(f))
           );
           const doneGroup = order.flats.filter((f) => f.status === "done");
+          const pendingCarryOverFlats = order.flats.filter((f) => f.status !== "done" && Boolean(f.carryOverPriority));
 
           const renderFlatCard = (flat: ServiceFlat) => {
             // Occupancy Badge (Requirement 1: No guest name, show expected arrival if check-in today)
@@ -1595,6 +1625,8 @@ export default function ServiceWorkerPortal({ params: propsParams }: ServiceWork
                     ? "border-sky-400 bg-sky-50/20 dark:bg-sky-950/20 shadow-md ring-1 ring-sky-300 dark:ring-sky-800"
                     : flat.status === "done"
                     ? "border-emerald-200 bg-slate-50/70 dark:bg-slate-900/60 opacity-90"
+                    : flat.carryOverPriority
+                    ? "border-2 border-rose-500 bg-rose-50/40 dark:bg-rose-950/20 shadow-sm"
                     : !isStatusAllowed
                     ? "border-slate-200 bg-slate-50/60 dark:bg-slate-900/60 opacity-80"
                     : "border-slate-200 bg-white dark:bg-slate-900"
@@ -1607,6 +1639,11 @@ export default function ServiceWorkerPortal({ params: propsParams }: ServiceWork
                         <span className="text-xl font-black text-slate-800 dark:text-slate-100 tracking-tight">
                           Flat {flat.flatNumber}
                         </span>
+                        {flat.carryOverPriority && flat.status !== "done" && (
+                          <Badge className="bg-rose-600 text-white text-[10.5px] font-extrabold py-0.5 px-2 rounded-md">
+                            🚨 PRIORIDADE OBRIGATÓRIA (Pendente do período anterior)
+                          </Badge>
+                        )}
                         {flat.operationalScenarioIcon && flat.operationalScenarioLabel ? (
                           <Badge variant="outline" className="text-[11px] font-semibold flex items-center gap-1 whitespace-normal h-auto rounded-md">
                             <span>{flat.operationalScenarioIcon}</span>
@@ -1922,6 +1959,24 @@ export default function ServiceWorkerPortal({ params: propsParams }: ServiceWork
                 <p className="text-xs text-muted-foreground">
                   Os apartamentos abaixo estão organizados automaticamente conforme as travas de status definidas pela administração.
                 </p>
+
+                {pendingCarryOverFlats.length > 0 && (
+                  <div className="p-3.5 rounded-2xl border-2 border-rose-500 bg-rose-50/90 dark:bg-rose-950/40 text-rose-950 dark:text-rose-100 space-y-1 shadow-xs">
+                    <div className="text-xs font-extrabold flex items-center gap-1.5 text-rose-700 dark:text-rose-300">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>
+                        🚨 Prioridade Obrigatória do Período Anterior ({pendingCarryOverFlats.length})
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] leading-snug font-medium">
+                      Os seguintes apartamentos faltaram no ciclo anterior e <strong>devem ser executados primeiro</strong> sempre que estiverem liberados:{" "}
+                      <strong>
+                        {pendingCarryOverFlats.map((f) => `Flat ${f.flatNumber}`).join(", ")}
+                      </strong>
+                      .
+                    </p>
+                  </div>
+                )}
 
                 {/* Quick Status Counters */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">

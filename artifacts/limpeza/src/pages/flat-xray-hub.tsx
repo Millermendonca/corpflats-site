@@ -19,6 +19,12 @@ import {
   AMENITY_CATEGORIES,
   renderAmenityIcon,
   getFlatActiveAmenities,
+  normalizeFlatDraftState,
+  isAmenityTagActive,
+  toggleAmenityTagList,
+  setStructuredFieldInTagList,
+  deriveStructuredFromTags,
+  canonicalizeAmenityTagId,
 } from "@/lib/flat-amenities";
 import ServiceOrders from "@/pages/service-orders";
 import Tasks from "@/pages/tasks";
@@ -126,8 +132,8 @@ export interface FlatXrayItem {
   occupancyStatus: "ocupado" | "vago";
   currentGuest: string | null;
   tags: string[];
-  airConditionerType: "split" | "janela";
-  bedType: "casal" | "solteiro_duplo";
+  airConditionerType: "split" | "janela" | "";
+  bedType: "casal" | "solteiro_duplo" | "";
   hasMicrowave: boolean;
   notes: string;
   technicalSheet: TechnicalSheet;
@@ -243,9 +249,9 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
 
   // Estado da Aba 2 do Prontuário (Ficha Técnica + 76 Tags)
   const [editTags, setEditTags] = useState<string[]>([]);
-  const [editAcType, setEditAcType] = useState<"split" | "janela">("split");
-  const [editBedType, setEditBedType] = useState<"casal" | "solteiro_duplo">("casal");
-  const [editHasMicrowave, setEditHasMicrowave] = useState<boolean>(true);
+  const [editAcType, setEditAcType] = useState<"split" | "janela" | "">("split");
+  const [editBedType, setEditBedType] = useState<"casal" | "solteiro_duplo" | "">("casal");
+  const [editHasMicrowave, setEditHasMicrowave] = useState<boolean>(false);
   const [editNotes, setEditNotes] = useState<string>("");
   const [editTechSheet, setEditTechSheet] = useState<TechnicalSheet>({});
   const [tagCategoryFilter, setTagCategoryFilter] = useState<string>("all");
@@ -255,10 +261,11 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
   // Carregar dados do flat selecionado para edição
   useEffect(() => {
     if (selectedFlat) {
-      setEditTags(Array.isArray(selectedFlat.tags) ? [...selectedFlat.tags] : []);
-      setEditAcType(selectedFlat.airConditionerType || "split");
-      setEditBedType(selectedFlat.bedType || "casal");
-      setEditHasMicrowave(Boolean(selectedFlat.hasMicrowave));
+      const normalized = normalizeFlatDraftState(selectedFlat);
+      setEditTags(normalized.tags);
+      setEditAcType(normalized.airConditionerType);
+      setEditBedType(normalized.bedType);
+      setEditHasMicrowave(normalized.hasMicrowave);
       setEditNotes(selectedFlat.notes || "");
       setEditTechSheet({
         acModel: selectedFlat.technicalSheet?.acModel || "",
@@ -414,14 +421,15 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
             notes: customPayload.notes,
             technicalSheet: customPayload.technicalSheet,
           }
-        : {
-            tags: editTags,
-            airConditionerType: editAcType,
-            bedType: editBedType,
-            hasMicrowave: editHasMicrowave,
-            notes: editNotes,
-            technicalSheet: editTechSheet,
-          };
+          : {
+              tags: Array.from(new Set(editTags)),
+              airConditionerType: deriveStructuredFromTags(editTags).airConditionerType,
+              bedType: deriveStructuredFromTags(editTags).bedType,
+              hasMicrowave: deriveStructuredFromTags(editTags).hasMicrowave,
+              features: [],
+              notes: editNotes,
+              technicalSheet: editTechSheet,
+            };
 
       const res = await fetch(`/api/flats/${targetId}/tags`, {
         method: "PUT",
@@ -616,19 +624,14 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
     });
   }, [flats, quickFilter, searchQuery]);
 
-  // Toggle de tag na Ficha Técnica / 76 Tags
-  const handleToggleAmenityTag = (amenityLabel: string, amenityId: string) => {
-    setEditTags((prev) => {
-      const exists = prev.some(
-        (t) => t.toLowerCase() === amenityLabel.toLowerCase() || t.toLowerCase() === amenityId.toLowerCase()
-      );
-      if (exists) {
-        return prev.filter(
-          (t) => t.toLowerCase() !== amenityLabel.toLowerCase() && t.toLowerCase() !== amenityId.toLowerCase()
-        );
-      }
-      return [...prev, amenityLabel];
-    });
+  // Toggle de tag na Ficha Técnica / 76 Tags (com exclusão mútua e sincronização 2 vias)
+  const handleToggleAmenityTag = (_amenityLabel: string, amenityId: string) => {
+    const nextTags = toggleAmenityTagList(editTags, amenityId);
+    const derived = deriveStructuredFromTags(nextTags);
+    setEditTags(nextTags);
+    setEditAcType(derived.airConditionerType);
+    setEditBedType(derived.bedType);
+    setEditHasMicrowave(derived.hasMicrowave);
   };
 
   return (
@@ -1623,13 +1626,21 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div className="space-y-1">
                           <Label className="text-xs font-bold">Tipo de Ar-Condicionado</Label>
-                          <Select value={editAcType} onValueChange={(v) => setEditAcType(v as "split" | "janela")}>
+                          <Select
+                            value={editAcType || "none"}
+                            onValueChange={(v) => {
+                              const nextAc = v === "none" ? "" : (v as "split" | "janela");
+                              setEditAcType(nextAc);
+                              setEditTags((prev) => setStructuredFieldInTagList(prev, "airConditionerType", nextAc));
+                            }}
+                          >
                             <SelectTrigger className="h-9 text-xs rounded-xl bg-background">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="split">❄️ Ar Split</SelectItem>
                               <SelectItem value="janela">🪟 Ar de Janela</SelectItem>
+                              <SelectItem value="none">Não especificado</SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
@@ -1656,13 +1667,21 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
 
                         <div className="space-y-1">
                           <Label className="text-xs font-bold">Configuração Principal de Cama</Label>
-                          <Select value={editBedType} onValueChange={(v) => setEditBedType(v as "casal" | "solteiro_duplo")}>
+                          <Select
+                            value={editBedType || "none"}
+                            onValueChange={(v) => {
+                              const nextBed = v === "none" ? "" : (v as "casal" | "solteiro_duplo");
+                              setEditBedType(nextBed);
+                              setEditTags((prev) => setStructuredFieldInTagList(prev, "bedType", nextBed));
+                            }}
+                          >
                             <SelectTrigger className="h-9 text-xs rounded-xl bg-background">
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="casal">🛏️ Cama de Casal</SelectItem>
                               <SelectItem value="solteiro_duplo">🛏️ 2 Camas de Solteiro</SelectItem>
+                              <SelectItem value="none">Não especificado</SelectItem>
                             </SelectContent>
                           </Select>
                         </div>
@@ -1712,7 +1731,11 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                           <div className="flex items-center gap-2 h-9 px-3 rounded-xl border bg-background">
                             <Checkbox
                               checked={editHasMicrowave}
-                              onCheckedChange={(v) => setEditHasMicrowave(Boolean(v))}
+                              onCheckedChange={(v) => {
+                                const nextMicro = Boolean(v);
+                                setEditHasMicrowave(nextMicro);
+                                setEditTags((prev) => setStructuredFieldInTagList(prev, "hasMicrowave", nextMicro));
+                              }}
                               id="chk-microwave"
                             />
                             <Label htmlFor="chk-microwave" className="text-xs font-semibold cursor-pointer">
@@ -1794,15 +1817,12 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                           if (tagSearch.trim() && !a.label.toLowerCase().includes(tagSearch.toLowerCase())) return false;
                           return true;
                         }).map((amenity) => {
-                          const isChecked = editTags.some(
-                            (t) =>
-                              t.toLowerCase() === amenity.label.toLowerCase() ||
-                              t.toLowerCase() === amenity.id.toLowerCase()
-                          );
+                          const isChecked = isAmenityTagActive(editTags, amenity.id);
                           return (
                             <button
                               key={amenity.id}
                               type="button"
+                              aria-pressed={isChecked}
                               onClick={() => handleToggleAmenityTag(amenity.label, amenity.id)}
                               className={`p-2 rounded-xl border text-left text-xs flex items-center gap-2 transition-all ${
                                 isChecked
@@ -1812,7 +1832,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                             >
                               {renderAmenityIcon(amenity.iconName, `w-3.5 h-3.5 shrink-0 ${amenity.colorClass || "text-primary"}`)}
                               <span className="truncate flex-1">{amenity.label}</span>
-                              {isChecked && <Check className="w-3.5 h-3.5 text-primary shrink-0" />}
+                              {isChecked && <Check className="w-3.5 h-3.5 text-primary shrink-0" aria-hidden="true" />}
                             </button>
                           );
                         })}
@@ -1831,10 +1851,17 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                           variant="outline"
                           size="sm"
                           onClick={() => {
-                            if (customTagInput.trim()) {
-                              setEditTags((prev) => [...prev, customTagInput.trim()]);
-                              setCustomTagInput("");
+                            const trimmed = customTagInput.trim();
+                            if (!trimmed) return;
+                            const canonId = canonicalizeAmenityTagId(trimmed);
+                            if (canonId) {
+                              if (!isAmenityTagActive(editTags, canonId)) {
+                                handleToggleAmenityTag(trimmed, canonId);
+                              }
+                            } else if (!editTags.some((t) => t.trim().toLowerCase() === trimmed.toLowerCase())) {
+                              setEditTags((prev) => [...prev, trimmed]);
                             }
+                            setCustomTagInput("");
                           }}
                           className="h-8 text-xs font-bold rounded-xl shrink-0"
                         >

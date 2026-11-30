@@ -480,22 +480,27 @@ export function buildPushPayloadForSubscriber(notification, subscriberRole, unre
     };
   }
 
-  // Caso 2: Check-out para Repositora (título limpo p/ tela de bloqueio + gatilho imediato de voz)
-  if (category === "checkout" && normRole === "anserve_repositora") {
+  // Caso 2: Check-out ou Alerta Urgente de Frigobar para Repositora (título limpo p/ tela de bloqueio + gatilho imediato de voz)
+  if ((category === "checkout" || (category === "minibar" && meta.isRestockerVoiceAlert)) && (normRole === "anserve_repositora" || normRole === "anserve_gestor")) {
     const cleanFlat = flatNumber || "S/N";
-    const spoken = `Check-out flat ${cleanFlat}`;
+    const isPriorityVoice = Boolean(category === "minibar" && meta.isRestockerVoiceAlert);
+    const spoken = isPriorityVoice && meta.speakText
+      ? String(meta.speakText).trim()
+      : `Check-out flat ${cleanFlat}`;
     return {
       id: notification.id,
-      type: "restocker_checkout",
-      category: "checkout",
+      type: isPriorityVoice ? "restocker_priority" : "restocker_checkout",
+      category: isPriorityVoice ? "minibar" : "checkout",
       groupBucket: "checkout",
       isRestockerCheckout: true,
+      isRestockerVoiceAlert: isPriorityVoice,
+      voiceAlertKind: meta.voiceAlertKind || (isPriorityVoice ? "clean_checkin_ready" : "checkout"),
       flatNumber: cleanFlat,
       reservationCode: meta.code || meta.reservationCode || null,
       checkoutTime: meta.checkoutTime || null,
       speakText: spoken,
-      title: `🔔 ${spoken}`,
-      message: `Flat ${cleanFlat} liberado para conferência e reposição do frigobar.`,
+      title: notification.title || `🔔 ${spoken}`,
+      message: notification.message || `Flat ${cleanFlat} liberado para conferência e reposição do frigobar.`,
       targetUrl: "/frigobar-reposicao",
       unreadCount: 1,
       createdAt: notification.createdAt || new Date().toISOString()
@@ -863,12 +868,19 @@ export async function synthesizeCheckoutAudioMp3(flatNumber, options = {}) {
 
   if (!cleanFlat) return null;
 
-  const cacheKey = cleanFlat.toUpperCase();
+  const rawCustomText = options.customText ? String(options.customText).trim() : "";
+  const allowedPhrases = new Set([
+    `Check-out flat ${cleanFlat}`,
+    `Prioridade frigobar flat ${cleanFlat}, flat limpo`,
+    `Flat ${cleanFlat} limpo, conferir frigobar`,
+    `Prioridade frigobar flat ${cleanFlat}`
+  ]);
+  const text = allowedPhrases.has(rawCustomText) ? rawCustomText : `Check-out flat ${cleanFlat}`;
+
+  const cacheKey = text.toUpperCase();
   if (checkoutTtsAudioCache.has(cacheKey)) {
     return checkoutTtsAudioCache.get(cacheKey);
   }
-
-  const text = `Check-out flat ${cleanFlat}`;
   const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&tl=pt-BR&client=tw-ob&q=${encodeURIComponent(text)}`;
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 

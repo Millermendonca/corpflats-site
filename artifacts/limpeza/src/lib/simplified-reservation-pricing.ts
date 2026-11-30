@@ -305,3 +305,162 @@ export function applyTariffQuoteToFlatState<
     totalAmount,
   };
 }
+
+export interface FixedTariffEntityLike {
+  id?: number | string | null;
+  corporateName?: string | null;
+  tradeName?: string | null;
+  name?: string | null;
+  fullName?: string | null;
+  hasFixedRate?: boolean | null;
+  fixedDailyRate?: number | string | null;
+  fixedCleaningFee?: number | string | null;
+  fixedDailyRateDouble?: number | string | null;
+  fixedBreakfastAddon?: number | string | null;
+}
+
+export interface ResolvedFixedTariff {
+  active: true;
+  sourceKind: "company" | "guest";
+  sourceLabel: string;
+  dailyRate: number;
+  cleaningFee: number;
+  baseDailyRate: number;
+  usedDoubleRate: boolean;
+  usedBreakfastAddon: boolean;
+}
+
+function parseOptionalNonNeg(val: unknown): number | null {
+  if (val === undefined || val === null || val === "") return null;
+  const n = Number(String(val).replace(",", "."));
+  if (Number.isNaN(n) || n < 0) return null;
+  return round2Money(n);
+}
+
+export function resolveEntityFixedTariff(
+  entity: FixedTariffEntityLike | null | undefined,
+  sourceKind: "company" | "guest",
+  opts: { guestCount?: number | string; includeBreakfast?: boolean } = {}
+): ResolvedFixedTariff | null {
+  if (!entity || !entity.hasFixedRate) return null;
+  const baseDaily = parseOptionalNonNeg(entity.fixedDailyRate);
+  if (baseDaily === null) return null;
+
+  const occ = Math.max(1, Number(opts.guestCount || 1) || 1);
+  const doubleRate = parseOptionalNonNeg(entity.fixedDailyRateDouble);
+  const usedDoubleRate = occ >= 2 && doubleRate !== null;
+  let dailyRate = usedDoubleRate ? doubleRate : baseDaily;
+
+  const bfAddon = parseOptionalNonNeg(entity.fixedBreakfastAddon);
+  const usedBreakfastAddon = Boolean(opts.includeBreakfast && bfAddon !== null && bfAddon > 0);
+  if (usedBreakfastAddon && bfAddon !== null) {
+    dailyRate = round2Money(dailyRate + bfAddon);
+  }
+
+  const cleaningFee = parseOptionalNonNeg(entity.fixedCleaningFee) ?? 0;
+  const sourceLabel =
+    (sourceKind === "company"
+      ? entity.tradeName || entity.corporateName
+      : entity.fullName || entity.name) ||
+    (sourceKind === "company" ? "Empresa" : "Cliente");
+
+  return {
+    active: true,
+    sourceKind,
+    sourceLabel: String(sourceLabel).trim(),
+    dailyRate,
+    cleaningFee,
+    baseDailyRate: baseDaily,
+    usedDoubleRate,
+    usedBreakfastAddon,
+  };
+}
+
+function defaultBuildDailyRates(
+  cin: string,
+  cout: string,
+  rate: number,
+  chan: string
+): SimpleDailyRateItem[] {
+  if (!cin || !cout || cout <= cin) return [];
+  const start = new Date(`${cin}T12:00:00Z`);
+  const end = new Date(`${cout}T12:00:00Z`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) return [];
+  const items: SimpleDailyRateItem[] = [];
+  const cur = new Date(start);
+  let guard = 0;
+  while (cur < end && guard < 400) {
+    items.push({
+      date: cur.toISOString().slice(0, 10),
+      rate: round2Money(rate),
+      channel: chan || "whatsapp",
+    });
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    guard++;
+  }
+  return items;
+}
+
+export function applyFixedTariffToFlatState<
+  TFlat extends {
+    checkinDate: string;
+    checkoutDate: string;
+    dailyRate: string;
+    dailyRates: SimpleDailyRateItem[];
+    charges: SimpleChargeItem[];
+    rateioTargetInput: string;
+  }
+>(
+  flat: TFlat,
+  tariff: ResolvedFixedTariff,
+  channel: string = "whatsapp",
+  buildDailyRatesFn: (
+    cin: string,
+    cout: string,
+    rate: number,
+    chan: string
+  ) => SimpleDailyRateItem[] = defaultBuildDailyRates,
+  chargeIdFactory: () => string = () => `charge_${Date.now()}_${Math.random().toString(36).slice(2, 6)}_clean`
+): { nextFlat: TFlat; totalAmount: number } {
+  const rebuiltRates = buildDailyRatesFn(
+    flat.checkinDate,
+    flat.checkoutDate,
+    tariff.dailyRate,
+    channel || "whatsapp"
+  );
+  const nonCleaningCharges = (flat.charges || []).filter((c) => c && c.type !== "cleaning");
+  const existingCleaning = (flat.charges || []).find((c) => c && c.type === "cleaning");
+  const nextCharges: SimpleChargeItem[] =
+    tariff.cleaningFee > 0
+      ? [
+          ...nonCleaningCharges,
+          {
+            id: existingCleaning?.id || chargeIdFactory(),
+            type: "cleaning",
+            title: existingCleaning?.title || "Taxa de Limpeza",
+            amount: round2Money(tariff.cleaningFee),
+            notes: existingCleaning?.notes || "",
+            autoOtaCleaning: false,
+          },
+        ]
+      : nonCleaningCharges;
+
+  const nightsSubtotal = round2Money(
+    rebuiltRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0)
+  );
+  const chargesSum = round2Money(
+    nextCharges.reduce((acc, c) => acc + (Number(c.amount) || 0), 0)
+  );
+  const totalAmount = Math.max(0, round2Money(nightsSubtotal + chargesSum));
+
+  return {
+    nextFlat: {
+      ...flat,
+      dailyRate: String(tariff.dailyRate),
+      dailyRates: rebuiltRates,
+      charges: nextCharges,
+      rateioTargetInput: String(totalAmount),
+    },
+    totalAmount,
+  };
+}

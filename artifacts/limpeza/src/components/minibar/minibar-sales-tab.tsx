@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   Gift,
+  Pencil,
   RotateCcw,
   Search,
   Trash2
@@ -22,6 +23,7 @@ export interface MinibarSalesTabProps {
   peanutStock?: any | null;
   pendingInvoicesCount: number;
   canManageAdminActions: boolean;
+  canAdjustConsumption?: boolean;
   sohoFlats: string[];
   salesSearch: string;
   onSalesSearchChange: (value: string) => void;
@@ -34,6 +36,7 @@ export interface MinibarSalesTabProps {
   onOpenPeanutStock?: () => void;
   onExportProductsCsv: () => void;
   onExportSalesCsv: () => void;
+  onAdjustOrderConsumption?: (order: any) => void;
   onReopenSalesOrder: (order: any) => void;
   onDeleteOrder: (order: any) => void;
 }
@@ -44,6 +47,7 @@ export function MinibarSalesTab({
   peanutStock,
   pendingInvoicesCount,
   canManageAdminActions,
+  canAdjustConsumption = false,
   sohoFlats,
   salesSearch,
   onSalesSearchChange,
@@ -56,6 +60,7 @@ export function MinibarSalesTab({
   onOpenPeanutStock,
   onExportProductsCsv,
   onExportSalesCsv,
+  onAdjustOrderConsumption,
   onReopenSalesOrder,
   onDeleteOrder
 }: MinibarSalesTabProps) {
@@ -506,8 +511,8 @@ export function MinibarSalesTab({
                 <th scope="col" className="p-3.5 border-b border-border">Pagamento</th>
                 <th scope="col" className="p-3.5 border-b border-border">Nota Fiscal</th>
                 <th scope="col" className="p-3.5 border-b border-border text-right">Valor</th>
-                {canManageAdminActions && (
-                  <th scope="col" className="p-3.5 border-b border-border text-center w-24">
+                {(canManageAdminActions || canAdjustConsumption) && (
+                  <th scope="col" className="p-3.5 border-b border-border text-center w-28">
                     Ações
                   </th>
                 )}
@@ -517,7 +522,7 @@ export function MinibarSalesTab({
               {filteredReportOrders.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={canManageAdminActions ? 8 : 7}
+                    colSpan={canManageAdminActions || canAdjustConsumption ? 8 : 7}
                     className="p-8 text-center text-muted-foreground"
                   >
                     Nenhuma venda encontrada para os filtros selecionados.
@@ -596,10 +601,26 @@ export function MinibarSalesTab({
                     <td className="p-3.5 text-right font-mono font-black text-foreground border-b border-border/60">
                       R$ {Number(o.totalAmount || 0).toFixed(2)}
                     </td>
-                    {canManageAdminActions && (
+                    {(canManageAdminActions || canAdjustConsumption) && (
                       <td className="p-3.5 text-center border-b border-border/60">
                         <div className="inline-flex items-center justify-center gap-1">
-                          {o.paymentStatus === "pago" && (
+                          {canAdjustConsumption &&
+                            onAdjustOrderConsumption &&
+                            o.paymentStatus !== "pago" &&
+                            Boolean(o.reservationCode) && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                onClick={() => onAdjustOrderConsumption(o)}
+                                title="Ajustar / Corrigir Consumo"
+                                aria-label={`Ajustar consumo do pedido ${o.id}`}
+                                className="h-7 w-7 rounded-lg text-sky-600 hover:text-sky-700 hover:bg-sky-500/15"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
+                          {canManageAdminActions && o.paymentStatus === "pago" && (
                             <Button
                               type="button"
                               variant="ghost"
@@ -612,17 +633,19 @@ export function MinibarSalesTab({
                               <RotateCcw className="w-3.5 h-3.5" />
                             </Button>
                           )}
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => onDeleteOrder(o)}
-                            title="Excluir pedido do histórico (apenas Admin)"
-                            aria-label={`Excluir pedido ${o.id}`}
-                            className="h-7 w-7 rounded-lg text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </Button>
+                          {canManageAdminActions && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => onDeleteOrder(o)}
+                              title="Excluir pedido do histórico (apenas Admin)"
+                              aria-label={`Excluir pedido ${o.id}`}
+                              className="h-7 w-7 rounded-lg text-muted-foreground hover:text-rose-600 hover:bg-rose-500/10"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </Button>
+                          )}
                         </div>
                       </td>
                     )}

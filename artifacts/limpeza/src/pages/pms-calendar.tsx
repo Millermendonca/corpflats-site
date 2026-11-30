@@ -54,8 +54,21 @@ const CHANNEL_CONFIG: Record<string, { label: string; bg: string; text: string; 
 
 import { AccessDenied } from "@/components/access-denied"
 import { PdfViewerDialog } from "@/components/pdf-preview"
-import { FLAT_AMENITIES_CATALOG, AMENITY_CATEGORIES, renderAmenityIcon, getFlatActiveAmenities, FlatAmenityDefinition } from "@/lib/flat-amenities"
+import {
+  FLAT_AMENITIES_CATALOG,
+  AMENITY_CATEGORIES,
+  renderAmenityIcon,
+  getFlatActiveAmenities,
+  normalizeFlatDraftState,
+  isAmenityTagActive,
+  toggleAmenityTagList,
+  removeTagFromList,
+  deriveStructuredFromTags,
+  canonicalizeAmenityTagId,
+  FlatAmenityDefinition,
+} from "@/lib/flat-amenities"
 import { ReservationHoverCard } from "@/components/reservation-hover-card"
+import { FlatInventoryHoverCard } from "@/components/flat-inventory-hover-card"
 import { RoomMoveSwapDialog } from "@/components/room-move-swap-dialog"
 import { DuplicateReservationModal } from "@/components/duplicate-reservation-modal"
 import {
@@ -82,8 +95,11 @@ import {
   applySimpleCleaningFeeEdit,
   applySimpleCleaningFeeRemove,
   applyTariffQuoteToFlatState,
+  applyFixedTariffToFlatState,
+  resolveEntityFixedTariff,
   getCleaningFeeSummary,
   type PmsTariffQuoteResponse,
+  type ResolvedFixedTariff,
 } from "@/lib/simplified-reservation-pricing"
 import {
   CANONICAL_CORPFLATS_19_FLATS,
@@ -230,6 +246,18 @@ function scheduleWritePmsAuxCache(next: { companies?: any[]; agencies?: any[]; c
             companyData: g.companyData,
             financialResponsible: g.financialResponsible,
             defaultBillingRecipients: g.defaultBillingRecipients,
+            defaultPaymentMode: g.defaultPaymentMode,
+            billingEnabled: g.billingEnabled,
+            defaultBoletoTermDays: g.defaultBoletoTermDays,
+            defaultBoletoConsumptionMode: g.defaultBoletoConsumptionMode,
+            defaultBoletoFinePct: g.defaultBoletoFinePct,
+            defaultBoletoInterestPct: g.defaultBoletoInterestPct,
+            preferredInvoiceRecipient: g.preferredInvoiceRecipient,
+            hasFixedRate: g.hasFixedRate,
+            fixedDailyRate: g.fixedDailyRate,
+            fixedCleaningFee: g.fixedCleaningFee,
+            fixedDailyRateDouble: g.fixedDailyRateDouble,
+            fixedBreakfastAddon: g.fixedBreakfastAddon,
             isMonthlyGuest: g.isMonthlyGuest,
             clientType: g.clientType,
             autoEmitInvoice: g.autoEmitInvoice,
@@ -622,6 +650,8 @@ const CrmGuestFieldsBlock = memo(function CrmGuestFieldsBlock({
 
 function isCompanyBillingActive(c: any): boolean {
   if (!c) return false
+  if (c.defaultPaymentMode === "faturado_boleto") return true
+  if (c.defaultPaymentMode === "pix_antecipado" || c.defaultPaymentMode === "collect_at_checkin") return false
   if (c.billingEnabled !== undefined) return Boolean(c.billingEnabled)
   if (c.isInvoiceOnly === true || c.companyRole === "invoice_only") return false
   const terms = String(c.billingTerms || "").trim().toLowerCase()
@@ -661,16 +691,22 @@ const MemoCompanySelect = memo(function MemoCompanySelect({
       : companies
     return list.map((c: any) => {
       const hasBilling = isCompanyBillingActive(c)
+      const isCheckinPay = !hasBilling && c.defaultPaymentMode === "collect_at_checkin"
       const isInvOnly = c.allowsDirectReservations === false || c.isInvoiceOnly === true || c.companyRole === "invoice_only"
       const cnpjLabel = c.cnpj && (!skipInformadoCnpj || !String(c.cnpj).includes("Informado")) ? ` • CNPJ: ${c.cnpj}` : ""
       const tagLabel = hasBilling
-        ? ` • Faturado (${c.defaultBoletoTermDays ? `${c.defaultBoletoTermDays}d` : (c.billingTerms || "28d")})`
+        ? ` • Faturado (${c.defaultBoletoTermDays ? `${c.defaultBoletoTermDays}d` : (c.billingTerms || "30d")})`
+        : isCheckinPay
+        ? " • Cobrar no Check-in"
         : (isInvOnly ? " • Só NFS-e" : " • Sem Faturamento")
+      const fixedLabel = c.hasFixedRate && Number(c.fixedDailyRate) > 0
+        ? ` • 💎 R$ ${Number(c.fixedDailyRate)}/d${c.fixedCleaningFee !== null && c.fixedCleaningFee !== undefined && c.fixedCleaningFee !== "" ? ` + R$ ${Number(c.fixedCleaningFee)}` : ""}`
+        : ""
       return (
         <SelectItem key={c.id} value={String(c.id)}>
           <span className="font-semibold">{c.tradeName || c.corporateName}</span>
           {cnpjLabel}
-          <span className="text-[10px] opacity-75">{tagLabel}</span>
+          <span className="text-[10px] opacity-75">{tagLabel}{fixedLabel}</span>
         </SelectItem>
       )
     })
@@ -3051,6 +3087,9 @@ export default function PmsCalendar(props?: {
   selectedResRef.current = selectedRes
   const [mobileCardResId, setMobileCardResId] = useState<number | string | null>(null)
   useBackLayer(mobileCardResId !== null, () => setMobileCardResId(null), "pms-mobile-res-card")
+  const [mobileCardFlatId, setMobileCardFlatId] = useState<number | string | null>(null)
+  useBackLayer(mobileCardFlatId !== null, () => setMobileCardFlatId(null), "pms-mobile-flat-card")
+  const flatHeaderPointerTypeRef = useRef<string>("mouse")
   const [roomMoveModalState, setRoomMoveModalState] = useState<{
     open: boolean;
     originReservation: any | null;
@@ -4179,7 +4218,8 @@ export default function PmsCalendar(props?: {
   const [flatTags, setFlatTags] = useState<string[]>([])
   const [flatAirType, setFlatAirType] = useState("split")
   const [flatBedType, setFlatBedType] = useState("casal")
-  const [flatHasMicrowave, setFlatHasMicrowave] = useState(true)
+  const [flatHasMicrowave, setFlatHasMicrowave] = useState(false)
+  const [flatNotes, setFlatNotes] = useState("")
   const [flatCustomTagInput, setFlatCustomTagInput] = useState("")
   const [customEmojiSelected, setCustomEmojiSelected] = useState("🏷️")
 
@@ -4196,10 +4236,11 @@ export default function PmsCalendar(props?: {
     } catch (e) {}
     return [
       "cama_casal", "2_camas_solteiro", "ar_split", "ar_janela", "microondas",
-      "frigobar", "cafeteira", "cozinha_completa", "wifi_alta_velocidade",
-      "home_office", "smart_tv", "fechadura_digital", "garagem_coberta",
-      "elevador", "portaria_24h", "piscina", "academia", "aceita_pet",
-      "proibido_fumar", "foco_corporativo", "longa_estadia", "reformado"
+      "frigobar", "fogao_cooktop", "cafeteira", "sanduicheira", "cozinha_completa",
+      "ferro_passar", "secador_cabelo", "cortina_blackout", "wifi_alta_velocidade",
+      "home_office", "smart_tv", "tv_a_cabo", "canais_streaming", "fechadura_digital",
+      "garagem_coberta", "elevador", "portaria_24h", "piscina", "academia",
+      "aceita_pet", "proibido_fumar", "foco_corporativo", "longa_estadia", "reformado"
     ];
   });
   const [essentialConfigModalOpen, setEssentialConfigModalOpen] = useState(false);
@@ -4324,6 +4365,9 @@ export default function PmsCalendar(props?: {
   const [formRecSendEmail, setFormRecSendEmail] = useState(true)
   const [formRecSendWhatsapp, setFormRecSendWhatsapp] = useState(true)
   const [emittingResBoleto, setEmittingResBoleto] = useState(false)
+  const [formSaveBillingToCrm, setFormSaveBillingToCrm] = useState(true)
+  const [formSaveFixedRateToCrm, setFormSaveFixedRateToCrm] = useState(false)
+  const [formCollectAtCheckin, setFormCollectAtCheckin] = useState(false)
 
   // Quick Inline Agency Creation State
   const [newAgencyInlineOpen, setNewAgencyInlineOpen] = useState(false)
@@ -4344,11 +4388,15 @@ export default function PmsCalendar(props?: {
   const [newCompanyModalContext, setNewCompanyModalContext] = useState<"invoice_only" | "requester_corporate" | "b2b_client">("requester_corporate")
   const [newCompAllowsDirectReservations, setNewCompAllowsDirectReservations] = useState(true)
   const [newCompBillingEnabled, setNewCompBillingEnabled] = useState(false)
-  const [newCompBoletoTermDays, setNewCompBoletoTermDays] = useState("28")
+  const [newCompDefaultPaymentMode, setNewCompDefaultPaymentMode] = useState<"pix_antecipado" | "faturado_boleto" | "collect_at_checkin">("faturado_boleto")
+  const [newCompBoletoTermDays, setNewCompBoletoTermDays] = useState("30")
   const [newCompBoletoConsumptionMode, setNewCompBoletoConsumptionMode] = useState<"not_billed" | "single" | "separate">("not_billed")
   const [newCompConsumptionSamePayer, setNewCompConsumptionSamePayer] = useState(true)
   const [newCompConsumptionPayerType, setNewCompConsumptionPayerType] = useState<"company" | "guest">("guest")
   const [newCompConsumptionTermDays, setNewCompConsumptionTermDays] = useState("15")
+  const [newCompHasFixedRate, setNewCompHasFixedRate] = useState(false)
+  const [newCompFixedDailyRate, setNewCompFixedDailyRate] = useState("")
+  const [newCompFixedCleaningFee, setNewCompFixedCleaningFee] = useState("")
   const [newCompCorporateName, setNewCompCorporateName] = useState("")
   const [newCompTradeName, setNewCompTradeName] = useState("")
   const [newCompCnpj, setNewCompCnpj] = useState("")
@@ -4777,6 +4825,7 @@ export default function PmsCalendar(props?: {
           const now = Date.now();
           if (now - lastToggleCardTimeRef.current > 400) {
             lastToggleCardTimeRef.current = now;
+            setMobileCardFlatId(null);
             setMobileCardResId(prev => (prev === current.res.id ? null : current.res.id));
           }
         } else {
@@ -5663,6 +5712,8 @@ export default function PmsCalendar(props?: {
   // Block Details, Editing and Removal State
   const [selectedBlockForDetails, setSelectedBlockForDetails] = useState<any>(null)
   const [blockDetailsModalOpen, setBlockDetailsModalOpen] = useState(false)
+  const [blockPendingDelete, setBlockPendingDelete] = useState<any | null>(null)
+  const [confirmingModalBlockDelete, setConfirmingModalBlockDelete] = useState(false)
   const [deletingBlock, setDeletingBlock] = useState(false)
   const [savingBlockEdit, setSavingBlockEdit] = useState(false)
   const [editBlockStart, setEditBlockStart] = useState("")
@@ -5671,7 +5722,12 @@ export default function PmsCalendar(props?: {
   const [editBlockNotes, setEditBlockNotes] = useState("")
 
   const handleOpenBlockDetails = (blockItem: any, flat: any) => {
-    setSelectedBlockForDetails({ ...blockItem, flatNumber: flat.number, flatId: flat.id })
+    setConfirmingModalBlockDelete(false)
+    setSelectedBlockForDetails({
+      ...blockItem,
+      flatNumber: flat?.number ?? blockItem.flatNumber,
+      flatId: flat?.id ?? blockItem.flatId
+    })
     setEditBlockStart(blockItem.startDate || "")
     setEditBlockEnd(blockItem.endDate || "")
     setEditBlockReason(blockItem.reason || "manutencao")
@@ -5685,7 +5741,11 @@ export default function PmsCalendar(props?: {
     try {
       const normalizedStart = editBlockStart <= editBlockEnd ? editBlockStart : editBlockEnd
       const normalizedEnd = editBlockStart <= editBlockEnd ? editBlockEnd : editBlockStart
-      const res = await fetch(`/api/pms/blocks/${encodeURIComponent(String(selectedBlockForDetails.id))}`, {
+      const rawId =
+        selectedBlockForDetails.id != null && String(selectedBlockForDetails.id).trim() !== ""
+          ? String(selectedBlockForDetails.id).trim()
+          : "null"
+      const res = await fetch(`/api/pms/blocks/${encodeURIComponent(rawId)}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -5704,32 +5764,140 @@ export default function PmsCalendar(props?: {
         })
         setBlockDetailsModalOpen(false)
         setSelectedBlockForDetails(null)
+        setConfirmingModalBlockDelete(false)
+        lastCalendarVersionRef.current = { windowKey: "", version: "" }
         fetchData(false)
         notifyCalendarUpdated()
+      } else {
+        const err = await res.json().catch(() => ({}))
+        toast({
+          title: "Erro ao atualizar bloqueio",
+          description: err.error || "Não foi possível salvar a alteração do bloqueio.",
+          variant: "destructive"
+        })
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error("Erro ao atualizar bloqueio:", e)
+      toast({
+        title: "Erro ao atualizar bloqueio",
+        description: e?.message || "Falha de comunicação ao atualizar bloqueio.",
+        variant: "destructive"
+      })
     } finally {
       setSavingBlockEdit(false)
     }
   }
 
-  const handleDeleteBlock = async (blockId: number) => {
-    if (!confirm("Tem certeza que deseja remover este bloqueio e liberar o quarto para reservas?")) return
+  const executeDeleteBlock = async (blockTarget: any) => {
+    if (!blockTarget) return
     setDeletingBlock(true)
     try {
-      const res = await fetch(`/api/pms/blocks/${blockId}`, {
+      const targetObj =
+        typeof blockTarget === "object" && blockTarget !== null
+          ? blockTarget
+          : (data.blocks || []).find((b: any) => String(b?.id) === String(blockTarget)) || { id: blockTarget }
+
+      const rawId =
+        targetObj.id !== null &&
+        targetObj.id !== undefined &&
+        String(targetObj.id).trim() !== "" &&
+        !(typeof targetObj.id === "number" && !Number.isFinite(targetObj.id))
+          ? String(targetObj.id).trim()
+          : "null"
+      const isNullishId = rawId === "null" || rawId === "undefined" || rawId === "NaN"
+
+      const qs = new URLSearchParams()
+      if (targetObj.flatId != null && String(targetObj.flatId).trim() !== "") {
+        qs.set("flatId", String(targetObj.flatId))
+      }
+      if (targetObj.flatNumber != null && String(targetObj.flatNumber).trim() !== "") {
+        qs.set("flatNumber", String(targetObj.flatNumber))
+      }
+      if (targetObj.startDate) qs.set("startDate", String(targetObj.startDate))
+      if (targetObj.endDate) qs.set("endDate", String(targetObj.endDate))
+      if (targetObj.serviceOrderId != null) qs.set("serviceOrderId", String(targetObj.serviceOrderId))
+      if (targetObj.observationId != null) qs.set("observationId", String(targetObj.observationId))
+
+      const qsSuffix = qs.toString() ? `?${qs.toString()}` : ""
+      let res = await fetch(`/api/pms/blocks/${encodeURIComponent(rawId)}${qsSuffix}`, {
         method: "DELETE",
         credentials: "include"
       })
-      if (res.ok) {
-        setBlockDetailsModalOpen(false)
-        setSelectedBlockForDetails(null)
-        fetchData()
-        notifyCalendarUpdated()
+      if (res.status === 405 || res.status === 404) {
+        res = await fetch(`/api/pms/blocks/${encodeURIComponent(rawId)}/delete${qsSuffix}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            flatId: targetObj.flatId,
+            flatNumber: targetObj.flatNumber,
+            startDate: targetObj.startDate,
+            endDate: targetObj.endDate,
+            serviceOrderId: targetObj.serviceOrderId,
+            observationId: targetObj.observationId
+          }),
+          credentials: "include"
+        })
       }
-    } catch (e) {
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        throw new Error(err.error || `Falha ao remover bloqueio (HTTP ${res.status}).`)
+      }
+
+      setData(prev => {
+        const nextBlocks = (prev.blocks || []).filter((b: any) => {
+          if (!b) return false
+          if (b === targetObj) return false
+          if (!isNullishId && String(b.id) === rawId) return false
+          const sameFlat =
+            (targetObj.flatId != null && Number(b.flatId) === Number(targetObj.flatId)) ||
+            (targetObj.flatNumber != null && String(b.flatNumber) === String(targetObj.flatNumber))
+          if (
+            isNullishId &&
+            sameFlat &&
+            (!targetObj.startDate || b.startDate === targetObj.startDate) &&
+            (!targetObj.endDate || b.endDate === targetObj.endDate)
+          ) {
+            return false
+          }
+          return true
+        })
+        if (!modalOnly) {
+          scheduleWritePmsCalendarCache({
+            flats: prev.flats,
+            reservations: prev.reservations,
+            blocks: nextBlocks,
+            expiredPreReservations: prev.expiredPreReservations,
+            checkinTime: defaultCheckinTime,
+            checkoutTime: defaultCheckoutTime
+          })
+        }
+        return {
+          ...prev,
+          blocks: nextBlocks
+        }
+      })
+
+      const flatLabel = targetObj.flatNumber ? `Apt ${targetObj.flatNumber}` : "Apartamento"
+      toast({
+        title: "Bloqueio removido!",
+        description: `${flatLabel} liberado imediatamente para reservas.`
+      })
+
+      setBlockDetailsModalOpen(false)
+      setSelectedBlockForDetails(null)
+      setBlockPendingDelete(null)
+      setConfirmingModalBlockDelete(false)
+      lastCalendarVersionRef.current = { windowKey: "", version: "" }
+      fetchData(false)
+      notifyCalendarUpdated()
+    } catch (e: any) {
       console.error("Erro ao remover bloqueio:", e)
+      toast({
+        title: "Erro ao remover bloqueio",
+        description: e?.message || "Não foi possível remover o bloqueio deste apartamento.",
+        variant: "destructive"
+      })
     } finally {
       setDeletingBlock(false)
     }
@@ -6235,12 +6403,23 @@ export default function PmsCalendar(props?: {
 
   // Auto-scroll inicial para posicionar o dia de hoje na 3ª ou 4ª coluna à esquerda
 
+  const applyNextFlatTagsState = (nextTags: string[]) => {
+    const derived = deriveStructuredFromTags(nextTags)
+    setFlatTags(nextTags)
+    setFlatAirType(derived.airConditionerType)
+    setFlatBedType(derived.bedType)
+    setFlatHasMicrowave(derived.hasMicrowave)
+  }
+
   const handleOpenFlatTagsModal = (flat: any) => {
+    const normalized = normalizeFlatDraftState(flat)
+    setMobileCardFlatId(null)
     setSelectedFlatForTags(flat)
-    setFlatTags(Array.isArray(flat.tags) ? [...flat.tags] : [])
-    setFlatAirType(flat.airConditionerType || (flat.tags?.includes("Ar Janela") ? "janela" : "split"))
-    setFlatBedType(flat.bedType || (flat.tags?.includes("2 Camas Solteiro") ? "solteiro_duplo" : "casal"))
-    setFlatHasMicrowave(flat.hasMicrowave !== undefined ? flat.hasMicrowave : (flat.tags?.includes("Micro-ondas") ?? true))
+    setFlatTags(normalized.tags)
+    setFlatAirType(normalized.airConditionerType)
+    setFlatBedType(normalized.bedType)
+    setFlatHasMicrowave(normalized.hasMicrowave)
+    setFlatNotes(String(flat.notes || ""))
     setFlatCustomTagInput("")
     setFlatTagsModalOpen(true)
   }
@@ -6248,22 +6427,27 @@ export default function PmsCalendar(props?: {
   const handleAddCustomTag = (e?: React.FormEvent) => {
     if (e) e.preventDefault()
     const trimmed = flatCustomTagInput.trim()
-    if (trimmed && !flatTags.includes(trimmed)) {
-      setFlatTags(prev => [...prev, trimmed])
+    if (!trimmed) return
+    const canonId = canonicalizeAmenityTagId(trimmed)
+    if (canonId) {
+      if (!isAmenityTagActive(flatTags, canonId)) {
+        applyNextFlatTagsState(toggleAmenityTagList(flatTags, canonId))
+      }
+      setFlatCustomTagInput("")
+      return
+    }
+    if (!flatTags.some(t => t.trim().toLowerCase() === trimmed.toLowerCase())) {
+      applyNextFlatTagsState([...flatTags, trimmed])
       setFlatCustomTagInput("")
     }
   }
 
   const handleRemoveTag = (tagToRemove: string) => {
-    setFlatTags(prev => prev.filter(t => t !== tagToRemove))
+    applyNextFlatTagsState(removeTagFromList(flatTags, tagToRemove))
   }
 
-  const handleTogglePresetTag = (tag: string) => {
-    if (flatTags.includes(tag)) {
-      handleRemoveTag(tag)
-    } else {
-      setFlatTags(prev => [...prev, tag])
-    }
+  const handleToggleAmenityItem = (amenityId: string) => {
+    applyNextFlatTagsState(toggleAmenityTagList(flatTags, amenityId))
   }
 
   const handleSaveFlatTags = async (e: React.FormEvent) => {
@@ -6271,30 +6455,9 @@ export default function PmsCalendar(props?: {
     if (!selectedFlatForTags) return
     setSavingFlatTags(true)
 
-    // Sincroniza presets com as tags
-    const finalTags = [...flatTags]
-    if (flatAirType === "split" && !finalTags.includes("Split")) finalTags.push("Split")
-    if (flatAirType === "janela" && !finalTags.includes("Ar Janela")) finalTags.push("Ar Janela")
-    if (flatAirType === "split") {
-      const idx = finalTags.indexOf("Ar Janela"); if (idx > -1) finalTags.splice(idx, 1)
-    }
-    if (flatAirType === "janela") {
-      const idx = finalTags.indexOf("Split"); if (idx > -1) finalTags.splice(idx, 1)
-    }
-
-    if (flatBedType === "solteiro_duplo" && !finalTags.includes("2 Solteiro")) finalTags.push("2 Solteiro")
-    if (flatBedType === "casal" && !finalTags.includes("Casal")) finalTags.push("Casal")
-    if (flatBedType === "casal") {
-      const idx = finalTags.indexOf("2 Solteiro"); if (idx > -1) finalTags.splice(idx, 1)
-    }
-    if (flatBedType === "solteiro_duplo") {
-      const idx = finalTags.indexOf("Casal"); if (idx > -1) finalTags.splice(idx, 1)
-    }
-
-    if (flatHasMicrowave && !finalTags.includes("Micro-ondas")) finalTags.push("Micro-ondas")
-    if (!flatHasMicrowave) {
-      const idx = finalTags.indexOf("Micro-ondas"); if (idx > -1) finalTags.splice(idx, 1)
-    }
+    const derived = deriveStructuredFromTags(flatTags)
+    const cleanTags = Array.from(new Set(flatTags))
+    const trimmedNotes = flatNotes.trim()
 
     try {
       const res = await fetch(`/api/flats/${selectedFlatForTags.id}/tags`, {
@@ -6302,15 +6465,42 @@ export default function PmsCalendar(props?: {
         headers: { "Content-Type": "application/json" },
         credentials: "include",
         body: JSON.stringify({
-          tags: Array.from(new Set(finalTags)),
-          airConditionerType: flatAirType,
-          bedType: flatBedType,
-          hasMicrowave: flatHasMicrowave
+          tags: cleanTags,
+          airConditionerType: derived.airConditionerType,
+          bedType: derived.bedType,
+          hasMicrowave: derived.hasMicrowave,
+          features: [],
+          notes: trimmedNotes
         })
       })
       if (res.ok) {
+        const json = await res.json().catch(() => null)
+        const updatedPatch = json?.flat || {
+          tags: cleanTags,
+          airConditionerType: derived.airConditionerType,
+          bedType: derived.bedType,
+          hasMicrowave: derived.hasMicrowave,
+          features: [],
+          notes: trimmedNotes,
+        }
+        setData(prev => {
+          const nextFlats = prev.flats.map(f =>
+            f.id === selectedFlatForTags.id ? { ...f, ...updatedPatch } : f
+          )
+          if (!modalOnly) {
+            scheduleWritePmsCalendarCache({
+              flats: nextFlats,
+              reservations: prev.reservations,
+              blocks: prev.blocks,
+              expiredPreReservations: prev.expiredPreReservations,
+              checkinTime: prev.settings?.checkinTime,
+              checkoutTime: prev.settings?.checkoutTime,
+            })
+          }
+          return { ...prev, flats: nextFlats }
+        })
         setFlatTagsModalOpen(false)
-        fetchData()
+        fetchData(false)
         notifyCalendarUpdated()
       }
     } finally {
@@ -6535,6 +6725,7 @@ export default function PmsCalendar(props?: {
     blockModalOpen || 
     flatTagsModalOpen || 
     blockDetailsModalOpen || 
+    blockPendingDelete ||
     essentialConfigModalOpen ||
     expiredModalOpen ||
     pkgReactivateTarget
@@ -6714,6 +6905,9 @@ export default function PmsCalendar(props?: {
     setFormRecFinResp(true)
     setFormRecSendEmail(true)
     setFormRecSendWhatsapp(true)
+    setFormSaveBillingToCrm(true)
+    setFormSaveFixedRateToCrm(false)
+    setFormCollectAtCheckin(false)
     setRawBoletoInputs({})
     setAuditLogs([])
     setCommunications([])
@@ -7576,6 +7770,9 @@ export default function PmsCalendar(props?: {
     setFormRecFinResp(Boolean(billRec.financialResponsible ?? true))
     setFormRecSendEmail(billRec.sendEmail !== false)
     setFormRecSendWhatsapp(billRec.sendWhatsapp !== false)
+    setFormSaveBillingToCrm(true)
+    setFormSaveFixedRateToCrm(false)
+    setFormCollectAtCheckin(Boolean(resItem.collectAtCheckin))
     setResModalTab("reservation")
     setAuditLogs(Array.isArray(resItem.auditLogs) ? resItem.auditLogs : [])
     if (!options?.skipRemoteSideEffects) {
@@ -8037,14 +8234,118 @@ export default function PmsCalendar(props?: {
     }
   }, [modalOnly, loading, data.reservations, data.expiredPreReservations])
 
+  const tariffQuoteAbortRef = useRef<AbortController | null>(null)
+  const syncTotalsAndPaymentsRef = useRef<any>(null)
+
+  const activeFixedTariff = useMemo<ResolvedFixedTariff | null>(() => {
+    if (formChannel === "booking" || formChannel === "airbnb" || formChannel === "b2b") {
+      return null
+    }
+    const tariffOpts = {
+      guestCount: primaryFlat.guestCount || "1",
+      includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+    }
+    if (formCompanyId && (formRequesterType === "company" || formInvoiceRecipientType === "company")) {
+      const comp = companies.find((c: any) => String(c.id) === String(formCompanyId))
+      const compTariff = resolveEntityFixedTariff(comp, "company", tariffOpts)
+      if (compTariff) return compTariff
+    }
+    if (primaryFlat.guest1.guestId && primaryFlat.guest1.guestId !== "manual") {
+      const g1 = crmGuests.find((cg: any) => String(cg.id) === String(primaryFlat.guest1.guestId))
+      const guestTariff = resolveEntityFixedTariff(g1, "guest", tariffOpts)
+      if (guestTariff) return guestTariff
+    }
+    return null
+  }, [
+    formChannel,
+    formCompanyId,
+    formRequesterType,
+    formInvoiceRecipientType,
+    companies,
+    crmGuests,
+    primaryFlat.guestCount,
+    primaryFlat.includeBreakfast,
+    primaryFlat.guest1.guestId,
+  ])
+
+  const applyFixedTariffToFormFlats = (
+    tariff: ResolvedFixedTariff,
+    opts?: {
+      entity?: any
+      source?: "company" | "guest"
+      sourceFlats?: FlatReservationFormItem[]
+      targetChannel?: string
+      overridePaymentMethod?: string
+      overrideFaturadoBoleto?: boolean
+      overrideCollectAtCheckin?: boolean
+    }
+  ) => {
+    if (selectedRes) return
+    const effChan =
+      opts?.targetChannel ||
+      (formChannel && formChannel !== "booking" && formChannel !== "airbnb" ? formChannel : "whatsapp")
+    if (effChan === "booking" || effChan === "airbnb") return
+
+    tariffQuoteAbortRef.current?.abort()
+    setLoadingTariffQuote(false)
+    setTariffQuote(null)
+    simplePriceManuallyEditedRef.current = false
+    setSimplePriceManuallyEdited(false)
+    setSimpleTotalDraft(null)
+
+    const currentFlats = opts?.sourceFlats || formFlatsRef.current || formFlats
+    const nextFlats = currentFlats.map((fl) => {
+      const flTariff =
+        opts?.entity && opts?.source
+          ? resolveEntityFixedTariff(opts.entity, opts.source, {
+              guestCount: fl.guestCount || "1",
+              includeBreakfast: Boolean(fl.includeBreakfast),
+            }) || tariff
+          : tariff
+      const { nextFlat } = applyFixedTariffToFlatState(fl as any, flTariff, effChan)
+      return {
+        ...fl,
+        dailyRates: nextFlat.dailyRates as any,
+        dailyRate: nextFlat.dailyRate,
+        charges: nextFlat.charges as any,
+        rateioTargetInput: nextFlat.rateioTargetInput,
+      }
+    })
+    setFormFlats(nextFlats)
+    if (!formChannel) {
+      setFormChannel(effChan)
+    }
+    if (syncTotalsAndPaymentsRef.current) {
+      const isFat = opts?.overrideFaturadoBoleto ?? formIsFaturadoBoleto
+      const isCheckin = opts?.overrideCollectAtCheckin ?? formCollectAtCheckin
+      syncTotalsAndPaymentsRef.current(
+        nextFlats,
+        pkgExtraCharges,
+        effChan,
+        opts?.overridePaymentMethod ?? (isFat ? "boleto_faturado" : undefined),
+        undefined,
+        undefined,
+        {
+          overrideStatus: "confirmada",
+          overridePaymentStatus: isFat || isCheckin ? "pendente" : "pago_total",
+          overrideFaturadoBoleto: isFat,
+          overrideCollectAtCheckin: isCheckin,
+          forceResetSyntheticPayment: !isFat && !isCheckin,
+        }
+      )
+    }
+  }
+
   const resetCrmInheritedReservationLinks = () => {
     setFormIsMonthlyGuest(false)
     setFormAutoInvoice(false)
+    setFormCollectAtCheckin(false)
     if (formRequesterType === "guest" && formChannel !== "b2b") {
       setFormCompanyId("")
       setFormCompanyName("")
       setFormCompanyCnpj("")
       setFormInvoiceRecipientType("guest")
+      setFormIsFaturadoBoleto(false)
       setFormBoletoTermDays(15)
       setFormBoletoConsumptionMode("not_billed")
       setFormFinRespName("")
@@ -8058,6 +8359,75 @@ export default function PmsCalendar(props?: {
       setFormRecSendEmail(true)
       setFormRecSendWhatsapp(true)
     }
+  }
+
+  const handleUnlinkCorporateFromGuest = () => {
+    setFormCompanyId("")
+    setFormCompanyName("")
+    setFormCompanyCnpj("")
+    setInlineCompanyData(null)
+    setInlineCnpjExpanded(false)
+    if (formChannel !== "b2b") {
+      setFormRequesterType("guest")
+      setFormInvoiceRecipientType("guest")
+    }
+    if (!nfHideManuallySetRef.current) {
+      setFormNfHideFromGuest(false)
+    }
+    const g1 =
+      primaryFlat.guest1.guestId && primaryFlat.guest1.guestId !== "manual"
+        ? crmGuests.find((cg: any) => String(cg.id) === String(primaryFlat.guest1.guestId))
+        : null
+    const guestMode = g1?.defaultPaymentMode || (g1?.billingEnabled ? "faturado_boleto" : "pix_antecipado")
+    const isGuestFat = guestMode === "faturado_boleto"
+    const isGuestCheckin = guestMode === "collect_at_checkin"
+    setFormIsFaturadoBoleto(isGuestFat)
+    setFormCollectAtCheckin(isGuestCheckin)
+    if (isGuestFat) {
+      setFormPaymentMethod("boleto_faturado")
+      setFormBoletoPayerType("guest")
+      setFormBoletoTermDays(Number(g1?.defaultBoletoTermDays) || 30)
+      setFormAutoInvoice(true)
+    } else {
+      if (formPaymentMethod === "boleto_faturado" || formPaymentMethod === "faturado_boleto") {
+        setFormPaymentMethod("pix")
+      }
+      setFormAutoInvoice(Boolean(g1?.autoEmitInvoice))
+    }
+    if (!selectedRes && formChannel !== "booking" && formChannel !== "airbnb") {
+      const guestTariff = resolveEntityFixedTariff(g1, "guest", {
+        guestCount: primaryFlat.guestCount || "1",
+        includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      })
+      if (guestTariff) {
+        applyFixedTariffToFormFlats(guestTariff, {
+          entity: g1,
+          source: "guest",
+          overrideFaturadoBoleto: isGuestFat,
+          overrideCollectAtCheckin: isGuestCheckin,
+        })
+      } else if (syncTotalsAndPaymentsRef.current) {
+        syncTotalsAndPaymentsRef.current(
+          formFlats,
+          pkgExtraCharges,
+          formChannel || "whatsapp",
+          isGuestFat ? "boleto_faturado" : "pix",
+          undefined,
+          undefined,
+          {
+            overrideStatus: "confirmada",
+            overridePaymentStatus: isGuestFat || isGuestCheckin ? "pendente" : "pago_total",
+            overrideFaturadoBoleto: isGuestFat,
+            overrideCollectAtCheckin: isGuestCheckin,
+            forceResetSyntheticPayment: !isGuestFat && !isGuestCheckin,
+          }
+        )
+      }
+    }
+    toast({
+      title: "Estadia Particular Ativada",
+      description: "Empresa desvinculada desta reserva; aplicadas as regras individuais do hóspede.",
+    })
   }
 
   const handleSelectCrmGuestForFlat = (flatUid: string, guestIndex: 1 | 2 | 3, g: any) => {
@@ -8094,42 +8464,42 @@ export default function PmsCalendar(props?: {
       email: isSameGuest ? ((prevFields?.email || "").trim() || crmEmail) : crmEmail,
     }
 
-    setFormFlats(prev =>
-      prev.map((f, idx) => {
-        if (f.uid !== flatUid) return f
-        const nextF: FlatReservationFormItem = { ...f }
-        if (guestIndex === 1) {
-          nextF.guest1 = nextGuestObj
-          nextF.informGuestsLater = false
-          nextF.requesterIsGuest1 = false
-          if (g.floorPreference === "alto" || g.prefersHighFloor) {
-            nextF.prefersHighFloor = true
-          } else if (!isSameGuest && !selectedRes) {
-            nextF.prefersHighFloor = false
-          }
-          if (g.bedType === "2 Solteiro" || g.twinBeds) {
-            nextF.twinBeds = true
-          } else if (!isSameGuest && !selectedRes) {
-            nextF.twinBeds = false
-          }
-          if (g.docPhotoUrl && (!f.docPhotoUrl || !isSameGuest)) {
-            nextF.docPhotoUrl = g.docPhotoUrl
-            nextF.docFileName = "documento_crm"
-          } else if (!isSameGuest && !g.docPhotoUrl) {
-            nextF.docPhotoUrl = ""
-            nextF.docFileName = ""
-          }
-          nextF.isCamposResident = isResCamposResident({ isCamposResident: g.isCamposResident }, g)
-        } else if (guestIndex === 2) {
-          nextF.guest2 = nextGuestObj
-          nextF.guest2InformLater = false
-        } else {
-          nextF.guest3 = nextGuestObj
-          nextF.guest3InformLater = false
+    const nextFlatsWithGuest = formFlats.map((f) => {
+      if (f.uid !== flatUid) return f
+      const nextF: FlatReservationFormItem = { ...f }
+      if (guestIndex === 1) {
+        nextF.guest1 = nextGuestObj
+        nextF.informGuestsLater = false
+        nextF.requesterIsGuest1 = false
+        if (g.floorPreference === "alto" || g.prefersHighFloor) {
+          nextF.prefersHighFloor = true
+        } else if (!isSameGuest && !selectedRes) {
+          nextF.prefersHighFloor = false
         }
-        return nextF
-      })
-    )
+        if (g.bedType === "2 Solteiro" || g.twinBeds) {
+          nextF.twinBeds = true
+        } else if (!isSameGuest && !selectedRes) {
+          nextF.twinBeds = false
+        }
+        if (g.docPhotoUrl && (!f.docPhotoUrl || !isSameGuest)) {
+          nextF.docPhotoUrl = g.docPhotoUrl
+          nextF.docFileName = "documento_crm"
+        } else if (!isSameGuest && !g.docPhotoUrl) {
+          nextF.docPhotoUrl = ""
+          nextF.docFileName = ""
+        }
+        nextF.isCamposResident = isResCamposResident({ isCamposResident: g.isCamposResident }, g)
+      } else if (guestIndex === 2) {
+        nextF.guest2 = nextGuestObj
+        nextF.guest2InformLater = false
+      } else {
+        nextF.guest3 = nextGuestObj
+        nextF.guest3InformLater = false
+      }
+      return nextF
+    })
+
+    setFormFlats(nextFlatsWithGuest)
 
     if (crmPhone) {
       verifyGuestPhoneWhatsApp(crmPhone)
@@ -8141,67 +8511,152 @@ export default function PmsCalendar(props?: {
       } else if (!isSameGuest) {
         setFormIsMonthlyGuest(false)
       }
-      if (g.autoEmitInvoice) {
-        setFormAutoInvoice(true)
-      } else if (!isSameGuest) {
-        setFormAutoInvoice(false)
-      }
-      if (g.companyId && (!formCompanyId || !isSameGuest)) {
-        setFormCompanyId(String(g.companyId))
-        const comp = companies.find(c => c.id === Number(g.companyId))
-        setFormCompanyName(comp ? (comp.tradeName || comp.corporateName) : (g.companyName || ""))
-      } else if (!g.companyId && !isSameGuest && formRequesterType !== "company") {
-        setFormCompanyId("")
-        setFormCompanyName("")
-      }
-      if (formChannel !== "b2b" && formRequesterType !== "agency_b2b") {
-        if (g.preferredInvoiceRecipient === "company" && (g.companyId || formCompanyId)) {
-          setFormInvoiceRecipientType("company")
-        } else if (g.preferredInvoiceRecipient === "guest") {
-          setFormInvoiceRecipientType("guest")
-        } else if (!isSameGuest && formRequesterType !== "company") {
-          setFormInvoiceRecipientType("guest")
+
+      const isOtaOrB2b = formChannel === "booking" || formChannel === "airbnb" || formChannel === "b2b" || formRequesterType === "agency_b2b"
+      const alreadyHasExplicitCompany = Boolean(formRequesterType === "company" && formCompanyId)
+      const linkedComp = g.companyId ? companies.find((c: any) => Number(c.id) === Number(g.companyId)) : null
+      const shouldAutoPullCompany = Boolean(
+        !isOtaOrB2b &&
+        !alreadyHasExplicitCompany &&
+        linkedComp &&
+        (isCompanyBillingActive(linkedComp) || (linkedComp.hasFixedRate && Number(linkedComp.fixedDailyRate) > 0) || linkedComp.defaultPaymentMode === "collect_at_checkin")
+      )
+
+      if (alreadyHasExplicitCompany) {
+        // Empresa já selecionada na reserva tem prioridade sobre o hóspede individual (D3)
+        const explicitComp = companies.find((c: any) => String(c.id) === String(formCompanyId))
+        if (!selectedRes && !isOtaOrB2b && explicitComp) {
+          const compTariff = resolveEntityFixedTariff(explicitComp, "company", {
+            guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
+            includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+          })
+          if (compTariff) {
+            applyFixedTariffToFormFlats(compTariff, {
+              entity: explicitComp,
+              source: "company",
+              sourceFlats: nextFlatsWithGuest,
+            })
+          }
         }
-      }
-      if (g.defaultBoletoTermDays) {
-        setFormBoletoTermDays(Number(g.defaultBoletoTermDays))
-      } else if (!isSameGuest && formRequesterType !== "company") {
-        setFormBoletoTermDays(15)
-      }
-      if (g.defaultBoletoConsumptionMode === "not_billed") {
-        setFormBoletoConsumptionMode("not_billed")
-      } else if (g.defaultBoletoConsumptionMode === "separate_boletos" || g.defaultBoletoConsumptionMode === "separate") {
-        setFormBoletoConsumptionMode("separate_boletos")
-      } else if (g.defaultBoletoConsumptionMode === "single_boleto" || g.defaultBoletoConsumptionMode === "single") {
-        setFormBoletoConsumptionMode("single_boleto")
-      } else if (!isSameGuest && formRequesterType !== "company") {
-        setFormBoletoConsumptionMode("not_billed")
-      }
-      if (g.financialResponsible?.name && (!formFinRespName || (!isSameGuest && formRequesterType !== "company"))) {
-        setFormFinRespName(g.financialResponsible.name || "")
-        setFormFinRespEmail(g.financialResponsible.email || "")
-        setFormFinRespPhone(g.financialResponsible.phone || g.financialResponsible.whatsapp || "")
-        setFormFinRespDoc(g.financialResponsible.document || "")
-      } else if (!g.financialResponsible?.name && !isSameGuest && formRequesterType !== "company") {
-        setFormFinRespName("")
-        setFormFinRespEmail("")
-        setFormFinRespPhone("")
-        setFormFinRespDoc("")
-      }
-      if (g.defaultBillingRecipients) {
-        setFormRecGuest(Boolean(g.defaultBillingRecipients.guest ?? true))
-        setFormRecRequester(Boolean(g.defaultBillingRecipients.requester ?? true))
-        setFormRecCompany(Boolean(g.defaultBillingRecipients.company ?? false))
-        setFormRecFinResp(Boolean(g.defaultBillingRecipients.financialResponsible ?? true))
-        setFormRecSendEmail(g.defaultBillingRecipients.sendEmail !== false)
-        setFormRecSendWhatsapp(g.defaultBillingRecipients.sendWhatsapp !== false)
-      } else if (!isSameGuest && formRequesterType !== "company") {
-        setFormRecGuest(false)
-        setFormRecRequester(true)
-        setFormRecCompany(true)
-        setFormRecFinResp(true)
-        setFormRecSendEmail(true)
-        setFormRecSendWhatsapp(true)
+      } else if (shouldAutoPullCompany && linkedComp) {
+        setFormCompanyId(String(linkedComp.id))
+        setFormCompanyName(linkedComp.tradeName || linkedComp.corporateName || g.companyName || "")
+        setFormCompanyCnpj(linkedComp.cnpj || "")
+        setFormRequesterType("company")
+        setFormInvoiceRecipientType("company")
+        const compEmails = formatEmailList(linkedComp.financialEmail || linkedComp.emailFinanceiro || linkedComp.email || "")
+        if (compEmails) setFormNfDeliveryEmails(compEmails)
+        applyCompanyBillingDefaultsToForm(linkedComp, { sourceFlats: nextFlatsWithGuest })
+      } else {
+        if (g.companyId && (!formCompanyId || !isSameGuest)) {
+          setFormCompanyId(String(g.companyId))
+          setFormCompanyName(linkedComp ? (linkedComp.tradeName || linkedComp.corporateName) : (g.companyName || ""))
+          if (linkedComp?.cnpj) setFormCompanyCnpj(linkedComp.cnpj)
+        } else if (!g.companyId && !isSameGuest && formRequesterType !== "company") {
+          setFormCompanyId("")
+          setFormCompanyName("")
+          setFormCompanyCnpj("")
+        }
+        if (formChannel !== "b2b" && formRequesterType !== "agency_b2b") {
+          if (g.preferredInvoiceRecipient === "company" && (g.companyId || formCompanyId)) {
+            setFormInvoiceRecipientType("company")
+          } else if (g.preferredInvoiceRecipient === "guest") {
+            setFormInvoiceRecipientType("guest")
+          } else if (!isSameGuest && formRequesterType !== "company") {
+            setFormInvoiceRecipientType("guest")
+          }
+        }
+        if (g.autoEmitInvoice) {
+          setFormAutoInvoice(true)
+        } else if (!isSameGuest) {
+          setFormAutoInvoice(false)
+        }
+        if (g.defaultBoletoTermDays) {
+          setFormBoletoTermDays(Number(g.defaultBoletoTermDays))
+        } else if (!isSameGuest && formRequesterType !== "company") {
+          setFormBoletoTermDays(15)
+        }
+        if (g.defaultBoletoConsumptionMode === "not_billed") {
+          setFormBoletoConsumptionMode("not_billed")
+        } else if (g.defaultBoletoConsumptionMode === "separate_boletos" || g.defaultBoletoConsumptionMode === "separate") {
+          setFormBoletoConsumptionMode("separate_boletos")
+        } else if (g.defaultBoletoConsumptionMode === "single_boleto" || g.defaultBoletoConsumptionMode === "single") {
+          setFormBoletoConsumptionMode("single_boleto")
+        } else if (!isSameGuest && formRequesterType !== "company") {
+          setFormBoletoConsumptionMode("not_billed")
+        }
+        const gFinResp = g.financialResponsible || {}
+        const hasAnyGFinResp = Boolean(gFinResp.name || gFinResp.email || gFinResp.phone || gFinResp.whatsapp || gFinResp.document)
+        if (hasAnyGFinResp && (!formFinRespName || (!isSameGuest && formRequesterType !== "company"))) {
+          setFormFinRespName(gFinResp.name || "")
+          setFormFinRespEmail(gFinResp.email || "")
+          setFormFinRespPhone(gFinResp.phone || gFinResp.whatsapp || "")
+          setFormFinRespDoc(gFinResp.document || "")
+        } else if (!hasAnyGFinResp && !isSameGuest && formRequesterType !== "company") {
+          setFormFinRespName("")
+          setFormFinRespEmail("")
+          setFormFinRespPhone("")
+          setFormFinRespDoc("")
+        }
+        if (g.defaultBillingRecipients) {
+          setFormRecGuest(Boolean(g.defaultBillingRecipients.guest ?? true))
+          setFormRecRequester(Boolean(g.defaultBillingRecipients.requester ?? true))
+          setFormRecCompany(Boolean(g.defaultBillingRecipients.company ?? false))
+          setFormRecFinResp(Boolean(g.defaultBillingRecipients.financialResponsible ?? true))
+          setFormRecSendEmail(g.defaultBillingRecipients.sendEmail !== false)
+          setFormRecSendWhatsapp(g.defaultBillingRecipients.sendWhatsapp !== false)
+        } else if (!isSameGuest && formRequesterType !== "company") {
+          setFormRecGuest(false)
+          setFormRecRequester(true)
+          setFormRecCompany(true)
+          setFormRecFinResp(true)
+          setFormRecSendEmail(true)
+          setFormRecSendWhatsapp(true)
+        }
+
+        if (!selectedRes && !isOtaOrB2b) {
+          const guestMode = g.defaultPaymentMode || (g.billingEnabled ? "faturado_boleto" : "pix_antecipado")
+          const isGuestFat = guestMode === "faturado_boleto"
+          const isGuestCheckin = guestMode === "collect_at_checkin"
+          if (isGuestFat) {
+            setFormCollectAtCheckin(false)
+            setFormIsFaturadoBoleto(true)
+            setFormPaymentMethod("boleto_faturado")
+            setFormBoletoPayerType("guest")
+            setFormBoletoTermDays(Number(g.defaultBoletoTermDays) || 30)
+            setFormAutoInvoice(true)
+            setFormStatus("confirmada")
+            setFormPayments([])
+            setFormPaidAmount("0")
+            setFormPaymentStatus("pendente")
+            if (!formChannel) setFormChannel("whatsapp")
+          } else if (isGuestCheckin) {
+            setFormIsFaturadoBoleto(false)
+            setFormCollectAtCheckin(true)
+            setFormStatus("confirmada")
+            setFormPayments([])
+            setFormPaidAmount("0")
+            setFormPaymentStatus("pendente")
+            if (!formChannel) setFormChannel("whatsapp")
+          } else if (!isSameGuest) {
+            setFormIsFaturadoBoleto(false)
+            setFormCollectAtCheckin(false)
+          }
+
+          const guestTariff = resolveEntityFixedTariff(g, "guest", {
+            guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
+            includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+          })
+          if (guestTariff) {
+            applyFixedTariffToFormFlats(guestTariff, {
+              entity: g,
+              source: "guest",
+              sourceFlats: nextFlatsWithGuest,
+              overrideFaturadoBoleto: isGuestFat,
+              overrideCollectAtCheckin: isGuestCheckin,
+            })
+          }
+        }
       }
     }
 
@@ -8477,13 +8932,79 @@ export default function PmsCalendar(props?: {
   // Handlers para Cadastro Rápido de Empresa Parceira
   const [newCompAddressData, setNewCompAddressData] = useState<Record<string, string>>({})
 
-  const applyCompanyBillingDefaultsToForm = (c: any) => {
+  const applyCompanyBillingDefaultsToForm = (
+    c: any,
+    opts?: { sourceFlats?: FlatReservationFormItem[] }
+  ) => {
     if (!c) return
     const hasBilling = isCompanyBillingActive(c)
-    if (hasBilling) {
+    const isCheckinPay = !hasBilling && c.defaultPaymentMode === "collect_at_checkin"
+    const isOtaChannel = formChannel === "booking" || formChannel === "airbnb"
+
+    setRawBoletoInputs({})
+    setFormBoletoCustomDueDate("")
+
+    if (c.defaultCostCenter && !formCostCenter.trim()) {
+      setFormCostCenter(String(c.defaultCostCenter))
+    }
+
+    const finResp = c.financialResponsible || {}
+    const hasAnyFinResp = Boolean(finResp.name || finResp.email || finResp.phone || finResp.whatsapp || finResp.document)
+    if (hasAnyFinResp) {
+      setFormFinRespName(finResp.name || "")
+      setFormFinRespEmail(finResp.email || c.financialEmail || "")
+      setFormFinRespPhone(finResp.phone || finResp.whatsapp || c.phone || "")
+      setFormFinRespDoc(finResp.document || "")
+    } else {
+      setFormFinRespName(c.contactPerson || "")
+      setFormFinRespEmail(c.financialEmail || c.emailFinanceiro || c.email || "")
+      setFormFinRespPhone(c.phone || c.telefone || "")
+      setFormFinRespDoc("")
+    }
+
+    const compEmails = formatEmailList(c.financialEmail || c.emailFinanceiro || c.email || finResp.email || "")
+    if (compEmails) {
+      setFormNfDeliveryEmails(compEmails)
+    }
+
+    if (c.defaultBoletoFinePct !== undefined && c.defaultBoletoFinePct !== null) {
+      setFormBoletoFinePct(Number(c.defaultBoletoFinePct))
+    }
+    if (c.defaultBoletoInterestPct !== undefined && c.defaultBoletoInterestPct !== null) {
+      setFormBoletoInterestPct(Number(c.defaultBoletoInterestPct))
+    }
+
+    if (c.defaultBillingRecipients) {
+      setFormRecGuest(Boolean(c.defaultBillingRecipients.guest ?? false))
+      setFormRecRequester(Boolean(c.defaultBillingRecipients.requester ?? true))
+      setFormRecCompany(Boolean(c.defaultBillingRecipients.company ?? true))
+      setFormRecFinResp(Boolean(c.defaultBillingRecipients.financialResponsible ?? true))
+      setFormRecSendEmail(c.defaultBillingRecipients.sendEmail !== false)
+      setFormRecSendWhatsapp(c.defaultBillingRecipients.sendWhatsapp !== false)
+    } else {
+      setFormRecGuest(false)
+      setFormRecCompany(true)
+      setFormRecRequester(true)
+      setFormRecFinResp(true)
+      setFormRecSendEmail(true)
+      setFormRecSendWhatsapp(true)
+    }
+
+    if (hasBilling && !isOtaChannel) {
+      setFormCollectAtCheckin(false)
       setFormIsFaturadoBoleto(true)
       setFormPaymentMethod("boleto_faturado")
       setFormAutoInvoice(true)
+      setFormInvoiceRecipientType("company")
+      if (!nfHideManuallySetRef.current) {
+        setFormNfHideFromGuest(true)
+      }
+      if (!selectedRes || formStatus === "pre_reserva") {
+        setFormStatus("confirmada")
+      }
+      if (!formChannel) {
+        setFormChannel("whatsapp")
+      }
       const nonAutoCompanyPays = formPayments.filter(p =>
         p && (String(p.id || "").startsWith("pay_bol_") || !/^(pagamento integral|pagamento inicial)$/i.test(String(p.notes || "").trim()))
       )
@@ -8493,10 +9014,12 @@ export default function PmsCalendar(props?: {
         setFormPaymentStatus("pendente")
       }
       setFormBoletoPayerType("company")
-      if (c.defaultBoletoTermDays || c.billingTerms) {
-        const parsedDays = Number(c.defaultBoletoTermDays) || parseInt(String(c.billingTerms || "").replace(/\D/g, ""), 10) || 28
-        setFormBoletoTermDays(parsedDays)
-      }
+      const parsedDays =
+        Number(c.defaultBoletoTermDays) ||
+        parseInt(String(c.billingTerms || "").replace(/\D/g, ""), 10) ||
+        30
+      setFormBoletoTermDays(parsedDays)
+
       if (c.defaultBoletoConsumptionMode) {
         if (c.defaultBoletoConsumptionMode === "not_billed") {
           setFormBoletoConsumptionMode("not_billed")
@@ -8510,35 +9033,55 @@ export default function PmsCalendar(props?: {
               setFormConsumptionPayerType(c.defaultConsumptionPayerType)
             }
             if (c.defaultConsumptionTermDays) {
-              setFormConsumptionTermDays(Number(c.defaultConsumptionTermDays) || 15)
+              setFormConsumptionTermDays(Number(c.defaultConsumptionTermDays) || parsedDays)
             }
           }
         }
       } else {
-        setFormBoletoConsumptionMode("single_boleto")
+        setFormBoletoConsumptionMode("not_billed")
       }
-      if (c.financialResponsible?.name) {
-        setFormFinRespName(c.financialResponsible.name || "")
-        setFormFinRespEmail(c.financialResponsible.email || "")
-        setFormFinRespPhone(c.financialResponsible.phone || c.financialResponsible.whatsapp || "")
-        setFormFinRespDoc(c.financialResponsible.document || "")
+    } else if (isCheckinPay && !isOtaChannel) {
+      setFormIsFaturadoBoleto(false)
+      setFormCollectAtCheckin(true)
+      setFormInvoiceRecipientType("company")
+      if (!selectedRes || formStatus === "pre_reserva") {
+        setFormStatus("confirmada")
       }
-      if (c.defaultBillingRecipients) {
-        setFormRecGuest(Boolean(c.defaultBillingRecipients.guest ?? false))
-        setFormRecRequester(Boolean(c.defaultBillingRecipients.requester ?? true))
-        setFormRecCompany(Boolean(c.defaultBillingRecipients.company ?? true))
-        setFormRecFinResp(Boolean(c.defaultBillingRecipients.financialResponsible ?? true))
-        setFormRecSendEmail(c.defaultBillingRecipients.sendEmail !== false)
-        setFormRecSendWhatsapp(c.defaultBillingRecipients.sendWhatsapp !== false)
-      } else {
-        setFormRecCompany(true)
-        setFormRecRequester(true)
-        setFormRecFinResp(true)
+      if (!formChannel) {
+        setFormChannel("whatsapp")
+      }
+      if (formPaymentMethod === "boleto_faturado" || formPaymentMethod === "faturado_boleto") {
+        setFormPaymentMethod("pix")
+      }
+      if (!selectedRes) {
+        setFormPayments([])
+        setFormPaidAmount("0")
+        setFormPaymentStatus("pendente")
       }
     } else {
       setFormIsFaturadoBoleto(false)
+      setFormCollectAtCheckin(false)
       if (formPaymentMethod === "boleto_faturado" || formPaymentMethod === "faturado_boleto") {
         setFormPaymentMethod("pix")
+      }
+    }
+
+    if (!selectedRes && !isOtaChannel && formChannel !== "b2b") {
+      const refFlat = (opts?.sourceFlats || formFlatsRef.current || formFlats)[0] || primaryFlat
+      const compTariff = resolveEntityFixedTariff(c, "company", {
+        guestCount: refFlat?.guestCount || "1",
+        includeBreakfast: Boolean(refFlat?.includeBreakfast),
+      })
+      if (compTariff) {
+        applyFixedTariffToFormFlats(compTariff, {
+          entity: c,
+          source: "company",
+          sourceFlats: opts?.sourceFlats,
+          targetChannel: formChannel || "whatsapp",
+          overridePaymentMethod: hasBilling ? "boleto_faturado" : "pix",
+          overrideFaturadoBoleto: hasBilling,
+          overrideCollectAtCheckin: isCheckinPay,
+        })
       }
     }
   }
@@ -8549,18 +9092,22 @@ export default function PmsCalendar(props?: {
     setNewCompanyModalContext(context)
     setNewCompAllowsDirectReservations(!isInvoiceOnlyCtx)
     setNewCompBillingEnabled(isRequesterCtx)
-    setNewCompBoletoTermDays("28")
+    setNewCompDefaultPaymentMode(isRequesterCtx ? "faturado_boleto" : "pix_antecipado")
+    setNewCompBoletoTermDays("30")
     setNewCompBoletoConsumptionMode("not_billed")
     setNewCompConsumptionSamePayer(true)
     setNewCompConsumptionPayerType("guest")
     setNewCompConsumptionTermDays("15")
+    setNewCompHasFixedRate(false)
+    setNewCompFixedDailyRate("")
+    setNewCompFixedCleaningFee("")
     setNewCompCorporateName("")
     setNewCompTradeName("")
     setNewCompCnpj("")
     setNewCompFinancialEmail("")
     setNewCompPhone("")
     setNewCompContactPerson("")
-    setNewCompBillingTerms(isRequesterCtx ? "28 dias" : "")
+    setNewCompBillingTerms(isRequesterCtx ? "30 dias" : "")
     setNewCompNotes("")
     setNewCompAddressData({})
     setNewCompanyModalOpen(true)
@@ -8621,7 +9168,16 @@ export default function PmsCalendar(props?: {
 
     setSavingNewCompany(true)
     try {
-      const termDaysNum = Number(newCompBoletoTermDays) || 28
+      const termDaysNum = Number(newCompBoletoTermDays) || 30
+      const resolvedPayMode = newCompBillingEnabled
+        ? "faturado_boleto"
+        : (newCompDefaultPaymentMode === "collect_at_checkin" ? "collect_at_checkin" : "pix_antecipado")
+      const parsedFixedDaily = Number(String(newCompFixedDailyRate || "").replace(",", "."))
+      const parsedFixedClean =
+        newCompFixedCleaningFee.trim() !== ""
+          ? Math.max(0, Number(String(newCompFixedCleaningFee).replace(",", ".")) || 0)
+          : 0
+      const hasValidFixedRate = Boolean(newCompHasFixedRate && !isNaN(parsedFixedDaily) && parsedFixedDaily > 0)
       const payload = {
         corporateName: newCompCorporateName.trim(),
         tradeName: (newCompTradeName || newCompCorporateName).trim(),
@@ -8633,12 +9189,16 @@ export default function PmsCalendar(props?: {
         allowsDirectReservations: newCompAllowsDirectReservations,
         isInvoiceOnly: !newCompAllowsDirectReservations,
         billingEnabled: newCompBillingEnabled,
+        defaultPaymentMode: resolvedPayMode,
         billingTerms: newCompBillingEnabled ? (newCompBillingTerms.trim() || `${termDaysNum} dias`) : "",
         defaultBoletoTermDays: termDaysNum,
         defaultBoletoConsumptionMode: newCompBoletoConsumptionMode,
         defaultConsumptionSamePayerAndDue: newCompBoletoConsumptionMode === "separate" ? newCompConsumptionSamePayer : true,
         defaultConsumptionPayerType: newCompBoletoConsumptionMode === "separate" && !newCompConsumptionSamePayer ? newCompConsumptionPayerType : "company",
         defaultConsumptionTermDays: Number(newCompConsumptionTermDays) || termDaysNum,
+        hasFixedRate: hasValidFixedRate,
+        fixedDailyRate: hasValidFixedRate ? parsedFixedDaily : null,
+        fixedCleaningFee: hasValidFixedRate ? parsedFixedClean : null,
         notes: newCompNotes.trim(),
         ...newCompAddressData
       }
@@ -9064,11 +9624,15 @@ export default function PmsCalendar(props?: {
     opts?: {
       overrideStatus?: "confirmada" | "pre_reserva";
       overridePaymentStatus?: string;
+      overrideFaturadoBoleto?: boolean;
+      overrideCollectAtCheckin?: boolean;
       forceResetSyntheticPayment?: boolean;
     }
   ) => {
     const effectiveStatus = opts?.overrideStatus ?? formStatus;
     const effectivePaymentStatus = opts?.overridePaymentStatus ?? formPaymentStatus;
+    const effectiveIsFaturado = opts?.overrideFaturadoBoleto ?? formIsFaturadoBoleto;
+    const effectiveIsCollectAtCheckin = opts?.overrideCollectAtCheckin ?? formCollectAtCheckin;
 
     const totals = computeUnifiedReservationTotals(
       nextFlats,
@@ -9092,13 +9656,14 @@ export default function PmsCalendar(props?: {
       (isBooking ? "booking" : (targetChannel === "airbnb" ? "airbnb" : (isB2b ? (formB2bPaymentType === "FATURADO" ? "faturado_b2b" : "vcn_b2b") : formPaymentMethod)));
     const rmLower = String(resolvedMethod || "").toLowerCase();
     const isFaturadoSync = Boolean(
-      (formIsFaturadoBoleto && !isOtaTarget) ||
+      (effectiveIsFaturado && !isOtaTarget) ||
       rmLower === "boleto_faturado" ||
       rmLower === "faturado_boleto" ||
       rmLower === "boleto" ||
       rmLower === "faturado_pj" ||
       rmLower === "faturado_b2b"
     );
+    const isCollectAtCheckinSync = Boolean(effectiveIsCollectAtCheckin && !isOtaTarget && !isFaturadoSync && !isB2b);
 
     if (!selectedRes && isBooking) {
       setFormPaymentMethod("booking");
@@ -9116,6 +9681,20 @@ export default function PmsCalendar(props?: {
       }
       const nonSynth = formPayments.filter(
         p => p && !((isFaturadoSync || (!selectedRes && isB2b)) && /^(pagamento integral|pagamento inicial|complemento de quita[cç][aã]o)(\s+(booking\.com|airbnb))?$/i.test(String(p.notes || "").trim()))
+      );
+      if (nonSynth.length === 0) {
+        if (formPayments.length > 0) setFormPayments([]);
+        setFormPaidAmount("0");
+        setFormPaymentStatus("pendente");
+        return newTot;
+      }
+    } else if (!selectedRes && isCollectAtCheckinSync) {
+      const cleanCheckinMethod = ["booking", "airbnb", "vcn_b2b", "faturado_b2b", "boleto_faturado", "faturado_boleto", ""].includes(rmLower)
+        ? "pix"
+        : resolvedMethod;
+      setFormPaymentMethod(cleanCheckinMethod);
+      const nonSynth = formPayments.filter(
+        p => p && !/^(pagamento integral|pagamento inicial|complemento de quita[cç][aã]o)(\s+(booking\.com|airbnb))?$/i.test(String(p.notes || "").trim())
       );
       if (nonSynth.length === 0) {
         if (formPayments.length > 0) setFormPayments([]);
@@ -9363,12 +9942,18 @@ export default function PmsCalendar(props?: {
     const cout = pFlat.checkoutDate && pFlat.checkoutDate > cin ? pFlat.checkoutDate : format(addDays(parseISO(cin), 1), "yyyy-MM-dd");
     const excluded = currentFlats.map(f => f.flatId).filter(v => v && v !== "auto");
     const nextFid = suggestNextFreeFlatId(excluded, cin, cout);
-    const baseRate = Math.max(0, Number(String(pFlat.dailyRate || "250").replace(",", ".")) || 250);
+    const baseRate = activeFixedTariff
+      ? activeFixedTariff.dailyRate
+      : Math.max(0, Number(String(pFlat.dailyRate || "250").replace(",", ".")) || 250);
     const isOtaCh = formChannel === "booking" || formChannel === "airbnb";
     const builtRates = buildReservationDailyRates(cin, cout, baseRate, formChannel || "whatsapp");
-    const initCharges: ReservationChargeItem[] = isOtaCh
-      ? [{ id: `charge_${Date.now()}_${Math.random().toString(36).slice(2, 5)}_clean`, type: "cleaning", title: "Taxa de Limpeza", amount: 50, notes: "", autoOtaCleaning: true }]
-      : [];
+    const initCharges: ReservationChargeItem[] = activeFixedTariff
+      ? (activeFixedTariff.cleaningFee > 0
+          ? [{ id: `charge_${Date.now()}_${Math.random().toString(36).slice(2, 5)}_clean`, type: "cleaning", title: "Taxa de Limpeza", amount: activeFixedTariff.cleaningFee, notes: "", autoOtaCleaning: false }]
+          : [])
+      : (isOtaCh
+          ? [{ id: `charge_${Date.now()}_${Math.random().toString(36).slice(2, 5)}_clean`, type: "cleaning", title: "Taxa de Limpeza", amount: 50, notes: "", autoOtaCleaning: true }]
+          : []);
     const initSub = round2(builtRates.reduce((s, d) => s + Number(d.rate || 0), 0) + initCharges.reduce((s, c) => s + Number(c.amount || 0), 0));
     return createDefaultFlatReservationItem({
       uid: `extra_flat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -9923,14 +10508,12 @@ export default function PmsCalendar(props?: {
     }
   };
 
-  // ── Modo Simplificado de Nova Reserva & Auto-Preenchimento pelo Tarifário ──
+  // ── Modo Simplificado de Nova Reserva & Auto-Preenchimento pelo Tarifário / Tarifa Fixa ──
   const pkgExtraChargesRef = useRef(pkgExtraCharges);
   pkgExtraChargesRef.current = pkgExtraCharges;
-  const syncTotalsAndPaymentsRef = useRef(syncTotalsAndPayments);
   syncTotalsAndPaymentsRef.current = syncTotalsAndPayments;
   const formChannelRef = useRef(formChannel);
   formChannelRef.current = formChannel;
-  const tariffQuoteAbortRef = useRef<AbortController | null>(null);
 
   const fetchAndMaybeApplyTariffQuote = async ({
     checkin,
@@ -9952,7 +10535,7 @@ export default function PmsCalendar(props?: {
     signal?: AbortSignal;
   }) => {
     if (!checkin || !checkout || checkout <= checkin) return;
-    if (channel !== "booking" && channel !== "airbnb") return;
+    if (channel !== "booking" && channel !== "airbnb" && channel !== "whatsapp") return;
 
     tariffQuoteAbortRef.current?.abort();
     const localController = new AbortController();
@@ -10013,7 +10596,13 @@ export default function PmsCalendar(props?: {
         const nextFlats = latestFlats.map((fl, idx) => (idx === 0 ? nextFlat : fl));
         setFormFlats(nextFlats);
         setSimpleTotalDraft(null);
-        syncTotalsAndPaymentsRef.current(nextFlats, pkgExtraChargesRef.current, channel, channel);
+        const isOtaChan = channel === "booking" || channel === "airbnb";
+        syncTotalsAndPaymentsRef.current(
+          nextFlats,
+          pkgExtraChargesRef.current,
+          channel,
+          isOtaChan ? channel : undefined
+        );
       }
     } catch (err: any) {
       if (err?.name === "AbortError") return;
@@ -10044,14 +10633,20 @@ export default function PmsCalendar(props?: {
               title: "Taxa de Limpeza",
               amount: 50,
               notes: "",
-              autoOtaCleaning: true,
+              autoOtaCleaning: channel === "booking" || channel === "airbnb",
             },
           ];
           const nextFlats = latestFlats.map((fl, idx) =>
             idx === 0 ? { ...fl, charges: fallbackCharges } : fl
           );
           setFormFlats(nextFlats);
-          syncTotalsAndPaymentsRef.current(nextFlats, pkgExtraChargesRef.current, channel, channel);
+          const isOtaChan = channel === "booking" || channel === "airbnb";
+          syncTotalsAndPaymentsRef.current(
+            nextFlats,
+            pkgExtraChargesRef.current,
+            channel,
+            isOtaChan ? channel : undefined
+          );
         }
       }
     } finally {
@@ -10065,11 +10660,76 @@ export default function PmsCalendar(props?: {
     if (
       !resModalOpen ||
       selectedRes ||
-      resCreateMode !== "simple" ||
-      (formChannel !== "booking" && formChannel !== "airbnb") ||
       !formCheckin ||
       !formCheckout ||
       formCheckout <= formCheckin
+    ) {
+      tariffQuoteAbortRef.current?.abort();
+      setLoadingTariffQuote(false);
+      return;
+    }
+
+    if (activeFixedTariff) {
+      tariffQuoteAbortRef.current?.abort();
+      setLoadingTariffQuote(false);
+      setTariffQuote(null);
+      if (!simplePriceManuallyEditedRef.current) {
+        const latestFlats = formFlatsRef.current;
+        const effChan =
+          formChannel && formChannel !== "booking" && formChannel !== "airbnb"
+            ? formChannel
+            : "whatsapp";
+        const compEntity =
+          activeFixedTariff.sourceKind === "company" && formCompanyId
+            ? companies.find((c: any) => String(c.id) === String(formCompanyId))
+            : null;
+        const guestEntity =
+          activeFixedTariff.sourceKind === "guest" && primaryFlat.guest1.guestId
+            ? crmGuests.find((cg: any) => String(cg.id) === String(primaryFlat.guest1.guestId))
+            : null;
+        const entityObj = compEntity || guestEntity;
+
+        let anyChanged = false;
+        const nextFlats = latestFlats.map((fl) => {
+          const flTariff = entityObj
+            ? resolveEntityFixedTariff(entityObj, activeFixedTariff.sourceKind, {
+                guestCount: fl.guestCount || "1",
+                includeBreakfast: Boolean(fl.includeBreakfast),
+              }) || activeFixedTariff
+            : activeFixedTariff;
+          const cleanSum = getCleaningFeeSummary(fl.charges as any);
+          const expectedCleanEnabled = flTariff.cleaningFee > 0;
+          const ratesMatch =
+            fl.dailyRates.length > 0 &&
+            fl.dailyRates.every((d) => Number(d.rate) === flTariff.dailyRate && d.channel === effChan);
+          const cleanMatches =
+            cleanSum.hasCleaningCharge === expectedCleanEnabled &&
+            (!expectedCleanEnabled || cleanSum.cleaningFee === flTariff.cleaningFee);
+          if (ratesMatch && cleanMatches && String(fl.dailyRate) === String(flTariff.dailyRate)) {
+            return fl;
+          }
+          anyChanged = true;
+          const { nextFlat } = applyFixedTariffToFlatState(fl as any, flTariff, effChan);
+          return {
+            ...fl,
+            dailyRates: nextFlat.dailyRates as any,
+            dailyRate: nextFlat.dailyRate,
+            charges: nextFlat.charges as any,
+            rateioTargetInput: nextFlat.rateioTargetInput,
+          };
+        });
+        if (anyChanged) {
+          setFormFlats(nextFlats);
+          setSimpleTotalDraft(null);
+          syncTotalsAndPaymentsRef.current?.(nextFlats, pkgExtraChargesRef.current, effChan);
+        }
+      }
+      return;
+    }
+
+    if (
+      resCreateMode !== "simple" ||
+      (formChannel !== "booking" && formChannel !== "airbnb" && formChannel !== "whatsapp")
     ) {
       tariffQuoteAbortRef.current?.abort();
       setLoadingTariffQuote(false);
@@ -10097,10 +10757,31 @@ export default function PmsCalendar(props?: {
     primaryFlat.guestCount,
     primaryFlat.includeBreakfast,
     primaryFlat.flatId,
+    activeFixedTariff,
   ]);
 
+  const handleReapplyFixedTariff = () => {
+    if (!activeFixedTariff) return;
+    const compEntity =
+      activeFixedTariff.sourceKind === "company" && formCompanyId
+        ? companies.find((c: any) => String(c.id) === String(formCompanyId))
+        : null;
+    const guestEntity =
+      activeFixedTariff.sourceKind === "guest" && primaryFlat.guest1.guestId
+        ? crmGuests.find((cg: any) => String(cg.id) === String(primaryFlat.guest1.guestId))
+        : null;
+    applyFixedTariffToFormFlats(activeFixedTariff, {
+      entity: compEntity || guestEntity,
+      source: activeFixedTariff.sourceKind,
+    });
+  };
+
   const handleRecalculateSimpleTariff = () => {
-    if (formChannel !== "booking" && formChannel !== "airbnb") return;
+    if (activeFixedTariff) {
+      handleReapplyFixedTariff();
+      return;
+    }
+    if (formChannel !== "booking" && formChannel !== "airbnb" && formChannel !== "whatsapp") return;
     simplePriceManuallyEditedRef.current = false;
     setSimplePriceManuallyEdited(false);
     setSimpleTotalDraft(null);
@@ -10115,21 +10796,124 @@ export default function PmsCalendar(props?: {
     });
   };
 
-  const handleSimpleSelectChannel = (val: "booking" | "airbnb") => {
-    setFormChannel(val);
-    setFormPaymentMethod(val);
+  const handleSimpleSelectChannel = (
+    val: "booking" | "airbnb" | "whatsapp",
+    mode?: "direct" | "company"
+  ) => {
+    if (val === "booking" || val === "airbnb") {
+      setFormChannel(val);
+      setFormRequesterType("guest");
+      setFormInvoiceRecipientType("guest");
+      setFormIsFaturadoBoleto(false);
+      setFormCollectAtCheckin(false);
+      if (!nfHideManuallySetRef.current) {
+        setFormNfHideFromGuest(false);
+      }
+      setFormPaymentMethod(val);
+      setFormStatus("confirmada");
+      setFormPaymentStatus("pago_total");
+      const nextFlats = formFlats.map((fl) => ({
+        ...fl,
+        informGuestsLater: false,
+        dailyRates: fl.dailyRates.map((d) => ({ ...d, channel: val })),
+      }));
+      setFormFlats(nextFlats);
+      syncTotalsAndPayments(nextFlats, pkgExtraCharges, val, val, undefined, undefined, {
+        overrideStatus: "confirmada",
+        overridePaymentStatus: "pago_total",
+        overrideFaturadoBoleto: false,
+        overrideCollectAtCheckin: false,
+        forceResetSyntheticPayment: true,
+      });
+      return;
+    }
+
+    setFormChannel("whatsapp");
     setFormStatus("confirmada");
-    setFormPaymentStatus("pago_total");
-    const nextFlats = formFlats.map((fl) => ({
-      ...fl,
-      dailyRates: fl.dailyRates.map((d) => ({ ...d, channel: val })),
-    }));
-    setFormFlats(nextFlats);
-    syncTotalsAndPayments(nextFlats, pkgExtraCharges, val, val, undefined, undefined, {
-      overrideStatus: "confirmada",
-      overridePaymentStatus: "pago_total",
-      forceResetSyntheticPayment: true,
-    });
+    if (mode === "company") {
+      setFormRequesterType("company");
+      setFormInvoiceRecipientType("company");
+      if (!nfHideManuallySetRef.current) {
+        setFormNfHideFromGuest(true);
+      }
+      const existingComp = formCompanyId
+        ? companies.find((c: any) => String(c.id) === String(formCompanyId))
+        : null;
+      if (existingComp) {
+        applyCompanyBillingDefaultsToForm(existingComp);
+      } else {
+        const nextFlats = formFlats.map((fl) => ({
+          ...fl,
+          dailyRates: fl.dailyRates.map((d) => ({ ...d, channel: "whatsapp" })),
+        }));
+        setFormFlats(nextFlats);
+        syncTotalsAndPayments(nextFlats, pkgExtraCharges, "whatsapp", "pix", undefined, undefined, {
+          overrideStatus: "confirmada",
+          overridePaymentStatus: "pago_total",
+          forceResetSyntheticPayment: true,
+        });
+      }
+    } else {
+      setFormRequesterType("guest");
+      setFormInvoiceRecipientType("guest");
+      setFormCompanyId("");
+      setFormCompanyName("");
+      setFormCompanyCnpj("");
+      if (!nfHideManuallySetRef.current) {
+        setFormNfHideFromGuest(false);
+      }
+      const linkedGuest =
+        primaryFlat.guest1.guestId && primaryFlat.guest1.guestId !== "manual"
+          ? crmGuests.find((cg: any) => String(cg.id) === String(primaryFlat.guest1.guestId))
+          : null;
+      const gMode = linkedGuest?.defaultPaymentMode || (linkedGuest?.billingEnabled ? "faturado_boleto" : "pix_antecipado");
+      const isGFat = gMode === "faturado_boleto";
+      const isGCheckin = gMode === "collect_at_checkin";
+      setFormIsFaturadoBoleto(isGFat);
+      setFormCollectAtCheckin(isGCheckin);
+      if (isGFat) {
+        setFormPaymentMethod("boleto_faturado");
+        setFormBoletoPayerType("guest");
+        setFormBoletoTermDays(Number(linkedGuest?.defaultBoletoTermDays) || 30);
+      } else {
+        setFormPaymentMethod("pix");
+      }
+      const gTariff = resolveEntityFixedTariff(linkedGuest, "guest", {
+        guestCount: primaryFlat.guestCount || "1",
+        includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      });
+      if (gTariff) {
+        applyFixedTariffToFormFlats(gTariff, {
+          entity: linkedGuest,
+          source: "guest",
+          targetChannel: "whatsapp",
+          overrideFaturadoBoleto: isGFat,
+          overrideCollectAtCheckin: isGCheckin,
+        });
+      } else {
+        const nextFlats = formFlats.map((fl) => ({
+          ...fl,
+          informGuestsLater: false,
+          dailyRates: fl.dailyRates.map((d) => ({ ...d, channel: "whatsapp" })),
+        }));
+        setFormFlats(nextFlats);
+        syncTotalsAndPayments(
+          nextFlats,
+          pkgExtraCharges,
+          "whatsapp",
+          isGFat ? "boleto_faturado" : "pix",
+          undefined,
+          undefined,
+          {
+            overrideStatus: "confirmada",
+            overridePaymentStatus: isGFat || isGCheckin ? "pendente" : "pago_total",
+            overrideFaturadoBoleto: isGFat,
+            overrideCollectAtCheckin: isGCheckin,
+            forceResetSyntheticPayment: !isGFat && !isGCheckin,
+          }
+        );
+      }
+    }
   };
 
   const handleSimpleDatesChange = (newCin: string, newCout: string) => {
@@ -10316,18 +11100,17 @@ export default function PmsCalendar(props?: {
 
   const handleSwitchToSimple = () => {
     const hasNonCleaningFlatCharges = (primaryFlat.charges || []).some((c) => c && c.type !== "cleaning");
+    const isDeferredSimplePay = Boolean(formIsFaturadoBoleto || formCollectAtCheckin);
     const hasAdvancedPaymentState =
-      formPaymentStatus !== "pago_total" ||
+      (!isDeferredSimplePay && formPaymentStatus !== "pago_total") ||
       formPayments.length > 1 ||
       pkgExtraCharges.length > 0 ||
       hasNonCleaningFlatCharges;
     if (
       formFlats.length > 1 ||
       primaryFlat.guestCount === "3" ||
-      primaryFlat.informGuestsLater ||
-      formRequesterType !== "guest" ||
+      (formRequesterType !== "guest" && formRequesterType !== "company") ||
       formStatus === "pre_reserva" ||
-      formIsFaturadoBoleto ||
       formChannel === "b2b" ||
       formChannel === "site" ||
       hasAdvancedPaymentState
@@ -10335,7 +11118,7 @@ export default function PmsCalendar(props?: {
       toast({
         title: "Opções avançadas ativas",
         description:
-          "O Modo Simplificado atende 1 flat (1–2 hóspedes) em Booking.com ou Airbnb com pagamento confirmado e sem taxas extras. Continue no Modo Avançado.",
+          "O Modo Simplificado atende 1 flat (1–2 hóspedes) em Booking, Airbnb, WhatsApp ou Empresa PJ sem taxas extras ou pré-reserva. Continue no Modo Avançado.",
       });
       return;
     }
@@ -10343,44 +11126,50 @@ export default function PmsCalendar(props?: {
     setSimpleSubmitAttempted(false);
     setSimpleTotalDraft(null);
     setFormStatus("confirmada");
-    setFormPaymentStatus("pago_total");
+    if (!isDeferredSimplePay) {
+      setFormPaymentStatus("pago_total");
+    }
     if (primaryFlat.forceOverbooking) {
       setFormFlats((prev) =>
         prev.map((fl, idx) => (idx === 0 ? { ...fl, forceOverbooking: false } : fl))
       );
     }
-    if (formChannel !== "booking" && formChannel !== "airbnb") {
-      setFormChannel("");
-      setTariffQuote(null);
-      if (!simplePriceManuallyEditedRef.current) {
-        const nextFlats = formFlats.map((fl, idx) => {
-          if (idx !== 0) return fl;
-          const zeroRates = buildReservationDailyRates(fl.checkinDate, fl.checkoutDate, 0, "");
-          return {
-            ...fl,
-            dailyRate: "0",
-            dailyRates: zeroRates,
-            charges: [],
-            rateioTargetInput: "0",
-          };
-        });
-        setFormFlats(nextFlats);
-        setFormTotalAmount("0");
-        setFormPaidAmount("0");
-        setFormPayments((prev) =>
-          prev.length <= 1
-            ? [
-                {
-                  id: prev[0]?.id || `pay_${Date.now()}`,
-                  amount: 0,
-                  method: "pix",
-                  category: "quitacao",
-                  date: prev[0]?.date || format(new Date(), "yyyy-MM-dd'T'HH:mm"),
-                  notes: "Pagamento integral",
-                },
-              ]
-            : prev
-        );
+    if (formChannel !== "booking" && formChannel !== "airbnb" && formChannel !== "whatsapp") {
+      if (formRequesterType === "company" || formCompanyId) {
+        setFormChannel("whatsapp");
+      } else {
+        setFormChannel("");
+        setTariffQuote(null);
+        if (!simplePriceManuallyEditedRef.current && !activeFixedTariff) {
+          const nextFlats = formFlats.map((fl, idx) => {
+            if (idx !== 0) return fl;
+            const zeroRates = buildReservationDailyRates(fl.checkinDate, fl.checkoutDate, 0, "");
+            return {
+              ...fl,
+              dailyRate: "0",
+              dailyRates: zeroRates,
+              charges: [],
+              rateioTargetInput: "0",
+            };
+          });
+          setFormFlats(nextFlats);
+          setFormTotalAmount("0");
+          setFormPaidAmount("0");
+          setFormPayments((prev) =>
+            prev.length <= 1 && !isDeferredSimplePay
+              ? [
+                  {
+                    id: prev[0]?.id || `pay_${Date.now()}`,
+                    amount: 0,
+                    method: "pix",
+                    category: "quitacao",
+                    date: prev[0]?.date || format(new Date(), "yyyy-MM-dd'T'HH:mm"),
+                    notes: "Pagamento integral",
+                  },
+                ]
+              : prev
+          );
+        }
       }
     }
   };
@@ -10645,6 +11434,9 @@ export default function PmsCalendar(props?: {
       })
       const blockReason = validateSimplifiedReservationSubmit({
         channel: formChannel,
+        requesterType: formRequesterType,
+        companyId: formCompanyId,
+        informGuestsLater: Boolean(pFlat.informGuestsLater),
         checkinDate: pFlat.checkinDate,
         checkoutDate: pFlat.checkoutDate,
         loadingFairShare: loadingFairShare && !pFlat.flatId,
@@ -11460,6 +12252,12 @@ export default function PmsCalendar(props?: {
         channel: isB2b ? "b2b" : (formChannel || (primaryPayloadFlat.dailyRates.length > 0 && primaryPayloadFlat.dailyRates[0].channel) || "whatsapp"),
         paymentMethod: formIsFaturadoBoleto ? (isB2b ? "faturado_b2b" : "boleto_faturado") : resolvedMethod,
         isFaturadoBoleto: Boolean(formIsFaturadoBoleto),
+        collectAtCheckin: Boolean(!formIsFaturadoBoleto && formCollectAtCheckin),
+        defaultPaymentMode: formIsFaturadoBoleto
+          ? "faturado_boleto"
+          : (formCollectAtCheckin ? "collect_at_checkin" : "pix_antecipado"),
+        saveBillingDefaultsToCrm: Boolean(formSaveBillingToCrm),
+        saveFixedRateToCrm: Boolean(formSaveFixedRateToCrm),
         isConsumptionFaturado: Boolean(formIsFaturadoBoleto && formBoletoConsumptionMode !== "not_billed"),
         boletoTermDays: Number(formBoletoTermDays) || 15,
         boletoCustomDueDate: formBoletoCustomDueDate || undefined,
@@ -11629,6 +12427,8 @@ export default function PmsCalendar(props?: {
       setResModalOpen(false)
       lastModalAuxFetchRef.current = 0
       fetchData(false)
+      fetchCompanies()
+      fetchCrmGuests()
       notifyCalendarUpdated()
     } catch (err: any) {
       console.error("[PMS Calendar] Erro ao salvar reserva:", err)
@@ -11866,7 +12666,7 @@ export default function PmsCalendar(props?: {
     e.preventDefault()
     if (!blockFlatId || !blockStart || !blockEnd) return
     try {
-      await fetch("/api/pms/blocks", {
+      const res = await fetch("/api/pms/blocks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -11878,8 +12678,18 @@ export default function PmsCalendar(props?: {
         }),
         credentials: "include"
       })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}))
+        toast({
+          title: "Erro ao bloquear quarto",
+          description: err.error || "Não foi possível registrar o bloqueio.",
+          variant: "destructive"
+        })
+        return
+      }
       setBlockModalOpen(false)
-      fetchData()
+      lastCalendarVersionRef.current = { windowKey: "", version: "" }
+      fetchData(false)
       notifyCalendarUpdated()
     } catch {}
   }
@@ -12204,12 +13014,12 @@ export default function PmsCalendar(props?: {
         setFormCompanyCnpj(clean)
         setInlineCompanyData(null)
         setInlineCnpjExpanded(false)
-        if (matched && formRequesterType === "company") {
+        if (matched && (formRequesterType === "company" || isCompanyBillingActive(matched) || matched.hasFixedRate)) {
           applyCompanyBillingDefaultsToForm(matched)
         }
         const crmMail = formatEmailList(matched?.financialEmail || (matched as any)?.emailFinanceiro || resData.email || "")
-        if (crmMail && !formNfDeliveryEmails.trim()) setFormNfDeliveryEmails(crmMail)
-        if (crmMail && formRequesterType === "company" && !formRequesterEmail.trim()) setFormRequesterEmail(crmMail)
+        if (crmMail) setFormNfDeliveryEmails(crmMail)
+        if (crmMail && formRequesterType === "company") setFormRequesterEmail(crmMail)
         toast({ title: "Empresa localizada no CRM!", description: `${cName} vinculada automaticamente.` })
         return
       }
@@ -12433,7 +13243,11 @@ export default function PmsCalendar(props?: {
       setFormCompanyName(c.tradeName || c.corporateName)
       setFormCompanyCnpj(c.cnpj || "")
       const compEmails = formatEmailList(c.financialEmail || c.emailFinanceiro || c.email || "")
-      if (compEmails && !formNfDeliveryEmails.trim()) setFormNfDeliveryEmails(compEmails)
+      if (compEmails) setFormNfDeliveryEmails(compEmails)
+      const isOtaOrB2b = formChannel === "booking" || formChannel === "airbnb" || formChannel === "b2b"
+      if (!isOtaOrB2b && (isCompanyBillingActive(c) || (c.hasFixedRate && Number(c.fixedDailyRate) > 0) || c.defaultPaymentMode === "collect_at_checkin")) {
+        applyCompanyBillingDefaultsToForm(c)
+      }
     }
   })
 
@@ -12459,23 +13273,15 @@ export default function PmsCalendar(props?: {
         !compNamesLower.includes(rawContact.toLowerCase())
         ? rawContact
         : ""
-      const curReqTrim = formRequesterName.trim()
-      const curReqIsGuestLeak = Boolean(curReqTrim && g1CurName && !primaryFlat.requesterIsGuest1 && curReqTrim.toLowerCase() === g1CurName)
-      if (!curReqTrim || curReqIsGuestLeak) {
-        setFormRequesterName(cleanCompContact)
-      }
+      setFormRequesterName(cleanCompContact)
       const cPhone = c.phone || c.telefone || ""
-      if (!formRequesterPhone.trim() && cPhone) {
-        setFormRequesterPhone(cPhone)
-        verifyGuestPhoneWhatsApp(cPhone)
-      } else if (cPhone) {
+      setFormRequesterPhone(cPhone)
+      if (cPhone) {
         verifyGuestPhoneWhatsApp(cPhone)
       }
       const compEmails = formatEmailList(c.email || c.financialEmail || c.emailFinanceiro || "")
-      if (!formRequesterEmail.trim() && compEmails) {
-        setFormRequesterEmail(compEmails)
-      }
-      if (!formNfDeliveryEmails.trim() && compEmails) {
+      setFormRequesterEmail(compEmails || "")
+      if (compEmails) {
         setFormNfDeliveryEmails(compEmails)
       }
       applyCompanyBillingDefaultsToForm(c)
@@ -12788,6 +13594,7 @@ export default function PmsCalendar(props?: {
     newCompanyModalOpen ||
     blockModalOpen ||
     blockDetailsModalOpen ||
+    Boolean(blockPendingDelete) ||
     flatTagsModalOpen ||
     essentialConfigModalOpen ||
     csvExportModalOpen ||
@@ -13425,6 +14232,7 @@ export default function PmsCalendar(props?: {
                   const cleaningStatus = (flat as any).cleaningStatus || "clean";
                   const isDirty = cleaningStatus === "dirty";
                   const isCleaningNow = cleaningStatus === "cleaning_now";
+                  const isMinibarPendingForCheckin = Boolean((flat as any).isMinibarPendingForCheckin);
 
                   return (
                     <div 
@@ -13440,94 +14248,140 @@ export default function PmsCalendar(props?: {
                           : ""
                       }`}
                     >
-                      {/* Flat Number Header with 100% Solid Opaque Background */}
-                      <div 
-                        style={{ gridColumn: "1 / 2", gridRow: "1 / 2" }}
-                        onClick={() => handleOpenFlatTagsModal(flat)}
-                        className={`px-3 py-1 font-bold text-xs border-r-2 border-r-border/70 text-foreground flex flex-col justify-center h-full bg-white dark:bg-slate-900 sticky left-0 z-20 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.08)] cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-850 transition-colors group select-none border-l-[3.5px] ${
-                          isDirty 
-                            ? "border-l-rose-500" 
-                            : isCleaningNow
-                              ? "border-l-amber-500"
-                              : "border-l-emerald-500"
-                        }`}
-                        title={`Apt ${flat.number} • Status: ${isDirty ? "Sujo / Aguardando Limpeza" : isCleaningNow ? "Em Limpeza Agora" : "Limpo & Pronto"}`}
+                      {/* Flat Number Header with 100% Solid Opaque Background + Hover/Mobile Inventory Card */}
+                      <FlatInventoryHoverCard
+                        flat={flat}
+                        isSuppressed={isDragging || Boolean(resDragState && (resDragState.hasMoved || resDragState.isLongPressReady))}
+                        isOpenMobile={mobileCardFlatId === flat.id}
+                        onCloseMobile={() => setMobileCardFlatId(null)}
+                        onEditFlat={(f) => handleOpenFlatTagsModal(f)}
+                        onOpenMaintenance={(f) => setMaintModalFlat(f)}
                       >
-                        <div className="flex items-center justify-between w-full">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {/* Status Indicator Dot */}
-                            {isDirty ? (
-                              <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0 ring-2 ring-rose-200 dark:ring-rose-900 animate-pulse" title="Sujo" />
-                            ) : isCleaningNow ? (
-                              <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0 ring-2 ring-amber-200 dark:ring-amber-900 animate-pulse" title="Limpando" />
-                            ) : (
-                              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" title="Limpo" />
-                            )}
-                            <span className="font-black text-slate-900 dark:text-slate-100 text-xs tracking-tight whitespace-nowrap">
-                              Apt {flat.number}
-                            </span>
+                        <div 
+                          data-flat-header-id={flat.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={`Apartamento ${flat.number} — ver tudo que tem no flat`}
+                          style={{ gridColumn: "1 / 2", gridRow: "1 / 2" }}
+                          onPointerDown={(e) => {
+                            flatHeaderPointerTypeRef.current = e.pointerType || "mouse"
+                          }}
+                          onClick={() => {
+                            const isTouchDevice =
+                              flatHeaderPointerTypeRef.current === "touch" ||
+                              Date.now() - lastTouchTimeRef.current < 600 ||
+                              (typeof window !== "undefined" &&
+                                (window.matchMedia("(pointer: coarse)").matches || window.innerWidth < 768))
+                            if (isTouchDevice) {
+                              setMobileCardResId(null)
+                              setMobileCardFlatId((prev) => (prev === flat.id ? null : flat.id))
+                            } else {
+                              setMobileCardFlatId(null)
+                              handleOpenFlatTagsModal(flat)
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault()
+                              handleOpenFlatTagsModal(flat)
+                            }
+                          }}
+                          className={`px-3 py-1 font-bold text-xs border-r-2 border-r-border/70 text-foreground flex flex-col justify-center h-full bg-white dark:bg-slate-900 sticky left-0 z-20 shadow-[2px_0_6px_-2px_rgba(0,0,0,0.08)] cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-850 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-primary transition-colors group select-none border-l-[3.5px] ${
+                            isDirty 
+                              ? "border-l-rose-500" 
+                              : isCleaningNow
+                                ? "border-l-amber-500"
+                                : isMinibarPendingForCheckin
+                                  ? "border-l-cyan-500"
+                                  : "border-l-emerald-500"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between w-full">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {/* Status Indicator Dot */}
+                              {isDirty ? (
+                                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0 ring-2 ring-rose-200 dark:ring-rose-900 animate-pulse" />
+                              ) : isCleaningNow ? (
+                                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0 ring-2 ring-amber-200 dark:ring-amber-900 animate-pulse" />
+                              ) : isMinibarPendingForCheckin ? (
+                                <span className="w-2 h-2 rounded-full bg-cyan-500 shrink-0 ring-2 ring-cyan-200 dark:ring-cyan-900 animate-pulse" />
+                              ) : (
+                                <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                              )}
+                              <span className="font-black text-slate-900 dark:text-slate-100 text-xs tracking-tight whitespace-nowrap">
+                                Apt {flat.number}
+                              </span>
+                              {isMinibarPendingForCheckin && (
+                                <span
+                                  className="inline-flex items-center px-1 py-0.2 rounded text-[8.5px] font-black bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/40 whitespace-nowrap"
+                                  title="Limpo pela governança — aguardando conferência de frigobar (Anserve) para disparar o WhatsApp de Flat Pronto antes das 14:00"
+                                >
+                                  🧊 Frigobar
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0 ml-1">
+                              {Array.isArray((flat as any).openMaintenanceIssues) && (flat as any).openMaintenanceIssues.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setMobileCardFlatId(null)
+                                    setMaintModalFlat(flat)
+                                  }}
+                                  title={
+                                    ((flat as any).openMaintenanceIssues as any[])
+                                      .map((m: any) => `${m.isRentalBlocker ? "🚫 IMPEDITIVO" : "🔧 Manutenção"}: ${m.text} (${m.quoteStatus === "submitted" ? `Orçamento R$ ${m.quoteAmount}` : m.workflowStage})`)
+                                      .join("\n") + "\n\nClique para gerenciar ou dar baixa"
+                                  }
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[8.5px] font-black shadow-2xs transition-transform hover:scale-110 cursor-pointer ${
+                                    (flat as any).hasImpeditiveMaintenance
+                                      ? "bg-rose-600 text-white ring-1 ring-rose-300 animate-pulse"
+                                      : "bg-amber-500 text-white"
+                                  }`}
+                                >
+                                  <span>{(flat as any).hasImpeditiveMaintenance ? "🚫🔧" : "🔧"}</span>
+                                  <span>{(flat as any).openMaintenanceIssues.length}</span>
+                                </button>
+                              )}
+                              {isDirty ? (
+                                <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-black bg-rose-500 text-white shadow-2xs">
+                                  Sujo
+                                </span>
+                              ) : isCleaningNow ? (
+                                <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-black bg-amber-500 text-white shadow-2xs animate-pulse">
+                                  Limpando
+                                </span>
+                              ) : (
+                                <Tag className="w-3 h-3 text-muted-foreground/50 group-hover:text-primary transition-colors shrink-0" />
+                              )}
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-1 shrink-0 ml-1">
-                            {Array.isArray((flat as any).openMaintenanceIssues) && (flat as any).openMaintenanceIssues.length > 0 && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setMaintModalFlat(flat)
-                                }}
-                                title={
-                                  ((flat as any).openMaintenanceIssues as any[])
-                                    .map((m: any) => `${m.isRentalBlocker ? "🚫 IMPEDITIVO" : "🔧 Manutenção"}: ${m.text} (${m.quoteStatus === "submitted" ? `Orçamento R$ ${m.quoteAmount}` : m.workflowStage})`)
-                                    .join("\n") + "\n\nClique para gerenciar ou dar baixa"
-                                }
-                                className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[8.5px] font-black shadow-2xs transition-transform hover:scale-110 cursor-pointer ${
-                                  (flat as any).hasImpeditiveMaintenance
-                                    ? "bg-rose-600 text-white ring-1 ring-rose-300 animate-pulse"
-                                    : "bg-amber-500 text-white"
-                                }`}
+                          {/* Ícones Vetoriais Lucide Compactos & Elegantes */}
+                          <div className="flex items-center gap-1 mt-1 overflow-hidden">
+                            {activeAmenities.slice(0, 4).map((amenity, aIdx) => (
+                              <span 
+                                key={aIdx} 
+                                className={`p-0.5 px-1 rounded bg-slate-100 dark:bg-slate-800 border border-border/40 ${amenity.colorClass || 'text-slate-700 dark:text-slate-300'} flex items-center justify-center`}
                               >
-                                <span>{(flat as any).hasImpeditiveMaintenance ? "🚫🔧" : "🔧"}</span>
-                                <span>{(flat as any).openMaintenanceIssues.length}</span>
-                              </button>
+                                {renderAmenityIcon(amenity.iconName, "w-2.5 h-2.5")}
+                              </span>
+                            ))}
+                            {activeAmenities.length > 4 && (
+                              <span className="text-[8px] text-muted-foreground font-black leading-none bg-slate-200 dark:bg-slate-700 px-1 py-0.5 rounded">
+                                +{activeAmenities.length - 4}
+                              </span>
                             )}
-                            {isDirty ? (
-                              <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-black bg-rose-500 text-white shadow-2xs">
-                                Sujo
+                            {activeAmenities.length === 0 && (
+                              <span className="text-[8px] text-primary/70 font-semibold group-hover:text-primary transition-colors">
+                                + tags
                               </span>
-                            ) : isCleaningNow ? (
-                              <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[8.5px] font-black bg-amber-500 text-white shadow-2xs animate-pulse">
-                                Limpando
-                              </span>
-                            ) : (
-                              <Tag className="w-3 h-3 text-muted-foreground/30 group-hover:text-primary transition-colors shrink-0" />
                             )}
                           </div>
                         </div>
-
-                        {/* Ícones Vetoriais Lucide Compactos & Elegantes */}
-                        <div className="flex items-center gap-1 mt-1 overflow-hidden">
-                          {activeAmenities.slice(0, 4).map((amenity, aIdx) => (
-                            <span 
-                              key={aIdx} 
-                              title={`${amenity.label} (${amenity.categoryLabel})`}
-                              className={`p-0.5 px-1 rounded bg-slate-100 dark:bg-slate-800 border border-border/40 ${amenity.colorClass || 'text-slate-700 dark:text-slate-300'} hover:scale-125 hover:z-30 transition-transform cursor-help flex items-center justify-center`}
-                            >
-                              {renderAmenityIcon(amenity.iconName, "w-2.5 h-2.5")}
-                            </span>
-                          ))}
-                          {activeAmenities.length > 4 && (
-                            <span className="text-[8px] text-muted-foreground font-black leading-none bg-slate-200 dark:bg-slate-700 px-1 py-0.5 rounded">
-                              +{activeAmenities.length - 4}
-                            </span>
-                          )}
-                          {activeAmenities.length === 0 && (
-                            <span className="text-[8px] text-primary/70 font-semibold group-hover:text-primary transition-colors">
-                              + tags
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                      </FlatInventoryHoverCard>
 
                       {/* Background Day Cells (Para seleção e criação de reserva) */}
                       {daysMetaInView.map((dm, dIdx) => {
@@ -14041,8 +14895,8 @@ export default function PmsCalendar(props?: {
 
                         return (
                           <div
-                            key={`block-${blockItem.id}`}
-                            data-block-id={blockItem.id}
+                            key={`block-${blockItem.id ?? `${flat.id}-${blockItem.startDate}-${blockItem.endDate}`}`}
+                            data-block-id={blockItem.id ?? ""}
                             style={{ 
                               position: "absolute",
                               left: `${bPos.left}px`,
@@ -14104,15 +14958,21 @@ export default function PmsCalendar(props?: {
                               )}
                             </div>
 
-                            {!isService && bPos.width >= 72 && (
+                            {bPos.width >= 44 && (
                               <button
                                 type="button"
                                 onPointerDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onTouchStart={(e) => e.stopPropagation()}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleDeleteBlock(blockItem.id);
+                                  setBlockPendingDelete({
+                                    ...blockItem,
+                                    flatId: blockItem.flatId ?? flat.id,
+                                    flatNumber: blockItem.flatNumber ?? flat.number
+                                  });
                                 }}
-                                className="opacity-0 group-hover:opacity-100 p-1 hover:bg-rose-600 rounded-lg text-white transition-all shrink-0 ml-1.5 mr-1.5 relative z-10"
+                                className="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 p-1 hover:bg-rose-600 bg-rose-600/80 sm:bg-transparent rounded-lg text-white transition-all shrink-0 ml-1 mr-1.5 relative z-30 cursor-pointer"
                                 title="Remover Bloqueio"
                               >
                                 <Trash2 className="w-3 h-3" />
@@ -14645,6 +15505,53 @@ export default function PmsCalendar(props?: {
                     channel={formChannel}
                     onSelectChannel={handleSimpleSelectChannel}
                     onSwitchToAdvanced={handleSwitchToAdvanced}
+                    requesterType={formRequesterType}
+                    companies={companies}
+                    companyId={formCompanyId}
+                    companyName={formCompanyName}
+                    onSelectCompany={stableSelectCompanyCorporate}
+                    onUnlinkCompany={handleUnlinkCorporateFromGuest}
+                    isFaturadoBoleto={formIsFaturadoBoleto}
+                    boletoTermDays={formBoletoTermDays}
+                    onChangeBoletoTermDays={(days) => {
+                      setRawBoletoInputs((prev) => {
+                        const n = { ...prev };
+                        delete n.boletoTermDays;
+                        return n;
+                      });
+                      setFormBoletoTermDays(days);
+                    }}
+                    onToggleFaturadoBoleto={(enabled) => {
+                      setFormIsFaturadoBoleto(enabled);
+                      if (enabled) {
+                        setFormCollectAtCheckin(false);
+                        setFormPaymentMethod("boleto_faturado");
+                        setFormAutoInvoice(true);
+                        setFormStatus("confirmada");
+                        setFormPayments([]);
+                        setFormPaidAmount("0");
+                        setFormPaymentStatus("pendente");
+                      } else {
+                        setFormPaymentMethod("pix");
+                        syncTotalsAndPayments(formFlats, pkgExtraCharges, formChannel || "whatsapp", "pix", undefined, undefined, {
+                          overrideStatus: "confirmada",
+                          overridePaymentStatus: "pago_total",
+                          overrideFaturadoBoleto: false,
+                          forceResetSyntheticPayment: true,
+                        });
+                      }
+                    }}
+                    collectAtCheckin={formCollectAtCheckin}
+                    informGuestsLater={Boolean(primaryFlat.informGuestsLater)}
+                    onChangeInformGuestsLater={(val) =>
+                      handlePatchFlat(primaryFlat.uid, { informGuestsLater: val })
+                    }
+                    activeFixedTariff={activeFixedTariff}
+                    onReapplyFixedTariff={handleReapplyFixedTariff}
+                    saveBillingToCrm={formSaveBillingToCrm}
+                    onChangeSaveBillingToCrm={setFormSaveBillingToCrm}
+                    saveFixedRateToCrm={formSaveFixedRateToCrm}
+                    onChangeSaveFixedRateToCrm={setFormSaveFixedRateToCrm}
                     checkinDate={primaryFlat.checkinDate}
                     checkoutDate={primaryFlat.checkoutDate}
                     onDatesChange={handleSimpleDatesChange}
@@ -16437,13 +17344,51 @@ export default function PmsCalendar(props?: {
                       {formCompanyId && (() => {
                         const selCompObj = companies.find(comp => String(comp.id) === String(formCompanyId))
                         const compHasBilling = isCompanyBillingActive(selCompObj)
-                        return compHasBilling ? (
-                          <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1 mt-0.5">
-                            <CheckCircle2 className="w-3 h-3" /> Empresa com faturamento a prazo habilitado ({formCompanyName} • {selCompObj?.defaultBoletoTermDays ? `${selCompObj.defaultBoletoTermDays} dias` : (selCompObj?.billingTerms || "28 dias")}).
-                          </div>
-                        ) : (
-                          <div className="text-[10px] text-slate-600 dark:text-slate-400 font-medium flex items-center gap-1 mt-0.5">
-                            <CheckCircle2 className="w-3 h-3 text-indigo-500" /> Empresa vinculada sem faturamento a prazo ({formCompanyName} • Pagamento normal/à vista).
+                        const compHasCheckinPay = !compHasBilling && selCompObj?.defaultPaymentMode === "collect_at_checkin"
+                        const compFixed = resolveEntityFixedTariff(selCompObj, "company", {
+                          guestCount: primaryFlat.guestCount || "1",
+                          includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+                        })
+                        return (
+                          <div className="space-y-1 mt-0.5">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              {compHasBilling ? (
+                                <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3" /> Empresa com faturamento a prazo habilitado ({formCompanyName} • {selCompObj?.defaultBoletoTermDays ? `${selCompObj.defaultBoletoTermDays} dias` : (selCompObj?.billingTerms || "30 dias")}).
+                                </div>
+                              ) : compHasCheckinPay ? (
+                                <div className="text-[10px] text-sky-600 dark:text-sky-400 font-medium flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3" /> Cobrança no Check-in pré-definida ({formCompanyName}).
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-600 dark:text-slate-400 font-medium flex items-center gap-1">
+                                  <CheckCircle2 className="w-3 h-3 text-indigo-500" /> Empresa vinculada sem faturamento a prazo ({formCompanyName} • Pagamento normal/à vista).
+                                </div>
+                              )}
+                              <button
+                                type="button"
+                                onClick={handleUnlinkCorporateFromGuest}
+                                className="text-[10px] font-bold text-amber-700 dark:text-amber-300 hover:underline cursor-pointer"
+                              >
+                                Estadia particular (desvincular empresa)
+                              </button>
+                            </div>
+                            {compFixed && (
+                              <div className="text-[10px] text-violet-700 dark:text-violet-300 bg-violet-500/10 border border-violet-500/30 rounded-lg px-2 py-1 flex items-center justify-between gap-2 flex-wrap">
+                                <span>
+                                  💎 <strong>Tarifa Fixa Acordada:</strong> R$ {compFixed.dailyRate.toFixed(2)}/diária + R$ {compFixed.cleaningFee.toFixed(2)} limpeza
+                                </span>
+                                {!selectedRes && simplePriceManuallyEdited && (
+                                  <button
+                                    type="button"
+                                    onClick={handleReapplyFixedTariff}
+                                    className="text-[10px] font-bold underline cursor-pointer"
+                                  >
+                                    Reaplicar tarifa fixa
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         )
                       })()}
@@ -19049,6 +19994,15 @@ export default function PmsCalendar(props?: {
                                 />
                                 <span>Lembrete no dia do vencimento e atraso</span>
                               </label>
+                              <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-indigo-700 dark:text-indigo-300 pt-0.5 border-t border-border/50">
+                                <input
+                                  type="checkbox"
+                                  checked={formSaveBillingToCrm}
+                                  onChange={e => setFormSaveBillingToCrm(e.target.checked)}
+                                  className="rounded"
+                                />
+                                <span>Salvar faturamento como padrão no CRM</span>
+                              </label>
                             </div>
                           </div>
                         </div>
@@ -19547,6 +20501,44 @@ export default function PmsCalendar(props?: {
                         </div>
                       );
                     })()}
+
+                    {formChannel !== "booking" && formChannel !== "airbnb" && formChannel !== "b2b" && (
+                      Boolean(formCompanyId) ||
+                      Boolean(primaryFlat.guest1.guestId && primaryFlat.guest1.guestId !== "manual") ||
+                      Boolean(activeFixedTariff)
+                    ) && (
+                      <div className="pt-2 border-t border-border/50 flex flex-wrap items-center justify-between gap-2 text-[11px] px-1">
+                        {activeFixedTariff ? (
+                          <div className="flex items-center gap-2 flex-wrap text-violet-700 dark:text-violet-300">
+                            <span>
+                              💎 <strong>Tarifa Fixa ({activeFixedTariff.sourceLabel}):</strong> R$ {activeFixedTariff.dailyRate.toFixed(2)}/diária + R$ {activeFixedTariff.cleaningFee.toFixed(2)} limpeza
+                            </span>
+                            {!selectedRes && simplePriceManuallyEdited && (
+                              <button
+                                type="button"
+                                onClick={handleReapplyFixedTariff}
+                                className="font-bold underline cursor-pointer"
+                              >
+                                Reaplicar tarifa fixa
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground">
+                            Deseja gravar os valores atuais de diária + limpeza como tarifa fixa deste cliente?
+                          </span>
+                        )}
+                        <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-violet-700 dark:text-violet-300">
+                          <input
+                            type="checkbox"
+                            checked={formSaveFixedRateToCrm}
+                            onChange={(e) => setFormSaveFixedRateToCrm(e.target.checked)}
+                            className="rounded"
+                          />
+                          <span>Fixar esta tarifa (diária + limpeza) no cadastro CRM</span>
+                        </label>
+                      </div>
+                    )}
                   </div>
 
                   {/* 4. Registros de Pagamento (Quem pagou, Como pagou, Quanto pagou e Para quê) */}
@@ -21200,10 +22192,11 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                 onClick={() => {
                   const defaults = [
                     "cama_casal", "2_camas_solteiro", "ar_split", "ar_janela", "microondas",
-                    "frigobar", "cafeteira", "cozinha_completa", "wifi_alta_velocidade",
-                    "home_office", "smart_tv", "fechadura_digital", "garagem_coberta",
-                    "elevador", "portaria_24h", "piscina", "academia", "aceita_pet",
-                    "proibido_fumar", "foco_corporativo", "longa_estadia", "reformado"
+                    "frigobar", "fogao_cooktop", "cafeteira", "sanduicheira", "cozinha_completa",
+                    "ferro_passar", "secador_cabelo", "cortina_blackout", "wifi_alta_velocidade",
+                    "home_office", "smart_tv", "tv_a_cabo", "canais_streaming", "fechadura_digital",
+                    "garagem_coberta", "elevador", "portaria_24h", "piscina", "academia",
+                    "aceita_pet", "proibido_fumar", "foco_corporativo", "longa_estadia", "reformado"
                   ];
                   handleSaveEssentialTags(defaults);
                 }}
@@ -21254,12 +22247,12 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
 
                   <div className="flex items-center gap-2 bg-muted/50 px-3 py-1.5 rounded-2xl border border-border">
                     <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
-                      {showFullCatalog ? "Ver Todas (76)" : "Modo Essencial"}
+                      {showFullCatalog ? `Ver Todas (${FLAT_AMENITIES_CATALOG.length})` : "Modo Essencial"}
                     </span>
                     <Switch 
                       checked={showFullCatalog} 
                       onCheckedChange={setShowFullCatalog}
-                      title="Alternar entre o catálogo essencial ou exibir todas as 76 tags cadastradas"
+                      title="Alternar entre o catálogo essencial ou exibir todas as tags cadastradas"
                     />
                   </div>
                 </div>
@@ -21308,7 +22301,7 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                   if (amenitySearch.trim()) {
                     return item.label.toLowerCase().includes(amenitySearch.toLowerCase());
                   }
-                  if (!showFullCatalog && !essentialTagIds.includes(item.id) && !flatTags.some(t => t.toLowerCase() === item.label.toLowerCase() || t.toLowerCase() === item.id)) {
+                  if (!showFullCatalog && !essentialTagIds.includes(item.id) && !isAmenityTagActive(flatTags, item.id)) {
                     return false;
                   }
                   return true;
@@ -21325,28 +22318,14 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       {categoryItems.map(item => {
-                        const active = flatTags.some(t => 
-                          t.toLowerCase() === item.label.toLowerCase() || 
-                          t.toLowerCase() === item.id ||
-                          (item.id === "ar_split" && flatAirType === "split") ||
-                          (item.id === "ar_janela" && flatAirType === "janela") ||
-                          (item.id === "cama_casal" && flatBedType === "casal") ||
-                          (item.id === "2_camas_solteiro" && flatBedType === "solteiro_duplo") ||
-                          (item.id === "microondas" && flatHasMicrowave)
-                        );
+                        const active = isAmenityTagActive(flatTags, item.id);
 
                         return (
                           <button
                             key={item.id}
                             type="button"
-                            onClick={() => {
-                              if (item.id === "ar_split") setFlatAirType("split");
-                              if (item.id === "ar_janela") setFlatAirType("janela");
-                              if (item.id === "cama_casal") setFlatBedType("casal");
-                              if (item.id === "2_camas_solteiro") setFlatBedType("solteiro_duplo");
-                              if (item.id === "microondas") setFlatHasMicrowave(!flatHasMicrowave);
-                              handleTogglePresetTag(item.label);
-                            }}
+                            aria-pressed={active}
+                            onClick={() => handleToggleAmenityItem(item.id)}
                             className={`p-2 rounded-xl border text-left flex items-center gap-2 transition-all ${
                               active
                                 ? 'bg-primary text-primary-foreground border-primary shadow-xs font-bold'
@@ -21357,7 +22336,7 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                               {renderAmenityIcon(item.iconName, "w-3.5 h-3.5")}
                             </span>
                             <span className="truncate text-[11px]">{item.label}</span>
-                            {active && <span className="ml-auto text-[10px] font-black">✓</span>}
+                            {active && <span className="ml-auto text-[10px] font-black" aria-hidden="true">✓</span>}
                           </button>
                         );
                       })}
@@ -21366,29 +22345,41 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                 );
               })}
 
-              {/* Criar Tag Personalizada Livre */}
-              <div className="p-3.5 bg-muted/30 border border-border rounded-2xl space-y-2">
-                <Label className="font-bold text-xs text-foreground block">Adicionar Tag / Comodidade Personalizada</Label>
-                <div className="flex gap-2">
+              {/* Criar Tag Personalizada Livre + Observações do Flat */}
+              <div className="p-3.5 bg-muted/30 border border-border rounded-2xl space-y-3">
+                <div className="space-y-1.5">
+                  <Label className="font-bold text-xs text-foreground block">Adicionar Tag / Item Personalizado</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      value={flatCustomTagInput}
+                      onChange={e => setFlatCustomTagInput(e.target.value)}
+                      placeholder="Digite um item específico (ex: Cafeteira Nespresso, Smart TV 43&quot;, 2 Controles...)"
+                      className="h-9 text-xs rounded-xl"
+                      onKeyDown={e => { 
+                        if (e.key === "Enter") { 
+                          e.preventDefault(); 
+                          handleAddCustomTag();
+                        } 
+                      }}
+                    />
+                    <Button 
+                      type="button" 
+                      onClick={() => handleAddCustomTag()} 
+                      className="h-9 text-xs font-bold rounded-xl px-4"
+                    >
+                      + Adicionar
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-border/60">
+                  <Label className="font-bold text-xs text-foreground block">Observações & Detalhes do Flat (visível no card do mapa)</Label>
                   <Input
-                    value={flatCustomTagInput}
-                    onChange={e => setFlatCustomTagInput(e.target.value)}
-                    placeholder="Digite uma comodidade exclusiva (ex: Cafeteira Nespresso, Mesa Escritório...)"
-                    className="h-9 text-xs rounded-xl"
-                    onKeyDown={e => { 
-                      if (e.key === "Enter") { 
-                        e.preventDefault(); 
-                        handleAddCustomTag();
-                      } 
-                    }}
+                    value={flatNotes}
+                    onChange={e => setFlatNotes(e.target.value)}
+                    placeholder="Ex: Cama com suporte unindo, silencioso de fundos, vista livre..."
+                    className="h-9 text-xs rounded-xl bg-background"
                   />
-                  <Button 
-                    type="button" 
-                    onClick={() => handleAddCustomTag()} 
-                    className="h-9 text-xs font-bold rounded-xl px-4"
-                  >
-                    + Adicionar
-                  </Button>
                 </div>
               </div>
 
@@ -21402,7 +22393,14 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                     {flatTags.map(tag => (
                       <span key={tag} className="inline-flex items-center gap-1.5 text-[11px] bg-primary/10 text-primary font-bold px-2.5 py-1 rounded-xl border border-primary/20">
                         <span>{tag}</span>
-                        <button type="button" onClick={() => handleRemoveTag(tag)} className="hover:text-rose-500 font-black ml-0.5">✕</button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveTag(tag)}
+                          aria-label={`Remover tag ${tag}`}
+                          className="hover:text-rose-500 font-black ml-0.5"
+                        >
+                          ✕
+                        </button>
                       </span>
                     ))}
                   </div>
@@ -21425,7 +22423,13 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
 
         
         {/* ── MODAL: DETALHES, EDIÇÃO E REMOÇÃO DE BLOQUEIO DE QUARTO ── */}
-        <Dialog open={blockDetailsModalOpen} onOpenChange={setBlockDetailsModalOpen}>
+        <Dialog
+          open={blockDetailsModalOpen}
+          onOpenChange={(open) => {
+            setBlockDetailsModalOpen(open)
+            if (!open) setConfirmingModalBlockDelete(false)
+          }}
+        >
           <DialogContent className="sm:max-w-md bg-card border border-border rounded-3xl">
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-base font-black">
@@ -21443,7 +22447,7 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
               </DialogTitle>
               <DialogDescription className="text-xs">
                 {selectedBlockForDetails?.isServiceBlock || selectedBlockForDetails?.reason === "service_order"
-                  ? "Informações do serviço externo em andamento bloqueando o quarto."
+                  ? "Edite o período ou remova o bloqueio do apartamento no mapa."
                   : "Edite o período, motivo ou remova o bloqueio do apartamento. Você também pode puxar as bordas do bloqueio diretamente no mapa."}
               </DialogDescription>
             </DialogHeader>
@@ -21531,55 +22535,128 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                   )}
                 </div>
 
-                <DialogFooter className="gap-2 pt-2 flex items-center justify-between sm:justify-between">
-                  {selectedBlockForDetails.isServiceBlock || selectedBlockForDetails.reason === "service_order" ? (
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      onClick={() => {
-                        setBlockDetailsModalOpen(false);
-                        setLocation("/servicos");
-                      }}
-                      className="rounded-xl h-9 text-xs font-black gap-1.5 bg-amber-500 hover:bg-amber-600 text-white"
-                    >
-                      <Wrench className="w-3.5 h-3.5" />
-                      Ver em Serviços
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      disabled={deletingBlock || savingBlockEdit}
-                      onClick={() => handleDeleteBlock(selectedBlockForDetails.id)}
-                      className="rounded-xl h-9 text-xs font-black gap-1.5"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      {deletingBlock ? "Removendo..." : "Remover Bloqueio"}
-                    </Button>
-                  )}
-
-                  <div className="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => setBlockDetailsModalOpen(false)}
-                      className="rounded-xl h-9 text-xs font-bold"
-                    >
-                      Fechar
-                    </Button>
-                    <Button
-                      type="button"
-                      disabled={savingBlockEdit || !editBlockStart || !editBlockEnd}
-                      onClick={handleSaveBlockDetailsEdit}
-                      className="rounded-xl h-9 text-xs font-black gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      {savingBlockEdit ? "Salvando..." : "Salvar Alterações"}
-                    </Button>
+                {confirmingModalBlockDelete ? (
+                  <div className="p-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 space-y-2.5">
+                    <p id="confirm-delete-block-desc" className="text-xs font-bold text-rose-700 dark:text-rose-300">
+                      Confirma remover este bloqueio e liberar o Apt {selectedBlockForDetails.flatNumber} imediatamente para reservas?
+                    </p>
+                    <div className="flex items-center justify-end gap-2">
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        disabled={deletingBlock}
+                        aria-describedby="confirm-delete-block-desc"
+                        onClick={() => executeDeleteBlock(selectedBlockForDetails)}
+                        className="rounded-xl h-8 text-xs font-black gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingBlock ? "Removendo..." : "Sim, Remover Bloqueio"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        autoFocus
+                        disabled={deletingBlock}
+                        onClick={() => setConfirmingModalBlockDelete(false)}
+                        className="rounded-xl h-8 text-xs font-bold"
+                      >
+                        Cancelar
+                      </Button>
+                    </div>
                   </div>
-                </DialogFooter>
+                ) : (
+                  <DialogFooter className="gap-2 pt-2 flex flex-wrap items-center justify-between sm:justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        disabled={deletingBlock || savingBlockEdit}
+                        onClick={() => setConfirmingModalBlockDelete(true)}
+                        className="rounded-xl h-9 text-xs font-black gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deletingBlock ? "Removendo..." : "Remover Bloqueio"}
+                      </Button>
+
+                      {(selectedBlockForDetails.isServiceBlock || selectedBlockForDetails.reason === "service_order" || selectedBlockForDetails.serviceOrderId) && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => {
+                            setBlockDetailsModalOpen(false)
+                            setLocation("/servicos")
+                          }}
+                          className="rounded-xl h-9 text-xs font-bold gap-1 border-amber-500/40 text-amber-700 dark:text-amber-300"
+                        >
+                          <Wrench className="w-3.5 h-3.5" />
+                          OS
+                        </Button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => setBlockDetailsModalOpen(false)}
+                        className="rounded-xl h-9 text-xs font-bold"
+                      >
+                        Fechar
+                      </Button>
+                      <Button
+                        type="button"
+                        disabled={savingBlockEdit || !editBlockStart || !editBlockEnd}
+                        onClick={handleSaveBlockDetailsEdit}
+                        className="rounded-xl h-9 text-xs font-black gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        {savingBlockEdit ? "Salvando..." : "Salvar Alterações"}
+                      </Button>
+                    </div>
+                  </DialogFooter>
+                )}
               </div>
             )}
+          </DialogContent>
+        </Dialog>
+
+        {/* ── MODAL DE CONFIRMAÇÃO RÁPIDA DE REMOÇÃO DE BLOQUEIO (ÍCONE LIXEIRA NO MAPA) ── */}
+        <Dialog open={Boolean(blockPendingDelete)} onOpenChange={(open) => { if (!open && !deletingBlock) setBlockPendingDelete(null) }}>
+          <DialogContent className="sm:max-w-sm bg-card border border-border rounded-3xl">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-base font-black text-foreground">
+                <Trash2 className="w-5 h-5 text-rose-500" />
+                <span>Remover Bloqueio — Apt {blockPendingDelete?.flatNumber}</span>
+              </DialogTitle>
+              <DialogDescription className="text-xs">
+                Tem certeza que deseja remover este bloqueio
+                {blockPendingDelete?.startDate && blockPendingDelete?.endDate
+                  ? ` (${blockPendingDelete.startDate} até ${blockPendingDelete.endDate})`
+                  : ""} e liberar o apartamento imediatamente para reservas?
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter className="gap-2 pt-2 flex items-center justify-end">
+              <Button
+                type="button"
+                variant="destructive"
+                disabled={deletingBlock}
+                onClick={() => executeDeleteBlock(blockPendingDelete)}
+                className="rounded-xl h-9 text-xs font-black gap-1.5"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deletingBlock ? "Removendo..." : "Sim, Remover Bloqueio"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                autoFocus
+                disabled={deletingBlock}
+                onClick={() => setBlockPendingDelete(null)}
+                className="rounded-xl h-9 text-xs font-bold"
+              >
+                Cancelar
+              </Button>
+            </DialogFooter>
           </DialogContent>
         </Dialog>
 
@@ -21745,11 +22822,44 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                       setNewCompBillingEnabled(checked)
                       if (checked) {
                         setNewCompAllowsDirectReservations(true)
-                        if (!newCompBillingTerms) setNewCompBillingTerms(`${Number(newCompBoletoTermDays) || 28} dias`)
+                        setNewCompDefaultPaymentMode("faturado_boleto")
+                        if (!newCompBillingTerms) setNewCompBillingTerms(`${Number(newCompBoletoTermDays) || 30} dias`)
+                      } else if (newCompDefaultPaymentMode === "faturado_boleto") {
+                        setNewCompDefaultPaymentMode("pix_antecipado")
                       }
                     }}
                   />
                 </div>
+
+                {!newCompBillingEnabled && newCompAllowsDirectReservations && (
+                  <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-800/50 flex items-center gap-2">
+                    <Label className="text-[11px] font-bold shrink-0">Opção Padrão:</Label>
+                    <div className="flex gap-1.5 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => setNewCompDefaultPaymentMode("pix_antecipado")}
+                        className={`flex-1 py-1 px-2 rounded-lg text-[10.5px] font-bold border cursor-pointer ${
+                          newCompDefaultPaymentMode !== "collect_at_checkin"
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-background border-border text-muted-foreground"
+                        }`}
+                      >
+                        ⚡ À Vista (PIX / Padrão)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewCompDefaultPaymentMode("collect_at_checkin")}
+                        className={`flex-1 py-1 px-2 rounded-lg text-[10.5px] font-bold border cursor-pointer ${
+                          newCompDefaultPaymentMode === "collect_at_checkin"
+                            ? "bg-sky-600 text-white border-sky-600"
+                            : "bg-background border-border text-muted-foreground"
+                        }`}
+                      >
+                        🏨 Cobrar no Check-in
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {newCompBillingEnabled && (
                   <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-800/50 space-y-2">
@@ -21785,13 +22895,13 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                             setNewCompBoletoTermDays(e.target.value)
                             if (e.target.value) setNewCompBillingTerms(`${e.target.value} dias`)
                           }}
-                          placeholder="Ex: 28"
+                          placeholder="Ex: 30"
                           className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                         <Input
                           value={newCompBillingTerms}
                           onChange={e => setNewCompBillingTerms(e.target.value)}
-                          placeholder="Rótulo (Ex: 28 dias)"
+                          placeholder="Rótulo (Ex: 30 dias)"
                           className="h-8 text-xs rounded-xl bg-background"
                         />
                       </div>
@@ -21855,6 +22965,52 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                         )}
                       </div>
                     )}
+                  </div>
+                )}
+              </div>
+
+              {/* Switch Explícito: Tarifa Fixa Acordada */}
+              <div className="p-2.5 rounded-2xl border border-violet-200 dark:border-violet-800/60 bg-violet-50/50 dark:bg-violet-950/20 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-slate-900 dark:text-slate-100 block">
+                      💎 Tarifa Fixa Acordada (Ignorar Mapa de Tarifas)
+                    </span>
+                    <span className="text-[10px] text-muted-foreground block">
+                      Preenche diária e limpeza fixas automaticamente ao selecionar esta empresa
+                    </span>
+                  </div>
+                  <Switch
+                    checked={newCompHasFixedRate}
+                    onCheckedChange={setNewCompHasFixedRate}
+                  />
+                </div>
+                {newCompHasFixedRate && (
+                  <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-violet-200/70 dark:border-violet-800/50">
+                    <div className="space-y-0.5">
+                      <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={newCompFixedDailyRate}
+                        onChange={e => setNewCompFixedDailyRate(e.target.value)}
+                        placeholder="Ex: 200"
+                        className="h-8 text-xs rounded-xl font-mono bg-background"
+                      />
+                    </div>
+                    <div className="space-y-0.5">
+                      <Label className="text-[11px] font-bold">Taxa Limpeza Fixa (R$)</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={newCompFixedCleaningFee}
+                        onChange={e => setNewCompFixedCleaningFee(e.target.value)}
+                        placeholder="Ex: 20 (0 = isento)"
+                        className="h-8 text-xs rounded-xl font-mono bg-background"
+                      />
+                    </div>
                   </div>
                 )}
               </div>

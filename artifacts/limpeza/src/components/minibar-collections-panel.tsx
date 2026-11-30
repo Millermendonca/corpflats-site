@@ -16,6 +16,7 @@ import {
   Mail,
   MessageSquare,
   PauseCircle,
+  Pencil,
   Phone,
   PlayCircle,
   RefreshCw,
@@ -43,6 +44,10 @@ import {
   type MinibarDelinquencyPeriod,
   type MinibarDelinquencyStatsData
 } from "@/components/minibar/minibar-delinquency-stats";
+import {
+  MinibarConsumptionCorrectionDialog,
+  type MinibarConsumptionCorrectionTarget
+} from "@/components/minibar/minibar-consumption-correction-dialog";
 import {
   Dialog,
   DialogContent,
@@ -450,6 +455,9 @@ export function MinibarCollectionsPanel({
   const [reopenReasonError, setReopenReasonError] = useState<string | null>(null);
   const [submittingReopen, setSubmittingReopen] = useState(false);
   const reopenReasonRef = useRef<HTMLTextAreaElement>(null);
+
+  // Consumption correction dialog state
+  const [adjustModalTarget, setAdjustModalTarget] = useState<MinibarConsumptionCorrectionTarget | null>(null);
 
   const onOverviewLoadedRef = useRef(onOverviewLoaded);
   onOverviewLoadedRef.current = onOverviewLoaded;
@@ -1658,6 +1666,24 @@ export function MinibarCollectionsPanel({
                             type="button"
                             size="sm"
                             variant="outline"
+                            onClick={() =>
+                              setAdjustModalTarget({
+                                reservationCode: target.reservationCode,
+                                flatNumber: target.flatNumber,
+                                orderId: target.pendingOrderId,
+                                guestName: target.guestName
+                              })
+                            }
+                            className="h-8 rounded-xl text-xs font-bold gap-1.5 border-sky-500/40 text-sky-700 dark:text-sky-300 hover:bg-sky-500/10"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Corrigir Consumo</span>
+                          </Button>
+
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
                             onClick={() => handleCopyPaymentLink(target)}
                             className="h-8 rounded-xl text-xs font-bold gap-1.5"
                           >
@@ -2606,6 +2632,15 @@ export function MinibarCollectionsPanel({
           )}
         </DialogContent>
       </Dialog>
+
+      <MinibarConsumptionCorrectionDialog
+        target={adjustModalTarget}
+        onClose={() => setAdjustModalTarget(null)}
+        onCorrected={() => {
+          fetchOverview(false);
+          onDataChanged?.();
+        }}
+      />
     </div>
   );
 }

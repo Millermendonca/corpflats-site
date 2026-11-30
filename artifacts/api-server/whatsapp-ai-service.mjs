@@ -2385,8 +2385,8 @@ export function getFlatAmenitiesInfo(flat) {
   const tagsLower = tags.map(t => String(t).toLowerCase());
 
   // Ar-condicionado: split vs janela/parede
-  let airConditionerType = flat.airConditionerType || null;
-  if (!airConditionerType) {
+  let airConditionerType = flat.airConditionerType !== undefined ? flat.airConditionerType : null;
+  if (airConditionerType === null) {
     if (tagsLower.some(t => t.includes("split")) || colName.includes("split")) {
       airConditionerType = "split";
     } else if (tagsLower.some(t => t.includes("janela") || t.includes("parede")) || colName.includes("janela") || colName.includes("parede")) {
@@ -2395,25 +2395,37 @@ export function getFlatAmenitiesInfo(flat) {
       airConditionerType = "split";
     }
   }
-  const airConditionerLabel = airConditionerType === "split" ? "Ar-condicionado Split ❄️" : "Ar-condicionado de Janela";
+  const airConditionerLabel =
+    airConditionerType === "janela"
+      ? "Ar-condicionado de Janela"
+      : airConditionerType === "split"
+        ? "Ar-condicionado Split ❄️"
+        : "Não especificado";
 
-  // Cama: casal (cama inteira) vs 2 solteiro (twin)
-  let bedType = flat.bedType || null;
-  if (!bedType) {
-    if (tagsLower.some(t => t.includes("casal") || t.includes("inteira") || t.includes("cama inteira") || t.includes("queen") || t.includes("king")) || colName.includes("casal") || colName.includes("inteira")) {
-      bedType = "casal";
-    } else if (tagsLower.some(t => t.includes("solteiro") || t.includes("twin") || t.includes("ferro unindo")) || colName.includes("solteiro") || colName.includes("ferro unindo")) {
+  // Cama: casal (cama inteira) vs 2 solteiro (twin / solteiro_duplo)
+  let bedType = flat.bedType !== undefined ? flat.bedType : null;
+  if (bedType === "solteiro_duplo" || bedType === "2_solteiro" || bedType === "solteiro" || bedType === "twin") {
+    bedType = "2_solteiro";
+  } else if (bedType === null) {
+    if (tagsLower.some(t => t.includes("solteiro") || t.includes("twin") || t.includes("ferro unindo")) || colName.includes("solteiro") || colName.includes("ferro unindo")) {
       bedType = "2_solteiro";
+    } else if (tagsLower.some(t => t.includes("casal") || t.includes("inteira") || t.includes("cama inteira") || t.includes("queen") || t.includes("king")) || colName.includes("casal") || colName.includes("inteira")) {
+      bedType = "casal";
     } else {
       bedType = "casal";
     }
   }
-  const bedLabel = (bedType === "2_solteiro" || bedType === "solteiro") ? "2 Camas de Solteiro 🛏️🛏️" : "Cama Inteira / Casal 🛏️";
+  const bedLabel =
+    (bedType === "2_solteiro" || bedType === "solteiro" || bedType === "solteiro_duplo")
+      ? "2 Camas de Solteiro 🛏️🛏️"
+      : bedType === "casal"
+        ? "Cama Inteira / Casal 🛏️"
+        : "Não especificado";
 
-  // Micro-ondas
+  // Micro-ondas (false por padrão se não configurado explicitamente)
   let hasMicrowave = flat.hasMicrowave;
   if (hasMicrowave === undefined) {
-    hasMicrowave = tagsLower.some(t => t.includes("micro-ondas") || t.includes("microondas")) || (Array.isArray(flat.features) && flat.features.includes("microondas"));
+    hasMicrowave = tagsLower.some(t => (t.includes("micro-ondas") || t.includes("microondas")) && !/^(sem|nao|não)\s/.test(t)) || (Array.isArray(flat.features) && flat.features.includes("microondas"));
   }
 
   return {
@@ -3027,7 +3039,7 @@ function handleCheckAvailability(db, args = {}) {
         bedType: info?.bedType || "casal",
         bedLabel: info?.bedLabel || "Cama de Casal 🛏️",
         bed: info?.bedType || "casal",
-        hasMicrowave: info?.hasMicrowave ?? true,
+        hasMicrowave: Boolean(info?.hasMicrowave),
         features: info?.features || []
       };
     })
@@ -3982,7 +3994,7 @@ export function handleGetFlatStatus(db, args = {}) {
     bedType: amenities?.bedType || "casal",
     bedLabel: amenities?.bedLabel || "Cama de Casal 🛏️",
     bed: amenities?.bedType || "casal",
-    hasMicrowave: amenities?.hasMicrowave ?? true,
+    hasMicrowave: Boolean(amenities?.hasMicrowave),
     features: amenities?.features || []
   };
 }
@@ -17213,7 +17225,7 @@ export function selectFairShareFlat(db, checkinDate, checkoutDate, excludeResId 
       isAvailableInPeriod,
       airConditionerType: amenitiesInfo?.airConditionerType || "split",
       bedType: amenitiesInfo?.bedType || "casal",
-      hasMicrowave: amenitiesInfo?.hasMicrowave ?? true
+      hasMicrowave: Boolean(amenitiesInfo?.hasMicrowave)
     };
   });
 

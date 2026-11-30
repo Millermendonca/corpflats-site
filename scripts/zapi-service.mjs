@@ -892,7 +892,7 @@ Qualquer dúvida ou necessidade, estamos à sua total disposição por aqui.`,
     id: "tpl_reservation_updated",
     triggerEvent: "reservation_updated",
     title: "Modificação de Reserva • O que foi alterado",
-    description: "Enviado quando houver alterações de datas, quarto, valores ou hóspedes. Informa com precisão e clareza apenas os itens alterados (antigo riscado em cima e novo em destaque embaixo), sem reenviar os demais dados da reserva.",
+    description: "Enviado quando houver alterações de datas, quarto, valores adicionais ou hóspedes. Informa com clareza apenas os itens atualizados em linha única com seta e número do flat no cabeçalho.",
     enabled: true,
     channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
     recipientTarget: "guest",
@@ -901,15 +901,13 @@ Qualquer dúvida ou necessidade, estamos à sua total disposição por aqui.`,
     offsetUnit: "minutes",
     fixedTime: "",
     message: `{{alerta_mudanca_flat}}Olá, *{{primeiro_nome}}*! 🔄
-Sua reserva (*{{numero_reserva}}*{{contexto_hospede_para_solicitante}}) no *{{nome_hotel}}* foi alterada.
+Sua reserva no *{{nome_hotel}}* ({{identificacao_reserva_cabecalho}}{{contexto_hospede_para_solicitante}}) foi atualizada:
 
-Confira o que foi atualizado:
 {{resumo_alteracoes}}{{resumo_financeiro_pos_alteracao_solicitante}}{{confirmacao_mudanca_flat}}`,
     footer: "CorpFlats • Central de Atendimento",
     buttons: [
-      { id: "btn_checkin", type: "URL", label: "📝 Assinar Ficha Atualizada", url: "{{link_checkin_digital}}" },
-      { id: "btn_portal", type: "URL", label: "🏨 Ver Detalhes da Reserva", url: "{{link_portal_hospede}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_checkin", type: "URL", label: "📝 Assinar Ficha Online", url: "{{link_checkin_digital}}" },
+      { id: "btn_portal", type: "URL", label: "🏨 Ver Minha Reserva", url: "{{link_portal_hospede}}" }
     ]
   },
   {
@@ -2808,10 +2806,46 @@ export const FINANCIAL_CHANGE_FIELDS = new Set([
   "paidAmount",
   "paymentStatus",
   "dailyRate",
+  "dailyRates",
+  "charges",
+  "cleaningFee",
+  "payments",
   "paymentMethod",
   "isFaturadoBoleto",
   "boletoTermDays",
-  "boletoCustomDueDate"
+  "boletoCustomDueDate",
+  "additionalPaidAmount",
+  "additionalBilledAmount"
+]);
+
+function parseBrlMoneyNumber(raw) {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
+  if (raw === undefined || raw === null) return NaN;
+  let s = String(raw).trim();
+  if (!s) return NaN;
+  s = s.replace(/\(.*?\)/g, "").replace(/R\$/gi, "").replace(/\s+/g, "").trim();
+  if (!s) return NaN;
+  if (s.includes(",") && s.includes(".")) {
+    s = s.replace(/\./g, "").replace(",", ".");
+  } else if (s.includes(",")) {
+    s = s.replace(",", ".");
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+const SUPPRESSED_RAW_FINANCIAL_SUMMARY_FIELDS = new Set([
+  "charges",
+  "cleaningFee",
+  "dailyRate",
+  "dailyRates",
+  "payments",
+  "totalAmount",
+  "paidAmount",
+  "paymentStatus",
+  "paymentMethod",
+  "additionalPaidAmount",
+  "additionalBilledAmount"
 ]);
 
 export function hasNonFinancialChanges(changes = []) {
@@ -2821,6 +2855,8 @@ export function hasNonFinancialChanges(changes = []) {
 
 export function formatWhatsAppChangesSummary(changes = [], options = {}) {
   const excludeFinancial = Boolean(options?.excludeFinancial);
+  const isFaturadoBoleto = Boolean(options?.isFaturadoBoleto);
+  const pendingAmount = options?.pendingAmount !== undefined ? Number(options.pendingAmount) || 0 : 0;
   const normalizedArray = Array.isArray(changes)
     ? changes
     : (changes && typeof changes === "object"
@@ -2842,6 +2878,17 @@ export function formatWhatsAppChangesSummary(changes = [], options = {}) {
 
   for (const c of filteredChanges) {
     if (!c) continue;
+    const fieldName = String(c.field || "");
+    if (SUPPRESSED_RAW_FINANCIAL_SUMMARY_FIELDS.has(fieldName)) {
+      continue;
+    }
+    if (
+      (fieldName === "isFaturadoBoleto" || fieldName === "boletoTermDays" || fieldName === "boletoCustomDueDate") &&
+      !isFaturadoBoleto
+    ) {
+      continue;
+    }
+
     let label = c.label || c.field;
     let oldV = c.oldValue;
     let newV = c.newValue;
@@ -2852,10 +2899,6 @@ export function formatWhatsAppChangesSummary(changes = [], options = {}) {
     if (c.field === "checkoutDate") label = "Data de Saída (Check-out)";
     if (c.field === "checkinTime") label = "Horário de Entrada";
     if (c.field === "checkoutTime") label = "Horário de Saída";
-    if (c.field === "totalAmount") label = "Valor Total";
-    if (c.field === "paidAmount") label = "Valor Pago";
-    if (c.field === "paymentStatus") label = "Situação do Pagamento";
-    if (c.field === "paymentMethod") label = "Forma de Pagamento";
     if (c.field === "isFaturadoBoleto") label = "Modalidade Faturada";
     if (c.field === "boletoTermDays") label = "Prazo de Faturamento";
     if (c.field === "boletoCustomDueDate") label = "Vencimento do Faturamento";
@@ -2866,8 +2909,6 @@ export function formatWhatsAppChangesSummary(changes = [], options = {}) {
     if (c.field === "prefersHighFloor") label = "Andar Alto";
     if (c.field === "guestName") label = "Hóspede Titular";
     if (c.field === "vehiclePlate") label = "Veículo / Garagem";
-    if (c.field === "charges") label = "Taxas e Adicionais";
-    if (c.field === "cleaningFee") label = "Taxa de Limpeza";
 
     // Formata datas YYYY-MM-DD -> DD/MM/YYYY
     if (typeof oldV === "string" && /^\d{4}-\d{2}-\d{2}$/.test(oldV.trim())) {
@@ -2897,59 +2938,12 @@ export function formatWhatsAppChangesSummary(changes = [], options = {}) {
       newV = (newV === "Sim" || newV === true) ? "2 Camas de Solteiro" : "Cama de Casal";
     }
 
-    // Formata status de pagamento
-    if (c.field === "paymentStatus") {
-      const mapPay = {
-        pago: "Confirmado / Pago (100%)",
-        pago_total: "Confirmado / Pago (100%)",
-        pendente: "Aguardando Pagamento",
-        sinal_pago: "Pago Parcialmente (Saldo de diária adicional em aberto)",
-        parcial: "Pago Parcialmente (Saldo de diária adicional em aberto)",
-        estornado: "Estornado"
-      };
-      if (mapPay[String(oldV).toLowerCase()]) oldV = mapPay[String(oldV).toLowerCase()];
-      if (mapPay[String(newV).toLowerCase()]) newV = mapPay[String(newV).toLowerCase()];
-
-      // Nunca exibir transição confusa com "Aguardando Pagamento" quando a reserva está paga ou parcialmente paga
-      if (newV === "Confirmado / Pago (100%)") {
-        lines.push(`• *${label}:* *Confirmado / Pago (100%)*`);
-        continue;
-      }
-      if (newV === "Pago Parcialmente (Saldo de diária adicional em aberto)") {
-        lines.push(`• *${label}:* *Pago Parcialmente (Saldo de diária adicional em aberto)*`);
-        continue;
-      }
-    }
-
     // Formata quantidade de hóspedes
     if (c.field === "guestCount" || c.field === "adults") {
       const nOld = parseInt(oldV, 10);
       const nNew = parseInt(newV, 10);
-      if (!isNaN(nOld)) oldV = `${nOld} ${nOld === 1 ? 'pessoa' : 'pessoas'}`;
-      if (!isNaN(nNew)) newV = `${nNew} ${nNew === 1 ? 'pessoa' : 'pessoas'}`;
-    }
-
-    // Formata valores monetários se forem números puros ou strings R$ com ponto decimal
-    if (c.field === "totalAmount" || c.field === "paidAmount" || c.field === "dailyRate") {
-      if (typeof oldV === "number" || (typeof oldV === "string" && !oldV.includes("R$"))) {
-        const n = Number(oldV) || 0;
-        oldV = formatCurrency(n);
-      } else if (typeof oldV === "string") {
-        oldV = oldV.replace(/\u00A0/g, " ").replace(/R\$\s*(\d+)\.(\d{2})\b/g, "R$ $1,$2");
-      }
-      if (typeof newV === "number" || (typeof newV === "string" && !newV.includes("R$"))) {
-        const n = Number(newV) || 0;
-        newV = formatCurrency(n);
-      } else if (typeof newV === "string") {
-        newV = newV.replace(/\u00A0/g, " ").replace(/R\$\s*(\d+)\.(\d{2})\b/g, "R$ $1,$2");
-      }
-      // Se o valor pago anterior aparecia como R$ 0,00 apenas por normalização de OTA/paga, exibir somente o valor pago confirmado
-      const isOldZero = /^R\$\s*0[,.]00$/i.test(String(oldV || "").trim());
-      const isNewZero = /^R\$\s*0[,.]00$/i.test(String(newV || "").trim());
-      if (c.field === "paidAmount" && isOldZero && !isNewZero) {
-        lines.push(`• *${label}:* *${newV}*`);
-        continue;
-      }
+      if (!isNaN(nOld)) oldV = `${nOld} ${nOld === 1 ? "pessoa" : "pessoas"}`;
+      if (!isNaN(nNew)) newV = `${nNew} ${nNew === 1 ? "pessoa" : "pessoas"}`;
     }
 
     if (c.field === "flatNumber") {
@@ -2962,19 +2956,58 @@ export function formatWhatsAppChangesSummary(changes = [], options = {}) {
       const oldFlatStr = hasOldFlat ? fmtFlat(oldV) : "";
       const newFlatStr = fmtFlat(newV);
       if (hasOldFlat && oldFlatStr !== newFlatStr) {
-        lines.push(`• *${label}:*\n  ❌ Flat anterior: ~${oldFlatStr}~\n  ✅ *SEU NOVO FLAT: ${newFlatStr}* 🔑`);
+        lines.push(`• *${label}:* ~${oldFlatStr}~ ➔ *${newFlatStr}* 🔑`);
       } else {
-        lines.push(`• *${label}:*\n  ✅ *SEU NOVO FLAT: ${newFlatStr}* 🔑`);
+        lines.push(`• *${label}:* *${newFlatStr}* 🔑`);
       }
       continue;
     }
 
-    const hasOld = oldV !== undefined && oldV !== null && oldV !== "" && oldV !== "(vazio)" && oldV !== "null";
+    const isPlaceholderOld =
+      oldV === "(vazio)" ||
+      oldV === "(sem veículo)" ||
+      oldV === "Nenhuma" ||
+      oldV === "(nenhum)" ||
+      oldV === "null";
+    const hasOld = oldV !== undefined && oldV !== null && oldV !== "" && !isPlaceholderOld;
     if (hasOld && String(oldV) !== String(newV)) {
-      lines.push(`• *${label}:*\n  ❌ Anterior: ~${oldV}~\n  ✅ *Atualizado: ${newV}*`);
+      lines.push(`• *${label}:* ~${oldV}~ ➔ *${newV}*`);
     } else {
       lines.push(`• *${label}:* *${newV}*`);
     }
+  }
+
+  // Consolidação financeira enxuta: exibe apenas uma linha única quando houver acréscimo real pago ou faturado
+  if (!excludeFinancial) {
+    const explicitAddPaid = normalizedArray.find(c => c && c.field === "additionalPaidAmount");
+    const explicitAddBilled = normalizedArray.find(c => c && c.field === "additionalBilledAmount");
+    const paidDiff = normalizedArray.find(c => c && c.field === "paidAmount");
+    const totalDiff = normalizedArray.find(c => c && c.field === "totalAmount");
+
+    const paidDelta = explicitAddPaid
+      ? parseBrlMoneyNumber(explicitAddPaid.newValue)
+      : (paidDiff ? Math.round((parseBrlMoneyNumber(paidDiff.newValue) - parseBrlMoneyNumber(paidDiff.oldValue)) * 100) / 100 : NaN);
+    const totalDelta = explicitAddBilled
+      ? parseBrlMoneyNumber(explicitAddBilled.newValue)
+      : (totalDiff ? Math.round((parseBrlMoneyNumber(totalDiff.newValue) - parseBrlMoneyNumber(totalDiff.oldValue)) * 100) / 100 : NaN);
+
+    if (isFaturadoBoleto) {
+      if (Number.isFinite(paidDelta) && paidDelta > 0.01 && (!Number.isFinite(totalDelta) || totalDelta > 0.01)) {
+        lines.push(`• *Valor Adicional Pago:* *${formatCurrency(paidDelta)}*`);
+      } else if (Number.isFinite(totalDelta) && totalDelta > 0.01) {
+        lines.push(`• *Valor Adicional Faturado:* *${formatCurrency(totalDelta)}*`);
+      }
+    } else {
+      if (Number.isFinite(paidDelta) && paidDelta > 0.01 && (!Number.isFinite(totalDelta) || totalDelta >= -0.01)) {
+        lines.push(`• *Valor Adicional Pago:* *${formatCurrency(paidDelta)}*`);
+      } else if (!paidDiff && Number.isFinite(totalDelta) && totalDelta > 0.01 && pendingAmount <= 0.01) {
+        lines.push(`• *Valor Adicional Pago:* *${formatCurrency(totalDelta)}*`);
+      }
+    }
+  }
+
+  if (lines.length === 0) {
+    return "• *Status da Reserva:* Atualizada no sistema.";
   }
 
   return lines.join("\n");
@@ -4635,6 +4668,8 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const isOtaChannelForFin = normChanForFin === "booking" || normChanForFin === "airbnb";
   const isB2b = normChanForFin === "b2b" || String(reservation.channel || "").toLowerCase().includes("b2b") || Boolean(reservation.agencyId || reservation.hideFinancialForGuest || reservation.nfHideFromGuest);
   const isExtensionOrBillingContextForFin = Boolean(
+    templateId === "tpl_reservation_updated" ||
+    triggerEvent === "reservation_updated" ||
     templateId === "tpl_additional_daily_pending" ||
     templateId === "tpl_additional_daily_expiring_soon" ||
     templateId === "tpl_additional_daily_expired" ||
@@ -5125,7 +5160,11 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const hasChanges = (Array.isArray(changes) && changes.length > 0) ||
     (changes && typeof changes === "object" && !Array.isArray(changes) && Object.keys(changes).length > 0);
   if (hasChanges) {
-    resumoAlteracoes = formatWhatsAppChangesSummary(changes, { excludeFinancial: hideFinancialForGuest });
+    resumoAlteracoes = formatWhatsAppChangesSummary(changes, {
+      excludeFinancial: hideFinancialForGuest || Boolean(companion),
+      isFaturadoBoleto: isFaturadoBoletoRes,
+      pendingAmount
+    });
     const flatChangeItem = Array.isArray(changes)
       ? changes.find(c => c && c.field === "flatNumber")
       : (changes && typeof changes === "object" && changes.flatNumber ? { newValue: changes.flatNumber.newValue ?? changes.flatNumber.new } : null);
@@ -5429,9 +5468,16 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       return names.length > 0 ? names.join(", ") : "A Definir (Aguardando Cadastro)";
     })(),
     "{{bloco_financeiro_solicitante}}": hideFinancialForGuest ? "" : buildRequesterFinancialAndBillingSummary(reservation, db),
-    "{{contexto_hospede_para_solicitante}}": (recipientIsRequester && requester.isDifferentFromGuest)
-      ? ` • *Flat ${flatNumber}*${guest.name && !isPendingGuestName(guest.name) ? ` • Hóspede: *${guest.name}*` : ""}`
-      : "",
+    "{{identificacao_reserva_cabecalho}}": (flatNumber && flatNumber !== "Pendente" && flatNumber !== "A definir")
+      ? `*Flat ${flatNumber}* • *${resCode}*`
+      : `*${resCode}*`,
+    "{{contexto_hospede_para_solicitante}}": (() => {
+      if (!recipientIsRequester || !requester.isDifferentFromGuest) return "";
+      const tplAlreadyShowsFlat = typeof text === "string" && (text.includes("{{identificacao_reserva_cabecalho}}") || text.includes("Flat {{quarto}}"));
+      const flatPart = (!tplAlreadyShowsFlat && flatNumber && flatNumber !== "Pendente") ? ` • *Flat ${flatNumber}*` : "";
+      const guestPart = guest.name && !isPendingGuestName(guest.name) ? ` • Hóspede: *${guest.name}*` : "";
+      return `${flatPart}${guestPart}`;
+    })(),
     "{{resumo_financeiro_pos_alteracao_solicitante}}": (() => {
       if (!recipientIsRequester || !requester.isDifferentFromGuest || reservation._isExtensionPaymentConfirmed) return "";
       if (templateId !== "tpl_reservation_updated" && triggerEvent !== "reservation_updated") return "";
@@ -5492,7 +5538,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       rendered = rendered
         .replace(/Olá,\s*\*\{\{primeiro_nome\}\}\*!\s*🔄/i, "Olá, *{{primeiro_nome}}*! ✅🎉")
         .replace(
-          /Sua reserva \(\*\{\{numero_reserva\}\}\*(?:\{\{contexto_hospede_para_solicitante\}\})?\) no \*\{\{nome_hotel\}\}\* foi alterada\./i,
+          /(?:Sua reserva no \*\{\{nome_hotel\}\}\* \([^\n]*\) foi atualizada:|Sua reserva \(\*\{\{numero_reserva\}\}\*(?:\{\{contexto_hospede_para_solicitante\}\})?\) no \*\{\{nome_hotel\}\}\* foi alterada\.(?:\s*Confira o que foi atualizado:)?)/i,
           `Confirmamos o recebimento do seu pagamento de *${extPaidFmt}* (*${extMethodLabel}*) e a *${hasCheckoutChange ? "extensão da sua estadia" : "quitação do saldo da sua reserva"}* (*{{numero_reserva}}*) no *{{nome_hotel}}* (*Flat {{quarto}}*)!`
         );
       const extSummaryBlock =
@@ -5506,14 +5552,14 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         `• Valor Total Pago: *{{valor_pago}}*\n` +
         `• Situação Financeira: *Pago Integralmente (100% Quitada)*` +
         (needReSignNote
-          ? `\n\n📝 *Assinatura da Ficha Atualizada:*\nComo o período da sua estadia foi prorrogado, clique no botão *"Assinar Ficha Atualizada"* abaixo para atualizar rapidamente sua ficha na recepção.`
+          ? `\n\n📝 *Assinatura da Ficha Online:*\nComo o período da sua estadia foi prorrogado, clique no botão *"Assinar Ficha Online"* abaixo para atualizar rapidamente sua ficha na recepção.`
           : "");
       rendered = rendered.replace("{{resumo_alteracoes}}", `{{resumo_alteracoes}}${extSummaryBlock}`);
     } else {
       rendered = rendered
         .replace(/Olá,\s*\*\{\{primeiro_nome\}\}\*!\s*🔄/i, "Olá, *{{primeiro_nome}}*! ✅🎉")
         .replace(
-          /Sua reserva \(\*\{\{numero_reserva\}\}\*(?:\{\{contexto_hospede_para_solicitante\}\})?\) no \*\{\{nome_hotel\}\}\* foi alterada\./i,
+          /(?:Sua reserva no \*\{\{nome_hotel\}\}\* \([^\n]*\) foi atualizada:|Sua reserva \(\*\{\{numero_reserva\}\}\*(?:\{\{contexto_hospede_para_solicitante\}\})?\) no \*\{\{nome_hotel\}\}\* foi alterada\.(?:\s*Confira o que foi atualizado:)?)/i,
           `Confirmamos a *extensão da sua estadia* na reserva (*{{numero_reserva}}*) no *{{nome_hotel}}* (*Flat {{quarto}}*)!`
         );
       const extSummaryGuestBlock =
@@ -5524,7 +5570,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         `• Total de Hóspedes: *{{num_hospedes}}*\n` +
         `• Canal da Reserva: *{{canal_reserva}}*` +
         (needReSignNote
-          ? `\n\n📝 *Assinatura da Ficha Atualizada:*\nComo o período da sua estadia foi prorrogado, clique no botão *"Assinar Ficha Atualizada"* abaixo para atualizar rapidamente sua ficha na recepção.`
+          ? `\n\n📝 *Assinatura da Ficha Online:*\nComo o período da sua estadia foi prorrogado, clique no botão *"Assinar Ficha Online"* abaixo para atualizar rapidamente sua ficha na recepção.`
           : "");
       rendered = rendered.replace("{{resumo_alteracoes}}", `{{resumo_alteracoes}}${extSummaryGuestBlock}`);
     }
@@ -5537,7 +5583,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       .replace(/💰\s*\*Saldo Pendente da Alteração:\*[\s\S]*?(?=\n\n|$)/gi, "")
       .replace(/💳\s*\*Dados para Pagamento[\s\S]*?(?=\n\n|$)/gi, "")
       .replace(/📋\s*\*PIX Copia e Cola[\s\S]*?(?=\n\n|$)/gi, "")
-      .replace(/^[ \t]*•[ \t]*\*?(Pagamento|Valor Total[^\n:]*|Valor no Cartão[^\n:]*|Valor com Desconto[^\n:]*|Quanto foi Pago|Valor Pago|Saldo a Quitar|Saldo Restante|Quanto Falta[^\n:]*|Situação do Pagamento|Chave PIX|Favorecido|Forma de Pagamento)\*?:[^\n]*\n?/gim, "");
+      .replace(/^[ \t]*•[ \t]*\*?(Pagamento|Valor Total[^\n:]*|Valor Adicional[^\n:]*|Valor no Cartão[^\n:]*|Valor com Desconto[^\n:]*|Quanto foi Pago|Valor Pago|Saldo a Quitar|Saldo Restante|Quanto Falta[^\n:]*|Situação do Pagamento|Chave PIX|Favorecido|Forma de Pagamento)\*?:[^\n]*\n?/gim, "");
   }
 
   if (
@@ -5606,8 +5652,8 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   );
   if (!trulyNeedsReSignInTags && (templateId === "tpl_reservation_updated" || triggerEvent === "reservation_updated")) {
     rendered = rendered
-      .replace(/⚠️[^\n]*(?:assinar|assinatura|ficha atualizada|termo atualizado)[\s\S]*?(?=\n\n|$)/gi, "")
-      .replace(/^[ \t]*[^\n]*(?:Assinar Ficha Atualizada|Assinar o Termo Atualizado|re-assinar|assinar novamente)[^\n]*\n?/gim, "");
+      .replace(/⚠️[^\n]*(?:assinar|assinatura|ficha atualizada|ficha online|termo atualizado)[\s\S]*?(?=\n\n|$)/gi, "")
+      .replace(/^[ \t]*[^\n]*(?:Assinar Ficha Atualizada|Assinar Ficha Online|Assinar o Termo Atualizado|re-assinar|assinar novamente)[^\n]*\n?/gim, "");
   }
   const isFullUpdatedBody = Boolean(
     typeof text === "string" &&
@@ -5949,7 +5995,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       const reSignBtn = {
         id: "btn_checkin",
         type: "URL",
-        label: "📝 Assinar Ficha Atualizada",
+        label: "📝 Assinar Ficha Online",
         url: linkCheckinDigital
       };
       const existingChkIdx = list.findIndex(b => isCheckinBtn(b));
@@ -6051,13 +6097,13 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     list = list.filter(b => b.id !== "btn_cheguei" && (!b.url || !String(b.url).includes("/self-checkin")));
 
     // Se o hóspede ainda não tinha assinado a ficha anteriormente (needsReSignature === false),
-    // ou se a alteração não foi em check-in, check-out ou flat, nunca exibir "Assinar Ficha Atualizada".
+    // ou se a alteração não foi em check-in, check-out ou flat, nunca exibir "Assinar Ficha Online".
     if (needsReSign) {
       if ((isReservationUpdatedTpl || isAdditionalDailyTpl) && !(isRequesterBtnTarget && hasSeparateRequester)) {
         const reSignBtn = {
           id: "btn_checkin",
           type: "URL",
-          label: "📝 Assinar Ficha Atualizada",
+          label: "📝 Assinar Ficha Online",
           url: linkCheckinDigital
         };
         const existingChkIdx = list.findIndex(b => b && (b.id === "btn_checkin" || isCheckinBtn(b)));
@@ -6069,17 +6115,17 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       } else {
         list = list.map(b => {
           if (b && (b.id === "btn_checkin" || isCheckinBtn(b))) {
-            return { ...b, label: "📝 Assinar Ficha Atualizada", url: linkCheckinDigital };
+            return { ...b, label: "📝 Assinar Ficha Online", url: linkCheckinDigital };
           }
           return b;
         });
       }
     } else {
       if (isReservationUpdatedTpl) {
-        list = list.filter(b => !(b && (b.id === "btn_checkin" || isCheckinBtn(b) || /assinar\s+ficha\s+atualizada/i.test(String(b.label || "")))));
+        list = list.filter(b => !(b && (b.id === "btn_checkin" || isCheckinBtn(b) || /assinar\s+ficha\s+(?:atualizada|online)/i.test(String(b.label || "")))));
       } else {
         list = list.map(b => {
-          if (b && (b.id === "btn_checkin" || /assinar\s+ficha\s+atualizada/i.test(String(b.label || "")))) {
+          if (b && (b.id === "btn_checkin" || /assinar\s+ficha\s+(?:atualizada|online)/i.test(String(b.label || "")))) {
             return { ...b, label: "📝 Fazer Check-in Online" };
           }
           return b;
@@ -6292,6 +6338,26 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       }
       return b;
     });
+  }
+
+  if (isReservationUpdatedTpl) {
+    list = list
+      .filter(b => {
+        if (!b) return false;
+        if (b.id === "btn_admin" || b.type === "CALL" || /falar\s+com\s+atendimento/i.test(String(b.label || ""))) {
+          return false;
+        }
+        return true;
+      })
+      .map(b => {
+        if (b.id === "btn_portal" && b.label === "🏨 Ver Detalhes da Reserva") {
+          return { ...b, label: "🏨 Ver Minha Reserva" };
+        }
+        if (b.id === "btn_checkin" && b.label === "📝 Assinar Ficha Atualizada") {
+          return { ...b, label: "📝 Assinar Ficha Online" };
+        }
+        return b;
+      });
   }
 
   // Deduplicação de botões por id/url
@@ -11624,14 +11690,19 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           if (defUpdated) {
             if (
               tpl.message.includes("permanecem inalterados") ||
+              tpl.message.includes("Confira o que foi atualizado:") ||
+              !tpl.message.includes("{{identificacao_reserva_cabecalho}}") ||
               !tpl.message.includes("{{alerta_mudanca_flat}}") ||
               !tpl.message.includes("{{confirmacao_mudanca_flat}}")
             ) {
               tpl.message = defUpdated.message;
               tpl.description = defUpdated.description;
             }
-            if (!tpl.buttons?.some(b => b.id === "btn_checkin" || b.url === "{{link_checkin_digital}}")) {
-              tpl.buttons = defUpdated.buttons;
+            const hasOldButtons = !Array.isArray(tpl.buttons) ||
+              !tpl.buttons.some(b => b.id === "btn_checkin" || b.url === "{{link_checkin_digital}}") ||
+              tpl.buttons.some(b => b.id === "btn_admin" || b.type === "CALL" || b.label === "🏨 Ver Detalhes da Reserva" || b.label === "📝 Assinar Ficha Atualizada");
+            if (hasOldButtons) {
+              tpl.buttons = JSON.parse(JSON.stringify(defUpdated.buttons));
             }
           }
         }
@@ -18303,7 +18374,14 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
         if (Array.isArray(reservation._excludeGuestIndices) && reservation._excludeGuestIndices.includes(Number(target.guestIndex))) {
           continue;
         }
-        if (isUpdatedEvent && ((recipients.requester?.isDifferentFromGuest && target.type !== "requester") || isCompanionTarget)) {
+        const isB2bPrivacyTarget =
+          normalizeReservationChannel(reservation.channel || reservation.source || "") === "b2b" ||
+          String(reservation.channel || "").toLowerCase().includes("b2b") ||
+          Boolean(reservation.agencyId || reservation.hideFinancialForGuest || reservation.nfHideFromGuest);
+        if (
+          isUpdatedEvent &&
+          (((recipients.requester?.isDifferentFromGuest || isB2bPrivacyTarget) && target.type !== "requester") || isCompanionTarget)
+        ) {
           const changes = reservation._changesContext || [];
           if (Array.isArray(changes) && changes.length > 0 && !hasNonFinancialChanges(changes)) {
             console.log(`[Z-API Privacy] Ignorando envio de 'reservation_updated' para ${target.type} (${target.name}): alterações foram exclusivamente financeiras.`);
@@ -19287,6 +19365,105 @@ export async function sendRestockerWorkWhatsappCheckoutSummary(db, saveDatabase,
   }
 }
 
+/**
+ * Envia Alerta Urgente no WhatsApp de Trabalho das Repositoras (Anserve) quando:
+ *  - `clean_checkin_ready`: A limpeza de um flat com check-in hoje acaba de ser concluída e falta APENAS a conferência do frigobar para liberar o hóspede;
+ *  - `priority_vacant`: Um flat já desocupado (aguardando conferência de frigobar) recebe marcação de Prioridade / chegada antecipada.
+ */
+export async function sendRestockerWorkWhatsappPriorityAlert(db, saveDatabase, options = {}) {
+  try {
+    if (!db) return { sent: false, reason: "no_db" };
+    if (!db.minibarSettings) db.minibarSettings = {};
+
+    const rawTargetPhone = options.overridePhone || db.minibarSettings.restockerWorkWhatsapp || "";
+    const workPhone = cleanWhatsAppPhone(rawTargetPhone);
+    if (!workPhone) {
+      return { sent: false, reason: "no_work_whatsapp_configured" };
+    }
+
+    const nowBrl = getBrasiliaNow();
+    const todayStr = options.todayStr || nowBrl.date;
+    const flatNum = String(options.flatNumber || "").trim();
+    if (!flatNum) return { sent: false, reason: "missing_flat" };
+
+    const alertKind = options.alertKind === "priority_vacant" ? "priority_vacant" : "clean_checkin_ready";
+    const dedupeKey = `${todayStr}:${flatNum}:${alertKind}`;
+    if (!db.minibarSettings._sentPriorityWorkAlerts || typeof db.minibarSettings._sentPriorityWorkAlerts !== "object") {
+      db.minibarSettings._sentPriorityWorkAlerts = {};
+    }
+    // Limpa chaves de dias anteriores
+    for (const k of Object.keys(db.minibarSettings._sentPriorityWorkAlerts)) {
+      if (!k.startsWith(`${todayStr}:`)) {
+        delete db.minibarSettings._sentPriorityWorkAlerts[k];
+      }
+    }
+    if (db.minibarSettings._sentPriorityWorkAlerts[dedupeKey] && !options.force) {
+      return { sent: false, reason: "already_sent_today_for_flat_kind" };
+    }
+    db.minibarSettings._sentPriorityWorkAlerts[dedupeKey] = new Date().toISOString();
+
+    const guestName = String(options.guestName || "Hóspede").trim();
+    const isDirect10h = Boolean(options.isDirect10h);
+    const isPriority = Boolean(options.isPriority);
+    const isFlatClean = Boolean(options.isFlatClean);
+    const priorityReason = String(options.priorityReason || "").trim();
+    const serverBaseUrl = (process.env.SERVER_BASE_URL || db.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+
+    const channelLine = isDirect10h
+      ? "• *Canal:* WhatsApp / Site Oficial (liberação a partir das *10:00*)"
+      : "• *Canal:* Reserva com entrada hoje";
+    const reasonLine = priorityReason ? `\n• *Motivo:* ${priorityReason}` : "";
+
+    let message = "";
+    if (alertKind === "priority_vacant" && !isFlatClean) {
+      message =
+        `🔥 *PRIORIDADE FRIGOBAR — Flat ${flatNum}!*\n` +
+        `O *Flat ${flatNum}* já está *desocupado* e foi marcado como *Prioridade* para entrada hoje.\n\n` +
+        `• *Hóspede chegando:* ${guestName}\n` +
+        `${channelLine}${reasonLine}\n\n` +
+        `⚡ Por favor, priorize a conferência e reposição do frigobar deste flat!\n` +
+        `🔗 *Acessar Painel:* ${serverBaseUrl}/frigobar-reposicao`;
+    } else if (isPriority || isDirect10h) {
+      message =
+        `🚨 *PRIORIDADE FRIGOBAR — Flat ${flatNum} JÁ LIMPO!*\n` +
+        `A governança acabou de finalizar a limpeza do *Flat ${flatNum}* às *${nowBrl.timeStr}*.\n\n` +
+        `• *Hóspede aguardando:* ${guestName}${isPriority ? " *(PRIORIDADE)*" : ""}\n` +
+        `${channelLine}${reasonLine}\n\n` +
+        `🧊 *Falta apenas a conferência do frigobar* para o sistema disparar o WhatsApp de *Flat Pronto* ao hóspede!\n` +
+        `🔗 *Conferir Agora:* ${serverBaseUrl}/frigobar-reposicao`;
+    } else {
+      message =
+        `🧹➡️🧊 *Flat ${flatNum} Limpo — Conferir Frigobar (Entrada Hoje)*\n` +
+        `A limpeza do *Flat ${flatNum}* foi concluída às *${nowBrl.timeStr}* e há check-in hoje (*${guestName}*).\n\n` +
+        `Assim que a conferência do frigobar for lançada, o hóspede poderá receber a liberação do apartamento.\n` +
+        `🔗 *Acessar Painel:* ${serverBaseUrl}/frigobar-reposicao`;
+    }
+
+    const zapiConfig = resolveEffectiveZapiConfig(null, db);
+    const sendRes = await sendZapiMessage(zapiConfig, {
+      phone: workPhone,
+      message,
+      channelId: "service_providers",
+      recipientRole: "staff",
+      triggerEvent: alertKind === "priority_vacant" ? "restocker_priority_vacant_alert" : "restocker_clean_ready_alert",
+      bypassTestMode: true,
+      db
+    });
+
+    if (typeof saveDatabase === "function") saveDatabase("restocker_whatsapp_priority_alert");
+
+    return {
+      sent: Boolean(sendRes?.success),
+      phone: workPhone,
+      message,
+      result: sendRes
+    };
+  } catch (err) {
+    console.warn("[sendRestockerWorkWhatsappPriorityAlert Error]:", err?.message || err);
+    return { sent: false, error: err?.message };
+  }
+}
+
 // ── Disparo Centralizado de Check-out (com Desduplicação Estrita) ─────────────
 export async function triggerCheckoutWhatsApp(dbOrGetter, saveDatabase, reservation, source = "manual") {
   try {
@@ -19392,7 +19569,7 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
         continue;
       }
 
-      if (hasReservationEnteredOrCompletedCheckin(db, resv, todayStr)) {
+      if (hasGuestPhysicallyCheckedIn(db, resv) || hasRoomReadyBeenSentOrScheduled(db, resv, todayStr, { includeScheduled: false })) {
         continue;
       }
 
@@ -19461,7 +19638,8 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
             if (existingQueued.status === "scheduled") {
               const phoneChanged = Boolean(target.phone && (!existingQueued.guestPhone || !matchClientPhone(existingQueued.guestPhone, target.phone)));
               const emailChanged = Boolean(target.email && existingQueued.guestEmail !== target.email);
-              if (phoneChanged || emailChanged) {
+              const scheduleChanged = Boolean(scheduledFor && existingQueued.scheduledFor !== scheduledFor);
+              if (phoneChanged || emailChanged || scheduleChanged) {
                 const refreshed = buildQueueItemForTarget(db, {
                   tpl: tplForEvent,
                   resv,
@@ -19472,6 +19650,7 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
                   idPrefix,
                   recipientTarget: "guest"
                 });
+                existingQueued.scheduledFor = scheduledFor;
                 existingQueued.guestPhone = refreshed.guestPhone;
                 existingQueued.guestEmail = refreshed.guestEmail;
                 existingQueued.recipientName = refreshed.recipientName;
@@ -19502,30 +19681,59 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
         if (added && typeof saveDatabase === "function") saveDatabase();
       };
 
-      // 1. Regra para OTAs (Booking / Airbnb / B2B): Liberação a partir das 12:00 (Horário de Brasília -03:00)
-      if (isOtaChannel) {
-        if (!isAtOrAfterCheckin) {
-          const otaEarliest = new Date(`${todayStr}T12:00:00-03:00`);
+      // Calcula horário mínimo de liberação respeitando:
+      //  - Canal padrão: 10:00 (Diretas: WhatsApp/Site) vs. 12:00 (OTAs/B2B: Booking/Airbnb/B2B)
+      //  - Early Check-in explicitamente autorizado/pago na reserva (`earlyCheckinAuthorized` ou `pendingEarlyCheckin.status === "paid"`).
+      //  - IMPORTANTE: A flag operacional `isPriority` NUNCA antecipa o disparo antes das 10:00/12:00 sem Early Check-in autorizado.
+      const normReleaseHHMM = (raw) => {
+        const m = String(raw || "").trim().match(/^(\d{1,2}):(\d{2})$/);
+        if (!m) return null;
+        const hh = Number(m[1]);
+        const mm = Number(m[2]);
+        if (isNaN(hh) || isNaN(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+        return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+      };
+      const isPaidEarlyRes = Boolean(resv.pendingEarlyCheckin && resv.pendingEarlyCheckin.status === "paid");
+      const isEarlyAuthRes = Boolean(resv.earlyCheckinAuthorized || isPaidEarlyRes);
+      const authorizedEarlyHHMM = isEarlyAuthRes
+        ? (normReleaseHHMM(resv.earlyCheckinTime || resv.pendingEarlyCheckin?.requestedTime) || "00:00")
+        : null;
+      const defaultChannelHHMM = isOtaChannel ? "12:00" : "10:00";
+      const effectiveEarliestHHMM = (authorizedEarlyHHMM !== null && authorizedEarlyHHMM < defaultChannelHHMM)
+        ? authorizedEarlyHHMM
+        : defaultChannelHHMM;
 
-          if (now < otaEarliest) {
-            console.log(`[Room Ready OTA] Flat ${flatNumber} limpo antes das 12:00 (${brHour}:${String(brMinute).padStart(2, "0")}). Agendando disparo para as 12:00 pontualmente.`);
+      if (!isAtOrAfterCheckin && effectiveEarliestHHMM > "00:00") {
+        const earliestReleaseDate = new Date(`${todayStr}T${effectiveEarliestHHMM}:00-03:00`);
+        if (now < earliestReleaseDate) {
+          if (isOtaChannel) {
+            console.log(`[Room Ready OTA] Flat ${flatNumber} pronto antes das ${effectiveEarliestHHMM} (${brHour}:${String(brMinute).padStart(2, "0")}). Agendando disparo para as ${effectiveEarliestHHMM} pontualmente.`);
             const defTpl = (db.whatsappTemplates || []).find(t => t.id === "tpl_room_ready_ota") ||
                            DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_room_ready_ota");
-            enqueueRoomReadyForTargets(defTpl, "room_ready_ota", otaEarliest.toISOString(), "q_ota");
-            continue;
-          }
-        }
-      } else {
-        // 2. Regra para Diretas (Site / WhatsApp): Early Check-in a partir das 10:00 (Horário de Brasília -03:00)
-        if (!isAtOrAfterCheckin) {
-          const directEarliest = new Date(`${todayStr}T10:00:00-03:00`);
-
-          if (now < directEarliest) {
-            console.log(`[Room Ready Direct] Flat ${flatNumber} limpo antes das 10:00 (${brHour}:${String(brMinute).padStart(2, "0")}). Agendando disparo de early check-in para as 10:00 pontualmente.`);
+            enqueueRoomReadyForTargets(defTpl, "room_ready_ota", earliestReleaseDate.toISOString(), "q_ota");
+          } else {
+            console.log(`[Room Ready Direct] Flat ${flatNumber} pronto antes das ${effectiveEarliestHHMM} (${brHour}:${String(brMinute).padStart(2, "0")}). Agendando disparo de early check-in para as ${effectiveEarliestHHMM} pontualmente.`);
             const defTpl = (db.whatsappTemplates || []).find(t => t.id === "tpl_room_ready_direct") ||
                            DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_room_ready_direct");
-            enqueueRoomReadyForTargets(defTpl, "room_ready", directEarliest.toISOString(), "q_direct");
-            continue;
+            enqueueRoomReadyForTargets(defTpl, "room_ready", earliestReleaseDate.toISOString(), "q_direct");
+          }
+          continue;
+        }
+      }
+
+      // Se havia agendamento futuro na fila (ex.: agendado p/ 12:00 e depois o Admin autorizou Early Check-in), cancela na fila para disparar agora sem duplicar
+      if (Array.isArray(db.whatsappQueue)) {
+        const nowCancelIso = now.toISOString();
+        for (const q of db.whatsappQueue) {
+          if (
+            q &&
+            (q.status === "scheduled" || q.status === "pending") &&
+            (q.reservationCode === resv.code || q.reservationId === resv.id) &&
+            ROOM_READY_GROUP_EVENTS.has(q.triggerEvent)
+          ) {
+            q.status = "cancelled";
+            q.error = "Cancelado: disparado imediatamente após liberação / autorização de Early Check-in";
+            q.updatedAt = nowCancelIso;
           }
         }
       }
@@ -21381,21 +21589,37 @@ export function isFlatMinibarInspectedTodayOnCheckinDay(db, resv, todayStr) {
   });
 
   if (departingTodayList.length > 0) {
-    const todayCleaningDoneIso = (Array.isArray(db.cleaningRequests) ? db.cleaningRequests : [])
-      .filter(c =>
-        c &&
-        !c.isDeleted &&
-        c.status !== "deleted" &&
-        (c.status === "clean" || c.status === "completed") &&
-        ((flatId && Number(c.flatId) === flatId) || matchesFlatNum(c.flatNumber)) &&
-        (c.requestDate === todayStr ||
-          c.effectiveDate === todayStr ||
-          (c.completedAt && getBrasiliaDateStrFromIso(c.completedAt) === todayStr))
-      )
+    const todayFlatCleaningCards = (Array.isArray(db.cleaningRequests) ? db.cleaningRequests : []).filter(c =>
+      c &&
+      !c.isDeleted &&
+      c.status !== "deleted" &&
+      !c.isInstructionOnly &&
+      c.source !== "manual_instruction" &&
+      c.type !== "instruction" &&
+      c.type !== "bed_adjustment_only" &&
+      ((flatId && Number(c.flatId) === flatId) || matchesFlatNum(c.flatNumber)) &&
+      (c.requestDate === todayStr ||
+        c.effectiveDate === todayStr ||
+        (c.completedAt && getBrasiliaDateStrFromIso(c.completedAt) === todayStr) ||
+        (c.cleaningStartedAt && getBrasiliaDateStrFromIso(c.cleaningStartedAt) === todayStr))
+    );
+
+    const todayCleaningDoneIso = todayFlatCleaningCards
+      .filter(c => c.status === "clean" || c.status === "completed")
       .map(c => String(c.completedAt || c.startedAt || ""))
       .filter(Boolean)
       .sort()
       .pop() || "";
+
+    // Timestamp mais antigo em que o flat já estava desocupado ou em limpeza hoje:
+    // Corrige a inversão temporal quando a Anserve confere o frigobar ANTES de a camareira clicar em "Concluir Limpeza"
+    // (momento em que o backend carimba automaticamente actualCheckoutAt = now caso não houvesse check-out manual prévio).
+    const todayEarliestVacatedOrCleaningIso = todayFlatCleaningCards
+      .filter(c => c.isVacant || c.status === "cleaning_now" || c.status === "in_progress" || c.status === "clean" || c.status === "completed")
+      .flatMap(c => [c.vacantSetAt, c.cleaningStartedAt, c.startedAt, c.completedAt])
+      .map(v => String(v || "").trim())
+      .filter(v => v && getBrasiliaDateStrFromIso(v) === todayStr)
+      .sort()[0] || "";
 
     for (const dep of departingTodayList) {
       const depSt = String(dep.status || "").toLowerCase().trim();
@@ -21423,6 +21647,11 @@ export function isFlatMinibarInspectedTodayOnCheckinDay(db, resv, todayStr) {
         dep.digitalCheckoutAt ||
         ""
       ).trim();
+      const wasCheckoutAutoStampedByCleaning = Boolean(
+        dep.checkoutMethod === "cleaning_completed" ||
+        dep.checkoutMethod === "cleaning_started" ||
+        dep.checkoutMethod === "card_desocupado"
+      );
 
       const hasFinalFlagToday = Boolean(
         dep.finalMinibarInspectionAt &&
@@ -21441,12 +21670,18 @@ export function isFlatMinibarInspectedTodayOnCheckinDay(db, resv, todayStr) {
           (dep.id !== undefined && dep.id !== null && i.reservationId !== undefined && i.reservationId !== null && String(i.reservationId) === String(dep.id));
 
         if (i.isFinalCheckoutInspection === true) {
-          return matchesDep || !iCodeUpper || !actualOutIso || !i.inspectedAt || String(i.inspectedAt) >= actualOutIso;
+          return matchesDep || !iCodeUpper || !actualOutIso || !i.inspectedAt || String(i.inspectedAt) >= actualOutIso || wasCheckoutAutoStampedByCleaning;
         }
         if (actualOutIso && i.inspectedAt && String(i.inspectedAt) >= actualOutIso) {
           return true;
         }
         if (todayCleaningDoneIso && i.inspectedAt && String(i.inspectedAt) >= todayCleaningDoneIso) {
+          return true;
+        }
+        if (todayEarliestVacatedOrCleaningIso && i.inspectedAt && String(i.inspectedAt) >= todayEarliestVacatedOrCleaningIso) {
+          return true;
+        }
+        if (wasCheckoutAutoStampedByCleaning && (i.status === "ok" || i.noActiveGuestInFlat === true || Boolean(i.unoccupiedLaunchMode))) {
           return true;
         }
         if (!actualOutIso) {
@@ -21457,7 +21692,7 @@ export function isFlatMinibarInspectedTodayOnCheckinDay(db, resv, todayStr) {
           i.unoccupiedLaunchMode === "link_last_reservation" ||
           i.noActiveGuestInFlat === true
         ) {
-          return !actualOutIso || !i.inspectedAt || String(i.inspectedAt) >= actualOutIso;
+          return !actualOutIso || !i.inspectedAt || String(i.inspectedAt) >= actualOutIso || wasCheckoutAutoStampedByCleaning;
         }
         if (dep.isRoomMoveHistoricalSegment) {
           return matchesDep || !iCodeUpper;
@@ -21565,6 +21800,19 @@ export function getSameDayFlatReleaseState(db, reservation, nowOverride = null) 
     if (!isNaN(chH) && !isNaN(chM)) {
       releaseHour = chH;
       releaseMin = chM;
+    }
+  }
+
+  const isPaidEarlySameDay = Boolean(reservation.pendingEarlyCheckin && reservation.pendingEarlyCheckin.status === "paid");
+  const isEarlyAuthSameDay = Boolean(reservation.earlyCheckinAuthorized || isPaidEarlySameDay);
+  if (isEarlyAuthSameDay) {
+    const rawEarlyStr = String(reservation.earlyCheckinTime || reservation.pendingEarlyCheckin?.requestedTime || "").trim();
+    const mEarly = rawEarlyStr.match(/^(\d{1,2}):(\d{2})$/);
+    const eH = mEarly ? Number(mEarly[1]) : 0;
+    const eM = mEarly ? Number(mEarly[2]) : 0;
+    if (!isNaN(eH) && !isNaN(eM) && (eH < releaseHour || (eH === releaseHour && eM < releaseMin))) {
+      releaseHour = eH;
+      releaseMin = eM;
     }
   }
 

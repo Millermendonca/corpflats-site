@@ -1764,6 +1764,24 @@ export function FlatCard({
                 {conf.label}
               </Badge>
 
+              {currentStatus === "clean" && Boolean(flat?.isMinibarPendingForCheckin || request?.isMinibarPendingForCheckin) && (
+                <Badge
+                  className="bg-amber-500 hover:bg-amber-600 text-white font-black text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg border border-amber-600 animate-pulse"
+                  title="O flat já está limpo, mas antes das 14:00 o disparo de 'Flat Pronto' aguarda a conferência de frigobar da Anserve."
+                >
+                  <span>🧊 Aguardando Frigobar</span>
+                </Badge>
+              )}
+
+              {currentStatus !== "clean" && Boolean(flat?.hasDirect10hCheckinToday || request?.hasDirect10hCheckinToday) && (
+                <Badge
+                  className="bg-sky-600 hover:bg-sky-700 text-white font-black text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg"
+                  title="Reserva WhatsApp / Site Oficial: hóspede pode entrar a partir das 10:00 se o flat estiver pronto!"
+                >
+                  <span>⚡ Entrada 10h</span>
+                </Badge>
+              )}
+
               {/* Badge Stayover B2B vs Limpeza/Conferência Pós-Serviço vs Check-out */}
               {isStayover ? (
                 <Badge className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg">

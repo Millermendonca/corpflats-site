@@ -267,8 +267,9 @@ export default function CrmGuests() {
   const [loadingAgencyCnpj, setLoadingAgencyCnpj] = useState(false)
   const [loadingAgencyCep, setLoadingAgencyCep] = useState(false)
 
-  // ── Faturamento a Prazo (Boleto Inter), Responsável Financeiro & Destinatários Padrão ──
-  const [formBoletoTermDays, setFormBoletoTermDays] = useState("15")
+  // ── Faturamento Pré-Definido, Tarifa Fixa, Responsável Financeiro & Destinatários Padrão ──
+  const [formDefaultPaymentMode, setFormDefaultPaymentMode] = useState<"pix_antecipado" | "faturado_boleto" | "collect_at_checkin">("pix_antecipado")
+  const [formBoletoTermDays, setFormBoletoTermDays] = useState("30")
   const [formBoletoConsumptionMode, setFormBoletoConsumptionMode] = useState<"not_billed" | "single" | "separate">("not_billed")
   const [formFinRespName, setFormFinRespName] = useState("")
   const [formFinRespEmail, setFormFinRespEmail] = useState("")
@@ -277,8 +278,14 @@ export default function CrmGuests() {
   const [formRecRequester, setFormRecRequester] = useState(false)
   const [formRecCompany, setFormRecCompany] = useState(false)
   const [formRecFinResp, setFormRecFinResp] = useState(true)
+  const [formHasFixedRate, setFormHasFixedRate] = useState(false)
+  const [formFixedDailyRate, setFormFixedDailyRate] = useState("")
+  const [formFixedCleaningFee, setFormFixedCleaningFee] = useState("")
+  const [formFixedDailyRateDouble, setFormFixedDailyRateDouble] = useState("")
+  const [formFixedBreakfastAddon, setFormFixedBreakfastAddon] = useState("")
 
-  const [compBoletoTermDays, setCompBoletoTermDays] = useState("28")
+  const [compDefaultPaymentMode, setCompDefaultPaymentMode] = useState<"pix_antecipado" | "faturado_boleto" | "collect_at_checkin">("pix_antecipado")
+  const [compBoletoTermDays, setCompBoletoTermDays] = useState("30")
   const [compBoletoConsumptionMode, setCompBoletoConsumptionMode] = useState<"not_billed" | "single" | "separate">("not_billed")
   const [compFinRespName, setCompFinRespName] = useState("")
   const [compFinRespEmail, setCompFinRespEmail] = useState("")
@@ -287,6 +294,11 @@ export default function CrmGuests() {
   const [compRecRequester, setCompRecRequester] = useState(true)
   const [compRecCompany, setCompRecCompany] = useState(true)
   const [compRecFinResp, setCompRecFinResp] = useState(true)
+  const [compHasFixedRate, setCompHasFixedRate] = useState(false)
+  const [compFixedDailyRate, setCompFixedDailyRate] = useState("")
+  const [compFixedCleaningFee, setCompFixedCleaningFee] = useState("")
+  const [compFixedDailyRateDouble, setCompFixedDailyRateDouble] = useState("")
+  const [compFixedBreakfastAddon, setCompFixedBreakfastAddon] = useState("")
 
   const [agencyBoletoTermDays, setAgencyBoletoTermDays] = useState("15")
   const [agencyBoletoConsumptionMode, setAgencyBoletoConsumptionMode] = useState<"not_billed" | "single" | "separate">("not_billed")
@@ -712,7 +724,8 @@ export default function CrmGuests() {
       vehiclePlate: "",
       breakfastNotes: ""
     })
-    setFormBoletoTermDays("15")
+    setFormDefaultPaymentMode("pix_antecipado")
+    setFormBoletoTermDays("30")
     setFormBoletoConsumptionMode("not_billed")
     setFormFinRespName("")
     setFormFinRespEmail("")
@@ -721,6 +734,11 @@ export default function CrmGuests() {
     setFormRecRequester(false)
     setFormRecCompany(false)
     setFormRecFinResp(true)
+    setFormHasFixedRate(false)
+    setFormFixedDailyRate("")
+    setFormFixedCleaningFee("")
+    setFormFixedDailyRateDouble("")
+    setFormFixedBreakfastAddon("")
     setGuestModalOpen(true)
   }
 
@@ -767,7 +785,14 @@ export default function CrmGuests() {
       vehiclePlate: g.vehiclePlate || g.vehicle?.plate || g.preferences?.vehiclePlate || "",
       breakfastNotes: g.preferences?.breakfastNotes || ""
     })
-    setFormBoletoTermDays(String(g.defaultBoletoTermDays ?? 15))
+    const guestPayMode: "pix_antecipado" | "faturado_boleto" | "collect_at_checkin" =
+      g.defaultPaymentMode === "faturado_boleto" || g.billingEnabled === true
+        ? "faturado_boleto"
+        : g.defaultPaymentMode === "collect_at_checkin"
+        ? "collect_at_checkin"
+        : "pix_antecipado"
+    setFormDefaultPaymentMode(guestPayMode)
+    setFormBoletoTermDays(String(g.defaultBoletoTermDays ?? 30))
     setFormBoletoConsumptionMode(
       g.defaultBoletoConsumptionMode === "not_billed"
         ? "not_billed"
@@ -785,6 +810,11 @@ export default function CrmGuests() {
     setFormRecRequester(Boolean(dr.requester))
     setFormRecCompany(Boolean(dr.company))
     setFormRecFinResp(dr.financialResponsible !== false)
+    setFormHasFixedRate(Boolean(g.hasFixedRate))
+    setFormFixedDailyRate(g.fixedDailyRate !== undefined && g.fixedDailyRate !== null ? String(g.fixedDailyRate) : "")
+    setFormFixedCleaningFee(g.fixedCleaningFee !== undefined && g.fixedCleaningFee !== null ? String(g.fixedCleaningFee) : "")
+    setFormFixedDailyRateDouble(g.fixedDailyRateDouble !== undefined && g.fixedDailyRateDouble !== null ? String(g.fixedDailyRateDouble) : "")
+    setFormFixedBreakfastAddon(g.fixedBreakfastAddon !== undefined && g.fixedBreakfastAddon !== null ? String(g.fixedBreakfastAddon) : "")
     setGuestModalOpen(true)
   }
 
@@ -834,8 +864,15 @@ export default function CrmGuests() {
         uf: formState.trim().toUpperCase(),
         ibgeCode: formIbgeCode.trim() || (/campos\s+dos\s+go[yi]tacazes/i.test(formCity.trim()) ? "3301009" : ""),
         codigoMunicipio: formIbgeCode.trim() || (/campos\s+dos\s+go[yi]tacazes/i.test(formCity.trim()) ? "3301009" : ""),
-        defaultBoletoTermDays: Number(formBoletoTermDays) || 15,
+        defaultPaymentMode: formDefaultPaymentMode,
+        billingEnabled: formDefaultPaymentMode === "faturado_boleto",
+        defaultBoletoTermDays: Number(formBoletoTermDays) || 30,
         defaultBoletoConsumptionMode: formBoletoConsumptionMode,
+        hasFixedRate: Boolean(formHasFixedRate),
+        fixedDailyRate: formHasFixedRate && formFixedDailyRate.trim() !== "" ? Number(formFixedDailyRate.replace(",", ".")) : null,
+        fixedCleaningFee: formHasFixedRate ? (formFixedCleaningFee.trim() !== "" ? Number(formFixedCleaningFee.replace(",", ".")) : 0) : null,
+        fixedDailyRateDouble: formHasFixedRate && formFixedDailyRateDouble.trim() !== "" ? Number(formFixedDailyRateDouble.replace(",", ".")) : null,
+        fixedBreakfastAddon: formHasFixedRate && formFixedBreakfastAddon.trim() !== "" ? Number(formFixedBreakfastAddon.replace(",", ".")) : null,
         financialResponsible: {
           name: formFinRespName.trim(),
           email: formatEmailList(formFinRespEmail),
@@ -899,6 +936,7 @@ export default function CrmGuests() {
     setCompContactPerson("")
     setCompAllowsDirectReservations(true)
     setCompBillingEnabled(false)
+    setCompDefaultPaymentMode("pix_antecipado")
     setCompBillingTerms("")
     setCompNotes("")
     setCompCep("")
@@ -909,7 +947,7 @@ export default function CrmGuests() {
     setCompCity("Campos dos Goytacazes")
     setCompState("RJ")
     setCompIbgeCode("3301009")
-    setCompBoletoTermDays("28")
+    setCompBoletoTermDays("30")
     setCompBoletoConsumptionMode("not_billed")
     setCompConsumptionSamePayer(true)
     setCompConsumptionPayerType("guest")
@@ -921,12 +959,22 @@ export default function CrmGuests() {
     setCompRecRequester(true)
     setCompRecCompany(true)
     setCompRecFinResp(true)
+    setCompHasFixedRate(false)
+    setCompFixedDailyRate("")
+    setCompFixedCleaningFee("")
+    setCompFixedDailyRateDouble("")
+    setCompFixedBreakfastAddon("")
     setCompanyModalOpen(true)
   }
 
   const handleEditCompany = (c: any) => {
     const isInvOnly = c.allowsDirectReservations === false || c.isInvoiceOnly === true || c.companyRole === "invoice_only"
     const hasBill = isCrmCompanyBillingActive(c)
+    const compPayMode: "pix_antecipado" | "faturado_boleto" | "collect_at_checkin" = hasBill
+      ? "faturado_boleto"
+      : c.defaultPaymentMode === "collect_at_checkin"
+      ? "collect_at_checkin"
+      : "pix_antecipado"
     setEditingCompany(c)
     setCompCorporateName(c.corporateName || c.razaoSocial || "")
     setCompTradeName(c.tradeName || c.nomeFantasia || "")
@@ -939,7 +987,8 @@ export default function CrmGuests() {
     setCompContactPerson(c.contactPerson || c.contato || "")
     setCompAllowsDirectReservations(!isInvOnly)
     setCompBillingEnabled(hasBill)
-    setCompBillingTerms(hasBill ? (c.billingTerms || c.condicaoFaturamento || `${c.defaultBoletoTermDays ?? 28} dias`) : "")
+    setCompDefaultPaymentMode(compPayMode)
+    setCompBillingTerms(hasBill ? (c.billingTerms || c.condicaoFaturamento || `${c.defaultBoletoTermDays ?? 30} dias`) : "")
     setCompNotes(c.notes || c.observacoes || "")
     setCompCep(c.cep || "")
     setCompAddress(c.address || c.logradouro || c.endereco || "")
@@ -949,7 +998,7 @@ export default function CrmGuests() {
     setCompCity(c.city || c.cidade || c.municipio || "Campos dos Goytacazes")
     setCompState(c.state || c.uf || c.estado || "RJ")
     setCompIbgeCode(c.ibgeCode || c.codigoMunicipio || c.codigoIbge || "3301009")
-    setCompBoletoTermDays(String(c.defaultBoletoTermDays ?? 28))
+    setCompBoletoTermDays(String(c.defaultBoletoTermDays ?? 30))
     setCompBoletoConsumptionMode(
       c.defaultBoletoConsumptionMode === "not_billed"
         ? "not_billed"
@@ -970,6 +1019,11 @@ export default function CrmGuests() {
     setCompRecRequester(dr.requester !== false)
     setCompRecCompany(dr.company !== false)
     setCompRecFinResp(dr.financialResponsible !== false)
+    setCompHasFixedRate(Boolean(c.hasFixedRate))
+    setCompFixedDailyRate(c.fixedDailyRate !== undefined && c.fixedDailyRate !== null ? String(c.fixedDailyRate) : "")
+    setCompFixedCleaningFee(c.fixedCleaningFee !== undefined && c.fixedCleaningFee !== null ? String(c.fixedCleaningFee) : "")
+    setCompFixedDailyRateDouble(c.fixedDailyRateDouble !== undefined && c.fixedDailyRateDouble !== null ? String(c.fixedDailyRateDouble) : "")
+    setCompFixedBreakfastAddon(c.fixedBreakfastAddon !== undefined && c.fixedBreakfastAddon !== null ? String(c.fixedBreakfastAddon) : "")
     setCompanyModalOpen(true)
   }
 
@@ -998,7 +1052,8 @@ export default function CrmGuests() {
 
     setSavingCompany(true)
     try {
-      const termDaysNum = Number(compBoletoTermDays) || 28
+      const termDaysNum = Number(compBoletoTermDays) || 30
+      const effectiveCompBilling = compAllowsDirectReservations && compDefaultPaymentMode === "faturado_boleto"
       const payload = {
         corporateName: compCorporateName.trim(),
         razaoSocial: compCorporateName.trim(),
@@ -1013,8 +1068,14 @@ export default function CrmGuests() {
         companyRole: compAllowsDirectReservations ? "booking_partner" : "invoice_only",
         allowsDirectReservations: compAllowsDirectReservations,
         isInvoiceOnly: !compAllowsDirectReservations,
-        billingEnabled: compBillingEnabled,
-        billingTerms: compBillingEnabled ? (compBillingTerms.trim() || `${termDaysNum} dias`) : "",
+        defaultPaymentMode: compAllowsDirectReservations ? compDefaultPaymentMode : "pix_antecipado",
+        billingEnabled: effectiveCompBilling,
+        billingTerms: effectiveCompBilling ? (compBillingTerms.trim() || `${termDaysNum} dias`) : "",
+        hasFixedRate: Boolean(compHasFixedRate),
+        fixedDailyRate: compHasFixedRate && compFixedDailyRate.trim() !== "" ? Number(compFixedDailyRate.replace(",", ".")) : null,
+        fixedCleaningFee: compHasFixedRate ? (compFixedCleaningFee.trim() !== "" ? Number(compFixedCleaningFee.replace(",", ".")) : 0) : null,
+        fixedDailyRateDouble: compHasFixedRate && compFixedDailyRateDouble.trim() !== "" ? Number(compFixedDailyRateDouble.replace(",", ".")) : null,
+        fixedBreakfastAddon: compHasFixedRate && compFixedBreakfastAddon.trim() !== "" ? Number(compFixedBreakfastAddon.replace(",", ".")) : null,
         notes: compNotes.trim(),
         cep: compCep.trim().replace(/\D/g, ""),
         address: compAddress.trim(),
@@ -1880,6 +1941,21 @@ export default function CrmGuests() {
                                       🏢 Mensalista
                                     </Badge>
                                   )}
+                                  {Boolean(g.hasFixedRate && g.fixedDailyRate !== undefined && g.fixedDailyRate !== null) && (
+                                    <Badge className="text-[9px] bg-amber-600 text-white font-black px-1.5 py-0.2 rounded-md">
+                                      💎 R$ {Number(g.fixedDailyRate).toFixed(0)}/d + R$ {Number(g.fixedCleaningFee ?? 0).toFixed(0)} limp.
+                                    </Badge>
+                                  )}
+                                  {Boolean(g.billingEnabled || g.defaultPaymentMode === "faturado_boleto") && (
+                                    <Badge className="text-[9px] bg-indigo-600 text-white font-black px-1.5 py-0.2 rounded-md">
+                                      🏦 Faturado {g.defaultBoletoTermDays || 30}d
+                                    </Badge>
+                                  )}
+                                  {g.defaultPaymentMode === "collect_at_checkin" && !g.billingEnabled && (
+                                    <Badge variant="outline" className="text-[9px] text-amber-700 dark:text-amber-300 border-amber-400 font-bold px-1.5 py-0.2 rounded-md">
+                                      🏨 Pgto Check-in
+                                    </Badge>
+                                  )}
                                   {(g.isSmoker || g.smokedInRoom || (g.tags || []).includes("Fumante")) && (
                                     <Badge className="text-[9px] bg-rose-600 text-white font-black px-1.5 py-0.2 rounded-md">
                                       🚬 Fumante
@@ -2125,16 +2201,25 @@ export default function CrmGuests() {
                               )}
                               {hasBill ? (
                                 <Badge className="text-[10px] font-bold bg-indigo-600 text-white">
-                                  🏦 Faturado • {c.defaultBoletoTermDays ? `${c.defaultBoletoTermDays} dias` : (c.billingTerms || "28 dias")}
+                                  🏦 Faturado • {c.defaultBoletoTermDays ? `${c.defaultBoletoTermDays} dias` : (c.billingTerms || "30 dias")}
                                   {c.defaultBoletoConsumptionMode === "not_billed"
                                     ? " (Só Hosp.)"
                                     : c.defaultBoletoConsumptionMode === "separate"
                                     ? " (2 Boletos)"
                                     : ""}
                                 </Badge>
+                              ) : c.defaultPaymentMode === "collect_at_checkin" ? (
+                                <Badge variant="outline" className="text-[10px] font-bold text-amber-700 dark:text-amber-300 border-amber-400">
+                                  🏨 Cobrar no Check-in
+                                </Badge>
                               ) : (
                                 <Badge variant="secondary" className="text-[10px] font-semibold text-muted-foreground">
-                                  Sem Faturamento
+                                  À Vista / Sem Faturamento
+                                </Badge>
+                              )}
+                              {Boolean(c.hasFixedRate && c.fixedDailyRate !== undefined && c.fixedDailyRate !== null) && (
+                                <Badge className="text-[10px] font-bold bg-amber-600 text-white">
+                                  💎 Diária R$ {Number(c.fixedDailyRate).toFixed(2)} + Limp. R$ {Number(c.fixedCleaningFee ?? 0).toFixed(2)}
                                 </Badge>
                               )}
                             </div>
@@ -3548,45 +3633,165 @@ export default function CrmGuests() {
                 <Switch checked={formAutoInvoice} onCheckedChange={setFormAutoInvoice} />
               </div>
 
-              {/* Faturamento a Prazo (Boleto Inter), Responsável Financeiro & Destinatários Padrão (Hóspede PF) */}
+              {/* Tarifa Fixa Acordada (Hóspede PF — Ignora Mapa de Tarifas) */}
+              <div className="p-3 bg-amber-500/5 border border-amber-500/30 rounded-2xl space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs font-bold text-amber-800 dark:text-amber-300 block">
+                      💎 Tarifa Fixa Acordada (Ignora Mapa de Tarifas)
+                    </span>
+                    <span className="text-[10px] text-muted-foreground block">
+                      Quando ativa, ao selecionar este cliente em reservas diretas já preenche diária e limpeza fixas automaticamente
+                    </span>
+                  </div>
+                  <Switch checked={formHasFixedRate} onCheckedChange={setFormHasFixedRate} />
+                </div>
+
+                {formHasFixedRate && (
+                  <div className="pt-2 border-t border-amber-500/20 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={formFixedDailyRate}
+                          onChange={e => setFormFixedDailyRate(e.target.value)}
+                          placeholder="Ex: 200"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={formFixedCleaningFee}
+                          onChange={e => setFormFixedCleaningFee(e.target.value)}
+                          placeholder="Ex: 20 (0 = isento)"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Diária p/ 2+ Hóspedes (Opcional)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={formFixedDailyRateDouble}
+                          onChange={e => setFormFixedDailyRateDouble(e.target.value)}
+                          placeholder="Vazio = mesmo valor"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Adicional Café / noite (Opcional)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={formFixedBreakfastAddon}
+                          onChange={e => setFormFixedBreakfastAddon(e.target.value)}
+                          placeholder="Vazio = sem acréscimo"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Opção de Faturamento / Pagamento Pré-definida (Hóspede PF) */}
               <div className="p-3 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl space-y-2.5">
                 <div className="font-bold text-indigo-700 dark:text-indigo-300 text-xs flex items-center gap-1.5">
                   <Building2 className="w-3.5 h-3.5" />
-                  <span>🏦 Boleto Faturado a Prazo, Responsável Financeiro & Destinatários Padrão</span>
+                  <span>🏦 Opção de Faturamento / Pagamento Pré-Definida</span>
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="space-y-1">
-                    <Label className="text-[11px] font-semibold">Prazo Padrão Boleto (Dias após Check-out)</Label>
-                    <Input
-                      type="number"
-                      value={formBoletoTermDays}
-                      onChange={e => setFormBoletoTermDays(e.target.value)}
-                      placeholder="Ex: 15"
-                      className="h-8 text-xs rounded-xl font-mono"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-[11px] font-semibold">Consumo (Frigobar) em Reserva Faturada</Label>
-                    <select
-                      value={formBoletoConsumptionMode}
-                      onChange={e =>
-                        setFormBoletoConsumptionMode(
-                          e.target.value === "separate"
-                            ? "separate"
-                            : e.target.value === "single"
-                            ? "single"
-                            : "not_billed"
-                        )
-                      }
-                      className="w-full h-8 px-2 text-xs rounded-xl border border-border bg-background font-semibold"
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {[
+                    { id: "pix_antecipado", label: "⚡ À Vista (PIX / Padrão)", sub: "Pagamento normal" },
+                    { id: "faturado_boleto", label: "🏦 Boleto Faturado", sub: `${formBoletoTermDays || 30} dias pós check-out` },
+                    { id: "collect_at_checkin", label: "🏨 Cobrar no Check-in", sub: "Pagamento no balcão" }
+                  ].map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        setFormDefaultPaymentMode(opt.id as any)
+                        if (opt.id === "faturado_boleto") setFormAutoInvoice(true)
+                      }}
+                      className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        formDefaultPaymentMode === opt.id
+                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                          : "bg-background border-border text-foreground hover:border-indigo-400"
+                      }`}
                     >
-                      <option value="not_billed">Não faturar (Hóspede paga via PIX/Cartão)</option>
-                      <option value="single">Sim — 1 Boleto Unificado (Hosp + Consumo)</option>
-                      <option value="separate">Sim — 2 Boletos Separados (1 Hosp + 1 Consumo)</option>
-                    </select>
-                  </div>
+                      <span className="text-[11px] font-bold block">{opt.label}</span>
+                      <span className={`text-[9.5px] block ${formDefaultPaymentMode === opt.id ? "text-indigo-100" : "text-muted-foreground"}`}>
+                        {opt.sub}
+                      </span>
+                    </button>
+                  ))}
                 </div>
-                <div className="grid grid-cols-3 gap-1.5">
+
+                {formDefaultPaymentMode === "faturado_boleto" && (
+                  <div className="pt-2 border-t border-indigo-500/20 space-y-2">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-[11px] font-semibold">Prazo Padrão Boleto (Dias após Check-out)</Label>
+                        <div className="flex items-center gap-1">
+                          {["7", "15", "28", "30"].map(d => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => setFormBoletoTermDays(d)}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer transition-colors ${
+                                formBoletoTermDays === d
+                                  ? "bg-indigo-600 text-white border-indigo-600"
+                                  : "bg-background border-border text-muted-foreground hover:border-indigo-400"
+                              }`}
+                            >
+                              {d}d
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <Input
+                          type="number"
+                          min={1}
+                          value={formBoletoTermDays}
+                          onChange={e => setFormBoletoTermDays(e.target.value)}
+                          placeholder="Ex: 30"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                        <select
+                          value={formBoletoConsumptionMode}
+                          onChange={e =>
+                            setFormBoletoConsumptionMode(
+                              e.target.value === "separate"
+                                ? "separate"
+                                : e.target.value === "single"
+                                ? "single"
+                                : "not_billed"
+                            )
+                          }
+                          className="w-full h-8 px-2 text-xs rounded-xl border border-border bg-background font-semibold"
+                        >
+                          <option value="not_billed">Consumo: Hóspede paga (PIX/Cartão)</option>
+                          <option value="single">Consumo: 1 Boleto Unificado</option>
+                          <option value="separate">Consumo: 2 Boletos Separados</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-3 gap-1.5 pt-1">
                   <Input
                     value={formFinRespName}
                     onChange={e => setFormFinRespName(e.target.value)}
@@ -3720,6 +3925,7 @@ export default function CrmGuests() {
                     onClick={() => {
                       setCompAllowsDirectReservations(false)
                       setCompBillingEnabled(false)
+                      setCompDefaultPaymentMode("pix_antecipado")
                     }}
                     className={`p-2 rounded-xl border text-[11px] font-bold text-left transition-all cursor-pointer ${
                       !compAllowsDirectReservations
@@ -3874,32 +4080,125 @@ export default function CrmGuests() {
                 </div>
               </div>
 
-              {/* Switch Explícito + Regras de Faturamento a Prazo (Boleto Inter) */}
-              <div className="p-3 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl space-y-2.5">
+              {/* Tarifa Fixa Corporativa Acordada (Empresa PJ — Ignora Mapa de Tarifas) */}
+              <div className="p-3 bg-amber-500/5 border border-amber-500/30 rounded-2xl space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-bold text-indigo-700 dark:text-indigo-300 text-xs">
-                      🏦 Pagamento Faturado a Prazo (Boleto Banco Inter)
+                    <div className="font-bold text-amber-800 dark:text-amber-300 text-xs">
+                      💎 Tarifa Fixa Acordada da Empresa (Ignora Mapa de Tarifas)
                     </div>
                     <span className="text-[10px] text-muted-foreground block">
-                      {compBillingEnabled
-                        ? "Habilitado: pré-configura boletos, prazos e divisão de consumo quando esta empresa solicita reservas"
-                        : "Desativado: empresa sem faturamento a prazo (não gera boleto faturado)"}
+                      Ex: Goal Prime = Diária R$ 200,00 + Limpeza R$ 20,00 — entra sozinho ao selecionar a empresa
                     </span>
                   </div>
-                  <Switch
-                    checked={compBillingEnabled}
-                    onCheckedChange={checked => {
-                      setCompBillingEnabled(checked)
-                      if (checked) {
-                        setCompAllowsDirectReservations(true)
-                        if (!compBillingTerms) setCompBillingTerms(`${Number(compBoletoTermDays) || 28} dias`)
-                      }
-                    }}
-                  />
+                  <Switch checked={compHasFixedRate} onCheckedChange={setCompHasFixedRate} />
                 </div>
 
-                {compBillingEnabled && (
+                {compHasFixedRate && (
+                  <div className="pt-2 border-t border-amber-500/20 space-y-2">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={compFixedDailyRate}
+                          onChange={e => setCompFixedDailyRate(e.target.value)}
+                          placeholder="Ex: 200"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={compFixedCleaningFee}
+                          onChange={e => setCompFixedCleaningFee(e.target.value)}
+                          placeholder="Ex: 20 (0 = isento)"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Diária p/ 2+ Hóspedes (Opcional)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={compFixedDailyRateDouble}
+                          onChange={e => setCompFixedDailyRateDouble(e.target.value)}
+                          placeholder="Vazio = mesmo valor"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[10px] text-muted-foreground">Adicional Café / noite (Opcional)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          value={compFixedBreakfastAddon}
+                          onChange={e => setCompFixedBreakfastAddon(e.target.value)}
+                          placeholder="Vazio = sem acréscimo"
+                          className="h-8 text-xs rounded-xl font-mono"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Opção de Faturamento Pré-definida da Empresa (Boleto Inter / À Vista / Check-in) */}
+              <div className="p-3 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl space-y-2.5">
+                <div>
+                  <div className="font-bold text-indigo-700 dark:text-indigo-300 text-xs">
+                    🏦 Opção de Faturamento Pré-Definida da Empresa
+                  </div>
+                  <span className="text-[10px] text-muted-foreground block">
+                    Já vem selecionada automaticamente toda vez que esta empresa for escolhida na reserva
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  {[
+                    { id: "pix_antecipado", label: "⚡ À Vista (PIX / Padrão)", sub: "Sem boleto a prazo" },
+                    { id: "faturado_boleto", label: "🏦 Boleto Faturado", sub: `${compBoletoTermDays || 30} dias pós check-out` },
+                    { id: "collect_at_checkin", label: "🏨 Cobrar no Check-in", sub: "Pagamento no balcão" }
+                  ].map(opt => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        const mode = opt.id as "pix_antecipado" | "faturado_boleto" | "collect_at_checkin"
+                        setCompDefaultPaymentMode(mode)
+                        const isFat = mode === "faturado_boleto"
+                        setCompBillingEnabled(isFat)
+                        if (mode !== "pix_antecipado") {
+                          setCompAllowsDirectReservations(true)
+                        }
+                        if (isFat && !compBillingTerms) {
+                          setCompBillingTerms(`${Number(compBoletoTermDays) || 30} dias`)
+                        }
+                      }}
+                      className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                        compDefaultPaymentMode === opt.id
+                          ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
+                          : "bg-background border-border text-foreground hover:border-indigo-400"
+                      }`}
+                    >
+                      <span className="text-[11px] font-bold block">{opt.label}</span>
+                      <span className={`text-[9.5px] block ${compDefaultPaymentMode === opt.id ? "text-indigo-100" : "text-muted-foreground"}`}>
+                        {opt.sub}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+
+                {compDefaultPaymentMode === "faturado_boleto" && (
                   <div className="pt-2 border-t border-indigo-500/20 space-y-2.5">
                     <div className="space-y-1">
                       <div className="flex items-center justify-between">
@@ -3933,13 +4232,13 @@ export default function CrmGuests() {
                             setCompBoletoTermDays(e.target.value)
                             if (e.target.value) setCompBillingTerms(`${e.target.value} dias`)
                           }}
-                          placeholder="Ex: 28"
+                          placeholder="Ex: 30"
                           className="h-8 text-xs rounded-xl font-mono"
                         />
                         <Input
                           value={compBillingTerms}
                           onChange={e => setCompBillingTerms(e.target.value)}
-                          placeholder="Condição (Ex: 28 dias)"
+                          placeholder="Condição (Ex: 30 dias)"
                           className="h-8 text-xs rounded-xl"
                         />
                       </div>

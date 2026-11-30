@@ -5,6 +5,10 @@ import { MinibarEcosystemNav } from "@/components/minibar-ecosystem-nav";
 import { MinibarCollectionsPanel } from "@/components/minibar-collections-panel";
 import { MinibarSalesTab } from "@/components/minibar/minibar-sales-tab";
 import { MinibarInspectionsTab } from "@/components/minibar/minibar-inspections-tab";
+import {
+  MinibarConsumptionCorrectionDialog,
+  type MinibarConsumptionCorrectionTarget
+} from "@/components/minibar/minibar-consumption-correction-dialog";
 import { FrigobarPicture } from "@/components/frigobar-picture";
 import { useGetMe } from "@workspace/api-client-react";
 import { useToast } from "@/hooks/use-toast";
@@ -145,6 +149,7 @@ export default function MinibarAdminPage() {
   const { toast } = useToast();
 
   const isCorpFlatsAdmin = user?.role === "admin" || user?.role === "dev";
+  const canAdjustConsumption = Boolean(isCorpFlatsAdmin || user?.role === "anserve_gestor");
 
   const [activeTab, setActiveTab] = useState<MinibarUnifiedTab>(() => {
     if (typeof window !== "undefined") {
@@ -185,6 +190,7 @@ export default function MinibarAdminPage() {
   const [reopenSalesError, setReopenSalesError] = useState<string | null>(null);
   const [reopeningSalesOrder, setReopeningSalesOrder] = useState<boolean>(false);
   const reopenSalesReasonRef = useRef<HTMLTextAreaElement>(null);
+  const [adjustOrderTarget, setAdjustOrderTarget] = useState<MinibarConsumptionCorrectionTarget | null>(null);
 
   // Catalog State
   const [products, setProducts] = useState<MinibarProduct[]>([]);
@@ -1708,6 +1714,7 @@ export default function MinibarAdminPage() {
               peanutStock={peanutStock}
               pendingInvoicesCount={pendingInvoicesCount}
               canManageAdminActions={isCorpFlatsAdmin}
+              canAdjustConsumption={canAdjustConsumption}
               sohoFlats={SOHO_FLATS}
               salesSearch={salesSearch}
               onSalesSearchChange={setSalesSearch}
@@ -1727,6 +1734,15 @@ export default function MinibarAdminPage() {
               }
               onExportProductsCsv={handleExportProductsCsv}
               onExportSalesCsv={handleExportSalesCsv}
+              onAdjustOrderConsumption={(o) =>
+                setAdjustOrderTarget({
+                  reservationCode: o.reservationCode,
+                  flatNumber: String(o.flatNumber || ""),
+                  orderId: o.id,
+                  launchDate: o.launchDate,
+                  guestName: o.guestName
+                })
+              }
               onReopenSalesOrder={(o) => {
                 setReopenSalesOrder(o);
                 setReopenSalesReason(
@@ -3804,6 +3820,12 @@ export default function MinibarAdminPage() {
             </form>
           </DialogContent>
         </Dialog>
+
+        <MinibarConsumptionCorrectionDialog
+          target={adjustOrderTarget}
+          onClose={() => setAdjustOrderTarget(null)}
+          onCorrected={loadAll}
+        />
       </div>
     </Shell>
   );

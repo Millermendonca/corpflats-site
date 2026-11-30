@@ -5,6 +5,8 @@
 // for authenticated restockers (role 'anserve_repositora'), with fail-safe
 // offline synchronization (up to 4-hour tolerance window) and strict deduplication.
 
+export type RestockerVoiceAlertKind = "checkout" | "clean_checkin_ready" | "priority_vacant";
+
 export interface CheckoutAnnouncementItem {
   id: string;
   flatNumber: string;
@@ -12,6 +14,8 @@ export interface CheckoutAnnouncementItem {
   checkoutTime?: string;
   reservationCode?: string;
   guestName?: string;
+  alertKind?: RestockerVoiceAlertKind;
+  speakText?: string;
 }
 
 export interface SpokenCheckoutRecord {
@@ -165,26 +169,31 @@ export function buildCheckoutDedupeKey(item: {
   flatNumber: string;
   reservationCode?: string;
   todayYmd?: string;
+  alertKind?: RestockerVoiceAlertKind;
 }): string {
   const flat = cleanFlatNumber(item.flatNumber).toLowerCase();
   const today = item.todayYmd || getBrasiliaTodayYmd();
+  const kind = item.alertKind && item.alertKind !== "checkout" ? item.alertKind : "";
   if (item.id) {
     return `notif_${item.id}`;
   }
   if (item.reservationCode) {
-    return `code_${item.reservationCode}_${flat}_${today}`;
+    return kind
+      ? `${kind}_code_${item.reservationCode}_${flat}_${today}`
+      : `code_${item.reservationCode}_${flat}_${today}`;
   }
-  return `flat_${flat}_${today}`;
+  return kind ? `${kind}_${flat}_${today}` : `flat_${flat}_${today}`;
 }
 
 /**
- * Verifica se um check-out já foi anunciado por voz anteriormente
+ * Verifica se um check-out (ou alerta de prioridade/limpeza) já foi anunciado por voz anteriormente
  */
 export function isCheckoutAlreadySpoken(item: {
   id?: string | number;
   flatNumber: string;
   reservationCode?: string;
   todayYmd?: string;
+  alertKind?: RestockerVoiceAlertKind;
 }): boolean {
   const isTest = String(item.id || "").startsWith("test_");
   const map = getSpokenCheckoutsMap();
@@ -196,14 +205,17 @@ export function isCheckoutAlreadySpoken(item: {
 
   const flatClean = cleanFlatNumber(item.flatNumber).toLowerCase();
   const today = item.todayYmd || getBrasiliaTodayYmd();
+  const kind = item.alertKind && item.alertKind !== "checkout" ? item.alertKind : "";
 
   if (item.reservationCode) {
-    const codeKey = `code_${item.reservationCode}_${flatClean}_${today}`;
+    const codeKey = kind
+      ? `${kind}_code_${item.reservationCode}_${flatClean}_${today}`
+      : `code_${item.reservationCode}_${flatClean}_${today}`;
     if (map[codeKey]) return true;
   }
 
   if (flatClean) {
-    const flatKey = `flat_${flatClean}_${today}`;
+    const flatKey = kind ? `${kind}_${flatClean}_${today}` : `flat_${flatClean}_${today}`;
     if (map[flatKey]) return true;
   }
 
@@ -211,13 +223,14 @@ export function isCheckoutAlreadySpoken(item: {
 }
 
 /**
- * Registra check-out como anunciado com persistência local à prova de reload
+ * Registra check-out / alerta como anunciado com persistência local à prova de reload
  */
 export function markCheckoutAsSpoken(item: CheckoutAnnouncementItem): void {
   const isTest = String(item.id || "").startsWith("test_");
   const map = getSpokenCheckoutsMap();
   const nowIso = new Date().toISOString();
   const flatClean = cleanFlatNumber(item.flatNumber);
+  const kind = item.alertKind && item.alertKind !== "checkout" ? item.alertKind : "";
 
   const record: SpokenCheckoutRecord = {
     id: String(item.id),
@@ -232,11 +245,15 @@ export function markCheckoutAsSpoken(item: CheckoutAnnouncementItem): void {
   // Não polui chaves reais de flat do dia para cliques de teste
   if (!isTest && flatClean) {
     const today = getBrasiliaTodayYmd();
-    const flatKey = `flat_${flatClean.toLowerCase()}_${today}`;
+    const flatKey = kind
+      ? `${kind}_${flatClean.toLowerCase()}_${today}`
+      : `flat_${flatClean.toLowerCase()}_${today}`;
     map[flatKey] = record;
 
     if (item.reservationCode) {
-      const codeKey = `code_${item.reservationCode}_${flatClean.toLowerCase()}_${today}`;
+      const codeKey = kind
+        ? `${kind}_code_${item.reservationCode}_${flatClean.toLowerCase()}_${today}`
+        : `code_${item.reservationCode}_${flatClean.toLowerCase()}_${today}`;
       map[codeKey] = record;
     }
   }
@@ -550,9 +567,10 @@ export function enqueueCheckoutAnnouncement(item: CheckoutAnnouncementItem): boo
     const qIsTest = String(q.id || "").startsWith("test_");
     if (isTest && qIsTest) return true; // Já existe teste na fila
     if (!isTest && !qIsTest) {
+      const sameKind = (q.alertKind || "checkout") === (item.alertKind || "checkout");
       return (
         (q.id && q.id === item.id) ||
-        (cleanFlatNumber(q.flatNumber).toLowerCase() === cleanFlat.toLowerCase())
+        (sameKind && cleanFlatNumber(q.flatNumber).toLowerCase() === cleanFlat.toLowerCase())
       );
     }
     return false;
@@ -593,7 +611,7 @@ function processNextInQueue(): void {
 
   try {
     const flatNumClean = cleanFlatNumber(currentItem.flatNumber);
-    const spokenText = `Check-out flat ${flatNumClean}`;
+    const spokenText = currentItem.speakText?.trim() || `Check-out flat ${flatNumClean}`;
 
     const utterance = new SpeechSynthesisUtterance(spokenText);
     utterance.lang = "pt-BR";
@@ -699,7 +717,10 @@ function processNextInQueue(): void {
           }
           speakViaNativeWebSpeech();
         };
-        ttsPlaybackAudio.src = `/api/tts/checkout?flat=${encodeURIComponent(flatNumClean)}`;
+        const textParam = currentItem.speakText?.trim()
+          ? `&text=${encodeURIComponent(currentItem.speakText.trim())}`
+          : "";
+        ttsPlaybackAudio.src = `/api/tts/checkout?flat=${encodeURIComponent(flatNumClean)}${textParam}`;
         const p = ttsPlaybackAudio.play();
         if (p && typeof p.catch === "function") {
           p.catch(() => {
@@ -801,17 +822,42 @@ export async function syncAndRecoverCheckouts(user?: { role?: string } | null): 
   let enqueuedCount = 0;
   const nowMs = Date.now();
 
+  const headers: Record<string, string> = {};
+  if (typeof window !== "undefined") {
+    const anserveToken = localStorage.getItem("corpflats_anserve_token");
+    if (anserveToken) {
+      headers["x-anserve-token"] = anserveToken;
+    }
+  }
+
+  const alreadyInspectedFlatsToday = new Set<string>();
+  let liveFlatsPayload: any[] = [];
+  let doneCheckoutsFromSummary: any[] = [];
+
+  // 1. Consulta status em tempo real dos flats para saber o que já foi conferido hoje e detectar prioridades/limpos
   try {
-    const headers: Record<string, string> = {};
-    if (typeof window !== "undefined") {
-      const anserveToken = localStorage.getItem("corpflats_anserve_token");
-      if (anserveToken) {
-        headers["x-anserve-token"] = anserveToken;
+    const resFlats = await fetchWithTimeout("/api/minibar/inspections/flats-status", {
+      credentials: "include",
+      headers
+    });
+    if (resFlats.ok) {
+      const json = await resFlats.json();
+      doneCheckoutsFromSummary = Array.isArray(json?.checkoutSummary?.doneCheckouts)
+        ? json.checkoutSummary.doneCheckouts
+        : [];
+      liveFlatsPayload = Array.isArray(json?.flats) ? json.flats : [];
+      for (const fl of liveFlatsPayload) {
+        const fClean = cleanFlatNumber(fl?.flatNumber).toLowerCase();
+        if (fClean && fl?.hasRealInspectionToday) {
+          alreadyInspectedFlatsToday.add(fClean);
+        }
       }
     }
+  } catch {}
 
-    // Consulta endpoint de notificações categorizado em checkout com timeout resiliente
-    const res = await fetchWithTimeout("/api/notifications?category=checkout&limit=50", {
+  try {
+    // 2. Consulta endpoint de notificações (check-outs + alertas de voz de prioridade/flat limpo)
+    const res = await fetchWithTimeout("/api/notifications?limit=60", {
       credentials: "include",
       headers
     });
@@ -820,22 +866,30 @@ export async function syncAndRecoverCheckouts(user?: { role?: string } | null): 
       const data = await res.json();
       const notifs: any[] = Array.isArray(data.notifications) ? data.notifications : [];
 
-      // Ordena cronologicamente para anunciar primeiro os mais antigos da janela de 4h
       const candidates = notifs
         .filter(n => {
-          if (!n || n.category !== "checkout") return false;
+          if (!n) return false;
+          const isVoiceMinibar = n.category === "minibar" && Boolean(n.metadata?.isRestockerVoiceAlert);
+          if (n.category !== "checkout" && !isVoiceMinibar) return false;
           const flatNum = cleanFlatNumber(
             n.metadata?.flatNumber ||
             (n.title?.match(FLAT_TITLE_REGEX)?.[1])
           );
           if (!flatNum) return false;
 
-          // Deduplicação prévia
-          if (isCheckoutAlreadySpoken({ id: n.id, flatNumber: flatNum, reservationCode: n.metadata?.code })) {
+          // Se o frigobar já foi conferido hoje neste flat, ignora anúncios atrasados de pendência
+          if (alreadyInspectedFlatsToday.has(flatNum.toLowerCase())) {
             return false;
           }
 
-          // Validação da tolerância recente (até 4h hoje)
+          const alertKind: RestockerVoiceAlertKind = isVoiceMinibar
+            ? (n.metadata?.voiceAlertKind === "priority_vacant" ? "priority_vacant" : "clean_checkin_ready")
+            : "checkout";
+
+          if (isCheckoutAlreadySpoken({ id: n.id, flatNumber: flatNum, reservationCode: n.metadata?.code, alertKind })) {
+            return false;
+          }
+
           const occurredAt = n.createdAt || n.timestamp || n.metadata?.actualCheckoutAt;
           const checkoutTimeStr = n.metadata?.checkoutTime || null;
           return isCheckoutWithinTolerance(occurredAt, checkoutTimeStr, nowMs);
@@ -847,6 +901,10 @@ export async function syncAndRecoverCheckouts(user?: { role?: string } | null): 
         });
 
       for (const c of candidates) {
+        const isVoiceMinibar = c.category === "minibar" && Boolean(c.metadata?.isRestockerVoiceAlert);
+        const alertKind: RestockerVoiceAlertKind = isVoiceMinibar
+          ? (c.metadata?.voiceAlertKind === "priority_vacant" ? "priority_vacant" : "clean_checkin_ready")
+          : "checkout";
         const flatNum = cleanFlatNumber(
           c.metadata?.flatNumber ||
           (c.title?.match(FLAT_TITLE_REGEX)?.[1] || "")
@@ -858,7 +916,9 @@ export async function syncAndRecoverCheckouts(user?: { role?: string } | null): 
           occurredAt: occurredAt || undefined,
           checkoutTime: c.metadata?.checkoutTime,
           reservationCode: c.metadata?.code,
-          guestName: c.metadata?.guestName
+          guestName: c.metadata?.guestName,
+          alertKind,
+          speakText: isVoiceMinibar ? (c.metadata?.speakText || undefined) : undefined
         });
         if (enqueued) enqueuedCount++;
       }
@@ -867,37 +927,76 @@ export async function syncAndRecoverCheckouts(user?: { role?: string } | null): 
     // Modo offline resiliente: silencia falhas de rede para retentar no evento 'online'
   }
 
-  // Consulta complementar via checkoutSummary do status dos flats do frigobar com timeout resiliente
+  // 3. Fallback complementar via checkoutSummary + estado ao vivo dos flats (garante voz mesmo em sessão exclusivamente via PIN)
   try {
-    const resFlats = await fetchWithTimeout("/api/minibar/inspections/flats-status", {
-      credentials: "include"
-    });
-    if (resFlats.ok) {
-      const json = await resFlats.json();
-      const doneCheckouts: any[] = json?.checkoutSummary?.doneCheckouts || [];
-      for (const d of doneCheckouts) {
-        const flatNum = cleanFlatNumber(d.flatNumber);
-        if (!flatNum) continue;
+    for (const d of doneCheckoutsFromSummary) {
+      const flatNum = cleanFlatNumber(d.flatNumber);
+      if (!flatNum) continue;
+      if (alreadyInspectedFlatsToday.has(flatNum.toLowerCase())) continue;
 
-        if (isCheckoutAlreadySpoken({ id: d.id, flatNumber: flatNum, reservationCode: d.reservationCode })) {
-          continue;
+      if (isCheckoutAlreadySpoken({ id: d.id, flatNumber: flatNum, reservationCode: d.reservationCode, alertKind: "checkout" })) {
+        continue;
+      }
+
+      const occurredAt = d.actualCheckoutAt || null;
+      const checkoutTimeStr = d.checkoutTime || null;
+      if (!isCheckoutWithinTolerance(occurredAt, checkoutTimeStr, nowMs)) {
+        continue;
+      }
+
+      const enqueued = enqueueCheckoutAnnouncement({
+        id: d.id || `summary_${flatNum}_${getBrasiliaTodayYmd()}`,
+        flatNumber: flatNum,
+        occurredAt: occurredAt || undefined,
+        checkoutTime: checkoutTimeStr || undefined,
+        reservationCode: d.reservationCode,
+        guestName: d.guestName,
+        alertKind: "checkout"
+      });
+      if (enqueued) enqueuedCount++;
+    }
+
+    for (const fl of liveFlatsPayload) {
+      const flatNum = cleanFlatNumber(fl?.flatNumber);
+      if (!flatNum || fl?.hasRealInspectionToday) continue;
+
+      if (fl.isCleanAwaitingMinibarForCheckin) {
+        const resCode = fl.nextCheckinTodayReservation?.code || fl.currentReservation?.code;
+        if (
+          !isCheckoutAlreadySpoken({ flatNumber: flatNum, reservationCode: resCode, alertKind: "clean_checkin_ready" }) &&
+          isCheckoutWithinTolerance(fl.cleanCompletedAt || null, fl.checkoutTime || null, nowMs)
+        ) {
+          const isUrgent = Boolean(fl.isPriorityCheckinToday || fl.isDirect10hCheckinToday);
+          const speakText = isUrgent
+            ? `Prioridade frigobar flat ${flatNum}, flat limpo`
+            : `Flat ${flatNum} limpo, conferir frigobar`;
+          const enqueued = enqueueCheckoutAnnouncement({
+            id: `clean_ready_${flatNum}_${getBrasiliaTodayYmd()}`,
+            flatNumber: flatNum,
+            occurredAt: fl.cleanCompletedAt || new Date().toISOString(),
+            reservationCode: resCode,
+            alertKind: "clean_checkin_ready",
+            speakText
+          });
+          if (enqueued) enqueuedCount++;
         }
-
-        const occurredAt = d.actualCheckoutAt || null;
-        const checkoutTimeStr = d.checkoutTime || null;
-        if (!isCheckoutWithinTolerance(occurredAt, checkoutTimeStr, nowMs)) {
-          continue;
+      } else if (fl.isCheckedOut && fl.isPriorityCheckinToday) {
+        const resCode = fl.nextCheckinTodayReservation?.code || fl.currentReservation?.code;
+        if (
+          !isCheckoutAlreadySpoken({ flatNumber: flatNum, reservationCode: resCode, alertKind: "priority_vacant" }) &&
+          isCheckoutWithinTolerance(undefined, fl.checkoutTime || null, nowMs)
+        ) {
+          const enqueued = enqueueCheckoutAnnouncement({
+            id: `priority_vacant_${flatNum}_${getBrasiliaTodayYmd()}`,
+            flatNumber: flatNum,
+            occurredAt: new Date().toISOString(),
+            checkoutTime: fl.checkoutTime || undefined,
+            reservationCode: resCode,
+            alertKind: "priority_vacant",
+            speakText: `Prioridade frigobar flat ${flatNum}`
+          });
+          if (enqueued) enqueuedCount++;
         }
-
-        const enqueued = enqueueCheckoutAnnouncement({
-          id: d.id || `summary_${flatNum}_${getBrasiliaTodayYmd()}`,
-          flatNumber: flatNum,
-          occurredAt: occurredAt || undefined,
-          checkoutTime: checkoutTimeStr || undefined,
-          reservationCode: d.reservationCode,
-          guestName: d.guestName
-        });
-        if (enqueued) enqueuedCount++;
       }
     }
   } catch {}
@@ -914,7 +1013,10 @@ export function handleIncomingCheckoutPushPayload(
   user?: { role?: string } | null
 ): boolean {
   if (!payload || !isRestockerProfile(user)) return false;
+  const isPriorityVoice =
+    Boolean(payload.isRestockerVoiceAlert) || payload.type === "restocker_priority";
   const isCheckout =
+    isPriorityVoice ||
     payload.category === "checkout" ||
     payload.type === "restocker_checkout" ||
     Boolean(payload.isRestockerCheckout);
@@ -931,12 +1033,18 @@ export function handleIncomingCheckoutPushPayload(
     return false;
   }
 
+  const alertKind: RestockerVoiceAlertKind = isPriorityVoice
+    ? (payload.voiceAlertKind === "priority_vacant" ? "priority_vacant" : "clean_checkin_ready")
+    : "checkout";
+
   return enqueueCheckoutAnnouncement({
     id: payload.isTest ? `test_push_${Date.now()}` : String(payload.id || `push_${flatNum}_${Date.now()}`),
     flatNumber: flatNum,
     occurredAt,
     checkoutTime: checkoutTime || undefined,
-    reservationCode: payload.reservationCode || undefined
+    reservationCode: payload.reservationCode || undefined,
+    alertKind,
+    speakText: isPriorityVoice ? (payload.speakText || undefined) : undefined
   });
 }
 

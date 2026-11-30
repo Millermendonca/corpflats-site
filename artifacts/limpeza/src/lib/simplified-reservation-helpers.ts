@@ -769,6 +769,9 @@ export type SimplifiedSubmitBlockReason =
 
 export function validateSimplifiedReservationSubmit({
   channel,
+  requesterType = "guest",
+  companyId = "",
+  informGuestsLater = false,
   checkinDate,
   checkoutDate,
   loadingFairShare,
@@ -781,6 +784,9 @@ export function validateSimplifiedReservationSubmit({
   charges,
 }: {
   channel: string;
+  requesterType?: "guest" | "other_person" | "company" | "agency_b2b";
+  companyId?: string;
+  informGuestsLater?: boolean;
   checkinDate: string;
   checkoutDate: string;
   loadingFairShare: boolean;
@@ -792,11 +798,20 @@ export function validateSimplifiedReservationSubmit({
   totalDraft: number | null;
   charges: SimpleChargeItem[];
 }): SimplifiedSubmitBlockReason {
-  if (channel !== "booking" && channel !== "airbnb") {
+  if (channel !== "booking" && channel !== "airbnb" && channel !== "whatsapp") {
     return {
       code: "missing_channel",
       title: "Canal de origem obrigatório",
-      description: "Selecione Booking.com ou Airbnb (ou mude para Avançado para outros canais).",
+      description: "Selecione Booking.com, Airbnb, WhatsApp / Direto ou Empresa (PJ).",
+      focusTarget: "channel",
+    };
+  }
+
+  if (requesterType === "company" && !String(companyId || "").trim()) {
+    return {
+      code: "missing_channel",
+      title: "Empresa obrigatória",
+      description: "Selecione a Empresa Parceira (ex: Goal Prime) ou cadastre uma nova.",
       focusTarget: "channel",
     };
   }
@@ -850,11 +865,15 @@ export function validateSimplifiedReservationSubmit({
     };
   }
 
-  if (!String(guest1Name || "").trim()) {
+  const canDeferGuest = requesterType === "company" && Boolean(informGuestsLater);
+  if (!String(guest1Name || "").trim() && !canDeferGuest) {
     return {
       code: "missing_guest_name",
       title: "Nome do Hóspede obrigatório",
-      description: "Informe o nome do hóspede titular.",
+      description:
+        requesterType === "company"
+          ? "Informe o nome do hóspede ou marque 'Definir hóspede depois'."
+          : "Informe o nome do hóspede titular.",
       focusTarget: "guestName",
     };
   }

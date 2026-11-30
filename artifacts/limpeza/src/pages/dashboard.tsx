@@ -229,9 +229,17 @@ export default function Dashboard() {
       const bPriority = bStatus !== "clean" && (b?.isPriority || b?.cleaningRequest?.isPriority) ? 1 : 0
       if (aPriority !== bPriority) return bPriority - aPriority
 
+      const aEarlyAuth = aStatus !== "clean" && (a?.isEarlyCheckinAuthorized || a?.cleaningRequest?.isEarlyCheckinAuthorized) ? 1 : 0
+      const bEarlyAuth = bStatus !== "clean" && (b?.isEarlyCheckinAuthorized || b?.cleaningRequest?.isEarlyCheckinAuthorized) ? 1 : 0
+      if (aEarlyAuth !== bEarlyAuth) return bEarlyAuth - aEarlyAuth
+
       const aPending = a?.isPendingFromPreviousDay || a?.cleaningRequest?.isPendingFromPreviousDay ? 1 : 0
       const bPending = b?.isPendingFromPreviousDay || b?.cleaningRequest?.isPendingFromPreviousDay ? 1 : 0
       if (aPending !== bPending) return bPending - aPending
+
+      const aDirect10h = (a?.hasDirect10hCheckinToday || a?.cleaningRequest?.hasDirect10hCheckinToday) ? 1 : 0
+      const bDirect10h = (b?.hasDirect10hCheckinToday || b?.cleaningRequest?.hasDirect10hCheckinToday) ? 1 : 0
+      if (aDirect10h !== bDirect10h) return bDirect10h - aDirect10h
 
       const aCheckin = a?.hasCheckinToday ? 1 : 0
       const bCheckin = b?.hasCheckinToday ? 1 : 0

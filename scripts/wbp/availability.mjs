@@ -281,6 +281,7 @@ export function checkFlatBlockedOnNight(flat, nightDate, db = {}, options = {}) 
 
     const orderFlats = Array.isArray(order.flats) ? order.flats : [];
     for (const oflat of orderFlats) {
+      if (!oflat || oflat.blockDismissed) continue;
       const oStatus = oflat.status || "in_progress";
       if (oStatus !== "in_progress" && oStatus !== "active" && !(oStatus === "pending" && (order.blockFlats || order.interdictFlats))) {
         continue;

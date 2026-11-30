@@ -947,15 +947,12 @@ Pode digitar sua sugestão aqui mesmo no WhatsApp. Sua resposta vai direto para 
     channelsAllowed: ["site", "whatsapp", "booking", "airbnb", "outros"],
     description: "Informa com precisão cirúrgica apenas os campos alterados para o hóspede. Para a portaria/recepção, o e-mail de alteração só é enviado caso já tenham recebido os dados da reserva anteriormente (rotina 07h ou pré-check-in do dia). Se a alteração ocorrer antes do envio à portaria, o e-mail a eles é suprimido pois receberão as informações atualizadas no momento programado.",
     messagePreview: `Olá, *{{primeiro_nome}}*! 🔄
-Sua reserva (*{{numero_reserva}}*) no *{{nome_hotel}}* foi alterada.
+Sua reserva no *{{nome_hotel}}* (*Flat {{quarto}}* • *{{numero_reserva}}*) foi atualizada:
 
-Confira o que foi atualizado:
-{{resumo_alteracoes}}
-
-Os demais dados permanecem inalterados. Você pode consultar todos os detalhes no seu portal!`,
+{{resumo_alteracoes}}`,
     buttons: [
-      { label: "🏨 Ver Detalhes da Reserva", type: "URL", url: "{{link_portal_hospede}}" },
-      { label: "📞 Falar com Atendimento", type: "CALL", url: "{{telefone_hotel}}" }
+      { label: "📝 Assinar Ficha Online", type: "URL", url: "{{link_checkin_digital}}" },
+      { label: "🏨 Ver Minha Reserva", type: "URL", url: "{{link_portal_hospede}}" }
     ],
     editUrl: "/whatsapp?tab=rules&tpl=tpl_reservation_updated",
     category: "excecao"
