@@ -79,6 +79,7 @@ const MyAccount = lazyWithRetry(() => import('@/pages/my-account'));
 const ServiceOrders = lazyWithRetry(() => import('@/pages/service-orders'));
 const ServiceWorkerPortal = lazyWithRetry(() => import('@/pages/service-worker-portal'));
 const HandymanPortal = lazyWithRetry(() => import('@/pages/handyman-portal'));
+const PublicFlatsStatus = lazyWithRetry(() => import('@/pages/public-flats-status'));
 
 // Páginas Administrativas e Backoffice Secundárias (Code-Splitting com Retry Automático)
 const History = lazyWithRetry(() => import('@/pages/history'));
@@ -535,11 +536,17 @@ function Router() {
         <Route path="/breakfast/:code" component={GuestBreakfast} />
         <Route path="/breakfast" component={GuestBreakfast} />
 
-        {/* Public External Service Worker Portal & Handyman Portal */}
+        {/* Public External Service Worker Portal, Handyman Portal & Read-Only Flat Status */}
         <Route path="/servico/:token" component={ServiceWorkerPortal} />
         <Route path="/service/:token" component={ServiceWorkerPortal} />
         <Route path="/manutencao/:token" component={HandymanPortal} />
         <Route path="/faz-tudo/:token" component={HandymanPortal} />
+        <Route path="/status-flats/:token" component={PublicFlatsStatus} />
+        <Route path="/status-flats" component={PublicFlatsStatus} />
+        <Route path="/ocupacao-flats/:token" component={PublicFlatsStatus} />
+        <Route path="/ocupacao-flats" component={PublicFlatsStatus} />
+        <Route path="/mapa-status/:token" component={PublicFlatsStatus} />
+        <Route path="/mapa-status" component={PublicFlatsStatus} />
 
         {/* Terminal Mobile de Registro de Ponto CLT (Selfie, GPS & Whitelist) */}
         <Route path="/ponto" component={PontoMobile} />
@@ -792,11 +799,26 @@ const PUBLIC_GUEST_PATH_PREFIXES = [
   "/meu-checkin",
   "/verificar-ficha",
   "/servico/",
+  "/status-flats",
+  "/ocupacao-flats",
+  "/mapa-status",
 ];
 
 function StaffGlobalOverlays() {
   const [location] = useLocation();
   const cleanPath = (location || "/").split("?")[0];
+  const isReadOnlyStatusRoute =
+    cleanPath === "/status-flats" ||
+    cleanPath.startsWith("/status-flats/") ||
+    cleanPath === "/ocupacao-flats" ||
+    cleanPath.startsWith("/ocupacao-flats/") ||
+    cleanPath === "/mapa-status" ||
+    cleanPath.startsWith("/mapa-status/");
+
+  if (isReadOnlyStatusRoute) {
+    return null;
+  }
+
   const isPublicGuestRoute =
     cleanPath === "/" ||
     PUBLIC_GUEST_PATH_PREFIXES.some((prefix) =>

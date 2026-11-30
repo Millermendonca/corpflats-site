@@ -63,6 +63,8 @@ function TaskFormDialog({
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: getListPeriodicTasksQueryKey() })
     qc.invalidateQueries({ queryKey: getListPendingPeriodicTasksQueryKey() })
+    qc.invalidateQueries({ queryKey: ["/api/reservations/checkouts"] })
+    qc.invalidateQueries({ queryKey: ["/api/flats/xray"] })
     onClose()
   }
 
@@ -436,6 +438,8 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
       onSuccess: () => {
         qc.invalidateQueries({ queryKey: getListPeriodicTasksQueryKey() })
         qc.invalidateQueries({ queryKey: getListPendingPeriodicTasksQueryKey() })
+        qc.invalidateQueries({ queryKey: ["/api/reservations/checkouts"] })
+        qc.invalidateQueries({ queryKey: ["/api/flats/xray"] })
       }
     }
   })
@@ -445,6 +449,7 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
       onSuccess: () => {
         qc.invalidateQueries({ queryKey: getListPendingPeriodicTasksQueryKey() })
         qc.invalidateQueries({ queryKey: ["/api/reservations/checkouts"] })
+        qc.invalidateQueries({ queryKey: ["/api/flats/xray"] })
         setExecDialogTaskId(null)
         setExecFlatId(null)
         setExecNotes("")

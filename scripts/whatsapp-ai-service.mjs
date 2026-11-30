@@ -382,7 +382,7 @@ RACIOCÍNIO E DIRETRIZES DE CONVERSAÇÃO:
     wifiNetwork: "apto {{quarto}} (rede individual por flat com o número do quarto)",
     wifiPassword: "1234567890123",
     breakfastInfo: "O café da manhã é servido exclusivamente via bandeja diretamente no quarto das 05:00 às 09:30, com escolha de itens e agendamento pelo portal /cafe até a véspera. Não há buffet presencial nem restaurante no condomínio. A recepção do condomínio não vende nem gerencia café. Reservas sem café incluso podem solicitar inclusão avulsa com antecedência via WhatsApp da administração CorpFlats.",
-    garageInfo: "Garagem rotativa gratuita no condomínio Soho (qualquer vaga livre). É obrigatório cadastrar a placa no Pré-Check-in Digital com antecedência para autorização de entrada na portaria 24h. Comporta veículos normais, SUVs e caminhonetes (altura do portão ~2,10m a 2,20m).",
+    garageInfo: "Garagem rotativa gratuita no condomínio Soho (1 vaga coberta por flat, qualquer vaga livre). Para liberar sua entrada na portaria 24h, basta enviar aqui pelo WhatsApp a Placa, Modelo e Cor do veículo (que já cadastramos na hora) ou informar no Pré-Check-in Digital. Comporta veículos normais, SUVs e caminhonetes (altura do portão ~2,10m a 2,20m).",
     petPolicy: "Aceitamos exclusivamente cachorros de pequeno porte (até 10kg), no limite máximo de 2 cães por apartamento, mediante taxa de R$ 40,00 por cachorro por estadia.",
     smokingPolicy: "Ambiente 100% livre de fumo! É estritamente proibido fumar dentro dos apartamentos e nas áreas fechadas do edifício.",
     amenities: "Flats climatizados com ar-condicionado, Smart TV 32\", Wi-Fi veloz individual em cada flat, tomadas 127V, bancada de trabalho, ferro de passar roupa (sem tábua), secador de cabelo, frigobar abastecido em parceria com a Anserve (autoatendimento via PIX/Cartão e 1 kit cortesia com Nespresso e doces por estadia), cozinha compacta com cooktop 2 bocas, cafeteira elétrica, sanduicheira, pratos, talheres, copos, taças e saca-rolhas (não dispomos de micro-ondas), enxoval completo de hotelaria e ducha aquecida.",
@@ -7461,7 +7461,6 @@ export function prepareAgenticPreAnalysis({
       });
     }
   } else if (analysis.type === "OPERATIONAL_DEMAND") {
-    missingDataOrCapability = true;
     const cat = analysis.demandClassification?.category || inferFaqCategory(queryText);
     const demandTitle = analysis.demandClassification?.demandTitle || UNMET_DEMAND_CATEGORIES[cat]?.title || "Demanda Operacional";
     const extractedFlat = guestContext?.flatNumber || (queryText.match(/\b(?:flat|quarto|apto|apartamento|uh)\s*(\d{2,4})\b/i)?.[1]) || null;
@@ -7471,8 +7470,13 @@ export function prepareAgenticPreAnalysis({
 
     const botActionsSettings = getBotActionsSettings(db);
     const isCheckoutActionEnabled = botActionsSettings?.apiActionsEnabled !== false && botActionsSettings?.allowedActions?.informCheckout === true;
+    const isVehicleToolEnabled = botActionsSettings?.apiActionsEnabled !== false && botActionsSettings?.allowedActions?.atualizar_dados_hospede !== false;
 
-    if (cat === "checkout_comunicacao" && isCheckoutActionEnabled && db) {
+    if (cat === "garagem_veiculo" && isVehicleToolEnabled) {
+      missingDataOrCapability = false;
+      unmetDemand = null;
+    } else if (cat === "checkout_comunicacao" && isCheckoutActionEnabled && db) {
+      missingDataOrCapability = true;
       const actionResult = handleInformCheckout(db, {
         flatNumber: extractedFlat,
         phone: guestContext?.phone,
@@ -7501,6 +7505,7 @@ export function prepareAgenticPreAnalysis({
         });
       }
     } else if (db) {
+      missingDataOrCapability = true;
       unmetDemand = detectAndRecordUnmetDemand({
         db,
         text: queryText,
@@ -7514,6 +7519,8 @@ export function prepareAgenticPreAnalysis({
         saveDatabase,
         createNotification
       });
+    } else {
+      missingDataOrCapability = true;
     }
   } else if (analysis.type === "UNKNOWN_INQUIRY" && db) {
     missingDataOrCapability = true;
@@ -7548,11 +7555,20 @@ export function prepareAgenticPreAnalysis({
     ? recentTriggers.map(t => `  * [${t.triggerEvent || t.templateId || "gatilho"}] ${t.summary || "Notificação automática enviada"}`).join("\n")
     : "  * Nenhum gatilho automático recente registrado.";
 
-  const botActionsActive = getBotActionsSettings(db)?.apiActionsEnabled !== false;
+  const botActionsCfg = getBotActionsSettings(db);
+  const botActionsActive = botActionsCfg?.apiActionsEnabled !== false;
   const isSemanticToolHandledDemand =
     botActionsActive &&
     analysis.type === "OPERATIONAL_DEMAND" &&
-    ["alteracao_datas", "enxoval_toalhas", "chamado_manutencao", "emissao_nota_fiscal", "cancelamento_reserva", "troca_quarto"].includes(
+    [
+      "alteracao_datas",
+      "enxoval_toalhas",
+      "chamado_manutencao",
+      "emissao_nota_fiscal",
+      "cancelamento_reserva",
+      "troca_quarto",
+      ...(botActionsCfg?.allowedActions?.atualizar_dados_hospede !== false ? ["garagem_veiculo"] : [])
+    ].includes(
       analysis.demandClassification?.category || analysis.primaryTopic
     );
 
@@ -7560,7 +7576,7 @@ export function prepareAgenticPreAnalysis({
   if (analysis.type === "GREETING_ONLY") {
     preAnalysisDirective = `- POSTURA DE ESCUTA ATIVA (MEMÓRIA SILENCIOSA): O hóspede enviou APENAS uma saudação ("${queryText}"). Cumprimente-o pelo nome de forma calorosa e pergunte como pode ajudar. NÃO despeje dados da reserva, NÃO cobre check-out, NÃO envie links não solicitados!`;
   } else if (isSemanticToolHandledDemand) {
-    preAnalysisDirective = `- AUTONOMIA DE TOOL CALLING ATIVA: O hóspede solicitou uma operação suportada pelas suas ferramentas semânticas (\`estender_estadia\`, \`alterar_datas_reserva\`, \`solicitar_early_checkin\`, \`solicitar_late_checkout\`, \`ofertar_domingo_sem_pressa\`, \`solicitar_limpeza_extra\`, \`abrir_chamado_manutencao\`, \`gerenciar_nota_fiscal_nfse\`, \`processar_cancelamento\`). Acione a ferramenta correspondente imediatamente! Se o hóspede pediu para estender/prorrogar a estadia e ainda não disse a data de saída, chame \`estender_estadia\` com \`nova_data_checkout: ""\` ou pergunte diretamente até qual data ele deseja ficar.`;
+    preAnalysisDirective = `- AUTONOMIA DE TOOL CALLING ATIVA: O hóspede solicitou uma operação suportada pelas suas ferramentas semânticas (\`atualizar_dados_hospede\`, \`estender_estadia\`, \`alterar_datas_reserva\`, \`solicitar_early_checkin\`, \`solicitar_late_checkout\`, \`ofertar_domingo_sem_pressa\`, \`solicitar_limpeza_extra\`, \`abrir_chamado_manutencao\`, \`gerenciar_nota_fiscal_nfse\`, \`processar_cancelamento\`). Acione a ferramenta correspondente imediatamente! Se o hóspede informou dados de veículo (placa, marca, modelo ou cor), chame \`atualizar_dados_hospede\` na hora para cadastrar e liberar na garagem. Se pediu para estender/prorrogar a estadia e ainda não disse a data de saída, chame \`estender_estadia\` com \`nova_data_checkout: ""\` ou pergunte diretamente até qual data ele deseja ficar.`;
   } else if (isCheckoutDone) {
     preAnalysisDirective = `- ATENÇÃO: O check-out da reserva ${guestContext?.reservation?.code || ""} (Flat ${guestContext?.flatNumber || "N/A"}) JÁ FOI CONCLUÍDO! Nunca peça para desocupar o quarto até 12h nem envie link de check-out.`;
   } else if (unmetDemand) {
@@ -7776,40 +7792,60 @@ export function validateAndRefineResponse({
 
   // Regra 2: Demanda Operacional Sem Acesso Autônomo (Missing Operational Capability)
   if (analysis.type === "OPERATIONAL_DEMAND") {
-    missingDataOrCapability = true;
     const cat = analysis.demandClassification?.category || inferFaqCategory(queryText);
     const demandTitle = analysis.demandClassification?.demandTitle || UNMET_DEMAND_CATEGORIES[cat]?.title || "Demanda Operacional";
-
-    // Extrai número do flat da mensagem caso não conste no contexto
-    const extractedFlat = guestContext?.flatNumber || (queryText.match(/\b(?:flat|quarto|apto|apartamento|uh)\s*(\d{2,4})\b/i)?.[1]) || null;
-    const effectiveContext = extractedFlat && (!guestContext || !guestContext.flatNumber)
-      ? { ...(guestContext || {}), flatNumber: extractedFlat }
-      : guestContext;
-
     const botActionsSettings = getBotActionsSettings(db);
     const isCheckoutActionEnabled = botActionsSettings?.apiActionsEnabled !== false && botActionsSettings?.allowedActions?.informCheckout === true;
+    const isVehicleToolEnabled = botActionsSettings?.apiActionsEnabled !== false && botActionsSettings?.allowedActions?.atualizar_dados_hospede !== false;
 
-    if (cat === "checkout_comunicacao" && isCheckoutActionEnabled && db) {
-      // Se a ação informCheckout estiver habilitada pelo admin, Sofia atua com autonomia total (reaproveita resultado da pré-análise se já executado)
-      const actionResult = preExecutedCheckoutResult || handleInformCheckout(db, {
-        flatNumber: extractedFlat,
-        phone: guestContext?.phone,
-        guestName: guestContext?.guestName
-      });
-      if (actionResult && actionResult.success) {
-        missingDataOrCapability = false;
-        unmetDemand = null;
-        if (!preExecutedCheckoutResult && typeof saveDatabase === "function") {
-          try { saveDatabase("bot_action_inform_checkout_auto"); } catch (_) {}
+    if (cat === "garagem_veiculo" && isVehicleToolEnabled) {
+      missingDataOrCapability = false;
+      unmetDemand = null;
+    } else {
+      missingDataOrCapability = true;
+
+      // Extrai número do flat da mensagem caso não conste no contexto
+      const extractedFlat = guestContext?.flatNumber || (queryText.match(/\b(?:flat|quarto|apto|apartamento|uh)\s*(\d{2,4})\b/i)?.[1]) || null;
+      const effectiveContext = extractedFlat && (!guestContext || !guestContext.flatNumber)
+        ? { ...(guestContext || {}), flatNumber: extractedFlat }
+        : guestContext;
+
+      if (cat === "checkout_comunicacao" && isCheckoutActionEnabled && db) {
+        // Se a ação informCheckout estiver habilitada pelo admin, Sofia atua com autonomia total (reaproveita resultado da pré-análise se já executado)
+        const actionResult = preExecutedCheckoutResult || handleInformCheckout(db, {
+          flatNumber: extractedFlat,
+          phone: guestContext?.phone,
+          guestName: guestContext?.guestName
+        });
+        if (actionResult && actionResult.success) {
+          missingDataOrCapability = false;
+          unmetDemand = null;
+          if (!preExecutedCheckoutResult && typeof saveDatabase === "function") {
+            try { saveDatabase("bot_action_inform_checkout_auto"); } catch (_) {}
+          }
+        } else {
+          unmetDemand = unmetDemand || detectAndRecordUnmetDemand({
+            db,
+            text: queryText,
+            senderPhone: guestContext?.phone,
+            senderName: guestContext?.guestName || "Hóspede",
+            guestContext: effectiveContext,
+            actionTarget: "informCheckout",
+            reason: "capability_missing",
+            category: cat,
+            demandTitle,
+            saveDatabase,
+            createNotification
+          });
         }
-      } else {
+      } else if (db) {
         unmetDemand = unmetDemand || detectAndRecordUnmetDemand({
           db,
           text: queryText,
           senderPhone: guestContext?.phone,
           senderName: guestContext?.guestName || "Hóspede",
           guestContext: effectiveContext,
-          actionTarget: "informCheckout",
+          actionTarget: cat === "checkout_comunicacao" ? "informCheckout" : null,
           reason: "capability_missing",
           category: cat,
           demandTitle,
@@ -7817,39 +7853,25 @@ export function validateAndRefineResponse({
           createNotification
         });
       }
-    } else if (db) {
-      unmetDemand = unmetDemand || detectAndRecordUnmetDemand({
-        db,
-        text: queryText,
-        senderPhone: guestContext?.phone,
-        senderName: guestContext?.guestName || "Hóspede",
-        guestContext: effectiveContext,
-        actionTarget: cat === "checkout_comunicacao" ? "informCheckout" : null,
-        reason: "capability_missing",
-        category: cat,
-        demandTitle,
-        saveDatabase,
-        createNotification
-      });
-    }
 
-    if (cat === "checkout_comunicacao") {
-      const checkoutAck = formatCheckoutCommunicationResponse(name, effectiveContext);
-      const isCheckoutFaqOrFallback = /12:00h|instruções\s+de\s+check-?out|deixe\s+a\s+chave|portaria\s+24h|posso\s+te\s+ajudar\s+com\s+informaç/i.test(replyText) ||
-        (replyText.includes("Sou a Sofia, concierge virtual") && !replyText.includes("almoç") && !replyText.includes("restaurante") && !replyText.includes("mala") && !replyText.includes("táxi") && !replyText.includes("uber"));
+      if (cat === "checkout_comunicacao") {
+        const checkoutAck = formatCheckoutCommunicationResponse(name, effectiveContext);
+        const isCheckoutFaqOrFallback = /12:00h|instruções\s+de\s+check-?out|deixe\s+a\s+chave|portaria\s+24h|posso\s+te\s+ajudar\s+com\s+informaç/i.test(replyText) ||
+          (replyText.includes("Sou a Sofia, concierge virtual") && !replyText.includes("almoç") && !replyText.includes("restaurante") && !replyText.includes("mala") && !replyText.includes("táxi") && !replyText.includes("uber"));
 
-      if (!isCheckoutFaqOrFallback && replyText.trim().length > 15) {
-        replyText = ret(`${checkoutAck}\n\n${replyText.trim()}`);
+        if (!isCheckoutFaqOrFallback && replyText.trim().length > 15) {
+          replyText = ret(`${checkoutAck}\n\n${replyText.trim()}`);
+        } else {
+          replyText = ret(checkoutAck);
+        }
       } else {
-        replyText = ret(checkoutAck);
-      }
-    } else {
-      const isGenericFallback = replyText.includes("Posso te ajudar com informações sobre *Wi-Fi") ||
-        (replyText.includes("Sou a Sofia, concierge virtual") && !replyText.includes("registrei") && !replyText.includes("equipe"));
-      const alreadyAcknowledged = /registrei|equipe|recep[cç][aã]o|encaminh|atender|governan[cç]a|manuten[cç][aã]o|ger[eê]ncia|gestor|dispon[ií]vel|taxa|pix|alterad[oa]|prorrogad[oa]|confirmad[oa]|placa|ve[ií]culo|garagem|cortesia|di[aá]ria|sistema|camareira|at[eé]\s+(?:qual|que)\s+data|quantos\s+dias|estender|prorrogar|permanecer|ficar/i.test(replyText);
+        const isGenericFallback = replyText.includes("Posso te ajudar com informações sobre *Wi-Fi") ||
+          (replyText.includes("Sou a Sofia, concierge virtual") && !replyText.includes("registrei") && !replyText.includes("equipe"));
+        const alreadyAcknowledged = /registrei|equipe|recep[cç][aã]o|encaminh|atender|governan[cç]a|manuten[cç][aã]o|ger[eê]ncia|gestor|dispon[ií]vel|taxa|pix|alterad[oa]|prorrogad[oa]|confirmad[oa]|placa|ve[ií]culo|garagem|cortesia|di[aá]ria|sistema|camareira|at[eé]\s+(?:qual|que)\s+data|quantos\s+dias|estender|prorrogar|permanecer|ficar/i.test(replyText);
 
-      if (isGenericFallback || !alreadyAcknowledged) {
-        replyText = ret(`Olá${name}! Recebi sua solicitação sobre *${demandTitle}* 🛎️. Como essa operação requer acompanhamento da nossa equipe, já registrei o seu pedido no sistema para a recepção atender você com máxima atenção! ✨`);
+        if (isGenericFallback || !alreadyAcknowledged) {
+          replyText = ret(`Olá${name}! Recebi sua solicitação sobre *${demandTitle}* 🛎️. Como essa operação requer acompanhamento da nossa equipe, já registrei o seu pedido no sistema para a recepção atender você com máxima atenção! ✨`);
+        }
       }
     }
   }
@@ -8226,7 +8248,7 @@ export function generateHeuristicResponse(messageText = "", guestContext = {}, a
       if (garageGuide) {
         parts.push(`Sobre o estacionamento: ${garageGuide.text}`);
       } else {
-        parts.push("Sobre o estacionamento: dispomos de 1 vaga rotativa coberta e gratuita no condomínio Soho (basta cadastrar a placa no seu Pré-Check-in Digital para liberação na portaria 24h).");
+        parts.push("Sobre o estacionamento: dispomos de 1 vaga rotativa coberta e gratuita no condomínio Soho (basta enviar por aqui a Placa, Modelo e Cor do veículo ou informar no Pré-Check-in Digital para liberação na portaria 24h).");
       }
     }
     // Café da manhã
@@ -9154,9 +9176,96 @@ export async function executeMultiTurnAgenticToolFallback({
   return { handled: false };
 }
 
+function inferNormalizedMediaMime(item = {}, headerContentType = "") {
+  const rawMime = String(headerContentType || item.mimeType || "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (rawMime && rawMime !== "application/octet-stream") {
+    return rawMime;
+  }
+  const ref = String(item.fileName || item.mediaUrl || "").toLowerCase();
+  if (/\.png(?:\?|$)/.test(ref)) return "image/png";
+  if (/\.webp(?:\?|$)/.test(ref)) return "image/webp";
+  if (/\.gif(?:\?|$)/.test(ref)) return "image/gif";
+  if (/\.pdf(?:\?|$)/.test(ref)) return "application/pdf";
+  if (/\.mp3(?:\?|$)/.test(ref)) return "audio/mpeg";
+  if (/\.(?:m4a|mp4|aac)(?:\?|$)/.test(ref)) return "audio/mp4";
+  if (/\.wav(?:\?|$)/.test(ref)) return "audio/wav";
+  if (/\.webm(?:\?|$)/.test(ref)) return "audio/webm";
+  if (/\.(?:ogg|oga|opus)(?:\?|$)/.test(ref)) return "audio/ogg";
+  if (item.type === "audio") return "audio/ogg";
+  if (item.type === "document") return "application/pdf";
+  return "image/jpeg";
+}
+
+function buildInteractionMediaBlock(mime, base64Data) {
+  const cleanData = String(base64Data || "").replace(/^data:[^;]+;base64,/, "").trim();
+  if (!cleanData) return null;
+  if (mime.startsWith("image/")) {
+    return { type: "image", mime_type: mime, data: cleanData };
+  }
+  if (mime.startsWith("audio/")) {
+    return { type: "audio", mime_type: mime, data: cleanData };
+  }
+  if (mime === "application/pdf" || mime.startsWith("text/")) {
+    return { type: "document", mime_type: mime, data: cleanData };
+  }
+  return null;
+}
+
+export async function resolveInboundMediaForGemini(mediaSource = null) {
+  if (!mediaSource || typeof mediaSource !== "object") return [];
+  const rawItems = Array.isArray(mediaSource.mediaAttachments) && mediaSource.mediaAttachments.length > 0
+    ? mediaSource.mediaAttachments
+    : ((mediaSource.mediaUrl || mediaSource.mediaBase64) ? [mediaSource] : []);
+
+  const blocks = [];
+  for (const item of rawItems.slice(0, 2)) {
+    if (!item) continue;
+    const itemType = String(item.type || "").toLowerCase();
+    if (itemType && !["image", "audio", "document"].includes(itemType)) continue;
+
+    try {
+      const inlineCandidate = String(item.mediaBase64 || "").trim() ||
+        (/^data:[^;]+;base64,/i.test(String(item.mediaUrl || "").trim()) ? String(item.mediaUrl).trim() : "");
+      if (inlineCandidate) {
+        const dataPrefixMatch = inlineCandidate.match(/^data:([^;]+);base64,/i);
+        const mime = inferNormalizedMediaMime(item, dataPrefixMatch ? dataPrefixMatch[1] : "");
+        const block = buildInteractionMediaBlock(mime, inlineCandidate);
+        if (block) blocks.push(block);
+        continue;
+      }
+
+      const urlStr = String(item.mediaUrl || "").trim();
+      if (!/^https?:\/\//i.test(urlStr)) continue;
+
+      const resp = await fetch(urlStr, {
+        method: "GET",
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!resp.ok) continue;
+
+      const contentLen = Number(resp.headers?.get?.("content-length") || 0);
+      if (contentLen > 15 * 1024 * 1024) continue;
+
+      const arrBuf = await resp.arrayBuffer();
+      if (!arrBuf || arrBuf.byteLength === 0 || arrBuf.byteLength > 15 * 1024 * 1024) continue;
+
+      const mime = inferNormalizedMediaMime(item, resp.headers?.get?.("content-type") || "");
+      const b64 = Buffer.from(arrBuf).toString("base64");
+      const block = buildInteractionMediaBlock(mime, b64);
+      if (block) blocks.push(block);
+    } catch (err) {
+      console.warn("[WhatsApp AI Multimodal] Aviso ao carregar mídia recebida:", err?.message || err);
+    }
+  }
+  return blocks;
+}
+
 /**
  * Chama o Google Gemini via Interactions API (v1beta • steps[]) com cascata de modelos
- * e suporte multi-turn stateless a Function Calling.
+ * e suporte multi-turn stateless a Function Calling e mídia multimodal (imagem, PDF e áudio).
  */
 export async function callGeminiAi({
   apiKey,
@@ -9174,6 +9283,7 @@ export async function callGeminiAi({
   createNotification = null,
   conversation = null,
   guestContext = null,
+  mediaContentBlocks = [],
   role = "reasoning",
   thinkingLevel = null,
   maxOutputTokensOverride = null,
@@ -9247,9 +9357,17 @@ export async function callGeminiAi({
     ? `\n[MENSAGEM ANTERIOR CITADA/RESPONDIDA PELO HÓSPEDE NO WHATSAPP]:\n"${quotedText}"\n(O hóspede deslizou para responder especificamente à mensagem acima — interprete a pergunta atual dele como continuação direta desse assunto!)\n`
     : "";
 
+  const validMediaBlocks = Array.isArray(mediaContentBlocks)
+    ? mediaContentBlocks.filter(b => b && typeof b === "object" && b.data)
+    : [];
+  const isPlaceholderOnlyPrompt = /^\[(image|audio|document)\]$/i.test(String(prompt || "").trim());
+  const promptBodyForModel = (isPlaceholderOnlyPrompt && validMediaBlocks.length > 0)
+    ? `[Mídia enviada pelo cliente no WhatsApp (${validMediaBlocks.map(b => b.type).join(", ")}) sem legenda em texto. Analise o conteúdo visual/textual/áudio do anexo — ex.: se contiver dados de veículo como placa, marca, modelo ou cor em foto da placa/carro, CRLV, print de locadora ou áudio de voz, chame IMEDIATAMENTE atualizar_dados_hospede com os dados extraídos!]`
+    : prompt;
+
   const effectiveUserPrompt = customPrompt
     ? String(prompt || "")
-    : `${continuityHint}${quotedContextBlock}\n[MENSAGEM ATUAL DO HÓSPEDE]:\n${prompt}\n\n[INSTRUÇÃO DE RESPOSTA]: Responda diretamente ao hóspede de forma concisa, educada e pronta para envio no WhatsApp.`;
+    : `${continuityHint}${quotedContextBlock}\n[MENSAGEM ATUAL DO HÓSPEDE]:\n${promptBodyForModel}\n\n[INSTRUÇÃO DE RESPOSTA]: Responda diretamente ao hóspede de forma concisa, educada e pronta para envio no WhatsApp.`;
 
   const baseSteps = formattedHistory.map(turn => ({
     type: turn.role === "model" ? "model_output" : "user_input",
@@ -9257,7 +9375,10 @@ export async function callGeminiAi({
   }));
   baseSteps.push({
     type: "user_input",
-    content: [{ type: "text", text: effectiveUserPrompt }]
+    content: [
+      ...validMediaBlocks,
+      { type: "text", text: effectiveUserPrompt }
+    ]
   });
 
   const geminiDiagnostics = [];
@@ -9467,7 +9588,7 @@ export async function callGeminiAi({
 /**
  * Gera a resposta completa do Agente de IA para WhatsApp
  */
-export async function generateAiWhatsAppResponse({ db, phone, messageText, quotedText = "", referenceMessageId = "", history = [], isCopilot = false, saveDatabase = null, sendZapiMessage = null, createNotification = null, conv: passedConv = null, telemetryModule = "sofia_whatsapp" }) {
+export async function generateAiWhatsAppResponse({ db, phone, messageText, quotedText = "", referenceMessageId = "", history = [], isCopilot = false, saveDatabase = null, sendZapiMessage = null, createNotification = null, conv: passedConv = null, mediaInfo = null, aiClientMock = null, telemetryModule = "sofia_whatsapp" }) {
   const aiConfig = getWhatsAppAiConfig(db);
 
   const conv = passedConv || (db?.whatsappConversations || []).find(c => {
@@ -9695,10 +9816,15 @@ ${systemActionsNotice}
     dynamicGuestContextSection
   ].filter(Boolean).join("\n");
 
-  // 3. Tenta responder via Google Gemini (com Function Calling adaptativo se disponível)
-  if (apiKey) {
+  const mediaContentBlocks = mediaInfo ? await resolveInboundMediaForGemini(mediaInfo) : [];
+
+  // 3. Tenta responder via Google Gemini (com Function Calling adaptativo e suporte multimodal se disponível)
+  if (apiKey || aiClientMock?.callGeminiAi) {
     try {
-      const geminiRes = await callGeminiAi({
+      const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
+        ? aiClientMock.callGeminiAi
+        : callGeminiAi;
+      const geminiRes = await invokeGemini({
         apiKey,
         systemInstruction: optimizedSystemInstruction,
         prompt: messageText,
@@ -9713,8 +9839,21 @@ ${systemActionsNotice}
         createNotification,
         conversation: conv,
         guestContext,
+        mediaContentBlocks,
         telemetryModule
       });
+      if (geminiRes?.ok && geminiRes.functionCall && !geminiRes.functionResult) {
+        geminiRes.functionResult = await executeBotAction(db, geminiRes.functionCall.name, {
+          ...(geminiRes.functionCall.args || {}),
+          requesterRole: "guest",
+          requesterPhone: phone,
+          saveDatabase,
+          sendZapiMessage,
+          createNotification,
+          conversation: conv,
+          guestContext
+        });
+      }
       lastGeminiDiagnostics = geminiRes?.geminiDiagnostics || null;
 
       if (geminiRes.ok && geminiRes.text) {
@@ -15416,6 +15555,248 @@ export async function handleWhatsAppFiscalFlow({
  */
 const aiHighFreqGuardMap = new Map();
 
+function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
+  const dados = fnResult?.dados || {};
+  const veh = dados.veiculo_cadastrado;
+  const flatStr = dados.flat ? ` no *Flat ${dados.flat}*` : "";
+  if (fnResult?.status === "BLOQUEADO_PELA_REGRA") {
+    if (fnResult.codigo_regra_bloqueio === "PLACA_INVALIDA") {
+      return `Perfeito! Anotei os dados iniciais do veículo, mas a placa informada (${dados.placa_informada || ""}) parece incompleta. Poderia confirmar os 7 caracteres da placa (ex: *ABC1D23*) para eu já liberar na garagem? 🚗`;
+    }
+    if (fnResult.codigo_regra_bloqueio === "LIMITE_UMA_VAGA_POR_FLAT") {
+      const curPlate = dados.veiculo_atual?.plate || "";
+      return `Pelas normas do condomínio Soho, cada flat dispõe de *1 vaga de garagem gratuita*, que já está vinculada à placa *${curPlate}*${flatStr}. Você gostaria de substituir pela nova placa ou manter a atual? 🚗`;
+    }
+    if (fnResult.codigo_regra_bloqueio === "AMBIGUIDADE_RESERVA_ALVO") {
+      const flatsTxt = Array.isArray(dados.flats_ativos)
+        ? dados.flats_ativos.map(f => `*Flat ${f.flat}* (${f.hospede})`).join(", ")
+        : "";
+      return `Já anotei os dados do veículo! Como há mais de um flat ativo no pacote (${flatsTxt}), poderia me confirmar a qual flat este veículo pertence para eu já liberar na garagem? 🚗`;
+    }
+  }
+  if (dados.aguardando_placa && dados.rascunho_veiculo_salvo) {
+    const desc = [dados.rascunho_veiculo_salvo.brand, dados.rascunho_veiculo_salvo.model, dados.rascunho_veiculo_salvo.color]
+      .filter(Boolean)
+      .join(" ");
+    return `Já anotei o seu veículo (*${desc}*)${flatStr}! Poderia me informar também a *placa* completa para eu concluir a liberação na garagem? 🚗`;
+  }
+  if (veh?.plate) {
+    const desc = [veh.brand, veh.model, veh.color].filter(Boolean).join(" ");
+    const gs = dados.garagem_status;
+    const statusTxt = gs?.deferred && gs.reason === "pre_reservation_unpaid"
+      ? "Assim que o pagamento da reserva for confirmado, a liberação da garagem será disparada automaticamente!"
+      : gs?.deferred && gs.reason === "future_reservation"
+        ? "O e-mail de liberação para a garagem será disparado automaticamente na manhã do seu check-in!"
+        : dados.garagem_reenviada
+          ? "Já reenviamos a autorização atualizada para a garagem e portaria 24h!"
+          : "A autorização de estacionamento já foi enviada para a garagem!";
+    const missing = Array.isArray(dados.campos_opcionais_faltantes_veiculo) && dados.campos_opcionais_faltantes_veiculo.length > 0
+      ? ` Se puder, me informe também ${dados.campos_opcionais_faltantes_veiculo.join(" e ")} apenas para deixarmos o cadastro completo na portaria.`
+      : "";
+    return `Prontinho! Já cadastrei o veículo placa *${veh.plate}*${desc ? ` (${desc})` : ""}${flatStr}. ${statusTxt}${missing} 🚗✅`;
+  }
+  if (dados.pre_captura_whatsapp && dados.veiculo_pendente?.plate) {
+    const vp = dados.veiculo_pendente;
+    const desc = [vp.brand, vp.model, vp.color].filter(Boolean).join(" ");
+    return `Perfeito! Já salvei o veículo placa *${vp.plate}*${desc ? ` (${desc})` : ""} no seu WhatsApp — assim que sua reserva for concluída, ele será vinculado automaticamente! 🚗✅`;
+  }
+  return "";
+}
+
+async function tryAutoRegisterVehicleInPausedConversation({
+  db,
+  conv,
+  cleanTarget,
+  incomingInfo,
+  aiConfig,
+  saveDatabase,
+  createNotification,
+  sendZapiMessage,
+  appendMessageFn,
+  aiClientMock = null
+}) {
+  try {
+    const botSettings = getBotActionsSettings(db);
+    if (!botSettings || botSettings.apiActionsEnabled === false || botSettings.allowedActions?.atualizar_dados_hospede === false) {
+      return { handled: false };
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
+    if (!apiKey && typeof aiClientMock?.callGeminiAi !== "function") {
+      return { handled: false };
+    }
+
+    const prevPaused = conv ? conv.aiPaused : undefined;
+    const prevPausedAt = conv ? conv.aiPausedAt : undefined;
+    const prevPausedReason = conv ? conv.aiPausedReason : undefined;
+
+    const history = Array.isArray(conv?.messages) ? conv.messages.slice(-8) : [];
+    const guestContext = buildGuestContext({ db, phone: cleanTarget, history });
+    guestContext.history = history;
+    if (guestContext?.contextoSessao) {
+      const mergedRuntime = {
+        ...(guestContext.contextoSessao.runtime || {}),
+        db,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        selectFairShareFlat,
+        triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification
+      };
+      Object.defineProperty(guestContext.contextoSessao, "runtime", {
+        value: mergedRuntime,
+        enumerable: false,
+        writable: true,
+        configurable: true
+      });
+    }
+
+    const mediaContentBlocks = await resolveInboundMediaForGemini(incomingInfo);
+    const effectiveMsgText = String(
+      incomingInfo?.text ||
+      incomingInfo?.caption ||
+      (incomingInfo?.type && incomingInfo.type !== "text" ? `[${incomingInfo.type}]` : "")
+    ).trim();
+    if (!effectiveMsgText && mediaContentBlocks.length === 0) {
+      return { handled: false };
+    }
+
+    const vehicleOnlyTools = [
+      {
+        functionDeclarations: [
+          {
+            name: atualizarDadosHospedeTool.name,
+            description: atualizarDadosHospedeTool.description,
+            parameters: atualizarDadosHospedeTool.parametersSchema
+          }
+        ]
+      }
+    ];
+
+    const backgroundSystemInstruction = [
+      `# ASSISTENTE SILENCIOSO DE CADASTRO AUTOMÁTICO DE VEÍCULO / GARAGEM (CONVERSA COM OPERADOR HUMANO)`,
+      `Esta conversa do WhatsApp está sob condução de um operador humano (\`aiPaused\`).`,
+      `Sua ÚNICA responsabilidade é identificar se a mensagem atual do cliente (em texto, foto/print da placa/carro/CRLV/locadora ou áudio) está informando, complementando ou trocando dados de VEÍCULO (placa, marca, modelo, cor, 2º veículo ou respondendo a qual flat do pacote o veículo pertence).`,
+      `- Se SIM: acione IMEDIATAMENTE a ferramenta \`atualizar_dados_hospede\` preenchendo os campos extraídos (\`placa_veiculo\`, \`marca_veiculo\`, \`modelo_veiculo\`, \`cor_veiculo\`, \`segundo_veiculo_adicional\`, \`codigo_reserva_alvo\`, \`nome_hospede_alvo\`) e, após o retorno, escreva uma confirmação curta, simpática e direta em 1 parágrafo seguindo \`instrucao_para_ia\` (sem abrir novos assuntos, pois o operador humano conduz o restante da conversa).`,
+      `- Se NÃO for envio/atualização de veículo (ex.: saudação, pagamento, dúvida geral, documento pessoal sem veículo, conversa sobre outro tema): NÃO chame nenhuma ferramenta e responda estritamente \`NO_VEHICLE_ACTION\`.`,
+      buildStateRoutedPrompt(guestContext.contextoSessao)
+    ].join("\n\n");
+
+    const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
+      ? aiClientMock.callGeminiAi
+      : callGeminiAi;
+
+    const geminiRes = await invokeGemini({
+      apiKey,
+      systemInstruction: backgroundSystemInstruction,
+      prompt: effectiveMsgText,
+      quotedText: String(incomingInfo?.quotedText || "").trim(),
+      history,
+      db,
+      tools: vehicleOnlyTools,
+      requesterRole: "guest",
+      requesterPhone: cleanTarget,
+      saveDatabase,
+      sendZapiMessage,
+      createNotification,
+      conversation: conv,
+      guestContext,
+      mediaContentBlocks,
+      role: mediaContentBlocks.length > 0 ? "reasoning" : "lite",
+      telemetryModule: "sofia_paused_vehicle_capture"
+    });
+
+    if (!geminiRes?.ok || geminiRes.functionCall?.name !== "atualizar_dados_hospede") {
+      return { handled: false };
+    }
+
+    let fnResult = geminiRes.functionResult;
+    if (!fnResult) {
+      fnResult = await executeBotAction(db, "atualizar_dados_hospede", {
+        ...(geminiRes.functionCall.args || {}),
+        requesterRole: "guest",
+        requesterPhone: cleanTarget,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext
+      });
+    }
+
+    if (fnResult?.codigo_regra_bloqueio === "NENHUM_CAMPO_INFORMADO") {
+      return { handled: false };
+    }
+
+    // Preserva rigorosamente o estado de pausa da IA na conversa
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    const rawCandidate = String(geminiRes.text || "").trim();
+    let replyText = (rawCandidate && !/^NO_VEHICLE_ACTION$/i.test(rawCandidate))
+      ? stripRedundantGreetingForOngoingConversation(rawCandidate, history, effectiveMsgText, guestContext)
+      : buildFallbackVehicleConfirmationFromToolResult(fnResult);
+
+    if (!replyText) {
+      replyText = buildFallbackVehicleConfirmationFromToolResult(fnResult) ||
+        "Recebemos os dados do seu veículo e já atualizamos o cadastro na sua reserva! 🚗✅";
+    }
+
+    let sentId = "";
+    if (typeof sendZapiMessage === "function") {
+      const zapiSendRes = await sendZapiMessage(db.zapiConfig, {
+        phone: cleanTarget,
+        message: replyText,
+        channelId: "guest_schedule",
+        recipientRole: "guest",
+        db
+      });
+      sentId = String(zapiSendRes?.data?.messageId || zapiSendRes?.data?.zaapId || zapiSendRes?.messageId || "");
+    }
+
+    if (typeof appendMessageFn === "function") {
+      appendMessageFn(db, {
+        phone: cleanTarget,
+        senderName: aiConfig?.agentName || "Sofia",
+        fromMe: true,
+        text: replyText,
+        type: "text",
+        status: "delivered",
+        isAutoVehicleCapture: true,
+        timestamp: new Date().toISOString(),
+        ...(sentId ? { messageId: sentId, zapiMessageId: sentId } : {})
+      });
+    }
+
+    // Reafirma preservação de aiPaused caso appendMessageFn tenha tocado na conversa
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    if (typeof saveDatabase === "function") {
+      await saveDatabase();
+    }
+
+    return {
+      handled: true,
+      autoVehicleCapturedInPausedChat: true,
+      aiPausedPreserved: Boolean(conv?.aiPaused),
+      replyText,
+      functionCall: geminiRes.functionCall,
+      functionResult: fnResult
+    };
+  } catch (err) {
+    console.warn("[WhatsApp AI Paused Vehicle Capture] Aviso:", err?.message || err);
+    return { handled: false };
+  }
+}
+
 export async function processAiInboundMessage({
   db,
   incomingInfo,
@@ -15426,8 +15807,19 @@ export async function processAiInboundMessage({
   appendMessageFn,
   aiClientMock = null
 }) {
-  if (!incomingInfo || incomingInfo.fromMe || incomingInfo.isGroup || !incomingInfo.text || !cleanTarget) {
+  const hasMediaAttachment = Boolean(
+    incomingInfo?.mediaUrl ||
+    incomingInfo?.mediaBase64 ||
+    (Array.isArray(incomingInfo?.mediaAttachments) && incomingInfo.mediaAttachments.length > 0)
+  );
+  if (!incomingInfo || incomingInfo.fromMe || incomingInfo.isGroup || (!incomingInfo.text && !hasMediaAttachment) || !cleanTarget) {
     return { skipped: true, reason: "not_eligible" };
+  }
+  if (!incomingInfo.text && hasMediaAttachment) {
+    incomingInfo = {
+      ...incomingInfo,
+      text: `[${incomingInfo.type && incomingInfo.type !== "text" ? incomingInfo.type : "image"}]`
+    };
   }
 
   // Blindagem Anti-Loop: Nunca processa mensagens oriundas do próprio número oficial do hotel (5522997124021)
@@ -15653,6 +16045,22 @@ export async function processAiInboundMessage({
       conv.aiPausedReason = null;
       conv.isDeveloper = true;
     } else {
+      const pausedVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (pausedVehRes?.handled) {
+        return pausedVehRes;
+      }
+
       let activePreResEval = null;
       try {
         activePreResEval = await evaluateAndNotifyActivePreReservation({
@@ -15679,6 +16087,22 @@ export async function processAiInboundMessage({
 
   // Se o operador humano está conduzindo a conversa no histórico (mesmo que aiPaused não estivesse marcado)
   if (!isDev && !isPendingCorrectionReply && conv && conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db)) {
+    const operatorVehRes = await tryAutoRegisterVehicleInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock
+    });
+    if (operatorVehRes?.handled) {
+      return operatorVehRes;
+    }
+
     let activePreResEval = null;
     try {
       activePreResEval = await evaluateAndNotifyActivePreReservation({
@@ -15825,6 +16249,23 @@ export async function processAiInboundMessage({
 
   // 4. Verifica Modo de Atuação
   if (aiConfig.mode === "copilot" && !isPendingCorrectionReply) {
+    if (!isDev) {
+      const copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (copilotVehRes?.handled) {
+        return copilotVehRes;
+      }
+    }
     let activePreResEval = null;
     if (!isDev && conv) {
       try {
@@ -15842,7 +16283,7 @@ export async function processAiInboundMessage({
         console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa em modo copilot:", err.message);
       }
     }
-    // Modo apenas Copiloto: não responde sozinho
+    // Modo apenas Copiloto: não responde sozinho para demais assuntos
     return {
       skipped: true,
       reason: "mode_copilot_only",
@@ -15871,6 +16312,22 @@ export async function processAiInboundMessage({
     }
 
     if (!isOffHours) {
+      const offHoursVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (offHoursVehRes?.handled) {
+        return offHoursVehRes;
+      }
+
       let activePreResEval = null;
       if (conv) {
         try {
@@ -15912,7 +16369,9 @@ export async function processAiInboundMessage({
     saveDatabase,
     sendZapiMessage,
     createNotification,
-    conv
+    conv,
+    mediaInfo: incomingInfo,
+    aiClientMock
   });
 
   // 6.5. Auto-Aprendizado: Detecção e Registro de Perguntas Não Mapeadas (R2)
@@ -15942,7 +16401,16 @@ export async function processAiInboundMessage({
   );
   const actionTarget = aiResult.functionCall?.name || (aiResult.functionResult?.action || null);
   const demandClassification = classifyUnmetDemand(incomingInfo.text, isActionDisabled ? actionTarget : null);
-  const isOperationalDemand = demandClassification.category !== "outros" && demandClassification.category !== "operacoes_sistema_pausadas";
+  const botActionsForDemand = getBotActionsSettings(db);
+  const isHandledVehicleDemand =
+    demandClassification.category === "garagem_veiculo" &&
+    !isActionDisabled &&
+    botActionsForDemand?.apiActionsEnabled !== false &&
+    botActionsForDemand?.allowedActions?.atualizar_dados_hospede !== false;
+  const isOperationalDemand =
+    !isHandledVehicleDemand &&
+    demandClassification.category !== "outros" &&
+    demandClassification.category !== "operacoes_sistema_pausadas";
   const isMissingSystemDataOrCapability = Boolean(aiResult.missingDataOrCapability || (isQuestion && !isMapped && needsHandoverOrFallback));
 
   if (!unmetDemand && (isActionDisabled || aiResult.shouldHandover || aiResult.requiresHandover || isOperationalDemand || isMissingSystemDataOrCapability)) {

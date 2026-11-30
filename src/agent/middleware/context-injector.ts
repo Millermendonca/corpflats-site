@@ -200,6 +200,7 @@ function buildPackageSummaryForSession(db: any, sourceRes: any, baseUrl: string)
         incluir_cafe: Boolean(it.includeBreakfast),
         hospede_titular: g1Label,
         hospede_2: g2Name || (Number(it.guestCount || 1) >= 2 && (it.guest2InformLater || gArr[1]?.informLater) ? 'A informar' : null),
+        veiculo: it.vehicle || null,
         valor_flat: round2(Number(it.totalAmount) || 0),
       };
     }),
@@ -603,6 +604,12 @@ export function injectSessionContext(
               solicitado_em: sourceRes.emailCorrectionRequest?.notifiedAt || null,
             }
           : null,
+      veiculo: sourceRes.vehicle || null,
+      veiculo_rascunho:
+        sourceRes.pendingVehicleDraft ||
+        runtime?.conversation?.pendingVehicleDraft ||
+        matchedGuest?.pendingVehicleDraft ||
+        null,
       link_pre_checkin: linkPreCheckinResolved,
       link_portal_hospede: linkPortalHospedeIndividual,
       ...(roomMoveGroupSummary

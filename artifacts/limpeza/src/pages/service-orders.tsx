@@ -1455,14 +1455,30 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
               </div>
             </div>
 
-            <div className="flex items-center gap-2.5 w-full sm:w-auto shrink-0">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  const url = `${window.location.origin}/status-flats`;
+                  navigator.clipboard.writeText(url);
+                  toast({
+                    title: "🔗 Link de Status dos Flats copiado!",
+                    description: "Tela somente leitura pronta para enviar ao prestador de serviço.",
+                  });
+                }}
+                className="flex-1 sm:flex-initial h-9 sm:h-10 text-xs sm:text-sm justify-center gap-1.5 font-semibold rounded-xl border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+              >
+                <Eye className="w-4 h-4 shrink-0" />
+                <span>Link Status Flats</span>
+              </Button>
               <Button
                 variant={activeTab === "form" && !editingOrderId ? "secondary" : "default"}
                 onClick={() => {
                   resetFormToCreate();
                   setActiveTab("form");
                 }}
-                className="w-full sm:w-auto h-9 sm:h-10 text-xs sm:text-sm justify-center gap-2 font-semibold shadow-xs rounded-xl"
+                className="flex-1 sm:flex-initial h-9 sm:h-10 text-xs sm:text-sm justify-center gap-2 font-semibold shadow-xs rounded-xl"
               >
                 <Plus className="w-4 h-4 shrink-0" />
                 <span>Nova Ordem de Serviço</span>

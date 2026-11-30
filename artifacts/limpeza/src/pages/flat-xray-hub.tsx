@@ -60,6 +60,8 @@ import {
   Info,
   Filter,
   Eye,
+  Copy,
+  ExternalLink,
 } from "lucide-react";
 
 export interface ServiceCatalogItem {
@@ -474,6 +476,8 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/periodic-tasks/pending"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/reservations/checkouts"] });
       toast({
         title: "Preventiva marcada como concluída!",
         description: "O ciclo de recorrência foi reiniciado para este flat.",
@@ -661,6 +665,43 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
           </div>
 
           <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full lg:w-auto shrink-0">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const url = `${window.location.origin}/status-flats`;
+                navigator.clipboard.writeText(url);
+                toast({
+                  title: "🔗 Link de Status dos Flats copiado!",
+                  description: "Tela somente leitura pronta para enviar ao prestador de serviço.",
+                });
+              }}
+              className="h-9 text-[11px] sm:text-xs font-semibold gap-1.5 rounded-xl px-2.5 sm:px-3 min-w-0 justify-center border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+              title="Copiar link somente leitura do status dos flats para enviar a prestadores"
+            >
+              <Copy className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Link Status Flats</span>
+            </Button>
+
+            <a
+              href="/status-flats"
+              target="_blank"
+              rel="noreferrer"
+              className="hidden sm:inline-flex"
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 text-xs font-semibold gap-1.5 rounded-xl px-2.5"
+                title="Abrir tela somente leitura de status dos flats em nova aba"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                <span>Ver Status</span>
+              </Button>
+            </a>
+
             <Button
               variant="outline"
               size="sm"

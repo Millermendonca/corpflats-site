@@ -582,6 +582,26 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
           </div>
 
           <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+            {isAdmin && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const url = `${window.location.origin}/status-flats`
+                  navigator.clipboard.writeText(url)
+                  toast({
+                    title: "🔗 Link de Status dos Flats copiado!",
+                    description: "Envie este link somente leitura para o prestador consultar quando cada flat está livre.",
+                  })
+                }}
+                className="h-9 px-3 rounded-xl text-xs font-bold gap-1.5 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                title="Copiar link somente leitura do Status dos Flats"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Link Status Flats</span>
+              </Button>
+            )}
             {isAdmin && handymanSettings?.portalToken && (
               <>
                 <Button

@@ -354,11 +354,42 @@ export function FlatCard({
 
   const hasSmoked = optimisticSmoked !== null ? optimisticSmoked : serverHasSmoked
 
+  const buildSurveyAnswersPayload = () => {
+    return pendingSurveys.map((s: any) => {
+      const qs = Array.isArray(s.questions) && s.questions.length > 0
+        ? s.questions
+        : [{ id: `q_${s.id}`, question: s.question || s.title, type: s.type || "yes_no" }]
+
+      const answers = qs.map((q: any) => {
+        const key = `${s.id}_${q.id}`
+        const val = surveyResponsesState[key]
+        const photo = surveyPhotosState[key]
+
+        return {
+          questionId: q.id,
+          questionText: q.question,
+          type: q.type,
+          answer: val !== undefined ? val : (q.type === "yes_no" ? "Sim" : ""),
+          photoBase64: photo?.base64 || null
+        }
+      })
+
+      return {
+        surveyId: s.id,
+        answers
+      }
+    })
+  }
+
   const handleFinishCleaningWithSmoking = async (smoked: boolean) => {
     setIsProcessing(true)
     setOptimisticSmoked(smoked)
     try {
       const activeReqId = request?.id || flat?.cleaningRequest?.id || 0
+      const taskIds = attestedTaskIds.length > 0
+        ? attestedTaskIds
+        : pendingPeriodicTasks.map((t: any) => t.id)
+      const surveyAnswers = buildSurveyAnswersPayload()
       const payload: Record<string, any> = {
         status: "clean",
         flatNumber: flat.flatNumber,
@@ -367,7 +398,8 @@ export function FlatCard({
         markedByAdmin: isAdmin ? true : undefined,
         smokedInRoom: smoked,
         guestSmoked: smoked,
-        executedPeriodicTaskIds: pendingPeriodicTasks.map((t: any) => t.id)
+        executedPeriodicTaskIds: taskIds,
+        surveyAnswers
       }
       if (isAdmin && selectedMaidId) {
         payload.assignedUserId = parseInt(selectedMaidId)
@@ -392,11 +424,15 @@ export function FlatCard({
         return
       }
       setShowSmokingPrompt(false)
+      setAttestedTaskIds([])
+      const tasksDoneMsg = taskIds.length > 0
+        ? ` Baixa registrada em ${taskIds.length} tarefa(s) preventiva(s).`
+        : ""
       toast({
         title: "✓ Limpeza Concluída",
         description: smoked 
-          ? "Limpeza finalizada com registro de fumo no quarto. Hóspede sinalizado como fumante." 
-          : "Limpeza finalizada com sucesso.",
+          ? `Limpeza finalizada com registro de fumo no quarto.${tasksDoneMsg}` 
+          : `Limpeza finalizada com sucesso.${tasksDoneMsg}`,
       })
       refreshData()
     } catch (err: any) {
@@ -548,7 +584,8 @@ export function FlatCard({
         date: date,
         markedByAdmin: isAdmin ? true : undefined,
         smokedInRoom: stayoverSmokedInRoom,
-        guestSmoked: stayoverSmokedInRoom
+        guestSmoked: stayoverSmokedInRoom,
+        executedPeriodicTaskIds: pendingPeriodicTasks.map((t: any) => t.id)
       }
       if (isAdmin && selectedMaidId) {
         payload.assignedUserId = parseInt(selectedMaidId)
@@ -1051,10 +1088,12 @@ export function FlatCard({
   }
 
   const refreshData = () => {
+    queryClient.invalidateQueries({ queryKey: ["/api/reservations/checkouts"] })
     queryClient.invalidateQueries({ queryKey: getListCheckoutsQueryKey({ date }) })
     queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey({ date }) })
     queryClient.invalidateQueries({ queryKey: getListPendingPeriodicTasksQueryKey() })
     queryClient.invalidateQueries({ queryKey: getListPeriodicTasksQueryKey() })
+    queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] })
     try {
       localStorage.setItem("pms_calendar_sync_trigger", String(Date.now()))
       window.dispatchEvent(new Event("pms_calendar_updated"))
@@ -1242,7 +1281,10 @@ export function FlatCard({
       const res = await fetch(`/api/cleaning/assignments/${request.id}/resolve-issue`, { 
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ markedByAdmin: isAdmin ? true : undefined }),
+        body: JSON.stringify({
+          markedByAdmin: isAdmin ? true : undefined,
+          executedPeriodicTaskIds: pendingPeriodicTasks.map((t: any) => t.id)
+        }),
         credentials: "include"
       })
       if (!res.ok) {
@@ -1286,7 +1328,7 @@ export function FlatCard({
     }
 
     if (newStatus === "clean") {
-      if (request?.cleaningStartedAt && !isServiceCleaning && !isInstruction) {
+      if (request?.cleaningStartedAt && !isServiceCleaning && !isInstruction && !isStayover) {
         const started = new Date(request.cleaningStartedAt).getTime()
         const mins = (Date.now() - started) / 60000
         if (mins < 10 && !isAdmin) {
@@ -1295,12 +1337,22 @@ export function FlatCard({
         }
       }
 
+      if (isStayover) {
+        setStayoverModalOpen(true)
+        return
+      }
+
       if (isAdmin && (isInstruction || isServiceCleaning)) {
         setAdminCleanModalOpen(true)
         return
       }
 
-      if (!isServiceCleaning) {
+      if (!isInstruction && !isServiceCleaning && (pendingPeriodicTasks.length > 0 || pendingSurveys.length > 0)) {
+        setFinishModalOpen(true)
+        return
+      }
+
+      if (!isServiceCleaning && !isInstruction) {
         // Exibe a pergunta em destaque tomando toda a área do card
         setShowSmokingPrompt(true)
         return
@@ -1359,36 +1411,18 @@ export function FlatCard({
     }
   }
 
-  // Complete cleaning
+  // Complete cleaning (após atestar preventivas/vistorias no modal, avança para confirmação de fumo no card)
   const submitCompletion = async () => {
+    setFinishModalOpen(false)
+    if (!isServiceCleaning && !isInstruction) {
+      setShowSmokingPrompt(true)
+      return
+    }
     if (!request?.id) return
     setIsProcessing(true)
     try {
       const taskIds = attestedTaskIds.length > 0 ? attestedTaskIds : pendingPeriodicTasks.map((t: any) => t.id)
-      const surveyAnswers = pendingSurveys.map((s: any) => {
-        const qs = Array.isArray(s.questions) && s.questions.length > 0
-          ? s.questions
-          : [{ id: `q_${s.id}`, question: s.question || s.title, type: s.type || "yes_no" }]
-
-        const answers = qs.map((q: any) => {
-          const key = `${s.id}_${q.id}`
-          const val = surveyResponsesState[key]
-          const photo = surveyPhotosState[key]
-
-          return {
-            questionId: q.id,
-            questionText: q.question,
-            type: q.type,
-            answer: val !== undefined ? val : (q.type === "yes_no" ? "Sim" : ""),
-            photoBase64: photo?.base64 || null
-          }
-        })
-
-        return {
-          surveyId: s.id,
-          answers
-        }
-      })
+      const surveyAnswers = buildSurveyAnswersPayload()
 
       const res = await fetch(`/api/cleaning/assignments/${request.id}/status`, {
         method: "PATCH",
@@ -1415,7 +1449,6 @@ export function FlatCard({
         })
         return
       }
-      setFinishModalOpen(false)
       setAttestedTaskIds([])
       refreshData()
     } finally {
@@ -3066,9 +3099,10 @@ export function FlatCard({
                       <div className="flex items-start gap-3">
                         <Checkbox 
                           checked={isChecked}
+                          onClick={(e) => e.stopPropagation()}
                           onCheckedChange={(c) => {
                             setAttestedTaskIds(prev => 
-                              c ? [...prev, t.id] : prev.filter(x => x !== t.id)
+                              c ? (prev.includes(t.id) ? prev : [...prev, t.id]) : prev.filter(x => x !== t.id)
                             )
                           }}
                           className="mt-0.5 rounded-md"
@@ -3907,6 +3941,18 @@ export function FlatCard({
                 </Button>
               </div>
             </div>
+
+            {pendingPeriodicTasks.length > 0 && (
+              <div className="p-3.5 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 space-y-1 text-xs">
+                <span className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1">
+                  <ClipboardCheck className="w-3.5 h-3.5 text-amber-600" />
+                  {pendingPeriodicTasks.length} tarefa(s) preventiva(s) neste atendimento
+                </span>
+                <p className="text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                  {pendingPeriodicTasks.map((t: any) => t.name).join(", ")} — receberão baixa automática ao confirmar esta limpeza.
+                </p>
+              </div>
+            )}
 
             {/* Se Admin: seleção de camareira responsável */}
             {isAdmin && (

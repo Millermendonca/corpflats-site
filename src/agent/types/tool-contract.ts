@@ -68,7 +68,25 @@ export interface ReservaAtivaSessao {
     solicitado_em?: string | null;
   } | null;
   alertas_telefone_hospede_invalido?: AlertaTelefoneHospedeInvalidoSessao[];
+  veiculo?: {
+    plate?: string;
+    brand?: string;
+    model?: string;
+    color?: string;
+    updatedAt?: string;
+    garageNotifiedAt?: string;
+  } | null;
+  veiculo_rascunho?: {
+    plate?: string;
+    brand?: string;
+    model?: string;
+    color?: string;
+    updatedAt?: string;
+  } | null;
   oferta_domingo_sem_pressa?: OfertaDomingoSemPressaSessao;
+  indice_hospede?: number;
+  papel_remetente?: string;
+  status_pre_checkin_fnrh?: string;
 }
 
 export interface ContextoSessaoInjetado {
@@ -81,6 +99,8 @@ export interface ContextoSessaoInjetado {
   reserva_ativa?: ReservaAtivaSessao;
   reserva_atual?: ReservaAtivaSessao;
   alertas_telefone_hospede_invalido?: AlertaTelefoneHospedeInvalidoSessao[];
+  veiculo_pendente?: Record<string, any> | null;
+  veiculo_rascunho?: Record<string, any> | null;
   /**
    * Referência opcional de runtime ao banco e serviços para execução real no backend
    */
@@ -90,6 +110,7 @@ export interface ContextoSessaoInjetado {
     sendZapiMessage?: (phone: string, text: string, options?: any) => Promise<any>;
     createNotification?: (notif: any) => void | Promise<void>;
     triggerImmediateWhatsApp?: (...args: any[]) => Promise<any>;
+    triggerGarageEmailNotification?: (...args: any[]) => any;
     checkZapiPhoneExists?: (phone: string, config?: any) => Promise<any>;
     appendMessageToConversation?: (db: any, msg: any) => any;
     dispatchCatchUpGuestRulerMessages?: (...args: any[]) => Promise<any>;

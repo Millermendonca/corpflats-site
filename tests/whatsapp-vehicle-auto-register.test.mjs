@@ -1,0 +1,558 @@
+import assert from "node:assert/strict";
+import {
+  processAiInboundMessage,
+  resolveInboundMediaForGemini
+} from "../artifacts/api-server/whatsapp-ai-service.mjs";
+import {
+  injectSessionContext,
+  atualizarDadosHospedeTool,
+  normalizeAndValidateVehiclePlate,
+  addDaysIso
+} from "../artifacts/api-server/agent-architecture.mjs";
+import {
+  renderGarageAuthorizationEmail,
+  isReservationForFuture
+} from "../artifacts/api-server/mail-service.mjs";
+import { extractIncomingMessageInfo } from "../artifacts/api-server/zapi-service.mjs";
+
+const todayIso = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+const tomorrowIso = addDaysIso(todayIso, 1);
+const futureCheckinIso = addDaysIso(todayIso, 5);
+const futureCheckoutIso = addDaysIso(todayIso, 7);
+
+function createMockGarageTrigger(sentEmails) {
+  return function mockTriggerGarageEmailNotification(db, saveDatabase, reservation, vehicleInput = null, options = {}) {
+    if (!reservation) return null;
+    const vehicle = vehicleInput || reservation.vehicle;
+    if (!vehicle || !vehicle.plate) return null;
+    const cleanPlate = String(vehicle.plate).toUpperCase().trim();
+    if (!cleanPlate) return null;
+
+    if (isReservationForFuture(reservation) && !options.forceImmediate) {
+      if (typeof saveDatabase === "function") saveDatabase();
+      return {
+        success: true,
+        deferred: true,
+        reason: "future_reservation",
+        plate: cleanPlate,
+        checkinDate: reservation.checkinDate
+      };
+    }
+
+    const sig = ["plate", "brand", "model", "color"]
+      .map(k => String(vehicle[k] || "").trim().toUpperCase())
+      .join("|");
+    const lastSig = reservation.vehicle?.lastNotifiedSignature || "";
+    const force = Boolean(options.force || options.retriggerIfAlreadySent);
+    if (!force && reservation.vehicle?.garageNotifiedAt && lastSig === sig) {
+      return null;
+    }
+
+    const garageEmail = db.settings?.garageEmail || "promenadesoho@pfbestacionamentos.com.br";
+    const { subject, bodyHtml } = renderGarageAuthorizationEmail({
+      reservation,
+      flat: { number: reservation.flatNumber },
+      vehicle,
+      settings: db.settings
+    });
+
+    sentEmails.push({
+      recipient: garageEmail,
+      subject,
+      bodyHtml,
+      plate: cleanPlate,
+      trigger: options.trigger || "garage_authorization",
+      retriggerReception: Boolean(options.retriggerReceptionIfAlreadyNotified)
+    });
+
+    if (!db.garageAuthorizations) db.garageAuthorizations = [];
+    const authRecord = {
+      id: Date.now() + sentEmails.length,
+      plate: cleanPlate,
+      brand: vehicle.brand || "",
+      model: vehicle.model || "",
+      color: vehicle.color || "",
+      guestName: reservation.guestName,
+      flatNumber: String(reservation.flatNumber),
+      checkinDate: reservation.checkinDate,
+      checkoutDate: reservation.checkoutDate,
+      recipientEmail: garageEmail,
+      status: "autorizado",
+      reservationCode: reservation.code
+    };
+    db.garageAuthorizations.unshift(authRecord);
+    reservation.vehicle.garageNotifiedAt = new Date().toISOString();
+    reservation.vehicle.lastNotifiedPlate = cleanPlate;
+    reservation.vehicle.lastNotifiedSignature = sig;
+    if (typeof saveDatabase === "function") saveDatabase();
+    return { success: true, authRecord };
+  };
+}
+
+function createBaseDb() {
+  return {
+    settings: {
+      baseUrl: "https://corpflats.com.br",
+      garageEmail: "promenadesoho@pfbestacionamentos.com.br"
+    },
+    zapiConfig: {
+      aiAgent: {
+        enabled: true,
+        testMode: false,
+        mode: "autonomous",
+        agentName: "Sofia",
+        responseDelaySeconds: 0
+      },
+      channels: {
+        ai_agent: { enabled: true, testMode: false },
+        guest_schedule: { enabled: true, testMode: false }
+      }
+    },
+    botActionsSettings: {
+      apiActionsEnabled: true,
+      allowedActions: { atualizar_dados_hospede: true }
+    },
+    flats: [
+      { id: 1, number: "113", isActive: true },
+      { id: 2, number: "205", isActive: true }
+    ],
+    guests: [],
+    guestAccounts: [],
+    reservations: [],
+    garageAuthorizations: [],
+    whatsappConversations: [],
+    unmetDemands: []
+  };
+}
+
+async function runTests() {
+  console.log("=== Teste Pontual: Cadastro Automático de Veículo no WhatsApp + Gatilho Garagem ===");
+
+  // 1. Validação determinística de placas
+  assert.equal(normalizeAndValidateVehiclePlate("rja-4b12").valid, true);
+  assert.equal(normalizeAndValidateVehiclePlate("rja-4b12").normalized, "RJA4B12");
+  assert.equal(normalizeAndValidateVehiclePlate("ABC 1234").valid, true);
+  assert.equal(normalizeAndValidateVehiclePlate("123").valid, false);
+  assert.equal(normalizeAndValidateVehiclePlate("RES-113").valid, false);
+  console.log("[PASS] 1. Validação determinística de formato de placa (Mercosul / padrão / bloqueio de placa inválida)");
+
+  // 2. Sofia ativa + estadia hoje (envio imediato para garagem + zero unmetDemand + sync preCheckinDrafts)
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    globalThis.triggerGarageEmailNotification = createMockGarageTrigger(sentEmails);
+
+    db.reservations.push({
+      id: 101,
+      code: "RES-113-0101",
+      flatId: 1,
+      flatNumber: "113",
+      guestName: "Carlos Mendes",
+      guestPhone: "5521999112233",
+      checkinDate: todayIso,
+      checkoutDate: tomorrowIso,
+      status: "confirmada",
+      paymentStatus: "pago_total",
+      totalAmount: 307,
+      paidAmount: 307,
+      guests: [{ name: "Carlos Mendes", phone: "5521999112233" }],
+      preCheckinDrafts: { "1": {} }
+    });
+
+    const res = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Carlos Mendes",
+        text: "Oi! Meu carro é um Toyota Corolla Prata, placa RJA-4B12",
+        type: "text"
+      },
+      cleanTarget: "5521999112233",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_1" };
+      },
+      appendMessageFn: (targetDb, msg) => {
+        let c = targetDb.whatsappConversations.find(x => x.phone === msg.phone);
+        if (!c) {
+          c = { id: "c1", phone: msg.phone, messages: [] };
+          targetDb.whatsappConversations.push(c);
+        }
+        c.messages.push(msg);
+        return c;
+      },
+      aiClientMock: {
+        callGeminiAi: async () => ({
+          ok: true,
+          model: "gemini-3.8-flash",
+          functionCall: {
+            name: "atualizar_dados_hospede",
+            args: {
+              placa_veiculo: "RJA-4B12",
+              marca_veiculo: "Toyota",
+              modelo_veiculo: "Corolla",
+              cor_veiculo: "Prata"
+            }
+          },
+          text: "Prontinho, Carlos! Já cadastrei o seu veículo (*Toyota Corolla Prata — Placa RJA4B12*) no *Flat 113* e enviei a liberação para a garagem! 🚗✅"
+        })
+      }
+    });
+
+    assert.equal(res.handled, true);
+    assert.equal(db.unmetDemands.length, 0, "Não deve gerar unmetDemand para garagem_veiculo");
+    assert.equal(db.reservations[0].vehicle?.plate, "RJA4B12");
+    assert.equal(db.reservations[0].vehicle?.model, "Corolla");
+    assert.equal(db.reservations[0].guests[0].vehicle?.plate, "RJA4B12");
+    assert.equal(db.reservations[0].preCheckinDrafts["1"].vehiclePlate, "RJA4B12");
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentEmails[0].recipient, "promenadesoho@pfbestacionamentos.com.br");
+    assert.equal(sentEmails[0].plate, "RJA4B12");
+    assert.equal(db.garageAuthorizations.length, 1);
+    assert.equal(sentWhatsApp.length, 1);
+    console.log("[PASS] 2. Sofia ativa em check-in hoje: cadastra na reserva/rascunho, dispara e-mail para garagem e não gera unmetDemand");
+  }
+
+  // 3. Só placa -> dispara na hora e pede complemento -> complemento atualiza e reenvia; + 2º carro bloqueia; + troca de placa substitui
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    const resObj = {
+      id: 102,
+      code: "RES-113-0102",
+      flatId: 1,
+      flatNumber: "113",
+      guestName: "Ana Paula",
+      guestPhone: "5521988776655",
+      checkinDate: todayIso,
+      checkoutDate: tomorrowIso,
+      status: "confirmada",
+      paymentStatus: "pago_total",
+      guests: [{ name: "Ana Paula", phone: "5521988776655" }]
+    };
+    db.reservations.push(resObj);
+    const conv = { id: "c2", phone: "5521988776655", messages: [] };
+
+    // 3a: Apenas placa (sem modelo/cor) -> já dispara para garagem e aponta campos opcionais faltantes
+    let ctx = injectSessionContext({
+      db,
+      phone: "5521988776655",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let r1 = await atualizarDadosHospedeTool.execute({ placa_veiculo: "TZN5A80" }, ctx);
+    assert.equal(r1.status, "SUCESSO_EXECUTADO");
+    assert.equal(sentEmails.length, 1);
+    assert.deepEqual(r1.dados.campos_opcionais_faltantes_veiculo, ["modelo", "cor"]);
+
+    // 3b: Complemento no turno seguinte apenas com marca/modelo/cor (sem repetir placa) -> complementa TZN5A80 e reenvia à garagem
+    ctx = injectSessionContext({
+      db,
+      phone: "5521988776655",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let r2 = await atualizarDadosHospedeTool.execute(
+      { marca_veiculo: "Jeep", modelo_veiculo: "Compass", cor_veiculo: "Branco" },
+      ctx
+    );
+    assert.equal(r2.status, "SUCESSO_EXECUTADO");
+    assert.equal(resObj.vehicle.plate, "TZN5A80");
+    assert.equal(resObj.vehicle.model, "Compass");
+    assert.equal(resObj.vehicle.color, "Branco");
+    assert.equal(sentEmails.length, 2, "Deve reenviar atualização à garagem quando modelo/cor são adicionados");
+
+    // 3c: Pedido explícito de 2º veículo simultâneo -> bloqueia com LIMITE_UMA_VAGA_POR_FLAT
+    ctx = injectSessionContext({
+      db,
+      phone: "5521988776655",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let r3 = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "KXY9C11", modelo_veiculo: "Onix", segundo_veiculo_adicional: true },
+      ctx
+    );
+    assert.equal(r3.status, "BLOQUEADO_PELA_REGRA");
+    assert.equal(r3.codigo_regra_bloqueio, "LIMITE_UMA_VAGA_POR_FLAT");
+    assert.equal(resObj.vehicle.plate, "TZN5A80", "Não deve sobrescrever quando bloqueado por 2º carro");
+
+    // 3d: Substituição de veículo (troca de carro) -> substitui direto e reenvia
+    let r4 = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "KXY9C11", marca_veiculo: "Chevrolet", modelo_veiculo: "Onix", cor_veiculo: "Preto" },
+      ctx
+    );
+    assert.equal(r4.status, "SUCESSO_EXECUTADO");
+    assert.equal(r4.dados.placa_substituida, "TZN5A80");
+    assert.equal(resObj.vehicle.plate, "KXY9C11");
+    assert.equal(sentEmails.length, 3);
+    console.log("[PASS] 3. Placa isolada + complemento multi-turn + bloqueio de 2º carro + substituição de placa");
+  }
+
+  // 4. Rascunho sem placa -> placa no turno seguinte + Reserva futura (retenção até manhã do check-in)
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    const futRes = {
+      id: 103,
+      code: "RES-205-0103",
+      flatId: 2,
+      flatNumber: "205",
+      guestName: "Marcos Silva",
+      guestPhone: "5522999001122",
+      checkinDate: futureCheckinIso,
+      checkoutDate: futureCheckoutIso,
+      status: "confirmada",
+      paymentStatus: "pago_total"
+    };
+    db.reservations.push(futRes);
+    const conv = { id: "c3", phone: "5522999001122", messages: [] };
+
+    // Envia apenas modelo e cor sem placa
+    let ctx = injectSessionContext({
+      db,
+      phone: "5522999001122",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let rDraft = await atualizarDadosHospedeTool.execute({ modelo_veiculo: "Nivus", cor_veiculo: "Cinza" }, ctx);
+    assert.equal(rDraft.status, "SUCESSO_EXECUTADO");
+    assert.equal(rDraft.dados.aguardando_placa, true);
+    assert.equal(sentEmails.length, 0);
+
+    // Envia apenas a placa na mensagem seguinte -> mescla com Nivus Cinza e retém e-mail para o dia do check-in
+    ctx = injectSessionContext({
+      db,
+      phone: "5522999001122",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let rFinal = await atualizarDadosHospedeTool.execute({ placa_veiculo: "BRA2E19" }, ctx);
+    assert.equal(rFinal.status, "SUCESSO_EXECUTADO");
+    assert.equal(futRes.vehicle.plate, "BRA2E19");
+    assert.equal(futRes.vehicle.model, "Nivus");
+    assert.equal(futRes.vehicle.color, "Cinza");
+    assert.equal(rFinal.dados.garagem_status?.deferred, true);
+    assert.equal(rFinal.dados.garagem_status?.reason, "future_reservation");
+    assert.equal(sentEmails.length, 0, "Reserva futura retém o e-mail para as 07h do dia do check-in");
+    console.log("[PASS] 4. Rascunho parcial (modelo/cor sem placa) + mesclagem automática + retenção em reserva futura");
+  }
+
+  // 5. Solicitante com Pacote Multi-Flat (desambiguação antes de gravar + gravação no flat escolhido)
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    db.reservations.push(
+      {
+        id: 201,
+        code: "RES-113-0201",
+        packageCode: "PKG-CORP01",
+        isPackagePrimary: true,
+        flatId: 1,
+        flatNumber: "113",
+        guestName: "João Oliveira",
+        guestPhone: "5521977771111",
+        requesterPhone: "5511966660000",
+        requesterInfo: { name: "RH Empresa", whatsapp: "5511966660000" },
+        checkinDate: todayIso,
+        checkoutDate: tomorrowIso,
+        status: "confirmada",
+        paymentStatus: "pago_total"
+      },
+      {
+        id: 202,
+        code: "RES-205-0202",
+        packageCode: "PKG-CORP01",
+        flatId: 2,
+        flatNumber: "205",
+        guestName: "Maria Fernanda",
+        guestPhone: "5521977772222",
+        requesterPhone: "5511966660000",
+        requesterInfo: { name: "RH Empresa", whatsapp: "5511966660000" },
+        checkinDate: todayIso,
+        checkoutDate: tomorrowIso,
+        status: "confirmada",
+        paymentStatus: "pago_total"
+      }
+    );
+    const conv = { id: "c_pkg", phone: "5511966660000", messages: [] };
+
+    // Turno 1: Solicitante manda veículo sem dizer qual flat -> AMBIGUIDADE_RESERVA_ALVO + guarda rascunho
+    let ctx = injectSessionContext({
+      db,
+      phone: "5511966660000",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let rAmbig = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "QWE4R56", modelo_veiculo: "HB20", cor_veiculo: "Prata" },
+      ctx
+    );
+    assert.equal(rAmbig.status, "BLOQUEADO_PELA_REGRA");
+    assert.equal(rAmbig.codigo_regra_bloqueio, "AMBIGUIDADE_RESERVA_ALVO");
+    assert.equal(sentEmails.length, 0);
+
+    // Turno 2: Solicitante responde apenas o flat alvo ("205") -> resgata rascunho QWE4R56 e grava no Flat 205!
+    ctx = injectSessionContext({
+      db,
+      phone: "5511966660000",
+      runtime: { db, conversation: conv, triggerGarageEmailNotification: mockTrigger }
+    });
+    let rTarget = await atualizarDadosHospedeTool.execute({ codigo_reserva_alvo: "205" }, ctx);
+    assert.equal(rTarget.status, "SUCESSO_EXECUTADO");
+    assert.equal(db.reservations[0].vehicle, undefined);
+    assert.equal(db.reservations[1].vehicle?.plate, "QWE4R56");
+    assert.equal(sentEmails.length, 1);
+    assert.match(sentEmails[0].subject, /Flat 205/);
+    console.log("[PASS] 5. Pacote Multi-Flat: desambigua antes de gravar e vincula ao flat correto no turno seguinte");
+  }
+
+  // 6. Conversa com IA Pausada / Operador Humano (aiPaused: true) + Mídia Multimodal (Foto/Print e Áudio)
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    db.reservations.push({
+      id: 301,
+      code: "RES-113-0301",
+      flatId: 1,
+      flatNumber: "113",
+      guestName: "Roberto Alves",
+      guestPhone: "5521955554444",
+      checkinDate: todayIso,
+      checkoutDate: tomorrowIso,
+      status: "confirmada",
+      paymentStatus: "pago_total"
+    });
+
+    const conv = {
+      id: "conv_paused_1",
+      phone: "5521955554444",
+      name: "Roberto Alves",
+      aiPaused: true,
+      aiPausedAt: new Date().toISOString(),
+      aiPausedReason: "operator_manual_reply",
+      messages: [
+        { fromMe: true, senderName: "Você (CorpFlats)", text: "Boa tarde Roberto! Vai vir de carro? Me manda foto ou placa." }
+      ]
+    };
+    db.whatsappConversations.push(conv);
+
+    // Verifica extração do webhook Z-API com imagem base64 e conversão multimodal para Gemini Interactions API
+    const fakePngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const parsedZapi = extractIncomingMessageInfo({
+      phone: "5521955554444",
+      fromMe: false,
+      senderName: "Roberto Alves",
+      image: {
+        base64: `data:image/png;base64,${fakePngBase64}`,
+        mimeType: "image/png"
+      }
+    });
+    assert.equal(parsedZapi.type, "image");
+    assert.equal(parsedZapi.text, "[image]");
+
+    const mediaBlocks = await resolveInboundMediaForGemini(parsedZapi);
+    assert.equal(mediaBlocks.length, 1);
+    assert.equal(mediaBlocks[0].type, "image");
+    assert.equal(mediaBlocks[0].mime_type, "image/png");
+    assert.equal(mediaBlocks[0].data, fakePngBase64);
+
+    let capturedMediaInMock = null;
+    const pausedRes = await processAiInboundMessage({
+      db,
+      incomingInfo: parsedZapi,
+      cleanTarget: "5521955554444",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_paused_veh" };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        conv.messages.push(msg);
+        return conv;
+      },
+      aiClientMock: {
+        callGeminiAi: async (callArgs) => {
+          capturedMediaInMock = callArgs.mediaContentBlocks;
+          return {
+            ok: true,
+            model: "gemini-3.8-flash",
+            functionCall: {
+              name: "atualizar_dados_hospede",
+              args: {
+                placa_veiculo: "LSN8J44",
+                marca_veiculo: "Hyundai",
+                modelo_veiculo: "Creta",
+                cor_veiculo: "Branco"
+              }
+            },
+            text: ""
+          };
+        }
+      }
+    });
+
+    assert.equal(pausedRes.handled, true);
+    assert.equal(pausedRes.autoVehicleCapturedInPausedChat, true);
+    assert.equal(pausedRes.aiPausedPreserved, true);
+    assert.equal(conv.aiPaused, true, "A conversa DEVE permanecer com aiPaused = true após confirmar o veículo");
+    assert.equal(capturedMediaInMock?.length, 1);
+    assert.equal(db.reservations[0].vehicle?.plate, "LSN8J44");
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentWhatsApp.length, 1);
+    assert.match(sentWhatsApp[0].message, /LSN8J44/);
+
+    // 6b: Mensagem comum na mesma conversa pausada (ex.: "valeu, daqui a pouco chego") NÃO atravessa o operador
+    const nonVehRes = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Roberto Alves",
+        text: "Perfeito, obrigado! Daqui a pouco estou chegando",
+        type: "text"
+      },
+      cleanTarget: "5521955554444",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        conv.messages.push(msg);
+        return conv;
+      },
+      aiClientMock: {
+        callGeminiAi: async () => ({
+          ok: true,
+          model: "gemini-3.5-flash-lite",
+          text: "NO_VEHICLE_ACTION"
+        })
+      }
+    });
+    assert.equal(nonVehRes.skipped, true);
+    assert.equal(nonVehRes.reason, "conversation_ai_paused");
+    assert.equal(sentWhatsApp.length, 1, "Não deve enviar mensagem quando não houver dados de veículo em conversa pausada");
+    console.log("[PASS] 6. Conversa com IA pausada + foto/mídia multimodal: cadastra, dispara garagem, confirma no WhatsApp e preserva aiPaused=true");
+  }
+
+  console.log("\n✅ TODOS OS CENÁRIOS DO TESTE PONTUAL PASSARAM COM SUCESSO!");
+}
+
+runTests().catch(err => {
+  console.error("❌ Falha no teste pontual:", err);
+  process.exit(1);
+});

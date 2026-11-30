@@ -158,6 +158,8 @@ import {
   isFlatStillBeingCleanedOnCheckinDay,
   isFlatMinibarInspectedTodayOnCheckinDay,
   evaluateFlatCheckinReadiness,
+  getSameDayFlatReleaseState,
+  hasAnyRoomReadyBeenSentOrScheduled,
   evaluateSelfCheckinEligibility,
   checkZapiPhoneExists,
   extractPixPayloadAmount,
@@ -7598,8 +7600,8 @@ export function reconcileUniversalIntegrity(incomingState = null) {
     }
   });
 
-  // Regularização automática de preventivas das camareiras anteriores a hoje
-  if (regularizeHousekeepingPreventiveTasks()) {
+  // Reconciliação determinística de execuções de preventivas a partir das limpezas reais concluídas
+  if (reconcilePeriodicExecutionsFromCleanings()) {
     changed = true;
   }
 
@@ -7616,17 +7618,68 @@ function ensureRestoredSeptReservations() {
 
 // ── Helpers de Tarefas Preventivas & Periodicidade (Dias de Locação vs Dias Corridos) ──
 
-export function getFlatOccupiedDays(flatId, flatNumber, sinceDateStr, upToDateStr, candidateReservations = null) {
-  const reservations = Array.isArray(candidateReservations) ? candidateReservations : (db.reservations || []).filter(r => 
-    (Number(r.flatId) === Number(flatId) || String(r.flatNumber) === String(flatNumber)) &&
-    r.status !== 'cancelada' && r.status !== 'cancelado' && r.status !== 'cancelled'
+export function resolveCanonicalFlat(flatId, flatNumber) {
+  const numId = flatId !== undefined && flatId !== null ? Number(flatId) : 0;
+  const cleanNum = flatNumber !== undefined && flatNumber !== null ? String(flatNumber).trim() : "";
+  const cleanDigits = cleanNum.replace(/\D/g, "");
+  const flats = Array.isArray(db.flats) ? db.flats : [];
+
+  if (numId > 0) {
+    const byId = flats.find(f => f && Number(f.id) === numId);
+    if (byId && (!cleanDigits || String(byId.number || "").replace(/\D/g, "") === cleanDigits)) {
+      return byId;
+    }
+  }
+  if (cleanNum) {
+    const byNumber = flats.find(f =>
+      f && (String(f.number || "").trim() === cleanNum || (cleanDigits && String(f.number || "").replace(/\D/g, "") === cleanDigits))
+    );
+    if (byNumber) return byNumber;
+  }
+  if (numId > 0) {
+    const byIdFallback = flats.find(f => f && Number(f.id) === numId);
+    if (byIdFallback) return byIdFallback;
+    const byNumFromId = flats.find(f => f && String(f.number || "").trim() === String(numId));
+    if (byNumFromId) return byNumFromId;
+  }
+  return null;
+}
+
+function isOccupiedReservationStatusValid(r) {
+  if (!r) return false;
+  const st = String(r.status || "").toLowerCase().trim();
+  return (
+    st !== "cancelada" &&
+    st !== "cancelado" &&
+    st !== "cancelled" &&
+    st !== "expirada" &&
+    st !== "pre_reserva" &&
+    st !== "pendente" &&
+    st !== "no_show"
   );
+}
+
+export function getFlatOccupiedDays(flatId, flatNumber, sinceDateStr, upToDateStr, candidateReservations = null) {
+  const canonical = resolveCanonicalFlat(flatId, flatNumber);
+  const resolvedId = canonical ? Number(canonical.id) : Number(flatId);
+  const resolvedNum = canonical ? String(canonical.number) : String(flatNumber || "");
+
+  const reservations = Array.isArray(candidateReservations)
+    ? candidateReservations.filter(isOccupiedReservationStatusValid)
+    : (db.reservations || []).filter(r =>
+        isOccupiedReservationStatusValid(r) &&
+        ((resolvedId && Number(r.flatId) === resolvedId) || (resolvedNum && String(r.flatNumber) === resolvedNum))
+      );
 
   const occupiedDates = new Set();
   for (const r of reservations) {
     if (!r.checkinDate || !r.checkoutDate) continue;
-    let cur = new Date(r.checkinDate + 'T12:00:00Z');
-    const end = new Date(r.checkoutDate + 'T12:00:00Z');
+    const effectiveEndStr = (r.earlyCheckout && r.earlyCheckoutDate && r.earlyCheckoutDate < r.checkoutDate)
+      ? r.earlyCheckoutDate
+      : r.checkoutDate;
+    if (effectiveEndStr <= r.checkinDate) continue;
+    let cur = new Date(r.checkinDate + "T12:00:00Z");
+    const end = new Date(effectiveEndStr + "T12:00:00Z");
     while (cur < end) {
       const dStr = cur.toISOString().substring(0, 10);
       if (dStr >= sinceDateStr && dStr < upToDateStr) {
@@ -7639,8 +7692,9 @@ export function getFlatOccupiedDays(flatId, flatNumber, sinceDateStr, upToDateSt
 }
 
 export function computePeriodicTaskStatus(task, flat, referenceDateStr, context = null) {
-  const flatId = Number(flat.id || flat.flatId);
-  const flatNumber = String(flat.number || flat.flatNumber);
+  const canonical = resolveCanonicalFlat(flat?.id ?? flat?.flatId, flat?.number ?? flat?.flatNumber);
+  const flatId = canonical ? Number(canonical.id) : Number(flat?.id || flat?.flatId);
+  const flatNumber = canonical ? String(canonical.number) : String(flat?.number || flat?.flatNumber || "");
   const periodDays = Number(task.periodDays) || 1;
   const periodType = task.periodType || "calendar_days";
 
@@ -7648,18 +7702,21 @@ export function computePeriodicTaskStatus(task, flat, referenceDateStr, context 
   if (context?.latestExecutionMap) {
     lastExec = context.latestExecutionMap.get(`${task.id}_${flatId}`) || null;
   } else {
-    const executions = (db.periodicExecutions || []).filter(e => 
-      Number(e.periodicTaskId) === Number(task.id) && Number(e.flatId) === flatId
+    const executions = (db.periodicExecutions || []).filter(e =>
+      e && Number(e.periodicTaskId) === Number(task.id) && Number(e.flatId) === flatId
     );
     executions.sort((a, b) => new Date(b.executedAt).getTime() - new Date(a.executedAt).getTime());
     lastExec = executions[0] || null;
   }
 
+  const firstDueStr = task.firstDueDate ? String(task.firstDueDate).substring(0, 10) : null;
+  const createdDateStr = task.createdAt ? getExecutionDateStr(task.createdAt) : referenceDateStr;
+
   let sinceDateStr;
   if (lastExec) {
     sinceDateStr = getExecutionDateStr(lastExec.executedAt);
   } else {
-    sinceDateStr = task.firstDueDate || (task.createdAt ? getExecutionDateStr(task.createdAt) : referenceDateStr);
+    sinceDateStr = firstDueStr || createdDateStr;
   }
 
   let nextDueAt = null;
@@ -7672,27 +7729,40 @@ export function computePeriodicTaskStatus(task, flat, referenceDateStr, context 
     : null;
 
   if (periodType === "occupied_days") {
-    currentOccupiedDays = getFlatOccupiedDays(flatId, flatNumber, sinceDateStr, referenceDateStr, flatResList);
-    if (currentOccupiedDays >= periodDays) {
-      isDue = true;
-      daysOverdue = currentOccupiedDays - periodDays;
-      nextDueAt = referenceDateStr;
-    } else {
+    if (!lastExec && firstDueStr && referenceDateStr < firstDueStr) {
+      currentOccupiedDays = 0;
       isDue = false;
-      const remainingOccupied = periodDays - currentOccupiedDays;
-      daysOverdue = -remainingOccupied;
+      daysOverdue = -periodDays;
+    } else {
+      currentOccupiedDays = getFlatOccupiedDays(flatId, flatNumber, sinceDateStr, referenceDateStr, flatResList);
+      if (currentOccupiedDays >= periodDays) {
+        isDue = true;
+        daysOverdue = currentOccupiedDays - periodDays;
+        nextDueAt = referenceDateStr;
+      } else {
+        isDue = false;
+        const remainingOccupied = periodDays - currentOccupiedDays;
+        daysOverdue = -remainingOccupied;
+      }
+    }
 
-      let needed = remainingOccupied;
-      const futureReservations = (flatResList || (db.reservations || []).filter(r => 
-          (Number(r.flatId) === flatId || (flatNumber && String(r.flatNumber) === flatNumber)) &&
-          r.status !== 'cancelada' && r.status !== 'cancelado' && r.status !== 'cancelled'
+    if (!isDue) {
+      let needed = Math.max(1, periodDays - currentOccupiedDays);
+      const minStartStr = referenceDateStr > sinceDateStr ? referenceDateStr : sinceDateStr;
+      const futureReservations = (flatResList || (db.reservations || []).filter(r =>
+          isOccupiedReservationStatusValid(r) &&
+          ((flatId && Number(r.flatId) === flatId) || (flatNumber && String(r.flatNumber) === flatNumber))
         ))
-        .filter(r => r.checkoutDate > referenceDateStr)
-        .sort((a, b) => a.checkinDate.localeCompare(b.checkinDate));
+        .filter(r => isOccupiedReservationStatusValid(r) && r.checkoutDate > minStartStr)
+        .sort((a, b) => String(a.checkinDate || "").localeCompare(String(b.checkinDate || "")));
 
       for (const r of futureReservations) {
-        let cur = new Date(Math.max(new Date(r.checkinDate + 'T12:00:00Z').getTime(), new Date(referenceDateStr + 'T12:00:00Z').getTime()));
-        const end = new Date(r.checkoutDate + 'T12:00:00Z');
+        const effectiveEndStr = (r.earlyCheckout && r.earlyCheckoutDate && r.earlyCheckoutDate < r.checkoutDate)
+          ? r.earlyCheckoutDate
+          : r.checkoutDate;
+        if (effectiveEndStr <= minStartStr) continue;
+        let cur = new Date(Math.max(new Date(r.checkinDate + "T12:00:00Z").getTime(), new Date(minStartStr + "T12:00:00Z").getTime()));
+        const end = new Date(effectiveEndStr + "T12:00:00Z");
         while (cur < end && needed > 0) {
           needed--;
           if (needed === 0) {
@@ -7705,8 +7775,15 @@ export function computePeriodicTaskStatus(task, flat, referenceDateStr, context 
       }
     }
   } else {
-    // calendar_days
-    nextDueAt = addDaysToDateStr(sinceDateStr, periodDays);
+    // calendar_days: se já teve execução anterior, soma periodDays a partir da última baixa;
+    // se nunca teve execução e possui firstDueDate, a 1ª ordem vence exatamente em firstDueDate.
+    if (lastExec) {
+      nextDueAt = addDaysToDateStr(sinceDateStr, periodDays);
+    } else if (firstDueStr) {
+      nextDueAt = firstDueStr;
+    } else {
+      nextDueAt = addDaysToDateStr(createdDateStr, periodDays);
+    }
     daysOverdue = calcDaysDiff(referenceDateStr, nextDueAt);
     isDue = (nextDueAt <= referenceDateStr);
   }
@@ -7731,6 +7808,231 @@ export function computePeriodicTaskStatus(task, flat, referenceDateStr, context 
     currentOccupiedDays: periodType === "occupied_days" ? currentOccupiedDays : undefined,
     remainingOccupiedDays: periodType === "occupied_days" ? Math.max(0, periodDays - currentOccupiedDays) : undefined,
   };
+}
+
+export function recordPeriodicTaskExecutionsForFlat({
+  flatId,
+  flatNumber,
+  cleaningRequestId = null,
+  executedByUserId = 1,
+  executedAt = null,
+  dateStr = null,
+  explicitTaskIds = undefined,
+  notes = "Executado durante a limpeza do checkout"
+} = {}) {
+  if (!Array.isArray(db.periodicExecutions)) db.periodicExecutions = [];
+  const canonical = resolveCanonicalFlat(flatId, flatNumber);
+  const resolvedFlatId = canonical ? Number(canonical.id) : Number(flatId);
+  const resolvedFlatNum = canonical ? String(canonical.number) : String(flatNumber || "");
+  if (!resolvedFlatId || Number.isNaN(resolvedFlatId)) return [];
+
+  const nowIso = executedAt || new Date().toISOString();
+  const refDateStr = dateStr || getExecutionDateStr(nowIso);
+  const flatObj = canonical || { id: resolvedFlatId, flatId: resolvedFlatId, number: resolvedFlatNum };
+
+  let taskIdsToExecute = [];
+  if (Array.isArray(explicitTaskIds)) {
+    taskIdsToExecute = explicitTaskIds.map(Number).filter(id => id > 0);
+  } else {
+    const applicableTasks = (db.periodicTasks || []).filter(t =>
+      t &&
+      t.isActive &&
+      t.assignToHousekeeping !== false &&
+      (!Array.isArray(t.flatIds) || t.flatIds.length === 0 || t.flatIds.map(Number).includes(resolvedFlatId))
+    );
+    for (const pt of applicableTasks) {
+      const st = computePeriodicTaskStatus(pt, flatObj, refDateStr);
+      if (st.isDue) {
+        taskIdsToExecute.push(Number(pt.id));
+      }
+    }
+  }
+
+  if (taskIdsToExecute.length === 0) return [];
+
+  const uniqueTaskIds = [...new Set(taskIdsToExecute)];
+  let nextId = db.periodicExecutions.reduce((max, e) => Math.max(max, Number(e?.id) || 0), 0) + 1;
+  const recordedIds = [];
+  const execDayStr = getExecutionDateStr(nowIso);
+
+  for (const ptId of uniqueTaskIds) {
+    const existingSameDayOrCleaning = db.periodicExecutions.find(e =>
+      e &&
+      Number(e.periodicTaskId) === ptId &&
+      Number(e.flatId) === resolvedFlatId &&
+      (
+        (cleaningRequestId && Number(e.cleaningRequestId) === Number(cleaningRequestId)) ||
+        getExecutionDateStr(e.executedAt) === execDayStr
+      )
+    );
+
+    if (existingSameDayOrCleaning) {
+      if (new Date(nowIso).getTime() >= new Date(existingSameDayOrCleaning.executedAt || 0).getTime()) {
+        existingSameDayOrCleaning.executedAt = nowIso;
+        existingSameDayOrCleaning.executedByUserId = Number(executedByUserId) || existingSameDayOrCleaning.executedByUserId || 2;
+        if (cleaningRequestId) existingSameDayOrCleaning.cleaningRequestId = Number(cleaningRequestId);
+        if (notes) existingSameDayOrCleaning.notes = notes;
+      }
+      recordedIds.push(ptId);
+      continue;
+    }
+
+    db.periodicExecutions.push({
+      id: nextId++,
+      periodicTaskId: ptId,
+      flatId: resolvedFlatId,
+      ...(cleaningRequestId ? { cleaningRequestId: Number(cleaningRequestId) } : {}),
+      executedByUserId: Number(executedByUserId) || 2,
+      executedAt: nowIso,
+      notes,
+      createdAt: nowIso,
+    });
+    recordedIds.push(ptId);
+  }
+
+  return recordedIds;
+}
+
+export function reconcilePeriodicExecutionsFromCleanings() {
+  if (!Array.isArray(db.periodicExecutions)) db.periodicExecutions = [];
+  const housekeepingTasks = (db.periodicTasks || []).filter(t => t && t.isActive && t.assignToHousekeeping !== false);
+  if (housekeepingTasks.length === 0) return false;
+
+  const activeFlats = (db.flats || []).filter(f => f && f.isActive !== false && String(f.number) !== "502" && Number(f.id) !== 9);
+  if (activeFlats.length === 0) return false;
+
+  const todayStr = getTodayStr();
+  let changed = false;
+
+  // Normaliza flatId eventualmente corrompido em periodicExecutions existentes
+  for (const e of db.periodicExecutions) {
+    if (!e) continue;
+    const canon = resolveCanonicalFlat(e.flatId, e.flatNumber);
+    if (canon && Number(e.flatId) !== Number(canon.id)) {
+      e.flatId = Number(canon.id);
+      changed = true;
+    }
+  }
+
+  // Mapa O(1) da execução mais recente por (periodicTaskId, flatId)
+  const latestExecutionMap = new Map();
+  for (const e of db.periodicExecutions) {
+    if (!e || !e.periodicTaskId || !e.flatId || !e.executedAt) continue;
+    const key = `${Number(e.periodicTaskId)}_${Number(e.flatId)}`;
+    const existing = latestExecutionMap.get(key);
+    if (!existing || new Date(e.executedAt).getTime() > new Date(existing.executedAt).getTime()) {
+      latestExecutionMap.set(key, e);
+    }
+  }
+
+  // Mapa O(1) de reservas válidas por flat
+  const reservationsByFlat = new Map();
+  for (const r of (db.reservations || [])) {
+    if (!isOccupiedReservationStatusValid(r)) continue;
+    const canon = resolveCanonicalFlat(r.flatId, r.flatNumber);
+    const fId = canon ? Number(canon.id) : Number(r.flatId);
+    const fNum = canon ? String(canon.number) : String(r.flatNumber || "");
+    if (fId) {
+      if (!reservationsByFlat.has(fId)) reservationsByFlat.set(fId, []);
+      reservationsByFlat.get(fId).push(r);
+    }
+    if (fNum) {
+      if (!reservationsByFlat.has(fNum)) reservationsByFlat.set(fNum, []);
+      reservationsByFlat.get(fNum).push(r);
+    }
+  }
+
+  // Agrupa limpezas reais concluídas (status === "clean") por flatId em ordem cronológica
+  const cleaningsByFlat = new Map();
+  for (const c of (db.cleaningRequests || [])) {
+    if (!c || c.status !== "clean" || c.isDeleted) continue;
+    const isInst = Boolean(
+      c.isInstructionOnly ||
+      c.isBedAdjustmentOnly ||
+      c.source === "manual_instruction" ||
+      c.type === "instruction" ||
+      c.type === "bed_adjustment_only"
+    );
+    const isServiceOrder = Boolean(
+      c.source === "service_order" ||
+      c.cleaningType === "service_order" ||
+      c.type === "service_cleaning"
+    );
+    if (isInst || isServiceOrder) continue;
+
+    const canon = resolveCanonicalFlat(c.flatId, c.flatNumber);
+    if (!canon) continue;
+    const fId = Number(canon.id);
+    const cleanDate = getExecutionDateStr(c.completedAt || c.effectiveDate || c.requestDate);
+    if (!cleanDate || cleanDate < "2026-09-01" || cleanDate > todayStr) continue;
+
+    if (!cleaningsByFlat.has(fId)) cleaningsByFlat.set(fId, []);
+    cleaningsByFlat.get(fId).push({ cleaning: c, cleanDate });
+  }
+
+  const context = { latestExecutionMap, reservationsByFlat };
+  let nextId = db.periodicExecutions.reduce((max, e) => Math.max(max, Number(e?.id) || 0), 0) + 1;
+
+  for (const flat of activeFlats) {
+    const flatId = Number(flat.id);
+    const flatCleanings = cleaningsByFlat.get(flatId);
+    if (!flatCleanings || flatCleanings.length === 0) continue;
+
+    flatCleanings.sort((a, b) => {
+      if (a.cleanDate !== b.cleanDate) return a.cleanDate.localeCompare(b.cleanDate);
+      return String(a.cleaning.completedAt || "").localeCompare(String(b.cleaning.completedAt || ""));
+    });
+
+    const applicableTasks = housekeepingTasks.filter(t =>
+      !Array.isArray(t.flatIds) || t.flatIds.length === 0 || t.flatIds.map(Number).includes(flatId)
+    );
+    if (applicableTasks.length === 0) continue;
+
+    for (const { cleaning, cleanDate } of flatCleanings) {
+      const execIso = cleaning.completedAt || `${cleanDate}T15:00:00.000Z`;
+      const explicitIds = Array.isArray(cleaning.executedPeriodicTaskIds)
+        ? new Set(cleaning.executedPeriodicTaskIds.map(Number))
+        : null;
+
+      for (const t of applicableTasks) {
+        const taskId = Number(t.id);
+        const key = `${taskId}_${flatId}`;
+        const latestKnown = latestExecutionMap.get(key);
+        const latestKnownDate = latestKnown ? getExecutionDateStr(latestKnown.executedAt) : null;
+
+        // Caminho rápido O(1): se já existe uma execução em data igual ou mais recente que esta limpeza, nada a recuperar aqui
+        if (latestKnownDate && latestKnownDate >= cleanDate) {
+          continue;
+        }
+
+        let shouldRestore = false;
+        if (explicitIds !== null) {
+          shouldRestore = explicitIds.has(taskId);
+        } else {
+          const st = computePeriodicTaskStatus(t, flat, cleanDate, context);
+          shouldRestore = Boolean(st.isDue);
+        }
+
+        if (shouldRestore) {
+          const restored = {
+            id: nextId++,
+            periodicTaskId: taskId,
+            flatId,
+            ...(cleaning.id ? { cleaningRequestId: Number(cleaning.id) } : {}),
+            executedByUserId: cleaning.assignedUserId ? Number(cleaning.assignedUserId) : 2,
+            executedAt: execIso,
+            notes: "Executado durante a limpeza do checkout",
+            createdAt: execIso,
+          };
+          db.periodicExecutions.push(restored);
+          latestExecutionMap.set(key, restored);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return changed;
 }
 
 let lastRegularizeHousekeepingDate = null;
@@ -7761,7 +8063,7 @@ export function regularizeHousekeepingPreventiveTasks(force = false) {
   // O(1) Indexing: Map de reservas ativas por flatId e flatNumber
   const reservationsByFlat = new Map();
   for (const r of (db.reservations || [])) {
-    if (!r || r.status === 'cancelada' || r.status === 'cancelado' || r.status === 'cancelled') continue;
+    if (!isOccupiedReservationStatusValid(r)) continue;
     const fId = Number(r.flatId);
     const fNum = String(r.flatNumber || "");
     if (fId) {
@@ -7775,7 +8077,6 @@ export function regularizeHousekeepingPreventiveTasks(force = false) {
   }
 
   const context = { latestExecutionMap, reservationsByFlat };
-  let nextId = db.periodicExecutions.length > 0 ? Math.max(...db.periodicExecutions.map(e => e.id)) + 1 : 1;
 
   for (const flat of activeFlats) {
     for (const t of housekeepingTasks) {
@@ -7796,16 +8097,24 @@ export function regularizeHousekeepingPreventiveTasks(force = false) {
       }
 
       if (shouldRegularize) {
-        db.periodicExecutions.push({
-          id: nextId++,
-          periodicTaskId: Number(t.id),
+        const recorded = recordPeriodicTaskExecutionsForFlat({
           flatId: Number(flat.id),
+          flatNumber: String(flat.number),
           executedByUserId: 1,
           executedAt: `${yesterdayStr}T23:59:00.000Z`,
-          notes: "Concluído na regularização de preventivas pendentes (limpeza de backlog)",
-          createdAt: new Date().toISOString()
+          dateStr: yesterdayStr,
+          explicitTaskIds: [Number(t.id)],
+          notes: "Concluído na regularização de preventivas pendentes (limpeza de backlog)"
         });
-        changed = true;
+        if (recorded.length > 0) {
+          const latestExec = db.periodicExecutions
+            .filter(e => e && Number(e.periodicTaskId) === Number(t.id) && Number(e.flatId) === Number(flat.id))
+            .sort((a, b) => new Date(b.executedAt).getTime() - new Date(a.executedAt).getTime())[0];
+          if (latestExec) {
+            latestExecutionMap.set(`${t.id}_${flat.id}`, latestExec);
+          }
+          changed = true;
+        }
       }
     }
   }
@@ -20308,10 +20617,11 @@ async function flushPgState() {
             : null;
           if (remoteUpdatedIso && remoteUpdatedIso > lastKnownPgUpdatedAt) {
             const deltaQ = await pgPool.query(
-              "SELECT value->'reservations' AS reservations, value->'cleaningRequests' AS cleanings FROM system_store WHERE key = 'db_state'"
+              "SELECT value->'reservations' AS reservations, value->'cleaningRequests' AS cleanings, value->'periodicExecutions' AS periodic_executions FROM system_store WHERE key = 'db_state'"
             );
             const remReservations = deltaQ?.rows?.[0]?.reservations;
             const remCleanings = deltaQ?.rows?.[0]?.cleanings;
+            const remPeriodicExecutions = deltaQ?.rows?.[0]?.periodic_executions;
             let mergedResCount = 0;
             if (Array.isArray(remReservations) && Array.isArray(db.reservations)) {
               for (const remR of remReservations) {
@@ -20348,6 +20658,23 @@ async function flushPgState() {
                   if (remCTs && remCTs > locCTs) {
                     db.cleaningRequests[cIdx] = { ...locC, ...remC };
                   }
+                }
+              }
+            }
+            if (Array.isArray(remPeriodicExecutions)) {
+              if (!Array.isArray(db.periodicExecutions)) db.periodicExecutions = [];
+              for (const remE of remPeriodicExecutions) {
+                if (!remE || !remE.periodicTaskId || !remE.flatId) continue;
+                const remDay = getExecutionDateStr(remE.executedAt);
+                const exists = db.periodicExecutions.some(locE =>
+                  locE &&
+                  ((locE.id && remE.id && Number(locE.id) === Number(remE.id)) ||
+                    (Number(locE.periodicTaskId) === Number(remE.periodicTaskId) &&
+                      Number(locE.flatId) === Number(remE.flatId) &&
+                      getExecutionDateStr(locE.executedAt) === remDay))
+                );
+                if (!exists) {
+                  db.periodicExecutions.push(remE);
                 }
               }
             }
@@ -20482,7 +20809,6 @@ function pruneDatabase() {
     auditLogs: 250,
     notifications: 150,
     nfseRetryQueue: 100,
-    periodicExecutions: 100,
     zapiRawWebhookLogs: 15,
     channexTaskLogs: 80,
     funnelEvents: 250,
@@ -20564,6 +20890,37 @@ function pruneDatabase() {
 
       db[key] = decorated.slice(0, max).map(d => d.item);
     }
+  }
+
+  // Retenção inteligente de periodicExecutions por par (periodicTaskId, flatId):
+  // NUNCA apaga a última execução de nenhum flat/tarefa (evitando reset falso para firstDueDate),
+  // mantendo até as 5 execuções mais recentes de cada combinação (tarefa + flat) para histórico e reversões.
+  if (Array.isArray(db.periodicExecutions) && db.periodicExecutions.length > 0) {
+    const MAX_PER_TASK_FLAT_PAIR = 5;
+    const groupedByPair = new Map();
+    for (const item of db.periodicExecutions) {
+      if (!item || !item.periodicTaskId || !item.flatId) continue;
+      const pairKey = `${Number(item.periodicTaskId)}_${Number(item.flatId)}`;
+      if (!groupedByPair.has(pairKey)) groupedByPair.set(pairKey, []);
+      groupedByPair.get(pairKey).push(item);
+    }
+    const retainedExecs = [];
+    for (const list of groupedByPair.values()) {
+      list.sort((a, b) => {
+        const keyA = toComparableIso(a.executedAt || a.createdAt || "");
+        const keyB = toComparableIso(b.executedAt || b.createdAt || "");
+        return keyB > keyA ? 1 : (keyB < keyA ? -1 : 0);
+      });
+      for (let i = 0; i < Math.min(list.length, MAX_PER_TASK_FLAT_PAIR); i++) {
+        retainedExecs.push(list[i]);
+      }
+    }
+    retainedExecs.sort((a, b) => {
+      const keyA = toComparableIso(a.executedAt || a.createdAt || "");
+      const keyB = toComparableIso(b.executedAt || b.createdAt || "");
+      return keyB > keyA ? 1 : (keyB < keyA ? -1 : 0);
+    });
+    db.periodicExecutions = retainedExecs;
   }
 
   // Trunca detalhes extensos (strings e objetos aninhados com Base64/payloads gigantes) em auditLogs para poupar ~10MB de RAM/db_state
@@ -26431,6 +26788,17 @@ app.post("/api/cleaning/requests/manual", (req, res) => {
     existing.willCleanAt = markAsClean ? completedDateIso : null;
     existing.cleaningStartedAt = markAsClean ? completedDateIso : null;
     existing.completedAt = markAsClean ? completedDateIso : null;
+    if (markAsClean && !isInstruction) {
+      existing.executedPeriodicTaskIds = recordPeriodicTaskExecutionsForFlat({
+        flatId: flat.id,
+        flatNumber: flat.number,
+        cleaningRequestId: existing.id,
+        executedByUserId: assignedUser ? assignedUser.id : (userAuth ? userAuth.id : 1),
+        executedAt: completedDateIso,
+        dateStr: requestDate,
+        notes: "Executado durante limpeza manual lançada pela administração"
+      });
+    }
     existing.updatedAt = nowIso;
     saveDatabase();
     return res.json(existing);
@@ -26483,6 +26851,18 @@ app.post("/api/cleaning/requests/manual", (req, res) => {
     createdAt: nowIso,
     updatedAt: nowIso
   };
+
+  if (markAsClean && !isInstruction) {
+    newReq.executedPeriodicTaskIds = recordPeriodicTaskExecutionsForFlat({
+      flatId: flat.id,
+      flatNumber: flat.number,
+      cleaningRequestId: newReq.id,
+      executedByUserId: assignedUser ? assignedUser.id : (userAuth ? userAuth.id : 1),
+      executedAt: completedDateIso,
+      dateStr: requestDate,
+      notes: "Executado durante limpeza manual lançada pela administração"
+    });
+  }
 
   db.cleaningRequests.unshift(newReq);
   saveDatabase();
@@ -27913,7 +28293,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
 
   const result = requestsForDate.map(req_ => {
     const isStayover = Boolean(req_.source === "stayover" || req_.cleaningType === "stayover");
-    const flat = db.flats.find(f => f.id === req_.flatId) || { id: req_.flatId, number: req_.flatNumber || String(req_.flatId), isOccupied: true };
+    const flat = resolveCanonicalFlat(req_.flatId, req_.flatNumber) || { id: req_.flatId, number: req_.flatNumber || String(req_.flatId), isOccupied: true };
     const assignedUser = db.users.find(u => u.id === req_.assignedUserId);
     const checkinResToday = (db.reservations || []).find(r =>
       (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
@@ -28910,15 +29290,17 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
   }
 
   // Reverte execuções de tarefas preventivas geradas na conclusão desta limpeza
+  const canonicalRevFlat = resolveCanonicalFlat(item.flatId, item.flatNumber);
+  const revFlatId = canonicalRevFlat ? Number(canonicalRevFlat.id) : Number(item.flatId);
   if (Array.isArray(db.periodicExecutions)) {
     db.periodicExecutions = db.periodicExecutions.filter(e => {
       if (!e) return false;
       if (e.cleaningRequestId && correlatedIds.has(Number(e.cleaningRequestId))) return false;
       if (
-        Number(e.flatId) === Number(item.flatId) &&
+        Number(e.flatId) === revFlatId &&
         e.executedAt &&
         completedTimestamps.has(e.executedAt) &&
-        e.notes === "Executado durante a limpeza do checkout"
+        (e.notes === "Executado durante a limpeza do checkout" || e.notes === "Executado durante a limpeza stayover")
       ) {
         return false;
       }
@@ -28949,6 +29331,7 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
     c.durationMinutes = null;
     c.effectiveDate = null;
     c.executionDate = null;
+    delete c.executedPeriodicTaskIds;
     c.markedByAdmin = false;
     c.revertedToDirtyAt = now;
     c.revertedBy = userAuth ? (userAuth.name || userAuth.username) : "Sistema";
@@ -29099,6 +29482,32 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
   item.assignedUserId = userAuth ? userAuth.id : (item.assignedUserId || 2);
   item.completedAt = now;
   item.pendingObservation = null;
+  const isInstResolve = Boolean(
+    item.isInstructionOnly ||
+    item.isBedAdjustmentOnly ||
+    item.type === "instruction" ||
+    item.type === "bed_adjustment_only" ||
+    item.source === "manual_instruction"
+  );
+  const isServiceResolve = Boolean(
+    item.source === "service_order" ||
+    item.cleaningType === "service_order" ||
+    item.type === "service_cleaning"
+  );
+  if (!isInstResolve && !isServiceResolve) {
+    item.executedPeriodicTaskIds = recordPeriodicTaskExecutionsForFlat({
+      flatId: item.flatId,
+      flatNumber: item.flatNumber,
+      cleaningRequestId: item.id,
+      executedByUserId: item.assignedUserId,
+      executedAt: now,
+      dateStr: targetDate,
+      explicitTaskIds: Array.isArray(req.body?.executedPeriodicTaskIds) && req.body.executedPeriodicTaskIds.length > 0
+        ? req.body.executedPeriodicTaskIds
+        : undefined,
+      notes: "Executado durante a baixa de pendência da limpeza"
+    });
+  }
   item.updatedAt = now;
   if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
@@ -30057,36 +30466,21 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
         });
       }
 
-      let tasksToExecute = Array.isArray(executedPeriodicTaskIds) ? [...executedPeriodicTaskIds] : [];
-      if (status === "clean" && tasksToExecute.length === 0 && !isInstructionRequest) {
-        // Auto-conclui tarefas preventivas pendentes deste quarto para governança caso não passadas explicitamente
-        const flatTargetId = Number(item.flatId);
-        const flatObj = db.flats.find(f => Number(f.id) === flatTargetId) || { id: flatTargetId, flatId: flatTargetId, number: item.flatNumber };
-        const pendingForFlat = (db.periodicTasks || []).filter(t =>
-          t.isActive &&
-          t.assignToHousekeeping !== false &&
-          (!Array.isArray(t.flatIds) || t.flatIds.length === 0 || t.flatIds.map(Number).includes(flatTargetId))
-        );
-        for (const pt of pendingForFlat) {
-          const taskStatus = computePeriodicTaskStatus(pt, flatObj, date || item.requestDate || getTodayStr());
-          if (taskStatus.isDue) {
-            tasksToExecute.push(pt.id);
-          }
-        }
-      }
-
-      for (const ptId of tasksToExecute) {
-        if (!db.periodicExecutions) db.periodicExecutions = [];
-        db.periodicExecutions.push({
-          id: db.periodicExecutions.length > 0 ? Math.max(...db.periodicExecutions.map(e => e.id)) + 1 : 1,
-          periodicTaskId: Number(ptId),
-          flatId: Number(item.flatId),
+      if (status === "clean" && !isInstructionRequest && !isServiceOrderCleaning) {
+        const explicitTaskIds = Array.isArray(executedPeriodicTaskIds) && executedPeriodicTaskIds.length > 0
+          ? executedPeriodicTaskIds
+          : undefined;
+        const recordedTaskIds = recordPeriodicTaskExecutionsForFlat({
+          flatId: item.flatId,
+          flatNumber: item.flatNumber,
           cleaningRequestId: item.id,
           executedByUserId: item.assignedUserId ? Number(item.assignedUserId) : (userAuth ? Number(userAuth.id) : 2),
-          executedAt: now,
-          notes: "Executado durante a limpeza do checkout",
-          createdAt: now,
+          executedAt: item.completedAt || now,
+          dateStr: date || item.requestDate || getTodayStr(),
+          explicitTaskIds,
+          notes: isStayover ? "Executado durante a limpeza stayover" : "Executado durante a limpeza do checkout"
         });
+        item.executedPeriodicTaskIds = recordedTaskIds;
       }
 
       for (const ans of surveyAnswers) {
@@ -30390,6 +30784,18 @@ app.post("/api/cleaning/admin/record", (req, res) => {
     createdAt: nowIso,
     updatedAt: nowIso
   };
+
+  if ((status || "clean") === "clean") {
+    newReq.executedPeriodicTaskIds = recordPeriodicTaskExecutionsForFlat({
+      flatId: finalFlatId,
+      flatNumber: finalFlatNumber,
+      cleaningRequestId: newReq.id,
+      executedByUserId: targetUser ? targetUser.id : (assignedUserId ? Number(assignedUserId) : (userAuth?.id || 1)),
+      executedAt: completedTimeIso || nowIso,
+      dateStr: requestDate,
+      notes: "Executado em registro administrativo de limpeza"
+    });
+  }
 
   db.cleaningRequests.unshift(newReq);
   saveDatabase();
@@ -30925,21 +31331,29 @@ app.delete("/api/periodic-tasks/:id", (req, res) => {
 
 app.post("/api/periodic-tasks/:id/execute", (req, res) => {
   const id = Number(req.params.id);
-  const { flatId, notes = "" } = req.body;
+  const { flatId, flatNumber, notes = "" } = req.body || {};
   const userAuth = getAuthUser(req);
   const now = new Date().toISOString();
 
-  if (!db.periodicExecutions) db.periodicExecutions = [];
-  const exec = {
-    id: db.periodicExecutions.length > 0 ? Math.max(...db.periodicExecutions.map(e => e.id)) + 1 : 1,
-    periodicTaskId: id,
-    flatId: Number(flatId),
+  const canon = resolveCanonicalFlat(flatId, flatNumber);
+  const resolvedFlatId = canon ? Number(canon.id) : Number(flatId);
+  if (!resolvedFlatId || Number.isNaN(resolvedFlatId)) {
+    return res.status(400).json({ error: "Flat inválido para registrar execução." });
+  }
+
+  recordPeriodicTaskExecutionsForFlat({
+    flatId: resolvedFlatId,
+    flatNumber: canon ? canon.number : flatNumber,
     executedByUserId: userAuth ? userAuth.id : 1,
     executedAt: now,
-    notes: notes || "Executado manualmente",
-    createdAt: now,
-  };
-  db.periodicExecutions.push(exec);
+    explicitTaskIds: [id],
+    notes: notes || "Executado manualmente"
+  });
+
+  const exec = (db.periodicExecutions || [])
+    .filter(e => e && Number(e.periodicTaskId) === id && Number(e.flatId) === resolvedFlatId)
+    .sort((a, b) => new Date(b.executedAt).getTime() - new Date(a.executedAt).getTime())[0];
+
   saveDatabase();
   res.status(201).json(exec);
 });
@@ -30949,7 +31363,7 @@ const handleRegularizeHousekeeping = (req, res) => {
   if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev")) {
     return res.status(403).json({ error: "Apenas administradores podem regularizar tarefas preventivas." });
   }
-  const didChange = regularizeHousekeepingPreventiveTasks();
+  const didChange = regularizeHousekeepingPreventiveTasks(true);
   if (didChange) saveDatabase("manual_regularize_housekeeping_tasks");
   res.json({
     success: true,
@@ -35524,6 +35938,655 @@ app.post("/api/handyman/public/:token/tickets/:id/finish", async (req, res) => {
     res.status(500).json({ error: "Falha ao finalizar serviço: " + err.message });
   }
 });
+
+// ══════════════════════════════════════════════════════════════════════════════
+// PAINEL PÚBLICO SOMENTE LEITURA DE STATUS DOS FLATS (/api/public/flats-status)
+// Zero mutações • Zero exposição de dados pessoais (LGPD)
+// ══════════════════════════════════════════════════════════════════════════════
+
+const ROOM_READY_TRIGGER_EVENTS_SET = new Set([
+  "room_ready",
+  "room_ready_ota",
+  "room_ready_regular",
+  "early_checkin_released",
+  "flat_ready"
+]);
+
+function formatBrasiliaHourMinFromIso(isoStr) {
+  if (!isoStr) return null;
+  try {
+    const dt = new Date(isoStr);
+    if (isNaN(dt.getTime())) return null;
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "America/Sao_Paulo",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
+    }).formatToParts(dt);
+    const h = Number(parts.find(p => p.type === "hour")?.value || 0) % 24;
+    const m = parts.find(p => p.type === "minute")?.value || "00";
+    return `${String(h).padStart(2, "0")}:${m}`;
+  } catch {
+    return null;
+  }
+}
+
+function getBrasiliaDateStrSafe(isoStr) {
+  if (!isoStr) return "";
+  const raw = String(isoStr).trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  try {
+    const dt = new Date(raw);
+    if (isNaN(dt.getTime())) return raw.slice(0, 10);
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(dt);
+  } catch {
+    return raw.slice(0, 10);
+  }
+}
+
+function detectRoomReadyNotificationForToday(dbRef, resv, todayStr) {
+  if (!resv || !todayStr) return { sent: false, sentAtIso: null, sentTimeBr: null };
+
+  if (resv.roomReadySentDate === todayStr) {
+    const iso = resv.roomReadySentAt || null;
+    return { sent: true, sentAtIso: iso, sentTimeBr: formatBrasiliaHourMinFromIso(iso) };
+  }
+
+  const tracker = resv.roomReadySentByRecipient;
+  if (
+    tracker &&
+    tracker.date === todayStr &&
+    ((Array.isArray(tracker.phones) && tracker.phones.length > 0) ||
+      (Array.isArray(tracker.emails) && tracker.emails.length > 0) ||
+      (Array.isArray(tracker.types) && tracker.types.length > 0))
+  ) {
+    const iso = resv.roomReadySentAt || null;
+    return { sent: true, sentAtIso: iso, sentTimeBr: formatBrasiliaHourMinFromIso(iso) };
+  }
+
+  const rCode = String(resv.code || resv.reservationCode || "").trim().toUpperCase();
+  const rId = resv.id !== undefined && resv.id !== null ? String(resv.id) : "";
+
+  const matchesRes = (item) => {
+    if (!item) return false;
+    const iCode = String(item.reservationCode || item.code || "").trim().toUpperCase();
+    const iId = item.reservationId !== undefined && item.reservationId !== null ? String(item.reservationId) : "";
+    return Boolean((rCode && iCode === rCode) || (rId && (iId === rId || iCode === rId)));
+  };
+
+  if (Array.isArray(dbRef?.whatsappHistory)) {
+    for (let i = dbRef.whatsappHistory.length - 1; i >= 0; i--) {
+      const h = dbRef.whatsappHistory[i];
+      if (!h || !matchesRes(h)) continue;
+      const st = String(h.status || "").toLowerCase();
+      if (st !== "sent" && st !== "delivered" && st !== "read" && st !== "success") continue;
+      const hTs = h.sentAt || h.timestamp || h.createdAt || null;
+      if (hTs && getBrasiliaDateStrSafe(hTs) !== todayStr) continue;
+      const isRoomReadyMsg =
+        ROOM_READY_TRIGGER_EVENTS_SET.has(h.triggerEvent) ||
+        (h.triggerEvent === "sameday_reservation" && /limpo e (liberado|pronto)|tudo pronto para sua chegada/i.test(String(h.message || "")));
+      if (isRoomReadyMsg) {
+        return { sent: true, sentAtIso: hTs, sentTimeBr: formatBrasiliaHourMinFromIso(hTs) };
+      }
+    }
+  }
+
+  if (Array.isArray(dbRef?.auditLogs)) {
+    for (let i = dbRef.auditLogs.length - 1; i >= 0; i--) {
+      const log = dbRef.auditLogs[i];
+      if (!log || log.action !== "WHATSAPP_ROOM_READY_SENT") continue;
+      const d = log.details || {};
+      if (!matchesRes(d)) continue;
+      const sameDay = d.roomReadySentDate === todayStr || getBrasiliaDateStrSafe(d.roomReadySentAt || log.timestamp) === todayStr;
+      if (sameDay) {
+        const iso = d.roomReadySentAt || log.timestamp || null;
+        return { sent: true, sentAtIso: iso, sentTimeBr: formatBrasiliaHourMinFromIso(iso) };
+      }
+    }
+  }
+
+  if (Array.isArray(dbRef?.reservationCommunications) && (rCode || rId)) {
+    for (let i = dbRef.reservationCommunications.length - 1; i >= 0; i--) {
+      const c = dbRef.reservationCommunications[i];
+      if (!c || c.status === "failed") continue;
+      const cResId = String(c.reservation_id || "").trim().toUpperCase();
+      if (!((rCode && cResId === rCode) || (rId && cResId === rId))) continue;
+      const cTs = c.sent_at || c.created_at || null;
+      if (cTs && getBrasiliaDateStrSafe(cTs) !== todayStr) continue;
+      if (ROOM_READY_TRIGGER_EVENTS_SET.has(c.metadata?.trigger)) {
+        return { sent: true, sentAtIso: cTs, sentTimeBr: formatBrasiliaHourMinFromIso(cTs) };
+      }
+    }
+  }
+
+  // Fallback imutável via clone raso (evita mutar db.reservations em rota somente leitura)
+  try {
+    if (typeof hasAnyRoomReadyBeenSentOrScheduled === "function") {
+      const cloneRes = { ...resv };
+      if (hasAnyRoomReadyBeenSentOrScheduled(dbRef, cloneRes, todayStr, { includeScheduled: false })) {
+        return { sent: true, sentAtIso: resv.roomReadySentAt || null, sentTimeBr: formatBrasiliaHourMinFromIso(resv.roomReadySentAt) };
+      }
+    }
+  } catch (_) {}
+
+  return { sent: false, sentAtIso: null, sentTimeBr: null };
+}
+
+function isCheckoutCompletedForStatusBoard(dbRef, resv, flatId, flatNumber, todayStr) {
+  if (!resv) return false;
+  const st = String(resv.status || "").toLowerCase().trim();
+  if (
+    st === "checked_out" ||
+    st === "checkout" ||
+    st === "completed" ||
+    resv.checkoutDone === true ||
+    resv.earlyCheckout === true
+  ) {
+    return true;
+  }
+  if (resv.actualCheckoutAt) {
+    const actualDateBr = getBrasiliaDateStrSafe(resv.actualCheckoutAt);
+    const ci = String(resv.checkinDate || "").slice(0, 10);
+    if (!ci || actualDateBr >= ci) return true;
+  }
+
+  const rCode = String(resv.code || resv.reservationCode || "").trim().toUpperCase();
+  const rId = resv.id !== undefined && resv.id !== null ? String(resv.id) : "";
+  if (rCode || rId) {
+    const matchesRes = (item) => {
+      if (!item) return false;
+      const iCode = String(item.reservationCode || "").trim().toUpperCase();
+      const iId = item.reservationId !== undefined && item.reservationId !== null ? String(item.reservationId) : "";
+      return Boolean((rCode && iCode === rCode) || (rId && (iId === rId || iCode === rId)));
+    };
+    const okStatus = (s) => ["sent", "delivered", "read", "success"].includes(String(s || "").toLowerCase());
+    if ((dbRef?.whatsappHistory || []).some(h => matchesRes(h) && okStatus(h?.status) && (h.triggerEvent === "checkout_completed" || h.triggerEvent === "on_checkout"))) {
+      return true;
+    }
+    if ((dbRef?.whatsappQueue || []).some(q => matchesRes(q) && okStatus(q?.status) && (q.triggerEvent === "checkout_completed" || q.triggerEvent === "on_checkout" || q.templateId === "tpl_checkout_completed"))) {
+      return true;
+    }
+  }
+
+  const coDate = String(resv.checkoutDate || "").slice(0, 10);
+  if (coDate && coDate > todayStr) {
+    return false;
+  }
+
+  const targetDate = coDate || todayStr;
+  const fId = Number(resv.flatId || flatId || 0);
+  const fNumClean = String(resv.flatNumber || flatNumber || "").replace(/\D/g, "");
+  if (fId || fNumClean) {
+    const cleanReqs = (dbRef?.cleaningRequests || []).filter(c => {
+      if (!c || c.isDeleted || c.status === "deleted") return false;
+      if (c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only") return false;
+      if (c.isStayover || c.type === "stayover" || c.cleaningType === "stayover" || c.source === "service_order" || c.cleaningType === "service_order" || c.type === "service_cleaning") return false;
+      const cNumClean = String(c.flatNumber || "").replace(/\D/g, "");
+      const sameFlat = (fId && Number(c.flatId) === fId) || (fNumClean && cNumClean === fNumClean);
+      if (!sameFlat) return false;
+      return String(c.requestDate || "").slice(0, 10) === targetDate || (String(c.effectiveDate || "").slice(0, 10) === targetDate && c.status === "clean");
+    });
+
+    for (const c of cleanReqs) {
+      if (c.status === "cleaning_now" || c.status === "in_progress" || c.status === "clean" || c.status === "inspected") {
+        return true;
+      }
+      if (
+        c.isVacant === true &&
+        (
+          c.isVacantExplicitlySet ||
+          c.vacantSource === "guest_checkout" ||
+          c.vacantSource === "reception_checkout" ||
+          c.vacantSource === "whatsapp_concierge" ||
+          c.vacantSource === "whatsapp_guest" ||
+          c.vacantSource === "cleaning_started" ||
+          c.vacantSource === "cleaning_completed" ||
+          c.vacantSource === "manual_card" ||
+          c.vacantSource === "admin" ||
+          c.source === "guest_checkout" ||
+          c.source === "whatsapp_concierge" ||
+          c.source === "whatsapp_guest"
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function buildReadOnlyFlatStatusBoard(dbRef = db, nowOverride = null) {
+  const now = nowOverride instanceof Date ? nowOverride : (nowOverride ? new Date(nowOverride) : new Date());
+  const brParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  }).formatToParts(now);
+
+  const partVal = (t) => brParts.find(p => p.type === t)?.value || "00";
+  const todayStr = `${partVal("year")}-${partVal("month")}-${partVal("day")}`;
+  const brHour = Number(partVal("hour")) % 24;
+  const brMinute = Number(partVal("minute"));
+  const updatedAtTimeBr = `${String(brHour).padStart(2, "0")}:${String(brMinute).padStart(2, "0")}:${partVal("second")}`;
+
+  const yesterdayUtc = new Date(Date.UTC(Number(partVal("year")), Number(partVal("month")) - 1, Number(partVal("day")), 12, 0, 0));
+  yesterdayUtc.setUTCDate(yesterdayUtc.getUTCDate() - 1);
+  const yesterdayStr = yesterdayUtc.toISOString().slice(0, 10);
+
+  const standardCheckinTime = String(dbRef?.settings?.checkinTime || "14:00").trim() || "14:00";
+  const [stdHRaw, stdMRaw] = standardCheckinTime.split(":").map(Number);
+  const stdH = Number.isFinite(stdHRaw) ? stdHRaw : 14;
+  const stdM = Number.isFinite(stdMRaw) ? stdMRaw : 0;
+  const isAtOrAfterStandardCheckin = brHour > stdH || (brHour === stdH && brMinute >= stdM);
+
+  const rawDbFlats = Array.isArray(dbRef?.flats) && dbRef.flats.length >= 19 ? dbRef.flats : DEFAULT_FLATS;
+  const activeFlatsList = rawDbFlats
+    .filter(f => f && String(f.number) !== "502" && f.id !== 9 && f.isActive !== false)
+    .sort((a, b) => Number(a.number) - Number(b.number));
+
+  const isValidActiveRes = (r) => {
+    if (!r) return false;
+    const st = String(r.status || "").toLowerCase().trim();
+    if (st === "cancelada" || st === "cancelado" || st === "cancelled" || st === "no_show" || st === "expirada") return false;
+    if (typeof isPreReservationBlocked === "function" && isPreReservationBlocked(r)) return false;
+    return true;
+  };
+
+  const allActiveReservations = (dbRef?.reservations || []).filter(isValidActiveRes);
+  const allCleaningReqs = Array.isArray(dbRef?.cleaningRequests) ? dbRef.cleaningRequests : [];
+  const activeServiceOrders = (dbRef?.serviceOrders || []).filter(o => o && o.status === "active");
+  const activeHandymanInProgress = (dbRef?.observations || []).filter(
+    o => o && o.status !== "resolvida" && o.workflowStage === "in_progress"
+  );
+
+  const summary = {
+    total: activeFlatsList.length,
+    canEnterVacant: 0,
+    vacantClean: 0,
+    vacantDirty: 0,
+    cautionMayHaveGuest: 0,
+    cautionReleased: 0,
+    cautionCheckinToday: 0,
+    cleaningNow: 0,
+    occupiedDoNotEnter: 0
+  };
+
+  const flats = activeFlatsList.map(flatObj => {
+    const flatId = Number(flatObj.id);
+    const flatNumber = String(flatObj.number).trim();
+    const flatDigits = flatNumber.replace(/\D/g, "");
+    const floorNum = Number(flatObj.floor) || Math.floor(Number(flatDigits || 100) / 100) || 1;
+
+    const matchesFlat = (item) => {
+      if (!item) return false;
+      if (flatId && Number(item.flatId) === flatId) return true;
+      const itemNum = String(item.flatNumber || "").trim();
+      if (flatNumber && itemNum === flatNumber) return true;
+      if (flatDigits && itemNum.replace(/\D/g, "") === flatDigits) return true;
+      return false;
+    };
+
+    const flatReservations = allActiveReservations.filter(matchesFlat);
+
+    // 1. Hóspede em estadia contínua (entrou antes de hoje e sai depois de hoje, sem early check-out)
+    const stayoverRes = flatReservations.find(r => {
+      const ci = String(r.checkinDate || "").slice(0, 10);
+      const co = String(r.checkoutDate || "").slice(0, 10);
+      if (!ci || !co || !(ci < todayStr && co > todayStr)) return false;
+      return !isCheckoutCompletedForStatusBoard(dbRef, r, flatId, flatNumber, todayStr);
+    }) || null;
+
+    // 2. Reserva saindo hoje (ou com early check-out registrado hoje)
+    const pendingCheckoutTodayRes = flatReservations.find(r => {
+      const co = String(r.checkoutDate || "").slice(0, 10);
+      return co === todayStr && !isCheckoutCompletedForStatusBoard(dbRef, r, flatId, flatNumber, todayStr);
+    }) || null;
+
+    const completedCheckoutTodayRes = flatReservations.find(r => {
+      const co = String(r.checkoutDate || "").slice(0, 10);
+      const earlyCoDate = String(r.earlyCheckoutDate || "").slice(0, 10);
+      if (co === todayStr && isCheckoutCompletedForStatusBoard(dbRef, r, flatId, flatNumber, todayStr)) return true;
+      if (earlyCoDate === todayStr) return true;
+      if (r.actualCheckoutAt && getBrasiliaDateStrSafe(r.actualCheckoutAt) === todayStr) return true;
+      return false;
+    }) || null;
+
+    const checkoutTodayRes = pendingCheckoutTodayRes || completedCheckoutTodayRes;
+    const hasCheckoutToday = Boolean(checkoutTodayRes);
+    const hasPendingCheckoutToday = Boolean(pendingCheckoutTodayRes);
+    const isCheckedOutToday = Boolean(!hasPendingCheckoutToday && completedCheckoutTodayRes);
+    const checkoutTimeStr = String(
+      checkoutTodayRes?.lateCheckoutTime || checkoutTodayRes?.checkoutTime || dbRef?.settings?.checkoutTime || "12:00"
+    ).trim() || "12:00";
+
+    // 3. Reserva entrando hoje (check-in previsto para hoje e ainda não encerrada/checkout)
+    const checkinTodayRes = flatReservations.find(r => {
+      const ci = String(r.checkinDate || "").slice(0, 10);
+      const co = String(r.checkoutDate || "").slice(0, 10);
+      if (ci !== todayStr) return false;
+      if (co && co < todayStr) return false;
+      return !isCheckoutCompletedForStatusBoard(dbRef, r, flatId, flatNumber, todayStr);
+    }) || null;
+
+    const hasCheckinToday = Boolean(checkinTodayRes);
+    const checkinStatusLower = String(checkinTodayRes?.status || "").toLowerCase().trim();
+    const isPhysicallyCheckedIn = Boolean(
+      checkinTodayRes && (
+        hasGuestPhysicallyCheckedIn(dbRef, checkinTodayRes) ||
+        checkinTodayRes.keyDelivered === true ||
+        checkinTodayRes.checkinDone === true ||
+        checkinStatusLower === "checked_in" ||
+        checkinStatusLower === "checkin" ||
+        checkinStatusLower === "in_house" ||
+        checkinStatusLower === "hospedado"
+      )
+    );
+
+    // 4. Status de Limpeza em tempo real para a data de referência
+    const isCleaningCandidate = (c) =>
+      matchesFlat(c) &&
+      !c.isDeleted &&
+      c.status !== "deleted" &&
+      !c.isInstructionOnly &&
+      c.source !== "manual_instruction" &&
+      c.type !== "instruction" &&
+      c.type !== "bed_adjustment_only";
+
+    const todayCleanCandidates = allCleaningReqs
+      .filter(c =>
+        isCleaningCandidate(c) &&
+        (String(c.requestDate || "").slice(0, 10) === todayStr || String(c.effectiveDate || "").slice(0, 10) === todayStr)
+      )
+      .sort((a, b) => {
+        const stA = a.cleaningRequest?.status || a.status;
+        const stB = b.cleaningRequest?.status || b.status;
+        const rank = (s) => (s === "in_progress" || s === "cleaning_now") ? 3 : (s === "dirty" || s === "pending" || s === "will_clean" || s === "pending_issue") ? 2 : 1;
+        const diff = rank(stB) - rank(stA);
+        if (diff !== 0) return diff;
+        return String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || ""));
+      });
+
+    const todayCleanReq = todayCleanCandidates[0] || null;
+    let cleaningStatus = "clean"; // "clean" | "dirty" | "in_progress"
+
+    if (todayCleanReq) {
+      const st = todayCleanReq.cleaningRequest?.status || todayCleanReq.status;
+      if (st === "in_progress" || st === "cleaning_now") {
+        cleaningStatus = "in_progress";
+      } else if (st === "dirty" || st === "pending" || st === "will_clean" || st === "pending_issue") {
+        cleaningStatus = "dirty";
+      } else if (st === "clean" || st === "inspected" || Boolean(todayCleanReq.completedAt)) {
+        cleaningStatus = "clean";
+      }
+    } else if (checkoutTodayRes) {
+      cleaningStatus = isCheckedOutToday ? "dirty" : "clean";
+    } else {
+      const hadYesterdayCheckout = flatReservations.some(r => String(r.checkoutDate || "").slice(0, 10) === yesterdayStr);
+      if (hadYesterdayCheckout) {
+        const cleanedSinceYesterday = allCleaningReqs.some(c => {
+          if (!isCleaningCandidate(c)) return false;
+          const reqD = String(c.requestDate || "").slice(0, 10);
+          const effD = String(c.effectiveDate || "").slice(0, 10);
+          if (reqD < yesterdayStr && effD < yesterdayStr) return false;
+          return c.status === "clean" || c.status === "inspected" || Boolean(c.completedAt);
+        });
+        if (!cleanedSinceYesterday) {
+          cleaningStatus = "dirty";
+        }
+      }
+    }
+
+    // 5. Detecção de "Flat Liberado" enviado ao hóspede + janela de check-in
+    let roomReadyMsgSent = false;
+    let roomReadySentTimeBr = null;
+    let expectedCheckinWindow = null;
+    let isCheckinWindowOpen = false;
+
+    if (checkinTodayRes) {
+      const rrInfo = detectRoomReadyNotificationForToday(dbRef, checkinTodayRes, todayStr);
+      roomReadyMsgSent = rrInfo.sent;
+      roomReadySentTimeBr = rrInfo.sentTimeBr;
+
+      let releaseTimeStr = standardCheckinTime;
+      try {
+        if (typeof getSameDayFlatReleaseState === "function") {
+          const relState = getSameDayFlatReleaseState(dbRef, checkinTodayRes, now);
+          if (relState?.releaseTimeStr) releaseTimeStr = relState.releaseTimeStr;
+          if (relState?.isFlatReadyNow) isCheckinWindowOpen = true;
+        }
+      } catch (_) {}
+
+      const isEarlyAuthorized = Boolean(
+        checkinTodayRes.earlyCheckinAuthorized ||
+        checkinTodayRes.pendingEarlyCheckin?.status === "paid"
+      );
+      if (isEarlyAuthorized) {
+        const earlyT = String(checkinTodayRes.earlyCheckinTime || checkinTodayRes.pendingEarlyCheckin?.requestedTime || "").trim();
+        if (/^\d{1,2}:\d{2}$/.test(earlyT)) {
+          const [eH, eM] = earlyT.split(":").map(Number);
+          if (brHour > eH || (brHour === eH && brMinute >= eM)) {
+            isCheckinWindowOpen = true;
+          }
+        }
+      }
+
+      if (isAtOrAfterStandardCheckin) {
+        isCheckinWindowOpen = true;
+      }
+
+      const accessInstructionsAlreadySent = Boolean(
+        checkinTodayRes.checkinInstructionsSent ||
+        checkinTodayRes.passwordSent ||
+        checkinTodayRes.lockCodeSent ||
+        checkinTodayRes.accessSent ||
+        checkinTodayRes.accessLiberated
+      );
+      if (accessInstructionsAlreadySent && cleaningStatus === "clean") {
+        isCheckinWindowOpen = true;
+      }
+
+      expectedCheckinWindow = String(
+        checkinTodayRes.estimatedArrivalTime ||
+        checkinTodayRes.arrivalTime ||
+        checkinTodayRes.eta ||
+        checkinTodayRes.earlyCheckinTime ||
+        checkinTodayRes.checkinTime ||
+        releaseTimeStr ||
+        standardCheckinTime
+      ).trim();
+    }
+
+    // Verifica se já há algum prestador/manutenção em andamento no flat agora
+    const hasOsInProgress = activeServiceOrders.some(ord =>
+      Array.isArray(ord.flats) && ord.flats.some(of => matchesFlat(of) && of.status === "in_progress")
+    );
+    const hasHmInProgress = activeHandymanInProgress.some(matchesFlat);
+    const serviceInProgress = Boolean(hasOsInProgress || hasHmInProgress);
+
+    const cleaningLabel =
+      cleaningStatus === "in_progress"
+        ? "Em limpeza agora"
+        : cleaningStatus === "dirty"
+          ? "Aguardando limpeza"
+          : "Limpo";
+
+    // 6. Classificação Determinística de Ocupação e Segurança de Entrada
+    const isConfirmedOccupied = Boolean(stayoverRes || hasPendingCheckoutToday || isPhysicallyCheckedIn);
+
+    let state = "vacant_clean";
+    let occupancyGroup = "vacant"; // "vacant" | "may_have_guest" | "cleaning" | "occupied"
+    let canEnter = "yes"; // "yes" | "caution_medium" | "caution_high" | "cleaning" | "no"
+    let statusBadge = "VAZIO";
+    let entryVerdict = "PODE ENTRAR • FLAT VAZIO";
+    let headline = "Vazio e limpo • Sem entrada hoje";
+    let detail = "Flat livre e sem previsão de hóspede para hoje. Mantenha o ambiente limpo ao finalizar.";
+
+    if (isConfirmedOccupied) {
+      state = "occupied";
+      occupancyGroup = "occupied";
+      canEnter = "no";
+      statusBadge = "OCUPADO";
+      entryVerdict = "NÃO ENTRAR • OCUPADO";
+      summary.occupiedDoNotEnter++;
+
+      if (stayoverRes) {
+        headline = "Hóspede em estadia no flat";
+        detail = "Apartamento ocupado por hóspede ativo. Não entre sem autorização expressa e aviso prévio.";
+      } else if (hasPendingCheckoutToday) {
+        headline = "Ocupado • Aguardando check-out hoje";
+        detail = `Hóspede com saída prevista hoje (até ${checkoutTimeStr}) ainda não realizou check-out.${hasCheckinToday ? " Há nova entrada prevista hoje após a saída." : ""}`;
+      } else {
+        headline = "Ocupado • Hóspede já entrou hoje";
+        detail = "Entrada do hóspede de hoje já foi confirmada. Há pessoa ocupando o flat.";
+      }
+    } else if (cleaningStatus === "in_progress") {
+      state = "cleaning";
+      occupancyGroup = "cleaning";
+      canEnter = "cleaning";
+      statusBadge = "VAZIO • EM LIMPEZA";
+      entryVerdict = "CAMAREIRA LIMPANDO AGORA";
+      summary.cleaningNow++;
+
+      if (hasCheckinToday) {
+        headline = "Sem hóspede • Limpando p/ entrada de hoje";
+        detail = "Hóspede anterior já saiu e a camareira está limpando agora. Atenção: assim que finalizar a limpeza e enviar mensagem de liberação, o novo hóspede já poderá entrar.";
+      } else {
+        headline = "Sem hóspede • Camareira no flat agora";
+        detail = "Não há hóspede no flat, mas a camareira está executando a limpeza neste momento. Alinhe antes de entrar.";
+      }
+    } else if (cleaningStatus === "dirty") {
+      state = "vacant_dirty";
+      occupancyGroup = "vacant";
+      canEnter = "yes";
+      statusBadge = "VAZIO";
+      entryVerdict = "PODE ENTRAR • VAZIO";
+      summary.canEnterVacant++;
+      summary.vacantDirty++;
+
+      if (isCheckedOutToday && hasCheckinToday) {
+        headline = "Vazio • Check-out já feito (aguarda limpeza)";
+        detail = "O hóspede anterior já fez check-out e o flat ainda não foi limpo nem liberado para o próximo hóspede. Pode entrar agora (atenção ao horário da faxina).";
+      } else if (isCheckedOutToday) {
+        headline = "Vazio • Check-out já realizado hoje";
+        detail = "O hóspede já saiu do flat hoje. Quarto aguardando limpeza e sem nova entrada hoje — melhor momento para serviços!";
+      } else if (hasCheckinToday) {
+        headline = "Vazio • Aguardando limpeza (há entrada hoje)";
+        detail = "Flat vazio e ainda não limpo/liberado para o hóspede que entra hoje. Pode entrar antes da limpeza finalizar.";
+      } else {
+        headline = "Vazio • Aguardando limpeza (sem entrada hoje)";
+        detail = "Flat desocupado aguardando limpeza e sem chegada de hóspede hoje. Ideal para serviços!";
+      }
+    } else if (hasCheckinToday) {
+      // Quarto está LIMPO (cleaningStatus === "clean") e há hóspede previsto para entrar hoje (sem confirmação no link ainda)
+      summary.cautionMayHaveGuest++;
+      occupancyGroup = "may_have_guest";
+
+      if (roomReadyMsgSent || isCheckinWindowOpen) {
+        state = "caution_released";
+        canEnter = "caution_high";
+        statusBadge = "PODE TER GENTE";
+        entryVerdict = "CUIDADO • PODE JÁ TER ENTRADO";
+        summary.cautionReleased++;
+
+        if (roomReadyMsgSent) {
+          const timePart = roomReadySentTimeBr ? ` às ${roomReadySentTimeBr}` : "";
+          headline = isCheckedOutToday
+            ? `Limpo pós-checkout • Msg de liberado enviada${timePart}`
+            : `Flat limpo • Msg de liberado enviada${timePart}`;
+          detail = `Limpeza concluída e mensagem dizendo que o flat está liberado para check-in já foi enviada ao hóspede${timePart}. Como muitos não clicam no link ao entrar, tenha MUITO CUIDADO: bata na porta e confirme na portaria antes de entrar!`;
+        } else {
+          headline = "Flat limpo • Horário de check-in já aberto";
+          detail = `Há hóspede para entrar hoje (previsão ${expectedCheckinWindow || standardCheckinTime}) e o flat já está limpo em horário de entrada. Como muitos não clicam no link informando que entraram, bata na porta e confirme na portaria antes de entrar!`;
+        }
+      } else {
+        state = "caution_checkin_today";
+        canEnter = "caution_medium";
+        statusBadge = "ENTRA HOJE • CUIDADO";
+        entryVerdict = "ATENÇÃO • HÓSPEDE ENTRA HOJE";
+        summary.cautionCheckinToday++;
+
+        headline = isCheckedOutToday
+          ? "Check-out feito e já limpo • Entrada hoje"
+          : `Vazio e limpo • Hóspede entra hoje (${expectedCheckinWindow || standardCheckinTime})`;
+        detail = `Quarto já está limpo para hóspede que entra hoje (msg de liberação ainda não enviada). Mesmo assim, confirme na portaria / bata na porta antes de entrar e tome cuidado para não sujar o flat.`;
+      }
+    } else {
+      state = "vacant_clean";
+      occupancyGroup = "vacant";
+      canEnter = "yes";
+      statusBadge = "VAZIO";
+      entryVerdict = "PODE ENTRAR • VAZIO & LIMPO";
+      summary.canEnterVacant++;
+      summary.vacantClean++;
+
+      headline = isCheckedOutToday
+        ? "Vazio e limpo • Check-out hoje já finalizado"
+        : "Vazio e limpo • Sem entrada hoje";
+      detail = "Flat desocupado, limpo e sem reserva entrando hoje. Pode entrar (cuidado apenas para manter o flat limpo ou avisar se precisar de limpeza).";
+    }
+
+    return {
+      flatId,
+      flatNumber,
+      floor: floorNum,
+      state,
+      occupancyGroup,
+      canEnter,
+      statusBadge,
+      entryVerdict,
+      headline,
+      detail,
+      cleaningStatus,
+      cleaningLabel,
+      hasCheckoutToday,
+      isCheckedOutToday,
+      checkoutTime: hasCheckoutToday ? checkoutTimeStr : null,
+      hasCheckinToday,
+      isPhysicallyCheckedIn,
+      roomReadyMsgSent,
+      roomReadySentTimeBr,
+      expectedCheckinWindow,
+      serviceInProgress
+    };
+  });
+
+  return {
+    success: true,
+    readOnly: true,
+    propertyName: "CorpFlats • Soho Residence",
+    date: todayStr,
+    updatedAt: now.toISOString(),
+    updatedAtTimeBr,
+    summary,
+    flats
+  };
+}
+
+function handlePublicReadOnlyFlatsStatus(req, res) {
+  try {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("X-Robots-Tag", "noindex, nofollow");
+    const payload = buildReadOnlyFlatStatusBoard(db);
+    return res.json(payload);
+  } catch (err) {
+    console.error("[PublicFlatsStatus] Erro ao consultar status somente leitura:", err);
+    return res.status(500).json({ error: "Não foi possível carregar o status dos flats no momento." });
+  }
+}
+
+app.get("/api/public/flats-status", handlePublicReadOnlyFlatsStatus);
+app.get("/api/public/flats-status/:token", handlePublicReadOnlyFlatsStatus);
 
 // ── Analytics & Reports ─────────────────────────────────────────────────────
 
@@ -100809,6 +101872,14 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
     rawPath.startsWith("/manutencao/") ||
     rawPath.startsWith("/faz-tudo/");
 
+  const isPublicFlatsStatus =
+    rawPath === "/status-flats" ||
+    rawPath.startsWith("/status-flats/") ||
+    rawPath === "/ocupacao-flats" ||
+    rawPath.startsWith("/ocupacao-flats/") ||
+    rawPath === "/mapa-status" ||
+    rawPath.startsWith("/mapa-status/");
+
   const isMaintenanceAdmin =
     rawPath.startsWith("/servicos") ||
     rawPath.startsWith("/service-orders") ||
@@ -101034,6 +102105,11 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
       : "Acesse os detalhes técnicos do chamado, fotos da ocorrência e registre a conclusão do reparo pelo celular.";
     image = resolvePreviewImageUrl("", "manutencao-preview.jpg");
     imageAlt = "Ordem de Serviço & Manutenção • CorpFlats";
+  } else if (isPublicFlatsStatus) {
+    title = "🏢 Status dos Flats ao Vivo (Somente Leitura) • CorpFlats";
+    desc = "Consulte em tempo real quais flats estão vazios para entrar, em limpeza, ocupados ou com alerta de hóspede chegando hoje.";
+    image = resolvePreviewImageUrl("", "manutencao-preview.jpg");
+    imageAlt = "Status dos Flats ao Vivo • CorpFlats";
   } else if (isMaintenanceAdmin) {
     title = "🔧 Central de Manutenção & Raio-X dos Flats • CorpFlats";
     desc = "Gestão de ordens de serviço, manutenções preventivas e histórico técnico das unidades CorpFlats.";

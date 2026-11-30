@@ -545,6 +545,11 @@ export function injectSessionContext(params = {}) {
             }
           : null,
       veiculo: sourceRes.vehicle || null,
+      veiculo_rascunho:
+        sourceRes.pendingVehicleDraft ||
+        runtime?.conversation?.pendingVehicleDraft ||
+        matchedGuest?.pendingVehicleDraft ||
+        null,
       link_pre_checkin: linkPreCheckinResolved,
       link_portal_hospede: linkPortalHospedeIndividual,
       ...(ocultarFinanceiro
@@ -593,6 +598,7 @@ export function injectSessionContext(params = {}) {
                   incluir_cafe: it.includeBreakfast,
                   hospede_titular: it.informGuestsLater ? 'A informar após pagamento' : it.guestName,
                   hospede_2: it.guest2Name || (it.guestCount >= 2 && it.guest2InformLater ? 'A informar' : null),
+                  veiculo: it.vehicle || null,
                   valor_flat: it.totalAmount,
                 })),
             },
@@ -690,6 +696,12 @@ export function injectSessionContext(params = {}) {
     matchedGuest?.pendingVehicle ||
     null;
 
+  const veiculoRascunho =
+    reservaSessao?.veiculo_rascunho ||
+    runtime?.conversation?.pendingVehicleDraft ||
+    matchedGuest?.pendingVehicleDraft ||
+    null;
+
   const sessionCtx = {
     data_hora_atual: isoNow,
     telefone_remetente: cleanPhone ? `+${cleanPhone}` : String(phone || ''),
@@ -702,6 +714,7 @@ export function injectSessionContext(params = {}) {
     reserva_atual: reservaSessao,
     ...(alertasTelefoneHospedeInvalido.length > 0 ? { alertas_telefone_hospede_invalido: alertasTelefoneHospedeInvalido } : {}),
     veiculo_pendente: veiculoPendente,
+    veiculo_rascunho: veiculoRascunho,
   };
 
   Object.defineProperty(sessionCtx, 'runtime', {
@@ -750,6 +763,8 @@ export function buildContextoSessaoJson(context) {
       estado_atual: context?.estado_atual || 'COMERCIAL_VENDAS',
       dados_hospede: context?.dados_hospede || context?.hospede || null,
       reserva_atual: sanitizedRes,
+      ...(context?.veiculo_pendente ? { veiculo_pendente: context.veiculo_pendente } : {}),
+      ...(context?.veiculo_rascunho ? { veiculo_rascunho: context.veiculo_rascunho } : {}),
       ...(Array.isArray(context?.alertas_telefone_hospede_invalido) && context.alertas_telefone_hospede_invalido.length > 0
         ? { alertas_telefone_hospede_invalido: context.alertas_telefone_hospede_invalido }
         : {}),
@@ -3051,13 +3066,36 @@ export const consultarDetalhesReservaTool = {
   },
 };
 
+export function normalizeAndValidateVehiclePlate(rawPlate) {
+  const raw = String(rawPlate || '').trim();
+  if (!raw) return { valid: false, empty: true, normalized: '' };
+  const alnum = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (alnum.length < 6 || alnum.length > 8) {
+    return { valid: false, empty: false, normalized: alnum };
+  }
+  if (/^(?:RES|PKG|FLAT|APTO?|UH|PIX|CPF|CNPJ|GAR)[0-9A-Z]*$/.test(alnum)) {
+    return { valid: false, empty: false, normalized: alnum };
+  }
+  const isBrStandardOrMercosul = /^[A-Z]{3}[0-9][A-Z0-9][0-9]{2}$/.test(alnum);
+  const isArgMercosul = /^[A-Z]{2}[0-9]{3}[A-Z]{2}$/.test(alnum);
+  const isPyMercosul = /^(?:[A-Z]{4}[0-9]{3}|[0-9]{3}[A-Z]{4})$/.test(alnum);
+  const isDiplomaticOrSpecial = /^[A-Z]{2,3}[0-9]{3,5}$/.test(alnum);
+  const valid =
+    isBrStandardOrMercosul ||
+    isArgMercosul ||
+    isPyMercosul ||
+    isDiplomaticOrSpecial;
+  return { valid, empty: false, normalized: alnum };
+}
+
 export const atualizarDadosHospedeTool = {
   name: 'atualizar_dados_hospede',
   description:
-    'Atualiza os dados cadastrais e operacionais do hóspede ou lead (CPF/CNPJ, e-mail, telefone/WhatsApp de hóspede em pacote ou reserva individual, horário previsto de chegada, ' +
-    'placa/marca/modelo/cor do veículo para garagem e nomes de acompanhantes). Quando o e-mail é atualizado, valida o endereço e reenvia os e-mails pendentes recentes. ' +
-    'Quando o Solicitante informar ou corrigir o telefone WhatsApp de um hóspede (especialmente após alertas_telefone_hospede_invalido), valida na Z-API, atualiza o cadastro, ' +
-    'reenvia as instruções individuais sem valores e agenda os lembretes da estadia. ' +
+    'Atualiza os dados cadastrais e operacionais do hóspede, acompanhante, solicitante ou lead (CPF/CNPJ, e-mail, telefone/WhatsApp de hóspede em pacote ou reserva individual, horário previsto de chegada, ' +
+    'placa/marca/modelo/cor do veículo para garagem — extraídos de texto, foto/print da placa/CRLV/locadora ou áudio — e nomes de acompanhantes). ' +
+    'Ao receber a placa, cadastra imediatamente na reserva e aciona o gatilho oficial de autorização de garagem (envia na hora para estadias de hoje/em andamento ou programa para as 07h do check-in em reservas futuras). ' +
+    'Se vier apenas modelo/cor sem placa, salva rascunho e solicita a placa. Quando o e-mail é atualizado, valida o endereço e reenvia os e-mails pendentes recentes. ' +
+    'Quando o Solicitante informar ou corrigir o telefone WhatsApp de um hóspede, valida na Z-API, atualiza o cadastro, reenvia as instruções individuais sem valores e agenda os lembretes da estadia. ' +
     'Caso o cliente envie os dados do veículo antes de ter reserva criada, grava vinculado ao WhatsApp dele para anexar automaticamente assim que a reserva for criada. Para FNRH e documento, envia sempre o link /pre-checkin/:code.',
   allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN', 'IN_STAY_CONCIERGE', 'POS_CHECKOUT'],
   parametersSchema: {
@@ -3082,22 +3120,31 @@ export const atualizarDadosHospedeTool = {
       codigo_reserva_alvo: {
         type: 'STRING',
         description:
-          'Código da reserva ou número do flat alvo quando o Solicitante gerencia vários flats (ex: "RES-512-0302" ou "512").',
+          'Código da reserva ou número do flat alvo quando o Solicitante gerencia vários flats — para telefone ou para veículo (ex: "RES-512-0302" ou "512").',
       },
       nome_hospede_alvo: {
         type: 'STRING',
         description:
-          'Nome do hóspede cujo telefone/dados devem ser atualizados quando houver mais de um hóspede no pacote/reserva.',
+          'Nome do hóspede cujo telefone ou veículo deve ser cadastrado/atualizado quando houver mais de um hóspede ou flat no pacote/reserva.',
       },
       indice_hospede_alvo: {
         type: 'INTEGER',
         description: 'Índice do hóspede na reserva (1, 2 ou 3) quando especificado.',
       },
       horario_previsto_chegada: { type: 'STRING', description: 'Horário previsto de chegada para o check-in no formato HH:MM.' },
-      placa_veiculo: { type: 'STRING', description: 'Placa do veículo caso o hóspede vá utilizar a garagem (ex: ABC1D23).' },
-      marca_veiculo: { type: 'STRING', description: 'Marca do veículo (ex: Toyota, Honda, VW).' },
-      modelo_veiculo: { type: 'STRING', description: 'Modelo do veículo (ex: Corolla, Civic, Nivus).' },
-      cor_veiculo: { type: 'STRING', description: 'Cor do veículo (ex: Prata, Preto, Branco).' },
+      placa_veiculo: {
+        type: 'STRING',
+        description:
+          'Placa do veículo informada por texto, foto/print ou áudio (ex: "ABC1D23" ou "ABC-1234"). Se o cliente informou apenas marca/modelo/cor e ainda não disse a placa, deixe vazio.',
+      },
+      marca_veiculo: { type: 'STRING', description: 'Marca do veículo (ex: Toyota, Honda, Jeep, VW).' },
+      modelo_veiculo: { type: 'STRING', description: 'Modelo do veículo (ex: Corolla, Civic, Compass, Nivus).' },
+      cor_veiculo: { type: 'STRING', description: 'Cor do veículo (ex: Prata, Preto, Branco, Cinza).' },
+      segundo_veiculo_adicional: {
+        type: 'BOOLEAN',
+        description:
+          'Passe TRUE SOMENTE quando o hóspede ou acompanhante pedir explicitamente para cadastrar um 2º veículo simultâneo extra no mesmo flat (além do carro já cadastrado). Passe FALSE (padrão) quando for 1º cadastro, complemento de modelo/cor ou substituição/troca de carro.',
+      },
       nomes_acompanhantes: {
         type: 'ARRAY',
         items: { type: 'STRING' },
@@ -3430,10 +3477,324 @@ export const atualizarDadosHospedeTool = {
         validatedEmail = emailValidation.normalizedEmail;
       }
 
-      const cleanPlate = args.placa_veiculo ? String(args.placa_veiculo).toUpperCase().replace(/[^A-Z0-9-]/g, '').trim() : '';
+      const nowIso = new Date().toISOString();
+      const rawPlateInput = args.placa_veiculo !== undefined ? String(args.placa_veiculo).trim() : '';
       const cleanBrand = args.marca_veiculo ? String(args.marca_veiculo).trim() : '';
       const cleanModel = args.modelo_veiculo ? String(args.modelo_veiculo).trim() : '';
       const cleanColor = args.cor_veiculo ? String(args.cor_veiculo).trim() : '';
+      const wantsSecondCar = args.segundo_veiculo_adicional === true;
+
+      const senderDigitsForVeh = normalizePhoneDigits(context.telefone_remetente);
+      const matchedGuestForVeh = Array.isArray(db?.guests) && senderDigitsForVeh
+        ? db.guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, senderDigitsForVeh))
+        : null;
+      const convObj = context.runtime?.conversation || null;
+      const existingConvDraft =
+        convObj?.pendingVehicleDraft ||
+        matchedGuestForVeh?.pendingVehicleDraft ||
+        null;
+
+      const hasExplicitTargetArg = Boolean(
+        (args.codigo_reserva_alvo && String(args.codigo_reserva_alvo).trim()) ||
+        (args.nome_hospede_alvo && String(args.nome_hospede_alvo).trim())
+      );
+      const hasVehicleInputs = Boolean(
+        rawPlateInput ||
+        cleanBrand ||
+        cleanModel ||
+        cleanColor ||
+        wantsSecondCar ||
+        (existingConvDraft && hasExplicitTargetArg && rawNewGuestPhone === '')
+      );
+
+      // Resolução determinística da reserva alvo para veículo (suporta Titular, Acompanhante e Solicitante Multi-Flat)
+      let vehicleTargetRes = null;
+      let vehicleGuestSlotNumber = Number(args.indice_hospede_alvo) > 0
+        ? Number(args.indice_hospede_alvo)
+        : (Number(reserva?.indice_hospede) > 0 ? Number(reserva.indice_hospede) : 1);
+
+      if (Array.isArray(db?.reservations) && (reserva || senderDigitsForVeh)) {
+        const nowMsVeh = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+        const todayIsoVeh = String(context.data_hora_atual || nowIso).slice(0, 10);
+        const activeReqFlats = db.reservations.filter((r) => {
+          if (!r) return false;
+          if (r.isRoomMoveHistoricalSegment && String(r.checkoutDate || '').slice(0, 10) <= todayIsoVeh) return false;
+          const st = String(r.status || '').toLowerCase().trim();
+          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out'].includes(st)) return false;
+          if (r.checkoutCompleted) return false;
+          const paySt = String(r.paymentStatus || '').toLowerCase().trim();
+          const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
+          const holdExp = r.expiresAt || r.holdExpiresAt;
+          if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && !isPaidIt && holdExp) {
+            const expMs = new Date(holdExp).getTime();
+            if (Number.isFinite(expMs) && expMs <= nowMsVeh) return false;
+          }
+          const reqCand = r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || '';
+          return Boolean(
+            senderDigitsForVeh &&
+            (phonesMatch(reqCand, senderDigitsForVeh) ||
+              (r.requesterIsGuest1 && phonesMatch(r.guestPhone || r.phone, senderDigitsForVeh)))
+          );
+        });
+
+        const targetCodeVeh = normTextSimple(args.codigo_reserva_alvo).replace(/^flat\s*/i, '');
+        const targetNameVeh = normTextSimple(args.nome_hospede_alvo);
+        const isRequesterRole =
+          reserva?.papel_remetente === 'SOLICITANTE_PACOTE' ||
+          reserva?.papel_remetente === 'SOLICITANTE' ||
+          activeReqFlats.length > 1;
+
+        if (hasVehicleInputs && isRequesterRole && activeReqFlats.length > 1) {
+          let pool = activeReqFlats;
+          if (targetCodeVeh) {
+            const byCode = pool.filter((r) => {
+              const rc = normTextSimple(r.code || r.reservationCode || '');
+              const rf = normTextSimple(r.flatNumber || '');
+              return rc === targetCodeVeh || rf === targetCodeVeh || rc.includes(targetCodeVeh);
+            });
+            if (byCode.length > 0) pool = byCode;
+          }
+          if (targetNameVeh && pool.length > 1) {
+            const byName = pool.filter((r) => {
+              const gArr = Array.isArray(r.guests) ? r.guests : [];
+              const names = [r.guestName, ...gArr.map((g) => g?.name)].filter(Boolean);
+              return names.some((nm) => normTextSimple(nm).includes(targetNameVeh));
+            });
+            if (byName.length > 0) pool = byName;
+          }
+
+          if (pool.length > 1 && !targetCodeVeh && !targetNameVeh) {
+            const preCheck = rawPlateInput ? normalizeAndValidateVehiclePlate(rawPlateInput) : { valid: false, normalized: '' };
+            const ambigDraft = {
+              ...(existingConvDraft || {}),
+              ...(preCheck.valid ? { plate: preCheck.normalized } : {}),
+              ...(cleanBrand ? { brand: cleanBrand } : {}),
+              ...(cleanModel ? { model: cleanModel } : {}),
+              ...(cleanColor ? { color: cleanColor } : {}),
+              updatedAt: nowIso,
+            };
+            if (convObj) convObj.pendingVehicleDraft = ambigDraft;
+            if (typeof context.runtime?.saveDatabase === 'function') {
+              await context.runtime.saveDatabase();
+            }
+            const flatsListStr = pool
+              .map((r) => `*Flat ${r.flatNumber}* (${r.code || r.id} — ${r.guestName || 'A definir'})`)
+              .join(', ');
+            const vehSummaryStr = [preCheck.normalized || rawPlateInput, cleanBrand, cleanModel, cleanColor]
+              .filter(Boolean)
+              .join(' • ');
+            const msgAmbigVeh =
+              `Explique com cordialidade ao solicitante que você já anotou os dados do veículo${vehSummaryStr ? ` (*${vehSummaryStr}*)` : ''}, ` +
+              `mas localizou mais de um flat ativo vinculado a este pacote/solicitante (${flatsListStr}). ` +
+              `Pergunte a qual número de flat ou hóspede este veículo pertence para gravar e liberar na garagem imediatamente.`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'AMBIGUIDADE_RESERVA_ALVO',
+              dados: {
+                flats_ativos: pool.map((r) => ({
+                  codigo_reserva: r.code || r.id,
+                  flat: String(r.flatNumber || ''),
+                  hospede: r.guestName || 'A definir',
+                  veiculo_atual: r.vehicle || null,
+                })),
+                rascunho_veiculo_retido: ambigDraft,
+              },
+              instrucao_para_ia: msgAmbigVeh,
+              instrucao_resposta_ia: msgAmbigVeh,
+            };
+          }
+
+          if (pool.length > 1) {
+            const flatsListStr = pool
+              .map((r) => `*Flat ${r.flatNumber}* (${r.code || r.id} — ${r.guestName || 'A definir'})`)
+              .join(', ');
+            const msgAmbigVeh2 =
+              `Pergunte educadamente a qual flat específico (${flatsListStr}) este veículo pertence antes de cadastrar na garagem.`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'AMBIGUIDADE_RESERVA_ALVO',
+              instrucao_para_ia: msgAmbigVeh2,
+              instrucao_resposta_ia: msgAmbigVeh2,
+            };
+          }
+
+          vehicleTargetRes = pool[0] || null;
+        } else if (hasVehicleInputs && (targetCodeVeh || targetNameVeh) && activeReqFlats.length === 1) {
+          vehicleTargetRes = activeReqFlats[0];
+        }
+
+        if (!vehicleTargetRes && reserva) {
+          if (hasVehicleInputs && targetCodeVeh) {
+            const explicitRes = db.reservations.find((r) => {
+              if (!r) return false;
+              const st = String(r.status || '').toLowerCase().trim();
+              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show'].includes(st)) return false;
+              const rc = normTextSimple(r.code || r.reservationCode || '');
+              const rf = normTextSimple(r.flatNumber || '');
+              const matchesSender =
+                phonesMatch(r.guestPhone || r.phone, senderDigitsForVeh) ||
+                phonesMatch(r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone, senderDigitsForVeh) ||
+                (Array.isArray(r.guests) && r.guests.some((g) => phonesMatch(g?.phone || g?.whatsapp, senderDigitsForVeh)));
+              return matchesSender && (rc === targetCodeVeh || rf === targetCodeVeh || rc.includes(targetCodeVeh));
+            });
+            if (explicitRes) vehicleTargetRes = explicitRes;
+          }
+          if (!vehicleTargetRes) {
+            vehicleTargetRes = db.reservations.find((r) => matchesSessionReservation(r, reserva)) || null;
+          }
+        }
+
+        if (vehicleTargetRes && senderDigitsForVeh && Array.isArray(vehicleTargetRes.guests)) {
+          const compIdx = vehicleTargetRes.guests.findIndex((g) => phonesMatch(g?.phone || g?.whatsapp, senderDigitsForVeh));
+          if (compIdx >= 0 && !(Number(args.indice_hospede_alvo) > 0)) {
+            vehicleGuestSlotNumber = compIdx + 1;
+          }
+        }
+      }
+
+      const draftSource =
+        convObj?.pendingVehicleDraft ||
+        vehicleTargetRes?.pendingVehicleDraft ||
+        matchedGuestForVeh?.pendingVehicleDraft ||
+        null;
+
+      const existingPlateOnTarget = String(
+        vehicleTargetRes?.vehicle?.plate || vehicleTargetRes?.vehiclePlate || ''
+      )
+        .toUpperCase()
+        .trim();
+
+      // TRAVA: Limite condominial de 1 vaga por flat quando pedir 2º veículo simultâneo
+      if (wantsSecondCar && vehicleTargetRes && existingPlateOnTarget) {
+        const candidateCheck = rawPlateInput ? normalizeAndValidateVehiclePlate(rawPlateInput) : { valid: false, normalized: '' };
+        if (!candidateCheck.valid || candidateCheck.normalized !== existingPlateOnTarget) {
+          const curDesc = [
+            vehicleTargetRes.vehicle?.brand,
+            vehicleTargetRes.vehicle?.model,
+            vehicleTargetRes.vehicle?.color,
+          ]
+            .filter(Boolean)
+            .join(' ');
+          const msgSecondCar =
+            `Explique com muita cordialidade que, pelas normas do condomínio Edifício Soho, cada flat dispõe gratuitamente de *1 vaga de garagem coberta rotativa*, ` +
+            `que no momento já está vinculada ao veículo placa *${existingPlateOnTarget}*${curDesc ? ` (${curDesc})` : ''} no *Flat ${vehicleTargetRes.flatNumber}*. ` +
+            `Pergunte se o hóspede deseja *substituir* o veículo autorizado para a nova placa${candidateCheck.normalized ? ` (*${candidateCheck.normalized}*)` : ''} ou manter o atual — ` +
+            `e caso ele insista na necessidade de uma 2ª vaga ou peça exceção, acione imediatamente a ferramenta notificar_administrador.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'LIMITE_UMA_VAGA_POR_FLAT',
+            dados: {
+              vagas_inclusas_por_flat: 1,
+              flat: String(vehicleTargetRes.flatNumber || ''),
+              veiculo_atual: vehicleTargetRes.vehicle || { plate: existingPlateOnTarget },
+              nova_placa_solicitada: candidateCheck.normalized || rawPlateInput || null,
+            },
+            instrucao_para_ia: msgSecondCar,
+            instrucao_resposta_ia: msgSecondCar,
+          };
+        }
+      }
+
+      // Validação determinística da placa + suporte a rascunho parcial (modelo/cor sem placa) e complemento multi-turn
+      let cleanPlate = '';
+      let resolvedBrand = cleanBrand;
+      let resolvedModel = cleanModel;
+      let resolvedColor = cleanColor;
+      let savedPartialDraft = null;
+
+      const candidateRawPlate = rawPlateInput || (draftSource?.plate ? String(draftSource.plate).trim() : '');
+      if (candidateRawPlate) {
+        const plateValidation = normalizeAndValidateVehiclePlate(candidateRawPlate);
+        if (!plateValidation.valid) {
+          const partialOnInvalid = {
+            brand: cleanBrand || draftSource?.brand || '',
+            model: cleanModel || draftSource?.model || '',
+            color: cleanColor || draftSource?.color || '',
+            updatedAt: nowIso,
+          };
+          if (partialOnInvalid.brand || partialOnInvalid.model || partialOnInvalid.color) {
+            if (convObj) convObj.pendingVehicleDraft = partialOnInvalid;
+            if (vehicleTargetRes) vehicleTargetRes.pendingVehicleDraft = partialOnInvalid;
+            else if (matchedGuestForVeh) matchedGuestForVeh.pendingVehicleDraft = partialOnInvalid;
+            if (typeof context.runtime?.saveDatabase === 'function') {
+              await context.runtime.saveDatabase();
+            }
+          }
+          const msgInvalidPlate =
+            `Explique com gentileza que a placa informada ("${rawPlateInput || candidateRawPlate}") parece estar incompleta ou fora do padrão de placas (ex: *ABC1D23* ou *ABC1234*) ` +
+            `e, por segurança, ainda não enviamos a liberação para a garagem. Peça por favor para confirmar os 7 caracteres completos da placa.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'PLACA_INVALIDA',
+            dados: {
+              placa_informada: rawPlateInput || candidateRawPlate,
+              rascunho_parcial_salvo: partialOnInvalid,
+            },
+            instrucao_para_ia: msgInvalidPlate,
+            instrucao_resposta_ia: msgInvalidPlate,
+          };
+        }
+        cleanPlate = plateValidation.normalized;
+        const sameAsExisting = Boolean(existingPlateOnTarget && existingPlateOnTarget === cleanPlate);
+        resolvedBrand =
+          cleanBrand ||
+          draftSource?.brand ||
+          (sameAsExisting ? String(vehicleTargetRes?.vehicle?.brand || vehicleTargetRes?.vehicleBrand || '') : '');
+        resolvedModel =
+          cleanModel ||
+          draftSource?.model ||
+          (sameAsExisting ? String(vehicleTargetRes?.vehicle?.model || vehicleTargetRes?.vehicleModel || '') : '');
+        resolvedColor =
+          cleanColor ||
+          draftSource?.color ||
+          (sameAsExisting ? String(vehicleTargetRes?.vehicle?.color || vehicleTargetRes?.vehicleColor || '') : '');
+      } else if (cleanBrand || cleanModel || cleanColor) {
+        const existingVehObj = vehicleTargetRes
+          ? (vehicleTargetRes.vehicle || (existingPlateOnTarget ? { plate: existingPlateOnTarget } : null))
+          : (convObj?.pendingVehicle || matchedGuestForVeh?.pendingVehicle || null);
+        const exPlate = String(existingVehObj?.plate || '').toUpperCase().trim();
+        const exModNorm = normTextSimple(existingVehObj?.model);
+        const inModNorm = normTextSimple(cleanModel);
+        const isComplementingExistingPlate = Boolean(
+          exPlate &&
+          !wantsSecondCar &&
+          (!exModNorm || !inModNorm || exModNorm.includes(inModNorm) || inModNorm.includes(exModNorm))
+        );
+
+        if (isComplementingExistingPlate) {
+          cleanPlate = exPlate;
+          resolvedBrand = cleanBrand || String(existingVehObj?.brand || '');
+          resolvedModel = cleanModel || String(existingVehObj?.model || '');
+          resolvedColor = cleanColor || String(existingVehObj?.color || '');
+        } else {
+          savedPartialDraft = {
+            brand: cleanBrand || draftSource?.brand || '',
+            model: cleanModel || draftSource?.model || '',
+            color: cleanColor || draftSource?.color || '',
+            updatedAt: nowIso,
+          };
+          if (convObj) convObj.pendingVehicleDraft = savedPartialDraft;
+          if (vehicleTargetRes) {
+            vehicleTargetRes.pendingVehicleDraft = savedPartialDraft;
+          } else if (db) {
+            if (!Array.isArray(db.guests)) db.guests = [];
+            let gRec = matchedGuestForVeh;
+            if (!gRec && senderDigitsForVeh) {
+              gRec = {
+                id: db.guests.length > 0 ? Math.max(...db.guests.map((g) => Number(g.id) || 0)) + 1 : 1,
+                name: context.hospede?.nome || 'Cliente WhatsApp',
+                fullName: context.hospede?.nome || 'Cliente WhatsApp',
+                phone: senderDigitsForVeh,
+                email: validatedEmail || '',
+                document: args.cpf_cnpj ? String(args.cpf_cnpj).replace(/\D+/g, '') : '',
+                createdAt: nowIso,
+              };
+              db.guests.push(gRec);
+            }
+            if (gRec) gRec.pendingVehicleDraft = savedPartialDraft;
+          }
+        }
+      }
 
       // Trava determinística contra hóspede duplicado (mesmo nome completo do Hóspede Principal ou CPF repetido entre fichas)
       const normNameDupRuntime = (raw) => {
@@ -3465,9 +3826,10 @@ export const atualizarDadosHospedeTool = {
       };
 
       const activeResForDupGuard =
-        reserva && Array.isArray(db?.reservations)
+        vehicleTargetRes ||
+        (reserva && Array.isArray(db?.reservations)
           ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
-          : null;
+          : null);
 
       if (Array.isArray(args.nomes_acompanhantes) && args.nomes_acompanhantes.length > 0) {
         const mainGuestNameRaw = activeResForDupGuard
@@ -3545,15 +3907,18 @@ export const atualizarDadosHospedeTool = {
       if (args.horario_previsto_chegada)
         camposAtualizados.push(`Horário previsto de chegada: ${args.horario_previsto_chegada}`);
       if (cleanPlate) {
-        const descCarro = [cleanBrand, cleanModel, cleanColor].filter(Boolean).join(' ');
+        const descCarro = [resolvedBrand, resolvedModel, resolvedColor].filter(Boolean).join(' ');
         camposAtualizados.push(`Veículo: Placa ${cleanPlate}${descCarro ? ` (${descCarro})` : ''}`);
+      } else if (savedPartialDraft) {
+        const descDraft = [savedPartialDraft.brand, savedPartialDraft.model, savedPartialDraft.color].filter(Boolean).join(' ');
+        camposAtualizados.push(`Rascunho de veículo anotado: ${descDraft} (aguardando placa)`);
       }
       if (Array.isArray(args.nomes_acompanhantes) && args.nomes_acompanhantes.length > 0) {
         camposAtualizados.push(`Acompanhantes: ${args.nomes_acompanhantes.join(', ')}`);
       }
 
       // CENÁRIO 1: Cliente enviou dados (ex: placa/carro/e-mail) ANTES de ter uma reserva criada para ele
-      if (!reserva && !phoneUpdateResult) {
+      if (!reserva && !vehicleTargetRes && !phoneUpdateResult) {
         if (camposAtualizados.length === 0) {
           const msg =
             'Explique educadamente que você não localizou uma reserva ativa vinculada a este número no momento e pergunte se ele deseja fazer uma reserva ou informar os dados do veículo/cadastro.';
@@ -3569,15 +3934,16 @@ export const atualizarDadosHospedeTool = {
         const vehiclePayload = cleanPlate
           ? {
               plate: cleanPlate,
-              brand: cleanBrand,
-              model: cleanModel,
-              color: cleanColor,
-              updatedAt: new Date().toISOString(),
+              brand: resolvedBrand,
+              model: resolvedModel,
+              color: resolvedColor,
+              updatedAt: nowIso,
             }
           : null;
 
-        if (context.runtime?.conversation && vehiclePayload) {
-          context.runtime.conversation.pendingVehicle = vehiclePayload;
+        if (convObj && vehiclePayload) {
+          convObj.pendingVehicle = vehiclePayload;
+          delete convObj.pendingVehicleDraft;
         }
 
         if (db) {
@@ -3591,7 +3957,7 @@ export const atualizarDadosHospedeTool = {
               phone: cleanPhone,
               email: validatedEmail || '',
               document: args.cpf_cnpj ? String(args.cpf_cnpj).replace(/\D+/g, '') : '',
-              createdAt: new Date().toISOString(),
+              createdAt: nowIso,
             };
             db.guests.push(guestRec);
           }
@@ -3599,6 +3965,11 @@ export const atualizarDadosHospedeTool = {
             if (vehiclePayload) {
               guestRec.pendingVehicle = vehiclePayload;
               guestRec.vehicle = vehiclePayload;
+              guestRec.vehiclePlate = vehiclePayload.plate;
+              guestRec.vehicleBrand = vehiclePayload.brand;
+              guestRec.vehicleModel = vehiclePayload.model;
+              guestRec.vehicleColor = vehiclePayload.color;
+              delete guestRec.pendingVehicleDraft;
             }
             if (args.cpf_cnpj) guestRec.document = String(args.cpf_cnpj).replace(/\D+/g, '');
             if (validatedEmail) guestRec.email = validatedEmail;
@@ -3617,9 +3988,36 @@ export const atualizarDadosHospedeTool = {
           }
         }
 
+        if (savedPartialDraft && !vehiclePayload) {
+          const descDraft = [savedPartialDraft.brand, savedPartialDraft.model, savedPartialDraft.color].filter(Boolean).join(' ');
+          const msgDraftLead =
+            `Confirme com simpatia que você já anotou o veículo (*${descDraft}*) vinculado ao WhatsApp dele e peça apenas a *placa* completa para deixar o cadastro pronto para quando a reserva for concluída.`;
+          return {
+            status: 'SUCESSO_EXECUTADO',
+            dados: {
+              reserva_id: null,
+              pre_captura_whatsapp: true,
+              aguardando_placa: true,
+              rascunho_veiculo_salvo: savedPartialDraft,
+              campos_atualizados: camposAtualizados,
+            },
+            instrucao_para_ia: msgDraftLead,
+            instrucao_resposta_ia: msgDraftLead,
+          };
+        }
+
+        const missingLeadOpt = [];
+        if (vehiclePayload) {
+          if (!vehiclePayload.model && !vehiclePayload.brand) missingLeadOpt.push('modelo');
+          if (!vehiclePayload.color) missingLeadOpt.push('cor');
+        }
+        const optLeadHint = missingLeadOpt.length > 0
+          ? ` Pergunte gentilmente se ele também puder informar ${missingLeadOpt.join(' e ')} do veículo para deixar o cadastro completo.`
+          : '';
+
         const msg =
           `Confirme com cordialidade que os dados informados (${camposAtualizados.join(' | ')}) já foram salvos e vinculados ao seu número de WhatsApp. ` +
-          `Explique que, assim que a reserva dele for criada no sistema, esses dados serão anexados automaticamente!`;
+          `Explique que, assim que a reserva dele for criada no sistema, o veículo será anexado e autorizado automaticamente!${optLeadHint}`;
 
         return {
           status: 'SUCESSO_EXECUTADO',
@@ -3645,102 +4043,217 @@ export const atualizarDadosHospedeTool = {
         };
       }
 
+      const targetRes =
+        vehicleTargetRes ||
+        (reserva && Array.isArray(db?.reservations)
+          ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
+          : null);
+
       const baseUrl =
         db?.settings?.baseUrl ||
         (typeof process !== 'undefined' && process.env?.SERVER_BASE_URL) ||
         'https://corpflats.com.br';
-      const targetRefCode = phoneUpdateResult?.reservationCode || reserva?.id || '';
+      const targetRefCode =
+        phoneUpdateResult?.reservationCode ||
+        targetRes?.code ||
+        targetRes?.reservationCode ||
+        reserva?.id ||
+        '';
+      const targetFlatLabel = targetRes?.flatNumber
+        ? `Flat ${targetRes.flatNumber}`
+        : (reserva?.nome_imovel || 'Flat');
       const linkPreCheckin = targetRefCode ? `${baseUrl}/pre-checkin/${targetRefCode}` : `${baseUrl}/reservar`;
 
       let garageDispatchResult = null;
       let jaTinhaDisparadoGatilhos = false;
+      let wasReplacedPlate = false;
+      let previousPlateRegistered = '';
       let emailResendSummary = null;
 
-      if (reserva && Array.isArray(db?.reservations)) {
-        const targetRes = db.reservations.find((r) => matchesSessionReservation(r, reserva));
-        if (targetRes) {
-          jaTinhaDisparadoGatilhos = Boolean(
-            targetRes.morningEmailSentAt ||
-              targetRes.receptionNotifiedAt ||
-              targetRes.vehicle?.garageNotifiedAt
-          );
+      if (targetRes) {
+        jaTinhaDisparadoGatilhos = Boolean(
+          targetRes.morningEmailSentAt ||
+            targetRes.receptionNotifiedAt ||
+            targetRes.vehicle?.garageNotifiedAt
+        );
 
-          if (args.cpf_cnpj) {
-            const docClean = String(args.cpf_cnpj).replace(/\D+/g, '');
-            targetRes.guestCpf = docClean;
-            targetRes.guestDocument = docClean;
-          }
-          if (args.horario_previsto_chegada)
-            targetRes.estimatedArrivalTime = args.horario_previsto_chegada;
-          if (Array.isArray(args.nomes_acompanhantes) && args.nomes_acompanhantes.length > 0) {
-            targetRes.companions = args.nomes_acompanhantes;
-          }
+        if (args.cpf_cnpj) {
+          const docClean = String(args.cpf_cnpj).replace(/\D+/g, '');
+          targetRes.guestCpf = docClean;
+          targetRes.guestDocument = docClean;
+        }
+        if (args.horario_previsto_chegada)
+          targetRes.estimatedArrivalTime = args.horario_previsto_chegada;
+        if (Array.isArray(args.nomes_acompanhantes) && args.nomes_acompanhantes.length > 0) {
+          targetRes.companions = args.nomes_acompanhantes;
+        }
 
-          if (cleanPlate) {
-            const nextVehicle = {
+        if (cleanPlate) {
+          previousPlateRegistered = String(targetRes.vehicle?.plate || targetRes.vehiclePlate || '').toUpperCase().trim();
+          const samePlate = Boolean(previousPlateRegistered && previousPlateRegistered === cleanPlate);
+          wasReplacedPlate = Boolean(previousPlateRegistered && !samePlate);
+
+          const prevSignature =
+            targetRes.vehicle?.lastNotifiedSignature ??
+            (targetRes.vehicle?.lastNotifiedPlate
+              ? `${String(targetRes.vehicle.lastNotifiedPlate).toUpperCase().trim()}|||`
+              : '');
+          const newSignature = [cleanPlate, resolvedBrand, resolvedModel, resolvedColor]
+            .map((v) => String(v || '').trim().toUpperCase())
+            .join('|');
+          const signatureChanged = newSignature !== prevSignature;
+
+          const nextVehicle = {
+            ...(samePlate && targetRes.vehicle ? targetRes.vehicle : {}),
+            plate: cleanPlate,
+            brand: resolvedBrand,
+            model: resolvedModel,
+            color: resolvedColor,
+            updatedAt: nowIso,
+          };
+          targetRes.vehicle = nextVehicle;
+          targetRes.vehiclePlate = cleanPlate;
+          targetRes.vehicleBrand = resolvedBrand;
+          targetRes.vehicleModel = resolvedModel;
+          targetRes.vehicleColor = resolvedColor;
+          delete targetRes.pendingVehicleDraft;
+          if (convObj) delete convObj.pendingVehicleDraft;
+          if (matchedGuestForVeh) delete matchedGuestForVeh.pendingVehicleDraft;
+
+          // Sincroniza ficha do hóspede / acompanhante e preCheckinDrafts para já aparecer preenchido no /pre-checkin e /garagem
+          const slotIdx = Math.max(0, (Number(vehicleGuestSlotNumber) || 1) - 1);
+          if (Array.isArray(targetRes.guests) && targetRes.guests[slotIdx]) {
+            targetRes.guests[slotIdx].vehicle = {
               plate: cleanPlate,
-              brand: cleanBrand || targetRes.vehicle?.brand || '',
-              model: cleanModel || targetRes.vehicle?.model || '',
-              color: cleanColor || targetRes.vehicle?.color || '',
-              updatedAt: new Date().toISOString(),
+              brand: resolvedBrand,
+              model: resolvedModel,
+              color: resolvedColor,
             };
-            targetRes.vehicle = { ...(targetRes.vehicle || {}), ...nextVehicle };
-            targetRes.vehiclePlate = cleanPlate;
+          } else if (slotIdx === 0 && Array.isArray(targetRes.guests) && targetRes.guests.length === 0) {
+            targetRes.guests.push({
+              name: targetRes.guestName || context.hospede?.nome || '',
+              phone: targetRes.guestPhone || '',
+              vehicle: {
+                plate: cleanPlate,
+                brand: resolvedBrand,
+                model: resolvedModel,
+                color: resolvedColor,
+              },
+            });
+          }
 
-            const triggerGarageFn =
-              context.runtime?.triggerGarageEmailNotification ||
-              globalThis.triggerGarageEmailNotification;
-            if (typeof triggerGarageFn === 'function') {
-              garageDispatchResult = triggerGarageFn(
-                db,
-                context.runtime?.saveDatabase,
-                targetRes,
-                nextVehicle,
-                {
-                  trigger: jaTinhaDisparadoGatilhos
-                    ? 'sofia_whatsapp_vehicle_retrigger'
-                    : 'sofia_whatsapp_vehicle',
-                  source: 'Sofia IA (WhatsApp)',
-                  retriggerIfAlreadySent: true,
-                  retriggerReceptionIfAlreadyNotified: jaTinhaDisparadoGatilhos,
-                }
-              );
+          if (targetRes.preCheckinDrafts && typeof targetRes.preCheckinDrafts === 'object') {
+            const draftKey = String(slotIdx + 1);
+            if (targetRes.preCheckinDrafts[draftKey] && typeof targetRes.preCheckinDrafts[draftKey] === 'object') {
+              targetRes.preCheckinDrafts[draftKey].vehiclePlate = cleanPlate;
+              targetRes.preCheckinDrafts[draftKey].vehicleBrand = resolvedBrand;
+              targetRes.preCheckinDrafts[draftKey].vehicleModel = resolvedModel;
+              targetRes.preCheckinDrafts[draftKey].vehicleColor = resolvedColor;
+              if (!targetRes.preCheckinDrafts[draftKey].transportMethod) {
+                targetRes.preCheckinDrafts[draftKey].transportMethod = 'Carro próprio';
+              }
             }
           }
 
-          if (validatedEmail) {
-            const guestIdx = Number(targetRes.emailCorrectionRequest?.guestIndex) || 1;
-            emailResendSummary = await updateGuestEmailAndResendRecentPending({
-              db,
-              saveDatabase: context.runtime?.saveDatabase,
-              reservation: targetRes,
-              guestIndex: guestIdx,
-              newEmail: validatedEmail,
-              maxAgeHours: 72,
-              baseUrl,
-            });
-          } else {
-            targetRes.updatedAt = new Date().toISOString();
-            if (typeof context.runtime?.saveDatabase === 'function') {
-              await context.runtime.saveDatabase();
+          if (Array.isArray(db?.guests)) {
+            const targetGuestPhone = targetRes.guestPhone || senderDigitsForVeh;
+            const gMatch = db.guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, targetGuestPhone));
+            if (gMatch) {
+              gMatch.vehiclePlate = cleanPlate;
+              gMatch.vehicleBrand = resolvedBrand;
+              gMatch.vehicleModel = resolvedModel;
+              gMatch.vehicleColor = resolvedColor;
+              gMatch.vehicle = {
+                plate: cleanPlate,
+                brand: resolvedBrand,
+                model: resolvedModel,
+                color: resolvedColor,
+              };
             }
+          }
+          if (targetRes.guestEmail && Array.isArray(db?.guestAccounts)) {
+            const acc = db.guestAccounts.find(
+              (a) => String(a?.email || '').toLowerCase() === String(targetRes.guestEmail).toLowerCase()
+            );
+            if (acc) {
+              acc.vehicle = {
+                plate: cleanPlate,
+                brand: resolvedBrand,
+                model: resolvedModel,
+                color: resolvedColor,
+              };
+            }
+          }
+
+          const triggerGarageFn =
+            context.runtime?.triggerGarageEmailNotification ||
+            globalThis.triggerGarageEmailNotification;
+          if (typeof triggerGarageFn === 'function') {
+            garageDispatchResult = triggerGarageFn(
+              db,
+              context.runtime?.saveDatabase,
+              targetRes,
+              nextVehicle,
+              {
+                trigger: jaTinhaDisparadoGatilhos
+                  ? 'sofia_whatsapp_vehicle_retrigger'
+                  : 'sofia_whatsapp_vehicle',
+                source: 'Sofia IA (WhatsApp)',
+                retriggerIfAlreadySent: signatureChanged,
+                retriggerReceptionIfAlreadyNotified: jaTinhaDisparadoGatilhos && signatureChanged,
+              }
+            );
+          }
+        }
+
+        if (validatedEmail) {
+          const guestIdx = Number(targetRes.emailCorrectionRequest?.guestIndex) || 1;
+          emailResendSummary = await updateGuestEmailAndResendRecentPending({
+            db,
+            saveDatabase: context.runtime?.saveDatabase,
+            reservation: targetRes,
+            guestIndex: guestIdx,
+            newEmail: validatedEmail,
+            maxAgeHours: 72,
+            baseUrl,
+          });
+        } else {
+          targetRes.updatedAt = nowIso;
+          if (typeof context.runtime?.saveDatabase === 'function') {
+            await context.runtime.saveDatabase();
           }
         }
       }
 
       let detalheGaragem = '';
+      const missingVehicleFields = [];
       if (cleanPlate) {
+        if (!resolvedModel && !resolvedBrand) missingVehicleFields.push('modelo');
+        if (!resolvedColor) missingVehicleFields.push('cor');
+
+        const notaSubstituicao = wasReplacedPlate
+          ? ` (substituindo a placa anterior *${previousPlateRegistered}*)`
+          : '';
         if (garageDispatchResult?.deferred && garageDispatchResult.reason === 'pre_reservation_unpaid') {
           detalheGaragem =
-            ' Informe que o veículo já está salvo na reserva e a liberação da garagem será enviada automaticamente assim que o pagamento da reserva for confirmado.';
+            ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já está salvo na reserva e a liberação da garagem será disparada automaticamente assim que o pagamento da reserva for confirmado.`;
         } else if (garageDispatchResult?.deferred && garageDispatchResult.reason === 'future_reservation') {
           detalheGaragem =
-            ' Informe que o veículo já está cadastrado e o e-mail de liberação para a garagem será disparado automaticamente na manhã do dia do check-in.';
+            ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já está cadastrado no sistema e o e-mail de liberação para a garagem será disparado automaticamente na manhã do dia do check-in.`;
         } else {
           detalheGaragem = jaTinhaDisparadoGatilhos
-            ? ' Informe que, como os avisos de chegada já haviam sido enviados, o sistema já reenviou a autorização atualizada com os dados do veículo para a garagem e portaria!'
-            : ' Informe que a autorização de estacionamento já foi enviada para a garagem!';
+            ? ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já foi atualizado e o sistema reenviou agora mesmo a autorização atualizada para a garagem e portaria!`
+            : ` Informe que o veículo placa *${cleanPlate}* já foi cadastrado e a autorização de estacionamento já foi enviada para a garagem!`;
         }
+
+        if (missingVehicleFields.length > 0) {
+          detalheGaragem +=
+            ` Reforce que a liberação da placa já está garantida e pergunte gentilmente apenas ${missingVehicleFields.join(' e ')} do veículo para complementar o cadastro da portaria.`;
+        }
+      } else if (savedPartialDraft) {
+        const descDraft = [savedPartialDraft.brand, savedPartialDraft.model, savedPartialDraft.color].filter(Boolean).join(' ');
+        detalheGaragem =
+          ` Confirme com simpatia que você já anotou os dados do veículo (*${descDraft}*) na reserva e peça apenas a *placa* completa para concluir o cadastro e disparar a autorização para a garagem.`;
       }
 
       let detalheEmail = '';
@@ -3774,29 +4287,35 @@ export const atualizarDadosHospedeTool = {
             : ` no sistema!`)
         : '';
 
+      const preCheckinDone =
+        Boolean(targetRes?.preCheckinCompleted || targetRes?.fnrhCompleted) ||
+        reserva?.status_pre_checkin_fnrh === 'CONCLUIDO';
       const preCheckinSuffix =
-        phoneUpdateResult && camposAtualizados.length === 1
+        (phoneUpdateResult && camposAtualizados.length === 1) || (savedPartialDraft && !cleanPlate && camposAtualizados.length === 1)
           ? ''
-          : reserva?.status_pre_checkin_fnrh === 'CONCLUIDO'
+          : preCheckinDone
             ? ''
             : ` Caso o hóspede ainda precise preencher a FNRH e enviar a foto do documento/assinatura digital do pré-check-in, o link oficial é: ${linkPreCheckin}.`;
 
       const refResLabel = phoneUpdateResult
         ? `*${phoneUpdateResult.reservationCode}* (Flat ${phoneUpdateResult.flatNumber})`
-        : `*${reserva?.id}* (${reserva?.nome_imovel})`;
+        : `*${targetRefCode || reserva?.id}* (${targetFlatLabel})`;
 
       const msg =
         phoneUpdateResult && camposAtualizados.length === 1
           ? `${detalheTelefone.trim()}`
-          : emailResendSummary?.sameEmailConfirmed && camposAtualizados.length === 1 && validatedEmail
-            ? `Confirme com muita cordialidade na reserva ${refResLabel}:${detalheEmail}${preCheckinSuffix}`
-            : `Confirme com cordialidade que os dados da reserva ${refResLabel} foram atualizados no sistema: ` +
-              `${camposAtualizados.join(' | ')}.${detalheTelefone}${detalheGaragem}${detalheEmail}${preCheckinSuffix}`;
+          : savedPartialDraft && !cleanPlate && camposAtualizados.length === 1
+            ? `Na reserva ${refResLabel}:${detalheGaragem}`
+            : emailResendSummary?.sameEmailConfirmed && camposAtualizados.length === 1 && validatedEmail
+              ? `Confirme com muita cordialidade na reserva ${refResLabel}:${detalheEmail}${preCheckinSuffix}`
+              : `Confirme com cordialidade que os dados da reserva ${refResLabel} foram atualizados no sistema: ` +
+                `${camposAtualizados.join(' | ')}.${detalheTelefone}${detalheGaragem}${detalheEmail}${preCheckinSuffix}`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
         dados: {
-          reserva_id: phoneUpdateResult?.reservationCode || reserva?.id,
+          reserva_id: targetRefCode || reserva?.id,
+          flat: targetRes?.flatNumber ? String(targetRes.flatNumber) : undefined,
           campos_atualizados: camposAtualizados,
           ...(phoneUpdateResult
             ? {
@@ -3804,6 +4323,24 @@ export const atualizarDadosHospedeTool = {
                 hospede_atualizado: phoneUpdateResult.guestName,
                 flat_atualizado: phoneUpdateResult.flatNumber,
                 instrucoes_reenviadas: Boolean(phoneUpdateResult.whatsappDispatched),
+              }
+            : {}),
+          ...(cleanPlate
+            ? {
+                veiculo_cadastrado: {
+                  plate: cleanPlate,
+                  brand: resolvedBrand,
+                  model: resolvedModel,
+                  color: resolvedColor,
+                },
+                placa_substituida: wasReplacedPlate ? previousPlateRegistered : null,
+                campos_opcionais_faltantes_veiculo: missingVehicleFields,
+              }
+            : {}),
+          ...(savedPartialDraft && !cleanPlate
+            ? {
+                aguardando_placa: true,
+                rascunho_veiculo_salvo: savedPartialDraft,
               }
             : {}),
           email_atualizado: validatedEmail || undefined,
@@ -7922,8 +8459,8 @@ export function buildStateRoutedPrompt(context, manualImovel = '') {
 
   return [
     `# DIRETRIZES OBRIGATÓRIAS DE EXECUÇÃO E USO DE FERRAMENTAS (TOOL CALLING)`,
-    `1. **Intenção -> Ferramenta:** Sempre que o hóspede pedir algo que envolva datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), valores/descontos (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva (\`gerar_link_reserva\`), veículo/cadastro/correção de e-mail ou telefone (\`atualizar_dados_hospede\`), cartão NFC/acesso (\`resolver_problema_cartao_nfc\`), visitas (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), governança (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados e perdidos (\`consultar_achados_e_perdidos\`) ou nota fiscal/recibo (\`gerenciar_nota_fiscal_nfse\`), chame a ferramenta adequada antes de responder.`,
-    `2. **Continuidade Multi-Turn (Respostas Curtas do Hóspede ou Solicitante):** Quando o hóspede ou solicitante responder a uma pergunta anterior sua na conversa (ex: você perguntou "até que data gostaria de ficar?" e ele respondeu "até amanhã só", ou o sistema avisou sobre \`alerta_email_incorreto\` e o hóspede enviou um novo e-mail / confirmou \`email_sugerido\` / afirmou que o e-mail já cadastrado está correto, ou houver \`alertas_telefone_hospede_invalido\` ativo e o Solicitante enviar o novo número WhatsApp do hóspede), mantenha 100% do contexto e acione IMEDIATAMENTE a ferramenta correspondente (\`estender_estadia\` ou \`atualizar_dados_hospede\` passando \`email\`, \`confirmar_email_atual: true\`, ou \`telefone_hospede\` com \`codigo_reserva_alvo\`/\`nome_hospede_alvo\`/\`indice_hospede_alvo\` quando aplicável).`,
+    `1. **Intenção -> Ferramenta:** Sempre que o hóspede, acompanhante, solicitante ou lead enviar dados de veículo (por texto, foto/print da placa/CRLV/locadora ou áudio — seja placa completa, complemento de modelo/cor, troca de carro ou apenas modelo/cor ainda sem placa) ou pedir algo que envolva datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), valores/descontos (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva (\`gerar_link_reserva\`), veículo/cadastro/correção de e-mail ou telefone (\`atualizar_dados_hospede\`), cartão NFC/acesso (\`resolver_problema_cartao_nfc\`), visitas (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), governança (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados e perdidos (\`consultar_achados_e_perdidos\`) ou nota fiscal/recibo (\`gerenciar_nota_fiscal_nfse\`), chame IMEDIATAMENTE a ferramenta adequada antes de responder. NUNCA mande o hóspede ir cadastrar o veículo manualmente no link se ele já enviou os dados do carro no WhatsApp — cadastre na hora chamando \`atualizar_dados_hospede\`.`,
+    `2. **Continuidade Multi-Turn (Respostas Curtas do Hóspede ou Solicitante):** Quando o hóspede ou solicitante responder a uma pergunta anterior sua na conversa (ex: você perguntou "até que data gostaria de ficar?" e ele respondeu "até amanhã só", ou informou a placa/modelo/cor faltante do carro, ou respondeu de qual flat do pacote é o veículo, ou o sistema avisou sobre \`alerta_email_incorreto\` e o hóspede enviou um novo e-mail / confirmou \`email_sugerido\` / afirmou que o e-mail já cadastrado está correto, ou houver \`alertas_telefone_hospede_invalido\` ativo e o Solicitante enviar o novo número WhatsApp do hóspede), mantenha 100% do contexto e acione IMEDIATAMENTE a ferramenta correspondente (\`estender_estadia\` ou \`atualizar_dados_hospede\` passando \`placa_veiculo\`/\`marca_veiculo\`/\`modelo_veiculo\`/\`cor_veiculo\`, \`email\`, \`confirmar_email_atual: true\`, ou \`telefone_hospede\` com \`codigo_reserva_alvo\`/\`nome_hospede_alvo\`/\`indice_hospede_alvo\` quando aplicável).`,
     `3. **Proibição de Repetir "Olá, [Nome]!" e Apresentação em Conversa em Andamento:** Se já houver mensagens recentes trocadas no histórico da conversa, NUNCA repita "Olá, [Nome]!", "Bom dia, [Nome]!" e NUNCA se apresente novamente dizendo "Sou a Sofia, concierge virtual da CorpFlats". Continue o diálogo diretamente do ponto onde parou, como uma pessoa real no WhatsApp.`,
     `4. **Acesso via Cartão NFC (Zero Senha de Porta):** Na CorpFlats (Soho Residence) o acesso aos flats é feito exclusivamente por **Cartão NFC** retirado na recepção 24h. NUNCA mencione "senha da porta" ou "senha da fechadura eletrônica".`,
     `5. **Simulação antes da Efetivação:** Para alterações que envolvam custos ou mudanças de data, chame a ferramenta primeiro em modo de simulação/consulta (\`confirmacao_hospede: false\` ou \`efetivar_alteracao: false\`), informe as condições ao hóspede e só efetive após o "sim" explícito dele.`,

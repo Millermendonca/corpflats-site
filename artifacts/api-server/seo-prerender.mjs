@@ -888,6 +888,9 @@ const KNOWN_INTERNAL_EXACT_PATHS = new Set([
   "/breakfast",
   "/avaliar",
   "/google-review",
+  "/status-flats",
+  "/ocupacao-flats",
+  "/mapa-status",
 ]);
 
 const KNOWN_INTERNAL_PREFIXES = [
@@ -920,6 +923,9 @@ const KNOWN_INTERNAL_PREFIXES = [
   "/service/",
   "/manutencao/",
   "/faz-tudo/",
+  "/status-flats/",
+  "/ocupacao-flats/",
+  "/mapa-status/",
   "/preview/",
   "/admin/",
   "/sistema/",

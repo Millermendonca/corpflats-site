@@ -54,6 +54,7 @@ export const PERMISSION_CATEGORIES: PermissionCategory[] = [
     items: [
       { href: "/dashboard", label: "Painel de Limpeza", description: "Quartos sujos, limpos e em andamento" },
       { href: "/raio-x-flats", label: "Raio-X & Hub dos Flats", description: "Diário do flat, campanhas (AC/dedetização/cortinas), ficha técnica, 76 tags, preventivas e vistorias" },
+      { href: "/status-flats", label: "Status dos Flats (Somente Leitura)", description: "Tela somente visualização para enviar a prestadores e consultar quando podem entrar no flat" },
       { href: "/reports", label: "Fechamento & Diárias", description: "Fechamento quinzenal, extrato em tempo real, vales e PIX" },
       { href: "/lista-compras", label: "Lista de Compras", description: "Itens para reposição, compras e governança" },
       { href: "/observations", label: "Ocorrências & Avarias", description: "Defeitos e manutenções relatadas" },
@@ -375,6 +376,8 @@ export const ROUTE_ALIASES: Record<string, string> = {
   "/hub-manutencao": "/raio-x-flats",
   "/raio-x": "/raio-x-flats",
   "/prontuario-flats": "/raio-x-flats",
+  "/ocupacao-flats": "/status-flats",
+  "/mapa-status": "/status-flats",
 
   // Propriedade
   "/hotel": "/propriedade",
