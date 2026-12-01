@@ -33,6 +33,7 @@ interface ShoppingItem {
   sortOrder: number
   createdBy: { id: number; name: string; role: string }
   createdAt: string
+  updatedAt?: string | null
   completedBy?: { id: number; name: string; role: string } | null
   completedAt?: string | null
 }
@@ -121,12 +122,37 @@ function EditRow({ item, onSave, onCancel }: EditRowProps) {
 const SHOPPING_LIST_CACHE_KEY = "corpflats_shopping_list_cache_v1"
 const SHOPPING_CATALOG_CACHE_KEY = "corpflats_shopping_catalog_cache_v1"
 
+const BRAZIL_DAY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+})
+
+function getTodayBrazilDateStr() {
+  return BRAZIL_DAY_FORMATTER.format(new Date())
+}
+
+function isCompletedShoppingItemExpired(item: ShoppingItem, todayStr = getTodayBrazilDateStr()): boolean {
+  if (!item || !item.completed) return false
+  const raw = item.completedAt || item.updatedAt || item.createdAt
+  if (!raw) return true
+  const trimmed = String(raw).trim()
+  if (!trimmed) return true
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed < todayStr
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return false
+  return BRAZIL_DAY_FORMATTER.format(parsed) < todayStr
+}
+
 function loadCachedShoppingItems(): ShoppingItem[] {
   try {
     const raw = localStorage.getItem(SHOPPING_LIST_CACHE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    if (!Array.isArray(parsed)) return []
+    const todayStr = getTodayBrazilDateStr()
+    return parsed.filter((i: ShoppingItem) => i && !isCompletedShoppingItemExpired(i, todayStr))
   } catch {
     return []
   }
@@ -134,7 +160,10 @@ function loadCachedShoppingItems(): ShoppingItem[] {
 
 function saveCachedShoppingItems(items: ShoppingItem[]) {
   try {
-    const clean = items.filter(i => !String(i.id || "").startsWith("temp_"))
+    const todayStr = getTodayBrazilDateStr()
+    const clean = items.filter(
+      i => !String(i.id || "").startsWith("temp_") && !isCompletedShoppingItemExpired(i, todayStr)
+    )
     localStorage.setItem(SHOPPING_LIST_CACHE_KEY, JSON.stringify(clean))
   } catch {}
 }
@@ -152,9 +181,11 @@ function loadCachedCatalog(): CatalogEntry[] {
 
 function dedupeShoppingItems(list: ShoppingItem[]): ShoppingItem[] {
   const seenIds = new Set<string>()
+  const todayStr = getTodayBrazilDateStr()
   const out: ShoppingItem[] = []
   for (const item of list) {
     if (!item || !item.id) continue
+    if (isCompletedShoppingItemExpired(item, todayStr)) continue
     const idStr = String(item.id)
     if (seenIds.has(idStr)) continue
     seenIds.add(idStr)
@@ -283,6 +314,37 @@ export default function ShoppingListPage() {
   }, [applyServerItems])
 
   useEffect(() => { refresh(false) }, [refresh])
+
+  // Se a aba permanecer aberta na virada do dia (00:00 BRT), limpa os comprados expirados e sincroniza
+  const lastActiveDayRef = useRef(getTodayBrazilDateStr())
+  useEffect(() => {
+    const checkDayRollover = () => {
+      const currentDay = getTodayBrazilDateStr()
+      if (currentDay !== lastActiveDayRef.current) {
+        lastActiveDayRef.current = currentDay
+        setItems(prev => {
+          const filtered = prev.filter(it => !isCompletedShoppingItemExpired(it, currentDay))
+          if (filtered.length !== prev.length) {
+            saveCachedShoppingItems(filtered)
+            return filtered
+          }
+          return prev
+        })
+        refresh(true)
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") checkDayRollover()
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    window.addEventListener("focus", checkDayRollover)
+    const timer = window.setInterval(checkDayRollover, 60000)
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility)
+      window.removeEventListener("focus", checkDayRollover)
+      window.clearInterval(timer)
+    }
+  }, [refresh])
 
   // ── Suggestions (autocomplete) ─────────────────────────────────────────────
 
@@ -541,7 +603,10 @@ export default function ShoppingListPage() {
   // ── Computed ───────────────────────────────────────────────────────────────
 
   const pendingItems = useMemo(() => items.filter(i => !i.completed), [items])
-  const completedItems = useMemo(() => items.filter(i => i.completed), [items])
+  const completedItems = useMemo(
+    () => items.filter(i => i.completed && !isCompletedShoppingItemExpired(i)),
+    [items]
+  )
 
   const availableCategories = useMemo(() => {
     const counts: Record<string, number> = {}
@@ -783,8 +848,13 @@ export default function ShoppingListPage() {
                 ? `Nenhum item nas categorias selecionadas (${selectedCategories.join(", ")})`
                 : activeTab === "pending"
                 ? "Lista vazia! Adicione itens acima."
-                : "Nenhum item comprado ainda."}
+                : "Nenhum item comprado hoje."}
             </p>
+            {activeTab === "completed" && selectedCategories.length === 0 && (
+              <p className="text-xs text-muted-foreground max-w-xs -mt-1.5">
+                Itens marcados como comprados expiram automaticamente no dia seguinte.
+              </p>
+            )}
             {selectedCategories.length > 0 && (
               <Button
                 type="button"
@@ -802,6 +872,11 @@ export default function ShoppingListPage() {
             {activeTab === "pending" && (
               <p className="text-[11px] text-muted-foreground px-1 -mb-0.5">
                 Segure <GripVertical className="w-3 h-3 inline" /> e arraste para reordenar
+              </p>
+            )}
+            {activeTab === "completed" && (
+              <p className="text-[11px] text-muted-foreground px-1 -mb-0.5">
+                Itens comprados expiram automaticamente no dia seguinte
               </p>
             )}
             {displayedItems.map(item => {

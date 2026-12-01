@@ -526,7 +526,14 @@ export function normalizeOtaBooking(rawPayload, db = null) {
 
   // Rate Plan & Breakfast
   const rateId = String(primaryRoom.RateId || resObj.RateId || primaryRoom.rateId || resObj.rateId || "sem_cafe").toLowerCase();
-  const includeBreakfast = rateId.includes("com_cafe") || rateId.includes("cafe") || Boolean(resObj.breakfastIncluded);
+  const includeBreakfast =
+    !rateId.includes("sem_cafe") &&
+    !rateId.includes("room_only") &&
+    !rateId.includes("without_breakfast") &&
+    (rateId.includes("com_cafe") ||
+      rateId.includes("with_breakfast") ||
+      rateId.includes("breakfast") ||
+      Boolean(resObj.breakfastIncluded));
   const ratePlanId = includeBreakfast ? "com_cafe" : "sem_cafe";
 
   // Payment Collect: "Channel" | "Property"

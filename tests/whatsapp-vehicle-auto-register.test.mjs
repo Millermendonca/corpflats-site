@@ -549,6 +549,147 @@ async function runTests() {
     console.log("[PASS] 6. Conversa com IA pausada + foto/mídia multimodal: cadastra, dispara garagem, confirma no WhatsApp e preserva aiPaused=true");
   }
 
+  // 7. Regressão #INS-071: Solicitante com reserva histórica status="completed"/checkoutDone + 1 reserva ativa NÃO gera falsa ambiguidade,
+  //    modo "copilot" NÃO dispara WhatsApp autônomo ao hóspede, e conversa pausada sem reserva ativa não aciona Gemini
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    const pastCheckoutIso = addDaysIso(todayIso, -5);
+    const pastCheckinIso = addDaysIso(todayIso, -7);
+
+    db.reservations.push(
+      {
+        id: 701,
+        code: "RES-113-OLD",
+        flatId: 1,
+        flatNumber: "113",
+        guestName: "Hóspede Antigo",
+        guestPhone: "5521977770001",
+        requesterPhone: "5511944440000",
+        requesterInfo: { name: "Gestor Frota", whatsapp: "5511944440000" },
+        checkinDate: pastCheckinIso,
+        checkoutDate: pastCheckoutIso,
+        status: "completed",
+        checkoutDone: true,
+        paymentStatus: "pago_total"
+      },
+      {
+        id: 702,
+        code: "RES-205-ACTIVE",
+        flatId: 2,
+        flatNumber: "205",
+        guestName: "Hóspede Atual",
+        guestPhone: "5521977770002",
+        requesterPhone: "5511944440000",
+        requesterInfo: { name: "Gestor Frota", whatsapp: "5511944440000" },
+        checkinDate: todayIso,
+        checkoutDate: tomorrowIso,
+        status: "confirmada",
+        paymentStatus: "pago_total"
+      }
+    );
+
+    const convReq = { id: "c_req_completed", phone: "5511944440000", messages: [] };
+    const ctxReq = injectSessionContext({
+      db,
+      phone: "5511944440000",
+      runtime: { db, conversation: convReq, triggerGarageEmailNotification: mockTrigger }
+    });
+    const resCompletedGuard = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "KRT7F88", modelo_veiculo: "Fastback", cor_veiculo: "Cinza" },
+      ctxReq
+    );
+    assert.equal(resCompletedGuard.status, "SUCESSO_EXECUTADO", "Reserva antiga completed não deve bloquear como ambiguidade");
+    assert.equal(db.reservations[1].vehicle?.plate, "KRT7F88");
+    assert.equal(db.reservations[0].vehicle, undefined);
+
+    // 7b: Modo copilot cadastra silenciosamente + gera sugestão para o operador, SEM enviar WhatsApp autônomo
+    db.zapiConfig.aiAgent.mode = "copilot";
+    const convCopilot = { id: "c_copilot", phone: "5521977770002", messages: [] };
+    db.whatsappConversations.push(convCopilot);
+
+    const copilotRes = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Hóspede Atual",
+        text: "Troquei de carro, agora é um Polo Branco placa MNB3C21",
+        type: "text"
+      },
+      cleanTarget: "5521977770002",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        convCopilot.messages.push(msg);
+        return convCopilot;
+      },
+      aiClientMock: {
+        callGeminiAi: async (params) => {
+          const fnRes = await atualizarDadosHospedeTool.execute(
+            { placa_veiculo: "MNB3C21", modelo_veiculo: "Polo", cor_veiculo: "Branco" },
+            params.guestContext.contextoSessao
+          );
+          return {
+            ok: true,
+            model: "gemini-3.5-flash-lite",
+            functionCall: {
+              name: "atualizar_dados_hospede",
+              args: { placa_veiculo: "MNB3C21", modelo_veiculo: "Polo", cor_veiculo: "Branco" }
+            },
+            functionResult: fnRes,
+            text: "Atualizei sua placa para MNB3C21!"
+          };
+        }
+      }
+    });
+    assert.equal(copilotRes.skipped, true);
+    assert.equal(copilotRes.reason, "mode_copilot_only");
+    assert.equal(copilotRes.silentVehicleCaptured, true);
+    assert.equal(db.reservations[1].vehicle?.plate, "MNB3C21", "Deve atualizar veículo silenciosamente");
+    assert.equal(sentWhatsApp.length, 0, "Modo copilot jamais deve enviar WhatsApp autônomo ao hóspede");
+    assert.ok(convCopilot.copilotSuggestion?.text, "Deve deixar sugestão pronta para o operador no Copiloto");
+
+    // 7c: Conversa pausada de contato sem reserva ativa NÃO aciona Gemini
+    db.zapiConfig.aiAgent.mode = "autonomous";
+    let geminiCallsForLead = 0;
+    const convLeadPaused = { id: "c_lead_paused", phone: "5521900009999", aiPaused: true, messages: [] };
+    db.whatsappConversations.push(convLeadPaused);
+    const leadPausedRes = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Fornecedor Lavanderia",
+        text: "Bom dia, entregamos as toalhas na portaria",
+        type: "text"
+      },
+      cleanTarget: "5521900009999",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async () => ({ success: true }),
+      appendMessageFn: () => convLeadPaused,
+      aiClientMock: {
+        callGeminiAi: async () => {
+          geminiCallsForLead++;
+          return { ok: true, text: "NO_VEHICLE_ACTION" };
+        }
+      }
+    });
+    assert.equal(leadPausedRes.skipped, true);
+    assert.equal(leadPausedRes.reason, "conversation_ai_paused");
+    assert.equal(geminiCallsForLead, 0, "Contato sem reserva ativa em conversa pausada não deve acionar Gemini");
+    console.log("[PASS] 7. Regressão #INS-071: filtro status=completed, modo copilot sem disparo autônomo e zero chamadas Gemini sem estadia ativa");
+  }
+
   console.log("\n✅ TODOS OS CENÁRIOS DO TESTE PONTUAL PASSARAM COM SUCESSO!");
 }
 

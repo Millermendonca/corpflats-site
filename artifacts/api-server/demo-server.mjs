@@ -170,7 +170,8 @@ import {
   evaluateStayContactEligibility,
   sanitizeRequesterStayQueues,
   matchClientPhone,
-  markReservationConfirmationDispatched
+  markReservationConfirmationDispatched,
+  hasReservationBreakfast
 } from "./zapi-service.mjs";
 import {
   initMaidAutomationEngine,
@@ -8888,9 +8889,151 @@ function purgeMinibarOrdersByIds(targetDb, orderIdsInput = []) {
   };
 }
 
+function syncReservationBreakfastFields(r, nextVal, { protectManual = false } = {}) {
+  if (!r || typeof r !== "object") return false;
+  const nextBf = Boolean(nextVal);
+  let mutated = false;
+  if (r.includeBreakfast !== nextBf) {
+    r.includeBreakfast = nextBf;
+    mutated = true;
+  }
+  if (r.hasBreakfast !== nextBf) {
+    r.hasBreakfast = nextBf;
+    mutated = true;
+  }
+  if (r.breakfastIncluded !== nextBf) {
+    r.breakfastIncluded = nextBf;
+    mutated = true;
+  }
+  const rp = String(r.ratePlan || "").toLowerCase().trim();
+  if (!nextBf && (rp === "with_breakfast" || rp === "com_cafe")) {
+    r.ratePlan = "room_only";
+    mutated = true;
+  } else if (nextBf && (rp === "room_only" || rp === "without_breakfast" || rp === "sem_cafe")) {
+    r.ratePlan = "with_breakfast";
+    mutated = true;
+  }
+  if (protectManual) {
+    r._manualBreakfastProtected = true;
+    r._manualBreakfastUpdatedAt = new Date().toISOString();
+  }
+  return mutated;
+}
+
+function cancelPendingBreakfastForReservation(targetDb, r, reason = "Café da manhã desmarcado / removido da reserva no calendário") {
+  if (!targetDb || !r) return { cancelledOrders: 0, cancelledQueue: 0 };
+  const nowIso = new Date().toISOString();
+  const rCodeUpper = String(r.code || r.reservationCode || "").trim().toUpperCase();
+  const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+  let cancelledOrders = 0;
+  let cancelledQueue = 0;
+
+  if (Array.isArray(targetDb.breakfastOrders)) {
+    for (const o of targetDb.breakfastOrders) {
+      if (!o || o.status === "cancelled" || o.status === "delivered" || o.manuallyReactivated) continue;
+      const oCodeUpper = String(o.reservationCode || "").trim().toUpperCase();
+      const oIdStr = o.reservationId !== undefined && o.reservationId !== null ? String(o.reservationId) : "";
+      const isMatch = (rCodeUpper && oCodeUpper === rCodeUpper) || (rIdStr && oIdStr === rIdStr);
+      if (isMatch) {
+        o.status = "cancelled";
+        o.cancelReason = reason;
+        o.updatedAt = nowIso;
+        cancelledOrders++;
+      }
+    }
+  }
+  if (Array.isArray(targetDb.whatsappQueue)) {
+    for (const qItem of targetDb.whatsappQueue) {
+      if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
+      if (qItem.triggerEvent !== "breakfast_reminder" && qItem.templateId !== "tpl_breakfast_reminder") continue;
+      const qCodeUpper = String(qItem.reservationCode || "").trim().toUpperCase();
+      const qIdStr = qItem.reservationId !== undefined && qItem.reservationId !== null ? String(qItem.reservationId) : "";
+      const isMatch = (rCodeUpper && qCodeUpper === rCodeUpper) || (rIdStr && qIdStr === rIdStr);
+      if (isMatch) {
+        qItem.status = "cancelled";
+        qItem.error = reason;
+        qItem.updatedAt = nowIso;
+        cancelledQueue++;
+      }
+    }
+  }
+  if (Array.isArray(targetDb.emailQueue)) {
+    for (const eItem of targetDb.emailQueue) {
+      if (!eItem || (eItem.status !== "scheduled" && eItem.status !== "pending")) continue;
+      const ev = String(eItem.triggerEvent || eItem.type || "").trim();
+      if (ev !== "breakfast_reminder" && eItem.templateId !== "tpl_breakfast_reminder") continue;
+      const eCodeUpper = String(eItem.reservationCode || "").trim().toUpperCase();
+      const eIdStr = eItem.reservationId !== undefined && eItem.reservationId !== null ? String(eItem.reservationId) : "";
+      const isMatch = (rCodeUpper && eCodeUpper === rCodeUpper) || (rIdStr && eIdStr === rIdStr);
+      if (isMatch) {
+        eItem.status = "cancelled";
+        eItem.error = reason;
+        eItem.updatedAt = nowIso;
+        cancelledQueue++;
+      }
+    }
+  }
+  return { cancelledOrders, cancelledQueue };
+}
+
+export function sanitizeReservationBreakfastFlags(targetDb = db) {
+  if (!targetDb || !Array.isArray(targetDb.reservations)) return false;
+  let mutated = false;
+  for (const r of targetDb.reservations) {
+    if (!r || typeof r !== "object") continue;
+    if (typeof r.includeBreakfast === "boolean") {
+      const bfChanged = syncReservationBreakfastFields(r, r.includeBreakfast, {
+        protectManual: Boolean(!r.includeBreakfast && r._manualEditProtected)
+      });
+      if (bfChanged) {
+        mutated = true;
+        if (!r.includeBreakfast) {
+          cancelPendingBreakfastForReservation(targetDb, r);
+        }
+      }
+    }
+  }
+  if (!targetDb.settings) targetDb.settings = {};
+  if (!targetDb.settings.healedCiceroB2bNoBreakfastV1) {
+    const normGuest = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+    for (const r of targetDb.reservations) {
+      if (!r || typeof r !== "object") continue;
+      const st = String(r.status || "").toLowerCase().trim();
+      if (st === "cancelada" || st === "cancelled" || st === "expirada") continue;
+      const isB2bRec =
+        String(r.channel || "").toLowerCase().includes("b2b") ||
+        Boolean(r.b2bReservationNumber) ||
+        r.requesterType === "agency_b2b";
+      if (!isB2bRec) continue;
+      const gNameNorm = normGuest(r.guestName);
+      if (!gNameNorm.includes("cicero")) continue;
+      if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < "2026-12-01") continue;
+      syncReservationBreakfastFields(r, false, { protectManual: true });
+      cancelPendingBreakfastForReservation(
+        targetDb,
+        r,
+        "Reserva B2B contratada sem café da manhã (auto-cura de flag)"
+      );
+      mutated = true;
+    }
+    targetDb.settings.healedCiceroB2bNoBreakfastV1 = true;
+    mutated = true;
+  }
+  return mutated;
+}
+
 function sanitizeReservationFlags() {
   sanitizeMaidUsers();
   sanitizePeriodicTasks();
+  if (sanitizeReservationBreakfastFlags(db)) {
+    try {
+      saveDatabase("sanitize_reservation_breakfast_flags");
+    } catch (_) {}
+  }
   if (!db.settings) db.settings = {};
   if (!db.settings.purgedTestMinibarOrdersNov02V1) {
     const purgeRes = purgeMinibarOrdersByIds(db, [
@@ -9653,7 +9796,15 @@ export async function reconcileFromAuditLogs(db, pgPool) {
         }
         if (ch.field === "paymentStatus") r.paymentStatus = ch.newValue;
         if (ch.field === "includeBreakfast") {
-          r.includeBreakfast = (ch.newValue || "").toLowerCase().includes("inc") || (ch.newValue || "").toLowerCase().includes("sim");
+          const bfValLow = String(ch.newValue || "").toLowerCase().trim();
+          const isBfTrue =
+            bfValLow === "sim" ||
+            bfValLow === "incluso" ||
+            bfValLow === "true" ||
+            (bfValLow.includes("incluso") && !bfValLow.includes("não") && !bfValLow.includes("nao") && !bfValLow.includes("sem"));
+          r.includeBreakfast = isBfTrue;
+          r.hasBreakfast = isBfTrue;
+          r.breakfastIncluded = isBfTrue;
         }
         if (ch.field === "isMonthlyGuest") {
           r.isMonthlyGuest = (ch.newValue || "").toLowerCase().includes("sim");
@@ -13110,14 +13261,177 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
     changed = true;
   }
 
-  // Vincula reservas antigas da Goal Prime sem companyId ao registro oficial
+  // Vincula reservas da Goal Prime e resgata/unifica os 3+ e-mails financeiros (;) + WhatsApp do solicitante (V2)
   if (goalComp) {
+    let bestFinEmailsList = parseEmailList([
+      goalComp.financialEmail,
+      goalComp.emailFinanceiro,
+      goalComp.financialResponsible?.email,
+      goalComp.financialResponsibleEmail
+    ]);
+    let rescuedReqPhone = String(goalComp.whatsapp || goalComp.phone || goalComp.telefone || "").trim();
+    let rescuedReqContact = String(goalComp.contactPerson || goalComp.contato || "").trim();
+    let rescuedReqEmail = formatEmailList(goalComp.email || "");
+
     for (const r of goalReservations) {
+      if (!r || r.status === "cancelada" || r.status === "cancelled") continue;
+      const candEmails = parseEmailList([
+        r.financialResponsible?.email,
+        r.financialResponsibleEmail,
+        r.nfDeliveryEmails,
+        r.companyEmail,
+        r.invoiceDetails?.companyEmail
+      ]);
+      if (candEmails.length > bestFinEmailsList.length) {
+        bestFinEmailsList = candEmails;
+      }
+
+      const rGuestDigits = String(r.guestPhone || "").replace(/\D/g, "");
+      const candPhoneRaw = String(
+        r.requesterInfo?.whatsapp ||
+        r.requesterInfo?.phone ||
+        r.requesterPhone ||
+        r.financialResponsible?.whatsapp ||
+        r.financialResponsible?.phone ||
+        ""
+      ).trim();
+      const candPhoneDigits = candPhoneRaw.replace(/\D/g, "");
+      if (
+        String(rescuedReqPhone).replace(/\D/g, "").length < 10 &&
+        candPhoneDigits.length >= 10 &&
+        (r.requesterIsGuest1 !== true || !rGuestDigits || !phonesMatch(candPhoneDigits, rGuestDigits))
+      ) {
+        rescuedReqPhone = candPhoneRaw;
+      }
+
+      const candName = String(r.requesterInfo?.name || r.requesterName || "").trim();
+      const g1Nm = String(r.guestName || "").trim();
+      if (
+        !rescuedReqContact &&
+        candName &&
+        !goalRegex.test(candName) &&
+        (!g1Nm || candName.toLowerCase() !== g1Nm.toLowerCase())
+      ) {
+        rescuedReqContact = candName;
+      }
+
+      const candReqEm = formatEmailList(r.requesterInfo?.email || r.requesterEmail || "");
+      const g1Em = String(r.guestEmail || "").trim().toLowerCase();
+      if (!rescuedReqEmail && candReqEm && (!g1Em || candReqEm.toLowerCase() !== g1Em)) {
+        rescuedReqEmail = candReqEm;
+      }
+    }
+
+    if (bestFinEmailsList.length > 0) {
+      const unifiedFinStr = bestFinEmailsList.join("; ");
+      if (
+        goalComp.financialEmail !== unifiedFinStr ||
+        goalComp.emailFinanceiro !== unifiedFinStr ||
+        goalComp.financialResponsible?.email !== unifiedFinStr
+      ) {
+        goalComp.financialEmail = unifiedFinStr;
+        goalComp.emailFinanceiro = unifiedFinStr;
+        goalComp.financialResponsibleEmail = unifiedFinStr;
+        goalComp.financialResponsible = {
+          name: String(goalComp.financialResponsible?.name || goalComp.financialResponsibleName || "").trim(),
+          email: unifiedFinStr,
+          phone: String(goalComp.financialResponsible?.phone || goalComp.financialResponsiblePhone || rescuedReqPhone || "").trim(),
+          document: String(goalComp.financialResponsible?.document || goalComp.financialResponsibleDocument || "").trim()
+        };
+        changed = true;
+      }
+    }
+
+    if (rescuedReqPhone && String(goalComp.phone || "").replace(/\D/g, "").length < 10) {
+      goalComp.phone = rescuedReqPhone;
+      goalComp.telefone = rescuedReqPhone;
+      goalComp.whatsapp = rescuedReqPhone;
+      changed = true;
+    }
+    if (rescuedReqContact && !goalComp.contactPerson) {
+      goalComp.contactPerson = rescuedReqContact;
+      goalComp.contato = rescuedReqContact;
+      changed = true;
+    }
+    if (rescuedReqEmail && !goalComp.email) {
+      goalComp.email = rescuedReqEmail;
+      changed = true;
+    }
+
+    const compFinEmailsArr = parseEmailList(goalComp.financialEmail);
+    const compFinEmailsStr = compFinEmailsArr.join("; ");
+    const compPhoneClean = String(goalComp.whatsapp || goalComp.phone || goalComp.telefone || "").trim();
+    const compPhoneDigits = compPhoneClean.replace(/\D/g, "");
+
+    for (const r of goalReservations) {
+      if (!r) continue;
       if (!r.companyId) {
         r.companyId = goalComp.id;
         if (!r.companyName) r.companyName = goalComp.tradeName || goalComp.corporateName;
         changed = true;
       }
+      const rChan = String(r.channel || "").toLowerCase();
+      const isOtaOrB2bRes = rChan.includes("booking") || rChan.includes("airbnb") || rChan.includes("b2b") || r.requesterType === "agency_b2b";
+      if (isOtaOrB2bRes || r.status === "cancelada" || r.status === "cancelled") continue;
+
+      if (compFinEmailsArr.length > 0) {
+        const mergedResNf = parseEmailList([r.nfDeliveryEmails, compFinEmailsArr]);
+        const curNfJoined = Array.isArray(r.nfDeliveryEmails) ? r.nfDeliveryEmails.join("; ") : "";
+        if (curNfJoined !== mergedResNf.join("; ")) {
+          r.nfDeliveryEmails = mergedResNf;
+          changed = true;
+        }
+        const mergedFrEmail = parseEmailList([r.financialResponsible?.email, compFinEmailsArr]).join("; ");
+        if (r.financialResponsible?.email !== mergedFrEmail) {
+          r.financialResponsible = {
+            ...(r.financialResponsible || { name: "", phone: "", document: "" }),
+            email: mergedFrEmail
+          };
+          changed = true;
+        }
+        if (!r.billingRecipients || r.billingRecipients.company !== true || r.billingRecipients.financialResponsible !== true) {
+          r.billingRecipients = {
+            guest: false,
+            requester: true,
+            ...(r.billingRecipients || {}),
+            company: true,
+            financialResponsible: true,
+            sendEmail: r.billingRecipients?.sendEmail !== false,
+            sendWhatsapp: (r.billingRecipients?.sendWhatsapp ?? r.billingRecipients?.sendWhatsApp) !== false,
+            sendWhatsApp: (r.billingRecipients?.sendWhatsapp ?? r.billingRecipients?.sendWhatsApp) !== false
+          };
+          changed = true;
+        }
+      }
+
+      const curReqDigits = String(r.requesterPhone || r.requesterInfo?.whatsapp || r.requesterInfo?.phone || "").replace(/\D/g, "");
+      const curGuestDigits = String(r.guestPhone || "").replace(/\D/g, "");
+      if (
+        compPhoneDigits.length >= 10 &&
+        curReqDigits.length < 10 &&
+        (!curGuestDigits || !phonesMatch(compPhoneDigits, curGuestDigits))
+      ) {
+        r.requesterType = "company";
+        r.requesterIsGuest1 = false;
+        r.requesterPhone = compPhoneClean;
+        if (!r.requesterName || (r.guestName && r.requesterName.toLowerCase() === String(r.guestName).toLowerCase())) {
+          r.requesterName = goalComp.contactPerson || goalComp.tradeName || "Goal Prime";
+        }
+        r.requesterInfo = {
+          ...(r.requesterInfo || {}),
+          type: "company",
+          name: r.requesterName || goalComp.contactPerson || goalComp.tradeName || "Goal Prime",
+          phone: compPhoneClean,
+          whatsapp: compPhoneClean,
+          email: r.requesterInfo?.email || r.requesterEmail || goalComp.email || ""
+        };
+        changed = true;
+      }
+    }
+
+    if (!goalComp._goalPrimeBillingRescueV2) {
+      goalComp._goalPrimeBillingRescueV2 = true;
+      changed = true;
     }
   }
 
@@ -13139,9 +13453,11 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
         if (!comp.billingTerms) comp.billingTerms = `${comp.defaultBoletoTermDays} dias`;
         changed = true;
       }
-      const fatEmails = Array.isArray(latestFat.nfDeliveryEmails)
-        ? latestFat.nfDeliveryEmails.filter(Boolean).join("; ")
-        : String(latestFat.nfDeliveryEmails || "").trim();
+      const fatEmailsList = parseEmailList([
+        latestFat.financialResponsible?.email,
+        latestFat.nfDeliveryEmails
+      ]);
+      const fatEmails = fatEmailsList.join("; ");
       if (!comp.financialEmail && fatEmails) {
         comp.financialEmail = fatEmails;
         comp.emailFinanceiro = fatEmails;
@@ -13164,6 +13480,469 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
   }
 
   return changed;
+}
+
+/**
+ * Propaga todos os e-mails financeiros (separados por ;) do cadastro da empresa
+ * para todas as reservas não-canceladas e notas fiscais vinculadas a ela.
+ */
+function propagateCompanyFinancialEmailsToReservations(targetDb = db, company = null) {
+  if (!targetDb || !company || !company.id) return false;
+  const compFinEmailsArr = parseEmailList([
+    company.financialEmail,
+    company.emailFinanceiro,
+    company.financialResponsible?.email,
+    company.financialResponsibleEmail
+  ]);
+  if (compFinEmailsArr.length === 0) return false;
+
+  const compFinEmailsStr = compFinEmailsArr.join("; ");
+  let changed = false;
+
+  if (
+    company.financialEmail !== compFinEmailsStr ||
+    company.emailFinanceiro !== compFinEmailsStr ||
+    company.financialResponsible?.email !== compFinEmailsStr
+  ) {
+    company.financialEmail = compFinEmailsStr;
+    company.emailFinanceiro = compFinEmailsStr;
+    company.financialResponsibleEmail = compFinEmailsStr;
+    company.financialResponsible = {
+      name: String(company.financialResponsible?.name || company.financialResponsibleName || "").trim(),
+      email: compFinEmailsStr,
+      phone: String(company.financialResponsible?.phone || company.financialResponsiblePhone || company.phone || "").trim(),
+      document: String(company.financialResponsible?.document || company.financialResponsibleDocument || "").trim()
+    };
+    changed = true;
+  }
+
+  const isGoalComp = /goal\s*prime/i.test(String(company.tradeName || company.corporateName || ""));
+  const goalRegex = /goal\s*prime/i;
+
+  for (const r of (targetDb.reservations || [])) {
+    if (!r || r.status === "cancelada" || r.status === "cancelled" || r.status === "cancelado") continue;
+    const matchesComp =
+      Number(r.companyId) === Number(company.id) ||
+      (isGoalComp && (goalRegex.test(String(r.companyName || "")) || goalRegex.test(String(r.requesterName || ""))));
+    if (!matchesComp) continue;
+
+    const rChan = String(r.channel || "").toLowerCase();
+    const isOtaOrB2bRes = rChan.includes("booking") || rChan.includes("airbnb") || rChan.includes("b2b") || r.requesterType === "agency_b2b";
+    if (isOtaOrB2bRes) continue;
+
+    if (!r.companyId) {
+      r.companyId = company.id;
+      changed = true;
+    }
+    const mergedNf = parseEmailList([r.nfDeliveryEmails, compFinEmailsArr]);
+    const curNfStr = Array.isArray(r.nfDeliveryEmails) ? r.nfDeliveryEmails.join("; ") : "";
+    if (curNfStr !== mergedNf.join("; ")) {
+      r.nfDeliveryEmails = mergedNf;
+      changed = true;
+    }
+    const mergedFrEmail = parseEmailList([r.financialResponsible?.email, compFinEmailsArr]).join("; ");
+    if (r.financialResponsible?.email !== mergedFrEmail) {
+      r.financialResponsible = {
+        ...(r.financialResponsible || { name: "", phone: "", document: "" }),
+        email: mergedFrEmail
+      };
+      changed = true;
+    }
+    if (!r.billingRecipients || r.billingRecipients.company !== true || r.billingRecipients.financialResponsible !== true) {
+      r.billingRecipients = {
+        guest: false,
+        requester: true,
+        ...(r.billingRecipients || {}),
+        company: true,
+        financialResponsible: true,
+        sendEmail: r.billingRecipients?.sendEmail !== false,
+        sendWhatsapp: (r.billingRecipients?.sendWhatsapp ?? r.billingRecipients?.sendWhatsApp) !== false,
+        sendWhatsApp: (r.billingRecipients?.sendWhatsapp ?? r.billingRecipients?.sendWhatsApp) !== false
+      };
+      changed = true;
+    }
+  }
+
+  for (const inv of (targetDb.invoices || [])) {
+    if (!inv) continue;
+    const matchesInv =
+      Number(inv.companyId) === Number(company.id) ||
+      (isGoalComp && goalRegex.test(String(inv.tomadorNome || "")));
+    if (!matchesInv) continue;
+    const mergedInvEmails = parseEmailList([inv.nfDeliveryEmails, compFinEmailsArr]);
+    const curInvStr = Array.isArray(inv.nfDeliveryEmails) ? inv.nfDeliveryEmails.join("; ") : "";
+    if (curInvStr !== mergedInvEmails.join("; ")) {
+      inv.nfDeliveryEmails = mergedInvEmails;
+      changed = true;
+    }
+  }
+
+  return changed;
+}
+
+/**
+ * Envia retroativamente Boletos e Notas Fiscais (NFS-e) já emitidos de reservas da empresa
+ * (ex: Goal Prime após check-out) APENAS para os e-mails financeiros (separados por ;) que ainda não receberam.
+ */
+async function dispatchMissingCompanyBillingEmailsForEmittedDocs(targetDb = db, saveFn = saveDatabase, targetCompany = null) {
+  if (!targetDb) {
+    return { ok: true, boletoGroupsSent: 0, standaloneInvoicesSent: 0, emailsDispatched: [] };
+  }
+  const goalRegex = /goal\s*prime/i;
+  const company =
+    targetCompany ||
+    (targetDb.companies || []).find(
+      c =>
+        c &&
+        (goalRegex.test(String(c.tradeName || "")) ||
+          goalRegex.test(String(c.corporateName || "")) ||
+          goalRegex.test(String(c.nomeFantasia || "")) ||
+          goalRegex.test(String(c.razaoSocial || "")))
+    ) ||
+    null;
+
+  if (!company) {
+    return { ok: true, boletoGroupsSent: 0, standaloneInvoicesSent: 0, emailsDispatched: [] };
+  }
+
+  let didMutate = propagateCompanyFinancialEmailsToReservations(targetDb, company);
+  const compFinEmailsArr = parseEmailList([
+    company.financialEmail,
+    company.emailFinanceiro,
+    company.financialResponsible?.email,
+    company.financialResponsibleEmail
+  ]);
+  if (compFinEmailsArr.length === 0) {
+    if (didMutate && typeof saveFn === "function") saveFn("company_propagate_fin_emails");
+    return { ok: true, boletoGroupsSent: 0, standaloneInvoicesSent: 0, emailsDispatched: [] };
+  }
+
+  const isGoalComp = goalRegex.test(String(company.tradeName || company.corporateName || ""));
+  const compResList = (targetDb.reservations || []).filter(
+    r =>
+      r &&
+      (Number(r.companyId) === Number(company.id) ||
+        (isGoalComp && (goalRegex.test(String(r.companyName || "")) || goalRegex.test(String(r.requesterName || "")))))
+  );
+  const compResIds = new Set(compResList.map(r => Number(r.id)).filter(n => Number.isFinite(n) && n > 0));
+  const compResCodes = new Set(
+    compResList
+      .flatMap(r => [r.code, r.reservationCode, r.packageCode, r.packageId])
+      .filter(Boolean)
+      .map(s => String(s).trim().toUpperCase())
+  );
+
+  const emailLogs = Array.isArray(targetDb.emailLogs) ? targetDb.emailLogs : [];
+  const emailsDispatchedSet = new Set();
+  let boletoGroupsSent = 0;
+  let standaloneInvoicesSent = 0;
+
+  // 1. Boletos Faturados em aberto/vencidos já emitidos (+ NFS-e anexa no mesmo disparo)
+  const openBoletos = (targetDb.boletos || []).filter(b => {
+    if (!b || isBoletoStatusCancelled(b.status) || isBoletoStatusPaid(b.status)) return false;
+    const bCodeUp = String(b.reservationCode || b.packageId || "").trim().toUpperCase();
+    return (
+      Number(b.companyId) === Number(company.id) ||
+      (b.reservationId && compResIds.has(Number(b.reservationId))) ||
+      (bCodeUp && compResCodes.has(bCodeUp)) ||
+      (isGoalComp && goalRegex.test(String(b.payer?.nome || "")))
+    );
+  });
+
+  const boletoGroups = new Map();
+  for (const b of openBoletos) {
+    const groupKey = b.packageId
+      ? `pkg:${String(b.packageId).trim().toUpperCase()}`
+      : b.reservationId
+        ? `res:${Number(b.reservationId)}`
+        : b.reservationCode
+          ? `code:${String(b.reservationCode).trim().toUpperCase()}`
+          : `bol:${b.id}`;
+    if (!boletoGroups.has(groupKey)) boletoGroups.set(groupKey, []);
+    boletoGroups.get(groupKey).push(b);
+  }
+
+  for (const [, groupBoletos] of boletoGroups.entries()) {
+    const firstBol = groupBoletos[0];
+    const alreadyEmailedSet = new Set();
+
+    for (const bol of groupBoletos) {
+      if (Array.isArray(bol._emailedRecipients)) {
+        bol._emailedRecipients.forEach(em => alreadyEmailedSet.add(String(em).trim().toLowerCase()));
+      }
+      if (Array.isArray(bol.dispatchHistory)) {
+        for (const h of bol.dispatchHistory) {
+          if (!h || !Array.isArray(h.recipients)) continue;
+          for (const rec of h.recipients) {
+            if (rec && rec.emailSent && rec.email) {
+              parseEmailList(rec.email).forEach(em => alreadyEmailedSet.add(em));
+            }
+          }
+        }
+      }
+      for (const lg of emailLogs) {
+        if (!lg || lg.status === "failed" || !lg.recipient) continue;
+        const cat = String(lg.metadata?.category || "");
+        if (cat !== "boleto_faturado") continue;
+        const matchesBol =
+          (bol.reservationId && Number(lg.reservationId) === Number(bol.reservationId)) ||
+          (Array.isArray(lg.metadata?.boletoCodes) && bol.code && lg.metadata.boletoCodes.includes(bol.code));
+        if (matchesBol) {
+          parseEmailList(lg.recipient).forEach(em => alreadyEmailedSet.add(em));
+        }
+      }
+    }
+
+    const missingBoletoEmails = compFinEmailsArr.filter(em => !alreadyEmailedSet.has(em));
+    if (missingBoletoEmails.length === 0) continue;
+
+    const linkedRes =
+      compResList.find(
+        r =>
+          (firstBol.reservationId && Number(r.id) === Number(firstBol.reservationId)) ||
+          (firstBol.reservationCode && String(r.code || "").toUpperCase() === String(firstBol.reservationCode).toUpperCase()) ||
+          (firstBol.packageId && String(r.packageCode || r.packageId || "").toUpperCase() === String(firstBol.packageId).toUpperCase())
+      ) || null;
+
+    const linkedInv =
+      (targetDb.invoices || []).find(
+        i =>
+          i &&
+          String(i.status || "autorizada").toLowerCase() === "autorizada" &&
+          ((firstBol.invoiceId && Number(i.id) === Number(firstBol.invoiceId)) ||
+            (linkedRes?.invoiceId && Number(i.id) === Number(linkedRes.invoiceId)) ||
+            (firstBol.reservationId && Number(i.reservationId) === Number(firstBol.reservationId)) ||
+            (firstBol.reservationCode && String(i.reservationCode || "").toUpperCase() === String(firstBol.reservationCode).toUpperCase()))
+      ) || null;
+
+    try {
+      console.log(`[Corporate Billing Catch-Up] Enviando Boleto(s) + NFS-e da reserva ${firstBol.reservationCode || firstBol.code} para e-mails faltantes: ${missingBoletoEmails.join("; ")}`);
+      const dispRes = await dispatchFaturadoBillingPackage({
+        reservation: linkedRes,
+        boletos: groupBoletos,
+        invoice: linkedInv,
+        recipientsOverride: {
+          guest: false,
+          requester: false,
+          company: false,
+          financialResponsible: true,
+          sendEmail: true,
+          sendWhatsapp: false,
+          sendWhatsApp: false
+        },
+        financialResponsibleOverride: {
+          name: String(company.financialResponsible?.name || company.tradeName || company.corporateName || "Setor Financeiro").trim(),
+          email: missingBoletoEmails.join("; "),
+          phone: "",
+          document: String(company.cnpj || "").trim()
+        },
+        includeNfse: true
+      });
+
+      if (dispRes && Number(dispRes.emailCount) > 0) {
+        boletoGroupsSent++;
+        for (const em of missingBoletoEmails) {
+          emailsDispatchedSet.add(em);
+          for (const bol of groupBoletos) {
+            if (!Array.isArray(bol._emailedRecipients)) bol._emailedRecipients = [];
+            if (!bol._emailedRecipients.includes(em)) bol._emailedRecipients.push(em);
+          }
+          if (linkedInv) {
+            if (!Array.isArray(linkedInv.emailedRecipients)) linkedInv.emailedRecipients = [];
+            if (!linkedInv.emailedRecipients.includes(em)) linkedInv.emailedRecipients.push(em);
+          }
+        }
+        didMutate = true;
+      }
+    } catch (bolCatchupErr) {
+      console.warn(`[Corporate Billing Catch-Up] Erro ao enviar boleto retroativo (${firstBol.code}):`, bolCatchupErr?.message || bolCatchupErr);
+    }
+  }
+
+  // 2. Notas Fiscais (NFS-e) autorizadas vinculadas à empresa (ex: boleto já quitado ou nota avulsa) que ainda não foram enviadas aos 3 e-mails
+  const companyInvoices = (targetDb.invoices || []).filter(inv => {
+    if (!inv || String(inv.status || "autorizada").toLowerCase() !== "autorizada") return false;
+    const invCodeUp = String(inv.reservationCode || inv.packageId || "").trim().toUpperCase();
+    return (
+      Number(inv.companyId) === Number(company.id) ||
+      (inv.reservationId && compResIds.has(Number(inv.reservationId))) ||
+      (Array.isArray(inv.reservationIds) && inv.reservationIds.some(id => compResIds.has(Number(id)))) ||
+      (invCodeUp && compResCodes.has(invCodeUp)) ||
+      (isGoalComp && goalRegex.test(String(inv.tomadorNome || "")))
+    );
+  });
+
+  for (const inv of companyInvoices) {
+    const alreadyInvSet = new Set(
+      Array.isArray(inv.emailedRecipients) ? inv.emailedRecipients.map(e => String(e).trim().toLowerCase()) : []
+    );
+    const numNota = String(inv.numeroNfse || inv.numeroNota || inv.id);
+    for (const lg of emailLogs) {
+      if (!lg || lg.status === "failed" || !lg.recipient) continue;
+      const matchesInvLog =
+        (inv.id && Number(lg.metadata?.invoiceId) === Number(inv.id)) ||
+        (numNota && (String(lg.metadata?.numeroNfse || "") === numNota || String(lg.metadata?.invoiceNumber || "") === numNota));
+      if (matchesInvLog) {
+        parseEmailList(lg.recipient).forEach(em => alreadyInvSet.add(em));
+      }
+    }
+
+    const missingInvEmails = compFinEmailsArr.filter(em => !alreadyInvSet.has(em));
+    if (missingInvEmails.length === 0) continue;
+
+    const linkedResForInv =
+      compResList.find(
+        r =>
+          (inv.reservationId && Number(r.id) === Number(inv.reservationId)) ||
+          (inv.reservationCode && String(r.code || "").toUpperCase() === String(inv.reservationCode).toUpperCase())
+      ) || null;
+
+    try {
+      console.log(`[Corporate NFSe Catch-Up] Enviando NFS-e Nº ${numNota} para e-mails faltantes: ${missingInvEmails.join("; ")}`);
+      const nfRes = await dispatchNfseInvoiceEmail(inv, {
+        reservation: linkedResForInv,
+        emails: missingInvEmails,
+        autoTriggered: true
+      });
+      if (nfRes?.sent && Array.isArray(nfRes.emailsSent) && nfRes.emailsSent.length > 0) {
+        standaloneInvoicesSent++;
+        nfRes.emailsSent.forEach(em => emailsDispatchedSet.add(em));
+        didMutate = true;
+      }
+    } catch (nfCatchupErr) {
+      console.warn(`[Corporate NFSe Catch-Up] Erro ao enviar NFS-e retroativa (${numNota}):`, nfCatchupErr?.message || nfCatchupErr);
+    }
+  }
+
+  if (didMutate && typeof saveFn === "function") {
+    saveFn("company_retroactive_billing_emails_sent");
+  }
+
+  return {
+    ok: true,
+    boletoGroupsSent,
+    standaloneInvoicesSent,
+    emailsDispatched: Array.from(emailsDispatchedSet)
+  };
+}
+
+/**
+ * Varredura idempotente pós-boot/deploy: identifica reservas recentes da Goal Prime (últimas 48h)
+ * que ficaram sem o envio de `requester_reservation_confirmed` no WhatsApp do solicitante
+ * (ex: reserva criada no modal Simplificado antes da persistência do telefone no CRM) e dispara 1 única vez.
+ */
+async function dispatchPendingTodayGoalPrimeRequesterConfirmations(targetDb = db, saveFn = saveDatabase, options = {}) {
+  if (!targetDb || !Array.isArray(targetDb.reservations)) {
+    return { ok: true, checked: 0, sent: 0, sentCodes: [] };
+  }
+  if (ensureGoalPrimeAndCorporateBillingDefaults(targetDb) && typeof saveFn === "function") {
+    saveFn("goal_prime_rescue_before_catchup");
+  }
+
+  const goalRegex = /goal\s*prime/i;
+  const goalComp = (targetDb.companies || []).find(
+    c =>
+      c &&
+      (goalRegex.test(String(c.tradeName || "")) ||
+        goalRegex.test(String(c.corporateName || "")) ||
+        goalRegex.test(String(c.nomeFantasia || "")) ||
+        goalRegex.test(String(c.razaoSocial || "")))
+  );
+  if (!goalComp) {
+    return { ok: true, checked: 0, sent: 0, sentCodes: [] };
+  }
+
+  const nowMs = Number(options.nowMs) > 0 ? Number(options.nowMs) : Date.now();
+  const maxAgeMs = (Number(options.maxAgeHours) > 0 ? Number(options.maxAgeHours) : 48) * 3600000;
+  const baseUrl = String(options.baseUrl || process.env.SERVER_BASE_URL || "https://corpflats.com.br").replace(/\/+$/, "");
+  const historyList = Array.isArray(targetDb.whatsappHistory) ? targetDb.whatsappHistory : [];
+
+  const candidates = targetDb.reservations
+    .filter(r => {
+      if (!r) return false;
+      const isGoal =
+        Number(r.companyId) === Number(goalComp.id) ||
+        goalRegex.test(String(r.companyName || "")) ||
+        goalRegex.test(String(r.requesterName || ""));
+      if (!isGoal) return false;
+
+      const st = String(r.status || "").trim().toLowerCase();
+      if (["cancelada", "cancelado", "cancelled", "expirada", "no_show", "pre_reserva", "pendente"].includes(st)) {
+        return false;
+      }
+      if (r._goalPrimeCatchupReqConfirmSentAt) return false;
+
+      if (r.createdAt) {
+        const createdMs = Date.parse(r.createdAt);
+        if (!Number.isNaN(createdMs) && nowMs - createdMs > maxAgeMs) {
+          return false;
+        }
+      } else {
+        return false;
+      }
+
+      const rCodeUp = String(r.code || r.reservationCode || "").trim().toUpperCase();
+      const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+      const alreadyDelivered = historyList.some(h => {
+        if (!h) return false;
+        const hStatus = String(h.status || "").trim().toLowerCase();
+        if (!["sent", "delivered", "read", "received"].includes(hStatus)) return false;
+        const hCode = String(h.reservationCode || "").trim().toUpperCase();
+        const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+        const sameRes = (rCodeUp && hCode === rCodeUp) || (rIdStr && (hId === rIdStr || hCode === rIdStr));
+        if (!sameRes) return false;
+        return (
+          h.triggerEvent === "requester_reservation_confirmed" ||
+          ((h.recipientType === "requester" || h.recipientRole === "solicitante") && h.triggerEvent === "payment_confirmed")
+        );
+      });
+      if (alreadyDelivered) return false;
+
+      const elig = isEligibleNonAgencyRequester(r, targetDb);
+      const reqDigits = String(elig.requester?.phone || "").replace(/\D/g, "");
+      return Boolean(elig.eligible && reqDigits.length >= 10);
+    })
+    .sort((a, b) => Number(a.id || 0) - Number(b.id || 0));
+
+  const sentCodes = [];
+  for (const r of candidates) {
+    try {
+      console.log(`[GoalPrime Catch-Up] Disparando confirmação pendente ao solicitante da reserva ${r.code} (${r.guestName})...`);
+      await dispatchRequesterReservationConfirmed(targetDb, saveFn, r, baseUrl);
+      const rCodeUp = String(r.code || r.reservationCode || "").trim().toUpperCase();
+      const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+      const deliveredNow = (targetDb.whatsappHistory || []).some(h => {
+        if (!h) return false;
+        const hStatus = String(h.status || "").trim().toLowerCase();
+        if (!["sent", "delivered", "read", "received"].includes(hStatus)) return false;
+        const hCode = String(h.reservationCode || "").trim().toUpperCase();
+        const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+        const sameRes = (rCodeUp && hCode === rCodeUp) || (rIdStr && (hId === rIdStr || hCode === rIdStr));
+        return sameRes && h.triggerEvent === "requester_reservation_confirmed";
+      });
+      if (deliveredNow) {
+        r._goalPrimeCatchupReqConfirmSentAt = new Date().toISOString();
+        sentCodes.push(r.code);
+        if (typeof saveFn === "function") {
+          saveFn("goal_prime_requester_catchup_sent");
+        }
+      }
+    } catch (err) {
+      console.warn(`[GoalPrime Catch-Up] Aviso ao reenviar confirmação da reserva ${r?.code}:`, err?.message || err);
+    }
+  }
+
+  // Garante também que qualquer Boleto / NFS-e já emitido da Goal Prime seja enviado aos 3 e-mails financeiros faltantes
+  let billingEmailsCatchup = null;
+  if (options.includeBillingEmailsCatchup !== false) {
+    try {
+      billingEmailsCatchup = await dispatchMissingCompanyBillingEmailsForEmittedDocs(targetDb, saveFn, goalComp);
+    } catch (billCatchErr) {
+      console.warn("[GoalPrime Billing Emails Catch-Up] Aviso:", billCatchErr?.message || billCatchErr);
+    }
+  }
+
+  return { ok: true, checked: candidates.length, sent: sentCodes.length, sentCodes, billingEmailsCatchup };
 }
 
 /**
@@ -13636,7 +14415,11 @@ async function _loadDatabaseImpl() {
       Object.assign(db, loaded);
       db.broadcastCampaigns = mergeBroadcastCampaignsPreservingActive(memCampaignsBeforeDisk, loaded.broadcastCampaigns);
       if (!Array.isArray(db.flats) || db.flats.length === 0) db.flats = DEFAULT_FLATS.map(f => ({ ...f }));
-      sanitizeAllFlatsTagsAndAmenities(db);
+      if (sanitizeAllFlatsTagsAndAmenities(db) && !pgPool) {
+        setImmediate(() => {
+          try { saveDatabase("sanitize_flat_tags_disk_boot"); } catch (_) {}
+        });
+      }
       if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
       if (!Array.isArray(db.serviceWorkers)) db.serviceWorkers = [];
       if (!Array.isArray(db.faqItems)) db.faqItems = [];
@@ -13922,6 +14705,11 @@ async function _loadDatabaseImpl() {
                     triggerSource: "post_pg_hydration"
                   }).catch(err => {
                     console.warn("[ReceptionFallback Post-Hydration] Aviso:", err?.message || err);
+                  });
+                  dispatchPendingTodayGoalPrimeRequesterConfirmations(db, saveDatabase, {
+                    baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br"
+                  }).catch(err => {
+                    console.warn("[GoalPrime Catch-Up Post-Hydration] Aviso:", err?.message || err);
                   });
                   return ensurePendingB2bAgencyCredentialDispatches(db, saveDatabase, {
                     baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br",
@@ -14382,7 +15170,8 @@ function normalizeName(str) {
 function isSystemOrServiceOrderGuestName(str) {
   const n = normalizeName(str);
   if (!n) return false;
-  return /^(ordem\s+de\s+servico\b|os\s*#\d+|governanca\b|manutencao\b|recepcao\b|portaria\b|admin\b|sistema\b|equipe\s+corpflats\b|notificacao\s+interna\b|meta\s+ai\b|lucas\s+teste\b|hospede\s+teste\b)/i.test(n);
+  if (/\borde(?:m|ns)\s+de\s+servicos?\b/i.test(n)) return true;
+  return /^(os\s*#\d+|governanca\b|manutencao\b|recepcao\b|portaria\b|garagem\b|estacionamento\b|admin\b|sistema\b|equipe\s+corpflats\b|notificacao\s+interna\b|meta\s+ai\b|lucas\s+teste\b|hospede\s+teste\b|camareira\b|limpeza\b|cafe\s+da\s+manha\b)/i.test(n);
 }
 
 const INTERNAL_PROTECTED_PHONES = [
@@ -17066,7 +17855,7 @@ export function reconcileAndMergeGuests(database, force = false) {
   const isDirty = (typeof isGuestReconciliationDirty !== "undefined") ? isGuestReconciliationDirty : true;
   const lastTs = (typeof lastGuestReconcileTimestamp !== "undefined") ? lastGuestReconcileTimestamp : 0;
   const now = Date.now();
-  if (!force && (!isDirty || (now - lastTs < GUEST_RECONCILE_COOLDOWN_MS))) {
+  if (!force && (typeof db !== "undefined" && currentDb === db) && (!isDirty || (now - lastTs < GUEST_RECONCILE_COOLDOWN_MS))) {
     return false;
   }
 
@@ -25002,9 +25791,11 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
       return false;
     };
 
+    const targetPhoneLabels = new Map();
     if (action === "flat_returned") {
       // Regra de Negócio: Na devolução de flat sem execução, notifica APENAS o Miller (Admin) via WhatsApp
       targetPhones.add(adminPhone);
+      targetPhoneLabels.set(adminPhone, "Miller Mendonça Pessanha");
     } else if (Array.isArray(order.notificationRecipients) && order.notificationRecipients.length > 0) {
       for (const rec of order.notificationRecipients) {
         if (!rec || rec.enabled === false) continue;
@@ -25017,17 +25808,29 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
         }
         if (shouldNotify) {
           const cp = cleanWhatsAppPhone ? cleanWhatsAppPhone(rec.phone) : String(rec.phone || "").replace(/\D/g, "");
-          if (cp) targetPhones.add(cp);
+          if (cp) {
+            targetPhones.add(cp);
+            if (rec.name && !targetPhoneLabels.has(cp)) {
+              targetPhoneLabels.set(cp, String(rec.name).trim());
+            }
+          }
           if (rec.email && String(rec.email).includes("@")) targetEmails.add(rec.email.trim());
         }
       }
     } else {
       // Default fallback routing:
       if (action === "entry_request") {
-        if (cleanReceptionPhone) targetPhones.add(cleanReceptionPhone);
+        if (cleanReceptionPhone) {
+          targetPhones.add(cleanReceptionPhone);
+          targetPhoneLabels.set(cleanReceptionPhone, "Recepção Soho");
+        }
       } else {
         targetPhones.add(adminPhone);
-        if (cleanReceptionPhone) targetPhones.add(cleanReceptionPhone);
+        targetPhoneLabels.set(adminPhone, "Miller Mendonça Pessanha");
+        if (cleanReceptionPhone) {
+          targetPhones.add(cleanReceptionPhone);
+          targetPhoneLabels.set(cleanReceptionPhone, "Recepção Soho");
+        }
       }
       const receptionEmail = db.settings?.receptionEmail || db.settings?.buildingEmail || process.env.RECEPTION_EMAIL || "soho@promenade.com.br";
       if (receptionEmail) targetEmails.add(receptionEmail);
@@ -25058,6 +25861,8 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
           if (!db.whatsappHistory) db.whatsappHistory = [];
           db.whatsappHistory.push({
             id: `svc_overdue_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            recipientType: "service_worker",
+            recipientName: workerName || "Prestador",
             guestName: workerName || "Prestador",
             guestPhone: cleanWp,
             triggerEvent: "service_order_overdue_alert",
@@ -25073,6 +25878,7 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
 
     if (typeof sendZapiMessage === "function") {
       for (const phone of targetPhones) {
+        const resolvedRecipientLabel = targetPhoneLabels.get(phone) || (phonesMatch(phone, adminPhone) ? "Miller Mendonça Pessanha" : "Equipe Interna");
         sendZapiMessage(db.zapiConfig, {
           phone,
           message,
@@ -25084,7 +25890,9 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
           if (!db.whatsappHistory) db.whatsappHistory = [];
           db.whatsappHistory.push({
             id: `svc_${action}_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            guestName: `Ordem de Serviço (${order.title})`,
+            recipientType: "internal_service_order",
+            recipientName: resolvedRecipientLabel,
+            guestName: resolvedRecipientLabel,
             guestPhone: phone,
             triggerEvent: `service_order_${action}`,
             message,
@@ -25762,7 +26570,9 @@ function dispatchServiceCycleStartNotifications(order, archivedCycle, options = 
           if (!db.whatsappHistory) db.whatsappHistory = [];
           db.whatsappHistory.push({
             id: `svc_cyc_i_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-            guestName: `${rec.name || "Equipe"} (${order.title})`,
+            recipientType: "internal_service_order",
+            recipientName: rec.name || "Equipe Interna",
+            guestName: rec.name || "Equipe Interna",
             guestPhone: recPhone,
             triggerEvent: "service_order_cycle_start",
             message: internalMsg,
@@ -26198,30 +27008,120 @@ function sanitizeFlatTagsAndAmenities(flat) {
 
   const normTag = (s) =>
     String(s || "")
-      .trim()
-      .toLowerCase()
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0E\uFE0F\u200D✓✔✕✖•·]/gu, " ")
       .replace(/[–—]/g, "-")
-      .replace(/\s+/g, " ");
+      .toLowerCase()
+      .replace(/\s+/g, " ")
+      .trim();
 
   const isCasalAlias = (n) =>
-    n === "casal" || n === "1 casal" || n === "cama casal" || n === "cama de casal" || n === "cama inteira" || n === "cama_casal";
+    n === "casal" || n === "1 casal" || n === "cama casal" || n === "cama de casal" ||
+    n === "cama inteira" || n === "1 cama de casal" || n === "1 cama casal" || n === "cama_casal";
   const isSolteiroAlias = (n) =>
-    n === "2 solteiro" || n === "2 camas solteiro" || n === "2 camas de solteiro" || n === "camas de solteiro" ||
+    n === "2 solteiro" || n === "2 camas solteiro" || n === "2 camas de solteiro" ||
+    n === "camas solteiro" || n === "camas de solteiro" || n === "cama solteiro" || n === "cama de solteiro" ||
+    n === "duas camas de solteiro" || n === "duas camas solteiro" ||
     n === "solteiro" || n === "solteiro_duplo" || n === "2_solteiro" || n === "twin" || n === "2_camas_solteiro";
   const isSplitAlias = (n) =>
-    n === "split" || n === "ar split" || n === "ar-condicionado split" || n === "ar condicionado split" || n === "ar_split";
+    n === "split" || n === "ar split" || n === "ar-condicionado split" || n === "ar condicionado split" ||
+    n === "split inverter" || n === "ar split inverter" || n === "ar_split";
   const isJanelaAlias = (n) =>
-    n === "janela" || n === "ar janela" || n === "ar de janela" || n === "ar parede" || n === "ar_janela";
+    n === "janela" || n === "ar janela" || n === "ar de janela" || n === "ar parede" || n === "ar de parede" ||
+    n === "ar-condicionado janela" || n === "ar-condicionado de janela" ||
+    n === "ar condicionado janela" || n === "ar condicionado de janela" || n === "ar_janela";
   const isMicroAlias = (n) =>
     n === "microondas" || n === "micro-ondas" || n === "micro ondas";
   const isNegMicro = (n) => /^(sem|nao\s+possui|nao\s+tem)\s+micro/.test(n);
 
+  // Mapeia aliases comuns de catálogo para rótulos canônicos e grupos mutuamente exclusivos
+  const CANONICAL_TAG_MAP = new Map([
+    ["andar alto", { id: "andar_alto", label: "Andar Alto", group: "floor" }],
+    ["andar_alto", { id: "andar_alto", label: "Andar Alto", group: "floor" }],
+    ["andar baixo", { id: "andar_baixo", label: "Andar Baixo / Térreo", group: "floor" }],
+    ["andar baixo / terreo", { id: "andar_baixo", label: "Andar Baixo / Térreo", group: "floor" }],
+    ["terreo", { id: "andar_baixo", label: "Andar Baixo / Térreo", group: "floor" }],
+    ["andar_baixo", { id: "andar_baixo", label: "Andar Baixo / Térreo", group: "floor" }],
+    ["silencioso / fundos", { id: "silencioso_fundos", label: "Silencioso / Fundos", group: "position" }],
+    ["silencioso_fundos", { id: "silencioso_fundos", label: "Silencioso / Fundos", group: "position" }],
+    ["frente / vista rua", { id: "frente_rua", label: "Frente / Vista Rua", group: "position" }],
+    ["frente_rua", { id: "frente_rua", label: "Frente / Vista Rua", group: "position" }],
+    ["quarto separado", { id: "quarto_separado", label: "Quarto Separado", group: "layout" }],
+    ["quarto_separado", { id: "quarto_separado", label: "Quarto Separado", group: "layout" }],
+    ["estudio / loft aberto", { id: "estudio_loft", label: "Estúdio / Loft Aberto", group: "layout" }],
+    ["estudio_loft", { id: "estudio_loft", label: "Estúdio / Loft Aberto", group: "layout" }],
+    ["tomadas 110v / 127v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["voltagem 110v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["tomadas 127v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["110v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["127v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["voltagem_110v", { id: "voltagem_110v", label: "Tomadas 110V / 127V", group: "voltage" }],
+    ["voltagem 220v", { id: "voltagem_220v", label: "Voltagem 220V", group: "voltage" }],
+    ["220v", { id: "voltagem_220v", label: "Voltagem 220V", group: "voltage" }],
+    ["voltagem_220v", { id: "voltagem_220v", label: "Voltagem 220V", group: "voltage" }],
+    ["aceita pet", { id: "aceita_pet", label: "Aceita Pet", group: "pet" }],
+    ["pet", { id: "aceita_pet", label: "Aceita Pet", group: "pet" }],
+    ["pet friendly", { id: "aceita_pet", label: "Aceita Pet", group: "pet" }],
+    ["aceita_pet", { id: "aceita_pet", label: "Aceita Pet", group: "pet" }],
+    ["nao aceita pet", { id: "nao_aceita_pet", label: "Não Aceita Pet", group: "pet" }],
+    ["sem pet", { id: "nao_aceita_pet", label: "Não Aceita Pet", group: "pet" }],
+    ["proibido pet", { id: "nao_aceita_pet", label: "Não Aceita Pet", group: "pet" }],
+    ["nao_aceita_pet", { id: "nao_aceita_pet", label: "Não Aceita Pet", group: "pet" }],
+    ["proibido fumar", { id: "proibido_fumar", label: "Proibido Fumar", group: "smoke" }],
+    ["nao fumante", { id: "proibido_fumar", label: "Proibido Fumar", group: "smoke" }],
+    ["proibido_fumar", { id: "proibido_fumar", label: "Proibido Fumar", group: "smoke" }],
+    ["permite fumar na varanda", { id: "permite_fumar_varanda", label: "Permite Fumar na Varanda", group: "smoke" }],
+    ["permite_fumar_varanda", { id: "permite_fumar_varanda", label: "Permite Fumar na Varanda", group: "smoke" }],
+    ["fechadura digital", { id: "fechadura_digital", label: "Fechadura Digital / NFC", group: "lock" }],
+    ["fechadura digital / nfc", { id: "fechadura_digital", label: "Fechadura Digital / NFC", group: "lock" }],
+    ["fechadura_digital", { id: "fechadura_digital", label: "Fechadura Digital / NFC", group: "lock" }],
+    ["chave tradicional", { id: "chave_tradicional", label: "Chave Tradicional", group: "lock" }],
+    ["chave_tradicional", { id: "chave_tradicional", label: "Chave Tradicional", group: "lock" }],
+    ["limpeza pendente", { id: "limpeza_pendente", label: "Limpeza Pendente", group: "clean_tag" }],
+    ["limpeza_pendente", { id: "limpeza_pendente", label: "Limpeza Pendente", group: "clean_tag" }],
+    ["limpeza concluida", { id: "limpeza_concluida", label: "Limpeza Concluída", group: "clean_tag" }],
+    ["limpeza_concluida", { id: "limpeza_concluida", label: "Limpeza Concluída", group: "clean_tag" }],
+    ["padrao luxo / premium", { id: "padrao_luxo", label: "Padrão Luxo / Premium", group: "tier" }],
+    ["padrao_luxo", { id: "padrao_luxo", label: "Padrão Luxo / Premium", group: "tier" }],
+    ["padrao basico / economico", { id: "padrao_basico", label: "Padrão Básico / Econômico", group: "tier" }],
+    ["padrao_basico", { id: "padrao_basico", label: "Padrão Básico / Econômico", group: "tier" }],
+    ["vaga de garagem coberta", { id: "garagem_coberta", label: "Vaga de Garagem Coberta", group: "garage_pos" }],
+    ["garagem coberta", { id: "garagem_coberta", label: "Vaga de Garagem Coberta", group: "garage_pos" }],
+    ["garagem", { id: "garagem_coberta", label: "Vaga de Garagem Coberta", group: "garage_pos" }],
+    ["garagem_coberta", { id: "garagem_coberta", label: "Vaga de Garagem Coberta", group: "garage_pos" }],
+    ["vaga de garagem descoberta", { id: "garagem_descoberta", label: "Vaga de Garagem Descoberta", group: "garage_pos" }],
+    ["garagem descoberta", { id: "garagem_descoberta", label: "Vaga de Garagem Descoberta", group: "garage_pos" }],
+    ["garagem_descoberta", { id: "garagem_descoberta", label: "Vaga de Garagem Descoberta", group: "garage_pos" }],
+    ["sem garagem", { id: "sem_garagem", label: "Sem Garagem", group: "garage_neg" }],
+    ["sem_garagem", { id: "sem_garagem", label: "Sem Garagem", group: "garage_neg" }],
+    ["capacidade 1 pessoa", { id: "cap_1", label: "Capacidade 1 Pessoa", group: "cap" }],
+    ["cap_1", { id: "cap_1", label: "Capacidade 1 Pessoa", group: "cap" }],
+    ["capacidade 2 pessoas", { id: "cap_2", label: "Capacidade 2 Pessoas", group: "cap" }],
+    ["cap_2", { id: "cap_2", label: "Capacidade 2 Pessoas", group: "cap" }],
+    ["capacidade 3 pessoas", { id: "cap_3", label: "Capacidade 3 Pessoas", group: "cap" }],
+    ["cap_3", { id: "cap_3", label: "Capacidade 3 Pessoas", group: "cap" }],
+    ["capacidade 4+ pessoas", { id: "cap_4_plus", label: "Capacidade 4+ Pessoas", group: "cap" }],
+    ["cap_4_plus", { id: "cap_4_plus", label: "Capacidade 4+ Pessoas", group: "cap" }],
+    ["reformado", { id: "reformado", label: "Reformado / Modernizado", group: null }],
+    ["reformado / modernizado", { id: "reformado", label: "Reformado / Modernizado", group: null }],
+    ["piscina", { id: "piscina", label: "Piscina / Jacuzzi", group: null }],
+    ["piscina / jacuzzi", { id: "piscina", label: "Piscina / Jacuzzi", group: null }],
+  ]);
+
+  const hasLegacyArrays =
+    (Array.isArray(flat.features) && flat.features.length > 0) ||
+    (Array.isArray(flat.amenities) && flat.amenities.length > 0);
+
+  const combinedRawTags = [
+    ...(Array.isArray(flat.tags) ? flat.tags : []),
+    ...(Array.isArray(flat.features) ? flat.features : []),
+    ...(Array.isArray(flat.amenities) ? flat.amenities : []),
+  ];
+
   // Normaliza hasMicrowave (false por padrão se nunca configurado)
   if (flat.hasMicrowave === undefined) {
-    const rawTags = Array.isArray(flat.tags) ? flat.tags : [];
-    const hasPosMicro = rawTags.some((t) => isMicroAlias(normTag(t)));
+    const hasPosMicro = combinedRawTags.some((t) => isMicroAlias(normTag(t)));
     flat.hasMicrowave = Boolean(hasPosMicro);
     changed = true;
   } else if (typeof flat.hasMicrowave !== "boolean") {
@@ -26229,59 +27129,75 @@ function sanitizeFlatTagsAndAmenities(flat) {
     changed = true;
   }
 
-  if (flat.hasMicrowave === false) {
-    const microRegex = /micro[-–—\s]?ondas/i;
-    if (Array.isArray(flat.features) && flat.features.some((x) => microRegex.test(String(x || "")))) {
-      flat.features = flat.features.filter((x) => !microRegex.test(String(x || "")));
-      changed = true;
-    }
-    if (Array.isArray(flat.amenities) && flat.amenities.some((x) => microRegex.test(String(x || "")))) {
-      flat.amenities = flat.amenities.filter((x) => !microRegex.test(String(x || "")));
-      changed = true;
-    }
+  // Consolida arrays legados features/amenities dentro de tags para eliminar itens fantasmas ocultos
+  if (hasLegacyArrays) {
+    if (!Array.isArray(flat.tags)) flat.tags = [];
+    flat.features = [];
+    flat.amenities = [];
+    changed = true;
   }
 
-  if (Array.isArray(flat.tags)) {
-    const prevSerialized = JSON.stringify(flat.tags);
+  if (Array.isArray(flat.tags) || hasLegacyArrays) {
+    const prevSerialized = JSON.stringify(flat.tags || []);
     const rawBed = normTag(flat.bedType ?? "");
     const rawAir = normTag(flat.airConditionerType ?? "");
+
+    const hasSolteiroInTags = combinedRawTags.some((t) => isSolteiroAlias(normTag(t)));
+    const hasCasalInTags = combinedRawTags.some((t) => isCasalAlias(normTag(t)));
+    const hasJanelaInTags = combinedRawTags.some((t) => isJanelaAlias(normTag(t)));
+    const hasSplitInTags = combinedRawTags.some((t) => isSplitAlias(normTag(t)));
 
     let resolvedBed = "";
     if (flat.bedType === "" || rawBed === "none") {
       resolvedBed = "";
+    } else if (hasSolteiroInTags && !hasCasalInTags) {
+      resolvedBed = "solteiro_duplo";
+    } else if (hasCasalInTags && !hasSolteiroInTags) {
+      resolvedBed = "casal";
     } else if (isSolteiroAlias(rawBed)) {
       resolvedBed = "solteiro_duplo";
     } else if (isCasalAlias(rawBed)) {
-      resolvedBed = "casal";
-    } else if (flat.tags.some((t) => isSolteiroAlias(normTag(t)))) {
-      resolvedBed = "solteiro_duplo";
-    } else if (flat.tags.some((t) => isCasalAlias(normTag(t)))) {
       resolvedBed = "casal";
     }
 
     let resolvedAir = "";
     if (flat.airConditionerType === "" || rawAir === "none") {
       resolvedAir = "";
+    } else if (hasJanelaInTags && !hasSplitInTags) {
+      resolvedAir = "janela";
+    } else if (hasSplitInTags && !hasJanelaInTags) {
+      resolvedAir = "split";
     } else if (isJanelaAlias(rawAir)) {
       resolvedAir = "janela";
     } else if (isSplitAlias(rawAir)) {
       resolvedAir = "split";
-    } else if (flat.tags.some((t) => isJanelaAlias(normTag(t)))) {
-      resolvedAir = "janela";
-    } else if (flat.tags.some((t) => isSplitAlias(normTag(t)))) {
-      resolvedAir = "split";
     }
 
-    const otherTags = [];
-    for (const raw of flat.tags) {
+    const otherEntries = [];
+    for (const raw of combinedRawTags) {
       const trimmed = String(raw || "").trim();
       if (!trimmed) continue;
       const n = normTag(trimmed);
-      if (isCasalAlias(n) || isSolteiroAlias(n) || isSplitAlias(n) || isJanelaAlias(n) || isMicroAlias(n) || isNegMicro(n)) {
+      if (!n || isCasalAlias(n) || isSolteiroAlias(n) || isSplitAlias(n) || isJanelaAlias(n) || isMicroAlias(n) || isNegMicro(n)) {
         continue;
       }
-      if (!otherTags.some((existing) => normTag(existing) === n)) {
-        otherTags.push(trimmed);
+
+      const mapped = CANONICAL_TAG_MAP.get(n);
+      if (mapped) {
+        for (let i = otherEntries.length - 1; i >= 0; i--) {
+          const prev = otherEntries[i];
+          if (
+            prev.id === mapped.id ||
+            (mapped.group && prev.group === mapped.group && mapped.group !== "garage_pos") ||
+            (mapped.group === "garage_neg" && prev.group === "garage_pos") ||
+            (mapped.group === "garage_pos" && prev.group === "garage_neg")
+          ) {
+            otherEntries.splice(i, 1);
+          }
+        }
+        otherEntries.push({ id: mapped.id, group: mapped.group, label: mapped.label, norm: normTag(mapped.label) });
+      } else if (!otherEntries.some((e) => e.norm === n)) {
+        otherEntries.push({ id: null, group: null, label: trimmed, norm: n });
       }
     }
 
@@ -26294,7 +27210,9 @@ function sanitizeFlatTagsAndAmenities(flat) {
 
     if (flat.hasMicrowave === true) nextTags.push("Micro-ondas");
 
-    nextTags.push(...otherTags);
+    for (const entry of otherEntries) {
+      nextTags.push(entry.label);
+    }
 
     if (JSON.stringify(nextTags) !== prevSerialized) {
       flat.tags = nextTags;
@@ -26328,13 +27246,25 @@ app.put("/api/flats/:id/tags", (req, res) => {
   const flat = (db.flats || []).find(f => f.id === id);
   if (!flat) return res.status(404).json({ error: "Flat não encontrado" });
 
-  const { tags, airConditionerType, bedType, hasMicrowave, features, notes, technicalSheet } = req.body;
+  const { tags, airConditionerType, bedType, hasMicrowave, features, amenities, notes, technicalSheet } = req.body;
 
-  if (Array.isArray(tags)) flat.tags = tags;
+  if (Array.isArray(tags)) {
+    flat.tags = tags;
+    if (features === undefined) flat.features = [];
+    if (amenities === undefined) flat.amenities = [];
+  } else {
+    if (airConditionerType !== undefined && Array.isArray(flat.tags)) {
+      flat.tags = flat.tags.filter(t => !/\b(split|janela|parede)\b/i.test(String(t || "")));
+    }
+    if (bedType !== undefined && Array.isArray(flat.tags)) {
+      flat.tags = flat.tags.filter(t => !/\b(casal|solteiro|twin)\b/i.test(String(t || "")));
+    }
+  }
   if (airConditionerType !== undefined) flat.airConditionerType = airConditionerType;
   if (bedType !== undefined) flat.bedType = bedType;
   if (hasMicrowave !== undefined) flat.hasMicrowave = Boolean(hasMicrowave);
   if (Array.isArray(features)) flat.features = features;
+  if (Array.isArray(amenities)) flat.amenities = amenities;
   if (notes !== undefined) flat.notes = notes;
   if (technicalSheet && typeof technicalSheet === "object") {
     flat.technicalSheet = {
@@ -31608,6 +32538,59 @@ export function ensureServiceCatalogAndReconcileOrders() {
   if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
   for (const order of db.serviceOrders) {
     if (!order) continue;
+    if (order.suggestedRelocationFlat === "[object Object]") {
+      order.suggestedRelocationFlat = null;
+      changed = true;
+    }
+    if (!order.title || !String(order.title).trim()) {
+      const catLabel = order.category || "Geral";
+      const fLbl = order.flatNumber ? ` - Flat ${order.flatNumber}` : "";
+      order.title = `Manutenção (${catLabel})${fLbl}`;
+      changed = true;
+    }
+    if (!order.token || !String(order.token).trim()) {
+      order.token = `so_${String(order.id || order.code || Date.now()).toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+      changed = true;
+    }
+    if (!order.cleanFlatMode) {
+      order.cleanFlatMode = "always";
+      changed = true;
+    }
+    if (!order.maxSimultaneousFlats) {
+      order.maxSimultaneousFlats = 1;
+      changed = true;
+    }
+    if (!order.maxFlatsPerDay) {
+      order.maxFlatsPerDay = 1;
+      changed = true;
+    }
+    if (!order.instructionFormat) {
+      order.instructionFormat = "text";
+      changed = true;
+    }
+    if ((!Array.isArray(order.flats) || order.flats.length === 0) && (order.flatNumber || order.flatId)) {
+      const foundFl = (db.flats || []).find(
+        fl => (order.flatId && Number(fl.id) === Number(order.flatId)) || (order.flatNumber && String(fl.number) === String(order.flatNumber))
+      );
+      order.flats = [
+        {
+          flatId: foundFl ? foundFl.id : (Number(order.flatId) || 1),
+          flatNumber: String(foundFl?.number || order.flatNumber || order.flatId),
+          instructions: String(order.description || order.defaultInstructions || "").trim(),
+          status: "pending",
+          startedAt: null,
+          finishedAt: null,
+          workerName: null,
+          workerCpf: null,
+          estimatedFinishAt: null,
+          observations: null,
+          photos: [],
+          needsCleaning: null,
+          wasCleanWhenStarted: null
+        }
+      ];
+      changed = true;
+    }
     if (!order.serviceTypeId) {
       const inferred = inferServiceTypeFromText(order.title);
       if (inferred) {
@@ -31694,6 +32677,23 @@ export function ensureServiceCatalogAndReconcileOrders() {
   }
 
   if (!Array.isArray(db.flatDiaryEntries)) db.flatDiaryEntries = [];
+  if (Array.isArray(db.pendingMaintenanceProposals)) {
+    for (const prop of db.pendingMaintenanceProposals) {
+      if (!prop) continue;
+      if (prop.suggestedFlatNumber === "[object Object]") {
+        prop.suggestedFlatNumber = null;
+        changed = true;
+      }
+      if (prop.recommendedFlatNumber === "[object Object]") {
+        prop.recommendedFlatNumber = null;
+        changed = true;
+      }
+      if (!prop.flatNumber && prop.currentFlatNumber) {
+        prop.flatNumber = String(prop.currentFlatNumber);
+        changed = true;
+      }
+    }
+  }
   return changed;
 }
 
@@ -32044,7 +33044,21 @@ app.patch("/api/service-orders/:id", (req, res) => {
       order.serviceTypeName = inferred.name;
     }
   }
-  if (body.status !== undefined && ["draft", "active", "closed"].includes(body.status)) order.status = body.status;
+  if (body.status !== undefined && ["draft", "pending_manager_approval", "active", "closed"].includes(body.status)) {
+    const prevOrderStatus = order.status;
+    order.status = body.status;
+    if (prevOrderStatus === "pending_manager_approval" && (body.status === "active" || body.status === "closed")) {
+      if (Array.isArray(db.pendingMaintenanceProposals)) {
+        for (const prop of db.pendingMaintenanceProposals) {
+          if (prop && prop.status === "pending_manager" && (String(prop.protocoloOs) === String(order.id) || String(prop.protocoloOs) === String(order.code))) {
+            prop.status = body.status === "active" ? "approved_in_panel" : "dismissed_in_panel";
+            prop.resolvedAt = new Date().toISOString();
+            prop.updatedAt = prop.resolvedAt;
+          }
+        }
+      }
+    }
+  }
   if (body.cleanFlatMode !== undefined && ["never", "priority", "always"].includes(body.cleanFlatMode)) order.cleanFlatMode = body.cleanFlatMode;
   if (body.allowedRoomStatuses !== undefined) {
     order.allowedRoomStatuses = Array.isArray(body.allowedRoomStatuses)
@@ -36121,6 +37135,12 @@ function isCheckoutCompletedForStatusBoard(dbRef, resv, flatId, flatNumber, toda
   const targetDate = coDate || todayStr;
   const fId = Number(resv.flatId || flatId || 0);
   const fNumClean = String(resv.flatNumber || flatNumber || "").replace(/\D/g, "");
+  const resCheckinMs = (() => {
+    const rawCi = resv.checkedInAt || resv.actualCheckinAt || resv.guestSelfCheckinAt || "";
+    if (!rawCi) return NaN;
+    const ms = new Date(rawCi).getTime();
+    return Number.isFinite(ms) ? ms : NaN;
+  })();
   if (fId || fNumClean) {
     const cleanReqs = (dbRef?.cleaningRequests || []).filter(c => {
       if (!c || c.isDeleted || c.status === "deleted") return false;
@@ -36129,7 +37149,22 @@ function isCheckoutCompletedForStatusBoard(dbRef, resv, flatId, flatNumber, toda
       const cNumClean = String(c.flatNumber || "").replace(/\D/g, "");
       const sameFlat = (fId && Number(c.flatId) === fId) || (fNumClean && cNumClean === fNumClean);
       if (!sameFlat) return false;
-      return String(c.requestDate || "").slice(0, 10) === targetDate || (String(c.effectiveDate || "").slice(0, 10) === targetDate && c.status === "clean");
+      if (String(c.requestDate || "").slice(0, 10) !== targetDate) return false;
+      const cResCode = String(c.reservationCode || "").trim().toUpperCase();
+      const cResId = c.reservationId !== undefined && c.reservationId !== null ? String(c.reservationId).trim() : "";
+      if ((cResCode || cResId) && (rCode || rId)) {
+        const matchesLinkedRes = Boolean(
+          (rCode && cResCode && cResCode === rCode) ||
+          (rId && ((cResId && cResId === rId) || (cResCode && cResCode === rId)))
+        );
+        if (!matchesLinkedRes) return false;
+      }
+      if (Number.isFinite(resCheckinMs)) {
+        const rawDone = c.completedAt || c.finishedAt || "";
+        const doneMs = rawDone ? new Date(rawDone).getTime() : NaN;
+        if (Number.isFinite(doneMs) && doneMs < resCheckinMs) return false;
+      }
+      return true;
     });
 
     for (const c of cleanReqs) {
@@ -36573,10 +37608,52 @@ export function buildReadOnlyFlatStatusBoard(dbRef = db, nowOverride = null) {
   };
 }
 
+function isValidPublicFlatsStatusToken(dbRef, rawToken) {
+  const tok = String(rawToken || "").trim();
+  if (!tok) return false;
+  const configuredToken = String(dbRef?.settings?.publicFlatsStatusToken || process.env.PUBLIC_FLATS_STATUS_TOKEN || "").trim();
+  if (configuredToken && tok === configuredToken) return true;
+  const handymanToken = String(dbRef?.handymanSettings?.portalToken || "").trim();
+  if (handymanToken && tok === handymanToken) return true;
+  if (Array.isArray(dbRef?.serviceOrders)) {
+    const matchesOrder = dbRef.serviceOrders.some(o =>
+      o &&
+      o.status !== "deleted" &&
+      o.status !== "closed" &&
+      ((o.token && String(o.token).trim() === tok) || (o.workerToken && String(o.workerToken).trim() === tok))
+    );
+    if (matchesOrder) return true;
+  }
+  if (Array.isArray(dbRef?.maids)) {
+    const matchesMaid = dbRef.maids.some(m => m && m.active !== false && m.portalToken && String(m.portalToken).trim() === tok);
+    if (matchesMaid) return true;
+  }
+  return false;
+}
+
 function handlePublicReadOnlyFlatsStatus(req, res) {
   try {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.setHeader("X-Robots-Tag", "noindex, nofollow");
+
+    const rawToken = String(req.params?.token || req.query?.token || "").trim();
+    const configuredToken = String(db?.settings?.publicFlatsStatusToken || process.env.PUBLIC_FLATS_STATUS_TOKEN || "").trim();
+    const isAuthenticatedStaff = Boolean(typeof getAuthUser === "function" && getAuthUser(req));
+
+    if (rawToken) {
+      if (!isValidPublicFlatsStatusToken(db, rawToken)) {
+        return res.status(403).json({
+          success: false,
+          error: "Link de consulta inválido ou expirado."
+        });
+      }
+    } else if (configuredToken && db?.settings?.requirePublicFlatsStatusToken !== false && !isAuthenticatedStaff) {
+      return res.status(403).json({
+        success: false,
+        error: "Token de acesso obrigatório para consultar o status dos flats."
+      });
+    }
+
     const payload = buildReadOnlyFlatStatusBoard(db);
     return res.json(payload);
   } catch (err) {
@@ -39826,6 +40903,8 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
       channel: "site_direto",
       ratePlan: rWithBf ? "with_breakfast" : "room_only",
       includeBreakfast: rWithBf,
+      hasBreakfast: rWithBf,
+      breakfastIncluded: rWithBf,
       bedType: alloc.isTwin ? "twin" : "queen",
       twinBeds: alloc.isTwin,
       extraMattress: alloc.adults >= 3,
@@ -40568,6 +41647,8 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
       channel: "site_direto",
       ratePlan,
       includeBreakfast: isWithBfDirect,
+      hasBreakfast: isWithBfDirect,
+      breakfastIncluded: isWithBfDirect,
       bedType: roomsList.some(r => r.bedType === "twin") ? "twin" : "queen",
       twinBeds: roomsList.some(r => r.bedType === "twin"),
       dailyRate: effectiveNightlyRate,
@@ -43361,7 +44442,9 @@ app.get("/api/pms/calendar", (req, res) => {
       isMonthlyGuest: isMonthly,
       clientType: isMonthly ? "mensalista" : (r.clientType || "avulso"),
       autoEmitInvoice: autoInvoice,
-      includeBreakfast: Boolean(r.includeBreakfast || r.hasBreakfast || r.ratePlan === "with_breakfast" || r.notes?.toLowerCase().includes("café") || r.notes?.toLowerCase().includes("cafe")),
+      includeBreakfast: hasReservationBreakfast(r),
+      hasBreakfast: hasReservationBreakfast(r),
+      breakfastIncluded: hasReservationBreakfast(r),
       hasMinor: Boolean(r.hasMinor || matchedGuest?.isMinor || (r.guests || []).some(g => g.isMinor)),
       isSmoker: isStrictSmokerMatch,
       smokerGuestAlert: isStrictSmokerMatch,
@@ -43814,14 +44897,7 @@ app.get("/api/pms/reservations/central", (req, res) => {
           matchedGuest?.companyName ||
           "";
 
-        const includeBreakfast = Boolean(
-          r.includeBreakfast ||
-          r.hasBreakfast ||
-          r.ratePlan === "with_breakfast" ||
-          r.ratePlan === "com_cafe" ||
-          r.notes?.toLowerCase().includes("café") ||
-          r.notes?.toLowerCase().includes("cafe")
-        );
+        const includeBreakfast = hasReservationBreakfast(r);
 
         const fnrhCompleted = Boolean(
           r.preCheckinCompleted ||
@@ -43838,7 +44914,12 @@ app.get("/api/pms/reservations/central", (req, res) => {
           "";
 
         // Objeto leve para ações sem carregar imagens base64 pesadas na listagem
-        const liteRaw = { ...r };
+        const liteRaw = {
+          ...r,
+          includeBreakfast,
+          hasBreakfast: includeBreakfast,
+          breakfastIncluded: includeBreakfast
+        };
         const hasDocPhoto = Boolean(liteRaw.docPhotoUrl || matchedGuest?.docPhotoUrl);
         delete liteRaw.docPhotoUrl;
         delete liteRaw.auditLogs;
@@ -44119,6 +45200,9 @@ app.post("/api/pms/reservations/:id/quick-checkin", (req, res) => {
   } catch (_) {}
 
   saveDatabase("quick_checkin_central");
+  if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+    triggerAutoGoogleContactSyncForReservation(db, r);
+  }
   res.json({ success: true, reservation: r });
 });
 
@@ -45701,24 +46785,43 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       ? true
       : (explicitHideVal !== null ? Boolean(explicitHideVal) : (isB2b && resolvedInvRecipient !== "guest"));
 
-    const rawNfEmailsCandidates = safeParseEmails(nfDeliveryEmails);
-    let resolvedNfDeliveryEmails = rawNfEmailsCandidates.length > 0
-      ? rawNfEmailsCandidates
+    const isCorpBillingPkg = !isB2b && Boolean(resolvedCompany || resolvedInvRecipient === "company" || childReqType === "company" || isFaturadoPkg);
+    const rawExplicitPkgBillingEmails = isCorpBillingPkg
+      ? safeParseEmails([
+          nfDeliveryEmails,
+          payload.financialResponsibleEmail,
+          financialResponsible?.email
+        ])
+      : safeParseEmails(nfDeliveryEmails);
+    let resolvedNfDeliveryEmails = rawExplicitPkgBillingEmails.length > 0
+      ? rawExplicitPkgBillingEmails
       : safeParseEmails([
           isB2b ? agencyAgentEmail : "",
           resolvedCompany?.financialEmail,
+          resolvedCompany?.emailFinanceiro,
+          resolvedCompany?.financialResponsible?.email,
           resolvedAgency?.financialEmail,
           !resolvedNfHideFromGuest ? g1Email : ""
         ]);
-    if (resolvedNfHideFromGuest && g1Email) {
+    if (resolvedNfHideFromGuest && g1Email && rawExplicitPkgBillingEmails.length === 0) {
       resolvedNfDeliveryEmails = resolvedNfDeliveryEmails.filter((e) => e !== g1Email.toLowerCase());
     }
 
     const resolvedFinResp = (() => {
       const src = financialResponsible || resolvedCompany?.financialResponsible || resolvedAgency?.financialResponsible || g1CrmGuest?.financialResponsible || {};
       const name = String(payload.financialResponsibleName ?? src.name ?? resolvedCompany?.financialResponsibleName ?? resolvedAgency?.financialResponsibleName ?? "").trim();
-      const rawFrEmail = String(payload.financialResponsibleEmail ?? src.email ?? resolvedCompany?.financialResponsibleEmail ?? resolvedAgency?.financialResponsibleEmail ?? "").trim();
-      const email = safeFormatEmails(rawFrEmail) || rawFrEmail;
+      const rawFrEmail = String(
+        payload.financialResponsibleEmail ??
+        src.email ??
+        (isCorpBillingPkg && resolvedNfDeliveryEmails.length > 0 ? resolvedNfDeliveryEmails.join("; ") : "") ??
+        resolvedCompany?.financialResponsibleEmail ??
+        resolvedAgency?.financialResponsibleEmail ??
+        ""
+      ).trim();
+      const mergedFrList = isCorpBillingPkg && resolvedNfDeliveryEmails.length > 0
+        ? safeParseEmails([rawFrEmail, resolvedNfDeliveryEmails])
+        : safeParseEmails(rawFrEmail);
+      const email = mergedFrList.length > 0 ? mergedFrList.join("; ") : (safeFormatEmails(rawFrEmail) || rawFrEmail);
       const phone = String(payload.financialResponsiblePhone ?? src.phone ?? src.whatsapp ?? resolvedCompany?.financialResponsiblePhone ?? resolvedAgency?.financialResponsiblePhone ?? "").trim();
       const document = String(payload.financialResponsibleDocument ?? src.document ?? resolvedCompany?.financialResponsibleDocument ?? resolvedAgency?.financialResponsibleDocument ?? "").trim();
       return { name, email, phone, document };
@@ -45891,7 +46994,9 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       paidAt: effectiveFullySettledNow ? nowIso : undefined,
       paymentStatus: unitPayStatus,
       payments: flatPayments,
-      includeBreakfast: draft.includeBreakfast,
+      includeBreakfast: Boolean(draft.includeBreakfast),
+      hasBreakfast: Boolean(draft.includeBreakfast),
+      breakfastIncluded: Boolean(draft.includeBreakfast),
       twinBeds: draft.twinBeds,
       bedType: draft.twinBeds ? "twin" : "queen",
       extraMattress: draft.extraMattress,
@@ -45957,9 +47062,10 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     createdReservations.push(newRes);
   }
 
+  let pkgCrmSyncResult = null;
   if (createdReservations.length > 0 && typeof syncReservationBillingAndTariffToCrm === "function") {
     try {
-      syncReservationBillingAndTariffToCrm(db, createdReservations[0], payload, {
+      pkgCrmSyncResult = syncReservationBillingAndTariffToCrm(db, createdReservations[0], payload, {
         company: resolvedCompany
       });
     } catch (syncPkgCrmErr) {
@@ -46096,12 +47202,10 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     if (typeof invalidateGuestCache === "function") invalidateGuestCache();
     if (typeof markGuestReconciliationDirty === "function") markGuestReconciliationDirty();
     if (typeof reconcileAndMergeGuests === "function") reconcileAndMergeGuests(db);
-    const firstGuestId = createdReservations[0]?.guestId;
-    const syncedMainGuest = firstGuestId && Array.isArray(db.guests)
-      ? db.guests.find((g) => g && Number(g.id) === Number(firstGuestId))
-      : null;
-    if (syncedMainGuest && typeof triggerAutoGoogleContactSync === "function") {
-      triggerAutoGoogleContactSync(db, syncedMainGuest);
+    if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+      for (const createdRes of createdReservations) {
+        triggerAutoGoogleContactSyncForReservation(db, createdRes);
+      }
     }
   } catch (_) {}
 
@@ -46111,7 +47215,8 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     packageCode: pkgCode,
     reservations: createdReservations,
     summary: computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix }),
-    faturadoPackage: faturadoPackageResult
+    faturadoPackage: faturadoPackageResult,
+    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null
   };
 }
 
@@ -46153,7 +47258,8 @@ app.post("/api/pms/reservations/package", async (req, res) => {
       packageSummary: result.summary,
       reservations: result.reservations,
       reservation: result.reservations[0],
-      faturadoPackage: result.faturadoPackage || null
+      faturadoPackage: result.faturadoPackage || null,
+      syncedCompany: result.syncedCompany || null
     });
   } catch (err) {
     return res.status(err.statusCode || 500).json({
@@ -46421,6 +47527,10 @@ app.post("/api/pms/reservations/:id/room-move", async (req, res) => {
       buildRoomMoveEndpointDeps(req, actor)
     );
     saveDatabase("room_move");
+    if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+      const movedRes = result?.reservation || (db.reservations || []).find(x => x && (String(x.id) === String(req.params.id) || x.code === req.params.id));
+      if (movedRes) triggerAutoGoogleContactSyncForReservation(db, movedRes);
+    }
     return res.json(result);
   } catch (err) {
     return sendRoomMoveError(res, err, "Erro ao executar troca de flat.");
@@ -46443,6 +47553,10 @@ app.post("/api/pms/reservations/swap-flats", async (req, res) => {
       buildRoomMoveEndpointDeps(req, actor)
     );
     saveDatabase("flat_swap");
+    if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+      const affected = [result?.reservationA, result?.reservationB, ...(Array.isArray(result?.reservations) ? result.reservations : [])].filter(Boolean);
+      for (const ar of affected) triggerAutoGoogleContactSyncForReservation(db, ar);
+    }
     return res.json(result);
   } catch (err) {
     return sendRoomMoveError(res, err, "Erro ao executar inversão de flats.");
@@ -46467,6 +47581,10 @@ app.post("/api/pms/reservations/:id/undo-room-move", async (req, res) => {
       )
     );
     saveDatabase("undo_room_move");
+    if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+      const undoneRes = result?.reservation || (db.reservations || []).find(x => x && (String(x.id) === String(req.params.id) || x.code === req.params.id));
+      if (undoneRes) triggerAutoGoogleContactSyncForReservation(db, undoneRes);
+    }
     return res.json(result);
   } catch (err) {
     return sendRoomMoveError(res, err, "Erro ao desfazer troca de flat.");
@@ -46491,7 +47609,8 @@ app.post("/api/pms/reservations", async (req, res) => {
         packageSummary: result.summary,
         reservations: result.reservations,
         reservation: result.reservations[0],
-        faturadoPackage: result.faturadoPackage || null
+        faturadoPackage: result.faturadoPackage || null,
+        syncedCompany: result.syncedCompany || null
       });
     } catch (pkgErr) {
       return res.status(pkgErr.statusCode || 500).json({
@@ -47125,7 +48244,19 @@ app.post("/api/pms/reservations", async (req, res) => {
     ? Boolean(explicitSingleHideInput)
     : (!resolvedRequesterIsGuest1 || (isB2b && resolvedInvRecipient !== "guest"));
   const singleResPortalToken = String(req.body.requesterPortalToken || `REQ_${crypto.randomBytes(12).toString("hex")}`).trim();
-  const parsedExplicitNfEmails = parseEmailList(nfDeliveryEmails);
+  const isCorporateCreateBilling = !isB2b && Boolean(
+    resolvedCompany ||
+    resolvedInvRecipient === "company" ||
+    requesterType === "company" ||
+    req.body.isFaturadoBoleto
+  );
+  const parsedExplicitNfEmails = isCorporateCreateBilling
+    ? parseEmailList([
+        nfDeliveryEmails,
+        req.body.financialResponsibleEmail,
+        req.body.financialResponsible?.email
+      ])
+    : parseEmailList(nfDeliveryEmails);
   let resolvedNfEmails = parsedExplicitNfEmails.length > 0
     ? parsedExplicitNfEmails
     : (isB2b
@@ -47135,11 +48266,18 @@ app.post("/api/pms/reservations", async (req, res) => {
             resolvedInvRecipient === "guest" ? primaryEmail : ""
           ])
         : parseEmailList([
-            resolvedInvRecipient === "company" ? resolvedCompany?.financialEmail : "",
+            resolvedInvRecipient === "company"
+              ? [
+                  resolvedCompany?.financialEmail,
+                  resolvedCompany?.emailFinanceiro,
+                  resolvedCompany?.financialResponsible?.email,
+                  resolvedCompany?.financialResponsibleEmail
+                ]
+              : "",
             resolvedInvRecipient === "requester" ? finalRequesterInfo?.email : "",
             !resolvedNfHideFromGuest && resolvedInvRecipient === "guest" ? primaryEmail : ""
           ]));
-  if (resolvedNfHideFromGuest && primaryEmail) {
+  if (resolvedNfHideFromGuest && primaryEmail && parsedExplicitNfEmails.length === 0) {
     resolvedNfEmails = resolvedNfEmails.filter(e => e !== primaryEmail.toLowerCase());
   }
 
@@ -47194,18 +48332,62 @@ app.post("/api/pms/reservations", async (req, res) => {
       }
       return rawReqNm || (resolvedRequesterIsGuest1 ? primaryName : String(resolvedCompany?.contactPerson || "").trim());
     })(),
-    requesterPhone: String(req.body.requesterPhone || finalRequesterInfo?.whatsapp || finalRequesterInfo?.phone || "").trim(),
-    requesterEmail: String(req.body.requesterEmail || finalRequesterInfo?.email || "").trim(),
+    requesterPhone: String(
+      req.body.requesterPhone ||
+      finalRequesterInfo?.whatsapp ||
+      finalRequesterInfo?.phone ||
+      (!resolvedRequesterIsGuest1 && requesterType === "company"
+        ? (resolvedCompany?.whatsapp ||
+           resolvedCompany?.phone ||
+           resolvedCompany?.telefone ||
+           resolvedCompany?.financialResponsible?.phone ||
+           req.body.financialResponsible?.phone ||
+           "")
+        : "")
+    ).trim(),
+    requesterEmail: String(
+      req.body.requesterEmail ||
+      finalRequesterInfo?.email ||
+      (!resolvedRequesterIsGuest1 && requesterType === "company"
+        ? (resolvedCompany?.email || "")
+        : "")
+    ).trim(),
     requesterDocument: String(req.body.requesterDocument || finalRequesterInfo?.cpf || finalRequesterInfo?.document || "").trim(),
     requesterInfo: (() => {
-      if (!finalRequesterInfo) return null;
-      if (!resolvedRequesterIsGuest1 && finalRequesterInfo.name && primaryName && String(finalRequesterInfo.name).trim().toLowerCase() === primaryName.toLowerCase()) {
+      const compFallbackPhone = !resolvedRequesterIsGuest1 && requesterType === "company"
+        ? String(
+            req.body.requesterPhone ||
+            finalRequesterInfo?.whatsapp ||
+            finalRequesterInfo?.phone ||
+            resolvedCompany?.whatsapp ||
+            resolvedCompany?.phone ||
+            resolvedCompany?.telefone ||
+            resolvedCompany?.financialResponsible?.phone ||
+            ""
+          ).trim()
+        : "";
+      if (!finalRequesterInfo) {
+        if (!resolvedRequesterIsGuest1 && requesterType === "company" && (compFallbackPhone || resolvedCompany?.contactPerson || resolvedCompany?.email)) {
+          return {
+            type: "company",
+            name: String(resolvedCompany?.contactPerson || resolvedCompany?.tradeName || resolvedCompany?.corporateName || "").trim(),
+            phone: compFallbackPhone,
+            whatsapp: compFallbackPhone,
+            email: String(resolvedCompany?.email || "").trim()
+          };
+        }
+        return null;
+      }
+      const enrichedReqInfo = compFallbackPhone && !finalRequesterInfo.phone && !finalRequesterInfo.whatsapp
+        ? { ...finalRequesterInfo, phone: compFallbackPhone, whatsapp: compFallbackPhone }
+        : finalRequesterInfo;
+      if (!resolvedRequesterIsGuest1 && enrichedReqInfo.name && primaryName && String(enrichedReqInfo.name).trim().toLowerCase() === primaryName.toLowerCase()) {
         return {
-          ...finalRequesterInfo,
+          ...enrichedReqInfo,
           name: String(resolvedCompany?.contactPerson || resolvedCompany?.tradeName || "").trim()
         };
       }
-      return finalRequesterInfo;
+      return enrichedReqInfo;
     })(),
     // 4-Pontas: Agência + Empresa + Hóspede + B2B
     agencyId: resolvedAgency?.id || (agencyId ? Number(agencyId) : null),
@@ -47335,7 +48517,19 @@ app.post("/api/pms/reservations", async (req, res) => {
     financialResponsible: (() => {
       const src = req.body.financialResponsible || resolvedCompany?.financialResponsible || resolvedAgency?.financialResponsible || guest?.financialResponsible || {};
       const name = String(req.body.financialResponsibleName ?? src.name ?? resolvedCompany?.financialResponsibleName ?? resolvedAgency?.financialResponsibleName ?? guest?.financialResponsibleName ?? "").trim();
-      const email = String(req.body.financialResponsibleEmail ?? src.email ?? resolvedCompany?.financialResponsibleEmail ?? resolvedAgency?.financialResponsibleEmail ?? guest?.financialResponsibleEmail ?? "").trim();
+      const rawEmail = String(
+        req.body.financialResponsibleEmail ??
+        src.email ??
+        (isCorporateCreateBilling && resolvedNfEmails.length > 0 ? resolvedNfEmails.join("; ") : "") ??
+        resolvedCompany?.financialResponsibleEmail ??
+        resolvedAgency?.financialResponsibleEmail ??
+        guest?.financialResponsibleEmail ??
+        ""
+      ).trim();
+      const mergedList = isCorporateCreateBilling && resolvedNfEmails.length > 0
+        ? parseEmailList([rawEmail, resolvedNfEmails])
+        : parseEmailList(rawEmail);
+      const email = mergedList.length > 0 ? mergedList.join("; ") : rawEmail;
       const phone = String(req.body.financialResponsiblePhone ?? src.phone ?? src.whatsapp ?? resolvedCompany?.financialResponsiblePhone ?? resolvedAgency?.financialResponsiblePhone ?? guest?.financialResponsiblePhone ?? "").trim();
       const document = String(req.body.financialResponsibleDocument ?? src.document ?? resolvedCompany?.financialResponsibleDocument ?? resolvedAgency?.financialResponsibleDocument ?? guest?.financialResponsibleDocument ?? "").trim();
       return { name, email, phone, document };
@@ -47405,6 +48599,8 @@ app.post("/api/pms/reservations", async (req, res) => {
     extraMattress: Boolean(extraMattress),
     specialRequests: specialRequests || "",
     includeBreakfast: Boolean(includeBreakfast),
+    hasBreakfast: Boolean(includeBreakfast),
+    breakfastIncluded: Boolean(includeBreakfast),
     isMonthlyGuest: isMonthly,
     clientType: isMonthly ? "mensalista" : (isB2b ? "corporativo" : "avulso"),
     autoEmitInvoice: autoInvoice,
@@ -47522,8 +48718,9 @@ app.post("/api/pms/reservations", async (req, res) => {
     newReservation.conflictDetails = overbookingConflicts;
   }
 
+  let crmSyncOnCreate = null;
   try {
-    syncReservationBillingAndTariffToCrm(db, newReservation, req.body, {
+    crmSyncOnCreate = syncReservationBillingAndTariffToCrm(db, newReservation, req.body, {
       company: resolvedCompany,
       guest
     });
@@ -47753,17 +48950,24 @@ app.post("/api/pms/reservations", async (req, res) => {
     }
     try {
       reconcileAndMergeGuests(db, true);
-      const syncedMainGuest = (db.guests || []).find(g => Number(g.id) === Number(newReservation.guestId));
-      if (syncedMainGuest) triggerAutoGoogleContactSync(db, syncedMainGuest);
+      if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+        triggerAutoGoogleContactSyncForReservation(db, newReservation);
+      }
     } catch (_) {}
+  };
+
+  const createResponsePayload = {
+    ...newReservation,
+    syncedCompany: crmSyncOnCreate?.company || resolvedCompany || null,
+    syncedGuest: crmSyncOnCreate?.guest || guest || null
   };
 
   if (process.env.NODE_ENV === "test") {
     runDeferredPostCreateHousekeeping();
-    return res.status(201).json(newReservation);
+    return res.status(201).json(createResponsePayload);
   }
 
-  res.status(201).json(newReservation);
+  res.status(201).json(createResponsePayload);
   setImmediate(runDeferredPostCreateHousekeeping);
 });
 
@@ -48314,7 +49518,9 @@ app.post("/api/pms/reservations/import-csv", async (req, res) => {
         status: item.status || existing.status,
         paymentStatus: item.paymentStatus || existing.paymentStatus,
         paymentMethod: item.paymentMethod || existing.paymentMethod,
-        includeBreakfast: item.includeBreakfast !== undefined ? item.includeBreakfast : existing.includeBreakfast,
+        includeBreakfast: item.includeBreakfast !== undefined ? Boolean(item.includeBreakfast) : hasReservationBreakfast(existing),
+        hasBreakfast: item.includeBreakfast !== undefined ? Boolean(item.includeBreakfast) : hasReservationBreakfast(existing),
+        breakfastIncluded: item.includeBreakfast !== undefined ? Boolean(item.includeBreakfast) : hasReservationBreakfast(existing),
         isMonthlyGuest: item.isMonthlyGuest !== undefined ? item.isMonthlyGuest : existing.isMonthlyGuest,
         clientType: item.clientType || existing.clientType,
         notes: item.notes || existing.notes,
@@ -48368,6 +49574,8 @@ app.post("/api/pms/reservations/import-csv", async (req, res) => {
         notes: item.notes || "",
         specialRequests: item.specialRequests || "",
         includeBreakfast: Boolean(item.includeBreakfast),
+        hasBreakfast: Boolean(item.includeBreakfast),
+        breakfastIncluded: Boolean(item.includeBreakfast),
         isMonthlyGuest: Boolean(item.isMonthlyGuest),
         clientType: item.clientType || (item.isMonthlyGuest ? "mensalista" : "avulso"),
         breakfastToken: `bfk_${resId}_${crypto.randomBytes(4).toString("hex")}`,
@@ -48685,7 +49893,15 @@ app.get("/api/pms/reservations/:id", (req, res) => {
         String(x.reservationCode || "").toUpperCase() === normUpper)
   );
   if (!found) return res.status(404).json({ error: "Reserva não encontrada." });
-  return res.json({ reservation: found });
+  const resolvedBfGet = hasReservationBreakfast(found);
+  return res.json({
+    reservation: {
+      ...found,
+      includeBreakfast: resolvedBfGet,
+      hasBreakfast: resolvedBfGet,
+      breakfastIncluded: resolvedBfGet
+    }
+  });
 });
 
 app.put("/api/pms/reservations/:id", async (req, res) => {
@@ -48828,8 +50044,11 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     ? oldTotalAmount
     : (Number(r.paidAmount) || 0);
   const oldPaymentStatusNormalized = oldWasAlreadyPaid ? "pago_total" : (r.paymentStatus || "pendente");
+  const oldIncludeBreakfastBeforePut = hasReservationBreakfast(r);
   const oldResSnapshot = {
     ...r,
+    includeBreakfast: oldIncludeBreakfastBeforePut,
+    hasBreakfast: oldIncludeBreakfastBeforePut,
     totalAmount: oldTotalAmount,
     paidAmount: oldPaidAmount,
     paymentStatus: oldPaymentStatusNormalized,
@@ -48889,6 +50108,33 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     : (targetFlatObjOnPut ? String(targetFlatObjOnPut.number) : String(r.flatNumber));
   const targetCheckinOnPut = req.body.checkinDate || r.checkinDate;
   const targetCheckoutOnPut = req.body.checkoutDate || r.checkoutDate;
+  const isCalendarDragSourceOnPut = /arrastar\s*&\s*soltar/i.test(String(req.body.source || ""));
+  const hasFinancialOrStatusPayloadOnPut = Boolean(
+    req.body.totalAmount !== undefined ||
+    req.body.dailyRates !== undefined ||
+    req.body.dailyRate !== undefined ||
+    req.body.charges !== undefined ||
+    req.body.cleaningFee !== undefined ||
+    req.body.payments !== undefined ||
+    req.body.paidAmount !== undefined ||
+    req.body.amountPaid !== undefined ||
+    req.body.paymentStatus !== undefined ||
+    req.body.paymentMethod !== undefined ||
+    req.body.isFaturadoBoleto !== undefined ||
+    req.body.extensionHoldMode !== undefined ||
+    req.body.holdPreset !== undefined ||
+    req.body.holdDurationMinutes !== undefined ||
+    req.body.expiresAt !== undefined ||
+    req.body.status !== undefined
+  );
+  const isFlatOnlyDragMoveOnPut = Boolean(
+    (req.body.isFlatOnlyDragMove === true || isCalendarDragSourceOnPut) &&
+    !hasFinancialOrStatusPayloadOnPut &&
+    targetCheckinOnPut === oldCheckin &&
+    targetCheckoutOnPut === oldCheckout &&
+    (Number(targetFlatIdOnPut) !== Number(oldFlatId) || String(targetFlatNumberOnPut) !== String(oldFlatNumber))
+  );
+  const notifyFlatChangeWhatsAppOnPut = req.body.notifyFlatChangeWhatsApp !== false;
   const putOverbookingConflicts = !isCancellingOrClosingOnPut
     ? findActiveOverbookingConflicts(db, {
         flatId: targetFlatIdOnPut,
@@ -49081,6 +50327,25 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     if (req.body[f] !== undefined) r[f] = req.body[f];
   }
   r._manualEditProtected = true;
+  if (
+    req.body.includeBreakfast !== undefined ||
+    req.body.hasBreakfast !== undefined ||
+    req.body.breakfastIncluded !== undefined
+  ) {
+    const resolvedPutBf =
+      req.body.includeBreakfast !== undefined
+        ? Boolean(req.body.includeBreakfast)
+        : req.body.hasBreakfast !== undefined
+          ? Boolean(req.body.hasBreakfast)
+          : Boolean(req.body.breakfastIncluded);
+    const isAutoSyncSource =
+      req.body.source === "ota_sync" ||
+      req.body.source === "channex_sync" ||
+      req.body.source === "b2b_sync";
+    syncReservationBreakfastFields(r, resolvedPutBf, {
+      protectManual: !isAutoSyncSource
+    });
+  }
   if (req.body.channel !== undefined && req.body.source !== "ota_sync" && req.body.source !== "channex_sync") {
     r._manualChannelProtected = true;
     r._manualChannelUpdatedAt = new Date().toISOString();
@@ -49334,6 +50599,32 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       r.nfDeliveryEmails = req.body.nfDeliveryEmails.map(e => String(e).trim()).filter(Boolean);
     } else if (typeof req.body.nfDeliveryEmails === "string") {
       r.nfDeliveryEmails = req.body.nfDeliveryEmails.split(/[;,]+/).map(e => e.trim()).filter(Boolean);
+    }
+  }
+  const hasPutFinEmailInput =
+    req.body.financialResponsibleEmail !== undefined ||
+    (req.body.financialResponsible && req.body.financialResponsible.email !== undefined);
+  const isCorpPutBilling =
+    !String(r.channel || "").toLowerCase().includes("b2b") &&
+    r.requesterType !== "agency_b2b" &&
+    Boolean(r.companyId || r.requesterType === "company" || r.invoiceRecipientType === "company" || r.isFaturadoBoleto);
+  if (isCorpPutBilling && (req.body.nfDeliveryEmails !== undefined || hasPutFinEmailInput)) {
+    const unifiedPutEmails = parseEmailList([
+      req.body.nfDeliveryEmails !== undefined ? r.nfDeliveryEmails : "",
+      hasPutFinEmailInput ? r.financialResponsible?.email : ""
+    ]);
+    if (unifiedPutEmails.length > 0) {
+      r.nfDeliveryEmails = unifiedPutEmails;
+      r.financialResponsible = {
+        ...(r.financialResponsible || { name: "", phone: "", document: "" }),
+        email: unifiedPutEmails.join("; ")
+      };
+    } else if (req.body.nfDeliveryEmails !== undefined && hasPutFinEmailInput) {
+      r.nfDeliveryEmails = [];
+      r.financialResponsible = {
+        ...(r.financialResponsible || { name: "", phone: "", document: "" }),
+        email: ""
+      };
     }
   }
 
@@ -49646,6 +50937,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       r.totalAmount = preservedTotalBeforeEdit;
     }
   } else if (
+    !isFlatOnlyDragMoveOnPut &&
     (req.body.checkinDate || req.body.checkoutDate) &&
     !r.earlyCheckout &&
     (hadExistingDailyRates || isUnpaidOrPreOnEdit)
@@ -50159,7 +51451,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     const updatedPaidAmt = Number(r.paidAmount) || 0;
     const updatedPendingAmt = Math.max(0, Math.round((updatedTotalAmt - updatedPaidAmt) * 100) / 100);
     r.cardTotalAmount = computeCardAmountFromPix(updatedTotalAmt);
-    const isFinancialOrStayUpdated = Boolean(
+    const isFinancialOrStayUpdated = !isFlatOnlyDragMoveOnPut && Boolean(
       Math.abs(updatedPendingAmt - oldPendingAmount) > 0.01 ||
       Math.abs(updatedTotalAmt - oldTotalAmount) > 0.01 ||
       isDatesOrFlatChanged ||
@@ -50182,7 +51474,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       (updatedPaidAmt > 0 && updatedPendingAmt > 0 && (r.checkoutDate > oldCheckout || (r.previousCheckoutDate && r.checkoutDate > r.previousCheckoutDate)))
     );
 
-    if ((r.packageId || r.packageCode) && !isIndividualFlatExtensionOnEdit && allowPixGenerationOnEdit && r.paymentStatus !== "pago_total" && r.paymentStatus !== "pago") {
+    if (!isFlatOnlyDragMoveOnPut && (r.packageId || r.packageCode) && !isIndividualFlatExtensionOnEdit && allowPixGenerationOnEdit && r.paymentStatus !== "pago_total" && r.paymentStatus !== "pago") {
       await syncPackagePixAndPaymentLinks(db, r.packageId || r.packageCode, {
         createInterPixCob,
         generateStaticPixPayload,
@@ -50192,6 +51484,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         forceRegeneratePix: isFinancialOrStayUpdated
       });
     } else if (
+      !isFlatOnlyDragMoveOnPut &&
       allowPixGenerationOnEdit &&
       updatedPendingAmt > 0 &&
       r.paymentStatus !== "pago_total" &&
@@ -50453,6 +51746,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
 
   // Sincroniza dados de faturamento e tarifa fixa de volta ao CRM (Empresa PJ ou Hóspede PF) ao editar reserva
+  let crmSyncOnPut = null;
   if (!isCancellingOrClosingOnPut && typeof syncReservationBillingAndTariffToCrm === "function") {
     try {
       let targetCompForPut = r.companyId && db.companies
@@ -50482,9 +51776,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       const targetGuestForPut = r.guestId && db.guests
         ? db.guests.find(g => g && Number(g.id) === Number(r.guestId))
         : matchedGuest;
-      syncReservationBillingAndTariffToCrm(db, r, req.body, {
+      crmSyncOnPut = syncReservationBillingAndTariffToCrm(db, r, req.body, {
         company: targetCompForPut,
-        guest: targetGuestForPut
+        guest: targetGuestForPut,
+        isReservationUpdate: true
       });
     } catch (putCrmSyncErr) {
       console.warn("[PMS Update CRM Sync] Aviso ao sincronizar faturamento/tarifa no CRM:", putCrmSyncErr?.message || putCrmSyncErr);
@@ -50751,6 +52046,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         o.cancelReason = computeBreakfastCancellationReason(o, r, todayStr, nowBrl, db);
       }
     });
+  } else if (!hasReservationBreakfast(r)) {
+    cancelPendingBreakfastForReservation(
+      db,
+      r,
+      "Café da manhã desmarcado / removido da reserva no calendário"
+    );
   } else if (oldCheckout !== r.checkoutDate || oldCheckin !== r.checkinDate) {
     db.breakfastOrders.forEach(o => {
       if ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) || o.reservationId === r.id) {
@@ -51486,6 +52787,105 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       });
     } else if (newStCancelledOnPut) {
       console.log(`[WhatsApp Trigger] Reserva ${r.code} já se encontra cancelada ('${r.status}'). Disparos de atualização suprimidos.`);
+    } else if (isFlatOnlyDragMoveOnPut) {
+      // Arraste no calendário exclusivamente para troca de flat (mesmas datas e sem alteração financeira):
+      // Nunca regenera PIX, nunca dispara additional_daily_pending nem reenvia cobrança de pré-reserva.
+      if (!notifyFlatChangeWhatsAppOnPut) {
+        console.log(`[WhatsApp Trigger] Troca exclusiva de flat via arraste (${r.code}: Flat ${oldFlatNumber} -> Flat ${r.flatNumber}) com notificação desmarcada no modal. Disparo ao WhatsApp suprimido.`);
+      } else {
+        const flatOnlyDiffs = [{
+          field: "flatNumber",
+          label: "Apartamento",
+          oldValue: `Flat ${oldFlatNumber}`,
+          newValue: `Flat ${r.flatNumber}`
+        }];
+        const isPreResFlatMove = isPreReservationBlocked(r);
+        if (isPreResFlatMove) {
+          const recipsFlatMove = getReservationRecipients(r, db);
+          const hasSeparateReqFlatMove = Boolean(recipsFlatMove.requester?.isDifferentFromGuest);
+          // Em Pré-Reserva não paga com solicitante diferente do hóspede:
+          // avisa o solicitante; e avisa o hóspede SOMENTE se ele já tiver recebido alguma mensagem dessa reserva antes.
+          let onlyRequesterOnPreRes = false;
+          let excludedGuestIndicesOnPreRes = [];
+          if (hasSeparateReqFlatMove) {
+            const rCodeUpper = String(r.code || "").trim().toUpperCase();
+            const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+            const reqCleanDigits = String(recipsFlatMove.requester?.cleanDigits || "").replace(/\D/g, "");
+            const notifiedGuestPhones = (db.whatsappHistory || [])
+              .filter(h => {
+                if (!h || !isWaHistoryStatusDispatched(h.status)) return false;
+                const hCode = String(h.reservationCode || "").trim().toUpperCase();
+                const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+                const sameRes = (rCodeUpper && hCode === rCodeUpper) || (rIdStr && (hId === rIdStr || hCode === rIdStr));
+                if (!sameRes) return false;
+                const rt = String(h.recipientType || "").toLowerCase();
+                const rr = String(h.recipientRole || "").toLowerCase();
+                if (rt === "requester" || rr === "solicitante") return false;
+                const hPhone = String(h.guestPhone || h.phone || "").trim();
+                if (!hPhone) return false;
+                if (reqCleanDigits && reqCleanDigits.length >= 10 && matchClientPhone(hPhone, reqCleanDigits)) return false;
+                return true;
+              })
+              .map(h => String(h.guestPhone || h.phone || "").trim());
+
+            const guest1PhoneCheck = String(recipsFlatMove.guest?.stayPhone || recipsFlatMove.guest?.phone || "").trim();
+            const guest1WasNotified = Boolean(
+              guest1PhoneCheck && notifiedGuestPhones.some(p => matchClientPhone(p, guest1PhoneCheck))
+            );
+            const notifiedCompanionIndices = (recipsFlatMove.companions || [])
+              .filter(c => {
+                const cp = String(c?.stayPhone || c?.phone || "").trim();
+                return Boolean(cp && notifiedGuestPhones.some(p => matchClientPhone(p, cp)));
+              })
+              .map(c => Number(c.index));
+
+            if (!guest1WasNotified && notifiedCompanionIndices.length === 0) {
+              onlyRequesterOnPreRes = true;
+            } else {
+              if (!guest1WasNotified) excludedGuestIndicesOnPreRes.push(1);
+              for (const c of (recipsFlatMove.companions || [])) {
+                const cIdx = Number(c?.index);
+                if (cIdx > 1 && !notifiedCompanionIndices.includes(cIdx)) {
+                  excludedGuestIndicesOnPreRes.push(cIdx);
+                }
+              }
+            }
+          }
+
+          console.log(`[WhatsApp Trigger] Troca exclusiva de flat em Pré-Reserva (${r.code}: Flat ${oldFlatNumber} -> Flat ${r.flatNumber}). Disparando aviso curto sem cobrança (onlyRequester=${onlyRequesterOnPreRes}).`);
+          const preResFlatNoticePayload = {
+            ...r,
+            _changesContext: flatOnlyDiffs,
+            _allowPreReservationFlatChangeNotice: true,
+            _isFlatOnlyNotice: true,
+            ...(onlyRequesterOnPreRes ? { _onlyRequesterTarget: true } : {}),
+            ...(excludedGuestIndicesOnPreRes.length > 0 ? { _excludeGuestIndices: excludedGuestIndicesOnPreRes } : {})
+          };
+          triggerImmediateWhatsApp(db, saveDatabase, "reservation_updated", preResFlatNoticePayload, editBaseUrl).catch(err => {
+            console.warn("[WhatsApp Trigger] Erro ao disparar aviso curto de troca de flat em pré-reserva:", err.message);
+          });
+        } else if (r.needsReSignature) {
+          const originHeader = req.headers["origin"] || (req.headers["host"] ? `${req.protocol || "https"}://${req.headers["host"]}` : "https://corpflats.com.br");
+          dispatchReservationReSignatureNotifications(
+            { ...r, _isFlatOnlyNotice: true },
+            flatOnlyDiffs,
+            {
+              origin: originHeader,
+              source: "pms_calendar_flat_drag",
+              actor: { name: (getAuthUser(req)?.username || getAuthUser(req)?.name || "Administrador"), role: "admin", type: "user" }
+            }
+          );
+        } else {
+          console.log(`[WhatsApp Trigger] Troca exclusiva de flat via arraste (${r.code}: Flat ${oldFlatNumber} -> Flat ${r.flatNumber}). Disparando aviso curto sem cobrança.`);
+          triggerImmediateWhatsApp(db, saveDatabase, "reservation_updated", {
+            ...r,
+            _changesContext: flatOnlyDiffs,
+            _isFlatOnlyNotice: true
+          }, editBaseUrl).catch(err => {
+            console.warn("[WhatsApp Trigger] Erro ao disparar aviso curto de troca de flat:", err.message);
+          });
+        }
+      }
     } else if (isPreReservationBlocked(r)) {
       const preResModified = Boolean(
         isDatesOrFlatChanged ||
@@ -52064,14 +53464,17 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     try {
       invalidateGuestCache();
       reconcileAndMergeGuests(db, true);
-      const syncedMainGuest = (db.guests || []).find(g => Number(g.id) === Number(r.guestId));
-      if (syncedMainGuest) triggerAutoGoogleContactSync(db, syncedMainGuest);
+      if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+        triggerAutoGoogleContactSyncForReservation(db, r);
+      }
     } catch (_) {}
   };
 
   const responsePayload = {
     ...r,
-    minibarOrders: getVisibleReservationMinibarOrders(r)
+    minibarOrders: getVisibleReservationMinibarOrders(r),
+    syncedCompany: crmSyncOnPut?.company || (r.companyId && db.companies ? db.companies.find(c => c && Number(c.id) === Number(r.companyId)) || null : null),
+    syncedGuest: crmSyncOnPut?.guest || (r.guestId && db.guests ? db.guests.find(g => g && Number(g.id) === Number(r.guestId)) || null : null)
   };
 
   if (process.env.NODE_ENV === "test") {
@@ -52699,7 +54102,8 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
         informGuestsLater: Boolean(r.informGuestsLater || r.guestPending),
         missingFields: isMissingGuestDataForCredential(r, db) ? ["guest_data"] : [],
         guestPhoneInvalid: Array.isArray(r.guestPhoneCorrectionRequests) && r.guestPhoneCorrectionRequests.some(c => c && c.status !== "resolved"),
-        includeBreakfast: Boolean(r.includeBreakfast || r.hasBreakfast),
+        includeBreakfast: hasReservationBreakfast(r),
+        hasBreakfast: hasReservationBreakfast(r),
         twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
         extraMattress: Boolean(r.extraMattress),
         vehicle: r.vehicle || null,
@@ -52861,13 +54265,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const totalGuests = r.guests?.length || r.guestCount || 1;
   const completedCheckins = (r.guests || []).filter(g => g.hasCompletedCheckin).length;
 
-  const hasBreakfast = Boolean(
-    r.includeBreakfast ||
-    r.hasBreakfast ||
-    r.ratePlan === "with_breakfast" ||
-    r.notes?.toLowerCase().includes("café") ||
-    r.notes?.toLowerCase().includes("cafe")
-  );
+  const hasBreakfast = hasReservationBreakfast(r);
   if (!r.breakfastToken && r.id) {
     r.breakfastToken = `bfk_${r.id}`;
   }
@@ -54225,7 +55623,8 @@ function serializeReservationForAgencyCredential(r, opts) {
     flatNumber: r.flatNumber,
     guestCount,
     twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
-    includeBreakfast: r.includeBreakfast !== false && r.hasBreakfast !== false,
+    includeBreakfast: hasReservationBreakfast(r),
+    hasBreakfast: hasReservationBreakfast(r),
     agencyName: r.agencyTradeName || r.agencyName || linkedAgency?.tradeName || linkedAgency?.corporateName || null,
     agencyPosUnit: r.agencyPosUnit || null,
     agencyAgentName: r.agencyAgentName || null,
@@ -60862,26 +62261,37 @@ app.get("/api/pms/guests", (req, res) => {
     }
 
     // Cálculo O(1) direto do callerIdPreview sem varrer todos os hóspedes
-    const activeGuestRes = guestReservations
-      .filter(r => r && r.status !== "cancelada" && r.status !== "cancelled")
+    // Exibe [UH XXX] somente quando houver reserva hospedada ou confirmada ativa (fora de estadia fica Nome • Empresa/CorpFlats)
+    const todayCallerBrStr = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+    const isCallerStayActiveOrConfirmed = (r) => {
+      if (!r || r.checkoutDone || r.checkoutCompleted) return false;
+      const st = String(r.status || "").toLowerCase().trim();
+      if (st === "hospedado" || st === "checked_in" || st === "in_house") return true;
+      if (st === "confirmada" || st === "confirmed") {
+        return !r.checkoutDate || String(r.checkoutDate).slice(0, 10) >= todayCallerBrStr;
+      }
+      return false;
+    };
+    const sortedValidGuestRes = guestReservations
+      .filter(r => r && r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" && r.status !== "expirada" && r.status !== "no_show")
       .sort((a, b) => {
         const pDiff = statusPriority(b.status) - statusPriority(a.status);
         if (pDiff !== 0) return pDiff;
         const dB = new Date(b.checkinDate || b.createdAt || 0).getTime();
         const dA = new Date(a.checkinDate || a.createdAt || 0).getTime();
         return dB - dA;
-      })[0] || null;
+      });
+    const activeGuestRes = sortedValidGuestRes.find(isCallerStayActiveOrConfirmed) || null;
+    const latestGuestRes = sortedValidGuestRes[0] || null;
     const rawCallerFlat = String(
       activeGuestRes?.flatNumber ||
       activeGuestRes?.unitNumber ||
-      g.activeFlat ||
-      favoriteFlat ||
       ""
     ).trim();
     const cleanCallerFlatNum = rawCallerFlat.replace(/^(uh|flat|apt|apto)\s*/i, "").trim();
     const callerUnitLabel = cleanCallerFlatNum ? `UH ${cleanCallerFlatNum}` : "";
-    const callerCompanyName = String(companyName || g.companyData?.companyName || activeGuestRes?.companyData?.companyName || "").trim();
-    const callerIsMonthly = Boolean(g.isMonthlyGuest || g.clientType === "mensalista" || activeGuestRes?.isMonthlyGuest);
+    const callerCompanyName = String(companyName || g.companyData?.companyName || activeGuestRes?.companyData?.companyName || latestGuestRes?.companyData?.companyName || "").trim();
+    const callerIsMonthly = Boolean(g.isMonthlyGuest || g.clientType === "mensalista" || activeGuestRes?.isMonthlyGuest || latestGuestRes?.isMonthlyGuest);
     let callerMiddleBadge = "CorpFlats";
     if (callerCompanyName && callerIsMonthly) {
       callerMiddleBadge = `${callerCompanyName} (Mensalista)`;
@@ -60954,6 +62364,130 @@ app.get("/api/pms/guests", (req, res) => {
 });
 
 // ── INTEGRAÇÃO GOOGLE CONTATOS (GOOGLE PEOPLE API v1 + vCARD CALLER ID) ─────
+const DEFAULT_PROTECTED_INTERNAL_CONTACTS = [
+  {
+    id: "corpflats",
+    name: "CorpFlats",
+    phones: ["22997124021"],
+    orgName: "CorpFlats",
+    role: "Atendimento Oficial WhatsApp",
+    notes: "Contato Oficial CorpFlats",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: ["people/c665097223076018139"]
+  },
+  {
+    id: "miller",
+    name: "Miller Mendonça Pessanha",
+    phones: ["22998505276"],
+    orgName: "CorpFlats",
+    role: "Administração",
+    notes: "Administração CorpFlats",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: ["people/c4914615224608862756"]
+  },
+  {
+    id: "recepcao_soho",
+    name: "Recepção Soho",
+    phones: ["2237040100"],
+    orgName: "CorpFlats • Edifício Soho",
+    role: "Recepção",
+    notes: "Recepção Edifício Soho • CorpFlats",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: []
+  },
+  {
+    id: "portaria_garagem_soho",
+    name: "Portaria / Garagem Soho",
+    phones: ["22997873654"],
+    orgName: "CorpFlats • Edifício Soho",
+    role: "Portaria e Garagem",
+    notes: "Portaria e Garagem Edifício Soho",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: []
+  },
+  {
+    id: "felipi_os",
+    name: "Felipi Rangel Leandro",
+    phones: ["22999082462"],
+    orgName: "Prestador de Serviço",
+    role: "Manutenção",
+    notes: "Prestador de Serviço",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: ["people/c7991532134028326146"]
+  },
+  {
+    id: "jefferson_os",
+    name: "Jefferson Bruno",
+    phones: ["22999922473"],
+    orgName: "Prestador de Serviço",
+    role: "Ar-Condicionado / Manutenção",
+    notes: "Prestador de Serviço",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: []
+  },
+  {
+    id: "priscila_equipe",
+    name: "Priscila da Silva Pinto",
+    phones: ["22997048709"],
+    orgName: "Equipe Governança",
+    role: "Camareira",
+    notes: "Equipe Governança",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: ["people/c1926963521653928002"]
+  },
+  {
+    id: "tamires_equipe",
+    name: "Tamires da Silva Rocha",
+    phones: ["22997810703"],
+    orgName: "Equipe Governança",
+    role: "Camareira",
+    notes: "Equipe Governança",
+    syncToGoogle: true,
+    isSystemDefault: true,
+    legacyResourceNames: ["people/c7860054758378652205"]
+  }
+];
+
+function sanitizeProtectedInternalContactItem(rawItem, idx = 0) {
+  if (!rawItem || typeof rawItem !== "object") return null;
+  const name = String(rawItem.name || "").trim();
+  const rawPhones = Array.isArray(rawItem.phones)
+    ? rawItem.phones
+    : (rawItem.phone ? String(rawItem.phone).split(/[,;\/]+/) : []);
+  const cleanPhones = [];
+  const seenKey = new Set();
+  for (const p of rawPhones) {
+    const trimmed = String(p || "").trim();
+    const digits = trimmed.replace(/\D/g, "");
+    if (digits.length < 8) continue;
+    const norm = normalizePhone(trimmed);
+    const key = norm || digits;
+    if (seenKey.has(key)) continue;
+    seenKey.add(key);
+    cleanPhones.push(trimmed);
+  }
+  if (!name || cleanPhones.length === 0) return null;
+  const id = String(rawItem.id || `internal_${Date.now()}_${idx}_${normalizeName(name).replace(/[^a-z0-9]+/g, "_").slice(0, 24)}`).trim();
+  return {
+    id,
+    name,
+    phones: cleanPhones,
+    orgName: String(rawItem.orgName || "CorpFlats • Operação Interna").trim(),
+    role: String(rawItem.role || "Contato Interno").trim(),
+    notes: String(rawItem.notes || `${name} • Contato Interno Protegido CorpFlats`).trim(),
+    syncToGoogle: rawItem.syncToGoogle !== false,
+    isSystemDefault: Boolean(rawItem.isSystemDefault),
+    legacyResourceNames: Array.isArray(rawItem.legacyResourceNames) ? rawItem.legacyResourceNames.filter(Boolean) : []
+  };
+}
+
 function ensureGoogleContactsConfig(database) {
   const targetDb = database || db;
   const defaultClientId = process.env.GOOGLE_CLIENT_ID || targetDb.siteConfig?.authConfig?.googleClientId || "";
@@ -60970,8 +62504,15 @@ function ensureGoogleContactsConfig(database) {
       connectedName: "",
       connectedPicture: "",
       lastSyncAt: null,
+      lastAuthError: null,
+      lastAuditSummary: null,
       totalSyncedCount: 0,
-      syncLogs: []
+      syncLogs: [],
+      protectedInternalContacts: DEFAULT_PROTECTED_INTERNAL_CONTACTS.map(item => ({
+        ...item,
+        phones: [...item.phones],
+        legacyResourceNames: [...(item.legacyResourceNames || [])]
+      }))
     };
   }
   if (!targetDb.googleContactsConfig.clientId && defaultClientId) {
@@ -60983,7 +62524,194 @@ function ensureGoogleContactsConfig(database) {
   if (!Array.isArray(targetDb.googleContactsConfig.syncLogs)) {
     targetDb.googleContactsConfig.syncLogs = [];
   }
+  if (!Array.isArray(targetDb.googleContactsConfig.protectedInternalContacts)) {
+    targetDb.googleContactsConfig.protectedInternalContacts = DEFAULT_PROTECTED_INTERNAL_CONTACTS.map(item => ({
+      ...item,
+      phones: [...item.phones],
+      legacyResourceNames: [...(item.legacyResourceNames || [])]
+    }));
+  }
   return targetDb.googleContactsConfig;
+}
+
+export function getProtectedInternalContacts(database) {
+  const targetDb = database || db;
+  const cfg = ensureGoogleContactsConfig(targetDb);
+  const items = [];
+  const seenPhoneKeys = new Set();
+
+  for (let i = 0; i < (cfg.protectedInternalContacts || []).length; i++) {
+    const clean = sanitizeProtectedInternalContactItem(cfg.protectedInternalContacts[i], i);
+    if (!clean) continue;
+    items.push(clean);
+    for (const p of clean.phones) {
+      const ck = getCanonicalPhoneKey(p);
+      if (ck) seenPhoneKeys.add(ck);
+    }
+  }
+
+  // Também incorpora números explícitos de Recepção/Garagem salvos em db.settings (se distintos dos padrões)
+  const settingsExtras = [
+    {
+      phone: targetDb?.settings?.receptionPhone || targetDb?.settings?.receptionWhatsApp,
+      id: "settings_recepcao",
+      name: "Recepção Soho",
+      orgName: "CorpFlats • Edifício Soho",
+      role: "Recepção"
+    },
+    {
+      phone: targetDb?.settings?.garagePhone || targetDb?.settings?.garageWhatsApp,
+      id: "settings_garagem",
+      name: "Garagem / Estacionamento Soho",
+      orgName: "CorpFlats • Edifício Soho",
+      role: "Garagem / Estacionamento"
+    }
+  ];
+  for (const extra of settingsExtras) {
+    if (!extra.phone) continue;
+    const ck = getCanonicalPhoneKey(extra.phone);
+    if (!ck || seenPhoneKeys.has(ck)) continue;
+    seenPhoneKeys.add(ck);
+    items.push({
+      id: extra.id,
+      name: extra.name,
+      phones: [String(extra.phone).trim()],
+      orgName: extra.orgName,
+      role: extra.role,
+      notes: `${extra.name} • Configurações CorpFlats`,
+      syncToGoogle: true,
+      isSystemDefault: false,
+      legacyResourceNames: []
+    });
+  }
+
+  return items;
+}
+
+export function isPhoneProtectedInternal(database, phone) {
+  if (!phone) return false;
+  if (isInternalOrForbiddenGuestPhone(phone)) return true;
+  const targetDb = database || db;
+  const targetKey = getCanonicalPhoneKey(phone);
+  if (!targetKey) return false;
+  const internals = getProtectedInternalContacts(targetDb);
+  return internals.some(item =>
+    (item.phones || []).some(p => {
+      const pk = getCanonicalPhoneKey(p);
+      return (pk && pk === targetKey) || phonesMatch(p, phone);
+    })
+  );
+}
+
+export function discoverSystemIdentityForPhone(database, rawPhone) {
+  const targetDb = database || db;
+  const normTarget = normalizePhone(rawPhone);
+  const canonTarget = getCanonicalPhoneKey(rawPhone);
+  if (!normTarget || normTarget.length < 8) return null;
+
+  const isSamePhone = (cand) => {
+    if (!cand) return false;
+    const ck = getCanonicalPhoneKey(cand);
+    return (canonTarget && ck && ck === canonTarget) || phonesMatch(cand, rawPhone);
+  };
+
+  // 1. Destinatários configurados nas Ordens de Serviço (Recepção, Garagem/Estacionamento, Equipe)
+  for (const ord of (targetDb?.serviceOrders || [])) {
+    if (!ord) continue;
+    for (const rec of (ord.notificationRecipients || [])) {
+      if (!rec || !rec.phone) continue;
+      if (isSamePhone(rec.phone)) {
+        const recNameRaw = String(rec.name || "").trim();
+        const roleLower = String(rec.role || "").toLowerCase();
+        if (roleLower === "garage" || /garagem|estacionamento/i.test(recNameRaw)) {
+          return {
+            name: /garagem|estacionamento/i.test(recNameRaw) ? recNameRaw : "Garagem / Estacionamento Soho",
+            orgName: "CorpFlats • Edifício Soho",
+            role: "Garagem / Estacionamento",
+            source: "service_order_recipient"
+          };
+        }
+        if (roleLower === "reception" || /recep[cç][aã]o|portaria/i.test(recNameRaw)) {
+          return {
+            name: /recep[cç][aã]o|portaria/i.test(recNameRaw) ? recNameRaw : "Recepção Soho",
+            orgName: "CorpFlats • Edifício Soho",
+            role: "Recepção",
+            source: "service_order_recipient"
+          };
+        }
+        if (recNameRaw && !isSystemOrServiceOrderGuestName(recNameRaw)) {
+          return {
+            name: recNameRaw,
+            orgName: "CorpFlats • Operação Interna",
+            role: "Destinatário OS",
+            source: "service_order_recipient"
+          };
+        }
+      }
+    }
+    // Prestadores e gestores das Ordens de Serviço
+    const workerCandidates = [
+      { phone: ord.workerPhone, name: ord.workerName, role: "Prestador de Serviço" },
+      { phone: ord.worker?.mainWorker?.phone, name: ord.worker?.mainWorker?.name || ord.worker?.name, role: "Prestador de Serviço" },
+      { phone: ord.managerPhone, name: ord.managerName, role: "Gestor de Manutenção" }
+    ];
+    for (const flat of (ord.flats || [])) {
+      if (flat?.workerPhone) {
+        workerCandidates.push({ phone: flat.workerPhone, name: flat.workerName || ord.workerName, role: "Prestador de Serviço" });
+      }
+    }
+    for (const wc of workerCandidates) {
+      if (wc.phone && isSamePhone(wc.phone) && wc.name && !isSystemOrServiceOrderGuestName(wc.name)) {
+        return {
+          name: String(wc.name).trim(),
+          orgName: "Prestador de Serviço",
+          role: wc.role,
+          source: "service_order_worker"
+        };
+      }
+    }
+  }
+
+  // 2. Usuários do sistema (db.users)
+  for (const u of (targetDb?.users || [])) {
+    if (!u) continue;
+    const uPhone = u.whatsapp || u.phone;
+    if (uPhone && isSamePhone(uPhone)) {
+      const uName = String(u.name || u.fullName || "").trim();
+      if (uName) {
+        const isRec = String(u.role || "").toLowerCase().includes("recep");
+        return {
+          name: uName,
+          orgName: isRec ? "CorpFlats • Edifício Soho" : "Equipe CorpFlats",
+          role: isRec ? "Recepção" : String(u.role || "Equipe"),
+          source: "system_user"
+        };
+      }
+    }
+  }
+
+  // 3. Colaboradores de RH (db.hrEmployees) — ignora telefones fictícios de demonstração
+  const fakeDemoPhones = new Set(["22998877665", "22997766554"]);
+  for (const emp of (targetDb?.hrEmployees || [])) {
+    if (!emp) continue;
+    const ePhone = emp.whatsapp || emp.phone;
+    if (!ePhone) continue;
+    const eNorm = normalizePhone(ePhone);
+    if (fakeDemoPhones.has(eNorm)) continue;
+    if (isSamePhone(ePhone)) {
+      const eName = String(emp.name || emp.fullName || emp.nickname || "").trim();
+      if (eName) {
+        return {
+          name: eName,
+          orgName: "Equipe CorpFlats",
+          role: String(emp.role || emp.department || "Equipe").trim(),
+          source: "hr_employee"
+        };
+      }
+    }
+  }
+
+  return null;
 }
 
 export function expandBrazilianPhoneVariants(rawPhonesList) {
@@ -61075,6 +62803,38 @@ export function expandBrazilianPhoneVariants(rawPhonesList) {
   };
 }
 
+export function getCanonicalPhoneKey(rawPhone) {
+  const str = String(rawPhone || "").trim();
+  if (!str) return "";
+  let digits = str.replace(/\D/g, "");
+  if (digits.length < 8) return "";
+  if (str.startsWith("+") && !digits.startsWith("55")) {
+    return `intl:${digits}`;
+  }
+  if (digits.startsWith("55") && digits.length >= 12) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith("0") && (digits.length === 11 || digits.length === 12)) {
+    digits = digits.slice(1);
+  }
+  if (digits.length === 8 || digits.length === 9) {
+    digits = `22${digits}`;
+  }
+  if (digits.length === 11) {
+    const ddd = digits.slice(0, 2);
+    const local9 = digits.slice(2);
+    const local8 = local9.startsWith("9") ? local9.slice(1) : local9.slice(-8);
+    return `br_m:${ddd}${local8}`;
+  }
+  if (digits.length === 10) {
+    const ddd = digits.slice(0, 2);
+    const local8 = digits.slice(2);
+    const isMob = ["6", "7", "8", "9"].includes(local8[0]);
+    return `${isMob ? "br_m" : "br_f"}:${ddd}${local8}`;
+  }
+  return `raw:${digits}`;
+}
+
 export function buildGuestCallerIdContactData(database, guest) {
   const targetDb = database || db;
   const g = guest || {};
@@ -61085,48 +62845,98 @@ export function buildGuestCallerIdContactData(database, guest) {
 
   const cleanEmail = String(g.email || "").trim().toLowerCase();
   const guestNameNorm = normalizeName(fullName);
+  const gPhoneNorm = normalizePhone(rawPhone);
 
-  // Busca reservas vinculadas para descobrir UH ativa ou mais recente e todos os telefones associados
+  // Busca reservas vinculadas (como titular OU acompanhante 2º/3º) para descobrir UH ativa/confirmada e metadados
   const allReservations = Array.isArray(targetDb?.reservations) ? targetDb.reservations : [];
   const guestNameTokenCount = guestNameNorm.split(/\s+/).filter(Boolean).length;
-  const guestReservations = allReservations.filter(r => {
-    if (!r || r.status === "cancelada" || r.status === "cancelled") return false;
-    if (!areGuestNamesCompatible(fullName, r.guestName)) return false;
+  const cancelledStatuses = new Set(["cancelada", "cancelled", "cancelado", "expirada", "no_show"]);
+
+  const matchedReservations = [];
+  for (const r of allReservations) {
+    if (!r) continue;
+    const stLower = String(r.status || "").toLowerCase().trim();
+    if (cancelledStatuses.has(stLower)) continue;
+
     const resDoc = String(r.guestDocument || r.document || "").replace(/\D/g, "");
     const resPhone = normalizePhone(r.guestPhone || r.phone || "");
-    const gPhoneNorm = normalizePhone(rawPhone);
     const resEmail = String(r.guestEmail || r.email || "").trim().toLowerCase();
     const resName = normalizeName(r.guestName || "");
-    return (r.guestId && g.id && Number(r.guestId) === Number(g.id)) ||
-           (cleanDoc && cleanDoc.length >= 8 && resDoc === cleanDoc) ||
-           (gPhoneNorm && gPhoneNorm.length >= 8 && phonesMatch(resPhone, gPhoneNorm)) ||
-           (cleanEmail && cleanEmail.includes("@") && resEmail === cleanEmail) ||
-           (guestNameNorm && guestNameTokenCount >= 2 && guestNameNorm.length >= 5 && resName === guestNameNorm && (!r.guestId || !g.id || Number(r.guestId) === Number(g.id)));
-  });
 
-  // Prioriza reserva ativa (hospedado / checked_in / confirmada) ou a mais recente
-  const statusPriority = (st) => {
-    const s = String(st || "").toLowerCase();
-    if (s === "hospedado" || s === "checked_in" || s === "in_house") return 100;
-    if (s === "confirmada" || s === "confirmed") return 80;
-    if (s === "pre_reserva" || s === "pendente" || s === "pending") return 50;
+    const titularIdOrContactMatch =
+      (r.guestId && g.id && Number(r.guestId) === Number(g.id)) ||
+      (cleanDoc && cleanDoc.length >= 8 && resDoc === cleanDoc) ||
+      (gPhoneNorm && gPhoneNorm.length >= 8 && phonesMatch(resPhone, gPhoneNorm)) ||
+      (cleanEmail && cleanEmail.includes("@") && resEmail === cleanEmail) ||
+      (guestNameNorm && guestNameTokenCount >= 2 && guestNameNorm.length >= 5 && resName === guestNameNorm && (!r.guestId || !g.id || Number(r.guestId) === Number(g.id)));
+
+    const isTitularMatch = Boolean(titularIdOrContactMatch && areGuestNamesCompatible(fullName, r.guestName));
+
+    let matchedCompanionSlot = null;
+    if (!isTitularMatch && Array.isArray(r.guests)) {
+      matchedCompanionSlot = r.guests.find(rg => {
+        if (!rg || isPlaceholderOrEmptyGuestName(rg.name || rg.fullName)) return false;
+        if (!areGuestNamesCompatible(fullName, rg.name || rg.fullName)) return false;
+        const rgDoc = String(rg.cpf || rg.document || "").replace(/\D/g, "");
+        const rgPhone = normalizePhone(rg.phone || rg.whatsapp || "");
+        const rgEmail = String(rg.email || "").trim().toLowerCase();
+        const rgName = normalizeName(rg.name || rg.fullName || "");
+        return Boolean(
+          (rg.guestId && g.id && Number(rg.guestId) === Number(g.id)) ||
+          (cleanDoc && cleanDoc.length >= 8 && rgDoc === cleanDoc) ||
+          (gPhoneNorm && gPhoneNorm.length >= 8 && rgPhone && phonesMatch(rgPhone, gPhoneNorm)) ||
+          (cleanEmail && cleanEmail.includes("@") && rgEmail === cleanEmail) ||
+          (guestNameNorm && guestNameTokenCount >= 2 && guestNameNorm.length >= 5 && rgName === guestNameNorm)
+        );
+      }) || null;
+    }
+
+    if (isTitularMatch || matchedCompanionSlot) {
+      matchedReservations.push({ reservation: r, isTitular: isTitularMatch, companionSlot: matchedCompanionSlot });
+    }
+  }
+
+  const todayBrStr = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+  const isReservationActiveOrConfirmed = (r) => {
+    if (!r || r.checkoutDone || r.checkoutCompleted) return false;
+    const s = String(r.status || "").toLowerCase().trim();
+    if (s === "hospedado" || s === "checked_in" || s === "in_house") return true;
+    if (s === "confirmada" || s === "confirmed") {
+      return !r.checkoutDate || String(r.checkoutDate).slice(0, 10) >= todayBrStr;
+    }
+    return false;
+  };
+
+  // Prioriza reserva ativa (hospedado / checked_in / in_house) > confirmada ativa > mais recente
+  const statusPriority = (r) => {
+    if (!r) return 0;
+    const s = String(r.status || "").toLowerCase().trim();
+    if (!r.checkoutDone && !r.checkoutCompleted) {
+      if (s === "hospedado" || s === "checked_in" || s === "in_house") return 100;
+      if ((s === "confirmada" || s === "confirmed") && (!r.checkoutDate || String(r.checkoutDate).slice(0, 10) >= todayBrStr)) return 80;
+      if (s === "pre_reserva" || s === "pendente" || s === "pending") return 40;
+    }
     return 10;
   };
-  const sortedRes = [...guestReservations].sort((a, b) => {
-    const pDiff = statusPriority(b.status) - statusPriority(a.status);
+
+  const sortedMatched = [...matchedReservations].sort((a, b) => {
+    const pDiff = statusPriority(b.reservation) - statusPriority(a.reservation);
     if (pDiff !== 0) return pDiff;
-    const dB = new Date(b.checkinDate || b.createdAt || 0).getTime();
-    const dA = new Date(a.checkinDate || a.createdAt || 0).getTime();
+    const dB = new Date(b.reservation.checkinDate || b.reservation.createdAt || 0).getTime();
+    const dA = new Date(a.reservation.checkinDate || a.reservation.createdAt || 0).getTime();
     return dB - dA;
   });
 
-  const activeRes = sortedRes[0] || null;
+  const activeStayEntry = sortedMatched.find(m => isReservationActiveOrConfirmed(m.reservation)) || null;
+  const latestEntry = sortedMatched[0] || null;
+  const activeRes = activeStayEntry?.reservation || null;
+  const latestRes = latestEntry?.reservation || null;
 
   const isPhoneOwnedByIncompatibleGuest = (candPhone) => {
     if (!candPhone || !Array.isArray(targetDb?.guests)) return false;
     const normCand = normalizePhone(candPhone);
     if (!normCand || normCand.length < 8) return false;
-    const candidates = (targetDb === db && getGuestIndexes().guestsByPhoneSuffix8)
+    const candidates = (typeof db !== "undefined" && targetDb === db && typeof getGuestIndexes === "function" && getGuestIndexes().guestsByPhoneSuffix8)
       ? (getGuestIndexes().guestsByPhoneSuffix8.get(normCand.slice(-8)) || [])
       : targetDb.guests;
     return candidates.some(other =>
@@ -61138,42 +62948,59 @@ export function buildGuestCallerIdContactData(database, guest) {
     );
   };
 
-  // Coleta telefones pertencentes ESTRITAMENTE a este hóspede (cadastro CRM, additionalPhones verificados e reservas com mesmo titular)
+  // Coleta telefones do hóspede:
+  // - g.phone SEMPRE é mantido (conflitos de telefone compartilhado no CRM são resolvidos pelo priorizador determinístico, sem descarte mútuo!)
+  // - additionalPhones e telefones de reservas continuam blindados contra vazamento de terceiros/acompanhantes
   const rawPhonesCandidateList = [];
-  if (rawPhone && !isPhoneOwnedByIncompatibleGuest(rawPhone)) {
+  if (rawPhone && !isInternalOrForbiddenGuestPhone(rawPhone)) {
     rawPhonesCandidateList.push(rawPhone);
   }
   if (Array.isArray(g.additionalPhones)) {
     for (const ap of g.additionalPhones) {
-      if (ap && !isPhoneOwnedByIncompatibleGuest(ap)) {
+      if (ap && !isInternalOrForbiddenGuestPhone(ap) && !isPhoneOwnedByIncompatibleGuest(ap)) {
         rawPhonesCandidateList.push(ap);
       }
     }
   }
-  for (const r of sortedRes) {
-    const rp = r.guestPhone || r.phone;
-    if (rp && areGuestNamesCompatible(r.guestName, fullName) && !isPhoneOwnedByIncompatibleGuest(rp)) {
-      rawPhonesCandidateList.push(rp);
+  for (const m of sortedMatched) {
+    if (m.isTitular) {
+      const rp = m.reservation.guestPhone || m.reservation.phone;
+      if (rp && areGuestNamesCompatible(m.reservation.guestName, fullName) && !isInternalOrForbiddenGuestPhone(rp) && !isPhoneOwnedByIncompatibleGuest(rp)) {
+        rawPhonesCandidateList.push(rp);
+      }
+    } else if (m.companionSlot) {
+      const cp = m.companionSlot.phone || m.companionSlot.whatsapp;
+      if (cp && areGuestNamesCompatible(m.companionSlot.name || m.companionSlot.fullName, fullName) && !isInternalOrForbiddenGuestPhone(cp) && !isPhoneOwnedByIncompatibleGuest(cp)) {
+        rawPhonesCandidateList.push(cp);
+      }
     }
   }
 
   const expandedPhones = expandBrazilianPhoneVariants(rawPhonesCandidateList);
   const e164Phone = expandedPhones.primaryE164;
   const phoneDigits = e164Phone.replace(/\D/g, "");
-  const rawFlat = String(
+
+  // [UH XXX] exibido APENAS quando houver estadia ativa (hospedado) ou confirmada futura/em curso
+  const rawActiveFlat = String(
     activeRes?.flatNumber ||
     activeRes?.unitNumber ||
-    g.activeFlat ||
-    g.favoriteFlat ||
     ""
   ).trim();
-  const cleanFlatNum = rawFlat.replace(/^(uh|flat|apt|apto)\s*/i, "").trim();
-  const unitLabel = cleanFlatNum ? `UH ${cleanFlatNum}` : "";
-  const activeResCode = activeRes?.code || "";
+  const cleanActiveFlatNum = rawActiveFlat.replace(/^(uh|flat|apt|apto)\s*/i, "").trim();
+  const unitLabel = cleanActiveFlatNum ? `UH ${cleanActiveFlatNum}` : "";
+  const activeResCode = activeRes?.code || latestRes?.code || "";
+  const hasActiveStay = Boolean(activeRes);
+
+  const rawLastFlat = String(
+    latestRes?.flatNumber ||
+    latestRes?.unitNumber ||
+    g.favoriteFlat ||
+    ""
+  ).trim().replace(/^(uh|flat|apt|apto)\s*/i, "").trim();
 
   // Empresa e Tipo (Mensalista / Avulso)
-  let companyName = String(g.companyName || g.companyData?.companyName || activeRes?.companyData?.companyName || "").trim();
-  let companyCnpj = String(g.companyData?.cnpj || activeRes?.companyData?.cnpj || "").trim();
+  let companyName = String(g.companyName || g.companyData?.companyName || activeRes?.companyData?.companyName || latestRes?.companyData?.companyName || "").trim();
+  let companyCnpj = String(g.companyData?.cnpj || activeRes?.companyData?.cnpj || latestRes?.companyData?.cnpj || "").trim();
   if (!companyName && g.companyId && Array.isArray(targetDb?.companies)) {
     const comp = targetDb.companies.find(c => Number(c.id) === Number(g.companyId));
     if (comp) {
@@ -61182,11 +63009,12 @@ export function buildGuestCallerIdContactData(database, guest) {
     }
   }
 
-  const isMonthly = Boolean(g.isMonthlyGuest || g.clientType === "mensalista" || activeRes?.isMonthlyGuest);
+  const isMonthly = Boolean(g.isMonthlyGuest || g.clientType === "mensalista" || activeRes?.isMonthlyGuest || latestRes?.isMonthlyGuest);
   const clientTypeLabel = isMonthly ? "Mensalista" : "Hóspede Avulso";
 
   // Formato escolhido para o visor do celular (Caller ID):
-  // "Nome + Empresa/Tipo + UH ativa (ex: João Silva • Petrobras [UH 204])"
+  // Durante estadia ativa/confirmada: "Nome do CRM • Empresa/CorpFlats [UH XXX]"
+  // Fora de estadia: "Nome do CRM • Empresa/CorpFlats" (sem UH antiga)
   let middleBadge = "CorpFlats";
   if (companyName && isMonthly) {
     middleBadge = `${companyName} (Mensalista)`;
@@ -61202,22 +63030,29 @@ export function buildGuestCallerIdContactData(database, guest) {
   const organizationName = companyName ? `${companyName} • CorpFlats` : "CorpFlats";
   const jobTitleParts = [clientTypeLabel];
   if (unitLabel) jobTitleParts.push(unitLabel);
-  if (activeResCode) jobTitleParts.push(activeResCode);
+  if (activeRes?.code) jobTitleParts.push(activeRes.code);
   const jobTitle = jobTitleParts.join(" • ");
 
-  // Data de nascimento nativa
+  // Data de nascimento nativa (validada contra datas impossíveis que quebram batch da Google API)
   let birthDateIso = "";
   let birthDateObj = null;
   if (g.birthDate) {
     const bStr = String(g.birthDate).trim();
     const isoMatch = bStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
     const brMatch = bStr.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+    let y = 0, m = 0, d = 0;
     if (isoMatch) {
-      birthDateIso = `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
-      birthDateObj = { year: Number(isoMatch[1]), month: Number(isoMatch[2]), day: Number(isoMatch[3]) };
+      y = Number(isoMatch[1]); m = Number(isoMatch[2]); d = Number(isoMatch[3]);
     } else if (brMatch) {
-      birthDateIso = `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
-      birthDateObj = { year: Number(brMatch[3]), month: Number(brMatch[2]), day: Number(brMatch[1]) };
+      y = Number(brMatch[3]); m = Number(brMatch[2]); d = Number(brMatch[1]);
+    }
+    const maxYear = new Date().getFullYear();
+    if (y >= 1900 && y <= maxYear && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      const checkDt = new Date(Date.UTC(y, m - 1, d));
+      if (checkDt.getUTCFullYear() === y && (checkDt.getUTCMonth() + 1) === m && checkDt.getUTCDate() === d) {
+        birthDateIso = `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+        birthDateObj = { year: y, month: m, day: d };
+      }
     }
   }
 
@@ -61226,7 +63061,7 @@ export function buildGuestCallerIdContactData(database, guest) {
   const state = String(g.state || g.uf || "").trim().toUpperCase();
   const cityState = city ? `${city}${state ? `/${state}` : ""}` : "";
 
-  const vehiclePlate = String(g.vehicle?.plate || g.vehiclePlate || g.preferences?.vehiclePlate || activeRes?.vehiclePlate || "").toUpperCase().trim();
+  const vehiclePlate = String(g.vehicle?.plate || g.vehiclePlate || g.preferences?.vehiclePlate || activeRes?.vehiclePlate || latestRes?.vehiclePlate || "").toUpperCase().trim();
   const vehicleBrand = String(g.vehicle?.brand || g.vehicleBrand || "").trim();
   const vehicleModel = String(g.vehicle?.model || g.vehicleModel || "").trim();
   const vehicleColor = String(g.vehicle?.color || g.vehicleColor || "").trim();
@@ -61241,8 +63076,10 @@ export function buildGuestCallerIdContactData(database, guest) {
   if (companyName) {
     notesLines.push(`🏢 Empresa: ${companyName}${companyCnpj ? ` (CNPJ: ${companyCnpj})` : ""}`);
   }
-  if (unitLabel || activeResCode) {
-    notesLines.push(`🏨 Unidade/Reserva: ${[unitLabel, activeResCode ? `Reserva ${activeResCode}` : ""].filter(Boolean).join(" • ")}`);
+  if (unitLabel || activeRes?.code) {
+    notesLines.push(`🏨 Estadia Ativa: ${[unitLabel, activeRes?.code ? `Reserva ${activeRes.code}` : ""].filter(Boolean).join(" • ")}`);
+  } else if (rawLastFlat || latestRes?.code) {
+    notesLines.push(`🏨 Última Estadia: ${[rawLastFlat ? `UH ${rawLastFlat}` : "", latestRes?.code ? `Reserva ${latestRes.code}` : ""].filter(Boolean).join(" • ")}`);
   }
   if (cleanDoc) {
     notesLines.push(`🪪 ${docType}: ${cleanDoc}`);
@@ -61271,6 +63108,29 @@ export function buildGuestCallerIdContactData(database, guest) {
 
   const notesText = notesLines.join("\n");
 
+  // Score determinístico para desempate de telefone compartilhado entre 2 hóspedes no CRM
+  const activeStLower = String(activeRes?.status || "").toLowerCase().trim();
+  let priorityScore = 0;
+  let priorityReason = "Cadastro CRM";
+  if (activeRes && (activeStLower === "hospedado" || activeStLower === "checked_in" || activeStLower === "in_house")) {
+    priorityScore += 1000;
+    priorityReason = `Hospedado (${unitLabel || activeRes.code || "ativo"})`;
+  } else if (activeRes) {
+    priorityScore += 500;
+    priorityReason = `Reserva confirmada (${unitLabel || activeRes.code || "futura"})`;
+  } else if (latestRes) {
+    priorityScore += 200;
+    priorityReason = `Última reserva ${latestRes.code || latestRes.checkinDate || ""}`.trim();
+  }
+  priorityScore += Math.min(100, matchedReservations.length * 10);
+  if (cleanDoc.length >= 8) priorityScore += 30;
+  if (cleanEmail.includes("@")) priorityScore += 20;
+  if (activeStayEntry?.isTitular || latestEntry?.isTitular) priorityScore += 15;
+  if (guestNameTokenCount >= 2) priorityScore += 10;
+  const latestResTimestamp = latestRes
+    ? (new Date(latestRes.checkinDate || latestRes.updatedAt || latestRes.createdAt || 0).getTime() || 0)
+    : (new Date(g.updatedAt || g.createdAt || 0).getTime() || 0);
+
   return {
     guestId: g.id,
     guestCode,
@@ -61282,9 +63142,15 @@ export function buildGuestCallerIdContactData(database, guest) {
     clientTypeLabel,
     unitLabel,
     activeResCode,
+    hasActiveStay,
+    totalValidReservations: matchedReservations.length,
+    priorityScore,
+    priorityReason,
+    latestResTimestamp,
     rawPhone,
     phoneDigits,
     e164Phone,
+    canonicalPhoneKey: getCanonicalPhoneKey(e164Phone || rawPhone),
     phoneVariants: expandedPhones.variants,
     e164Phones: expandedPhones.e164Only,
     phoneSuffixKeys: expandedPhones.suffixKeys,
@@ -61351,7 +63217,8 @@ async function getValidGoogleContactsAccessToken(database, options = {}) {
   if (!cfg.accessToken && !cfg.refreshToken) return null;
 
   const forceRefresh = Boolean(options?.forceRefresh);
-  const isExpired = forceRefresh || !cfg.tokenExpiresAt || Date.now() > (cfg.tokenExpiresAt - 60000);
+  const hasExpiry = Boolean(cfg.tokenExpiresAt && Number(cfg.tokenExpiresAt) > 0);
+  const isExpired = forceRefresh || (hasExpiry && Date.now() > (Number(cfg.tokenExpiresAt) - 60000));
   if (cfg.accessToken && !isExpired) {
     return cfg.accessToken;
   }
@@ -61374,16 +63241,73 @@ async function getValidGoogleContactsAccessToken(database, options = {}) {
         if (tokenData.access_token) {
           cfg.accessToken = tokenData.access_token;
           cfg.tokenExpiresAt = Date.now() + (Number(tokenData.expires_in || 3599) * 1000);
-          saveDatabase();
+          cfg.lastAuthError = null;
+          if (!options?.skipSave) saveDatabase();
           return cfg.accessToken;
         }
+      } else {
+        const errTxt = await tokenRes.text().catch(() => "");
+        cfg.tokenExpiresAt = 1;
+        cfg.lastAuthError = `Falha ao renovar sessão Google OAuth2 (${tokenRes.status}): ${errTxt.slice(0, 120)}`;
+        if (!options?.skipSave) saveDatabase();
+        return null;
       }
     } catch (err) {
       console.error("[GoogleContacts] Erro ao renovar access_token:", err?.message || err);
     }
   }
 
+  if (hasExpiry && Date.now() > Number(cfg.tokenExpiresAt)) {
+    cfg.lastAuthError = "Sessão Google Contatos expirada. Clique em Reconectar Conta Google.";
+    return null;
+  }
+
   return cfg.accessToken || null;
+}
+
+async function googleContactsFetch(database, url, init = {}, options = {}) {
+  const targetDb = database || db;
+  const cfg = ensureGoogleContactsConfig(targetDb);
+  let token = await getValidGoogleContactsAccessToken(targetDb, { skipSave: options.skipSave });
+  if (!token) {
+    return {
+      res: null,
+      tokenExpired: true,
+      error: cfg.lastAuthError || "Conta Google Contatos ainda não conectada via OAuth2 ou sessão expirada."
+    };
+  }
+
+  const doReq = (t) => fetch(url, {
+    ...init,
+    headers: {
+      ...(init.headers || {}),
+      Authorization: `Bearer ${t}`
+    }
+  });
+
+  let res = await doReq(token);
+  if (res.status === 401 || res.status === 403) {
+    const refreshed = await getValidGoogleContactsAccessToken(targetDb, { forceRefresh: true, skipSave: options.skipSave });
+    if (refreshed && refreshed !== token) {
+      token = refreshed;
+      res = await doReq(token);
+    }
+  }
+  if (res.status === 401 || res.status === 403) {
+    cfg.tokenExpiresAt = 1;
+    cfg.lastAuthError = `Sessão Google Contatos expirada (${res.status}). Clique em Reconectar Conta Google.`;
+    if (!options.skipSave) saveDatabase();
+    return {
+      res,
+      tokenExpired: true,
+      error: cfg.lastAuthError
+    };
+  }
+
+  if (cfg.lastAuthError && res.ok) {
+    cfg.lastAuthError = null;
+  }
+  return { res, tokenExpired: false, error: null };
 }
 
 export function buildGooglePersonPayload(contactData, guestId) {
@@ -61424,13 +63348,25 @@ export function buildGooglePersonPayload(contactData, guestId) {
     ]
   };
 
-  if (contactData.email) {
+  if (contactData.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactData.email)) {
     personPayload.emailAddresses = [{ value: contactData.email, type: "home" }];
   }
-  if (contactData.birthDateObj) {
+  if (contactData.birthDateObj && contactData.birthDateObj.year >= 1900 && contactData.birthDateObj.month >= 1 && contactData.birthDateObj.month <= 12 && contactData.birthDateObj.day >= 1 && contactData.birthDateObj.day <= 31) {
     personPayload.birthdays = [{ date: contactData.birthDateObj }];
   }
   return personPayload;
+}
+
+function buildInternalGooglePersonPayload(spec) {
+  const expanded = expandBrazilianPhoneVariants(spec.phones || []);
+  const phoneVals = expanded.variants.length > 0 ? expanded.variants : (spec.phones || []);
+  return {
+    names: [{ givenName: spec.name, familyName: "", unstructuredName: spec.name }],
+    phoneNumbers: phoneVals.map(v => ({ value: v, type: "work" })),
+    organizations: [{ name: spec.orgName || "CorpFlats • Operação Interna", title: spec.role || "Contato Interno", type: "work", current: true }],
+    biographies: [{ value: spec.notes || `${spec.name} • Contato Interno Protegido CorpFlats`, contentType: "TEXT_PLAIN" }],
+    userDefined: [{ key: "CorpFlats_Internal", value: String(spec.id || "internal") }]
+  };
 }
 
 function isFakeGoogleContactResourceName(rn) {
@@ -61441,33 +63377,170 @@ function isFakeGoogleContactResourceName(rn) {
   return false;
 }
 
+function isGoogleEntryAlreadySynced(entry, personPayload) {
+  if (!entry || !personPayload) return false;
+  const targetDisplay = String(personPayload.names?.[0]?.givenName || "").trim();
+  if (String(entry.rawContactName || "").trim() !== targetDisplay) return false;
+
+  const targetPhones = new Set((personPayload.phoneNumbers || []).map(p => String(p.value || "").replace(/\D/g, "")).filter(Boolean));
+  const entryPhones = new Set((entry.rawPhoneObjects || []).map(p => String(p?.value || p?.canonicalForm || "").replace(/\D/g, "")).filter(Boolean));
+  if (targetPhones.size !== entryPhones.size) return false;
+  for (const tp of targetPhones) {
+    if (!entryPhones.has(tp)) return false;
+  }
+
+  const targetCrmId = (personPayload.userDefined || []).find(u => u.key === "CRM_ID")?.value || "";
+  if (targetCrmId && String(entry.crmId || "") !== String(targetCrmId)) return false;
+
+  const targetInternalId = (personPayload.userDefined || []).find(u => u.key === "CorpFlats_Internal")?.value || "";
+  if (targetInternalId && String(entry.internalId || "") !== String(targetInternalId)) return false;
+
+  const targetOrg = String(personPayload.organizations?.[0]?.name || "").trim();
+  if (targetOrg && String(entry.orgName || "").trim() !== targetOrg) return false;
+
+  return true;
+}
+
+export function resolveSharedPhoneWinners(guestBundles) {
+  const byCanonPhone = new Map();
+  for (const bundle of (guestBundles || [])) {
+    const key = bundle?.contactData?.canonicalPhoneKey || bundle?.contactData?.phoneDigits || "";
+    if (!key) continue;
+    if (!byCanonPhone.has(key)) byCanonPhone.set(key, []);
+    byCanonPhone.get(key).push(bundle);
+  }
+
+  const winners = [];
+  const sharedPhoneConflicts = [];
+  const loserToWinnerMap = new Map();
+
+  const compareBundles = (a, b) => {
+    const scoreDiff = (b.contactData.priorityScore || 0) - (a.contactData.priorityScore || 0);
+    if (scoreDiff !== 0) return scoreDiff;
+    const tsDiff = (b.contactData.latestResTimestamp || 0) - (a.contactData.latestResTimestamp || 0);
+    if (tsDiff !== 0) return tsDiff;
+    const countDiff = (b.contactData.totalValidReservations || 0) - (a.contactData.totalValidReservations || 0);
+    if (countDiff !== 0) return countDiff;
+    const updB = new Date(b.guest?.updatedAt || b.guest?.createdAt || 0).getTime() || 0;
+    const updA = new Date(a.guest?.updatedAt || a.guest?.createdAt || 0).getTime() || 0;
+    if (updB !== updA) return updB - updA;
+    return (Number(a.guest?.id) || 0) - (Number(b.guest?.id) || 0);
+  };
+
+  for (const [canonKey, group] of byCanonPhone.entries()) {
+    if (group.length === 1) {
+      winners.push(group[0]);
+      continue;
+    }
+    const sorted = [...group].sort(compareBundles);
+    const winner = sorted[0];
+    winners.push(winner);
+
+    const incompatibleOthers = [];
+    for (let i = 1; i < sorted.length; i++) {
+      const other = sorted[i];
+      loserToWinnerMap.set(Number(other.guest.id), winner);
+      if (!areGuestNamesCompatible(winner.contactData.fullName, other.contactData.fullName)) {
+        incompatibleOthers.push({
+          guestId: other.guest.id,
+          guestCode: other.contactData.guestCode,
+          name: other.contactData.fullName,
+          reason: other.contactData.priorityReason
+        });
+      }
+    }
+
+    if (incompatibleOthers.length > 0) {
+      sharedPhoneConflicts.push({
+        phone: winner.contactData.e164Phone || winner.contactData.rawPhone,
+        canonicalPhoneKey: canonKey,
+        winner: {
+          guestId: winner.guest.id,
+          guestCode: winner.contactData.guestCode,
+          name: winner.contactData.fullName,
+          displayName: winner.contactData.displayName,
+          reason: winner.contactData.priorityReason
+        },
+        others: incompatibleOthers
+      });
+    }
+  }
+
+  return { winners, sharedPhoneConflicts, loserToWinnerMap };
+}
+
+function collectEligibleGuestBundles(targetDb) {
+  const allGuests = Array.isArray(targetDb?.guests) ? targetDb.guests : [];
+  const eligible = [];
+  const skipped = [];
+
+  for (const g of allGuests) {
+    if (!g) continue;
+    const rawName = String(g.fullName || g.name || "").trim();
+    const rawPhone = String(g.phone || g.phoneNumber || "").trim();
+
+    if (
+      Number(g.id) === 33 ||
+      isForbiddenTestOrInternalGuestName(rawName) ||
+      isSystemOrServiceOrderGuestName(rawName) ||
+      isPlaceholderOrEmptyGuestName(rawName)
+    ) {
+      g.googleContactResourceName = null;
+      g.googleContactEtag = null;
+      skipped.push({ guestId: g.id, name: rawName, phone: rawPhone, reason: "Contato interno, placeholder ou teste" });
+      continue;
+    }
+
+    if (isPhoneProtectedInternal(targetDb, rawPhone)) {
+      g.googleContactResourceName = null;
+      g.googleContactEtag = null;
+      skipped.push({ guestId: g.id, name: rawName, phone: rawPhone, reason: "Telefone pertence a Contato Interno Protegido" });
+      continue;
+    }
+
+    const contactData = buildGuestCallerIdContactData(targetDb, g);
+    g.googleContactDisplayName = contactData.displayName;
+
+    if (!contactData.e164Phone || contactData.phoneDigits.length < 8) {
+      skipped.push({ guestId: g.id, name: rawName, phone: rawPhone, reason: "Sem telefone válido cadastrado" });
+      continue;
+    }
+
+    if (isPhoneProtectedInternal(targetDb, contactData.e164Phone)) {
+      skipped.push({ guestId: g.id, name: rawName, phone: contactData.e164Phone, reason: "Telefone pertence a Contato Interno Protegido" });
+      continue;
+    }
+
+    const personPayload = buildGooglePersonPayload(contactData, g.id);
+    eligible.push({ guest: g, contactData, personPayload });
+  }
+
+  return { eligible, skipped };
+}
+
 export async function syncSingleGuestToGoogleContacts(database, guest, options = {}) {
   const targetDb = database || db;
   const cfg = ensureGoogleContactsConfig(targetDb);
   if (!guest) return { success: false, error: "Hóspede inválido." };
 
+  const rawName = String(guest.fullName || guest.name || "").trim();
+  const rawPhone = String(guest.phone || guest.phoneNumber || "").trim();
+
   if (
     Number(guest.id) === 33 ||
-    isForbiddenTestOrInternalGuestName(guest.fullName || guest.name) ||
-    isPlaceholderOrEmptyGuestName(guest.fullName || guest.name) ||
-    isInternalOrForbiddenGuestPhone(guest.phone || guest.phoneNumber)
+    isForbiddenTestOrInternalGuestName(rawName) ||
+    isSystemOrServiceOrderGuestName(rawName) ||
+    isPlaceholderOrEmptyGuestName(rawName) ||
+    isPhoneProtectedInternal(targetDb, rawPhone)
   ) {
     return {
       success: false,
       skipped: true,
-      reason: "Contato interno, protegido ou de teste não sincronizável como hóspede UH"
+      reason: "Contato interno protegido, placeholder ou teste não sincronizável como hóspede"
     };
   }
 
   const contactData = buildGuestCallerIdContactData(targetDb, guest);
-  if (Array.isArray(targetDb?.reservations) && targetDb.reservations.length > 0 && !contactData.activeResCode) {
-    return {
-      success: false,
-      skipped: true,
-      reason: "Apenas hóspedes com reserva válida são sincronizados com o Google Contatos",
-      contactData
-    };
-  }
   if (isFakeGoogleContactResourceName(guest.googleContactResourceName)) {
     guest.googleContactResourceName = null;
     guest.googleContactEtag = null;
@@ -61486,7 +63559,7 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
   }
   guest.googleContactDisplayName = contactData.displayName;
 
-  if (!contactData.e164Phone) {
+  if (!contactData.e164Phone || contactData.phoneDigits.length < 8) {
     return {
       success: false,
       skipped: true,
@@ -61495,18 +63568,55 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
     };
   }
 
-  const accessToken = await getValidGoogleContactsAccessToken(targetDb);
-  if (!accessToken) {
+  if (isPhoneProtectedInternal(targetDb, contactData.e164Phone)) {
     return {
       success: false,
       skipped: true,
-      reason: "Conta Google Contatos ainda não conectada via OAuth2",
+      reason: "Telefone pertence a um Contato Interno Protegido",
+      contactData
+    };
+  }
+
+  // Verifica se há outro hóspede prioritário no CRM compartilhando exatamente o mesmo telefone
+  if (Array.isArray(targetDb?.guests) && targetDb.guests.length > 1 && contactData.canonicalPhoneKey) {
+    const samePhoneCompetitors = targetDb.guests.filter(other => {
+      if (!other || Number(other.id) === Number(guest.id)) return false;
+      const oName = String(other.fullName || other.name || "").trim();
+      if (isForbiddenTestOrInternalGuestName(oName) || isPlaceholderOrEmptyGuestName(oName)) return false;
+      const oKey = getCanonicalPhoneKey(other.phone || other.phoneNumber);
+      return oKey && oKey === contactData.canonicalPhoneKey && !areGuestNamesCompatible(contactData.fullName, oName);
+    });
+    if (samePhoneCompetitors.length > 0) {
+      const allCompBundles = [guest, ...samePhoneCompetitors].map(item => ({
+        guest: item,
+        contactData: item === guest ? contactData : buildGuestCallerIdContactData(targetDb, item)
+      }));
+      const { winners } = resolveSharedPhoneWinners(allCompBundles);
+      const winner = winners[0];
+      if (winner && Number(winner.guest.id) !== Number(guest.id)) {
+        return {
+          success: false,
+          skipped: true,
+          sharedPhoneConflict: true,
+          reason: `Telefone compartilhado no CRM — priorizado para ${winner.contactData.fullName} (${winner.contactData.priorityReason})`,
+          contactData
+        };
+      }
+    }
+  }
+
+  const tokenCheck = await getValidGoogleContactsAccessToken(targetDb, { skipSave: options.skipSave });
+  if (!tokenCheck) {
+    return {
+      success: false,
+      skipped: true,
+      tokenExpired: Boolean(cfg.lastAuthError),
+      reason: cfg.lastAuthError || "Conta Google Contatos ainda não conectada via OAuth2",
       contactData
     };
   }
 
   const personPayload = buildGooglePersonPayload(contactData, guest.id);
-
   const updateFields = "names,phoneNumbers,emailAddresses,organizations,biographies,birthdays,userDefined";
   let resourceName = guest.googleContactResourceName || "";
   let etag = guest.googleContactEtag || "";
@@ -61520,58 +63630,94 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
           ? contactData.phoneDigits.slice(-11)
           : contactData.phoneDigits;
         const searchUrl = `https://people.googleapis.com/v1/people:searchContacts?query=${encodeURIComponent(searchPhoneQuery)}&readMask=names,phoneNumbers,organizations,biographies,userDefined,metadata`;
-        const searchRes = await fetch(searchUrl, {
-          headers: { Authorization: `Bearer ${accessToken}` }
-        });
-        if (searchRes.ok) {
+        const { res: searchRes } = await googleContactsFetch(targetDb, searchUrl, {}, { skipSave: options.skipSave });
+        if (searchRes && searchRes.ok) {
           const searchData = await searchRes.json();
+          const guestCanonKey = contactData.canonicalPhoneKey;
+          const matchingContacts = [];
+
           for (const item of (searchData.results || [])) {
             const p = item?.person;
             if (!p || !p.resourceName) continue;
-            const hasGuestPhone = (p.phoneNumbers || []).some(pn => pn.value && phonesMatch(pn.value, contactData.e164Phone));
+            const phoneObjs = Array.isArray(p.phoneNumbers) ? p.phoneNumbers : [];
+            const hasGuestPhone = phoneObjs.some(pn => {
+              if (!pn?.value) return false;
+              const pk = getCanonicalPhoneKey(pn.value);
+              return (guestCanonKey && pk && pk === guestCanonKey) || phonesMatch(pn.value, contactData.e164Phone);
+            });
             const crmIdUd = (p.userDefined || []).find(ud => (ud.key === "CRM_ID" || ud.key === "CorpFlatsGuestId") && ud.value);
             const isSameCrmId = Boolean(crmIdUd && String(crmIdUd.value) === String(guest.id));
+            const internalUd = (p.userDefined || []).find(ud => ud.key === "CorpFlats_Internal" && ud.value);
+            if (internalUd) continue;
             if (!hasGuestPhone && !isSameCrmId) continue;
 
+            const hasProtectedPhone = phoneObjs.some(pn => pn?.value && isPhoneProtectedInternal(targetDb, pn.value));
+            if (hasProtectedPhone) continue;
+
+            const otherPhones = phoneObjs.filter(pn => {
+              if (!pn?.value) return false;
+              const pk = getCanonicalPhoneKey(pn.value);
+              return !((guestCanonKey && pk && pk === guestCanonKey) || phonesMatch(pn.value, contactData.e164Phone));
+            });
             const pRawName = p.names?.[0]?.displayName || p.names?.[0]?.unstructuredName || [p.names?.[0]?.givenName, p.names?.[0]?.familyName].filter(Boolean).join(" ") || "";
             const pPersonName = String(pRawName).split("•")[0].trim();
             const isCompatibleName = !pPersonName || areGuestNamesCompatible(contactData.fullName, pPersonName);
-            const otherPhones = (p.phoneNumbers || []).filter(pn => !pn.value || !phonesMatch(pn.value, contactData.e164Phone));
 
-            const ownedByOtherInDb = Array.isArray(targetDb?.guests) && targetDb.guests.some(other =>
-              other && Number(other.id) !== Number(guest.id) &&
-              (other.googleContactResourceName === p.resourceName || (pPersonName && areGuestNamesCompatible(other.fullName || other.name, pPersonName) && other.phone && !phonesMatch(other.phone, contactData.e164Phone)))
-            );
+            matchingContacts.push({ person: p, hasGuestPhone, isSameCrmId, otherPhones, isCompatibleName });
+          }
 
-            if ((isCompatibleName || isSameCrmId || (!ownedByOtherInDb && otherPhones.length === 0)) && !resourceName) {
+          // Prioriza reivindicar contato que já é deste hóspede ou que possui EXCLUSIVAMENTE o telefone deste hóspede (CRM fonte da verdade por telefone)
+          matchingContacts.sort((a, b) => {
+            const score = (x) =>
+              (x.person.resourceName === resourceName ? 100 : 0) +
+              (x.isSameCrmId ? 50 : 0) +
+              (x.isCompatibleName ? 30 : 0) +
+              (x.otherPhones.length === 0 && x.hasGuestPhone ? 20 : 0);
+            return score(b) - score(a);
+          });
+
+          for (const mc of matchingContacts) {
+            const { person: p, hasGuestPhone, isSameCrmId, otherPhones, isCompatibleName } = mc;
+            const isExclusiveGuestPhone = hasGuestPhone && otherPhones.length === 0;
+
+            if (!resourceName && (isExclusiveGuestPhone || isSameCrmId || isCompatibleName)) {
               resourceName = p.resourceName;
               etag = p.etag || "";
-              allowOverwriteMisnamed = true;
-            } else if (!isCompatibleName && hasGuestPhone) {
+              allowOverwriteMisnamed = Boolean(isExclusiveGuestPhone || isSameCrmId);
+            } else if (resourceName && p.resourceName !== resourceName && hasGuestPhone) {
               if (otherPhones.length > 0 && p.etag) {
-                await fetch(
+                // Contato misto com telefone de outra pessoa: remove cirurgicamente só o telefone deste hóspede
+                await googleContactsFetch(
+                  targetDb,
                   `https://people.googleapis.com/v1/${p.resourceName}:updateContact?updatePersonFields=phoneNumbers`,
                   {
                     method: "PATCH",
-                    headers: {
-                      Authorization: `Bearer ${accessToken}`,
-                      "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({
-                      etag: p.etag,
-                      phoneNumbers: otherPhones
-                    })
-                  }
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ etag: p.etag, phoneNumbers: otherPhones })
+                  },
+                  { skipSave: options.skipSave }
                 ).catch(() => {});
-              } else if (otherPhones.length === 0 && resourceName && p.resourceName !== resourceName) {
-                await fetch(
+              } else if (otherPhones.length === 0) {
+                // Contato duplicado contendo apenas o telefone deste hóspede: remove duplicata
+                await googleContactsFetch(
+                  targetDb,
                   `https://people.googleapis.com/v1/${p.resourceName}:deleteContact`,
-                  {
-                    method: "DELETE",
-                    headers: { Authorization: `Bearer ${accessToken}` }
-                  }
+                  { method: "DELETE" },
+                  { skipSave: options.skipSave }
                 ).catch(() => {});
               }
+            } else if (!resourceName && hasGuestPhone && otherPhones.length > 0 && !isCompatibleName && p.etag) {
+              // Contato misto de terceiro com telefone infiltrado deste hóspede: remove só este telefone
+              await googleContactsFetch(
+                targetDb,
+                `https://people.googleapis.com/v1/${p.resourceName}:updateContact?updatePersonFields=phoneNumbers`,
+                {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ etag: p.etag, phoneNumbers: otherPhones })
+                },
+                { skipSave: options.skipSave }
+              ).catch(() => {});
             }
           }
         }
@@ -61579,21 +63725,29 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
     }
 
     if (resourceName) {
-      const getRes = await fetch(`https://people.googleapis.com/v1/${resourceName}?personFields=names,phoneNumbers,userDefined,metadata`, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
-      if (getRes.ok) {
+      const { res: getRes, tokenExpired, error: authErr } = await googleContactsFetch(
+        targetDb,
+        `https://people.googleapis.com/v1/${resourceName}?personFields=names,phoneNumbers,userDefined,metadata`,
+        {},
+        { skipSave: options.skipSave }
+      );
+      if (tokenExpired) {
+        throw new Error(authErr || "Token Google expirado");
+      }
+      if (getRes && getRes.ok) {
         const existingPerson = await getRes.json();
         const existingCrmIdUd = (existingPerson.userDefined || []).find(ud => (ud.key === "CRM_ID" || ud.key === "CorpFlatsGuestId") && ud.value);
         const existingRawName = existingPerson.names?.[0]?.displayName || existingPerson.names?.[0]?.unstructuredName || [existingPerson.names?.[0]?.givenName, existingPerson.names?.[0]?.familyName].filter(Boolean).join(" ") || "";
         const existingPersonName = String(existingRawName).split("•")[0].trim();
 
         const isSameCrmId = Boolean(existingCrmIdUd && String(existingCrmIdUd.value) === String(guest.id));
-        const onlyHasThisGuestPhone = (existingPerson.phoneNumbers || []).length > 0 &&
-          (existingPerson.phoneNumbers || []).every(pn => pn.value && phonesMatch(pn.value, contactData.e164Phone));
+        const existingPhoneList = Array.isArray(existingPerson.phoneNumbers) ? existingPerson.phoneNumbers : [];
+        const onlyHasThisGuestPhone = existingPhoneList.length > 0 &&
+          existingPhoneList.every(pn => pn?.value && (getCanonicalPhoneKey(pn.value) === contactData.canonicalPhoneKey || phonesMatch(pn.value, contactData.e164Phone)));
         const isTrueOwnerByResource = (Number(guest.id) === 20 && resourceName === "people/c5362578501072660427") ||
           (Number(guest.id) === 10 && resourceName === "people/c3038839061011966662");
 
+        // Bloqueia sobrescrita somente se o resourceName apontar para um contato de OUTRA pessoa que NÃO tem o telefone exclusivo deste hóspede
         const isCrmIdConflict = Boolean(existingCrmIdUd && String(existingCrmIdUd.value) !== String(guest.id) && !allowOverwriteMisnamed && !onlyHasThisGuestPhone && !isTrueOwnerByResource);
         const isNameConflict = Boolean(existingPersonName && !areGuestNamesCompatible(contactData.fullName, existingPersonName) && !isSameCrmId && !allowOverwriteMisnamed && !onlyHasThisGuestPhone && !isTrueOwnerByResource);
 
@@ -61604,21 +63758,20 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
           etag = "";
         } else {
           etag = existingPerson.etag || etag;
-          const updateRes = await fetch(
+          const { res: updateRes, tokenExpired: updExpired, error: updAuthErr } = await googleContactsFetch(
+            targetDb,
             `https://people.googleapis.com/v1/${resourceName}:updateContact?updatePersonFields=${updateFields}`,
             {
               method: "PATCH",
-              headers: {
-                Authorization: `Bearer ${accessToken}`,
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({
-                ...personPayload,
-                etag
-              })
-            }
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ...personPayload, etag })
+            },
+            { skipSave: options.skipSave }
           );
-          if (updateRes.ok) {
+          if (updExpired) {
+            throw new Error(updAuthErr || "Token Google expirado ao atualizar contato");
+          }
+          if (updateRes && updateRes.ok) {
             const updatedPerson = await updateRes.json();
             guest.googleContactResourceName = updatedPerson.resourceName || resourceName;
             guest.googleContactEtag = updatedPerson.etag || etag;
@@ -61636,7 +63789,7 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
               action: "updated",
               status: "success"
             });
-            if (cfg.syncLogs.length > 40) cfg.syncLogs.length = 40;
+            if (cfg.syncLogs.length > 50) cfg.syncLogs.length = 50;
             if (!options.skipSave) saveDatabase();
             return {
               success: true,
@@ -61645,33 +63798,36 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
               displayName: contactData.displayName,
               contactData
             };
+          } else if (updateRes && updateRes.status === 404) {
+            resourceName = "";
+            etag = "";
+          } else if (updateRes) {
+            const errTxt = await updateRes.text().catch(() => "");
+            throw new Error(`Google People API Update (${updateRes.status}): ${errTxt.slice(0, 180)}`);
           }
         }
-      } else if (getRes.status === 404) {
+      } else if (getRes && getRes.status === 404) {
         resourceName = "";
         etag = "";
-      } else if (getRes.status === 401 || getRes.status === 403) {
-        cfg.tokenExpiresAt = 1;
-        const errBody = await getRes.text();
-        throw new Error(`Permissão ou token Google expirado (${getRes.status}): ${errBody.slice(0, 140)}`);
       }
     }
 
-    const createRes = await fetch(
+    const { res: createRes, tokenExpired: createExpired, error: createAuthErr } = await googleContactsFetch(
+      targetDb,
       `https://people.googleapis.com/v1/people:createContact?personFields=${updateFields}`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(personPayload)
-      }
+      },
+      { skipSave: options.skipSave }
     );
-
-    if (!createRes.ok) {
-      const errText = await createRes.text();
-      throw new Error(`Google People API (${createRes.status}): ${errText.slice(0, 180)}`);
+    if (createExpired) {
+      throw new Error(createAuthErr || "Token Google expirado ao criar contato");
+    }
+    if (!createRes || !createRes.ok) {
+      const errText = createRes ? await createRes.text().catch(() => "") : "Sem resposta";
+      throw new Error(`Google People API (${createRes?.status || 0}): ${errText.slice(0, 180)}`);
     }
 
     const createdPerson = await createRes.json();
@@ -61691,7 +63847,7 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
       action: "created",
       status: "success"
     });
-    if (cfg.syncLogs.length > 40) cfg.syncLogs.length = 40;
+    if (cfg.syncLogs.length > 50) cfg.syncLogs.length = 50;
     if (!options.skipSave) saveDatabase();
 
     return {
@@ -61713,10 +63869,11 @@ export async function syncSingleGuestToGoogleContacts(database, guest, options =
       status: "error",
       error: errMsg
     });
-    if (cfg.syncLogs.length > 40) cfg.syncLogs.length = 40;
+    if (cfg.syncLogs.length > 50) cfg.syncLogs.length = 50;
     return {
       success: false,
       error: errMsg,
+      tokenExpired: Boolean(cfg.lastAuthError && errMsg.includes("expirad")),
       contactData
     };
   }
@@ -61740,9 +63897,117 @@ function triggerAutoGoogleContactSync(database, guest) {
   } catch (_) {}
 }
 
-export async function executeFullGoogleContactsSyncAndRepair(database) {
+function triggerAutoGoogleContactSyncForReservation(database, reservation) {
+  try {
+    const targetDb = database || db;
+    if (!reservation || !Array.isArray(targetDb?.guests)) return;
+    const guestIdSet = new Set();
+    if (reservation.guestId) guestIdSet.add(Number(reservation.guestId));
+    if (reservation.guest2Id) guestIdSet.add(Number(reservation.guest2Id));
+    if (reservation.guest3Id) guestIdSet.add(Number(reservation.guest3Id));
+    if (Array.isArray(reservation.guests)) {
+      for (const rg of reservation.guests) {
+        if (rg?.guestId) guestIdSet.add(Number(rg.guestId));
+      }
+    }
+    for (const gid of guestIdSet) {
+      const g = targetDb.guests.find(item => item && Number(item.id) === gid);
+      if (g) triggerAutoGoogleContactSync(targetDb, g);
+    }
+  } catch (_) {}
+}
+
+async function fetchAllGoogleContactEntries(targetDb) {
+  const existingByResource = new Map();
+  const existingByCrmId = new Map();
+  const existingListByCanonPhone = new Map();
+
+  const addPhoneEntry = (key, entry) => {
+    if (!key) return;
+    if (!existingListByCanonPhone.has(key)) existingListByCanonPhone.set(key, []);
+    const arr = existingListByCanonPhone.get(key);
+    if (!arr.includes(entry)) arr.push(entry);
+  };
+
+  let pageToken = "";
+  for (let page = 0; page < 20; page++) {
+    const connectionsUrl = `https://people.googleapis.com/v1/people/me/connections?personFields=names,phoneNumbers,emailAddresses,organizations,biographies,userDefined,metadata&pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
+    const { res: connRes, tokenExpired, error: authErr } = await googleContactsFetch(targetDb, connectionsUrl);
+    if (tokenExpired) {
+      return { tokenExpired: true, error: authErr, existingByResource, existingByCrmId, existingListByCanonPhone };
+    }
+    if (!connRes || !connRes.ok) {
+      const errTxt = connRes ? await connRes.text().catch(() => "") : "Sem resposta";
+      return {
+        tokenExpired: false,
+        error: `Falha ao listar contatos do Google (${connRes?.status || 0}): ${errTxt.slice(0, 160)}`,
+        existingByResource,
+        existingByCrmId,
+        existingListByCanonPhone
+      };
+    }
+
+    const connData = await connRes.json();
+    for (const p of (connData.connections || [])) {
+      if (!p?.resourceName) continue;
+      const rawContactName = p.names?.[0]?.displayName || p.names?.[0]?.unstructuredName || [p.names?.[0]?.givenName, p.names?.[0]?.familyName].filter(Boolean).join(" ") || "";
+      const contactPersonName = String(rawContactName).split("•")[0].trim();
+      const crmIdUd = (p.userDefined || []).find(ud => (ud.key === "CRM_ID" || ud.key === "CorpFlatsGuestId") && ud.value);
+      const codigoCrmUd = (p.userDefined || []).find(ud => ud.key === "Codigo_CRM" && ud.value);
+      const internalUd = (p.userDefined || []).find(ud => ud.key === "CorpFlats_Internal" && ud.value);
+      const isCorpFlatsManaged = rawContactName.includes("CorpFlats") ||
+        Boolean(crmIdUd) ||
+        Boolean(codigoCrmUd) ||
+        Boolean(internalUd) ||
+        (p.organizations || []).some(o => String(o?.name || "").includes("CorpFlats") || String(o?.department || "").includes("CRM")) ||
+        (p.biographies || []).some(b => String(b?.value || "").includes("Código CRM:"));
+
+      const rawPhoneObjects = Array.isArray(p.phoneNumbers) ? p.phoneNumbers : [];
+      const canonPhones = [];
+      const displayPhones = [];
+      for (const pn of rawPhoneObjects) {
+        const rawVal = String(pn?.value || pn?.canonicalForm || "").trim();
+        if (!rawVal) continue;
+        const ck = getCanonicalPhoneKey(rawVal);
+        if (ck && !canonPhones.includes(ck)) {
+          canonPhones.push(ck);
+          displayPhones.push(rawVal);
+        }
+      }
+
+      const entry = {
+        resourceName: p.resourceName,
+        etag: p.etag || "",
+        crmId: crmIdUd ? String(crmIdUd.value) : "",
+        internalId: internalUd ? String(internalUd.value) : "",
+        orgName: String(p.organizations?.[0]?.name || "").trim(),
+        rawContactName: String(rawContactName).trim(),
+        contactPersonName,
+        isCorpFlatsManaged,
+        rawPhoneObjects,
+        canonPhones,
+        displayPhones
+      };
+      existingByResource.set(p.resourceName, entry);
+      if (entry.crmId) {
+        existingByCrmId.set(entry.crmId, entry);
+      }
+      for (const ck of canonPhones) {
+        addPhoneEntry(ck, entry);
+      }
+    }
+    if (!connData.nextPageToken) break;
+    pageToken = connData.nextPageToken;
+  }
+
+  return { tokenExpired: false, error: null, existingByResource, existingByCrmId, existingListByCanonPhone };
+}
+
+async function buildGoogleContactsSyncPlan(database, options = {}) {
   const targetDb = database || db;
-  reconcileAndMergeGuests(targetDb);
+  if (targetDb === db || options.forceReconcile) {
+    reconcileAndMergeGuests(targetDb, true);
+  }
   const cfg = ensureGoogleContactsConfig(targetDb);
   const allGuests = Array.isArray(targetDb.guests) ? targetDb.guests : [];
 
@@ -61753,731 +64018,908 @@ export async function executeFullGoogleContactsSyncAndRepair(database) {
     }
   }
 
-  let accessToken = await getValidGoogleContactsAccessToken(targetDb);
-  if (!accessToken) {
+  const fetched = await fetchAllGoogleContactEntries(targetDb);
+  if (fetched.tokenExpired || fetched.error) {
     for (const g of allGuests) {
       const c = buildGuestCallerIdContactData(targetDb, g);
       g.googleContactDisplayName = c.displayName;
     }
-    saveDatabase();
+    if (!options.dryRun) saveDatabase();
     return {
-      success: false,
-      tokenExpired: true,
-      totalProcessed: allGuests.length,
-      syncedCount: 0,
-      createdCount: 0,
-      updatedCount: 0,
-      skippedCount: allGuests.length,
-      errorCount: 0,
-      firstError: "Conta Google Contatos ainda não conectada via OAuth2 ou sessão expirada."
+      ok: false,
+      tokenExpired: fetched.tokenExpired,
+      error: fetched.error,
+      totalGuests: allGuests.length
     };
   }
 
-  // 1. Lê todos os contatos existentes no Google Contatos (até 10 páginas = 10.000 contatos)
-  const existingByResource = new Map();
-  const existingByCrmId = new Map();
-  const existingListByPhone = new Map();
+  const { existingByResource, existingByCrmId, existingListByCanonPhone } = fetched;
+  const protectedInternals = getProtectedInternalContacts(targetDb);
+  const { eligible: eligibleGuestBundles, skipped: skippedGuests } = collectEligibleGuestBundles(targetDb);
+  const { winners: winningGuestBundles, sharedPhoneConflicts } = resolveSharedPhoneWinners(eligibleGuestBundles);
 
-  const addPhoneEntry = (key, entry) => {
-    if (!key) return;
-    if (!existingListByPhone.has(key)) existingListByPhone.set(key, []);
-    const arr = existingListByPhone.get(key);
-    if (!arr.includes(entry)) arr.push(entry);
-  };
-
-  try {
-    let pageToken = "";
-    for (let page = 0; page < 10; page++) {
-      const connectionsUrl = `https://people.googleapis.com/v1/people/me/connections?personFields=names,phoneNumbers,emailAddresses,organizations,biographies,userDefined,metadata&pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ""}`;
-      let connRes = await fetch(connectionsUrl, {
-        headers: { Authorization: `Bearer ${accessToken}` }
-      });
-      if (connRes.status === 401 || connRes.status === 403) {
-        const refreshed = await getValidGoogleContactsAccessToken(targetDb, { forceRefresh: true });
-        if (refreshed && refreshed !== accessToken) {
-          accessToken = refreshed;
-          connRes = await fetch(connectionsUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` }
-          });
-        }
-      }
-      if (connRes.status === 401 || connRes.status === 403) {
-        cfg.tokenExpiresAt = 1;
-        saveDatabase();
-        return {
-          success: false,
-          tokenExpired: true,
-          totalProcessed: allGuests.length,
-          syncedCount: 0,
-          createdCount: 0,
-          updatedCount: 0,
-          skippedCount: allGuests.length,
-          errorCount: 1,
-          firstError: "Sessão Google Contatos expirada (401). Clique em Reconectar Conta Google para atualizar a agenda automaticamente."
-        };
-      }
-      if (!connRes.ok) break;
-      const connData = await connRes.json();
-      for (const p of (connData.connections || [])) {
-        if (!p?.resourceName) continue;
-        const rawContactName = p.names?.[0]?.displayName || p.names?.[0]?.unstructuredName || [p.names?.[0]?.givenName, p.names?.[0]?.familyName].filter(Boolean).join(" ") || "";
-        const contactPersonName = String(rawContactName).split("•")[0].trim();
-        const crmIdUd = (p.userDefined || []).find(ud => (ud.key === "CRM_ID" || ud.key === "CorpFlatsGuestId") && ud.value);
-        const codigoCrmUd = (p.userDefined || []).find(ud => ud.key === "Codigo_CRM" && ud.value);
-        const isCorpFlatsManaged = rawContactName.includes("CorpFlats") ||
-          Boolean(crmIdUd) ||
-          Boolean(codigoCrmUd) ||
-          (p.organizations || []).some(o => String(o?.name || "").includes("CorpFlats") || String(o?.department || "").includes("CRM")) ||
-          (p.biographies || []).some(b => String(b?.value || "").includes("Código CRM:"));
-
-        const rawPhoneObjects = Array.isArray(p.phoneNumbers) ? p.phoneNumbers : [];
-        const normPhones = [];
-        for (const pn of rawPhoneObjects) {
-          const digits = String(pn?.value || pn?.canonicalForm || "").replace(/\D/g, "");
-          if (digits.length >= 8) {
-            const norm = normalizePhone(digits);
-            if (norm.length >= 8 && !normPhones.includes(norm)) normPhones.push(norm);
-          }
-        }
-
-        const entry = {
-          resourceName: p.resourceName,
-          etag: p.etag || "",
-          crmId: crmIdUd ? String(crmIdUd.value) : "",
-          rawContactName,
-          contactPersonName,
-          isCorpFlatsManaged,
-          rawPhoneObjects,
-          normPhones
-        };
-        existingByResource.set(p.resourceName, entry);
-        if (entry.crmId) {
-          existingByCrmId.set(entry.crmId, entry);
-        }
-        for (const pn of rawPhoneObjects) {
-          const digits = String(pn?.value || pn?.canonicalForm || "").replace(/\D/g, "");
-          if (digits.length >= 8) {
-            const norm = normalizePhone(digits);
-            if (norm.length === 11) {
-              const ddd = norm.slice(0, 2);
-              const local9 = norm.slice(2);
-              const local8 = local9.startsWith("9") ? local9.slice(1) : local9.slice(-8);
-              addPhoneEntry(`${ddd}${local9}`, entry);
-              addPhoneEntry(`${ddd}${local8}`, entry);
-            } else if (norm.length === 10) {
-              const ddd = norm.slice(0, 2);
-              const local8 = norm.slice(2);
-              addPhoneEntry(`${ddd}${local8}`, entry);
-              if (["6", "7", "8", "9"].includes(local8[0])) {
-                addPhoneEntry(`${ddd}9${local8}`, entry);
-              }
-            } else if (digits.length >= 10) {
-              addPhoneEntry(digits, entry);
-              addPhoneEntry(digits.slice(-11), entry);
-              addPhoneEntry(digits.slice(-10), entry);
-            } else {
-              addPhoneEntry(norm, entry);
-            }
-          }
-        }
-      }
-      if (!connData.nextPageToken) break;
-      pageToken = connData.nextPageToken;
+  const deletedIdsSet = new Set((targetDb.deletedGuestIds || []).map(x => String(x)));
+  const protectedPhoneToSpec = new Map();
+  for (const spec of protectedInternals) {
+    for (const p of (spec.phones || [])) {
+      const ck = getCanonicalPhoneKey(p);
+      if (ck) protectedPhoneToSpec.set(ck, spec);
     }
-  } catch (err) {
-    console.warn("[GoogleContacts Batch] Falha ao listar conexões existentes:", err?.message || err);
   }
 
-  let createdCount = 0;
-  let updatedCount = 0;
-  let skippedCount = 0;
-  let errorCount = 0;
-  let firstError = "";
+  const crmOwnerByCanonPhone = new Map();
+  for (const bundle of winningGuestBundles) {
+    const ck = bundle.contactData.canonicalPhoneKey;
+    if (ck) crmOwnerByCanonPhone.set(ck, bundle);
+    for (const ep of (bundle.contactData.e164Phones || [])) {
+      const eck = getCanonicalPhoneKey(ep);
+      if (eck && !crmOwnerByCanonPhone.has(eck)) crmOwnerByCanonPhone.set(eck, bundle);
+    }
+  }
 
-  const toCreate = [];
+  const claimedResources = new Set();
   const toUpdate = [];
-  const seenPhonesInBatch = new Set();
+  const toCreate = [];
+  const customInternalToCreate = [];
+  const toDelete = [];
+  const toCleanPhones = [];
+  const alreadyUpToDate = [];
 
-  // Mapa canônico de qual hóspede do CRM é dono legítimo de cada telefone
-  const crmOwnerByNormPhone = new Map();
-  const registerCrmPhoneOwner = (phoneVal, ownerBundle) => {
-    const norm = normalizePhone(phoneVal);
-    if (!norm || norm.length < 8) return;
-    crmOwnerByNormPhone.set(norm, ownerBundle);
-    if (norm.length === 11) {
-      const ddd = norm.slice(0, 2);
-      const local9 = norm.slice(2);
-      const local8 = local9.startsWith("9") ? local9.slice(1) : local9.slice(-8);
-      crmOwnerByNormPhone.set(`${ddd}${local9}`, ownerBundle);
-      crmOwnerByNormPhone.set(`${ddd}${local8}`, ownerBundle);
-    } else if (norm.length === 10) {
-      const ddd = norm.slice(0, 2);
-      const local8 = norm.slice(2);
-      crmOwnerByNormPhone.set(`${ddd}${local8}`, ownerBundle);
-      if (["6", "7", "8", "9"].includes(local8[0])) {
-        crmOwnerByNormPhone.set(`${ddd}9${local8}`, ownerBundle);
+  // Listas ricas de Auditoria
+  const wrongNameFixes = [];
+  const internalFixes = [];
+  const unknownServiceOrderContacts = [];
+
+  // ── PASSO 1: Restauração e Blindagem dos Contatos Internos Protegidos (Recepção, Garagem, Equipe, Prestadores) ──
+  for (const spec of protectedInternals) {
+    const specPhoneKeys = new Set((spec.phones || []).map(p => getCanonicalPhoneKey(p)).filter(Boolean));
+    if (specPhoneKeys.size === 0) continue;
+
+    const matchedEntries = [];
+    for (const entry of existingByResource.values()) {
+      if (!entry || claimedResources.has(entry.resourceName)) continue;
+      const byPhone = entry.canonPhones.some(ck => specPhoneKeys.has(ck));
+      const byLegacyRn = Array.isArray(spec.legacyResourceNames) && spec.legacyResourceNames.includes(entry.resourceName);
+      const byInternalTag = entry.internalId && entry.internalId === spec.id;
+      if (byPhone || byLegacyRn || byInternalTag) {
+        matchedEntries.push(entry);
       }
     }
-  };
 
-  const guestBundles = [];
-  const hasReservationsInDb = Array.isArray(targetDb?.reservations) && targetDb.reservations.length > 0;
-  for (const g of allGuests) {
-    if (!g) continue;
-    if (
-      Number(g.id) === 33 ||
-      isForbiddenTestOrInternalGuestName(g.fullName || g.name) ||
-      isPlaceholderOrEmptyGuestName(g.fullName || g.name) ||
-      isInternalOrForbiddenGuestPhone(g.phone || g.phoneNumber)
-    ) {
-      g.googleContactResourceName = null;
-      g.googleContactEtag = null;
-      skippedCount++;
-      continue;
-    }
-    const contactData = buildGuestCallerIdContactData(targetDb, g);
-    g.googleContactDisplayName = contactData.displayName;
-    if (!contactData.e164Phone || contactData.phoneDigits.length < 8) {
-      skippedCount++;
-      continue;
-    }
-    if (hasReservationsInDb && !contactData.activeResCode) {
-      const hasAnyValidRes = targetDb.reservations.some(r =>
-        r && r.status !== "cancelada" && r.status !== "cancelled" &&
-        (Number(r.guestId) === Number(g.id) || (Array.isArray(r.guests) && r.guests.some(rg => Number(rg?.guestId) === Number(g.id))))
-      );
-      if (!hasAnyValidRes) {
-        g.googleContactResourceName = null;
-        g.googleContactEtag = null;
-        skippedCount++;
-        continue;
-      }
-    }
-    const personPayload = buildGooglePersonPayload(contactData, g.id);
-    const bundle = { guest: g, contactData, personPayload };
-    guestBundles.push(bundle);
-    registerCrmPhoneOwner(contactData.e164Phone, bundle);
-    for (const ep of (contactData.e164Phones || [])) {
-      registerCrmPhoneOwner(ep, bundle);
-    }
-  }
-
-  // 1.2. Restauração e blindagem automática dos contatos internos e operacionais no Google Contatos
-  const protectedInternalResources = new Set();
-  const extraDuplicateInternalToDelete = [];
-  const buildCleanInternalPayload = (cleanName, phoneValues, orgName, orgTitle, bioNote) => ({
-    names: [{ givenName: cleanName, familyName: "", unstructuredName: cleanName }],
-    phoneNumbers: phoneValues.map(v => ({ value: v, type: "work" })),
-    organizations: [{ name: orgName, title: orgTitle, type: "work", current: true }],
-    biographies: [{ value: bioNote, contentType: "TEXT_PLAIN" }],
-    userDefined: []
-  });
-
-  const internalSpecs = [
-    {
-      key: "corpflats",
-      cleanName: "CorpFlats",
-      phones: ["+5522997124021", "(22) 99712-4021"],
-      orgName: "CorpFlats",
-      orgTitle: "Atendimento Oficial WhatsApp",
-      bio: "Contato Oficial CorpFlats",
-      matches: (entry) =>
-        entry.resourceName === "people/c665097223076018139" ||
-        entry.normPhones.some(p => phonesMatch(p, "22997124021")) ||
-        /^lucas\s+teste\b/i.test(entry.contactPersonName)
-    },
-    {
-      key: "miller",
-      cleanName: "Miller Mendonça Pessanha",
-      phones: ["+5522998505276", "(22) 99850-5276"],
-      orgName: "CorpFlats",
-      orgTitle: "Administração",
-      bio: "Administração CorpFlats",
-      matches: (entry) =>
-        entry.resourceName === "people/c4914615224608862756" ||
-        entry.normPhones.some(p => phonesMatch(p, "22998505276"))
-    },
-    {
-      key: "portaria_soho",
-      cleanName: "Portaria / Garagem Soho",
-      phones: ["+5522997873654", "(22) 99787-3654"],
-      orgName: "CorpFlats • Edifício Soho",
-      orgTitle: "Portaria e Garagem",
-      bio: "Portaria e Garagem Edifício Soho",
-      matches: (entry) =>
-        entry.normPhones.some(p => phonesMatch(p, "22997873654")) ||
-        /^portaria\b/i.test(entry.contactPersonName)
-    },
-    {
-      key: "felipi_os",
-      cleanName: "Felipi Rangel Leandro",
-      phones: ["+5522999082462", "(22) 99908-2462"],
-      orgName: "Prestador de Serviço",
-      orgTitle: "Manutenção",
-      bio: "Prestador de Serviço",
-      matches: (entry) =>
-        entry.resourceName === "people/c7991532134028326146" ||
-        entry.normPhones.some(p => phonesMatch(p, "22999082462"))
-    },
-    {
-      key: "priscila_equipe",
-      cleanName: "Priscila da Silva Pinto",
-      phones: ["+5522997048709", "(22) 99704-8709"],
-      orgName: "Equipe Governança",
-      orgTitle: "Camareira",
-      bio: "Equipe Governança",
-      matches: (entry) =>
-        entry.resourceName === "people/c1926963521653928002" ||
-        entry.normPhones.some(p => phonesMatch(p, "22997048709"))
-    },
-    {
-      key: "tamires_equipe",
-      cleanName: "Tamires da Silva Rocha",
-      phones: ["+5522997810703", "(22) 99781-0703"],
-      orgName: "Equipe Governança",
-      orgTitle: "Camareira",
-      bio: "Equipe Governança",
-      matches: (entry) =>
-        entry.resourceName === "people/c7860054758378652205" ||
-        entry.normPhones.some(p => phonesMatch(p, "22997810703"))
-    },
-    {
-      key: "jefferson_os",
-      cleanName: "Jefferson Bruno",
-      phones: ["+5522999922473", "(22) 99992-2473"],
-      orgName: "Prestador de Serviço",
-      orgTitle: "Ar-Condicionado / Manutenção",
-      bio: "Prestador de Serviço",
-      matches: (entry) =>
-        entry.normPhones.some(p => phonesMatch(p, "22999922473"))
-    },
-    {
-      key: "recepcao_soho",
-      cleanName: "Recepção Soho",
-      phones: ["+552237040100", "(22) 3704-0100"],
-      orgName: "CorpFlats • Edifício Soho",
-      orgTitle: "Recepção",
-      bio: "Recepção Edifício Soho • CorpFlats",
-      matches: (entry) => {
-        if (entry.normPhones.some(p => phonesMatch(p, "2237040100"))) return true;
-        if (/^(ordem\s+de\s+servi[cç]o|os\s*#\d+|recep[cç][aã]o\s+soho)/i.test(entry.contactPersonName)) {
-          const belongsToKnownGuest = entry.normPhones.some(ep => crmOwnerByNormPhone.has(ep));
-          return !belongsToKnownGuest;
-        }
-        return false;
-      }
-    }
-  ];
-
-  for (const spec of internalSpecs) {
-    const matchedEntries = Array.from(existingByResource.values()).filter(
-      e => e && e.resourceName && !protectedInternalResources.has(e.resourceName) && spec.matches(e)
+    const exclusiveEntries = matchedEntries.filter(e =>
+      e.canonPhones.length === 0 || e.canonPhones.every(ck => specPhoneKeys.has(ck))
     );
-    if (matchedEntries.length > 0) {
-      const primary = matchedEntries[0];
-      protectedInternalResources.add(primary.resourceName);
-      const preservedPhones = primary.rawPhoneObjects
-        .map(pn => String(pn?.value || pn?.canonicalForm || "").trim())
-        .filter(Boolean);
-      const mergedPhones = Array.from(new Set([...spec.phones, ...(spec.key === "recepcao_soho" ? preservedPhones : [])]));
-      if (primary.etag) {
+    const primary = exclusiveEntries.find(e => e.internalId === spec.id) ||
+      exclusiveEntries.find(e => areGuestNamesCompatible(e.contactPersonName, spec.name)) ||
+      exclusiveEntries[0] ||
+      null;
+
+    const payload = buildInternalGooglePersonPayload(spec);
+    const primaryPhone = payload.phoneNumbers?.[0]?.value || spec.phones[0] || "";
+
+    if (primary && primary.etag) {
+      claimedResources.add(primary.resourceName);
+      if (isGoogleEntryAlreadySynced(primary, payload) && !options.forceUpdateAll) {
+        alreadyUpToDate.push({ guest: null, internalSpec: spec, resourceName: primary.resourceName, etag: primary.etag });
+      } else {
         toUpdate.push({
           guest: null,
-          contactData: {
-            fullName: spec.cleanName,
-            displayName: spec.cleanName,
-            e164Phone: mergedPhones[0] || ""
-          },
-          personPayload: buildCleanInternalPayload(spec.cleanName, mergedPhones, spec.orgName, spec.orgTitle, spec.bio),
+          internalSpec: spec,
+          contactData: { fullName: spec.name, displayName: spec.name, e164Phone: primaryPhone },
+          personPayload: payload,
           resourceName: primary.resourceName,
-          etag: primary.etag
+          etag: primary.etag,
+          previousName: primary.rawContactName,
+          isInternal: true
+        });
+        internalFixes.push({
+          resourceName: primary.resourceName,
+          currentName: primary.rawContactName || "(Sem nome)",
+          expectedName: spec.name,
+          phone: primaryPhone,
+          role: spec.role,
+          action: "update",
+          autoDiscovered: false
         });
       }
-      for (let i = 1; i < matchedEntries.length; i++) {
-        const dup = matchedEntries[i];
-        protectedInternalResources.add(dup.resourceName);
-        if (dup.isCorpFlatsManaged || /^(ordem\s+de\s+servi[cç]o|lucas\s+teste)/i.test(dup.contactPersonName)) {
-          extraDuplicateInternalToDelete.push(dup.resourceName);
-        }
+
+      // Remove cópias duplicadas exclusivas deste mesmo telefone interno
+      for (const dup of exclusiveEntries) {
+        if (dup.resourceName === primary.resourceName || claimedResources.has(dup.resourceName)) continue;
+        claimedResources.add(dup.resourceName);
+        toDelete.push({
+          resourceName: dup.resourceName,
+          currentName: dup.rawContactName,
+          phone: dup.displayPhones[0] || primaryPhone,
+          keptName: spec.name,
+          reason: "Duplicata de contato interno protegido"
+        });
       }
+    } else if (spec.syncToGoogle !== false && (!spec.isSystemDefault || spec.createIfMissing === true)) {
+      customInternalToCreate.push({
+        guest: null,
+        internalSpec: spec,
+        contactData: { fullName: spec.name, displayName: spec.name, e164Phone: primaryPhone },
+        personPayload: payload,
+        isInternal: true
+      });
+      internalFixes.push({
+        resourceName: null,
+        currentName: "(Ausente no Google)",
+        expectedName: spec.name,
+        phone: primaryPhone,
+        role: spec.role,
+        action: "create",
+        autoDiscovered: false
+      });
     }
   }
 
-  const isEntryCompatibleWithGuest = (entry, guestObj, cData) => {
-    if (!entry || !entry.resourceName || protectedInternalResources.has(entry.resourceName)) return false;
-    // Se outro hóspede no CRM detém legitimamente este resourceName e tem nome compatível com o contato atual no Google
-    const ownedByCompatibleOtherInDb = allGuests.some(other =>
-      other && Number(other.id) !== Number(guestObj.id) &&
-      other.googleContactResourceName === entry.resourceName &&
-      (!entry.contactPersonName || areGuestNamesCompatible(other.fullName || other.name, entry.contactPersonName))
-    );
-    if (ownedByCompatibleOtherInDb) return false;
+  // ── PASSO 2: Hóspedes do CRM (Fonte Única da Verdade por Telefone — em 2 Passes) ──
+  const bundleToClaimedEntry = new Map();
 
-    // Regra 1: Dono explícito do resourceName quando é João Eduardo (20) ou Francine (10) ou quando o contato possui o telefone/CRM_ID deste hóspede
-    if (guestObj.googleContactResourceName && guestObj.googleContactResourceName === entry.resourceName) {
-      const hasThisPhone = entry.normPhones.some(ep => phonesMatch(ep, cData.e164Phone));
-      if (hasThisPhone || entry.crmId === String(guestObj.id) || Number(guestObj.id) === 20 || Number(guestObj.id) === 10 || areGuestNamesCompatible(cData.fullName, entry.contactPersonName)) {
-        return true;
-      }
-    }
-
-    // Regra 2: Mesmo CRM_ID no contato CorpFlats (mesmo que o nome no Google tenha sido sobrescrito por bug anterior, ex: Roselene ID 143 salva como Raiza)
-    if (entry.crmId && String(entry.crmId) === String(guestObj.id)) {
-      const hasThisPhone = entry.normPhones.some(ep => phonesMatch(ep, cData.e164Phone));
-      const anyPhoneOwnedByNameOwner = entry.contactPersonName && !areGuestNamesCompatible(cData.fullName, entry.contactPersonName) &&
-        entry.normPhones.some(ep => {
-          const owner = crmOwnerByNormPhone.get(ep);
-          return owner && Number(owner.guest.id) !== Number(guestObj.id) && areGuestNamesCompatible(owner.contactData.fullName, entry.contactPersonName);
-        });
-      if (hasThisPhone || !anyPhoneOwnedByNameOwner) {
-        return true;
-      }
-    }
-
-    // Regra 3: Nome compatível com o titular no Google Contatos (mesmo que o CRM_ID tenha sido contaminado antes, ex: João Eduardo ID 20 com CRM_ID 359)
-    if (entry.contactPersonName && areGuestNamesCompatible(cData.fullName, entry.contactPersonName)) {
-      if (!entry.crmId || String(entry.crmId) === String(guestObj.id) || entry.isCorpFlatsManaged) {
-        return true;
-      }
-    }
-
-    // Regra 4: Contato gerenciado pelo CorpFlats cujos telefones pertencem exclusivamente a este hóspede e nenhum hóspede do CRM tem o nome que está lá
-    if (entry.isCorpFlatsManaged && entry.normPhones.length > 0) {
-      const allPhonesBelongToThisGuest = entry.normPhones.every(ep => phonesMatch(ep, cData.e164Phone));
-      const nameBelongsToAnotherCrmGuest = entry.contactPersonName && guestBundles.some(b =>
-        Number(b.guest.id) !== Number(guestObj.id) &&
-        areGuestNamesCompatible(b.contactData.fullName, entry.contactPersonName) &&
-        (!b.guest.googleContactResourceName || b.guest.googleContactResourceName === entry.resourceName)
-      );
-      if (allPhonesBelongToThisGuest && !nameBelongsToAnotherCrmGuest) {
-        return true;
-      }
-    }
-
-    return false;
+  const isEntryExclusiveToBundle = (entry, bundle) => {
+    if (!entry || entry.canonPhones.length === 0) return false;
+    const bundleKeys = new Set([
+      bundle.contactData.canonicalPhoneKey,
+      ...(bundle.contactData.e164Phones || []).map(ep => getCanonicalPhoneKey(ep))
+    ].filter(Boolean));
+    return entry.canonPhones.every(ck => bundleKeys.has(ck));
   };
 
-  for (const bundle of guestBundles) {
-    const { guest: g, contactData, personPayload } = bundle;
-    if (g.googleContactResourceName) {
-      const prevEntry = existingByResource.get(g.googleContactResourceName);
-      if (prevEntry && !isEntryCompatibleWithGuest(prevEntry, g, contactData)) {
-        g.googleContactResourceName = null;
-        g.googleContactEtag = null;
+  const getCandidateEntriesForBundle = (bundle) => {
+    const { guest: g, contactData } = bundle;
+    const set = new Set();
+    const keys = [
+      contactData.canonicalPhoneKey,
+      ...(contactData.e164Phones || []).map(ep => getCanonicalPhoneKey(ep))
+    ].filter(Boolean);
+    for (const k of keys) {
+      for (const e of (existingListByCanonPhone.get(k) || [])) {
+        if (e && !claimedResources.has(e.resourceName)) set.add(e);
       }
     }
-
-    const fullPhoneKey = contactData.phoneDigits.length >= 10 ? contactData.phoneDigits.slice(-11) : contactData.phoneDigits;
-
-    const candidateSet = new Set();
     if (g.googleContactResourceName && existingByResource.has(g.googleContactResourceName)) {
-      candidateSet.add(existingByResource.get(g.googleContactResourceName));
+      const byRn = existingByResource.get(g.googleContactResourceName);
+      if (byRn && !claimedResources.has(byRn.resourceName)) set.add(byRn);
     }
     if (existingByCrmId.has(String(g.id))) {
-      candidateSet.add(existingByCrmId.get(String(g.id)));
+      const byCid = existingByCrmId.get(String(g.id));
+      if (byCid && !claimedResources.has(byCid.resourceName)) set.add(byCid);
     }
-    if (Array.isArray(contactData.phoneSuffixKeys)) {
-      for (const sk of contactData.phoneSuffixKeys) {
-        for (const e of (existingListByPhone.get(sk) || [])) candidateSet.add(e);
+    return Array.from(set);
+  };
+
+  // Pass 2A: Donos diretos já compatíveis por nome (preserva resourceName histórico ex: João Eduardo ID 20 antes de terceiros)
+  for (const bundle of winningGuestBundles) {
+    const { guest: g, contactData } = bundle;
+    const cands = getCandidateEntriesForBundle(bundle);
+    if (cands.length === 0) continue;
+
+    // 1º: já tem o telefone exclusivo deste hóspede E nome compatível
+    let match = cands.find(e =>
+      isEntryExclusiveToBundle(e, bundle) &&
+      e.contactPersonName &&
+      areGuestNamesCompatible(contactData.fullName, e.contactPersonName)
+    );
+    // 2º: resourceName salvo no hóspede tem nome compatível (ex: João Eduardo cujo telefone no Google foi sobrescrito por bug anterior)
+    if (!match && g.googleContactResourceName) {
+      const rnEntry = existingByResource.get(g.googleContactResourceName);
+      if (
+        rnEntry &&
+        !claimedResources.has(rnEntry.resourceName) &&
+        rnEntry.contactPersonName &&
+        areGuestNamesCompatible(contactData.fullName, rnEntry.contactPersonName)
+      ) {
+        match = rnEntry;
       }
     }
-    for (const e of (existingListByPhone.get(fullPhoneKey) || [])) candidateSet.add(e);
-    for (const e of (existingListByPhone.get(contactData.phoneDigits) || [])) candidateSet.add(e);
+    if (match && match.etag) {
+      claimedResources.add(match.resourceName);
+      bundleToClaimedEntry.set(bundle, match);
+    }
+  }
 
-    const candidates = Array.from(candidateSet).filter(Boolean);
-    const matchedExisting = candidates.find(cand =>
-      isEntryCompatibleWithGuest(cand, g, contactData) &&
-      !toUpdate.some(u => u.resourceName === cand.resourceName && !areGuestNamesCompatible(u.contactData.fullName, contactData.fullName))
-    ) || null;
+  // Pass 2B: Fonte Única da Verdade por Telefone para todos os hóspedes restantes (corrige nomes errados / trocados in-place!)
+  for (const bundle of winningGuestBundles) {
+    if (bundleToClaimedEntry.has(bundle)) continue;
+    const { guest: g, contactData } = bundle;
+    const cands = getCandidateEntriesForBundle(bundle);
 
-    if (matchedExisting && matchedExisting.resourceName && matchedExisting.etag) {
-      const existingUpdateItem = toUpdate.find(u => u.resourceName === matchedExisting.resourceName);
-      if (!existingUpdateItem) {
+    // 1º: Qualquer contato não reivindicado no Google que contenha EXCLUSIVAMENTE o telefone deste hóspede
+    // (MESMO sem tag CorpFlats e MESMO salvo com o nome de outro hóspede ou "Ordem de Serviço"!)
+    const exclusiveCands = cands.filter(e => isEntryExclusiveToBundle(e, bundle));
+    let match =
+      exclusiveCands.find(e => e.resourceName === g.googleContactResourceName) ||
+      exclusiveCands.find(e => e.crmId === String(g.id)) ||
+      exclusiveCands.find(e => e.isCorpFlatsManaged) ||
+      exclusiveCands[0] ||
+      null;
+
+    // 2º: Contato contaminado com telefones misturados mas pertencente a este hóspede por CRM_ID (ex: Roselene ID 143 com nome Raiza + telefone Sintia)
+    if (!match) {
+      match = cands.find(e =>
+        e.crmId === String(g.id) &&
+        e.canonPhones.includes(contactData.canonicalPhoneKey)
+      ) || null;
+    }
+
+    // 3º: Contato gerenciado CorpFlats com nome compatível e sem telefone exclusivo de outro hóspede do CRM
+    if (!match) {
+      match = cands.find(e => {
+        if (!e.isCorpFlatsManaged) return false;
+        if (!e.contactPersonName || !areGuestNamesCompatible(contactData.fullName, e.contactPersonName)) return false;
+        const hasAnotherCrmOwnerPhone = e.canonPhones.some(ck => {
+          const owner = crmOwnerByCanonPhone.get(ck);
+          return owner && owner !== bundle;
+        });
+        return !hasAnotherCrmOwnerPhone;
+      }) || null;
+    }
+
+    if (match && match.etag) {
+      claimedResources.add(match.resourceName);
+      bundleToClaimedEntry.set(bundle, match);
+    }
+  }
+
+  // Consolida planos de atualização, criação e remoção de duplicatas exclusivas para cada hóspede vencedor
+  for (const bundle of winningGuestBundles) {
+    const { guest: g, contactData, personPayload } = bundle;
+    const claimed = bundleToClaimedEntry.get(bundle) || null;
+
+    if (claimed) {
+      const sameDisplay = isGoogleEntryAlreadySynced(claimed, personPayload);
+      if (sameDisplay && !options.forceUpdateAll) {
+        alreadyUpToDate.push({ guest: g, contactData, resourceName: claimed.resourceName, etag: claimed.etag });
+      } else {
+        const personNameChanged = !claimed.contactPersonName || !areGuestNamesCompatible(contactData.fullName, claimed.contactPersonName);
+        const exactDisplayChanged = String(claimed.rawContactName || "").trim() !== String(contactData.displayName || "").trim();
         toUpdate.push({
           guest: g,
           contactData,
           personPayload,
-          resourceName: matchedExisting.resourceName,
-          etag: matchedExisting.etag
+          resourceName: claimed.resourceName,
+          etag: claimed.etag,
+          previousName: claimed.rawContactName,
+          isWrongNameFix: personNameChanged || exactDisplayChanged
         });
-      } else if (areGuestNamesCompatible(existingUpdateItem.contactData.fullName, contactData.fullName)) {
-        g.googleContactResourceName = matchedExisting.resourceName;
-        g.googleContactSyncedAt = new Date().toISOString();
+        if (personNameChanged || exactDisplayChanged) {
+          wrongNameFixes.push({
+            resourceName: claimed.resourceName,
+            guestId: g.id,
+            guestCode: contactData.guestCode,
+            currentName: claimed.rawContactName || "(Sem nome)",
+            expectedName: contactData.displayName,
+            phone: contactData.e164Phone,
+            isDifferentPerson: personNameChanged,
+            isCorpFlatsManaged: claimed.isCorpFlatsManaged
+          });
+        }
+      }
+
+      // Qualquer OUTRO contato não reivindicado que tenha EXCLUSIVAMENTE este telefone é duplicata -> excluir!
+      const dupCandidates = existingListByCanonPhone.get(contactData.canonicalPhoneKey) || [];
+      for (const dup of dupCandidates) {
+        if (!dup || dup.resourceName === claimed.resourceName || claimedResources.has(dup.resourceName)) continue;
+        if (isEntryExclusiveToBundle(dup, bundle)) {
+          claimedResources.add(dup.resourceName);
+          toDelete.push({
+            resourceName: dup.resourceName,
+            currentName: dup.rawContactName || "(Sem nome)",
+            phone: contactData.e164Phone,
+            keptName: contactData.displayName,
+            reason: "Contato duplicado com o mesmo telefone"
+          });
+        }
       }
     } else {
-      if (!seenPhonesInBatch.has(fullPhoneKey)) {
-        seenPhonesInBatch.add(fullPhoneKey);
-        if (Array.isArray(contactData.phoneSuffixKeys)) {
-          for (const sk of contactData.phoneSuffixKeys) {
-            seenPhonesInBatch.add(sk);
-          }
-        }
-        toCreate.push({
-          guest: g,
-          contactData,
-          personPayload
-        });
-      } else {
-        skippedCount++;
-      }
+      toCreate.push({
+        guest: g,
+        contactData,
+        personPayload
+      });
     }
   }
 
-  // 1.5. Varredura de Descontaminação de Contatos Órfãos ou Contaminados no Google Contatos
-  const toDeleteResourceNames = [...extraDuplicateInternalToDelete];
-  const toCleanPhonesEntries = [];
-  const claimedResources = new Set([...protectedInternalResources, ...toUpdate.map(u => u.resourceName)]);
-
+  // ── PASSO 3: Descontaminação de Contatos Restantes (Misturados, Duplicatas, "Ordem de Serviço(s)" e Lixo CorpFlats) ──
   for (const entry of existingByResource.values()) {
     if (!entry || !entry.resourceName || claimedResources.has(entry.resourceName)) continue;
-    if (!Array.isArray(entry.rawPhoneObjects) || entry.rawPhoneObjects.length === 0) {
+
+    // 3a. Contatos sem nenhum telefone
+    if (entry.rawPhoneObjects.length === 0) {
       if (entry.isCorpFlatsManaged || isSystemOrServiceOrderGuestName(entry.rawContactName) || isForbiddenTestOrInternalGuestName(entry.contactPersonName)) {
-        toDeleteResourceNames.push(entry.resourceName);
+        claimedResources.add(entry.resourceName);
+        toDelete.push({
+          resourceName: entry.resourceName,
+          currentName: entry.rawContactName || "(Vazio)",
+          phone: "",
+          keptName: "",
+          reason: "Contato vazio/órfão de sistema ou teste"
+        });
       }
       continue;
     }
 
+    // 3b. Verifica telefones infiltrados que pertencem a hóspedes vencedores do CRM ou internos protegidos
     const keptPhoneObjects = [];
-    const foreignOwners = [];
-
+    const removedPhones = [];
     for (const pn of entry.rawPhoneObjects) {
-      const digits = String(pn?.value || pn?.canonicalForm || "").replace(/\D/g, "");
-      const norm = normalizePhone(digits);
-      const owner = norm.length >= 8 ? crmOwnerByNormPhone.get(norm) : null;
-
-      if (!owner) {
-        keptPhoneObjects.push(pn);
-        continue;
-      }
-
-      const isCompatibleWithEntryName = !entry.contactPersonName || areGuestNamesCompatible(entry.contactPersonName, owner.contactData.fullName);
-      const ownerAlreadyUpdatedElsewhere = toUpdate.some(u => u.guest && Number(u.guest.id) === Number(owner.guest.id) && u.resourceName !== entry.resourceName);
-
-      if (!isCompatibleWithEntryName || (entry.isCorpFlatsManaged && ownerAlreadyUpdatedElsewhere)) {
-        if (!foreignOwners.includes(owner)) foreignOwners.push(owner);
+      const rawVal = String(pn?.value || pn?.canonicalForm || "").trim();
+      const ck = getCanonicalPhoneKey(rawVal);
+      const isOwnedByCrmWinner = Boolean(ck && crmOwnerByCanonPhone.has(ck));
+      const isOwnedByInternal = Boolean(ck && protectedPhoneToSpec.has(ck));
+      if (isOwnedByCrmWinner || isOwnedByInternal) {
+        removedPhones.push(rawVal);
       } else {
         keptPhoneObjects.push(pn);
       }
     }
 
-    if (keptPhoneObjects.length < entry.rawPhoneObjects.length) {
+    if (removedPhones.length > 0) {
       if (keptPhoneObjects.length === 0) {
-        // Todos os telefones deste contato pertencem a hóspedes incompatíveis ou já atualizados em outro contato!
-        const primaryOwner = foreignOwners[0] || null;
-        const createIdx = primaryOwner
-          ? toCreate.findIndex(c => c.guest && Number(c.guest.id) === Number(primaryOwner.guest.id))
-          : -1;
-
-        if (createIdx !== -1 && entry.etag) {
-          // Reivindica e renomeia o contato corrompido in-place para o verdadeiro dono do telefone!
-          const [claimedCreate] = toCreate.splice(createIdx, 1);
-          toUpdate.push({
-            guest: claimedCreate.guest,
-            contactData: claimedCreate.contactData,
-            personPayload: claimedCreate.personPayload,
-            resourceName: entry.resourceName,
-            etag: entry.etag
-          });
-          claimedResources.add(entry.resourceName);
-        } else if (entry.isCorpFlatsManaged) {
-          toDeleteResourceNames.push(entry.resourceName);
-        }
+        // Todos os telefones já têm contato canônico no CRM ou nos Internos Protegidos -> remover duplicata
+        claimedResources.add(entry.resourceName);
+        const firstCk = entry.canonPhones[0];
+        const keptOwner = (firstCk && crmOwnerByCanonPhone.get(firstCk)?.contactData?.displayName) ||
+          (firstCk && protectedPhoneToSpec.get(firstCk)?.name) || "";
+        toDelete.push({
+          resourceName: entry.resourceName,
+          currentName: entry.rawContactName || "(Sem nome)",
+          phone: entry.displayPhones[0] || removedPhones[0] || "",
+          keptName: keptOwner,
+          reason: "Duplicata residual de telefone já gerenciado"
+        });
       } else if (entry.etag) {
-        // Remove cirurgicamente apenas os telefones de outras pessoas que haviam sido injetados neste contato
-        toCleanPhonesEntries.push({
+        // Contato pessoal ou misto que tinha telefone de hóspede infiltrado -> limpa cirurgicamente só o telefone do hóspede
+        claimedResources.add(entry.resourceName);
+        toCleanPhones.push({
           resourceName: entry.resourceName,
           etag: entry.etag,
-          phoneNumbers: keptPhoneObjects
+          currentName: entry.rawContactName || "(Sem nome)",
+          phoneNumbers: keptPhoneObjects,
+          removedPhones,
+          keptPhones: keptPhoneObjects.map(p => String(p?.value || p?.canonicalForm || "").trim()).filter(Boolean)
         });
       }
-    } else if (
-      !claimedResources.has(entry.resourceName) &&
-      (
-        entry.isCorpFlatsManaged ||
-        isSystemOrServiceOrderGuestName(entry.rawContactName) ||
-        isForbiddenTestOrInternalGuestName(entry.contactPersonName)
-      )
+      continue;
+    }
+
+    // 3c. Contatos salvos como "Ordem de Serviço" / "Ordem de Serviços" / OS #... ainda não reconhecidos nos internos padrão
+    const isOsOrSystemName = isSystemOrServiceOrderGuestName(entry.rawContactName);
+    if (isOsOrSystemName) {
+      let discovered = null;
+      for (const rawPh of entry.displayPhones) {
+        discovered = discoverSystemIdentityForPhone(targetDb, rawPh);
+        if (discovered) break;
+      }
+
+      if (discovered && entry.etag) {
+        // Identificado automaticamente via Ordens de Serviço, Usuários ou RH!
+        const discoveredSpec = {
+          id: `auto_${normalizeName(discovered.name).replace(/[^a-z0-9]+/g, "_")}`,
+          name: discovered.name,
+          phones: entry.displayPhones,
+          orgName: discovered.orgName,
+          role: discovered.role,
+          notes: `${discovered.name} • Identificado automaticamente (${discovered.source})`
+        };
+        const payload = buildInternalGooglePersonPayload(discoveredSpec);
+        claimedResources.add(entry.resourceName);
+        toUpdate.push({
+          guest: null,
+          internalSpec: discoveredSpec,
+          contactData: { fullName: discovered.name, displayName: discovered.name, e164Phone: payload.phoneNumbers?.[0]?.value || entry.displayPhones[0] || "" },
+          personPayload: payload,
+          resourceName: entry.resourceName,
+          etag: entry.etag,
+          previousName: entry.rawContactName,
+          isInternal: true
+        });
+        internalFixes.push({
+          resourceName: entry.resourceName,
+          currentName: entry.rawContactName,
+          expectedName: discovered.name,
+          phone: entry.displayPhones[0] || "",
+          role: discovered.role,
+          action: "update",
+          autoDiscovered: true,
+          source: discovered.source
+        });
+      } else {
+        // NUNCA apagar no escuro: envia para a aba de Auditoria para o gestor promover a Interno Protegido ou excluir com 1 clique
+        const rawLower = normalizeName(entry.rawContactName);
+        let suggestedName = "Recepção Soho";
+        if (rawLower.includes("garagem") || rawLower.includes("estacionamento") || rawLower.includes("portaria")) {
+          suggestedName = "Garagem / Estacionamento Soho";
+        }
+        unknownServiceOrderContacts.push({
+          resourceName: entry.resourceName,
+          etag: entry.etag,
+          currentName: entry.rawContactName,
+          phones: entry.displayPhones,
+          suggestedName
+        });
+      }
+      continue;
+    }
+
+    // 3d. Lixo/Testes/Excluídos gerenciados pelo CorpFlats
+    const hasForbiddenPhone = entry.displayPhones.some(p => isInternalOrForbiddenGuestPhone(p));
+    const isDeletedCrm = Boolean(entry.crmId && deletedIdsSet.has(entry.crmId));
+    if (
+      entry.isCorpFlatsManaged &&
+      (isForbiddenTestOrInternalGuestName(entry.contactPersonName) || isPlaceholderOrEmptyGuestName(entry.contactPersonName) || hasForbiddenPhone || isDeletedCrm)
     ) {
-      // Contato criado pelo CRM CorpFlats sem vínculo com nenhum hóspede real com reserva válida (ex: testes, 0 estadias, LIDs, duplicatas antigas)
-      toDeleteResourceNames.push(entry.resourceName);
+      claimedResources.add(entry.resourceName);
+      toDelete.push({
+        resourceName: entry.resourceName,
+        currentName: entry.rawContactName || "(Sem nome)",
+        phone: entry.displayPhones[0] || "",
+        keptName: "",
+        reason: isDeletedCrm ? "Hóspede excluído do CRM" : "Contato de teste/inválido gerenciado pelo CorpFlats"
+      });
     }
   }
 
-  const nowIso = new Date().toISOString();
-  const updateMask = "names,phoneNumbers,emailAddresses,organizations,biographies,birthdays,userDefined";
-  const chunkSize = 180;
-
-  // 1.6. Executa limpeza cirúrgica de telefones infiltrados e remoção de duplicatas corrompidas
-  for (const cleanItem of toCleanPhonesEntries) {
-    try {
-      const cleanRes = await fetch(
-        `https://people.googleapis.com/v1/${cleanItem.resourceName}:updateContact?updatePersonFields=phoneNumbers`,
-        {
-          method: "PATCH",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-            etag: cleanItem.etag,
-            phoneNumbers: cleanItem.phoneNumbers
-          })
-        }
-      );
-      if (cleanRes.ok) updatedCount++;
-    } catch (_) {}
+  // Anexa contatos internos customizados ausentes ao final de toCreate (priorizando hóspedes do CRM primeiro)
+  if (customInternalToCreate.length > 0) {
+    toCreate.push(...customInternalToCreate);
   }
 
-  if (toDeleteResourceNames.length > 0) {
-    for (let i = 0; i < toDeleteResourceNames.length; i += 400) {
-      const delChunk = toDeleteResourceNames.slice(i, i + 400);
+  return {
+    ok: true,
+    tokenExpired: false,
+    error: null,
+    totalGoogleContacts: existingByResource.size,
+    totalGuestsInCrm: allGuests.length,
+    totalEligibleGuests: eligibleGuestBundles.length,
+    totalWinningGuests: winningGuestBundles.length,
+    alreadyUpToDate,
+    toUpdate,
+    toCreate,
+    toDelete,
+    toCleanPhones,
+    wrongNameFixes,
+    internalFixes,
+    unknownServiceOrderContacts,
+    sharedPhoneConflicts,
+    skippedGuests
+  };
+}
+
+function buildAuditResponseFromPlan(plan) {
+  if (!plan?.ok) {
+    return {
+      success: false,
+      tokenExpired: Boolean(plan?.tokenExpired),
+      error: plan?.error || "Não foi possível auditar o Google Contatos."
+    };
+  }
+  const missingGuestsList = plan.toCreate
+    .filter(item => !item.isInternal && item.guest)
+    .map(item => ({
+      guestId: item.guest.id,
+      guestCode: item.contactData.guestCode,
+      name: item.contactData.fullName,
+      displayName: item.contactData.displayName,
+      phone: item.contactData.e164Phone
+    }));
+
+  const summary = {
+    auditedAt: new Date().toISOString(),
+    totalGoogleContacts: plan.totalGoogleContacts,
+    totalGuestsInCrm: plan.totalGuestsInCrm,
+    totalEligibleGuests: plan.totalEligibleGuests,
+    alreadyUpToDateCount: plan.alreadyUpToDate.length,
+    wrongNameCount: plan.wrongNameFixes.length,
+    differentPersonNameCount: plan.wrongNameFixes.filter(w => w.isDifferentPerson).length,
+    internalFixesCount: plan.internalFixes.length,
+    missingInGoogleCount: missingGuestsList.length,
+    duplicatesToDeleteCount: plan.toDelete.length,
+    phonesToUnmixCount: plan.toCleanPhones.length,
+    unknownServiceOrderCount: plan.unknownServiceOrderContacts.length,
+    sharedPhoneConflictsCount: plan.sharedPhoneConflicts.length,
+    skippedGuestsCount: plan.skippedGuests.length,
+    totalPendingChanges: plan.toUpdate.length + plan.toCreate.length + plan.toDelete.length + plan.toCleanPhones.length
+  };
+
+  return {
+    success: true,
+    summary,
+    wrongNameFixes: plan.wrongNameFixes.slice(0, 150),
+    internalFixes: plan.internalFixes,
+    missingGuests: missingGuestsList.slice(0, 150),
+    duplicatesToDelete: plan.toDelete.slice(0, 150),
+    phonesToUnmix: plan.toCleanPhones.slice(0, 100),
+    unknownServiceOrderContacts: plan.unknownServiceOrderContacts,
+    sharedPhoneConflicts: plan.sharedPhoneConflicts,
+    skippedGuests: plan.skippedGuests.slice(0, 100)
+  };
+}
+
+export async function auditGoogleContactsSync(database) {
+  const targetDb = database || db;
+  const cfg = ensureGoogleContactsConfig(targetDb);
+  const plan = await buildGoogleContactsSyncPlan(targetDb, { dryRun: true });
+  const auditOut = buildAuditResponseFromPlan(plan);
+  if (auditOut.success) {
+    cfg.lastAuditSummary = auditOut.summary;
+    saveDatabase();
+  }
+  return auditOut;
+}
+
+let inFlightFullGoogleSyncPromise = null;
+
+export async function executeFullGoogleContactsSyncAndRepair(database, options = {}) {
+  const targetDb = database || db;
+  if (inFlightFullGoogleSyncPromise && targetDb === db && !options.bypassLock) {
+    return inFlightFullGoogleSyncPromise;
+  }
+
+  const runTask = async () => {
+    const cfg = ensureGoogleContactsConfig(targetDb);
+    const plan = await buildGoogleContactsSyncPlan(targetDb, { dryRun: false, forceUpdateAll: Boolean(options.forceUpdateAll) });
+
+    if (!plan.ok) {
+      return {
+        success: false,
+        tokenExpired: Boolean(plan.tokenExpired),
+        totalProcessed: plan.totalGuests || (targetDb.guests || []).length,
+        syncedCount: 0,
+        createdCount: 0,
+        updatedCount: 0,
+        alreadyUpToDateCount: 0,
+        deletedCount: 0,
+        cleanedSharedCount: 0,
+        skippedCount: plan.totalGuests || 0,
+        errorCount: 1,
+        firstError: plan.error || "Conta Google Contatos ainda não conectada via OAuth2 ou sessão expirada."
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const updateMask = "names,phoneNumbers,emailAddresses,organizations,biographies,birthdays,userDefined";
+    const chunkSize = 100;
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let deletedCount = 0;
+    let cleanedSharedCount = 0;
+    let errorCount = 0;
+    let firstError = "";
+
+    // Atualiza ponteiros de contatos já sincronizados e idênticos no banco local
+    for (const item of plan.alreadyUpToDate) {
+      if (item.guest) {
+        item.guest.googleContactResourceName = item.resourceName;
+        item.guest.googleContactEtag = item.etag;
+        item.guest.googleContactSyncedAt = item.guest.googleContactSyncedAt || nowIso;
+      }
+    }
+
+    // 1. Limpeza cirúrgica de telefones infiltrados em contatos mistos
+    for (const cleanItem of plan.toCleanPhones) {
       try {
-        await fetch("https://people.googleapis.com/v1/people:batchDeleteContacts", {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            "Content-Type": "application/json"
+        const { res: cleanRes } = await googleContactsFetch(
+          targetDb,
+          `https://people.googleapis.com/v1/${cleanItem.resourceName}:updateContact?updatePersonFields=phoneNumbers`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ etag: cleanItem.etag, phoneNumbers: cleanItem.phoneNumbers })
           },
-          body: JSON.stringify({ resourceNames: delChunk })
-        });
+          { skipSave: true }
+        );
+        if (cleanRes && cleanRes.ok) {
+          cleanedSharedCount++;
+          updatedCount++;
+        }
       } catch (_) {}
     }
-  }
 
-  // 2. Executa atualização em lote via people:batchUpdateContacts (até 180 contatos por requisição)
-  for (let i = 0; i < toUpdate.length; i += chunkSize) {
-    const chunk = toUpdate.slice(i, i + chunkSize);
-    try {
-      const contactsMap = {};
-      for (const item of chunk) {
-        contactsMap[item.resourceName] = {
-          ...item.personPayload,
-          resourceName: item.resourceName,
-          etag: item.etag
-        };
-      }
-      const batchUpdRes = await fetch("https://people.googleapis.com/v1/people:batchUpdateContacts", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          contacts: contactsMap,
-          updateMask,
-          readMask: "names,phoneNumbers,metadata"
-        })
-      });
-
-      if (batchUpdRes.ok) {
-        const updData = await batchUpdRes.json();
-        const results = updData.updateResult || {};
-        for (const item of chunk) {
-          const itemResult = results[item.resourceName];
-          const resPerson = itemResult?.person;
-          if (itemResult?.httpStatusCode && itemResult.httpStatusCode >= 400 && !resPerson) {
-            if (item.guest) {
-              // Fallback individual caso o etag estivesse defasado ou o contato tenha sido removido
-              const fallbackRes = await syncSingleGuestToGoogleContacts(targetDb, item.guest, { skipSave: true });
-              if (fallbackRes?.success) updatedCount++;
-              else errorCount++;
+    // 2. Exclusão em lote de duplicatas confirmadas e lixo vazio (com fallback individual se o lote falhar)
+    const delResourceNames = plan.toDelete.map(d => d.resourceName).filter(Boolean);
+    if (delResourceNames.length > 0) {
+      for (let i = 0; i < delResourceNames.length; i += 200) {
+        const delChunk = delResourceNames.slice(i, i + 200);
+        try {
+          const { res: delRes } = await googleContactsFetch(
+            targetDb,
+            "https://people.googleapis.com/v1/people:batchDeleteContacts",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ resourceNames: delChunk })
+            },
+            { skipSave: true }
+          );
+          if (delRes && delRes.ok) {
+            deletedCount += delChunk.length;
+          } else {
+            for (const rn of delChunk) {
+              const { res: singleDel } = await googleContactsFetch(
+                targetDb,
+                `https://people.googleapis.com/v1/${rn}:deleteContact`,
+                { method: "DELETE" },
+                { skipSave: true }
+              ).catch(() => ({ res: null }));
+              if (singleDel && (singleDel.ok || singleDel.status === 404)) deletedCount++;
             }
-            continue;
           }
-          if (item.guest) {
-            item.guest.googleContactResourceName = resPerson?.resourceName || item.resourceName;
-            item.guest.googleContactEtag = resPerson?.etag || item.etag;
-            item.guest.googleContactSyncedAt = nowIso;
+        } catch (_) {}
+      }
+    }
+
+    // Helper de fallback individual para UPDATE caso 1 contato ruim quebre o lote
+    const fallbackUpdateSingleItem = async (item) => {
+      try {
+        if (item.guest) {
+          const res = await syncSingleGuestToGoogleContacts(targetDb, item.guest, { skipSave: true });
+          if (res?.success) {
+            if (res.action === "created") createdCount++;
+            else updatedCount++;
+            return true;
           }
+          errorCount++;
+          if (!firstError && res?.error) firstError = res.error;
+          return false;
+        }
+        // Contato interno protegido
+        const { res: singleUpd } = await googleContactsFetch(
+          targetDb,
+          `https://people.googleapis.com/v1/${item.resourceName}:updateContact?updatePersonFields=${updateMask}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...item.personPayload, etag: item.etag })
+          },
+          { skipSave: true }
+        );
+        if (singleUpd && singleUpd.ok) {
           updatedCount++;
+          return true;
+        }
+        errorCount++;
+        if (!firstError && singleUpd) {
+          const t = await singleUpd.text().catch(() => "");
+          firstError = `Update Interno (${singleUpd.status}): ${t.slice(0, 160)}`;
+        }
+        return false;
+      } catch (e) {
+        errorCount++;
+        if (!firstError) firstError = e?.message || String(e);
+        return false;
+      }
+    };
+
+    // 3. Atualização em lote via people:batchUpdateContacts (chunks de 100 + fallback individual automático)
+    for (let i = 0; i < plan.toUpdate.length; i += chunkSize) {
+      const chunk = plan.toUpdate.slice(i, i + chunkSize);
+      try {
+        const contactsMap = {};
+        for (const item of chunk) {
+          contactsMap[item.resourceName] = {
+            ...item.personPayload,
+            resourceName: item.resourceName,
+            etag: item.etag
+          };
+        }
+        const { res: batchUpdRes, tokenExpired: batchUpdExp, error: batchAuthErr } = await googleContactsFetch(
+          targetDb,
+          "https://people.googleapis.com/v1/people:batchUpdateContacts",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contacts: contactsMap,
+              updateMask,
+              readMask: "names,phoneNumbers,metadata"
+            })
+          },
+          { skipSave: true }
+        );
+        if (batchUpdExp) {
+          errorCount += chunk.length;
+          if (!firstError) firstError = batchAuthErr || "Sessão Google expirada durante atualização.";
+          break;
+        }
+        if (batchUpdRes && batchUpdRes.ok) {
+          const updData = await batchUpdRes.json();
+          const results = updData.updateResult || {};
+          for (const item of chunk) {
+            const itemResult = results[item.resourceName];
+            const resPerson = itemResult?.person;
+            if (itemResult?.httpStatusCode && itemResult.httpStatusCode >= 400 && !resPerson) {
+              await fallbackUpdateSingleItem(item);
+              continue;
+            }
+            if (item.guest) {
+              item.guest.googleContactResourceName = resPerson?.resourceName || item.resourceName;
+              item.guest.googleContactEtag = resPerson?.etag || item.etag;
+              item.guest.googleContactSyncedAt = nowIso;
+              item.guest.googleContactDisplayName = item.contactData.displayName;
+            }
+            updatedCount++;
+            cfg.syncLogs.unshift({
+              timestamp: nowIso,
+              guestId: item.guest ? item.guest.id : "INTERNAL",
+              guestName: item.contactData.fullName,
+              displayName: item.contactData.displayName,
+              phone: item.contactData.e164Phone,
+              action: "updated",
+              status: "success"
+            });
+          }
+        } else {
+          // Fallback individual item-a-item para impedir que 1 contato inválido bloqueie o lote inteiro!
+          for (const item of chunk) {
+            await fallbackUpdateSingleItem(item);
+          }
+        }
+      } catch (err) {
+        for (const item of chunk) {
+          await fallbackUpdateSingleItem(item);
+        }
+      }
+    }
+
+    // Helper de fallback individual para CREATE
+    const fallbackCreateSingleItem = async (item) => {
+      try {
+        const { res: singleCre } = await googleContactsFetch(
+          targetDb,
+          `https://people.googleapis.com/v1/people:createContact?personFields=${updateMask}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(item.personPayload)
+          },
+          { skipSave: true }
+        );
+        if (singleCre && singleCre.ok) {
+          const createdPerson = await singleCre.json();
+          if (item.guest) {
+            item.guest.googleContactResourceName = createdPerson?.resourceName || item.guest.googleContactResourceName || null;
+            item.guest.googleContactEtag = createdPerson?.etag || "";
+            item.guest.googleContactSyncedAt = nowIso;
+            item.guest.googleContactDisplayName = item.contactData.displayName;
+          }
+          createdCount++;
           cfg.syncLogs.unshift({
             timestamp: nowIso,
             guestId: item.guest ? item.guest.id : "INTERNAL",
             guestName: item.contactData.fullName,
             displayName: item.contactData.displayName,
             phone: item.contactData.e164Phone,
-            action: "updated",
-            status: "success"
-          });
-        }
-      } else {
-        const errText = await batchUpdRes.text();
-        errorCount += chunk.length;
-        if (!firstError) firstError = `BatchUpdate (${batchUpdRes.status}): ${errText.slice(0, 200)}`;
-      }
-    } catch (err) {
-      errorCount += chunk.length;
-      if (!firstError) firstError = err?.message || String(err);
-    }
-  }
-
-  // 3. Executa criação em lote via people:batchCreateContacts (até 180 contatos por requisição)
-  for (let i = 0; i < toCreate.length; i += chunkSize) {
-    const chunk = toCreate.slice(i, i + chunkSize);
-    try {
-      const batchRes = await fetch("https://people.googleapis.com/v1/people:batchCreateContacts", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          contacts: chunk.map(item => ({ contactPerson: item.personPayload })),
-          readMask: "names,phoneNumbers,metadata"
-        })
-      });
-
-      if (batchRes.ok) {
-        const batchData = await batchRes.json();
-        const createdPeople = batchData.createdPeople || [];
-        chunk.forEach((item, idx) => {
-          const createdPerson = createdPeople[idx]?.person;
-          item.guest.googleContactResourceName = createdPerson?.resourceName || item.guest.googleContactResourceName || null;
-          item.guest.googleContactEtag = createdPerson?.etag || "";
-          item.guest.googleContactSyncedAt = nowIso;
-          createdCount++;
-          cfg.syncLogs.unshift({
-            timestamp: nowIso,
-            guestId: item.guest.id,
-            guestName: item.contactData.fullName,
-            displayName: item.contactData.displayName,
-            phone: item.contactData.e164Phone,
             action: "created",
             status: "success"
           });
-        });
-      } else {
-        const errText = await batchRes.text();
-        errorCount += chunk.length;
-        if (!firstError) firstError = `BatchCreate (${batchRes.status}): ${errText.slice(0, 200)}`;
+          return true;
+        }
+        errorCount++;
+        if (!firstError && singleCre) {
+          const t = await singleCre.text().catch(() => "");
+          firstError = `Create (${singleCre.status}): ${t.slice(0, 160)}`;
+        }
+        return false;
+      } catch (e) {
+        errorCount++;
+        if (!firstError) firstError = e?.message || String(e);
+        return false;
       }
-    } catch (err) {
-      errorCount += chunk.length;
-      if (!firstError) firstError = err?.message || String(err);
+    };
+
+    // 4. Criação em lote via people:batchCreateContacts (chunks de 100 + fallback individual automático)
+    for (let i = 0; i < plan.toCreate.length; i += chunkSize) {
+      const chunk = plan.toCreate.slice(i, i + chunkSize);
+      try {
+        const { res: batchRes, tokenExpired: batchCreExp, error: batchAuthErr } = await googleContactsFetch(
+          targetDb,
+          "https://people.googleapis.com/v1/people:batchCreateContacts",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              contacts: chunk.map(item => ({ contactPerson: item.personPayload })),
+              readMask: "names,phoneNumbers,metadata"
+            })
+          },
+          { skipSave: true }
+        );
+        if (batchCreExp) {
+          errorCount += chunk.length;
+          if (!firstError) firstError = batchAuthErr || "Sessão Google expirada durante criação.";
+          break;
+        }
+        if (batchRes && batchRes.ok) {
+          const batchData = await batchRes.json();
+          const createdPeople = batchData.createdPeople || [];
+          chunk.forEach((item, idx) => {
+            const createdPerson = createdPeople[idx]?.person;
+            if (item.guest) {
+              item.guest.googleContactResourceName = createdPerson?.resourceName || item.guest.googleContactResourceName || null;
+              item.guest.googleContactEtag = createdPerson?.etag || "";
+              item.guest.googleContactSyncedAt = nowIso;
+              item.guest.googleContactDisplayName = item.contactData.displayName;
+            }
+            createdCount++;
+            cfg.syncLogs.unshift({
+              timestamp: nowIso,
+              guestId: item.guest ? item.guest.id : "INTERNAL",
+              guestName: item.contactData.fullName,
+              displayName: item.contactData.displayName,
+              phone: item.contactData.e164Phone,
+              action: "created",
+              status: "success"
+            });
+          });
+        } else {
+          for (const item of chunk) {
+            await fallbackCreateSingleItem(item);
+          }
+        }
+      } catch (_) {
+        for (const item of chunk) {
+          await fallbackCreateSingleItem(item);
+        }
+      }
     }
-  }
 
-  if (cfg.syncLogs.length > 40) cfg.syncLogs.length = 40;
-  cfg.lastSyncAt = nowIso;
-  cfg.totalSyncedCount = (Number(cfg.totalSyncedCount) || 0) + createdCount;
-  if (errorCount === 0 && (createdCount + updatedCount + toDeleteResourceNames.length) > 0) {
-    cfg._googleContactsFullHealV6 = true;
-  }
-  saveDatabase();
+    if (cfg.syncLogs.length > 50) cfg.syncLogs.length = 50;
+    cfg.lastSyncAt = nowIso;
+    cfg.totalSyncedCount = (Number(cfg.totalSyncedCount) || 0) + createdCount;
+    cfg.lastAuditSummary = {
+      auditedAt: nowIso,
+      totalGoogleContacts: plan.totalGoogleContacts,
+      totalGuestsInCrm: plan.totalGuestsInCrm,
+      totalEligibleGuests: plan.totalEligibleGuests,
+      alreadyUpToDateCount: plan.alreadyUpToDate.length + updatedCount + createdCount,
+      wrongNameCount: 0,
+      internalFixesCount: 0,
+      missingInGoogleCount: 0,
+      duplicatesToDeleteCount: 0,
+      phonesToUnmixCount: 0,
+      unknownServiceOrderCount: plan.unknownServiceOrderContacts.length,
+      sharedPhoneConflictsCount: plan.sharedPhoneConflicts.length,
+      skippedGuestsCount: plan.skippedGuests.length,
+      totalPendingChanges: 0
+    };
+    if (errorCount === 0) {
+      cfg._googleContactsFullHealV6 = true;
+      cfg._googleContactsFullHealV7 = true;
+    }
+    saveDatabase();
 
-  return {
-    success: errorCount === 0 || (createdCount + updatedCount + toDeleteResourceNames.length) > 0,
-    totalProcessed: allGuests.length,
-    syncedCount: createdCount + updatedCount,
-    createdCount,
-    updatedCount,
-    deletedCount: toDeleteResourceNames.length,
-    cleanedSharedCount: toCleanPhonesEntries.length,
-    skippedCount,
-    errorCount,
-    firstError: firstError || null,
-    lastSyncAt: cfg.lastSyncAt
+    return {
+      success: errorCount === 0 || (createdCount + updatedCount + deletedCount + plan.alreadyUpToDate.length) > 0,
+      totalProcessed: plan.totalGuestsInCrm,
+      totalEligibleGuests: plan.totalEligibleGuests,
+      syncedCount: createdCount + updatedCount,
+      createdCount,
+      updatedCount,
+      alreadyUpToDateCount: plan.alreadyUpToDate.length,
+      wrongNameFixedCount: plan.wrongNameFixes.length,
+      internalRestoredCount: plan.internalFixes.length,
+      deletedCount,
+      cleanedSharedCount,
+      skippedCount: plan.skippedGuests.length,
+      unknownServiceOrderContacts: plan.unknownServiceOrderContacts,
+      sharedPhoneConflicts: plan.sharedPhoneConflicts,
+      errorCount,
+      firstError: firstError || null,
+      lastSyncAt: cfg.lastSyncAt
+    };
   };
+
+  if (targetDb === db && !options.bypassLock) {
+    inFlightFullGoogleSyncPromise = runTask().finally(() => {
+      inFlightFullGoogleSyncPromise = null;
+    });
+    return inFlightFullGoogleSyncPromise;
+  }
+  return runTask();
 }
 
 let isHealingGoogleContactsInFlight = false;
@@ -62488,18 +64930,47 @@ async function healContaminatedGoogleContactsPostBoot(database) {
     if (!targetDb || !Array.isArray(targetDb.guests)) return;
     const cfg = ensureGoogleContactsConfig(targetDb);
     if (!cfg.enabled || (!cfg.accessToken && !cfg.refreshToken)) return;
-    if (cfg._googleContactsFullHealV6) return;
+    if (cfg._googleContactsFullHealV7) return;
 
     isHealingGoogleContactsInFlight = true;
     const result = await executeFullGoogleContactsSyncAndRepair(targetDb);
     if (result?.success) {
-      console.log(`[GoogleContacts PostBoot Heal V6] Reparo completo concluído: ${result.updatedCount} atualizados, ${result.createdCount} criados, ${result.deletedCount || 0} duplicados/inválidos removidos.`);
+      console.log(`[GoogleContacts PostBoot Heal V7] Reparo concluído: ${result.updatedCount} atualizados (${result.wrongNameFixedCount || 0} nomes corrigidos), ${result.createdCount} criados, ${result.deletedCount || 0} duplicados removidos, ${result.unknownServiceOrderContacts?.length || 0} OS pendentes de revisão.`);
     }
   } catch (err) {
     console.warn("[GoogleContacts PostBoot Heal] Aviso:", err?.message || err);
   } finally {
     isHealingGoogleContactsInFlight = false;
   }
+}
+
+async function refreshDriftedGoogleContactDisplayNames(database) {
+  try {
+    const targetDb = database || db;
+    if (!targetDb || !Array.isArray(targetDb.guests)) return;
+    const cfg = ensureGoogleContactsConfig(targetDb);
+    if (!cfg.enabled || (!cfg.accessToken && !cfg.refreshToken)) return;
+    const token = await getValidGoogleContactsAccessToken(targetDb);
+    if (!token) return;
+
+    let refreshed = 0;
+    for (const g of targetDb.guests) {
+      if (refreshed >= 25) break;
+      if (!g || !g.googleContactResourceName || isFakeGoogleContactResourceName(g.googleContactResourceName)) continue;
+      if (Number(g.id) === 33 || isForbiddenTestOrInternalGuestName(g.fullName || g.name) || isPhoneProtectedInternal(targetDb, g.phone || g.phoneNumber)) continue;
+      const expected = buildGuestCallerIdContactData(targetDb, g);
+      if (!expected.e164Phone) continue;
+      if (g.googleContactDisplayName && g.googleContactDisplayName !== expected.displayName) {
+        const res = await syncSingleGuestToGoogleContacts(targetDb, g, { skipSave: true });
+        if (res?.success) refreshed++;
+        if (res?.tokenExpired) break;
+      }
+    }
+    if (refreshed > 0) {
+      saveDatabase();
+      console.log(`[GoogleContacts UH Refresh] ${refreshed} contato(s) atualizados após mudança de status/check-out.`);
+    }
+  } catch (_) {}
 }
 
 // Status e Pré-visualização da Integração Google Contatos
@@ -62517,36 +64988,46 @@ app.get("/api/pms/guests/google-contacts/status", (req, res) => {
       g.googleContactEtag = null;
     }
   }
-  const guestsWithPhone = allGuests.filter(g => Number(g.id) !== 33 && String(g.phone || g.phoneNumber || "").replace(/\D/g, "").length >= 8);
-  const syncedGuests = guestsWithPhone.filter(g => Boolean(g.googleContactSyncedAt || g.googleContactResourceName));
+  const { eligible: eligibleBundles, skipped: skippedGuests } = collectEligibleGuestBundles(db);
+  const { winners: winningBundles, sharedPhoneConflicts } = resolveSharedPhoneWinners(eligibleBundles);
+  const syncedGuests = winningBundles.filter(b => Boolean(b.guest.googleContactSyncedAt || b.guest.googleContactResourceName));
+  const previewContacts = winningBundles.slice(0, 6).map(b => b.contactData);
+  const protectedInternalContacts = getProtectedInternalContacts(db);
 
-  const previewContacts = guestsWithPhone.slice(0, 6).map(g => buildGuestCallerIdContactData(db, g));
   const defaultClientId = process.env.GOOGLE_CLIENT_ID || db.siteConfig?.authConfig?.googleClientId || "";
-  const isTokenExpired = Boolean(!cfg.refreshToken && cfg.tokenExpiresAt && Date.now() > cfg.tokenExpiresAt);
-  const isConnected = Boolean((cfg.accessToken && !isTokenExpired) || cfg.refreshToken);
-
-  if (isConnected && !cfg._googleContactsFullHealV6) {
-    setImmediate(() => {
-      healContaminatedGoogleContactsPostBoot(db).catch(() => {});
-    });
-  }
+  const hasRefreshToken = Boolean(cfg.refreshToken && cfg.clientId && cfg.clientSecret);
+  const isTokenExpired = Boolean(
+    (!hasRefreshToken && cfg.tokenExpiresAt && Date.now() > Number(cfg.tokenExpiresAt)) ||
+    (cfg.tokenExpiresAt === 1) ||
+    Boolean(cfg.lastAuthError)
+  );
+  const isConnected = Boolean((cfg.accessToken && !isTokenExpired) || (hasRefreshToken && !cfg.lastAuthError));
 
   res.json({
     enabled: Boolean(cfg.enabled),
     connected: isConnected,
     tokenExpired: isTokenExpired,
+    needsReconnect: Boolean((cfg.accessToken || cfg.refreshToken || cfg.connectedEmail) && isTokenExpired),
+    hasRefreshToken,
+    lastAuthError: cfg.lastAuthError || null,
     connectedEmail: cfg.connectedEmail || "",
     connectedName: cfg.connectedName || "",
     connectedPicture: cfg.connectedPicture || "",
     clientId: cfg.clientId || defaultClientId,
     hasClientSecret: Boolean(cfg.clientSecret),
     lastSyncAt: cfg.lastSyncAt || null,
+    lastAuditSummary: cfg.lastAuditSummary || null,
     totalGuests: allGuests.length,
-    guestsWithPhoneCount: guestsWithPhone.length,
+    guestsWithPhoneCount: winningBundles.length,
+    guestsEligibleCount: eligibleBundles.length,
     syncedGuestsCount: syncedGuests.length,
-    pendingSyncCount: Math.max(0, guestsWithPhone.length - syncedGuests.length),
+    pendingSyncCount: Math.max(0, winningBundles.length - syncedGuests.length),
+    sharedPhoneConflictsCount: sharedPhoneConflicts.length,
+    sharedPhoneConflicts,
+    skippedGuestsCount: skippedGuests.length,
+    protectedInternalContacts,
     previewContacts,
-    syncLogs: (cfg.syncLogs || []).slice(0, 20)
+    syncLogs: (cfg.syncLogs || []).slice(0, 30)
   });
 });
 
@@ -62568,8 +65049,10 @@ app.post("/api/pms/guests/google-contacts/config", async (req, res) => {
     const cleanToken = accessToken.trim();
     cfg.accessToken = cleanToken;
     cfg.tokenExpiresAt = Date.now() + (Number(expiresIn || 3599) * 1000);
+    cfg.lastAuthError = null;
     cfg._googleContactsFullHealV5 = false;
     cfg._googleContactsFullHealV6 = false;
+    cfg._googleContactsFullHealV7 = false;
 
     try {
       const uRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
@@ -62596,10 +65079,6 @@ app.post("/api/pms/guests/google-contacts/config", async (req, res) => {
     if (!cfg.connectedEmail) {
       cfg.connectedEmail = "Conta Google Conectada (People API)";
     }
-
-    setImmediate(() => {
-      healContaminatedGoogleContactsPostBoot(db).catch(() => {});
-    });
   }
 
   saveDatabase();
@@ -62675,9 +65154,11 @@ app.get("/api/pms/guests/google-contacts/oauth-callback", async (req, res) => {
         if (tokenData.access_token) cfg.accessToken = tokenData.access_token;
         if (tokenData.refresh_token) cfg.refreshToken = tokenData.refresh_token;
         cfg.tokenExpiresAt = Date.now() + (Number(tokenData.expires_in || 3599) * 1000);
+        cfg.lastAuthError = null;
         cfg.enabled = true;
         cfg._googleContactsFullHealV5 = false;
         cfg._googleContactsFullHealV6 = false;
+        cfg._googleContactsFullHealV7 = false;
 
         try {
           const uRes = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
@@ -62691,9 +65172,6 @@ app.get("/api/pms/guests/google-contacts/oauth-callback", async (req, res) => {
           }
         } catch (_) {}
         saveDatabase();
-        setImmediate(() => {
-          healContaminatedGoogleContactsPostBoot(db).catch(() => {});
-        });
       }
     } catch (err) {
       console.error("[GoogleContacts OAuth Callback] Erro:", err);
@@ -62738,11 +65216,177 @@ app.post("/api/pms/guests/google-contacts/disconnect", (req, res) => {
   cfg.accessToken = "";
   cfg.refreshToken = "";
   cfg.tokenExpiresAt = 0;
+  cfg.lastAuthError = null;
   cfg.connectedEmail = "";
   cfg.connectedName = "";
   cfg.connectedPicture = "";
   saveDatabase();
   res.json({ success: true });
+});
+
+// Auditoria Segura (Dry-Run) de Divergências entre CRM e Google Contatos — NÃO altera nada no Google!
+app.post("/api/pms/guests/google-contacts/audit", async (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao" && userAuth.role !== "reception")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  const result = await auditGoogleContactsSync(db);
+  res.json(result);
+});
+
+// Consultar Contatos Internos Protegidos (Recepção, Garagem/Estacionamento, Equipe, Prestadores)
+app.get("/api/pms/guests/google-contacts/protected-internals", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao" && userAuth.role !== "reception")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  res.json({
+    success: true,
+    items: getProtectedInternalContacts(db),
+    defaults: DEFAULT_PROTECTED_INTERNAL_CONTACTS
+  });
+});
+
+// Atualizar lista configurável de Contatos Internos Protegidos
+app.put("/api/pms/guests/google-contacts/protected-internals", async (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao" && userAuth.role !== "reception")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  const cfg = ensureGoogleContactsConfig(db);
+  const { items, resetDefaults, applyNow } = req.body || {};
+
+  if (resetDefaults) {
+    cfg.protectedInternalContacts = DEFAULT_PROTECTED_INTERNAL_CONTACTS.map(item => ({
+      ...item,
+      phones: [...item.phones],
+      legacyResourceNames: [...(item.legacyResourceNames || [])]
+    }));
+  } else if (Array.isArray(items)) {
+    const cleaned = [];
+    for (let i = 0; i < items.length; i++) {
+      const sanitized = sanitizeProtectedInternalContactItem(items[i], i);
+      if (sanitized) cleaned.push(sanitized);
+    }
+    cfg.protectedInternalContacts = cleaned;
+  } else {
+    return res.status(400).json({ error: "Lista de contatos internos inválida." });
+  }
+
+  saveDatabase();
+  let syncResult = null;
+  if (applyNow && (cfg.accessToken || cfg.refreshToken)) {
+    syncResult = await executeFullGoogleContactsSyncAndRepair(db).catch(err => ({ success: false, error: err?.message }));
+  }
+
+  res.json({
+    success: true,
+    items: getProtectedInternalContacts(db),
+    syncResult
+  });
+});
+
+// Resolver em 1 clique um contato "Ordem de Serviço(s)" não reconhecido na Auditoria (promover a Interno Protegido ou excluir)
+app.post("/api/pms/guests/google-contacts/resolve-unknown-os", async (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao" && userAuth.role !== "reception")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  const { action, resourceName, etag, name, phones, orgName, role } = req.body || {};
+  if (!resourceName || !String(resourceName).startsWith("people/")) {
+    return res.status(400).json({ error: "resourceName do Google Contatos inválido." });
+  }
+
+  if (action === "delete") {
+    const { res: delRes, tokenExpired, error: authErr } = await googleContactsFetch(
+      db,
+      `https://people.googleapis.com/v1/${resourceName}:deleteContact`,
+      { method: "DELETE" }
+    );
+    if (tokenExpired) return res.status(401).json({ success: false, tokenExpired: true, error: authErr });
+    if (!delRes || (!delRes.ok && delRes.status !== 404)) {
+      const errTxt = delRes ? await delRes.text().catch(() => "") : "Falha na API Google";
+      return res.status(502).json({ success: false, error: errTxt.slice(0, 180) });
+    }
+    return res.json({ success: true, action: "deleted", resourceName });
+  }
+
+  if (action === "promote_internal") {
+    const cleanName = String(name || "").trim();
+    const rawPhones = Array.isArray(phones) ? phones : (phones ? [phones] : []);
+    const cleanPhones = rawPhones.map(p => String(p || "").trim()).filter(p => p.replace(/\D/g, "").length >= 8);
+    if (!cleanName || cleanPhones.length === 0) {
+      return res.status(400).json({ error: "Informe o nome correto e pelo menos um telefone válido." });
+    }
+
+    const cfg = ensureGoogleContactsConfig(db);
+    const newInternal = sanitizeProtectedInternalContactItem({
+      name: cleanName,
+      phones: cleanPhones,
+      orgName: orgName || "CorpFlats • Edifício Soho",
+      role: role || "Operação Interna",
+      notes: `${cleanName} • Contato Interno Protegido CorpFlats`,
+      syncToGoogle: true,
+      isSystemDefault: false
+    }, (cfg.protectedInternalContacts || []).length);
+
+    if (newInternal) {
+      const existingIdx = (cfg.protectedInternalContacts || []).findIndex(item =>
+        (item.phones || []).some(p => cleanPhones.some(cp => getCanonicalPhoneKey(p) === getCanonicalPhoneKey(cp)))
+      );
+      if (existingIdx >= 0) {
+        cfg.protectedInternalContacts[existingIdx] = {
+          ...cfg.protectedInternalContacts[existingIdx],
+          name: newInternal.name,
+          orgName: newInternal.orgName,
+          role: newInternal.role,
+          phones: Array.from(new Set([...(cfg.protectedInternalContacts[existingIdx].phones || []), ...newInternal.phones]))
+        };
+      } else {
+        cfg.protectedInternalContacts.push(newInternal);
+      }
+    }
+
+    // Busca etag atualizado antes de renomear in-place no Google Contatos
+    let resolvedEtag = etag || "";
+    const { res: getRes, tokenExpired, error: authErr } = await googleContactsFetch(
+      db,
+      `https://people.googleapis.com/v1/${resourceName}?personFields=names,phoneNumbers,metadata`
+    );
+    if (tokenExpired) return res.status(401).json({ success: false, tokenExpired: true, error: authErr });
+    if (getRes && getRes.ok) {
+      const pData = await getRes.json();
+      if (pData.etag) resolvedEtag = pData.etag;
+    }
+
+    const payload = buildInternalGooglePersonPayload(newInternal);
+    const updateMask = "names,phoneNumbers,organizations,biographies,userDefined";
+    const { res: updRes, tokenExpired: updExp, error: updAuthErr } = await googleContactsFetch(
+      db,
+      `https://people.googleapis.com/v1/${resourceName}:updateContact?updatePersonFields=${updateMask}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...payload, etag: resolvedEtag })
+      }
+    );
+    if (updExp) return res.status(401).json({ success: false, tokenExpired: true, error: updAuthErr });
+    if (!updRes || !updRes.ok) {
+      const errTxt = updRes ? await updRes.text().catch(() => "") : "Falha na API Google";
+      return res.status(502).json({ success: false, error: errTxt.slice(0, 180) });
+    }
+
+    saveDatabase();
+    return res.json({
+      success: true,
+      action: "promoted",
+      resourceName,
+      internalContact: newInternal,
+      protectedInternalContacts: getProtectedInternalContacts(db)
+    });
+  }
+
+  return res.status(400).json({ error: "Ação inválida. Use 'promote_internal' ou 'delete'." });
 });
 
 // Sincronizar TODOS os hóspedes do CRM com o Google Contatos (via Batch API de Alta Velocidade + Reparo Automático)
@@ -62751,7 +65395,8 @@ app.post("/api/pms/guests/google-contacts/sync-all", async (req, res) => {
   if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao" && userAuth.role !== "reception")) {
     return res.status(403).json({ error: "Acesso restrito." });
   }
-  const result = await executeFullGoogleContactsSyncAndRepair(db);
+  const forceUpdateAll = Boolean(req.body?.forceUpdateAll);
+  const result = await executeFullGoogleContactsSyncAndRepair(db, { forceUpdateAll });
   res.json(result);
 });
 
@@ -66613,6 +69258,9 @@ const handleCheckout = async (req, res) => {
   const waitingMinibarInspection = Boolean(autoBillingOut?.waitingMinibarInspection);
 
   saveDatabase();
+  if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+    triggerAutoGoogleContactSyncForReservation(db, r);
+  }
 
   // Dispara WhatsApp de check-out com desduplicação e agendamento da avaliação Google
   await triggerCheckoutWhatsApp(db, saveDatabase, r, "reception_pms").catch(e => {
@@ -67154,6 +69802,9 @@ const handleUndoCheckout = (req, res) => {
   }
 
   saveDatabase();
+  if (typeof triggerAutoGoogleContactSyncForReservation === "function") {
+    triggerAutoGoogleContactSyncForReservation(db, r);
+  }
   const responseRes = isReceptionUndo
     ? buildSanitizedReceptionItem(r)
     : {
@@ -77391,7 +80042,8 @@ function buildB2bNfseDescription(r, guest = null, company = null, agency = null)
     : [];
   const flatNum = flatTrailArr.length > 1 ? flatTrailArr.join(" / ") : (r.flatNumber || "N/D");
   const flatLabel = flatTrailArr.length > 1 ? `FLATS: ${flatNum}` : `FLAT: ${flatNum}`;
-  const periodStr = `${effCheckin || ""} A ${effCheckout || ""} (${diarias} ${diarias === 1 ? "DIÁRIA" : "DIÁRIAS"} COM CAFÉ DA MANHÃ, WI-FI, ENERGIA E LIMPEZA INCLUSA)`;
+  const hasBfNfse = hasReservationBreakfast(r);
+  const periodStr = `${effCheckin || ""} A ${effCheckout || ""} (${diarias} ${diarias === 1 ? "DIÁRIA" : "DIÁRIAS"}${hasBfNfse ? " COM CAFÉ DA MANHÃ," : " COM"} WI-FI, ENERGIA E LIMPEZA INCLUSA)`;
   const metaParts = [];
   if (r.b2bReservationNumber || r.externalReservationNumber) {
     metaParts.push(`RESERVA B2B Nº ${r.b2bReservationNumber || r.externalReservationNumber}`);
@@ -83613,14 +86265,7 @@ function computeBreakfastCancellationReason(order, matchingRes, todayStr, nowBrl
   }
 
   // 5. Café da manhã desmarcado na reserva
-  const hasBf = Boolean(
-    matchingRes.includeBreakfast !== undefined ? matchingRes.includeBreakfast : (
-      matchingRes.hasBreakfast ||
-      matchingRes.ratePlan === "with_breakfast" ||
-      matchingRes.notes?.toLowerCase().includes("café") ||
-      matchingRes.notes?.toLowerCase().includes("cafe")
-    )
-  );
+  const hasBf = hasReservationBreakfast(matchingRes);
 
   if (!hasBf) {
     return "Café da manhã desmarcado / removido da reserva no calendário";
@@ -83652,15 +86297,7 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
   const todayStr = nowBrl.date;
   const tomorrowStr = getOffsetDateStr(1);
 
-  const isHasBreakfastFlag = (resObj) => Boolean(
-    resObj && (
-      resObj.includeBreakfast ||
-      resObj.hasBreakfast ||
-      resObj.ratePlan === "with_breakfast" ||
-      resObj.notes?.toLowerCase().includes("café") ||
-      resObj.notes?.toLowerCase().includes("cafe")
-    )
-  );
+  const isHasBreakfastFlag = (resObj) => hasReservationBreakfast(resObj);
   const isResCancelled = (resObj) => Boolean(resObj && (resObj.status === "cancelada" || resObj.status === "cancelado" || resObj.status === "cancelled"));
 
   let isPackageContext = false;
@@ -83934,14 +86571,7 @@ app.get("/api/breakfast/orders", (req, res) => {
       const isResPreReservation = isPreReservationBlocked(matchingRes);
       const isBeforeCheckin = order.date < matchingRes.checkinDate;
       const isAfterCheckout = order.date > matchingRes.checkoutDate;
-      const hasBf = Boolean(
-        matchingRes.includeBreakfast !== undefined ? matchingRes.includeBreakfast : (
-          matchingRes.hasBreakfast ||
-          matchingRes.ratePlan === "with_breakfast" ||
-          matchingRes.notes?.toLowerCase().includes("café") ||
-          matchingRes.notes?.toLowerCase().includes("cafe")
-        )
-      );
+      const hasBf = hasReservationBreakfast(matchingRes);
 
       // Checa estritamente se ESTA reserva teve check-out antecipado registrado OU check-out no próprio dia do café antes do horário de entrega
       const orderDeliveryTime = order.deliveryTime || "08:00";
@@ -84110,14 +86740,7 @@ app.get("/api/breakfast/orders", (req, res) => {
   const eligibleReservations = (db.reservations || []).filter(r => {
     if (r.status === "cancelada" || r.status === "cancelado" || r.status === "cancelled") return false;
     if (isPreReservationBlocked(r)) return false;
-    const hasBf = Boolean(
-      r.includeBreakfast !== undefined ? r.includeBreakfast : (
-        r.hasBreakfast ||
-        r.ratePlan === "with_breakfast" ||
-        r.notes?.toLowerCase().includes("café") ||
-        r.notes?.toLowerCase().includes("cafe")
-      )
-    );
+    const hasBf = hasReservationBreakfast(r);
     if (!hasBf) return false;
 
     if (r.checkinDate === r.checkoutDate) {
@@ -84943,7 +87566,33 @@ const handleUpdateCompany = (req, res) => {
     company.codigoMunicipio = patchedGeo.codigoMunicipio;
   }
 
+  const prevCompanyFinEmails = parseEmailList([
+    company.financialEmail,
+    company.emailFinanceiro,
+    company.financialResponsible?.email
+  ]).join("; ");
+
   applyCrmBillingConfigFields(company, b);
+  propagateCompanyFinancialEmailsToReservations(db, company);
+
+  const nextCompanyFinEmails = parseEmailList([
+    company.financialEmail,
+    company.emailFinanceiro,
+    company.financialResponsible?.email
+  ]).join("; ");
+  if (
+    nextCompanyFinEmails &&
+    nextCompanyFinEmails !== prevCompanyFinEmails &&
+    process.env.NODE_ENV !== "test" &&
+    typeof dispatchMissingCompanyBillingEmailsForEmittedDocs === "function"
+  ) {
+    const compRef = company;
+    setImmediate(() => {
+      dispatchMissingCompanyBillingEmailsForEmittedDocs(db, saveDatabase, compRef).catch(err => {
+        console.warn("[Company Update Billing Catch-Up] Aviso:", err?.message || err);
+      });
+    });
+  }
 
   // Sincroniza reservas corporativas vinculadas cujo solicitante estava vazio, antigo ou contaminado por nome de hóspede
   const nextContactPerson = String(company.contactPerson || "").trim();
@@ -85783,13 +88432,7 @@ app.post("/api/breakfast/orders", (req, res) => {
       });
     }
 
-    const isIncluded = Boolean(
-      activeRes.includeBreakfast === true ||
-      activeRes.hasBreakfast === true ||
-      activeRes.ratePlan === "with_breakfast" ||
-      activeRes.notes?.toLowerCase().includes("café") ||
-      activeRes.notes?.toLowerCase().includes("cafe")
-    );
+    const isIncluded = hasReservationBreakfast(activeRes);
     if (!isIncluded) {
       return res.status(403).json({
         error: "Esta reserva foi contratada sem café da manhã incluso. O serviço de pedidos está desabilitado para este quarto."
@@ -97753,7 +100396,21 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
       ? currentDb.guests.find(g => g && Number(g.id) === Number(reservation.guestId))
       : null);
 
-  const shouldSaveBilling = body.saveBillingDefaultsToCrm !== false;
+  const parseValidTermDays = (val, fallback = 30) => {
+    if (val !== undefined && val !== null && val !== "") {
+      const n = Number(val);
+      if (Number.isFinite(n) && n >= 0) return Math.round(n);
+    }
+    if (fallback !== undefined && fallback !== null && fallback !== "") {
+      const fb = Number(fallback);
+      if (Number.isFinite(fb) && fb >= 0) return Math.round(fb);
+    }
+    return 30;
+  };
+
+  const shouldSaveBilling = entities.isReservationUpdate
+    ? body.saveBillingDefaultsToCrm === true
+    : body.saveBillingDefaultsToCrm !== false;
   const hasExplicitBillingFormPayload = Boolean(
     body.saveBillingDefaultsToCrm === true ||
     body.isFaturadoBoleto !== undefined ||
@@ -97765,48 +100422,133 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
 
   let updatedAny = false;
 
-  if (shouldSaveBilling && hasExplicitBillingFormPayload) {
-    const rawNfEmails = Array.isArray(reservation.nfDeliveryEmails)
-      ? reservation.nfDeliveryEmails.filter(Boolean).join("; ")
-      : String(body.nfDeliveryEmails || body.companyEmail || "").trim();
-    const nfEmailCheck = validateEmailList(rawNfEmails);
-    const formattedNfEmails = nfEmailCheck.valid && nfEmailCheck.emails.length > 0 ? nfEmailCheck.emails.join("; ") : "";
+  const isCorporateLink = Boolean(
+    company &&
+    !isOta &&
+    !isB2b &&
+    (reservation.requesterType === "company" || reservation.invoiceRecipientType === "company" || reservation.isFaturadoBoleto)
+  );
+  const mergedBillingEmailsList = parseEmailList([
+    reservation.nfDeliveryEmails,
+    body.nfDeliveryEmails,
+    reservation.financialResponsible?.email,
+    body.financialResponsible?.email,
+    body.financialResponsibleEmail,
+    body.companyEmail,
+    body.companyData?.financialEmail
+  ]);
+  const formattedNfEmails = mergedBillingEmailsList.join("; ");
 
-    if (company) {
-      // Se tiver e-mail fiscal informado na reserva e a empresa for o tomador/solicitante, grava no CRM da empresa
-      if (
-        formattedNfEmails &&
-        (reservation.requesterType === "company" || reservation.invoiceRecipientType === "company")
-      ) {
+  // 1. Contatos da Empresa (E-mails Financeiros p/ Notas e Boletos, Responsável Financeiro e Solicitante Operacional)
+  // SEMPRE persistem no cadastro da empresa quando preenchidos na reserva (independente de saveBillingDefaultsToCrm)
+  if (company && !isOta) {
+    if (isCorporateLink && formattedNfEmails) {
+      const prevCompFinEmail = String(company.financialEmail || "").trim();
+      if (company.financialEmail !== formattedNfEmails || company.emailFinanceiro !== formattedNfEmails) {
         company.financialEmail = formattedNfEmails;
         company.emailFinanceiro = formattedNfEmails;
+        updatedAny = true;
       }
-
-      if (reservation.costCenter && String(reservation.costCenter).trim()) {
-        company.defaultCostCenter = String(reservation.costCenter).trim();
+      if (!Array.isArray(reservation.nfDeliveryEmails) || reservation.nfDeliveryEmails.join("; ") !== formattedNfEmails) {
+        reservation.nfDeliveryEmails = [...mergedBillingEmailsList];
       }
-
-      if (reservation.requesterType === "company" && !reservation.requesterIsGuest1) {
-        const reqNm = String(reservation.requesterInfo?.name || reservation.requesterName || "").trim();
-        const g1Nm = String(reservation.guestName || "").trim();
-        const compNamesLower = [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
-          .map(x => String(x || "").trim().toLowerCase())
-          .filter(Boolean);
-        if (
-          reqNm &&
-          (!g1Nm || reqNm.toLowerCase() !== g1Nm.toLowerCase()) &&
-          !compNamesLower.includes(reqNm.toLowerCase())
-        ) {
-          company.contactPerson = reqNm;
-          company.contato = reqNm;
-        }
-        const reqPh = String(reservation.requesterInfo?.phone || reservation.requesterPhone || "").trim();
-        if (reqPh) {
-          company.phone = reqPh;
-          company.telefone = reqPh;
+      reservation.financialResponsible = {
+        ...(reservation.financialResponsible || { name: "", phone: "", document: "" }),
+        email: formattedNfEmails
+      };
+      if (typeof propagateCompanyFinancialEmailsToReservations === "function") {
+        if (propagateCompanyFinancialEmailsToReservations(currentDb, company)) {
+          updatedAny = true;
         }
       }
+      if (
+        prevCompFinEmail !== formattedNfEmails &&
+        process.env.NODE_ENV !== "test" &&
+        typeof dispatchMissingCompanyBillingEmailsForEmittedDocs === "function"
+      ) {
+        const compRef = company;
+        setImmediate(() => {
+          dispatchMissingCompanyBillingEmailsForEmittedDocs(currentDb, typeof saveDatabase === "function" ? saveDatabase : null, compRef).catch(err => {
+            console.warn("[CRM Sync Billing Catch-Up] Aviso:", err?.message || err);
+          });
+        });
+      }
+    }
 
+    if (isCorporateLink) {
+      const incomingFr = reservation.financialResponsible || body.financialResponsible || {};
+      const nextFrName = String(incomingFr.name || company.financialResponsible?.name || company.financialResponsibleName || "").trim();
+      const nextFrEmail = formattedNfEmails || String(incomingFr.email || company.financialResponsible?.email || company.financialResponsibleEmail || "").trim();
+      const nextFrPhone = String(incomingFr.phone || incomingFr.whatsapp || company.financialResponsible?.phone || company.financialResponsiblePhone || "").trim();
+      const nextFrDoc = String(incomingFr.document || company.financialResponsible?.document || company.financialResponsibleDocument || "").trim();
+      if (nextFrName || nextFrEmail || nextFrPhone || nextFrDoc) {
+        applyCrmBillingConfigFields(company, {
+          financialResponsible: {
+            name: nextFrName,
+            email: nextFrEmail,
+            phone: nextFrPhone,
+            document: nextFrDoc
+          }
+        });
+        updatedAny = true;
+      }
+    }
+
+    if (reservation.costCenter && String(reservation.costCenter).trim()) {
+      company.defaultCostCenter = String(reservation.costCenter).trim();
+      updatedAny = true;
+    }
+
+    if (reservation.requesterType === "company" && !reservation.requesterIsGuest1) {
+      const reqNm = String(reservation.requesterInfo?.name || reservation.requesterName || "").trim();
+      const g1Nm = String(reservation.guestName || "").trim();
+      const compNamesLower = [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
+        .map(x => String(x || "").trim().toLowerCase())
+        .filter(Boolean);
+      if (
+        reqNm &&
+        (!g1Nm || reqNm.toLowerCase() !== g1Nm.toLowerCase()) &&
+        !compNamesLower.includes(reqNm.toLowerCase())
+      ) {
+        company.contactPerson = reqNm;
+        company.contato = reqNm;
+        updatedAny = true;
+      }
+      const reqPh = String(
+        reservation.requesterInfo?.whatsapp ||
+        reservation.requesterInfo?.phone ||
+        reservation.requesterPhone ||
+        (!company.phone ? (reservation.financialResponsible?.whatsapp || reservation.financialResponsible?.phone || "") : "")
+      ).trim();
+      if (reqPh) {
+        company.phone = reqPh;
+        company.telefone = reqPh;
+        company.whatsapp = reqPh;
+        updatedAny = true;
+      }
+      const reqEm = formatEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || "");
+      const g1Em = String(reservation.guestEmail || "").trim().toLowerCase();
+      if (
+        reqEm &&
+        (!g1Em || reqEm.toLowerCase() !== g1Em) &&
+        reqEm !== formattedNfEmails
+      ) {
+        company.email = reqEm;
+        updatedAny = true;
+      } else if (reqEm && !company.email && (!g1Em || reqEm.toLowerCase() !== g1Em)) {
+        company.email = reqEm;
+        updatedAny = true;
+      }
+    }
+
+    if (updatedAny) {
+      company.updatedAt = new Date().toISOString();
+    }
+  }
+
+  // 2. Modalidade de Faturamento, Prazo e Destinatários Padrão
+  if (shouldSaveBilling && hasExplicitBillingFormPayload) {
+    if (company) {
       if (!isOta && !isB2b) {
         const isFat = Boolean(reservation.isFaturadoBoleto || isFaturadoBoletoMethod(reservation.paymentMethod));
         const isCollectCheckin = Boolean(
@@ -97815,40 +100557,65 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
           String(reservation.paymentMethod || "").toLowerCase() === "checkin"
         );
         if (reservation.requesterType === "company" || isFat) {
+          const companyAlreadyHasFaturadoAgreement = Boolean(
+            company.billingEnabled === true ||
+            String(company.defaultPaymentMode || "").toLowerCase() === "faturado_boleto"
+          );
+          const allowDisablingExistingCompanyBilling = Boolean(body.forceOverwriteCompanyBillingMode === true);
+
           company.allowsDirectReservations = true;
           company.companyRole = "booking_partner";
           company.isInvoiceOnly = false;
-          const nextMode = isFat
-            ? "faturado_boleto"
-            : isCollectCheckin
-              ? "collect_at_checkin"
-              : "pix_antecipado";
-          company.defaultPaymentMode = nextMode;
-          company.billingEnabled = isFat;
-          const termDays = Number(reservation.boletoTermDays || company.defaultBoletoTermDays || 30) || 30;
-          company.defaultBoletoTermDays = termDays;
-          company.billingTerms = isFat ? `${termDays} dias` : "";
 
-          const incomingFr = reservation.financialResponsible || {};
-          const hasIncomingFr = Boolean(incomingFr.name || incomingFr.email || incomingFr.phone || incomingFr.document);
+          // Exceção pontual PIX/Check-in em empresa que já possui acordo Faturado ativo no CRM
+          // não desativa o faturamento corporativo padrão da empresa a menos que forçado explicitamente.
+          if (!isFat && companyAlreadyHasFaturadoAgreement && !allowDisablingExistingCompanyBilling) {
+            const incomingFr = {
+              ...(company.financialResponsible || {}),
+              ...(reservation.financialResponsible || {}),
+              ...(formattedNfEmails ? { email: formattedNfEmails } : {})
+            };
+            const hasIncomingFr = Boolean(incomingFr.name || incomingFr.email || incomingFr.phone || incomingFr.document);
+            if (hasIncomingFr) {
+              applyCrmBillingConfigFields(company, { financialResponsible: incomingFr });
+            }
+          } else {
+            const nextMode = isFat
+              ? "faturado_boleto"
+              : isCollectCheckin
+                ? "collect_at_checkin"
+                : "pix_antecipado";
+            company.defaultPaymentMode = nextMode;
+            company.billingEnabled = isFat;
+            const termDays = parseValidTermDays(reservation.boletoTermDays, company.defaultBoletoTermDays ?? 30);
+            company.defaultBoletoTermDays = termDays;
+            company.billingTerms = isFat ? `${termDays} dias` : "";
 
-          applyCrmBillingConfigFields(company, {
-            defaultPaymentMode: nextMode,
-            billingEnabled: isFat,
-            defaultBoletoTermDays: termDays,
-            defaultBoletoConsumptionMode: reservation.boletoConsumptionMode,
-            defaultConsumptionSamePayerAndDue: reservation.consumptionSamePayerAndDue,
-            defaultConsumptionPayerType: reservation.consumptionPayerType,
-            defaultConsumptionTermDays: reservation.consumptionTermDays,
-            defaultBoletoPayerType: reservation.boletoPayerType || "company",
-            defaultBoletoFinePct: reservation.boletoFinePct,
-            defaultBoletoInterestPct: reservation.boletoInterestPct,
-            defaultAutoEmitBoletoOnCheckout: reservation.autoEmitBoletoOnCheckout,
-            defaultAutoReminderEnabled: reservation.autoReminderEnabled,
-            ...(hasIncomingFr || !company.financialResponsible ? { financialResponsible: incomingFr } : {}),
-            ...(reservation.billingRecipients ? { defaultBillingRecipients: reservation.billingRecipients } : {}),
-            defaultAutoEmitInvoice: Boolean(reservation.autoEmitInvoice)
-          });
+            const incomingFr = {
+              ...(company.financialResponsible || {}),
+              ...(reservation.financialResponsible || {}),
+              ...(formattedNfEmails ? { email: formattedNfEmails } : {})
+            };
+            const hasIncomingFr = Boolean(incomingFr.name || incomingFr.email || incomingFr.phone || incomingFr.document);
+
+            applyCrmBillingConfigFields(company, {
+              defaultPaymentMode: nextMode,
+              billingEnabled: isFat,
+              defaultBoletoTermDays: termDays,
+              defaultBoletoConsumptionMode: reservation.boletoConsumptionMode,
+              defaultConsumptionSamePayerAndDue: reservation.consumptionSamePayerAndDue,
+              defaultConsumptionPayerType: reservation.consumptionPayerType,
+              defaultConsumptionTermDays: reservation.consumptionTermDays,
+              defaultBoletoPayerType: reservation.boletoPayerType || "company",
+              defaultBoletoFinePct: reservation.boletoFinePct,
+              defaultBoletoInterestPct: reservation.boletoInterestPct,
+              defaultAutoEmitBoletoOnCheckout: reservation.autoEmitBoletoOnCheckout,
+              defaultAutoReminderEnabled: reservation.autoReminderEnabled,
+              ...(hasIncomingFr || !company.financialResponsible ? { financialResponsible: incomingFr } : {}),
+              ...(reservation.billingRecipients ? { defaultBillingRecipients: reservation.billingRecipients } : {}),
+              defaultAutoEmitInvoice: Boolean(reservation.autoEmitInvoice)
+            });
+          }
         }
       }
       company.updatedAt = new Date().toISOString();
@@ -97871,7 +100638,7 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
         applyCrmBillingConfigFields(guest, {
           defaultPaymentMode: nextMode,
           billingEnabled: isFat,
-          ...(isFat ? { defaultBoletoTermDays: Number(reservation.boletoTermDays || guest.defaultBoletoTermDays || 15) || 15 } : {}),
+          ...(isFat ? { defaultBoletoTermDays: parseValidTermDays(reservation.boletoTermDays, guest.defaultBoletoTermDays ?? 15) } : {}),
           defaultBoletoConsumptionMode: reservation.boletoConsumptionMode,
           defaultBoletoPayerType: reservation.boletoPayerType || "guest",
           defaultBoletoFinePct: reservation.boletoFinePct,
@@ -97911,6 +100678,8 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
   if (updatedAny && typeof invalidateGuestCache === "function") {
     try { invalidateGuestCache(); } catch (_) {}
   }
+
+  return { updatedAny, company: company || null, guest: guest || null };
 }
 
 function getBrasiliaDateStr(dateObj = new Date()) {
@@ -100024,6 +102793,14 @@ async function dispatchFaturadoBillingPackage({
       });
       dbBol.lastDispatchedAt = nowIso;
       dbBol.financialResponsible = financialResponsible;
+      if (!Array.isArray(dbBol._emailedRecipients)) dbBol._emailedRecipients = [];
+      for (const dt of dispatchedTo) {
+        if (dt && dt.emailSent && dt.email) {
+          for (const em of parseEmailList(dt.email)) {
+            if (!dbBol._emailedRecipients.includes(em)) dbBol._emailedRecipients.push(em);
+          }
+        }
+      }
     }
   }
 
@@ -102108,7 +104885,7 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
   } else if (isPublicFlatsStatus) {
     title = "🏢 Status dos Flats ao Vivo (Somente Leitura) • CorpFlats";
     desc = "Consulte em tempo real quais flats estão vazios para entrar, em limpeza, ocupados ou com alerta de hóspede chegando hoje.";
-    image = resolvePreviewImageUrl("", "manutencao-preview.jpg");
+    image = resolvePreviewImageUrl("", "status-flats-preview.jpg");
     imageAlt = "Status dos Flats ao Vivo • CorpFlats";
   } else if (isMaintenanceAdmin) {
     title = "🔧 Central de Manutenção & Raio-X dos Flats • CorpFlats";
@@ -103418,6 +106195,7 @@ if (fs.existsSync(distPath)) {
 let shoppingTablesBootstrapped = false;
 let shoppingDuplicatesCleanedOnBoot = false;
 let _lastShoppingListPgReadAt = 0;
+let _lastShoppingExpiredPurgeDateBrt = "";
 let shoppingListSyncPromise = null;
 let shoppingListMutationSeq = 0;
 const shoppingListDeletingIds = new Set();
@@ -103457,6 +106235,119 @@ function findMatchingPendingShoppingItem(list, { title, quantity = "", notes = "
     }
   }
   return null;
+}
+
+function getShoppingItemCompletedDateBrt(item) {
+  const raw =
+    item?.completedAt ||
+    item?.completed_at ||
+    item?.updatedAt ||
+    item?.updated_at ||
+    item?.createdAt ||
+    item?.created_at;
+  if (!raw) return null;
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : BRAZIL_DATE_FORMATTER.format(raw);
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return BRAZIL_DATE_FORMATTER.format(parsed);
+}
+
+function isCompletedShoppingItemExpired(item, todayStr = getTodayStr()) {
+  if (!item || !item.completed) return false;
+  const completedDateStr = getShoppingItemCompletedDateBrt(item);
+  if (!completedDateStr) return true;
+  return completedDateStr < todayStr;
+}
+
+async function deleteExpiredCompletedShoppingRowsInPg(todayStr = getTodayStr()) {
+  if (!pgPool) return [];
+  const res = await pgPool.query(
+    `DELETE FROM shopping_list
+     WHERE completed = true
+       AND (
+         COALESCE(completed_at, updated_at, created_at) IS NULL
+         OR (COALESCE(completed_at, updated_at, created_at) AT TIME ZONE 'America/Sao_Paulo')::date < $1::date
+       )
+     RETURNING id`,
+    [todayStr]
+  );
+  return res.rows.map(r => r.id);
+}
+
+async function purgeExpiredCompletedShoppingItems(options = {}) {
+  const todayStr = getTodayStr();
+  let removedMemoryCount = 0;
+  const expiredNumericIds = [];
+
+  if (Array.isArray(db.shoppingList) && db.shoppingList.length > 0) {
+    const kept = [];
+    for (const item of db.shoppingList) {
+      if (isCompletedShoppingItemExpired(item, todayStr)) {
+        removedMemoryCount++;
+        const idStr = String(item?.id || "");
+        const numId = parseInt(idStr, 10);
+        if (!idStr.startsWith("shop_") && Number.isInteger(numId) && numId > 0) {
+          expiredNumericIds.push(numId);
+        }
+      } else {
+        kept.push(item);
+      }
+    }
+    if (removedMemoryCount > 0) {
+      shoppingListMutationSeq++;
+      db.shoppingList = kept;
+    }
+  }
+
+  const needsDailyPgSweep = _lastShoppingExpiredPurgeDateBrt !== todayStr || options.forcePg === true;
+  let removedPgIds = [];
+
+  if (pgPool && pgHydratedSuccessfully && (!isPgSaving || options.allowDuringSync) && (removedMemoryCount > 0 || needsDailyPgSweep)) {
+    try {
+      removedPgIds = await deleteExpiredCompletedShoppingRowsInPg(todayStr);
+      _lastShoppingExpiredPurgeDateBrt = todayStr;
+      if (removedPgIds.length > 0 && Array.isArray(db.shoppingList)) {
+        const pgRemovedSet = new Set(removedPgIds.map(String));
+        const before = db.shoppingList.length;
+        db.shoppingList = db.shoppingList.filter(it => !pgRemovedSet.has(String(it?.id)));
+        if (db.shoppingList.length !== before) {
+          shoppingListMutationSeq++;
+          removedMemoryCount += (before - db.shoppingList.length);
+        }
+      }
+    } catch (err) {
+      console.warn("[ShoppingList] Aviso ao expirar itens comprados no PostgreSQL:", err.message);
+      if (expiredNumericIds.length > 0) {
+        if (!Array.isArray(db.shoppingPendingDeletes)) db.shoppingPendingDeletes = [];
+        for (const numId of expiredNumericIds) {
+          if (!db.shoppingPendingDeletes.some(x => String(x) === String(numId))) {
+            db.shoppingPendingDeletes.push(numId);
+          }
+        }
+      }
+    }
+  } else if (!pgPool) {
+    _lastShoppingExpiredPurgeDateBrt = todayStr;
+  } else if (expiredNumericIds.length > 0) {
+    if (!Array.isArray(db.shoppingPendingDeletes)) db.shoppingPendingDeletes = [];
+    for (const numId of expiredNumericIds) {
+      if (!db.shoppingPendingDeletes.some(x => String(x) === String(numId))) {
+        db.shoppingPendingDeletes.push(numId);
+      }
+    }
+  }
+
+  if (removedMemoryCount > 0 || removedPgIds.length > 0) {
+    saveDatabase("shopping_list_expire_completed");
+    console.log(`[ShoppingList] Expiração diária (${todayStr}): ${Math.max(removedMemoryCount, removedPgIds.length)} item(ns) comprado(s) de dias anteriores removido(s).`);
+  }
+
+  return Math.max(removedMemoryCount, removedPgIds.length);
 }
 
 async function flushPendingShoppingDeletesToPg() {
@@ -103510,8 +106401,17 @@ async function syncShoppingListCacheFromPg(options = {}) {
   }
   shoppingListSyncPromise = (async () => {
     try {
-      // 0. Executa primeiro eventuais deleções pendentes que falharam em oscilações anteriores do PG
+      // 0. Executa primeiro eventuais deleções pendentes e expira itens comprados em dias anteriores
       await flushPendingShoppingDeletesToPg();
+      const todayStr = getTodayStr();
+      let removedExpiredPg = 0;
+      try {
+        const expIds = await deleteExpiredCompletedShoppingRowsInPg(todayStr);
+        removedExpiredPg = expIds.length;
+        _lastShoppingExpiredPurgeDateBrt = todayStr;
+      } catch (expErr) {
+        console.warn("[ShoppingList] Aviso ao limpar itens comprados expirados no sync:", expErr.message);
+      }
 
       // Captura a versão de mutação ANTES de ler do PG para impedir que um SELECT antigo sobrescreva um DELETE/POST em voo
       const seqBefore = shoppingListMutationSeq;
@@ -103531,7 +106431,7 @@ async function syncShoppingListCacheFromPg(options = {}) {
           for (const item of pendingOffline) {
             const offlineId = String(item.id || "");
             const exactKey = getShoppingItemExactKey(item);
-            if (!String(item.title || "").trim() || existingExactKeys.has(exactKey)) {
+            if (!String(item.title || "").trim() || existingExactKeys.has(exactKey) || isCompletedShoppingItemExpired(item, todayStr)) {
               item._pendingPgSync = false;
               if (offlineId) processedOfflineIds.add(offlineId);
               continue;
@@ -103594,12 +106494,12 @@ async function syncShoppingListCacheFromPg(options = {}) {
         ]);
         const mapped = listRes.rows
           .map(mapShoppingRow)
-          .filter(item => !pendingDelSet.has(String(item.id)));
+          .filter(item => !pendingDelSet.has(String(item.id)) && !isCompletedShoppingItemExpired(item, todayStr));
         const prevSig = buildShoppingListSignature(db.shoppingList);
         const nextSig = buildShoppingListSignature(mapped);
         db.shoppingList = mapped;
         _lastShoppingListPgReadAt = Date.now();
-        if (prevSig !== nextSig || insertedOffline > 0 || removedDuplicates > 0) {
+        if (prevSig !== nextSig || insertedOffline > 0 || removedDuplicates > 0 || removedExpiredPg > 0) {
           saveDatabase("shopping_list_cache_sync");
         }
       }
@@ -103896,6 +106796,7 @@ function mapShoppingRow(row) {
     sortOrder: row.sort_order ?? 0,
     createdBy: { id: row.created_by_user_id, name: row.created_by_name, role: row.created_by_role },
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    updatedAt: row.updated_at ? (row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at) : null,
     completedBy: row.completed_by_user_id ? { id: row.completed_by_user_id, name: row.completed_by_name || "Admin", role: "admin" } : null,
     completedAt: row.completed_at ? (row.completed_at instanceof Date ? row.completed_at.toISOString() : row.completed_at) : null,
   };
@@ -104908,6 +107809,8 @@ function refineShoppingItemCategoryInBackground(itemId, cleanTitle) {
 
 // GET /api/shopping-list
 app.get("/api/shopping-list", async (req, res) => {
+  await purgeExpiredCompletedShoppingItems();
+  const todayStr = getTodayStr();
   const nowMs = Date.now();
   const hasPendingOffline = Array.isArray(db.shoppingList) && db.shoppingList.some(
     it => it && (it._pendingPgSync === true || String(it.id || "").startsWith("shop_"))
@@ -104932,7 +107835,7 @@ app.get("/api/shopping-list", async (req, res) => {
       ...(Array.isArray(db.shoppingPendingDeletes) ? db.shoppingPendingDeletes.map(String) : [])
     ]);
     const items = db.shoppingList
-      .filter(i => i && !pendingDelSet.has(String(i.id)))
+      .filter(i => i && !pendingDelSet.has(String(i.id)) && !isCompletedShoppingItemExpired(i, todayStr))
       .sort((a, b) => {
         if ((a.sortOrder ?? 0) !== (b.sortOrder ?? 0)) return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
         if (a.completed === b.completed) return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
@@ -104974,7 +107877,7 @@ app.get("/api/shopping-list", async (req, res) => {
         ]);
         const mapped = result.rows
           .map(mapShoppingRow)
-          .filter(item => !pendingDelSet.has(String(item.id)));
+          .filter(item => !pendingDelSet.has(String(item.id)) && !isCompletedShoppingItemExpired(item, todayStr));
         if (shoppingListMutationSeq === seqBefore) {
           const prevSig = buildShoppingListSignature(db.shoppingList);
           const nextSig = buildShoppingListSignature(mapped);
@@ -104984,7 +107887,7 @@ app.get("/api/shopping-list", async (req, res) => {
           }
         } else {
           const current = Array.isArray(db.shoppingList)
-            ? db.shoppingList.filter(i => i && !pendingDelSet.has(String(i.id)))
+            ? db.shoppingList.filter(i => i && !pendingDelSet.has(String(i.id)) && !isCompletedShoppingItemExpired(i, todayStr))
             : mapped;
           res.setHeader("X-Shopping-Source", "postgres");
           return res.json(current);
@@ -104995,7 +107898,7 @@ app.get("/api/shopping-list", async (req, res) => {
         ...(Array.isArray(db.shoppingPendingDeletes) ? db.shoppingPendingDeletes.map(String) : [])
       ]);
       const finalItems = Array.isArray(db.shoppingList)
-        ? db.shoppingList.filter(i => i && !pendingDelSet.has(String(i.id)))
+        ? db.shoppingList.filter(i => i && !pendingDelSet.has(String(i.id)) && !isCompletedShoppingItemExpired(i, todayStr))
         : [];
       res.setHeader("X-Shopping-Source", "postgres");
       return res.json(finalItems);
@@ -105010,7 +107913,7 @@ app.get("/api/shopping-list", async (req, res) => {
     ...(Array.isArray(db.shoppingPendingDeletes) ? db.shoppingPendingDeletes.map(String) : [])
   ]);
   const items = db.shoppingList
-    .filter(i => i && !pendingDelSet.has(String(i.id)))
+    .filter(i => i && !pendingDelSet.has(String(i.id)) && !isCompletedShoppingItemExpired(i, todayStr))
     .sort((a, b) => {
       if ((a.sortOrder ?? 0) !== (b.sortOrder ?? 0)) return (a.sortOrder ?? 0) - (b.sortOrder ?? 0);
       if (a.completed === b.completed) return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
@@ -121762,6 +124665,9 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
             dispatchRetroactiveTodayReceptionEmailsToWhatsApp(db, saveDatabase, {
               triggerSource: "post_boot_local"
             }).catch(() => {});
+            dispatchPendingTodayGoalPrimeRequesterConfirmations(db, saveDatabase, {
+              baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br"
+            }).catch(() => {});
             return ensurePendingB2bAgencyCredentialDispatches(db, saveDatabase, {
               baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br",
               forceCheck: true
@@ -121792,6 +124698,16 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
         });
       }, 15 * 60 * 1000);
     }, 45000);
+
+    // Expiração automática diária de itens comprados na Lista de Compras (vira do dia em America/Sao_Paulo)
+    setTimeout(() => {
+      setInterval(() => {
+        if (pgPool && !pgHydratedSuccessfully) return;
+        purgeExpiredCompletedShoppingItems().catch(err => {
+          console.warn("[ShoppingList Daily Expiry] Aviso:", err?.message || err);
+        });
+      }, 10 * 60 * 1000);
+    }, 35000);
 
     // Motor periódico de Credenciamento e Lembretes (24h, Manhã Check-in 08h, Meio-dia 12h, Contingência 13h)
     setTimeout(() => {
@@ -121826,6 +124742,13 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
           .catch(() => {});
       }, 180000);
     }, 90000);
+    // Atualização periódica de rótulos [UH XXX] no Google Contatos após virada de check-in/check-out (30 min)
+    setTimeout(() => {
+      setInterval(() => {
+        if (pgPool && !pgHydratedSuccessfully) return;
+        refreshDriftedGoogleContactDisplayNames(db).catch(() => {});
+      }, 30 * 60 * 1000);
+    }, 120000);
   }
 });
 httpServer.on("error", (err) => {
@@ -121901,5 +124824,10 @@ export {
   dispatchMinibarCourtesyOnlyCheckoutWhatsApp,
   migrateAndReconcileMinibarInvoices,
   dispatchNfseInvoiceWhatsApp,
-  dispatchFaturadoBillingPackage
+  dispatchFaturadoBillingPackage,
+  ensureGoalPrimeAndCorporateBillingDefaults,
+  propagateCompanyFinancialEmailsToReservations,
+  dispatchMissingCompanyBillingEmailsForEmittedDocs,
+  dispatchPendingTodayGoalPrimeRequesterConfirmations,
+  syncReservationBillingAndTariffToCrm
 };

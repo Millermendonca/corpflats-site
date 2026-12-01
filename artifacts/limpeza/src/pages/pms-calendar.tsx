@@ -65,6 +65,7 @@ import {
   removeTagFromList,
   deriveStructuredFromTags,
   canonicalizeAmenityTagId,
+  matchesAmenitySearch,
   FlatAmenityDefinition,
 } from "@/lib/flat-amenities"
 import { ReservationHoverCard } from "@/components/reservation-hover-card"
@@ -214,73 +215,82 @@ function readCachedPmsAuxState(): { companies: any[]; agencies: any[]; crmGuests
 }
 
 let auxCacheWriteTimer: ReturnType<typeof setTimeout> | null = null;
+function writePmsAuxCacheImmediate(next: { companies?: any[]; agencies?: any[]; crmGuests?: any[] }) {
+  if (typeof window === "undefined") return;
+  if (auxCacheWriteTimer) {
+    clearTimeout(auxCacheWriteTimer);
+    auxCacheWriteTimer = null;
+  }
+  try {
+    const prev = readCachedPmsAuxState();
+    const slimGuests = Array.isArray(next.crmGuests)
+      ? next.crmGuests.slice(0, 1200).map((g: any) => ({
+          id: g.id,
+          guestCode: g.guestCode,
+          name: g.name,
+          fullName: g.fullName,
+          document: g.document,
+          documentNumber: g.documentNumber,
+          phone: g.phone,
+          whatsapp: g.whatsapp,
+          additionalPhones: Array.isArray(g.additionalPhones) ? g.additionalPhones.slice(0, 3) : undefined,
+          email: g.email,
+          city: g.city,
+          state: g.state,
+          cep: g.cep,
+          address: g.address,
+          street: g.street,
+          streetNumber: g.streetNumber,
+          complement: g.complement,
+          neighborhood: g.neighborhood,
+          companyId: g.companyId,
+          companyName: g.companyName,
+          companyData: g.companyData,
+          financialResponsible: g.financialResponsible,
+          defaultBillingRecipients: g.defaultBillingRecipients,
+          defaultPaymentMode: g.defaultPaymentMode,
+          billingEnabled: g.billingEnabled,
+          defaultBoletoTermDays: g.defaultBoletoTermDays,
+          defaultBoletoConsumptionMode: g.defaultBoletoConsumptionMode,
+          defaultBoletoFinePct: g.defaultBoletoFinePct,
+          defaultBoletoInterestPct: g.defaultBoletoInterestPct,
+          preferredInvoiceRecipient: g.preferredInvoiceRecipient,
+          hasFixedRate: g.hasFixedRate,
+          fixedDailyRate: g.fixedDailyRate,
+          fixedCleaningFee: g.fixedCleaningFee,
+          fixedDailyRateDouble: g.fixedDailyRateDouble,
+          fixedBreakfastAddon: g.fixedBreakfastAddon,
+          isMonthlyGuest: g.isMonthlyGuest,
+          clientType: g.clientType,
+          autoEmitInvoice: g.autoEmitInvoice,
+          isCamposResident: g.isCamposResident,
+          prefersHighFloor: g.prefersHighFloor,
+          twinBeds: g.twinBeds,
+          isSmoker: g.isSmoker,
+          smokedInRoom: g.smokedInRoom,
+          riskAttentionAlert: g.riskAttentionAlert,
+          riskAttentionReason: g.riskAttentionReason,
+          tags: g.tags,
+        }))
+      : prev.crmGuests;
+    localStorage.setItem(
+      PMS_AUX_CACHE_KEY,
+      JSON.stringify({
+        savedAt: Date.now(),
+        companies: Array.isArray(next.companies) ? next.companies : prev.companies,
+        agencies: Array.isArray(next.agencies) ? next.agencies : prev.agencies,
+        crmGuests: slimGuests,
+      })
+    );
+  } catch {}
+}
+
 function scheduleWritePmsAuxCache(next: { companies?: any[]; agencies?: any[]; crmGuests?: any[] }) {
   if (typeof window === "undefined") return;
   if (auxCacheWriteTimer) clearTimeout(auxCacheWriteTimer);
   auxCacheWriteTimer = setTimeout(() => {
     auxCacheWriteTimer = null;
-    try {
-      const prev = readCachedPmsAuxState();
-      const slimGuests = Array.isArray(next.crmGuests)
-        ? next.crmGuests.slice(0, 1200).map((g: any) => ({
-            id: g.id,
-            guestCode: g.guestCode,
-            name: g.name,
-            fullName: g.fullName,
-            document: g.document,
-            documentNumber: g.documentNumber,
-            phone: g.phone,
-            whatsapp: g.whatsapp,
-            additionalPhones: Array.isArray(g.additionalPhones) ? g.additionalPhones.slice(0, 3) : undefined,
-            email: g.email,
-            city: g.city,
-            state: g.state,
-            cep: g.cep,
-            address: g.address,
-            street: g.street,
-            streetNumber: g.streetNumber,
-            complement: g.complement,
-            neighborhood: g.neighborhood,
-            companyId: g.companyId,
-            companyName: g.companyName,
-            companyData: g.companyData,
-            financialResponsible: g.financialResponsible,
-            defaultBillingRecipients: g.defaultBillingRecipients,
-            defaultPaymentMode: g.defaultPaymentMode,
-            billingEnabled: g.billingEnabled,
-            defaultBoletoTermDays: g.defaultBoletoTermDays,
-            defaultBoletoConsumptionMode: g.defaultBoletoConsumptionMode,
-            defaultBoletoFinePct: g.defaultBoletoFinePct,
-            defaultBoletoInterestPct: g.defaultBoletoInterestPct,
-            preferredInvoiceRecipient: g.preferredInvoiceRecipient,
-            hasFixedRate: g.hasFixedRate,
-            fixedDailyRate: g.fixedDailyRate,
-            fixedCleaningFee: g.fixedCleaningFee,
-            fixedDailyRateDouble: g.fixedDailyRateDouble,
-            fixedBreakfastAddon: g.fixedBreakfastAddon,
-            isMonthlyGuest: g.isMonthlyGuest,
-            clientType: g.clientType,
-            autoEmitInvoice: g.autoEmitInvoice,
-            isCamposResident: g.isCamposResident,
-            prefersHighFloor: g.prefersHighFloor,
-            twinBeds: g.twinBeds,
-            isSmoker: g.isSmoker,
-            smokedInRoom: g.smokedInRoom,
-            riskAttentionAlert: g.riskAttentionAlert,
-            riskAttentionReason: g.riskAttentionReason,
-            tags: g.tags,
-          }))
-        : prev.crmGuests;
-      localStorage.setItem(
-        PMS_AUX_CACHE_KEY,
-        JSON.stringify({
-          savedAt: Date.now(),
-          companies: Array.isArray(next.companies) ? next.companies : prev.companies,
-          agencies: Array.isArray(next.agencies) ? next.agencies : prev.agencies,
-          crmGuests: slimGuests,
-        })
-      );
-    } catch {}
+    writePmsAuxCacheImmediate(next);
   }, 200);
 }
 
@@ -4473,6 +4483,8 @@ export default function PmsCalendar(props?: {
     firstAddedDate?: string;
     extensionHoldMode?: "pre_reserva" | "confirmada_sem_prazo";
     extensionHoldPreset?: "10m" | "30m" | "2h" | "until_2359";
+    isFlatOnlyDragMove?: boolean;
+    notifyFlatChangeWhatsApp?: boolean;
   } | null>(null);
 
   const [longPressActiveResId, setLongPressActiveResId] = useState<number | string | null>(null);
@@ -4956,8 +4968,15 @@ export default function PmsCalendar(props?: {
                 ? Math.round((Number(current.res.totalAmount) - oldRatesSum) * 100) / 100
                 : 0));
 
+      const isFlatOnlyDragMove = Boolean(
+        current.mode === "move" &&
+        Number(current.currentFlatId) !== Number(current.originFlatId) &&
+        current.originCheckin === current.currentCheckin &&
+        current.originCheckout === current.currentCheckout
+      );
+
       let updatedDailyRates: any = undefined;
-      if (Array.isArray(current.res.dailyRates) && current.res.dailyRates.length > 0) {
+      if (!isFlatOnlyDragMove && Array.isArray(current.res.dailyRates) && current.res.dailyRates.length > 0) {
         const avgExistingRate = Math.round((oldRatesSum / current.res.dailyRates.length) * 100) / 100;
         const defaultDragRate = avgExistingRate > 0 ? avgExistingRate : (Number(current.res.dailyRate) || 250);
         if (current.mode === "move" && originNights === targetNights && current.res.dailyRates.length === targetNights) {
@@ -4985,7 +5004,7 @@ export default function PmsCalendar(props?: {
             current.res.dailyRates
           );
         }
-      } else if (originNights !== targetNights) {
+      } else if (!isFlatOnlyDragMove && originNights !== targetNights) {
         const netTotalForDaily = Math.max(0, (Number(current.res.totalAmount) || 0) - existingChargesSum);
         const inferredRate = Number(current.res.dailyRate) > 0
           ? Number(current.res.dailyRate)
@@ -5012,7 +5031,7 @@ export default function PmsCalendar(props?: {
         );
       }
 
-      const calculatedTotal = updatedDailyRates
+      const calculatedTotal = !isFlatOnlyDragMove && updatedDailyRates
         ? Math.round((updatedDailyRates.reduce((acc: number, d: any) => acc + (Number(d.rate) || 0), 0) + existingChargesSum) * 100) / 100
         : (Number(current.res.totalAmount) || 0);
 
@@ -5022,10 +5041,11 @@ export default function PmsCalendar(props?: {
         checkoutDate: current.currentCheckout,
         checkinTime: current.res.checkinTime || defaultCheckinTime || "14:00",
         checkoutTime: current.res.checkoutTime || defaultCheckoutTime || "12:00",
-        source: current.mode === "move" ? "PMS Calendário (Arrastar & Soltar)" : "PMS Calendário (Ajuste de Diárias)"
+        source: current.mode === "move" ? "PMS Calendário (Arrastar & Soltar)" : "PMS Calendário (Ajuste de Diárias)",
+        ...(isFlatOnlyDragMove ? { isFlatOnlyDragMove: true } : {})
       };
 
-      if (updatedDailyRates) {
+      if (!isFlatOnlyDragMove && updatedDailyRates) {
         payload.dailyRates = updatedDailyRates;
         payload.totalAmount = calculatedTotal;
       }
@@ -5094,7 +5114,9 @@ export default function PmsCalendar(props?: {
         extraPendingAmount: extraPendingDragAmt,
         firstAddedDate: firstAddedDragDate,
         extensionHoldMode: "pre_reserva",
-        extensionHoldPreset: defaultDragExtPreset
+        extensionHoldPreset: defaultDragExtPreset,
+        isFlatOnlyDragMove,
+        notifyFlatChangeWhatsApp: true
       });
 
       setResDragState(null);
@@ -6079,7 +6101,7 @@ export default function PmsCalendar(props?: {
 
   const fetchCompanies = async () => {
     try {
-      const res = await fetch("/api/companies", { credentials: "include" })
+      const res = await fetch(`/api/companies?_t=${Date.now()}`, { cache: "no-store", credentials: "include" })
       const json = await res.json()
       if (Array.isArray(json)) {
         setCompanies(json)
@@ -6090,7 +6112,7 @@ export default function PmsCalendar(props?: {
 
   const fetchAgencies = async () => {
     try {
-      const res = await fetch("/api/agencies", { credentials: "include" })
+      const res = await fetch(`/api/agencies?_t=${Date.now()}`, { cache: "no-store", credentials: "include" })
       const json = await res.json()
       if (Array.isArray(json)) {
         setAgencies(json)
@@ -6297,14 +6319,21 @@ export default function PmsCalendar(props?: {
 
   const handleConfirmDragMove = async () => {
     if (!dragConfirmData) return;
-    const { res, payload: rawPayload, optimisticReservation: rawOptimistic, isUnpaidDirectExtension, extensionHoldMode, extensionHoldPreset } = dragConfirmData;
+    const { res, payload: rawPayload, optimisticReservation: rawOptimistic, isUnpaidDirectExtension, extensionHoldMode, extensionHoldPreset, isFlatOnlyDragMove, notifyFlatChangeWhatsApp } = dragConfirmData;
     const chosenMode = extensionHoldMode || "pre_reserva";
     const presetCalc = isUnpaidDirectExtension && chosenMode === "pre_reserva"
       ? computeHoldExpirationInfoForPreset(extensionHoldPreset || "30m")
       : null;
-    const payload = isUnpaidDirectExtension
+    const basePayload = isFlatOnlyDragMove
       ? {
           ...rawPayload,
+          isFlatOnlyDragMove: true,
+          notifyFlatChangeWhatsApp: notifyFlatChangeWhatsApp !== false
+        }
+      : rawPayload;
+    const payload = isUnpaidDirectExtension
+      ? {
+          ...basePayload,
           extensionHoldMode: chosenMode,
           ...(presetCalc
             ? {
@@ -6316,7 +6345,7 @@ export default function PmsCalendar(props?: {
               }
             : {})
         }
-      : rawPayload;
+      : basePayload;
     const optimisticReservation = presetCalc
       ? {
           ...rawOptimistic,
@@ -6470,6 +6499,7 @@ export default function PmsCalendar(props?: {
           bedType: derived.bedType,
           hasMicrowave: derived.hasMicrowave,
           features: [],
+          amenities: [],
           notes: trimmedNotes
         })
       })
@@ -6481,6 +6511,7 @@ export default function PmsCalendar(props?: {
           bedType: derived.bedType,
           hasMicrowave: derived.hasMicrowave,
           features: [],
+          amenities: [],
           notes: trimmedNotes,
         }
         setData(prev => {
@@ -7699,7 +7730,7 @@ export default function PmsCalendar(props?: {
         docFileName: docUrl ? "documento_anexado" : "",
         hasMinor: Boolean(resItem.hasMinor),
         isCamposResident: isCamposRes,
-        includeBreakfast: Boolean(resItem.includeBreakfast || resItem.hasBreakfast),
+        includeBreakfast: resItem.includeBreakfast !== undefined ? Boolean(resItem.includeBreakfast) : Boolean(resItem.hasBreakfast),
         prefersHighFloor: Boolean(resItem.prefersHighFloor),
         twinBeds: Boolean(resItem.twinBeds),
         extraMattress: Boolean(resItem.extraMattress),
@@ -7731,7 +7762,13 @@ export default function PmsCalendar(props?: {
       resItem.b2bPaymentType === "FATURADO"
     )
     setFormIsFaturadoBoleto(isFatRes)
-    setFormBoletoTermDays(Number(resItem.boletoTermDays || crmEntity.defaultBoletoTermDays || 15))
+    const resolvedEditTermDays =
+      resItem.boletoTermDays !== undefined && resItem.boletoTermDays !== null && resItem.boletoTermDays !== "" && Number.isFinite(Number(resItem.boletoTermDays))
+        ? Math.max(0, Math.round(Number(resItem.boletoTermDays)))
+        : crmEntity.defaultBoletoTermDays !== undefined && crmEntity.defaultBoletoTermDays !== null && Number.isFinite(Number(crmEntity.defaultBoletoTermDays))
+          ? Math.max(0, Math.round(Number(crmEntity.defaultBoletoTermDays)))
+          : 15
+    setFormBoletoTermDays(resolvedEditTermDays)
     setFormBoletoCustomDueDate(resItem.boletoCustomDueDate || "")
     setFormBoletoConsumptionMode(
       resItem.isConsumptionFaturado === false ||
@@ -7752,7 +7789,11 @@ export default function PmsCalendar(props?: {
     )
     setFormConsumptionSamePayerAndDue(resItem.consumptionSamePayerAndDue !== false)
     setFormConsumptionPayerType((resItem.consumptionPayerType as any) || "guest")
-    setFormConsumptionTermDays(Number(resItem.consumptionTermDays || resItem.boletoTermDays || crmEntity.defaultBoletoTermDays || 15))
+    const resolvedEditConsDays =
+      resItem.consumptionTermDays !== undefined && resItem.consumptionTermDays !== null && resItem.consumptionTermDays !== "" && Number.isFinite(Number(resItem.consumptionTermDays))
+        ? Math.max(0, Math.round(Number(resItem.consumptionTermDays)))
+        : resolvedEditTermDays
+    setFormConsumptionTermDays(resolvedEditConsDays)
     setFormConsumptionCustomDueDate(resItem.consumptionCustomDueDate || "")
     setFormBoletoFinePct(resItem.boletoFinePct !== undefined ? Number(resItem.boletoFinePct) : Number(crmEntity.defaultBoletoFinePct ?? 2))
     setFormBoletoInterestPct(resItem.boletoInterestPct !== undefined ? Number(resItem.boletoInterestPct) : Number(crmEntity.defaultBoletoInterestPct ?? 1))
@@ -7770,7 +7811,7 @@ export default function PmsCalendar(props?: {
     setFormRecFinResp(Boolean(billRec.financialResponsible ?? true))
     setFormRecSendEmail(billRec.sendEmail !== false)
     setFormRecSendWhatsapp(billRec.sendWhatsapp !== false)
-    setFormSaveBillingToCrm(true)
+    setFormSaveBillingToCrm(false)
     setFormSaveFixedRateToCrm(false)
     setFormCollectAtCheckin(Boolean(resItem.collectAtCheckin))
     setResModalTab("reservation")
@@ -8544,9 +8585,25 @@ export default function PmsCalendar(props?: {
         setFormCompanyCnpj(linkedComp.cnpj || "")
         setFormRequesterType("company")
         setFormInvoiceRecipientType("company")
-        const compEmails = formatEmailList(linkedComp.financialEmail || linkedComp.emailFinanceiro || linkedComp.email || "")
-        if (compEmails) setFormNfDeliveryEmails(compEmails)
+        const g1CurName = (nextFlatsWithGuest[0]?.guest1?.name || "").trim().toLowerCase()
+        const compNamesLower = [linkedComp.corporateName, linkedComp.razaoSocial, linkedComp.tradeName, linkedComp.nomeFantasia]
+          .map((x: any) => String(x || "").trim().toLowerCase())
+          .filter(Boolean)
+        const rawContact = String(linkedComp.contactPerson || "").trim()
+        const cleanCompContact = rawContact &&
+          (!g1CurName || rawContact.toLowerCase() !== g1CurName) &&
+          !compNamesLower.includes(rawContact.toLowerCase())
+          ? rawContact
+          : ""
+        setFormRequesterName(cleanCompContact)
+        const cPhone = linkedComp.whatsapp || linkedComp.phone || linkedComp.telefone || linkedComp.financialResponsible?.phone || ""
+        setFormRequesterPhone(cPhone)
+        if (cPhone) {
+          verifyGuestPhoneWhatsApp(cPhone)
+        }
+        setFormRequesterEmail(formatEmailList(linkedComp.email || ""))
         applyCompanyBillingDefaultsToForm(linkedComp, { sourceFlats: nextFlatsWithGuest })
+        syncSigiloAutoDefault("company", nextFlatsWithGuest.length)
       } else {
         if (g.companyId && (!formCompanyId || !isSameGuest)) {
           setFormCompanyId(String(g.companyId))
@@ -8932,6 +8989,23 @@ export default function PmsCalendar(props?: {
   // Handlers para Cadastro Rápido de Empresa Parceira
   const [newCompAddressData, setNewCompAddressData] = useState<Record<string, string>>({})
 
+  const resolveUnifiedCompanyFinancialEmails = (c: any): string => {
+    if (!c) return ""
+    const merged = parseEmailList(
+      [
+        c.financialEmail,
+        c.emailFinanceiro,
+        c.financialResponsible?.email,
+        c.financialResponsibleEmail
+      ]
+        .filter(Boolean)
+        .join("; ")
+    )
+    if (merged.length > 0) return merged.join("; ")
+    if (c.isInvoiceOnly && c.email) return formatEmailList(c.email)
+    return ""
+  }
+
   const applyCompanyBillingDefaultsToForm = (
     c: any,
     opts?: { sourceFlats?: FlatReservationFormItem[] }
@@ -8949,23 +9023,21 @@ export default function PmsCalendar(props?: {
     }
 
     const finResp = c.financialResponsible || {}
+    const unifiedCompFinEmails = resolveUnifiedCompanyFinancialEmails(c)
     const hasAnyFinResp = Boolean(finResp.name || finResp.email || finResp.phone || finResp.whatsapp || finResp.document)
     if (hasAnyFinResp) {
       setFormFinRespName(finResp.name || "")
-      setFormFinRespEmail(finResp.email || c.financialEmail || "")
+      setFormFinRespEmail(unifiedCompFinEmails)
       setFormFinRespPhone(finResp.phone || finResp.whatsapp || c.phone || "")
       setFormFinRespDoc(finResp.document || "")
     } else {
       setFormFinRespName(c.contactPerson || "")
-      setFormFinRespEmail(c.financialEmail || c.emailFinanceiro || c.email || "")
+      setFormFinRespEmail(unifiedCompFinEmails)
       setFormFinRespPhone(c.phone || c.telefone || "")
       setFormFinRespDoc("")
     }
 
-    const compEmails = formatEmailList(c.financialEmail || c.emailFinanceiro || c.email || finResp.email || "")
-    if (compEmails) {
-      setFormNfDeliveryEmails(compEmails)
-    }
+    setFormNfDeliveryEmails(unifiedCompFinEmails)
 
     if (c.defaultBoletoFinePct !== undefined && c.defaultBoletoFinePct !== null) {
       setFormBoletoFinePct(Number(c.defaultBoletoFinePct))
@@ -9014,10 +9086,11 @@ export default function PmsCalendar(props?: {
         setFormPaymentStatus("pendente")
       }
       setFormBoletoPayerType("company")
+      setFormSaveBillingToCrm(!selectedRes)
       const parsedDays =
-        Number(c.defaultBoletoTermDays) ||
-        parseInt(String(c.billingTerms || "").replace(/\D/g, ""), 10) ||
-        30
+        c.defaultBoletoTermDays !== undefined && c.defaultBoletoTermDays !== null && Number.isFinite(Number(c.defaultBoletoTermDays)) && Number(c.defaultBoletoTermDays) >= 0
+          ? Math.round(Number(c.defaultBoletoTermDays))
+          : parseInt(String(c.billingTerms || "").replace(/\D/g, ""), 10) || 30
       setFormBoletoTermDays(parsedDays)
 
       if (c.defaultBoletoConsumptionMode) {
@@ -12045,6 +12118,7 @@ export default function PmsCalendar(props?: {
           hasMinor: Boolean(fl.hasMinor),
           isCamposResident: Boolean(fl.isCamposResident),
           includeBreakfast: Boolean(fl.includeBreakfast),
+          hasBreakfast: Boolean(fl.includeBreakfast),
           prefersHighFloor: Boolean(fl.prefersHighFloor),
           twinBeds: Boolean(fl.twinBeds),
           extraMattress: Boolean(fl.extraMattress) || occ >= 3,
@@ -12112,15 +12186,31 @@ export default function PmsCalendar(props?: {
                 : formInvoiceRecipientType))
 
       const isGuestSelfRequester = resolvedReqType === "guest" && !isB2b
+      const isCorporateDirectBilling = !isB2b && (resolvedReqType === "company" || resolvedInvRecType === "company" || Boolean(formIsFaturadoBoleto) || hasInlineCompanyPayload)
       const formattedReqEmail = isGuestSelfRequester
         ? ""
-        : (formatEmailList(formRequesterEmail) || (resolvedReqType === "company" ? String(inlineCompanyPayload?.financialEmail || "") : ""))
-      const formattedFinRespEmail = formatEmailList(formFinRespEmail)
-      const resolvedDeliveryEmails = parseEmailList(
-        hasCompanyLink && inlineCompanyPayload?.financialEmail
-          ? `${formNfDeliveryEmails}; ${inlineCompanyPayload.financialEmail}`
-          : formNfDeliveryEmails
-      )
+        : formatEmailList(formRequesterEmail)
+      const unifiedCorpBillingEmailList = isCorporateDirectBilling
+        ? parseEmailList(
+            [
+              formFinRespEmail,
+              formNfDeliveryEmails,
+              inlineCompanyPayload?.financialEmail
+            ]
+              .filter(Boolean)
+              .join("; ")
+          )
+        : []
+      const formattedFinRespEmail = isCorporateDirectBilling && unifiedCorpBillingEmailList.length > 0
+        ? unifiedCorpBillingEmailList.join("; ")
+        : formatEmailList(formFinRespEmail)
+      const resolvedDeliveryEmails = isCorporateDirectBilling && unifiedCorpBillingEmailList.length > 0
+        ? unifiedCorpBillingEmailList
+        : parseEmailList(
+            hasCompanyLink && inlineCompanyPayload?.financialEmail
+              ? `${formNfDeliveryEmails}; ${inlineCompanyPayload.financialEmail}`
+              : formNfDeliveryEmails
+          )
 
       const g1TrimmedForGuard = pFlat.guest1.name.trim()
       const safeCompContactForSave = (() => {
@@ -12145,11 +12235,19 @@ export default function PmsCalendar(props?: {
             (isB2b ? (formAgencyAgentName.trim() || resolvedAgName) : "") ||
             (primaryPayloadFlat.requesterIsGuest1 ? g1TrimmedForGuard : "")
           )
+      const resolvedCompPhoneFallback =
+        (selectedComp as any)?.whatsapp ||
+        selectedComp?.phone ||
+        (selectedComp as any)?.telefone ||
+        selectedComp?.financialResponsible?.phone ||
+        formFinRespPhone.trim() ||
+        inlineCompanyPayload?.phone ||
+        ""
       const resolvedRequesterPhoneForPkg = isGuestSelfRequester
         ? pFlat.guest1.phone.trim()
         : (
             formRequesterPhone.trim() ||
-            (resolvedReqType === "company" ? (selectedComp?.phone || (selectedComp as any)?.telefone || inlineCompanyPayload?.phone || "") : "") ||
+            (resolvedReqType === "company" ? resolvedCompPhoneFallback : "") ||
             (isB2b ? formAgencyAgentPhone.trim() : "") ||
             (primaryPayloadFlat.requesterIsGuest1 ? pFlat.guest1.phone.trim() : "")
           )
@@ -12182,8 +12280,8 @@ export default function PmsCalendar(props?: {
           guestId: resolvedRequesterGuestId,
           name: safeFormReqNameForSave || (resolvedReqType === "company" ? (safeCompContactForSave || resolvedCompName) : ""),
           cpf: formRequesterCpf.trim(),
-          phone: formRequesterPhone.trim() || (resolvedReqType === "company" ? (selectedComp?.phone || (selectedComp as any)?.telefone || inlineCompanyPayload?.phone || "") : ""),
-          email: formattedReqEmail || (resolvedReqType === "company" ? (formatEmailList((selectedComp as any)?.email || selectedComp?.financialEmail || (selectedComp as any)?.emailFinanceiro || inlineCompanyPayload?.financialEmail || "")) : "")
+          phone: formRequesterPhone.trim() || (resolvedReqType === "company" ? resolvedCompPhoneFallback : ""),
+          email: formattedReqEmail || (resolvedReqType === "company" ? formatEmailList((selectedComp as any)?.email || "") : "")
         } : (isB2b ? {
           name: formAgencyAgentName.trim() || resolvedAgName,
           phone: formAgencyAgentPhone.trim(),
@@ -12192,7 +12290,7 @@ export default function PmsCalendar(props?: {
         companyId: hasCompanyLink && formCompanyId ? Number(formCompanyId) : null,
         companyName: hasCompanyLink ? resolvedCompName : "",
         companyCnpj: hasCompanyLink ? (selectedComp?.cnpj || inlineCompanyPayload?.cnpj || (cleanInlineCnpjDigits.length === 14 ? cleanInlineCnpjDigits : undefined)) : undefined,
-        companyEmail: hasCompanyLink ? (formatEmailList(inlineCompanyPayload?.financialEmail || selectedComp?.financialEmail || (selectedComp as any)?.emailFinanceiro || (selectedComp as any)?.email || "") || undefined) : undefined,
+        companyEmail: hasCompanyLink ? ((unifiedCorpBillingEmailList.length > 0 ? unifiedCorpBillingEmailList.join("; ") : formatEmailList(inlineCompanyPayload?.financialEmail || selectedComp?.financialEmail || (selectedComp as any)?.emailFinanceiro || "")) || undefined) : undefined,
         companyData: hasCompanyLink && inlineCompanyPayload ? inlineCompanyPayload : undefined,
         costCenter: formCostCenter.trim() || undefined,
         agencyId: isB2b && formAgencyId ? Number(formAgencyId) : (selectedRes?.agencyId || null),
@@ -12259,13 +12357,15 @@ export default function PmsCalendar(props?: {
         saveBillingDefaultsToCrm: Boolean(formSaveBillingToCrm),
         saveFixedRateToCrm: Boolean(formSaveFixedRateToCrm),
         isConsumptionFaturado: Boolean(formIsFaturadoBoleto && formBoletoConsumptionMode !== "not_billed"),
-        boletoTermDays: Number(formBoletoTermDays) || 15,
+        boletoTermDays: Number.isFinite(Number(formBoletoTermDays)) && Number(formBoletoTermDays) >= 0 ? Math.round(Number(formBoletoTermDays)) : 15,
         boletoCustomDueDate: formBoletoCustomDueDate || undefined,
         boletoConsumptionMode: formBoletoConsumptionMode,
         boletoPayerType: formBoletoPayerType,
         consumptionSamePayerAndDue: Boolean(formConsumptionSamePayerAndDue),
         consumptionPayerType: formConsumptionSamePayerAndDue ? formBoletoPayerType : formConsumptionPayerType,
-        consumptionTermDays: formConsumptionSamePayerAndDue ? (Number(formBoletoTermDays) || 15) : (Number(formConsumptionTermDays) || 15),
+        consumptionTermDays: formConsumptionSamePayerAndDue
+          ? (Number.isFinite(Number(formBoletoTermDays)) && Number(formBoletoTermDays) >= 0 ? Math.round(Number(formBoletoTermDays)) : 15)
+          : (Number.isFinite(Number(formConsumptionTermDays)) && Number(formConsumptionTermDays) >= 0 ? Math.round(Number(formConsumptionTermDays)) : 15),
         consumptionCustomDueDate: formConsumptionSamePayerAndDue ? (formBoletoCustomDueDate || undefined) : (formConsumptionCustomDueDate || undefined),
         boletoFinePct: Number(formBoletoFinePct ?? 2),
         boletoInterestPct: Number(formBoletoInterestPct ?? 1),
@@ -12398,6 +12498,26 @@ export default function PmsCalendar(props?: {
       }
 
       const savedRes = await resp.json().catch(() => null)
+      if (savedRes?.syncedCompany?.id || savedRes?.syncedGuest?.id) {
+        const syncedComp = savedRes?.syncedCompany?.id ? savedRes.syncedCompany : null
+        const syncedGst = savedRes?.syncedGuest?.id ? savedRes.syncedGuest : null
+        const nextCompanies = syncedComp
+          ? (companies.some((c: any) => Number(c.id) === Number(syncedComp.id))
+              ? companies.map((c: any) => (Number(c.id) === Number(syncedComp.id) ? { ...c, ...syncedComp } : c))
+              : [...companies, syncedComp])
+          : undefined
+        const nextGuests = syncedGst
+          ? (crmGuests.some((g: any) => Number(g.id) === Number(syncedGst.id))
+              ? crmGuests.map((g: any) => (Number(g.id) === Number(syncedGst.id) ? { ...g, ...syncedGst } : g))
+              : [...crmGuests, syncedGst])
+          : undefined
+        if (nextCompanies) setCompanies(nextCompanies)
+        if (nextGuests) setCrmGuests(nextGuests)
+        writePmsAuxCacheImmediate({
+          ...(nextCompanies ? { companies: nextCompanies } : {}),
+          ...(nextGuests ? { crmGuests: nextGuests } : {}),
+        })
+      }
       if (savedRes?.isPackage && savedRes?.packageSummary) {
         const pkgSum = savedRes.packageSummary
         const flatsCount = savedRes.reservations?.length || formFlats.length
@@ -12832,7 +12952,7 @@ export default function PmsCalendar(props?: {
       r.status !== "cancelada" && 
       r.checkinDate <= todayStr && 
       r.checkoutDate >= todayStr && 
-      Boolean(r.includeBreakfast || r.hasBreakfast)
+      (r.includeBreakfast !== undefined ? Boolean(r.includeBreakfast) : Boolean(r.hasBreakfast))
     )
   }, [modalOnly, data.reservations, todayStr])
   const todayReservationsWithBfCount = reservationsTodayWithBf.length
@@ -12844,7 +12964,7 @@ export default function PmsCalendar(props?: {
       r.status !== "cancelada" && 
       r.checkinDate <= tomorrowStr && 
       r.checkoutDate >= tomorrowStr && 
-      Boolean(r.includeBreakfast || r.hasBreakfast)
+      (r.includeBreakfast !== undefined ? Boolean(r.includeBreakfast) : Boolean(r.hasBreakfast))
     )
   }, [modalOnly, data.reservations, tomorrowStr])
   const tomorrowReservationsWithBfCount = reservationsTomorrowWithBf.length
@@ -13229,6 +13349,28 @@ export default function PmsCalendar(props?: {
     }
   })
 
+  const handleChangeUnifiedFinancialEmails = useStableCallback((rawVal: string) => {
+    const isCorpOrFaturado =
+      formRequesterType === "company" ||
+      (formInvoiceRecipientType === "company" && formChannel !== "b2b" && formRequesterType !== "agency_b2b") ||
+      Boolean(formIsFaturadoBoleto)
+    setFormFinRespEmail(rawVal)
+    if (isCorpOrFaturado) {
+      setFormNfDeliveryEmails(rawVal)
+    }
+  })
+
+  const handleChangeUnifiedNfDeliveryEmails = useStableCallback((rawVal: string) => {
+    const isCorpOrFaturado =
+      formRequesterType === "company" ||
+      (formInvoiceRecipientType === "company" && formChannel !== "b2b" && formRequesterType !== "agency_b2b") ||
+      Boolean(formIsFaturadoBoleto)
+    setFormNfDeliveryEmails(rawVal)
+    if (isCorpOrFaturado) {
+      setFormFinRespEmail(rawVal)
+    }
+  })
+
   const stableSelectCompanyInvoice = useStableCallback((val: string) => {
     if (val === "__NEW_COMPANY__") {
       handleOpenNewCompanyModal("invoice_only")
@@ -13242,8 +13384,9 @@ export default function PmsCalendar(props?: {
     if (c) {
       setFormCompanyName(c.tradeName || c.corporateName)
       setFormCompanyCnpj(c.cnpj || "")
-      const compEmails = formatEmailList(c.financialEmail || c.emailFinanceiro || c.email || "")
-      if (compEmails) setFormNfDeliveryEmails(compEmails)
+      const compEmails = resolveUnifiedCompanyFinancialEmails(c)
+      setFormNfDeliveryEmails(compEmails)
+      setFormFinRespEmail(compEmails)
       const isOtaOrB2b = formChannel === "booking" || formChannel === "airbnb" || formChannel === "b2b"
       if (!isOtaOrB2b && (isCompanyBillingActive(c) || (c.hasFixedRate && Number(c.fixedDailyRate) > 0) || c.defaultPaymentMode === "collect_at_checkin")) {
         applyCompanyBillingDefaultsToForm(c)
@@ -13274,16 +13417,12 @@ export default function PmsCalendar(props?: {
         ? rawContact
         : ""
       setFormRequesterName(cleanCompContact)
-      const cPhone = c.phone || c.telefone || ""
+      const cPhone = c.whatsapp || c.phone || c.telefone || c.financialResponsible?.phone || ""
       setFormRequesterPhone(cPhone)
       if (cPhone) {
         verifyGuestPhoneWhatsApp(cPhone)
       }
-      const compEmails = formatEmailList(c.email || c.financialEmail || c.emailFinanceiro || "")
-      setFormRequesterEmail(compEmails || "")
-      if (compEmails) {
-        setFormNfDeliveryEmails(compEmails)
-      }
+      setFormRequesterEmail(formatEmailList(c.email || ""))
       applyCompanyBillingDefaultsToForm(c)
       syncSigiloAutoDefault("company", formFlats.length)
     }
@@ -14251,7 +14390,12 @@ export default function PmsCalendar(props?: {
                       {/* Flat Number Header with 100% Solid Opaque Background + Hover/Mobile Inventory Card */}
                       <FlatInventoryHoverCard
                         flat={flat}
-                        isSuppressed={isDragging || Boolean(resDragState && (resDragState.hasMoved || resDragState.isLongPressReady))}
+                        isSuppressed={
+                          flatTagsModalOpen ||
+                          essentialConfigModalOpen ||
+                          isDragging ||
+                          Boolean(resDragState && (resDragState.hasMoved || resDragState.isLongPressReady))
+                        }
                         isOpenMobile={mobileCardFlatId === flat.id}
                         onCloseMobile={() => setMobileCardFlatId(null)}
                         onEditFlat={(f) => handleOpenFlatTagsModal(f)}
@@ -15304,6 +15448,27 @@ export default function PmsCalendar(props?: {
                     </div>
                   )}
                 </div>
+
+                {dragConfirmData.isFlatOnlyDragMove && (
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl border border-indigo-200/80 bg-indigo-50/60 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={dragConfirmData.notifyFlatChangeWhatsApp !== false}
+                      onChange={(e) =>
+                        setDragConfirmData(prev => prev ? { ...prev, notifyFlatChangeWhatsApp: e.target.checked } : prev)
+                      }
+                      className="mt-0.5 h-4 w-4 rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer accent-indigo-600"
+                    />
+                    <div className="space-y-0.5">
+                      <span className="block text-xs font-bold text-slate-900">
+                        Notificar mudança de flat no WhatsApp
+                      </span>
+                      <span className="block text-[11px] leading-snug text-slate-600">
+                        Envia apenas o aviso curto da troca de apartamento (sem cobrança e sem regenerar PIX). Desmarque para remanejamento interno silencioso.
+                      </span>
+                    </div>
+                  </label>
+                )}
               </div>
             )}
 
@@ -15511,6 +15676,12 @@ export default function PmsCalendar(props?: {
                     companyName={formCompanyName}
                     onSelectCompany={stableSelectCompanyCorporate}
                     onUnlinkCompany={handleUnlinkCorporateFromGuest}
+                    requesterName={formRequesterName}
+                    requesterPhone={formRequesterPhone}
+                    financialEmails={formFinRespEmail || formNfDeliveryEmails}
+                    onChangeRequesterName={setFormRequesterName}
+                    onChangeRequesterPhone={setFormRequesterPhone}
+                    onChangeFinancialEmails={handleChangeUnifiedFinancialEmails}
                     isFaturadoBoleto={formIsFaturadoBoleto}
                     boletoTermDays={formBoletoTermDays}
                     onChangeBoletoTermDays={(days) => {
@@ -18748,8 +18919,11 @@ export default function PmsCalendar(props?: {
                       </Label>
                       <Input
                         type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         value={formNfDeliveryEmails}
-                        onChange={e => setFormNfDeliveryEmails(e.target.value)}
+                        onChange={e => handleChangeUnifiedNfDeliveryEmails(e.target.value)}
                         placeholder="financeiro@empresa.com; nfse@empresa.com"
                         className="h-8 text-xs bg-background"
                       />
@@ -19809,8 +19983,11 @@ export default function PmsCalendar(props?: {
                             />
                             <Input
                               type="text"
+                              autoCorrect="off"
+                              autoCapitalize="none"
+                              spellCheck={false}
                               value={formFinRespEmail}
-                              onChange={e => setFormFinRespEmail(e.target.value)}
+                              onChange={e => handleChangeUnifiedFinancialEmails(e.target.value)}
                               placeholder="E-mails p/ Notas e Boletos (separe por ;)"
                               className="h-8 text-xs"
                             />
@@ -20047,13 +20224,16 @@ export default function PmsCalendar(props?: {
                                       body: JSON.stringify({
                                         isFaturadoBoleto: true,
                                         paymentMethod: "boleto_faturado",
-                                        boletoTermDays: Number(formBoletoTermDays) || 15,
+                                        saveBillingDefaultsToCrm: Boolean(formSaveBillingToCrm),
+                                        boletoTermDays: Number.isFinite(Number(formBoletoTermDays)) && Number(formBoletoTermDays) >= 0 ? Math.round(Number(formBoletoTermDays)) : 15,
                                         boletoCustomDueDate: formBoletoCustomDueDate || undefined,
                                         boletoConsumptionMode: formBoletoConsumptionMode,
                                         boletoPayerType: formBoletoPayerType,
                                         consumptionSamePayerAndDue: formConsumptionSamePayerAndDue,
                                         consumptionPayerType: formConsumptionSamePayerAndDue ? formBoletoPayerType : formConsumptionPayerType,
-                                        consumptionTermDays: formConsumptionSamePayerAndDue ? (Number(formBoletoTermDays) || 15) : (Number(formConsumptionTermDays) || 15),
+                                        consumptionTermDays: formConsumptionSamePayerAndDue
+                                          ? (Number.isFinite(Number(formBoletoTermDays)) && Number(formBoletoTermDays) >= 0 ? Math.round(Number(formBoletoTermDays)) : 15)
+                                          : (Number.isFinite(Number(formConsumptionTermDays)) && Number(formConsumptionTermDays) >= 0 ? Math.round(Number(formConsumptionTermDays)) : 15),
                                         consumptionCustomDueDate: formConsumptionSamePayerAndDue ? (formBoletoCustomDueDate || undefined) : (formConsumptionCustomDueDate || undefined),
                                         boletoFinePct: Number(formBoletoFinePct ?? 2),
                                         boletoInterestPct: Number(formBoletoInterestPct ?? 1),
@@ -22299,7 +22479,7 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                 const categoryItems = FLAT_AMENITIES_CATALOG.filter(item => {
                   if (item.category !== cat.id) return false;
                   if (amenitySearch.trim()) {
-                    return item.label.toLowerCase().includes(amenitySearch.toLowerCase());
+                    return matchesAmenitySearch(item, amenitySearch);
                   }
                   if (!showFullCatalog && !essentialTagIds.includes(item.id) && !isAmenityTagActive(flatTags, item.id)) {
                     return false;

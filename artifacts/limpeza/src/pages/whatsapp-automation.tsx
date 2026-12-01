@@ -2640,8 +2640,8 @@ export default function WhatsappAutomation() {
       "{{link_cafe_manha}}": `https://corpflats.com.br/cafe/${code}`,
       "{{link_checkout}}": `https://corpflats.com.br/checkout/${code}`,
       "{{link_avaliacao_google}}": config.googleReviewUrl || "https://search.google.com/local/writereview?placeid=ChIJV6u4FRTVvQARAKQO7n-p-BA",
-      "{{status_cafe}}": (targetRes.includeBreakfast || targetRes.ratePlan === "with_breakfast") ? "Incluso" : "Não incluso",
-      "{{aviso_cafe_exclusivo_flat}}": (targetRes.includeBreakfast || targetRes.ratePlan === "with_breakfast") ? "☕ *Sobre o seu Café da Manhã:* informamos que em nossas hospedagens o café da manhã é servido *exclusivamente no flat* (entregue diretamente na sua acomodação no horário agendado por você)." : "",
+      "{{status_cafe}}": (targetRes.includeBreakfast !== undefined ? Boolean(targetRes.includeBreakfast) : targetRes.ratePlan === "with_breakfast") ? "Incluso" : "Não incluso",
+      "{{aviso_cafe_exclusivo_flat}}": (targetRes.includeBreakfast !== undefined ? Boolean(targetRes.includeBreakfast) : targetRes.ratePlan === "with_breakfast") ? "☕ *Sobre o seu Café da Manhã:* informamos que em nossas hospedagens o café da manhã é servido *exclusivamente no flat* (entregue diretamente na sua acomodação no horário agendado por você)." : "",
       "{{alerta_mudanca_flat}}": `⚠️ *ATENÇÃO: MUDANÇA PARA O FLAT ${targetRes.flatNumber || "113"}*\n\n`,
       "{{confirmacao_mudanca_flat}}": `\n\nPor favor, confirme com *OK* que viu a mudança.`,
       "{{resumo_alteracoes}}": `• *Acomodação / Quarto:*\n  ❌ Flat anterior: ~Flat 101~\n  ✅ *SEU NOVO FLAT: Flat ${targetRes.flatNumber || "113"}* 🔑\n• *Data de Entrada (Check-in):*\n  ❌ Anterior: ~03/09/2026~\n  ✅ *Atualizado: 05/09/2026*\n• *Valor Total:*\n  ❌ Anterior: ~R$ 450,00~\n  ✅ *Atualizado: R$ 600,00*`

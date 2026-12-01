@@ -32,10 +32,19 @@
   - **Reservas, Mapa & CRM**: `pms-calendar.tsx` (`/reservas`), `reservations-list.tsx` (`/lista-reservas`, `/caixa-entrada-ota`, `/quarentena`), `pms-reports.tsx` (`/relatorios-reservas`), `crm-guests.tsx` (`/crm`, `/hospedes`), `booking-engine.tsx` (`/reservar`, `/`), `ota-inbox.tsx` (legado OTA), `reservation-journey.tsx` (`/jornada-reservas`).
   - **Portais Públicos do Hóspede**: `guest-portal.tsx` (`/minha-reserva/:code`), `guest-pre-checkin.tsx` (`/pre-checkin/:code`), `agency-guest-credential.tsx` (`/credenciamento/:code`), `guest-checkout.tsx` (`/checkout/:code`), `guest-breakfast.tsx` (`/cafe/:code`), `guest-minibar.tsx` (`/frigobar/:flatNumber`), `my-account.tsx` (`/minha-conta`), `verify-fnrh.tsx` (`/verificar-ficha/:uuid`).
   - **Recepção, Portaria & Operação Ao Vivo**: `live-operations-panel.tsx` (`/painel-aovivo`), `reception-tablet.tsx` (`/portaria`), `reception-checkout.tsx` (`/recepcao`), `garage-dashboard.tsx` (`/garagem`), `breakfast-production.tsx` (`/pedidos-cafe`).
-  - **Governança, Limpeza & Manutenção**: `dashboard.tsx` (`/dashboard`), `tasks.tsx` (`/tarefas`), `observations.tsx` (`/ocorrencias`, `/avarias`), `lost-and-found.tsx` (`/achados-perdidos`), `shopping-list.tsx` (`/lista-compras`), `reports.tsx` (`/extrato`, `/relatorios`), `maid-statement.tsx` (`/meu-extrato`), `history.tsx` (`/historico`), `flat-xray-hub.tsx` (`/raio-x-flats`), `service-orders.tsx` (`/servicos`), `service-worker-portal.tsx` (`/servico/:token`), `surveys.tsx` (`/vistorias`).
+  - **Governança, Limpeza & Manutenção**: `dashboard.tsx` (`/dashboard`), `tasks.tsx` (`/tarefas`), `observations.tsx` (`/ocorrencias`, `/avarias`), `lost-and-found.tsx` (`/achados-perdidos`), `shopping-list.tsx` (`/lista-compras`), `reports.tsx` (`/extrato`, `/relatorios`), `maid-statement.tsx` (`/meu-extrato`), `history.tsx` (`/historico`), `flat-xray-hub.tsx` (`/raio-x-flats`), `service-orders.tsx` (`/servicos`), `service-worker-portal.tsx` (`/servico/:token`), `public-flats-status.tsx` (`/status-flats`), `surveys.tsx` (`/vistorias`).
   - **WhatsApp, IA & Comunicação**: `whatsapp-chat.tsx` (`/whatsapp-chat`, `/chat`), `whatsapp-automation.tsx` (`/whatsapp-automation`), `maid-whatsapp-automation.tsx` (`/automacoes-camareiras`), `zapi-connection.tsx` (`/zapi`), `email-hub.tsx` (`/emails`), `notifications-hub.tsx` (`/notificacoes`), `ai-status.tsx` (`/ia-status`), `review-insights.tsx` (`/avaliacoes-ia`).
   - **Financeiro, Tarifas, Fiscal & Frigobar**: `financial-dashboard.tsx` (`/financeiro`), `payments.tsx` (`/pagamentos`), `fiscal-invoices.tsx` (`/notas`, `/nfse`), `tarifas.tsx` (`/tarifas`), `precificacao-sebrae.tsx` (`/precificacao-sebrae`), `minibar-admin.tsx` (`/frigobar-admin`), `minibar-invoices.tsx` (`/frigobar-notas`), `anserve-dashboard.tsx` (`/anserve`), `anserve-restock.tsx` (`/frigobar-reposicao`).
   - **RH, Equipe, Site & Sistema**: `hr-dashboard.tsx` (`/rh`), `ponto-mobile.tsx` (`/ponto`), `equipe.tsx` (`/equipe`), `property-settings.tsx` (`/propriedade`), `site-editor.tsx` (`/editor-site`), `marketing-traffic.tsx` (`/funil-vendas`), `settings.tsx` (`/configuracoes`), `system-logs.tsx` (`/logs`), `server-monitor.tsx` (`/monitor-servidor`).
+
+## Capas de Preview 1200×630 Obrigatórias em Links Novos (`link-preview`)
+- **Regra Obrigatória**: Sempre que criar qualquer **novo link público, externo ou compartilhável no WhatsApp** (portais de hóspede, solicitante, prestador externo ou painéis de consulta somente leitura como `/status-flats`), é **obrigatório** criar junto uma imagem de capa exclusiva `1200x630` (`artifacts/limpeza/public/previews/<slug>-preview.jpg`) seguindo estritamente o padrão minimalista de 3 elementos da marca (fundo escuro `#071A21`/`#091E26` com glow sutil, logo `CORP FLATS` no topo, ícone vetorial minimalista central e título curto em Inter Bold branco na base) — **proibido** reaproveitar capas de outros módulos como improviso.
+- **Onde plugar obrigatoriamente** (leia e siga a skill `link-preview`):
+  1. Gerar a imagem `1200x630` via `node scripts/generate-link-preview.mjs` e inspecioná-la visualmente com `read_file`.
+  2. Configurar OpenGraph (`og:image`, `og:title`, `og:description`) em `resolveSpaOpenGraphMetadata` (`artifacts/api-server/demo-server.mjs`).
+  3. Configurar preview nativo de envio Z-API em `OUTBOUND_PREVIEW_IMAGES`, `classifyOutboundPreviewUrl`, `PREVIEW_SLOT_FILE_MAP` e `normalizePreviewSlotKey` (`artifacts/api-server/zapi-service.mjs`).
+  4. **Painel "Trocar Foto" (`/zapi` e `/whatsapp-automation`)**: Incluir card de upload manual **apenas** para links voltados a hóspedes/clientes; links operacionais/consulta usam capa `1200x630` estática no código.
+  5. Rotas estritamente internas de administração/equipe continuam agrupadas em `sistema-preview.jpg` / `equipe-preview.jpg`, salvo pedido explícito de compartilhamento dedicado.
 
 ## Git, Controle de Versão & Deploy Autorizado (`/deploy`)
 - **PROIBIDO fazer deploy / `git push` sem autorização explícita**: É terminantemente PROIBIDO executar `git push` (que aciona o deploy automático em produção no Render / `corpflats.com.br`) por iniciativa própria após implementar ou corrigir qualquer funcionalidade. Faça todas as edições, sincronização de espelhos (`scripts/`) e validações apenas localmente e **aguarde o usuário autorizar expressamente o deploy** (usando o comando `/deploy` ou autorizando explicitamente no chat, ex.: `"pode fazer deploy"` / `"autorizo o deploy"`).
@@ -174,151 +183,11 @@ export interface AgentToolDefinition<TArgs = any> {
 
 ## 4. Molde Oficial de Tool (`src/agent/tools/_molde-padrao.tool.ts`)
 
-> **INSTRUÇÃO PARA O ANTIGRAVITY:** Sempre que o usuário pedir para criar uma nova ação, endpoint ou integração para a IA usar no sistema, **copie exatamente a estrutura abaixo**. Nunca crie endpoints fora deste padrão.
-
-```typescript
-// src/agent/tools/solicitar-late-checkout.tool.ts
-
-import { AgentToolDefinition, AgentToolResponse, ContextoSessaoInjetado } from '../types/tool-contract';
-import { notifyAdminWhatsApp } from '../services/admin-notifier';
-// Importe aqui os serviços reais do seu banco de dados / ERP:
-// import { reservasRepository, fechaduraService } from '../../services/...';
-
-interface SolicitarLateCheckoutArgs {
-  horario_solicitado: string;
-  confirmacao_hospede: boolean;
-}
-
-export const solicitarLateCheckoutTool: AgentToolDefinition<SolicitarLateCheckoutArgs> = {
-  name: 'solicitar_late_checkout',
-  
-  // 1. DESCRIÇÃO SEMÂNTICA CLARA: Ensina à IA QUANDO e COMO usar a ferramenta
-  description:
-    'Verifica a disponibilidade e aplica a extensão do horário de saída (late check-out) na reserva atual do hóspede. ' +
-    'Deve ser chamada sempre que o hóspede perguntar se pode sair mais tarde ou pedir extensão de horário no dia do check-out.',
-
-  // 2. ESCOPO DE ESTADO: Só fica visível para a IA quando o hóspede já está no imóvel ou prestes a entrar
-  allowedStates: ['PRE_CHECKIN', 'IN_STAY_CONCIERGE'],
-
-  // 3. JSON SCHEMA DOS PARÂMETROS: Explica cada variável para a IA extrair da conversa
-  parametersSchema: {
-    type: 'object',
-    properties: {
-      horario_solicitado: {
-        type: 'string',
-        description: 'Horário desejado pelo hóspede para sair do imóvel no formato HH:MM (ex: "16:00").',
-      },
-      confirmacao_hospede: {
-        type: 'boolean',
-        description:
-          'Passe FALSE na primeira vez para apenas consultar viabilidade e calcular eventual taxa. ' +
-          'Passe TRUE somente após o hóspede ter concordado explicitamente na conversa com a taxa ou condição informada.',
-      },
-    },
-    required: ['horario_solicitado', 'confirmacao_hospede'],
-  },
-
-  // 4. EXECUÇÃO E TRAVAS DETERMINÍSTICAS NO BACKEND
-  async execute(
-    args: SolicitarLateCheckoutArgs,
-    context: ContextoSessaoInjetado
-  ): Promise<AgentToolResponse> {
-    try {
-      // TRAVA 0: Validação de segurança do contexto (Zero-Ask: pega o ID direto da sessão injetada)
-      const reserva = context.reserva_ativa;
-      if (!reserva) {
-        return {
-          status: 'BLOQUEADO_PELA_REGRA',
-          codigo_regra_bloqueio: 'SEM_RESERVA_ATIVA',
-          instrucao_para_ia:
-            'Explique educadamente que você não localizou uma reserva ativa vinculada a este número de telefone e peça o código da reserva ou CPF do titular.',
-        };
-      }
-
-      // Simulação de consulta ao banco de dados do sistema
-      // const conflitoAgenda = await reservasRepository.verificarCheckinMesmoDia(reserva.imovel_id, reserva.data_checkout);
-      const conflitoAgenda = false; // Exemplo
-      const horarioLimiteGratuito = '12:00';
-      const horarioMaximoPago = '17:00';
-      const taxaLateCheckout = 120.0;
-
-      // TRAVA 1: Existe outro hóspede entrando no mesmo dia?
-      if (conflitoAgenda) {
-        return {
-          status: 'BLOQUEADO_PELA_REGRA',
-          codigo_regra_bloqueio: 'CONFLITO_LIMPEZA_PROXIMO_HOSPEDE',
-          dados: { horario_padrao: '11:00', tolerancia_maxima: '11:30' },
-          instrucao_para_ia:
-            `Informe ao hóspede com muita empatia que infelizmente o sistema bloqueou a extensão para as ${args.horario_solicitado} ` +
-            `porque há outro hóspede fazendo check-in hoje às 15h no ${reserva.nome_imovel} e a equipe de limpeza entra às 11h30. ` +
-            `Ofereça uma cortesia de 30 minutos (saída até 11h30) e informe que ele pode deixar as malas guardadas na recepção se precisar.`,
-        };
-      }
-
-      // TRAVA 2: O horário pedido ultrapassa o limite máximo operacional (ex: após 17h vira diária)?
-      if (args.horario_solicitado > horarioMaximoPago) {
-        return {
-          status: 'BLOQUEADO_PELA_REGRA',
-          codigo_regra_bloqueio: 'HORARIO_EXCEDE_LIMITE_LATE_CHECKOUT',
-          dados: { horario_maximo_late_checkout: horarioMaximoPago },
-          instrucao_para_ia:
-            `Explique ao hóspede que nosso limite para late check-out é até as ${horarioMaximoPago}. ` +
-            `Acima desse horário o sistema contabiliza uma nova diária. Pergunte se o horário das ${horarioMaximoPago} (com taxa de R$ ${taxaLateCheckout}) atende a necessidade dele ou se ele prefere cotar uma diária extra.`,
-        };
-      }
-
-      // TRAVA 3: Há disponibilidade, mas exige pagamento de taxa e o hóspede ainda não confirmou
-      if (args.horario_solicitado > horarioLimiteGratuito && !args.confirmacao_hospede) {
-        return {
-          status: 'SIMULACAO_AGUARDANDO_CONFIRMACAO',
-          dados: {
-            horario_solicitado: args.horario_solicitado,
-            valor_taxa: taxaLateCheckout,
-            moeda: 'BRL',
-          },
-          instrucao_para_ia:
-            `Diga ao hóspede que você consultou a agenda do ${reserva.nome_imovel} e o imóvel está disponível para saída às ${args.horario_solicitado}. ` +
-            `Explique que para esse horário há uma taxa fixa de late check-out de R$ ${taxaLateCheckout.toFixed(2)}. ` +
-            `Pergunte se ele confirma a alteração para você registrar no sistema e atualizar a validade da senha da fechadura.`,
-        };
-      }
-
-      // 5. EFETIVAÇÃO NO SISTEMA (Passou por todas as travas e já tem confirmação)
-      // await reservasRepository.atualizarHorarioCheckout(reserva.id, args.horario_solicitado);
-      // await fechaduraService.estenderValidadeSenha(reserva.imovel_id, args.horario_solicitado);
-
-      return {
-        status: 'SUCESSO_EXECUTADO',
-        dados: {
-          reserva_id: reserva.id,
-          novo_horario_checkout: args.horario_solicitado,
-          fechadura_sincronizada: true,
-        },
-        instrucao_para_ia:
-          `Confirme com entusiasmo que o late check-out para as ${args.horario_solicitado} já foi efetivado no sistema para o ${reserva.nome_imovel} ` +
-          `e que a senha da fechadura eletrônica dele já foi atualizada automaticamente para funcionar até esse novo horário.`,
-      };
-
-    } catch (error: any) {
-      // 6. FALLBACK SEGURO COM AVISO NO WHATSAPP DO ADMINISTRADOR
-      await notifyAdminWhatsApp({
-        nivel_urgencia: 'MEDIA',
-        categoria: 'ERRO_SISTEMA_TOOL',
-        hospede_nome: context.hospede?.nome || 'Desconhecido',
-        telefone: context.telefone_remetente,
-        resumo: `Falha técnica ao executar solicitar_late_checkout (${args.horario_solicitado}): ${error.message}`,
-      });
-
-      return {
-        status: 'ERRO_REQUER_HUMANO',
-        instrucao_para_ia:
-          'Peça desculpas ao hóspede dizendo que o sistema de reservas apresentou uma instabilidade momentânea ao tentar gravar a alteração, ' +
-          'mas que você já enviou um alerta automático direto para o WhatsApp da gerência para concluírem a liberação manualmente em instantes.',
-      };
-    }
-  },
-};
-```
+> **INSTRUÇÃO PARA O ANTIGRAVITY:** Antes de criar qualquer nova ação, endpoint ou integração para a IA, leia `src/agent/tools/_molde-padrao.tool.ts` e copie exatamente sua estrutura:
+> 1. `description` semântica clara (quando e como chamar a ferramenta);
+> 2. `allowedStates` restrito aos estados aplicáveis (`COMERCIAL_VENDAS`, `PRE_CHECKIN`, `IN_STAY_CONCIERGE`);
+> 3. `parametersSchema` JSON Schema completo (incluindo `confirmacao_hospede: boolean` em ações com custo/impacto);
+> 4. `execute(args, context)` com travas determinísticas no backend (Zero-Ask via `context.reserva_ativa`), retornando `AgentToolResponse` com `instrucao_para_ia` em todos os ramos e acionando `notifyAdminWhatsApp()` no `catch` ou impasse.
 
 ---
 

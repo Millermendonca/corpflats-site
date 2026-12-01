@@ -4,7 +4,7 @@ process.env.NODE_ENV = "test";
 process.env.PORT = "0";
 process.env.DATABASE_URL = "";
 
-const { buildReadOnlyFlatStatusBoard, httpServer, resolveSpaOpenGraphMetadata } = await import(
+const { buildReadOnlyFlatStatusBoard, httpServer, resolveSpaOpenGraphMetadata, db } = await import(
   "../artifacts/api-server/demo-server.mjs"
 );
 
@@ -304,7 +304,51 @@ try {
   assert.match(htmlText, /Status dos Flats ao Vivo \(Somente Leitura\)/i);
   assert.match(htmlText, /noindex,\s*nofollow/i);
 
-  console.log("✅ [PASS] Todos os 13 cenários do Painel Somente Leitura de Status dos Flats validados com sucesso!");
+  // 14. Regressão #INS-070: limpeza antiga concluída com effectiveDate hoje (carry-over de requestDate anterior) NÃO marca check-out falso
+  const carryOverDb = structuredClone(mockDb);
+  carryOverDb.cleaningRequests = [
+    ...(carryOverDb.cleaningRequests || []),
+    {
+      id: 999,
+      flatId: 2,
+      flatNumber: "114",
+      requestDate: "2026-11-28",
+      effectiveDate: "2026-11-30",
+      status: "clean",
+      reservationCode: "RES-OLD-114",
+      completedAt: "2026-11-28T13:00:00.000Z",
+    },
+  ];
+  const carryBoard = buildReadOnlyFlatStatusBoard(carryOverDb, refMorningBr);
+  const f114Carry = carryBoard.flats.find((x) => x.flatNumber === "114");
+  assert.equal(f114Carry?.state, "occupied", "Card carry-over de data anterior não deve dar baixa falsa de check-out");
+  assert.equal(f114Carry?.canEnter, "no");
+  assert.equal(f114Carry?.isCheckedOutToday, false);
+
+  // 15. Regressão #INS-070: validação real de :token em /api/public/flats-status/:token e bloqueio sem token quando configurado
+  const forgedTokenRes = await fetch(`http://127.0.0.1:${port}/api/public/flats-status/token-invalido-forjado-999`);
+  assert.equal(forgedTokenRes.status, 403, "Qualquer :token inválido na URL deve ser rejeitado com HTTP 403");
+
+  const prevTokenSetting = db.settings?.publicFlatsStatusToken;
+  try {
+    if (!db.settings) db.settings = {};
+    db.settings.publicFlatsStatusToken = "tok_prestador_seguro_2026";
+
+    const bareBlockedRes = await fetch(`http://127.0.0.1:${port}/api/public/flats-status`);
+    assert.equal(bareBlockedRes.status, 403, "Sem token quando publicFlatsStatusToken está ativo deve retornar 403");
+
+    const validTokenRes = await fetch(`http://127.0.0.1:${port}/api/public/flats-status/tok_prestador_seguro_2026`);
+    assert.equal(validTokenRes.status, 200, "Com token configurado válido deve retornar 200");
+    const validTokenJson = await validTokenRes.json();
+    assert.equal(validTokenJson.success, true);
+  } finally {
+    if (db.settings) {
+      if (prevTokenSetting === undefined) delete db.settings.publicFlatsStatusToken;
+      else db.settings.publicFlatsStatusToken = prevTokenSetting;
+    }
+  }
+
+  console.log("✅ [PASS] Todos os 15 cenários do Painel Somente Leitura de Status dos Flats validados com sucesso!");
   httpServer.close();
   process.exit(0);
 } catch (err) {

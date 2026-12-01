@@ -223,13 +223,15 @@ export const atualizarDadosHospedeTool: AgentToolDefinition<AtualizarDadosHosped
 
         const senderDigits = normDigitsSimple(context.telefone_remetente);
         const nowMsExec = Date.now() + Number((globalThis as any).__simulatedTimeOffsetMs || 0);
+        const todayIsoPhone = String(context.data_hora_atual || new Date(nowMsExec).toISOString()).slice(0, 10);
         const activeRequesterReservations: any[] = db.reservations.filter((r: any) => {
           if (!r) return false;
           const st = String(r.status || '').toLowerCase().trim();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out'].includes(st)) {
+          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) {
             return false;
           }
-          if (r.checkoutCompleted) return false;
+          if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
+          if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoPhone) return false;
           const paySt = String(r.paymentStatus || '').toLowerCase().trim();
           const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
           const holdExp = r.expiresAt || r.holdExpiresAt;
@@ -563,8 +565,9 @@ export const atualizarDadosHospedeTool: AgentToolDefinition<AtualizarDadosHosped
           if (!r) return false;
           if (r.isRoomMoveHistoricalSegment && String(r.checkoutDate || '').slice(0, 10) <= todayIsoVeh) return false;
           const st = String(r.status || '').toLowerCase().trim();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out'].includes(st)) return false;
-          if (r.checkoutCompleted) return false;
+          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) return false;
+          if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
+          if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoVeh) return false;
           const paySt = String(r.paymentStatus || '').toLowerCase().trim();
           const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
           const holdExp = r.expiresAt || r.holdExpiresAt;

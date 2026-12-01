@@ -22,9 +22,11 @@ import {
   normalizeFlatDraftState,
   isAmenityTagActive,
   toggleAmenityTagList,
+  removeTagFromList,
   setStructuredFieldInTagList,
   deriveStructuredFromTags,
   canonicalizeAmenityTagId,
+  matchesAmenitySearch,
 } from "@/lib/flat-amenities";
 import ServiceOrders from "@/pages/service-orders";
 import Tasks from "@/pages/tasks";
@@ -278,7 +280,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
         lockBatteryType: selectedFlat.technicalSheet?.lockBatteryType || "",
         showerModel: selectedFlat.technicalSheet?.showerModel || "",
         tvModel: selectedFlat.technicalSheet?.tvModel || "",
-        voltage: selectedFlat.technicalSheet?.voltage || "220V",
+        voltage: selectedFlat.technicalSheet?.voltage || "",
         inventoryNotes: selectedFlat.technicalSheet?.inventoryNotes || "",
       });
     }
@@ -429,6 +431,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
               bedType: deriveStructuredFromTags(editTags).bedType,
               hasMicrowave: deriveStructuredFromTags(editTags).hasMicrowave,
               features: [],
+              amenities: [],
               notes: editNotes,
               technicalSheet: editTechSheet,
             };
@@ -1855,7 +1858,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                       <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-60 overflow-y-auto p-1">
                         {FLAT_AMENITIES_CATALOG.filter((a) => {
                           if (tagCategoryFilter !== "all" && a.category !== tagCategoryFilter) return false;
-                          if (tagSearch.trim() && !a.label.toLowerCase().includes(tagSearch.toLowerCase())) return false;
+                          if (tagSearch.trim() && !matchesAmenitySearch(a, tagSearch)) return false;
                           return true;
                         }).map((amenity) => {
                           const isChecked = isAmenityTagActive(editTags, amenity.id);
@@ -1885,6 +1888,22 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                           placeholder="Adicionar tag personalizada (ex: Cortina Nova 2026, Colchão Extra)..."
                           value={customTagInput}
                           onChange={(e) => setCustomTagInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              const trimmed = customTagInput.trim();
+                              if (!trimmed) return;
+                              const canonId = canonicalizeAmenityTagId(trimmed);
+                              if (canonId) {
+                                if (!isAmenityTagActive(editTags, canonId)) {
+                                  handleToggleAmenityTag(trimmed, canonId);
+                                }
+                              } else if (!editTags.some((t) => t.trim().toLowerCase() === trimmed.toLowerCase())) {
+                                setEditTags((prev) => [...prev, trimmed]);
+                              }
+                              setCustomTagInput("");
+                            }
+                          }}
                           className="h-8 text-xs rounded-xl"
                         />
                         <Button
@@ -1909,6 +1928,40 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                           + Tag
                         </Button>
                       </div>
+
+                      {/* Pílulas de todas as tags ativas (catálogo + personalizadas) para remoção com 1 clique */}
+                      {editTags.length > 0 && (
+                        <div className="space-y-1.5 pt-2 border-t">
+                          <Label className="text-[11px] font-bold text-muted-foreground block">
+                            Tags Ativas no Flat {selectedFlat.number} ({editTags.length}):
+                          </Label>
+                          <div className="flex flex-wrap gap-1.5 p-2.5 bg-muted/20 border rounded-xl">
+                            {editTags.map((tag) => (
+                              <span
+                                key={tag}
+                                className="inline-flex items-center gap-1.5 text-[11px] bg-primary/10 text-primary font-bold px-2.5 py-1 rounded-lg border border-primary/20"
+                              >
+                                <span>{tag}</span>
+                                <button
+                                  type="button"
+                                  aria-label={`Remover tag ${tag}`}
+                                  onClick={() => {
+                                    const nextTags = removeTagFromList(editTags, tag);
+                                    const derived = deriveStructuredFromTags(nextTags);
+                                    setEditTags(nextTags);
+                                    setEditAcType(derived.airConditionerType);
+                                    setEditBedType(derived.bedType);
+                                    setEditHasMicrowave(derived.hasMicrowave);
+                                  }}
+                                  className="hover:text-rose-500 font-black ml-0.5"
+                                >
+                                  ✕
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex justify-end">

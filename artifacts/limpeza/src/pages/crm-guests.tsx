@@ -323,8 +323,12 @@ export default function CrmGuests() {
 
   // ── Integração Google Contatos (Caller ID & WhatsApp) ──
   const [googleContactsModalOpen, setGoogleContactsModalOpen] = useState(false)
+  const [googleModalTab, setGoogleModalTab] = useState<"sync" | "internals" | "advanced">("sync")
   const [googleStatus, setGoogleStatus] = useState<any | null>(null)
   const [loadingGoogleStatus, setLoadingGoogleStatus] = useState(false)
+  const [auditingGoogle, setAuditingGoogle] = useState(false)
+  const [googleAuditReport, setGoogleAuditReport] = useState<any | null>(null)
+  const [lastSyncSummary, setLastSyncSummary] = useState<any | null>(null)
   const [syncingAllGoogle, setSyncingAllGoogle] = useState(false)
   const [syncingGuestId, setSyncingGuestId] = useState<number | null>(null)
   const [showAdvancedGoogleConfig, setShowAdvancedGoogleConfig] = useState(false)
@@ -332,6 +336,33 @@ export default function CrmGuests() {
   const [googleClientSecretInput, setGoogleClientSecretInput] = useState("")
   const [googleManualTokenInput, setGoogleManualTokenInput] = useState("")
   const [savingGoogleConfig, setSavingGoogleConfig] = useState(false)
+  const [protectedInternalsDraft, setProtectedInternalsDraft] = useState<Array<{
+    id: string
+    name: string
+    phonesText: string
+    orgName: string
+    role: string
+    syncToGoogle: boolean
+    isSystemDefault?: boolean
+  }>>([])
+  const [savingInternals, setSavingInternals] = useState(false)
+  const [newInternalName, setNewInternalName] = useState("")
+  const [newInternalPhones, setNewInternalPhones] = useState("")
+  const [newInternalRole, setNewInternalRole] = useState("Recepção / Garagem")
+  const [newInternalOrg, setNewInternalOrg] = useState("CorpFlats • Edifício Soho")
+  const [unknownOsNames, setUnknownOsNames] = useState<Record<string, string>>({})
+  const [resolvingOsResource, setResolvingOsResource] = useState<string | null>(null)
+
+  const mapInternalsToDraft = (items: any[]) =>
+    (Array.isArray(items) ? items : []).map((item: any, idx: number) => ({
+      id: String(item.id || `internal_${idx}`),
+      name: String(item.name || ""),
+      phonesText: Array.isArray(item.phones) ? item.phones.join(", ") : String(item.phone || ""),
+      orgName: String(item.orgName || "CorpFlats • Operação Interna"),
+      role: String(item.role || "Contato Interno"),
+      syncToGoogle: item.syncToGoogle !== false,
+      isSystemDefault: Boolean(item.isSystemDefault)
+    }))
 
   const fetchGoogleContactsStatus = async () => {
     setLoadingGoogleStatus(true)
@@ -343,12 +374,214 @@ export default function CrmGuests() {
         if (data.clientId && !googleClientIdInput) {
           setGoogleClientIdInput(data.clientId)
         }
+        if (Array.isArray(data.protectedInternalContacts)) {
+          setProtectedInternalsDraft(mapInternalsToDraft(data.protectedInternalContacts))
+        }
       }
     } catch (err) {
       console.error("Erro ao consultar status do Google Contatos:", err)
     } finally {
       setLoadingGoogleStatus(false)
     }
+  }
+
+  const handleAuditGoogleContacts = async () => {
+    setAuditingGoogle(true)
+    try {
+      const res = await fetch("/api/pms/guests/google-contacts/audit", {
+        method: "POST",
+        credentials: "include"
+      })
+      const data = await res.json()
+      await fetchGoogleContactsStatus()
+      if (data.success) {
+        setGoogleAuditReport(data)
+        setLastSyncSummary(null)
+        const prefill: Record<string, string> = {}
+        for (const u of (data.unknownServiceOrderContacts || [])) {
+          if (u?.resourceName) prefill[u.resourceName] = u.suggestedName || "Recepção Soho"
+        }
+        setUnknownOsNames(prev => ({ ...prefill, ...prev }))
+        const s = data.summary || {}
+        toast({
+          title: s.totalPendingChanges > 0
+            ? `🔍 Auditoria concluída: ${s.totalPendingChanges} ajustes encontrados`
+            : "✅ Auditoria concluída: Agenda 100% alinhada ao CRM!",
+          description: `Nomes errados: ${s.wrongNameCount || 0} • Faltando no Google: ${s.missingInGoogleCount || 0} • Internos: ${s.internalFixesCount || 0} • Duplicatas: ${s.duplicatesToDeleteCount || 0}`
+        })
+      } else if (data.tokenExpired || String(data.error || "").includes("401")) {
+        toast({
+          title: "Sessão Google expirada",
+          description: "Reconecte sua conta Google para executar a auditoria da agenda.",
+          variant: "destructive"
+        })
+        handleConnectGoogleOAuthPopup()
+      } else {
+        toast({
+          title: "Falha na auditoria",
+          description: data.error || "Não foi possível consultar o Google Contatos.",
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao auditar Google Contatos",
+        description: err.message,
+        variant: "destructive"
+      })
+    } finally {
+      setAuditingGoogle(false)
+    }
+  }
+
+  const handleResolveUnknownOs = async (item: any, action: "promote_internal" | "delete") => {
+    if (!item?.resourceName) return
+    const targetName = (unknownOsNames[item.resourceName] || item.suggestedName || "").trim()
+    if (action === "promote_internal" && !targetName) {
+      toast({
+        title: "Informe o nome correto",
+        description: "Digite o nome do setor ou pessoa (ex.: Garagem / Estacionamento Soho ou Recepção Soho).",
+        variant: "destructive"
+      })
+      return
+    }
+    setResolvingOsResource(item.resourceName)
+    try {
+      const res = await fetch("/api/pms/guests/google-contacts/resolve-unknown-os", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          action,
+          resourceName: item.resourceName,
+          etag: item.etag,
+          name: targetName,
+          phones: item.phones || [],
+          orgName: "CorpFlats • Edifício Soho",
+          role: /garagem|estacionamento/i.test(targetName) ? "Garagem / Estacionamento" : /recep|portaria/i.test(targetName) ? "Recepção" : "Operação Interna"
+        })
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        setGoogleAuditReport((prev: any) => prev ? {
+          ...prev,
+          unknownServiceOrderContacts: (prev.unknownServiceOrderContacts || []).filter((x: any) => x.resourceName !== item.resourceName)
+        } : prev)
+        setLastSyncSummary((prev: any) => prev ? {
+          ...prev,
+          unknownServiceOrderContacts: (prev.unknownServiceOrderContacts || []).filter((x: any) => x.resourceName !== item.resourceName)
+        } : prev)
+        if (Array.isArray(data.protectedInternalContacts)) {
+          setProtectedInternalsDraft(mapInternalsToDraft(data.protectedInternalContacts))
+        }
+        await fetchGoogleContactsStatus()
+        toast({
+          title: action === "promote_internal" ? `✅ Renomeado para "${targetName}" e protegido!` : "🗑️ Contato excluído do Google Contatos",
+          description: action === "promote_internal"
+            ? "Adicionado aos Contatos Internos Protegidos e corrigido imediatamente na agenda Google."
+            : "O registro contaminado foi removido com segurança."
+        })
+      } else {
+        toast({
+          title: "Não foi possível concluir a ação",
+          description: data.error || "Tente reconectar sua conta Google.",
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao resolver contato",
+        description: err.message,
+        variant: "destructive"
+      })
+    } finally {
+      setResolvingOsResource(null)
+    }
+  }
+
+  const handleSaveProtectedInternals = async (applyNow = false, resetDefaults = false) => {
+    setSavingInternals(true)
+    try {
+      const payloadItems = protectedInternalsDraft
+        .map(item => ({
+          id: item.id,
+          name: item.name.trim(),
+          phones: item.phonesText.split(/[,;\/]+/).map(s => s.trim()).filter(Boolean),
+          orgName: item.orgName.trim() || "CorpFlats • Operação Interna",
+          role: item.role.trim() || "Contato Interno",
+          syncToGoogle: item.syncToGoogle,
+          isSystemDefault: item.isSystemDefault
+        }))
+        .filter(item => item.name && item.phones.length > 0)
+
+      const res = await fetch("/api/pms/guests/google-contacts/protected-internals", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(resetDefaults ? { resetDefaults: true, applyNow } : { items: payloadItems, applyNow })
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        setProtectedInternalsDraft(mapInternalsToDraft(data.items || []))
+        await fetchGoogleContactsStatus()
+        if (data.syncResult) setLastSyncSummary(data.syncResult)
+        toast({
+          title: resetDefaults
+            ? "Contatos internos padrão restaurados!"
+            : applyNow
+              ? "✅ Internos protegidos salvos e aplicados no Google!"
+              : "✅ Lista de Contatos Internos Protegidos salva!",
+          description: applyNow && data.syncResult
+            ? `Atualizados: ${data.syncResult.updatedCount || 0} • Criados: ${data.syncResult.createdCount || 0} • Duplicados removidos: ${data.syncResult.deletedCount || 0}`
+            : `${(data.items || []).length} contato(s) protegidos contra sobrescrita pelo CRM.`
+        })
+      } else {
+        toast({
+          title: "Erro ao salvar contatos internos",
+          description: data.error || "Verifique os dados informados.",
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao salvar lista protegida",
+        description: err.message,
+        variant: "destructive"
+      })
+    } finally {
+      setSavingInternals(false)
+    }
+  }
+
+  const handleAddProtectedInternalDraft = () => {
+    const cleanName = newInternalName.trim()
+    const cleanPhones = newInternalPhones.trim()
+    if (!cleanName || cleanPhones.replace(/\D/g, "").length < 8) {
+      toast({
+        title: "Dados incompletos",
+        description: "Informe o nome do setor/contato e pelo menos um telefone válido com DDD.",
+        variant: "destructive"
+      })
+      return
+    }
+    setProtectedInternalsDraft(prev => [
+      ...prev,
+      {
+        id: `custom_${Date.now()}`,
+        name: cleanName,
+        phonesText: cleanPhones,
+        orgName: newInternalOrg.trim() || "CorpFlats • Edifício Soho",
+        role: newInternalRole.trim() || "Operação Interna",
+        syncToGoogle: true,
+        isSystemDefault: false
+      }
+    ])
+    setNewInternalName("")
+    setNewInternalPhones("")
+    toast({
+      title: `"${cleanName}" adicionado à lista`,
+      description: 'Clique em "Salvar e Aplicar no Google" para gravar e atualizar a agenda.'
+    })
   }
 
   const handleToggleGoogleAutoSync = async (checked: boolean) => {
@@ -429,6 +662,8 @@ export default function CrmGuests() {
         method: "POST",
         credentials: "include"
       })
+      setGoogleAuditReport(null)
+      setLastSyncSummary(null)
       await fetchGoogleContactsStatus()
       toast({
         title: "Conta Google desconectada",
@@ -442,26 +677,36 @@ export default function CrmGuests() {
     try {
       const res = await fetch("/api/pms/guests/google-contacts/sync-all", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
         credentials: "include"
       })
       const data = await res.json()
       await fetchGoogleContactsStatus()
       fetchGuests()
-      if (data.syncedCount > 0) {
+      if (data.success) {
+        setLastSyncSummary(data)
+        setGoogleAuditReport(null)
+        const prefill: Record<string, string> = {}
+        for (const u of (data.unknownServiceOrderContacts || [])) {
+          if (u?.resourceName) prefill[u.resourceName] = u.suggestedName || "Recepção Soho"
+        }
+        setUnknownOsNames(prev => ({ ...prefill, ...prev }))
         toast({
-          title: `✅ ${data.syncedCount} contatos sincronizados e reparados no Google!`,
-          description: `Atualizados: ${data.updatedCount} • Criados: ${data.createdCount}${data.deletedCount ? ` • Duplicados removidos: ${data.deletedCount}` : ""}`
+          title: `✅ Reparo e sincronização concluídos!`,
+          description: `Atualizados: ${data.updatedCount || 0} (nomes corrigidos: ${data.wrongNameFixedCount || 0}) • Criados: ${data.createdCount || 0} • Duplicados removidos: ${data.deletedCount || 0} • Já em dia: ${data.alreadyUpToDateCount || 0}`
         })
       } else if (data.tokenExpired || String(data.firstError || "").includes("401") || !googleStatus?.connected) {
         toast({
           title: "Reconectando ao Google Contatos...",
-          description: "Sua sessão OAuth do Google expirou. Confirme sua conta na janela que se abriu para concluir o reparo automático da agenda."
+          description: "Sua sessão OAuth do Google expirou. Confirme sua conta na janela que se abriu para continuar."
         })
         handleConnectGoogleOAuthPopup()
       } else {
         toast({
-          title: "Sincronização concluída",
-          description: data.firstError || `Processados: ${data.totalProcessed} hóspedes.`
+          title: "Sincronização concluída com avisos",
+          description: data.firstError || `Processados: ${data.totalProcessed} hóspedes.`,
+          variant: data.errorCount > 0 ? "destructive" : "default"
         })
       }
     } catch (err: any) {
@@ -491,6 +736,11 @@ export default function CrmGuests() {
         })
         fetchGuests()
         fetchGoogleContactsStatus()
+      } else if (data.sharedPhoneConflict || data.skipped) {
+        toast({
+          title: "Aviso na sincronização",
+          description: data.reason || "Hóspede não elegível ou telefone compartilhado no CRM."
+        })
       } else {
         window.open(`/api/pms/guests/${guest.id}/google-contacts/export.vcf`, "_blank")
         toast({
@@ -566,10 +816,10 @@ export default function CrmGuests() {
       if (ev.data?.type === "GOOGLE_CONTACTS_CONNECTED") {
         fetchGoogleContactsStatus()
         toast({
-          title: "✅ Conta Google Conectada! Sincronizando e reparando contatos...",
-          description: "A agenda Google Contatos está sendo atualizada e descontaminada automaticamente."
+          title: "✅ Conta Google Conectada! Auditando divergências...",
+          description: "Analisando sua agenda sem alterar nada ainda para mostrar exatamente o que precisa ser corrigido."
         })
-        handleSyncAllGoogleContacts()
+        handleAuditGoogleContacts()
       }
     }
     const handleCalendarUpdated = () => {
@@ -1643,13 +1893,23 @@ export default function CrmGuests() {
                 setGoogleContactsModalOpen(true)
                 fetchGoogleContactsStatus()
               }}
-              className="h-10 px-3.5 rounded-2xl text-xs font-bold gap-1.5 border-emerald-500/40 bg-emerald-500/5 hover:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              className={`h-10 px-3.5 rounded-2xl text-xs font-bold gap-1.5 ${
+                googleStatus?.tokenExpired || googleStatus?.needsReconnect
+                  ? "border-amber-500/60 bg-amber-500/10 hover:bg-amber-500/20 text-amber-800 dark:text-amber-300"
+                  : "border-emerald-500/40 bg-emerald-500/5 hover:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+              }`}
             >
-              <Phone className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Google Contatos (Caller ID)</span>
-              {googleStatus?.connected && (
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              {googleStatus?.tokenExpired || googleStatus?.needsReconnect ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+              ) : (
+                <Phone className="w-3.5 h-3.5 text-emerald-600" />
               )}
+              <span>Google Contatos (Caller ID)</span>
+              {googleStatus?.tokenExpired || googleStatus?.needsReconnect ? (
+                <Badge className="bg-amber-600 text-white text-[9px] px-1.5 py-0 h-4">Reconectar</Badge>
+              ) : googleStatus?.connected ? (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              ) : null}
             </Button>
 
             <Button
@@ -5371,9 +5631,9 @@ export default function CrmGuests() {
           </DialogContent>
         </Dialog>
 
-        {/* ── MODAL CENTRAL DE INTEGRAÇÃO GOOGLE CONTATOS (CALLER ID & WHATSAPP) ── */}
+        {/* ── MODAL CENTRAL DE INTEGRAÇÃO GOOGLE CONTATOS (CALLER ID, AUDITORIA & INTERNOS PROTEGIDOS) ── */}
         <Dialog open={googleContactsModalOpen} onOpenChange={setGoogleContactsModalOpen}>
-          <DialogContent className="sm:max-w-3xl max-h-[90vh] overflow-y-auto bg-card border border-border rounded-3xl p-6 shadow-2xl">
+          <DialogContent className="sm:max-w-4xl max-h-[92vh] overflow-y-auto bg-card border border-border rounded-3xl p-6 shadow-2xl">
             <DialogHeader className="border-b border-border pb-4">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -5382,243 +5642,746 @@ export default function CrmGuests() {
                   </div>
                   <div>
                     <DialogTitle className="text-lg font-black text-foreground flex items-center gap-2 flex-wrap">
-                      <span>Integração Google Contatos • Identificador de Chamadas</span>
-                      {googleStatus?.connected ? (
+                      <span>Google Contatos • CRM Fonte Única da Verdade</span>
+                      {googleStatus?.tokenExpired || googleStatus?.needsReconnect ? (
+                        <Badge className="bg-amber-600 text-white text-[10px]">
+                          ⚠️ Sessão Expirada — Reconectar
+                        </Badge>
+                      ) : googleStatus?.connected ? (
                         <Badge className="bg-emerald-600 text-white text-[10px]">
                           ✓ Conta Google Conectada
                         </Badge>
                       ) : (
                         <Badge variant="outline" className="text-[10px] border-blue-500/40 text-blue-600">
-                          Pronto para Sincronizar
+                          Pronto para Conectar
                         </Badge>
                       )}
                     </DialogTitle>
                     <DialogDescription className="text-xs text-muted-foreground mt-1">
-                      Salva automaticamente todos os hóspedes do CRM na sua agenda do Google Contatos para identificar quem está ligando no celular e no WhatsApp.
+                      Corrige nomes errados/trocados na agenda usando o CRM como referência por telefone, protege Recepção/Garagem/Equipe e exibe [UH] somente em estadias ativas ou confirmadas.
                     </DialogDescription>
                   </div>
                 </div>
               </div>
             </DialogHeader>
 
-            <div className="space-y-5 py-2">
-              {/* Resumo de Métricas */}
-              <div className="grid grid-cols-3 gap-3">
-                <div className="p-3.5 rounded-2xl bg-muted/40 border border-border">
-                  <div className="text-[10px] font-bold uppercase text-muted-foreground">Hóspedes com Telefone</div>
-                  <div className="text-xl font-black text-foreground mt-0.5">
-                    {googleStatus?.guestsWithPhoneCount ?? guests.filter(g => g.phone).length}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20">
-                  <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">Sincronizados Google API</div>
-                  <div className="text-xl font-black text-emerald-600 mt-0.5">
-                    {googleStatus?.syncedGuestsCount ?? 0}
-                  </div>
-                </div>
-                <div className="p-3.5 rounded-2xl bg-blue-500/10 border border-blue-500/20">
-                  <div className="text-[10px] font-bold uppercase text-blue-700 dark:text-blue-300">Padrão no Visor</div>
-                  <div className="text-xs font-black text-blue-600 mt-1 truncate">
-                    Nome • Empresa [UH]
-                  </div>
-                </div>
-              </div>
-
-              {/* Simulação do Visor do Celular quando o hóspede ligar */}
-              {(() => {
-                const sample = googleStatus?.previewContacts?.[0] || {
-                  displayName: "João Silva • Petrobras [UH 204]",
-                  organizationName: "Petrobras • CorpFlats",
-                  jobTitle: "Mensalista • UH 204 • RES-605",
-                  e164Phone: "+5522999887766",
-                  email: "joao.silva@empresa.com.br",
-                  notesText: "📋 Código CRM: HOSP-00001 | Perfil: Mensalista\n🏢 Empresa: Petrobras\n🏨 Unidade/Reserva: UH 204 • Reserva RES-605\n🪪 CPF: 123.456.789-00\n📍 Cidade/UF: Campos dos Goytacazes/RJ\n🚗 Veículo: ABC1D23\n🏷️ Tags: VIP, Corporativo"
-                }
-                return (
-                  <div className="p-4 rounded-2xl bg-slate-900 text-slate-100 border border-slate-800 shadow-inner space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                        Prévia Real: Como aparece no Celular quando o Hóspede Ligar
-                      </span>
-                      <span className="text-[10px] text-slate-400 font-mono">{sample.e164Phone || "+55 22 99999-9999"}</span>
-                    </div>
-                    <div className="text-base sm:text-lg font-black text-white tracking-tight">
-                      {sample.displayName}
-                    </div>
-                    <div className="text-xs text-emerald-300 font-semibold">
-                      {sample.organizationName} — {sample.jobTitle}
-                    </div>
-                    <div className="p-2.5 rounded-xl bg-slate-800/90 border border-slate-700 text-[11px] text-slate-300 font-mono whitespace-pre-line leading-relaxed">
-                      {sample.notesText}
-                    </div>
-                  </div>
-                )
-              })()}
-
-              {/* OPÇÃO 1: Sincronização Automática em Tempo Real via API do Google */}
-              <div className="p-4 rounded-2xl border border-border bg-card space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            {/* Alerta Visível de Expiração OAuth2 ou Ausência de Refresh Token */}
+            {(googleStatus?.tokenExpired || googleStatus?.needsReconnect) && (
+              <div className="p-3.5 rounded-2xl bg-amber-500/15 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                   <div>
-                    <h3 className="text-sm font-black text-foreground flex items-center gap-2">
-                      <span>1. Sincronização Automática em Tempo Real (Google People API)</span>
-                    </h3>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      Todo hóspede novo ou editado no CRM é salvo automaticamente na nuvem do seu Google Contatos.
-                    </p>
+                    <div className="text-xs font-black text-amber-900 dark:text-amber-200">
+                      Sessão OAuth2 expirada — Auto-Sync pausado até reconectar
+                    </div>
+                    <div className="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-0.5">
+                      {googleStatus?.lastAuthError || "Sua credencial do Google Contatos venceu. Clique ao lado para reconectar em 1 clique."}
+                      {!googleStatus?.hasClientSecret && " Dica: informe o Client Secret na aba Credenciais para renovação automática permanente (sem expirar em 1h)."}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <Label className="text-xs font-bold">Auto-Sync CRM</Label>
-                    <Switch
-                      checked={Boolean(googleStatus?.enabled ?? true)}
-                      onCheckedChange={handleToggleGoogleAutoSync}
-                    />
+                </div>
+                <Button
+                  size="sm"
+                  onClick={handleConnectGoogleOAuthPopup}
+                  className="rounded-xl text-xs font-black gap-1.5 bg-amber-600 hover:bg-amber-700 text-white shrink-0"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Reconectar Agora</span>
+                </Button>
+              </div>
+            )}
+
+            {googleStatus?.connected && !googleStatus?.hasRefreshToken && !googleStatus?.tokenExpired && (
+              <div className="px-3.5 py-2 rounded-xl bg-sky-500/10 border border-sky-500/30 text-[11px] text-sky-800 dark:text-sky-200 flex items-center justify-between gap-2">
+                <span>
+                  ℹ️ Conectado via token temporário (expira em ~1 hora). Para manter o auto-sync 24h sem reconectar, adicione o <strong>Client Secret</strong> na aba <em>Credenciais</em>.
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => { setGoogleModalTab("advanced"); setShowAdvancedGoogleConfig(true) }}
+                  className="h-7 text-[11px] font-bold text-sky-700 dark:text-sky-300 shrink-0"
+                >
+                  Configurar
+                </Button>
+              </div>
+            )}
+
+            {/* Abas do Modal */}
+            <div className="flex flex-wrap gap-2 border-b border-border pb-3">
+              <Button
+                size="sm"
+                variant={googleModalTab === "sync" ? "default" : "outline"}
+                onClick={() => setGoogleModalTab("sync")}
+                className="rounded-xl text-xs font-bold gap-1.5"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Sincronizar & Auditar</span>
+                {googleAuditReport?.summary?.totalPendingChanges > 0 && (
+                  <Badge className="bg-amber-500 text-white text-[10px] px-1.5 py-0 h-4">
+                    {googleAuditReport.summary.totalPendingChanges}
+                  </Badge>
+                )}
+              </Button>
+              <Button
+                size="sm"
+                variant={googleModalTab === "internals" ? "default" : "outline"}
+                onClick={() => setGoogleModalTab("internals")}
+                className="rounded-xl text-xs font-bold gap-1.5"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Internos Protegidos ({protectedInternalsDraft.length})</span>
+              </Button>
+              <Button
+                size="sm"
+                variant={googleModalTab === "advanced" ? "default" : "outline"}
+                onClick={() => setGoogleModalTab("advanced")}
+                className="rounded-xl text-xs font-bold gap-1.5"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Credenciais, vCard & Logs</span>
+              </Button>
+            </div>
+
+            {googleModalTab === "sync" && (
+              <div className="space-y-4 py-1">
+                {/* Resumo de Métricas */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <div className="p-3 rounded-2xl bg-muted/40 border border-border">
+                    <div className="text-[10px] font-bold uppercase text-muted-foreground">Elegíveis no CRM</div>
+                    <div className="text-xl font-black text-foreground mt-0.5">
+                      {googleStatus?.guestsWithPhoneCount ?? guests.filter(g => g.phone).length}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/20">
+                    <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">Sincronizados</div>
+                    <div className="text-xl font-black text-emerald-600 mt-0.5">
+                      {googleStatus?.syncedGuestsCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/20">
+                    <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">Telefones Compartilhados</div>
+                    <div className="text-xl font-black text-amber-600 mt-0.5">
+                      {googleStatus?.sharedPhoneConflictsCount ?? 0}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-2xl bg-blue-500/10 border border-blue-500/20">
+                    <div className="text-[10px] font-bold uppercase text-blue-700 dark:text-blue-300">Formato no Visor</div>
+                    <div className="text-[11px] font-black text-blue-600 mt-1 leading-tight">
+                      Nome • Empresa [UH ativa]
+                    </div>
                   </div>
                 </div>
 
-                {googleStatus?.connected ? (
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30">
-                    <div className="flex items-center gap-3">
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                      <div>
-                        <div className="text-xs font-black text-foreground">
-                          Conectado: {googleStatus.connectedEmail || "Conta Google Ativa"}
+                {/* Painel de Conexão + Botões Principais (Auditar + Aplicar Reparo) */}
+                <div className="p-4 rounded-2xl border border-border bg-card space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-black text-foreground">
+                        Auditoria Segura e Sincronização com Google People API
+                      </h3>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        Use <strong>Auditar Divergências</strong> para inspecionar nomes errados, duplicatas e contatos "Ordem de Serviço" antes de aplicar.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Label className="text-xs font-bold">Auto-Sync</Label>
+                      <Switch
+                        checked={Boolean(googleStatus?.enabled ?? true)}
+                        onCheckedChange={handleToggleGoogleAutoSync}
+                      />
+                    </div>
+                  </div>
+
+                  {googleStatus?.connected ? (
+                    <div className="flex flex-col gap-3 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div>
+                            <div className="text-xs font-black text-foreground">
+                              Conectado: {googleStatus.connectedEmail || "Conta Google Ativa"}
+                            </div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {googleStatus.lastSyncAt
+                                ? `Última sincronização: ${new Date(googleStatus.lastSyncAt).toLocaleString("pt-BR")}`
+                                : "Pronto para auditar e reparar sua agenda."}
+                            </div>
+                          </div>
                         </div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {googleStatus.lastSyncAt
-                            ? `Última sincronização: ${new Date(googleStatus.lastSyncAt).toLocaleString("pt-BR")}`
-                            : "Pronto para sincronizar todos os hóspedes."}
-                        </div>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={handleDisconnectGoogle}
+                          className="rounded-xl text-xs font-bold text-rose-600 border-rose-200 self-start sm:self-auto"
+                        >
+                          Desconectar
+                        </Button>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={handleAuditGoogleContacts}
+                          disabled={auditingGoogle || syncingAllGoogle}
+                          className="rounded-xl text-xs font-black gap-1.5 border-blue-500/50 bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300"
+                        >
+                          <Search className={`w-3.5 h-3.5 ${auditingGoogle ? "animate-spin" : ""}`} />
+                          <span>{auditingGoogle ? "Auditando agenda..." : "1º Auditar Divergências (Prévia Segura)"}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          onClick={handleSyncAllGoogleContacts}
+                          disabled={syncingAllGoogle || auditingGoogle}
+                          className="rounded-xl text-xs font-black gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${syncingAllGoogle ? "animate-spin" : ""}`} />
+                          <span>{syncingAllGoogle ? "Aplicando reparo..." : "2º Aplicar Reparo e Sincronizar Tudo"}</span>
+                        </Button>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        onClick={handleSyncAllGoogleContacts}
-                        disabled={syncingAllGoogle}
-                        className="rounded-xl text-xs font-black gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${syncingAllGoogle ? "animate-spin" : ""}`} />
-                        <span>{syncingAllGoogle ? "Sincronizando..." : "Sincronizar Todos Agora"}</span>
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={handleDisconnectGoogle}
-                        className="rounded-xl text-xs font-bold text-rose-600 border-rose-200"
-                      >
-                        Desconectar
-                      </Button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-muted/40 border border-border">
-                    <div className="text-xs text-muted-foreground">
-                      Conecte sua conta Google para enviar automaticamente os contatos para o seu celular.
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                  ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl bg-muted/40 border border-border">
+                      <div className="text-xs text-muted-foreground">
+                        Conecte sua conta Google para auditar divergências e sincronizar todos os hóspedes do CRM automaticamente.
+                      </div>
                       <Button
                         size="sm"
                         onClick={handleConnectGoogleOAuthPopup}
-                        className="rounded-xl text-xs font-black gap-1.5 bg-primary text-primary-foreground"
+                        className="rounded-xl text-xs font-black gap-1.5 bg-primary text-primary-foreground shrink-0"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
                         <span>Conectar Conta Google (OAuth2)</span>
                       </Button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Resumo Pós-Sincronização */}
+                {lastSyncSummary && (
+                  <div className="p-4 rounded-2xl border border-emerald-500/40 bg-emerald-500/5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <h4 className="text-xs font-black uppercase tracking-wide text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4" />
+                        Relatório do Reparo Aplicado
+                      </h4>
+                      <span className="text-[11px] text-muted-foreground">
+                        {lastSyncSummary.lastSyncAt ? new Date(lastSyncSummary.lastSyncAt).toLocaleTimeString("pt-BR") : ""}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] text-muted-foreground font-bold">Atualizados</div>
+                        <div className="text-base font-black text-emerald-600">{lastSyncSummary.updatedCount || 0}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] text-muted-foreground font-bold">Nomes Corrigidos</div>
+                        <div className="text-base font-black text-blue-600">{lastSyncSummary.wrongNameFixedCount || 0}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] text-muted-foreground font-bold">Criados</div>
+                        <div className="text-base font-black text-indigo-600">{lastSyncSummary.createdCount || 0}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] text-muted-foreground font-bold">Duplicatas Remov.</div>
+                        <div className="text-base font-black text-rose-600">{lastSyncSummary.deletedCount || 0}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] text-muted-foreground font-bold">Já em Dia</div>
+                        <div className="text-base font-black text-muted-foreground">{lastSyncSummary.alreadyUpToDateCount || 0}</div>
+                      </div>
+                    </div>
+                    {lastSyncSummary.firstError && (
+                      <div className="text-xs text-rose-600 font-semibold">
+                        ⚠️ Aviso ({lastSyncSummary.errorCount || 1} erro(s)): {lastSyncSummary.firstError}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Contatos "Ordem de Serviço(s)" Não Reconhecidos — Resolução em 1 Clique (tanto na Auditoria quanto pós-Sync) */}
+                {(() => {
+                  const unknownList = googleAuditReport?.unknownServiceOrderContacts || lastSyncSummary?.unknownServiceOrderContacts || []
+                  if (unknownList.length === 0) return null
+                  return (
+                    <div className="p-4 rounded-2xl border-2 border-amber-500/50 bg-amber-500/10 space-y-3">
+                      <div>
+                        <h4 className="text-xs font-black uppercase tracking-wide text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4" />
+                          Contatos "Ordem de Serviço(s)" Não Reconhecidos ({unknownList.length}) — Ação Necessária
+                        </h4>
+                        <p className="text-[11px] text-amber-900/80 dark:text-amber-200/80 mt-0.5">
+                          Por segurança, o sistema não apaga esses números no escuro. Informe o nome correto (ex.: Recepção ou Garagem) para proteger e renomear na hora, ou exclua se for lixo.
+                        </p>
+                      </div>
+                      <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
+                        {unknownList.map((item: any) => (
+                          <div key={item.resourceName} className="p-3 rounded-xl bg-card border border-amber-500/30 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                            <div className="flex-1 min-w-0">
+                              <div className="text-xs font-black text-rose-600 truncate">
+                                Atual no Google: {item.currentName}
+                              </div>
+                              <div className="text-[11px] font-mono text-muted-foreground">
+                                Telefone(s): {(item.phones || []).join(" / ") || "Sem número"}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                              <Input
+                                value={unknownOsNames[item.resourceName] ?? item.suggestedName ?? ""}
+                                onChange={e => setUnknownOsNames(prev => ({ ...prev, [item.resourceName]: e.target.value }))}
+                                placeholder="Ex.: Garagem / Estacionamento"
+                                className="h-8 text-xs rounded-lg w-48"
+                              />
+                              <Button
+                                size="sm"
+                                disabled={resolvingOsResource === item.resourceName}
+                                onClick={() => handleResolveUnknownOs(item, "promote_internal")}
+                                className="h-8 rounded-lg text-[11px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white shrink-0"
+                              >
+                                <ShieldCheck className="w-3.5 h-3.5 mr-1" />
+                                Salvar Interno
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={resolvingOsResource === item.resourceName}
+                                onClick={() => handleResolveUnknownOs(item, "delete")}
+                                className="h-8 rounded-lg text-[11px] font-bold text-rose-600 border-rose-300 shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })()}
+
+                {/* Painel Detalhado da Auditoria Prévia (Dry-Run) */}
+                {googleAuditReport?.summary && (
+                  <div className="p-4 rounded-2xl border border-blue-500/40 bg-blue-500/5 space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs font-black uppercase tracking-wide text-blue-700 dark:text-blue-300 flex items-center gap-1.5">
+                          <Search className="w-4 h-4" />
+                          Prévia da Auditoria (Nada foi alterado no Google ainda)
+                        </h4>
+                        <p className="text-[11px] text-muted-foreground">
+                          Analisados {googleAuditReport.summary.totalGoogleContacts} contatos no Google × {googleAuditReport.summary.totalEligibleGuests} hóspedes elegíveis no CRM ({googleAuditReport.summary.alreadyUpToDateCount} já idênticos).
+                        </p>
+                      </div>
+                      {googleAuditReport.summary.totalPendingChanges > 0 && (
+                        <Button
+                          size="sm"
+                          onClick={handleSyncAllGoogleContacts}
+                          disabled={syncingAllGoogle}
+                          className="rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white"
+                        >
+                          Aplicar {googleAuditReport.summary.totalPendingChanges} Ajuste(s) Agora
+                        </Button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] font-bold text-rose-600">Nomes Errados</div>
+                        <div className="text-base font-black">{googleAuditReport.summary.wrongNameCount}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] font-bold text-amber-600">Internos/OS</div>
+                        <div className="text-base font-black">{googleAuditReport.summary.internalFixesCount}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] font-bold text-blue-600">Faltando Google</div>
+                        <div className="text-base font-black">{googleAuditReport.summary.missingInGoogleCount}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] font-bold text-purple-600">Duplicatas</div>
+                        <div className="text-base font-black">{googleAuditReport.summary.duplicatesToDeleteCount}</div>
+                      </div>
+                      <div className="p-2 rounded-xl bg-card border border-border">
+                        <div className="text-[10px] font-bold text-emerald-600">Já em Dia</div>
+                        <div className="text-base font-black">{googleAuditReport.summary.alreadyUpToDateCount}</div>
+                      </div>
+                    </div>
+
+                    {/* Lista de Internos a Restaurar */}
+                    {(googleAuditReport.internalFixes || []).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-black text-amber-700 dark:text-amber-300">
+                          🛡️ Recepção, Garagem & Contatos Internos a Restaurar ({googleAuditReport.internalFixes.length})
+                        </div>
+                        <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                          {googleAuditReport.internalFixes.map((fix: any, idx: number) => (
+                            <div key={idx} className="text-[11px] p-2 rounded-lg bg-card border border-border flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <span className="line-through text-rose-600 mr-1.5">{fix.currentName}</span>
+                                <span className="text-muted-foreground mr-1.5">→</span>
+                                <span className="font-bold text-emerald-700 dark:text-emerald-300">{fix.expectedName}</span>
+                                {fix.autoDiscovered && (
+                                  <Badge variant="outline" className="ml-1.5 text-[9px] border-sky-500/40 text-sky-600">Auto-descoberto</Badge>
+                                )}
+                              </div>
+                              <span className="font-mono text-[10px] text-muted-foreground">{fix.phone}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Lista de Nomes Errados / Trocados */}
+                    {(googleAuditReport.wrongNameFixes || []).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-black text-rose-700 dark:text-rose-300">
+                          🔴 Nomes Errados / Divergentes do CRM ({googleAuditReport.summary.wrongNameCount})
+                        </div>
+                        <div className="max-h-48 overflow-y-auto space-y-1 pr-1">
+                          {googleAuditReport.wrongNameFixes.map((fix: any, idx: number) => (
+                            <div key={idx} className="text-[11px] p-2 rounded-lg bg-card border border-border flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <span className="line-through text-rose-600 mr-1.5">{fix.currentName}</span>
+                                <span className="text-muted-foreground mr-1.5">→</span>
+                                <span className="font-bold text-emerald-700 dark:text-emerald-300">{fix.expectedName}</span>
+                                {fix.isDifferentPerson && (
+                                  <Badge className="ml-1.5 bg-rose-600 text-white text-[9px] px-1.5 py-0 h-4">Nome trocado</Badge>
+                                )}
+                              </div>
+                              <span className="font-mono text-[10px] text-muted-foreground">{fix.phone}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Lista de Hóspedes Faltando no Google */}
+                    {(googleAuditReport.missingGuests || []).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-black text-blue-700 dark:text-blue-300">
+                          ➕ Hóspedes do CRM Ausentes no Google Contatos ({googleAuditReport.summary.missingInGoogleCount})
+                        </div>
+                        <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                          {googleAuditReport.missingGuests.map((m: any) => (
+                            <div key={m.guestId} className="text-[11px] p-2 rounded-lg bg-card border border-border flex items-center justify-between gap-2">
+                              <span className="font-semibold truncate">{m.displayName}</span>
+                              <span className="font-mono text-[10px] text-muted-foreground shrink-0">{m.phone}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Lista de Duplicatas a Remover */}
+                    {(googleAuditReport.duplicatesToDelete || []).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[11px] font-black text-purple-700 dark:text-purple-300">
+                          🗑️ Contatos Duplicados a Remover ({googleAuditReport.summary.duplicatesToDeleteCount})
+                        </div>
+                        <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                          {googleAuditReport.duplicatesToDelete.map((d: any, idx: number) => (
+                            <div key={idx} className="text-[11px] p-2 rounded-lg bg-card border border-border flex flex-wrap items-center justify-between gap-2">
+                              <div>
+                                <span className="font-semibold text-rose-600">{d.currentName}</span>
+                                {d.keptName && <span className="text-muted-foreground"> (mantido: <strong>{d.keptName}</strong>)</span>}
+                              </div>
+                              <span className="font-mono text-[10px] text-muted-foreground">{d.phone}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Conflitos de Telefone Compartilhado no CRM */}
+                {(() => {
+                  const conflicts = googleAuditReport?.sharedPhoneConflicts || lastSyncSummary?.sharedPhoneConflicts || googleStatus?.sharedPhoneConflicts || []
+                  if (conflicts.length === 0) return null
+                  return (
+                    <div className="p-3.5 rounded-2xl border border-amber-500/30 bg-amber-500/5 space-y-2">
+                      <div className="text-xs font-black text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
+                        <Users className="w-4 h-4" />
+                        Telefones Compartilhados entre 2+ Hóspedes no CRM ({conflicts.length})
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        O sistema priorizou automaticamente o hóspede com estadia ativa/mais recente para o Google Contatos (sem excluir ambos). Revise no CRM se quiser separar os telefones.
+                      </p>
+                      <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                        {conflicts.map((c: any, idx: number) => (
+                          <div key={idx} className="text-[11px] p-2 rounded-lg bg-card border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                            <div>
+                              <span className="font-bold text-emerald-700 dark:text-emerald-300">✓ {c.winner?.name}</span>
+                              <span className="text-[10px] text-muted-foreground ml-1">({c.winner?.reason})</span>
+                              <span className="text-muted-foreground mx-1.5">•</span>
+                              <span className="text-amber-700 dark:text-amber-300">
+                                Também usa: {(c.others || []).map((o: any) => o.name).join(", ")}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[10px] text-muted-foreground shrink-0">{c.phone}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })()}
+
+                {/* Simulação do Visor do Celular */}
+                {(() => {
+                  const sample = googleStatus?.previewContacts?.[0] || {
+                    displayName: "João Silva • Petrobras [UH 204]",
+                    organizationName: "Petrobras • CorpFlats",
+                    jobTitle: "Mensalista • UH 204 • RES-605",
+                    e164Phone: "+5522999887766",
+                    notesText: "📋 Código CRM: HOSP-00001 | Perfil: Mensalista\n🏢 Empresa: Petrobras\n🏨 Estadia Ativa: UH 204 • Reserva RES-605"
+                  }
+                  return (
+                    <div className="p-4 rounded-2xl bg-slate-900 text-slate-100 border border-slate-800 shadow-inner space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
+                          <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                          Prévia no Celular / WhatsApp (Caller ID)
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-mono">{sample.e164Phone || "+55 22 99999-9999"}</span>
+                      </div>
+                      <div className="text-base font-black text-white tracking-tight">{sample.displayName}</div>
+                      <div className="text-xs text-emerald-300 font-semibold">{sample.organizationName} — {sample.jobTitle}</div>
+                    </div>
+                  )
+                })()}
+              </div>
+            )}
+
+            {googleModalTab === "internals" && (
+              <div className="space-y-4 py-1">
+                <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-900 dark:text-emerald-200">
+                  <strong>🛡️ Blindagem de Recepção, Garagem, Equipe e Prestadores:</strong> todo número listado abaixo é restaurado com o nome exato no Google Contatos e blindado para nunca ser sobrescrito por hóspedes do CRM ou Ordens de Serviço.
+                </div>
+
+                {/* Formulário para Adicionar Novo Interno Protegido */}
+                <div className="p-3.5 rounded-2xl border border-border bg-muted/30 space-y-2.5">
+                  <div className="text-xs font-black text-foreground">Adicionar Contato Interno Protegido</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <Input
+                      value={newInternalName}
+                      onChange={e => setNewInternalName(e.target.value)}
+                      placeholder="Nome (ex.: Garagem / Estacionamento PFB)"
+                      className="h-9 text-xs rounded-xl"
+                    />
+                    <Input
+                      value={newInternalPhones}
+                      onChange={e => setNewInternalPhones(e.target.value)}
+                      placeholder="Telefone(s) c/ DDD (ex.: 22 99999-0000)"
+                      className="h-9 text-xs rounded-xl"
+                    />
+                    <div className="flex gap-2">
+                      <Input
+                        value={newInternalRole}
+                        onChange={e => setNewInternalRole(e.target.value)}
+                        placeholder="Setor / Cargo"
+                        className="h-9 text-xs rounded-xl flex-1"
+                      />
                       <Button
                         size="sm"
-                        variant="outline"
-                        onClick={() => setShowAdvancedGoogleConfig(v => !v)}
-                        className="rounded-xl text-xs font-bold"
+                        onClick={handleAddProtectedInternalDraft}
+                        className="h-9 rounded-xl text-xs font-bold gap-1 shrink-0"
                       >
-                        {showAdvancedGoogleConfig ? "Ocultar Credenciais" : "Configurar Token / Client ID"}
+                        <Plus className="w-3.5 h-3.5" />
+                        Adicionar
                       </Button>
                     </div>
                   </div>
-                )}
+                </div>
 
-                {showAdvancedGoogleConfig && (
-                  <div className="p-3.5 rounded-xl bg-muted/30 border border-border space-y-3">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Google OAuth Client ID</Label>
+                {/* Lista Editável */}
+                <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
+                  {protectedInternalsDraft.map((item, idx) => (
+                    <div key={item.id} className="p-3 rounded-xl border border-border bg-card grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                      <div className="sm:col-span-4">
+                        <Label className="text-[10px] text-muted-foreground">Nome no Google Contatos</Label>
                         <Input
-                          value={googleClientIdInput}
-                          onChange={e => setGoogleClientIdInput(e.target.value)}
-                          placeholder="xxx.apps.googleusercontent.com"
-                          className="h-9 text-xs rounded-xl"
+                          value={item.name}
+                          onChange={e => setProtectedInternalsDraft(prev => prev.map((x, i) => i === idx ? { ...x, name: e.target.value } : x))}
+                          className="h-8 text-xs rounded-lg mt-0.5 font-semibold"
                         />
                       </div>
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Google OAuth Client Secret (Opcional p/ Refresh Automático)</Label>
+                      <div className="sm:col-span-4">
+                        <Label className="text-[10px] text-muted-foreground">Telefone(s) (separe por vírgula)</Label>
                         <Input
-                          type="password"
-                          value={googleClientSecretInput}
-                          onChange={e => setGoogleClientSecretInput(e.target.value)}
-                          placeholder="GOCSPX-..."
-                          className="h-9 text-xs rounded-xl"
+                          value={item.phonesText}
+                          onChange={e => setProtectedInternalsDraft(prev => prev.map((x, i) => i === idx ? { ...x, phonesText: e.target.value } : x))}
+                          className="h-8 text-xs rounded-lg mt-0.5 font-mono"
                         />
                       </div>
-                    </div>
-                    <div className="space-y-1">
-                      <Label className="text-[11px] font-bold">
-                        Access Token Direto Google People API (Opcional — escopo: https://www.googleapis.com/auth/contacts)
-                      </Label>
-                      <div className="flex gap-2">
+                      <div className="sm:col-span-3">
+                        <Label className="text-[10px] text-muted-foreground">Setor / Cargo</Label>
                         <Input
-                          value={googleManualTokenInput}
-                          onChange={e => setGoogleManualTokenInput(e.target.value)}
-                          placeholder="ya29.a0..."
-                          className="h-9 text-xs rounded-xl flex-1 font-mono"
+                          value={item.role}
+                          onChange={e => setProtectedInternalsDraft(prev => prev.map((x, i) => i === idx ? { ...x, role: e.target.value } : x))}
+                          className="h-8 text-xs rounded-lg mt-0.5"
                         />
+                      </div>
+                      <div className="sm:col-span-1 flex items-end justify-end pt-3">
                         <Button
-                          size="sm"
-                          onClick={handleSaveGoogleAdvancedConfig}
-                          disabled={savingGoogleConfig}
-                          className="h-9 rounded-xl text-xs font-bold"
+                          size="icon"
+                          variant="ghost"
+                          title="Remover da lista protegida"
+                          onClick={() => setProtectedInternalsDraft(prev => prev.filter((_, i) => i !== idx))}
+                          className="h-8 w-8 text-rose-600 hover:bg-rose-500/10"
                         >
-                          {savingGoogleConfig ? "Salvando..." : "Salvar e Conectar"}
+                          <Trash2 className="w-3.5 h-3.5" />
                         </Button>
                       </div>
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {/* OPÇÃO 2: Importação Instantânea em 1 Clique via vCard (.vcf) Universal */}
-              <div className="p-4 rounded-2xl border border-blue-500/30 bg-blue-500/5 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-black text-foreground flex items-center gap-2">
-                      <span>2. Sincronização Instantânea via Arquivo vCard (.vcf) p/ Google Contatos</span>
-                      <Badge className="bg-blue-600 text-white text-[9px]">Funciona na Hora (Sem OAuth)</Badge>
-                    </h3>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      Gera o arquivo oficial <code className="font-mono">.vcf</code> com todos os hóspedes já formatados (Nome + Empresa + UH + CPF + Placa + Notas). Basta abrir no celular ou importar em <strong>contacts.google.com</strong>.
-                    </p>
-                  </div>
+                  ))}
                 </div>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <Button
-                    size="sm"
-                    onClick={handleExportAllVCard}
-                    className="rounded-xl text-xs font-black gap-1.5 bg-blue-600 hover:bg-blue-700 text-white"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>1º Baixar Todos os Hóspedes (.vcf)</span>
-                  </Button>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => window.open("https://contacts.google.com/import", "_blank")}
-                    className="rounded-xl text-xs font-bold gap-1.5 border-blue-500/40 text-blue-700 dark:text-blue-300"
+                    disabled={savingInternals}
+                    onClick={() => handleSaveProtectedInternals(false, true)}
+                    className="rounded-xl text-xs font-bold"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>2º Abrir Google Contatos (Importar .vcf)</span>
+                    Restaurar Padrões
                   </Button>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={savingInternals}
+                      onClick={() => handleSaveProtectedInternals(false, false)}
+                      className="rounded-xl text-xs font-bold"
+                    >
+                      Salvar Lista
+                    </Button>
+                    <Button
+                      size="sm"
+                      disabled={savingInternals}
+                      onClick={() => handleSaveProtectedInternals(true, false)}
+                      className="rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>{savingInternals ? "Aplicando..." : "Salvar e Aplicar no Google Agora"}</span>
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
+
+            {googleModalTab === "advanced" && (
+              <div className="space-y-4 py-1">
+                {/* Credenciais OAuth2 */}
+                <div className="p-4 rounded-2xl border border-border bg-muted/20 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-black text-foreground">Credenciais Google OAuth2 (People API)</h4>
+                    <Badge variant="outline" className="text-[10px]">
+                      {googleStatus?.hasRefreshToken ? "✓ Refresh Automático Ativo" : "Sem Refresh Token"}
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-[11px] font-bold">Google OAuth Client ID</Label>
+                      <Input
+                        value={googleClientIdInput}
+                        onChange={e => setGoogleClientIdInput(e.target.value)}
+                        placeholder="xxx.apps.googleusercontent.com"
+                        className="h-9 text-xs rounded-xl"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-[11px] font-bold">Google OAuth Client Secret (Recomendado p/ Refresh 24h)</Label>
+                      <Input
+                        type="password"
+                        value={googleClientSecretInput}
+                        onChange={e => setGoogleClientSecretInput(e.target.value)}
+                        placeholder={googleStatus?.hasClientSecret ? "•••••••• (salvo — digite para trocar)" : "GOCSPX-..."}
+                        className="h-9 text-xs rounded-xl"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-bold">
+                      Access Token Direto Google People API (Opcional)
+                    </Label>
+                    <div className="flex gap-2">
+                      <Input
+                        value={googleManualTokenInput}
+                        onChange={e => setGoogleManualTokenInput(e.target.value)}
+                        placeholder="ya29.a0..."
+                        className="h-9 text-xs rounded-xl flex-1 font-mono"
+                      />
+                      <Button
+                        size="sm"
+                        onClick={handleSaveGoogleAdvancedConfig}
+                        disabled={savingGoogleConfig}
+                        className="h-9 rounded-xl text-xs font-bold"
+                      >
+                        {savingGoogleConfig ? "Salvando..." : "Salvar"}
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Exportação vCard (.vcf) */}
+                <div className="p-4 rounded-2xl border border-blue-500/30 bg-blue-500/5 space-y-3">
+                  <div>
+                    <h4 className="text-xs font-black text-foreground flex items-center gap-2">
+                      <span>Exportação Instantânea via vCard (.vcf)</span>
+                      <Badge className="bg-blue-600 text-white text-[9px]">Sem OAuth</Badge>
+                    </h4>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Gera o arquivo <code className="font-mono">.vcf</code> formatado com todos os hóspedes do CRM para importar em <strong>contacts.google.com</strong>.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      onClick={handleExportAllVCard}
+                      className="rounded-xl text-xs font-black gap-1.5 bg-blue-600 hover:bg-blue-700 text-white"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Baixar Todos os Hóspedes (.vcf)</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => window.open("https://contacts.google.com/import", "_blank")}
+                      className="rounded-xl text-xs font-bold gap-1.5 border-blue-500/40 text-blue-700 dark:text-blue-300"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Abrir Google Contatos</span>
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Histórico Recente de Sincronizações */}
+                {Array.isArray(googleStatus?.syncLogs) && googleStatus.syncLogs.length > 0 && (
+                  <div className="p-3.5 rounded-2xl border border-border bg-card space-y-2">
+                    <div className="text-xs font-black flex items-center gap-1.5">
+                      <History className="w-3.5 h-3.5" />
+                      Últimos Eventos de Sincronização ({googleStatus.syncLogs.length})
+                    </div>
+                    <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                      {googleStatus.syncLogs.slice(0, 20).map((log: any, idx: number) => (
+                        <div key={idx} className="text-[11px] p-1.5 rounded-lg bg-muted/30 flex items-center justify-between gap-2">
+                          <div className="min-w-0 truncate">
+                            <span className={`font-bold mr-1.5 ${log.status === "error" ? "text-rose-600" : "text-emerald-600"}`}>
+                              [{log.action}]
+                            </span>
+                            <span className="font-semibold">{log.displayName || log.guestName}</span>
+                            {log.error && <span className="text-rose-600 ml-1">— {log.error}</span>}
+                          </div>
+                          <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                            {log.timestamp ? new Date(log.timestamp).toLocaleTimeString("pt-BR") : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             <DialogFooter className="border-t border-border pt-3 flex items-center justify-between">
               <Button

@@ -59,7 +59,7 @@ import {
 } from "lucide-react";
 
 export type CleanFlatMode = "never" | "priority" | "always";
-export type OrderStatus = "draft" | "active" | "closed";
+export type OrderStatus = "draft" | "pending_manager_approval" | "active" | "closed";
 export type FlatServiceStatus = "pending" | "in_progress" | "done";
 export type InstructionFormat = "text" | "list";
 export type NotificationEvent = "entry_request" | "start" | "finish" | "delay" | "cycle_start";
@@ -349,7 +349,13 @@ export interface ServiceCatalogItem {
 
 export interface ServiceOrder {
   id: string;
+  code?: string;
   title: string;
+  category?: string;
+  description?: string;
+  guestName?: string;
+  flatNumber?: string;
+  suggestedRelocationFlat?: string | null;
   serviceTypeId?: string;
   serviceTypeName?: string;
   token: string;
@@ -1413,11 +1419,16 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
 
   // Filtered orders in Tab 1
   const filteredOrders = useMemo(() => {
+    const q = listSearch.trim().toLowerCase();
     return orders.filter((order) => {
+      const safeTitle = String(order.title || "").toLowerCase();
+      const safeToken = String(order.token || order.code || order.id || "").toLowerCase();
+      const safeDesc = String(order.description || "").toLowerCase();
       const matchesSearch =
-        !listSearch.trim() ||
-        order.title.toLowerCase().includes(listSearch.toLowerCase()) ||
-        order.token.toLowerCase().includes(listSearch.toLowerCase());
+        !q ||
+        safeTitle.includes(q) ||
+        safeToken.includes(q) ||
+        safeDesc.includes(q);
       const matchesStatus =
         listStatusFilter === "all" || order.status === listStatusFilter;
       return matchesSearch && matchesStatus;
@@ -1538,6 +1549,7 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="all">Todos os Status</SelectItem>
+                      <SelectItem value="pending_manager_approval">Aguardando Gestor (IA)</SelectItem>
                       <SelectItem value="active">Apenas Ativos</SelectItem>
                       <SelectItem value="closed">Apenas Encerrados</SelectItem>
                       <SelectItem value="draft">Rascunhos</SelectItem>
@@ -1627,6 +1639,8 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                                       ? "bg-emerald-600 hover:bg-emerald-600 text-white"
                                       : order.status === "closed"
                                       ? "bg-slate-600 text-white"
+                                      : order.status === "pending_manager_approval"
+                                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-400/50"
                                       : ""
                                   }`}
                                 >
@@ -1634,6 +1648,8 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                                     ? "● Ativo"
                                     : order.status === "closed"
                                     ? "Encerrado"
+                                    : order.status === "pending_manager_approval"
+                                    ? "⏳ Aguardando Gestor"
                                     : "Rascunho"}
                                 </Badge>
                                 {(order.serviceTypeName || order.serviceTypeId) && (
@@ -1649,8 +1665,19 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                                 )}
                               </div>
                               <CardTitle className="text-base font-bold text-foreground leading-snug line-clamp-2 pt-1">
-                                {order.title}
+                                {order.title || `Manutenção (${order.category || "Geral"})${order.flatNumber ? ` - Flat ${order.flatNumber}` : ""}`}
                               </CardTitle>
+                              {order.status === "pending_manager_approval" && (order.description || order.guestName) && (
+                                <div className="mt-1.5 rounded-lg border border-amber-300/60 bg-amber-50/60 dark:bg-amber-950/25 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200 space-y-0.5">
+                                  {order.description && <p className="font-medium line-clamp-2">{order.description}</p>}
+                                  <p className="text-[10px] opacity-85">
+                                    {order.guestName ? `Hóspede: ${order.guestName}` : ""}
+                                    {order.suggestedRelocationFlat && order.suggestedRelocationFlat !== "[object Object]"
+                                      ? ` • Sugestão remanejamento: Flat ${order.suggestedRelocationFlat}`
+                                      : ""}
+                                  </p>
+                                </div>
+                              )}
                             </div>
                             <span className="text-[11px] text-muted-foreground whitespace-nowrap pt-1">
                               {formatDateTime(order.createdAt).split(" ")[0]}
@@ -1829,6 +1856,25 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                             <span className="hidden sm:inline">Editar</span>
                           </Button>
 
+                          {order.status === "pending_manager_approval" && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() =>
+                                toggleStatusMutation.mutate({
+                                  orderId: order.id,
+                                  nextStatus: "active",
+                                })
+                              }
+                              disabled={toggleStatusMutation.isPending}
+                              className="h-8 px-2.5 text-xs gap-1 font-semibold border-emerald-500/50 text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/20"
+                              title="Aprovar e ativar Ordem de Serviço no sistema"
+                            >
+                              <ShieldCheck className="w-3.5 h-3.5" />
+                              <span>Aprovar OS</span>
+                            </Button>
+                          )}
+
                           <Tooltip>
                             <TooltipTrigger asChild>
                               <Button
@@ -1851,7 +1897,11 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                               </Button>
                             </TooltipTrigger>
                             <TooltipContent>
-                              {order.status === "closed" ? "Reativar Serviço" : "Encerrar Serviço"}
+                              {order.status === "closed"
+                                ? "Reativar Serviço"
+                                : order.status === "pending_manager_approval"
+                                ? "Dispensar / Encerrar Solicitação"
+                                : "Encerrar Serviço"}
                             </TooltipContent>
                           </Tooltip>
 

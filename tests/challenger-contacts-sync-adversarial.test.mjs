@@ -398,7 +398,7 @@ describe('Adversarial Stress Test: Google Contacts Sync & Caller ID Isolation', 
       }
     });
 
-    it('3.3. searchContacts returning third-party contact with incompatible name is rejected', async () => {
+    it('3.3. searchContacts returning mixed-phone third-party contact strips guest phone and creates isolated contact without overwriting third-party name', async () => {
       const calls = [];
       global.fetch = async (url, options = {}) => {
         calls.push({ url: String(url), method: options.method || 'GET', body: options.body });
@@ -413,13 +413,19 @@ describe('Adversarial Stress Test: Google Contacts Sync & Caller ID Isolation', 
                   person: {
                     resourceName: 'people/c_raiza_123',
                     etag: 'etag-raiza',
-                    names: [{ displayName: 'Raiza Castro Tavares' }], // Incompatible name!
-                    phoneNumbers: [{ value: '+5521976403551' }]
+                    names: [{ displayName: 'Raiza Castro Tavares' }], // Incompatible name with own phone + leaked Roselene phone
+                    phoneNumbers: [
+                      { value: '+5521988887777' },
+                      { value: '+5521976403551' }
+                    ]
                   }
                 }
               ]
             })
           };
+        }
+        if (url.includes('people/c_raiza_123:updateContact?updatePersonFields=phoneNumbers')) {
+          return { ok: true, status: 200, json: async () => ({ resourceName: 'people/c_raiza_123', etag: 'etag-raiza-2' }) };
         }
         if (url.includes('people:createContact')) {
           return {
@@ -459,8 +465,12 @@ describe('Adversarial Stress Test: Google Contacts Sync & Caller ID Isolation', 
         assert.strictEqual(result.action, 'created');
         assert.strictEqual(guest.googleContactResourceName, 'people/c_isolated_roselene_456');
 
-        // Verify that Raiza's contact was NOT adopted or patched
-        assert.ok(!calls.some(c => c.url.includes('people/c_raiza_123')));
+        // Verify Raiza's contact name was NOT overwritten — only Roselene's leaked phone was stripped
+        assert.ok(!calls.some(c => c.url.includes('people/c_raiza_123:updateContact') && c.url.includes('names')));
+        const stripCall = calls.find(c => c.url.includes('people/c_raiza_123:updateContact?updatePersonFields=phoneNumbers'));
+        assert.ok(stripCall, 'Must surgically strip Roselene phone from Raiza mixed contact');
+        const stripBody = JSON.parse(stripCall.body);
+        assert.deepStrictEqual(stripBody.phoneNumbers, [{ value: '+5521988887777' }]);
       } finally {
         global.fetch = originalFetch;
       }

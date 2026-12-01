@@ -2467,9 +2467,9 @@ export function searchFlatsByAmenities(db, criteria = {}) {
   if (criteria.airConditionerType || criteria.split !== undefined) {
     const wantSplit = criteria.split !== undefined ? Boolean(criteria.split) : String(criteria.airConditionerType).toLowerCase().includes("split");
     if (wantSplit) {
-      filtered = filtered.filter(f => f.airConditionerType === "split" || f.tags.some(t => /split/i.test(t)) || /split/i.test(f.colName));
+      filtered = filtered.filter(f => f.airConditionerType === "split");
     } else {
-      filtered = filtered.filter(f => f.airConditionerType === "janela" || f.tags.some(t => /janela|parede/i.test(t)) || /janela|parede/i.test(f.colName));
+      filtered = filtered.filter(f => f.airConditionerType === "janela");
     }
   }
 
@@ -2479,7 +2479,7 @@ export function searchFlatsByAmenities(db, criteria = {}) {
     if (wantCasal) {
       filtered = filtered.filter(f => f.bedType === "casal");
     } else if (wantSolteiro) {
-      filtered = filtered.filter(f => f.bedType === "2_solteiro" || f.bedType === "solteiro");
+      filtered = filtered.filter(f => f.bedType === "2_solteiro" || f.bedType === "solteiro" || f.bedType === "solteiro_duplo");
     }
   }
 
@@ -2496,13 +2496,15 @@ export function searchFlatsByAmenities(db, criteria = {}) {
   if (criteria.query && typeof criteria.query === "string") {
     const qLower = criteria.query.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
     if (/split/i.test(qLower)) {
-      filtered = filtered.filter(f => f.airConditionerType === "split" || f.tags.some(t => /split/i.test(t)) || /split/i.test(f.colName));
+      filtered = filtered.filter(f => f.airConditionerType === "split");
+    } else if (/janela|parede/i.test(qLower)) {
+      filtered = filtered.filter(f => f.airConditionerType === "janela");
     } else if (/micro[- ]?ondas/i.test(qLower)) {
       filtered = filtered.filter(f => f.hasMicrowave);
     } else if (/casal|inteira|cama\s+inteira/i.test(qLower)) {
       filtered = filtered.filter(f => f.bedType === "casal");
     } else if (/solteiro|duas camas|2 camas/i.test(qLower)) {
-      filtered = filtered.filter(f => f.bedType === "2_solteiro" || f.bedType === "solteiro");
+      filtered = filtered.filter(f => f.bedType === "2_solteiro" || f.bedType === "solteiro" || f.bedType === "solteiro_duplo");
     }
   }
 
@@ -15613,7 +15615,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
   createNotification,
   sendZapiMessage,
   appendMessageFn,
-  aiClientMock = null
+  aiClientMock = null,
+  allowAutonomousReply = true
 }) {
   try {
     const botSettings = getBotActionsSettings(db);
@@ -15633,6 +15636,16 @@ async function tryAutoRegisterVehicleInPausedConversation({
     const history = Array.isArray(conv?.messages) ? conv.messages.slice(-8) : [];
     const guestContext = buildGuestContext({ db, phone: cleanTarget, history });
     guestContext.history = history;
+
+    const hasActiveOrFutureStay = Boolean(
+      guestContext?.contextoSessao?.reserva_ativa ||
+      guestContext?.contextoSessao?.reserva_atual ||
+      conv?.pendingVehicleDraft ||
+      guestContext?.matchedGuest?.pendingVehicleDraft
+    );
+    if (!hasActiveOrFutureStay) {
+      return { handled: false, skippedReason: "no_active_stay_for_paused_vehicle" };
+    }
     if (guestContext?.contextoSessao) {
       const mergedRuntime = {
         ...(guestContext.contextoSessao.runtime || {}),
@@ -15744,6 +15757,36 @@ async function tryAutoRegisterVehicleInPausedConversation({
     if (!replyText) {
       replyText = buildFallbackVehicleConfirmationFromToolResult(fnResult) ||
         "Recebemos os dados do seu veículo e já atualizamos o cadastro na sua reserva! 🚗✅";
+    }
+
+    if (!allowAutonomousReply) {
+      if (conv) {
+        conv.copilotSuggestion = {
+          text: replyText,
+          generatedAt: new Date().toISOString(),
+          source: "auto_vehicle_capture"
+        };
+      }
+      if (typeof createNotification === "function") {
+        try {
+          createNotification(
+            "garage_vehicle_captured_silent",
+            `🚗 Veículo identificado no WhatsApp (${cleanTarget}) — cadastro atualizado silenciosamente; sugestão pronta no Copiloto.`,
+            { phone: cleanTarget, replyText, toolStatus: fnResult?.status }
+          );
+        } catch (_) {}
+      }
+      if (typeof saveDatabase === "function") {
+        await saveDatabase();
+      }
+      return {
+        handled: false,
+        silentVehicleCaptured: true,
+        aiPausedPreserved: Boolean(conv?.aiPaused),
+        suggestedReplyText: replyText,
+        functionCall: geminiRes.functionCall,
+        functionResult: fnResult
+      };
     }
 
     let sentId = "";
@@ -16249,8 +16292,9 @@ export async function processAiInboundMessage({
 
   // 4. Verifica Modo de Atuação
   if (aiConfig.mode === "copilot" && !isPendingCorrectionReply) {
+    let copilotVehRes = null;
     if (!isDev) {
-      const copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
+      copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
         cleanTarget,
@@ -16260,11 +16304,9 @@ export async function processAiInboundMessage({
         createNotification,
         sendZapiMessage,
         appendMessageFn,
-        aiClientMock
+        aiClientMock,
+        allowAutonomousReply: false
       });
-      if (copilotVehRes?.handled) {
-        return copilotVehRes;
-      }
     }
     let activePreResEval = null;
     if (!isDev && conv) {
@@ -16283,10 +16325,11 @@ export async function processAiInboundMessage({
         console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa em modo copilot:", err.message);
       }
     }
-    // Modo apenas Copiloto: não responde sozinho para demais assuntos
+    // Modo apenas Copiloto: não responde sozinho para nenhum assunto
     return {
       skipped: true,
       reason: "mode_copilot_only",
+      ...(copilotVehRes?.silentVehicleCaptured ? { silentVehicleCaptured: true, suggestedReplyText: copilotVehRes.suggestedReplyText } : {}),
       ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
     };
   }
@@ -16322,11 +16365,9 @@ export async function processAiInboundMessage({
         createNotification,
         sendZapiMessage,
         appendMessageFn,
-        aiClientMock
+        aiClientMock,
+        allowAutonomousReply: false
       });
-      if (offHoursVehRes?.handled) {
-        return offHoursVehRes;
-      }
 
       let activePreResEval = null;
       if (conv) {
@@ -19988,23 +20029,103 @@ export async function handleManagerMaintenanceReply({
     }
   };
 
+  const proposalFlatNum = String(targetProposal.flatNumber || targetProposal.currentFlatNumber || "").trim();
+  const rawSuggestedFlat = String(targetProposal.recommendedFlatNumber || targetProposal.suggestedFlatNumber || "").trim();
+  const proposalSuggestedFlatNum = rawSuggestedFlat && rawSuggestedFlat !== "[object Object]" ? rawSuggestedFlat : "";
+
   const createServiceOrderRecord = (flatNum, flatId, extraNote = "") => {
     if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
-    const nextId = db.serviceOrders.length > 0
-      ? Math.max(...db.serviceOrders.map(o => Number(o.id) || 0)) + 1
-      : 1;
-    const osNumber = `OS-${String(nextId).padStart(4, "0")}`;
+    const foundFlatObj = (db.flats || []).find(f => String(f.number) === String(flatNum) || Number(f.id) === Number(flatId));
+    const resolvedFId = foundFlatObj ? foundFlatObj.id : (Number(flatId) || Number(flatNum) || 1);
+    const resolvedFNum = String(foundFlatObj?.number || flatNum || "");
+    const fullDesc = `${targetProposal.description}${extraNote ? ` — ${extraNote}` : ""}`;
+    const orderTitle = `Manutenção (${targetProposal.category || "geral"}) - Flat ${resolvedFNum}`;
+
+    // Promove a OS pendente (protocoloOs) criada por abrir_chamado_manutencao, evitando órfãs em pending_manager_approval
+    const existingPendingOrder = targetProposal.protocoloOs
+      ? db.serviceOrders.find(o => o && (String(o.id) === String(targetProposal.protocoloOs) || String(o.code) === String(targetProposal.protocoloOs)))
+      : null;
+
+    if (existingPendingOrder) {
+      existingPendingOrder.status = "active";
+      existingPendingOrder.title = existingPendingOrder.title || orderTitle;
+      existingPendingOrder.token = existingPendingOrder.token || `so_${String(existingPendingOrder.id).toLowerCase().replace(/[^a-z0-9]/g, "")}`;
+      existingPendingOrder.flatId = resolvedFId;
+      existingPendingOrder.flatNumber = resolvedFNum;
+      existingPendingOrder.description = fullDesc;
+      existingPendingOrder.defaultInstructions = fullDesc;
+      existingPendingOrder.instructionFormat = existingPendingOrder.instructionFormat || "text";
+      existingPendingOrder.cleanFlatMode = existingPendingOrder.cleanFlatMode || "always";
+      existingPendingOrder.maxSimultaneousFlats = existingPendingOrder.maxSimultaneousFlats || 1;
+      existingPendingOrder.maxFlatsPerDay = existingPendingOrder.maxFlatsPerDay || 1;
+      if (existingPendingOrder.suggestedRelocationFlat === "[object Object]") {
+        existingPendingOrder.suggestedRelocationFlat = proposalSuggestedFlatNum || null;
+      }
+      if (!Array.isArray(existingPendingOrder.flats) || existingPendingOrder.flats.length === 0) {
+        existingPendingOrder.flats = [
+          {
+            flatId: resolvedFId,
+            flatNumber: resolvedFNum,
+            instructions: fullDesc,
+            status: "pending",
+            startedAt: null,
+            finishedAt: null,
+            workerName: null,
+            workerCpf: null,
+            estimatedFinishAt: null,
+            observations: null,
+            photos: [],
+            needsCleaning: null,
+            wasCleanWhenStarted: null
+          }
+        ];
+      } else {
+        existingPendingOrder.flats[0].instructions = fullDesc;
+      }
+      existingPendingOrder.reportedBy = `Sofia (Aprovado pelo Gestor via WhatsApp - Hóspede: ${targetProposal.guestName})`;
+      existingPendingOrder.approvedAt = now;
+      existingPendingOrder.updatedAt = now;
+      return existingPendingOrder;
+    }
+
+    const numericIds = db.serviceOrders.map(o => Number(o?.id)).filter(n => Number.isFinite(n) && n > 0);
+    const nextId = numericIds.length > 0 ? Math.max(...numericIds) + 1 : 1;
+    const osNumber = targetProposal.protocoloOs || `OS-${String(nextId).padStart(4, "0")}`;
     const newOrder = {
-      id: nextId,
+      id: osNumber,
       code: osNumber,
-      flatId: flatId || flatNum,
-      flatNumber: String(flatNum),
+      token: `so_${String(osNumber).toLowerCase().replace(/[^a-z0-9]/g, "")}_${Date.now().toString(36).slice(-4)}`,
+      flatId: resolvedFId,
+      flatNumber: resolvedFNum,
       reservationId: targetProposal.reservationId,
       category: targetProposal.category || "outros",
-      priority: targetProposal.urgency === "EMERGENCIA_IMEDIATA" ? "urgent" : (targetProposal.urgency === "ALTA" ? "high" : "normal"),
-      status: "pending",
-      title: `Manutenção (${targetProposal.category || "geral"}) - Flat ${flatNum}`,
-      description: `${targetProposal.description}${extraNote ? ` — ${extraNote}` : ""}`,
+      priority: targetProposal.urgency === "EMERGENCIA_IMEDIATA" || targetProposal.urgency === "CRITICA" ? "urgent" : (targetProposal.urgency === "ALTA" ? "high" : "normal"),
+      status: "active",
+      title: orderTitle,
+      description: fullDesc,
+      defaultInstructions: fullDesc,
+      instructionFormat: "text",
+      cleanFlatMode: "always",
+      maxSimultaneousFlats: 1,
+      maxFlatsPerDay: 1,
+      requirePhotos: false,
+      flats: [
+        {
+          flatId: resolvedFId,
+          flatNumber: resolvedFNum,
+          instructions: fullDesc,
+          status: "pending",
+          startedAt: null,
+          finishedAt: null,
+          workerName: null,
+          workerCpf: null,
+          estimatedFinishAt: null,
+          observations: null,
+          photos: [],
+          needsCleaning: null,
+          wasCleanWhenStarted: null
+        }
+      ],
       reportedBy: `Sofia (Aprovado pelo Gestor via WhatsApp - Hóspede: ${targetProposal.guestName})`,
       guestPhone: targetProposal.guestPhone,
       createdAt: now,
@@ -20016,7 +20137,7 @@ export async function handleManagerMaintenanceReply({
 
   // PLANO 1: Remanejar para o Flat da Vez (ou flat escolhido) + Abrir OS no flat antigo
   if (chosenPlan === 1) {
-    const desiredFlatNum = customTargetFlatNum || targetProposal.recommendedFlatNumber;
+    const desiredFlatNum = customTargetFlatNum || proposalSuggestedFlatNum;
     const newFlatObj = (db.flats || []).find(f => String(f.number) === String(desiredFlatNum));
     if (!desiredFlatNum || !newFlatObj) {
       const noFlatReply = `⚠️ Não foi possível identificar um flat livre para o remanejamento (Flat sugerido: ${desiredFlatNum || "Nenhum"}). Informe o número do flat desejado (ex: *"remanejar para o flat 509"*) ou responda *2* para abrir apenas a Ordem de Serviço.`;
@@ -20031,7 +20152,7 @@ export async function handleManagerMaintenanceReply({
       };
     }
 
-    const oldFlatNum = targetProposal.flatNumber;
+    const oldFlatNum = proposalFlatNum;
     const oldFlatObj = (db.flats || []).find(f => String(f.number) === String(oldFlatNum) || String(f.id) === String(targetProposal.flatId));
     const resObj = (db.reservations || []).find(r =>
       String(r.id) === String(targetProposal.reservationId) ||
@@ -20101,7 +20222,7 @@ export async function handleManagerMaintenanceReply({
 
   // PLANO 2: Apenas Abrir Ordem de Serviço (OS) no flat atual
   if (chosenPlan === 2) {
-    const createdOs = createServiceOrderRecord(targetProposal.flatNumber, targetProposal.flatId);
+    const createdOs = createServiceOrderRecord(proposalFlatNum, targetProposal.flatId);
 
     targetProposal.status = "executed_plan_2";
     targetProposal.executedPlan = 2;
@@ -20114,10 +20235,10 @@ export async function handleManagerMaintenanceReply({
     }
 
     const guestFirstName = String(targetProposal.guestName || "Hóspede").split(" ")[0];
-    const guestMsg = `Olá, *${guestFirstName}*! Nossa gerência já confirmou e abriu a Ordem de Serviço prioritária (*${createdOs.code}*) para a equipe técnica realizar o reparo no seu *Flat ${targetProposal.flatNumber}*. 🛠️✨\n\nQualquer novidade ou se precisar de algo adicional, seguimos à disposição por aqui!`;
+    const guestMsg = `Olá, *${guestFirstName}*! Nossa gerência já confirmou e abriu a Ordem de Serviço prioritária (*${createdOs.code}*) para a equipe técnica realizar o reparo no seu *Flat ${proposalFlatNum}*. 🛠️✨\n\nQualquer novidade ou se precisar de algo adicional, seguimos à disposição por aqui!`;
     await sendGuestUpdate(guestMsg);
 
-    const managerMsg = `✅ *Plano 2 Executado com Sucesso!*\n\n• 🛠️ *Ordem de Serviço:* *${createdOs.code}* aberta no sistema para o *Flat ${targetProposal.flatNumber}* (${targetProposal.description}).\n• 💬 *Hóspede avisado:* Já confirmei a abertura do chamado para *${targetProposal.guestName}* no WhatsApp.`;
+    const managerMsg = `✅ *Plano 2 Executado com Sucesso!*\n\n• 🛠️ *Ordem de Serviço:* *${createdOs.code}* aberta no sistema para o *Flat ${proposalFlatNum}* (${targetProposal.description}).\n• 💬 *Hóspede avisado:* Já confirmei a abertura do chamado para *${targetProposal.guestName}* no WhatsApp.`;
     await sendManagerReply(managerMsg, "sofia_maintenance_plan_2");
 
     return {
@@ -20132,11 +20253,24 @@ export async function handleManagerMaintenanceReply({
     };
   }
 
-  // PLANO 3: Não fazer nada no sistema e deixar o gestor assumir
+  // PLANO 3: Não fazer nada no sistema e deixar o gestor assumir (encerra rascunho pendente para não ficar órfão)
   targetProposal.status = "manager_assumed";
   targetProposal.executedPlan = 3;
   targetProposal.resolvedAt = now;
   targetProposal.updatedAt = now;
+
+  if (targetProposal.protocoloOs && Array.isArray(db.serviceOrders)) {
+    const pendingDraftOs = db.serviceOrders.find(o =>
+      o &&
+      o.status === "pending_manager_approval" &&
+      (String(o.id) === String(targetProposal.protocoloOs) || String(o.code) === String(targetProposal.protocoloOs))
+    );
+    if (pendingDraftOs) {
+      pendingDraftOs.status = "closed";
+      pendingDraftOs.closedReason = "manager_assumed_plan_3";
+      pendingDraftOs.updatedAt = now;
+    }
+  }
 
   const gPhone = cleanWhatsAppPhone(targetProposal.guestPhone);
   const guestConv = (db.whatsappConversations || []).find(c => {
@@ -20153,7 +20287,7 @@ export async function handleManagerMaintenanceReply({
     try { saveDatabase("maintenance_plan_3_manager_assumed"); } catch (_) {}
   }
 
-  const managerMsg = `✅ *Plano 3 Confirmado (Atendimento Assumido pelo Gestor)*\n\nNenhuma alteração ou OS foi gerada no sistema para o *Flat ${targetProposal.flatNumber}* (*${targetProposal.guestName}*), e pausei minhas respostas automáticas na conversa do hóspede para você assumir diretamente.`;
+  const managerMsg = `✅ *Plano 3 Confirmado (Atendimento Assumido pelo Gestor)*\n\nNenhuma alteração ativa foi mantida no sistema para o *Flat ${proposalFlatNum}* (*${targetProposal.guestName}*), e pausei minhas respostas automáticas na conversa do hóspede para você assumir diretamente.`;
   await sendManagerReply(managerMsg, "sofia_maintenance_plan_3");
 
   return {

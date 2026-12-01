@@ -78,8 +78,38 @@ export const abrirChamadoManutencaoTool: AgentToolDefinition<AbrirChamadoManuten
       const todayStr = String(context.data_hora_atual || new Date().toISOString()).slice(0, 10);
       const checkoutStr = String(reserva.data_checkout || todayStr).slice(0, 10);
 
+      const extractCandidateFlatNum = (cand: any): string => {
+        if (!cand) return '';
+        if (typeof cand === 'string' || typeof cand === 'number') {
+          const s = String(cand).trim();
+          return s && s !== '[object Object]' ? s : '';
+        }
+        const s = String(
+          cand.bestFlatNumber ||
+          cand.recommendedFlat?.number ||
+          cand.bestFlat?.number ||
+          cand.number ||
+          cand.flatNumber ||
+          ''
+        ).trim();
+        return s && s !== '[object Object]' ? s : '';
+      };
+
       let flatSugerido: string | null = null;
-      if (Array.isArray(db?.flats)) {
+      if (typeof (context.runtime as any)?.selectFairShareFlat === 'function' && db) {
+        try {
+          const picked = (context.runtime as any).selectFairShareFlat(
+            db,
+            todayStr,
+            checkoutStr > todayStr ? checkoutStr : todayStr
+          );
+          const pickedNum = extractCandidateFlatNum(picked);
+          if (pickedNum && pickedNum !== flatNumber) {
+            flatSugerido = pickedNum;
+          }
+        } catch {}
+      }
+      if (!flatSugerido && Array.isArray(db?.flats)) {
         const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
         const candidate = db.flats.find((f: any) => {
           const fNum = String(f?.number || f?.id || '');
@@ -100,19 +130,53 @@ export const abrirChamadoManutencaoTool: AgentToolDefinition<AbrirChamadoManuten
 
       if (db) {
         if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
+        const resolvedFlatObj = Array.isArray(db.flats)
+          ? db.flats.find((f: any) => String(f?.number) === String(flatNumber))
+          : null;
+        const resolvedFlatId = resolvedFlatObj?.id || Number(flatNumber) || 1;
+        const osToken = `so_${protocoloOs.toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now().toString(36).slice(-4)}`;
+        const osTitle = `Manutenção (${args.categoria_item}) - Flat ${flatNumber}`;
+        const nowCreatedIso = new Date().toISOString();
+
         db.serviceOrders.unshift({
           id: protocoloOs,
           code: protocoloOs,
-          flatNumber,
+          token: osToken,
+          title: osTitle,
+          flatId: resolvedFlatId,
+          flatNumber: String(flatNumber),
           reservationId: reserva.id,
           guestName: context.hospede?.nome || 'Hóspede',
           guestPhone: context.telefone_remetente,
           category: args.categoria_item,
           description: args.descricao_problema,
+          defaultInstructions: args.descricao_problema,
+          instructionFormat: 'text',
+          cleanFlatMode: 'always',
+          maxSimultaneousFlats: 1,
+          maxFlatsPerDay: 1,
+          requirePhotos: false,
           priority: args.urgencia,
           status: 'pending_manager_approval',
-          suggestedRelocationFlat: flatSugerido,
-          createdAt: new Date().toISOString(),
+          suggestedRelocationFlat: flatSugerido || null,
+          flats: [
+            {
+              flatId: resolvedFlatId,
+              flatNumber: String(flatNumber),
+              instructions: args.descricao_problema,
+              status: 'pending',
+              startedAt: null,
+              finishedAt: null,
+              workerName: null,
+              workerCpf: null,
+              estimatedFinishAt: null,
+              observations: null,
+              photos: [],
+              needsCleaning: null,
+              wasCleanWhenStarted: null,
+            },
+          ],
+          createdAt: nowCreatedIso,
         });
         if (!Array.isArray(db.pendingMaintenanceProposals)) {
           db.pendingMaintenanceProposals = [];
@@ -125,14 +189,17 @@ export const abrirChamadoManutencaoTool: AgentToolDefinition<AbrirChamadoManuten
           reservationCode: reserva.id,
           guestName: context.hospede?.nome || 'Hóspede',
           guestPhone: context.telefone_remetente,
-          currentFlatNumber: flatNumber,
-          suggestedFlatNumber: flatSugerido,
+          flatId: resolvedFlatId,
+          flatNumber: String(flatNumber),
+          currentFlatNumber: String(flatNumber),
+          suggestedFlatNumber: flatSugerido || null,
+          recommendedFlatNumber: flatSugerido || null,
           category: args.categoria_item,
           description: args.descricao_problema,
           urgency: args.urgencia || 'MEDIA',
           checkinDate: reserva.data_checkin,
           checkoutDate: reserva.data_checkout,
-          createdAt: new Date().toISOString(),
+          createdAt: nowCreatedIso,
         });
         if (typeof context.runtime?.saveDatabase === 'function') {
           await context.runtime.saveDatabase();

@@ -3575,6 +3575,149 @@ function cleanB2bFieldValue(val = "") {
     .trim();
 }
 
+/**
+ * Extrai com precisão determinística se um voucher B2B inclui café da manhã ou não.
+ * Prioridade:
+ *  1. Campos estruturados de Pensão / Regime / Refeição / Meal Plan / Board
+ *  2. Campos estruturados explícitos de Café da Manhã / Breakfast
+ *  3. Campos estruturados de Tarifa / Plano / Acomodação / Categoria
+ *  4. Varredura no corpo (removendo cláusulas condicionais de observação, ex: "CASO A TARIFA NÃO TENHA CAFÉ...")
+ */
+export function extractB2bBreakfastFromText(fullScan = "") {
+  const raw = String(fullScan || "");
+  const normText = raw
+    .replace(/\r/g, "\n")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const trimInlineFieldVal = (val = "") =>
+    String(val || "")
+      .split(/\s*(?:\||;\s+)/)[0]
+      .replace(/\s{2,}(?:unidade|cnpj|emissor|telefone|fax|e-?mail|para|cidade|data|cliente|hospedes?|check-?in|check-?out|categoria|tipo\s+apto|tarifa|valor|politica|garantia|taxa|observac|pens[a\ufffd?]?o|regime|forma\s+de\s+pagamento|bandeira|cartao|token|despesas|dados|rloc|localizador|periodo|diarias?|noites?|comiss)\b.*$/i, "")
+      .replace(/^[:\-\s]+|[:\-\s]+$/g, "")
+      .trim();
+
+  const extractFieldValues = (labelRegex) => {
+    const out = [];
+    const lines = normText.split("\n");
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const matches = [...line.matchAll(labelRegex)];
+      for (const m of matches) {
+        let val = trimInlineFieldVal(m[1] || "");
+        if (/^[_\-=*•]{3,}$/.test(val)) val = "";
+        if (!val && i + 1 < lines.length) {
+          const nextLine = trimInlineFieldVal(lines[i + 1] || "");
+          if (
+            nextLine &&
+            !/^[_\-=*•]{3,}$/.test(nextLine) &&
+            !/^(?:unidade|cnpj|emissor|telefone|fax|e-?mail|para|cidade|data|cliente|hospedes?|check-?in|check-?out|categoria|tipo\s+apto|tarifa|valor|politica|garantia|taxa|observac|forma\s+de\s+pagamento|bandeira|cartao|token|despesas|dados|razao|nome|endereco|cep|rloc|localizador|periodo|diarias?|noites?|comiss)\b/i.test(nextLine) &&
+            !/^[A-Za-z][A-Za-z0-9 /\-]{1,28}\s*:\s*\S/.test(nextLine)
+          ) {
+            val = nextLine;
+          }
+        }
+        out.push(val);
+      }
+    }
+    return out;
+  };
+
+  const isExplicitNegativeMealValue = (val) => {
+    const v = String(val || "").trim();
+    if (!v) return false;
+    return (
+      /\b(?:sem\s+pens[a\ufffd?]?o|sem\s+caf[e\ufffd?]|s\/\s*caf[e\ufffd?]|s\/\s*cm|s\/\s*pens[a\ufffd?]?o|sem\s+refei[c\ufffd?][a\ufffd?]?o|sem\s+refei[c\ufffd?][o\ufffd?]?es|sem\s+alimenta[c\ufffd?][a\ufffd?]?o|somente\s+hospedagem|apenas\s+hospedagem|s[o\ufffd?]\s+hospedagem|somente\s+di[a\ufffd?]?ria|apenas\s+di[a\ufffd?]?ria|s[o\ufffd?]\s+di[a\ufffd?]?ria|somente\s+acomoda[c\ufffd?][a\ufffd?]?o|apenas\s+acomoda[c\ufffd?][a\ufffd?]?o|somente\s+quarto|apenas\s+quarto|room\s+only|without\s+breakfast|no\s+breakfast|no\s+meal|breakfast\s+not\s+included|not\s+included|nenhum[a]?|none|n[a\ufffd?]?o\s+(?:est[a\ufffd?]\s+)?inclus[oa]|n[a\ufffd?]?o\s+inclu[i\ufffd?]?d[oa]|n[a\ufffd?]?o\s+inclui|n[a\ufffd?]?o\s+cont[e\ufffd?]?m|n[a\ufffd?]?o\s+possui|exclu[i\ufffd?]?d[oa]|por\s+conta\s+do\s+h[o\ufffd?]?spede|cobrad[oa]\s+[a\ufffd?]\s+parte|[a\ufffd?]\s+parte|opcional)\b/i.test(v) ||
+      /^(?:n[a\ufffd?]?o|no|n|ro|ep|s\/cm|s\/c|-+|--+|n\/a|n\/d|n\/i)$/i.test(v) ||
+      (/(?:^|[\s\-/(])(?:ro|ep|s\/cm|s\/c)(?:$|[\s\-/)])/i.test(v) && !/\b(?:com\s+caf[e\ufffd?]|caf[e\ufffd?]\s+da\s+manh[a\ufffd?]|breakfast|\bbb\b)\b/i.test(v))
+    );
+  };
+
+  const isExplicitPositiveMealValue = (val) => {
+    const v = String(val || "").trim();
+    if (!v || isExplicitNegativeMealValue(v)) return false;
+    return (
+      /\b(?:caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?|com\s+caf[e\ufffd?]|c\/\s*caf[e\ufffd?]|c\/\s*cm|breakfast|bed\s*(?:&|and)\s*breakfast|meia\s+pens[a\ufffd?]?o|pens[a\ufffd?]?o\s+completa|half\s+board|full\s+board|all\s+inclusive|inclus[oa]|inclu[i\ufffd?]?d[oa]|inclui|included|cortesia|sim|yes)\b/i.test(v) ||
+      /^(?:s|bb|b&b|cp|mp|pc|hb|fb|ai|c\/cm|c\/c)$/i.test(v) ||
+      /(?:^|[\s\-/(])(?:bb|b&b|cp)(?:$|[\s\-/)])/i.test(v)
+    );
+  };
+
+  // 1. Prioridade máxima: Pensão / Regime / Regime Alimentar / Refeição / Meal Plan / Board
+  const pensaoValues = extractFieldValues(
+    /(?:^|[|;•]|\s{2,})\s*(?:pens[a\ufffd?]?o|regime(?:\s+(?:de\s+)?alimenta[c\ufffd?][a\ufffd?]?o|\s+alimentar)?|refei[c\ufffd?][a\ufffd?]?o|refei[c\ufffd?][o\ufffd?]?es|alimenta[c\ufffd?][a\ufffd?]?o|meal\s*plan|board(?:\s+basis)?)\s*[:\-]+\s*([^\n|;]*)/gi
+  );
+  for (const val of pensaoValues) {
+    if (!val) continue;
+    if (isExplicitNegativeMealValue(val)) {
+      return { hasBreakfast: false, _explicitBreakfast: true, _breakfastSource: "pensao_field" };
+    }
+    if (isExplicitPositiveMealValue(val)) {
+      return { hasBreakfast: true, _explicitBreakfast: true, _breakfastSource: "pensao_field" };
+    }
+  }
+
+  // 2. Campo explícito "Café da Manhã:" / "Breakfast:"
+  const cafeValues = extractFieldValues(
+    /(?:^|[|;•]|\s{2,})\s*(?:caf[e\ufffd?]?\s+da\s+manh[a\ufffd?]?|caf[e\ufffd?]|breakfast)\s*[:\-]+\s*([^\n|;]*)/gi
+  );
+  for (const val of cafeValues) {
+    if (!val) continue;
+    if (isExplicitNegativeMealValue(val)) {
+      return { hasBreakfast: false, _explicitBreakfast: true, _breakfastSource: "cafe_field" };
+    }
+    if (isExplicitPositiveMealValue(val)) {
+      return { hasBreakfast: true, _explicitBreakfast: true, _breakfastSource: "cafe_field" };
+    }
+  }
+
+  // 3. Campo de Tarifa / Plano / Categoria / Acomodação / Quarto
+  const tarifaValues = extractFieldValues(
+    /(?:^|[|;•]|\s{2,})\s*(?:tarifa|plano(?:\s+tarif[a\ufffd?]?rio|\s+de\s+tarifa)?|rate\s*plan|tipo\s+(?:de\s+)?tarifa|descri[c\ufffd?][a\ufffd?]?o\s+da\s+tarifa|categoria|acomoda[c\ufffd?][a\ufffd?]?o|quarto|room\s*type)\s*[:\-]+\s*([^\n|;]*)/gi
+  );
+  for (const val of tarifaValues) {
+    if (!val) continue;
+    if (/^(?:r\$|brl|\$)?\s*[\d.,]+/i.test(val)) continue;
+    if (
+      /\b(?:sem\s+caf[e\ufffd?]|s\/\s*caf[e\ufffd?]|s\/\s*cm|sem\s+pens[a\ufffd?]?o|sem\s+refei[c\ufffd?]|somente\s+hospedagem|apenas\s+hospedagem|s[o\ufffd?]\s+hospedagem|somente\s+di[a\ufffd?]?ria|apenas\s+di[a\ufffd?]?ria|s[o\ufffd?]\s+di[a\ufffd?]?ria|somente\s+acomoda[c\ufffd?][a\ufffd?]?o|apenas\s+acomoda[c\ufffd?][a\ufffd?]?o|somente\s+quarto|apenas\s+quarto|room\s+only|without\s+breakfast|no\s+breakfast|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+n[a\ufffd?]?o\s+inclus[oa]|n[a\ufffd?]?o\s+inclui\s+caf[e\ufffd?])\b/i.test(val) ||
+      /(?:^|[\s\-/(])(?:ro|ep|s\/cm|s\/c)(?:$|[\s\-/)])/i.test(val)
+    ) {
+      return { hasBreakfast: false, _explicitBreakfast: true, _breakfastSource: "tarifa_field" };
+    }
+    if (
+      /\b(?:com\s+caf[e\ufffd?]|c\/\s*caf[e\ufffd?]|c\/\s*cm|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+inclus[oa]|caf[e\ufffd?]\s+da\s+manh[a\ufffd?]|with\s+breakfast|breakfast\s+included|bed\s*(?:&|and)\s*breakfast)\b/i.test(val) ||
+      /(?:^|[\s\-/(])(?:bb|b&b|c\/cm|c\/c)(?:$|[\s\-/)])/i.test(val)
+    ) {
+      return { hasBreakfast: true, _explicitBreakfast: true, _breakfastSource: "tarifa_field" };
+    }
+  }
+
+  // Se o documento tem explicitamente o rótulo "Pensão:" vazio (e nenhuma tarifa disse COM CAFE), trata como Sem Café
+  if (pensaoValues.length > 0 && pensaoValues.every(v => !v)) {
+    return { hasBreakfast: false, _explicitBreakfast: true, _breakfastSource: "pensao_empty" };
+  }
+
+  // 4. Varredura no corpo completo — remove cláusulas condicionais de observação
+  //    (ex: "CASO A TARIFA NAO TENHA CAFE DA MANHA INCLUSO DEBITRA NO CARTAO VCN")
+  const bodyWithoutConditionals = normText
+    .replace(/\b(?:caso|se)\s+(?:a\s+tarifa|o\s+hotel|a\s+reserva|esta\s+reserva)?[^\n.]{0,80}?(?:caf[e\ufffd?]|breakfast|pens[a\ufffd?]?o)[^\n.]*/gi, " ")
+    .replace(/\bse\s+n[a\ufffd?]?o\s+(?:tiver|houver|incluir|possuir)[^\n.]{0,60}?(?:caf[e\ufffd?]|breakfast)[^\n.]*/gi, " ");
+
+  const hasBodyNegative = /\b(?:sem\s+caf[e\ufffd?]|s\/\s*caf[e\ufffd?]|s\/\s*cm|sem\s+pens[a\ufffd?]?o|s\/\s*pens[a\ufffd?]?o|sem\s+refei[c\ufffd?][a\ufffd?]?o|sem\s+refei[c\ufffd?][o\ufffd?]?es|somente\s+hospedagem|apenas\s+hospedagem|s[o\ufffd?]\s+hospedagem|somente\s+acomoda[c\ufffd?][a\ufffd?]?o|apenas\s+acomoda[c\ufffd?][a\ufffd?]?o|somente\s+quarto|apenas\s+quarto|room\s+only|without\s+breakfast|no\s+breakfast|breakfast\s+not\s+included|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+n[a\ufffd?]?o\s+(?:est[a\ufffd?]\s+)?inclus[oa]|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+n[a\ufffd?]?o\s+inclu[i\ufffd?]?d[oa]|n[a\ufffd?]?o\s+inclui\s+caf[e\ufffd?]|n[a\ufffd?]?o\s+cont[e\ufffd?]?m\s+caf[e\ufffd?]|n[a\ufffd?]?o\s+possui\s+caf[e\ufffd?]|sem\s+inclus[a\ufffd?]?o\s+de\s+caf[e\ufffd?]|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+(?:cobrad[oa]\s+)?[a\ufffd?]\s+parte|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+por\s+conta\s+do\s+h[o\ufffd?]?spede)\b/i.test(bodyWithoutConditionals);
+
+  if (hasBodyNegative) {
+    return { hasBreakfast: false, _explicitBreakfast: true, _breakfastSource: "body_negative" };
+  }
+
+  const hasBodyPositive = /\b(?:com\s+caf[e\ufffd?]|c\/\s*caf[e\ufffd?]|c\/\s*cm|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+(?:est[a\ufffd?]\s+)?inclus[oa]|caf[e\ufffd?](?:\s+da\s+manh[a\ufffd?]?)?\s+inclu[i\ufffd?]?d[oa]|inclui\s+caf[e\ufffd?]|contempla\s+caf[e\ufffd?]|with\s+breakfast|breakfast\s+included|bed\s*(?:&|and)\s*breakfast)\b/i.test(bodyWithoutConditionals);
+
+  if (hasBodyPositive) {
+    return { hasBreakfast: true, _explicitBreakfast: true, _breakfastSource: "body_positive" };
+  }
+
+  return { hasBreakfast: true, _explicitBreakfast: false, _breakfastSource: "default_unspecified" };
+}
+
 function parseB2bMoney(raw = "") {
   const s = String(raw || "").trim();
   if (!s) return 0;
@@ -4237,7 +4380,10 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   }
 
   // 5. Tarifa, Comissão, Valor Total e Café da Manhã
-  const hasBreakfast = !/\bSEM\s+CAF[EÉ\ufffd?]/i.test(fullScan);
+  const breakfastInfo = extractB2bBreakfastFromText(fullScan);
+  const hasBreakfast = breakfastInfo.hasBreakfast;
+  const _explicitBreakfast = breakfastInfo._explicitBreakfast;
+  const _breakfastSource = breakfastInfo._breakfastSource;
   const commPctMatch = fullScan.match(/(?:Comiss[aã\ufffd?]?o|COMISSIONAD[AO])[\s:\-(]*(\d+(?:[.,]\d+)?)\s*%/i);
   const hasExplicitCommKeyword = /\bCOMISSIONAD[AO]\b/i.test(fullScan);
   const hasExplicitNetKeyword =
@@ -4923,7 +5069,9 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     _explicitInvoiceRecipient,
     _explicitNfHide,
     _explicitCompanyAddress,
-    _explicitTier1NfEmails
+    _explicitTier1NfEmails,
+    _explicitBreakfast,
+    _breakfastSource
   };
 }
 
@@ -4939,7 +5087,7 @@ const B2B_VOUCHER_EXTRACTION_SCHEMA = {
     nights: { type: "integer" },
     dailyRate: { type: "number" },
     totalAmount: { type: "number" },
-    hasBreakfast: { type: "boolean" },
+    hasBreakfast: { type: "boolean", description: "TRUE somente se o voucher indicar café da manhã incluso (ex: 'COM CAFE', 'Pensão: CAFE DA MANHA', 'Café da Manhã: Incluso', 'BB'). FALSE para 'SEM PENSAO', 'SEM CAFE', 'SOMENTE HOSPEDAGEM', 'APENAS HOSPEDAGEM', 'ROOM ONLY', 'RO', 'NENHUMA', 'Café da Manhã: Não' ou ausência de pensão." },
     b2bRatePolicy: { type: "string", enum: ["NET", "COMISSIONADA"] },
     b2bCommissionPct: { type: "number" },
     b2bCommissionAmount: { type: "number" },
@@ -5044,7 +5192,8 @@ export async function extractB2bVoucherWithGeminiAI({
       `1. agencyAgentEmail: Preencha SOMENTE com o e-mail do solicitante em "Reservado por" (ou E-mail do Agente/Emissor). NUNCA coloque e-mail de envio de nota fiscal ou conciliação aqui. Se não existir no documento, retorne "".\n` +
       `2. nfDeliveryEmails: Leia a seção "Instruções para envio da documentação" / "Dados para encaminhamento da documentação". Quando houver instrução explícita (ex: "Enviar notas fiscais para nfebimbobr@grupobimbo.com"), retorne EXCLUSIVAMENTE o(s) e-mail(s) dessa instrução, ignorando e-mails secundários de agência impressos abaixo do endereço e ignorando o e-mail de "Reservado por". Se não houver e-mail de NF no documento, retorne [].\n` +
       `3. Dados para emissão de nota fiscal: Os dados impressos no voucher (Nome/Razão Social, CNPJ e Endereço completo com Rua, Número, Bairro, CEP e Cidade) são SOBERANOS. Ignore complementos fictícios como ", 0".\n` +
-      `4. NUNCA invente e-mails, CNPJs ou valores.\n\n` +
+      `4. hasBreakfast: Verifique rigorosamente os campos "Pensão", "Regime", "Tarifa", "Acomodação" e "Café da Manhã". Retorne FALSE sempre que constar "SEM PENSAO", "SEM CAFE", "SOMENTE HOSPEDAGEM", "APENAS HOSPEDAGEM", "ROOM ONLY", "RO", "NENHUMA", "SEM REFEICAO", "NÃO INCLUSO", "Café da Manhã: Não" ou pensão vazia. Ignore frases condicionais em Observação como "CASO A TARIFA NAO TENHA CAFE..." quando Pensão/Tarifa já indicarem explicitamente se há café.\n` +
+      `5. NUNCA invente e-mails, CNPJs ou valores.\n\n` +
       (textContext || "Analise o documento/imagem anexado.")
   });
 
@@ -5208,6 +5357,11 @@ function mergeAiAndDeterministicB2bVoucher(det, ai) {
   if (!det._explicitNfHide && typeof ai.nfHideFromGuest === "boolean") {
     out.nfHideFromGuest = ai.nfHideFromGuest;
   }
+  if (!det._explicitBreakfast && typeof ai.hasBreakfast === "boolean") {
+    out.hasBreakfast = ai.hasBreakfast;
+    out._explicitBreakfast = true;
+    out._breakfastSource = "gemini_ai";
+  }
 
   return out;
 }
@@ -5332,7 +5486,8 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
     (parsed.agencyAgentEmail || parsed.agencyAgentPhone) &&
     parsed.companyName &&
     parsed.companyCnpj &&
-    Number(parsed.dailyRate) > 0
+    Number(parsed.dailyRate) > 0 &&
+    parsed._explicitBreakfast === true
   );
   const hasUnreadableMedia =
     collectedImages.length > 0 ||
@@ -6127,6 +6282,8 @@ export function ingestB2bVoucherIntoDb(
       paymentMethod: parsed.b2bPaymentType === "FATURADO" ? "faturado_b2b" : "vcn_b2b",
       hasBreakfast: parsed.hasBreakfast !== false,
       includeBreakfast: parsed.hasBreakfast !== false,
+      breakfastIncluded: parsed.hasBreakfast !== false,
+      ratePlan: parsed.hasBreakfast !== false ? "with_breakfast" : "room_only",
       b2bReservationNumber: resNum,
       externalReservationNumber: resNum,
       b2bLocatorRloc: parsed.b2bLocatorRloc || resNum,
@@ -6310,9 +6467,17 @@ export function ingestB2bVoucherIntoDb(
     reservation.dailyRate = dailyRate;
     reservation.totalAmount = totalAmount;
     reservation.dailyRates = dailyRates;
-    if (parsed.hasBreakfast !== undefined) {
-      reservation.hasBreakfast = parsed.hasBreakfast !== false;
-      reservation.includeBreakfast = parsed.hasBreakfast !== false;
+    if (
+      parsed.hasBreakfast !== undefined &&
+      !reservation._manualBreakfastProtected &&
+      !reservation._manualEditProtected &&
+      (parsed._explicitBreakfast !== false || reservation.includeBreakfast === undefined)
+    ) {
+      const nextB2bBreakfast = parsed.hasBreakfast !== false;
+      reservation.hasBreakfast = nextB2bBreakfast;
+      reservation.includeBreakfast = nextB2bBreakfast;
+      reservation.breakfastIncluded = nextB2bBreakfast;
+      reservation.ratePlan = nextB2bBreakfast ? "with_breakfast" : "room_only";
     }
 
     reservation.b2bRatePolicy = resolvedRatePolicy;

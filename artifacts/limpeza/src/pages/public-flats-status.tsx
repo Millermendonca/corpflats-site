@@ -297,14 +297,24 @@ export default function PublicFlatsStatus({ params: propsParams }: { params?: { 
     queryKey: ["public-readonly-flats-status", token],
     queryFn: async () => {
       const endpoint = token ? `/api/public/flats-status/${encodeURIComponent(token)}` : "/api/public/flats-status";
-      const res = await fetch(endpoint, { cache: "no-store" });
+      const res = await fetch(endpoint, { cache: "no-store", credentials: "include" });
       if (!res.ok) {
         const errJson = await res.json().catch(() => ({}));
-        throw new Error(errJson.error || "Não foi possível carregar o status dos flats.");
+        const errObj = new Error(errJson.error || "Não foi possível carregar o status dos flats.") as Error & { status?: number };
+        errObj.status = res.status;
+        throw errObj;
       }
       return res.json();
     },
-    refetchInterval: 10000,
+    retry: (failureCount, err: any) => {
+      if (err?.status === 403 || err?.status === 401) return false;
+      return failureCount < 2;
+    },
+    refetchInterval: (query) => {
+      const err: any = query.state.error;
+      if (err?.status === 403 || err?.status === 401) return false;
+      return 10000;
+    },
     refetchOnWindowFocus: true,
   });
 

@@ -38,6 +38,7 @@ export interface ShoppingItem {
     role: string
   }
   createdAt: string
+  updatedAt?: string | null
   completedBy?: {
     id: number
     name: string
@@ -83,12 +84,37 @@ interface QuickShoppingModalProps {
 
 const SHOPPING_LIST_CACHE_KEY = "corpflats_shopping_list_cache_v1"
 
+const BRAZIL_DAY_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+})
+
+function getTodayBrazilDateStr() {
+  return BRAZIL_DAY_FORMATTER.format(new Date())
+}
+
+function isCompletedModalItemExpired(item: ShoppingItem, todayStr = getTodayBrazilDateStr()): boolean {
+  if (!item || !item.completed) return false
+  const raw = item.completedAt || item.updatedAt || item.createdAt
+  if (!raw) return true
+  const trimmed = String(raw).trim()
+  if (!trimmed) return true
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed < todayStr
+  const parsed = new Date(trimmed)
+  if (Number.isNaN(parsed.getTime())) return false
+  return BRAZIL_DAY_FORMATTER.format(parsed) < todayStr
+}
+
 function loadCachedModalItems(): ShoppingItem[] {
   try {
     const raw = localStorage.getItem(SHOPPING_LIST_CACHE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    if (!Array.isArray(parsed)) return []
+    const todayStr = getTodayBrazilDateStr()
+    return parsed.filter((i: ShoppingItem) => i && !isCompletedModalItemExpired(i, todayStr))
   } catch {
     return []
   }
@@ -96,16 +122,21 @@ function loadCachedModalItems(): ShoppingItem[] {
 
 function saveCachedModalItems(items: ShoppingItem[]) {
   try {
-    const clean = items.filter(i => !String(i.id || "").startsWith("temp_"))
+    const todayStr = getTodayBrazilDateStr()
+    const clean = items.filter(
+      i => !String(i.id || "").startsWith("temp_") && !isCompletedModalItemExpired(i, todayStr)
+    )
     localStorage.setItem(SHOPPING_LIST_CACHE_KEY, JSON.stringify(clean))
   } catch {}
 }
 
 function dedupeModalItems(list: ShoppingItem[]): ShoppingItem[] {
   const seen = new Set<string>()
+  const todayStr = getTodayBrazilDateStr()
   const out: ShoppingItem[] = []
   for (const item of list) {
     if (!item || !item.id) continue
+    if (isCompletedModalItemExpired(item, todayStr)) continue
     const idStr = String(item.id)
     if (seen.has(idStr)) continue
     seen.add(idStr)
@@ -406,7 +437,7 @@ export function QuickShoppingModal({
   }
 
   const pendingItems = items.filter(i => !i.completed)
-  const completedItems = items.filter(i => i.completed)
+  const completedItems = items.filter(i => i.completed && !isCompletedModalItemExpired(i))
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -699,6 +730,9 @@ export function QuickShoppingModal({
 
                   {showCompleted && (
                     <div className="space-y-1 mt-1 pl-1 animate-in fade-in-50 duration-150">
+                      <p className="text-[10px] text-muted-foreground px-2.5 pb-0.5">
+                        Itens comprados expiram automaticamente no dia seguinte
+                      </p>
                       {completedItems.map(item => (
                         <div
                           key={item.id}

@@ -57,6 +57,12 @@ export interface SimplifiedReservationFormProps {
   companyName?: string;
   onSelectCompany?: (companyId: string) => void;
   onUnlinkCompany?: () => void;
+  requesterName?: string;
+  requesterPhone?: string;
+  financialEmails?: string;
+  onChangeRequesterName?: (val: string) => void;
+  onChangeRequesterPhone?: (val: string) => void;
+  onChangeFinancialEmails?: (val: string) => void;
   isFaturadoBoleto?: boolean;
   boletoTermDays?: number;
   onChangeBoletoTermDays?: (days: number) => void;
@@ -205,6 +211,12 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   companyName = "",
   onSelectCompany,
   onUnlinkCompany,
+  requesterName = "",
+  requesterPhone = "",
+  financialEmails = "",
+  onChangeRequesterName,
+  onChangeRequesterPhone,
+  onChangeFinancialEmails,
   isFaturadoBoleto = false,
   boletoTermDays = 30,
   onChangeBoletoTermDays,
@@ -724,6 +736,83 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
                       </button>
                     ))}
                 </div>
+              </div>
+            )}
+
+            {/* Contatos Corporativos (Solicitante WhatsApp + E-mails Financeiro p/ Notas e Boletos) */}
+            {(selectedCompanyObj || companyName) && (onChangeRequesterPhone || onChangeFinancialEmails) && (
+              <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-800/50 space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {onChangeRequesterName && (
+                    <div className="space-y-1">
+                      <Label
+                        htmlFor={`${channelCompanyId}-req-name`}
+                        className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
+                      >
+                        Solicitante (Empresa)
+                      </Label>
+                      <Input
+                        id={`${channelCompanyId}-req-name`}
+                        name="company_requester_name"
+                        type="text"
+                        autoComplete="name"
+                        value={requesterName}
+                        onChange={(e) => onChangeRequesterName(e.target.value)}
+                        placeholder="Nome de quem solicita"
+                        className="h-8 text-xs bg-background"
+                      />
+                    </div>
+                  )}
+                  {onChangeRequesterPhone && (
+                    <div className="space-y-1">
+                      <Label
+                        htmlFor={`${channelCompanyId}-req-phone`}
+                        className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
+                      >
+                        WhatsApp do Solicitante (Confirmação)
+                      </Label>
+                      <Input
+                        id={`${channelCompanyId}-req-phone`}
+                        name="company_requester_phone"
+                        type="tel"
+                        inputMode="tel"
+                        autoComplete="tel"
+                        value={requesterPhone}
+                        onChange={(e) => onChangeRequesterPhone(formatSmartPhone(e.target.value))}
+                        onBlur={() => {
+                          if (onVerifyPhone && String(requesterPhone || "").replace(/\D/g, "").length >= 10) {
+                            onVerifyPhone(requesterPhone);
+                          }
+                        }}
+                        placeholder="(22) 99999-9999"
+                        className="h-8 text-xs bg-background"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {onChangeFinancialEmails && (
+                  <div className="space-y-1">
+                    <Label
+                      htmlFor={`${channelCompanyId}-fin-emails`}
+                      className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
+                    >
+                      E-mails Financeiro p/ Notas e Boletos (separe por ;)
+                    </Label>
+                    <Input
+                      id={`${channelCompanyId}-fin-emails`}
+                      name="company_financial_emails"
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={financialEmails}
+                      onChange={(e) => onChangeFinancialEmails(e.target.value)}
+                      placeholder="financeiro@empresa.com; contas@empresa.com; fiscal@empresa.com"
+                      className="h-8 text-xs bg-background"
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>

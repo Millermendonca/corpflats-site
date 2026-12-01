@@ -305,18 +305,32 @@ export function FlatInventoryHoverCard({
             <div className="flex items-start gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
               <div
                 className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                  highlights.isTwin
-                    ? "bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400"
-                    : "bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400"
+                  !highlights.hasBed
+                    ? "bg-slate-200/80 dark:bg-slate-800 text-slate-400"
+                    : highlights.isTwin
+                      ? "bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400"
+                      : "bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400"
                 }`}
               >
-                {highlights.isTwin ? <BedDouble className="w-3.5 h-3.5" /> : <Bed className="w-3.5 h-3.5" />}
+                {!highlights.hasBed ? (
+                  <Slash className="w-3.5 h-3.5" />
+                ) : highlights.isTwin ? (
+                  <BedDouble className="w-3.5 h-3.5" />
+                ) : (
+                  <Bed className="w-3.5 h-3.5" />
+                )}
               </div>
               <div className="min-w-0 leading-tight">
                 <span className="text-[9.5px] uppercase tracking-wider text-slate-400 font-bold block">
                   Cama
                 </span>
-                <span className="text-[11px] font-extrabold text-slate-800 dark:text-slate-100 block truncate">
+                <span
+                  className={`text-[11px] font-extrabold block truncate ${
+                    highlights.hasBed
+                      ? "text-slate-800 dark:text-slate-100"
+                      : "text-slate-400 dark:text-slate-500 font-semibold"
+                  }`}
+                >
                   {highlights.bedLabel}
                 </span>
                 {highlights.bedSubLabel && (
@@ -331,18 +345,32 @@ export function FlatInventoryHoverCard({
             <div className="flex items-start gap-2 p-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
               <div
                 className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
-                  highlights.isSplit
-                    ? "bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400"
-                    : "bg-teal-100 dark:bg-teal-950 text-teal-600 dark:text-teal-400"
+                  !highlights.hasAir
+                    ? "bg-slate-200/80 dark:bg-slate-800 text-slate-400"
+                    : highlights.isSplit
+                      ? "bg-sky-100 dark:bg-sky-950 text-sky-600 dark:text-sky-400"
+                      : "bg-teal-100 dark:bg-teal-950 text-teal-600 dark:text-teal-400"
                 }`}
               >
-                {highlights.isSplit ? <Wind className="w-3.5 h-3.5" /> : <AirVent className="w-3.5 h-3.5" />}
+                {!highlights.hasAir ? (
+                  <Slash className="w-3.5 h-3.5" />
+                ) : highlights.isSplit ? (
+                  <Wind className="w-3.5 h-3.5" />
+                ) : (
+                  <AirVent className="w-3.5 h-3.5" />
+                )}
               </div>
               <div className="min-w-0 leading-tight">
                 <span className="text-[9.5px] uppercase tracking-wider text-slate-400 font-bold block">
                   Ar-Condicionado
                 </span>
-                <span className="text-[11px] font-extrabold text-slate-800 dark:text-slate-100 block truncate">
+                <span
+                  className={`text-[11px] font-extrabold block truncate ${
+                    highlights.hasAir
+                      ? "text-slate-800 dark:text-slate-100"
+                      : "text-slate-400 dark:text-slate-500 font-semibold"
+                  }`}
+                >
                   {highlights.airLabel}
                 </span>
                 {highlights.airSubLabel && (

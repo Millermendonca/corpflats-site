@@ -161,10 +161,22 @@ export function renderAmenityIcon(iconName: string, className: string = "w-3.5 h
 
 function normalizeTagText(raw: string): string {
   return String(raw || "")
-    .trim()
-    .toLowerCase()
     .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\uFE0E\uFE0F\u200D✓✔✕✖•·]/gu, " ")
+    .replace(/[–—]/g, "-")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function matchesAmenitySearch(item: FlatAmenityDefinition, rawQuery: string): boolean {
+  const q = normalizeTagText(rawQuery).replace(/[-_/]/g, "");
+  if (!q) return true;
+  const labelNorm = normalizeTagText(item.label).replace(/[-_/]/g, "");
+  const idNorm = normalizeTagText(item.id).replace(/[-_/]/g, "");
+  const catNorm = normalizeTagText(item.categoryLabel).replace(/[-_/]/g, "");
+  return labelNorm.includes(q) || idNorm.includes(q) || catNorm.includes(q);
 }
 
 function findCatalogById(id: string): FlatAmenityDefinition {
@@ -186,11 +198,28 @@ export function resolveAmenityTag(tagStr: string): FlatAmenityDefinition | null 
   );
   if (directMatch) return directMatch;
 
-  // Aliases exatos / curtos salvos pelo modal legado
-  if (clean === "split" || clean === "ar split" || clean === "ar-condicionado split" || clean === "ar condicionado split") {
+  // Aliases exatos / curtos salvos pelo modal legado (já sem emojis via normalizeTagText)
+  if (
+    clean === "split" ||
+    clean === "ar split" ||
+    clean === "ar-condicionado split" ||
+    clean === "ar condicionado split" ||
+    clean === "split inverter" ||
+    clean === "ar split inverter"
+  ) {
     return findCatalogById("ar_split");
   }
-  if (clean === "janela" || clean === "ar janela" || clean === "ar de janela" || clean === "ar parede") {
+  if (
+    clean === "janela" ||
+    clean === "ar janela" ||
+    clean === "ar de janela" ||
+    clean === "ar parede" ||
+    clean === "ar de parede" ||
+    clean === "ar-condicionado janela" ||
+    clean === "ar-condicionado de janela" ||
+    clean === "ar condicionado janela" ||
+    clean === "ar condicionado de janela"
+  ) {
     return findCatalogById("ar_janela");
   }
   if (
@@ -201,11 +230,23 @@ export function resolveAmenityTag(tagStr: string): FlatAmenityDefinition | null 
     clean === "2_solteiro" ||
     clean === "twin" ||
     clean === "cama solteiro" ||
-    clean === "camas de solteiro"
+    clean === "cama de solteiro" ||
+    clean === "camas solteiro" ||
+    clean === "camas de solteiro" ||
+    clean === "duas camas de solteiro" ||
+    clean === "duas camas solteiro"
   ) {
     return findCatalogById("2_camas_solteiro");
   }
-  if (clean === "casal" || clean === "1 casal" || clean === "cama casal" || clean === "cama inteira") {
+  if (
+    clean === "casal" ||
+    clean === "1 casal" ||
+    clean === "cama casal" ||
+    clean === "cama de casal" ||
+    clean === "cama inteira" ||
+    clean === "1 cama de casal" ||
+    clean === "1 cama casal"
+  ) {
     return findCatalogById("cama_casal");
   }
   if (clean === "micro-ondas" || clean === "microondas" || clean === "micro ondas") return findCatalogById("microondas");
@@ -294,6 +335,9 @@ export const EXCLUSIVE_AMENITY_GROUPS: readonly (readonly string[])[] = [
   ["cama_casal", "2_camas_solteiro"],
   ["ar_split", "ar_janela"],
   ["andar_alto", "andar_baixo"],
+  ["silencioso_fundos", "frente_rua"],
+  ["quarto_separado", "estudio_loft"],
+  ["voltagem_110v", "voltagem_220v"],
   ["aceita_pet", "nao_aceita_pet"],
   ["proibido_fumar", "permite_fumar_varanda"],
   ["limpeza_pendente", "limpeza_concluida"],
@@ -422,35 +466,41 @@ export function inferFlatResolvedCoreSpecs(flat: any): {
   const tagsNorm = tags.map(normalizeTagText);
   const colNorm = normalizeTagText(flat?.colName || flat?.name || "");
 
-  // 1. Ar-condicionado (respeita "" quando desmarcado explicitamente)
+  // 1. Ar-condicionado (reconcilia conflitos legados onde tags tem apenas uma opção e airConditionerType ficou defasado)
+  const hasJanelaInTags = tags.some((t) => canonicalizeAmenityTagId(t) === "ar_janela");
+  const hasSplitInTags = tags.some((t) => canonicalizeAmenityTagId(t) === "ar_split");
+
   let airType: "split" | "janela" | "" = "";
   const rawAir = normalizeTagText(flat?.airConditionerType ?? "");
   if (flat?.airConditionerType === "" || rawAir === "none") {
     airType = "";
+  } else if (hasJanelaInTags && !hasSplitInTags) {
+    airType = "janela";
+  } else if (hasSplitInTags && !hasJanelaInTags) {
+    airType = "split";
   } else if (rawAir === "janela") {
     airType = "janela";
   } else if (rawAir === "split") {
-    airType = "split";
-  } else if (tags.some((t) => canonicalizeAmenityTagId(t) === "ar_janela")) {
-    airType = "janela";
-  } else if (tags.some((t) => canonicalizeAmenityTagId(t) === "ar_split")) {
     airType = "split";
   } else if (!hasExplicitTagsArray) {
     airType = colNorm.includes("janela") || colNorm.includes("parede") ? "janela" : "split";
   }
 
-  // 2. Cama principal (Casal vs 2 Solteiro; respeita "" quando desmarcado explicitamente)
+  // 2. Cama principal (Casal vs 2 Solteiro; reconcilia conflitos legados entre tags e bedType)
+  const hasSolteiroInTags = tags.some((t) => canonicalizeAmenityTagId(t) === "2_camas_solteiro");
+  const hasCasalInTags = tags.some((t) => canonicalizeAmenityTagId(t) === "cama_casal");
+
   let bedType: "casal" | "solteiro_duplo" | "" = "";
   const rawBed = normalizeTagText(flat?.bedType ?? "");
   if (flat?.bedType === "" || rawBed === "none") {
     bedType = "";
+  } else if (hasSolteiroInTags && !hasCasalInTags) {
+    bedType = "solteiro_duplo";
+  } else if (hasCasalInTags && !hasSolteiroInTags) {
+    bedType = "casal";
   } else if (rawBed === "solteiro_duplo" || rawBed === "2_solteiro" || rawBed === "solteiro" || rawBed === "twin") {
     bedType = "solteiro_duplo";
   } else if (rawBed === "casal" || rawBed === "queen" || rawBed === "king") {
-    bedType = "casal";
-  } else if (tags.some((t) => canonicalizeAmenityTagId(t) === "2_camas_solteiro")) {
-    bedType = "solteiro_duplo";
-  } else if (tags.some((t) => canonicalizeAmenityTagId(t) === "cama_casal")) {
     bedType = "casal";
   } else if (!hasExplicitTagsArray) {
     bedType = colNorm.includes("solteiro") || colNorm.includes("twin") ? "solteiro_duplo" : "casal";
@@ -490,9 +540,14 @@ export function normalizeFlatDraftState(flat: any): {
   hasMicrowave: boolean;
 } {
   const core = inferFlatResolvedCoreSpecs(flat);
-  const rawTags: string[] = Array.isArray(flat?.tags)
-    ? flat.tags.map((t: any) => String(t || "").trim()).filter(Boolean)
-    : [];
+  // Inclui tags, features e amenities para que nenhum item legado fique oculto fora do modal
+  const rawTags: string[] = [
+    ...(Array.isArray(flat?.tags) ? flat.tags : []),
+    ...(Array.isArray(flat?.features) ? flat.features : []),
+    ...(Array.isArray(flat?.amenities) ? flat.amenities : []),
+  ]
+    .map((t: any) => String(t || "").trim())
+    .filter(Boolean);
 
   const otherTags: string[] = [];
   for (const raw of rawTags) {
@@ -621,9 +676,12 @@ export interface OrganizedFlatInventory {
     bedLabel: string;
     bedSubLabel: string | null;
     isTwin: boolean;
+    hasBed: boolean;
     airLabel: string;
     airSubLabel: string | null;
     isSplit: boolean;
+    isWindowAc: boolean;
+    hasAir: boolean;
     hasMicrowave: boolean;
     microwaveLabel: string;
     tvLabel: string;
@@ -754,6 +812,7 @@ export function getFlatOrganizedInventory(flat: any): OrganizedFlatInventory {
             : "Não informado",
       bedSubLabel: core.bedExtraNote,
       isTwin: core.bedType === "solteiro_duplo",
+      hasBed: core.bedType !== "",
       airLabel:
         core.airType === "janela"
           ? "Ar de Janela"
@@ -762,6 +821,8 @@ export function getFlatOrganizedInventory(flat: any): OrganizedFlatInventory {
             : "Não informado",
       airSubLabel: tech.acModel && String(tech.acModel).trim() ? String(tech.acModel).trim() : null,
       isSplit: core.airType === "split",
+      isWindowAc: core.airType === "janela",
+      hasAir: core.airType !== "",
       hasMicrowave: core.hasMicrowave,
       microwaveLabel: core.hasMicrowave ? "Possui Micro-ondas" : "Sem Micro-ondas",
       tvLabel,

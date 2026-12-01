@@ -129,3 +129,87 @@ test("Lista de Compras: deduplicação de cliques simultâneos, variações de a
   assert.equal(afterEmpty1.length, 0, "Lista deve permanecer vazia após excluir todos os itens");
   assert.equal(afterEmpty2.length, 0, "Lista não pode ressuscitar itens em refresh subsequente");
 });
+
+test("Lista de Compras: itens marcados como comprados permanecem visíveis no mesmo dia (BRT) e expiram no dia seguinte", async () => {
+  db.shoppingList = [];
+  db.shoppingPendingDeletes = [];
+  global.__simulatedTimeOffsetMs = 0;
+
+  try {
+    // Cria 3 itens: 1 ficará pendente (antigo), 1 comprado hoje, 1 comprado ontem
+    const rPending = await fetch(`${baseUrl}/api/shopping-list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Papel Higiênico Fardo" }),
+    });
+    const pendingItem = await rPending.json();
+
+    const rBoughtToday = await fetch(`${baseUrl}/api/shopping-list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Detergente Neutro" }),
+    });
+    const boughtTodayItem = await rBoughtToday.json();
+
+    const rBoughtYesterday = await fetch(`${baseUrl}/api/shopping-list`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Esponja Multiuso" }),
+    });
+    const boughtYesterdayItem = await rBoughtYesterday.json();
+
+    // Marca os dois últimos como comprados
+    await fetch(`${baseUrl}/api/shopping-list/${encodeURIComponent(boughtTodayItem.id)}/toggle`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ completed: true }),
+    });
+    await fetch(`${baseUrl}/api/shopping-list/${encodeURIComponent(boughtYesterdayItem.id)}/toggle`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ completed: true }),
+    });
+
+    // Simula item pendente criado há 5 dias e item comprado ontem
+    const fiveDaysAgoIso = new Date(Date.now() - 5 * 86400000).toISOString();
+    const yesterdayIso = new Date(Date.now() - 30 * 3600 * 1000).toISOString();
+    const memPending = db.shoppingList.find((i) => i.id === pendingItem.id);
+    const memYesterday = db.shoppingList.find((i) => i.id === boughtYesterdayItem.id);
+    memPending.createdAt = fiveDaysAgoIso;
+    memYesterday.completedAt = yesterdayIso;
+
+    // 1) No mesmo dia: o comprado de ontem expira imediatamente, mas o comprado de hoje e o pendente antigo permanecem
+    let list = await (await fetch(`${baseUrl}/api/shopping-list`)).json();
+    assert.equal(list.length, 2, "Item comprado ontem deve expirar, mantendo pendente e comprado de hoje");
+    assert.ok(list.some((i) => i.id === pendingItem.id && !i.completed), "Item pendente antigo jamais deve expirar");
+    assert.ok(list.some((i) => i.id === boughtTodayItem.id && i.completed), "Item comprado hoje deve continuar visível hoje");
+    assert.ok(!list.some((i) => i.id === boughtYesterdayItem.id), "Item comprado ontem não deve aparecer");
+    assert.ok(!db.shoppingList.some((i) => i.id === boughtYesterdayItem.id), "Item expirado deve ser removido de db.shoppingList");
+
+    // 2) Teste de fuso horário crítico: 23:50 em São Paulo (02:50 UTC do dia seguinte) NÃO pode expirar às 23:55 BRT
+    const todayBrt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+    const lateNightSameDayUtc = new Date(`${todayBrt}T23:50:00-03:00`).toISOString();
+    const memToday = db.shoppingList.find((i) => i.id === boughtTodayItem.id);
+    memToday.completedAt = lateNightSameDayUtc;
+
+    list = await (await fetch(`${baseUrl}/api/shopping-list`)).json();
+    assert.ok(
+      list.some((i) => i.id === boughtTodayItem.id && i.completed),
+      "Item comprado às 23:50 BRT (02:50Z) ainda pertence ao mesmo dia em America/Sao_Paulo e não deve expirar antes da meia-noite BRT"
+    );
+
+    // 3) Avança o relógio para o dia seguinte (+24h) -> o item comprado hoje expira automaticamente e só sobra o pendente
+    global.__simulatedTimeOffsetMs = 24 * 3600 * 1000;
+    list = await (await fetch(`${baseUrl}/api/shopping-list`)).json();
+    assert.equal(list.length, 1, "No dia seguinte, restará apenas o item pendente");
+    assert.equal(list[0].id, pendingItem.id);
+    assert.equal(db.shoppingList.length, 1, "db.shoppingList deve conter apenas o item pendente após a virada do dia");
+  } finally {
+    global.__simulatedTimeOffsetMs = 0;
+  }
+});

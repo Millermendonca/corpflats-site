@@ -378,11 +378,14 @@ export function injectSessionContext(params = {}) {
       rawStatus === 'pending_payment' ||
       rawStatus === 'expirada';
 
-    const includeBreakfast = Boolean(
-      sourceRes.includeBreakfast ||
-        sourceRes.ratePlan === 'with_breakfast' ||
-        String(sourceRes.ratePlan || '').toLowerCase().includes('cafe')
-    );
+    const includeBreakfast =
+      typeof sourceRes.includeBreakfast === 'boolean'
+        ? sourceRes.includeBreakfast
+        : typeof sourceRes.hasBreakfast === 'boolean'
+          ? sourceRes.hasBreakfast
+          : typeof sourceRes.breakfastIncluded === 'boolean'
+            ? sourceRes.breakfastIncluded
+            : sourceRes.ratePlan === 'with_breakfast' || sourceRes.ratePlan === 'com_cafe';
     const preCheckinDone = isCompanionSender
       ? Boolean(companionObj?.hasCompletedCheckin || companionObj?.status === 'CHECKED_IN')
       : Boolean(
@@ -3183,13 +3186,15 @@ export const atualizarDadosHospedeTool = {
 
         const senderDigits = normalizePhoneDigits(context.telefone_remetente);
         const nowMsExec = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+        const todayIsoPhone = String(context.data_hora_atual || new Date(nowMsExec).toISOString()).slice(0, 10);
         const activeRequesterReservations = db.reservations.filter((r) => {
           if (!r) return false;
           const st = String(r.status || '').toLowerCase().trim();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out'].includes(st)) {
+          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) {
             return false;
           }
-          if (r.checkoutCompleted) return false;
+          if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
+          if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoPhone) return false;
           const paySt = String(r.paymentStatus || '').toLowerCase().trim();
           const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
           const holdExp = r.expiresAt || r.holdExpiresAt;
@@ -3520,8 +3525,9 @@ export const atualizarDadosHospedeTool = {
           if (!r) return false;
           if (r.isRoomMoveHistoricalSegment && String(r.checkoutDate || '').slice(0, 10) <= todayIsoVeh) return false;
           const st = String(r.status || '').toLowerCase().trim();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out'].includes(st)) return false;
-          if (r.checkoutCompleted) return false;
+          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) return false;
+          if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
+          if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoVeh) return false;
           const paySt = String(r.paymentStatus || '').toLowerCase().trim();
           const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
           const holdExp = r.expiresAt || r.holdExpiresAt;
@@ -3628,7 +3634,9 @@ export const atualizarDadosHospedeTool = {
             const explicitRes = db.reservations.find((r) => {
               if (!r) return false;
               const st = String(r.status || '').toLowerCase().trim();
-              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show'].includes(st)) return false;
+              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) return false;
+              if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
+              if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoVeh) return false;
               const rc = normTextSimple(r.code || r.reservationCode || '');
               const rf = normTextSimple(r.flatNumber || '');
               const matchesSender =
@@ -5144,7 +5152,14 @@ export const alterarDatasReservaTool = {
           'https://corpflats.com.br';
         const guestCountItem = Math.max(1, Number(targetRes.guestCount || targetRes.adults) || 1);
         const twinPrefItem = targetRes.twinBeds || targetRes.bedType === 'twin' ? 'solteiro' : 'casal';
-        const comCafeItem = Boolean(targetRes.includeBreakfast || targetRes.breakfastIncluded || targetRes.ratePlan === 'with_breakfast');
+        const comCafeItem =
+          typeof targetRes.includeBreakfast === 'boolean'
+            ? targetRes.includeBreakfast
+            : typeof targetRes.hasBreakfast === 'boolean'
+              ? targetRes.hasBreakfast
+              : typeof targetRes.breakfastIncluded === 'boolean'
+                ? targetRes.breakfastIncluded
+                : targetRes.ratePlan === 'with_breakfast' || targetRes.ratePlan === 'com_cafe';
         const qItem = resolveAgentLivePricingQuote(db, novaEntrada, novaSaida, guestCountItem, twinPrefItem);
         const newItemTotal = comCafeItem ? qItem.totalComCafePix : qItem.totalSemCafePix;
         const oldItemTotal = Number(targetRes.totalAmount) || 0;
@@ -6236,12 +6251,30 @@ export const abrirChamadoManutencaoTool = {
       const checkoutStr = String(reserva.data_checkout || todayStr).slice(0, 10);
 
       // Identifica o "Flat da Vez" (desocupado e limpo) para sugerir remanejamento imediato ao gestor
+      const extractCandidateFlatNum = (cand) => {
+        if (!cand) return '';
+        if (typeof cand === 'string' || typeof cand === 'number') {
+          const s = String(cand).trim();
+          return s && s !== '[object Object]' ? s : '';
+        }
+        const s = String(
+          cand.bestFlatNumber ||
+          cand.recommendedFlat?.number ||
+          cand.bestFlat?.number ||
+          cand.number ||
+          cand.flatNumber ||
+          ''
+        ).trim();
+        return s && s !== '[object Object]' ? s : '';
+      };
+
       let flatSugerido = null;
       if (typeof context.runtime?.selectFairShareFlat === 'function' && db) {
         try {
           const picked = context.runtime.selectFairShareFlat(db, todayStr, checkoutStr > todayStr ? checkoutStr : todayStr);
-          if (picked && String(picked.number || picked) !== flatNumber) {
-            flatSugerido = String(picked.number || picked);
+          const pickedNum = extractCandidateFlatNum(picked);
+          if (pickedNum && pickedNum !== flatNumber) {
+            flatSugerido = pickedNum;
           }
         } catch {}
       }
@@ -6270,20 +6303,53 @@ export const abrirChamadoManutencaoTool = {
 
       if (db) {
         if (!Array.isArray(db.serviceOrders)) db.serviceOrders = [];
+        const resolvedFlatObj = Array.isArray(db.flats)
+          ? db.flats.find((f) => String(f?.number) === String(flatNumber) || Number(f?.id) === Number(targetRes?.flatId))
+          : null;
+        const resolvedFlatId = resolvedFlatObj?.id || targetRes?.flatId || Number(flatNumber) || 1;
+        const osToken = `so_${protocoloOs.toLowerCase().replace(/[^a-z0-9]/g, '')}_${Date.now().toString(36).slice(-4)}`;
+        const osTitle = `Manutenção (${args.categoria_item}) - Flat ${flatNumber}`;
+        const nowCreatedIso = new Date().toISOString();
+
         db.serviceOrders.unshift({
           id: protocoloOs,
           code: protocoloOs,
-          flatId: targetRes?.flatId || Number(flatNumber) || 1,
-          flatNumber,
+          token: osToken,
+          title: osTitle,
+          flatId: resolvedFlatId,
+          flatNumber: String(flatNumber),
           reservationId: reserva.id,
           guestName: context.hospede?.nome || targetRes?.guestName || 'Hóspede',
           guestPhone: context.telefone_remetente,
           category: args.categoria_item,
           description: args.descricao_problema,
+          defaultInstructions: args.descricao_problema,
+          instructionFormat: 'text',
+          cleanFlatMode: 'always',
+          maxSimultaneousFlats: 1,
+          maxFlatsPerDay: 1,
+          requirePhotos: false,
           priority: args.urgencia,
           status: 'pending_manager_approval',
-          suggestedRelocationFlat: flatSugerido,
-          createdAt: new Date().toISOString(),
+          suggestedRelocationFlat: flatSugerido || null,
+          flats: [
+            {
+              flatId: resolvedFlatId,
+              flatNumber: String(flatNumber),
+              instructions: args.descricao_problema,
+              status: 'pending',
+              startedAt: null,
+              finishedAt: null,
+              workerName: null,
+              workerCpf: null,
+              estimatedFinishAt: null,
+              observations: null,
+              photos: [],
+              needsCleaning: null,
+              wasCleanWhenStarted: null,
+            },
+          ],
+          createdAt: nowCreatedIso,
         });
 
         if (!Array.isArray(db.pendingMaintenanceProposals)) {
@@ -6297,14 +6363,17 @@ export const abrirChamadoManutencaoTool = {
           reservationCode: reserva.id,
           guestName: context.hospede?.nome || targetRes?.guestName || 'Hóspede',
           guestPhone: context.telefone_remetente,
-          currentFlatNumber: flatNumber,
-          suggestedFlatNumber: flatSugerido,
+          flatId: resolvedFlatId,
+          flatNumber: String(flatNumber),
+          currentFlatNumber: String(flatNumber),
+          suggestedFlatNumber: flatSugerido || null,
+          recommendedFlatNumber: flatSugerido || null,
           category: args.categoria_item,
           description: args.descricao_problema,
           urgency: args.urgencia || 'MEDIA',
           checkinDate: reserva.data_checkin,
           checkoutDate: reserva.data_checkout,
-          createdAt: new Date().toISOString(),
+          createdAt: nowCreatedIso,
         });
 
         if (typeof context.runtime?.saveDatabase === 'function') {

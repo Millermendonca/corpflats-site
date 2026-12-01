@@ -285,7 +285,7 @@ export function DuplicateReservationModal({
       setAddingChargeOpen(false);
       setNewChargeTitle("");
       setNewChargeAmount("");
-      setIncludeBreakfast(Boolean(res?.includeBreakfast || res?.hasBreakfast));
+      setIncludeBreakfast(res?.includeBreakfast !== undefined ? Boolean(res.includeBreakfast) : Boolean(res?.hasBreakfast));
       setChannel(initChannel);
       setPaymentMode(initPayMode);
       setPaymentMethod(initPayMethod);

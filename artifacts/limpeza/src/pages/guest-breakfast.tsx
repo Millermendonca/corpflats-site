@@ -902,7 +902,10 @@ export default function GuestBreakfast() {
   }
 
   // Tela de Bloqueio se a Reserva NÃO tiver Café da Manhã Incluso
-  if (loadedFromReservation && reservationData && !(reservationData.includeBreakfast || reservationData.hasBreakfast)) {
+  const resHasBreakfastFlag = reservationData
+    ? (reservationData.includeBreakfast !== undefined ? Boolean(reservationData.includeBreakfast) : Boolean(reservationData.hasBreakfast))
+    : false
+  if (loadedFromReservation && reservationData && !resHasBreakfastFlag) {
     return (
       <div className="min-h-screen bg-slate-50/70 text-slate-900 flex items-center justify-center p-4 font-sans">
         <Card className="w-full max-w-md bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 text-center space-y-5 shadow-xl">

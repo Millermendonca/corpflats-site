@@ -296,7 +296,9 @@ export function ReservationHoverCard({
   const checkinStr = format(parseISO(resItem.checkinDate), "dd/MM")
   const checkoutStr = format(parseISO(resItem.checkoutDate), "dd/MM")
   const guestCount = resItem.guestCount || resItem.adults || (resItem.guests?.length || 1)
-  const hasBreakfast = Boolean(resItem.includeBreakfast || resItem.hasBreakfast)
+  const hasBreakfast = resItem.includeBreakfast !== undefined
+    ? Boolean(resItem.includeBreakfast)
+    : Boolean(resItem.hasBreakfast)
 
   // Cálculo e formatação do Valor Total da Reserva
   const resTotal = Number(resItem.totalAmount) > 0 

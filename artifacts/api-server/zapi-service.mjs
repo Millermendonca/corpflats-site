@@ -3744,7 +3744,21 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       );
     }
     if (companyObj) {
-      requesterPhone = (reservation.validatedRequesterWhatsapp || reservation.requesterInfo?.whatsapp || reservation.requesterInfo?.phone || reservation.requesterPhone || reservation.companyData?.companyPhone || companyObj.whatsapp || companyObj.phone || companyObj.telefone || "").trim();
+      requesterPhone = (
+        reservation.validatedRequesterWhatsapp ||
+        reservation.requesterInfo?.whatsapp ||
+        reservation.requesterInfo?.phone ||
+        reservation.requesterPhone ||
+        reservation.companyData?.companyPhone ||
+        companyObj.whatsapp ||
+        companyObj.phone ||
+        companyObj.telefone ||
+        reservation.financialResponsible?.whatsapp ||
+        reservation.financialResponsible?.phone ||
+        companyObj.financialResponsible?.phone ||
+        companyObj.financialResponsiblePhone ||
+        ""
+      ).trim();
       requesterEmail = normalizeEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || reservation.companyData?.companyEmail || companyObj.email || companyObj.financialEmail || companyObj.emailFinanceiro);
       requesterCompany = companyObj.tradeName || companyObj.corporateName || requesterCompany;
       const _normCorpReq = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -3797,7 +3811,16 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       };
       requesterName = _pickCorpReqName();
     } else {
-      requesterPhone = (reservation.validatedRequesterWhatsapp || reservation.requesterInfo?.whatsapp || reservation.requesterInfo?.phone || reservation.requesterPhone || reservation.companyData?.companyPhone || "").trim();
+      requesterPhone = (
+        reservation.validatedRequesterWhatsapp ||
+        reservation.requesterInfo?.whatsapp ||
+        reservation.requesterInfo?.phone ||
+        reservation.requesterPhone ||
+        reservation.companyData?.companyPhone ||
+        reservation.financialResponsible?.whatsapp ||
+        reservation.financialResponsible?.phone ||
+        ""
+      ).trim();
       requesterEmail = normalizeEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || reservation.companyData?.companyEmail);
       const _candReqName = (reservation.requesterInfo?.name || reservation.requesterName || "").trim();
       const _isSameAsGuestWhenNotGuest1 = reservation.requesterIsGuest1 !== true && _candReqName && guestName && _candReqName.toLowerCase() === guestName.toLowerCase();
@@ -4804,7 +4827,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     triggerEvent === "payment_pending"
   );
   const isBreakfastExplicitTemplate = templateId === "qm_breakfast" || templateId === "tpl_breakfast_reminder" || triggerEvent === "breakfast_reminder";
-  const hasBreakfast = Boolean(reservation.includeBreakfast || reservation.hasBreakfast || reservation.ratePlan === "with_breakfast" || isBreakfastExplicitTemplate);
+  const hasBreakfast = Boolean(hasReservationBreakfast(reservation) || isBreakfastExplicitTemplate);
 
   // Links inteligentes com autenticação por código de reserva (ou Portal do Pacote para solicitantes/pré-reservas multi-flat)
   const pkgCodeForLinks = String(
@@ -4817,7 +4840,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   );
   const usePackageSolicitantePortal = Boolean(
     pkgCodeForLinks &&
-    !hasIndividualPendingStayExtension &&
+    (!hasIndividualPendingStayExtension || reservation?._isFlatOnlyNotice) &&
     (recipientIsRequester || isUnpaidPreReservaTag || /^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim()))
   );
   const singleRequesterTokParam = String(reservation.requesterPortalToken || "").trim();
@@ -5168,7 +5191,11 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     const flatChangeItem = Array.isArray(changes)
       ? changes.find(c => c && c.field === "flatNumber")
       : (changes && typeof changes === "object" && changes.flatNumber ? { newValue: changes.flatNumber.newValue ?? changes.flatNumber.new } : null);
-    if (flatChangeItem) {
+    const useLightFlatChangeTone = Boolean(
+      isUnpaidPreReservaTag ||
+      (recipientIsRequester && requester.isDifferentFromGuest)
+    );
+    if (flatChangeItem && !useLightFlatChangeTone) {
       const rawNewFlat = String(flatChangeItem.newValue || flatNumber || "").replace(/^flat\s+/i, "").trim();
       if (rawNewFlat) {
         alertaMudancaFlat = `⚠️ *ATENÇÃO: MUDANÇA PARA O FLAT ${rawNewFlat}*\n\n`;
@@ -5468,9 +5495,13 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       return names.length > 0 ? names.join(", ") : "A Definir (Aguardando Cadastro)";
     })(),
     "{{bloco_financeiro_solicitante}}": hideFinancialForGuest ? "" : buildRequesterFinancialAndBillingSummary(reservation, db),
-    "{{identificacao_reserva_cabecalho}}": (flatNumber && flatNumber !== "Pendente" && flatNumber !== "A definir")
-      ? `*Flat ${flatNumber}* • *${resCode}*`
-      : `*${resCode}*`,
+    "{{identificacao_reserva_cabecalho}}": (() => {
+      const showPkgCode = Boolean(pkgCodeForLinks && (recipientIsRequester || isUnpaidPreReservaTag) && !String(resCode || "").toUpperCase().includes(pkgCodeForLinks));
+      const codeLabel = showPkgCode ? `*${pkgCodeForLinks}* (${resCode})` : `*${resCode}*`;
+      return (flatNumber && flatNumber !== "Pendente" && flatNumber !== "A definir")
+        ? `*Flat ${flatNumber}* • ${codeLabel}`
+        : codeLabel;
+    })(),
     "{{contexto_hospede_para_solicitante}}": (() => {
       if (!recipientIsRequester || !requester.isDifferentFromGuest) return "";
       const tplAlreadyShowsFlat = typeof text === "string" && (text.includes("{{identificacao_reserva_cabecalho}}") || text.includes("Flat {{quarto}}"));
@@ -5479,6 +5510,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       return `${flatPart}${guestPart}`;
     })(),
     "{{resumo_financeiro_pos_alteracao_solicitante}}": (() => {
+      if (reservation._isFlatOnlyNotice) return "";
       if (!recipientIsRequester || !requester.isDifferentFromGuest || reservation._isExtensionPaymentConfirmed) return "";
       if (templateId !== "tpl_reservation_updated" && triggerEvent !== "reservation_updated") return "";
       const finOrDateFields = new Set([
@@ -5660,6 +5692,9 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     (text.includes("{{resumo_alteracoes}}") || text.includes("foi alterada") || text.includes("\n"))
   );
   if (isFullUpdatedBody && (templateId === "tpl_reservation_updated" || triggerEvent === "reservation_updated")) {
+    if (isUnpaidPreReservaTag && reservation._isFlatOnlyNotice) {
+      rendered = rendered.replace(/\bSua reserva no\b/gi, "Sua pré-reserva no");
+    }
     if (alertaMudancaFlat) {
       if (!rendered.includes("ATENÇÃO: MUDANÇA PARA O FLAT")) {
         rendered = `${alertaMudancaFlat}${rendered.trimStart()}`;
@@ -5668,7 +5703,9 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         rendered = `${rendered.trimEnd()}\n\nPor favor, confirme com *OK* que viu a mudança.`;
       }
     } else {
-      rendered = rendered.replace(/\n*Por favor,\s*confirme com \*?OK\*? que viu a mudança\.?/gi, "");
+      rendered = rendered
+        .replace(/^⚠️\s*\*?ATENÇÃO:\s*MUDANÇA PARA O FLAT[^\n]*\*?\s*\n+/i, "")
+        .replace(/\n*Por favor,\s*confirme com \*?OK\*? que viu a mudança\.?/gi, "");
     }
   }
 
@@ -5813,7 +5850,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     triggerEvent === "payment_pending" ||
     triggerEvent === "additional_daily_pending";
 
-  const hasBreakfast = Boolean(reservation?.includeBreakfast || reservation?.ratePlan === "with_breakfast");
+  const hasBreakfast = hasReservationBreakfast(reservation);
   const appOrigin = ensureHttpsPublicUrl(baseUrl || "https://corpflats.com.br", "https://corpflats.com.br").replace(/\/+$/, "");
   const resCode = reservation?.code || reservation?.reservationCode || `RES-${reservation?.flatNumber || "000"}-${reservation?.id || "0000"}`;
   const linkCafeManha = `${appOrigin}/cafe/${resCode}`;
@@ -6347,9 +6384,20 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
         if (b.id === "btn_admin" || b.type === "CALL" || /falar\s+com\s+atendimento/i.test(String(b.label || ""))) {
           return false;
         }
+        if (reservation?._isFlatOnlyNotice) {
+          const bIdLow = String(b.id || "").toLowerCase();
+          const bLabelLow = String(b.label || "").toLowerCase();
+          const bUrlLow = String(b.url || "").toLowerCase();
+          if (bIdLow === "btn_pix" || bIdLow === "btn_pagar" || b.type === "COPY" || Boolean(b.copyCode) || bUrlLow.includes("/copiar-pix") || /pix|pagar/i.test(bLabelLow)) {
+            return false;
+          }
+        }
         return true;
       })
       .map(b => {
+        if (b.id === "btn_portal" && reservation?._isFlatOnlyNotice && isRequesterBtnTarget && (reservation?.packageCode || reservation?.packageId)) {
+          return { ...b, label: "🏨 Portal do Solicitante" };
+        }
         if (b.id === "btn_portal" && b.label === "🏨 Ver Detalhes da Reserva") {
           return { ...b, label: "🏨 Ver Minha Reserva" };
         }
@@ -6848,6 +6896,7 @@ export const OUTBOUND_PREVIEW_IMAGES = {
   flat: "https://corpflats.com.br/previews/v3/reservar-preview.jpg",
   fnrh: "https://corpflats.com.br/previews/v3/fnrh-preview.jpg",
   manutencao: "https://corpflats.com.br/previews/v3/manutencao-preview.jpg",
+  statusFlats: "https://corpflats.com.br/previews/v3/status-flats-preview.jpg",
   equipe: "https://corpflats.com.br/previews/v3/equipe-preview.jpg",
   sistema: "https://corpflats.com.br/previews/v3/sistema-preview.jpg"
 };
@@ -7138,6 +7187,16 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
       ...resolveSlotPreviewImageUrls("manutencao", config),
       title: "🔧 Ordem de Serviço & Manutenção • CorpFlats",
       linkDescription: "Acesse os detalhes do chamado técnico, flat, checklist de execução e registro fotográfico."
+    };
+  }
+
+  if (/^\/(status-flats|ocupacao-flats|mapa-status)(\/|$)/i.test(pathname)) {
+    return {
+      slot: "statusFlats",
+      linkUrl: cleaned,
+      ...resolveSlotPreviewImageUrls("statusFlats", config),
+      title: "🏢 Status dos Flats ao Vivo (Somente Leitura) • CorpFlats",
+      linkDescription: "Consulte em tempo real quais flats estão vazios para entrar, em limpeza, ocupados ou com alerta de chegada hoje."
     };
   }
 
@@ -7558,6 +7617,40 @@ export function sanitizeButtonsForHydratedTemplate(validButtons = [], options = 
   };
 }
 
+const _zapiPerPhoneQueue = new Map();
+const _zapiLastLiveSendAt = new Map();
+const ZAPI_SAME_PHONE_MIN_GAP_MS = 1800;
+
+async function runSerializedForZapiPhone(phoneKey, isLiveInstance, taskFn, overrideGapMs) {
+  const isTestEnv = process.env.NODE_ENV === "test" && !(Number(overrideGapMs) > 0);
+  if (!phoneKey || (!isLiveInstance && !(Number(overrideGapMs) > 0)) || isTestEnv) {
+    return taskFn();
+  }
+  const gapMs = Number(overrideGapMs) > 0 ? Number(overrideGapMs) : ZAPI_SAME_PHONE_MIN_GAP_MS;
+  const prev = _zapiPerPhoneQueue.get(phoneKey) || Promise.resolve();
+  const current = prev
+    .catch(() => {})
+    .then(async () => {
+      const lastAt = _zapiLastLiveSendAt.get(phoneKey) || 0;
+      const elapsed = Date.now() - lastAt;
+      if (lastAt > 0 && elapsed < gapMs) {
+        await new Promise(r => setTimeout(r, gapMs - elapsed));
+      }
+      try {
+        return await taskFn();
+      } finally {
+        _zapiLastLiveSendAt.set(phoneKey, Date.now());
+      }
+    });
+  _zapiPerPhoneQueue.set(phoneKey, current);
+  current.finally(() => {
+    if (_zapiPerPhoneQueue.get(phoneKey) === current) {
+      _zapiPerPhoneQueue.delete(phoneKey);
+    }
+  });
+  return current;
+}
+
 // ── Disparo Oficial Z-API ──────────────────────────────────────────────────────
 export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thirdOpts = {}) {
   let config = configOrPhone;
@@ -7740,6 +7833,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
     return mockResult;
   }
 
+  return await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
   const baseUrl = config.baseUrl?.replace(/\/+$/, "") || "https://api.z-api.io";
   const headers = {
     "Content-Type": "application/json"
@@ -8409,6 +8503,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
   }
 
   return primaryResult;
+  }, rawOpts._testPhoneGapMs);
 }
 
 // ── Funções Auxiliares de Recursos Modernos da Z-API ───────────────────────────
@@ -8896,15 +8991,35 @@ export function getBrasiliaDateStrFromIso(isoOrDate) {
   }
 }
 
+export function notesExplicitlyIncludeBreakfast(notes) {
+  const txt = String(notes || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  if (!txt || !/\bcafe\b/.test(txt)) return false;
+  if (
+    /\bsem\s+cafe\b/.test(txt) ||
+    /\bs\/\s*cafe\b/.test(txt) ||
+    /\bnao\s+(?:inclui|tem|possui|tera|comporta|acompanha|contem)\s+(?:o\s+)?cafe\b/.test(txt) ||
+    /\bcafe(?:\s+da\s+manha)?\s*(?:[:\-]?\s*)?(?:nao\b|nao\s+inclus[oa]|nao\s+incluid[oa]|a\s+parte|avuls[oa]|excluid[oa]|por\s+conta\s+do\s+hospede)\b/.test(txt) ||
+    /\b(?:somente|apenas|so)\s+hospedagem\b/.test(txt)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function hasReservationBreakfast(resv) {
-  if (!resv) return false;
-  if (resv.includeBreakfast !== undefined) return Boolean(resv.includeBreakfast);
-  return Boolean(
-    resv.hasBreakfast ||
-    resv.ratePlan === "with_breakfast" ||
-    resv.notes?.toLowerCase().includes("café") ||
-    resv.notes?.toLowerCase().includes("cafe")
-  );
+  if (!resv || typeof resv !== "object") return false;
+  if (typeof resv.includeBreakfast === "boolean") return resv.includeBreakfast;
+  if (typeof resv.hasBreakfast === "boolean") return resv.hasBreakfast;
+  if (typeof resv.breakfastIncluded === "boolean") return resv.breakfastIncluded;
+  const rp = String(resv.ratePlan || resv.ratePlanId || "").toLowerCase().trim();
+  if (rp) {
+    if (rp === "with_breakfast" || rp === "com_cafe") return true;
+    if (rp === "room_only" || rp === "without_breakfast" || rp === "sem_cafe") return false;
+  }
+  return notesExplicitlyIncludeBreakfast(resv.notes);
 }
 
 export function hasActiveBreakfastOrderForDate(db, resv, targetDateStr) {
@@ -12477,7 +12592,12 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     minibar: "previews/frigobar-preview.jpg",
     checkout: "previews/checkout-preview.jpg",
     review: "previews/review-preview.jpg",
-    flat: "previews/reservar-preview.jpg"
+    flat: "previews/reservar-preview.jpg",
+    fnrh: "previews/fnrh-preview.jpg",
+    manutencao: "previews/manutencao-preview.jpg",
+    statusFlats: "previews/status-flats-preview.jpg",
+    equipe: "previews/equipe-preview.jpg",
+    sistema: "previews/sistema-preview.jpg"
   };
 
   const normalizePreviewSlotKey = (raw) => {
@@ -12492,6 +12612,11 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     if (s.startsWith("minibar") || s.startsWith("frigobar")) return "minibar";
     if (s.startsWith("checkout") || s.startsWith("check-out") || s.startsWith("saida")) return "checkout";
     if (s.startsWith("flat") || s.startsWith("reservar") || s.startsWith("site")) return "flat";
+    if (s.startsWith("fnrh") || s.startsWith("verificar-ficha")) return "fnrh";
+    if (s.startsWith("manutencao") || s.startsWith("servico")) return "manutencao";
+    if (s === "statusflats" || s.startsWith("status-flats") || s.startsWith("ocupacao-flats") || s.startsWith("mapa-status")) return "statusFlats";
+    if (s.startsWith("equipe")) return "equipe";
+    if (s.startsWith("sistema")) return "sistema";
     return "review";
   };
 
@@ -17324,7 +17449,7 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
 
       try {
         console.log(`[Z-API Instant Trigger] Disparando '${tpl.title}' (${label}) para ${target.phone}...`);
-        waResult = await sendZapiMessage(db.zapiConfig, {
+        const zapiDispatchPayload = {
           phone: target.phone,
           message: renderedMessage,
           title: tpl.title,
@@ -17337,7 +17462,23 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
           recipientRole: target.type || "guest",
           triggerEvent: eventName,
           db
-        });
+        };
+        waResult = await sendZapiMessage(db.zapiConfig, zapiDispatchPayload);
+        if (
+          waResult &&
+          !waResult.success &&
+          !waResult.noWhatsAppAccount &&
+          !waResult.blockedByChannelPause &&
+          !waResult.blockedByBlacklist &&
+          !waResult.blockedByWhitelist &&
+          !waResult.blockedByTestMode &&
+          !waResult.blockedSelfSend
+        ) {
+          const retryDelayMs = process.env.NODE_ENV === "test" ? 20 : 2000;
+          console.warn(`[Z-API Instant Trigger Retry] Falha transitória em '${eventName}' para ${target.phone} (${waResult.error || "erro desconhecido"}). Retentando em ${retryDelayMs}ms...`);
+          await new Promise(r => setTimeout(r, retryDelayMs));
+          waResult = await sendZapiMessage(db.zapiConfig, zapiDispatchPayload);
+        }
 
         if (!db.whatsappHistory) db.whatsappHistory = [];
         db.whatsappHistory.push({
@@ -17938,7 +18079,8 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
         eventName !== "pre_reservation_expiring_soon" &&
         eventName !== "pre_reservation_expired" &&
         eventName !== "payment_pending" &&
-        eventName !== "reservation_cancelled") {
+        eventName !== "reservation_cancelled" &&
+        !(eventName === "reservation_updated" && reservation._allowPreReservationFlatChangeNotice === true)) {
       console.log(`[WhatsApp Trigger ⏳] Evento '${eventName}' retido para ${reservation.code || reservation.id}: reserva ainda está como pré-reserva aguardando pagamento.`);
       return;
     }

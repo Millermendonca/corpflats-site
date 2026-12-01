@@ -1865,7 +1865,9 @@ export default function GuestPortal() {
   const finalWaNumber = rawAdminPhone.length === 10 || rawAdminPhone.length === 11 ? `55${rawAdminPhone}` : rawAdminPhone
   const whatsappUrl = `https://wa.me/${finalWaNumber}?text=${encodeURIComponent(`Olá! Tenho uma reserva (${reservation.code}) no Flat ${reservation.flatNumber} e gostaria de tirar uma dúvida.`)}`
   const accessCode = isCancelled ? "" : (reservation.doorPassword || reservation.accessCode || "")
-  const hasBreakfast = Boolean(data.hasBreakfast || reservation.includeBreakfast || reservation.hasBreakfast)
+  const hasBreakfast = reservation.includeBreakfast !== undefined
+    ? Boolean(reservation.includeBreakfast)
+    : (data.hasBreakfast !== undefined ? Boolean(data.hasBreakfast) : Boolean(reservation.hasBreakfast))
 
   const handleCopyKey = () => {
     if (!accessCode) return
