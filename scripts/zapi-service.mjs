@@ -169,7 +169,12 @@ export function getCheckinUrlSync(reservation, guestIndex = 1, baseUrl = "", dbI
     !reservation?.fnrhPdfUrl &&
     !(Array.isArray(reservation?.guests) && reservation.guests.some(g => g?.previousCheckinSignedAt || g?.fnrhSignedAt || (g?.checkinCompletedAt && g?.signatureUrl) || g?.fnrhDocumentUuid))
   );
-  const isResign = Boolean(reservation?.needsReSignature && !isStayClosed && !isBareB2bCred);
+  const rawGuestsUrlZ = Array.isArray(reservation?.guests) ? reservation.guests : [];
+  const targetGuestUrlZ = rawGuestsUrlZ.find((g, idx) => g && (Number(g.index || g.order) || idx + 1) === safeGuestIndex) || null;
+  const slotNeedsReSigUrlZ = targetGuestUrlZ
+    ? Boolean(targetGuestUrlZ.needsReSignature)
+    : Boolean(safeGuestIndex === 1 && rawGuestsUrlZ.length === 0 && reservation?.needsReSignature);
+  const isResign = Boolean(slotNeedsReSigUrlZ && !isStayClosed && !isBareB2bCred);
   const resignParam = isResign
     ? (safeGuestIndex > 1 ? `?guest=${safeGuestIndex}&resign=1` : "?resign=1")
     : `?guest=${safeGuestIndex}`;
@@ -1310,12 +1315,38 @@ Valorizamos imensamente sua sinceridade — é graças ao seu feedback que evolu
 Confirmamos o cancelamento da reserva *{{numero_reserva}}* no *{{nome_hotel}}*:
 
 • Acomodação: *Flat {{quarto}}*
-• Período: *{{data_checkin}} a {{data_checkout}}*{{linha_hospede_para_solicitante}}
+• Período: *{{data_checkin}} a {{data_checkout}}*{{linha_hospede_para_solicitante}}{{status_estorno}}
 
 Lamentamos que a hospedagem não ocorra nesta ocasião e seguimos à disposição para futuras reservas!`,
     footer: "CorpFlats • Central de Reservas",
     buttons: [
       { id: "btn_site", type: "URL", label: "🌐 Reservar Novas Datas", url: "https://corpflats.com.br" }
+    ]
+  },
+  {
+    id: "tpl_refund_completed",
+    triggerEvent: "refund_completed",
+    title: "Confirmação de Estorno Concluído",
+    description: "Enviado automaticamente ao pagador/hóspede quando um estorno ou crédito de cancelamento/redução é efetivamente concluído.",
+    enabled: true,
+    channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
+    recipientTarget: "requester",
+    triggerTiming: "immediate",
+    offsetValue: 0,
+    offsetUnit: "minutes",
+    fixedTime: "",
+    message: `Olá, *{{nome_destinatario}}*! ✅
+Confirmamos a conclusão do estorno referente à reserva *{{numero_reserva}}* no *{{nome_hotel}}*:
+
+• Acomodação: *Flat {{quarto}}*
+• Período: *{{data_checkin}} a {{data_checkout}}*{{linha_hospede_para_solicitante}}
+• Valor estornado: *{{valor_estorno}}*
+• Meio de devolução: *{{meio_estorno}}*{{comprovante_estorno}}
+
+O valor já foi devolvido na origem conforme confirmação bancária/financeira. Seguimos à disposição!`,
+    footer: "CorpFlats • Financeiro",
+    buttons: [
+      { id: "btn_site", type: "URL", label: "🌐 Nova Reserva", url: "https://corpflats.com.br" }
     ]
   },
   {
@@ -3913,8 +3944,8 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       stayBlockedReason: compStayElig.blockedReason || null,
       stayPhoneBlockedReason: compStayElig.phoneBlockedReason || null,
       stayEmailBlockedReason: compStayElig.emailBlockedReason || null,
-      hasCompletedCheckin: Boolean((g.hasCompletedCheckin || g.status === "CHECKED_IN") && !g.needsReSignature && !reservation.needsReSignature),
-      needsReSignature: Boolean(g.needsReSignature ?? reservation.needsReSignature),
+      hasCompletedCheckin: Boolean((g.hasCompletedCheckin || g.status === "CHECKED_IN") && !g.needsReSignature),
+      needsReSignature: Boolean(g.needsReSignature),
       hadCompletedCheckinBefore: Boolean(g.hadCompletedCheckinBefore || g.previousCheckinSignedAt || g.fnrhSignedAt || g.fnrhDocumentUuid || g.fnrhPdfUrl)
     });
   });
@@ -3941,6 +3972,7 @@ export function getReservationRecipients(reservation = {}, db = {}) {
 // ── Régua de Acompanhantes: eventos puramente de cobrança nunca vão para o 2º/3º hóspede ──
 export const COMPANION_EXCLUDED_EVENTS = new Set([
   "requester_reservation_confirmed",
+  "b2b_agency_credential_request",
   "pre_reservation_created",
   "pre_reservation_expiring_soon",
   "pre_reservation_expired",
@@ -3948,7 +3980,8 @@ export const COMPANION_EXCLUDED_EVENTS = new Set([
   "additional_daily_pending",
   "additional_daily_expiring_soon",
   "additional_daily_expired",
-  "payment_confirmed"
+  "payment_confirmed",
+  "refund_completed"
 ]);
 
 // ── Cobrança / PIX / Confirmação Comercial pura: quando há solicitante distinto, vai EXCLUSIVAMENTE ao solicitante ──
@@ -4483,6 +4516,7 @@ const EMAIL_SUBJECT_BY_EVENT = {
   checkin_cleaning_delay: "Atualização sobre a liberação do seu flat",
   reservation_updated: "Sua reserva foi atualizada",
   reservation_cancelled: "Reserva cancelada",
+  refund_completed: "Confirmação de estorno da sua reserva",
   pre_checkin_reminder: "Lembrete: faça seu pré-check-in digital",
   pre_checkin_completed: "Check-in online concluído • Instruções para sua chegada",
   checkin_day_instructions: "Instruções para o seu check-in",
@@ -4500,7 +4534,8 @@ const EMAIL_SUBJECT_BY_EVENT = {
 export function buildMirrorEmailSubject(tpl, reservation = {}, db = {}, baseUrl = "", targetRecipient = "guest") {
   const recipients = getReservationRecipients(reservation, db);
   const targetType = targetRecipient && typeof targetRecipient === "object" ? targetRecipient.type : targetRecipient;
-  const hideFinancialForGuest = Boolean(recipients.requester?.isDifferentFromGuest && targetType !== "requester");
+  const isCompanionSubj = Boolean(getCompanionForTarget(recipients, targetRecipient) || String(targetType || "").startsWith("guest_"));
+  const hideFinancialForGuest = Boolean(isCompanionSubj || (recipients.requester?.isDifferentFromGuest && targetType !== "requester"));
 
   const custom = String(tpl?.emailSubject || "").trim();
   if (custom) {
@@ -4516,9 +4551,14 @@ export function buildMirrorEmailSubject(tpl, reservation = {}, db = {}, baseUrl 
   const event = String(tpl?.triggerEvent || "");
   let label = EMAIL_SUBJECT_BY_EVENT[event] || "Informações da sua reserva";
   if (reservation._isExtensionPaymentConfirmed) {
+    const isStayExtSubj = Boolean(
+      reservation._isStayExtensionPayment === true ||
+      (Array.isArray(reservation.pendingStayExtension?.addedDates) && reservation.pendingStayExtension.addedDates.length > 0) ||
+      (reservation.pendingStayExtension?.oldCheckoutDate && reservation.pendingStayExtension?.newCheckoutDate && reservation.pendingStayExtension.oldCheckoutDate !== reservation.pendingStayExtension.newCheckoutDate)
+    );
     label = hideFinancialForGuest
-      ? "Extensão de estadia confirmada"
-      : "Pagamento e extensão de estadia confirmados";
+      ? (isStayExtSubj ? "Extensão de estadia confirmada" : "Atualização da sua reserva")
+      : (isStayExtSubj ? "Pagamento e extensão de estadia confirmados" : "Pagamento complementar confirmado");
   } else if (hideFinancialForGuest && event === "payment_confirmed") {
     label = EMAIL_SUBJECT_BY_EVENT.reservation_created;
   }
@@ -4707,9 +4747,12 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       text.includes("alteração/extensão")
     ))
   );
+  const resolvedTargetTypeForFin = targetRecipient && typeof targetRecipient === "object" ? targetRecipient.type : targetRecipient;
+  const isCompanionRecipientForFin = Boolean(companion || String(resolvedTargetTypeForFin || "").startsWith("guest_"));
   const hideFinancialForGuest = Boolean(
-    (isB2b || (!isExtensionOrBillingContextForFin && isOtaChannelForFin) || requester.isDifferentFromGuest) &&
-    !recipientIsRequester
+    isCompanionRecipientForFin ||
+    ((isB2b || (!isExtensionOrBillingContextForFin && isOtaChannelForFin) || requester.isDifferentFromGuest) &&
+    !recipientIsRequester)
   );
   const primaryRecipientName = companion ? companion.name : (recipientIsRequester ? requester.name : guest.name);
   const primaryRecipientFirstName = companion ? companion.firstName : (recipientIsRequester ? requester.firstName : guest.firstName);
@@ -5254,16 +5297,18 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const titularGuest = (reservation.guests || []).find(g => Number(g.index) === 1) || reservation.guests?.[0];
   const isTitularDone = titularGuest 
     ? Boolean(
-        titularGuest.hasCompletedCheckin ||
-        titularGuest.status === "CHECKED_IN" ||
-        (titularGuest.hasCompletedCheckin !== false && (reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.checkedInAt))
+        !titularGuest.needsReSignature && (
+          titularGuest.hasCompletedCheckin ||
+          titularGuest.status === "CHECKED_IN" ||
+          (titularGuest.hasCompletedCheckin !== false && !reservation.needsReSignature && (reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.checkedInAt))
+        )
       )
-    : Boolean(reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.checkedInAt);
+    : Boolean(!reservation.needsReSignature && (reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.checkedInAt));
 
   const allCheckedIn = Boolean(
-    reservation.fnhrCompleted ||
-    (Array.isArray(reservation.guests) && reservation.guests.length > 0 && reservation.guests.every(g => g.hasCompletedCheckin || g.status === "CHECKED_IN")) ||
-    (!reservation.guests?.length && (reservation.preCheckinCompleted || reservation.checkedInAt))
+    (Array.isArray(reservation.guests) && reservation.guests.length > 0
+      ? reservation.guests.every(g => g && (g.hasCompletedCheckin || g.status === "CHECKED_IN") && !g.needsReSignature)
+      : (!reservation.needsReSignature && (reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.checkedInAt)))
   );
   const hasEnteredFlat = Boolean(
     reservation.guestSelfCheckin ||
@@ -5272,7 +5317,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     (reservation.status === "checkin" && reservation.guestSelfCheckin)
   );
   const isPreCheckinDone = companion 
-    ? Boolean(companion.hasCompletedCheckin || companion.status === "CHECKED_IN") 
+    ? Boolean((companion.hasCompletedCheckin || companion.status === "CHECKED_IN") && !companion.needsReSignature) 
     : isTitularDone;
 
   // Tag: {{instrucao_checkin_ou_chegada}}
@@ -5528,6 +5573,52 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     "{{linha_hospede_para_solicitante}}": (recipientIsRequester && requester.isDifferentFromGuest && guest.name && !isPendingGuestName(guest.name))
       ? `\n• Hóspede: *${guest.name}*`
       : "",
+    "{{status_estorno}}": (() => {
+      if (hideFinancialForGuest) return "";
+      const refStatus = String(reservation._refundRecord?.status || reservation.refundStatus || "").toLowerCase().trim();
+      const refAmt = Number(reservation._refundRecord?.refundedAmount || reservation._refundRecord?.requestedAmount || reservation.refundAmount || 0);
+      const refReceipt = reservation._refundRecord?.receiptId || reservation.refundReceiptId || "";
+      const refGw = reservation._refundRecord?.gateway || reservation.refundGateway || "";
+      const gwLabel = refGw === "mercadopago"
+        ? "Cartão de Crédito (Mercado Pago)"
+        : (refGw === "inter_pix" || refGw === "inter_pix_cashout" ? "PIX (Banco Inter)" : "financeiro");
+      if (refStatus === "estornado" || refStatus === "estorno_concluido") {
+        return `\n• Estorno: *${formatCurrency(refAmt)} concluído via ${gwLabel}*${refReceipt ? ` (Protocolo: ${refReceipt})` : ""}`;
+      }
+      if (refStatus === "processando") {
+        return `\n• Estorno: *${formatCurrency(refAmt)} enviado ao ${gwLabel} (em processamento bancário)* — você será avisado assim que compensar.`;
+      }
+      if (refStatus === "aguardando_aprovacao") {
+        return `\n• Estorno: *${formatCurrency(refAmt)} em conferência prioritária pela administração financeira* — avisaremos aqui assim que concluído.`;
+      }
+      if (refStatus === "pendente_manual" || refStatus === "falhou" || refStatus === "estorno_100%_solicitado" || refStatus === "estorno_parcial_solicitado") {
+        return refAmt > 0
+          ? `\n• Estorno: *${formatCurrency(refAmt)} encaminhado ao setor financeiro para devolução* — avisaremos aqui assim que concluído.`
+          : "";
+      }
+      if (refStatus === "credito_gerado") {
+        const credCode = reservation._refundRecord?.creditCode || reservation.creditGeneratedCode || "";
+        return `\n• Crédito gerado: *${formatCurrency(refAmt)}* para futuras hospedagens${credCode ? ` (Código: *${credCode}*)` : ""}.`;
+      }
+      if (refStatus === "sem_reembolso") {
+        return `\n• Financeiro: *Sem estorno conforme a política de cancelamento da reserva.*`;
+      }
+      return "";
+    })(),
+    "{{valor_estorno}}": formatCurrency(
+      Number(reservation._refundRecord?.refundedAmount || reservation._refundRecord?.requestedAmount || reservation.refundAmount || 0)
+    ),
+    "{{meio_estorno}}": (() => {
+      const refGw = reservation._refundRecord?.gateway || reservation.refundGateway || "";
+      if (refGw === "mercadopago") return "Cartão de Crédito (Mercado Pago)";
+      if (refGw === "inter_pix" || refGw === "inter_pix_cashout") return "PIX (Banco Inter)";
+      if (refGw === "credit") return "Crédito para futuras reservas";
+      return "Estorno Financeiro";
+    })(),
+    "{{comprovante_estorno}}": (() => {
+      const refReceipt = reservation._refundRecord?.receiptId || reservation.refundReceiptId || reservation.creditGeneratedCode || "";
+      return refReceipt ? `\n• Comprovante/Protocolo: *${refReceipt}*` : "";
+    })(),
     "{{nome_camareira}}": reservation.maidName || reservation.foundBy || "Camareira",
     "{{whatsapp_camareira}}": reservation.maidPhone || "",
     "{{link_whatsapp_camareira}}": reservation.maidWhatsAppUrl || (reservation.maidPhone ? `https://wa.me/55${String(reservation.maidPhone).replace(/\D/g, "").replace(/^55/, "")}` : ""),
@@ -5540,6 +5631,15 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   };
 
   let rendered = text;
+  if ((templateId === "tpl_reservation_cancelled" || triggerEvent === "reservation_cancelled") && !rendered.includes("{{status_estorno}}")) {
+    if (rendered.includes("{{linha_hospede_para_solicitante}}")) {
+      rendered = rendered.replace("{{linha_hospede_para_solicitante}}", "{{linha_hospede_para_solicitante}}{{status_estorno}}");
+    } else if (/Lamentamos/i.test(rendered)) {
+      rendered = rendered.replace(/(\n\nLamentamos)/i, "{{status_estorno}}$1");
+    } else {
+      rendered = `${rendered}{{status_estorno}}`;
+    }
+  }
   if (isAdditionalStayTemplate && !rendered.includes("Situação do Pagamento:")) {
     rendered = rendered.replace(/(•\s*\*?Valor Já Pago:\*?[^\n]*)/i, `$1\n• Situação do Pagamento: *{{status_pagamento}}*`);
   }
@@ -5562,9 +5662,20 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     const extPaidFmt = extPaidAmt > 0 ? formatCurrency(extPaidAmt) : formatCurrency(paidAmount);
     const rawExtMethod = String(reservation._extensionPaymentMethod || reservation.paymentMethod || "pix").toLowerCase();
     const extMethodLabel = /cart[aã]o|card|credit|debito|mercadopago/i.test(rawExtMethod) ? "Cartão de Crédito" : "PIX";
-    const hasCheckoutChange = (Array.isArray(changes) && changes.some(c => c && c.field === "checkoutDate")) ||
-      Boolean(reservation.pendingStayExtension?.newCheckoutDate || reservation.previousCheckoutDate);
-    const needReSignNote = Boolean(reservation.needsReSignature && !(recipientIsRequester && requester.isDifferentFromGuest));
+    const hasCheckoutChange = Boolean(
+      reservation._isStayExtensionPayment === true ||
+      (Array.isArray(changes) && changes.some(c => c && (c.field === "checkoutDate" || c.field === "checkinDate"))) ||
+      (reservation.pendingStayExtension?.oldCheckoutDate && reservation.pendingStayExtension?.newCheckoutDate && reservation.pendingStayExtension.oldCheckoutDate !== reservation.pendingStayExtension.newCheckoutDate) ||
+      (reservation.pendingStayExtension?.oldCheckinDate && reservation.pendingStayExtension?.newCheckinDate && reservation.pendingStayExtension.oldCheckinDate !== reservation.pendingStayExtension.newCheckinDate) ||
+      (Array.isArray(reservation.pendingStayExtension?.addedDates) && reservation.pendingStayExtension.addedDates.length > 0)
+    );
+    const targetGuestForExtNote = companion || titularGuest;
+    const targetNeedsReSigExt = Boolean(
+      targetGuestForExtNote && typeof targetGuestForExtNote.needsReSignature === "boolean"
+        ? targetGuestForExtNote.needsReSignature
+        : (!Array.isArray(reservation?.guests) || reservation.guests.length === 0 ? reservation?.needsReSignature : false)
+    );
+    const needReSignNote = Boolean(targetNeedsReSigExt && hasCheckoutChange && !(recipientIsRequester && requester.isDifferentFromGuest));
 
     if (!hideFinancialForGuest) {
       rendered = rendered
@@ -5592,7 +5703,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         .replace(/Olá,\s*\*\{\{primeiro_nome\}\}\*!\s*🔄/i, "Olá, *{{primeiro_nome}}*! ✅🎉")
         .replace(
           /(?:Sua reserva no \*\{\{nome_hotel\}\}\* \([^\n]*\) foi atualizada:|Sua reserva \(\*\{\{numero_reserva\}\}\*(?:\{\{contexto_hospede_para_solicitante\}\})?\) no \*\{\{nome_hotel\}\}\* foi alterada\.(?:\s*Confira o que foi atualizado:)?)/i,
-          `Confirmamos a *extensão da sua estadia* na reserva (*{{numero_reserva}}*) no *{{nome_hotel}}* (*Flat {{quarto}}*)!`
+          `Confirmamos a *${hasCheckoutChange ? "extensão da sua estadia" : "atualização da sua reserva"}* (*{{numero_reserva}}*) no *{{nome_hotel}}* (*Flat {{quarto}}*)!`
         );
       const extSummaryGuestBlock =
         `\n\n📋 *Resumo Atualizado da Hospedagem:*\n` +
@@ -5662,25 +5773,17 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     ? (Array.isArray(changes)
         ? changes.some(c => c && ["flatNumber", "flatId", "checkinDate", "checkoutDate", "dates"].includes(String(c.field || "")))
         : Boolean(changes.flatNumber || changes.flatId || changes.checkinDate || changes.checkoutDate || changes.dates))
-    : true;
+    : false;
+  const targetNeedsReSigFlagInTags = Boolean(
+    targetGuestForTags && typeof targetGuestForTags.needsReSignature === "boolean"
+      ? targetGuestForTags.needsReSignature
+      : (!Array.isArray(reservation?.guests) || reservation.guests.length === 0 ? reservation?.needsReSignature : false)
+  );
   const trulyNeedsReSignInTags = Boolean(
     !stayClosedForTags &&
     !isBareB2bCredForTags &&
     isDatesOrFlatChangeInTags &&
-    ((targetGuestForTags && typeof targetGuestForTags.needsReSignature === "boolean"
-      ? targetGuestForTags.needsReSignature
-      : reservation?.needsReSignature) ||
-      reservation?.hadCompletedCheckinBefore ||
-      reservation?.previousCheckinSignedAt ||
-      reservation?.fnhrCompleted ||
-      reservation?.fnrhSignedAt ||
-      reservation?.fnrhDocumentUuid ||
-      reservation?.fnrhPdfUrl ||
-      targetGuestForTags?.hadCompletedCheckinBefore ||
-      targetGuestForTags?.previousCheckinSignedAt ||
-      targetGuestForTags?.fnrhSignedAt ||
-      targetGuestForTags?.fnrhDocumentUuid ||
-      targetGuestForTags?.fnrhPdfUrl)
+    targetNeedsReSigFlagInTags
   );
   if (!trulyNeedsReSignInTags && (templateId === "tpl_reservation_updated" || triggerEvent === "reservation_updated")) {
     rendered = rendered
@@ -5878,28 +5981,12 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     !reservation?.fnrhPdfUrl &&
     !(Array.isArray(reservation?.guests) && reservation.guests.some(g => g?.previousCheckinSignedAt || g?.fnrhSignedAt || (g?.checkinCompletedAt && g?.signatureUrl) || g?.fnrhDocumentUuid))
   );
-  const hadFnrhOrNeedsReSignBtn = Boolean(
+  const guestNeedsReSignFlagBtn = Boolean(
     !stayClosedBtn &&
     !bareB2bCredBtn &&
-    (
-      (targetGuestForBtn && typeof targetGuestForBtn.needsReSignature === "boolean"
-        ? targetGuestForBtn.needsReSignature
-        : reservation?.needsReSignature) ||
-      reservation?.hadCompletedCheckinBefore ||
-      reservation?.previousCheckinSignedAt ||
-      reservation?.fnhrCompleted ||
-      reservation?.fnrhSignedAt ||
-      reservation?.fnrhDocumentUuid ||
-      reservation?.fnrhPdfUrl ||
-      reservation?.fnrhDownloadUrl ||
-      reservation?.r2Url ||
-      reservation?.fnrhR2Url ||
-      targetGuestForBtn?.hadCompletedCheckinBefore ||
-      targetGuestForBtn?.previousCheckinSignedAt ||
-      targetGuestForBtn?.fnrhSignedAt ||
-      targetGuestForBtn?.fnrhDocumentUuid ||
-      targetGuestForBtn?.fnrhPdfUrl
-    )
+    (targetGuestForBtn && typeof targetGuestForBtn.needsReSignature === "boolean"
+      ? targetGuestForBtn.needsReSignature
+      : (!Array.isArray(reservation?.guests) || reservation.guests.length === 0 ? reservation?.needsReSignature : false))
   );
   const changesCtxForBtn = reservation?._changesContext;
   const hasChangesCtxForBtn = (Array.isArray(changesCtxForBtn) && changesCtxForBtn.length > 0) ||
@@ -5908,7 +5995,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     ? (Array.isArray(changesCtxForBtn)
         ? changesCtxForBtn.some(c => c && ["flatNumber", "flatId", "checkinDate", "checkoutDate", "dates"].includes(String(c.field || "")))
         : Boolean(changesCtxForBtn.flatNumber || changesCtxForBtn.flatId || changesCtxForBtn.checkinDate || changesCtxForBtn.checkoutDate || changesCtxForBtn.dates))
-    : true;
+    : false;
   const isReservationUpdatedTpl = templateId === "tpl_reservation_updated" || triggerEvent === "reservation_updated";
   const isAdditionalDailyTpl = templateId === "tpl_additional_daily_pending" || triggerEvent === "additional_daily_pending";
   const earlyTotalBtn = Number(reservation?.totalAmount !== undefined ? reservation?.totalAmount : reservation?.totalPrice) || 0;
@@ -5922,23 +6009,16 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     (earlyPendingBtn > 0.01 || reservation?.pendingStayExtension?.status === "pending_payment")
   );
   const needsReSign = Boolean(
-    !stayClosedBtn &&
-    !bareB2bCredBtn &&
+    guestNeedsReSignFlagBtn &&
     !isUnpaidAdditionalDailyBtn &&
-    (isReservationUpdatedTpl || isAdditionalDailyTpl
-      ? (hadFnrhOrNeedsReSignBtn && isDatesOrFlatChangeInContext)
-      : (targetGuestForBtn && typeof targetGuestForBtn.needsReSignature === "boolean"
-          ? targetGuestForBtn.needsReSignature
-          : reservation?.needsReSignature))
+    (!(isReservationUpdatedTpl || isAdditionalDailyTpl) || isDatesOrFlatChangeInContext)
   );
 
-  const isPreCheckinDone = !needsReSign && !reservation?.needsReSignature && (companionTarget
+  const isPreCheckinDone = !needsReSign && (companionTarget
     ? Boolean((companionTarget.hasCompletedCheckin || companionTarget.status === "CHECKED_IN") && !companionTarget.needsReSignature)
-    : Boolean(
-      reservation?.fnhrCompleted ||
-      (Array.isArray(reservation?.guests) && reservation.guests.length > 0 && reservation.guests.every(g => (g.hasCompletedCheckin || g.status === "CHECKED_IN") && !g.needsReSignature)) ||
-      (!reservation?.guests?.length && (reservation?.preCheckinCompleted || reservation?.checkedInAt))
-    ));
+    : (titularGuestForBtn
+        ? Boolean((titularGuestForBtn.hasCompletedCheckin || titularGuestForBtn.status === "CHECKED_IN") && !titularGuestForBtn.needsReSignature)
+        : Boolean(!reservation?.needsReSignature && (reservation?.fnhrCompleted || reservation?.preCheckinCompleted || reservation?.checkedInAt))));
 
   const hasEnteredFlat = Boolean(
     reservation?.guestSelfCheckin ||
@@ -6216,6 +6296,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     "tpl_new_reservation",
     "tpl_payment_confirmed",
     "tpl_sameday_reservation_instructions",
+    "tpl_pre_checkin_completed",
     "tpl_breakfast_reminder",
     "qm_breakfast",
     "qm_payment_confirmed"
@@ -6227,6 +6308,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     "new_reservation_ota",
     "payment_confirmed",
     "sameday_reservation",
+    "pre_checkin_completed",
     "breakfast_reminder"
   ];
 
@@ -6283,7 +6365,8 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
 
   const recipientsObj = getReservationRecipients(reservation || {}, db || {});
   const targetType = targetRecipient && typeof targetRecipient === "object" ? targetRecipient.type : targetRecipient;
-  const hideFinancialForGuest = Boolean(recipientsObj.requester?.isDifferentFromGuest && targetType !== "requester");
+  const isCompanionBtnFin = Boolean(companionTarget || String(targetType || "").startsWith("guest_"));
+  const hideFinancialForGuest = Boolean(isCompanionBtnFin || (recipientsObj.requester?.isDifferentFromGuest && targetType !== "requester"));
 
   if (hideFinancialForGuest) {
     list = list.filter(b => {
@@ -15792,20 +15875,18 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               isCheckinDone = Boolean(
                 companionGuest &&
                 (companionGuest.hasCompletedCheckin || companionGuest.status === "CHECKED_IN") &&
-                !companionGuest.needsReSignature &&
-                !resv.needsReSignature
+                !companionGuest.needsReSignature
               );
             } else if (Array.isArray(resv.guests) && resv.guests.length > 0) {
-              const titularGuest = resv.guests[0];
+              const titularGuest = resv.guests.find(g => Number(g?.index) === 1) || resv.guests[0];
               const titularDone = Boolean(
                 titularGuest &&
                 (titularGuest.hasCompletedCheckin || titularGuest.status === "CHECKED_IN") &&
-                !titularGuest.needsReSignature &&
-                !resv.needsReSignature
+                !titularGuest.needsReSignature
               );
               const allDone = resv.guests.every(
                 g => (g?.hasCompletedCheckin || g?.status === "CHECKED_IN") && !g?.needsReSignature
-              ) && !resv.needsReSignature;
+              );
               isCheckinDone = titularDone || allDone;
             } else {
               isCheckinDone = Boolean((resv.checkedInAt || resv.fnhrCompleted) && !resv.needsReSignature);
@@ -17870,15 +17951,27 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
           continue;
         }
 
-        // Hóspede titular ou acompanhante que já preencheu a própria ficha não recebe lembrete de pré-check-in
+        // Hóspede titular ou acompanhante que já preencheu a própria ficha (e sem re-assinatura individual pendente) não recebe lembrete de pré-check-in
         if (tpl.triggerEvent === "pre_checkin_reminder") {
+          const titularSlotSched = Array.isArray(resv.guests) && resv.guests.length > 0
+            ? (resv.guests.find(g => Number(g?.index) === 1) || resv.guests[0])
+            : null;
           const titularDone = Boolean(
             targetItem.guestIndex === 1 &&
-            !resv.needsReSignature &&
-            !resv.guests?.[0]?.needsReSignature &&
-            (resv.guests?.[0]?.hasCompletedCheckin || resv.guests?.[0]?.status === "CHECKED_IN" || resv.fnhrCompleted)
+            (titularSlotSched
+              ? (!titularSlotSched.needsReSignature && (titularSlotSched.hasCompletedCheckin || titularSlotSched.status === "CHECKED_IN"))
+              : (!resv.needsReSignature && (resv.fnhrCompleted || resv.checkedInAt)))
           );
-          if (titularDone || (targetItem.guestIndex > 1 && targetItem.hasCompletedCheckin)) {
+          const companionSlotSched = targetItem.guestIndex > 1 && Array.isArray(resv.guests)
+            ? resv.guests.find((g, idx) => (Number(g?.index) || idx + 1) === targetItem.guestIndex)
+            : null;
+          const companionDone = Boolean(
+            targetItem.guestIndex > 1 &&
+            (companionSlotSched
+              ? (!companionSlotSched.needsReSignature && (companionSlotSched.hasCompletedCheckin || companionSlotSched.status === "CHECKED_IN"))
+              : (targetItem.hasCompletedCheckin && !targetItem.needsReSignature))
+          );
+          if (titularDone || companionDone) {
             continue;
           }
         }
@@ -18105,10 +18198,11 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
     }
 
     // REGRA DE OURO: NUNCA disparar mensagens para reservas cuja estadia terminou há mais de 3 dias
+    // (exceto confirmação explícita de estorno concluído, que pode ocorrer em reservas históricas)
     const threeDaysAgoObj = new Date(`${todayStr}T12:00:00Z`);
     threeDaysAgoObj.setUTCDate(threeDaysAgoObj.getUTCDate() - 3);
     const threeDaysAgoStr = threeDaysAgoObj.toISOString().substring(0, 10);
-    if (reservation.checkoutDate && reservation.checkoutDate < threeDaysAgoStr) {
+    if (eventName !== "refund_completed" && reservation.checkoutDate && reservation.checkoutDate < threeDaysAgoStr) {
       console.warn(`[WhatsApp Trigger] Evento '${eventName}' IGNORADO pois a reserva ${reservation?.code || reservation?.id} (${reservation?.guestName}) é antiga (checkout em ${reservation.checkoutDate}).`);
       return;
     }
@@ -18283,6 +18377,9 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
     } else if (templates.length === 0 && eventName === "reservation_cancelled") {
       const defCancel = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_reservation_cancelled" || t.triggerEvent === "reservation_cancelled");
       if (defCancel) templates = [defCancel];
+    } else if (templates.length === 0 && eventName === "refund_completed") {
+      const defRefund = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_refund_completed" || t.triggerEvent === "refund_completed");
+      if (defRefund) templates = [defRefund];
     } else if (templates.length === 0 && (eventName === "checkout_completed" || eventName === "on_checkout")) {
       const defCheckout = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkout_completed" || t.triggerEvent === "checkout_completed");
       if (defCheckout) templates = [defCheckout];
@@ -18338,7 +18435,7 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
       const completedGuestIdx = Number(reservation._checkinGuestIndex) || 1;
       const completedRecipientType = completedGuestIdx > 1 ? `guest_${completedGuestIdx}` : "guest";
       const allGuestsDone = Array.isArray(reservation.guests) && reservation.guests.length > 0
-        ? reservation.guests.every(g => (g?.hasCompletedCheckin || g?.status === "CHECKED_IN") && !g?.needsReSignature) && !reservation.needsReSignature
+        ? reservation.guests.every(g => (g?.hasCompletedCheckin || g?.status === "CHECKED_IN") && !g?.needsReSignature)
         : Boolean(reservation.fnhrCompleted && !reservation.needsReSignature);
       let queueCancelledCount = 0;
       const nowIso = new Date().toISOString();
@@ -18568,8 +18665,16 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
           (((recipients.requester?.isDifferentFromGuest || isB2bPrivacyTarget) && target.type !== "requester") || isCompanionTarget)
         ) {
           const changes = reservation._changesContext || [];
-          if (Array.isArray(changes) && changes.length > 0 && !hasNonFinancialChanges(changes)) {
-            console.log(`[Z-API Privacy] Ignorando envio de 'reservation_updated' para ${target.type} (${target.name}): alterações foram exclusivamente financeiras.`);
+          const hasChangesArr = Array.isArray(changes) && changes.length > 0;
+          const hasChangesObj = Boolean(changes && typeof changes === "object" && !Array.isArray(changes) && Object.keys(changes).length > 0);
+          const hasNonFinDiffs = (hasChangesArr || hasChangesObj) ? hasNonFinancialChanges(changes) : false;
+          const shouldSkipForFinPrivacy = Boolean(
+            ((hasChangesArr || hasChangesObj) && !hasNonFinDiffs) ||
+            (!hasChangesArr && !hasChangesObj && (isCompanionTarget || reservation._isExtensionPaymentConfirmed)) ||
+            (isCompanionTarget && reservation._isExtensionPaymentConfirmed && reservation._isStayExtensionPayment === false)
+          );
+          if (shouldSkipForFinPrivacy) {
+            console.log(`[Z-API Privacy] Ignorando envio de 'reservation_updated' para ${target.type} (${target.name}): alterações exclusivamente financeiras ou sem mudança operacional.`);
             continue;
           }
         }

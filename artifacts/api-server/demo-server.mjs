@@ -261,6 +261,23 @@ import {
   reactivateExpiredPackage
 } from "./package-reservations-service.mjs";
 import {
+  DEFAULT_REFUND_CONFIG,
+  getRefundConfig,
+  isExternalNonRefundableChannel,
+  processReservationRefund,
+  adminExecuteRefund,
+  syncProcessingInterRefund,
+  adminSendPixCashoutRefund,
+  convertRefundRecordToCredit,
+  adminMarkRefundManual,
+  syncLegacyPendingRefunds,
+  buildReservationRefundPreview,
+  buildGuestRefundStatusText,
+  reconcileAllProcessingRefunds,
+  ensureRefundsCollection,
+  round2 as round2Refund
+} from "./reservation-refund-service.mjs";
+import {
   sanitizeTrackingSettings,
   getPublicTrackingConfig,
   buildPublicTrackingHeadStub,
@@ -7040,25 +7057,9 @@ export function reconcileUniversalIntegrity(incomingState = null) {
       });
     }
 
-    // Saneamento de re-assinatura indevida: apenas reservas ativas que já realizaram check-in digital nesta reserva podem exigir re-assinatura
-    if (r.needsReSignature || (Array.isArray(r.guests) && r.guests.some(g => g && g.needsReSignature))) {
-      const isStayClosed = Boolean(r.checkoutDone || r.earlyCheckout || r.status === "completed" || r.status === "checked_out" || r.status === "cancelada" || r.status === "cancelled");
-      const isSyntheticTestRes = Number(r.id) >= 7000 && Number(r.id) <= 9999;
-      if (isPreReservationBlocked(r) || isStayClosed || (!hasReservationCompletedAnyCheckin(r) && !r.hadCompletedCheckinBefore && !r.reSignatureUrl && !isSyntheticTestRes)) {
-        if (r.needsReSignature) {
-          r.needsReSignature = false;
-          delete r.reSignatureReason;
-          changed = true;
-        }
-        if (Array.isArray(r.guests)) {
-          r.guests.forEach(g => {
-            if (g && g.needsReSignature) {
-              g.needsReSignature = false;
-              changed = true;
-            }
-          });
-        }
-      }
+    // Saneamento silencioso de re-assinatura e preservação de estado de check-in (inclui cura de reservas afetadas por troca de café/taxa ou leak de acompanhante)
+    if (healReservationReSignatureState(r)) {
+      changed = true;
     }
 
     // Sincronização de Taxa de Limpeza (cleaningFee <-> charges) e recomposição de totalAmount caso tenha ficado apenas com as diárias
@@ -22683,8 +22684,13 @@ export async function getCheckinUrl(reservation, guestIndex = 1, baseUrl = "", d
   const hostBase = normalizePublicHttpsUrl(rawBase, "https://corpflats.com.br");
   const safeGuestIndex = Number(guestIndex) || 1;
   const resCode = reservation?.code || reservation?.id || "";
+  const rawGuestsUrl = Array.isArray(reservation?.guests) ? reservation.guests : [];
+  const targetGuestUrl = rawGuestsUrl.find((g, idx) => g && (Number(g.index || g.order) || idx + 1) === safeGuestIndex) || null;
+  const slotNeedsReSigUrl = targetGuestUrl
+    ? Boolean(targetGuestUrl.needsReSignature)
+    : Boolean(safeGuestIndex === 1 && rawGuestsUrl.length === 0 && reservation?.needsReSignature);
   const isResign = Boolean(
-    reservation?.needsReSignature &&
+    slotNeedsReSigUrl &&
     !isReservationStayAlreadyClosed(reservation) &&
     !isBareB2bCredentialWithoutSignature(reservation)
   );
@@ -22810,8 +22816,13 @@ export function getCheckinUrlSync(reservation, guestIndex = 1, baseUrl = "", dbI
   const hostBase = normalizePublicHttpsUrl(rawBase, "https://corpflats.com.br");
   const safeGuestIndex = Number(guestIndex) || 1;
   const resCode = reservation?.code || reservation?.id || "";
+  const rawGuestsUrl = Array.isArray(reservation?.guests) ? reservation.guests : [];
+  const targetGuestUrl = rawGuestsUrl.find((g, idx) => g && (Number(g.index || g.order) || idx + 1) === safeGuestIndex) || null;
+  const slotNeedsReSigUrl = targetGuestUrl
+    ? Boolean(targetGuestUrl.needsReSignature)
+    : Boolean(safeGuestIndex === 1 && rawGuestsUrl.length === 0 && reservation?.needsReSignature);
   const isResign = Boolean(
-    reservation?.needsReSignature &&
+    slotNeedsReSigUrl &&
     !isReservationStayAlreadyClosed(reservation) &&
     !isBareB2bCredentialWithoutSignature(reservation)
   );
@@ -38536,6 +38547,7 @@ app.get("/api/settings", (req, res) => {
     petPolicy,
     childPolicy,
     cancellationPolicy,
+    refundConfig: getRefundConfig(db),
     houseRules: db.settings.houseRules || DEFAULT_HOUSE_RULES,
     contractTerms: db.settings.contractTerms || DEFAULT_CONTRACT_TERMS,
     termsAndRules: db.settings.termsAndRules || DEFAULT_TERMS_AND_RULES
@@ -38543,7 +38555,7 @@ app.get("/api/settings", (req, res) => {
 });
 
 app.patch("/api/settings", async (req, res) => {
-  const { onedriveShareUrl, syncIntervalMinutes, sheetName, alertHour, termsAndRules, houseRules, contractTerms, adminWhatsApp, autoEarlyCheckinForSite, checkinTime, checkoutTime, hotelAddress, googleMapsUrl, receptionEmail, garageEmail, buildingName, petPolicy, childPolicy, cancellationPolicy, bedConfig, extraBedConfig, ratePlans, pricing, checkinProvider, serproConfig, validateConnection } = req.body;
+  const { onedriveShareUrl, syncIntervalMinutes, sheetName, alertHour, termsAndRules, houseRules, contractTerms, adminWhatsApp, autoEarlyCheckinForSite, checkinTime, checkoutTime, hotelAddress, googleMapsUrl, receptionEmail, garageEmail, buildingName, petPolicy, childPolicy, cancellationPolicy, refundConfig, bedConfig, extraBedConfig, ratePlans, pricing, checkinProvider, serproConfig, validateConnection } = req.body;
   if (onedriveShareUrl !== undefined) db.settings.onedriveShareUrl = onedriveShareUrl;
   if (syncIntervalMinutes !== undefined) db.settings.syncIntervalMinutes = syncIntervalMinutes;
   if (sheetName !== undefined) db.settings.sheetName = sheetName;
@@ -38665,6 +38677,19 @@ app.patch("/api/settings", async (req, res) => {
       ...pricing
     };
   }
+  if (refundConfig !== undefined && typeof refundConfig === "object" && refundConfig !== null) {
+    const prevRefCfg = getRefundConfig(db);
+    const nextLimit = refundConfig.autoRefundLimit !== undefined && refundConfig.autoRefundLimit !== null && refundConfig.autoRefundLimit !== ""
+      ? Math.max(0, Math.round(Number(refundConfig.autoRefundLimit) * 100) / 100)
+      : prevRefCfg.autoRefundLimit;
+    db.settings.refundConfig = {
+      autoRefundEnabled: refundConfig.autoRefundEnabled !== undefined ? Boolean(refundConfig.autoRefundEnabled) : prevRefCfg.autoRefundEnabled,
+      autoRefundLimit: Number.isFinite(nextLimit) ? nextLimit : prevRefCfg.autoRefundLimit,
+      autoCancelNfseOnFullRefund: refundConfig.autoCancelNfseOnFullRefund !== undefined
+        ? Boolean(refundConfig.autoCancelNfseOnFullRefund)
+        : prevRefCfg.autoCancelNfseOnFullRefund
+    };
+  }
   if (petPolicy !== undefined || childPolicy !== undefined || cancellationPolicy !== undefined || bedConfig !== undefined || extraBedConfig !== undefined || ratePlans !== undefined || pricing !== undefined) {
     syncSiteConfigToSettings({ petPolicy, childPolicy, cancellationPolicy, bedConfig, extraBedConfig, ratePlans, pricing });
   }
@@ -38684,6 +38709,7 @@ app.patch("/api/settings", async (req, res) => {
     petPolicy: currentPetPolicy,
     childPolicy: currentChildPolicy,
     cancellationPolicy: currentCancellationPolicy,
+    refundConfig: getRefundConfig(db),
     houseRules: db.settings.houseRules || DEFAULT_HOUSE_RULES,
     contractTerms: db.settings.contractTerms || DEFAULT_CONTRACT_TERMS
   });
@@ -47325,6 +47351,237 @@ app.post("/api/pms/packages/:packageId/reactivate", async (req, res) => {
   }
 });
 
+const _refundEngineTestHooks = {
+  requestInterPixRefund: null,
+  checkInterPixRefundStatus: null,
+  requestMercadoPagoRefund: null,
+  searchMercadoPagoApprovedPayments: null,
+  checkInterPixCobStatus: null,
+  getCachedInterExtratoCompletoWindow: null,
+  sendInterPix: null,
+  cancelNationalNfseByChave: null,
+  sendZapiMessage: null,
+  triggerImmediateWhatsApp: null,
+  interFastPollDelayMs: undefined
+};
+
+function setRefundEngineTestHooks(hooks = {}) {
+  for (const key of Object.keys(_refundEngineTestHooks)) {
+    if (Object.prototype.hasOwnProperty.call(hooks, key)) {
+      _refundEngineTestHooks[key] = hooks[key];
+    }
+  }
+}
+
+function buildRefundServiceDeps(req = null) {
+  const baseUrl = (
+    req?.protocol && req?.get?.("host")
+      ? `${req.protocol}://${req.get("host")}`
+      : (process.env.SERVER_BASE_URL || "https://corpflats.com.br")
+  ).replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+
+  return {
+    baseUrl,
+    getInterAccessToken,
+    getInterHttpsAgent,
+    checkInterPixCobStatus: _refundEngineTestHooks.checkInterPixCobStatus || checkInterPixCobStatus,
+    getCachedInterExtratoCompletoWindow: _refundEngineTestHooks.getCachedInterExtratoCompletoWindow || getCachedInterExtratoCompletoWindow,
+    sendInterPix: _refundEngineTestHooks.sendInterPix || sendInterPix,
+    mercadoPagoAccessToken: db.settings?.mercadoPagoConfig?.accessToken || process.env.MERCADOPAGO_ACCESS_TOKEN || "",
+    cancelNationalNfseByChave: _refundEngineTestHooks.cancelNationalNfseByChave || cancelNationalNfseByChave,
+    sendZapiMessage: _refundEngineTestHooks.sendZapiMessage || sendZapiMessage,
+    triggerImmediateWhatsApp: _refundEngineTestHooks.triggerImmediateWhatsApp || triggerImmediateWhatsApp,
+    createNotification,
+    addReservationAuditLog,
+    saveDatabase,
+    ...(_refundEngineTestHooks.requestInterPixRefund ? { requestInterPixRefund: _refundEngineTestHooks.requestInterPixRefund } : {}),
+    ...(_refundEngineTestHooks.checkInterPixRefundStatus ? { checkInterPixRefundStatus: _refundEngineTestHooks.checkInterPixRefundStatus } : {}),
+    ...(_refundEngineTestHooks.requestMercadoPagoRefund ? { requestMercadoPagoRefund: _refundEngineTestHooks.requestMercadoPagoRefund } : {}),
+    ...(_refundEngineTestHooks.searchMercadoPagoApprovedPayments ? { searchMercadoPagoApprovedPayments: _refundEngineTestHooks.searchMercadoPagoApprovedPayments } : {}),
+    ...(_refundEngineTestHooks.interFastPollDelayMs !== undefined ? { interFastPollDelayMs: _refundEngineTestHooks.interFastPollDelayMs } : {})
+  };
+}
+
+function requireAdminRefundAuth(req, res) {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    res.status(403).json({ error: "Acesso negado. Apenas administradores podem gerenciar ou executar estornos." });
+    return null;
+  }
+  return authUser;
+}
+
+// ── Gestão Centralizada de Estornos de Reservas (/api/pms/refunds) ────────────
+app.get("/api/pms/refunds", (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+
+  const backfill = syncLegacyPendingRefunds(db);
+  if (backfill.added > 0) {
+    saveDatabase("legacy_refunds_backfill");
+  }
+
+  const all = ensureRefundsCollection(db);
+  const statusFilter = String(req.query.status || "").trim().toLowerCase();
+  const q = String(req.query.q || "").trim().toLowerCase();
+
+  const sorted = [...all].sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  const filtered = sorted.filter((rec) => {
+    if (!rec) return false;
+    if (statusFilter && statusFilter !== "all") {
+      if (statusFilter === "pending_action") {
+        if (!["aguardando_aprovacao", "pendente_manual", "falhou", "processando"].includes(rec.status)) return false;
+      } else if (rec.status !== statusFilter) {
+        return false;
+      }
+    }
+    if (q) {
+      const hay = `${rec.reservationCode || ""} ${rec.packageCode || ""} ${rec.guestName || ""} ${rec.flatNumber || ""} ${rec.receiptId || ""} ${rec.id || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const summary = {
+    totalCount: all.length,
+    pendingActionCount: all.filter((x) => ["aguardando_aprovacao", "pendente_manual", "falhou", "processando"].includes(x?.status)).length,
+    awaitingApprovalCount: all.filter((x) => x?.status === "aguardando_aprovacao").length,
+    pendingManualCount: all.filter((x) => x?.status === "pendente_manual").length,
+    processingCount: all.filter((x) => x?.status === "processando").length,
+    failedCount: all.filter((x) => x?.status === "falhou").length,
+    completedCount: all.filter((x) => x?.status === "estornado").length,
+    creditCount: all.filter((x) => x?.status === "credito_gerado").length,
+    pendingAmount: round2Refund(all.filter((x) => ["aguardando_aprovacao", "pendente_manual", "falhou", "processando"].includes(x?.status)).reduce((s, x) => s + (Number(x.requestedAmount) || 0), 0)),
+    refundedAmount: round2Refund(all.filter((x) => x?.status === "estornado").reduce((s, x) => s + (Number(x.refundedAmount) || 0), 0)),
+    creditAmount: round2Refund(all.filter((x) => x?.status === "credito_gerado").reduce((s, x) => s + (Number(x.refundedAmount) || 0), 0)),
+    legacyBackfillAdded: backfill.added
+  };
+
+  res.json({
+    refunds: filtered,
+    summary,
+    config: getRefundConfig(db)
+  });
+});
+
+app.get("/api/pms/reservations/:id/refund-preview", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  const rawParam = String(req.params.id || "").trim();
+  const idNum = Number(rawParam);
+  const r = (db.reservations || []).find(
+    (x) => x && ((!Number.isNaN(idNum) && Number(x.id) === idNum) || String(x.id) === rawParam || String(x.code || "").toUpperCase() === rawParam.toUpperCase())
+  );
+  if (!r) return res.status(404).json({ error: "Reserva não encontrada." });
+
+  try {
+    const preview = await buildReservationRefundPreview(db, r, buildRefundServiceDeps(req));
+    res.json(preview);
+  } catch (err) {
+    res.status(500).json({ error: err?.message || "Erro ao calcular preview de estorno." });
+  }
+});
+
+app.post("/api/pms/refunds/:id/execute", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  try {
+    const actor = { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" };
+    const refund = await adminExecuteRefund(
+      db,
+      req.params.id,
+      { actor, amountOverride: req.body?.amount },
+      buildRefundServiceDeps(req)
+    );
+    res.json({ success: true, refund });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Falha ao executar estorno." });
+  }
+});
+
+app.post("/api/pms/refunds/:id/sync-status", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  try {
+    const out = await syncProcessingInterRefund(db, req.params.id, buildRefundServiceDeps(req));
+    res.json({ success: true, ...out });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Falha ao consultar status da devolução." });
+  }
+});
+
+app.post("/api/pms/refunds/:id/pix-cashout", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  try {
+    const actor = { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" };
+    const refund = await adminSendPixCashoutRefund(
+      db,
+      req.params.id,
+      {
+        pixKey: req.body?.pixKey,
+        amountOverride: req.body?.amount,
+        notes: req.body?.notes || "",
+        actor
+      },
+      buildRefundServiceDeps(req)
+    );
+    res.json({ success: true, refund });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Falha ao enviar PIX de estorno." });
+  }
+});
+
+app.post("/api/pms/refunds/:id/convert-credit", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  try {
+    const refunds = ensureRefundsCollection(db);
+    const rec = refunds.find((x) => x && x.id === req.params.id);
+    if (!rec) return res.status(404).json({ error: "Solicitação de estorno não encontrada." });
+    const r = (db.reservations || []).find((x) => x && (Number(x.id) === Number(rec.reservationId) || x.code === rec.reservationCode));
+    const actor = { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" };
+    const deps = buildRefundServiceDeps(req);
+    const refund = await convertRefundRecordToCredit(db, r, rec, {
+      actor,
+      notes: req.body?.notes || "",
+      amountOverride: req.body?.amount,
+      saveDatabase,
+      addReservationAuditLog
+    });
+    if (r && req.body?.notifyGuest !== false) {
+      await deps.triggerImmediateWhatsApp(db, saveDatabase, "refund_completed", { ...r, _refundRecord: refund }, deps.baseUrl).catch(() => {});
+    }
+    res.json({ success: true, refund });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Falha ao converter estorno em crédito." });
+  }
+});
+
+app.post("/api/pms/refunds/:id/mark-manual", async (req, res) => {
+  const authUser = requireAdminRefundAuth(req, res);
+  if (!authUser) return;
+  try {
+    const actor = { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" };
+    const refund = await adminMarkRefundManual(
+      db,
+      req.params.id,
+      {
+        action: req.body?.action || "manual_refunded",
+        receiptId: req.body?.receiptId || "",
+        notes: req.body?.notes || "",
+        amountOverride: req.body?.amount,
+        notifyGuest: req.body?.notifyGuest !== false,
+        actor
+      },
+      buildRefundServiceDeps(req)
+    );
+    res.json({ success: true, refund });
+  } catch (err) {
+    res.status(400).json({ error: err?.message || "Falha ao registrar baixa manual do estorno." });
+  }
+});
+
 app.post("/api/pms/reservations/:id/cancel-package-item", async (req, res) => {
   try {
     const authUser = requirePmsPackageStaffAuth(req, res);
@@ -47336,18 +47593,21 @@ app.post("/api/pms/reservations/:id/cancel-package-item", async (req, res) => {
     if (!targetRes) return res.status(404).json({ error: "Reserva não encontrada." });
 
     const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const actor = authUser
+      ? { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" }
+      : { name: "Operador PMS", role: "admin", type: "user" };
+    const reqResolution = String(req.body?.refundResolution || "partial_refund").toLowerCase().trim();
+    const pkgResolution = reqResolution === "auto_refund" ? "partial_refund" : reqResolution;
 
     const result = await cancelSinglePackageFlat(
       db,
       targetRes,
       {
         cancelWholePackage: Boolean(req.body?.cancelWholePackage),
-        refundResolution: req.body?.refundResolution || "partial_refund",
+        refundResolution: pkgResolution,
         refundAmount: req.body?.refundAmount,
         reason: req.body?.reason || "Cancelamento parcial de flat no pacote",
-        actor: authUser
-          ? { id: authUser.id, name: authUser.username || authUser.name || "Administrador", role: authUser.role || "admin", type: "user" }
-          : { name: "Operador PMS", role: "admin", type: "user" },
+        actor,
         source: "PMS Pacote Multi-Flat"
       },
       {
@@ -47361,7 +47621,37 @@ app.post("/api/pms/reservations/:id/cancel-package-item", async (req, res) => {
       }
     );
 
-    return res.json({ success: true, ...result });
+    // Aciona motor real de estorno via API (PIX Inter / Mercado Pago) para itens pagos com resolução de estorno
+    const refundRecords = [];
+    if (pkgResolution === "partial_refund" || reqResolution === "auto_refund" || reqResolution === "manual_pending") {
+      const refDeps = buildRefundServiceDeps(req);
+      for (const item of result.cancelledItems || []) {
+        if (!item?.wasPaid || !(Number(item.refundAmount) > 0)) continue;
+        const cancelledRes = (db.reservations || []).find((x) => x && String(x.id) === String(item.id));
+        if (!cancelledRes) continue;
+        const refOut = await processReservationRefund(
+          db,
+          cancelledRes,
+          {
+            origin: "package_partial_cancel",
+            originLabel: req.body?.cancelWholePackage ? "Cancelamento de Pacote (PMS)" : "Cancelamento Parcial de Pacote (PMS)",
+            requestedAmount: Number(item.refundAmount),
+            resolution: reqResolution === "manual_pending" ? "manual_pending" : "auto",
+            isSelfService: false,
+            isFullRefund: Boolean(req.body?.cancelWholePackage) || Number(item.refundAmount) >= Number(item.paidAmountBeforeCancel || 0) - 0.05,
+            reason: req.body?.reason || "Cancelamento de item do pacote no PMS",
+            actor
+          },
+          refDeps
+        );
+        if (refOut?.refund) refundRecords.push(refOut.refund);
+        item.refundStatus = refOut?.status || item.refundStatus;
+        item.refundedAmount = refOut?.refundedAmount || 0;
+        item.refundReceiptId = refOut?.refund?.receiptId || null;
+      }
+    }
+
+    return res.json({ success: true, ...result, refunds: refundRecords });
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -49715,47 +50005,223 @@ export function hasReservationCompletedAnyCheckin(r) {
   return false;
 }
 
-export function invalidateReservationCheckinSignatures(r, reason = "Alteração de acomodação (flat) ou período da estadia") {
+export function healReservationReSignatureState(r) {
+  if (!r || typeof r !== "object") return false;
+  let changed = false;
+
+  const isStayClosed = Boolean(
+    r.checkoutDone ||
+    r.earlyCheckout ||
+    ["completed", "checked_out", "checkout", "cancelada", "cancelled", "cancelado", "no_show"].includes(String(r.status || "").toLowerCase())
+  );
+  const isSyntheticTestRes = Number(r.id) >= 7000 && Number(r.id) <= 9999;
+
+  // 1. Cura de pendingStayExtension criado por acréscimo sem mudança real de datas/flat (ex.: Sem Café -> Com Café)
+  const ext = r.pendingStayExtension;
+  if (ext && typeof ext === "object") {
+    const extHasRealDateOrFlatChange = Boolean(
+      (Array.isArray(ext.addedDates) && ext.addedDates.length > 0) ||
+      (ext.oldCheckinDate && (ext.newCheckinDate || r.checkinDate) && ext.oldCheckinDate !== (ext.newCheckinDate || r.checkinDate)) ||
+      (ext.oldCheckoutDate && (ext.newCheckoutDate || r.checkoutDate) && ext.oldCheckoutDate !== (ext.newCheckoutDate || r.checkoutDate)) ||
+      (ext.oldFlatId !== undefined && Number(ext.oldFlatId) !== Number(r.flatId)) ||
+      (ext.oldFlatNumber !== undefined && String(ext.oldFlatNumber) !== String(r.flatNumber))
+    );
+    if (!extHasRealDateOrFlatChange) {
+      if (ext.requiresDeferredReSignature) {
+        ext.requiresDeferredReSignature = false;
+        changed = true;
+      }
+      if (ext.isPreReservationHold || ext.extensionHoldMode === "pre_reserva") {
+        ext.isPreReservationHold = false;
+        ext.extensionHoldMode = "charge_only";
+        ext.extraNights = 0;
+        ext.expiresAt = null;
+        changed = true;
+      }
+      const hadBogusInvalidationFromExt = Boolean(
+        ext.fnrhInvalidatedAt ||
+        (r.needsReSignature && /di[áa]ria extra|prorroga[çc][ãa]o|extens[ãa]o/i.test(String(r.reSignatureReason || "")))
+      );
+      if (hadBogusInvalidationFromExt) {
+        if (r.needsReSignature) {
+          r.needsReSignature = false;
+          delete r.reSignatureReason;
+          changed = true;
+        }
+        if (Array.isArray(r.guests)) {
+          r.guests.forEach((g, idx) => {
+            if (!g) return;
+            if (g.needsReSignature) {
+              g.needsReSignature = false;
+              changed = true;
+            }
+            const gLooksPreviouslySigned = Boolean(
+              g.hasCompletedCheckin ||
+              g.fnrhDocumentUuid ||
+              g.fnrhSignedAt ||
+              g.checkinCompletedAt ||
+              (idx === 0 && (g.hadCompletedCheckinBefore || g.previousCheckinSignedAt || r.hadCompletedCheckinBefore || r.previousCheckinSignedAt)) ||
+              (idx > 0 && Boolean(g.birthDate || g.selfieUrl || g.docPhotoUrl || g.address) && Boolean(g.hadCompletedCheckinBefore || g.previousCheckinSignedAt))
+            );
+            if (gLooksPreviouslySigned && !g.hasCompletedCheckin) {
+              g.hasCompletedCheckin = true;
+              g.status = "CHECKED_IN";
+              g.checkinCompletedAt = g.checkinCompletedAt || g.fnrhSignedAt || g.previousCheckinSignedAt || r.previousCheckinSignedAt || new Date().toISOString();
+              changed = true;
+            }
+          });
+          if (r.guests.some(g => g && g.hasCompletedCheckin && !g.needsReSignature)) {
+            if (!r.hasPreCheckin) { r.hasPreCheckin = true; changed = true; }
+            if (!r.preCheckinCompleted) { r.preCheckinCompleted = true; changed = true; }
+            const allDoneRestored = r.guests.every(g => g && g.hasCompletedCheckin && !g.needsReSignature);
+            if (r.fnhrCompleted !== allDoneRestored) { r.fnhrCompleted = allDoneRestored; changed = true; }
+          }
+        }
+        if (ext.fnrhInvalidatedAt) {
+          delete ext.fnrhInvalidatedAt;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // 2. Restauração de flags do titular em r.guests[0] perdidas em edição antiga do PMS quando r tem FNRH válida
+  if (
+    !r.needsReSignature &&
+    !isStayClosed &&
+    !isPreReservationBlocked(r) &&
+    !isBareB2bCredentialWithoutSignature(r) &&
+    Array.isArray(r.guests) &&
+    r.guests.length > 0
+  ) {
+    const g1 = r.guests.find(g => g && Number(g.index || g.order) === 1) || r.guests[0];
+    const topHasValidFnrh = Boolean(r.fnhrCompleted || r.fnrhDocumentUuid || r.fnrhSignedAt || r.checkedInAt || r.preCheckinCompleted);
+    const sameTitularName = !g1?.name || !r.guestName || areGuestNamesCompatible(g1.name, r.guestName);
+    if (g1 && !g1.hasCompletedCheckin && !g1.needsReSignature && topHasValidFnrh && sameTitularName) {
+      g1.hasCompletedCheckin = true;
+      g1.hadCompletedCheckinBefore = true;
+      g1.status = "CHECKED_IN";
+      if (!g1.checkinCompletedAt) g1.checkinCompletedAt = r.fnrhSignedAt || r.checkedInAt || r.updatedAt || new Date().toISOString();
+      if (!g1.signatureUrl && r.signatureUrl) g1.signatureUrl = r.signatureUrl;
+      if (!g1.fnrhDocumentUuid && r.fnrhDocumentUuid) g1.fnrhDocumentUuid = r.fnrhDocumentUuid;
+      if (!g1.fnrhSignedAt && r.fnrhSignedAt) g1.fnrhSignedAt = r.fnrhSignedAt;
+      if (!g1.fnrhPdfUrl && r.fnrhPdfUrl) g1.fnrhPdfUrl = r.fnrhPdfUrl;
+      if (!g1.fnrhDownloadUrl && r.fnrhDownloadUrl) g1.fnrhDownloadUrl = r.fnrhDownloadUrl;
+      if (!g1.r2Url && r.r2Url) g1.r2Url = r.r2Url;
+      if (!g1.fnrhSha256Hash && r.fnrhSha256Hash) g1.fnrhSha256Hash = r.fnrhSha256Hash;
+      if (!g1.fnrhVerifyUrl && r.fnrhVerifyUrl) g1.fnrhVerifyUrl = r.fnrhVerifyUrl;
+      if (!g1.fnrhFileName && r.fnrhFileName) g1.fnrhFileName = r.fnrhFileName;
+      if (!g1.fnrhFilePath && r.fnrhFilePath) g1.fnrhFilePath = r.fnrhFilePath;
+      changed = true;
+    }
+  }
+
+  // 3. Saneamento de re-assinatura indevida (pré-reserva, estadia encerrada, nunca assinou ou acompanhante contaminado)
+  if (r.needsReSignature || (Array.isArray(r.guests) && r.guests.some(g => g && g.needsReSignature))) {
+    if (isPreReservationBlocked(r) || isStayClosed || (!hasReservationCompletedAnyCheckin(r) && !r.hadCompletedCheckinBefore && !r.reSignatureUrl && !isSyntheticTestRes)) {
+      if (r.needsReSignature) {
+        r.needsReSignature = false;
+        delete r.reSignatureReason;
+        changed = true;
+      }
+      if (Array.isArray(r.guests)) {
+        r.guests.forEach(g => {
+          if (g && g.needsReSignature) {
+            g.needsReSignature = false;
+            changed = true;
+          }
+        });
+      }
+    } else if (Array.isArray(r.guests) && r.guests.length > 0) {
+      r.guests.forEach((g, idx) => {
+        if (!g || !g.needsReSignature) return;
+        const isCompanionSlot = idx > 0 && Number(g.index || g.order || idx + 1) > 1;
+        // Se o hóspede já concluiu a re-assinatura com FNRH nova, limpa flag residual
+        if (g.hasCompletedCheckin && (g.fnrhDocumentUuid || g.fnrhSignedAt)) {
+          const signedMs = g.fnrhSignedAt ? new Date(g.fnrhSignedAt).getTime() : 0;
+          const prevMs = g.previousCheckinSignedAt ? new Date(g.previousCheckinSignedAt).getTime() : 0;
+          if (!prevMs || signedMs >= prevMs) {
+            g.needsReSignature = false;
+            changed = true;
+            return;
+          }
+        }
+        // Se for acompanhante sem nenhum indício real de ficha preenchida antes (contaminado pelo bug antigo de cópia global), limpa
+        if (isCompanionSlot) {
+          const hasAnyRealPriorCheckinEvidence = Boolean(
+            g.birthDate ||
+            g.selfieUrl ||
+            g.docPhotoUrl ||
+            g.address ||
+            g.fnrhSignedAt ||
+            g.fnrhDocumentUuid ||
+            g.fnrhPdfUrl ||
+            g.fnrhAuditTrail ||
+            g.checkinCompletedAt ||
+            (g.previousCheckinSignedAt && r.previousCheckinSignedAt && g.previousCheckinSignedAt !== r.previousCheckinSignedAt)
+          );
+          if (!hasAnyRealPriorCheckinEvidence) {
+            g.needsReSignature = false;
+            g.hadCompletedCheckinBefore = false;
+            delete g.previousCheckinSignedAt;
+            changed = true;
+          }
+        }
+      });
+
+      const anyGuestStillNeedsReSig = r.guests.some(g => g && g.needsReSignature);
+      if (!anyGuestStillNeedsReSig && r.needsReSignature) {
+        r.needsReSignature = false;
+        delete r.reSignatureReason;
+        changed = true;
+      }
+      if (!r.needsReSignature && r.guests.every(g => g && g.hasCompletedCheckin && !g.needsReSignature)) {
+        if (!r.fnhrCompleted) { r.fnhrCompleted = true; changed = true; }
+        if (!r.preCheckinCompleted) { r.preCheckinCompleted = true; changed = true; }
+        if (!r.hasPreCheckin) { r.hasPreCheckin = true; changed = true; }
+      }
+    }
+  }
+
+  return changed;
+}
+
+export function invalidateReservationCheckinSignatures(r, reason = "Alteração de acomodação (flat) ou período da estadia", options = {}) {
   if (!r) return { invalidated: false, reason };
   const stayClosed = isReservationStayAlreadyClosed(r);
-  const hadCheckinBefore = Boolean(!stayClosed && hasReservationCompletedAnyCheckin(r) && !isPreReservationBlocked(r));
+  const preResBlocked = isPreReservationBlocked(r);
+  const hadCheckinBefore = Boolean(!stayClosed && hasReservationCompletedAnyCheckin(r) && !preResBlocked);
   const prevResSigAt = r.fnrhSignedAt || r.checkedInAt || r.preCheckinSignedAt || r.previousCheckinSignedAt || r.guests?.[0]?.fnrhSignedAt || r.guests?.[0]?.checkinCompletedAt || new Date().toISOString();
-  r.fnhrCompleted = false;
-  r.preCheckinCompleted = false;
-  r.hasPreCheckin = false;
-  r.signatureUrl = null;
-  r.checkedInAt = null;
-  if (hadCheckinBefore) {
-    r.hadCompletedCheckinBefore = true;
-    r.needsReSignature = true;
-    r.reSignatureReason = reason;
-    r.previousCheckinSignedAt = prevResSigAt;
-  } else {
-    r.hadCompletedCheckinBefore = false;
-    r.needsReSignature = false;
-    delete r.reSignatureReason;
-    delete r.previousCheckinSignedAt;
-  }
+  const skipMatchingCurrentStayKey = Boolean(options?.skipMatchingCurrentStayKey);
+  const currentStayKey = `${String(r.flatNumber || r.flatId || "").trim()}|${String(r.checkinDate || "").trim()}|${String(r.checkoutDate || "").trim()}`;
 
-  delete r.fnrhPdfUrl;
-  delete r.fnrhDownloadUrl;
-  delete r.fnrhDocumentUuid;
-  delete r.fnrhSha256Hash;
-  delete r.fnrhVerifyUrl;
-  delete r.fnrhSignedAt;
-  delete r.fnrhAuditTrail;
-  delete r.fnrhFileName;
-  delete r.fnrhFilePath;
-  delete r.r2Url;
-  delete r.fnrhR2Url;
+  const hasGuestsArr = Array.isArray(r.guests) && r.guests.length > 0;
+  const anyGuestIndividuallyCheckedIn = hasGuestsArr && r.guests.some(g => hasGuestCompletedOrHadCheckin(g, r));
+  let anyGuestInvalidated = false;
+  let guest0WasInvalidated = !hasGuestsArr;
 
-  if (r.status === "CHECKED_IN" || r.status === "checkin") {
-    r.status = "confirmada";
-  }
+  if (hasGuestsArr) {
+    r.guests.forEach((g, idx) => {
+      if (!g) return;
+      const isTitularSlot = idx === 0 || Number(g.index || g.order) === 1;
+      const guestIndividuallyHad = hasGuestCompletedOrHadCheckin(g, r);
+      const guestLegacyTitularFallback = Boolean(isTitularSlot && !anyGuestIndividuallyCheckedIn && hadCheckinBefore);
+      const gHadCheckin = Boolean(!stayClosed && !preResBlocked && (guestIndividuallyHad || guestLegacyTitularFallback));
 
-  if (Array.isArray(r.guests)) {
-    r.guests.forEach(g => {
-      const gHadCheckin = Boolean(!stayClosed && (hasGuestCompletedOrHadCheckin(g, r) || hadCheckinBefore) && !isPreReservationBlocked(r));
+      // Se o hóspede já assinou explicitamente para a mesma combinação atual de flat + datas (ex.: re-assinatura ou 1ª assinatura feita durante hold), preserva!
+      if (
+        skipMatchingCurrentStayKey &&
+        g.hasCompletedCheckin &&
+        !g.needsReSignature &&
+        g.fnrhSignedForStayKey &&
+        g.fnrhSignedForStayKey === currentStayKey
+      ) {
+        return;
+      }
+
+      if (isTitularSlot) guest0WasInvalidated = true;
+      if (gHadCheckin) anyGuestInvalidated = true;
+
       const prevGSigAt = g.fnrhSignedAt || g.checkinCompletedAt || g.previousCheckinSignedAt || prevResSigAt;
       g.hasCompletedCheckin = false;
       if (g.status === "CHECKED_IN") g.status = "PENDING";
@@ -49779,10 +50245,53 @@ export function invalidateReservationCheckinSignatures(r, reason = "Alteração 
       delete g.fnrhFilePath;
       delete g.r2Url;
       delete g.fnrhR2Url;
+      delete g.fnrhSignedForStayKey;
     });
   }
 
-  return { invalidated: hadCheckinBefore, reason };
+  const shouldFlagResReSig = hasGuestsArr
+    ? r.guests.some(g => g && g.needsReSignature)
+    : hadCheckinBefore;
+
+  if (guest0WasInvalidated) {
+    r.fnhrCompleted = false;
+    r.preCheckinCompleted = hasGuestsArr ? r.guests.some(g => g && g.hasCompletedCheckin && !g.needsReSignature) : false;
+    r.hasPreCheckin = r.preCheckinCompleted;
+    r.signatureUrl = null;
+    r.checkedInAt = null;
+    delete r.fnrhPdfUrl;
+    delete r.fnrhDownloadUrl;
+    delete r.fnrhDocumentUuid;
+    delete r.fnrhSha256Hash;
+    delete r.fnrhVerifyUrl;
+    delete r.fnrhSignedAt;
+    delete r.fnrhAuditTrail;
+    delete r.fnrhFileName;
+    delete r.fnrhFilePath;
+    delete r.r2Url;
+    delete r.fnrhR2Url;
+    if (r.status === "CHECKED_IN" || r.status === "checkin") {
+      r.status = "confirmada";
+    }
+  } else if (hasGuestsArr) {
+    r.fnhrCompleted = r.guests.every(g => g && g.hasCompletedCheckin && !g.needsReSignature);
+    r.preCheckinCompleted = r.guests.some(g => g && g.hasCompletedCheckin && !g.needsReSignature);
+    r.hasPreCheckin = r.preCheckinCompleted;
+  }
+
+  if (shouldFlagResReSig) {
+    r.hadCompletedCheckinBefore = true;
+    r.needsReSignature = true;
+    r.reSignatureReason = reason;
+    r.previousCheckinSignedAt = prevResSigAt;
+  } else {
+    if (!hadCheckinBefore) r.hadCompletedCheckinBefore = false;
+    r.needsReSignature = false;
+    delete r.reSignatureReason;
+    if (!hadCheckinBefore) delete r.previousCheckinSignedAt;
+  }
+
+  return { invalidated: hasGuestsArr ? anyGuestInvalidated : hadCheckinBefore, reason };
 }
 
 /**
@@ -50000,14 +50509,24 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     guests: Array.isArray(r.guests)
       ? r.guests.map(g => g ? ({
           hasCompletedCheckin: g.hasCompletedCheckin,
+          hadCompletedCheckinBefore: g.hadCompletedCheckinBefore,
           checkinCompletedAt: g.checkinCompletedAt,
           status: g.status,
           signatureUrl: g.signatureUrl,
           needsReSignature: g.needsReSignature,
           previousCheckinSignedAt: g.previousCheckinSignedAt,
           fnrhPdfUrl: g.fnrhPdfUrl,
+          fnrhDownloadUrl: g.fnrhDownloadUrl,
           fnrhDocumentUuid: g.fnrhDocumentUuid,
-          fnrhSha256Hash: g.fnrhSha256Hash
+          fnrhSha256Hash: g.fnrhSha256Hash,
+          fnrhVerifyUrl: g.fnrhVerifyUrl,
+          fnrhSignedAt: g.fnrhSignedAt,
+          fnrhAuditTrail: g.fnrhAuditTrail,
+          fnrhFileName: g.fnrhFileName,
+          fnrhFilePath: g.fnrhFilePath,
+          r2Url: g.r2Url,
+          fnrhR2Url: g.fnrhR2Url,
+          fnrhSignedForStayKey: g.fnrhSignedForStayKey
         }) : null)
       : null
   };
@@ -50323,8 +50842,43 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const oldCleaningFeeBeforeEdit = Number(r.cleaningFee) || 0;
   const oldDailyRatesBeforeEdit = Array.isArray(r.dailyRates) ? r.dailyRates.map(d => ({ ...d })) : [];
   const oldRatesSumBeforeEdit = oldDailyRatesBeforeEdit.reduce((acc, d) => acc + (Number(d.rate ?? d.amount) || 0), 0);
+  const oldGuestsBeforePut = Array.isArray(r.guests) ? r.guests.map(g => (g ? { ...g } : g)) : [];
   for (const f of fields) {
-    if (req.body[f] !== undefined) r[f] = req.body[f];
+    if (req.body[f] === undefined) continue;
+    if (f === "guests" && Array.isArray(req.body.guests)) {
+      const isSameGuestInSlotForPut = (prevG, inG) => {
+        if (!prevG || !inG) return false;
+        const prevName = String(prevG.name || prevG.fullName || "").trim();
+        const inName = String(inG.name || inG.fullName || "").trim();
+        const prevId = prevG.guestId ? Number(prevG.guestId) : null;
+        const inId = inG.guestId ? Number(inG.guestId) : null;
+        if (prevId && inId && prevId === inId) return true;
+        const prevCpf = String(prevG.cpf || prevG.document || "").replace(/\D/g, "");
+        const inCpf = String(inG.cpf || inG.document || "").replace(/\D/g, "");
+        if (prevCpf.length >= 11 && inCpf.length >= 11 && prevCpf === inCpf) return true;
+        if (!prevName || isPendingGuestName(prevName)) return true;
+        if (!inName || isPendingGuestName(inName)) return false;
+        return areGuestNamesCompatible(prevName, inName);
+      };
+      r.guests = req.body.guests.map((inG, gi) => {
+        if (!inG || typeof inG !== "object") return inG;
+        const inIdx = Number(inG.index || inG.order || gi + 1);
+        const prevG =
+          oldGuestsBeforePut.find((pg, pi) => pg && Number(pg.index || pg.order || pi + 1) === inIdx) ||
+          oldGuestsBeforePut[gi] ||
+          null;
+        if (prevG && isSameGuestInSlotForPut(prevG, inG)) {
+          const merged = { ...prevG };
+          for (const [k, v] of Object.entries(inG)) {
+            if (v !== undefined) merged[k] = v;
+          }
+          return merged;
+        }
+        return { ...inG };
+      });
+    } else {
+      r[f] = req.body[f];
+    }
   }
   r._manualEditProtected = true;
   if (
@@ -50799,9 +51353,16 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     delete r.fnrhDocumentUuid;
     delete r.fnrhSha256Hash;
     if (Array.isArray(r.guests)) {
+      const anyIndivGuestHadBeforeEdit = guestHadCheckinBeforeEdit.some(Boolean);
       r.guests.forEach((g, idx) => {
-        const gHad = Boolean((guestHadCheckinBeforeEdit[idx] || hadCheckinBeforeEdit) && !isPreReservationBlocked(r));
+        if (!g) return;
+        const isTitularSlot = idx === 0 || Number(g.index || g.order) === 1;
+        const gHad = Boolean(
+          (guestHadCheckinBeforeEdit[idx] || (isTitularSlot && !anyIndivGuestHadBeforeEdit && hadCheckinBeforeEdit)) &&
+          !isPreReservationBlocked(r)
+        );
         g.needsReSignature = gHad;
+        g.hadCompletedCheckinBefore = gHad;
         if (gHad && !g.previousCheckinSignedAt) {
           g.previousCheckinSignedAt = r.previousCheckinSignedAt || new Date().toISOString();
         } else if (!gHad) {
@@ -50812,9 +51373,23 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         g.signatureUrl = null;
         g.checkinCompletedAt = null;
         delete g.fnrhPdfUrl;
+        delete g.fnrhDownloadUrl;
         delete g.fnrhDocumentUuid;
         delete g.fnrhSha256Hash;
+        delete g.fnrhVerifyUrl;
+        delete g.fnrhSignedAt;
+        delete g.fnrhAuditTrail;
+        delete g.fnrhFileName;
+        delete g.fnrhFilePath;
+        delete g.r2Url;
+        delete g.fnrhR2Url;
+        delete g.fnrhSignedForStayKey;
       });
+      const anyNeedReSigNow = r.guests.some(g => g && g.needsReSignature);
+      if (!anyNeedReSigNow) {
+        r.needsReSignature = false;
+        delete r.reSignatureReason;
+      }
     }
   } else if (isPreReservationBlocked(r)) {
     r.needsReSignature = false;
@@ -52781,8 +53356,37 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     const newStCancelledOnPut = r.status === "cancelada" || r.status === "cancelled" || r.status === "cancelado";
 
     if (!oldStCancelledOnPut && newStCancelledOnPut) {
+      let putCancelRefund = null;
+      const paidAmtOnPutCancel = Math.max(0, Number(r.paidAmount || 0));
+      if (paidAmtOnPutCancel > 0.01 && !isExternalNonRefundableChannel(r)) {
+        const putRefAction = String(req.body?.refundResolution || "").toLowerCase().trim() || "manual_pending";
+        const putRefAmt = req.body?.refundAmount !== undefined && req.body?.refundAmount !== null && req.body?.refundAmount !== ""
+          ? Math.min(paidAmtOnPutCancel, Math.max(0, round2Refund(Number(req.body.refundAmount))))
+          : paidAmtOnPutCancel;
+        if (putRefAction !== "no_refund") {
+          const authPutUser = getAuthUser(req);
+          const putRefOut = await processReservationRefund(
+            db,
+            r,
+            {
+              origin: "pms_manual_cancel",
+              originLabel: "Cancelamento por Edição no PMS",
+              requestedAmount: putRefAmt,
+              resolution: putRefAction === "auto_refund" || putRefAction === "partial_refund" ? "auto" : putRefAction,
+              isSelfService: false,
+              isFullRefund: putRefAmt >= paidAmtOnPutCancel - 0.05,
+              reason: req.body?.cancellationReason || "Status alterado para Cancelada na edição da reserva",
+              actor: authPutUser ? { id: authPutUser.id, name: authPutUser.username || "Administrador", role: authPutUser.role || "admin", type: "user" } : { name: "Administrador", role: "admin", type: "user" },
+              suppressGuestCompletedAlert: true
+            },
+            buildRefundServiceDeps(req)
+          );
+          putCancelRefund = putRefOut?.refund || null;
+        }
+      }
       console.log(`[WhatsApp Trigger] Reserva ${r.code} (${r.guestName}) alterada para '${r.status}' na edição: disparando reservation_cancelled.`);
-      triggerImmediateWhatsApp(db, saveDatabase, "reservation_cancelled", r, editBaseUrl).catch(err => {
+      const waPutCancelFn = _refundEngineTestHooks.triggerImmediateWhatsApp || triggerImmediateWhatsApp;
+      waPutCancelFn(db, saveDatabase, "reservation_cancelled", { ...r, _refundRecord: putCancelRefund }, editBaseUrl).catch(err => {
         console.warn("[WhatsApp Trigger] Erro ao disparar reservation_cancelled na edição:", err.message);
       });
     } else if (newStCancelledOnPut) {
@@ -52983,9 +53587,25 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         }
       }
     } else if ((hasActiveOrNewExtraNightsWithPending || hadCheckoutExtensionWithPending || hadPendingIncrease) && !isPreReservationBlocked(r)) {
+      const priorActiveExtHasRealDateExtension = Boolean(
+        priorActiveExt && (
+          (Array.isArray(priorActiveExt.addedDates) && priorActiveExt.addedDates.length > 0) ||
+          (priorActiveExt.oldCheckoutDate && (priorActiveExt.newCheckoutDate || r.checkoutDate) && (priorActiveExt.newCheckoutDate || r.checkoutDate) > priorActiveExt.oldCheckoutDate) ||
+          (priorActiveExt.oldCheckinDate && (priorActiveExt.newCheckinDate || r.checkinDate) && (priorActiveExt.newCheckinDate || r.checkinDate) < priorActiveExt.oldCheckinDate)
+        )
+      );
+      const hasRealDateExtensionForHold = Boolean(
+        hasActiveOrNewExtraNightsWithPending ||
+        hadCheckoutExtensionWithPending ||
+        priorActiveExtHasRealDateExtension
+      );
       const requestedExtHoldMode = String(req.body.extensionHoldMode || "").trim().toLowerCase();
       let useExtensionPreResHold = false;
-      if (requestedExtHoldMode === "confirmada_sem_prazo" || req.body.confirmExtensionWithoutHold === true) {
+      if (!hasRealDateExtensionForHold) {
+        // Acréscimo sem novas diárias/extensão de datas (ex.: Sem Café -> Com Café ou taxas):
+        // cobrança complementar simples (charge_only), sem hold de pré-reserva e sem re-assinatura!
+        useExtensionPreResHold = false;
+      } else if (requestedExtHoldMode === "confirmada_sem_prazo" || req.body.confirmExtensionWithoutHold === true) {
         useExtensionPreResHold = false;
       } else if (requestedExtHoldMode === "pre_reserva") {
         useExtensionPreResHold = true;
@@ -53050,8 +53670,16 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       }
 
       const sameFlatDuringHold = Number(r.flatId) === Number(oldFlatId) && String(r.flatNumber) === String(oldFlatNumber);
+      const hasRealDatesOrFlatDiffVsBaseline = Boolean(
+        isDatesOrFlatChanged ||
+        (baselineOldCheckin && r.checkinDate && baselineOldCheckin !== r.checkinDate) ||
+        (baselineOldCheckout && r.checkoutDate && baselineOldCheckout !== r.checkoutDate) ||
+        (priorActiveExt?.oldFlatId !== undefined && Number(priorActiveExt.oldFlatId) !== Number(r.flatId)) ||
+        (priorActiveExt?.oldFlatNumber !== undefined && String(priorActiveExt.oldFlatNumber) !== String(r.flatNumber))
+      );
       const shouldDeferFnrhInvalidation = Boolean(
         useExtensionPreResHold &&
+        hasRealDatesOrFlatDiffVsBaseline &&
         sameFlatDuringHold &&
         !isGuestUnlinkedOrSwitched &&
         !priorActiveExt?.fnrhAlreadyInvalidated
@@ -53063,34 +53691,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         !useExtensionPreResHold &&
         priorActiveExt?.isPreReservationHold &&
         priorActiveExt?.requiresDeferredReSignature &&
+        hasRealDatesOrFlatDiffVsBaseline &&
         !r.needsReSignature
       ) {
-        invalidateReservationCheckinSignatures(r, "Alteração do período da estadia (confirmada sem prazo)");
-        r.needsReSignature = true;
-        r.reSignatureReason = "Alteração do período da estadia";
-        if (!r.previousCheckinSignedAt) r.previousCheckinSignedAt = new Date().toISOString();
-        r.fnhrCompleted = false;
-        r.preCheckinCompleted = false;
-        r.hasPreCheckin = false;
-        r.signatureUrl = null;
-        r.checkedInAt = null;
-        delete r.fnrhPdfUrl;
-        delete r.fnrhDocumentUuid;
-        delete r.fnrhSha256Hash;
-        if (Array.isArray(r.guests)) {
-          r.guests.forEach(g => {
-            if (!g) return;
-            g.needsReSignature = true;
-            if (!g.previousCheckinSignedAt) g.previousCheckinSignedAt = r.previousCheckinSignedAt;
-            g.hasCompletedCheckin = false;
-            if (g.status === "CHECKED_IN") g.status = "PENDING";
-            g.signatureUrl = null;
-            g.checkinCompletedAt = null;
-            delete g.fnrhPdfUrl;
-            delete g.fnrhDocumentUuid;
-            delete g.fnrhSha256Hash;
-          });
-        }
+        invalidateReservationCheckinSignatures(r, "Alteração do período da estadia (confirmada sem prazo)", {
+          skipMatchingCurrentStayKey: true
+        });
       }
 
       const addedRatesTotalVsBaseline = Math.round(
@@ -53172,15 +53778,17 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         amount: pendingAmt,
         extraNights: addedDatesVsBaseline.length > 0
           ? addedDatesVsBaseline.length
-          : ((hadCheckoutExtension && baselineOldCheckout && r.checkoutDate)
+          : ((hadCheckoutExtension && baselineOldCheckout && r.checkoutDate && r.checkoutDate > baselineOldCheckout)
               ? Math.max(1, Math.round((new Date(`${r.checkoutDate}T12:00:00Z`).getTime() - new Date(`${baselineOldCheckout}T12:00:00Z`).getTime()) / 86400000))
-              : 1),
+              : 0),
         addedDates: addedDatesVsBaseline,
         addedDailyRates: addedDailyRatesVsBaseline.map(d => ({ ...d })),
         addedRatesTotal: addedRatesTotalVsBaseline,
         addedCharges: addedChargesVsBaseline,
         addedChargesTotal: addedChargesTotalVsBaseline,
         addedCleaningFee: addedCleaningFeeVsBaseline,
+        oldFlatId: priorActiveExt?.oldFlatId ?? oldFlatId,
+        oldFlatNumber: priorActiveExt?.oldFlatNumber ?? oldFlatNumber,
         oldCheckinDate: baselineOldCheckin,
         oldCheckoutDate: baselineOldCheckout || r.previousCheckoutDate || r.checkinDate,
         newCheckinDate: r.checkinDate,
@@ -53195,7 +53803,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         oldChannel: priorActiveExt?.oldChannel || r.channel || oldChannelBeforePut || "",
         alreadyAppliedToReservation: true,
         isPreReservationHold: useExtensionPreResHold,
-        extensionHoldMode: useExtensionPreResHold ? "pre_reserva" : (hasActiveOrNewExtraNightsWithPending ? "confirmada_sem_prazo" : "charge_only"),
+        extensionHoldMode: useExtensionPreResHold ? "pre_reserva" : (hasRealDateExtensionForHold ? "confirmada_sem_prazo" : "charge_only"),
         expiresAt: useExtensionPreResHold ? extHoldInfo.expiresAt : null,
         holdPreset: useExtensionPreResHold ? extHoldInfo.holdPreset : null,
         holdDurationMinutes: useExtensionPreResHold ? extHoldInfo.holdDurationMinutes : null,
@@ -53205,10 +53813,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         reminderLeadMinutes: useExtensionPreResHold ? extHoldInfo.reminderLeadMinutes : 0,
         reminderLeadLabel: useExtensionPreResHold ? extHoldInfo.reminderLeadLabel : "",
         reminderSentAt: extHoldWasUpdated ? null : (priorActiveExt?.reminderSentAt || null),
-        requiresDeferredReSignature: shouldDeferFnrhInvalidation
+        requiresDeferredReSignature: (shouldDeferFnrhInvalidation && hasRealDatesOrFlatDiffVsBaseline)
           ? Boolean(priorActiveExt?.requiresDeferredReSignature ?? hadCheckinBeforeEdit)
           : false,
-        fnrhAlreadyInvalidated: !shouldDeferFnrhInvalidation && Boolean(priorActiveExt?.fnrhAlreadyInvalidated || isDatesOrFlatChanged),
+        fnrhAlreadyInvalidated: !shouldDeferFnrhInvalidation && Boolean(priorActiveExt?.fnrhAlreadyInvalidated || (isDatesOrFlatChanged && hadCheckinBeforeEdit)),
         changes: effectiveExtensionChanges.length > 0
           ? effectiveExtensionChanges
           : (priorActiveExt?.changes || []),
@@ -54611,6 +55219,11 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       cancellationReason: r.cancellationReason || null,
       refundStatus: r.refundStatus || null,
       refundAmount: hideFinancialForGuest ? 0 : (Number(r.refundAmount) || 0),
+      refundedAmount: hideFinancialForGuest ? 0 : (Number(r.refundedAmount) || 0),
+      refundGateway: hideFinancialForGuest ? null : (r.refundGateway || null),
+      refundReceiptId: hideFinancialForGuest ? null : (r.refundReceiptId || null),
+      refundCompletedAt: hideFinancialForGuest ? null : (r.refundCompletedAt || null),
+      refundMessage: hideFinancialForGuest ? null : (r.refundStatus ? buildGuestRefundStatusText(r) : null),
       doorPassword: (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.doorPassword || null) : null,
       accessCode: (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.accessCode || null) : null,
       guestName: r.guestName,
@@ -55107,9 +55720,12 @@ app.get(["/api/reception/reservations/:id/checkin-link-info", "/api/pms/reservat
         ? rawGuests[idx - 1]
         : null;
       const existing = rawGuests.find(g => Number(g?.index || 0) === idx) || posFallback;
-      const completed = !isReSig && Boolean(
+      const slotNeedsReSig = existing
+        ? Boolean(existing.needsReSignature)
+        : Boolean(rawGuests.length === 0 && idx === 1 && isReSig);
+      const completed = !slotNeedsReSig && Boolean(
         existing
-          ? (!existing.needsReSignature && (existing.hasCompletedCheckin || existing.status === "CHECKED_IN" || existing.fnrhDocumentUuid || existing.fnrhSignedAt))
+          ? (existing.hasCompletedCheckin || existing.status === "CHECKED_IN" || existing.fnrhDocumentUuid || existing.fnrhSignedAt)
           : (rawGuests.length === 0 && idx === 1 && (reservation.fnhrCompleted || reservation.preCheckinCompleted || reservation.fnrhDocumentUuid))
       );
       const slotName = (existing?.name || (idx === 1 ? reservation.guestName : `Hóspede ${idx}`) || `Hóspede ${idx}`).trim();
@@ -55125,6 +55741,7 @@ app.get(["/api/reception/reservations/:id/checkin-link-info", "/api/pms/reservat
         name: slotName,
         phone: slotPhone,
         hasCompletedCheckin: completed,
+        needsReSignature: slotNeedsReSig,
         checkinUrl,
         qrCodeDataUrl
       });
@@ -55186,7 +55803,7 @@ app.post(["/api/pms/reservations/:id/resend-checkin-link", "/api/reception/reser
         phone: i === 1 ? (reservation.guestPhone || "") : "",
         email: i === 1 ? (reservation.guestEmail || "") : "",
         hasCompletedCheckin: false,
-        needsReSignature: Boolean(reservation.needsReSignature),
+        needsReSignature: false,
         entryAuthorized: false
       });
     }
@@ -55392,7 +56009,7 @@ app.post(["/api/pms/reservations/:id/send-companion-instructions", "/api/reserva
           phone: i === 1 ? (reservation.guestPhone || "") : "",
           email: i === 1 ? (reservation.guestEmail || "") : "",
           hasCompletedCheckin: false,
-          needsReSignature: Boolean(reservation.needsReSignature),
+          needsReSignature: false,
           entryAuthorized: false
         });
       }
@@ -58115,17 +58732,68 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
         saveDatabase
       }
     );
+
+    // Executa motor híbrido real de estorno para itens pagos elegíveis do pacote (respeitando teto R$ 2.000 no autoatendimento)
+    const refDepsPkg = buildRefundServiceDeps(req);
+    const pkgRefundRecords = [];
+    for (const item of pkgCancelRes.cancelledItems || []) {
+      if (!item?.wasPaid || !(Number(item.refundAmount) > 0) || item.refundResolution !== "partial_refund") continue;
+      const itemRes = (db.reservations || []).find((x) => x && String(x.id) === String(item.id));
+      if (!itemRes) continue;
+      const refOut = await processReservationRefund(
+        db,
+        itemRes,
+        {
+          origin: "guest_portal_cancel",
+          originLabel: cancelWholePkg ? "Cancelamento de Pacote (Portal)" : "Cancelamento de Flat do Pacote (Portal)",
+          requestedAmount: Number(item.refundAmount),
+          resolution: "auto",
+          isSelfService: true,
+          isFullRefund: Boolean(cancelWholePkg),
+          reason: req.body?.reason || "Cancelamento solicitado via portal do pacote",
+          actor: { id: null, name: itemRes.requesterName || itemRes.guestName || "Solicitante", role: "guest", type: "guest" },
+          suppressGuestCompletedAlert: true
+        },
+        refDepsPkg
+      );
+      if (refOut?.refund) pkgRefundRecords.push(refOut.refund);
+      item.refundStatus = refOut?.status || item.refundStatus;
+      item.refundedAmount = refOut?.refundedAmount || 0;
+      item.refundReceiptId = refOut?.refund?.receiptId || null;
+      item.refundMessage = refOut?.guestMessage || "";
+    }
+
+    const totalPkgRefundReq = pkgCancelRes.cancelledItems.reduce((s, it) => s + (Number(it.refundAmount) || 0), 0);
+    const totalPkgRefundDone = pkgCancelRes.cancelledItems.reduce((s, it) => s + (Number(it.refundedAmount) || 0), 0);
+    const primaryPkgRefundStatus = targetForPkgCancel.refundStatus || pkgCancelRes.cancelledItems[0]?.refundStatus || "nao_aplicavel";
+    const pkgRefundMsg = buildGuestRefundStatusText(targetForPkgCancel, pkgRefundRecords[0] || null);
+
+    try {
+      await triggerImmediateWhatsApp(
+        db,
+        saveDatabase,
+        "reservation_cancelled",
+        { ...targetForPkgCancel, _refundRecord: pkgRefundRecords[0] || null },
+        baseUrl
+      );
+    } catch (wErr) {
+      console.warn("[WhatsApp Trigger] Erro ao disparar cancelamento de pacote para solicitante:", wErr?.message);
+    }
+
     return res.json({
       success: true,
       isPackage: true,
       packageCode: pkgCancelRes.packageCode,
       cancelledItems: pkgCancelRes.cancelledItems,
       packageSummary: pkgCancelRes.summary,
-      refundAmount: pkgCancelRes.cancelledItems.reduce((s, it) => s + (Number(it.refundAmount) || 0), 0),
-      refundStatus: pkgCancelRes.cancelledItems[0]?.refundStatus || "nao_aplicavel",
+      refundAmount: totalPkgRefundReq,
+      refundedAmount: totalPkgRefundDone,
+      refundStatus: primaryPkgRefundStatus,
+      refundMessage: pkgRefundMsg,
+      refunds: pkgRefundRecords,
       message: cancelWholePkg
-        ? "Pacote cancelado com sucesso!"
-        : `Flat ${targetForPkgCancel.flatNumber} removido do pacote com sucesso!`,
+        ? `Pacote cancelado com sucesso! ${totalPkgRefundReq > 0 ? pkgRefundMsg : ""}`.trim()
+        : `Flat ${targetForPkgCancel.flatNumber} removido do pacote com sucesso! ${totalPkgRefundReq > 0 ? pkgRefundMsg : ""}`.trim(),
       reservation: {
         id: targetForPkgCancel.id,
         code: targetForPkgCancel.code,
@@ -58134,7 +58802,11 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
         cancelledAt: targetForPkgCancel.cancelledAt,
         cancellationReason: targetForPkgCancel.cancellationReason,
         refundStatus: targetForPkgCancel.refundStatus,
-        refundAmount: targetForPkgCancel.refundAmount
+        refundAmount: targetForPkgCancel.refundAmount,
+        refundedAmount: targetForPkgCancel.refundedAmount || 0,
+        refundGateway: targetForPkgCancel.refundGateway || null,
+        refundReceiptId: targetForPkgCancel.refundReceiptId || null,
+        refundMessage: pkgRefundMsg
       }
     });
   }
@@ -58164,7 +58836,7 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
   r.status = "cancelada";
   r.cancelledAt = new Date().toISOString();
   r.cancellationReason = req.body?.reason || "Cancelamento solicitado pelo hóspede via autoatendimento";
-  r.refundStatus = refundAmount > 0 ? "estorno_100%_solicitado" : (isBeforeDeadline ? "cancelado_sem_cobranca" : "sem_reembolso");
+  r.refundStatus = refundAmount > 0 ? "pendente_manual" : (isBeforeDeadline ? "cancelado_sem_cobranca" : "sem_reembolso");
   r.refundAmount = refundAmount;
   r.calendarSequence = (r.calendarSequence || 0) + 1;
   r.updatedAt = new Date().toISOString();
@@ -58207,6 +58879,33 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
     changes: [{ field: "status", label: "Status da Reserva", oldValue: "Confirmada", newValue: "Cancelada" }]
   });
 
+  // Executa motor híbrido real de estorno (PIX Inter e2eId / Mercado Pago) com teto R$ 2.000 e alerta ao gestor
+  let refundOutcome = {
+    refund: null,
+    status: r.refundStatus,
+    refundAmount,
+    refundedAmount: 0,
+    guestMessage: buildGuestRefundStatusText(r)
+  };
+  if (refundAmount > 0) {
+    refundOutcome = await processReservationRefund(
+      db,
+      r,
+      {
+        origin: "guest_portal_cancel",
+        originLabel: "Cancelamento no Portal do Hóspede",
+        requestedAmount: refundAmount,
+        resolution: "auto",
+        isSelfService: true,
+        isFullRefund: refundPercentage >= 100,
+        reason: r.cancellationReason,
+        actor: { id: null, name: r.guestName || "Hóspede", role: "guest", type: "guest" },
+        suppressGuestCompletedAlert: true
+      },
+      buildRefundServiceDeps(req)
+    );
+  }
+
   // Gatilho B: Notificação de cancelamento para a recepção/portaria (apenas se a portaria já recebeu a reserva)
   if (hasReceptionReceivedReservation(r, db)) {
     try {
@@ -58240,22 +58939,30 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
 
   saveDatabase();
 
-  // Gatilho C: Disparo IMEDIATO da confirmação de cancelamento via WhatsApp para o hóspede
+  // Gatilho C: Disparo IMEDIATO da confirmação de cancelamento via WhatsApp para o hóspede com status honesto do estorno
   try {
-    await triggerImmediateWhatsApp(db, saveDatabase, "reservation_cancelled", r);
+    const waFn = _refundEngineTestHooks.triggerImmediateWhatsApp || triggerImmediateWhatsApp;
+    await waFn(db, saveDatabase, "reservation_cancelled", { ...r, _refundRecord: refundOutcome.refund || null });
   } catch (wErr) {
     console.warn("[WhatsApp Trigger] Erro ao disparar cancelamento para hóspede:", wErr?.message);
   }
 
+  const honestMessage = refundAmount > 0
+    ? `Reserva cancelada com sucesso! ${refundOutcome.guestMessage}`
+    : (isBeforeDeadline
+        ? "Reserva cancelada gratuitamente com sucesso (sem cobrança)."
+        : "Reserva cancelada com sucesso. De acordo com a política de cancelamento, não houve estorno de valores.");
+
   res.json({
     success: true,
-    message: refundAmount > 0
-      ? `Reserva cancelada com sucesso! O estorno integral de R$ ${refundAmount.toFixed(2)} foi processado.`
-      : (isBeforeDeadline
-          ? "Reserva cancelada gratuitamente com sucesso (sem cobrança)."
-          : "Reserva cancelada com sucesso. De acordo com a política de cancelamento, não houve estorno de valores."),
+    message: honestMessage,
     refundAmount,
+    refundedAmount: refundOutcome.refundedAmount || 0,
     refundStatus: r.refundStatus,
+    refundGateway: r.refundGateway || null,
+    refundReceiptId: r.refundReceiptId || null,
+    refundMessage: refundOutcome.guestMessage,
+    refundId: refundOutcome.refund?.id || null,
     policyType: isStrict ? "rigorosa" : "flexivel",
     calendarSequence: r.calendarSequence,
     reservation: {
@@ -58266,7 +58973,11 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
       cancelledAt: r.cancelledAt,
       cancellationReason: r.cancellationReason,
       refundStatus: r.refundStatus,
-      refundAmount: r.refundAmount
+      refundAmount: r.refundAmount,
+      refundedAmount: r.refundedAmount || 0,
+      refundGateway: r.refundGateway || null,
+      refundReceiptId: r.refundReceiptId || null,
+      refundMessage: refundOutcome.guestMessage
     },
     icsUrl: `/api/reservations/${r.code || r.id}/calendar.ics?action=cancel`
   });
@@ -58703,8 +59414,15 @@ export async function commitPendingModification(r, pending, {
     r.dailyRates = nextDailyRates;
   }
 
-  // 4. Invalidação Condicional de Assinatura (apenas se já havia ficha de check-in assinada)
-  invalidateReservationCheckinSignatures(r, "Alteração de acomodação (flat) ou período da estadia");
+  // 4. Invalidação Condicional de Assinatura (apenas se flat ou datas da estadia realmente mudaram)
+  const isDatesOrFlatChangedInCommit = Boolean(
+    (oldCheckin && targetCheckin && oldCheckin !== targetCheckin) ||
+    (oldCheckout && targetCheckout && oldCheckout !== targetCheckout) ||
+    (oldFlatNumber && targetFlatNumber && String(oldFlatNumber) !== String(targetFlatNumber))
+  );
+  if (isDatesOrFlatChangedInCommit) {
+    invalidateReservationCheckinSignatures(r, "Alteração de acomodação (flat) ou período da estadia");
+  }
 
   // 5. Registro no Histórico de Modificações com Deduplicação
   if (!Array.isArray(r.modificationHistory)) r.modificationHistory = [];
@@ -60160,6 +60878,7 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
     });
   }
 
+  let reductionRefundOutcome = null;
   if (isUnpaidPreResPackageItem && newNights !== oldNights) {
     r.totalAmount = Math.round((Math.max(0, newNights * dailyRate + modifyChargesSum)) * 100) / 100;
     const rebuiltDailyRates = [];
@@ -60173,8 +60892,33 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
     nonRefundableReduction = false;
     policyNotice = `Período do Flat ${targetFlatNumber} atualizado antes do pagamento; o PIX único do pacote foi recalculado automaticamente.`;
   } else if (refundAmount > 0) {
-    // Se for redução com estorno elegível, desconta do total
-    r.totalAmount = Math.max(0, Number(r.totalAmount || 0) - refundAmount);
+    // Se for redução com estorno elegível, desconta do total e apura eventual excedente já pago a estornar
+    const prevTotalBeforeReduce = Number(r.totalAmount || 0);
+    r.totalAmount = Math.max(0, Math.round((prevTotalBeforeReduce - refundAmount) * 100) / 100);
+    const currentPaidAmt = Math.max(0, Number(r.paidAmount || 0));
+    const overpaidDiff = Math.max(0, Math.round((currentPaidAmt - r.totalAmount) * 100) / 100);
+    const actualRefundToIssue = Math.min(refundAmount, overpaidDiff);
+    if (actualRefundToIssue > 0.01) {
+      reductionRefundOutcome = await processReservationRefund(
+        db,
+        r,
+        {
+          origin: "stay_reduction",
+          originLabel: "Redução de Diárias (Portal do Hóspede)",
+          requestedAmount: actualRefundToIssue,
+          resolution: "auto",
+          isSelfService: true,
+          isFullRefund: false,
+          reason: reason || `Redução de ${oldNights} para ${newNights} diária(s)`,
+          actor: { id: null, name: r.guestName || "Hóspede", role: "guest", type: "guest" },
+          idempotencyKey: `stay_reduction:${r.id}:${r.checkinDate}_${r.checkoutDate}->${newCheckinDate}_${newCheckoutDate}:${actualRefundToIssue.toFixed(2)}`
+        },
+        buildRefundServiceDeps(req)
+      );
+      if (reductionRefundOutcome?.guestMessage) {
+        policyNotice = `${policyNotice} ${reductionRefundOutcome.guestMessage}`.trim();
+      }
+    }
   }
 
   // 5. Histórico de Modificação
@@ -60237,7 +60981,7 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
         oldValue: `R$ ${Number(r.totalAmount + refundAmount).toFixed(2)}`,
         newValue: `R$ ${Number(r.totalAmount).toFixed(2)} (-R$ ${refundAmount.toFixed(2)})`
       }] : []),
-      ...(hadCheckinBeforeDirectModify ? [{
+      ...(hadCheckinBeforeDirectModify && ((r.checkinDate !== newCheckinDate) || (r.checkoutDate !== newCheckoutDate) || (targetFlatNumber && String(targetFlatNumber) !== String(r.flatNumber || r.flatId))) ? [{
         field: "needsReSignature",
         label: "Re-assinatura FNRH",
         oldValue: "false",
@@ -60250,6 +60994,11 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
   const oldCheckout = r.checkoutDate;
   const oldFlatNumber = r.flatNumber;
   const oldFlatId = r.flatId;
+  const isDatesOrFlatChangedInDirectModify = Boolean(
+    (oldCheckin && newCheckinDate && oldCheckin !== newCheckinDate) ||
+    (oldCheckout && newCheckoutDate && oldCheckout !== newCheckoutDate) ||
+    (targetFlatNumber && String(targetFlatNumber) !== String(oldFlatNumber || oldFlatId))
+  );
 
   if (r.checkinDate !== newCheckinDate) {
     r.previousCheckinDate = r.checkinDate;
@@ -60269,8 +61018,10 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
   r.calendarSequence = (r.calendarSequence || 0) + 1;
   r.updatedAt = new Date().toISOString();
 
-  // 8. Invalidação Condicional de Assinatura (apenas se já havia ficha de check-in assinada)
-  invalidateReservationCheckinSignatures(r, "Alteração de acomodação (flat) ou período da estadia");
+  // 8. Invalidação Condicional de Assinatura (apenas se flat ou datas da estadia realmente mudaram)
+  if (isDatesOrFlatChangedInDirectModify) {
+    invalidateReservationCheckinSignatures(r, "Alteração de acomodação (flat) ou período da estadia");
+  }
 
   // Sincronizar pedidos de café da manhã vinculados
   if (!db.breakfastOrders) db.breakfastOrders = [];
@@ -60455,12 +61206,18 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
     success: true,
     message: (isUnder24h && (isReducingNights || isReducingGuests) && !isUnpaidPreResPackageItem)
       ? "Reserva modificada com sucesso! Conforme os termos do contrato, a redução de diárias/hóspedes a menos de 24h do início não confere direito a estorno financeiro."
-      : "Reserva modificada com sucesso!",
+      : (reductionRefundOutcome?.guestMessage
+          ? `Reserva modificada com sucesso! ${reductionRefundOutcome.guestMessage}`
+          : "Reserva modificada com sucesso!"),
     policyNotice,
     isUnder24h,
     nonRefundableReduction,
     additionalAmountToPay: 0,
     refundAmount,
+    refundedAmount: reductionRefundOutcome?.refundedAmount || 0,
+    refundStatus: reductionRefundOutcome?.status || r.refundStatus || null,
+    refundMessage: reductionRefundOutcome?.guestMessage || null,
+    refundId: reductionRefundOutcome?.refund?.id || null,
     newCheckinDate,
     newCheckoutDate,
     newNights,
@@ -61428,17 +62185,20 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
   if (r.packageId || r.packageCode) {
     const authUserPkg = getAuthUser(req);
     const baseUrlPkg = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const pkgActor = authUserPkg
+      ? { id: authUserPkg.id, name: authUserPkg.username || authUserPkg.name || "Administrador", role: authUserPkg.role || "admin", type: "user" }
+      : { name: "Administrador", role: "admin", type: "user" };
+    const reqResPkg = String(req.body?.refundResolution || req.query?.refundResolution || "partial_refund").toLowerCase().trim();
+    const mappedPkgRes = reqResPkg === "auto_refund" ? "partial_refund" : reqResPkg;
     const pkgCancelOut = await cancelSinglePackageFlat(
       db,
       r,
       {
         cancelWholePackage: Boolean(req.body?.cancelWholePackage || req.query?.cancelWholePackage === "1"),
-        refundResolution: req.body?.refundResolution || req.query?.refundResolution || "partial_refund",
+        refundResolution: mappedPkgRes,
         refundAmount: req.body?.refundAmount ?? req.query?.refundAmount,
         reason: req.body?.reason || "Cancelamento manual no PMS",
-        actor: authUserPkg
-          ? { id: authUserPkg.id, name: authUserPkg.username || authUserPkg.name || "Administrador", role: authUserPkg.role || "admin", type: "user" }
-          : { name: "Administrador", role: "admin", type: "user" },
+        actor: pkgActor,
         source: "PMS Calendário (Cancelamento de Item do Pacote)"
       },
       {
@@ -61451,6 +62211,36 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
         saveDatabase
       }
     );
+    const pkgDeleteRefunds = [];
+    if (mappedPkgRes === "partial_refund" || reqResPkg === "auto_refund" || reqResPkg === "manual_pending") {
+      const refDepsDelPkg = buildRefundServiceDeps(req);
+      for (const item of pkgCancelOut.cancelledItems || []) {
+        if (!item?.wasPaid || !(Number(item.refundAmount) > 0)) continue;
+        const itemRes = (db.reservations || []).find((x) => x && String(x.id) === String(item.id));
+        if (!itemRes) continue;
+        const refOut = await processReservationRefund(
+          db,
+          itemRes,
+          {
+            origin: "package_partial_cancel",
+            originLabel: Boolean(req.body?.cancelWholePackage || req.query?.cancelWholePackage === "1")
+              ? "Cancelamento de Pacote (PMS)"
+              : "Cancelamento Parcial de Pacote (PMS)",
+            requestedAmount: Number(item.refundAmount),
+            resolution: reqResPkg === "manual_pending" ? "manual_pending" : "auto",
+            isSelfService: false,
+            isFullRefund: Boolean(req.body?.cancelWholePackage || req.query?.cancelWholePackage === "1"),
+            reason: req.body?.reason || "Cancelamento manual no PMS",
+            actor: pkgActor
+          },
+          refDepsDelPkg
+        );
+        if (refOut?.refund) pkgDeleteRefunds.push(refOut.refund);
+        item.refundStatus = refOut?.status || item.refundStatus;
+        item.refundedAmount = refOut?.refundedAmount || 0;
+        item.refundReceiptId = refOut?.refund?.receiptId || null;
+      }
+    }
     try {
       notifyPmsMutation(db, {
         type: "reservation_cancelled",
@@ -61464,6 +62254,9 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
       packageCode: pkgCancelOut.packageCode,
       cancelledItems: pkgCancelOut.cancelledItems,
       packageSummary: pkgCancelOut.summary,
+      refunds: pkgDeleteRefunds,
+      refundStatus: r.refundStatus || pkgCancelOut.cancelledItems?.[0]?.refundStatus || null,
+      refundAmount: r.refundAmount || 0,
       message: `Reserva ${r.code} cancelada com sucesso!`,
       calendarSequence: r.calendarSequence || 1
     });
@@ -61689,6 +62482,85 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
     console.log(`[MailService ℹ️] Aviso de cancelamento para recepção suprimido: a portaria ainda não recebeu os dados da reserva ${r.code}.`);
   }
 
+  // Processamento de Estorno no Cancelamento Manual pelo PMS (quando pago)
+  const paidBeforeManualCancel = Math.max(
+    0,
+    Number(r.paidAmount) > 0
+      ? Number(r.paidAmount)
+      : (r.paymentStatus === "pago_total" || r.paymentStatus === "pago" ? Number(r.totalAmount || 0) : 0)
+  );
+  const manualRefundResolutionRaw = String(req.body?.refundResolution || req.query?.refundResolution || "").toLowerCase().trim();
+  const manualCancelReason = String(req.body?.reason || "").trim();
+  if (manualCancelReason) r.cancellationReason = manualCancelReason;
+
+  let manualRefundOutcome = null;
+  if (paidBeforeManualCancel > 0.01) {
+    const resolvedAction = manualRefundResolutionRaw || (isExternalNonRefundableChannel(r) ? "no_refund" : "manual_pending");
+    const requestedManualAmt =
+      req.body?.refundAmount !== undefined && req.body?.refundAmount !== null && req.body?.refundAmount !== ""
+        ? Math.min(paidBeforeManualCancel, Math.max(0, round2Refund(Number(req.body.refundAmount))))
+        : paidBeforeManualCancel;
+
+    if (resolvedAction === "no_refund") {
+      r.refundStatus = "sem_reembolso";
+      r.refundAmount = 0;
+    } else if (resolvedAction === "credit") {
+      manualRefundOutcome = await processReservationRefund(
+        db,
+        r,
+        {
+          origin: "pms_manual_cancel",
+          originLabel: "Cancelamento Manual no PMS",
+          requestedAmount: requestedManualAmt,
+          resolution: "credit",
+          isSelfService: false,
+          isFullRefund: requestedManualAmt >= paidBeforeManualCancel - 0.05,
+          reason: manualCancelReason || "Cancelamento manual no PMS (convertido em crédito)",
+          actor: { id: authUser?.id || null, name: actorName, role: authUser?.role || "admin", type: "user" },
+          suppressGuestCompletedAlert: true
+        },
+        buildRefundServiceDeps(req)
+      );
+    } else if (resolvedAction === "auto_refund" || resolvedAction === "partial_refund") {
+      manualRefundOutcome = await processReservationRefund(
+        db,
+        r,
+        {
+          origin: "pms_manual_cancel",
+          originLabel: "Cancelamento Manual no PMS",
+          requestedAmount: requestedManualAmt,
+          resolution: "auto",
+          isSelfService: false,
+          isFullRefund: requestedManualAmt >= paidBeforeManualCancel - 0.05,
+          reason: manualCancelReason || "Cancelamento manual no PMS",
+          actor: { id: authUser?.id || null, name: actorName, role: authUser?.role || "admin", type: "user" },
+          suppressGuestCompletedAlert: true
+        },
+        buildRefundServiceDeps(req)
+      );
+    } else {
+      manualRefundOutcome = await processReservationRefund(
+        db,
+        r,
+        {
+          origin: "pms_manual_cancel",
+          originLabel: "Cancelamento Manual no PMS",
+          requestedAmount: requestedManualAmt,
+          resolution: "manual_pending",
+          isSelfService: false,
+          isFullRefund: requestedManualAmt >= paidBeforeManualCancel - 0.05,
+          reason: manualCancelReason || "Cancelamento manual no PMS (pendente conferência de estorno)",
+          actor: { id: authUser?.id || null, name: actorName, role: authUser?.role || "admin", type: "user" },
+          suppressGuestCompletedAlert: true
+        },
+        buildRefundServiceDeps(req)
+      );
+    }
+  } else {
+    r.refundStatus = "cancelado_sem_cobranca";
+    r.refundAmount = 0;
+  }
+
   saveDatabase();
   try {
     notifyPmsMutation(db, {
@@ -61697,8 +62569,21 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
       checkoutDate: r.checkoutDate
     });
   } catch (_) {}
-  triggerImmediateWhatsApp(db, saveDatabase, "reservation_cancelled", r);
-  res.json({ success: true, message: "Reserva cancelada com sucesso.", calendarSequence: r.calendarSequence });
+  const waCancelFn = _refundEngineTestHooks.triggerImmediateWhatsApp || triggerImmediateWhatsApp;
+  waCancelFn(db, saveDatabase, "reservation_cancelled", { ...r, _refundRecord: manualRefundOutcome?.refund || null });
+  res.json({
+    success: true,
+    message: manualRefundOutcome?.guestMessage
+      ? `Reserva cancelada com sucesso. ${manualRefundOutcome.guestMessage}`
+      : "Reserva cancelada com sucesso.",
+    refundStatus: r.refundStatus || null,
+    refundAmount: r.refundAmount || 0,
+    refundedAmount: manualRefundOutcome?.refundedAmount || 0,
+    refundReceiptId: manualRefundOutcome?.refund?.receiptId || r.refundReceiptId || null,
+    refundId: manualRefundOutcome?.refund?.id || null,
+    refund: manualRefundOutcome?.refund || null,
+    calendarSequence: r.calendarSequence
+  });
 });
 
 // CRM Guests
@@ -67521,7 +68406,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
         phone: "",
         email: "",
         hasCompletedCheckin: false,
-        needsReSignature: isReSignatureNeeded,
+        needsReSignature: false,
         checkinCompletedAt: null,
         entryAuthorized: false
       });
@@ -67533,14 +68418,15 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
         : null;
       const existing = rawGuests.find(g => Number(g?.index || 0) === i) || posFallback;
       if (existing) {
-        const done = !isReSignatureNeeded && !existing.needsReSignature && Boolean(
+        const gNeedsReSig = Boolean(existing.needsReSignature);
+        const done = !gNeedsReSig && Boolean(
           existing.hasCompletedCheckin || existing.status === "CHECKED_IN" || existing.fnrhDocumentUuid || existing.fnrhSignedAt
         );
         guestList.push({
           ...existing,
           index: Number(existing.index) || i,
           hasCompletedCheckin: done,
-          needsReSignature: Boolean(isReSignatureNeeded || existing.needsReSignature)
+          needsReSignature: gNeedsReSig
         });
       } else {
         guestList.push({
@@ -67551,7 +68437,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
           phone: i === 1 ? (r.guestPhone || guest.phone || "") : "",
           email: i === 1 ? (r.guestEmail || guest.email || "") : "",
           hasCompletedCheckin: false,
-          needsReSignature: isReSignatureNeeded,
+          needsReSignature: false,
           checkinCompletedAt: null,
           entryAuthorized: false
         });
@@ -67559,10 +68445,12 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
     }
   }
 
+  const anyGuestNeedsReSig = guestList.some(g => Boolean(g.needsReSignature));
   const completedCount = guestList.filter(g => g.hasCompletedCheckin && !g.needsReSignature).length;
   const totalCount = guestList.length;
-  const allCheckinDone = !isReSignatureNeeded && totalCount > 0 && completedCount >= totalCount;
-  const someCheckinDone = !isReSignatureNeeded && completedCount > 0;
+  const allCheckinDone = !anyGuestNeedsReSig && totalCount > 0 && completedCount >= totalCount;
+  const someCheckinDone = completedCount > 0;
+  const blocksAllEntryForReSig = completedCount === 0 && anyGuestNeedsReSig;
 
   const earlyEval = evaluateReceptionEarlyCheckin(r, {
     isRoomReady: isFlatClean,
@@ -67577,7 +68465,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
     someCheckinDone,
     completedCount,
     totalCount,
-    isReSignatureNeeded
+    isReSignatureNeeded: blocksAllEntryForReSig
   });
   const isRoomReady = earlyEval.isRoomReady;
 
@@ -67708,9 +68596,9 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
     fnrhPdfUrl: safePdfUrl,
     fnrhDownloadUrl: safeDownloadUrl,
     serproPrecheckinUrl: r.serproPrecheckinUrl || null,
-    needsReSignature: isReSignatureNeeded,
-    reSignatureReason: r.reSignatureReason || (isReSignatureNeeded ? "Alteração de acomodação (flat) ou período da estadia" : null),
-    hasPreCheckin: Boolean(!isReSignatureNeeded && someCheckinDone),
+    needsReSignature: anyGuestNeedsReSig,
+    reSignatureReason: r.reSignatureReason || (anyGuestNeedsReSig ? "Alteração de acomodação (flat) ou período da estadia" : null),
+    hasPreCheckin: Boolean(someCheckinDone),
     isCheckoutToday: Boolean(r.checkoutDate === today),
     isRoomTransferToday: Boolean(!r.isRoomMoveHistoricalSegment && r.roomMoveCutDate && r.roomMoveCutDate === today),
     roomMoveCutDate: r.roomMoveCutDate || null,
@@ -68090,15 +68978,6 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
     req.body?.adminOverride && authUser && (authUser.role === "admin" || authUser.role === "dev")
   );
 
-  // Bloqueio mandatório: se a reserva requer re-assinatura de termo (datas ou flat alterados)
-  if (r.needsReSignature && !isVerifiedAdminOverride) {
-    return res.status(400).json({
-      error: "Não é possível liberar a entrada: Re-assinatura de termo obrigatória devido a alterações na reserva (datas/acomodação). O hóspede precisa assinar o termo atualizado antes da liberação.",
-      needsReSignature: true,
-      reSignatureReason: r.reSignatureReason || "Alteração de acomodação (flat) ou período da estadia"
-    });
-  }
-
   // Garante array de hóspedes consistente (respeitando eventual redução explícita de guestCount/adults, ex: 2 -> 1)
   const explicitCount = Number(r.guestCount) || Number(r.adults) || 0;
   const count = Math.min(Math.max(explicitCount || (Array.isArray(r.guests) ? r.guests.length : 1) || 1, 1), 4);
@@ -68111,6 +68990,7 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
       phone: r.guestPhone || "",
       email: r.guestEmail || "",
       hasCompletedCheckin: titularCompleted,
+      needsReSignature: Boolean(r.needsReSignature),
       checkinCompletedAt: titularCompleted ? (r.fnrhSignedAt || r.updatedAt) : null,
       entryAuthorized: r.status === "in_house"
     }];
@@ -68122,6 +69002,7 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
         phone: "",
         email: "",
         hasCompletedCheckin: false,
+        needsReSignature: false,
         checkinCompletedAt: null,
         entryAuthorized: false
       });
@@ -68136,6 +69017,7 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
           phone: "",
           email: "",
           hasCompletedCheckin: false,
+          needsReSignature: false,
           checkinCompletedAt: null,
           entryAuthorized: false
         });
@@ -68150,7 +69032,7 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
   }
 
   const isGuestCheckinValid = (g) => Boolean(
-    g && !r.needsReSignature && !g.needsReSignature && (g.hasCompletedCheckin || g.status === "CHECKED_IN" || g.fnrhDocumentUuid || g.fnrhSignedAt)
+    g && !g.needsReSignature && (g.hasCompletedCheckin || g.status === "CHECKED_IN" || g.fnrhDocumentUuid || g.fnrhSignedAt)
   );
 
   const guests = r.guests;
@@ -68158,8 +69040,16 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
   const clearedGuests = guests.filter(g => isGuestCheckinValid(g));
   const isPartialRequested = Boolean(req.body?.partial || (Array.isArray(req.body?.guestIndices) && req.body.guestIndices.length > 0));
 
-  // Bloqueio mandatório: se nenhum hóspede completou a ficha digital
+  // Bloqueio mandatório: se nenhum hóspede concluiu a ficha digital válida (ou todos que assinaram antes precisam re-assinar)
   if (clearedGuests.length === 0 && !isVerifiedAdminOverride) {
+    const anyReSigBlock = guests.some(g => Boolean(g?.needsReSignature)) || Boolean(r.needsReSignature);
+    if (anyReSigBlock) {
+      return res.status(400).json({
+        error: "Não é possível liberar a entrada: Re-assinatura de termo obrigatória devido a alterações na reserva (datas/acomodação). O hóspede precisa assinar o termo atualizado antes da liberação.",
+        needsReSignature: true,
+        reSignatureReason: r.reSignatureReason || "Alteração de acomodação (flat) ou período da estadia"
+      });
+    }
     return res.status(400).json({
       error: "Não é possível liberar a entrada: Nenhum hóspede concluiu o Check-in Digital ainda. É necessário preencher a ficha digital antes da liberação de entrada."
     });
@@ -68223,6 +69113,17 @@ app.post("/api/reception/checkin/:reservationId", (req, res) => {
   if (Array.isArray(req.body?.guestIndices) && req.body.guestIndices.length > 0) {
     const targetIndices = req.body.guestIndices.map(Number);
     guestsToAuthorize = guests.filter(g => targetIndices.includes(Number(g.index)));
+    if (!isVerifiedAdminOverride) {
+      const blockedReSigTarget = guestsToAuthorize.find(g => Boolean(g?.needsReSignature));
+      if (blockedReSigTarget) {
+        return res.status(400).json({
+          error: `Não é possível liberar a entrada de ${blockedReSigTarget.name || `Hóspede ${blockedReSigTarget.index}`}: re-assinatura de termo obrigatória pendente.`,
+          needsReSignature: true,
+          reSignatureReason: r.reSignatureReason || "Alteração de acomodação (flat) ou período da estadia"
+        });
+      }
+      guestsToAuthorize = guestsToAuthorize.filter(g => isGuestCheckinValid(g));
+    }
   } else if (isPartialRequested) {
     guestsToAuthorize = clearedGuests.filter(g => !g.entryAuthorized);
     if (guestsToAuthorize.length === 0) guestsToAuthorize = clearedGuests;
@@ -72309,6 +73210,112 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
   });
 });
 
+const inFlightPreCheckinRulerKeys = new Set();
+
+export async function triggerPreCheckinGuestRulerCatchUp(r, guestIndex = 1, baseUrl = "https://corpflats.com.br", options = {}) {
+  if (!r || isPreReservationBlocked(r) || isReservationStayAlreadyClosed(r)) {
+    return { dispatched: false, reason: "blocked_or_closed" };
+  }
+  const stLower = String(r.status || "").toLowerCase().trim();
+  if (["cancelada", "cancelled", "cancelado", "expirada", "expired", "no_show", "completed", "checked_out", "checkout"].includes(stLower)) {
+    return { dispatched: false, reason: `status_${stLower}` };
+  }
+
+  const safeGuestIndex = Math.max(1, Number(guestIndex) || 1);
+  const rawGuests = Array.isArray(r.guests) ? r.guests : [];
+  const targetGuest = rawGuests.find((g, idx) => g && (Number(g.index || g.order) || idx + 1) === safeGuestIndex) || (safeGuestIndex === 1 ? rawGuests[0] : null);
+
+  const gName = String(targetGuest?.name || (safeGuestIndex === 1 ? r.guestName : "") || "").trim();
+  if (!gName || isPendingGuestName(gName)) {
+    return { dispatched: false, reason: "pending_name" };
+  }
+
+  const rawPhone = String(targetGuest?.phone || targetGuest?.whatsapp || (safeGuestIndex === 1 ? r.guestPhone : "") || "").trim();
+  const cleanDigits = rawPhone.replace(/\D/g, "");
+  const cleanEmail = String(targetGuest?.email || (safeGuestIndex === 1 ? r.guestEmail : "") || "").trim().toLowerCase();
+  const hasValidPhone = cleanDigits.length >= 10;
+  const hasValidEmail = Boolean(cleanEmail && cleanEmail.includes("@"));
+  if (!hasValidPhone && !hasValidEmail) {
+    return { dispatched: false, reason: "no_contact" };
+  }
+
+  const normalizeDigitsLocal = (p) => String(p || "").replace(/\D/g, "").replace(/^55/, "");
+  const normTargetPhone = normalizeDigitsLocal(cleanDigits);
+  const mainPhoneDigits = normalizeDigitsLocal(r.guestPhone || rawGuests[0]?.phone || "");
+  const mainEmail = String(r.guestEmail || rawGuests[0]?.email || "").trim().toLowerCase();
+  if (safeGuestIndex > 1) {
+    const hasDistinctPhone = Boolean(hasValidPhone && (!mainPhoneDigits || normTargetPhone !== mainPhoneDigits));
+    const hasDistinctEmail = Boolean(hasValidEmail && (!mainEmail || cleanEmail !== mainEmail));
+    if (!hasDistinctPhone && !hasDistinctEmail) {
+      return { dispatched: false, reason: "same_contact_as_titular" };
+    }
+  }
+
+  const rCodeUpper = String(r.code || r.reservationCode || "").trim().toUpperCase();
+  const rIdStr = r.id !== undefined && r.id !== null ? String(r.id) : "";
+  const expectedRecipientType = safeGuestIndex > 1 ? `guest_${safeGuestIndex}` : "guest";
+  const initialEvents = new Set(["reservation_created", "payment_confirmed", "sameday_reservation"]);
+  const alreadyReceivedInitial = (db.whatsappHistory || []).some(h => {
+    if (!h || !isWaHistoryStatusDispatched(h.status)) return false;
+    if (!initialEvents.has(h.triggerEvent)) return false;
+    const hCode = String(h.reservationCode || "").trim().toUpperCase();
+    const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+    const isSameRes = (rCodeUpper && hCode === rCodeUpper) || (rIdStr && (hId === rIdStr || hCode === rIdStr));
+    if (!isSameRes) return false;
+    if (normTargetPhone) {
+      const hDigits = normalizeDigitsLocal(h.guestPhone || h.phone || "");
+      if (hDigits && hDigits === normTargetPhone) return true;
+    }
+    return (h.recipientType || "guest") === expectedRecipientType;
+  });
+
+  if (alreadyReceivedInitial) {
+    if (options.ensureSchedule !== false && typeof scheduleUpcomingReservationTriggers === "function") {
+      try {
+        scheduleUpcomingReservationTriggers(db, saveDatabase, options.nowOverride ? { nowOverride: options.nowOverride } : undefined);
+      } catch (_) {}
+    }
+    return { dispatched: false, reason: "already_dispatched" };
+  }
+
+  const lockKey = `${rCodeUpper || rIdStr}:g${safeGuestIndex}:${normTargetPhone || cleanEmail}`;
+  if (inFlightPreCheckinRulerKeys.has(lockKey)) {
+    return { dispatched: false, reason: "in_flight" };
+  }
+
+  inFlightPreCheckinRulerKeys.add(lockKey);
+  try {
+    const safeBaseUrl = (typeof baseUrl === "string" && baseUrl ? baseUrl : "https://corpflats.com.br").replace(/\/+$/, "");
+    if (r.packageId || r.packageCode) {
+      console.log(`[Pre-Checkin Ruler] Disparando instruções de pacote sem valores para ${r.code} (Hóspede ${safeGuestIndex}: ${gName}).`);
+      await dispatchIndividualFlatGuestInstructions(db, [r], safeBaseUrl, {
+        onlyGuestIndices: [safeGuestIndex],
+        cleanWhatsAppPhone,
+        sendZapiMessage,
+        sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+        sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+        hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+        checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+        createNotification: typeof createNotification === "function" ? createNotification : undefined,
+        scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((d) => scheduleUpcomingReservationTriggers(d, saveDatabase)) : undefined,
+        appendMessageToConversation,
+        saveDatabase
+      });
+      return { dispatched: true, mode: "package", guestIndex: safeGuestIndex };
+    }
+    console.log(`[Pre-Checkin Ruler] Disparando régua inicial (Catch-Up) para ${r.code} (Hóspede ${safeGuestIndex}: ${gName}).`);
+    const result = await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, {
+      baseUrl: safeBaseUrl,
+      onlyGuestIndices: [safeGuestIndex],
+      fastDelay: Boolean(options.fastDelay),
+      nowOverride: options.nowOverride
+    });
+    return { dispatched: true, mode: "single", guestIndex: safeGuestIndex, result };
+  } finally {
+    inFlightPreCheckinRulerKeys.delete(lockKey);
+  }
+}
+
 // Salvamento automático progressivo do Pré-Check-in direto no cadastro do hóspede (db.guests / db.guestAccounts / reserva)
 app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
   try {
@@ -73216,6 +74223,15 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
     r.updatedAt = now;
 
     saveDatabase("precheckin_autosave");
+
+    // Ao avançar do Passo 1 (Dados) para o Passo 2 (Documento), dispara a régua inicial para hóspede/acompanhante recém-cadastrado (sem valores para acompanhantes)
+    const shouldTriggerStep1Ruler = Boolean(Number(body.step) >= 2 || body.step1Completed === true);
+    if (shouldTriggerStep1Ruler && !isPreReservationBlocked(r)) {
+      const autosaveOrigin = resolvePublicBaseUrl(req);
+      triggerPreCheckinGuestRulerCatchUp(r, guestIndex, autosaveOrigin).catch(err => {
+        console.warn(`[Pre-Checkin Autosave Ruler] Erro ao disparar régua para ${r.code} (Hóspede ${guestIndex}):`, err?.message || err);
+      });
+    }
 
     res.json({
       ok: true,
@@ -74308,13 +75324,23 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     r.b2bCredentialCompletedAt = r.b2bCredentialCompletedAt || now;
     cancelPendingCredentialReminders(db, r);
   }
-  const hasPendingGuestsReSign = Array.isArray(r.guests) && r.guests.some(g => g.needsReSignature);
+  targetGuest.fnrhSignedForStayKey = `${String(r.flatNumber || r.flatId || "").trim()}|${String(r.checkinDate || "").trim()}|${String(r.checkoutDate || "").trim()}`;
+  const hasPendingGuestsReSign = Array.isArray(r.guests) && r.guests.some(g => g && g.needsReSignature);
   if (!hasPendingGuestsReSign) {
     r.needsReSignature = false;
     delete r.reSignatureReason;
-    r.fnhrCompleted = true;
+    if (
+      r.pendingStayExtension?.requiresDeferredReSignature &&
+      r.pendingStayExtension.alreadyAppliedToReservation !== false
+    ) {
+      const stayKeyPrePdf = targetGuest.fnrhSignedForStayKey;
+      const allPrevSignedNow = Array.isArray(r.guests) && r.guests.every(g => !g || !g.hadCompletedCheckinBefore || g.fnrhSignedForStayKey === stayKeyPrePdf);
+      if (allPrevSignedNow) {
+        r.pendingStayExtension.requiresDeferredReSignature = false;
+      }
+    }
   }
-  r.fnhrCompleted = r.guests.every(g => g.hasCompletedCheckin);
+  r.fnhrCompleted = r.guests.every(g => g && g.hasCompletedCheckin && !g.needsReSignature);
   r.hasMinor = Boolean(effectiveIsMinor || r.hasMinor || r.guests.some(g => g.isMinor));
   r.isCamposResident = Boolean(isCamposFromDocOrInput || r.isCamposResident || r.guests.some(g => g.isCamposResident));
   r.riskAttentionAlert = Boolean(r.isCamposResident || r.guests.some(g => g.riskAttentionAlert) || riskAssessment.isTriggered);
@@ -74459,6 +75485,7 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       targetGuest.status = "CHECKED_IN";
       targetGuest.hasCompletedCheckin = true;
       targetGuest.needsReSignature = false;
+      targetGuest.fnrhSignedForStayKey = `${String(r.flatNumber || r.flatId || "").trim()}|${String(r.checkinDate || "").trim()}|${String(r.checkoutDate || "").trim()}`;
 
       // Preserva status como "confirmada" caso não esteja in_house/checkin (nunca promove pre_reserva sem pagamento)
       if (!r.status || r.status === "CHECKED_IN") {
@@ -74481,11 +75508,21 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       }
 
       // Se todos os hóspedes foram liberados da re-assinatura, desmarca na reserva
-      const hasPendingGuestsReSign = Array.isArray(r.guests) && r.guests.some(g => g.needsReSignature);
+      const hasPendingGuestsReSign = Array.isArray(r.guests) && r.guests.some(g => g && g.needsReSignature);
       if (!hasPendingGuestsReSign) {
         r.needsReSignature = false;
         delete r.reSignatureReason;
-        r.fnhrCompleted = true;
+        r.fnhrCompleted = Array.isArray(r.guests) && r.guests.length > 0 ? r.guests.every(g => g && g.hasCompletedCheckin && !g.needsReSignature) : true;
+        if (
+          r.pendingStayExtension?.requiresDeferredReSignature &&
+          r.pendingStayExtension.alreadyAppliedToReservation !== false
+        ) {
+          const stayKeyNow = `${String(r.flatNumber || r.flatId || "").trim()}|${String(r.checkinDate || "").trim()}|${String(r.checkoutDate || "").trim()}`;
+          const allPreviouslyCheckedSignedForNewStay = Array.isArray(r.guests) && r.guests.every(g => !g || !g.hadCompletedCheckinBefore || g.fnrhSignedForStayKey === stayKeyNow);
+          if (allPreviouslyCheckedSignedForNewStay) {
+            r.pendingStayExtension.requiresDeferredReSignature = false;
+          }
+        }
       }
 
       if (wasReSignature) {
@@ -74582,6 +75619,20 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       );
     } catch (waPreErr) {
       console.warn("[POST /api/pms/pre-checkin] Erro ao disparar WhatsApp de confirmação pós-check-in:", waPreErr?.message || waPreErr);
+    }
+  }
+
+  // Fallback: garante que hóspede/acompanhante cadastrado diretamente no link de check-in receba a régua inicial + agendamento futuro (sem duplicar se o Passo 1->2 já enviou)
+  if (!isPreReservationBlocked(r)) {
+    triggerPreCheckinGuestRulerCatchUp(r, Number(guestIndex) || 1, originHeader).catch(err => {
+      console.warn(`[POST /api/pms/pre-checkin] Erro no fallback da régua para ${r.code} (Hóspede ${guestIndex}):`, err?.message || err);
+    });
+    if (typeof scheduleUpcomingReservationTriggers === "function") {
+      try {
+        scheduleUpcomingReservationTriggers(db, saveDatabase);
+      } catch (schedErr) {
+        console.warn("[POST /api/pms/pre-checkin] Erro ao agendar gatilhos futuros:", schedErr?.message || schedErr);
+      }
     }
   }
 
@@ -97666,10 +98717,10 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
   ) * 100) / 100;
   const effectiveMethod = paymentMethod || lastPay?.method || r.paymentMethod || "pix";
 
-  let oldCheckinDate = extMeta?.oldCheckinDate || r.previousCheckinDate || "";
+  let oldCheckinDate = extMeta?.oldCheckinDate || (!extMeta ? r.previousCheckinDate : "") || "";
   const newCheckinDate = r.checkinDate || extMeta?.newCheckinDate || "";
-  let oldCheckoutDate = extMeta?.oldCheckoutDate || r.previousCheckoutDate || "";
-  if (!oldCheckoutDate && Array.isArray(r.auditLogs)) {
+  let oldCheckoutDate = extMeta?.oldCheckoutDate || (!extMeta ? r.previousCheckoutDate : "") || "";
+  if (!oldCheckoutDate && !extMeta && Array.isArray(r.auditLogs)) {
     for (const logItem of r.auditLogs) {
       if (!logItem || !Array.isArray(logItem.changes)) continue;
       const chkDiff = logItem.changes.find(c => c && c.field === "checkoutDate" && c.oldValue && c.oldValue !== r.checkoutDate);
@@ -97680,6 +98731,13 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
     }
   }
   const newCheckoutDate = r.checkoutDate || extMeta?.newCheckoutDate || "";
+  const hasRealExtDateOrFlatChange = Boolean(
+    (oldCheckinDate && newCheckinDate && oldCheckinDate !== newCheckinDate) ||
+    (oldCheckoutDate && newCheckoutDate && oldCheckoutDate !== newCheckoutDate) ||
+    (Array.isArray(extMeta?.addedDates) && extMeta.addedDates.length > 0) ||
+    (extMeta?.oldFlatId !== undefined && Number(extMeta.oldFlatId) !== Number(r.flatId)) ||
+    (extMeta?.oldFlatNumber !== undefined && String(extMeta.oldFlatNumber) !== String(r.flatNumber))
+  );
 
   const extChanges = [];
   if (Array.isArray(extMeta?.changes) && extMeta.changes.length > 0) {
@@ -97728,12 +98786,18 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
 
   const rCode = String(r.code || "").toUpperCase();
   const rId = String(r.id || "");
+  const extRequestedAtMs = extMeta?.requestedAt ? new Date(extMeta.requestedAt).getTime() : 0;
   const companionsAlreadyNotified = (db.whatsappHistory || []).some(h => {
     if (!isWaHistoryStatusDispatched(h.status)) return false;
     const hCode = String(h.reservationCode || "").toUpperCase();
     const hId = h.reservationId ? String(h.reservationId) : "";
     const isSameRes = (rCode && hCode === rCode) || (rId && (hId === rId || hCode === rId));
-    return isSameRes && h.triggerEvent === "reservation_updated" && String(h.recipientType || "").startsWith("guest_");
+    if (!isSameRes || h.triggerEvent !== "reservation_updated" || !String(h.recipientType || "").startsWith("guest_")) return false;
+    if (extRequestedAtMs > 0) {
+      const sentMs = new Date(h.sentAt || h.createdAt || 0).getTime();
+      return sentMs >= extRequestedAtMs;
+    }
+    return true;
   });
 
   const nowIso = new Date().toISOString();
@@ -97774,38 +98838,15 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
     }
   }
 
-  // Se a FNRH já estava assinada e sua re-assinatura foi diferida até o pagamento da diária extra, invalida agora para re-assinatura legal!
-  if (extMeta?.requiresDeferredReSignature && !r.needsReSignature) {
-    invalidateReservationCheckinSignatures(r, "Prorrogação de estadia confirmada mediante pagamento");
-    r.needsReSignature = true;
-    r.reSignatureReason = "Alteração do período da estadia (diária extra confirmada)";
-    if (!r.previousCheckinSignedAt) {
-      r.previousCheckinSignedAt = nowIso;
-    }
-    r.fnhrCompleted = false;
-    r.preCheckinCompleted = false;
-    r.hasPreCheckin = false;
-    r.signatureUrl = null;
-    r.checkedInAt = null;
-    delete r.fnrhPdfUrl;
-    delete r.fnrhDocumentUuid;
-    delete r.fnrhSha256Hash;
-    if (Array.isArray(r.guests)) {
-      r.guests.forEach(g => {
-        if (!g) return;
-        g.needsReSignature = true;
-        if (!g.previousCheckinSignedAt) g.previousCheckinSignedAt = r.previousCheckinSignedAt;
-        g.hasCompletedCheckin = false;
-        if (g.status === "CHECKED_IN") g.status = "PENDING";
-        g.signatureUrl = null;
-        g.checkinCompletedAt = null;
-        delete g.fnrhPdfUrl;
-        delete g.fnrhDocumentUuid;
-        delete g.fnrhSha256Hash;
-      });
-    }
+  // Se a FNRH já estava assinada e sua re-assinatura foi diferida até o pagamento da diária extra, invalida agora SOMENTE se houve mudança real de flat/datas!
+  if (extMeta?.requiresDeferredReSignature && hasRealExtDateOrFlatChange && !r.needsReSignature) {
+    invalidateReservationCheckinSignatures(r, "Alteração do período da estadia (diária extra confirmada)", {
+      skipMatchingCurrentStayKey: true
+    });
     extMeta.requiresDeferredReSignature = false;
     extMeta.fnrhInvalidatedAt = nowIso;
+  } else if (extMeta?.requiresDeferredReSignature && !hasRealExtDateOrFlatChange) {
+    extMeta.requiresDeferredReSignature = false;
   }
 
   try {
@@ -97814,7 +98855,9 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
         action: "extension_payment_confirmed",
         actor: { id: null, name: source, role: "system", type: "system" },
         source,
-        description: `Confirmação de pagamento complementar (R$ ${effectivePaidNow.toFixed(2).replace(".", ",")}) e extensão da estadia disparada ao hóspede.`,
+        description: hasRealExtDateOrFlatChange
+          ? `Confirmação de pagamento complementar (R$ ${effectivePaidNow.toFixed(2).replace(".", ",")}) e extensão da estadia disparada ao hóspede.`
+          : `Confirmação de pagamento complementar (R$ ${effectivePaidNow.toFixed(2).replace(".", ",")}) disparada ao hóspede.`,
         changes: extChanges
       });
     }
@@ -97823,14 +98866,15 @@ async function ensureExtensionPaymentConfirmationDispatched(r, {
   saveDatabase();
 
   try {
-    console.log(`[WhatsApp Dispatch] Disparando confirmação de pagamento e extensão de estadia para ${r.guestName} (${r.code}) — Valor: R$ ${effectivePaidNow.toFixed(2)}...`);
+    console.log(`[WhatsApp Dispatch] Disparando confirmação de pagamento complementar${hasRealExtDateOrFlatChange ? " e extensão de estadia" : ""} para ${r.guestName} (${r.code}) — Valor: R$ ${effectivePaidNow.toFixed(2)}...`);
     await triggerImmediateWhatsApp(db, saveDatabase, "reservation_updated", {
       ...r,
       _isExtensionPaymentConfirmed: true,
+      _isStayExtensionPayment: hasRealExtDateOrFlatChange,
       _extensionPaidAmount: effectivePaidNow,
       _extensionPaymentMethod: effectiveMethod,
       _changesContext: extChanges,
-      _excludeCompanionsTarget: companionsAlreadyNotified
+      _excludeCompanionsTarget: !hasRealExtDateOrFlatChange || companionsAlreadyNotified
     }, baseUrl);
     scheduleUpcomingReservationTriggers(db, saveDatabase);
     ensureReservationScheduledEmails(db, saveDatabase, r);
@@ -124749,6 +125793,16 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
         refreshDriftedGoogleContactDisplayNames(db).catch(() => {});
       }, 30 * 60 * 1000);
     }, 120000);
+
+    // Conciliação periódica de devoluções PIX Inter em status EM_PROCESSAMENTO (90s)
+    setTimeout(() => {
+      setInterval(() => {
+        if (pgPool && !pgHydratedSuccessfully) return;
+        reconcileAllProcessingRefunds(db, buildRefundServiceDeps(null)).catch((err) => {
+          console.warn("[Refund Background Reconciler] Aviso:", err?.message || err);
+        });
+      }, 90000);
+    }, 40000);
   }
 });
 httpServer.on("error", (err) => {
@@ -124829,5 +125883,7 @@ export {
   propagateCompanyFinancialEmailsToReservations,
   dispatchMissingCompanyBillingEmailsForEmittedDocs,
   dispatchPendingTodayGoalPrimeRequesterConfirmations,
-  syncReservationBillingAndTariffToCrm
+  syncReservationBillingAndTariffToCrm,
+  setRefundEngineTestHooks,
+  reconcileAllProcessingRefunds
 };

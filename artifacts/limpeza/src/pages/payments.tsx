@@ -15,13 +15,14 @@ import {
   CreditCard, DollarSign, TrendingDown, Percent, Building2, Calendar,
   ShieldCheck, Sparkles, Sliders, Trash2, CheckCircle2, Clock, Check,
   Copy, FileText, RefreshCw, Send, Wallet, Download, Search, QrCode,
-  Eye, Zap, Bell, Edit3, AlertTriangle, ArrowRight
+  Eye, Zap, Bell, Edit3, AlertTriangle, ArrowRight, RotateCcw
 } from "lucide-react"
 import { format, parseISO } from "date-fns"
 import { ptBR } from "date-fns/locale"
 import { AccessDenied } from "@/components/access-denied"
 import { PaymentMethodsModal } from "@/components/payment-methods-modal"
 import { AdminFinancialHubLinkActions } from "@/components/admin-financial-hub-link-actions"
+import { RefundsManagementTab } from "@/components/refunds-management-tab"
 import { useToast } from "@/hooks/use-toast"
 import { useBackTabState } from "@/lib/back-navigation"
 import { validateEmailList, formatEmailList } from "@/lib/email-utils"
@@ -68,19 +69,21 @@ export default function Payments() {
     return () => window.removeEventListener("gfm-sidebar-pin-changed", handler)
   }, [])
 
-  // ── 3 Abas Principais Enxutas (com suporte a ?tab=boletos|methods|history) ──
-  const [activeTab, setActiveTab] = useState<"history" | "boletos" | "methods">(() => {
+  // ── 4 Abas Principais (com suporte a ?tab=boletos|refunds|methods|history) ──
+  const [activeTab, setActiveTab] = useState<"history" | "boletos" | "refunds" | "methods">(() => {
     try {
       const p = new URLSearchParams(window.location.search)
       const t = p.get("tab")
       if (t === "boletos") return "boletos"
+      if (t === "refunds" || t === "estornos") return "refunds"
       if (t === "methods" || t === "feeSettings" || t === "taxas") return "methods"
     } catch {}
     return "history"
   })
+  const [pendingRefundsCount, setPendingRefundsCount] = useState<number>(0)
 
   // Sincroniza query param ?tab= na URL sem recarregar
-  const handleTabChange = (tab: "history" | "boletos" | "methods") => {
+  const handleTabChange = (tab: "history" | "boletos" | "refunds" | "methods") => {
     setActiveTab(tab)
     try {
       const url = new URL(window.location.href)
@@ -89,6 +92,17 @@ export default function Payments() {
       window.history.replaceState(window.history.state, "", url.pathname + url.search)
     } catch {}
   }
+
+  useEffect(() => {
+    fetch("/api/pms/refunds?status=pending_action", { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.summary?.pendingActionCount !== undefined) {
+          setPendingRefundsCount(Number(d.summary.pendingActionCount) || 0)
+        }
+      })
+      .catch(() => {})
+  }, [])
 
   useBackTabState(activeTab, handleTabChange, { id: "payments-main-tabs" })
 
@@ -938,8 +952,8 @@ export default function Payments() {
           </Card>
         </div>
 
-        {/* ── NAVEGAÇÃO EM 3 ABAS DIRETAS (ÍCONES LIMPOS, SEM DUPLICIDADE) ── */}
-        <div className="bg-card border border-border p-1.5 rounded-2xl grid grid-cols-1 sm:grid-cols-3 gap-1.5 shadow-2xs">
+        {/* ── NAVEGAÇÃO EM 4 ABAS DIRETAS (ÍCONES LIMPOS, SEM DUPLICIDADE) ── */}
+        <div className="bg-card border border-border p-1.5 rounded-2xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 shadow-2xs">
           <button
             type="button"
             onClick={() => handleTabChange("history")}
@@ -978,6 +992,26 @@ export default function Payments() {
                     : "bg-indigo-600"
               }`}>
                 {totalBoletosBadgeCount}
+              </Badge>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleTabChange("refunds")}
+            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+              activeTab === "refunds"
+                ? "bg-rose-600 text-white shadow-xs"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
+            }`}
+          >
+            <RotateCcw className="w-4 h-4 shrink-0" />
+            <span>Estornos</span>
+            {pendingRefundsCount > 0 && (
+              <Badge className={`text-[10px] px-1.5 py-0 h-4 text-white ${
+                activeTab === "refunds" ? "bg-white/20" : "bg-rose-600"
+              }`}>
+                {pendingRefundsCount} pend.
               </Badge>
             )}
           </button>
@@ -2036,6 +2070,16 @@ export default function Payments() {
               </Card>
             </div>
           </div>
+        )}
+
+        {/* ══════════════════════════════════════════════════════════════════════ */}
+        {/* ABA 4: GESTÃO CENTRALIZADA DE ESTORNOS (INTER PIX + MERCADO PAGO)      */}
+        {/* ══════════════════════════════════════════════════════════════════════ */}
+        {activeTab === "refunds" && (
+          <RefundsManagementTab
+            onPendingCountChange={setPendingRefundsCount}
+            onRefundMutated={fetchPayments}
+          />
         )}
       </div>
 

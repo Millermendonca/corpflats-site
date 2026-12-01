@@ -24,7 +24,7 @@ import { Switch } from "@/components/ui/switch"
 import { 
   RefreshCw, Check, Users, Key, ShieldCheck, UserPlus, AlertCircle, Cloud, 
   HardDrive, Zap, Sparkles, Database, Lock, Trash2, Edit2, Edit3, CreditCard,
-  Smartphone, ChevronRight, Mail, Send, Phone, Building2, CheckCircle2, AlertTriangle, ExternalLink
+  Smartphone, ChevronRight, Mail, Send, Phone, Building2, CheckCircle2, AlertTriangle, ExternalLink, RotateCcw
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
@@ -173,6 +173,13 @@ export default function SystemSettings() {
   const [mpSandbox, setMpSandbox] = useState(false)
   const [savingMp, setSavingMp] = useState(false)
   const [mpSuccessMsg, setMpSuccessMsg] = useState<string | null>(null)
+
+  // Motor de Estornos Automáticos states
+  const [autoRefundEnabled, setAutoRefundEnabled] = useState(true)
+  const [autoRefundLimit, setAutoRefundLimit] = useState("2000")
+  const [autoCancelNfseOnFullRefund, setAutoCancelNfseOnFullRefund] = useState(true)
+  const [savingRefundCfg, setSavingRefundCfg] = useState(false)
+  const [refundCfgMsg, setRefundCfgMsg] = useState<string | null>(null)
 
   // Zoho SMTP states
   const [smtpHost, setSmtpHost] = useState("smtp.zoho.com")
@@ -336,7 +343,43 @@ export default function SystemSettings() {
       if (settings.serproConfig.env) setSerproEnv(settings.serproConfig.env as "homologacao" | "producao")
       if (settings.serproConfig.hasPassword) setSerproHasPassword(true)
     }
+    const rCfg = (settings as any)?.refundConfig
+    if (rCfg) {
+      if (rCfg.autoRefundEnabled !== undefined) setAutoRefundEnabled(Boolean(rCfg.autoRefundEnabled))
+      if (rCfg.autoRefundLimit !== undefined) setAutoRefundLimit(String(rCfg.autoRefundLimit))
+      if (rCfg.autoCancelNfseOnFullRefund !== undefined) setAutoCancelNfseOnFullRefund(Boolean(rCfg.autoCancelNfseOnFullRefund))
+    }
   }, [settings])
+
+  const handleSaveRefundConfig = async () => {
+    setSavingRefundCfg(true)
+    setRefundCfgMsg(null)
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          refundConfig: {
+            autoRefundEnabled,
+            autoRefundLimit: Math.max(0, Number(String(autoRefundLimit).replace(",", ".")) || 0),
+            autoCancelNfseOnFullRefund
+          }
+        })
+      })
+      if (res.ok) {
+        setRefundCfgMsg("Regras do motor de estornos salvas com sucesso!")
+        queryClient.invalidateQueries({ queryKey: getGetSettingsQueryKey() })
+      } else {
+        const d = await res.json().catch(() => ({}))
+        setRefundCfgMsg(d.error || "Erro ao salvar regras de estorno.")
+      }
+    } catch {
+      setRefundCfgMsg("Erro de conexão ao salvar.")
+    } finally {
+      setSavingRefundCfg(false)
+    }
+  }
 
   if (loadingUser) return null
   if (user?.role !== "dev") return <Shell><AccessDenied /></Shell>
@@ -1285,6 +1328,82 @@ export default function SystemSettings() {
             </div>
           </Card>
         </div>
+
+        {/* ── SEÇÃO 2.5: MOTOR DE ESTORNOS AUTOMÁTICOS (PIX INTER + MERCADO PAGO) ── */}
+        <Card className="rounded-3xl border border-border shadow-sm">
+          <CardHeader className="p-5 border-b border-border flex flex-wrap flex-row items-center justify-between gap-2">
+            <div>
+              <CardTitle className="text-base font-black text-foreground flex items-center gap-2">
+                <RotateCcw className="w-5 h-5 text-rose-600" />
+                <span>Estornos Automáticos (PIX Banco Inter & Mercado Pago)</span>
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Controla o teto de segurança para devoluções automáticas no Portal do Hóspede e o cancelamento automático de NFS-e.
+              </CardDescription>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => setLocation("/pagamentos?tab=refunds")}
+              className="h-8 rounded-xl text-xs font-bold gap-1.5"
+            >
+              <ExternalLink className="w-3.5 h-3.5" />
+              <span>Abrir Fila de Estornos</span>
+            </Button>
+          </CardHeader>
+          <CardContent className="p-5 space-y-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-muted/30 border border-border">
+                <div>
+                  <div className="font-bold text-foreground">Estorno automático no Portal</div>
+                  <div className="text-[11px] text-muted-foreground">Devolve via e2eId Inter ou MP na hora quando dentro do prazo de 24h</div>
+                </div>
+                <Switch checked={autoRefundEnabled} onCheckedChange={setAutoRefundEnabled} />
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-muted/30 border border-border space-y-1.5">
+                <Label className="text-[11px] font-bold">Teto máximo automático (R$)</Label>
+                <Input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={autoRefundLimit}
+                  onChange={e => setAutoRefundLimit(e.target.value)}
+                  className="h-8.5 rounded-xl text-xs font-mono"
+                />
+                <div className="text-[10px] text-muted-foreground">
+                  Acima desse valor, exige aprovação em 1 clique do gestor + alerta WhatsApp.
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-muted/30 border border-border">
+                <div>
+                  <div className="font-bold text-foreground">Cancelar NFS-e em estorno 100%</div>
+                  <div className="text-[11px] text-muted-foreground">Transmite e101101 automaticamente na SEFIN Nacional em estornos integrais exclusivos</div>
+                </div>
+                <Switch checked={autoCancelNfseOnFullRefund} onCheckedChange={setAutoCancelNfseOnFullRefund} />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              {refundCfgMsg ? (
+                <span className="text-xs font-bold text-emerald-600">{refundCfgMsg}</span>
+              ) : (
+                <span className="text-[11px] text-muted-foreground">
+                  Canais OTA (Booking/Airbnb), B2B e Boleto Faturado são sempre bloqueados de estorno automático.
+                </span>
+              )}
+              <Button
+                onClick={handleSaveRefundConfig}
+                disabled={savingRefundCfg}
+                className="h-9 px-4 rounded-xl text-xs font-bold gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>{savingRefundCfg ? "Salvando..." : "Salvar Regras de Estorno"}</span>
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
 
         {/* ── SEÇÃO 3: GESTÃO DE USUÁRIOS E EQUIPE ── */}
         <Card className="rounded-3xl border border-border shadow-sm">

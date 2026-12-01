@@ -3252,6 +3252,7 @@ export async function cancelSinglePackageFlat(db, targetRes, options = {}, deps 
       code: r.code,
       flatNumber: r.flatNumber,
       wasPaid,
+      paidAmountBeforeCancel: paidVal,
       refundResolution: r.refundResolution,
       refundStatus: r.refundStatus,
       refundAmount: r.refundAmount,

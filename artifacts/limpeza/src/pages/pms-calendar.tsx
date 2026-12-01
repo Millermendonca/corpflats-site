@@ -25,6 +25,7 @@ import {
 } from "lucide-react"
 import { compressImage } from "@/lib/image-compression"
 import { useToast } from "@/hooks/use-toast"
+import { PmsCancelRefundDialog } from "@/components/pms-cancel-refund-dialog"
 import { 
   format, addDays, subDays, startOfMonth, endOfMonth, eachDayOfInterval, 
   isSameDay, isToday, isYesterday, parseISO, differenceInDays, differenceInCalendarDays,
@@ -3467,6 +3468,11 @@ export default function PmsCalendar(props?: {
     }
     const activeExt = resObj.pendingStayExtension?.status === "pending_payment" ? resObj.pendingStayExtension : null
     if (activeExt) {
+      const activeExtHasRealDateExtension = Boolean(
+        (Array.isArray(activeExt.addedDates) && activeExt.addedDates.length > 0) ||
+        (activeExt.oldCheckoutDate && (activeExt.newCheckoutDate || resObj.checkoutDate) && (activeExt.newCheckoutDate || resObj.checkoutDate) > activeExt.oldCheckoutDate) ||
+        (activeExt.oldCheckinDate && (activeExt.newCheckinDate || resObj.checkinDate) && (activeExt.newCheckinDate || resObj.checkinDate) < activeExt.oldCheckinDate)
+      )
       return {
         baseCin: activeExt.oldCheckinDate || resObj.checkinDate || "",
         baseCout: activeExt.oldCheckoutDate || resObj.previousCheckoutDate || resObj.checkoutDate || "",
@@ -3478,7 +3484,7 @@ export default function PmsCalendar(props?: {
         baseCharges: Array.isArray(activeExt.oldCharges) ? activeExt.oldCharges : [],
         baseTotal: activeExt.oldTotalAmount !== undefined ? Number(activeExt.oldTotalAmount) || 0 : Number(resObj.paidAmount || 0),
         basePaid: activeExt.oldPaidAmount !== undefined ? Number(activeExt.oldPaidAmount) || 0 : Number(resObj.paidAmount || 0),
-        hasActivePendingExt: true
+        hasActivePendingExt: activeExtHasRealDateExtension
       }
     }
     const resPaid = Number(resObj.paidAmount || 0)
@@ -7109,6 +7115,7 @@ export default function PmsCalendar(props?: {
   const [pkgEditNfseDoc, setPkgEditNfseDoc] = useState("")
   const [pkgEditNfseName, setPkgEditNfseName] = useState("")
   const [pkgEditCancelOpen, setPkgEditCancelOpen] = useState(false)
+  const [cancelRefundModalOpen, setCancelRefundModalOpen] = useState(false)
   const [pkgEditRefundResolution, setPkgEditRefundResolution] = useState<"partial_refund" | "credit" | "no_refund">("partial_refund")
   const [pkgEditRefundAmount, setPkgEditRefundAmount] = useState("")
   const [pkgActionLoading, setPkgActionLoading] = useState(false)
@@ -12161,7 +12168,6 @@ export default function PmsCalendar(props?: {
         resolvedPaidAmount < totalAmount - 0.01 &&
         (
           saveBaselineMeta.hasActivePendingExt ||
-          formExtensionHoldMode === "pre_reserva" ||
           (baseExtCoutForSave && pFlat.checkoutDate > baseExtCoutForSave) ||
           (baseExtCinForSave && pFlat.checkinDate < baseExtCinForSave) ||
           pFlat.dailyRates.some(d => {
@@ -12342,7 +12348,7 @@ export default function PmsCalendar(props?: {
             expiresAt: extHoldInfoForSave.expiresAt,
             sendExpirationReminder: extHoldInfoForSave.sendExpirationReminder
           } : {})
-        } : (selectedRes?.pendingStayExtension?.status === "pending_payment" ? {
+        } : (saveBaselineMeta.hasActivePendingExt ? {
           extensionHoldMode: formExtensionHoldMode
         } : {})),
         ...(isReactivatingExt ? { reactivateExpiredExtension: true } : {}),
@@ -12562,9 +12568,21 @@ export default function PmsCalendar(props?: {
     }
   }
 
-  const handleDeleteRes = async () => {
+  const handleDeleteRes = () => {
     if (!selectedRes) return
-    if (!confirm("Tem certeza que deseja cancelar esta reserva?")) return
+    setCancelRefundModalOpen(true)
+  }
+
+  const executeDeleteResWithRefund = async ({
+    refundResolution,
+    refundAmount,
+    reason
+  }: {
+    refundResolution: "auto_refund" | "partial_refund" | "credit" | "no_refund"
+    refundAmount?: number
+    reason: string
+  }) => {
+    if (!selectedRes) return
     const cancelledId = selectedRes.id
     const cancelledCode = String(selectedRes.code || selectedRes.reservationCode || "").trim().toUpperCase()
     const cancelledB2b = String(selectedRes.b2bReservationNumber || "").trim()
@@ -12572,18 +12590,27 @@ export default function PmsCalendar(props?: {
       const resp = await fetch(`/api/pms/reservations/${cancelledId}`, {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: "PMS Calendário (Cancelamento Manual)" }),
+        body: JSON.stringify({
+          source: "PMS Calendário (Cancelamento Manual)",
+          refundResolution,
+          refundAmount,
+          reason
+        }),
         credentials: "include"
       })
+      const respJson = await resp.json().catch(() => ({}))
       if (!resp.ok) {
-        const errJson = await resp.json().catch(() => ({}))
         toast({
           title: "Erro ao cancelar reserva",
-          description: errJson.error || "Não foi possível cancelar a reserva no servidor.",
+          description: respJson.error || "Não foi possível cancelar a reserva no servidor.",
           variant: "destructive"
         })
         return
       }
+      toast({
+        title: "Reserva cancelada",
+        description: respJson.message || "Cancelamento registrado com sucesso."
+      })
       if (
         focusTargetCodeRef.current &&
         (focusTargetCodeRef.current.toUpperCase() === cancelledCode ||
@@ -20859,6 +20886,40 @@ export default function PmsCalendar(props?: {
               </div>
                 )}
 
+              {selectedRes && (["cancelada", "cancelled", "cancelado"].includes(String(selectedRes.status || "").toLowerCase()) || Boolean((selectedRes as any).refundStatus)) && (
+                <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>
+                        Estorno: {String((selectedRes as any).refundStatus || "conferir_pendente").replace(/_/g, " ")}
+                        {Number((selectedRes as any).refundAmount || 0) > 0
+                          ? ` • R$ ${Number((selectedRes as any).refundAmount).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`
+                          : ""}
+                      </span>
+                    </div>
+                    {(selectedRes as any).refundReceiptId && (
+                      <div className="text-[11px] font-mono text-muted-foreground">
+                        Protocolo: {(selectedRes as any).refundReceiptId}
+                      </div>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setResModalOpen(false)
+                      setLocation("/pagamentos?tab=refunds")
+                    }}
+                    className="h-7 text-[11px] font-bold rounded-lg gap-1 border-rose-400 text-rose-700 dark:text-rose-300"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Gerenciar Estornos</span>
+                  </Button>
+                </div>
+              )}
+
               <DialogFooter className="gap-2 justify-between pt-2">
                 {selectedRes ? (
                   <Button type="button" variant="destructive" size="sm" onClick={handleDeleteRes} className="font-semibold text-xs gap-1">
@@ -24078,6 +24139,13 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
               setTimeout(() => setHighlightedFlatNumber(null), 4200)
             }
           }}
+        />
+
+        <PmsCancelRefundDialog
+          open={cancelRefundModalOpen}
+          onOpenChange={setCancelRefundModalOpen}
+          reservation={selectedRes}
+          onConfirmCancel={executeDeleteResWithRefund}
         />
       </div>
     </MaybeShell>

@@ -282,13 +282,14 @@ export function evaluateReceptionCheckinStage(reservation) {
     : rawGuestsAll;
 
   let completedGuests = 0;
+  let effectiveNeedsReSignature = needsReSignature;
   if (rawGuests.length > 0) {
     completedGuests = rawGuests.filter(g =>
       g &&
-      !needsReSignature &&
       !g.needsReSignature &&
       Boolean(g.hasCompletedCheckin || g.status === "CHECKED_IN" || g.fnrhDocumentUuid || g.fnrhSignedAt)
     ).length;
+    effectiveNeedsReSignature = rawGuests.some(g => Boolean(g?.needsReSignature));
   } else {
     const titularCompleted =
       !needsReSignature &&
@@ -313,7 +314,7 @@ export function evaluateReceptionCheckinStage(reservation) {
     expectedGuests,
     completedGuests,
     pendingGuests,
-    needsReSignature,
+    needsReSignature: effectiveNeedsReSignature,
     stage
   };
 }
@@ -856,9 +857,10 @@ export function renderCheckinConfirmedEmail({ reservation, flat, settings, baseU
   }
 
   const isGuestCheckinCompleted = (g, idx) => {
-    if (needsReSignature || g?.needsReSignature) return false;
+    const hasPerGuestArray = Array.isArray(reservation?.guests) && reservation.guests.length > 0;
+    if (hasPerGuestArray ? Boolean(g?.needsReSignature) : Boolean(needsReSignature || g?.needsReSignature)) return false;
     if (Boolean(g?.hasCompletedCheckin || g?.status === "CHECKED_IN" || g?.fnrhDocumentUuid || g?.fnrhSignedAt)) return true;
-    if (!Array.isArray(reservation?.guests) || reservation.guests.length === 0) {
+    if (!hasPerGuestArray) {
       return idx === 0 && completedGuests >= 1;
     }
     return false;
@@ -3138,11 +3140,15 @@ export async function ensureReservationAttachmentsReady({ reservation, guest = n
 
   // 1. Titular
   const titularGuestRecord = Array.isArray(reservation.guests) ? reservation.guests.find(g => Number(g.index) === 1) || reservation.guests[0] : null;
-  const isTitularDone = Boolean(
-    !reservation.needsReSignature &&
-    !titularGuestRecord?.needsReSignature &&
-    (reservation.fnhrCompleted || titularGuestRecord?.hasCompletedCheckin || reservation.fnrhDocumentUuid || titularGuestRecord?.fnrhDocumentUuid)
-  );
+  const isTitularDone = titularGuestRecord
+    ? Boolean(
+        !titularGuestRecord.needsReSignature &&
+        (titularGuestRecord.hasCompletedCheckin || titularGuestRecord.status === "CHECKED_IN" || titularGuestRecord.fnrhDocumentUuid || titularGuestRecord.fnrhSignedAt)
+      )
+    : Boolean(
+        !reservation.needsReSignature &&
+        (reservation.fnhrCompleted || reservation.fnrhDocumentUuid || reservation.fnrhSignedAt)
+      );
 
   if (isTitularDone) {
     const hasDisk = titularGuestRecord?.fnrhFilePath && fs.existsSync(titularGuestRecord.fnrhFilePath);

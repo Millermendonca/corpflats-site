@@ -27,6 +27,42 @@ import { generateLodgingJsonLd } from "@/lib/calendar-helper"
 import { calculateCancellationPolicy } from "@/lib/cancellation-helper"
 import { FrozenSlot, useStableCallback } from "@/lib/render-freeze"
 
+function formatHonestGuestRefundText(resObj: any): string {
+  if (!resObj) return "Cancelamento efetuado sem estorno conforme as políticas contratadas."
+  if (typeof resObj.refundMessage === "string" && resObj.refundMessage.trim()) {
+    return resObj.refundMessage.trim()
+  }
+  const st = String(resObj.refundStatus || "").toLowerCase().trim()
+  const amt = Number(resObj.refundedAmount || resObj.refundAmount || 0)
+  const amtFmt = amt.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const receipt = resObj.refundReceiptId ? ` (Protocolo: ${resObj.refundReceiptId})` : ""
+  const gw = resObj.refundGateway === "mercadopago"
+    ? "Cartão de Crédito (Mercado Pago)"
+    : (resObj.refundGateway === "inter_pix" || resObj.refundGateway === "inter_pix_cashout" ? "PIX (Banco Inter)" : "financeiro")
+
+  if (st === "estornado" || st === "estorno_concluido") {
+    return `Estorno de R$ ${amtFmt} concluído via ${gw}${receipt}.`
+  }
+  if (st === "processando") {
+    return `Estorno de R$ ${amtFmt} enviado ao ${gw} e em processamento bancário${receipt}. Avisaremos assim que compensar.`
+  }
+  if (st === "aguardando_aprovacao") {
+    return `Solicitação de estorno de R$ ${amtFmt} registrada e em conferência prioritária pela administração financeira.`
+  }
+  if (st === "pendente_manual" || st === "falhou" || st === "estorno_100%_solicitado" || st === "estorno_parcial_solicitado") {
+    return amt > 0
+      ? `Solicitação de estorno de R$ ${amtFmt} registrada e encaminhada ao setor financeiro para conclusão.`
+      : "Cancelamento registrado sem valores pendentes de estorno."
+  }
+  if (st === "credito_gerado") {
+    return `Crédito de R$ ${amtFmt} gerado para uso em futuras hospedagens.`
+  }
+  if (st === "cancelado_sem_cobranca" || st === "nao_aplicavel") {
+    return "Cancelamento gratuito efetuado sem cobrança."
+  }
+  return "Cancelamento efetuado sem estorno conforme as políticas contratadas."
+}
+
 const HoldCountdownBadge = memo(function HoldCountdownBadge({
   expiresAt,
   onExpire,
@@ -1360,10 +1396,11 @@ export default function GuestPortal() {
     (Array.isArray(guestsList) && guestsList.some((g: any) => Boolean(g.needsReSignature)))
   )
 
+  const hasPerGuestReSigInfo = Array.isArray(guestsList) && guestsList.some((g: any) => g && typeof g.needsReSignature === "boolean")
   const currentGuestNeedsReSignature = !isPreReservaUnpaid && !isStayAlreadyClosed && hasEverDoneCheckin && Boolean(
     currentGuest?.needsReSignature !== undefined
       ? currentGuest.needsReSignature
-      : (reservationNeedsReSignature && !currentGuest?.hasCompletedCheckin)
+      : (!hasPerGuestReSigInfo && Number(activeGuestIndex) === 1 && reservationNeedsReSignature && !currentGuest?.hasCompletedCheckin)
   )
 
   // Status de re-assinatura por grupo de ocupantes
@@ -1567,7 +1604,7 @@ export default function GuestPortal() {
     const targetG = guestsList.find((g: any) => Number(g.index) === Number(idx)) || (idx === 1 ? currentGuest : null)
     const targetNeedsResign = targetG?.needsReSignature !== undefined
       ? Boolean(targetG.needsReSignature)
-      : (Boolean(reservationNeedsReSignature) && !targetG?.hasCompletedCheckin)
+      : (!hasPerGuestReSigInfo && Number(idx) === 1 && Boolean(reservationNeedsReSignature) && !targetG?.hasCompletedCheckin)
     const gParam = idx > 1 ? `guest=${idx}` : ""
     const roParam = readonly ? "readonly=true" : ""
     const resignParam = targetNeedsResign ? "resign=1" : ""
@@ -3230,7 +3267,7 @@ export default function GuestPortal() {
         )}
 
         {/* ── Banner de Confirmação: Re-assinatura Concluída com Sucesso ─────────── */}
-        {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("resign_success") === "1" && !reservationNeedsReSignature && (
+        {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("resign_success") === "1" && !currentGuestNeedsReSignature && (
           <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white shadow-lg flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
@@ -3312,11 +3349,7 @@ export default function GuestPortal() {
                     Reembolso & Estorno
                   </span>
                   <p className="font-semibold text-slate-800">
-                    {Number(reservation.refundAmount) > 0 
-                      ? `Estorno integral de R$ ${Number(reservation.refundAmount).toFixed(2)} processado`
-                      : (reservation.refundStatus === "estorno_100%_solicitado"
-                          ? "Solicitação de estorno em processamento financeiro"
-                          : "Cancelamento efetuado sem estorno conforme as políticas contratadas")}
+                    {formatHonestGuestRefundText(reservation)}
                   </p>
                 </div>
               )}
@@ -3790,11 +3823,7 @@ export default function GuestPortal() {
               <p className="font-bold">
                 {hideFinancialForGuest
                   ? "Esta hospedagem foi cancelada. Para mais informações, contate o solicitante responsável pela reserva."
-                  : (Number(reservation.refundAmount) > 0
-                      ? `Estorno integral de R$ ${Number(reservation.refundAmount).toFixed(2)} processado com sucesso.`
-                      : (reservation.refundStatus === "estorno_100%_solicitado"
-                          ? "Solicitação de estorno em processamento financeiro."
-                          : "Cancelamento efetuado sem estorno conforme as políticas da tarifa contratada."))}
+                  : formatHonestGuestRefundText(reservation)}
               </p>
               {reservation.cancellationReason && (
                 <p className="text-rose-700 text-[11px]">
@@ -5621,12 +5650,8 @@ export default function GuestPortal() {
                   <div className="space-y-2">
                     <p className="text-rose-600 font-bold">Esta reserva foi cancelada.</p>
                     {!hideFinancialForGuest && (
-                      <p className="text-slate-500 text-[11px]">
-                        {Number(reservation.refundAmount) > 0 
-                          ? `Estorno de R$ ${Number(reservation.refundAmount).toFixed(2)} processado com sucesso.`
-                          : (reservation.refundStatus === "estorno_100%_solicitado"
-                              ? "Solicitação de estorno em processamento financeiro."
-                              : "Cancelamento efetuado sem estorno conforme as políticas contratadas.")}
+                      <p className="text-slate-600 text-[11px] font-medium">
+                        {formatHonestGuestRefundText(reservation)}
                       </p>
                     )}
                   </div>
@@ -6427,6 +6452,10 @@ export default function GuestPortal() {
                               cancellationReason: cancelReason || "Cancelamento pelo hóspede via autoatendimento",
                               refundStatus: json.refundStatus || "sem_reembolso",
                               refundAmount: json.refundAmount || 0,
+                              refundedAmount: json.refundedAmount || 0,
+                              refundGateway: json.refundGateway || null,
+                              refundReceiptId: json.refundReceiptId || null,
+                              refundMessage: json.refundMessage || null,
                               doorPassword: null,
                               accessCode: null
                             }

@@ -1245,10 +1245,11 @@ export default function GuestPreCheckin() {
       !res.fnrhPdfUrl &&
       !effectiveGuests.some((g: any) => g?.previousCheckinSignedAt || g?.fnrhSignedAt || (g?.checkinCompletedAt && g?.signatureUrl) || g?.fnrhDocumentUuid)
     )
+    const hasPerGuestReSigInfoPre = Array.isArray(effectiveGuests) && effectiveGuests.some((g: any) => g && typeof g.needsReSignature === "boolean")
     const isGuestPendingReSign = !isStayClosedPre && !isBareB2bCredPre && (
       currentG?.needsReSignature !== undefined
         ? Boolean(currentG.needsReSignature)
-        : (Boolean(res.needsReSignature) && !currentG?.hasCompletedCheckin)
+        : (!hasPerGuestReSigInfoPre && Number(targetIndex) === 1 && Boolean(res.needsReSignature) && !currentG?.hasCompletedCheckin)
     )
 
     const isReSignatureNeeded = isGuestPendingReSign
@@ -1942,7 +1943,17 @@ export default function GuestPreCheckin() {
     prevDiscreteKeyRef.current = discreteKey
 
     if (prevDraftStepRef.current?.step !== step || discreteChanged) {
+      const advancedFromStep1 = prevDraftStepRef.current?.step === 1 && step === 2
       prevDraftStepRef.current = { key: draftKey, step }
+      if (advancedFromStep1 && pendingServerPayloadRef.current) {
+        pendingServerPayloadRef.current = {
+          ...pendingServerPayloadRef.current,
+          payload: {
+            ...pendingServerPayloadRef.current.payload,
+            step1Completed: true
+          }
+        }
+      }
       flushPendingTextDraft()
       return
     }
@@ -2524,9 +2535,10 @@ export default function GuestPreCheckin() {
       const cleanColor = isCarTransport ? vehicleColor.trim() : ""
 
       const currentGuestItem = guestList.find((g: any) => g.index === selectedGuestIndex) || guestList[selectedGuestIndex - 1]
+      const hasPerGuestReSigSubmit = Array.isArray(guestList) && guestList.some((g: any) => g && typeof g.needsReSignature === "boolean")
       const isReSignatureNeeded = currentGuestItem?.needsReSignature !== undefined
         ? Boolean(currentGuestItem.needsReSignature)
-        : (Boolean(reservation?.needsReSignature) && !currentGuestItem?.hasCompletedCheckin)
+        : (!hasPerGuestReSigSubmit && Number(selectedGuestIndex) === 1 && Boolean(reservation?.needsReSignature) && !currentGuestItem?.hasCompletedCheckin)
 
       const res = await fetch("/api/pms/pre-checkin", {
         method: "POST",

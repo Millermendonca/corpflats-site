@@ -249,10 +249,16 @@ function defaultInvalidateReservationCheckinSignatures(r, reason = "Alteração 
     r.status = "confirmada";
   }
 
-  if (Array.isArray(r.guests)) {
-    r.guests.forEach((g) => {
+  if (Array.isArray(r.guests) && r.guests.length > 0) {
+    const anyIndivGuestCheckedIn = r.guests.some((gx) => hasGuestCompletedOrHadCheckinLocal(gx, r));
+    r.guests.forEach((g, idx) => {
       if (!g) return;
-      const gHadCheckin = Boolean(!stayClosed && (hasGuestCompletedOrHadCheckinLocal(g, r) || hadCheckinBefore) && !isPreReservationBlockedLocal(r));
+      const isTitularSlot = idx === 0 || Number(g.index || g.order) === 1;
+      const gHadCheckin = Boolean(
+        !stayClosed &&
+        !isPreReservationBlockedLocal(r) &&
+        (hasGuestCompletedOrHadCheckinLocal(g, r) || (isTitularSlot && !anyIndivGuestCheckedIn && hadCheckinBefore))
+      );
       const prevGSigAt = g.fnrhSignedAt || g.checkinCompletedAt || g.previousCheckinSignedAt || prevResSigAt;
       g.hasCompletedCheckin = false;
       if (g.status === "CHECKED_IN") g.status = "PENDING";
@@ -276,7 +282,13 @@ function defaultInvalidateReservationCheckinSignatures(r, reason = "Alteração 
       delete g.fnrhFilePath;
       delete g.r2Url;
       delete g.fnrhR2Url;
+      delete g.fnrhSignedForStayKey;
     });
+    const anyNeedReSigAfterMove = r.guests.some((g) => g && g.needsReSignature);
+    if (!anyNeedReSigAfterMove) {
+      r.needsReSignature = false;
+      delete r.reSignatureReason;
+    }
   }
 
   return { invalidated: hadCheckinBefore, reason };

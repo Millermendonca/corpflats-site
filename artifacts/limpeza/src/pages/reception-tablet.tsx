@@ -432,7 +432,7 @@ export default function ReceptionTablet() {
     const pendingGuests = rawGuests.filter((g: any) => !g.hasCompletedCheckin || g.needsReSignature)
     const checklist = resItem.earlyCheckinChecklist
 
-    if (resItem.needsReSignature || completedGuests.length === 0) {
+    if (completedGuests.length === 0) {
       openSendLinkModal(resItem, 1)
       toast({
         title: "Check-in Digital Pendente",
@@ -729,8 +729,8 @@ export default function ReceptionTablet() {
           </div>
         </div>
 
-        {/* Alerta de Re-assinatura se houver */}
-        {item.needsReSignature && (
+        {/* Alerta de Re-assinatura se houver (individual por hóspede) */}
+        {(guestsList.some((g: any) => Boolean(g.needsReSignature)) || (guestsList.length === 0 && item.needsReSignature)) && (
           <div className="p-2.5 bg-rose-950/70 border border-rose-800 rounded-xl text-rose-200 text-xs flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
             <div>
@@ -749,7 +749,7 @@ export default function ReceptionTablet() {
           <div className="space-y-1">
             {guestsList.map((g: any, gIdx: number) => {
               const slotIdx = g.index || gIdx + 1
-              const isCleared = Boolean(g.hasCompletedCheckin && !g.needsReSignature && !item.needsReSignature)
+              const isCleared = Boolean(g.hasCompletedCheckin && !g.needsReSignature)
               const hasEntered = Boolean(g.entryAuthorized)
               return (
                 <div
@@ -877,7 +877,7 @@ export default function ReceptionTablet() {
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>Hóspede já no Hotel</span>
               </Button>
-            ) : item.needsReSignature || completedGuests === 0 ? (
+            ) : completedGuests === 0 ? (
               <Button
                 size="sm"
                 onClick={() => openSendLinkModal(item, 1)}
