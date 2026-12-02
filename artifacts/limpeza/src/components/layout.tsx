@@ -22,7 +22,7 @@ import {
   CalendarDays, Users, Tablet, Globe, DollarSign, Bot, FileText, Coffee, Menu, X, Search, ChevronRight,
   CreditCard, Palette, Coins, ScrollText, Building2, Package, TrendingUp, Car, ThumbsUp, MessageSquare,
   Smartphone, ShoppingCart, Wallet, Mail, Workflow, Wrench, Activity,
-  Inbox, Pin, PinOff, ChevronDown, UserCheck, Send, ListOrdered, Eye
+  Inbox, Pin, PinOff, ChevronDown, UserCheck, Send, ListOrdered, Eye, Tv
 } from "lucide-react"
 import { Button } from "./ui/button"
 import { Skeleton } from "./ui/skeleton"
@@ -39,6 +39,7 @@ import {
   useDynamicQuickMenu,
   DesktopQuickMenuBar,
   MobileQuickMenuBar,
+  clearQuickMenuSessionTrackers,
 } from "./dynamic-quick-menu"
 
 interface NavItem {
@@ -178,6 +179,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
     mutation: {
       onSuccess: () => {
         unsubscribeWebPush().catch(() => {})
+        clearQuickMenuSessionTrackers()
         try {
           localStorage.removeItem("corpflats_anserve_token")
           localStorage.removeItem("corpflats_anserve_shift_date")
@@ -416,6 +418,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         { href: "/equipe", label: "Equipe & Níveis de Acesso", icon: Users, description: "Usuários do sistema, permissões, WhatsApp e senhas" },
         { href: "/rh", label: "Gestão de RH & Ponto CLT", icon: UserCheck, description: "Funcionários CLT, escalas 6x1, ponto eletrônico, travas, folha e ASO" },
         { href: "/propriedade", label: "Flats, Políticas & Regras", icon: Building2, description: "Quartos, horários, regras da casa e contratos" },
+        ...(isAdminOrDev ? [{ href: "/tv-admin", label: "CorpFlats TV (19 Flats)", icon: Tv, description: "Android TV Boxes, música ambiente de boas-vindas e canais" }] : []),
         { href: "/garagem", label: "Controle de Garagem & Vagas", icon: Car, description: "Vagas rotativas e placas de veículos" },
         { href: "/avaliacoes-ia", label: "Avaliações & Satisfação IA", icon: ThumbsUp, description: "Análise de sentimentos e reviews do Google" },
         { href: "/editor-site", label: "Editor Visual do Site", icon: Palette, description: "Fotos, comodidades, slogans e textos" },
@@ -450,14 +453,31 @@ export function Shell({ children }: { children: React.ReactNode }) {
   ]
 
   // R4: Filtragem dinâmica de itens pelo catálogo granular allowedModules (ocultando categorias vazias)
-  const navCategories: NavCategory[] = effectiveUser
-    ? rawNavCategories
-        .map(cat => ({
-          ...cat,
-          items: cat.items.filter(item => hasModuleAccess(effectiveUser as any, item.href))
-        }))
-        .filter(cat => cat.items.length > 0)
-    : []
+  const allowedModulesKey = Array.isArray((effectiveUser as any)?.allowedModules)
+    ? (effectiveUser as any).allowedModules.join(",")
+    : ""
+  const effectiveUserId = effectiveUser?.id ?? ""
+  const effectiveUserUsername = effectiveUser?.username ?? ""
+  const effectiveUserCustomPerms = Boolean((effectiveUser as any)?.customPermissions)
+
+  const navCategories: NavCategory[] = useMemo(() => {
+    if (!effectiveUser) return []
+    return rawNavCategories
+      .map(cat => ({
+        ...cat,
+        items: cat.items.filter(item => hasModuleAccess(effectiveUser as any, item.href))
+      }))
+      .filter(cat => cat.items.length > 0)
+  }, [
+    effectiveUserId,
+    effectiveUserUsername,
+    role,
+    effectiveUserCustomPerms,
+    allowedModulesKey,
+    quarantineCount,
+    unreadNotifications,
+    pendingShoppingCount,
+  ])
 
   useEffect(() => {
     if (!isLoading && error && !effectiveUser) {

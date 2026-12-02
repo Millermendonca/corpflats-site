@@ -250,7 +250,9 @@ export function AdminAiCopilot() {
     location.startsWith('/portaria') ||
     location.startsWith('/tablet') ||
     location.startsWith('/recepcao') ||
-    location.startsWith('/reception');
+    location.startsWith('/reception') ||
+    location === '/tv' ||
+    location.startsWith('/tv/');
 
   useEffect(() => {
     try {

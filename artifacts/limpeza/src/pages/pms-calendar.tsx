@@ -4348,6 +4348,7 @@ export default function PmsCalendar(props?: {
   const [formNfDeliveryEmails, setFormNfDeliveryEmails] = useState("")
   const [formNfHideFromGuest, setFormNfHideFromGuest] = useState(false)
   const [formInvoicingInstructions, setFormInvoicingInstructions] = useState("")
+  const [formNfseBodyInstructions, setFormNfseBodyInstructions] = useState("")
   const [formVoucherUrl, setFormVoucherUrl] = useState("")
   const [showVoucherParser, setShowVoucherParser] = useState(false)
   const [voucherTextToParse, setVoucherTextToParse] = useState("")
@@ -6894,6 +6895,7 @@ export default function PmsCalendar(props?: {
     setFormNfDeliveryEmails("")
     setFormNfHideFromGuest(initialChannel === "b2b")
     setFormInvoicingInstructions("")
+    setFormNfseBodyInstructions("")
     setFormVoucherUrl("")
     setShowVoucherParser(false)
     setVoucherTextToParse("")
@@ -7423,6 +7425,7 @@ export default function PmsCalendar(props?: {
         : (resItem.hideFinancialForGuest !== undefined ? Boolean(resItem.hideFinancialForGuest) : isB2bRes)
     )
     setFormInvoicingInstructions(resItem.invoicingInstructions || "")
+    setFormNfseBodyInstructions(resItem.nfseBodyInstructions || "")
     setFormVoucherUrl(resItem.voucherUrl || resItem.b2bVoucherUrl || "")
     setShowVoucherParser(false)
     setVoucherTextToParse("")
@@ -9509,6 +9512,7 @@ export default function PmsCalendar(props?: {
       if (p.b2bConciliationUrl) setFormB2bConciliationUrl(p.b2bConciliationUrl)
       if (p.b2bAuthorizedExpenses) setFormB2bAuthorizedExpenses(p.b2bAuthorizedExpenses)
       if (p.invoicingInstructions) setFormInvoicingInstructions(p.invoicingInstructions)
+      if (p.nfseBodyInstructions !== undefined) setFormNfseBodyInstructions(p.nfseBodyInstructions || "")
       if (p.voucherUrl || p.b2bVoucherUrl) setFormVoucherUrl(p.voucherUrl || p.b2bVoucherUrl)
       if (p.invoiceRecipientType) setFormInvoiceRecipientType(p.invoiceRecipientType)
       setFormNfDeliveryEmails(formatEmailList(p.nfDeliveryEmails))
@@ -12324,6 +12328,7 @@ export default function PmsCalendar(props?: {
         b2bConciliationUrl: isB2b ? formB2bConciliationUrl.trim() : undefined,
         b2bAuthorizedExpenses: isB2b ? formB2bAuthorizedExpenses.trim() : undefined,
         invoicingInstructions: isB2b ? formInvoicingInstructions.trim() : undefined,
+        nfseBodyInstructions: formNfseBodyInstructions.trim(),
         voucherUrl: isB2b ? formVoucherUrl.trim() : undefined,
         b2bVoucherUrl: isB2b ? formVoucherUrl.trim() : undefined,
         invoiceRecipientType: resolvedInvRecType,
@@ -17213,6 +17218,18 @@ export default function PmsCalendar(props?: {
                                 </Button>
                               )}
                             </div>
+                          </div>
+                          <div className="space-y-1 sm:col-span-2">
+                            <Label htmlFor="pms-b2b-nfse-body-instructions" className="text-[10px] font-bold">
+                              Observações obrigatórias no corpo da NFS-e (extraído do Voucher B2B)
+                            </Label>
+                            <Input
+                              id="pms-b2b-nfse-body-instructions"
+                              value={formNfseBodyInstructions}
+                              onChange={e => setFormNfseBodyInstructions(e.target.value)}
+                              placeholder="Ex: Pedido de Compra: 4500123456 | OS: 9981 | Contrato: 123/2026 (vai automaticamente na descrição da NFS-e)"
+                              className="h-8 text-xs"
+                            />
                           </div>
                         </div>
                       </div>

@@ -87,6 +87,7 @@ export const PERMISSION_CATEGORIES: PermissionCategory[] = [
       { href: "/equipe", label: "Equipe & Níveis de Acesso", description: "Usuários do sistema, permissões, WhatsApp e senhas" },
       { href: "/rh", label: "Gestão de RH & Colaboradores CLT", description: "Funcionários, escalas 6x1, ponto com selfie/GPS, travas CLT, folha e ASO" },
       { href: "/propriedade", label: "Flats, Políticas & Regras", description: "Quartos, horários, regras da casa e contratos" },
+      { href: "/tv-admin", label: "CorpFlats TV (19 Flats)", description: "Gestão das 19 Android TV Boxes, música ambiente e canais" },
       { href: "/garagem", label: "Controle de Garagem & Vagas", description: "Vagas rotativas e placas de veículos" },
       { href: "/avaliacoes-ia", label: "Avaliações & Satisfação IA", description: "Análise de sentimentos e reviews do Google" },
       { href: "/editor-site", label: "Editor Visual do Site", description: "Fotos, comodidades, slogans e textos" }
@@ -337,7 +338,8 @@ export const ROUTE_ALIASES: Record<string, string> = {
   "/historico-cafe": "/pedidos-cafe",
   "/insights-cafe": "/relatorios-cafe",
 
-  // Relatórios de Reservas
+  // Relatórios de Reservas & Mapa PMS
+  "/pms-calendar": "/reservas",
   "/relatorio-reservas": "/relatorios-reservas",
   "/pms-reports": "/relatorios-reservas",
 
@@ -382,6 +384,7 @@ export const ROUTE_ALIASES: Record<string, string> = {
   // Propriedade
   "/hotel": "/propriedade",
   "/regras": "/propriedade",
+  "/admin/tv": "/tv-admin",
 
   // Editor Site
   "/configurar-site": "/editor-site",
@@ -436,11 +439,17 @@ export function canonicalizeRoute(path: string): string {
 
 export interface UserMenuPreferences {
   visibleCount?: number;
+  visibleCountUpdatedAt?: number;
   pinnedModules?: string[];
+  pinnedModulesUpdatedAt?: number;
   usageCounts?: Record<string, number>;
   lastUsedAt?: Record<string, number>;
+  usageResetAt?: number;
   desktopMode?: "expanded" | "single_line" | "pill";
+  desktopModeUpdatedAt?: number;
   mobileMode?: "single_line" | "grid" | "pill";
+  mobileModeUpdatedAt?: number;
+  updatedAt?: number;
 }
 
 export interface UserWithPermissions {
@@ -504,8 +513,8 @@ export function hasModuleAccess(
       return true;
     }
 
-    // Garante que perfis Admin/Dev padrão enxerguem RH e Disparo Inteligente
-    const rhAndBroadcastModules = ["/rh", "/disparo-inteligente"];
+    // Garante que perfis Admin/Dev padrão enxerguem RH, Disparo Inteligente e CorpFlats TV
+    const rhAndBroadcastModules = ["/rh", "/disparo-inteligente", "/tv-admin"];
     if (
       (user.role === "dev" || user.role === "admin") &&
       rhAndBroadcastModules.includes(canonical)

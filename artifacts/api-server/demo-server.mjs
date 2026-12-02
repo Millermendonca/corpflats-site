@@ -50,7 +50,17 @@ const DEFAULT_FLATS = [
   { id: 21, number: "1304", colName: "1304 Solteiro(ferro unindo)", isOccupied: true }
 ];
 
-import { processChatConversation, formatarDescricaoComTemplate, DEFAULT_FISCAL_TEMPLATE, buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation } from "./chat-service.mjs";
+import {
+  processChatConversation,
+  formatarDescricaoComTemplate,
+  DEFAULT_FISCAL_TEMPLATE,
+  buildStandardDescription,
+  buildCorporateDescription,
+  buildConsolidatedNfseDescription,
+  extractNfseBodyInstructionsFromText,
+  sanitizeNfseBodyInstructions,
+  buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation
+} from "./chat-service.mjs";
 import {
   lookupCep,
   lookupCnpj,
@@ -410,6 +420,7 @@ import {
   setProvisionalReviewsEnabled
 } from "./wbp/provisional.mjs";
 import { createHrRouter, ensureHrCollections, initHrWhatsAppAutomation } from "./hr/index.mjs";
+import { registerTvRoutes, ensureTvSystemState } from "./tv-service.mjs";
 import {
   isRoomMoveGroupMember,
   getRoomMoveGroupReservations,
@@ -1603,7 +1614,8 @@ export const ROUTE_ALIASES = {
   "/historico-cafe": "/pedidos-cafe",
   "/insights-cafe": "/relatorios-cafe",
 
-  // Relatórios de Reservas
+  // Relatórios de Reservas & Mapa PMS
+  "/pms-calendar": "/reservas",
   "/relatorio-reservas": "/relatorios-reservas",
   "/pms-reports": "/relatorios-reservas",
 
@@ -1642,6 +1654,8 @@ export const ROUTE_ALIASES = {
   "/hub-manutencao": "/raio-x-flats",
   "/raio-x": "/raio-x-flats",
   "/prontuario-flats": "/raio-x-flats",
+  "/ocupacao-flats": "/status-flats",
+  "/mapa-status": "/status-flats",
 
   // Propriedade
   "/hotel": "/propriedade",
@@ -13686,10 +13700,10 @@ async function dispatchMissingCompanyBillingEmailsForEmittedDocs(targetDb = db, 
         const cat = String(lg.metadata?.category || "");
         if (cat !== "boleto_faturado") continue;
         const matchesBol =
-          (bol.reservationId && Number(lg.reservationId) === Number(bol.reservationId)) ||
+          (bol.reservationId && Number(lg.reservationId || lg.reservation_id) === Number(bol.reservationId)) ||
           (Array.isArray(lg.metadata?.boletoCodes) && bol.code && lg.metadata.boletoCodes.includes(bol.code));
         if (matchesBol) {
-          parseEmailList(lg.recipient).forEach(em => alreadyEmailedSet.add(em));
+          parseEmailList([lg.recipient, lg.cc, lg.metadata?.recipients]).forEach(em => alreadyEmailedSet.add(em));
         }
       }
     }
@@ -13784,7 +13798,7 @@ async function dispatchMissingCompanyBillingEmailsForEmittedDocs(targetDb = db, 
         (inv.id && Number(lg.metadata?.invoiceId) === Number(inv.id)) ||
         (numNota && (String(lg.metadata?.numeroNfse || "") === numNota || String(lg.metadata?.invoiceNumber || "") === numNota));
       if (matchesInvLog) {
-        parseEmailList(lg.recipient).forEach(em => alreadyInvSet.add(em));
+        parseEmailList([lg.recipient, lg.cc, lg.metadata?.recipients]).forEach(em => alreadyInvSet.add(em));
       }
     }
 
@@ -22876,60 +22890,170 @@ function verifyAuthToken(token) {
 }
 
 export function sanitizeUserMenuPreferences(raw, existing = null) {
-  const base = existing && typeof existing === "object" ? { ...existing } : {};
+  const prev = existing && typeof existing === "object" ? existing : {};
+  const base = {
+    ...prev,
+    usageCounts: prev.usageCounts && typeof prev.usageCounts === "object" ? { ...prev.usageCounts } : {},
+    lastUsedAt: prev.lastUsedAt && typeof prev.lastUsedAt === "object" ? { ...prev.lastUsedAt } : {},
+    ...(Array.isArray(prev.pinnedModules) ? { pinnedModules: [...prev.pinnedModules] } : {})
+  };
   if (!raw || typeof raw !== "object") return base;
 
+  const now = Date.now();
+  const toPositiveTs = (val) => {
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  };
+  const fallbackIncomingTs = toPositiveTs(raw.updatedAt) || now;
+
+  // 1. Quantidade de botões visíveis (alteração explícita via visibleCountUpdatedAt sempre aplica com timestamp monotônico,
+  // imune a clock skew entre dispositivos e blindada contra sobrescrita por payloads legados de abas antigas)
   if (raw.visibleCount !== undefined) {
     const n = Math.round(Number(raw.visibleCount));
-    if (Number.isFinite(n)) {
-      base.visibleCount = Math.max(1, Math.min(30, n));
+    const explicitTs = toPositiveTs(raw.visibleCountUpdatedAt);
+    const prevTs = toPositiveTs(prev.visibleCountUpdatedAt);
+    const isExplicitChange = explicitTs > 0;
+    const canApplyLegacy = !isExplicitChange && (prev.visibleCount === undefined || prevTs === 0);
+    if (Number.isFinite(n) && (isExplicitChange || canApplyLegacy)) {
+      base.visibleCount = Math.max(1, Math.min(50, n));
+      if (isExplicitChange) {
+        base.visibleCountUpdatedAt = Math.max(prevTs + 1, explicitTs, now);
+      }
     }
   }
 
+  // 2. Módulos fixados (📌) com timestamp próprio monotônico
   if (Array.isArray(raw.pinnedModules)) {
-    base.pinnedModules = Array.from(
-      new Set(
-        raw.pinnedModules
-          .map(m => (typeof m === "string" ? canonicalizeRoute(m.trim()) : ""))
-          .filter(Boolean)
-      )
-    ).slice(0, 40);
-  }
-
-  if (raw.usageCounts && typeof raw.usageCounts === "object") {
-    const cleanCounts = {};
-    for (const [k, v] of Object.entries(raw.usageCounts).slice(0, 60)) {
-      const key = canonicalizeRoute(k);
-      const val = Math.max(0, Math.floor(Number(v) || 0));
-      if (key && val > 0) cleanCounts[key] = Math.max(cleanCounts[key] || 0, val);
+    const explicitTs = toPositiveTs(raw.pinnedModulesUpdatedAt);
+    const prevTs = toPositiveTs(prev.pinnedModulesUpdatedAt);
+    const isExplicitChange = explicitTs > 0;
+    const canApplyLegacy = !isExplicitChange && (!Array.isArray(prev.pinnedModules) || prevTs === 0);
+    if (isExplicitChange || canApplyLegacy) {
+      base.pinnedModules = Array.from(
+        new Set(
+          raw.pinnedModules
+            .map(m => (typeof m === "string" ? canonicalizeRoute(m.trim()) : ""))
+            .filter(Boolean)
+        )
+      ).slice(0, 50);
+      if (isExplicitChange) {
+        base.pinnedModulesUpdatedAt = Math.max(prevTs + 1, explicitTs, now);
+      }
     }
-    base.usageCounts = cleanCounts;
   }
 
-  if (raw.lastUsedAt && typeof raw.lastUsedAt === "object") {
-    const cleanTs = {};
-    for (const [k, v] of Object.entries(raw.lastUsedAt).slice(0, 60)) {
-      const key = canonicalizeRoute(k);
-      const val = Math.max(0, Math.floor(Number(v) || 0));
-      if (key && val > 0) cleanTs[key] = Math.max(cleanTs[key] || 0, val);
+  // 3. Reset explícito da contagem de uso (se solicitado pelo usuário)
+  const prevResetAt = toPositiveTs(prev.usageResetAt);
+  const incomingResetAt = raw.resetUsage === true
+    ? Math.max(toPositiveTs(raw.usageResetAt) || now, prevResetAt + 1)
+    : toPositiveTs(raw.usageResetAt);
+
+  if (incomingResetAt > prevResetAt) {
+    base.usageCounts = {};
+    base.lastUsedAt = {};
+    base.usageResetAt = incomingResetAt;
+  } else if (prevResetAt > 0) {
+    base.usageResetAt = prevResetAt;
+  }
+
+  const effectiveResetAt = toPositiveTs(base.usageResetAt);
+
+  // 4. Incrementos atômicos de uso (soma segura multi-aba e multi-dispositivo sem jamais perder cliques)
+  const increments = [];
+  if (raw.usageIncrement && typeof raw.usageIncrement === "object") {
+    increments.push(raw.usageIncrement);
+  }
+  if (Array.isArray(raw.usageIncrements)) {
+    for (const item of raw.usageIncrements.slice(0, 40)) {
+      if (item && typeof item === "object") increments.push(item);
     }
-    base.lastUsedAt = cleanTs;
+  }
+  for (const inc of increments) {
+    const key = typeof inc.route === "string" ? canonicalizeRoute(inc.route.trim()) : "";
+    const delta = Math.max(1, Math.min(20, Math.floor(Number(inc.delta) || 1)));
+    const at = toPositiveTs(inc.at) || now;
+    if (!key) continue;
+    if (effectiveResetAt > 0 && at < effectiveResetAt) continue;
+    base.usageCounts[key] = Math.min(1000000, Math.floor(Number(base.usageCounts[key] || 0)) + delta);
+    base.lastUsedAt[key] = Math.max(Math.floor(Number(base.lastUsedAt[key] || 0)), at);
   }
 
+  // 5. Merge monotônico (Math.max) para mapas completos enviados por clientes (nunca zera nem regride histórico)
+  const incomingCountsArePreReset =
+    effectiveResetAt > 0 &&
+    raw.resetUsage !== true &&
+    fallbackIncomingTs > 0 &&
+    fallbackIncomingTs < effectiveResetAt;
+
+  if (!incomingCountsArePreReset && raw.usageCounts && typeof raw.usageCounts === "object") {
+    const mergedCounts = { ...base.usageCounts };
+    for (const [k, v] of Object.entries(raw.usageCounts).slice(0, 80)) {
+      const key = canonicalizeRoute(k);
+      const val = Math.max(0, Math.min(1000000, Math.floor(Number(v) || 0)));
+      if (key && val > 0) {
+        mergedCounts[key] = Math.max(Math.floor(Number(mergedCounts[key] || 0)), val);
+      }
+    }
+    // Limita a 80 chaves mantendo as mais usadas
+    const topEntries = Object.entries(mergedCounts)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 80);
+    base.usageCounts = Object.fromEntries(topEntries);
+  }
+
+  if (!incomingCountsArePreReset && raw.lastUsedAt && typeof raw.lastUsedAt === "object") {
+    const mergedTs = { ...base.lastUsedAt };
+    for (const [k, v] of Object.entries(raw.lastUsedAt).slice(0, 80)) {
+      const key = canonicalizeRoute(k);
+      const val = toPositiveTs(v);
+      if (key && val > 0 && (!effectiveResetAt || val >= effectiveResetAt)) {
+        mergedTs[key] = Math.max(Math.floor(Number(mergedTs[key] || 0)), val);
+      }
+    }
+    const topTsEntries = Object.entries(mergedTs)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 80);
+    base.lastUsedAt = Object.fromEntries(topTsEntries);
+  }
+
+  // 6. Modos de exibição Desktop e Mobile com timestamps próprios monotônicos
   if (["expanded", "single_line", "pill"].includes(raw.desktopMode)) {
-    base.desktopMode = raw.desktopMode;
+    const explicitTs = toPositiveTs(raw.desktopModeUpdatedAt);
+    const prevTs = toPositiveTs(prev.desktopModeUpdatedAt);
+    const isExplicitChange = explicitTs > 0;
+    const canApplyLegacy = !isExplicitChange && (!prev.desktopMode || prevTs === 0);
+    if (isExplicitChange || canApplyLegacy) {
+      base.desktopMode = raw.desktopMode;
+      if (isExplicitChange) {
+        base.desktopModeUpdatedAt = Math.max(prevTs + 1, explicitTs, now);
+      }
+    }
   }
 
   if (["single_line", "grid", "pill"].includes(raw.mobileMode)) {
-    base.mobileMode = raw.mobileMode;
+    const explicitTs = toPositiveTs(raw.mobileModeUpdatedAt);
+    const prevTs = toPositiveTs(prev.mobileModeUpdatedAt);
+    const isExplicitChange = explicitTs > 0;
+    const canApplyLegacy = !isExplicitChange && (!prev.mobileMode || prevTs === 0);
+    if (isExplicitChange || canApplyLegacy) {
+      base.mobileMode = raw.mobileMode;
+      if (isExplicitChange) {
+        base.mobileModeUpdatedAt = Math.max(prevTs + 1, explicitTs, now);
+      }
+    }
   }
 
-  const rawUpdatedAt = Number(raw.updatedAt);
-  if (Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0) {
-    base.updatedAt = Math.floor(rawUpdatedAt);
-  } else {
-    base.updatedAt = Date.now();
-  }
+  const prevUpdatedAt = toPositiveTs(prev.updatedAt);
+  base.updatedAt = Math.max(
+    prevUpdatedAt,
+    toPositiveTs(raw.updatedAt),
+    toPositiveTs(base.visibleCountUpdatedAt),
+    toPositiveTs(base.pinnedModulesUpdatedAt),
+    toPositiveTs(base.desktopModeUpdatedAt),
+    toPositiveTs(base.mobileModeUpdatedAt),
+    effectiveResetAt,
+    now
+  );
 
   return base;
 }
@@ -24310,6 +24434,9 @@ function triggerBackgroundSync() {
 
 // ── Auth Endpoints with Real Password Validation ────────────────────────────
 app.get("/api/auth/me", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   const user = getAuthUser(req);
   if (!user) {
     res.clearCookie("auth_session", { path: "/" });
@@ -24399,26 +24526,44 @@ app.post("/api/auth/logout", (req, res) => {
 });
 
 app.patch("/api/auth/preferences", (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   const userAuth = getAuthUser(req);
   if (!userAuth) return res.status(401).json({ error: "Não autenticado." });
   const user = (db.users || []).find(u => u.id === userAuth.id);
   if (!user) return res.status(404).json({ error: "Usuário não encontrado." });
 
   const { menuPreferences, defaultRoute, hideCopilot } = req.body || {};
+  let hasExplicitSettingChange = false;
+
   if (menuPreferences && typeof menuPreferences === "object") {
+    if (
+      menuPreferences.visibleCount !== undefined ||
+      Array.isArray(menuPreferences.pinnedModules) ||
+      menuPreferences.desktopMode !== undefined ||
+      menuPreferences.mobileMode !== undefined ||
+      menuPreferences.resetUsage === true
+    ) {
+      hasExplicitSettingChange = true;
+    }
     user.menuPreferences = sanitizeUserMenuPreferences(menuPreferences, user.menuPreferences);
   }
   if (defaultRoute !== undefined) {
+    hasExplicitSettingChange = true;
     user.defaultRoute =
       typeof defaultRoute === "string" && defaultRoute.trim().startsWith("/")
         ? defaultRoute.trim()
         : null;
   }
   if (hideCopilot !== undefined) {
+    hasExplicitSettingChange = true;
     user.hideCopilot = Boolean(hideCopilot);
   }
 
-  saveDatabase("user_preferences_updated");
+  // Alterações explícitas (ex: quantidade de botões 8→12, favoritos, layout) gravam com prioridade imediata (settings_*)
+  // para não correr risco de perda durante a janela de 25s do debounce padrão do PostgreSQL.
+  saveDatabase(hasExplicitSettingChange ? "settings_user_preferences" : "user_menu_usage_updated");
   res.json({
     success: true,
     menuPreferences: user.menuPreferences || null,
@@ -45734,6 +45879,7 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     nfDeliveryEmails = null,
     nfHideFromGuest = null,
     invoicingInstructions = "",
+    nfseBodyInstructions = "",
     invoiceDetails = null,
     autoEmitInvoice = false,
     emitNfse = true,
@@ -46967,6 +47113,7 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       invoiceRecipientType: resolvedInvRecipient,
       nfRecipientType: resolvedInvRecipient,
       invoicingInstructions: invoicingInstructions ? String(invoicingInstructions).trim() : "",
+      nfseBodyInstructions: nfseBodyInstructions ? String(nfseBodyInstructions).trim() : "",
       nfDeliveryEmails: resolvedNfDeliveryEmails,
       invoiceDetails: invoiceDetails || null,
       autoEmitInvoice: Boolean(autoEmitInvoice),
@@ -48715,6 +48862,7 @@ app.post("/api/pms/reservations", async (req, res) => {
     invoiceRecipientType: resolvedInvRecipient,
     nfRecipientType: resolvedInvRecipient,
     invoicingInstructions: req.body.invoicingInstructions ? String(req.body.invoicingInstructions).trim() : "",
+    nfseBodyInstructions: req.body.nfseBodyInstructions ? String(req.body.nfseBodyInstructions).trim() : "",
     nfDeliveryEmails: resolvedNfEmails,
     hideFinancialForGuest: resolvedNfHideFromGuest,
     nfHideFromGuest: resolvedNfHideFromGuest,
@@ -50742,7 +50890,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     "b2bReservationNumber", "externalReservationNumber", "b2bLocatorRloc", "b2bOriginType",
     "b2bRatePolicy", "b2bCommissionPct", "b2bCommissionAmount", "b2bNetRate", "b2bNetAmount",
     "b2bPaymentType", "b2bCardBrand", "b2bCardMasked", "b2bVcnToken", "b2bConciliationUrl", "voucherUrl", "b2bVoucherUrl", "b2bConciliationStatus", "b2bAuthorizedExpenses",
-    "invoiceRecipientType", "nfRecipientType", "invoicingInstructions", "nfDeliveryEmails", "nfHideFromGuest",
+    "invoiceRecipientType", "nfRecipientType", "invoicingInstructions", "nfseBodyInstructions", "nfDeliveryEmails", "nfHideFromGuest",
     "isFaturadoBoleto", "isConsumptionFaturado", "boletoTermDays", "boletoCustomDueDate", "boletoConsumptionMode", "boletoPayerType", "boletoCustomPayer",
     "consumptionSamePayerAndDue", "consumptionPayerType", "consumptionTermDays", "consumptionCustomDueDate", "consumptionCustomPayer",
     "boletoFinePct", "boletoInterestPct", "boletoAutoWriteOffDays", "autoEmitBoletoOnCheckout", "autoReminderEnabled",
@@ -69543,6 +69691,15 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       return result;
     }
 
+    // Regra de agrupamento: reserva faturada com autoEmitBoletoOnCheckout desativado NÃO cai no Fluxo 2
+    // para evitar emissão e disparo de e-mail isolado da NFS-e separado do boleto.
+    if (isResFaturado && !shouldEmitBoletoOnCheckout) {
+      reservation.autoBoletoStatus = "skipped_disabled_on_reservation";
+      result.skipped = true;
+      result.reason = "faturado_auto_boleto_disabled";
+      return result;
+    }
+
     // ── Fluxo 2: Auto-Emissão de NFS-e (Individual, Troca de Flat ou Pacote Multi-Flat) ──
     if (existingInv) {
       result.skipped = true;
@@ -69893,10 +70050,14 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       payloadReservationCodes = activePkgItems.map(x => x.code).filter(Boolean);
       payloadIsConsolidated = true;
       if (!confFiscal?.descricaoServico) {
-        payloadDiscriminacao =
-          `Hospedagem consolidada Pacote ${pkgCode} (${activePkgItems.length} Flats: ${payloadFlatNumber}) - ` +
-          activePkgItems.map(x => `Flat ${x.flatNumber} (${x.guestName || "Hóspede"} | ${x.checkinDate} a ${x.checkoutDate}): R$ ${Number(x.totalAmount || 0).toFixed(2)}`).join(" | ") +
-          `.`;
+        payloadDiscriminacao = buildConsolidatedNfseDescription(dedupPkgItems, {
+          isCorporate: expectedRecipientType === "company" || expectedRecipientType === "agency" || String(tomadorDoc || "").length === 14,
+          totalAmount: valorServico,
+          getItemAmount: (item) => {
+            const bd = computeReservationAccommodationAndConsumption(item, db);
+            return Number(bd?.accommodationAmount || item.totalAmount || 0);
+          }
+        });
       }
     } else {
       const breakdown = computeReservationAccommodationAndConsumption(primaryRes, db);
@@ -81075,45 +81236,44 @@ app.get("/api/nfse/invoices", (req, res) => {
   });
 });
 
-// Helper para construir a discriminação detalhada de NFS-e B2B / 4-Pontas
-function buildB2bNfseDescription(r, guest = null, company = null, agency = null) {
-  if (!r) return "SERVIÇOS DE HOSPEDAGEM EM FLAT MOBILIADO CORPFLATS. DIÁRIAS COM WI-FI, ENERGIA E LIMPEZA INCLUSA.";
-  const rmSummary = r.roomMoveGroupId ? computeRoomMoveConsolidatedSummary(db, r) : null;
-  const hasRmGroup = Boolean(rmSummary && rmSummary.segments.length > 1);
-  const effCheckin = hasRmGroup ? (rmSummary.originalCheckinDate || r.checkinDate) : r.checkinDate;
-  const effCheckout = hasRmGroup ? (rmSummary.finalCheckoutDate || r.checkoutDate) : r.checkoutDate;
-  let diarias = hasRmGroup && rmSummary.totalNights ? Number(rmSummary.totalNights) : 1;
-  if (!hasRmGroup && effCheckin && effCheckout) {
-    const diff = Math.round((new Date(effCheckout) - new Date(effCheckin)) / 86400000);
+// Helper unificado para construir a discriminação oficial da NFS-e (padrão /notas: PF, PJ Corporativo, Room Move e exigências do voucher B2B)
+function buildB2bNfseDescription(r, guest = null, company = null, agency = null, options = {}) {
+  if (!r) {
+    return buildStandardDescription("Hóspede", "", "", "", 1);
+  }
+  const draft = buildOfficialNfseDraftForReservation(db, {
+    reservation: r,
+    guest: guest || undefined,
+    company: company || undefined,
+    agency: agency || undefined,
+    invoiceRecipientType: options?.invoiceRecipientType || undefined,
+    preferType: options?.preferType || undefined
+  });
+  if (draft?.descricaoServico) {
+    return draft.descricaoServico;
+  }
+  const isCorp = Boolean(company || agency || r.companyId || r.agencyId || r.companyName || r.agencyName);
+  const extraIds = {
+    b2bNumber: r.b2bReservationNumber || r.externalReservationNumber || undefined,
+    rloc: r.b2bLocatorRloc || undefined,
+    costCenter: r.costCenter || undefined,
+    companyName: company?.corporateName || company?.tradeName || r.companyName || undefined,
+    agencyName: agency?.tradeName || agency?.corporateName || r.agencyTradeName || r.agencyName || undefined,
+    nfseBodyInstructions: r.nfseBodyInstructions || undefined,
+    invoicingInstructions: r.invoicingInstructions || undefined
+  };
+  const gName = r.guestName || guest?.fullName || guest?.name || "Hóspede";
+  const cin = r.checkinDate ? String(r.checkinDate).substring(0, 10) : "";
+  const rawCout = (r.earlyCheckout && r.originalCheckoutDate) ? r.originalCheckoutDate : r.checkoutDate;
+  const cout = rawCout ? String(rawCout).substring(0, 10) : "";
+  let diarias = Number(r.quantidadeDiarias || r.diarias || r.nights) || 1;
+  if (cin && cout) {
+    const diff = Math.round((new Date(cout) - new Date(cin)) / 86400000);
     if (diff > 0) diarias = diff;
   }
-  const guestName = (r.guestName || guest?.fullName || guest?.name || "Hóspede").toUpperCase();
-  const flatTrailArr = hasRmGroup && Array.isArray(rmSummary.flatTrail)
-    ? rmSummary.flatTrail.map(ft => (typeof ft === "object" ? ft.flatNumber : ft)).filter(Boolean)
-    : [];
-  const flatNum = flatTrailArr.length > 1 ? flatTrailArr.join(" / ") : (r.flatNumber || "N/D");
-  const flatLabel = flatTrailArr.length > 1 ? `FLATS: ${flatNum}` : `FLAT: ${flatNum}`;
-  const hasBfNfse = hasReservationBreakfast(r);
-  const periodStr = `${effCheckin || ""} A ${effCheckout || ""} (${diarias} ${diarias === 1 ? "DIÁRIA" : "DIÁRIAS"}${hasBfNfse ? " COM CAFÉ DA MANHÃ," : " COM"} WI-FI, ENERGIA E LIMPEZA INCLUSA)`;
-  const metaParts = [];
-  if (r.b2bReservationNumber || r.externalReservationNumber) {
-    metaParts.push(`RESERVA B2B Nº ${r.b2bReservationNumber || r.externalReservationNumber}`);
-  }
-  if (r.b2bLocatorRloc) {
-    metaParts.push(`RLOC: ${r.b2bLocatorRloc}`);
-  }
-  if (r.costCenter) {
-    metaParts.push(`CENTRO DE CUSTO: ${r.costCenter}`);
-  }
-  const compName = company?.corporateName || company?.tradeName || r.companyName || "";
-  if (compName) {
-    metaParts.push(`EMPRESA: ${compName.toUpperCase()}`);
-  }
-  const agName = agency?.tradeName || agency?.corporateName || r.agencyTradeName || r.agencyName || "";
-  if (agName) {
-    metaParts.push(`AGÊNCIA: ${agName.toUpperCase()}${r.agencyPosUnit ? ` (${r.agencyPosUnit.toUpperCase()})` : ""}`);
-  }
-  return `SERVIÇOS DE HOSPEDAGEM CORPORATIVA EM FLAT MOBILIADO CORPFLATS. HÓSPEDE: ${guestName} | ${flatLabel} | PERÍODO: ${periodStr}${metaParts.length > 0 ? " | " + metaParts.join(" | ") : ""}.`;
+  return isCorp
+    ? buildCorporateDescription(gName, String(r.flatNumber || ""), cin, cout, diarias, extraIds)
+    : buildStandardDescription(gName, String(r.flatNumber || ""), cin, cout, diarias, extraIds);
 }
 
 // Fila de Reservas Pendentes de Emissão de NFS-e
@@ -81655,6 +81815,14 @@ app.get("/api/nfse/pending-reservations", (req, res) => {
       b2bCommissionPct: r.b2bCommissionPct !== undefined ? Number(r.b2bCommissionPct) : null,
       b2bNetAmount: r.b2bNetAmount !== undefined ? Number(r.b2bNetAmount) : null,
       costCenter: r.costCenter || null,
+      invoicingInstructions: r.invoicingInstructions || "",
+      nfseBodyInstructions: r.nfseBodyInstructions || extractNfseBodyInstructionsFromText(r.invoicingInstructions || "", {
+        b2bNumber: r.b2bReservationNumber || r.externalReservationNumber,
+        rloc: r.b2bLocatorRloc,
+        costCenter: r.costCenter,
+        companyName: company?.corporateName || company?.tradeName || r.companyName,
+        agencyName: agency?.tradeName || agency?.corporateName || r.agencyName
+      }) || "",
       discriminacaoSugerida,
       tomadorType: resolvedTomadorType,
       tomadorPadrao: resolvedTomadorPadrao,
@@ -82823,9 +82991,24 @@ export async function executeNfseEmissionInternal(payload) {
         matchedRmSummary?.activeReservation || matchedRes,
         null,
         resolvedCompanyId ? db.companies.find(c => Number(c.id) === Number(resolvedCompanyId)) : null,
-        resolvedAgencyId ? db.agencies.find(a => Number(a.id) === Number(resolvedAgencyId)) : null
+        resolvedAgencyId ? db.agencies.find(a => Number(a.id) === Number(resolvedAgencyId)) : null,
+        { invoiceRecipientType: payload.invoiceRecipientType || undefined }
       )
-    : `SERVIÇOS DE HOSPEDAGEM EM FLAT MOBILIADO CORPFLATS. FLAT ${payload.flatNumber || ''}. DIÁRIAS COM WI-FI, ENERGIA E LIMPEZA INCLUSA.`;
+    : (cleanDoc.length === 14
+        ? buildCorporateDescription(
+            payload.guestName || tomadorNome || "Hóspede",
+            String(payload.flatNumber || ""),
+            payload.checkinDate || payload.checkIn || "",
+            payload.checkoutDate || payload.checkOut || "",
+            Number(payload.quantidadeDiarias || payload.diarias || 1)
+          )
+        : buildStandardDescription(
+            payload.guestName || tomadorNome || "Hóspede",
+            String(payload.flatNumber || ""),
+            payload.checkinDate || payload.checkIn || "",
+            payload.checkoutDate || payload.checkOut || "",
+            Number(payload.quantidadeDiarias || payload.diarias || 1)
+          ));
   const resolvedDiscriminacao = payload.discriminacao || payload.descricaoServico || defaultDesc;
   const resolvedCheckinDate =
     matchedRmSegments.length > 0 && (!payload.checkinDate || String(payload.checkinDate).slice(0, 10) === String(matchedRes?.checkinDate || "").slice(0, 10))
@@ -84385,36 +84568,14 @@ app.post("/api/nfse/emit-consolidated", async (req, res) => {
     return res.status(400).json({ error: "O valor total consolidado das estadias deve ser maior que zero." });
   }
 
-  const staysBreakdown = selectedReservations.map((r, idx) => {
-    let diarias = 1;
-    if (r.checkinDate && r.checkoutDate) {
-      const diff = Math.round((new Date(r.checkoutDate) - new Date(r.checkinDate)) / 86400000);
-      if (diff > 0) diarias = diff;
+  const discriminacaoConsolidada = discriminacaoCustom || req.body?.discriminacao || req.body?.descricaoServico || buildConsolidatedNfseDescription(selectedReservations, {
+    isCorporate: !isPfConsolidated,
+    totalAmount: totalValor,
+    getItemAmount: (item) => {
+      const bd = computeReservationAccommodationAndConsumption(item, db);
+      return Number(bd?.accommodationAmount || item.totalAmount || 0);
     }
-    const val = Number(r.totalAmount || (Number(r.dailyRate || 0) * diarias) || 0);
-    const subtotal = `R$ ${val.toFixed(2)}`;
-    const extraTags = [
-      r.packageCode ? `Pacote: ${r.packageCode}` : null,
-      r.b2bReservationNumber ? `Reserva B2B: ${r.b2bReservationNumber}` : null,
-      r.b2bLocatorRloc ? `RLOC: ${r.b2bLocatorRloc}` : null,
-      r.companyName ? `Empresa: ${r.companyName}` : null,
-      r.costCenter ? `CC: ${r.costCenter}` : null
-    ].filter(Boolean).join(" | ");
-    return `${idx + 1}. Hóspede: ${r.guestName || "Hóspede"} | Flat: ${r.flatNumber || "N/D"} | Período: ${r.checkinDate || ""} a ${r.checkoutDate || ""} (${diarias} ${diarias === 1 ? 'diária' : 'diárias'})${extraTags ? ` | ${extraTags}` : ""} | Subtotal: ${subtotal}`;
-  }).join("\n");
-
-  const formattedDoc = isPfConsolidated
-    ? cleanDoc.replace(/^(\d{3})(\d{3})(\d{3})(\d{2})$/, "$1.$2.$3-$4")
-    : formatCnpj(cleanDoc);
-  const tomadorRoleLabel = isPfConsolidated
-    ? "SOLICITANTE PF"
-    : (isAgencyConsolidated ? "AGÊNCIA B2B" : "EMPRESA / PJ");
-  const discriminacaoConsolidada = discriminacaoCustom || req.body?.discriminacao || req.body?.descricaoServico || `SERVIÇOS DE HOSPEDAGEM EM FLATS MOBILIADOS CORPFLATS.
-TOMADOR (${tomadorRoleLabel}): ${toTitleCase(targetName)} - ${isPfConsolidated ? "CPF" : "CNPJ"}: ${formattedDoc}${resolvedPkgCode ? ` • PACOTE: ${resolvedPkgCode}` : ""}
-FATURAMENTO CONSOLIDADO DE ESTADIAS (${selectedReservations.length} FLATS):
-${staysBreakdown}
-VALOR TOTAL CONSOLIDADO: R$ ${totalValor.toFixed(2)}
-CNAE: 5510-8/01 (Hotéis e hospedagem) • Item LC 116: 09.02 (Hospedagem de qualquer natureza).`;
+  });
 
   if (!isPfConsolidated && targetEntity && (!(targetEntity.address || targetEntity.logradouro) || isGenericPelincaCompanyAddress(targetEntity))) {
     const knownDir = resolveKnownCnpjDirectory(cleanCnpjSafe(cleanDoc));
@@ -86892,13 +87053,17 @@ async function dispatchNfseInvoiceEmail(inv, opts = {}) {
   if (!Array.isArray(inv.emailedRecipients)) inv.emailedRecipients = [];
   const emailSender = _checkoutAutoNfseTestHooks?.sendEmailAsync || sendEmailAsync;
 
-  for (const recipientEmail of targetEmails) {
+  // Agrupa todos os destinatários elegíveis em 1 único e-mail (To + Cc) para reduzir quantidade de e-mails enviados
+  if (targetEmails.length > 0) {
+    const primaryRecipient = targetEmails[0];
+    const ccRecipients = targetEmails.length > 1 ? targetEmails.slice(1) : undefined;
     try {
       const logOut = emailSender({
         db,
         saveDatabase,
         reservationId: inv.reservationId || linkedRes?.id || null,
-        recipient: recipientEmail,
+        recipient: primaryRecipient,
+        ...(ccRecipients ? { cc: ccRecipients } : {}),
         subject,
         bodyHtml,
         attachments: pdfAttachment ? [pdfAttachment] : [],
@@ -86907,17 +87072,20 @@ async function dispatchNfseInvoiceEmail(inv, opts = {}) {
           trigger: opts.autoTriggered ? "checkout_auto_nfse" : "nfse_manual_email",
           invoiceId: inv.id,
           numeroNfse: numNota,
-          reservationCode: inv.reservationCode || linkedRes?.code || null
+          reservationCode: inv.reservationCode || linkedRes?.code || null,
+          recipients: targetEmails
         }
       });
       if (logOut !== false) {
-        emailsSent.push(recipientEmail);
-        if (!inv.emailedRecipients.includes(recipientEmail)) {
-          inv.emailedRecipients.push(recipientEmail);
+        for (const em of targetEmails) {
+          emailsSent.push(em);
+          if (!inv.emailedRecipients.includes(em)) {
+            inv.emailedRecipients.push(em);
+          }
         }
       }
     } catch (emErr) {
-      console.warn(`[NFS-e Email Dispatch Error] (${recipientEmail}):`, emErr.message);
+      console.warn(`[NFS-e Email Dispatch Error] (${targetEmails.join(", ")}):`, emErr.message);
     }
   }
 
@@ -103408,6 +103576,7 @@ async function dispatchFaturadoBillingPackage({
         ...(catchupPkgId ? { packageId: catchupPkgId, consolidatePackage: true } : {}),
         emitNfse: true,
         autoDispatch: false,
+        _fromBoletoDispatch: true,
         forceReissue: false,
         triggerSource: "checkout_auto"
       });
@@ -103526,15 +103695,18 @@ async function dispatchFaturadoBillingPackage({
   let whatsappCount = 0;
   const sentEmailsSet = new Set();
   const sentPhonesSet = new Set();
+  const hostBase = (process.env.SERVER_BASE_URL || "https://corpflats.com.br").replace(/\/+$/, "");
 
   const anyResReqIsGuest1 = resListForDispatch.some(x => Boolean(x?.requesterIsGuest1));
+  const preparedEntries = [];
+  const emailBuckets = new Map();
+
   for (const rec of recipients) {
     const isGuestRecipient = rec.role === "guest" || (rec.role === "requester" && anyResReqIsGuest1);
     if (hidePkgFromGuest && isGuestRecipient) {
       continue;
     }
     const includeNfseForRec = Boolean(shouldIncludeNfse && linkedInvoice) && !(hideNfseFromGuest && isGuestRecipient);
-    const recAttachments = includeNfseForRec ? allAttachments : boletoOnlyAttachments;
     const safeRecPhoneForResult = isDispatchGuestPhone(rec.phone) ? "" : (rec.phone || "");
 
     const recResult = {
@@ -103554,8 +103726,6 @@ async function dispatchFaturadoBillingPackage({
           : `⏰ Lembrete: Boleto Vence Hoje — CorpFlats (${firstBoleto.reservationCode || firstBoleto.code})`)
       : `🏦 Faturamento Emitido: Boleto(s) Banco Inter${includeNfseForRec ? ` + NFS-e #${linkedInvoice.numeroNfse}` : ""} — CorpFlats`;
 
-    const hostBase = (process.env.SERVER_BASE_URL || "https://corpflats.com.br").replace(/\/+$/, "");
-
     const recHubSpec = resolveFinancialHubSpecForReservationAndRecipient(effectiveResForRecipients, {
       role: rec.role,
       email: rec.email,
@@ -103568,118 +103738,174 @@ async function dispatchFaturadoBillingPackage({
     const recHubUrl = recHubSpec ? resolveFinancialHubUrlForEntity(db, recHubSpec, hostBase).url : "";
     recResult.financialHubUrl = recHubUrl || null;
 
-    // 1. Disparo por E-mail com PDFs anexados
-    const recEmailList = parseEmailList(rec.email).filter(e => !sentEmailsSet.has(e));
-    if (flags.sendEmail !== false && recEmailList.length > 0) {
-      try {
-        const boletosHtmlBlocks = validBoletos.map((b, idx) => {
-          const scopeBadge = b.billingScope === "accommodation_only"
-            ? "Hospedagem"
-            : b.billingScope === "consumption_only"
-            ? "Consumo / Extras"
-            : "Unificado (Hospedagem + Consumo)";
-          const bolRef = encodeURIComponent(b.code || b.id);
-          const copyBoletoUrl = `${hostBase}/copiar-boleto/${bolRef}?mode=boleto`;
-          const copyPixUrl = `${hostBase}/copiar-boleto/${bolRef}?mode=pix`;
-          const pdfUrl = `${hostBase}/api/boletos/${bolRef}/pdf`;
-          return `
-            <div style="background:#FFF7ED;border:1px solid #FDBA74;border-radius:10px;padding:14px;margin-bottom:12px;">
-              <div style="font-weight:700;color:#9A3412;font-size:14px;margin-bottom:6px;">
-                🏦 Boleto ${validBoletos.length > 1 ? `${idx + 1}/${validBoletos.length}` : ""} #${b.code} — ${scopeBadge}
-              </div>
-              <div style="font-size:13px;color:#1E293B;line-height:1.6;">
-                <strong>Pagador:</strong> ${b.payer?.nome || "—"} (${b.payer?.cpfCnpj || "—"})<br/>
-                <strong>Valor:</strong> R$ ${formatBrl(b.amount)} ${b.daysOverdue > 0 ? `<span style="color:#DC2626;">(Atualizado c/ multa ${b.finePct}% + juros ${b.interestPct}% a.m.: R$ ${formatBrl(b.updatedTotalWithCharges)})</span>` : ""}<br/>
-                <strong>Vencimento:</strong> <span style="color:#C2410C;font-weight:700;">${formatBrDate(b.dueDate)}</span><br/>
-                <strong>Multa/Juros após vencimento:</strong> Multa ${b.finePct ?? 2}% + Juros ${b.interestPct ?? 1}% a.m. (Baixa automática em ${b.autoWriteOffDays ?? 60} dias)
-              </div>
-              ${!isReminder ? `
-              <div style="margin-top:10px;padding:10px;background:#FFFFFF;border:1px dashed #FB923C;border-radius:6px;">
-                <div style="font-size:11px;font-weight:700;color:#64748B;">LINHA DIGITÁVEL (COPIE E COLE NO BANCO):</div>
-                <div style="font-family:monospace;font-size:13px;font-weight:700;color:#EA580C;word-break:break-all;margin-top:3px;">${b.linhaDigitavel || "—"}</div>
-                ${b.pixCopiaECola ? `
-                <div style="font-size:11px;font-weight:700;color:#64748B;margin-top:8px;">PIX COPIA E COLA (LIQUIDAÇÃO IMEDIATA):</div>
-                <div style="font-family:monospace;font-size:11px;color:#334155;word-break:break-all;margin-top:3px;">${b.pixCopiaECola}</div>
-                ` : ""}
-              </div>
-              ` : ""}
-              <div style="margin-top:12px;">
-                ${b.linhaDigitavel ? `<a href="${copyBoletoUrl}" target="_blank" style="display:inline-block;background:#EA580C;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-right:8px;margin-bottom:6px;">📋 Copiar Código do Boleto</a>` : ""}
-                ${b.pixCopiaECola ? `<a href="${copyPixUrl}" target="_blank" style="display:inline-block;background:#059669;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-right:8px;margin-bottom:6px;">⚡ Copiar Código PIX</a>` : ""}
-                <a href="${pdfUrl}" target="_blank" style="display:inline-block;background:#334155;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-bottom:6px;">📄 Baixar PDF</a>
-              </div>
-            </div>
-          `;
-        }).join("");
+    const entry = {
+      rec,
+      recResult,
+      isGuestRecipient,
+      includeNfseForRec,
+      headerTitle,
+      recHubUrl,
+      safeRecPhoneForResult
+    };
+    preparedEntries.push(entry);
 
-        const nfseHtmlBlock = includeNfseForRec
-          ? `
-            <div style="background:#F0F9FF;border:1px solid #BAE6FD;border-radius:10px;padding:12px;margin-bottom:14px;font-size:13px;color:#0C4A6E;">
-              <strong>🧾 Nota Fiscal de Hospedagem (NFS-e Nacional):</strong> Nº <strong>${linkedInvoice.numeroNfse}</strong> (Cód. Verificação: ${linkedInvoice.codigoVerificacao || "—"})<br/>
-              <strong>Valor da Nota (Hospedagem):</strong> R$ ${formatBrl(linkedInvoice.valorServico)} <em>(em anexo em PDF)</em>
-            </div>
-          `
-          : "";
-
-        const bodyHtml = wrapEmailTemplate({
-          title: headerTitle,
-          subtitle: `Destinatário: ${rec.name} (${rec.roleLabel})`,
-          contentHtml: `
-            <p style="font-size:14px;color:#334155;">Olá, <strong>${rec.name}</strong>!</p>
-            <p style="font-size:13.5px;color:#475569;">
-              ${isReminder
-                ? (reminderType === "overdue"
-                    ? `Identificamos que o(s) boleto(s) faturado(s) referente(s) à reserva <strong>${firstBoleto.reservationCode || firstBoleto.code}</strong> encontra(m)-se em aberto após o vencimento.`
-                    : `Lembramos que o(s) boleto(s) faturado(s) referente(s) à reserva <strong>${firstBoleto.reservationCode || firstBoleto.code}</strong> vence(m) <strong>hoje (${formatBrDate(firstBoleto.dueDate)})</strong>.`)
-                : `Seguem em anexo os documentos ${includeNfseForRec ? "fiscais e boleto(s) bancário(s)" : "de boleto(s) bancário(s)"} faturado(s) via <strong>Banco Inter</strong> referentes à estadia no Flat <strong>${firstBoleto.flatNumber || linkedRes?.flatNumber || "—"}</strong> (${firstBoleto.guestName || linkedRes?.guestName || "Hóspede"}).`}
-            </p>
-            ${nfseHtmlBlock}
-            ${boletosHtmlBlocks}
-            ${recHubUrl ? `
-            <div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;padding:12px 14px;margin-top:14px;">
-              <div style="font-size:12.5px;color:#0F172A;font-weight:700;margin-bottom:6px;">
-                📊 Acompanhe todos os seus Boletos e Notas Fiscais em um só lugar
-              </div>
-              <div style="font-size:12px;color:#475569;margin-bottom:10px;">
-                Consulte status atualizado (Pago, Vence Hoje, Pendente, Em Atraso), baixe 2ª via de PDFs e notas fiscais emitidas sempre que precisar:
-              </div>
-              <a href="${recHubUrl}" target="_blank" style="display:inline-block;background:#0F3D4C;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 15px;border-radius:8px;">📊 Acessar Painel Financeiro (Boletos e Notas)</a>
-            </div>
-            ` : ""}
-            <p style="font-size:12px;color:#64748B;margin-top:14px;">
-              Os arquivos em formato <strong>PDF</strong> do(s) Boleto(s)${includeNfseForRec ? " e da Nota Fiscal" : ""} seguem anexados a este e-mail.
-            </p>
-          `
-        });
-
-        for (const cleanRecEmail of recEmailList) {
-          sentEmailsSet.add(cleanRecEmail);
-          const emailLog = sendEmailAsync({
-            db,
-            saveDatabase,
-            reservationId: linkedRes?.id || firstBoleto.reservationId || null,
-            recipient: cleanRecEmail,
-            subject: headerTitle,
-            bodyHtml,
-            attachments: recAttachments,
-            metadata: {
-              category: isReminder ? "boleto_reminder" : "boleto_faturado",
-              trigger: isReminder ? "boleto_reminder" : "boleto_faturado",
-              packageCode: firstBoleto.packageId || linkedRes?.packageCode || null,
-              boletoCodes: validBoletos.map(b => b.code).filter(Boolean),
-              invoiceNumber: includeNfseForRec ? (linkedInvoice?.numeroNfse || null) : null
-            }
+    if (flags.sendEmail !== false) {
+      const recEmailList = parseEmailList(rec.email).filter(e => !sentEmailsSet.has(e));
+      if (recEmailList.length > 0) {
+        const bucketKey = `${includeNfseForRec ? "with_nfse" : "no_nfse"}::${isGuestRecipient ? "guest" : "corp"}::${recHubUrl || "no_hub"}`;
+        if (!emailBuckets.has(bucketKey)) {
+          emailBuckets.set(bucketKey, {
+            includeNfse: includeNfseForRec,
+            headerTitle,
+            recHubUrl,
+            primaryRec: rec,
+            emails: [],
+            entries: []
           });
-          if (emailLog) {
-            recResult.emailSent = true;
-            emailCount++;
-          }
         }
-      } catch (emErr) {
-        console.warn(`[Faturado Dispatch Email Error] (${recEmailList.join(", ")}):`, emErr.message);
+        const bucket = emailBuckets.get(bucketKey);
+        for (const em of recEmailList) {
+          sentEmailsSet.add(em);
+          bucket.emails.push(em);
+        }
+        bucket.entries.push(entry);
       }
     }
+  }
 
+  // 1. Disparo AGRUPADO por E-mail (1 único e-mail por grupo de visibilidade/hub com To + Cc e Boleto(s) + NFS-e juntos)
+  const emailSender = _checkoutAutoNfseTestHooks?.sendEmailAsync || sendEmailAsync;
+  for (const bucket of emailBuckets.values()) {
+    if (!bucket.emails.length) continue;
+    const includeNfseForRec = bucket.includeNfse;
+    const recAttachments = includeNfseForRec ? allAttachments : boletoOnlyAttachments;
+    const headerTitle = bucket.headerTitle;
+    const recHubUrl = bucket.recHubUrl;
+    const primaryRec = bucket.primaryRec;
+    const primaryEmail = bucket.emails[0];
+    const ccEmails = bucket.emails.length > 1 ? bucket.emails.slice(1) : undefined;
+    try {
+      const boletosHtmlBlocks = validBoletos.map((b, idx) => {
+        const scopeBadge = b.billingScope === "accommodation_only"
+          ? "Hospedagem"
+          : b.billingScope === "consumption_only"
+          ? "Consumo / Extras"
+          : "Unificado (Hospedagem + Consumo)";
+        const bolRef = encodeURIComponent(b.code || b.id);
+        const copyBoletoUrl = `${hostBase}/copiar-boleto/${bolRef}?mode=boleto`;
+        const copyPixUrl = `${hostBase}/copiar-boleto/${bolRef}?mode=pix`;
+        const pdfUrl = `${hostBase}/api/boletos/${bolRef}/pdf`;
+        return `
+          <div style="background:#FFF7ED;border:1px solid #FDBA74;border-radius:10px;padding:14px;margin-bottom:12px;">
+            <div style="font-weight:700;color:#9A3412;font-size:14px;margin-bottom:6px;">
+              🏦 Boleto ${validBoletos.length > 1 ? `${idx + 1}/${validBoletos.length}` : ""} #${b.code} — ${scopeBadge}
+            </div>
+            <div style="font-size:13px;color:#1E293B;line-height:1.6;">
+              <strong>Pagador:</strong> ${b.payer?.nome || "—"} (${b.payer?.cpfCnpj || "—"})<br/>
+              <strong>Valor:</strong> R$ ${formatBrl(b.amount)} ${b.daysOverdue > 0 ? `<span style="color:#DC2626;">(Atualizado c/ multa ${b.finePct}% + juros ${b.interestPct}% a.m.: R$ ${formatBrl(b.updatedTotalWithCharges)})</span>` : ""}<br/>
+              <strong>Vencimento:</strong> <span style="color:#C2410C;font-weight:700;">${formatBrDate(b.dueDate)}</span><br/>
+              <strong>Multa/Juros após vencimento:</strong> Multa ${b.finePct ?? 2}% + Juros ${b.interestPct ?? 1}% a.m. (Baixa automática em ${b.autoWriteOffDays ?? 60} dias)
+            </div>
+            ${!isReminder ? `
+            <div style="margin-top:10px;padding:10px;background:#FFFFFF;border:1px dashed #FB923C;border-radius:6px;">
+              <div style="font-size:11px;font-weight:700;color:#64748B;">LINHA DIGITÁVEL (COPIE E COLE NO BANCO):</div>
+              <div style="font-family:monospace;font-size:13px;font-weight:700;color:#EA580C;word-break:break-all;margin-top:3px;">${b.linhaDigitavel || "—"}</div>
+              ${b.pixCopiaECola ? `
+              <div style="font-size:11px;font-weight:700;color:#64748B;margin-top:8px;">PIX COPIA E COLA (LIQUIDAÇÃO IMEDIATA):</div>
+              <div style="font-family:monospace;font-size:11px;color:#334155;word-break:break-all;margin-top:3px;">${b.pixCopiaECola}</div>
+              ` : ""}
+            </div>
+            ` : ""}
+            <div style="margin-top:12px;">
+              ${b.linhaDigitavel ? `<a href="${copyBoletoUrl}" target="_blank" style="display:inline-block;background:#EA580C;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-right:8px;margin-bottom:6px;">📋 Copiar Código do Boleto</a>` : ""}
+              ${b.pixCopiaECola ? `<a href="${copyPixUrl}" target="_blank" style="display:inline-block;background:#059669;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-right:8px;margin-bottom:6px;">⚡ Copiar Código PIX</a>` : ""}
+              <a href="${pdfUrl}" target="_blank" style="display:inline-block;background:#334155;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 14px;border-radius:8px;margin-bottom:6px;">📄 Baixar PDF</a>
+            </div>
+          </div>
+        `;
+      }).join("");
+
+      const nfseHtmlBlock = includeNfseForRec
+        ? `
+          <div style="background:#F0F9FF;border:1px solid #BAE6FD;border-radius:10px;padding:12px;margin-bottom:14px;font-size:13px;color:#0C4A6E;">
+            <strong>🧾 Nota Fiscal de Hospedagem (NFS-e Nacional):</strong> Nº <strong>${linkedInvoice.numeroNfse}</strong> (Cód. Verificação: ${linkedInvoice.codigoVerificacao || "—"})<br/>
+            <strong>Valor da Nota (Hospedagem):</strong> R$ ${formatBrl(linkedInvoice.valorServico)} <em>(em anexo em PDF)</em>
+          </div>
+        `
+        : "";
+
+      const bodyHtml = wrapEmailTemplate({
+        title: headerTitle,
+        subtitle: `Destinatário: ${primaryRec.name} (${primaryRec.roleLabel})`,
+        contentHtml: `
+          <p style="font-size:14px;color:#334155;">Olá, <strong>${primaryRec.name}</strong>!</p>
+          <p style="font-size:13.5px;color:#475569;">
+            ${isReminder
+              ? (reminderType === "overdue"
+                  ? `Identificamos que o(s) boleto(s) faturado(s) referente(s) à reserva <strong>${firstBoleto.reservationCode || firstBoleto.code}</strong> encontra(m)-se em aberto após o vencimento.`
+                  : `Lembramos que o(s) boleto(s) faturado(s) referente(s) à reserva <strong>${firstBoleto.reservationCode || firstBoleto.code}</strong> vence(m) <strong>hoje (${formatBrDate(firstBoleto.dueDate)})</strong>.`)
+              : `Seguem em anexo os documentos ${includeNfseForRec ? "fiscais e boleto(s) bancário(s)" : "de boleto(s) bancário(s)"} faturado(s) via <strong>Banco Inter</strong> referentes à estadia no Flat <strong>${firstBoleto.flatNumber || linkedRes?.flatNumber || "—"}</strong> (${firstBoleto.guestName || linkedRes?.guestName || "Hóspede"}).`}
+          </p>
+          ${nfseHtmlBlock}
+          ${boletosHtmlBlocks}
+          ${recHubUrl ? `
+          <div style="background:#F8FAFC;border:1px solid #CBD5E1;border-radius:10px;padding:12px 14px;margin-top:14px;">
+            <div style="font-size:12.5px;color:#0F172A;font-weight:700;margin-bottom:6px;">
+              📊 Acompanhe todos os seus Boletos e Notas Fiscais em um só lugar
+            </div>
+            <div style="font-size:12px;color:#475569;margin-bottom:10px;">
+              Consulte status atualizado (Pago, Vence Hoje, Pendente, Em Atraso), baixe 2ª via de PDFs e notas fiscais emitidas sempre que precisar:
+            </div>
+            <a href="${recHubUrl}" target="_blank" style="display:inline-block;background:#0F3D4C;color:#FFFFFF;font-size:12px;font-weight:700;text-decoration:none;padding:9px 15px;border-radius:8px;">📊 Acessar Painel Financeiro (Boletos e Notas)</a>
+          </div>
+          ` : ""}
+          <p style="font-size:12px;color:#64748B;margin-top:14px;">
+            Os arquivos em formato <strong>PDF</strong> do(s) Boleto(s)${includeNfseForRec ? " e da Nota Fiscal" : ""} seguem anexados a este e-mail.
+          </p>
+        `
+      });
+
+      const emailLog = emailSender({
+        db,
+        saveDatabase,
+        reservationId: linkedRes?.id || firstBoleto.reservationId || null,
+        recipient: primaryEmail,
+        ...(ccEmails ? { cc: ccEmails } : {}),
+        subject: headerTitle,
+        bodyHtml,
+        attachments: recAttachments,
+        metadata: {
+          category: isReminder ? "boleto_reminder" : "boleto_faturado",
+          trigger: isReminder ? "boleto_reminder" : "boleto_faturado",
+          packageCode: firstBoleto.packageId || linkedRes?.packageCode || null,
+          boletoCodes: validBoletos.map(b => b.code).filter(Boolean),
+          invoiceId: includeNfseForRec ? (linkedInvoice?.id || null) : null,
+          numeroNfse: includeNfseForRec ? (linkedInvoice?.numeroNfse || null) : null,
+          invoiceNumber: includeNfseForRec ? (linkedInvoice?.numeroNfse || null) : null,
+          recipients: bucket.emails
+        }
+      });
+      if (emailLog !== false) {
+        emailCount++;
+        for (const ent of bucket.entries) {
+          ent.recResult.emailSent = true;
+        }
+        if (includeNfseForRec && linkedInvoice) {
+          if (!Array.isArray(linkedInvoice.emailedRecipients)) linkedInvoice.emailedRecipients = [];
+          for (const em of bucket.emails) {
+            if (!linkedInvoice.emailedRecipients.includes(em)) {
+              linkedInvoice.emailedRecipients.push(em);
+            }
+          }
+          linkedInvoice.lastEmailSentAt = new Date().toISOString();
+        }
+      }
+    } catch (emErr) {
+      console.warn(`[Faturado Dispatch Email Error] (${bucket.emails.join(", ")}):`, emErr.message);
+    }
+  }
+
+  for (const { rec, recResult, includeNfseForRec, headerTitle, recHubUrl } of preparedEntries) {
     // 2. Disparo por WhatsApp (Mensagem com Botões de Copiar Boleto e PIX + PDFs via Z-API)
     const cleanRecPhone = cleanPhone(rec.phone || "");
     if (flags.sendWhatsapp !== false && cleanRecPhone && cleanRecPhone.length >= 10 && !isDispatchGuestPhone(cleanRecPhone) && !sentPhonesSet.has(cleanRecPhone)) {
@@ -103976,11 +104202,47 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
       const nfResCodes = isConsolidatedPkgNf
         ? consolidatedPackageItems.map(x => x.code).filter(Boolean)
         : (isConsolidatedRmNf ? rmSummaryFat.allReservationCodes : [r.code].filter(Boolean));
-      const nfDiscriminacao = isConsolidatedPkgNf
-        ? `Hospedagem consolidada Pacote ${pkgCodeForBoleto || r.packageCode || r.code} (${consolidatedPackageItems.length} Flats: ${nfFlatNumbers}) - ${consolidatedPackageItems.map(x => `Flat ${x.flatNumber} (${x.checkinDate} a ${x.checkoutDate}): R$ ${Number(x.totalAmount || 0).toFixed(2)}`).join(" | ")}. Nota emitida exclusivamente sobre hospedagem.`
-        : (isConsolidatedRmNf
-            ? `Hospedagem consolidada Flats ${nfFlatNumbers} (${rmSummaryFat.originalCheckinDate} a ${rmSummaryFat.finalCheckoutDate}) - Reserva ${r.code || r.id} (${r.guestName || payerForNf.nome}). Nota emitida exclusivamente sobre hospedagem.`
-            : `Hospedagem Flat ${r.flatNumber || ""} - Reserva ${r.code || r.id} (${r.guestName || payerForNf.nome}). Nota emitida exclusivamente sobre hospedagem.`);
+      const isFatCorporateTomador = Boolean(
+        payerForNf.tipoPessoa === "JURIDICA" ||
+        ["company", "agency", "pj"].includes(String(effectiveNfRecipientType || "").trim().toLowerCase()) ||
+        onlyDigits(payerForNf.cpfCnpj || "").length === 14
+      );
+      const explicitOptDesc = String(options.discriminacao || options.descricaoServico || "").trim();
+      let nfDiscriminacao = explicitOptDesc;
+      if (!nfDiscriminacao) {
+        if (isConsolidatedPkgNf) {
+          const seenRmPkgDesc = new Set();
+          const dedupPkgForDesc = consolidatedPackageItems.filter(item => {
+            if (item?.isRoomMoveHistoricalSegment) return false;
+            if (!item?.roomMoveGroupId) return true;
+            if (seenRmPkgDesc.has(item.roomMoveGroupId)) return false;
+            seenRmPkgDesc.add(item.roomMoveGroupId);
+            return true;
+          });
+          nfDiscriminacao = buildConsolidatedNfseDescription(dedupPkgForDesc, {
+            isCorporate: isFatCorporateTomador,
+            totalAmount: nfValue,
+            getItemAmount: (item) => {
+              const bd = computeReservationAccommodationAndConsumption(item, db);
+              return Number(bd?.accommodationAmount || item.totalAmount || 0);
+            }
+          });
+        } else {
+          const officialFatDraft = buildOfficialNfseDraftForReservation(db, {
+            reservation: r,
+            guest,
+            company,
+            agency,
+            invoiceRecipientType: effectiveNfRecipientType,
+            preferType: isFatCorporateTomador
+              ? (String(effectiveNfRecipientType || "").toLowerCase() === "agency" ? "agency" : "company")
+              : (String(effectiveNfRecipientType || "").toLowerCase() === "requester" ? "requester" : "guest")
+          });
+          nfDiscriminacao = officialFatDraft?.descricaoServico || buildB2bNfseDescription(r, guest, company, agency, {
+            invoiceRecipientType: effectiveNfRecipientType
+          });
+        }
+      }
       const resolvedFatNfHide = isConsolidatedPkgNf ? consolidatedPackageItems.some(x => Boolean(x?.nfHideFromGuest)) : Boolean(r.nfHideFromGuest);
       const fatGuestResList = isConsolidatedPkgNf
         ? consolidatedPackageItems
@@ -104056,13 +104318,19 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
             tomadorCep: payerForNf.cep,
             valorServico: nfValue,
             discriminacao: nfDiscriminacao,
+            b2bReservationNumber: r.b2bReservationNumber || r.externalReservationNumber || undefined,
+            b2bLocatorRloc: r.b2bLocatorRloc || undefined,
+            costCenter: r.costCenter || undefined,
             checkinDate: isConsolidatedRmNf ? (rmSummaryFat.originalCheckinDate || r.checkinDate) : r.checkinDate,
             checkoutDate: isConsolidatedPkgNf
               ? (consolidatedPackageItems[consolidatedPackageItems.length - 1]?.checkoutDate || r.checkoutDate)
-              : (isConsolidatedRmNf ? (rmSummaryFat.finalCheckoutDate || r.checkoutDate) : r.checkoutDate),
+              : (isConsolidatedRmNf
+                  ? (rmSummaryFat.finalCheckoutDate || r.checkoutDate)
+                  : ((r.earlyCheckout && r.originalCheckoutDate) ? r.originalCheckoutDate : r.checkoutDate)),
             nfHideFromGuest: resolvedFatNfHide,
             skipAutoWhatsapp: true,
-            skipAutoEmail: options.autoDispatch !== false
+            // Em pacotes faturados a NFS-e nunca dispara e-mail isolado: segue sempre agrupada no e-mail do boleto
+            skipAutoEmail: options.forceStandaloneNfseEmail === true ? false : true
           });
           if (nfResult?.invoice) {
             invoice = nfResult.invoice;
@@ -104552,6 +104820,8 @@ async function processAutomaticBoletoReminders({ force = false, checkRemote = tr
   let skippedPaidCount = 0;
   if (!Array.isArray(db.boletos)) return { processed: 0, processedCount: 0, skippedPaidCount: 0, results };
 
+  const reminderGroups = new Map();
+
   for (const bol of db.boletos) {
     if (!bol || isBoletoStatusPaid(bol.status) || isBoletoStatusCancelled(bol.status)) continue;
     if (bol.autoReminderEnabled === false && !force) continue;
@@ -104578,28 +104848,33 @@ async function processAutomaticBoletoReminders({ force = false, checkRemote = tr
       continue;
     }
 
-    const enriched = enrichBoletoDynamicStatus(bol);
-    if (needsDueToday) {
-      const disp = await dispatchFaturadoBillingPackage({
-        boletos: [bol],
-        isReminder: true,
-        reminderType: "due_today",
-        includeNfse: true
-      });
-      if (!disp?.skippedAlreadySettled) {
-        bol.lastDueTodayReminderDate = todayStr;
-        results.push({ boletoId: bol.id, code: bol.code, type: "due_today", dispatch: disp });
-      }
-    } else if (needsOverdue) {
-      const disp = await dispatchFaturadoBillingPackage({
-        boletos: [bol],
-        isReminder: true,
-        reminderType: "overdue",
-        includeNfse: true
-      });
-      if (!disp?.skippedAlreadySettled) {
-        bol.lastOverdueReminderDate = todayStr;
-        results.push({ boletoId: bol.id, code: bol.code, type: "overdue", daysOverdue: enriched.daysOverdue, dispatch: disp });
+    const rType = needsDueToday ? "due_today" : "overdue";
+    const resKey = bol.packageId || (bol.reservationId ? `res:${bol.reservationId}` : (bol.reservationCode || `bol:${bol.id}`));
+    const payerKey = onlyDigits(bol.payer?.cpfCnpj || bol.payerDocument || bol.payerDoc || "") || String(bol.payer?.email || bol.payerEmail || "").trim().toLowerCase() || "default";
+    const groupKey = `${rType}::${resKey}::${payerKey}`;
+    if (!reminderGroups.has(groupKey)) {
+      reminderGroups.set(groupKey, { reminderType: rType, boletos: [] });
+    }
+    reminderGroups.get(groupKey).boletos.push(bol);
+  }
+
+  for (const group of reminderGroups.values()) {
+    const disp = await dispatchFaturadoBillingPackage({
+      boletos: group.boletos,
+      isReminder: true,
+      reminderType: group.reminderType,
+      includeNfse: true
+    });
+    if (!disp?.skippedAlreadySettled) {
+      for (const bol of group.boletos) {
+        const enriched = enrichBoletoDynamicStatus(bol);
+        if (group.reminderType === "due_today") {
+          bol.lastDueTodayReminderDate = todayStr;
+          results.push({ boletoId: bol.id, code: bol.code, type: "due_today", dispatch: disp });
+        } else {
+          bol.lastOverdueReminderDate = todayStr;
+          results.push({ boletoId: bol.id, code: bol.code, type: "overdue", daysOverdue: enriched.daysOverdue, dispatch: disp });
+        }
       }
     }
   }
@@ -116459,6 +116734,7 @@ app.get("/api/minibar/reservation-context/:code", (req, res) => {
       minibarOrders: getVisibleReservationMinibarOrders(reservation),
       pendingDiscrepancyOrder,
       courtesyConsumed,
+      minibarFiscalPreferences: reservation.minibarSplitConfig?.fiscalPreferences || null,
       anserveDnd: buildGuestAnserveDndPayload(reservation, getBrasiliaNow().date)
     });
   } catch (err) {
@@ -125648,6 +125924,23 @@ app.get("/api/minibar/analytics/insights-360", (req, res) => {
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// 6.55 CorpFlats TV — Rotas da TV Interativa dos 19 Flats e Painel Gestor (/api/tv/* & /api/admin/tv/*)
+ensureTvSystemState(db);
+registerTvRoutes(app, {
+  db,
+  saveDatabase,
+  getAuthUser,
+  getBrasiliaNow,
+  getCanonicalFlats,
+  CORPFLATS_19_FLATS,
+  isB2bReservation,
+  isPreReservationBlocked,
+  hasReservationBreakfast,
+  buildReservationMinibarStatement,
+  findExistingInvoiceForReservation,
+  getPort: () => (typeof httpServer !== "undefined" && httpServer?.address()?.port) || PORT
 });
 
 // 6.6 Rotina Periódica Smart Flat Hub - Avaliação de Fail-Safe e Playlist (desfasado em +15s para balancear Event Loop)

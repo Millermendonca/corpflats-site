@@ -126,6 +126,8 @@ const MinibarAdmin = lazyWithRetry(() => import('@/pages/minibar-admin'));
 const MinibarInvoices = lazyWithRetry(() => import('@/pages/minibar-invoices'));
 const HrDashboard = lazyWithRetry(() => import('@/pages/hr-dashboard'));
 const PontoMobile = lazyWithRetry(() => import('@/pages/ponto-mobile'));
+const GuestTvPage = lazyWithRetry(() => import('@/pages/guest-tv'));
+const TvAdminPage = lazyWithRetry(() => import('@/pages/tv-admin'));
 const Login = lazyWithRetry(() => import('@/pages/login'));
 const FloatingNewReservationButton = lazyWithRetry(() =>
   import('@/components/floating-new-reservation').then((m) => ({
@@ -431,6 +433,12 @@ function Router() {
         <Route path="/admin/smart-flat-preview/:code" component={SmartFlatPreview} />
         <Route path="/admin/smart-flat-preview" component={SmartFlatPreview} />
         <Route path="/admin/smart-flat-preview/" component={SmartFlatPreview} />
+
+        {/* CorpFlats TV — Central Gestora (/tv-admin) e Interface 10-Foot UI das 19 TVs (/tv) */}
+        <AdminRoute path="/tv-admin" component={TvAdminPage} moduleName="a Central CorpFlats TV (19 Flats)" />
+        <AdminRoute path="/admin/tv" component={TvAdminPage} moduleName="a Central CorpFlats TV (19 Flats)" />
+        <Route path="/tv/:flatNumber" component={GuestTvPage} />
+        <Route path="/tv" component={GuestTvPage} />
 
         {/* Public Booking Engine & SEO Landing Pages */}
         <Route path="/reservar" component={LegacyBookingAliasRoute} />

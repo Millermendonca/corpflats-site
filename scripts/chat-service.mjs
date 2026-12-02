@@ -38,7 +38,193 @@ export function artigoParaNome(nome = "") {
   return "do";
 }
 
-// ─── Construtores Oficiais do Studio /notas (Padrão & Corporativo) ───────────
+// ─── Extrator & Higienizador de Exigências de Corpo da NFS-e (Vouchers B2B) ──
+function normCompareToken(v = "") {
+  return String(v || "")
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function buildExistingIdTokenSet(existingIds = {}) {
+  const set = new Set();
+  for (const val of [
+    existingIds?.b2bNumber,
+    existingIds?.b2bReservationNumber,
+    existingIds?.externalReservationNumber,
+    existingIds?.rloc,
+    existingIds?.b2bLocatorRloc,
+    existingIds?.costCenter,
+    existingIds?.companyName,
+    existingIds?.agencyName
+  ]) {
+    const t = normCompareToken(val);
+    if (t && t.length >= 2) set.add(t);
+  }
+  return set;
+}
+
+const OPERATIONAL_ONLY_CLAUSE_REGEX = new RegExp(
+  [
+    // Regras de privacidade / sigilo com o hóspede
+    "\\bn[aã]o\\s+(?:entregar|exibir|mostrar|repassar|informar|enviar)\\s+(?:a\\s+)?(?:nota(?:\\s+fiscal)?|nfs?-?e|nf|valores?)\\b",
+    "\\bocultar\\s+(?:valores?|nota|nf)\\s+do\\s+h[oó]spede\\b",
+    // Regras de envio/encaminhamento de e-mail ou portal
+    "^\\s*(?:enviar|encaminhar|remeter|mandar|disponibilizar|subir|anexar|postar|protocolar)\\s+(?:as?\\s+|os?\\s+)?(?:notas?\\s+fiscais?|nfs?-?e|nf|boletos?|pdf|xml|documenta[cç][aã]o|faturamento)\\b",
+    "\\b(?:enviar|encaminhar|remeter)\\s+(?:exclusivamente\\s+|somente\\s+|apenas\\s+)?para\\b",
+    "\\binstru[cç][oõ]es\\s+para\\s+envio\\s+da\\s+documenta[cç][aã]o\\b",
+    "\\bdados\\s+para\\s+(?:emiss[aã]o\\s+d[aeo]\\s+nota\\s+fiscal|encaminhamento\\s+da\\s+documenta[cç][aã]o)\\b",
+    // Instruções de tomador/emissão operacional que já vão na tag Tomador
+    "^\\s*(?:\\d+\\.\\s*)?emitir\\s+(?:uma\\s+)?(?:nota(?:\\s+fiscal)?|nfs?-?e|nf)\\s+(?:para\\s+cada\\s+uh|para\\b|contra\\b|em\\s+nome\\b)",
+    "^\\s*(?:\\d+\\.\\s*)?faturar\\s+(?:para|contra|em\\s+nome)\\b",
+    "^\\s*nf\\s+emitida\\s+para\\s+o\\s+h[oó]spede\\b",
+    // Metadados operacionais internos / tarifa / pagamento
+    "^\\s*(?:tarifa\\s+(?:net|comissionada)|debitar\\s+somente|geracao\\s+de\\s+reserva|pagamento\\s+(?:faturado|cart[aã]o)|cart[aã]o\\s+virtual|vcn)\\b",
+    "^\\s*(?:ag[eê]ncia|cliente|empresa|cnpj|endere[cç]o|cep|telefone|e-?mail)\\s*[:\\-]",
+    // Lembretes genéricos sobre campos que o padrão já imprime
+    "^(?:informar|constar|incluir|mencionar)\\s+(?:obrigatoriamente\\s+)?(?:o\\s+|a\\s+|os\\s+|as\\s+)?(?:nome\\s+do\\s+h[oó]spede|per[ií]odo|datas?\\s+de\\s+check-?in|check-?in|check-?out|di[aá]rias|rloc|centro\\s+de\\s+custo)(?:\\s*(?:,|e|\\/)\\s*(?:nome\\s+do\\s+h[oó]spede|per[ií]odo|datas?\\s+de\\s+check-?in|check-?in|check-?out|quantidade\\s+de\\s+di[aá]rias|di[aá]rias|rloc|localizador|centro\\s+de\\s+custo|n[uú]mero\\s+da\\s+reserva|apartamento|flat|valor))+\\s*(?:no\\s+corpo|na\\s+nota(?:\\s+fiscal)?|na\\s+nfs?-?e|na\\s+descri[cç][aã]o)?\\.?$",
+    "^\\s*(?:rloc|centro\\s+de\\s+custo|nome\\s+do\\s+h[oó]spede|per[ií]odo)\\s+obrigat[oó]ri[oa]\\s+(?:no\\s+corpo|na\\s+nota|na\\s+nfs?-?e|na\\s+descri[cç][aã]o)\\.?$"
+  ].join("|"),
+  "i"
+);
+
+export function sanitizeNfseBodyInstructions(rawText = "", existingIds = {}, options = {}) {
+  const input = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!input) return "";
+
+  const preserveManual = Boolean(options?.preserveManual);
+  const existingTokens = buildExistingIdTokenSet(existingIds);
+
+  const rawClauses = input
+    .split(/\n+|\s*\|\s*|\s*;\s*|(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÀÂÊÔÃÕÇ0-9])/)
+    .map(c => c.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+
+  const kept = [];
+  const seenKeys = new Set();
+
+  for (let clause of rawClauses) {
+    // Remove e-mails e URLs soltos para nunca vazarem na NFS-e
+    clause = clause
+      .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "")
+      .replace(/https?:\/\/\S+/gi, "")
+      .replace(/\(\s*\)/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/^[\s\-•·,:;.|]+|[\s\-•·,:;|]+$/g, "")
+      .trim();
+
+    if (!clause || clause.length < 3) continue;
+
+    if (!preserveManual && OPERATIONAL_ONLY_CLAUSE_REGEX.test(clause)) {
+      continue;
+    }
+
+    // Evita repetir isoladamente "Centro de Custo: X" ou "RLOC: X" já presentes na linha Identificadores
+    const kvMatch = clause.match(/^(?:Centro\s+de\s+Custo|CC|Cliente\s+Id|Localizador\s+RLOC|RLOC|Reserva\s+B2B(?:\s+N[º°o.]*)?|Empresa|Ag[eê]ncia)\s*[:\-]+\s*(.+)$/i);
+    if (kvMatch) {
+      const valToken = normCompareToken(kvMatch[1]);
+      if (valToken && existingTokens.has(valToken)) continue;
+    }
+
+    const dedupKey = normCompareToken(clause);
+    if (!dedupKey || seenKeys.has(dedupKey) || existingTokens.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    kept.push(clause);
+  }
+
+  return kept.join(" | ").slice(0, 450).trim();
+}
+
+export function extractNfseBodyInstructionsFromText(rawText = "", existingIds = {}) {
+  const text = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+
+  const existingTokens = buildExistingIdTokenSet(existingIds);
+  const collected = [];
+  const seenTokens = new Set();
+
+  const pushUnique = (label, value) => {
+    const cleanVal = String(value || "")
+      .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "")
+      .replace(/https?:\/\/\S+/gi, "")
+      .replace(/\s+/g, " ")
+      .replace(/^[:\-\s.,;|/]+|[:\-\s.,;|/]+$/g, "")
+      .trim();
+    if (!cleanVal || cleanVal.length < 2) return;
+    if (/^(?:sim|nao|não|n\/?a|obrigat[oó]ri[oa]|constar|informar|nota|fiscal|envio|enviar|para|com|sem)$/i.test(cleanVal)) return;
+    const valTok = normCompareToken(cleanVal);
+    if (!valTok || existingTokens.has(valTok) || seenTokens.has(valTok)) return;
+    seenTokens.add(valTok);
+    collected.push(label ? `${label}: ${cleanVal}` : cleanVal);
+  };
+
+  // 1. Campos estruturados comuns em vouchers corporativos que não estão nos campos B2B padrão
+  const structuredPatterns = [
+    {
+      label: "Pedido de Compra",
+      re: /\b(?:Pedido\s+de\s+Compra|Ordem\s+de\s+Compra|N[º°o.]*\s*(?:do\s+)?Pedido(?:\s+de\s+Compra)?|Purchase\s+Order|\bO\.?C\.?\b|\bP\.?O\.?\b)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,40})/gi
+    },
+    {
+      label: "OS",
+      re: /\b(?:Ordem\s+de\s+Servi[cç]o|N[º°o.]*\s*(?:da\s+)?O\.?S\.?|\bO\.?S\.?\b)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,40})/gi
+    },
+    {
+      label: "Requisição",
+      re: /\b(?:Requisi[cç][aã]o|Solicita[cç][aã]o\s+de\s+Viagem|N[º°o.]*\s*(?:da\s+)?Requisi[cç][aã]o|\bR\.?C\.?\b|\bS\.?R\.?\b)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,40})/gi
+    },
+    {
+      label: "Contrato",
+      re: /\b(?:N[º°o.]*\s*(?:do\s+)?)?Contrato\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,40})/gi
+    },
+    {
+      label: "Projeto",
+      re: /\b(?:C[oó]digo\s+do\s+Projeto|Projeto|PEP|Elemento\s+PEP|WBS)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/ -]{1,45}?)(?=(?:\s*[|,;.\r\n]|\s+(?:Centro|C[oó]digo|CNPJ|CPF|E-?mail|Enviar|Emitir|H[oó]spede|Check-?in)|$))/gi
+    },
+    {
+      label: "Matrícula",
+      re: /\b(?:Matr[ií]cula|Registro\s+Funcional|ID\s+Colaborador|C[oó]digo\s+Colaborador)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,32})/gi
+    },
+    {
+      label: "Código Identificador",
+      re: /\b(?:C[oó]digo\s+Identificador|C[oó]d\.?\s*Identificador|Protocolo(?:\s+de\s+Viagem)?|N[º°o.]*\s*(?:da\s+)?Autoriza[cç][aã]o)\s*(?:n[º°o.]*\s*)?[:\-]+[^\S\r\n]*([A-Za-z0-9][A-Za-z0-9._\/-]{1,40})/gi
+    },
+    {
+      label: "Conta Contábil",
+      re: /\b(?:Conta\s+Cont[aá]bil|Unidade\s+de\s+Neg[oó]cio|Aprovador)\s*[:\-]+[^\S\r\n]*([A-Za-z0-9ÁÉÍÓÚÀÂÊÔÃÕÇáéíóúàâêôãõç][A-Za-z0-9ÁÉÍÓÚÀÂÊÔÃÕÇáéíóúàâêôãõç._\/ -]{1,45}?)(?=(?:\s*[|,;.\r\n]|\s+(?:Centro|C[oó]digo|CNPJ|CPF|E-?mail|Enviar|Emitir)|$))/gi
+    }
+  ];
+
+  for (const { label, re } of structuredPatterns) {
+    for (const m of text.matchAll(re)) {
+      pushUnique(label, m[1]);
+    }
+  }
+
+  // 2. Diretivas explícitas mandando constar texto/dado no corpo ou discriminação da NFS-e
+  const bodyDirectivePatterns = [
+    /(?:informar|constar|inserir|incluir|mencionar|destacar|discriminar|descrever|especificar|colocar|citar|indicar)\s+(?:obrigatoriamente\s+)?(?:no\s+corpo|na\s+descri[cç][aã]o|na\s+discrimina[cç][aã]o|nas\s+observa[cç][oõ]es|no\s+campo\s+de\s+(?:descri[cç][aã]o|discrimina[cç][aã]o|observa[cç][oõ]es))\s+(?:d[ae]\s+(?:nota(?:\s+fiscal)?|nfs?-?e|servi[cç]os?)\s*)?[:\-]+[^\S\r\n]*([^\r\n;|]+)/gi,
+    /(?:observa[cç][aã]o|observa[cç][oõ]es|texto|informa[cç][oõ]es?)\s+(?:obrigat[oó]ri[ao]s?\s+)?(?:para\s+(?:o\s+)?corpo|no\s+corpo|na\s+descri[cç][aã]o|na\s+discrimina[cç][aã]o)\s+d[ae]\s+(?:nota(?:\s+fiscal)?|nfs?-?e)\s*[:\-]+[^\S\r\n]*([^\r\n;|]+)/gi
+  ];
+
+  for (const pat of bodyDirectivePatterns) {
+    for (const m of text.matchAll(pat)) {
+      const cleanedDirective = sanitizeNfseBodyInstructions(m[1], existingIds);
+      if (cleanedDirective) {
+        const dTok = normCompareToken(cleanedDirective);
+        if (dTok && !seenTokens.has(dTok) && !Array.from(seenTokens).some(st => dTok.includes(st) && st.length >= 4 && cleanedDirective.length <= 60)) {
+          seenTokens.add(dTok);
+          collected.push(cleanedDirective);
+        }
+      }
+    }
+  }
+
+  return sanitizeNfseBodyInstructions(collected.join(" | "), existingIds);
+}
+
+// ─── Construtores Oficiais do Studio /notas (Padrão, Corporativo & Consolidado) ─
 export function buildStandardDescription(
   guestName = "Hóspede",
   flat = "",
@@ -60,6 +246,13 @@ export function buildStandardDescription(
   if (extra?.costCenter) idParts.push(`CC: ${extra.costCenter}`);
   if (idParts.length > 0) {
     desc += `\nRef.: ${idParts.join(" | ")}`;
+  }
+  const explicitBody = String(extra?.nfseBodyInstructions || "").trim();
+  const resolvedBody = explicitBody
+    ? sanitizeNfseBodyInstructions(explicitBody, extra, { preserveManual: true })
+    : (extra?.invoicingInstructions ? extractNfseBodyInstructionsFromText(extra.invoicingInstructions, extra) : "");
+  if (resolvedBody) {
+    desc += `\nObservações: ${resolvedBody}`;
   }
   return desc;
 }
@@ -88,7 +281,106 @@ export function buildCorporateDescription(
   if (idParts.length > 0) {
     desc += `\nIdentificadores: ${idParts.join(" | ")}`;
   }
+  const explicitBody = String(extra?.nfseBodyInstructions || "").trim();
+  const resolvedBody = explicitBody
+    ? sanitizeNfseBodyInstructions(explicitBody, extra, { preserveManual: true })
+    : (extra?.invoicingInstructions ? extractNfseBodyInstructionsFromText(extra.invoicingInstructions, extra) : "");
+  if (resolvedBody) {
+    desc += `\nObservações: ${resolvedBody}`;
+  }
   return desc;
+}
+
+export function buildConsolidatedNfseDescription(reservations = [], options = {}) {
+  const list = (Array.isArray(reservations) ? reservations : []).filter(Boolean);
+  const isCorporate = options?.isCorporate !== undefined
+    ? Boolean(options.isCorporate)
+    : ["company", "agency", "pj"].includes(String(options?.recipientType || options?.tomadorType || "").trim().toLowerCase());
+
+  const formatBrl = (v) =>
+    Number(v || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  // Deduplica segmentos históricos de troca de flat quando presentes
+  const filteredItems = list.filter(item => !item?.isRoomMoveHistoricalSegment);
+  const effectiveItems = filteredItems.length > 0 ? filteredItems : list;
+
+  const lines = [
+    isCorporate
+      ? "Faturamento consolidado referente aos serviços de hospedagem corporativa para os seguintes hóspedes/colaboradores:"
+      : "Faturamento consolidado referente aos serviços de hospedagem para os seguintes hóspedes:"
+  ];
+
+  let computedTotal = 0;
+  const bodyNotesSet = new Set();
+  const bodyNotesList = [];
+
+  for (const item of effectiveItems) {
+    const checkIn = item.checkinDate ? String(item.checkinDate).substring(0, 10) : "";
+    const rawCheckout = (item.earlyCheckout && item.originalCheckoutDate)
+      ? item.originalCheckoutDate
+      : item.checkoutDate;
+    const checkOut = rawCheckout ? String(rawCheckout).substring(0, 10) : "";
+    let diarias = Number(item.quantidadeDiarias || item.diarias || item.nights) || 1;
+    if (checkIn && checkOut) {
+      const t1 = new Date(checkIn).getTime();
+      const t2 = new Date(checkOut).getTime();
+      if (!isNaN(t1) && !isNaN(t2) && t2 > t1) {
+        diarias = Math.max(1, Math.round((t2 - t1) / 86400000));
+      }
+    }
+    const itemVal = typeof options?.getItemAmount === "function"
+      ? Number(options.getItemAmount(item) || 0)
+      : Number(item.accommodationAmount ?? item.totalAmount ?? (Number(item.dailyRate || 0) * diarias) ?? 0);
+    computedTotal += itemVal;
+
+    const guestLabel = item.guestName || item.guest?.fullName || (isCorporate ? "Colaborador" : "Hóspede");
+    const flatLabel = item.flatNumber ? `Flat ${item.flatNumber}` : "Flat N/D";
+    const idTags = [
+      (item.b2bReservationNumber || item.externalReservationNumber)
+        ? `B2B #${item.b2bReservationNumber || item.externalReservationNumber}`
+        : "",
+      item.b2bLocatorRloc ? `RLOC ${item.b2bLocatorRloc}` : "",
+      item.costCenter ? `CC ${item.costCenter}` : ""
+    ].filter(Boolean).join(" | ");
+
+    const periodPart = checkIn && checkOut ? `, ${checkIn} a ${checkOut}` : "";
+    const diariasPart = ` - ${diarias} ${diarias === 1 ? "diária" : "diárias"}`;
+    const tagsPart = idTags ? ` [${idTags}]` : "";
+    lines.push(`• ${guestLabel} (${flatLabel}${periodPart}${diariasPart}${tagsPart}): R$ ${formatBrl(itemVal)}`);
+
+    const itemExtra = {
+      b2bNumber: item.b2bReservationNumber || item.externalReservationNumber || undefined,
+      rloc: item.b2bLocatorRloc || undefined,
+      costCenter: item.costCenter || undefined,
+      companyName: item.companyName || undefined,
+      agencyName: item.agencyTradeName || item.agencyName || undefined
+    };
+    const explicitBody = String(item.nfseBodyInstructions || "").trim();
+    const resolvedItemBody = explicitBody
+      ? sanitizeNfseBodyInstructions(explicitBody, itemExtra, { preserveManual: true })
+      : (item.invoicingInstructions ? extractNfseBodyInstructionsFromText(item.invoicingInstructions, itemExtra) : "");
+    if (resolvedItemBody) {
+      const k = normCompareToken(resolvedItemBody);
+      if (k && !bodyNotesSet.has(k)) {
+        bodyNotesSet.add(k);
+        bodyNotesList.push(resolvedItemBody);
+      }
+    }
+  }
+
+  const finalTotal = options?.totalAmount !== undefined && Number(options.totalAmount) > 0
+    ? Number(options.totalAmount)
+    : Math.round(computedTotal * 100) / 100;
+
+  lines.push(`Valor Total: R$ ${formatBrl(finalTotal)}.`);
+  lines.push("Local: CorpFlats.");
+  lines.push("Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ");
+
+  if (bodyNotesList.length > 0) {
+    lines.push(`Observações: ${bodyNotesList.join(" | ").slice(0, 450)}`);
+  }
+
+  return lines.join("\n");
 }
 
 export function extractNormalizedGuestAddress(src = {}, fallbackDoc = "") {
@@ -204,7 +496,7 @@ export function extractNormalizedGuestAddress(src = {}, fallbackDoc = "") {
 export function buildOfficialNfseDraftForReservation(db, options = {}) {
   const isResObject = options && typeof options === "object" && ("checkinDate" in options || "flatNumber" in options || "guestName" in options) && !("reservation" in options);
   const r = isResObject ? options : (options?.reservation || null);
-  const preferType = isResObject ? null : (options?.preferType || null);
+  const preferType = isResObject ? null : (options?.preferType || options?.invoiceRecipientType || null);
 
   const firstResSlot = Array.isArray(r?.guests) && r.guests.length > 0 ? r.guests[0] : null;
   const checkinInfo = r?.checkinData || r?.fnrh || null;
@@ -662,12 +954,21 @@ export function buildOfficialNfseDraftForReservation(db, options = {}) {
     ? Number(confFiscal.valorServico)
     : valorOriginal;
 
-  const extraIds = {
+  const baseExtraIds = {
     b2bNumber: r?.b2bReservationNumber || r?.externalReservationNumber || options?.b2bNumber || undefined,
     rloc: r?.b2bLocatorRloc || options?.rloc || undefined,
     costCenter: r?.costCenter || options?.costCenter || undefined,
     companyName: crmComp?.corporateName || crmComp?.tradeName || r?.companyName || undefined,
     agencyName: crmAgency?.tradeName || crmAgency?.corporateName || r?.agencyTradeName || r?.agencyName || undefined
+  };
+  const explicitNfseBody = String(r?.nfseBodyInstructions || options?.nfseBodyInstructions || "").trim();
+  const resolvedNfseBodyInstructions = explicitNfseBody
+    ? sanitizeNfseBodyInstructions(explicitNfseBody, baseExtraIds, { preserveManual: true })
+    : extractNfseBodyInstructionsFromText(r?.invoicingInstructions || options?.invoicingInstructions || "", baseExtraIds);
+  const extraIds = {
+    ...baseExtraIds,
+    nfseBodyInstructions: resolvedNfseBodyInstructions || undefined,
+    invoicingInstructions: r?.invoicingInstructions || options?.invoicingInstructions || undefined
   };
 
   // Opções de Tomador (PF, Empresa PJ, Agência PJ) exatamente como /notas
@@ -1087,6 +1388,13 @@ export function buildOfficialNfseDraftForReservation(db, options = {}) {
     customTemplate.trim() !== DEFAULT_FISCAL_TEMPLATE.trim()
   );
 
+  const isCorporateTomador = Boolean(
+    recipientType === "company" ||
+    recipientType === "agency" ||
+    String(activeOption.tomadorTipo || "").toUpperCase() === "PJ" ||
+    onlyDigits(activeOption.tomadorCpfCnpj || "").length === 14
+  );
+
   let descricaoServico;
   if (hasCustomSavedDesc) {
     descricaoServico = confFiscal.descricaoServico;
@@ -1102,6 +1410,24 @@ export function buildOfficialNfseDraftForReservation(db, options = {}) {
       quantidadeDiarias: diarias,
       valorServico
     }, customTemplate);
+    const tmplIdParts = [];
+    if (extraIds.b2bNumber && !descricaoServico.includes(String(extraIds.b2bNumber))) {
+      tmplIdParts.push(`Reserva B2B Nº ${extraIds.b2bNumber}`);
+    }
+    if (extraIds.rloc && !descricaoServico.includes(String(extraIds.rloc))) {
+      tmplIdParts.push(`${isCorporateTomador ? "Localizador RLOC" : "RLOC"}: ${extraIds.rloc}`);
+    }
+    if (extraIds.costCenter && !descricaoServico.includes(String(extraIds.costCenter))) {
+      tmplIdParts.push(`${isCorporateTomador ? "Centro de Custo" : "CC"}: ${extraIds.costCenter}`);
+    }
+    if (tmplIdParts.length > 0) {
+      descricaoServico += `\n${isCorporateTomador ? "Identificadores" : "Ref."}: ${tmplIdParts.join(" | ")}`;
+    }
+    if (resolvedNfseBodyInstructions && !descricaoServico.includes(resolvedNfseBodyInstructions)) {
+      descricaoServico += `\nObservações: ${resolvedNfseBodyInstructions}`;
+    }
+  } else if (isCorporateTomador) {
+    descricaoServico = buildCorporateDescription(guestName, flatNumber, checkIn, checkOut, diarias, extraIds);
   } else {
     descricaoServico = buildStandardDescription(guestName, flatNumber, checkIn, checkOut, diarias, extraIds);
   }
@@ -1134,6 +1460,7 @@ export function buildOfficialNfseDraftForReservation(db, options = {}) {
     descricaoServico,
     discriminacao: descricaoServico,
     discriminacaoSugerida: descricaoServico,
+    nfseBodyInstructions: resolvedNfseBodyInstructions || "",
     invoiceRecipientType: recipientType,
     expectedRecipientType: recipientType,
     missingRequiredDocument: !hasValidActiveDoc,

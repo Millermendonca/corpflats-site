@@ -1474,5 +1474,207 @@ endstream endobj
     });
   });
 
+  describe('12. Novo Layout B2B Reservas (Card "Reservado por"), Blindagem Anti-CNPJ e Fusão PDF + Corpo do E-mail', () => {
+    it('12.1 Deve extrair Emissor, E-mail, Telefone cru (1122734343 -> (11) 2273-4343), Agência, Ponto de venda e CNPJ no novo layout em linha única e multilinhas', () => {
+      const sameLineLayout = `
+Confirmação de Reserva
+Reserva: 25545077 Confirmada Emissão: 01/12/2026 15:03
+Reservado por
+Emissor: Giovanna Email: corporativo@orleanstur.com.br Telefone: 1122734343
+Agência: ORLEANSTUR Ponto de venda: ORLEANSTUR- NET CNPJ: 21331404000138
+Reservado para
+Hóspede: JOAO DA SILVA
+Check-in: 02/12/2026
+Check-out: 04/12/2026
+Diária: R$ 280,00
+`;
+      const p1 = parseB2bVoucherText({ rawText: sameLineLayout });
+      assert.strictEqual(p1.b2bReservationNumber, '25545077');
+      assert.strictEqual(p1.agencyName, 'ORLEANSTUR');
+      assert.strictEqual(p1.agencyPosUnit, 'ORLEANSTUR- NET');
+      assert.strictEqual(p1.agencyCnpj, '21.331.404/0001-38');
+      assert.strictEqual(p1.agencyAgentName, 'Giovanna');
+      assert.strictEqual(p1.agencyAgentEmail, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(p1.agencyAgentPhone, '(11) 2273-4343');
+
+      const multilinePdfLayout = `
+Confirmação de Reserva
+Reserva:
+25545077
+Confirmada
+Emissão:
+01/12/2026 15:03
+Reservado por
+Emissor:
+Giovanna
+Email:
+corporativo@orleanstur.com.br
+Telefone:
+1122734343
+Agência:
+ORLEANSTUR
+Ponto de venda:
+ORLEANSTUR- NET
+CNPJ:
+21331404000138
+Reservado para
+Hóspede: JOAO DA SILVA
+Check-in: 02/12/2026
+Check-out: 04/12/2026
+Diária: R$ 280,00
+`;
+      const p2 = parseB2bVoucherText({
+        htmlText: '<p>Confirmação da Reserva: 25545077</p><p>Reservado por: Giovanna</p><p>Agência: ORLEANSTUR</p><p>Forma de pagamento: Faturado</p>',
+        pdfText: multilinePdfLayout,
+        rawText: multilinePdfLayout
+      });
+      assert.strictEqual(p2.agencyName, 'ORLEANSTUR');
+      assert.strictEqual(p2.agencyPosUnit, 'ORLEANSTUR- NET');
+      assert.strictEqual(p2.agencyCnpj, '21.331.404/0001-38');
+      assert.strictEqual(p2.agencyAgentName, 'Giovanna');
+      assert.strictEqual(p2.agencyAgentEmail, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(p2.agencyAgentPhone, '(11) 2273-4343');
+    });
+
+    it('12.2 Jamais deve capturar dígitos de CNPJ sem pontuação (ex: 21331404000138) como telefone do solicitante', () => {
+      const noPhoneVoucher = `
+Confirmação de Reserva
+Reserva: 25545078
+Reservado por
+Emissor:
+Giovanna
+Email:
+corporativo@orleanstur.com.br
+Agência:
+ORLEANSTUR
+Ponto de venda:
+ORLEANSTUR- NET
+CNPJ:
+21331404000138
+Reservado para
+Hóspede: MARIA SOUZA
+Check-in: 05/12/2026
+Check-out: 06/12/2026
+`;
+      const parsed = parseB2bVoucherText({ rawText: noPhoneVoucher });
+      assert.strictEqual(parsed.agencyCnpj, '21.331.404/0001-38');
+      assert.strictEqual(parsed.agencyAgentName, 'Giovanna');
+      assert.strictEqual(parsed.agencyAgentEmail, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(parsed.agencyAgentPhone, '', 'Telefone deve ficar vazio quando ausente, jamais pegar pedaço do CNPJ');
+    });
+
+    it('12.3 Deve mesclar instruções de NF e e-mails fiscais do corpo do e-mail + PDF sem duplicar, prevalecendo o corpo em conflito explícito', async () => {
+      const mockDb = createCleanMockDb();
+      const pdfLines = [
+        'Confirmacao de Reserva',
+        'Reserva: 25545090',
+        'Reservado por',
+        'Emissor: Giovanna',
+        'Email: corporativo@orleanstur.com.br',
+        'Telefone: 1122734343',
+        'Agencia: ORLEANSTUR',
+        'Ponto de venda: ORLEANSTUR- NET',
+        'CNPJ: 21331404000138',
+        'Reservado para',
+        'Hospede: Carlos Henrique Souza',
+        'Check-in: 10/12/2026',
+        'Check-out: 12/12/2026',
+        'Diaria: R$ 280,00',
+        'Instrucoes para envio da documentacao',
+        'Enviar notas fiscais para faturamento@orleanstur.com.br',
+        'Dados para emissao de nota fiscal',
+        'Nome: EMPRESA PADRAO PDF LTDA',
+        'CNPJ: 12.345.678/0001-99'
+      ];
+      const pdfBuffer = await createPdfBuffer(pdfLines);
+
+      // Caso A: Corpo do e-mail complementa com instrução fiscal extra + e-mail extra + pedido/PO -> deve unir sem duplicar
+      const webhookPayloadMerge = {
+        subject: 'Confirmação da Reserva: 25545090 - Carlos Henrique Souza',
+        fromAddress: 'reserva@b2breservas.com.br',
+        summary: 'Segue voucher em anexo.',
+        content: `
+          <p>Olá, segue voucher da reserva 25545090.</p>
+          <p>Observação para Nota Fiscal: NÃO ENTREGAR A NOTA FISCAL AO HÓSPEDE. Pedido de Compra: PO-98765. Enviar notas fiscais para fiscal.cliente@empresa.com.br.</p>
+        `,
+        attachments: [
+          {
+            filename: 'voucher_25545090.pdf',
+            contentType: 'application/pdf',
+            content: pdfBuffer
+          }
+        ]
+      };
+
+      const resMerge = await handleZohoIncomingWebhook(mockDb, () => {}, webhookPayloadMerge);
+      assert.strictEqual(resMerge.ok, true);
+      const created = mockDb.reservations.find(r => r.b2bReservationNumber === '25545090');
+      assert.ok(created, 'Reserva 25545090 deve ser criada via webhook');
+      assert.strictEqual(created.agencyName, 'ORLEANSTUR');
+      assert.strictEqual(created.agencyAgentName, 'Giovanna');
+      assert.strictEqual(created.agencyAgentEmail, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(created.agencyAgentPhone, '(11) 2273-4343');
+      assert.strictEqual(created.requesterInfo.name, 'Giovanna');
+      assert.strictEqual(created.requesterInfo.email, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(created.requesterInfo.phone, '(11) 2273-4343');
+      assert.strictEqual(created.costCenter, 'PO-98765');
+      assert.strictEqual(created.nfHideFromGuest, true);
+      assert.ok(created.nfDeliveryEmails.includes('fiscal.cliente@empresa.com.br'), 'Deve incluir e-mail de NF do corpo do e-mail');
+      assert.ok(created.nfDeliveryEmails.includes('faturamento@orleanstur.com.br'), 'Deve incluir e-mail de NF do PDF');
+      assert.ok(created.invoicingInstructions.includes('PO-98765'), 'Deve preservar instrução fiscal do corpo do e-mail');
+
+      // Caso B: Conflito explícito no corpo do e-mail (novo CNPJ tomador e e-mail exclusivo) -> corpo do e-mail prevalece
+      const conflictParsed = parseB2bVoucherText({
+        htmlText: `
+          <p>Atenção faturamento: Emitir a Nota Fiscal em nome da Nova Contratante S.A. (CNPJ 98.765.432/0001-10) e enviar notas fiscais exclusivamente para nf.exclusiva@novacontratante.com.br.</p>
+        `,
+        pdfText: pdfLines.join('\n'),
+        rawText: pdfLines.join('\n')
+      });
+      assert.strictEqual(conflictParsed.agencyAgentName, 'Giovanna');
+      assert.strictEqual(conflictParsed.agencyAgentEmail, 'corporativo@orleanstur.com.br');
+      assert.strictEqual(conflictParsed.agencyAgentPhone, '(11) 2273-4343');
+      assert.strictEqual(conflictParsed.companyCnpj, '98.765.432/0001-10');
+      assert.strictEqual(conflictParsed.companyName, 'Nova Contratante S.A.');
+      assert.deepStrictEqual(conflictParsed.nfDeliveryEmails, ['nf.exclusiva@novacontratante.com.br']);
+    });
+
+    it('12.4 Fallback de CRM não deve atribuir e-mail/telefone de outro agente da mesma agência quando o emissor do voucher for diferente', () => {
+      const mockDb = createCleanMockDb();
+      mockDb.agencies.push({
+        id: 88,
+        tradeName: 'ORLEANSTUR',
+        corporateName: 'ORLEANSTUR',
+        cnpj: '21.331.404/0001-38',
+        email: 'atendimento@orleanstur.com.br',
+        phone: '(11) 3000-0000',
+        agents: [
+          { name: 'Outro Agente', email: 'outro@orleanstur.com.br', phone: '(11) 98888-1111' }
+        ]
+      });
+
+      const parsedWithoutContact = {
+        b2bReservationNumber: '25545099',
+        guestName: 'Pedro Alvares',
+        checkinDate: '2026-12-15',
+        checkoutDate: '2026-12-17',
+        nights: 2,
+        dailyRate: 280,
+        totalAmount: 560,
+        agencyName: 'ORLEANSTUR',
+        agencyCnpj: '21.331.404/0001-38',
+        agencyAgentName: 'Giovanna',
+        agencyAgentEmail: '',
+        agencyAgentPhone: ''
+      };
+
+      const res = ingestB2bVoucherIntoDb(mockDb, parsedWithoutContact, { autoSendCredentialEmail: false });
+      assert.strictEqual(res.ok, true);
+      assert.strictEqual(res.reservation.agencyAgentName, 'Giovanna');
+      assert.strictEqual(res.reservation.agencyAgentEmail, 'atendimento@orleanstur.com.br', 'Deve cair no e-mail geral da agência, não no e-mail pessoal de Outro Agente');
+      assert.strictEqual(res.reservation.agencyAgentPhone, '(11) 3000-0000', 'Deve cair no telefone geral da agência, não no celular de Outro Agente');
+    });
+  });
+
 });
 

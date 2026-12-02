@@ -148,7 +148,9 @@ export function FloatingNewReservationButton() {
     location.startsWith('/recepcao') ||
     location.startsWith('/reception') ||
     location.startsWith('/frigobar-reposicao') ||
-    location.startsWith('/anserve/reposicao');
+    location.startsWith('/anserve/reposicao') ||
+    location === '/tv' ||
+    location.startsWith('/tv/');
 
   if (!isAdminUser || isHiddenRoute) {
     return null;

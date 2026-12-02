@@ -903,7 +903,7 @@ export default function FiscalInvoicesPage() {
     checkin?: string,
     checkout?: string,
     diarias?: number,
-    extra?: { rloc?: string; b2bNumber?: string; costCenter?: string; agencyName?: string; companyName?: string }
+    extra?: { rloc?: string; b2bNumber?: string; costCenter?: string; agencyName?: string; companyName?: string; nfseBodyInstructions?: string }
   ) => {
     let desc = `Nota fiscal de prestação de serviços de hospedagem corporativa referente ao hóspede/colaborador ${guestName}`
     if (flat) desc += `, no Flat ${flat}`
@@ -921,6 +921,10 @@ export default function FiscalInvoicesPage() {
     if (idParts.length > 0) {
       desc += `\nIdentificadores: ${idParts.join(" | ")}`
     }
+    const bodyNotes = String(extra?.nfseBodyInstructions || "").trim()
+    if (bodyNotes) {
+      desc += `\nObservações: ${bodyNotes}`
+    }
     return desc
   }
 
@@ -930,7 +934,7 @@ export default function FiscalInvoicesPage() {
     checkin?: string,
     checkout?: string,
     diarias?: number,
-    extra?: { rloc?: string; b2bNumber?: string; costCenter?: string }
+    extra?: { rloc?: string; b2bNumber?: string; costCenter?: string; nfseBodyInstructions?: string }
   ) => {
     let desc = `Nota relativa à hospedagem de ${guestName}`
     if (flat) desc += `, no Flat ${flat}`
@@ -945,6 +949,10 @@ export default function FiscalInvoicesPage() {
     if (extra?.costCenter) idParts.push(`CC: ${extra.costCenter}`)
     if (idParts.length > 0) {
       desc += `\nRef.: ${idParts.join(" | ")}`
+    }
+    const bodyNotes = String(extra?.nfseBodyInstructions || "").trim()
+    if (bodyNotes) {
+      desc += `\nObservações: ${bodyNotes}`
     }
     return desc
   }
@@ -992,7 +1000,8 @@ export default function FiscalInvoicesPage() {
       b2bNumber: r.b2bReservationNumber || r.externalReservationNumber || undefined,
       rloc: r.b2bLocatorRloc || undefined,
       costCenter: r.costCenter || undefined,
-      agencyName: r.agencyTradeName || r.agencyName || undefined
+      agencyName: r.agencyTradeName || r.agencyName || undefined,
+      nfseBodyInstructions: r.nfseBodyInstructions || undefined
     } : undefined
 
     const desc = guestName 
@@ -1120,7 +1129,8 @@ export default function FiscalInvoicesPage() {
       rloc: r?.b2bLocatorRloc || undefined,
       costCenter: r?.costCenter || undefined,
       companyName: r?.companyName || linkedCompany?.corporateName || linkedCompany?.name || undefined,
-      agencyName: ag?.tradeName || ag?.corporateName || r?.agencyTradeName || r?.agencyName || undefined
+      agencyName: ag?.tradeName || ag?.corporateName || r?.agencyTradeName || r?.agencyName || undefined,
+      nfseBodyInstructions: r?.nfseBodyInstructions || undefined
     }
 
     const desc = buildCorporateDescription(guestName, flat, checkin, checkout, diarias, extraIds)
@@ -1232,7 +1242,8 @@ export default function FiscalInvoicesPage() {
     const extraIds = r ? {
       b2bNumber: r.b2bReservationNumber || r.externalReservationNumber || undefined,
       rloc: r.b2bLocatorRloc || undefined,
-      costCenter: r.costCenter || undefined
+      costCenter: r.costCenter || undefined,
+      nfseBodyInstructions: r.nfseBodyInstructions || undefined
     } : undefined
 
     const desc = buildStandardDescription(guestName, flat, checkin, checkout, diarias, extraIds)
@@ -1344,7 +1355,8 @@ export default function FiscalInvoicesPage() {
     const extraIds = r ? {
       b2bNumber: r.b2bReservationNumber || r.externalReservationNumber || undefined,
       rloc: r.b2bLocatorRloc || undefined,
-      costCenter: r.costCenter || undefined
+      costCenter: r.costCenter || undefined,
+      nfseBodyInstructions: r.nfseBodyInstructions || undefined
     } : undefined
 
     const desc = buildStandardDescription(realGuestName, flat, checkin, checkout, diarias, extraIds)
@@ -2903,7 +2915,8 @@ export default function FiscalInvoicesPage() {
       rloc: res.b2bLocatorRloc || undefined,
       costCenter: res.costCenter || undefined,
       companyName: res.company?.corporateName || res.companyName || undefined,
-      agencyName: res.agency?.tradeName || res.agency?.corporateName || res.agencyName || undefined
+      agencyName: res.agency?.tradeName || res.agency?.corporateName || res.agencyName || undefined,
+      nfseBodyInstructions: res.nfseBodyInstructions || undefined
     }
 
     const desc = (isAgency || isComp)
@@ -3042,7 +3055,8 @@ export default function FiscalInvoicesPage() {
           rloc: item.b2bLocatorRloc || undefined,
           costCenter: item.costCenter || undefined,
           companyName: item.company?.corporateName || item.companyName || undefined,
-          agencyName: item.agency?.tradeName || item.agency?.corporateName || item.agencyName || undefined
+          agencyName: item.agency?.tradeName || item.agency?.corporateName || item.agencyName || undefined,
+          nfseBodyInstructions: item.nfseBodyInstructions || undefined
         }
         const itemDeliveryEmails = parseEmailList(item.nfDeliveryEmails)
         const rawItemEmail = item.activeTomadorType === "agency"
@@ -3168,16 +3182,24 @@ export default function FiscalInvoicesPage() {
     setConsolidatedEmitting(true)
     const totalVal = selectedB2BItems.reduce((acc, i) => acc + Number(i.totalAmount || 0), 0)
 
+    const fmtBrl = (v: number) => Number(v || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     let corporateDesc = `Faturamento consolidado referente aos serviços de hospedagem corporativa para os seguintes hóspedes/colaboradores:\n`
+    const bodyNotesSet = new Set<string>()
     selectedB2BItems.forEach(i => {
       const idTags = [
         i.b2bReservationNumber ? `B2B #${i.b2bReservationNumber}` : "",
         i.b2bLocatorRloc ? `RLOC ${i.b2bLocatorRloc}` : "",
         i.costCenter ? `CC ${i.costCenter}` : ""
       ].filter(Boolean).join(" | ")
-      corporateDesc += `• ${i.guestName || 'Colaborador'} (Flat ${i.flatNumber}, ${i.checkinDate} a ${i.checkoutDate} - ${i.diarias} diárias${idTags ? ` [${idTags}]` : ""}): R$ ${Number(i.totalAmount || 0).toFixed(2)}\n`
+      const dCount = Number(i.diarias || 1)
+      corporateDesc += `• ${i.guestName || 'Colaborador'} (Flat ${i.flatNumber}, ${i.checkinDate} a ${i.checkoutDate} - ${dCount} ${dCount === 1 ? "diária" : "diárias"}${idTags ? ` [${idTags}]` : ""}): R$ ${fmtBrl(Number(i.totalAmount || 0))}\n`
+      const bn = String(i.nfseBodyInstructions || "").trim()
+      if (bn) bodyNotesSet.add(bn)
     })
-    corporateDesc += `Valor Total: R$ ${totalVal.toFixed(2)}.\nLocal: CorpFlats - Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes/RJ.`
+    corporateDesc += `Valor Total: R$ ${fmtBrl(totalVal)}.\nLocal: CorpFlats.\nRua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ`
+    if (bodyNotesSet.size > 0) {
+      corporateDesc += `\nObservações: ${Array.from(bodyNotesSet).join(" | ")}`
+    }
 
     const tomadorNome = targetEntity.corporateName || targetEntity.tradeName || targetEntity.name
     const tomadorCpfCnpj = (targetEntity.cnpj || "").replace(/\D/g, "")
@@ -4998,7 +5020,8 @@ export default function FiscalInvoicesPage() {
                                   rloc: linkedReservation.b2bLocatorRloc || undefined,
                                   costCenter: linkedReservation.costCenter || undefined,
                                   companyName: linkedCompany?.corporateName || linkedReservation.companyName || undefined,
-                                  agencyName: linkedAgency?.tradeName || linkedAgency?.corporateName || linkedReservation.agencyName || undefined
+                                  agencyName: linkedAgency?.tradeName || linkedAgency?.corporateName || linkedReservation.agencyName || undefined,
+                                  nfseBodyInstructions: linkedReservation.nfseBodyInstructions || undefined
                                 } : undefined
                                 const desc = (tomadorMode === "pj" || tomadorMode === "agency")
                                   ? buildCorporateDescription(guest, formFlatNumber, formCheckin, formCheckout, formDiarias, extraIds)

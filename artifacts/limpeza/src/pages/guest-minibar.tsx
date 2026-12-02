@@ -413,6 +413,13 @@ export default function GuestMinibar() {
       if (data.splitConfig.itemAssignments && typeof data.splitConfig.itemAssignments === "object") {
         setItemAssignments(data.splitConfig.itemAssignments);
       }
+      if (data.splitConfig.fiscalPreferences) {
+        const fp = data.splitConfig.fiscalPreferences;
+        if (typeof fp.wantsInvoice === "boolean") setWantsInvoice(fp.wantsInvoice);
+        if (fp.invoicePreference === "detailed" || fp.invoicePreference === "water" || fp.invoicePreference === "minibar_consumption") {
+          setInvoicePreference(fp.invoicePreference);
+        }
+      }
     }
     if (data.splitBreakdown) {
       setSplitBreakdown(data.splitBreakdown);
@@ -1077,8 +1084,8 @@ export default function GuestMinibar() {
       setSelectedGuestIndex(guestIndex);
     }
     setPartialMode("configured_split");
-    setWantsInvoice(null);
-    setInvoicePreference("detailed");
+    setWantsInvoice((prev) => (typeof prev === "boolean" ? prev : null));
+    setInvoicePreference((prev) => prev || "detailed");
     setOrderError(null);
     setPixUnavailableError(null);
     setStep("checkout");

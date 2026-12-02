@@ -58,6 +58,10 @@ import {
   sendCredentialContingencyManagerAlert,
   sendZapiMessage
 } from "./zapi-service.mjs";
+import {
+  extractNfseBodyInstructionsFromText,
+  sanitizeNfseBodyInstructions
+} from "./chat-service.mjs";
 
 // ── Cache em memória para Ciclo de Vida OAuth2 Zoho ───────────────────────────
 const zohoTokenCache = {
@@ -1263,7 +1267,12 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         attachments: existingMsg && Array.isArray(existingMsg.attachments) ? existingMsg.attachments : [],
         isRead: String(zm.status) === "1" || Boolean(zm.isRead),
         isStarred: Boolean(zm.flagid && zm.flagid !== "flag_not_set"),
-        hasAttachments: Boolean(zm.hasAttachment === "1" || zm.hasAttachment === true),
+        hasAttachments: Boolean(
+          zm.hasAttachment === "1" ||
+            zm.hasAttachment === 1 ||
+            zm.hasAttachment === true ||
+            String(zm.hasAttachment || "").toLowerCase() === "true"
+        ),
         receivedTimeMs: Number(zm.receivedTime || 0) || undefined,
         b2bCancelProcessed: Boolean(existingMsg?.b2bCancelProcessed || existingMsg?.b2bCancelled),
         b2bCancelled: Boolean(existingMsg?.b2bCancelled),
@@ -1598,6 +1607,8 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
           } else {
             const parsedB2b = await fetchAndParseB2bVoucher({
               rawText: combinedRawText,
+              emailBodyText: mapped.snippet || "",
+              pdfText: attachmentPdfText,
               htmlText: fetchedHtml || "",
               subject: mapped.subject || "",
               fromEmail: mapped.fromEmail || "",
@@ -1621,7 +1632,8 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             const gotCompleteAgency = Boolean(
               parsedB2b.agencyName &&
               parsedB2b.agencyAgentName &&
-              (parsedB2b.agencyAgentEmail || parsedB2b.agencyAgentPhone)
+              parsedB2b.agencyAgentEmail &&
+              parsedB2b.agencyAgentPhone
             );
             if ((!contentFetchFailed && !attFetchFailed) || gotCompleteAgency) {
               mapped.b2bParsed = true;
@@ -2765,6 +2777,7 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
       /\bVOUCHER\b/i.test(target.subject || ""))
   ) {
     let attachmentPdfText = "";
+    const attachmentPdfBuffers = [];
     if (Array.isArray(target.attachments) && target.zohoFolderId && target.zohoMessageId) {
       for (const att of target.attachments) {
         const fname = String(att.filename || "");
@@ -2777,6 +2790,7 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
               { responseType: "buffer" }
             );
             if (fileRes.ok && Buffer.isBuffer(fileRes.data)) {
+              attachmentPdfBuffers.push(fileRes.data);
               const pdfText = extractTextFromPdfBuffer(fileRes.data);
               if (pdfText) attachmentPdfText += `\n${pdfText}`;
             }
@@ -2785,7 +2799,8 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
       }
     }
 
-    const combinedBody = [target.bodyText || target.snippet || "", attachmentPdfText].filter(Boolean).join("\n");
+    const emailBodyPlain = target.bodyText || target.snippet || "";
+    const combinedBody = [emailBodyPlain, attachmentPdfText].filter(Boolean).join("\n");
     const detailIntent = detectB2bEmailIntent({
       subject: target.subject || "",
       text: combinedBody,
@@ -2805,8 +2820,15 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
     } else {
       const parsedB2b = await fetchAndParseB2bVoucher({
         rawText: combinedBody,
+        emailBodyText: emailBodyPlain,
+        pdfText: attachmentPdfText,
         htmlText: target.bodyHtml || "",
-        subject: target.subject || ""
+        subject: target.subject || "",
+        fromEmail: target.fromEmail || "",
+        cc: target.cc || "",
+        replyTo: target.replyTo || "",
+        pdfBuffers: attachmentPdfBuffers,
+        db
       });
       if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
         const ingestRes = ingestB2bVoucherIntoDb(db, parsedB2b, { saveDatabase, autoSendCredentialEmail: false });
@@ -3569,8 +3591,8 @@ function htmlToStructuredLines(html = "") {
  */
 function cleanB2bFieldValue(val = "") {
   return String(val || "")
-    .split(/\s*(?:\||;\s+|\s+-\s+(?=(?:Unidade|Filial|Ponto\s+de\s+Venda|Emissor|Agente|Solicitante|Empresa|Centro\s+de\s+Custo|Hotel|Apto|Apartamento|Per[ií]odo|H[oó]spede|Check-?in|Check-?out|Entrada|Sa[ií]da|Tarifa|Di[aá]ria|Valor|Cart[aã]o|Token|RLOC|Localizador)\b))/i)[0]
-    .replace(/\s+(?:Status|Unidade(?:\s*[\/\-]?\s*POS)?|Filial|Ponto\s+de\s+Venda|Emissor|Agente|Solicitante|Empresa(?:\s+Cliente)?|Centro\s+de\s+Custo|Hotel|Apto|Apartamento|Per[ií\ufffd?]?odo|H[oó\ufffd?]?spedes?|Hospedes?|Check-?in|Check-?out|Entrada|Sa[ií\ufffd?]?da|Garantia(?:\s+NO\s+SHOW)?|Forma\s+de\s+pagamento|Despesas(?:\s+autorizadas)?|Tarifa|Di[aá\ufffd?]?ria|Valor(?:\s+m[eé\ufffd?]?dio)?|Observa[cç\ufffd?][aã\ufffd?]?o|Cart[aã\ufffd?]?o|Token(?:\s+VCN)?|RLOC|Localizador)\s*[:\-].*$/i, "")
+    .split(/\s*(?:\||;\s+|\s+-\s+(?=(?:Unidade|Filial|Ponto\s+de\s+Venda|Emissor|Agente|Solicitante|Ag[eê\ufffd?]?ncia|Agencia|E-?mail|Telefone|Tel|Fone|Celular|WhatsApp|CNPJ|CPF|Empresa|Centro\s+de\s+Custo|Hotel|Apto|Apartamento|Per[ií]odo|H[oó]spede|Check-?in|Check-?out|Entrada|Sa[ií]da|Tarifa|Di[aá]ria|Valor|Cart[aã]o|Token|RLOC|Localizador)\b))/i)[0]
+    .replace(/\s+(?:Status|Confirmad[ao]|Emiss[aã\ufffd?]?o|Unidade(?:\s*[\/\-]?\s*POS)?|Filial|Ponto\s+de\s+Venda|Emissor|Agente|Solicitante|Ag[eê\ufffd?]?ncia|Agencia|E-?mail|Telefone|Tel|Fone|Celular|WhatsApp|CNPJ|CPF|Empresa(?:\s+Cliente)?|Centro\s+de\s+Custo|Hotel|Apto|Apartamento|Reservado\s+para|Per[ií\ufffd?]?odo|H[oó\ufffd?]?spedes?|Hospedes?|Check-?in|Check-?out|Entrada|Sa[ií\ufffd?]?da|Garantia(?:\s+NO\s+SHOW)?|Forma\s+de\s+pagamento|Despesas(?:\s+autorizadas)?|Tarifa|Di[aá\ufffd?]?ria|Valor(?:\s+m[eé\ufffd?]?dio)?|Observa[cç\ufffd?][aã\ufffd?]?o|Cart[aã\ufffd?]?o|Token(?:\s+VCN)?|RLOC|Localizador)\s*[:\-].*$/i, "")
     .replace(/^[:\-\s]+|[:\-\s]+$/g, "")
     .trim();
 }
@@ -3953,71 +3975,317 @@ export async function notifyManagerB2bMissingDataAlert(db, reservation, missingF
   return { alerted: true, alertRecord };
 }
 
-/**
- * Extrai dados específicos da seção "Reservado por" (Nome, E-mail e Telefone do Solicitante)
- * em qualquer formato de voucher B2B Reservas (linha única, tabela HTML ou bloco multilinhas).
- */
-function extractReservadoPorInfo(fullScan = "") {
-  const result = { name: "", email: "", phone: "" };
-  if (!fullScan) return result;
+function formatB2bCnpjValue(str = "") {
+  const digits = String(str || "").replace(/\D/g, "");
+  if (digits.length === 14) {
+    return `${digits.slice(0, 2)}.${digits.slice(2, 5)}.${digits.slice(5, 8)}/${digits.slice(8, 12)}-${digits.slice(12, 14)}`;
+  }
+  return str ? String(str).trim() : "";
+}
 
-  const stopSectionRe =
-    /^(?:Observa[cç][oõ\ufffd?]?es|Pol[ií\ufffd?]?tica|Garantia|Forma\s+de\s+[Pp]agamento|Dados\s+para|Instru[cç][oõ\ufffd?]?es|Para\s*:|H[oó\ufffd?]?spedes?|Per[ií\ufffd?]?odo|Check-?in|Check-?out|Valor|Tarifa|Di[aá\ufffd?]?ria|Comiss[aã\ufffd?]?o|Powered\s+by|_{4,})/i;
+function collectB2bExcludedPhoneDigits(scanText = "", reservationNumber = "") {
+  const excluded = new Set();
+  const text = String(scanText || "");
+  if (reservationNumber) {
+    const rd = String(reservationNumber).replace(/\D/g, "");
+    if (rd.length >= 6) excluded.add(rd);
+  }
+  for (const m of text.matchAll(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g)) {
+    const d = m[0].replace(/\D/g, "");
+    if (d.length === 14) excluded.add(d);
+  }
+  for (const m of text.matchAll(/(?:CNPJ(?:\s*\/\s*CPF)?|CPF\s*\/\s*CNPJ)\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/gi)) {
+    const d = m[1].replace(/\D/g, "");
+    if (d.length === 14) excluded.add(d);
+  }
+  for (const m of text.matchAll(/(?<!\d)(\d{14})(?!\d)/g)) {
+    excluded.add(m[1]);
+  }
+  return excluded;
+}
 
-  const blockMatch = fullScan.match(
-    /(?:^|\n)[^\S\r\n]*Reservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,6})/i
-  );
-  if (!blockMatch) return result;
+function isContaminatedPhoneDigits(rawDigits = "", excludeDigitsSet = new Set()) {
+  const d = String(rawDigits || "").replace(/\D/g, "");
+  if (!d) return true;
+  if (d.length === 14) return true;
+  for (const ex of excludeDigitsSet) {
+    if (!ex) continue;
+    if (d === ex) return true;
+    if (ex.length === 14 && d.length >= 8 && ex.includes(d)) return true;
+    if (d.length >= 12 && ex.length >= 10 && d.includes(ex)) return true;
+  }
+  return false;
+}
 
-  const rawLines = blockMatch[1]
-    .split(/\n/)
-    .map(l => l.trim())
+function normalizeAndValidateB2bPhone(rawStr = "", excludeDigitsSet = new Set()) {
+  const cleaned = String(rawStr || "")
+    .replace(/[^\d+()-\s/.]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+
+  const segments = cleaned
+    .split(/\s*(?:\/|\be\b)\s*/i)
+    .map(s => s.trim())
     .filter(Boolean);
 
-  const relevantLines = [];
-  for (let idx = 0; idx < rawLines.length; idx++) {
-    const ln = rawLines[idx];
-    if (idx > 0 && stopSectionRe.test(ln)) break;
-    relevantLines.push(ln);
+  const formattedList = [];
+  const seenDigits = new Set();
+
+  for (const seg of segments) {
+    const rawDigits = seg.replace(/\D/g, "");
+    if (rawDigits.length < 10 || rawDigits.length > 13) continue;
+    if (isContaminatedPhoneDigits(rawDigits, excludeDigitsSet)) continue;
+
+    let d = rawDigits;
+    if ((d.length === 12 || d.length === 13) && d.startsWith("55")) {
+      d = d.slice(2);
+    }
+    if ((d.length === 11 || d.length === 12) && d.startsWith("0")) {
+      d = d.slice(1);
+    }
+    if (d.length !== 10 && d.length !== 11) continue;
+    if (isContaminatedPhoneDigits(d, excludeDigitsSet)) continue;
+    if (!/^[1-9][1-9]/.test(d)) continue;
+    if (d.length === 11 && d[2] !== "9") continue;
+
+    if (seenDigits.has(d)) continue;
+    seenDigits.add(d);
+
+    const formatted =
+      d.length === 11
+        ? `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7, 11)}`
+        : `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6, 10)}`;
+    formattedList.push(formatted);
   }
 
-  const blockText = relevantLines.join("\n");
-  const emailMatches = blockText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-  const validEmail = emailMatches
-    .map(e => e.trim().toLowerCase())
-    .find(e => !isNonAgencySystemEmailAddress(e) && !isPureBillingMailbox(e));
-  if (validEmail) {
-    result.email = validEmail;
+  return formattedList.join(" / ");
+}
+
+function extractB2bPhoneFromText(text = "", { excludeDigitsSet = new Set(), allowUnlabeled = false } = {}) {
+  const src = String(text || "");
+  if (!src) return "";
+
+  // 1. Telefone explicitamente rotulado (suporta mesma linha ou linha seguinte, e 10-11 dígitos crus ex: "Telefone: 1122734343")
+  const labeledPhoneRe =
+    /(?:Telefone|Tel\.?|Fone|Celular|WhatsApp|Contato)\s*[:\-\n]+\s*((?:\+?55\s*)?(?:\(?0?\d{2}\)?[\s.-]*)?(?:9\s*)?\d{4,5}[\s.-]?\d{4}(?:\s*[/e]\s*(?:\+?55\s*)?(?:\(?0?\d{2}\)?[\s.-]*)?(?:9\s*)?\d{4,5}[\s.-]?\d{4})?)(?!\d)/gi;
+  for (const m of src.matchAll(labeledPhoneRe)) {
+    const norm = normalizeAndValidateB2bPhone(m[1], excludeDigitsSet);
+    if (norm) return norm;
   }
 
-  const phoneMatch = blockText.match(
-    /(?:Telefone|Tel|Fone|Celular|WhatsApp)?\s*[:\-]?\s*(\(?\d{2}\)?\s*9?\d{4}[-.\s]?\d{4}(?:\s*[/e]\s*\(?\d{2}\)?\s*9?\d{4}[-.\s]?\d{4})?)/i
-  );
-  if (phoneMatch) {
-    result.phone = phoneMatch[1].replace(/[^\d+()-\s/]/g, "").replace(/\s+/g, " ").trim();
+  if (!allowUnlabeled) return "";
+
+  // 2. Telefone sem rótulo (com fronteira estrita de dígitos para jamais cortar pedaço de CNPJ)
+  const unlabeledRe =
+    /(?<!\d)((?:\+?55\s*)?(?:\(?0?[1-9][1-9]\)?[\s.-]*)?(?:9\s*)?\d{4,5}[\s.-]?\d{4}(?:\s*[/e]\s*(?:\+?55\s*)?(?:\(?0?[1-9][1-9]\)?[\s.-]*)?(?:9\s*)?\d{4,5}[\s.-]?\d{4})?)(?!\d)/gi;
+  for (const m of src.matchAll(unlabeledRe)) {
+    const startIdx = m.index || 0;
+    const prefix = src.slice(Math.max(0, startIdx - 24), startIdx);
+    if (/(?:CNPJ|CPF|CEP|Reserva|Cliente\s*Id|Token|RLOC|Pedido|Emiss[aã]o)\s*[:\-\n\s]*$/i.test(prefix)) {
+      continue;
+    }
+    const norm = normalizeAndValidateB2bPhone(m[1], excludeDigitsSet);
+    if (norm) return norm;
   }
 
-  for (const ln of relevantLines) {
-    const cleaned = cleanB2bFieldValue(
-      ln
-        .replace(/^(?:Nome|Solicitante|Consultor(?:\(a\))?|Agente|Atendente)\s*[:\-]+\s*/i, "")
-        .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "")
-        .replace(/(?:E-?mail|Telefone|Tel|Fone|Celular|WhatsApp)\s*[:\-]*.*/i, "")
-        .replace(/\(?\d{2}\)?\s*9?\d{4}[-.\s]?\d{4}.*$/, "")
-        .replace(/^[:\-\s|/]+|[:\-\s|/]+$/g, "")
+  return "";
+}
+
+/**
+ * Extrai valor de campo rotulado em um bloco (suporta "Rótulo: Valor" na mesma linha ou "Rótulo:\nValor" na linha seguinte).
+ */
+function extractLabeledBlockField(blockText = "", labelRegexSource = "", { rejectValueRe = null } = {}) {
+  const src = String(blockText || "");
+  if (!src || !labelRegexSource) return "";
+
+  const pureLabelRe =
+    /^(?:Emissor(?:\(a\))?|E-?mail|Telefone|Tel\.?|Fone|Celular|WhatsApp|Contato|Ag[eê\ufffd?]?ncia|Agencia|Ponto\s+de\s+venda|Unidade(?:\s*[\/\-]?\s*POS)?|Filial|CNPJ|CPF|Nome|Solicitante|Agente|Consultor(?:\(a\))?|Atendente|Reservado\s+(?:por|para)|Dados|Instru[cç][oõ\ufffd?]?es)$/i;
+
+  // 1. Mesma linha: "Rótulo: Valor"
+  const sameLineRe = new RegExp(`(?:^|[\\n\\s])${labelRegexSource}\\s*[:\\-]+[^\\S\\r\\n]*([^\\r\\n]+)`, "gi");
+  for (const m of src.matchAll(sameLineRe)) {
+    const cand = cleanB2bFieldValue(m[1] || "");
+    if (!cand || pureLabelRe.test(cand)) continue;
+    if (rejectValueRe && rejectValueRe.test(cand)) continue;
+    return cand;
+  }
+
+  // 2. Linha seguinte: "Rótulo:\nValor"
+  const nextLineRe = new RegExp(`(?:^|\\n)[^\\S\\r\\n]*${labelRegexSource}\\s*[:\\-]*[^\\S\\r\\n]*\\n+[^\\S\\r\\n]*([^\\r\\n]+)`, "gi");
+  for (const m of src.matchAll(nextLineRe)) {
+    const rawNext = String(m[1] || "").trim();
+    if (!rawNext || /:\s*$/.test(rawNext)) continue;
+    const cand = cleanB2bFieldValue(rawNext);
+    if (!cand || pureLabelRe.test(cand)) continue;
+    if (rejectValueRe && rejectValueRe.test(cand)) continue;
+    return cand;
+  }
+
+  return "";
+}
+
+/**
+ * Extrai dados específicos da seção "Reservado por" (Nome/Emissor, E-mail, Telefone, Agência, Ponto de venda e CNPJ)
+ * em qualquer formato de voucher B2B Reservas (clássico, novo layout em card/fieldset, tabela HTML ou PDF multilinhas).
+ * Varre TODAS as ocorrências de "Reservado por" e prioriza o bloco mais completo (ex: PDF anexado vs corpo parcial).
+ */
+function extractReservadoPorInfo(fullScan = "", { excludeDigitsSet = new Set() } = {}) {
+  const empty = { name: "", email: "", phone: "", agencyName: "", agencyPosUnit: "", agencyCnpj: "" };
+  if (!fullScan) return empty;
+
+  const stopSectionRe =
+    /^(?:Reservado\s+para\b|Dados\s+da\s+hospedagem\b|Observa[cç][oõ\ufffd?]?es|Pol[ií\ufffd?]?tica|Garantia|Forma\s+de\s+[Pp]agamento|Dados\s+para|Instru[cç][oõ\ufffd?]?es|Para\s*:|H[oó\ufffd?]?spedes?|Per[ií\ufffd?]?odo|Check-?in|Check-?out|Valor|Tarifa|Di[aá\ufffd?]?ria|Comiss[aã\ufffd?]?o|Powered\s+by|_{4,})/i;
+
+  const isTechPlaceholder = (val = "") =>
+    /^(?:sistema[_\s-]*integrador|integrador|b2b[_\s-]*reservas|portal[_\s-]*b2b|ota[_\s-]*ws|booking[_\s-]*ws|n\/?a|nao\s+informado|não\s+informado|-+)$/i.test(
+      String(val || "").trim()
     );
-    if (
-      cleaned &&
-      cleaned.length >= 2 &&
-      !cleaned.includes("@") &&
-      !/^(?:E-?mail|Telefone|Tel|Fone|CNPJ|CPF|Nome|Dados|Instru[cç][oõ]es)$/i.test(cleaned)
-    ) {
-      result.name = cleaned;
-      break;
+
+  const parseSingleBlock = (rawBlockText = "") => {
+    const out = { name: "", email: "", phone: "", agencyName: "", agencyPosUnit: "", agencyCnpj: "" };
+    // Corta caso "Reservado para" apareça inline na mesma linha
+    const trimmedInline = String(rawBlockText || "").split(/\bReservado\s+para\b/i)[0] || "";
+    const rawLines = trimmedInline
+      .split(/\n/)
+      .map(l => l.trim())
+      .filter(Boolean);
+
+    const relevantLines = [];
+    for (let idx = 0; idx < rawLines.length; idx++) {
+      const ln = rawLines[idx];
+      if (idx > 0 && stopSectionRe.test(ln)) break;
+      if (idx === 0 && /^Reservado\s+para\b/i.test(ln)) break;
+      relevantLines.push(ln);
+    }
+
+    const blockText = relevantLines.join("\n");
+    if (!blockText) return out;
+
+    const localExcluded = new Set(excludeDigitsSet);
+    const cnpjRaw =
+      extractLabeledBlockField(blockText, "CNPJ(?:\\s*\\/\\s*CPF)?") ||
+      (blockText.match(/\b(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})\b/)?.[1] || "");
+    const cnpjDigits = String(cnpjRaw || "").replace(/\D/g, "");
+    if (cnpjDigits.length === 14) {
+      out.agencyCnpj = formatB2bCnpjValue(cnpjDigits);
+      localExcluded.add(cnpjDigits);
+    }
+
+    // E-mail explícito ou solto dentro do bloco "Reservado por"
+    const labeledEmail = extractLabeledBlockField(blockText, "E-?mail");
+    const emailCandidates = [
+      ...(labeledEmail ? (labeledEmail.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []) : []),
+      ...(blockText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [])
+    ];
+    const validEmail = emailCandidates
+      .map(e => e.trim().toLowerCase())
+      .find(e => !isNonAgencySystemEmailAddress(e) && !isPureBillingMailbox(e));
+    if (validEmail) {
+      out.email = validEmail;
+    }
+
+    // Telefone rotulado ou não-rotulado dentro do bloco (blindado contra CNPJ)
+    out.phone = extractB2bPhoneFromText(blockText, {
+      excludeDigitsSet: localExcluded,
+      allowUnlabeled: true
+    });
+
+    // Agência e Ponto de venda no bloco "Reservado por" (novo layout B2B Reservas)
+    const agCand = extractLabeledBlockField(blockText, "Ag[eê\\ufffd?]?ncia(?:\\s+(?:Solicitante|de\\s+Viagens|Emissora))?", {
+      rejectValueRe: /@/
+    });
+    if (agCand && !isTechPlaceholder(agCand)) {
+      out.agencyName = agCand;
+    }
+
+    const posCand = extractLabeledBlockField(blockText, "(?:Ponto\\s+de\\s+venda|Unidade(?:\\s*[\\/\\-]?\\s*POS)?|Filial)", {
+      rejectValueRe: /@/
+    });
+    if (posCand) {
+      out.agencyPosUnit = posCand;
+    }
+
+    // Nome do Emissor / Solicitante (prioriza rótulo explícito "Emissor:", "Solicitante:", "Nome:", etc. na mesma linha ou linha seguinte)
+    const labeledName = extractLabeledBlockField(
+      blockText,
+      "(?:Emissor(?:\\(a\\))?|Solicitante|Agente(?:\\s+Emissor)?|Consultor(?:\\(a\\))?|Atendente|Nome)",
+      { rejectValueRe: /@|^\d+$/ }
+    );
+    if (labeledName && (!out.agencyName || labeledName.toLowerCase() !== out.agencyName.toLowerCase())) {
+      out.name = labeledName;
+    }
+
+    // Fallback para formato clássico ("Reservado por: João Silva\nEmail: ...") sem rótulo Emissor:
+    if (!out.name) {
+      const skipLabeledValues = new Set(
+        [out.agencyName, out.agencyPosUnit, out.agencyCnpj, cnpjDigits]
+          .filter(Boolean)
+          .map(s => String(s).trim().toLowerCase())
+      );
+      for (const ln of relevantLines) {
+        if (/^(?:Ag[eê\ufffd?]?ncia|Agencia|Ponto\s+de\s+venda|Unidade|Filial|CNPJ|CPF|E-?mail|Telefone|Tel\.?|Fone|Celular|WhatsApp)\s*[:\-]/i.test(ln)) {
+          continue;
+        }
+        const cleaned = cleanB2bFieldValue(
+          ln
+            .replace(/^(?:Emissor(?:\(a\))?|Nome|Solicitante|Consultor(?:\(a\))?|Agente|Atendente)\s*[:\-]+\s*/i, "")
+            .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "")
+            .replace(/(?:E-?mail|Telefone|Tel\.?|Fone|Celular|WhatsApp|Ag[eê\ufffd?]?ncia|Agencia|Ponto\s+de\s+venda|CNPJ|CPF)\s*[:\-]*.*/i, "")
+            .replace(/(?<!\d)(?:\+?55\s*)?(?:\(?0?\d{2}\)?[\s.-]*)?(?:9\s*)?\d{4,5}[\s.-]?\d{4}(?!\d).*$/, "")
+            .replace(/^[:\-\s|/]+|[:\-\s|/]+$/g, "")
+        );
+        if (
+          cleaned &&
+          cleaned.length >= 2 &&
+          !cleaned.includes("@") &&
+          !/^\d[\d.\-/\s]*$/.test(cleaned) &&
+          !skipLabeledValues.has(cleaned.toLowerCase()) &&
+          !/^(?:Emissor|E-?mail|Telefone|Tel\.?|Fone|CNPJ|CPF|Nome|Ag[eê\ufffd?]?ncia|Agencia|Ponto\s+de\s+venda|Unidade|Filial|Dados|Instru[cç][oõ]es)$/i.test(cleaned)
+        ) {
+          out.name = cleaned;
+          break;
+        }
+      }
+    }
+
+    return out;
+  };
+
+  const candidates = [];
+  const lineStartRe = /(?:^|\n)[^\S\r\n]*Reservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,16})/gi;
+  for (const m of fullScan.matchAll(lineStartRe)) {
+    candidates.push(parseSingleBlock(m[1]));
+  }
+  if (candidates.length === 0) {
+    const inlineRe = /\bReservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,16})/gi;
+    for (const m of fullScan.matchAll(inlineRe)) {
+      candidates.push(parseSingleBlock(m[1]));
     }
   }
+  if (candidates.length === 0) return empty;
 
-  return result;
+  const scoreCandidate = (c) =>
+    (c.email ? 4 : 0) +
+    (c.phone ? 4 : 0) +
+    (c.name ? 2 : 0) +
+    (c.agencyName ? 1 : 0) +
+    (c.agencyCnpj ? 1 : 0) +
+    (c.agencyPosUnit ? 1 : 0);
+
+  candidates.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+
+  const merged = { ...empty };
+  for (const c of candidates) {
+    if (!merged.name && c.name) merged.name = c.name;
+    if (!merged.email && c.email) merged.email = c.email;
+    if (!merged.phone && c.phone) merged.phone = c.phone;
+    if (!merged.agencyName && c.agencyName) merged.agencyName = c.agencyName;
+    if (!merged.agencyPosUnit && c.agencyPosUnit) merged.agencyPosUnit = c.agencyPosUnit;
+    if (!merged.agencyCnpj && c.agencyCnpj) merged.agencyCnpj = c.agencyCnpj;
+  }
+
+  return merged;
 }
 
 const KNOWN_CITY_UF_IBGE = {
@@ -4178,6 +4446,293 @@ function parseB2bFiscalAddressBlock(sectionText = "") {
   return out;
 }
 
+/**
+ * Extrai instruções de Nota Fiscal, e-mails de envio da NF, tomador, CNPJ/empresa fiscal e centro de custo/pedido
+ * a partir de uma única fonte textual (PDF anexado OU corpo do e-mail), permitindo fusão inteligente sem duplicidade.
+ */
+function extractB2bFiscalSignals(sourceText = "", { isEmailBody = false, solicitanteEmail = "" } = {}) {
+  const src = String(sourceText || "").replace(/\r/g, "\n").trim();
+  const empty = {
+    instructionParts: [],
+    invoicingInstructions: "",
+    explicitTier1Emails: [],
+    isExclusiveOverride: false,
+    tier2Emails: [],
+    explicitRecipientType: "",
+    explicitNfHide: null,
+    explicitCompanyName: "",
+    explicitCompanyCnpj: "",
+    explicitCostCenter: "",
+    hasFreeTextEmailFiscalHint: false
+  };
+  if (!src) return empty;
+
+  const extractValidDocEmailsLocal = (txt = "") =>
+    Array.from(
+      new Set(
+        (String(txt || "").match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [])
+          .map(e => e.trim().toLowerCase())
+          .filter(e => !isNonAgencySystemEmailAddress(e))
+      )
+    );
+
+  const docForwardSectionMatch = src.match(
+    /Dados\s+para\s+encaminhamento\s+da\s+documenta[cç][aã\ufffd?]?o[\s\S]*?(?=(?:Dados\s+para\s+emiss[aã\ufffd?]?o\s+d[aeo]\s+nota\s+fiscal|_{5,}|Powered\s+by|$))/i
+  );
+  const docForwardSectionText = docForwardSectionMatch ? docForwardSectionMatch[0] : "";
+
+  const instrucoesEnvioDocMatch = src.match(
+    /Instru[cç][oõ\ufffd?]?es\s+para\s+envio\s+da\s+documenta[cç][aã\ufffd?]?o[\s\S]*?(?=(?:Dados\s+para\s+emiss[aã\ufffd?]?o\s+d[aeo]\s+nota\s+fiscal|_{5,}|Powered\s+by|$))/i
+  );
+  const instrucoesEnvioDocText = instrucoesEnvioDocMatch ? instrucoesEnvioDocMatch[0] : "";
+
+  const nfSectionMatch = src.match(
+    /(?:Dados\s+para\s+emiss[aã\ufffd?]?o\s+d[aeo]\s+nota\s+fiscal|DADOS\s+PARA\s+NOTA\s+FISCAL)[\s\S]*?(?=(?:_{5,}|Powered\s+by|$))/i
+  );
+  const nfSectionText = nfSectionMatch ? nfSectionMatch[0] : "";
+
+  const numberedFiscalRulesMatch = src.match(
+    /1\.\s*Emitir\s+uma\s+nota\s+fiscal\s+para\s+cada\s+UH[\s\S]*?(?=(?:Dados\s+para\s+encaminhamento|Instru[cç][oõ\ufffd?]?es\s+para\s+envio|Dados\s+para\s+emiss[aã\ufffd?]?o|Powered\s+by|$))/i
+  );
+  const numberedFiscalRulesText = numberedFiscalRulesMatch
+    ? numberedFiscalRulesMatch[0].replace(/\s+/g, " ").trim()
+    : "";
+
+  const instructionParts = [];
+  const pushPart = (raw) => {
+    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    if (!clean || clean.length < 4) return;
+    instructionParts.push(clean);
+  };
+
+  // 1. Blocos rotulados explícitos de instruções de faturamento/NF (matchAll para capturar múltiplas ocorrências)
+  const labeledInstrRe =
+    /(?:Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Faturamento|Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Emiss[aã\ufffd?]?o\s+de\s+(?:Nota\s+Fiscal|NF|NFS-e)|Regras\s+de\s+Faturamento|Observa[cç][oõ\ufffd?]?es\s+de\s+Faturamento|Dados\s+para\s+Faturamento|Informa[cç][oõ\ufffd?]?es\s+de\s+Faturamento|Faturamento\s*\/\s*Nota\s+Fiscal)\s*[:\-]+\s*([^]*?)(?=(?:\n\s*\n\s*[A-ZÁÉÍÓÚ][a-záéíóú\s]+:|\n\s*(?:Pol[ií\ufffd?]?tica|Cancelamento|Observa[cç][oõ\ufffd?]?es\s+Gerais|Termos|Contrato|Check-?in|Atenciosamente|Abs|Att\.?)|$))/gi;
+  const labeledInstrMatches = [];
+  for (const m of src.matchAll(labeledInstrRe)) {
+    const val = (m[1] || m[0] || "").replace(/\s+/g, " ").trim();
+    if (val) {
+      labeledInstrMatches.push(val);
+      pushPart(val);
+    }
+  }
+
+  if (instructionParts.length === 0) {
+    const directSentenceMatches = [
+      ...src.matchAll(/(?:NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede[^.\n]+(?:\.[^\n]+)?)/gi),
+      ...src.matchAll(/(?:N[AÃ\ufffd?]?O\s+ENTREGAR\s+(?:A\s+)?NOTA\s+FISCAL[^.\n]+(?:\.[^\n]+)?)/gi)
+    ];
+    for (const m of directSentenceMatches) {
+      pushPart(m[0]);
+    }
+  }
+
+  if (instructionParts.length === 0) {
+    const obsMatch = src.match(
+      /\bObserva[cç][aã\ufffd?]?o\s*[:\-]+\s*([\s\S]{5,500}?)(?=(?:\n\s*(?:Pens[aã\ufffd?]?o|FORMA\s+DE\s+PAGAMENTO|Garantia|Valor\s+m[eé\ufffd?]?dio|_{5,})|$))/i
+    );
+    const obsText = obsMatch ? cleanB2bFieldValue(obsMatch[1].replace(/\s+/g, " ")) : "";
+    const envioDocClean = instrucoesEnvioDocText
+      .replace(/^Instru[cç][oõ\ufffd?]?es\s+para\s+envio\s+da\s+documenta[cç][aã\ufffd?]?o\s*/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const nfClean = nfSectionText
+      .replace(/^(?:Dados\s+para\s+emiss[aã\ufffd?]?o\s+d[aeo]\s+nota\s+fiscal|DADOS\s+PARA\s+NOTA\s+FISCAL)\s*:?\s*/i, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (obsText && !/^GERACAO\s+DE\s+RESERVA$/i.test(obsText)) pushPart(obsText);
+    if (numberedFiscalRulesText) pushPart(numberedFiscalRulesText);
+    if (envioDocClean) pushPart(envioDocClean);
+    if (nfClean) pushPart(nfClean);
+  }
+
+  // 2. Para o corpo do e-mail: captura também instruções fiscais em texto livre (ex: "Favor emitir NF para... e enviar PDF/XML para...")
+  const freeTextFiscalLines = [];
+  if (isEmailBody) {
+    const fiscalKeywordRe =
+      /\b(?:nota\s+fiscal|notas\s+fiscais|nfs-?e|\bnf\b|faturament\w*|faturar|tomador|emitir\s+(?:a\s+)?(?:nota|nf|nfs-?e)|pdf\s+e\s+xml|xml\s+e\s+pdf|xml|centro\s+de\s+custo|pedido\s*(?:de\s+compra)?|ordem\s+de\s+compra|\bpo\b|n[aã]o\s+(?:entregar|exibir)[^\n]{0,35}(?:nota|nf|valor)|ocultar\s+(?:valor|nota|nf)|discrimina[cç][aã]o)\b/i;
+    const noisyLineRe =
+      /^(?:https?:\/\/|powered\s+by|confirma[cç][aã]o\s+d[ae]\s+reserva|clique\s+aqui|acesse\s+o\s+voucher|visualizar\s+voucher|segue\s+em\s+anexo\s+(?:o\s+)?voucher\.?$|atenciosamente|att\.?|cordialmente|abs\.?)/i;
+
+    for (const rawLine of src.split(/\n/)) {
+      const ln = rawLine.replace(/\s+/g, " ").trim();
+      if (!ln || ln.length < 10 || ln.length > 600) continue;
+      if (noisyLineRe.test(ln)) continue;
+      if (!fiscalKeywordRe.test(ln)) continue;
+      freeTextFiscalLines.push(ln);
+      pushPart(ln);
+    }
+  }
+
+  // 3. E-mails de envio da NF (Camada 1 explícita vs Camada 2 escopo fiscal)
+  const tier1Set = new Set();
+  let isExclusiveOverride = false;
+  const tier1Patterns = [
+    /(?:Enviar|Encaminhar|Remeter|Mandar)\s+(?:as?\s+|os?\s+)?(?:notas?\s+fiscais?(?:\s+eletr[oô]nicas?)?|nfs?-?e|nf(?:\s+e\s+documenta[cç][aã]o|\s+com\s+[^\r\n]{1,35}|\s+e\s+boleto)?|faturamento|pdf\s+e\s+xml|xml\s+e\s+pdf|boleto\s+e\s+nf)\s+(?:exclusivamente\s+|somente\s+|apenas\s+)?(?:para(?:\s+o\s+e-?mail)?|ao\s+e-?mail|no\s+e-?mail)\s*[:\-]?\s*([^\r\n]+)/gi,
+    /(?:E-?mails?\s+(?:para\s+|de\s+)?(?:envio\s+d[ae]s?\s+)?(?:notas?\s+fiscais?|nfs?-?e|faturamento)|Envio\s+d[ae]\s+(?:Nota\s+Fiscal|NF|NFS-?e|Faturamento))\s*[:\-]+\s*([^\r\n]+)/gi,
+    /(?:NF\s+emitida\s+para\s+[^\r\n]*?\benvio\s+para)\s+([^\r\n]+)/gi,
+    /(?:Enviar\s+PDF\s+e\s+XML\s+para)\s*[:\-]?\s*([^\r\n]+)/gi,
+    /(?:Nota\s+Fiscal|Notas\s+Fiscais|NFS-?e|\bNF\b|Faturamento|PDF\s+e\s+XML|XML\s+e\s+PDF)[^\r\n]{0,45}?(?:enviar|encaminhar|remeter|mandar|destinar)\s+(?:exclusivamente\s+|somente\s+|apenas\s+)?(?:para(?:\s+o\s+e-?mail)?|ao\s+e-?mail|no\s+e-?mail)\s*[:\-]?\s*([^\r\n]+)/gi
+  ];
+  for (const pat of tier1Patterns) {
+    for (const m of src.matchAll(pat)) {
+      const matchedLine = m[0] || "";
+      if (/\b(?:exclusivamente|somente|apenas|atualizad[oa]|novo\s+e-?mail|em\s+vez\s+de|n[aã]o\s+enviar\s+para)\b/i.test(matchedLine)) {
+        isExclusiveOverride = true;
+      }
+      for (const em of extractValidDocEmailsLocal(m[1])) {
+        tier1Set.add(em);
+      }
+    }
+  }
+
+  const fiscalScopes = [
+    instrucoesEnvioDocText,
+    docForwardSectionText,
+    nfSectionText,
+    ...labeledInstrMatches,
+    ...freeTextFiscalLines
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const rawTier2 = extractValidDocEmailsLocal(fiscalScopes);
+  const tier2Emails =
+    solicitanteEmail && rawTier2.length > 1
+      ? rawTier2.filter(e => e !== solicitanteEmail)
+      : rawTier2;
+
+  // 4. Tomador, ocultar do hóspede, CNPJ/empresa fiscal explícita e centro de custo / pedido / PO
+  let explicitNfHide = null;
+  if (
+    /N[AÃ\ufffd?]?O\s+(?:ENTREGAR|EXIBIR)\s+(?:(?:A\s+)?(?:NOTA\s+FISCAL|NF|VALORES)\s+)?(?:AO|PARA\s+O)\s+(?:H[OÓ\ufffd?]?SPEDE|HOSPEDE)/i.test(src) ||
+    /Ocultar\s+(?:valores|nota|nf)\s+do\s+(?:h[oó\ufffd?]?spede|hospede)\s*[:\-]?\s*(?:sim|true|1)/i.test(src)
+  ) {
+    explicitNfHide = true;
+  } else if (
+    /Ocultar\s+(?:valores|nota|nf)\s+do\s+(?:h[oó\ufffd?]?spede|hospede)\s*[:\-]?\s*(?:n[aã]o|false|0)/i.test(src) ||
+    /NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede/i.test(src)
+  ) {
+    explicitNfHide = false;
+  }
+
+  let explicitRecipientType = "";
+  if (
+    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF|NFS-?E)\s+(?:EM\s+NOME\s+DA|PARA\s+A|CONTRA\s+A)\s+(?:AG[EÊ\ufffd?]?NCIA|AGENCIA)/i.test(src) ||
+    /(?:FATURAR|FATURAD[AO])\s+(?:(?:A\s+)?(?:NFS-?e|NOTA(?:\s+FISCAL)?|NF)\s+)?(?:EM\s+NOME\s+DA|PARA\s+A|CONTRA\s+A)\s+(?:AG[EÊ\ufffd?]?NCIA|AGENCIA)/i.test(src) ||
+    /Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+a\s+)?(?:Ag[eê\ufffd?]?ncia|Agencia)/i.test(src)
+  ) {
+    explicitRecipientType = "agency";
+  } else if (
+    /NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede/i.test(src) ||
+    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF|NFS-?E)\s+(?:EM\s+NOME\s+DO|PARA\s+O)\s+(?:H[OÓ\ufffd?]?SPEDE|HOSPEDE)/i.test(src) ||
+    /Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+o\s+)?H[oó\ufffd?]?spede/i.test(src)
+  ) {
+    explicitRecipientType = "guest";
+  } else if (
+    explicitNfHide === true ||
+    Boolean(nfSectionText && /\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/.test(nfSectionText)) ||
+    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF|NFS-?E)?\s+(?:PARA|CONTRA|EM\s+NOME\s+(?:DA\s+EMPRESA|DO\s+CNPJ|DE))\b/i.test(src) ||
+    /Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+a\s+)?Empresa/i.test(src) ||
+    /(?:EMITIR|FATURAR|FATURAD[AO])\s+(?:(?:A\s+)?(?:NFS-?e|NOTA(?:\s+FISCAL)?|NF)\s+)?(?:CONTRA|PARA\s+(?:A\s+)?EMPRESA)\b/i.test(src)
+  ) {
+    explicitRecipientType = "company";
+  }
+
+  let explicitCompanyCnpj = "";
+  let explicitCompanyName = "";
+  const fiscalTextForTomador = [nfSectionText, ...labeledInstrMatches, ...freeTextFiscalLines]
+    .filter(Boolean)
+    .join("\n");
+  if (fiscalTextForTomador) {
+    const tomadorCnpjMatch =
+      fiscalTextForTomador.match(/(?:CNPJ\s+(?:da\s+Empresa|Cliente|Faturamento|Tomador)|Cnpj\s*\/\s*CPF|CNPJ)\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) ||
+      (isEmailBody ? fiscalTextForTomador.match(/\b(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2})\b/) : null);
+    if (tomadorCnpjMatch) {
+      explicitCompanyCnpj = formatB2bCnpjValue(tomadorCnpjMatch[1]);
+    }
+
+    const tomadorNameMatch =
+      fiscalTextForTomador.match(/(?:Raz[aã\ufffd?]?o\s+Social|Tomador(?:\s+da\s+Nota)?|Empresa(?:\s+Tomadora|\s+Cliente)?)\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i) ||
+      fiscalTextForTomador.match(
+        /(?:Emitir|Faturar)\s+(?:a\s+)?(?:NFS-?e|Nota\s+Fiscal|NF)\s+(?:em\s+nome\s+d[aeo]\s+|para\s+(?:a\s+empresa\s+)?|contra\s+(?:a\s+empresa\s+)?)([A-ZÀ-ÿ][A-Za-zÀ-ÿ0-9&.\-\s]{2,70}?)(?=\s*(?:\(|,\s*CNPJ|\bCNPJ\b|\be\s+enviar\b|\benviar\b|\bcom\b|\.(?:\s+(?:Enviar|Encaminhar|Obs|N[aã]o|Favor|Caso|Aten[cç][aã]o|Por\s+favor)|$)|$|\n))/i
+      );
+    if (tomadorNameMatch) {
+      const cand = cleanB2bFieldValue(tomadorNameMatch[1] || "");
+      if (
+        cand &&
+        cand.length >= 3 &&
+        !/^(?:o\s+h[oó]spede|h[oó]spede|a\s+ag[eê]ncia|ag[eê]ncia|a\s+empresa|empresa|abaixo|o\s+cnpj)$/i.test(cand) &&
+        !cand.includes("@")
+      ) {
+        explicitCompanyName = cand;
+      }
+    }
+  }
+
+  const costCenterMatch = src.match(
+    /(?:Centro\s+de\s+Custo|Cliente\s+Id|Pedido(?:\s+de\s+Compra)?|Ordem\s+de\s+Compra|\bPO\b)\s*[:\-#]+[^\S\r\n]*([A-Za-z0-9._/-]+)/i
+  );
+  const explicitCostCenter = costCenterMatch ? costCenterMatch[1].replace(/[.,;:]+$/g, "").trim() : "";
+
+  const dedupedParts = mergeUniqueB2bInstructionParts(instructionParts);
+  const hasFreeTextEmailFiscalHint = Boolean(
+    isEmailBody &&
+      freeTextFiscalLines.length > 0 &&
+      (tier1Set.size === 0 || (!explicitCompanyCnpj && /\b(?:cnpj|tomador|em\s+nome|faturar|emitir)\b/i.test(freeTextFiscalLines.join(" "))))
+  );
+
+  return {
+    instructionParts: dedupedParts,
+    invoicingInstructions: dedupedParts.join(" | "),
+    explicitTier1Emails: Array.from(tier1Set),
+    isExclusiveOverride,
+    tier2Emails,
+    explicitRecipientType,
+    explicitNfHide,
+    explicitCompanyName,
+    explicitCompanyCnpj,
+    explicitCostCenter,
+    hasFreeTextEmailFiscalHint
+  };
+}
+
+function mergeUniqueB2bInstructionParts(...partLists) {
+  const normKey = (s = "") =>
+    String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9@._-]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const out = [];
+  for (const list of partLists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const clean = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!clean || clean.length < 4) continue;
+      const key = normKey(clean);
+      if (!key) continue;
+      let duplicate = false;
+      for (let i = 0; i < out.length; i++) {
+        const existingKey = normKey(out[i]);
+        if (existingKey === key || existingKey.includes(key)) {
+          duplicate = true;
+          break;
+        }
+        if (key.includes(existingKey)) {
+          out[i] = clean;
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) out.push(clean);
+    }
+  }
+  return out;
+}
+
 export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   const extraMeta =
     typeof subjectArg === "object" && subjectArg !== null ? subjectArg : {};
@@ -4200,9 +4755,25 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   );
   const combinedHtml = String(htmlText || "");
   const structuredHtmlLines = htmlToStructuredLines(combinedHtml);
-  const cleanText = [structuredHtmlLines, String(rawText || "").replace(/\r/g, "\n")]
+  const normalizedPdfText = String(opts.pdfText || "").replace(/\r/g, "\n").trim();
+  const normalizedEmailBodyText = String(opts.emailBodyText || "").replace(/\r/g, "\n").trim();
+  const normalizedRawText = String(rawText || "").replace(/\r/g, "\n").trim();
+  const emailOnlyText = [structuredHtmlLines, normalizedEmailBodyText]
     .filter(Boolean)
-    .join("\n");
+    .join("\n")
+    .trim();
+  const hasDistinctPdfAndEmail = Boolean(normalizedPdfText && emailOnlyText);
+
+  const combinedParts = [];
+  if (structuredHtmlLines) combinedParts.push(structuredHtmlLines);
+  if (normalizedEmailBodyText && !structuredHtmlLines.includes(normalizedEmailBodyText.slice(0, 60))) {
+    combinedParts.push(normalizedEmailBodyText);
+  }
+  if (normalizedRawText) combinedParts.push(normalizedRawText);
+  if (normalizedPdfText && !normalizedRawText.includes(normalizedPdfText.slice(0, 60))) {
+    combinedParts.push(normalizedPdfText);
+  }
+  const cleanText = combinedParts.filter(Boolean).join("\n");
   const fullScan = `${subject || ""}\n${cleanText}`;
 
   const dmyToIso = (dmy) => {
@@ -4217,19 +4788,11 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
       .replace(/(?:^|\s)\S/g, a => a.toUpperCase())
       .replace(/\b(De|Da|Do|Dos|Das|E)\b/g, m => m.toLowerCase());
 
-  const formatCnpj = (str = "") => {
-    const digits = String(str || "").replace(/\D/g, "");
-    if (digits.length === 14) {
-      return `${digits.slice(0, 2)}.${digits.slice(2, 5)}.${digits.slice(5, 8)}/${digits.slice(8, 12)}-${digits.slice(12, 14)}`;
-    }
-    return str ? String(str).trim() : "";
-  };
+  const formatCnpj = formatB2bCnpjValue;
 
-  const formatPhone = (str = "") => {
-    return String(str || "")
-      .replace(/[^\d+()-\s/]/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
+  const formatPhone = (str = "", excludeSet = new Set()) => {
+    const validated = normalizeAndValidateB2bPhone(str, excludeSet);
+    return validated || "";
   };
 
   // 1. Número da Reserva B2B e RLOC
@@ -4451,11 +5014,17 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     totalAmount = +(dailyRate * nights).toFixed(2);
   }
 
-  // Bloco de cabeçalho superior do PDF da B2B Reservas ("Unidade: ... Para: HOTEL CORPFLATS")
-  const b2bPdfHeaderBlockMatch = fullScan.match(
-    /(?:^|\n)\s*Unidade\s*[:\-]+\s*[^\r\n]+[\s\S]{1,800}?(?=(?:\n\s*Para\s*[:\-]|\n\s*DADOS\s+DA\s+HOSPEDAGEM|$))/i
-  );
-  const b2bPdfHeaderBlock = b2bPdfHeaderBlockMatch ? b2bPdfHeaderBlockMatch[0] : "";
+  // Dígitos de CNPJs e número da reserva para blindar o extrator de telefone contra falsos positivos (ex: CNPJ sem máscara)
+  const excludedPhoneDigits = collectB2bExcludedPhoneDigits(fullScan, b2bReservationNumber);
+
+  // Blocos de cabeçalho superior do PDF da B2B Reservas ("Unidade: ... Para: HOTEL CORPFLATS") — varre todas as ocorrências
+  const b2bPdfHeaderBlocks = [];
+  for (const hm of fullScan.matchAll(
+    /(?:^|\n)\s*Unidade\s*[:\-]+\s*[^\r\n]+[\s\S]{1,800}?(?=(?:\n\s*Para\s*[:\-]|\n\s*DADOS\s+DA\s+HOSPEDAGEM|\n\s*Reservado\s+para\b|$))/gi
+  )) {
+    if (hm[0]) b2bPdfHeaderBlocks.push(hm[0]);
+  }
+  const b2bPdfHeaderBlock = b2bPdfHeaderBlocks.join("\n");
 
   // Blocos completos de encaminhamento de documentação, instruções de envio e emissão de Nota Fiscal (sem truncamento de página)
   const docForwardMatch = fullScan.match(
@@ -4477,19 +5046,27 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   );
   const nfSectionText = nfSectionMatch ? nfSectionMatch[0] : "";
 
-  // Regras numeradas de faturamento na página 2 dos vouchers B2B ("1. Emitir uma nota fiscal para cada UH...")
-  const numberedFiscalRulesMatch = fullScan.match(
-    /1\.\s*Emitir\s+uma\s+nota\s+fiscal\s+para\s+cada\s+UH[\s\S]*?(?=(?:Dados\s+para\s+encaminhamento|Instru[cç][oõ\ufffd?]?es\s+para\s+envio|Dados\s+para\s+emiss[aã\ufffd?]?o|Powered\s+by|$))/i
-  );
-  const numberedFiscalRulesText = numberedFiscalRulesMatch ? numberedFiscalRulesMatch[0].replace(/\s+/g, " ").trim() : "";
-
   const isFieldLabelOnly = (val = "") =>
-    /^(?:Telefone|Tel|Fone|Celular|WhatsApp|E-?mail|CNPJ|CPF|Unidade|Filial|Ponto\s+de\s+Venda|Empresa|Cliente|Nome|Raz[aã]o\s+Social|H[oó\ufffd?]?spede|Passageiro|Endere[cç]o|Cidade|CEP|Per[ií\ufffd?]?odo|Check-?in|Check-?out|Entrada|Sa[ií\ufffd?]?da|Tarifa|Valor|Total|Dados\s+(?:d[aeo]|para)|Instru[cç][oõ\ufffd?]?es|Enviar\s+notas)/i.test(
-      String(val || "").trim()
+    /^(?:Emissor(?:\(a\))?|Telefone|Tel\.?|Fone|Celular|WhatsApp|E-?mail|CNPJ|CPF|Unidade|Filial|Ponto\s+de\s+Venda|Ag[eê\ufffd?]?ncia|Agencia|Empresa|Cliente|Nome|Raz[aã]o\s+Social|H[oó\ufffd?]?spede|Passageiro|Endere[cç]o|Cidade|CEP|Per[ií\ufffd?]?odo|Check-?in|Check-?out|Entrada|Sa[ií\ufffd?]?da|Tarifa|Valor|Total|Dados\s+(?:d[aeo]|para)|Instru[cç][oõ\ufffd?]?es|Enviar\s+notas|Reservado\s+(?:por|para))$/i.test(
+      String(val || "").replace(/[:\-\s]+$/g, "").trim()
     );
 
-  // Extração dedicada do bloco "Reservado por" (Solicitante real da reserva)
-  const reservadoPorInfo = extractReservadoPorInfo(fullScan);
+  // Extração dedicada do bloco "Reservado por" (prioriza PDF quando PDF e corpo do e-mail são distintos, completando lacunas com o corpo)
+  let reservadoPorInfo;
+  if (hasDistinctPdfAndEmail) {
+    const rpPdf = extractReservadoPorInfo(normalizedPdfText, { excludeDigitsSet: excludedPhoneDigits });
+    const rpEmail = extractReservadoPorInfo(emailOnlyText, { excludeDigitsSet: excludedPhoneDigits });
+    reservadoPorInfo = {
+      name: rpPdf.name || rpEmail.name || "",
+      email: rpPdf.email || rpEmail.email || "",
+      phone: rpPdf.phone || rpEmail.phone || "",
+      agencyName: rpPdf.agencyName || rpEmail.agencyName || "",
+      agencyPosUnit: rpPdf.agencyPosUnit || rpEmail.agencyPosUnit || "",
+      agencyCnpj: rpPdf.agencyCnpj || rpEmail.agencyCnpj || ""
+    };
+  } else {
+    reservadoPorInfo = extractReservadoPorInfo(fullScan, { excludeDigitsSet: excludedPhoneDigits });
+  }
 
   // 6. Agência, Unidade POS, Emissor, Empresa e Centro de Custo (suporta rótulo + valor na mesma linha ou na linha seguinte, e múltiplos blocos Agência)
   const isTechnicalIntegratorAgencyPlaceholder = (val = "") =>
@@ -4537,29 +5114,40 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     return (qualifiedHit || candidates[0])?.value || "";
   };
 
-  let agencyName = extractBestAgencyName(fullScan);
-  const posMatch = fullScan.match(/(?:Unidade(?:\s*[\/\-]?\s*POS)?|Filial|Ponto\s+de\s+Venda)\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i);
+  let agencyName =
+    (hasDistinctPdfAndEmail ? extractBestAgencyName(normalizedPdfText) : "") ||
+    reservadoPorInfo.agencyName ||
+    extractBestAgencyName(fullScan);
+  const posMatch =
+    fullScan.match(/(?:Unidade(?:\s*[\/\-]?\s*POS)?|Filial|Ponto\s+de\s+Venda)\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i) ||
+    fullScan.match(/(?:^|\n)[^\S\r\n]*(?:Unidade(?:\s*[\/\-]?\s*POS)?|Filial|Ponto\s+de\s+Venda)\s*[:\-]*\s*\n+\s*([^\r\n:]{2,80})/i);
   const agentLabelPattern =
     "(?:Emissor(?:\\(a\\))?|Agente(?:\\s+(?:Emissor|Solicitante|de\\s+Viagens|Respons[aá]vel))?|Consultor(?:\\(a\\))?(?:\\s+(?:de\\s+Viagens|Respons[aá]vel|Solicitante|Comercial|Corporativo))?|Atendente(?:\\s+Respons[aá]vel)?|Reservado\\s+por|Emitido\\s+por|Solicitante(?:\\s+da\\s+Reserva|\\s+Respons[aá]vel)?)";
+  const agentScanSource = hasDistinctPdfAndEmail ? `${normalizedPdfText}\n${emailOnlyText}` : fullScan;
   const agentSameLineMatch =
-    fullScan.match(new RegExp(`(?:^|\\n)[^\\S\\r\\n]*${agentLabelPattern}\\s*[:\\-]+[^\\S\\r\\n]*([^\\r\\n]+)`, "i")) ||
-    fullScan.match(
+    agentScanSource.match(new RegExp(`(?:^|\\n)[^\\S\\r\\n]*${agentLabelPattern}\\s*[:\\-]+[^\\S\\r\\n]*([^\\r\\n]+)`, "i")) ||
+    agentScanSource.match(
       new RegExp(
         `(?<!(?:Ag[eê\\ufffd?]?ncia|Agencia|Dados\\s+da\\s+Ag[eê\\ufffd?]?ncia|Dados\\s+do|CNPJ|Empresa|Telefone|Tel|Fone|Celular|WhatsApp|Contato|E-?mail)\\s+)\\b${agentLabelPattern}\\s*[:\\-]+[^\\S\\r\\n]*([^\\r\\n]+)`,
         "i"
       )
     );
   const agentNextLineMatch =
-    fullScan.match(new RegExp(`(?:^|\\n)[^\\S\\r\\n]*${agentLabelPattern}\\s*[:\\-]*\\s*\\n+\\s*([^\\r\\n:]{2,70})`, "i"));
+    agentScanSource.match(new RegExp(`(?:^|\\n)[^\\S\\r\\n]*${agentLabelPattern}\\s*[:\\-]*\\s*\\n+\\s*([^\\r\\n:]{2,70})`, "i"));
   const nfExplicitCompanyMatch = nfSectionText.match(/(?:Raz[aã\ufffd?]?o\s+Social|Nome(?:\s+Empresarial)?|Cliente)\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i);
   const companyMatch =
     nfExplicitCompanyMatch ||
     fullScan.match(/Empresa(?:\s+Cliente)?\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i) ||
     docForwardSectionText.match(/(?:^|\n)\s*Cliente\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i) ||
     fullScan.match(/(?:^|\n)\s*Cliente\s*[:\-]+[^\S\r\n]*([^\r\n]+)/i);
-  const costCenterMatch = fullScan.match(/(?:Centro\s+de\s+Custo|Cliente\s+Id)\s*[:\-]+[^\S\r\n]*([A-Za-z0-9._-]+)/i);
+  const costCenterMatch = fullScan.match(
+    /(?:Centro\s+de\s+Custo|Cliente\s+Id|Pedido(?:\s+de\s+Compra)?|Ordem\s+de\s+Compra|\bPO\b)\s*[:\-#]+[^\S\r\n]*([A-Za-z0-9._/-]+)/i
+  );
 
-  const agencyPosUnit = posMatch ? cleanB2bFieldValue(posMatch[1]) : "";
+  const rawPosFromMatch = posMatch ? cleanB2bFieldValue(posMatch[1]) : "";
+  const agencyPosUnit =
+    reservadoPorInfo.agencyPosUnit ||
+    (rawPosFromMatch && !isFieldLabelOnly(rawPosFromMatch) ? rawPosFromMatch : "");
   let agencyAgentName = reservadoPorInfo.name || (agentSameLineMatch ? cleanB2bFieldValue(agentSameLineMatch[1]) : "");
   if (agencyAgentName && agencyAgentName.includes("@")) {
     agencyAgentName = agencyAgentName.replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, "").replace(/^[:\-\s|/]+|[:\-\s|/]+$/g, "").trim();
@@ -4662,12 +5250,16 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   }
 
   // Blocos estritos de Agência / Solicitante (NÃO inclui seção de envio de NF/documentação para jamais contaminar agencyAgentEmail!)
+  // Inclui também blocos iniciados por Emissor / Agente / Consultor / Atendente (novo layout B2B Reservas) e prioriza PDF antes do corpo do e-mail
   const strictAgencyBlocksList = [];
-  if (b2bPdfHeaderBlock) strictAgencyBlocksList.push(b2bPdfHeaderBlock);
-  for (const m of fullScan.matchAll(
-    /(?:Dados\s+(?:da\s+)?Ag[eê\ufffd?]?ncia|Dados\s+do\s+Solicitante|(?:^|\n)\s*Ag[eê\ufffd?]?ncia(?:\s+(?:Solicitante|de\s+Viagens|Emissora))?\s*[:\-\n]|Solicitante\s*:)[\s\S]{1,650}?(?=(?:Dados\s+(?:da\s+)?Empresa|Dados\s+para\s+encaminhamento|Instru[cç][oõ\ufffd?]?es\s+para\s+envio|Dados\s+para\s+emiss[aã\ufffd?]?o|Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Faturamento|FORMA\s+DE\s+PAGAMENTO|Tarifa\s*:|Di[aá\ufffd?]?ria\s+M[eé\ufffd?]?dia|$))/gi
-  )) {
-    if (m[0]) strictAgencyBlocksList.push(m[0]);
+  for (const hb of b2bPdfHeaderBlocks) strictAgencyBlocksList.push(hb);
+  const strictAgencyBlockRe =
+    /(?:Dados\s+(?:da\s+)?Ag[eê\ufffd?]?ncia|Dados\s+do\s+Solicitante|(?:^|\n)\s*(?:Ag[eê\ufffd?]?ncia(?:\s+(?:Solicitante|de\s+Viagens|Emissora))?|Emissor(?:\(a\))?|Agente(?:\s+(?:Emissor|Solicitante|de\s+Viagens|Respons[aá]vel))?|Consultor(?:\(a\))?(?:\s+(?:de\s+Viagens|Respons[aá]vel|Solicitante))?|Atendente(?:\s+Respons[aá]vel)?|Solicitante)\s*[:\-\n])[\s\S]{1,650}?(?=(?:Reservado\s+para\b|Dados\s+da\s+hospedagem\b|Dados\s+(?:da\s+)?Empresa|Dados\s+para\s+encaminhamento|Instru[cç][oõ\ufffd?]?es\s+para\s+envio|Dados\s+para\s+emiss[aã\ufffd?]?o|Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Faturamento|FORMA\s+DE\s+PAGAMENTO|Tarifa\s*:|Di[aá\ufffd?]?ria\s+M[eé\ufffd?]?dia|$))/gi;
+  const blockScanSources = hasDistinctPdfAndEmail ? [normalizedPdfText, emailOnlyText] : [fullScan];
+  for (const bSrc of blockScanSources) {
+    for (const m of bSrc.matchAll(strictAgencyBlockRe)) {
+      if (m[0]) strictAgencyBlocksList.push(m[0]);
+    }
   }
 
   if (!agencyName && docForwardLine && !isFieldLabelOnly(docForwardLine) && !docForwardLine.includes("@")) {
@@ -4676,13 +5268,14 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
 
   // Extração determinística de CNPJs (Agência vs Empresa)
   const cnpjPattern = /\b\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2}\b/;
-  let agencyCnpj = "";
+  let agencyCnpj = reservadoPorInfo.agencyCnpj || "";
   const directAgencyCnpjMatch =
-    fullScan.match(/(?:CNPJ\s+(?:da\s+)?Ag[eê\ufffd?]?ncia|CNPJ\s+Solicitante|Ag[eê\ufffd?]?ncia[^\n]*\bCNPJ)\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) ||
-    b2bPdfHeaderBlock.match(/\bCNPJ\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
-  if (directAgencyCnpjMatch) {
+    fullScan.match(/(?:CNPJ\s+(?:da\s+)?Ag[eê\ufffd?]?ncia|CNPJ\s+Solicitante|Ag[eê\ufffd?]?ncia[^\n]*\bCNPJ)\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) ||
+    b2bPdfHeaderBlock.match(/\bCNPJ\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
+  if (!agencyCnpj && directAgencyCnpjMatch) {
     agencyCnpj = formatCnpj(directAgencyCnpjMatch[1]);
-  } else {
+  }
+  if (!agencyCnpj) {
     for (const blk of strictAgencyBlocksList) {
       const blockCnpj = blk.match(cnpjPattern);
       if (blockCnpj) {
@@ -4694,8 +5287,8 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
 
   let companyCnpj = "";
   const directCompanyCnpjMatch =
-    nfSectionText.match(/(?:Cnpj\s*\/\s*CPF|CNPJ)\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) ||
-    fullScan.match(/(?:CNPJ\s+(?:da\s+)?Empresa|CNPJ\s+Cliente|CNPJ\s+Faturamento|CNPJ\s+Tomador|Empresa[^\n]*\bCNPJ)\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
+    nfSectionText.match(/(?:Cnpj\s*\/\s*CPF|CNPJ)\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i) ||
+    fullScan.match(/(?:CNPJ\s+(?:da\s+)?Empresa|CNPJ\s+Cliente|CNPJ\s+Faturamento|CNPJ\s+Tomador|Empresa[^\n]*\bCNPJ)\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
   if (directCompanyCnpjMatch) {
     companyCnpj = formatCnpj(directCompanyCnpjMatch[1]);
   } else {
@@ -4710,7 +5303,7 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
 
   // Se o CNPJ da agência ainda estiver vazio e a seção de encaminhamento trouxer um CNPJ diferente do tomador (ex: agência emissora), aproveita com segurança
   if (!agencyCnpj && docForwardSectionText) {
-    const docBlkCnpj = docForwardSectionText.match(/(?:Cnpj\s*\/\s*CPF|CNPJ)\s*[:\-]?\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
+    const docBlkCnpj = docForwardSectionText.match(/(?:Cnpj\s*\/\s*CPF|CNPJ)\s*[:\-\n]*\s*(\d{2}\.?\d{3}\.?\d{3}\/?\d{4}-?\d{2})/i);
     if (docBlkCnpj) {
       const formattedDocCnpj = formatCnpj(docBlkCnpj[1]);
       if (!companyCnpj || formattedDocCnpj !== companyCnpj) {
@@ -4734,42 +5327,40 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   if (!companyCnpj && allFoundCnpjs.length > 0) {
     const unassigned = allFoundCnpjs.find(c => c !== agencyCnpj);
     if (unassigned) {
-      if (!directAgencyCnpjMatch) {
+      if (!directAgencyCnpjMatch && !reservadoPorInfo.agencyCnpj) {
         companyCnpj = unassigned;
       }
-    } else if (!directAgencyCnpjMatch && !agencyCnpj) {
+    } else if (!directAgencyCnpjMatch && !reservadoPorInfo.agencyCnpj && !agencyCnpj) {
       companyCnpj = allFoundCnpjs[0];
     }
   }
 
-  // Telefone da Agência / Solicitante (prioriza "Reservado por" e blocos estritos da agência)
+  // Adiciona CNPJs identificados ao conjunto de exclusão para jamais vazar dígitos de CNPJ para o telefone
+  for (const cnpjStr of [agencyCnpj, companyCnpj]) {
+    const cd = String(cnpjStr || "").replace(/\D/g, "");
+    if (cd.length === 14) excludedPhoneDigits.add(cd);
+  }
+
+  // Telefone da Agência / Solicitante (prioriza "Reservado por" e blocos estritos da agência; 100% blindado contra CNPJ)
   let agencyAgentPhone = reservadoPorInfo.phone || "";
   const explicitAgencyPhoneMatch =
-    fullScan.match(/(?:Telefone|Tel|Fone|Celular|WhatsApp|Contato)\s+(?:da\s+)?Ag[eê\ufffd?]?ncia\s*[:\-\n]*\s*([+()\d\s\-\/\.]{8,35})/i) ||
-    fullScan.match(/(?:Telefone|Tel|Fone|Celular|WhatsApp|Contato)\s+(?:do\s+Agente|do\s+Consultor|do\s+Emissor|do\s+Solicitante|Agente|Consultor|Emissor|Solicitante)\s*[:\-\n]*\s*([+()\d\s\-\/\.]{8,35})/i) ||
-    fullScan.match(/Ag[eê\ufffd?]?ncia[^\n]*(?:Tel|Telefone|Fone|Celular|WhatsApp)\s*[:\-]?\s*([+()\d\s\-\/\.]{8,35})/i) ||
-    fullScan.match(/(?:Agente|Consultor|Emissor)[^\n]*(?:Tel|Telefone|Fone|Celular|WhatsApp)\s*[:\-]?\s*([+()\d\s\-\/\.]{8,35})/i) ||
-    b2bPdfHeaderBlock.match(/(?:Telefone|Tel|Fone|Celular|WhatsApp)\s*[:\-\n]+\s*([+()\d\s\-\/\.]{8,35})/i);
+    fullScan.match(/(?:Telefone|Tel\.?|Fone|Celular|WhatsApp|Contato)\s+(?:da\s+)?Ag[eê\ufffd?]?ncia\s*[:\-\n]*\s*([+()\d\s\-\/\.]{8,38})/i) ||
+    fullScan.match(/(?:Telefone|Tel\.?|Fone|Celular|WhatsApp|Contato)\s+(?:do\s+Agente|do\s+Consultor|do\s+Emissor|do\s+Solicitante|Agente|Consultor|Emissor|Solicitante)\s*[:\-\n]*\s*([+()\d\s\-\/\.]{8,38})/i) ||
+    fullScan.match(/Ag[eê\ufffd?]?ncia[^\n]*(?:Tel\.?|Telefone|Fone|Celular|WhatsApp)\s*[:\-]?\s*([+()\d\s\-\/\.]{8,38})/i) ||
+    fullScan.match(/(?:Agente|Consultor|Emissor)[^\n]*(?:Tel\.?|Telefone|Fone|Celular|WhatsApp)\s*[:\-]?\s*([+()\d\s\-\/\.]{8,38})/i) ||
+    b2bPdfHeaderBlock.match(/(?:Telefone|Tel\.?|Fone|Celular|WhatsApp)\s*[:\-\n]+\s*([+()\d\s\-\/\.]{8,38})/i);
   if (!agencyAgentPhone && explicitAgencyPhoneMatch) {
-    agencyAgentPhone = formatPhone(explicitAgencyPhoneMatch[1]);
+    agencyAgentPhone = formatPhone(explicitAgencyPhoneMatch[1], excludedPhoneDigits);
   }
   if (!agencyAgentPhone) {
     for (const blk of strictAgencyBlocksList) {
-      const labeledBlkPhone = blk.match(/(?:Telefone|Tel|Fone|Celular|WhatsApp|Contato)\s*[:\-\n]+\s*([+()\d\s\-\/\.]{8,35})/i);
-      if (labeledBlkPhone) {
-        const cand = formatPhone(labeledBlkPhone[1]);
-        if (cand && cand.replace(/\D/g, "").length >= 10) {
-          agencyAgentPhone = cand;
-          break;
-        }
-      }
-      const blockPhone = blk.match(/(?:Telefone|Tel|Fone|Celular|WhatsApp|Contato)?\s*[:\-]?\s*(\(?\d{2}\)?\s*9?\d{4}[-.\s]?\d{4}(?:\s*[/e]\s*\(?\d{2}\)?\s*9?\d{4}[-.\s]?\d{4})?)/i);
-      if (blockPhone) {
-        const cand = formatPhone(blockPhone[1]);
-        if (cand && cand.replace(/\D/g, "").length >= 10) {
-          agencyAgentPhone = cand;
-          break;
-        }
+      const blkPhone = extractB2bPhoneFromText(blk, {
+        excludeDigitsSet: excludedPhoneDigits,
+        allowUnlabeled: true
+      });
+      if (blkPhone) {
+        agencyAgentPhone = blkPhone;
+        break;
       }
     }
   }
@@ -4822,7 +5413,11 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
 
   if (!agencyAgentEmail) {
     for (const blk of strictAgencyBlocksList) {
-      const blkEmails = blk.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
+      const labeledBlkEmail = extractLabeledBlockField(blk, "E-?mail");
+      const blkEmails = [
+        ...(labeledBlkEmail ? (labeledBlkEmail.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || []) : []),
+        ...(blk.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [])
+      ];
       const validBlkEmail = blkEmails.find(em => !isNonAgencySystemEmailAddress(em));
       if (validBlkEmail) {
         agencyAgentEmail = validBlkEmail.trim().toLowerCase();
@@ -4858,6 +5453,26 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     companyCnpj = "75.315.333/0001-09";
   } else if (companyCnpj && String(companyCnpj).replace(/\D/g, "") === "75315333000109" && !companyName) {
     companyName = "ATACADAO DISTR COM E IND MATRIZ";
+  }
+
+  // 9. Fusão Inteligente de Instruções Fiscais e E-mails de NF (Corpo do E-mail + PDF Anexado, sem duplicação; corpo prevalece em conflito explícito)
+  const primaryFiscalSignals = extractB2bFiscalSignals(hasDistinctPdfAndEmail ? normalizedPdfText : fullScan, {
+    isEmailBody: !hasDistinctPdfAndEmail && Boolean(emailOnlyText && !normalizedPdfText),
+    solicitanteEmail: reservadoPorInfo.email || agencyAgentEmail
+  });
+  const emailFiscalSignals = hasDistinctPdfAndEmail
+    ? extractB2bFiscalSignals(emailOnlyText, {
+        isEmailBody: true,
+        solicitanteEmail: reservadoPorInfo.email || agencyAgentEmail
+      })
+    : null;
+
+  // Aplica overrides fiscais explícitos do corpo do e-mail sobre Empresa/CNPJ tomador quando declarados em instrução fiscal
+  if (emailFiscalSignals?.explicitCompanyCnpj) {
+    companyCnpj = emailFiscalSignals.explicitCompanyCnpj;
+  }
+  if (emailFiscalSignals?.explicitCompanyName) {
+    companyName = emailFiscalSignals.explicitCompanyName;
   }
 
   // Soberania absoluta do endereço fiscal impresso no voucher ("Dados para emissão de/da nota fiscal")
@@ -4901,117 +5516,101 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
   }
   const b2bNetAmount = +(totalAmount - b2bCommissionAmount).toFixed(2);
 
-  // Instruções Integrais de Faturamento / NFS-e (incluindo regras numeradas + instruções de envio da documentação)
-  let invoicingInstructions = "";
-  const invoiceInstructionsMatch =
-    fullScan.match(/(?:Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Faturamento|Instru[cç][oõ\ufffd?]?es\s+(?:de|para)\s+Emiss[aã\ufffd?]?o\s+de\s+(?:Nota\s+Fiscal|NF|NFS-e)|Regras\s+de\s+Faturamento|Observa[cç][oõ\ufffd?]?es\s+de\s+Faturamento|Dados\s+para\s+Faturamento|Informa[cç][oõ\ufffd?]?es\s+de\s+Faturamento|Faturamento\s*\/\s*Nota\s+Fiscal)\s*[:\-]+\s*([^]*?)(?=(?:\n\s*\n\s*[A-ZÁÉÍÓÚ][a-záéíóú\s]+:|\n\s*(?:Pol[ií\ufffd?]?tica|Cancelamento|Observa[cç][oõ\ufffd?]?es\s+Gerais|Termos|Contrato|Check-?in)|$))/i) ||
-    fullScan.match(/(?:NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede[^.\n]+(?:\.[^\n]+)?)/i) ||
-    fullScan.match(/(?:N[AÃ\ufffd?]?O\s+ENTREGAR\s+(?:A\s+)?NOTA\s+FISCAL[^.\n]+(?:\.[^\n]+)?)/i);
-  if (invoiceInstructionsMatch) {
-    invoicingInstructions = (invoiceInstructionsMatch[1] || invoiceInstructionsMatch[0]).replace(/\s+/g, " ").trim();
-  } else {
-    const obsMatch = fullScan.match(/\bObserva[cç][aã\ufffd?]?o\s*[:\-]+\s*([\s\S]{5,500}?)(?=(?:\n\s*(?:Pens[aã\ufffd?]?o|FORMA\s+DE\s+PAGAMENTO|Garantia|Valor\s+m[eé\ufffd?]?dio|_{5,})|$))/i);
-    const obsText = obsMatch ? cleanB2bFieldValue(obsMatch[1].replace(/\s+/g, " ")) : "";
-    const envioDocClean = instrucoesEnvioDocText
-      .replace(/^Instru[cç][oõ\ufffd?]?es\s+para\s+envio\s+da\s+documenta[cç][aã\ufffd?]?o\s*/i, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const nfClean = nfSectionText
-      .replace(/^(?:Dados\s+para\s+emiss[aã\ufffd?]?o\s+d[aeo]\s+nota\s+fiscal|DADOS\s+PARA\s+NOTA\s+FISCAL)\s*:?\s*/i, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    const parts = [];
-    if (obsText && !/^GERACAO\s+DE\s+RESERVA$/i.test(obsText)) parts.push(obsText);
-    if (numberedFiscalRulesText) parts.push(numberedFiscalRulesText);
-    if (envioDocClean) parts.push(envioDocClean);
-    if (nfClean) parts.push(nfClean);
-    if (parts.length > 0) invoicingInstructions = parts.join(" | ");
-  }
+  // Mescla instruções de faturamento (corpo do e-mail + PDF sem duplicar)
+  const mergedInstructionParts = hasDistinctPdfAndEmail
+    ? mergeUniqueB2bInstructionParts(emailFiscalSignals?.instructionParts || [], primaryFiscalSignals.instructionParts)
+    : primaryFiscalSignals.instructionParts;
+  const invoicingInstructions = mergedInstructionParts.join(" | ");
 
-  // Extração em 2 Camadas para nfDeliveryEmails (ZERO despejo de allEmails!)
-  const extractValidDocEmails = (txt = "") =>
-    Array.from(
-      new Set(
-        (String(txt || "").match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [])
-          .map(e => e.trim().toLowerCase())
-          .filter(e => !isNonAgencySystemEmailAddress(e))
-      )
-    );
-
-  // Camada 1 (Soberana): Instrução explícita "Enviar notas fiscais para ...", "Encaminhar NF para ...", "NF emitida ... envio para ..."
-  const tier1NfEmailsSet = new Set();
-  const tier1Patterns = [
-    /(?:Enviar|Encaminhar|Remeter|Mandar)\s+(?:as?\s+|os?\s+)?(?:notas?\s+fiscais?(?:\s+eletr[oô]nicas?)?|nfs?-?e|nf(?:\s+e\s+documenta[cç][aã]o|\s+com\s+[^\r\n]{1,35})?|faturamento)\s+(?:exclusivamente\s+|somente\s+|apenas\s+)?(?:para(?:\s+o\s+e-?mail)?|ao\s+e-?mail|no\s+e-?mail)\s*[:\-]?\s*([^\r\n]+)/gi,
-    /(?:E-?mails?\s+(?:para\s+|de\s+)?(?:envio\s+d[ae]s?\s+)?(?:notas?\s+fiscais?|nfs?-?e|faturamento))\s*[:\-]+\s*([^\r\n]+)/gi,
-    /(?:NF\s+emitida\s+para\s+[^\r\n]*?\benvio\s+para)\s+([^\r\n]+)/gi,
-    /(?:Enviar\s+PDF\s+e\s+XML\s+para)\s*[:\-]?\s*([^\r\n]+)/gi
-  ];
-  for (const pat of tier1Patterns) {
-    for (const m of fullScan.matchAll(pat)) {
-      for (const em of extractValidDocEmails(m[1])) {
-        tier1NfEmailsSet.add(em);
-      }
-    }
-  }
-
+  // Mescla e-mails de envio da NF (Camada 1 explícita + Camada 2 escopo fiscal; corpo do e-mail prevalece em conflito exclusivo)
+  const emailTier1 = emailFiscalSignals?.explicitTier1Emails || [];
+  const pdfTier1 = primaryFiscalSignals.explicitTier1Emails || [];
+  const tier1NfEmailsSet = new Set(
+    emailTier1.length > 0 && emailFiscalSignals?.isExclusiveOverride
+      ? emailTier1
+      : [...emailTier1, ...pdfTier1]
+  );
   const _explicitTier1NfEmails = tier1NfEmailsSet.size > 0;
   let nfDeliveryEmails = Array.from(tier1NfEmailsSet);
 
-  // Camada 2 (Fallback estrito aos blocos fiscais/documentação somente quando não há instrução explícita na Camada 1)
   if (nfDeliveryEmails.length === 0) {
-    const fiscalScopes = [
-      instrucoesEnvioDocText,
-      docForwardSectionText,
-      nfSectionText,
-      invoiceInstructionsMatch ? (invoiceInstructionsMatch[1] || invoiceInstructionsMatch[0]) : ""
-    ]
-      .filter(Boolean)
-      .join("\n");
-    const scopeEmails = extractValidDocEmails(fiscalScopes);
-    const withoutSolicitante =
-      reservadoPorInfo.email && scopeEmails.length > 1
-        ? scopeEmails.filter(e => e !== reservadoPorInfo.email)
-        : scopeEmails;
-    nfDeliveryEmails = withoutSolicitante;
+    const mergedTier2 = Array.from(
+      new Set([
+        ...(emailFiscalSignals?.tier2Emails || []),
+        ...(primaryFiscalSignals.tier2Emails || [])
+      ])
+    );
+    nfDeliveryEmails =
+      reservadoPorInfo.email && mergedTier2.length > 1
+        ? mergedTier2.filter(e => e !== reservadoPorInfo.email)
+        : mergedTier2;
   }
 
-  // Se porventura nenhum bloco de agência preencheu agencyAgentEmail e o único e-mail na docForwardSection era um agente humano (não caixa pura de NF), não contamina quando for caixa pura de NF
+  // Se porventura nenhum bloco de agência preencheu agencyAgentEmail e o único e-mail na docForwardSection era caixa pura de NF, não contamina
   if (agencyAgentEmail && _explicitTier1NfEmails && tier1NfEmailsSet.has(agencyAgentEmail) && isPureBillingMailbox(agencyAgentEmail)) {
     agencyAgentEmail = "";
   }
 
-  const nfHideFromGuest =
+  // Ocultar NF/valores do hóspede e Tomador da NF (corpo do e-mail prevalece se explícito; caso contrário PDF)
+  let nfHideFromGuest =
     /N[AÃ\ufffd?]?O\s+(?:ENTREGAR|EXIBIR)\s+(?:(?:A\s+)?(?:NOTA\s+FISCAL|NF|VALORES)\s+)?(?:AO|PARA\s+O)\s+(?:H[OÓ\ufffd?]?SPEDE|HOSPEDE)/i.test(fullScan) ||
     /Ocultar\s+(?:valores|nota|nf)\s+do\s+(?:h[oó\ufffd?]?spede|hospede)\s*[:\-]?\s*(?:sim|true|1)/i.test(fullScan);
-  const _explicitNfHide = Boolean(
+  let _explicitNfHide = Boolean(
     nfHideFromGuest ||
     /Ocultar\s+(?:valores|nota|nf)\s+do\s+(?:h[oó\ufffd?]?spede|hospede)\s*[:\-]?\s*(?:n[aã]o|false|0)/i.test(fullScan) ||
     /NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede/i.test(fullScan)
   );
+  if (emailFiscalSignals && emailFiscalSignals.explicitNfHide !== null) {
+    nfHideFromGuest = emailFiscalSignals.explicitNfHide;
+    _explicitNfHide = true;
+  } else if (primaryFiscalSignals.explicitNfHide !== null) {
+    nfHideFromGuest = primaryFiscalSignals.explicitNfHide;
+    _explicitNfHide = true;
+  }
+
   let invoiceRecipientType = "guest";
-  let _explicitInvoiceRecipient = Boolean(
-    /NF\s+emitida\s+para\s+o\s+H[oó\ufffd?]?spede|Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+o\s+)?H[oó\ufffd?]?spede/i.test(fullScan)
-  );
-  if (
-    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF)\s+(?:EM\s+NOME\s+DA|PARA\s+A)\s+(?:AG[EÊ\ufffd?]?NCIA|AGENCIA)/i.test(fullScan) ||
-    /Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+a\s+)?(?:Ag[eê\ufffd?]?ncia|Agencia)/i.test(fullScan) ||
-    agencyName === "Flytour Curitiba (DPR Turismo)"
-  ) {
+  let _explicitInvoiceRecipient = false;
+  if (emailFiscalSignals?.explicitRecipientType) {
+    invoiceRecipientType = emailFiscalSignals.explicitRecipientType;
+    _explicitInvoiceRecipient = true;
+  } else if (agencyName === "Flytour Curitiba (DPR Turismo)") {
     invoiceRecipientType = "agency";
     _explicitInvoiceRecipient = true;
-  } else if (
-    nfHideFromGuest ||
-    Boolean(nfSectionText && companyCnpj) ||
-    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF|NFS-E)?\s+(?:PARA|CONTRA|EM\s+NOME\s+DO\s+CNPJ)\s*[:\-]?\s*(?:A\s+)?(?:EMPRESA|ABAIXO)?/i.test(fullScan) ||
-    /EMITIR\s+(?:A\s+)?(?:NOTA(?:\s+FISCAL)?|NF)\s+PARA\s*:/i.test(fullScan) ||
-    /Tomador(?:\s+da\s+Nota)?\s*[:\-]+\s*(?:Emitir\s+nota\s+para\s+a\s+)?Empresa/i.test(fullScan) ||
-    /(?:EMITIR|FATURAR|FATURAD[AO])\s+(?:(?:A\s+)?(?:NFS-?e|NOTA(?:\s+FISCAL)?|NF)\s+)?(?:CONTRA|PARA\s+(?:A\s+)?EMPRESA)\b/i.test(fullScan)
-  ) {
-    invoiceRecipientType = "company";
+  } else if (primaryFiscalSignals.explicitRecipientType) {
+    invoiceRecipientType = primaryFiscalSignals.explicitRecipientType;
     _explicitInvoiceRecipient = true;
-  } else if (!_explicitInvoiceRecipient && (String(companyCnpj || "").replace(/\D/g, "").length === 14 || companyName)) {
+  } else if (String(companyCnpj || "").replace(/\D/g, "").length === 14 || companyName) {
     invoiceRecipientType = "company";
   }
+
+  const resolvedCostCenter =
+    emailFiscalSignals?.explicitCostCenter ||
+    primaryFiscalSignals.explicitCostCenter ||
+    (costCenterMatch ? costCenterMatch[1].replace(/[.,;:]+$/g, "").trim() : "");
+  const _hasUnstructuredEmailFiscalHint = Boolean(
+    emailFiscalSignals?.hasFreeTextEmailFiscalHint ||
+      (!hasDistinctPdfAndEmail && primaryFiscalSignals.hasFreeTextEmailFiscalHint)
+  );
+  const _emailExplicitFiscalOverride = Boolean(
+    emailFiscalSignals &&
+      (emailFiscalSignals.explicitRecipientType ||
+        emailFiscalSignals.explicitCompanyCnpj ||
+        emailFiscalSignals.explicitCompanyName ||
+        emailFiscalSignals.explicitNfHide !== null ||
+        emailFiscalSignals.explicitTier1Emails.length > 0 ||
+        emailFiscalSignals.explicitCostCenter)
+  );
+
+  const nfseBodyInstructions = extractNfseBodyInstructionsFromText(
+    [fullScan, invoicingInstructions].filter(Boolean).join("\n"),
+    {
+      b2bNumber: b2bReservationNumber,
+      rloc: b2bLocatorRloc,
+      costCenter: resolvedCostCenter,
+      companyName,
+      agencyName
+    }
+  );
 
   return {
     b2bReservationNumber,
@@ -5054,7 +5653,7 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     companyState,
     companyCep,
     companyIbgeCode,
-    costCenter: costCenterMatch ? costCenterMatch[1].trim() : "",
+    costCenter: resolvedCostCenter,
     b2bPaymentType,
     b2bCardBrand,
     b2bCardMasked,
@@ -5062,6 +5661,7 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     b2bAuthorizedExpenses: "DEBITAR SOMENTE DIARIAS",
     invoiceRecipientType,
     invoicingInstructions,
+    nfseBodyInstructions,
     nfDeliveryEmails,
     nfHideFromGuest,
     _explicitCheckout,
@@ -5071,7 +5671,9 @@ export function parseB2bVoucherText(input = {}, htmlArg = "", subjectArg = "") {
     _explicitCompanyAddress,
     _explicitTier1NfEmails,
     _explicitBreakfast,
-    _breakfastSource
+    _breakfastSource,
+    _hasUnstructuredEmailFiscalHint,
+    _emailExplicitFiscalOverride
   };
 }
 
@@ -5094,11 +5696,11 @@ const B2B_VOUCHER_EXTRACTION_SCHEMA = {
     agencyName: { type: "string" },
     agencyCnpj: { type: "string" },
     agencyPosUnit: { type: "string" },
-    agencyAgentName: { type: "string", description: "Nome em 'Reservado por' ou Emissor" },
-    agencyAgentEmail: { type: "string", description: "E-mail EXCLUSIVO do Solicitante / 'Reservado por'. NUNCA colocar e-mail de envio de nota fiscal aqui." },
-    agencyAgentPhone: { type: "string" },
-    companyName: { type: "string", description: "Nome/Razão Social em 'Dados para emissão de nota fiscal' ou Empresa Cliente" },
-    companyCnpj: { type: "string", description: "CNPJ em 'Dados para emissão de nota fiscal' ou CNPJ da Empresa" },
+    agencyAgentName: { type: "string", description: "Nome do Emissor/Solicitante em 'Reservado por' (sem incluir o rótulo 'Emissor:')" },
+    agencyAgentEmail: { type: "string", description: "E-mail EXCLUSIVO do Solicitante / 'Reservado por' (campo Email no bloco Reservado por). NUNCA colocar e-mail exclusivo de envio de nota fiscal aqui." },
+    agencyAgentPhone: { type: "string", description: "Telefone do Solicitante / 'Reservado por' (ex: 1122734343 -> (11) 2273-4343). NUNCA usar dígitos do CNPJ como telefone." },
+    companyName: { type: "string", description: "Nome/Razão Social em 'Dados para emissão de nota fiscal' ou Empresa Cliente (se o corpo do e-mail indicar outro tomador explicitamente, prevalece o corpo do e-mail)" },
+    companyCnpj: { type: "string", description: "CNPJ em 'Dados para emissão de nota fiscal' ou CNPJ da Empresa (se o corpo do e-mail indicar outro CNPJ tomador explicitamente, prevalece o corpo do e-mail)" },
     companyAddress: { type: "string" },
     companyNumber: { type: "string" },
     companyComplement: { type: "string" },
@@ -5113,11 +5715,15 @@ const B2B_VOUCHER_EXTRACTION_SCHEMA = {
     b2bVcnToken: { type: "string" },
     b2bAuthorizedExpenses: { type: "string" },
     invoiceRecipientType: { type: "string", enum: ["company", "agency", "guest"] },
-    invoicingInstructions: { type: "string" },
+    invoicingInstructions: { type: "string", description: "Instruções completas de faturamento/NFS-e combinando corpo do e-mail e PDF anexado sem duplicação." },
+    nfseBodyInstructions: {
+      type: "string",
+      description: "SOMENTE informações, códigos ou frases que o voucher exige que constem no CORPO / DESCRIÇÃO DA NFS-e (ex.: Pedido/Ordem de Compra, OC, PO, Nº de OS, Matrícula, Contrato, Projeto, Requisição, Código Identificador, texto obrigatório no corpo da nota). NUNCA inclua instruções operacionais ('NÃO ENTREGAR AO HÓSPEDE', 'Enviar para e-mail X', 'Emitir NF para empresa Y'), e-mails, URLs ou campos que já têm campo próprio (nome do hóspede, datas, RLOC, centro de custo). Retorne '' se não houver exigência específica extra."
+    },
     nfDeliveryEmails: {
       type: "array",
       items: { type: "string" },
-      description: "E-mails para envio da Nota Fiscal. Se houver instrução explícita como 'Enviar notas fiscais para X', retorne EXCLUSIVAMENTE [X], ignorando e-mails genéricos abaixo do endereço ou o e-mail de 'Reservado por'."
+      description: "E-mails para envio da Nota Fiscal extraídos do corpo do e-mail e do PDF anexado. Se houver instrução explícita como 'Enviar notas fiscais para X', retorne EXCLUSIVAMENTE os e-mails das instruções explícitas (prevalecendo o corpo do e-mail em caso de conflito explícito), ignorando e-mails genéricos abaixo do endereço ou o e-mail de 'Reservado por'."
     },
     nfHideFromGuest: { type: "boolean" }
   },
@@ -5128,6 +5734,7 @@ const B2B_VOUCHER_EXTRACTION_SCHEMA = {
     "checkoutDate",
     "agencyName",
     "agencyAgentEmail",
+    "agencyAgentPhone",
     "companyName",
     "companyCnpj",
     "nfDeliveryEmails"
@@ -5141,6 +5748,9 @@ const B2B_VOUCHER_EXTRACTION_SCHEMA = {
 export async function extractB2bVoucherWithGeminiAI({
   rawText = "",
   htmlText = "",
+  emailBodyText = "",
+  pdfText = "",
+  extractedPdfTextLen = null,
   subject = "",
   pdfBuffers = [],
   images = [],
@@ -5176,10 +5786,14 @@ export async function extractB2bVoucherWithGeminiAI({
     }
   }
 
+  const emailContextStr = [htmlText ? htmlToStructuredLines(htmlText) : "", emailBodyText]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
   const textContext = [
     subject ? `ASSUNTO: ${subject}` : "",
-    rawText ? `TEXTO EXTRAÍDO:\n${rawText}` : "",
-    htmlText ? `HTML EXTRAÍDO:\n${htmlToStructuredLines(htmlText)}` : ""
+    emailContextStr ? `CORPO DO E-MAIL:\n${emailContextStr}` : "",
+    pdfText ? `TEXTO EXTRAÍDO DO PDF ANEXADO:\n${pdfText}` : (rawText ? `TEXTO EXTRAÍDO:\n${rawText}` : "")
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -5187,18 +5801,23 @@ export async function extractB2bVoucherWithGeminiAI({
   inputParts.push({
     type: "text",
     text:
-      `Leia 100% de todas as páginas e seções deste voucher/documento de hospedagem corporativa B2B e extraia todos os campos com precisão absoluta.\n` +
+      `Leia 100% de todas as páginas do PDF/imagem anexado E também o corpo do e-mail desta reserva corporativa B2B e extraia todos os campos com precisão absoluta.\n` +
       `REGRAS CRÍTICAS ANTI-ERRO:\n` +
-      `1. agencyAgentEmail: Preencha SOMENTE com o e-mail do solicitante em "Reservado por" (ou E-mail do Agente/Emissor). NUNCA coloque e-mail de envio de nota fiscal ou conciliação aqui. Se não existir no documento, retorne "".\n` +
-      `2. nfDeliveryEmails: Leia a seção "Instruções para envio da documentação" / "Dados para encaminhamento da documentação". Quando houver instrução explícita (ex: "Enviar notas fiscais para nfebimbobr@grupobimbo.com"), retorne EXCLUSIVAMENTE o(s) e-mail(s) dessa instrução, ignorando e-mails secundários de agência impressos abaixo do endereço e ignorando o e-mail de "Reservado por". Se não houver e-mail de NF no documento, retorne [].\n` +
-      `3. Dados para emissão de nota fiscal: Os dados impressos no voucher (Nome/Razão Social, CNPJ e Endereço completo com Rua, Número, Bairro, CEP e Cidade) são SOBERANOS. Ignore complementos fictícios como ", 0".\n` +
+      `1. Solicitante ("Reservado por"): Extraia agencyAgentName (sem rótulos como "Emissor:"), agencyAgentEmail, agencyAgentPhone, agencyName, agencyPosUnit e agencyCnpj priorizando o bloco "Reservado por" do PDF anexado (complete lacunas com o corpo do e-mail). NUNCA coloque e-mail exclusivo de envio de NF/conciliação em agencyAgentEmail e NUNCA use dígitos de CNPJ como telefone. Se não existir no documento, retorne "".\n` +
+      `2. Instruções de Nota Fiscal e nfDeliveryEmails (FUSÃO CORPO DO E-MAIL + PDF): Leia TANTO o corpo do e-mail quanto o PDF anexado ("Instruções para envio da documentação" / "Dados para emissão de nota fiscal"). Una as instruções de NF e os e-mails explícitos de envio de NF de ambas as fontes sem duplicar. Em caso de conflito explícito entre uma orientação fiscal escrita no corpo do e-mail e o PDF (ex.: tomador, CNPJ, e-mail exclusivo de NF, centro de custo/pedido ou ocultar valores do hóspede), PREVALECE o corpo do e-mail. Se não houver e-mail de NF, retorne [].\n` +
+      `3. Dados para emissão de nota fiscal: Os dados impressos no voucher/e-mail (Nome/Razão Social, CNPJ e Endereço completo com Rua, Número, Bairro, CEP e Cidade) são SOBERANOS. Ignore complementos fictícios como ", 0".\n` +
       `4. hasBreakfast: Verifique rigorosamente os campos "Pensão", "Regime", "Tarifa", "Acomodação" e "Café da Manhã". Retorne FALSE sempre que constar "SEM PENSAO", "SEM CAFE", "SOMENTE HOSPEDAGEM", "APENAS HOSPEDAGEM", "ROOM ONLY", "RO", "NENHUMA", "SEM REFEICAO", "NÃO INCLUSO", "Café da Manhã: Não" ou pensão vazia. Ignore frases condicionais em Observação como "CASO A TARIFA NAO TENHA CAFE..." quando Pensão/Tarifa já indicarem explicitamente se há café.\n` +
-      `5. NUNCA invente e-mails, CNPJs ou valores.\n\n` +
+      `5. nfseBodyInstructions: Extraia EXCLUSIVAMENTE códigos ou exigências que devem aparecer escritas na DESCRIÇÃO / CORPO da NFS-e (ex.: Pedido de Compra/OC/PO, Nº de OS, Contrato, Projeto, Matrícula, Requisição, Código Identificador ou frase obrigatória pedida para a discriminação do serviço). NUNCA coloque regras operacionais ("não entregar ao hóspede", "enviar para e-mail...", "emitir para CNPJ...") nem e-mails. Se não houver exigência específica extra para o corpo da nota, retorne "".\n` +
+      `6. NUNCA invente e-mails, telefones, CNPJs ou valores.\n\n` +
       (textContext || "Analise o documento/imagem anexado.")
   });
 
   const hasImages = Array.isArray(images) && images.length > 0;
-  const hasUnreadablePdf = Array.isArray(pdfBuffers) && pdfBuffers.length > 0 && String(rawText || "").trim().length < 80;
+  const effectivePdfLen =
+    typeof extractedPdfTextLen === "number"
+      ? extractedPdfTextLen
+      : String(pdfText || rawText || "").trim().length;
+  const hasUnreadablePdf = Array.isArray(pdfBuffers) && pdfBuffers.length > 0 && effectivePdfLen < 80;
   const targetModel = (hasImages || hasUnreadablePdf) ? GEMINI_FLASH_MODEL : GEMINI_LITE_MODEL;
   const targetThinking = (hasImages || hasUnreadablePdf) ? "low" : "minimal";
 
@@ -5285,10 +5904,19 @@ function mergeAiAndDeterministicB2bVoucher(det, ai) {
   out.agencyName = pickStr(det.agencyName, ai.agencyName);
   out.agencyCnpj = det.agencyCnpj || formatCnpjLocal(ai.agencyCnpj);
   out.agencyPosUnit = pickStr(det.agencyPosUnit, ai.agencyPosUnit);
-  if (ai.agencyAgentName && (!out.agencyAgentName || /^ARGO\./i.test(out.agencyAgentName))) {
-    out.agencyAgentName = String(ai.agencyAgentName).trim();
+  const cleanAiAgentName = String(ai.agencyAgentName || "")
+    .replace(/^(?:Emissor(?:\(a\))?|Solicitante|Agente|Consultor(?:\(a\))?|Atendente|Nome)\s*[:\-]+\s*/i, "")
+    .trim();
+  if (cleanAiAgentName && (!out.agencyAgentName || /^ARGO\./i.test(out.agencyAgentName))) {
+    out.agencyAgentName = cleanAiAgentName;
   }
-  out.agencyAgentPhone = pickStr(det.agencyAgentPhone, ai.agencyAgentPhone);
+
+  const aiExcludeDigits = collectB2bExcludedPhoneDigits(
+    [out.agencyCnpj, out.companyCnpj, ai.agencyCnpj, ai.companyCnpj].filter(Boolean).join(" "),
+    out.b2bReservationNumber
+  );
+  const safeAiPhone = normalizeAndValidateB2bPhone(ai.agencyAgentPhone || "", aiExcludeDigits);
+  out.agencyAgentPhone = pickStr(det.agencyAgentPhone, safeAiPhone);
 
   // Isolamento estrito de agencyAgentEmail (Solicitante / "Reservado por")
   const aiSolicitanteEmail = String(ai.agencyAgentEmail || "").trim().toLowerCase();
@@ -5303,8 +5931,8 @@ function mergeAiAndDeterministicB2bVoucher(det, ai) {
     out.agencyAgentEmail = aiSolicitanteEmail;
   }
 
-  // Isolamento estrito de nfDeliveryEmails (Camada 1 determinística é soberana se presente)
-  if (!out._explicitTier1NfEmails && Array.isArray(ai.nfDeliveryEmails) && ai.nfDeliveryEmails.length > 0) {
+  // Isolamento estrito de nfDeliveryEmails (Camada 1 determinística é soberana se presente; quando o corpo do e-mail tinha texto livre fiscal, mescla e-mails extras da IA)
+  if (Array.isArray(ai.nfDeliveryEmails) && ai.nfDeliveryEmails.length > 0) {
     const cleanAiNf = Array.from(
       new Set(
         ai.nfDeliveryEmails
@@ -5313,19 +5941,28 @@ function mergeAiAndDeterministicB2bVoucher(det, ai) {
       )
     );
     if (cleanAiNf.length > 0) {
-      out.nfDeliveryEmails =
-        out.agencyAgentEmail && cleanAiNf.length > 1
-          ? cleanAiNf.filter(e => e !== out.agencyAgentEmail)
-          : cleanAiNf;
+      if (!out._explicitTier1NfEmails) {
+        const filteredAiNf =
+          out.agencyAgentEmail && cleanAiNf.length > 1
+            ? cleanAiNf.filter(e => e !== out.agencyAgentEmail)
+            : cleanAiNf;
+        out.nfDeliveryEmails = Array.from(new Set([...(out.nfDeliveryEmails || []), ...filteredAiNf]));
+      } else if (det._hasUnstructuredEmailFiscalHint) {
+        const extraFromEmailAi = cleanAiNf.filter(e => e !== out.agencyAgentEmail);
+        if (extraFromEmailAi.length > 0) {
+          out.nfDeliveryEmails = Array.from(new Set([...(out.nfDeliveryEmails || []), ...extraFromEmailAi]));
+        }
+      }
     }
   }
 
-  // Soberania fiscal do voucher para Empresa Tomadora e Endereço
-  if (ai.companyName && !out.companyName) {
+  // Soberania fiscal do voucher para Empresa Tomadora e Endereço (com suporte a instrução fiscal em texto livre no corpo do e-mail)
+  const aiCompCnpjFormatted = formatCnpjLocal(ai.companyCnpj);
+  if (ai.companyName && (!out.companyName || (det._hasUnstructuredEmailFiscalHint && !det._emailExplicitFiscalOverride))) {
     out.companyName = String(ai.companyName).trim();
   }
-  if (ai.companyCnpj && !out.companyCnpj) {
-    out.companyCnpj = formatCnpjLocal(ai.companyCnpj);
+  if (aiCompCnpjFormatted && (!out.companyCnpj || (det._hasUnstructuredEmailFiscalHint && !det._emailExplicitFiscalOverride))) {
+    out.companyCnpj = aiCompCnpjFormatted;
   }
   if (!out._explicitCompanyAddress && ai.companyAddress && !/pelinca/i.test(ai.companyAddress)) {
     out.companyAddress = String(ai.companyAddress).trim();
@@ -5350,11 +5987,26 @@ function mergeAiAndDeterministicB2bVoucher(det, ai) {
   out.b2bCardBrand = pickStr(det.b2bCardBrand, ai.b2bCardBrand);
   out.b2bCardMasked = pickStr(det.b2bCardMasked, ai.b2bCardMasked);
   out.b2bVcnToken = pickStr(det.b2bVcnToken, ai.b2bVcnToken);
-  out.invoicingInstructions = pickStr(det.invoicingInstructions, ai.invoicingInstructions);
-  if (!det._explicitInvoiceRecipient && ai.invoiceRecipientType) {
+  if (det._hasUnstructuredEmailFiscalHint && ai.invoicingInstructions) {
+    out.invoicingInstructions = mergeUniqueB2bInstructionParts(
+      det.invoicingInstructions ? det.invoicingInstructions.split(" | ") : [],
+      [ai.invoicingInstructions]
+    ).join(" | ");
+  } else {
+    out.invoicingInstructions = pickStr(det.invoicingInstructions, ai.invoicingInstructions);
+  }
+  const mergedBodyRaw = [det.nfseBodyInstructions, ai.nfseBodyInstructions].filter(Boolean).join(" | ");
+  out.nfseBodyInstructions = sanitizeNfseBodyInstructions(mergedBodyRaw, {
+    b2bNumber: out.b2bReservationNumber,
+    rloc: out.b2bLocatorRloc,
+    costCenter: out.costCenter,
+    companyName: out.companyName,
+    agencyName: out.agencyName
+  });
+  if ((!det._explicitInvoiceRecipient || (det._hasUnstructuredEmailFiscalHint && !det._emailExplicitFiscalOverride)) && ai.invoiceRecipientType) {
     out.invoiceRecipientType = ai.invoiceRecipientType;
   }
-  if (!det._explicitNfHide && typeof ai.nfHideFromGuest === "boolean") {
+  if ((!det._explicitNfHide || (det._hasUnstructuredEmailFiscalHint && !det._emailExplicitFiscalOverride)) && typeof ai.nfHideFromGuest === "boolean") {
     out.nfHideFromGuest = ai.nfHideFromGuest;
   }
   if (!det._explicitBreakfast && typeof ai.hasBreakfast === "boolean") {
@@ -5387,16 +6039,26 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
       collectedPdfBuffers.push(Buffer.from(cleanB64, "base64"));
     }
   }
+  const extractedPdfTextChunks = [];
+  if (baseOpts.pdfText) {
+    extractedPdfTextChunks.push(String(baseOpts.pdfText).trim());
+  }
   for (const pdfBuf of collectedPdfBuffers) {
     if (!Buffer.isBuffer(pdfBuf)) continue;
     const pdfTxt = extractTextFromPdfBuffer(pdfBuf);
     if (pdfTxt) {
-      const curRaw = String(baseOpts.rawText || baseOpts.text || "");
       const sampleLine = pdfTxt.split("\n").map(l => l.trim()).find(l => l.length >= 12) || pdfTxt.trim().slice(0, 30);
+      if (!extractedPdfTextChunks.some(ch => sampleLine && ch.includes(sampleLine))) {
+        extractedPdfTextChunks.push(pdfTxt);
+      }
+      const curRaw = String(baseOpts.rawText || baseOpts.text || "");
       if (!sampleLine || !curRaw.includes(sampleLine)) {
         baseOpts.rawText = [curRaw, pdfTxt].filter(Boolean).join("\n");
       }
     }
+  }
+  if (extractedPdfTextChunks.length > 0) {
+    baseOpts.pdfText = extractedPdfTextChunks.filter(Boolean).join("\n");
   }
 
   const collectedImages = [
@@ -5440,6 +6102,10 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
         if (cType.includes("application/pdf") || parsed.voucherUrl.toLowerCase().endsWith(".pdf") || rawBuf.slice(0, 5).toString("latin1") === "%PDF-") {
           collectedPdfBuffers.push(rawBuf);
           fetchedText = extractTextFromPdfBuffer(rawBuf);
+          if (fetchedText) {
+            extractedPdfTextChunks.push(fetchedText);
+            baseOpts.pdfText = extractedPdfTextChunks.filter(Boolean).join("\n");
+          }
         } else {
           let decoded = new TextDecoder("utf-8", { fatal: false }).decode(ab);
           if (
@@ -5465,7 +6131,7 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
     }
   }
 
-  // Motor Multimodal Gemini AI (acionado apenas quando o parser determinístico deixou lacunas ou há mídia sem texto legível)
+  // Motor Multimodal Gemini AI (acionado quando faltar e-mail OU telefone do solicitante, dados fiscais/base, instrução fiscal livre no e-mail ou PDF com pouco texto extraído)
   const resolvedGeminiKey = String(
     baseOpts.geminiApiKey ||
       baseOpts.db?.whatsappAiSettings?.geminiApiKey ||
@@ -5478,26 +6144,32 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
     baseOpts.skipAi !== true &&
     (process.env.NODE_ENV !== "test" || baseOpts.forceAiInTest === true);
 
+  const extractedPdfTextLen = String(baseOpts.pdfText || "").trim().length;
   const hasCoreDetFields = Boolean(
     parsed.b2bReservationNumber &&
     parsed.guestName &&
     parsed.checkinDate &&
     parsed.agencyName &&
-    (parsed.agencyAgentEmail || parsed.agencyAgentPhone) &&
+    parsed.agencyAgentEmail &&
+    parsed.agencyAgentPhone &&
     parsed.companyName &&
     parsed.companyCnpj &&
     Number(parsed.dailyRate) > 0 &&
-    parsed._explicitBreakfast === true
+    parsed._explicitBreakfast === true &&
+    !parsed._hasUnstructuredEmailFiscalHint
   );
   const hasUnreadableMedia =
     collectedImages.length > 0 ||
-    (collectedPdfBuffers.length > 0 && String(baseOpts.rawText || baseOpts.text || "").trim().length < 80);
+    (collectedPdfBuffers.length > 0 && extractedPdfTextLen < 80);
   const needsAiExtraction = Boolean(baseOpts.forceAi === true) || hasUnreadableMedia || !hasCoreDetFields;
 
   if (allowAiCall && needsAiExtraction && (collectedImages.length > 0 || collectedPdfBuffers.length > 0 || baseOpts.rawText || baseOpts.htmlText)) {
     const aiExtracted = await extractB2bVoucherWithGeminiAI({
       rawText: baseOpts.rawText || baseOpts.text || "",
       htmlText: baseOpts.htmlText || baseOpts.html || "",
+      emailBodyText: baseOpts.emailBodyText || "",
+      pdfText: baseOpts.pdfText || "",
+      extractedPdfTextLen,
       subject: baseOpts.subject || subjectArg || "",
       pdfBuffers: collectedPdfBuffers,
       images: collectedImages,
@@ -5629,10 +6301,14 @@ export async function extractVoucherData(source = {}) {
         images.push({ data: b64, mimeType: mime || "image/jpeg" });
       }
     }
-    const combined = [source.text || source.rawText || "", ...pdfTexts].filter(Boolean).join("\n").trim();
+    const emailPlain = source.text || source.rawText || "";
+    const combinedPdfText = pdfTexts.filter(Boolean).join("\n").trim();
+    const combined = [emailPlain, combinedPdfText].filter(Boolean).join("\n").trim();
     return fetchAndParseB2bVoucher({
       ...source,
       rawText: combined,
+      emailBodyText: emailPlain,
+      pdfText: combinedPdfText,
       htmlText: source.html || source.htmlText || "",
       pdfBuffers,
       images
@@ -5969,6 +6645,7 @@ export function ingestB2bVoucherIntoDb(
         billingType: "faturado_b2b",
         billingTerms: parsed.invoicingInstructions || "",
         invoicingInstructions: parsed.invoicingInstructions || "",
+        nfseBodyInstructions: parsed.nfseBodyInstructions || "",
         notes: "Empresa vinculada automaticamente via voucher B2B.",
         createdAt: new Date().toISOString()
       };
@@ -6203,9 +6880,17 @@ export function ingestB2bVoucherIntoDb(
     }
   }
 
-  const firstCrmAgent = Array.isArray(agency?.agents)
-    ? agency.agents.find(ag => ag && typeof ag === "object" && (ag.name || ag.email || ag.phone || ag.whatsapp))
-    : null;
+  const matchedCrmAgent =
+    parsed.agencyAgentName && Array.isArray(agency?.agents)
+      ? agency.agents.find(
+          ag => ag && typeof ag === "object" && normStr(ag.name) === normStr(parsed.agencyAgentName)
+        )
+      : null;
+  const firstCrmAgent =
+    matchedCrmAgent ||
+    (!parsed.agencyAgentName && Array.isArray(agency?.agents)
+      ? agency.agents.find(ag => ag && typeof ag === "object" && (ag.name || ag.email || ag.phone || ag.whatsapp))
+      : null);
 
   let created = false;
   const resolvedOperationalFirstAgentEmail =
@@ -6269,6 +6954,7 @@ export function ingestB2bVoucherIntoDb(
         email: initialSolicitanteEmail
       },
       invoicingInstructions: parsed.invoicingInstructions || "",
+      nfseBodyInstructions: parsed.nfseBodyInstructions || "",
       checkinDate,
       checkoutDate,
       nights,
@@ -6459,6 +7145,11 @@ export function ingestB2bVoucherIntoDb(
     }
     if (parsed.invoicingInstructions) {
       reservation.invoicingInstructions = parsed.invoicingInstructions;
+    }
+    if (parsed.nfseBodyInstructions && !reservation._manualEditProtected) {
+      reservation.nfseBodyInstructions = parsed.nfseBodyInstructions;
+    } else if (parsed.nfseBodyInstructions && !reservation.nfseBodyInstructions) {
+      reservation.nfseBodyInstructions = parsed.nfseBodyInstructions;
     }
 
     reservation.checkinDate = checkinDate;
@@ -8530,7 +9221,7 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
 
   // Quando o Webhook do Zoho envia apenas metadados/resumo (sem HTML completo ou sem bytes do PDF anexo),
   // busca o conteúdo integral e os PDFs via API antes da ingestão direta B2B
-  if (rawWebhookMsgId && getZohoOAuthConfig(db).isConfigured && (!rawHtml || !attachmentPdfText)) {
+  if (rawWebhookMsgId && getZohoOAuthConfig(db).isConfigured && (!rawHtml || attachmentPdfBuffers.length === 0)) {
     try {
       let targetFolderId = rawWebhookFolderId;
       if (!targetFolderId) {
@@ -8547,16 +9238,20 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
             rawHtml = contentRes.data.content;
           }
         }
-        if (!attachmentPdfText) {
+        if (attachmentPdfBuffers.length === 0) {
           const attInfoRes = await callZohoMailApi(
             db,
             `/accounts/{accountId}/folders/${targetFolderId}/messages/${rawWebhookMsgId}/attachmentinfo`
           );
-          const attList = Array.isArray(attInfoRes?.data)
-            ? attInfoRes.data
-            : Array.isArray(attInfoRes?.data?.attachments)
-              ? attInfoRes.data.attachments
-              : [];
+          const attList = Array.isArray(attInfoRes?.data?.attachments)
+            ? attInfoRes.data.attachments
+            : Array.isArray(attInfoRes?.data)
+              ? attInfoRes.data
+              : Array.isArray(attInfoRes?.raw?.data?.attachments)
+                ? attInfoRes.raw.data.attachments
+                : Array.isArray(attInfoRes?.raw?.data)
+                  ? attInfoRes.raw.data
+                  : [];
           for (const att of attList) {
             const attId = att?.attachmentId || att?.id;
             const fname = String(att?.attachmentName || att?.filename || "");
@@ -8622,6 +9317,8 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
       try {
         const parsedB2b = await fetchAndParseB2bVoucher({
           rawText: combinedRawText,
+          emailBodyText: rawText,
+          pdfText: attachmentPdfText,
           htmlText: rawHtml,
           subject: rawSubj,
           fromEmail: rawFrom,
