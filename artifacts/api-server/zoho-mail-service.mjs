@@ -2828,8 +2828,10 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
         cc: target.cc || "",
         replyTo: target.replyTo || "",
         pdfBuffers: attachmentPdfBuffers,
+        skipAi: Boolean(target.b2bAiAttempted || target.b2bParsed),
         db
       });
+      target.b2bAiAttempted = true;
       if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
         const ingestRes = ingestB2bVoucherIntoDb(db, parsedB2b, { saveDatabase, autoSendCredentialEmail: false });
         if (ingestRes?.ok) {
@@ -2843,6 +2845,7 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
       const cached = (db.zohoMessagesCache || []).find(c => c.id === target.id);
       if (cached) {
         cached.b2bParsed = true;
+        cached.b2bAiAttempted = true;
         cacheMutated = true;
       }
     }
@@ -5758,34 +5761,6 @@ export async function extractB2bVoucherWithGeminiAI({
 } = {}) {
   if (!apiKey) return null;
 
-  const inputParts = [];
-
-  if (Array.isArray(pdfBuffers)) {
-    for (const buf of pdfBuffers) {
-      if (Buffer.isBuffer(buf) && buf.length > 0 && buf.length <= 15 * 1024 * 1024) {
-        inputParts.push({
-          type: "document",
-          mime_type: "application/pdf",
-          data: buf.toString("base64")
-        });
-      }
-    }
-  }
-
-  if (Array.isArray(images)) {
-    for (const img of images) {
-      if (!img?.data) continue;
-      const cleanBase64 = String(img.data).replace(/^data:[^;]+;base64,/, "").trim();
-      if (cleanBase64) {
-        inputParts.push({
-          type: "image",
-          mime_type: img.mimeType || "image/jpeg",
-          data: cleanBase64
-        });
-      }
-    }
-  }
-
   const emailContextStr = [htmlText ? htmlToStructuredLines(htmlText) : "", emailBodyText]
     .filter(Boolean)
     .join("\n")
@@ -5798,10 +5773,10 @@ export async function extractB2bVoucherWithGeminiAI({
     .filter(Boolean)
     .join("\n\n");
 
-  inputParts.push({
+  const promptTextBlock = {
     type: "text",
     text:
-      `Leia 100% de todas as páginas do PDF/imagem anexado E também o corpo do e-mail desta reserva corporativa B2B e extraia todos os campos com precisão absoluta.\n` +
+      `Leia 100% do voucher B2B (PDF/imagem e corpo do e-mail) e extraia todos os campos com precisão absoluta.\n` +
       `REGRAS CRÍTICAS ANTI-ERRO:\n` +
       `1. Solicitante ("Reservado por"): Extraia agencyAgentName (sem rótulos como "Emissor:"), agencyAgentEmail, agencyAgentPhone, agencyName, agencyPosUnit e agencyCnpj priorizando o bloco "Reservado por" do PDF anexado (complete lacunas com o corpo do e-mail). NUNCA coloque e-mail exclusivo de envio de NF/conciliação em agencyAgentEmail e NUNCA use dígitos de CNPJ como telefone. Se não existir no documento, retorne "".\n` +
       `2. Instruções de Nota Fiscal e nfDeliveryEmails (FUSÃO CORPO DO E-MAIL + PDF): Leia TANTO o corpo do e-mail quanto o PDF anexado ("Instruções para envio da documentação" / "Dados para emissão de nota fiscal"). Una as instruções de NF e os e-mails explícitos de envio de NF de ambas as fontes sem duplicar. Em caso de conflito explícito entre uma orientação fiscal escrita no corpo do e-mail e o PDF (ex.: tomador, CNPJ, e-mail exclusivo de NF, centro de custo/pedido ou ocultar valores do hóspede), PREVALECE o corpo do e-mail. Se não houver e-mail de NF, retorne [].\n` +
@@ -5810,40 +5785,126 @@ export async function extractB2bVoucherWithGeminiAI({
       `5. nfseBodyInstructions: Extraia EXCLUSIVAMENTE códigos ou exigências que devem aparecer escritas na DESCRIÇÃO / CORPO da NFS-e (ex.: Pedido de Compra/OC/PO, Nº de OS, Contrato, Projeto, Matrícula, Requisição, Código Identificador ou frase obrigatória pedida para a discriminação do serviço). NUNCA coloque regras operacionais ("não entregar ao hóspede", "enviar para e-mail...", "emitir para CNPJ...") nem e-mails. Se não houver exigência específica extra para o corpo da nota, retorne "".\n` +
       `6. NUNCA invente e-mails, telefones, CNPJs ou valores.\n\n` +
       (textContext || "Analise o documento/imagem anexado.")
-  });
+  };
 
-  const hasImages = Array.isArray(images) && images.length > 0;
-  const effectivePdfLen =
-    typeof extractedPdfTextLen === "number"
-      ? extractedPdfTextLen
-      : String(pdfText || rawText || "").trim().length;
-  const hasUnreadablePdf = Array.isArray(pdfBuffers) && pdfBuffers.length > 0 && effectivePdfLen < 80;
-  const targetModel = (hasImages || hasUnreadablePdf) ? GEMINI_FLASH_MODEL : GEMINI_LITE_MODEL;
-  const targetThinking = (hasImages || hasUnreadablePdf) ? "low" : "minimal";
+  const buildMediaParts = ({ includePdf = true, pdfResolution = "low", imageResolution = "medium" } = {}) => {
+    const parts = [];
+    if (includePdf && Array.isArray(pdfBuffers)) {
+      for (const buf of pdfBuffers) {
+        if (Buffer.isBuffer(buf) && buf.length > 0 && buf.length <= 15 * 1024 * 1024) {
+          parts.push({
+            type: "document",
+            mime_type: "application/pdf",
+            data: buf.toString("base64"),
+            resolution: pdfResolution
+          });
+        }
+      }
+    }
+    if (Array.isArray(images)) {
+      for (const img of images) {
+        if (!img?.data) continue;
+        const cleanBase64 = String(img.data).replace(/^data:[^;]+;base64,/, "").trim();
+        if (cleanBase64) {
+          parts.push({
+            type: "image",
+            mime_type: img.mimeType || "image/jpeg",
+            data: cleanBase64,
+            resolution: imageResolution
+          });
+        }
+      }
+    }
+    parts.push(promptTextBlock);
+    return parts;
+  };
 
-  try {
-    const aiRes = await createGeminiInteraction({
-      apiKey,
-      model: targetModel,
-      input: inputParts,
-      store: false,
-      thinkingLevel: targetThinking,
-      maxOutputTokens: 2048,
-      responseFormat: {
-        type: "text",
-        mime_type: "application/json",
-        schema: B2B_VOUCHER_EXTRACTION_SCHEMA
-      },
-      timeoutMs: 25000,
-      telemetryModule: "b2b_vouchers"
-    });
-    if (!aiRes.ok || !aiRes.text) return null;
+  const parseB2bJson = (aiRes) => {
+    if (!aiRes?.ok || !aiRes?.text) return null;
     try {
       return JSON.parse(aiRes.text);
     } catch {
       const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
-      return jsonMatch ? JSON.parse(jsonMatch[0]) : null;
+      if (jsonMatch) {
+        try { return JSON.parse(jsonMatch[0]); } catch {}
+      }
+      return null;
     }
+  };
+
+  const hasImages = Array.isArray(images) && images.length > 0;
+  const hasPdfs = Array.isArray(pdfBuffers) && pdfBuffers.length > 0;
+  const effectivePdfLen =
+    typeof extractedPdfTextLen === "number"
+      ? extractedPdfTextLen
+      : String(pdfText || rawText || "").trim().length;
+  const hasUnreadablePdf = hasPdfs && effectivePdfLen < 80;
+  const hasRichNativePdfText = !hasImages && hasPdfs && effectivePdfLen >= 300;
+  const responseFormat = {
+    type: "text",
+    mime_type: "application/json",
+    schema: B2B_VOUCHER_EXTRACTION_SCHEMA
+  };
+
+  try {
+    // Onda 4/6: Se o texto nativo do PDF já foi extraído com riqueza (>=300 chars), tenta Pass 1 text-only em 3.5-flash-lite
+    // (evita enviar 560-2240+ tokens visuais de PDF duplicado), escalando com PDF resolution:"low" somente se faltar dado crítico!
+    if (hasRichNativePdfText) {
+      const textOnlyRes = await createGeminiInteraction({
+        apiKey,
+        model: GEMINI_LITE_MODEL,
+        input: buildMediaParts({ includePdf: false }),
+        store: false,
+        thinkingLevel: "minimal",
+        maxOutputTokens: 1536,
+        responseFormat,
+        timeoutMs: 20000,
+        telemetryModule: "b2b_vouchers"
+      });
+      const parsedTextOnly = parseB2bJson(textOnlyRes);
+      const isComplete = Boolean(
+        parsedTextOnly &&
+        parsedTextOnly.b2bReservationNumber &&
+        parsedTextOnly.guestName &&
+        parsedTextOnly.checkinDate &&
+        (parsedTextOnly.agencyAgentEmail || parsedTextOnly.agencyAgentPhone) &&
+        parsedTextOnly.companyCnpj
+      );
+      if (isComplete) {
+        return parsedTextOnly;
+      }
+
+      // Escala com PDF em resolution:"low" (280 tok/pág + texto nativo) se faltou algum campo essencial
+      const visualRetryRes = await createGeminiInteraction({
+        apiKey,
+        model: GEMINI_LITE_MODEL,
+        input: buildMediaParts({ includePdf: true, pdfResolution: "low" }),
+        store: false,
+        thinkingLevel: "low",
+        maxOutputTokens: 1536,
+        responseFormat,
+        timeoutMs: 25000,
+        telemetryModule: "b2b_vouchers"
+      });
+      return parseB2bJson(visualRetryRes) || parsedTextOnly;
+    }
+
+    const targetModel = (hasImages || hasUnreadablePdf) ? GEMINI_FLASH_MODEL : GEMINI_LITE_MODEL;
+    const targetThinking = (hasImages || hasUnreadablePdf) ? "low" : "minimal";
+    const pdfResLevel = hasUnreadablePdf ? "medium" : "low";
+
+    const aiRes = await createGeminiInteraction({
+      apiKey,
+      model: targetModel,
+      input: buildMediaParts({ includePdf: true, pdfResolution: pdfResLevel, imageResolution: "medium" }),
+      store: false,
+      thinkingLevel: targetThinking,
+      maxOutputTokens: 1536,
+      responseFormat,
+      timeoutMs: 25000,
+      telemetryModule: "b2b_vouchers"
+    });
+    return parseB2bJson(aiRes);
   } catch {
     return null;
   }

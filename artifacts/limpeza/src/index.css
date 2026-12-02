@@ -439,3 +439,21 @@
     border-color: #e2e8f0 !important;
   }
 }
+
+/* Lightbox nativo <dialog> do Café da Manhã (scroll containment + backdrop sem mutar body) */
+dialog.cf-breakfast-lightbox:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.cf-breakfast-lightbox::backdrop {
+  background: rgba(9, 30, 38, 0.72);
+  backdrop-filter: blur(5px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Defer de pintura para categorias abaixo da dobra no Cardápio Personalizado */
+.cf-breakfast-deferred-cat {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 300px;
+}

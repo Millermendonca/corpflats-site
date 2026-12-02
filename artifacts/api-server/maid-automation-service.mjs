@@ -890,7 +890,21 @@ export async function getMaidGeminiCandidateEndpoints(apiKey, db = null) {
 /**
  * Helper de Execução de Conteúdo no Gemini via Interactions API (v1beta)
  */
-export async function callMaidGeminiGenerateContent(apiKey, contents, { db = null, timeoutMs = 10000 } = {}) {
+const MAID_TRIAGE_SCHEMA = {
+  type: "object",
+  properties: {
+    isCleaningRelated: { type: "boolean" },
+    category: { type: "string" },
+    primaryResponsibility: { type: "string" },
+    forwardToMaid: { type: "boolean" },
+    cleaningAspects: { type: "array", items: { type: "string" } },
+    nonCleaningAspects: { type: "array", items: { type: "string" } },
+    explanation: { type: "string" }
+  },
+  required: ["isCleaningRelated", "category", "primaryResponsibility", "forwardToMaid", "explanation"]
+};
+
+export async function callMaidGeminiGenerateContent(apiKey, contents, { db = null, timeoutMs = 10000, responseFormat = null } = {}) {
   const candidates = await getMaidGeminiCandidateEndpoints(apiKey, db);
   const input = convertLegacyContentsToInteractionsInput(contents);
   const effectiveTimeout = Math.max(Number(timeoutMs) || 10000, 10000);
@@ -902,9 +916,10 @@ export async function callMaidGeminiGenerateContent(apiKey, contents, { db = nul
         apiKey,
         model,
         input,
+        responseFormat,
         store: false,
         thinkingLevel: "minimal",
-        maxOutputTokens: 1024,
+        maxOutputTokens: 512,
         timeoutMs: effectiveTimeout,
         telemetryModule: "maid_triage"
       });
@@ -1012,7 +1027,15 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido (sem tags markdown):
   "explanation": "string"
 }`;
 
-      const aiRes = await callMaidGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], { db, timeoutMs: 6000 });
+      const aiRes = await callMaidGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], {
+        db,
+        timeoutMs: 6000,
+        responseFormat: {
+          type: "text",
+          mime_type: "application/json",
+          schema: MAID_TRIAGE_SCHEMA
+        }
+      });
 
       if (aiRes.ok) {
         const rawText = aiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";

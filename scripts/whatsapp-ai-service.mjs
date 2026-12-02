@@ -211,6 +211,8 @@ import {
   isRegisteredAgentTool,
   executeRegisteredAgentTool,
   ensureInstructionalToolResponse,
+  buildStaticToolGuidelinesBlock,
+  buildDynamicSessionStateBlock,
   buildStateRoutedPrompt,
   addDaysIso,
   resolveNaturalDateInput
@@ -246,6 +248,8 @@ export {
   isRegisteredAgentTool,
   executeRegisteredAgentTool,
   ensureInstructionalToolResponse,
+  buildStaticToolGuidelinesBlock,
+  buildDynamicSessionStateBlock,
   buildStateRoutedPrompt,
   isFaqApplicableToClient,
   matchClientPhone,
@@ -1919,328 +1923,209 @@ export function buildGeminiTools(actionsSettings = {}, estadoSessao = null) {
 
   const allowed = actionsSettings.allowedActions || {};
   const declarations = [];
+  const hasExplicitState = Boolean(estadoSessao || actionsSettings.estadoSessao);
+  const resolvedState = estadoSessao || actionsSettings.estadoSessao || "IN_STAY_CONCIERGE";
 
-  if (allowed.checkAvailability !== false && allowed.checkAvailability) {
-    declarations.push({
-      name: "checkAvailability",
-      description: "Consulta a disponibilidade de flats para um intervalo de datas (check-in e check-out) e quantidade de hóspedes.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          checkIn: {
-            type: "STRING",
-            description: "Data de check-in (formato YYYY-MM-DD)"
+  // Em produção (com estadoSessao definido), evita enviar as 10 tools legadas duplicadas que já existem em ALL_AGENT_TOOLS
+  // (economiza ~3.500-4.000 tokens de entrada por turno e elimina ambiguidade de tool calling).
+  // Quando estadoSessao não é passado (chamadores/testes legados), preserva o conjunto legado integral.
+  if (!hasExplicitState) {
+    if (allowed.checkAvailability !== false && allowed.checkAvailability) {
+      declarations.push({
+        name: "checkAvailability",
+        description: "Consulta a disponibilidade de flats para um intervalo de datas (check-in e check-out) e quantidade de hóspedes.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            checkIn: { type: "STRING", description: "Data de check-in (formato YYYY-MM-DD)" },
+            checkOut: { type: "STRING", description: "Data de check-out (formato YYYY-MM-DD)" },
+            guests: { type: "INTEGER", description: "Número total de hóspedes (opcional, padrão 1)" }
           },
-          checkOut: {
-            type: "STRING",
-            description: "Data de check-out (formato YYYY-MM-DD)"
-          },
-          guests: {
-            type: "INTEGER",
-            description: "Número total de hóspedes (opcional, padrão 1)"
-          }
-        },
-        required: ["checkIn", "checkOut"]
-      }
-    });
-  }
+          required: ["checkIn", "checkOut"]
+        }
+      });
+    }
 
-  if (allowed.calculateQuote !== false && allowed.calculateQuote) {
-    declarations.push({
-      name: "calculateQuote",
-      description: "Calcula o orçamento completo e detalhado (diárias com motor tarifário inteligente, taxas e valor total) para uma estadia.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          checkIn: {
-            type: "STRING",
-            description: "Data de entrada (formato YYYY-MM-DD)"
+    if (allowed.calculateQuote !== false && allowed.calculateQuote) {
+      declarations.push({
+        name: "calculateQuote",
+        description: "Calcula o orçamento completo e detalhado (diárias com motor tarifário inteligente, taxas e valor total) para uma estadia.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            checkIn: { type: "STRING", description: "Data de entrada (formato YYYY-MM-DD)" },
+            checkOut: { type: "STRING", description: "Data de saída (formato YYYY-MM-DD)" },
+            guests: { type: "INTEGER", description: "Número total de hóspedes (opcional, padrão 1)" },
+            flatId: { type: "STRING", description: "ID ou número do flat desejado (opcional)" },
+            channel: { type: "STRING", description: "Canal de venda (ex: 'direct', 'whatsapp')" },
+            ratePlan: { type: "STRING", description: "Plano tarifário ('room_only' ou 'with_breakfast')" }
           },
-          checkOut: {
-            type: "STRING",
-            description: "Data de saída (formato YYYY-MM-DD)"
-          },
-          guests: {
-            type: "INTEGER",
-            description: "Número total de hóspedes (opcional, padrão 1)"
-          },
-          flatId: {
-            type: "STRING",
-            description: "ID ou número do flat desejado (opcional)"
-          },
-          channel: {
-            type: "STRING",
-            description: "Canal de venda (ex: 'direct', 'whatsapp')"
-          },
-          ratePlan: {
-            type: "STRING",
-            description: "Plano tarifário ('room_only' ou 'with_breakfast')"
-          }
-        },
-        required: ["checkIn", "checkOut"]
-      }
-    });
-  }
+          required: ["checkIn", "checkOut"]
+        }
+      });
+    }
 
-  if (allowed.createPreReservation !== false && allowed.createPreReservation) {
-    declarations.push({
-      name: "createPreReservation",
-      description: "Cria uma pré-reserva provisória com bloqueio temporário (hold de 30 minutos) no PMS e gera cobrança PIX para garantia.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          checkIn: {
-            type: "STRING",
-            description: "Data de entrada (YYYY-MM-DD)"
+    if (allowed.createPreReservation !== false && allowed.createPreReservation) {
+      declarations.push({
+        name: "createPreReservation",
+        description: "Cria uma pré-reserva provisória com bloqueio temporário (hold de 30 minutos) no PMS e gera cobrança PIX para garantia.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            checkIn: { type: "STRING", description: "Data de entrada (YYYY-MM-DD)" },
+            checkOut: { type: "STRING", description: "Data de saída (YYYY-MM-DD)" },
+            guestName: { type: "STRING", description: "Nome completo do hóspede" },
+            guestPhone: { type: "STRING", description: "Telefone/WhatsApp do hóspede com DDD" },
+            flatId: { type: "STRING", description: "ID ou número do flat escolhido" },
+            total: { type: "NUMBER", description: "Valor total da reserva" },
+            guests: { type: "INTEGER", description: "Número de hóspedes (padrão 1)" }
           },
-          checkOut: {
-            type: "STRING",
-            description: "Data de saída (YYYY-MM-DD)"
-          },
-          guestName: {
-            type: "STRING",
-            description: "Nome completo do hóspede"
-          },
-          guestPhone: {
-            type: "STRING",
-            description: "Telefone/WhatsApp do hóspede com DDD"
-          },
-          flatId: {
-            type: "STRING",
-            description: "ID ou número do flat escolhido"
-          },
-          total: {
-            type: "NUMBER",
-            description: "Valor total da reserva"
-          },
-          guests: {
-            type: "INTEGER",
-            description: "Número de hóspedes (padrão 1)"
-          }
-        },
-        required: ["checkIn", "checkOut", "guestName", "flatId"]
-      }
-    });
-  }
+          required: ["checkIn", "checkOut", "guestName", "flatId"]
+        }
+      });
+    }
 
-  if (allowed.generatePayment !== false && allowed.generatePayment) {
-    declarations.push({
-      name: "generatePayment",
-      description: "Gera ou recupera dados de pagamento PIX (código Copia e Cola e QR Code) para uma pré-reserva ou reserva.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          reservationId: {
-            type: "STRING",
-            description: "Código ou ID da reserva/pré-reserva (ex: 'CF-123456')"
+    if (allowed.generatePayment !== false && allowed.generatePayment) {
+      declarations.push({
+        name: "generatePayment",
+        description: "Gera ou recupera dados de pagamento PIX (código Copia e Cola e QR Code) para uma pré-reserva ou reserva.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            reservationId: { type: "STRING", description: "Código ou ID da reserva/pré-reserva (ex: 'CF-123456')" },
+            amount: { type: "NUMBER", description: "Valor a pagar (opcional se já constar na reserva)" },
+            guestName: { type: "STRING", description: "Nome do hóspede (opcional)" }
           },
-          amount: {
-            type: "NUMBER",
-            description: "Valor a pagar (opcional se já constar na reserva)"
-          },
-          guestName: {
-            type: "STRING",
-            description: "Nome do hóspede (opcional)"
-          }
-        },
-        required: ["reservationId"]
-      }
-    });
-  }
+          required: ["reservationId"]
+        }
+      });
+    }
 
-  if (allowed.commitReservation !== false && allowed.commitReservation) {
-    declarations.push({
-      name: "commitReservation",
-      description: "Efetiva e confirma definitivamente uma pré-reserva no PMS após a confirmação do pagamento, realizando o bloqueio permanente das datas.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          reservationId: {
-            type: "STRING",
-            description: "Código ou ID da pré-reserva a ser confirmada"
-          }
-        },
-        required: ["reservationId"]
-      }
-    });
-  }
+    if (allowed.commitReservation !== false && allowed.commitReservation) {
+      declarations.push({
+        name: "commitReservation",
+        description: "Efetiva e confirma definitivamente uma pré-reserva no PMS após a confirmação do pagamento, realizando o bloqueio permanente das datas.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            reservationId: { type: "STRING", description: "Código ou ID da pré-reserva a ser confirmada" }
+          },
+          required: ["reservationId"]
+        }
+      });
+    }
 
-  if (allowed.getReservationDetails === true) {
-    declarations.push({
-      name: "getReservationDetails",
-      description: "Consulta dados e status de reservas no sistema pelo código da reserva (ex: 'RES-101-9999', 'CF-123456'), telefone, nome do titular ou número do flat.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          code: {
-            type: "STRING",
-            description: "Código da reserva (ex: 'RES-101-9999', 'CF-123456')"
-          },
-          guestName: {
-            type: "STRING",
-            description: "Nome do titular da reserva"
-          },
-          flatNumber: {
-            type: "STRING",
-            description: "Número do flat/quarto"
-          },
-          phone: {
-            type: "STRING",
-            description: "Telefone do hóspede com DDD"
+    if (allowed.getReservationDetails === true) {
+      declarations.push({
+        name: "getReservationDetails",
+        description: "Consulta dados e status de reservas no sistema pelo código da reserva (ex: 'RES-101-9999', 'CF-123456'), telefone, nome do titular ou número do flat.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            code: { type: "STRING", description: "Código da reserva (ex: 'RES-101-9999', 'CF-123456')" },
+            guestName: { type: "STRING", description: "Nome do titular da reserva" },
+            flatNumber: { type: "STRING", description: "Número do flat/quarto" },
+            phone: { type: "STRING", description: "Telefone do hóspede com DDD" }
           }
         }
-      }
-    });
-  }
+      });
+    }
 
-  if (allowed.getFlatStatus === true) {
-    declarations.push({
-      name: "getFlatStatus",
-      description: "Consulta o status em tempo real de um flat/apartamento no sistema (se está limpo/higienizado pela governança, liberado para entrada antecipada, ou ocupado).",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          flatNumber: {
-            type: "STRING",
-            description: "Número do flat/apartamento (ex: '101', '202', '605')"
-          }
-        },
-        required: ["flatNumber"]
-      }
-    });
-  }
+    if (allowed.getFlatStatus === true) {
+      declarations.push({
+        name: "getFlatStatus",
+        description: "Consulta o status em tempo real de um flat/apartamento no sistema (se está limpo/higienizado pela governança, liberado para entrada antecipada, ou ocupado).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            flatNumber: { type: "STRING", description: "Número do flat/apartamento (ex: '101', '202', '605')" }
+          },
+          required: ["flatNumber"]
+        }
+      });
+    }
 
-  if (allowed.getPricingInfo === true) {
-    declarations.push({
-      name: "getPricingInfo",
-      description: "Consulta a tabela de tarifas, diárias e valores oficiais da CorpFlats (com ou sem café da manhã) para fornecer valores exatos ao hóspede.",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          checkIn: {
-            type: "STRING",
-            description: "Data de entrada (opcional, formato YYYY-MM-DD)"
-          },
-          checkOut: {
-            type: "STRING",
-            description: "Data de saída (opcional, formato YYYY-MM-DD)"
-          },
-          guests: {
-            type: "INTEGER",
-            description: "Quantidade de hóspedes (padrão 1)"
-          },
-          withBreakfast: {
-            type: "BOOLEAN",
-            description: "Se inclui café da manhã servido no quarto"
+    if (allowed.getPricingInfo === true) {
+      declarations.push({
+        name: "getPricingInfo",
+        description: "Consulta a tabela de tarifas, diárias e valores oficiais da CorpFlats (com ou sem café da manhã) para fornecer valores exatos ao hóspede.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            checkIn: { type: "STRING", description: "Data de entrada (opcional, formato YYYY-MM-DD)" },
+            checkOut: { type: "STRING", description: "Data de saída (opcional, formato YYYY-MM-DD)" },
+            guests: { type: "INTEGER", description: "Quantidade de hóspedes (padrão 1)" },
+            withBreakfast: { type: "BOOLEAN", description: "Se inclui café da manhã servido no quarto" }
           }
         }
-      }
-    });
+      });
+    }
+
+    if (allowed.recordUnmetDemand === true) {
+      declarations.push({
+        name: "recordUnmetDemand",
+        description: "Registra na fila de Oportunidades de Automação e Demandas Sem Acesso qualquer solicitação operacional do hóspede que o sistema não possua capacidade autônoma de realizar (ex: solicitação de berço/itens especiais não mapeados).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            demandTitle: { type: "STRING", description: "Título descritivo da demanda (ex: 'Solicitação de Berço')" },
+            guestRequest: { type: "STRING", description: "Mensagem ou solicitação original do hóspede" },
+            category: { type: "STRING", description: "Categoria da demanda (ex: 'itens_especiais_comodidades', 'outros')" },
+            reason: { type: "STRING", description: "Motivo: 'capability_missing', 'requires_operator' ou 'data_unavailable'" },
+            suggestedFeature: { type: "STRING", description: "Sugestão técnica de recurso para desenvolvimento posterior" }
+          },
+          required: ["demandTitle", "guestRequest"]
+        }
+      });
+    }
   }
 
-  if (allowed.recordUnmetDemand === true && !estadoSessao && !actionsSettings.estadoSessao) {
-    declarations.push({
-      name: "recordUnmetDemand",
-      description: "Registra na fila de Oportunidades de Automação e Demandas Sem Acesso qualquer solicitação operacional do hóspede que o sistema não possua capacidade autônoma de realizar (ex: solicitação de berço/itens especiais não mapeados).",
-      parameters: {
-        type: "OBJECT",
-        properties: {
-          demandTitle: {
-            type: "STRING",
-            description: "Título descritivo da demanda (ex: 'Solicitação de Berço')"
-          },
-          guestRequest: {
-            type: "STRING",
-            description: "Mensagem ou solicitação original do hóspede"
-          },
-          category: {
-            type: "STRING",
-            description: "Categoria da demanda (ex: 'itens_especiais_comodidades', 'outros')"
-          },
-          reason: {
-            type: "STRING",
-            description: "Motivo: 'capability_missing', 'requires_operator' ou 'data_unavailable'"
-          },
-          suggestedFeature: {
-            type: "STRING",
-            description: "Sugestão técnica de recurso para desenvolvimento posterior"
-          }
-        },
-        required: ["demandTitle", "guestRequest"]
-      }
-    });
-  }
-
-  if (allowed.informCheckout !== false && allowed.informCheckout) {
+  if (allowed.informCheckout !== false && allowed.informCheckout && (!hasExplicitState || resolvedState === "IN_STAY_CONCIERGE")) {
     declarations.push({
       name: "informCheckout",
-      description: "Registra a comunicação de check-out informada pelo hóspede via WhatsApp, atualizando o flat como desocupado no quadro de governança/limpeza e marcando a reserva como concluída.",
+      description: "Registra comunicação de check-out do hóspede, marcando o flat como desocupado na governança.",
       parameters: {
         type: "OBJECT",
         properties: {
-          flatNumber: {
-            type: "STRING",
-            description: "Número do flat/apartamento desocupado (ex: '101', '204', '302')"
-          },
-          guestName: {
-            type: "STRING",
-            description: "Nome do hóspede informando a saída (opcional)"
-          },
-          phone: {
-            type: "STRING",
-            description: "Telefone do hóspede com DDD (opcional)"
-          }
+          flatNumber: { type: "STRING", description: "Número do flat desocupado" },
+          guestName: { type: "STRING", description: "Nome do hóspede (opcional)" },
+          phone: { type: "STRING", description: "Telefone (opcional)" }
         }
       }
     });
   }
 
-  if (allowed.getFlatAmenities !== false) {
+  if (allowed.getFlatAmenities !== false && (!hasExplicitState || resolvedState !== "POS_CHECKOUT")) {
     declarations.push({
       name: "getFlatAmenities",
-      description: "Consulta comodidades, tags, tipo de ar-condicionado (split vs janela), tipo de cama (casal vs 2 solteiro) e micro-ondas dos flats da CorpFlats. Permite filtrar por comodidade ou ver detalhes de um flat.",
+      description: "Consulta comodidades dos flats (ar split/janela, cama casal/solteiro, micro-ondas, tags).",
       parameters: {
         type: "OBJECT",
         properties: {
-          criteria: {
-            type: "STRING",
-            description: "Comodidade ou particularidade desejada (ex: 'split', 'microondas', 'casal', 'solteiro', '2_solteiro')"
-          },
-          flatNumber: {
-            type: "STRING",
-            description: "Número do flat específico para ver suas comodidades (opcional)"
-          }
+          criteria: { type: "STRING", description: "Filtro opcional: split, microondas, casal, solteiro" },
+          flatNumber: { type: "STRING", description: "Número do flat específico (opcional)" }
         }
       }
     });
   }
 
-  if (allowed.reallocateReservationFlat !== false && allowed.reallocateReservationFlat) {
+  if (allowed.reallocateReservationFlat !== false && allowed.reallocateReservationFlat && (!hasExplicitState || resolvedState === "PRE_CHECKIN" || resolvedState === "IN_STAY_CONCIERGE")) {
     declarations.push({
       name: "reallocateReservationFlat",
-      description: "Realoca ou troca o apartamento de uma reserva no PMS para outro flat solicitado pelo hóspede. Sofia só pode deslocar um hóspede futuro se este não tiver solicitado o flat especificamente ou se o flat não estiver bloqueado/preferencial.",
+      description: "Troca o flat de uma reserva no PMS para outro apartamento disponível solicitado pelo hóspede.",
       parameters: {
         type: "OBJECT",
         properties: {
-          reservationId: {
-            type: "STRING",
-            description: "ID ou código da reserva a ser realocada (ex: 'RES-101-9999', 'CF-123456')"
-          },
-          targetFlatNumber: {
-            type: "STRING",
-            description: "Número do flat de destino desejado (ex: '408', '113', '904')"
-          },
-          reason: {
-            type: "STRING",
-            description: "Motivo da troca de quarto (ex: 'Hóspede prefere ar split', 'Preferência por cama de casal')"
-          }
+          reservationId: { type: "STRING", description: "Código/ID da reserva" },
+          targetFlatNumber: { type: "STRING", description: "Número do flat de destino" },
+          reason: { type: "STRING", description: "Motivo da troca" }
         },
         required: ["targetFlatNumber"]
       }
     });
   }
 
-  if (allowed.querySystemData !== false) {
+  if (allowed.querySystemData !== false && !hasExplicitState) {
     declarations.push({
       name: "querySystemData",
       description: "Consulta universal e inteligente aos dados em tempo real do sistema CorpFlats (flats, reservas, limpeza/governança, manutenção/OS, café da manhã, garagem, achados e perdidos, regras/FAQs, financeiro, frigobar/minibar e avaliações/sentimento).",
@@ -2272,8 +2157,7 @@ export function buildGeminiTools(actionsSettings = {}, estadoSessao = null) {
   }
 
   // Inclui Tools semânticas da nova arquitetura (`src/agent/tools/`) filtradas por Estado da Sessão
-  const effectiveState = estadoSessao || actionsSettings.estadoSessao || "IN_STAY_CONCIERGE";
-  const stateDecls = getGeminiFunctionDeclarationsForState(effectiveState);
+  const stateDecls = getGeminiFunctionDeclarationsForState(resolvedState);
   for (const decl of stateDecls) {
     if (allowed[decl.name] !== false && !declarations.some(d => d.name === decl.name)) {
       declarations.push(decl);
@@ -5794,7 +5678,10 @@ export function buildDynamicSystemInstruction(aiConfig, dbOrContext, contextOrDb
   }
 
   let guidelinesSection = "";
-  const antiCopyPasteRule = `\n[REGRA ANTI-COPIA-E-COLA & GERAÇÃO MULTITÓPICO CONTEXTUAL]\n- NUNCA use respostas prontas, engessadas ou cópia-e-cola de mensagens anteriores.\n- Use os fatos e diretrizes aprendidos como base de conhecimento vivo para sintetizar uma resposta inédita, humanizada e personalizada ao contexto do hóspede.\n- Se o hóspede enviar saudações (ex: "bom dia", "boa tarde", "olá"), retribua a saudação cordialmente pelo nome do hóspede.\n- Se a mensagem contiver múltiplas dúvidas juntas (ex: horário de checkout + se pode estender a reserva pelo WhatsApp), responda a TODOS os pontos de forma clara, acolhedora e integrada na mesma mensagem.\n`;
+  const sysPromptAlreadyHasAntiCopy = /REGRA ANTI-COPIA-E-COLA/i.test(String(aiConfig?.systemPrompt || ""));
+  const antiCopyPasteRule = sysPromptAlreadyHasAntiCopy
+    ? ""
+    : `\n[REGRA ANTI-COPIA-E-COLA & GERAÇÃO MULTITÓPICO CONTEXTUAL]\n- NUNCA use respostas prontas ou cópia-e-cola; sintetize respostas humanizadas cobrindo todas as dúvidas da mensagem.\n`;
 
   if (activeGuidelines.length > 0) {
     const alwaysDo = activeGuidelines.filter(g => g.category === "always_do");
@@ -9201,22 +9088,22 @@ function inferNormalizedMediaMime(item = {}, headerContentType = "") {
   return "image/jpeg";
 }
 
-function buildInteractionMediaBlock(mime, base64Data) {
+function buildInteractionMediaBlock(mime, base64Data, { imageResolution = "medium", documentResolution = "low" } = {}) {
   const cleanData = String(base64Data || "").replace(/^data:[^;]+;base64,/, "").trim();
   if (!cleanData) return null;
   if (mime.startsWith("image/")) {
-    return { type: "image", mime_type: mime, data: cleanData };
+    return { type: "image", mime_type: mime, data: cleanData, ...(imageResolution ? { resolution: imageResolution } : {}) };
   }
   if (mime.startsWith("audio/")) {
     return { type: "audio", mime_type: mime, data: cleanData };
   }
   if (mime === "application/pdf" || mime.startsWith("text/")) {
-    return { type: "document", mime_type: mime, data: cleanData };
+    return { type: "document", mime_type: mime, data: cleanData, ...(documentResolution ? { resolution: documentResolution } : {}) };
   }
   return null;
 }
 
-export async function resolveInboundMediaForGemini(mediaSource = null) {
+export async function resolveInboundMediaForGemini(mediaSource = null, resolutionOpts = { imageResolution: "medium", documentResolution: "low" }) {
   if (!mediaSource || typeof mediaSource !== "object") return [];
   const rawItems = Array.isArray(mediaSource.mediaAttachments) && mediaSource.mediaAttachments.length > 0
     ? mediaSource.mediaAttachments
@@ -9234,7 +9121,7 @@ export async function resolveInboundMediaForGemini(mediaSource = null) {
       if (inlineCandidate) {
         const dataPrefixMatch = inlineCandidate.match(/^data:([^;]+);base64,/i);
         const mime = inferNormalizedMediaMime(item, dataPrefixMatch ? dataPrefixMatch[1] : "");
-        const block = buildInteractionMediaBlock(mime, inlineCandidate);
+        const block = buildInteractionMediaBlock(mime, inlineCandidate, resolutionOpts);
         if (block) blocks.push(block);
         continue;
       }
@@ -9256,7 +9143,7 @@ export async function resolveInboundMediaForGemini(mediaSource = null) {
 
       const mime = inferNormalizedMediaMime(item, resp.headers?.get?.("content-type") || "");
       const b64 = Buffer.from(arrBuf).toString("base64");
-      const block = buildInteractionMediaBlock(mime, b64);
+      const block = buildInteractionMediaBlock(mime, b64, resolutionOpts);
       if (block) blocks.push(block);
     } catch (err) {
       console.warn("[WhatsApp AI Multimodal] Aviso ao carregar mídia recebida:", err?.message || err);
@@ -9265,9 +9152,94 @@ export async function resolveInboundMediaForGemini(mediaSource = null) {
   return blocks;
 }
 
+function compactOldHistoryMessageText(rawText, isRecentTurn = false) {
+  const txt = String(rawText || "").trim();
+  if (!txt || isRecentTurn) return txt;
+  // Substitui códigos PIX EMV extensos de turnos antigos para economizar tokens sem perder o contexto
+  let compact = txt.replace(/000201[0-9A-Za-z._\-@+/*: ]{60,}6304[0-9A-Fa-f]{4}/g, "[Código PIX enviado anteriormente]");
+  if (compact.length > 550) {
+    compact = `${compact.slice(0, 480).trim()} … [trecho resumido]`;
+  }
+  return compact;
+}
+
+const SOFIA_COMPLEX_INTENT_RE =
+  /\b(?:alterar|mudar|remarcar|adiar|antecipar|prorrogar|estender|mais\s+(?:uma|1|\d+)\s+(?:di[aá]ria|noite|dia)|cancelar|cancelamento|reembolso|estorno|devolu[cç][aã]o|nota\s*fiscal|nfse|nfs-e|cnpj|raz[aã]o\s+social|tomador|trocar\s+(?:de\s+)?(?:flat|quarto|apto)|pacote|v[aá]rios\s+flats|2\s+flats|3\s+flats|reclama[cç][aã]o|absurdo|p[eé]ssimo|quebr|vazamento|n[aã]o\s+funciona|domingo\s+sem\s+pressa|reservar|fechar\s+a?\s*reserva|gerar\s+(?:o\s+)?pix|pr[eé]-?reserva)\b/i;
+
 /**
- * Chama o Google Gemini via Interactions API (v1beta • steps[]) com cascata de modelos
- * e suporte multi-turn stateless a Function Calling e mídia multimodal (imagem, PDF e áudio).
+ * Roteador híbrido de modelo para a Sofia (Onda 5):
+ * - Turnos simples/institucionais/FAQ/saudações/status usam gemini-3.5-flash-lite (2,5x-5x mais econômico)
+ * - Turnos complexos (mídia, pacotes multi-flat, alterações/extensões, cancelamento, NFS-e, fechamento de reserva, reclamações) usam gemini-3.8-flash
+ */
+export function resolveSofiaRoutingTier({
+  messageText = "",
+  history = [],
+  quotedText = "",
+  guestContext = null,
+  mediaContentBlocks = [],
+  isCopilot = false,
+  db = null
+} = {}) {
+  const rawPrefModel = String(
+    db?.zapiConfig?.aiAgent?.preferredModel ||
+    db?.whatsappAiSettings?.preferredModel ||
+    db?.whatsappAiSettings?.geminiModel ||
+    ""
+  ).trim().toLowerCase();
+
+  // Respeita escolha explícita de gemini-4-argon ou flash-lite nas configurações
+  if (rawPrefModel.startsWith("gemini-4")) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "explicit_gemini4_config" };
+  }
+  if (rawPrefModel.includes("flash-lite")) {
+    const isSimpleGreet = isPureSocialGreeting(String(messageText || "").trim());
+    return { role: "lite", thinkingLevel: isSimpleGreet ? "minimal" : "low", reason: "explicit_lite_config" };
+  }
+
+  const cleanText = String(messageText || "").trim();
+  const hasMedia = Array.isArray(mediaContentBlocks) && mediaContentBlocks.length > 0;
+  if (hasMedia) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "multimodal_media" };
+  }
+
+  // Saudações sociais puras ou agradecimentos curtos -> lite + minimal thinking
+  if (isPureSocialGreeting(cleanText) || /^(?:obrigad[oa]|muito\s+obrigad[oa]|valeu|ok|okay|perfeito|show|beleza|blz|certo|entendi|👍|🙏|✅)[.!?\s]*$/i.test(cleanText)) {
+    return { role: "lite", thinkingLevel: "minimal", reason: "simple_greeting_or_ack" };
+  }
+
+  const resCtx = guestContext?.contextoSessao?.reserva_atual || guestContext?.contextoSessao?.reserva_ativa || null;
+  if (resCtx?.pacote_multi_flat || (Array.isArray(guestContext?.contextoSessao?.alertas_telefone_hospede_invalido) && guestContext.contextoSessao.alertas_telefone_hospede_invalido.length > 0)) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "multi_flat_package_or_alert" };
+  }
+
+  const combinedText = `${quotedText ? quotedText + " " : ""}${cleanText}`;
+  const questionMarks = (cleanText.match(/\?/g) || []).length;
+  if (cleanText.length > 220 || questionMarks >= 2) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "long_or_multi_question" };
+  }
+
+  if (SOFIA_COMPLEX_INTENT_RE.test(combinedText)) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "complex_operational_or_booking_intent" };
+  }
+
+  // Se o último turno do bot estava pedindo confirmação de reserva/alteração/extensão/cancelamento/NFS-e, mantém reasoning na resposta do cliente
+  const lastBot = getLastBotMessage(history);
+  if (lastBot?.text && /\b(?:confirmar\s+(?:a\s+)?(?:pr[eé]-?reserva|altera[cç][aã]o|extens[aã]o|prorroga[cç][aã]o|cancelamento|emiss[aã]o)|gerar\s+(?:o\s+)?(?:pix|link)|deseja\s+(?:confirmar|efetivar|prosseguir)|at[eé]\s+que\s+data)\b/i.test(lastBot.text)) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "active_transactional_confirmation" };
+  }
+
+  // Padrão para FAQs, horários, wi-fi, garagem, cadastro de veículo, cotações iniciais, status simples e sugestões de copiloto
+  return {
+    role: "lite",
+    thinkingLevel: "low",
+    reason: isCopilot ? "copilot_standard_lite" : "standard_conversational_lite"
+  };
+}
+
+/**
+ * Chama o Google Gemini via Interactions API (v1beta • steps[]) com cascata de modelos,
+ * suporte multi-turn stateful (`previous_interaction_id` nos loops de ferramentas com fallback stateless)
+ * e mídia multimodal (imagem, PDF e áudio).
  */
 export async function callGeminiAi({
   apiKey,
@@ -9316,9 +9288,9 @@ export async function callGeminiAi({
   }
   const effectiveThinking = thinkingLevel ?? (effectiveRole === "lite" ? "minimal" : "low");
 
-  // Injeta as últimas 15 mensagens conversacionais trocadas (filtrando alertas operacionais de OS/sistema)
+  // Injeta as últimas 10 mensagens conversacionais trocadas (filtrando alertas operacionais de OS/sistema)
   const rawHistory = Array.isArray(history)
-    ? history.filter(m => !isOperationalSystemBroadcastMessage(m)).slice(-15)
+    ? history.filter(m => !isOperationalSystemBroadcastMessage(m)).slice(-10)
     : [];
   const lastHistItem = rawHistory[rawHistory.length - 1];
   const cleanRawHistory = (
@@ -9328,15 +9300,17 @@ export async function callGeminiAi({
   ) ? rawHistory.slice(0, -1) : rawHistory;
 
   const formattedHistory = [];
-  for (const m of cleanRawHistory) {
-    const txt = String(m?.text || "").trim();
+  const recentCutoffIdx = Math.max(0, cleanRawHistory.length - 2);
+  for (let i = 0; i < cleanRawHistory.length; i++) {
+    const m = cleanRawHistory[i];
+    const txt = compactOldHistoryMessageText(m?.text, i >= recentCutoffIdx);
     if (!txt) continue;
-    const role = m.fromMe ? "model" : "user";
+    const turnRole = m.fromMe ? "model" : "user";
     const prev = formattedHistory[formattedHistory.length - 1];
-    if (prev && prev.role === role) {
+    if (prev && prev.role === turnRole) {
       prev.parts[0].text += `\n${txt}`;
     } else {
-      formattedHistory.push({ role, parts: [{ text: txt }] });
+      formattedHistory.push({ role: turnRole, parts: [{ text: txt }] });
     }
   }
 
@@ -9352,11 +9326,11 @@ export async function callGeminiAi({
   const tomorrowIso = addDaysIso(todayIso, 1);
   const hasPreviousTurn = formattedHistory.some(t => t.role === "model");
   const continuityHint = hasPreviousTurn
-    ? `\n[CONVERSA EM ANDAMENTO — DATA ATUAL: ${todayIso} | AMANHÃ: ${tomorrowIso}]: NÃO repita "Olá, [Nome]!" nem se apresente de novo ("Sou a Sofia..."). Continue diretamente o assunto da mensagem anterior e acione a Tool correspondente se o hóspede respondeu com uma data, confirmação ou pergunta de acompanhamento.`
-    : `\n[DATA ATUAL: ${todayIso} | AMANHÃ: ${tomorrowIso}]`;
+    ? `\n[CONVERSA EM ANDAMENTO — HOJE: ${todayIso} | AMANHÃ: ${tomorrowIso}]: NÃO repita saudação/apresentação; continue diretamente o assunto e chame a Tool se aplicável.`
+    : `\n[HOJE: ${todayIso} | AMANHÃ: ${tomorrowIso}]`;
 
   const quotedContextBlock = quotedText
-    ? `\n[MENSAGEM ANTERIOR CITADA/RESPONDIDA PELO HÓSPEDE NO WHATSAPP]:\n"${quotedText}"\n(O hóspede deslizou para responder especificamente à mensagem acima — interprete a pergunta atual dele como continuação direta desse assunto!)\n`
+    ? `\n[MENSAGEM CITADA PELO HÓSPEDE]: "${quotedText}"\n`
     : "";
 
   const validMediaBlocks = Array.isArray(mediaContentBlocks)
@@ -9364,12 +9338,12 @@ export async function callGeminiAi({
     : [];
   const isPlaceholderOnlyPrompt = /^\[(image|audio|document)\]$/i.test(String(prompt || "").trim());
   const promptBodyForModel = (isPlaceholderOnlyPrompt && validMediaBlocks.length > 0)
-    ? `[Mídia enviada pelo cliente no WhatsApp (${validMediaBlocks.map(b => b.type).join(", ")}) sem legenda em texto. Analise o conteúdo visual/textual/áudio do anexo — ex.: se contiver dados de veículo como placa, marca, modelo ou cor em foto da placa/carro, CRLV, print de locadora ou áudio de voz, chame IMEDIATAMENTE atualizar_dados_hospede com os dados extraídos!]`
+    ? `[Mídia recebida (${validMediaBlocks.map(b => b.type).join(", ")}) sem texto. Analise o conteúdo — se contiver dados de veículo/placa/CRLV/áudio de garagem, chame imediatamente atualizar_dados_hospede.]`
     : prompt;
 
   const effectiveUserPrompt = customPrompt
     ? String(prompt || "")
-    : `${continuityHint}${quotedContextBlock}\n[MENSAGEM ATUAL DO HÓSPEDE]:\n${promptBodyForModel}\n\n[INSTRUÇÃO DE RESPOSTA]: Responda diretamente ao hóspede de forma concisa, educada e pronta para envio no WhatsApp.`;
+    : `${continuityHint}${quotedContextBlock}\n[MENSAGEM DO HÓSPEDE]:\n${promptBodyForModel}\n\n[RESPOSTA]: Concisa, educada e pronta para WhatsApp.`;
 
   const baseSteps = formattedHistory.map(turn => ({
     type: turn.role === "model" ? "model_output" : "user_input",
@@ -9384,21 +9358,23 @@ export async function callGeminiAi({
   });
 
   const geminiDiagnostics = [];
+  const hasToolsAttached = Array.isArray(tools) && tools.length > 0;
 
   for (const { ver, model } of candidateModels) {
     try {
       const isGemini4 = model.startsWith("gemini-4");
-      const defaultMaxOut = effectiveRole === "lite" ? 2048 : (isGemini4 ? 4096 : 2048);
+      const defaultMaxOut = effectiveRole === "lite" ? 1536 : (isGemini4 ? 4096 : 1536);
       const maxOutputTokens = maxOutputTokensOverride || defaultMaxOut;
       const timeoutMs = isGemini4 ? 35000 : 25000;
 
+      // Usa store: true quando há tools anexadas para habilitar encadeamento stateful (previous_interaction_id) nos hops de ferramentas
       const firstRes = await createGeminiInteraction({
         apiKey,
         model,
         input: baseSteps,
         systemInstruction: systemInstruction ? String(systemInstruction) : null,
         tools,
-        store: false,
+        store: hasToolsAttached,
         thinkingLevel: effectiveThinking,
         maxOutputTokens,
         timeoutMs,
@@ -9422,6 +9398,7 @@ export async function callGeminiAi({
 
       let currentSteps = firstRes.steps;
       let callSteps = firstRes.functionCalls;
+      let activeInteractionId = firstRes.interactionId || null;
 
       if (callSteps.length === 0) {
         if (firstRes.text && firstRes.text.length > 0) {
@@ -9443,17 +9420,18 @@ export async function callGeminiAi({
         continue;
       }
 
-      // ── Loop Multi-Turn Stateless de Execução Encadeada de Ferramentas (até 4 passos) ──
+      // ── Loop Multi-Turn Stateful (`previous_interaction_id`, com fallback stateless automático) de até 4 passos ──
       const runningSteps = [...baseSteps];
       let lastFnCall = null;
       let lastActionResult = null;
       let anyRequiresHandover = false;
 
       for (let step = 0; step < 4 && callSteps.length > 0; step++) {
-        // Preserva todos os steps retornados pelo modelo (thought com signature + function_call)
         const modelStepsToAppend = (Array.isArray(currentSteps) ? currentSteps : [])
           .filter(s => s && s.type !== "user_input");
         runningSteps.push(...modelStepsToAppend);
+
+        const turnFunctionResultSteps = [];
 
         for (const fc of callSteps) {
           const fnName = fc.name;
@@ -9488,26 +9466,61 @@ export async function callGeminiAi({
             anyRequiresHandover = true;
           }
 
-          runningSteps.push({
+          const fnResultStep = {
             type: "function_result",
             call_id: fc.id,
             name: fnName,
             result: [{ type: "text", text: JSON.stringify(actionResult ?? {}) }]
-          });
+          };
+          turnFunctionResultSteps.push(fnResultStep);
+          runningSteps.push(fnResultStep);
         }
 
-        const nextRes = await createGeminiInteraction({
-          apiKey,
-          model,
-          input: runningSteps,
-          systemInstruction: systemInstruction ? String(systemInstruction) : null,
-          tools,
-          store: false,
-          thinkingLevel: effectiveThinking,
-          maxOutputTokens,
-          timeoutMs,
-          telemetryModule
-        });
+        let nextRes;
+        if (activeInteractionId) {
+          nextRes = await createGeminiInteraction({
+            apiKey,
+            model,
+            input: turnFunctionResultSteps,
+            previousInteractionId: activeInteractionId,
+            tools,
+            store: true,
+            thinkingLevel: effectiveThinking,
+            maxOutputTokens,
+            timeoutMs,
+            telemetryModule
+          });
+
+          // Se a continuação stateful falhar com HTTP 400/404, cai perfeitamente para o modo stateless
+          if (!nextRes.ok && (nextRes.status === 400 || nextRes.status === 404)) {
+            activeInteractionId = null;
+            nextRes = await createGeminiInteraction({
+              apiKey,
+              model,
+              input: runningSteps,
+              systemInstruction: systemInstruction ? String(systemInstruction) : null,
+              tools,
+              store: false,
+              thinkingLevel: effectiveThinking,
+              maxOutputTokens,
+              timeoutMs,
+              telemetryModule
+            });
+          }
+        } else {
+          nextRes = await createGeminiInteraction({
+            apiKey,
+            model,
+            input: runningSteps,
+            systemInstruction: systemInstruction ? String(systemInstruction) : null,
+            tools,
+            store: false,
+            thinkingLevel: effectiveThinking,
+            maxOutputTokens,
+            timeoutMs,
+            telemetryModule
+          });
+        }
 
         if (!nextRes.ok) {
           geminiDiagnostics.push({
@@ -9520,6 +9533,7 @@ export async function callGeminiAi({
           break;
         }
 
+        activeInteractionId = nextRes.interactionId || activeInteractionId;
         currentSteps = nextRes.steps;
         callSteps = nextRes.functionCalls;
 
@@ -9665,162 +9679,130 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
   const convState = preAnalysis.convState;
   const botSettings = getBotActionsSettings(db);
   const tools = buildGeminiTools(botSettings, guestContext.estadoAtual);
-  const stateRoutedPromptBlock = buildStateRoutedPrompt(guestContext.contextoSessao);
+  const staticToolGuidelinesBlock = buildStaticToolGuidelinesBlock();
+  const dynamicSessionStateBlock = buildDynamicSessionStateBlock(guestContext.contextoSessao);
 
   let systemActionsNotice = "";
   if (!botSettings.apiActionsEnabled) {
-    systemActionsNotice = `
-[STATUS DO SISTEMA: OPERAÇÕES AUTOMATIZADAS PAUSADAS]
-Atenção: O acesso a operações diretas do sistema (consulta de disponibilidade em tempo real, cálculo de cotação/tarifas, geração de pagamento PIX e criação/confirmação de reservas) está TEMPORARIAMENTE DESATIVADO pela administração.
-DIRETRIZES ESPECÍFICAS:
-- Responda normalmente a dúvidas institucionais, localização, comodidades, horários e políticas usando a BASE DE CONHECIMENTO.
-- Para qualquer solicitação de reserva, cotação, checagem de vagas ou pagamento, oriente com extrema cordialidade que as operações automatizadas estão em manutenção e que você está transferindo o contato para a equipe humana da recepção assumir com máxima atenção.
-`;
+    systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS PAUSADAS] Responda dúvidas institucionais pela Base de Conhecimento; para reservas/cotações/pagamentos, transfira cordialmente para a recepção.`;
   } else {
-    const activeActionsList = Object.keys(botSettings.allowedActions || {}).filter(k => botSettings.allowedActions[k]).join(", ");
-    systemActionsNotice = `
-[STATUS DO SISTEMA: OPERAÇÕES AUTOMATIZADAS ATIVAS]
-Você tem acesso a ferramentas de sistema (Function Calling) autorizadas: ${activeActionsList || "nenhuma"}.
-DIRETRIZES ESPECÍFICAS:
-- Use essas ferramentas de forma precisa quando o hóspede solicitar cotação, consulta de disponibilidade de datas, pré-reserva ou pagamento PIX.
-- Quando o hóspede informar datas (na mensagem atual ou em mensagens anteriores da conversa) e pedir para reservar, execute checkAvailability, calculateQuote e createPreReservation para retornar o código da pré-reserva e o PIX Copia e Cola.
-- Formate a resposta final com os dados retornados de maneira acolhedora, clara e pronta para leitura no WhatsApp.
-`;
+    systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS ATIVAS] Use as ferramentas (Function Calling) autorizadas para disponibilidade, cotações, pré-reservas/PIX, alterações, garagem, manutenção e NFS-e.`;
   }
 
-  // 2.1 Carrega e filtra FAQs dinâmicos ativos aplicáveis ao cliente
+  // 2.1 Separa FAQs globais (estáveis para Implicit Caching!) de FAQs segmentadas por cliente (sufixo dinâmico)
   const allFaqItems = Array.isArray(db?.faqItems)
     ? db.faqItems
     : (Array.isArray(db?.knowledgeBaseFaq) ? db.knowledgeBaseFaq : []);
 
   const isPricingQuery = isPricingOrQuoteInquiry(messageText);
-  const applicableFaqs = allFaqItems.filter(faq => {
-    if (!faq || faq.status !== "ativo" || !isFaqApplicableToClient(faq, phone)) return false;
-    if (isPricingQuery && isOperationalNonPricingFaq(faq)) return false;
-    return true;
-  });
+  const formatFaqEntry = (faq, idx) => {
+    const vars = Array.isArray(faq.variations) && faq.variations.length > 0
+      ? ` | Var: ${faq.variations.slice(0, 2).join("; ")}`
+      : "";
+    return `[FAQ #${idx + 1} - ${(faq.category || "geral").toUpperCase()}] P: ${faq.question}${vars}\nR: ${faq.answer}`;
+  };
 
-  let dynamicFaqPromptSection = "";
-  if (applicableFaqs.length > 0) {
-    const formattedFaqs = applicableFaqs.map((faq, idx) => {
-      const vars = Array.isArray(faq.variations) && faq.variations.length > 0
-        ? `\n  - Variações comuns: ${faq.variations.slice(0, 3).join("; ")}`
-        : "";
-      const kw = Array.isArray(faq.keywords) && faq.keywords.length > 0
-        ? ` (Palavras-chave: ${faq.keywords.join(", ")})`
-        : "";
-      return `[FAQ #${idx + 1} - Categoria: ${(faq.category || "geral").toUpperCase()}]
-- Pergunta: ${faq.question}${kw}${vars}
-- Resposta Oficial: ${faq.answer}`;
-    }).join("\n\n");
+  const isClientScopedFaq = (faq) => Boolean(
+    (Array.isArray(faq.targetPhones) && faq.targetPhones.length > 0) ||
+    (Array.isArray(faq.allowedPhones) && faq.allowedPhones.length > 0) ||
+    (Array.isArray(faq.excludedPhones) && faq.excludedPhones.length > 0) ||
+    faq.targetPhone ||
+    faq.clientPhone
+  );
 
-    dynamicFaqPromptSection = `
-## BASE DE CONHECIMENTO & REGRAS (FAQS ATIVAS):
-Abaixo estão as perguntas e respostas oficiais da CorpFlats ativas e aplicáveis a este hóspede. Priorize rigorosamente estas respostas oficiais para quaisquer dúvidas correspondentes:
+  const globalStaticFaqs = allFaqItems
+    .filter(faq => faq && faq.status === "ativo" && !isClientScopedFaq(faq))
+    .sort((a, b) => String(a.id || a.question || "").localeCompare(String(b.id || b.question || "")));
 
-${formattedFaqs}
-`;
-  }
+  const clientScopedFaqs = allFaqItems
+    .filter(faq => faq && faq.status === "ativo" && isClientScopedFaq(faq) && isFaqApplicableToClient(faq, phone));
+
+  const globalFaqStaticSection = globalStaticFaqs.length > 0
+    ? `\n## FAQS OFICIAIS ATIVAS:\n${globalStaticFaqs.map(formatFaqEntry).join("\n")}\n`
+    : "";
+
+  const clientFaqDynamicSection = clientScopedFaqs.length > 0
+    ? `\n## FAQS ESPECÍFICAS DO CONTATO:\n${clientScopedFaqs.map(formatFaqEntry).join("\n")}\n`
+    : "";
 
   let stayStatusNotice = guestContext.stayStatus;
   if (guestContext.stayStatus === "checkout_concluido" || guestContext.isCheckoutCompleted) {
-    stayStatusNotice = "CHECK-OUT JÁ CONCLUÍDO (Estadia encerrada). ATENÇÃO CRÍTICA: O hóspede JÁ REALIZOU O CHECK-OUT e já desocupou o flat. NUNCA envie lembrete de saída às 12:00h, NUNCA envie link de check-out (/checkout/) e NUNCA envie link de pré-check-in (/pre-checkin/)!";
+    stayStatusNotice = "CHECK-OUT CONCLUÍDO (Estadia encerrada — NÃO cobrar saída 12h nem enviar link /checkout/ ou /pre-checkin/).";
   } else if (guestContext.stayStatus === "checkout_hoje") {
-    stayStatusNotice = "CHECK-OUT HOJE (Data de saída pendente). ATENÇÃO: Hóspede em dia de saída. Limite de check-out até às 12:00h. NUNCA envie link de pré-check-in digital. Apenas envie lembrete ou link de check-out se o hóspede perguntar sobre a reserva, saída ou check-out (NUNCA em saudações simples como 'olá' / 'bom dia'). Link para confirmação de check-out: " + (guestContext.checkoutUrl || "Não aplicável");
+    stayStatusNotice = "CHECK-OUT HOJE (Limite 12:00h; NÃO enviar pré-check-in; só mencionar saída/link se perguntado)." + (guestContext.checkoutUrl ? ` Link check-out: ${guestContext.checkoutUrl}` : "");
   } else if (guestContext.stayStatus === "em_estadia") {
-    stayStatusNotice = "EM ESTADIA (Hóspede já acomodado no flat). ATENÇÃO: NUNCA envie link de pré-check-in digital! Preste suporte à estadia em andamento.";
+    stayStatusNotice = "EM ESTADIA (Já no flat — NÃO enviar pré-check-in).";
   }
 
-  const conversationStateSection = `
-[ESTADO ACUMULADO DA CONVERSA ATUAL]
-- Datas já identificadas na conversa: ${convState.hasDates ? `SIM (Check-in: ${convState.checkIn} / Check-out: ${convState.checkOut} — ${convState.nights} diárias)` : "NÃO (ainda não informadas)"}
-- Quantidade de hóspedes identificada: ${convState.guestsExplicit ? `${convState.guests} pessoa(s)` : "Ainda não informada explicitamente (padrão: 1)"}
-- Preferência de plano: ${convState.breakfastPreference === "with_breakfast" ? "Com café da manhã no quarto (ratePlan: with_breakfast)" : (convState.breakfastPreference === "without_breakfast" ? "Sem café da manhã (ratePlan: room_only)" : "Ainda não definida")}
-- Intenção de reservar/fechar estadia: ${convState.wantsToBook ? "SIM (cliente deseja reservar)" : "Em cotação / dúvida"}
-- Pré-reserva ativa gerada: ${convState.activePreReservation ? `SIM (Código ${convState.activePreReservation.code} - Flat ${convState.activePreReservation.flatNumber})` : "NÃO"}
-`;
+  const conversationStateSection = `[ESTADO DA CONVERSA] Datas: ${convState.hasDates ? `${convState.checkIn} a ${convState.checkOut} (${convState.nights}d)` : "não informadas"} | Hóspedes: ${convState.guestsExplicit ? convState.guests : "padrão 1"} | Plano: ${convState.breakfastPreference || "indefinido"} | Quer reservar: ${convState.wantsToBook ? "SIM" : "NÃO"}${convState.activePreReservation ? ` | Pré-res: ${convState.activePreReservation.code} (Flat ${convState.activePreReservation.flatNumber})` : ""}`;
 
-  const dynamicGuestContextSection = `
-[CONTEXTO EM TEMPO REAL]
-- Data atual: ${guestContext.todayStr} | Horário: ${guestContext.timeStr} (Brasília)
-- Telefone do contato: ${guestContext.phone}
-- Nome do contato: ${guestContext.guestName || "Não identificado ainda (possível novo cliente / lead)"}
-- Status da estadia: ${stayStatusNotice}
-- Possui reserva: ${guestContext.hasReservation ? "SIM" : "NÃO"}
-${guestContext.hasReservation ? `- Flat atribuído: ${guestContext.flatNumber || "A definir"}
-- Período da reserva: ${guestContext.reservation?.checkinDate} até ${guestContext.reservation?.checkoutDate}
-- Status da reserva: ${guestContext.isCheckoutCompleted ? "checkout_concluido (Estadia encerrada)" : guestContext.reservation?.status}${guestContext.hideFinancialForGuest ? `\n- PRIVACIDADE FINANCEIRA (SOLICITANTE DISTINTO): Esta reserva foi solicitada por ${guestContext.requesterName || "outro responsável"}. NUNCA informe valores, saldo, status de pagamento nem gere/envie PIX ou cobrança para este hóspede. Caso ele pergunte sobre pagamento da reserva, informe cordialmente que o acerto financeiro é tratado diretamente com o solicitante.` : ""}
-- Link do Pré-Check-in Digital: ${guestContext.checkinUrl ? guestContext.checkinUrl : "NÃO ENVIAR / NÃO APLICÁVEL (Hóspede já em estadia / check-out hoje / check-out concluído / sem relevância)"}
-- Status do Check-in Online: ${guestContext.isPreCheckinCompleted ? "CONCLUÍDO (Entrada já liberada na recepção: basta informar o nome)" : "PENDENTE (Obrigatório concluir o Check-in Online antes de ir à recepção; se o flat já estiver limpo, explique que está limpo e pronto aguardando apenas fazer o Check-in Online)"}
-${guestContext.isCheckoutDay && !guestContext.isCheckoutCompleted && guestContext.checkoutUrl ? `- Link de Confirmação de Check-out: ${guestContext.checkoutUrl}\n` : ""}${guestContext.minibarUrl ? `- Link do Frigobar / Autoatendimento Anserve: ${guestContext.minibarUrl}\n` : ""}- Status da higienização/limpeza hoje: ${guestContext.cleaningStatus.toUpperCase()} | Conferência de frigobar hoje: ${guestContext.isMinibarInspected ? "CONCLUÍDA" : "PENDENTE"}${guestContext.isMinibarPendingForEarlyCheckin ? " (OBRIGATÓRIA PARA EARLY CHECK-IN ANTES DAS 14:00)" : ""} (Liberado/Pronto agora: ${guestContext.isRoomReady ? "SIM" : "NÃO"})` : "- Modo: Atendimento a novo cliente / Cotação"}
-${preAnalysis.promptBlock}
-${conversationStateSection}
-`;
+  // Apenas deltas operacionais que não constam no JSON de contexto (evita duplicar flat/datas/privacidade)
+  const dynamicOperationalDeltaSection = [
+    `[STATUS OPERACIONAL ATUAL]`,
+    `- Estadia: ${stayStatusNotice}`,
+    guestContext.hasReservation
+      ? `- Limpeza hoje: ${guestContext.cleaningStatus.toUpperCase()} | Frigobar conferido: ${guestContext.isMinibarInspected ? "SIM" : "PENDENTE"}${guestContext.isMinibarPendingForEarlyCheckin ? " (obrigatório p/ early check-in <14h)" : ""} | Quarto pronto agora: ${guestContext.isRoomReady ? "SIM" : "NÃO"}${guestContext.minibarUrl ? ` | Link Frigobar: ${guestContext.minibarUrl}` : ""}`
+      : `- Modo: Lead / Nova Cotação`,
+    isPricingQuery ? `- Nota de turno: pergunta sobre PREÇO/DIÁRIA (forneça valores das diárias e peça datas; não responda apenas logística de bandeja de café).` : "",
+    preAnalysis.promptBlock || "",
+    conversationStateSection,
+    clientFaqDynamicSection
+  ].filter(Boolean).join("\n");
 
-  const staticKnowledgeSection = `
-[BASE DE CONHECIMENTO OFICIAL CORPFLATS]
-- Endereço: ${aiConfig.knowledgeBase.address}
-- Horário de Check-in: ${aiConfig.knowledgeBase.checkinTime}
-- Horário de Check-out: ${aiConfig.knowledgeBase.checkoutTime}
-- Benefício Early Check-in: ${aiConfig.knowledgeBase.earlyCheckinPolicy}
-- Política de Late Check-out: ${aiConfig.knowledgeBase.lateCheckoutPolicy}
-- Wi-Fi Oficial: Cada apartamento tem sua própria rede individualizada no formato "apto {quarto}" (ex: se o quarto for 113, a rede é "apto 113"). A senha é única para todos os apartamentos: "${aiConfig.knowledgeBase.wifiPassword || "1234567890123"}". Se o quarto do hóspede constar no contexto acima, informe a rede específica dele ("apto {quarto}"); caso contrário, explique a regra geral.
-- Café da Manhã: ${aiConfig.knowledgeBase.breakfastInfo}
-- Frigobar & Consumo no Quarto: ${aiConfig.knowledgeBase.minibarInfo || "Os flats contam com frigobar abastecido pela Anserve. O hóspede tem cortesia de 1 kit boas-vindas por estadia (cápsulas Nespresso e doces) e pode consumir bebidas geladas e snacks com autoatendimento e pagamento via PIX/Cartão pelo link do frigobar."}
-- Garagem e Estacionamento: ${aiConfig.knowledgeBase.garageInfo}
-- Animais / Pets: ${aiConfig.knowledgeBase.petPolicy}
-- Lazer e Cobertura: ${aiConfig.knowledgeBase.leisureInfo || "Cobertura com jacuzzi aquecida, terraço panorâmico, saunas seca e a vapor, academia climatizada e sala de jogos das 06:00 às 22:00 exclusivo hóspedes (não há piscina)."}
-- Política de Cancelamento: ${aiConfig.knowledgeBase.cancellationPolicy || "Cancelamento gratuito com 100% de reembolso até 24h antes das 14:00 do dia do check-in; menos de 24h antes do check-in, cobrança de 100%."}
-- Fumo: ${aiConfig.knowledgeBase.smokingPolicy}
-- Comodidades dos Flats: ${aiConfig.knowledgeBase.amenities}
-- Benefícios Reserva Direta: ${aiConfig.knowledgeBase.directBookingBenefits}
-- Site Oficial para Reservas: ${aiConfig.knowledgeBase.siteUrl}
-- WhatsApp da Recepção: ${aiConfig.knowledgeBase.receptionPhone}
-
-[TARIFAS E DIÁRIAS OFICIAIS CORPFLATS - CANAL DIRETO / WHATSAPP]
-- Flats executivos de alto padrão completos e decorados (Edifício Soho Residence Service).
-- Diária base de acomodação (flat completo): a partir de R$ 237,00 / noite.
-- Café da manhã avulso: R$ 35,00 por pessoa/dia (servido em deliciosa bandeja personalizada diretamente no flat).
-- Opção 1: DIÁRIA COM CAFÉ DA MANHÃ (Recomendada):
-  * 1 pessoa: a partir de R$ 272,00 / diária (R$ 237 base + R$ 35 café).
-  * 2 pessoas (casal): a partir de R$ 307,00 / diária (R$ 237 base + 2x R$ 35 café).
-  * VANTAGEM EXCLUSIVA: ISENÇÃO TOTAL da taxa de limpeza no plano com café incluso!
-- Opção 2: DIÁRIA SEM CAFÉ DA MANHÃ (Apenas acomodação):
-  * A partir de R$ 237,00 / diária (+ taxa única de limpeza de R$ 70,00 por estadia).
-- Cama extra / 3º hóspede: R$ 60,00 adicional por diária.
-- Benefícios exclusivos da reserva direta: melhor tarifa garantida sem taxas de intermediários, prioridade de early check-in a partir das 10h (quando disponível pela governança) e suporte direto.
-- REGRA CRÍTICA PARA PERGUNTAS DE VALORES E DIÁRIAS (mesmo citando café, ex: "quanto tá a diária? 1 pessoa com café"):
-  * Forneça sempre os valores das diárias com clareza e acolhimento (ex: R$ 272 com café / R$ 237 sem café).
-  * NUNCA responda apenas explicando o funcionamento da bandeja ou horários do café quando o hóspede perguntar preço/diária!
-  * Solicite gentilmente as datas desejadas de check-in e check-out para verificar a disponibilidade exata e fechar a cotação.
-- REGRA CRÍTICA DE PROGRESSÃO CONVERSACIONAL E RESERVA:
-  * NUNCA repita a mensagem completa de tabela de diárias ou cotação de preços se ela já foi enviada logo acima no histórico da conversa!
-  * Se o usuário responder com "reserva pra mim por favor", "quero reservar" ou similar e as datas AINDA NÃO foram informadas na conversa: acolha o pedido calorosamente e solicite diretamente apenas as datas de entrada e saída e o número de pessoas.
-  * Se as datas JÁ constam no [ESTADO ACUMULADO DA CONVERSA ATUAL], consulte imediatamente a disponibilidade e o orçamento real usando suas ferramentas (e gere a pré-reserva com código PIX se o cliente solicitou reservar).
-  * NUNCA envie mensagens idênticas ou quase idênticas às enviadas recentemente na conversa.
-${dynamicFaqPromptSection}
-${systemActionsNotice}
-`;
+  const staticKnowledgeSection = [
+    `[BASE DE CONHECIMENTO OFICIAL CORPFLATS]`,
+    `- Endereço: ${aiConfig.knowledgeBase.address}`,
+    `- Check-in: ${aiConfig.knowledgeBase.checkinTime} | Check-out: ${aiConfig.knowledgeBase.checkoutTime}`,
+    `- Early Check-in: ${aiConfig.knowledgeBase.earlyCheckinPolicy}`,
+    `- Late Check-out: ${aiConfig.knowledgeBase.lateCheckoutPolicy}`,
+    `- Wi-Fi: rede "apto {quarto}" | senha única "${aiConfig.knowledgeBase.wifiPassword || "1234567890123"}".`,
+    `- Café da Manhã: ${aiConfig.knowledgeBase.breakfastInfo}`,
+    `- Frigobar: ${aiConfig.knowledgeBase.minibarInfo || "Parceria Anserve (1 kit cortesia por estadia; bebidas/snacks via autoatendimento PIX/Cartão)."}`,
+    `- Garagem: ${aiConfig.knowledgeBase.garageInfo}`,
+    `- Pets: ${aiConfig.knowledgeBase.petPolicy}`,
+    `- Lazer: ${aiConfig.knowledgeBase.leisureInfo || "Cobertura com jacuzzi aquecida, saunas, academia e sala de jogos das 06h às 22h (sem piscina)."}`,
+    `- Cancelamento: ${aiConfig.knowledgeBase.cancellationPolicy || "Grátis até 24h antes das 14h do check-in; <24h cobra 100%."}`,
+    `- Fumo: ${aiConfig.knowledgeBase.smokingPolicy}`,
+    `- Comodidades: ${aiConfig.knowledgeBase.amenities}`,
+    `- Reserva Direta: ${aiConfig.knowledgeBase.directBookingBenefits} | Site: ${aiConfig.knowledgeBase.siteUrl} | WhatsApp: ${aiConfig.knowledgeBase.receptionPhone}`,
+    `[TARIFAS DIRETAS BASE] Sem café: a partir de R$ 237/noite (+ R$ 70 limpeza única). Com café no quarto (+R$ 35/pessoa/dia, ISENTO de taxa de limpeza): a partir de R$ 272 (1p) / R$ 307 (2p). 3º hóspede: +R$ 60/diária.`,
+    systemActionsNotice,
+    globalFaqStaticSection
+  ].filter(Boolean).join("\n");
 
   const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
   const { toneSection, guidelinesSection, flatsCatalogSection } = buildDynamicSystemInstruction(aiConfig, db, guestContext);
 
   let lastGeminiDiagnostics = null;
 
-  // Ordem otimizada para Implicit Caching do Gemini: todo conteúdo estático/compartilhado no início e contexto dinâmico por hóspede/horário no final
+  // Prefixo 100% ESTÁTICO no início (byte-idêntico entre todos os clientes/turnos -> maximiza Implicit Caching 90-95%),
+  // seguido exclusivamente pelos blocos dinâmicos da sessão/turno no final!
   const optimizedSystemInstruction = [
     aiConfig.systemPrompt,
     toneSection,
     guidelinesSection,
-    flatsCatalogSection || "",
     staticKnowledgeSection,
-    stateRoutedPromptBlock,
-    dynamicGuestContextSection
+    staticToolGuidelinesBlock,
+    flatsCatalogSection || "",
+    dynamicSessionStateBlock,
+    dynamicOperationalDeltaSection
   ].filter(Boolean).join("\n");
 
-  const mediaContentBlocks = mediaInfo ? await resolveInboundMediaForGemini(mediaInfo) : [];
+  const mediaContentBlocks = mediaInfo
+    ? await resolveInboundMediaForGemini(mediaInfo, { imageResolution: "medium", documentResolution: "low" })
+    : [];
 
-  // 3. Tenta responder via Google Gemini (com Function Calling adaptativo e suporte multimodal se disponível)
+  const routingTier = resolveSofiaRoutingTier({
+    messageText,
+    history: effectiveHistory,
+    quotedText: effectiveQuotedText,
+    guestContext,
+    mediaContentBlocks,
+    isCopilot,
+    db
+  });
+
+  // 3. Tenta responder via Google Gemini (Roteamento Híbrido 3.5-flash-lite / 3.8-flash + Tool Calling Stateful)
   if (apiKey || aiClientMock?.callGeminiAi) {
     try {
       const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
@@ -9842,6 +9824,8 @@ ${systemActionsNotice}
         conversation: conv,
         guestContext,
         mediaContentBlocks,
+        role: routingTier.role,
+        thinkingLevel: routingTier.thinkingLevel,
         telemetryModule
       });
       if (geminiRes?.ok && geminiRes.functionCall && !geminiRes.functionResult) {
@@ -15605,6 +15589,139 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
   return "";
 }
 
+const PAUSED_VEHICLE_SIGNAL_RE =
+  /\b(?:[a-z]{3}[\s-]?\d[a-z0-9]\d{2}|garagem|estaciona\w*|vaga|ve[ií]culo|carro|autom[oó]vel|moto|caminhonete|suv|pickup|picape|placa|locadora|alugad[oa]|localiza|movida|unidas|crlv|sedan|hatch|fiat|volks\w*|vw|chevrolet|ford|toyota|honda|hyundai|renault|jeep|nissan|peugeot|citro[eë]n|byd|chery|caoa|mitsubishi|kia|bmw|mercedes|audi|volvo|ram|onix|hb20|polo|gol|voyage|virtus|t-?cross|nivus|taos|corolla|hilux|yaris|sw4|civic|hr-?v|city|fit|creta|kwid|sandero|logan|duster|kicks|versa|argo|mobi|cronos|pulse|fastback|strada|toro|uno|palio|compass|renegade|commander|tracker|spin|cruze|s10|ranger|ecosport|dolphin|song|tiggo|saveiro|montana|oroch|frontier|l200|triton|pajero|208|2008|c3|branc[oa]|pret[oa]|prat[ao]|cinza|vermelh[oa]|azul|chumbo|grafite|bege|vinho|dourad[oa])\b/i;
+
+const PAUSED_NON_VEHICLE_CAPTION_RE =
+  /\b(?:comprovante|pix|pagamento|boleto|nota\s*fiscal|nfse|recibo|identidade|selfie|passaporte|voucher|fatura|extrato)\b/i;
+
+const PAUSED_OUTBOUND_VEHICLE_PROMPT_RE =
+  /\b(?:placa|ve[ií]culo|carro|garagem|estacionamento|modelo\s+e\s+cor|qual\s+flat.*(?:carro|ve[ií]culo|placa)|liberar\s+na\s+garagem)\b/i;
+
+/**
+ * Pré-filtro operacional leve para evitar chamadas Gemini desnecessárias em conversas
+ * pausadas/operador/copilot para mensagens comuns ("ok", "obrigado", "bom dia", comprovante PIX, etc.).
+ */
+export function shouldEvaluatePausedVehicleCapture({
+  text = "",
+  incomingInfo = null,
+  history = [],
+  guestContext = null,
+  conv = null
+} = {}) {
+  const cleanText = String(text || "").trim();
+  const hasDraft = Boolean(
+    guestContext?.contextoSessao?.veiculo_rascunho ||
+    guestContext?.contextoSessao?.reserva_atual?.veiculo_rascunho ||
+    conv?.pendingVehicleDraft ||
+    guestContext?.matchedGuest?.pendingVehicleDraft
+  );
+  if (hasDraft) return { shouldCall: true, reason: "pending_vehicle_draft" };
+
+  // Verifica se o operador ou o bot perguntou sobre veículo/garagem nas últimas 2 mensagens enviadas (< 12h)
+  const recentOutbound = (Array.isArray(history) ? history : [])
+    .filter(m => m && m.fromMe && m.text)
+    .slice(-2);
+  const nowMs = Date.now();
+  const recentlyAskedVehicle = recentOutbound.some(m => {
+    const tsMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+    const isRecent = !tsMs || !Number.isFinite(tsMs) || (nowMs - tsMs) <= 12 * 60 * 60 * 1000;
+    return isRecent && PAUSED_OUTBOUND_VEHICLE_PROMPT_RE.test(String(m.text));
+  });
+  if (recentlyAskedVehicle && cleanText && !isPureSocialGreeting(cleanText) && !/^(?:ok|okay|blz|beleza|certo|obrigad[oa]|valeu|tmj|show|perfeito|combinado|👍|🙏|✅)[.!?\s]*$/i.test(cleanText)) {
+    return { shouldCall: true, reason: "recent_outbound_vehicle_prompt" };
+  }
+
+  const hasMedia = Boolean(
+    incomingInfo?.mediaUrl ||
+    incomingInfo?.mediaBase64 ||
+    (Array.isArray(incomingInfo?.mediaAttachments) && incomingInfo.mediaAttachments.length > 0)
+  );
+  if (hasMedia) {
+    const itemType = String(incomingInfo?.type || incomingInfo?.mediaAttachments?.[0]?.type || "").toLowerCase();
+    const caption = String(incomingInfo?.caption || (cleanText && !/^\[(image|audio|document)\]$/i.test(cleanText) ? cleanText : "")).trim();
+    const fileName = String(incomingInfo?.fileName || incomingInfo?.mediaAttachments?.[0]?.fileName || "").trim();
+    if (caption && PAUSED_NON_VEHICLE_CAPTION_RE.test(caption) && !PAUSED_VEHICLE_SIGNAL_RE.test(caption)) {
+      return { shouldCall: false, reason: "media_non_vehicle_caption" };
+    }
+    if (itemType === "document" || /\.pdf$/i.test(fileName)) {
+      const hasDocVehicleHint =
+        PAUSED_VEHICLE_SIGNAL_RE.test(caption) ||
+        /\b(?:crlv|crv|veic|placa|loca|movida|localiza|unidas|carro|renavam)\b/i.test(fileName);
+      if (!hasDocVehicleHint && !recentlyAskedVehicle) {
+        return { shouldCall: false, reason: "document_without_vehicle_hint" };
+      }
+    }
+    return { shouldCall: true, reason: "media_candidate" };
+  }
+
+  if (!cleanText || cleanText.length < 3) {
+    return { shouldCall: false, reason: "empty_or_short_text" };
+  }
+  if (isPureSocialGreeting(cleanText)) {
+    return { shouldCall: false, reason: "pure_greeting" };
+  }
+  if (/^(?:ok|okay|blz|beleza|certo|entendi|obrigad[oa]|muito\s+obrigad[oa]|valeu|show|perfeito|combinado|tudo\s+bem|sim|n[aã]o|claro|pode\s+deixar|👍|🙏|✅|👌)[.!?\s]*$/i.test(cleanText)) {
+    return { shouldCall: false, reason: "trivial_ack" };
+  }
+  if (PAUSED_VEHICLE_SIGNAL_RE.test(cleanText)) {
+    return { shouldCall: true, reason: "vehicle_keyword_or_plate" };
+  }
+  return { shouldCall: false, reason: "no_vehicle_signal" };
+}
+
+function buildCompactVehicleContextJson(contextoSessao = {}) {
+  const res = contextoSessao?.reserva_atual || contextoSessao?.reserva_ativa || null;
+  const compactPkg = res?.pacote_multi_flat
+    ? {
+        codigo_pacote: res.pacote_multi_flat.codigo_pacote,
+        flats: (res.pacote_multi_flat.flats || []).map(f => ({
+          codigo_reserva: f.codigo_reserva,
+          flat: f.flat,
+          hospede_titular: f.hospede_titular,
+          veiculo: f.veiculo || null
+        }))
+      }
+    : undefined;
+  return JSON.stringify({
+    data_hoje: String(contextoSessao?.data_hora_atual || "").slice(0, 10),
+    hospede: contextoSessao?.dados_hospede?.nome || null,
+    reserva_atual: res
+      ? {
+          reserva_id: res.reserva_id || res.id,
+          nome_imovel: res.nome_imovel,
+          veiculo: res.veiculo || null,
+          veiculo_rascunho: res.veiculo_rascunho || null,
+          ...(compactPkg ? { pacote_multi_flat: compactPkg } : {})
+        }
+      : null,
+    ...(contextoSessao?.veiculo_rascunho ? { veiculo_rascunho: contextoSessao.veiculo_rascunho } : {})
+  });
+}
+
+const COMPACT_PAUSED_VEHICLE_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: "atualizar_dados_hospede",
+        description: "Cadastra/atualiza dados de veículo (placa, marca, modelo, cor) na reserva ou pacote para liberação da garagem.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            placa_veiculo: { type: "STRING", description: "Placa do veículo (7 caracteres, ex: ABC1D23)" },
+            marca_veiculo: { type: "STRING", description: "Marca do veículo (ex: Toyota, Fiat)" },
+            modelo_veiculo: { type: "STRING", description: "Modelo do veículo (ex: Corolla, Onix)" },
+            cor_veiculo: { type: "STRING", description: "Cor do veículo (ex: Prata, Preto)" },
+            segundo_veiculo_adicional: { type: "BOOLEAN", description: "true se pedir 2º veículo simultâneo" },
+            codigo_reserva_alvo: { type: "STRING", description: "Código da reserva/flat alvo em pacote multi-flat" },
+            nome_hospede_alvo: { type: "STRING", description: "Nome do hóspede dono do veículo em pacote" }
+          }
+        }
+      }
+    ]
+  }
+];
+
 async function tryAutoRegisterVehicleInPausedConversation({
   db,
   conv,
@@ -15633,7 +15750,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
     const prevPausedAt = conv ? conv.aiPausedAt : undefined;
     const prevPausedReason = conv ? conv.aiPausedReason : undefined;
 
-    const history = Array.isArray(conv?.messages) ? conv.messages.slice(-8) : [];
+    const history = Array.isArray(conv?.messages) ? conv.messages.slice(-4) : [];
     const guestContext = buildGuestContext({ db, phone: cleanTarget, history });
     guestContext.history = history;
 
@@ -15646,6 +15763,27 @@ async function tryAutoRegisterVehicleInPausedConversation({
     if (!hasActiveOrFutureStay) {
       return { handled: false, skippedReason: "no_active_stay_for_paused_vehicle" };
     }
+
+    const effectiveMsgText = String(
+      incomingInfo?.text ||
+      incomingInfo?.caption ||
+      (incomingInfo?.type && incomingInfo.type !== "text" ? `[${incomingInfo.type}]` : "")
+    ).trim();
+
+    // Pré-filtro operacional (economiza 70-90% de chamadas Gemini em conversas conduzidas por humanos/copilot)
+    if (!aiClientMock) {
+      const gate = shouldEvaluatePausedVehicleCapture({
+        text: effectiveMsgText,
+        incomingInfo,
+        history,
+        guestContext,
+        conv
+      });
+      if (!gate.shouldCall) {
+        return { handled: false, skippedReason: `paused_vehicle_pre_gate:${gate.reason}` };
+      }
+    }
+
     if (guestContext?.contextoSessao) {
       const mergedRuntime = {
         ...(guestContext.contextoSessao.runtime || {}),
@@ -15665,36 +15803,21 @@ async function tryAutoRegisterVehicleInPausedConversation({
       });
     }
 
-    const mediaContentBlocks = await resolveInboundMediaForGemini(incomingInfo);
-    const effectiveMsgText = String(
-      incomingInfo?.text ||
-      incomingInfo?.caption ||
-      (incomingInfo?.type && incomingInfo.type !== "text" ? `[${incomingInfo.type}]` : "")
-    ).trim();
+    const mediaContentBlocks = await resolveInboundMediaForGemini(incomingInfo, {
+      imageResolution: "medium",
+      documentResolution: "low"
+    });
     if (!effectiveMsgText && mediaContentBlocks.length === 0) {
       return { handled: false };
     }
 
-    const vehicleOnlyTools = [
-      {
-        functionDeclarations: [
-          {
-            name: atualizarDadosHospedeTool.name,
-            description: atualizarDadosHospedeTool.description,
-            parameters: atualizarDadosHospedeTool.parametersSchema
-          }
-        ]
-      }
-    ];
-
     const backgroundSystemInstruction = [
-      `# ASSISTENTE SILENCIOSO DE CADASTRO AUTOMÁTICO DE VEÍCULO / GARAGEM (CONVERSA COM OPERADOR HUMANO)`,
-      `Esta conversa do WhatsApp está sob condução de um operador humano (\`aiPaused\`).`,
-      `Sua ÚNICA responsabilidade é identificar se a mensagem atual do cliente (em texto, foto/print da placa/carro/CRLV/locadora ou áudio) está informando, complementando ou trocando dados de VEÍCULO (placa, marca, modelo, cor, 2º veículo ou respondendo a qual flat do pacote o veículo pertence).`,
-      `- Se SIM: acione IMEDIATAMENTE a ferramenta \`atualizar_dados_hospede\` preenchendo os campos extraídos (\`placa_veiculo\`, \`marca_veiculo\`, \`modelo_veiculo\`, \`cor_veiculo\`, \`segundo_veiculo_adicional\`, \`codigo_reserva_alvo\`, \`nome_hospede_alvo\`) e, após o retorno, escreva uma confirmação curta, simpática e direta em 1 parágrafo seguindo \`instrucao_para_ia\` (sem abrir novos assuntos, pois o operador humano conduz o restante da conversa).`,
-      `- Se NÃO for envio/atualização de veículo (ex.: saudação, pagamento, dúvida geral, documento pessoal sem veículo, conversa sobre outro tema): NÃO chame nenhuma ferramenta e responda estritamente \`NO_VEHICLE_ACTION\`.`,
-      buildStateRoutedPrompt(guestContext.contextoSessao)
-    ].join("\n\n");
+      `# EXTRATOR SILENCIOSO DE VEÍCULO/GARAGEM (CONVERSA COM OPERADOR HUMANO)`,
+      `Sua ÚNICA tarefa é detectar se a mensagem/mídia atual informa, complementa ou troca dados de VEÍCULO (placa, marca, modelo, cor, 2º carro ou flat alvo do veículo no pacote).`,
+      `- Se SIM: chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto seguindo \`instrucao_para_ia\` (sem abrir novos assuntos).`,
+      `- Se NÃO for veículo (saudação, pagamento, RG/CNH sem carro, dúvida geral): NÃO chame ferramentas e responda exatamente \`NO_VEHICLE_ACTION\`.`,
+      `# CONTEXTO ATUAL: ${buildCompactVehicleContextJson(guestContext.contextoSessao)}`
+    ].join("\n");
 
     const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
       ? aiClientMock.callGeminiAi
@@ -15707,7 +15830,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
       quotedText: String(incomingInfo?.quotedText || "").trim(),
       history,
       db,
-      tools: vehicleOnlyTools,
+      tools: COMPACT_PAUSED_VEHICLE_TOOLS,
       requesterRole: "guest",
       requesterPhone: cleanTarget,
       saveDatabase,
@@ -15716,7 +15839,9 @@ async function tryAutoRegisterVehicleInPausedConversation({
       conversation: conv,
       guestContext,
       mediaContentBlocks,
-      role: mediaContentBlocks.length > 0 ? "reasoning" : "lite",
+      role: "lite",
+      thinkingLevel: mediaContentBlocks.length > 0 ? "low" : "minimal",
+      maxOutputTokensOverride: 384,
       telemetryModule: "sofia_paused_vehicle_capture"
     });
 

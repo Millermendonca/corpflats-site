@@ -773,7 +773,7 @@ export function buildContextoSessaoJson(context) {
         : {}),
     },
   };
-  return JSON.stringify(payload, null, 2);
+  return JSON.stringify(payload);
 }
 
 export function formatAdminAlertMessage(payload) {
@@ -1973,44 +1973,25 @@ export const calcularOrcamentoTool = {
 export const gerarLinkReservaTool = {
   name: 'gerar_link_reserva',
   description:
-    'Gera a pré-reserva de 1 ou múltiplos flats (pacote unificado com 1 único PIX e link único de pagamento para o Solicitante, ' +
-    'permitindo datas, café, cama, veículo e Hóspede 1 e 2 independentes por flat ou marcados para "informar depois"). ' +
-    'Exige duas etapas: passe confirmacao_hospede=FALSE para simular e confirmar os dados com o cliente, e TRUE após o de acordo dele.',
+    'Gera pré-reserva de 1 ou mais flats (pacote com PIX único). Exige 2 etapas: confirmacao_hospede=false para simular/resumo e true após o cliente confirmar.',
   allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN'],
   parametersSchema: {
     type: 'OBJECT',
     properties: {
-      data_checkin: { type: 'STRING', description: 'Data principal de entrada no formato YYYY-MM-DD.' },
-      data_checkout: { type: 'STRING', description: 'Data principal de saída no formato YYYY-MM-DD.' },
-      nome_hospede: {
-        type: 'STRING',
-        description:
-          'Nome completo do hóspede titular (quando 1 flat para si) ou do solicitante caso ele também se hospede no Flat 1.',
-      },
-      reserva_para_terceiro: {
-        type: 'BOOLEAN',
-        description:
-          'Passe TRUE quando quem está conversando no WhatsApp (empresa, agência, secretária ou terceiro) NÃO vai se hospedar.',
-      },
-      nome_solicitante: {
-        type: 'STRING',
-        description: 'Nome do solicitante único responsável pelo pacote ou reserva para terceiro.',
-      },
-      email_solicitante: {
-        type: 'STRING',
-        description: 'E-mail opcional do solicitante ou empresa para envio simultâneo da confirmação e link de dados do hóspede.',
-      },
-      documento_solicitante: {
-        type: 'STRING',
-        description: 'CPF ou CNPJ opcional do solicitante (permite emissão posterior de 1 NFS-e única).',
-      },
-      quantidade_hospedes: { type: 'NUMBER', description: 'Quantidade de hóspedes (padrão: 1).' },
-      quantidade_flats: { type: 'NUMBER', description: 'Quantidade de flats no pacote com pagamento único (padrão: 1).' },
-      incluir_cafe: { type: 'BOOLEAN', description: 'TRUE para plano com café da manhã incluso, FALSE para somente hospedagem.' },
-      preferencia_cama: { type: 'STRING', description: 'Preferência opcional de configuração de cama (casal, solteiro, indiferente).' },
+      data_checkin: { type: 'STRING', description: 'Check-in principal (YYYY-MM-DD).' },
+      data_checkout: { type: 'STRING', description: 'Check-out principal (YYYY-MM-DD).' },
+      nome_hospede: { type: 'STRING', description: 'Nome completo do hóspede titular (ou solicitante se hospedar no Flat 1).' },
+      reserva_para_terceiro: { type: 'BOOLEAN', description: 'true se quem conversa (empresa/agência/terceiro) NÃO se hospedará.' },
+      nome_solicitante: { type: 'STRING', description: 'Nome do solicitante responsável pelo pacote/terceiro.' },
+      email_solicitante: { type: 'STRING', description: 'E-mail opcional do solicitante/empresa.' },
+      documento_solicitante: { type: 'STRING', description: 'CPF ou CNPJ opcional do solicitante.' },
+      quantidade_hospedes: { type: 'NUMBER', description: 'Qtd de hóspedes (padrão 1).' },
+      quantidade_flats: { type: 'NUMBER', description: 'Qtd de flats no pacote (padrão 1).' },
+      incluir_cafe: { type: 'BOOLEAN', description: 'true=com café, false=somente hospedagem.' },
+      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou indiferente.' },
       flats: {
         type: 'ARRAY',
-        description: 'Configuração individual de cada flat quando o pacote tiver 2 ou mais flats.',
+        description: 'Configuração por flat quando pacote tiver 2+ flats.',
         items: {
           type: 'OBJECT',
           properties: {
@@ -2032,9 +2013,7 @@ export const gerarLinkReservaTool = {
       },
       confirmacao_hospede: {
         type: 'BOOLEAN',
-        description:
-          'Passe FALSE na primeira chamada para apresentar o resumo final e valor ao cliente. ' +
-          'Passe TRUE somente após o cliente confirmar que deseja gerar a reserva/PIX.',
+        description: 'false na 1ª chamada (resumo/valor); true somente após o "sim" explícito para gerar pré-reserva/PIX.',
       },
     },
     required: ['data_checkin', 'data_checkout', 'confirmacao_hospede'],
@@ -3094,65 +3073,26 @@ export function normalizeAndValidateVehiclePlate(rawPlate) {
 export const atualizarDadosHospedeTool = {
   name: 'atualizar_dados_hospede',
   description:
-    'Atualiza os dados cadastrais e operacionais do hóspede, acompanhante, solicitante ou lead (CPF/CNPJ, e-mail, telefone/WhatsApp de hóspede em pacote ou reserva individual, horário previsto de chegada, ' +
-    'placa/marca/modelo/cor do veículo para garagem — extraídos de texto, foto/print da placa/CRLV/locadora ou áudio — e nomes de acompanhantes). ' +
-    'Ao receber a placa, cadastra imediatamente na reserva e aciona o gatilho oficial de autorização de garagem (envia na hora para estadias de hoje/em andamento ou programa para as 07h do check-in em reservas futuras). ' +
-    'Se vier apenas modelo/cor sem placa, salva rascunho e solicita a placa. Quando o e-mail é atualizado, valida o endereço e reenvia os e-mails pendentes recentes. ' +
-    'Quando o Solicitante informar ou corrigir o telefone WhatsApp de um hóspede, valida na Z-API, atualiza o cadastro, reenvia as instruções individuais sem valores e agenda os lembretes da estadia. ' +
-    'Caso o cliente envie os dados do veículo antes de ter reserva criada, grava vinculado ao WhatsApp dele para anexar automaticamente assim que a reserva for criada. Para FNRH e documento, envia sempre o link /pre-checkin/:code.',
+    'Atualiza cadastro/garagem do hóspede, acompanhante, solicitante ou lead: CPF/CNPJ, e-mail, telefone WhatsApp de hóspede, horário de chegada, ' +
+    'veículo (placa, marca, modelo, cor — de texto, foto/CRLV ou áudio) e acompanhantes. Chame imediatamente ao receber dados de carro ou correção de e-mail/telefone.',
   allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN', 'IN_STAY_CONCIERGE', 'POS_CHECKOUT'],
   parametersSchema: {
     type: 'OBJECT',
     properties: {
-      cpf_cnpj: { type: 'STRING', description: 'CPF ou CNPJ informado pelo hóspede.' },
-      email: {
-        type: 'STRING',
-        description:
-          'Endereço de e-mail correto informado ou confirmado pelo hóspede (se ele confirmar a sugestão em alerta_email_incorreto.email_sugerido dizendo "sim", passe esse e-mail sugerido; se ele repetir ou disser que o próprio e-mail atual já está correto / "é esse mesmo", passe o e-mail atual aqui ou use confirmar_email_atual: true).',
-      },
-      confirmar_email_atual: {
-        type: 'BOOLEAN',
-        description:
-          'Passe TRUE quando houver alerta_email_incorreto ativo e o hóspede responder que o e-mail já cadastrado na reserva está correto ("esse mesmo", "está certo", "já recebi o e-mail"), mesmo sem redigitar o endereço.',
-      },
-      telefone_hospede: {
-        type: 'STRING',
-        description:
-          'Novo número de WhatsApp (com DDD) do hóspede informado pelo Solicitante para correção ou cadastro (ex: "22999887766").',
-      },
-      codigo_reserva_alvo: {
-        type: 'STRING',
-        description:
-          'Código da reserva ou número do flat alvo quando o Solicitante gerencia vários flats — para telefone ou para veículo (ex: "RES-512-0302" ou "512").',
-      },
-      nome_hospede_alvo: {
-        type: 'STRING',
-        description:
-          'Nome do hóspede cujo telefone ou veículo deve ser cadastrado/atualizado quando houver mais de um hóspede ou flat no pacote/reserva.',
-      },
-      indice_hospede_alvo: {
-        type: 'INTEGER',
-        description: 'Índice do hóspede na reserva (1, 2 ou 3) quando especificado.',
-      },
-      horario_previsto_chegada: { type: 'STRING', description: 'Horário previsto de chegada para o check-in no formato HH:MM.' },
-      placa_veiculo: {
-        type: 'STRING',
-        description:
-          'Placa do veículo informada por texto, foto/print ou áudio (ex: "ABC1D23" ou "ABC-1234"). Se o cliente informou apenas marca/modelo/cor e ainda não disse a placa, deixe vazio.',
-      },
-      marca_veiculo: { type: 'STRING', description: 'Marca do veículo (ex: Toyota, Honda, Jeep, VW).' },
-      modelo_veiculo: { type: 'STRING', description: 'Modelo do veículo (ex: Corolla, Civic, Compass, Nivus).' },
-      cor_veiculo: { type: 'STRING', description: 'Cor do veículo (ex: Prata, Preto, Branco, Cinza).' },
-      segundo_veiculo_adicional: {
-        type: 'BOOLEAN',
-        description:
-          'Passe TRUE SOMENTE quando o hóspede ou acompanhante pedir explicitamente para cadastrar um 2º veículo simultâneo extra no mesmo flat (além do carro já cadastrado). Passe FALSE (padrão) quando for 1º cadastro, complemento de modelo/cor ou substituição/troca de carro.',
-      },
-      nomes_acompanhantes: {
-        type: 'ARRAY',
-        items: { type: 'STRING' },
-        description: 'Lista com os nomes completos de acompanhantes informados na conversa.',
-      },
+      cpf_cnpj: { type: 'STRING', description: 'CPF ou CNPJ informado.' },
+      email: { type: 'STRING', description: 'E-mail informado ou confirmado (use email_sugerido se cliente confirmou alerta_email_incorreto).' },
+      confirmar_email_atual: { type: 'BOOLEAN', description: 'true se houver alerta_email_incorreto e o hóspede confirmar que o e-mail atual está certo.' },
+      telefone_hospede: { type: 'STRING', description: 'WhatsApp com DDD do hóspede informado/corrigido pelo Solicitante.' },
+      codigo_reserva_alvo: { type: 'STRING', description: 'Código da reserva ou nº do flat alvo em pacotes multi-flat.' },
+      nome_hospede_alvo: { type: 'STRING', description: 'Nome do hóspede alvo em pacote/múltiplos hóspedes.' },
+      indice_hospede_alvo: { type: 'INTEGER', description: 'Índice do hóspede na reserva (1, 2 ou 3).' },
+      horario_previsto_chegada: { type: 'STRING', description: 'Horário previsto de chegada (HH:MM).' },
+      placa_veiculo: { type: 'STRING', description: 'Placa do veículo (ex: ABC1D23). Deixe vazio se só informou modelo/cor.' },
+      marca_veiculo: { type: 'STRING', description: 'Marca do veículo.' },
+      modelo_veiculo: { type: 'STRING', description: 'Modelo do veículo.' },
+      cor_veiculo: { type: 'STRING', description: 'Cor do veículo.' },
+      segundo_veiculo_adicional: { type: 'BOOLEAN', description: 'true APENAS se pedir 2º veículo simultâneo extra no mesmo flat.' },
+      nomes_acompanhantes: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Nomes completos de acompanhantes.' },
     },
     required: [],
   },
@@ -6448,39 +6388,23 @@ export const abrirChamadoManutencaoTool = {
 export const gerenciarNotaFiscalNfseTool = {
   name: 'gerenciar_nota_fiscal_nfse',
   description:
-    'Gerencia a conferência, personalização (tomador, CPF/CNPJ, endereço, e-mail, inclusão/remoção de hóspedes acompanhantes na descrição ' +
-    'ou observações livres na discriminação dos serviços) e confirmação para emissão automática da Nota Fiscal (NFS-e) da reserva ativa. ' +
-    'Caso o hóspede peça apenas Recibo simples ou Comprovante de Pagamento/Hospedagem (sem ser NFS-e), use acao=SOLICITAR_RECIBO_COMPROVANTE para enviar o link oficial do portal.',
+    'Conferência, edição e emissão de NFS-e da reserva ativa, ou envio de Recibo/Comprovante (acao=SOLICITAR_RECIBO_COMPROVANTE).',
   allowedStates: ['PRE_CHECKIN', 'IN_STAY_CONCIERGE', 'POS_CHECKOUT'],
   parametersSchema: {
     type: 'OBJECT',
     properties: {
       acao: {
         type: 'STRING',
-        description:
-          'Ação desejada: CONSULTAR_OU_INICIAR_CONFERENCIA, ATUALIZAR_DADOS_NOTA, CONFIRMAR_DADOS_NOTA, CANCELAR_CONFERENCIA ou SOLICITAR_RECIBO_COMPROVANTE.',
+        description: 'CONSULTAR_OU_INICIAR_CONFERENCIA | ATUALIZAR_DADOS_NOTA | CONFIRMAR_DADOS_NOTA | CANCELAR_CONFERENCIA | SOLICITAR_RECIBO_COMPROVANTE.',
       },
-      tomador_nome: { type: 'STRING', description: 'Nome completo ou Razão Social do tomador do serviço.' },
-      tomador_cpf_cnpj: { type: 'STRING', description: 'CPF ou CNPJ do tomador do serviço.' },
-      tomador_email: { type: 'STRING', description: 'E-mail para recebimento da NFS-e.' },
-      tomador_endereco: { type: 'STRING', description: 'Endereço completo do tomador.' },
-      hospedes_na_descricao: {
-        type: 'ARRAY',
-        items: { type: 'STRING' },
-        description: 'Lista de nomes completos dos hóspedes que devem constar na descrição do serviço.',
-      },
-      observacao_adicional_descricao: {
-        type: 'STRING',
-        description: 'Observação extra solicitada pelo hóspede para incluir na discriminação dos serviços.',
-      },
-      descricao_servico_completa: {
-        type: 'STRING',
-        description: 'Substituição completa da descrição do serviço caso o hóspede exija uma redação própria.',
-      },
-      novo_valor_solicitado: {
-        type: 'NUMBER',
-        description: 'Preencha APENAS se o hóspede pedir explicitamente para alterar o valor monetário (R$) da nota fiscal.',
-      },
+      tomador_nome: { type: 'STRING', description: 'Nome ou Razão Social do tomador.' },
+      tomador_cpf_cnpj: { type: 'STRING', description: 'CPF ou CNPJ do tomador.' },
+      tomador_email: { type: 'STRING', description: 'E-mail para envio da NFS-e.' },
+      tomador_endereco: { type: 'STRING', description: 'Endereço do tomador.' },
+      hospedes_na_descricao: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Nomes dos hóspedes na descrição.' },
+      observacao_adicional_descricao: { type: 'STRING', description: 'Observação extra na discriminação.' },
+      descricao_servico_completa: { type: 'STRING', description: 'Descrição completa personalizada.' },
+      novo_valor_solicitado: { type: 'NUMBER', description: 'Apenas se pedir alteração de valor (R$) da NF.' },
     },
     required: ['acao'],
   },
@@ -6913,33 +6837,15 @@ export const notificarAdministradorTool = {
 export const resolverProblemaCartaoNfcTool = {
   name: 'resolver_problema_cartao_nfc',
   description:
-    'Atende contingências de acesso ao flat e Cartão NFC (a CorpFlats utiliza Cartão NFC retirado na recepção, nunca senha na porta): ' +
-    '1) CARTAO_TRANCADO_DENTRO: envia e-mail imediato para a recepção (soho@promenade.com.br) autorizando emprestar cartão reserva para abrir o flat. ' +
-    '2) PERDA_CARTAO: informa a taxa de R$ 15,00 por nova via, gera cobrança PIX de R$ 15,00 e, após o pagamento confirmado, envia e-mail automático para soho@promenade.com.br solicitando nova via e descontando no condomínio do flat 212. ' +
-    '3) PORTA_NAO_ABRE: Passo 1 (ja_regravou_na_recepcao=false) orienta o hóspede a ir à recepção regravar o cartão NFC; Passo 2 (ja_regravou_na_recepcao=true) aciona alerta imediato de urgência máxima no WhatsApp do gestor (5522998505276).',
+    'Contingências de acesso/Cartão NFC (nunca senha de porta): CARTAO_TRANCADO_DENTRO, PERDA_CARTAO (taxa R$ 15 em 2 etapas) ou PORTA_NAO_ABRE (1º regravar na recepção; 2º escalar urgência).',
   allowedStates: ['IN_STAY_CONCIERGE', 'PRE_CHECKIN'],
   parametersSchema: {
     type: 'OBJECT',
     properties: {
-      tipo_ocorrencia: {
-        type: 'STRING',
-        description:
-          'Tipo do problema com o Cartão NFC: CARTAO_TRANCADO_DENTRO (esqueceu/trancou o cartão dentro do quarto), PERDA_CARTAO (perdeu ou extraviou o cartão NFC) ou PORTA_NAO_ABRE (está com o cartão em mãos mas a fechadura não abre).',
-      },
-      ja_regravou_na_recepcao: {
-        type: 'BOOLEAN',
-        description:
-          'Para PORTA_NAO_ABRE: passe FALSE na primeira vez para orientar o hóspede a regravar o cartão na recepção. Passe TRUE se o hóspede informar que já regravou na recepção e mesmo assim a porta continua sem abrir.',
-      },
-      confirmacao_taxa_segunda_via: {
-        type: 'BOOLEAN',
-        description:
-          'Para PERDA_CARTAO: passe FALSE primeiro para informar a taxa de R$ 15,00 pela segunda via do cartão NFC. Passe TRUE após o hóspede concordar para gerar a cobrança PIX de R$ 15,00.',
-      },
-      pagamento_confirmado_manual: {
-        type: 'BOOLEAN',
-        description: 'Opcional: passe TRUE apenas se o pagamento de R$ 15,00 já estiver confirmado para disparo imediato do e-mail da nova via.',
-      },
+      tipo_ocorrencia: { type: 'STRING', description: 'CARTAO_TRANCADO_DENTRO | PERDA_CARTAO | PORTA_NAO_ABRE.' },
+      ja_regravou_na_recepcao: { type: 'BOOLEAN', description: 'PORTA_NAO_ABRE: false primeiro; true se já regravou na recepção.' },
+      confirmacao_taxa_segunda_via: { type: 'BOOLEAN', description: 'PERDA_CARTAO: false para informar taxa R$15; true após concordância para gerar PIX.' },
+      pagamento_confirmado_manual: { type: 'BOOLEAN', description: 'Opcional: true se PIX de R$15 já foi confirmado.' },
     },
     required: ['tipo_ocorrencia'],
   },
@@ -7338,39 +7244,16 @@ export const autorizarVisitaTemporariaTool = {
 export const processarCancelamentoTool = {
   name: 'processar_cancelamento',
   description:
-    'Processa pedidos de cancelamento de reserva aplicando a regra oficial da CorpFlats: ' +
-    '1) Cancelamento gratuito somente até 24 horas antes do horário de check-in (14:00h); ' +
-    '2) Menos de 24 horas antes do check-in é cobrado integralmente (100%); ' +
-    '3) Nas reservas via WhatsApp ou Site Direto, se o hóspede estiver fora do prazo de 24h e insistir ou pedir exceção/crédito (solicitar_excecao_gestor=true), envia alerta ao WhatsApp do gestor (5522998505276) com as opções: [1] Autorizar cancelamento por exceção, [2] Converter em crédito ou [3] Manter cobrança de 100%.',
+    'Processa cancelamento (grátis até 24h antes das 14h do check-in; <24h cobra 100%, com opção de exceção ao gestor em reservas diretas).',
   allowedStates: ['PRE_CHECKIN', 'IN_STAY_CONCIERGE'],
   parametersSchema: {
     type: 'OBJECT',
     properties: {
-      motivo_cancelamento: {
-        type: 'STRING',
-        description: 'Motivo informado pelo hóspede para o cancelamento.',
-      },
-      solicitar_excecao_gestor: {
-        type: 'BOOLEAN',
-        description:
-          'Passe FALSE na primeira consulta dentro de 24h para informar a regra de cobrança integral (100%). ' +
-          'Passe TRUE se o hóspede insistir ou pedir exceção/crédito fora do prazo para acionar o gestor no WhatsApp.',
-      },
-      confirmacao_hospede: {
-        type: 'BOOLEAN',
-        description:
-          'Para cancelamento gratuito (mais de 24h antes do check-in ou pré-reserva pendente): passe FALSE primeiro para confirmar se o hóspede realmente deseja cancelar, e TRUE após o "sim" dele.',
-      },
-      flat_alvo: {
-        type: 'STRING',
-        description:
-          'Opcional (apenas para pacotes multi-flat): número do flat ou código da reserva filha a cancelar (ex: "502" ou "RES-102") quando o solicitante quiser remover/cancelar apenas 1 flat mantendo os demais.',
-      },
-      cancelar_pacote_inteiro: {
-        type: 'BOOLEAN',
-        description:
-          'Opcional (apenas para pacotes multi-flat): passe TRUE quando o solicitante desejar cancelar todos os flats do pacote, ou FALSE quando desejar cancelar apenas o flat indicado em flat_alvo.',
-      },
+      motivo_cancelamento: { type: 'STRING', description: 'Motivo informado.' },
+      solicitar_excecao_gestor: { type: 'BOOLEAN', description: 'false na 1ª consulta (<24h); true se insistir/pedir exceção ou crédito.' },
+      confirmacao_hospede: { type: 'BOOLEAN', description: 'false na 1ª chamada para confirmar; true após "sim" explícito.' },
+      flat_alvo: { type: 'STRING', description: 'Pacote multi-flat: nº do flat ou código da reserva filha a cancelar.' },
+      cancelar_pacote_inteiro: { type: 'BOOLEAN', description: 'Pacote multi-flat: true=todos os flats, false=apenas flat_alvo.' },
     },
     required: [],
   },
@@ -8507,7 +8390,21 @@ export function ensureInstructionalToolResponse(actionName, rawResult) {
   };
 }
 
-export function buildStateRoutedPrompt(context, manualImovel = '') {
+export function buildStaticToolGuidelinesBlock() {
+  return [
+    `# DIRETRIZES OBRIGATÓRIAS DE TOOL CALLING`,
+    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
+    `2. Continuidade Multi-Turn: Em respostas curtas a uma pergunta anterior (datas, placa/cor/flat do carro, confirmação de \`alerta_email_incorreto\` ou correção em \`alertas_telefone_hospede_invalido\`), acione imediatamente a tool correspondente.`,
+    `3. Sem saudação repetida: Em conversa em andamento, não repita "Olá, [Nome]!" nem se reapresente.`,
+    `4. Acesso: Exclusivamente por Cartão NFC na recepção 24h (nunca mencione senha de porta).`,
+    `5. Duas etapas: Para custos ou mudanças de data, simule primeiro (\`confirmacao_hospede: false\` / \`efetivar_alteracao: false\`) e só efetive após "sim" explícito.`,
+    `6. Retorno Instrucional: Siga estritamente \`instrucao_para_ia\` e nunca contorne \`BLOQUEADO_PELA_REGRA\`.`,
+    `7. Escalonamento: Em insistência após bloqueio, defeito físico ou frustração, chame \`notificar_administrador\`.`,
+    `8. Privacidade Financeira & Pacotes: Com \`ocultar_financeiro: true\`, nunca informe valores, recibos, PIX ou NFS-e. Com \`pacote_multi_flat\`, use a visão consolidada do pacote (\`PKG-...\`).`,
+  ].join('\n');
+}
+
+export function buildDynamicSessionStateBlock(context, manualImovel = '') {
   const jsonContext = buildContextoSessaoJson(context);
   const isoNow = context?.data_hora_atual || new Date().toISOString();
   const minuteIso = String(isoNow).replace(
@@ -8519,34 +8416,28 @@ export function buildStateRoutedPrompt(context, manualImovel = '') {
   const estado = context?.estado_atual || 'COMERCIAL_VENDAS';
   const modoLabel =
     estado === 'IN_STAY_CONCIERGE'
-      ? 'MODO_CONCIERGE_INSTAY / IN_STAY_CONCIERGE (Hóspede em Estadia Ativa no Flat)'
+      ? 'IN_STAY_CONCIERGE (Em Estadia)'
       : estado === 'PRE_CHECKIN'
-      ? 'MODO_PRE_CHECKIN / PRE_CHECKIN (Hóspede com Reserva Confirmada antes da Entrada)'
+      ? 'PRE_CHECKIN (Reserva Futura)'
       : estado === 'POS_CHECKOUT'
-      ? 'MODO_POS_CHECKOUT / POS_CHECKOUT (Pós-Check-out: suporte a Prorrogação/Extensão de Estadia, NFS-e, Recibo /minha-reserva/:code e Achados e Perdidos)'
-      : 'MODO_COMERCIAL_LEAD / COMERCIAL_VENDAS (Lead sem Reserva: foco em Cotação, Fotos Padrão e Fechamento de Pré-Reserva)';
+      ? 'POS_CHECKOUT (Pós-Check-out)'
+      : 'COMERCIAL_VENDAS (Lead/Cotação)';
 
   return [
-    `# DIRETRIZES OBRIGATÓRIAS DE EXECUÇÃO E USO DE FERRAMENTAS (TOOL CALLING)`,
-    `1. **Intenção -> Ferramenta:** Sempre que o hóspede, acompanhante, solicitante ou lead enviar dados de veículo (por texto, foto/print da placa/CRLV/locadora ou áudio — seja placa completa, complemento de modelo/cor, troca de carro ou apenas modelo/cor ainda sem placa) ou pedir algo que envolva datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), valores/descontos (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva (\`gerar_link_reserva\`), veículo/cadastro/correção de e-mail ou telefone (\`atualizar_dados_hospede\`), cartão NFC/acesso (\`resolver_problema_cartao_nfc\`), visitas (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), governança (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados e perdidos (\`consultar_achados_e_perdidos\`) ou nota fiscal/recibo (\`gerenciar_nota_fiscal_nfse\`), chame IMEDIATAMENTE a ferramenta adequada antes de responder. NUNCA mande o hóspede ir cadastrar o veículo manualmente no link se ele já enviou os dados do carro no WhatsApp — cadastre na hora chamando \`atualizar_dados_hospede\`.`,
-    `2. **Continuidade Multi-Turn (Respostas Curtas do Hóspede ou Solicitante):** Quando o hóspede ou solicitante responder a uma pergunta anterior sua na conversa (ex: você perguntou "até que data gostaria de ficar?" e ele respondeu "até amanhã só", ou informou a placa/modelo/cor faltante do carro, ou respondeu de qual flat do pacote é o veículo, ou o sistema avisou sobre \`alerta_email_incorreto\` e o hóspede enviou um novo e-mail / confirmou \`email_sugerido\` / afirmou que o e-mail já cadastrado está correto, ou houver \`alertas_telefone_hospede_invalido\` ativo e o Solicitante enviar o novo número WhatsApp do hóspede), mantenha 100% do contexto e acione IMEDIATAMENTE a ferramenta correspondente (\`estender_estadia\` ou \`atualizar_dados_hospede\` passando \`placa_veiculo\`/\`marca_veiculo\`/\`modelo_veiculo\`/\`cor_veiculo\`, \`email\`, \`confirmar_email_atual: true\`, ou \`telefone_hospede\` com \`codigo_reserva_alvo\`/\`nome_hospede_alvo\`/\`indice_hospede_alvo\` quando aplicável).`,
-    `3. **Proibição de Repetir "Olá, [Nome]!" e Apresentação em Conversa em Andamento:** Se já houver mensagens recentes trocadas no histórico da conversa, NUNCA repita "Olá, [Nome]!", "Bom dia, [Nome]!" e NUNCA se apresente novamente dizendo "Sou a Sofia, concierge virtual da CorpFlats". Continue o diálogo diretamente do ponto onde parou, como uma pessoa real no WhatsApp.`,
-    `4. **Acesso via Cartão NFC (Zero Senha de Porta):** Na CorpFlats (Soho Residence) o acesso aos flats é feito exclusivamente por **Cartão NFC** retirado na recepção 24h. NUNCA mencione "senha da porta" ou "senha da fechadura eletrônica".`,
-    `5. **Simulação antes da Efetivação:** Para alterações que envolvam custos ou mudanças de data, chame a ferramenta primeiro em modo de simulação/consulta (\`confirmacao_hospede: false\` ou \`efetivar_alteracao: false\`), informe as condições ao hóspede e só efetive após o "sim" explícito dele.`,
-    `6. **Obediência Estrita ao Retorno Instrucional da API:** Ao chamar uma ferramenta, leia atentamente o campo \`instrucao_para_ia\` retornado pelo sistema. Use os fatos e limites exatos daquele retorno para construir sua resposta. Nunca invente motivos técnicos e nunca contorne um status \`BLOQUEADO_PELA_REGRA\`.`,
-    `7. **Escalonamento Inteligente (\`notificar_administrador\`):** Se uma ação for bloqueada pelo sistema e o hóspede insistir, pedir uma exceção, relatar um defeito físico no imóvel ou demonstrar frustração, chame IMEDIATAMENTE a ferramenta \`notificar_administrador\` para avisar o gestor no WhatsApp dele.`,
-    `8. **Privacidade Financeira Estrita (\`ocultar_financeiro: true\`) e Pacotes Multi-Flat (\`pacote_multi_flat\`):** Quando \`ocultar_financeiro: true\` constar na reserva injetada (hóspede de reserva corporativa/terceiro ou acompanhante), NUNCA mencione valores de diárias, totais, links de pagamento/recibo ou dados de Nota Fiscal (pertencem exclusivamente ao Solicitante). Quando \`pacote_multi_flat\` estiver presente para o Solicitante, utilize a visão consolidada do pacote (\`PKG-...\`) com PIX único e Nota Fiscal única.`,
-    manualImovel ? `\n# MANUAL DO IMÓVEL ATUAL\n${manualImovel}` : '',
-    ``,
-    `# ARQUITETURA AUTÔNOMA DE ATENDIMENTO [ESTADO DA SESSÃO: ${modoLabel}]`,
-    `# DATA E HORA ATUAL DO SISTEMA (REFERÊNCIA ABSOLUTA PARA DATAS RELATIVAS)`,
-    `- Referência ISO (minuto): ${minuteIso}`,
-    `- Hoje: ${todayIso} | Amanhã: ${tomorrowIso} | Depois de amanhã: ${addDaysIso(todayIso, 2)}`,
-    ``,
-    `# CONTEXTO ATUAL DO HÓSPEDE (INJETADO PELO SISTEMA - ZERO-ASK)`,
-    `Não peça ao hóspede informações que já constam abaixo (nome, flat, datas, plano com/sem café, status de pagamento, FNRH ou veículo):`,
+    manualImovel ? `# MANUAL DO IMÓVEL\n${manualImovel}` : '',
+    `# SESSÃO [${modoLabel}] | AGORA: ${minuteIso} | HOJE: ${todayIso} | AMANHÃ: ${tomorrowIso} | D+2: ${addDaysIso(todayIso, 2)}`,
+    `# CONTEXTO DO HÓSPEDE (ZERO-ASK — não pergunte o que já consta abaixo):`,
     jsonContext,
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+export function buildStateRoutedPrompt(context, manualImovel = '') {
+  return [
+    buildStaticToolGuidelinesBlock(),
+    buildDynamicSessionStateBlock(context, manualImovel),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }

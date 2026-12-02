@@ -2,9 +2,7 @@ import React, { useState, useRef } from "react";
 import { useLocation } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { Shell } from "@/components/layout";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
@@ -64,14 +62,12 @@ export default function TvAdminPage() {
   const [pairCode, setPairCode] = useState("");
   const [pairDeviceName, setPairDeviceName] = useState("");
 
-  // Upload de Música Ambiente
   const [trackTitle, setTrackTitle] = useState("");
   const [trackArtist, setTrackArtist] = useState("CorpFlats Lounge (Isento ECAD)");
   const [trackCategory, setTrackCategory] = useState("Bossa & Jazz");
   const [selectedAudioFile, setSelectedAudioFile] = useState<{ name: string; base64: string } | null>(null);
   const [uploadingTrack, setUploadingTrack] = useState(false);
 
-  // Edição local de Configurações e Wi-Fi
   const [wifiDraftFlat, setWifiDraftFlat] = useState("313");
   const [wifiDraftSsid, setWifiDraftSsid] = useState("");
   const [wifiDraftPass, setWifiDraftPass] = useState("");
@@ -203,7 +199,7 @@ export default function TvAdminPage() {
         toast({
           title: "Faixa adicionada à Playlist!",
           description: selectedAudioFile
-            ? "O MP3 será baixado automaticamente em cache local pelas 19 TV Boxes."
+            ? "Salva na nuvem (R2) e baixada automaticamente em cache local pelas 19 TV Boxes."
             : "Faixa instrumental adicionada com sucesso."
         });
         setTrackTitle("");
@@ -251,86 +247,118 @@ export default function TvAdminPage() {
 
   return (
     <Shell>
-      <div className="max-w-7xl mx-auto p-4 sm:p-6 space-y-6">
-        {/* Header Executivo */}
-        <div className="rounded-2xl bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] border border-[#C5A059]/40 p-6 text-white shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2">
-              <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/40 uppercase tracking-widest text-[11px]">
-                Hospitality Smart TV • 19 Unidades
-              </Badge>
-              <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px]">
-                {data?.onlineCount ?? 0} Online • {data?.pairedCount ?? 0}/{data?.totalFlats ?? 19} Pareadas
-              </Badge>
-            </div>
-            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight flex items-center gap-2.5">
-              <Tv className="w-7 h-7 text-[#C5A059]" />
-              <span>Central CorpFlats TV & Música Ambiente</span>
-            </h1>
-            <p className="text-sm text-[#CBD5E1] max-w-2xl">
-              Gerencie as 19 Android TV Boxes nos apartamentos, pareamento seguro por código, trilha sonora automática na chegada, Wi-Fi QR Code e canais corporativos.
-            </p>
-          </div>
+      <div className="min-h-screen bg-[#FAF7F2] dark:bg-background pb-12">
+        {/* Hero Editorial Fotográfico Soho */}
+        <div className="relative overflow-hidden px-4 sm:px-8 pt-8 pb-14">
+          <img
+            src="/photos/soho/01-quarto-bancada-1600w.webp"
+            alt="Suíte Soho CorpFlats"
+            className="absolute inset-0 w-full h-full object-cover object-center"
+          />
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                "linear-gradient(180deg, rgba(9,30,38,0.46) 0%, rgba(9,30,38,0.72) 55%, rgba(9,30,38,0.92) 100%)"
+            }}
+          />
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <Button
-              variant="outline"
-              onClick={() => refetch()}
-              className="bg-[#091E26]/80 border-[#C5A059]/40 text-[#E5C98B] hover:bg-[#091E26] hover:text-white rounded-xl"
-            >
-              <RefreshCw className="w-4 h-4 mr-1.5" />
-              Atualizar
-            </Button>
-            <Button
-              onClick={() => setLocation("/tv/313")}
-              className="bg-gradient-to-r from-[#C5A059] to-[#E5C98B] text-[#091E26] hover:opacity-95 font-extrabold rounded-xl"
-            >
-              <ExternalLink className="w-4 h-4 mr-1.5" />
-              Testar Tela da TV Ao Vivo
-            </Button>
+          <div className="relative z-10 max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-end justify-between gap-5 text-white">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-2 px-3.5 py-1 rounded-full bg-[#091E26]/65 border border-[#C5A059]/50 backdrop-blur-md text-[10.5px] font-bold uppercase tracking-[0.16em] text-[#E5C98B]">
+                  <Tv className="w-3.5 h-3.5 text-[#C5A059]" />
+                  Hospitality Smart TV • 19 Unidades
+                </span>
+                <span className="inline-flex items-center px-3 py-1 rounded-full bg-emerald-500/20 border border-emerald-400/40 backdrop-blur-md text-[11px] font-bold text-emerald-200">
+                  {data?.onlineCount ?? 0} Online • {data?.pairedCount ?? 0}/{data?.totalFlats ?? 19} Pareadas
+                </span>
+              </div>
+              <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight">
+                Central CorpFlats TV & Música Ambiente
+              </h1>
+              <p className="text-sm text-white/85 max-w-2xl leading-relaxed">
+                Gerencie as 19 Xiaomi TV Boxes S nos apartamentos, pareamento de 6 dígitos, trilha sonora automática na chegada, QR Code de Wi-Fi e canais corporativos.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <Button
+                variant="outline"
+                onClick={() => refetch()}
+                className="bg-white/10 backdrop-blur-md border-white/25 text-white hover:bg-white/20 rounded-xl font-bold"
+              >
+                <RefreshCw className="w-4 h-4 mr-1.5" />
+                Atualizar
+              </Button>
+              <Button
+                onClick={() => setLocation("/tv/313")}
+                className="bg-gradient-to-r from-[#C5A059] to-[#E5C98B] text-[#091E26] hover:opacity-95 font-extrabold rounded-xl shadow-md"
+              >
+                <ExternalLink className="w-4 h-4 mr-1.5" />
+                Abrir Tela Boutique da TV
+              </Button>
+            </div>
           </div>
         </div>
 
-        <Tabs defaultValue="flats" className="space-y-5">
-          <TabsList className="bg-card border border-border rounded-xl p-1 h-auto flex flex-wrap gap-1">
-            <TabsTrigger value="flats" className="rounded-lg font-bold text-xs sm:text-sm">
-              <Tv className="w-4 h-4 mr-1.5" />
-              19 Flats & Pareamento
-            </TabsTrigger>
-            <TabsTrigger value="music" className="rounded-lg font-bold text-xs sm:text-sm">
-              <Music className="w-4 h-4 mr-1.5" />
-              Música Ambiente & MP3 ({playlist.length})
-            </TabsTrigger>
-            <TabsTrigger value="iptv" className="rounded-lg font-bold text-xs sm:text-sm">
-              <Settings className="w-4 h-4 mr-1.5" />
-              IPTV Corporativo & Wi-Fi QR
-            </TabsTrigger>
-          </TabsList>
+        {/* Conteúdo Principal Sobreposto */}
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 -mt-7 relative z-20 space-y-6">
+          <Tabs defaultValue="flats" className="space-y-5">
+            <TabsList className="bg-white dark:bg-card border border-[#E7E0D5] dark:border-border rounded-2xl p-1.5 h-auto flex flex-wrap gap-1.5 shadow-sm">
+              <TabsTrigger
+                value="flats"
+                className="rounded-xl font-extrabold text-xs sm:text-sm data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white px-4 py-2"
+              >
+                <Tv className="w-4 h-4 mr-1.5" />
+                19 Flats & Pareamento
+              </TabsTrigger>
+              <TabsTrigger
+                value="music"
+                className="rounded-xl font-extrabold text-xs sm:text-sm data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white px-4 py-2"
+              >
+                <Music className="w-4 h-4 mr-1.5" />
+                Música Ambiente & MP3 ({playlist.length})
+              </TabsTrigger>
+              <TabsTrigger
+                value="iptv"
+                className="rounded-xl font-extrabold text-xs sm:text-sm data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white px-4 py-2"
+              >
+                <Settings className="w-4 h-4 mr-1.5" />
+                IPTV Corporativo & Wi-Fi QR
+              </TabsTrigger>
+            </TabsList>
 
-          {/* ── ABA 1: 19 UNIDADES & PAREAMENTO ────────────────────────────── */}
-          <TabsContent value="flats" className="space-y-6">
-            {/* Card de Pareamento Rápido */}
-            <Card className="rounded-2xl border-[#C5A059]/40">
-              <CardHeader className="pb-3">
-                <CardTitle className="text-lg font-bold flex items-center gap-2">
-                  <Link2 className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
-                  <span>Parear Nova Android TV Box (Código de 6 Dígitos)</span>
-                </CardTitle>
-                <CardDescription>
-                  Ligue a TV Box no HDMI do quarto, abra <span className="font-mono">corpflats.com.br/tv</span> e digite abaixo o código exibido na tela da TV.
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-4">
+            {/* ── ABA 1: 19 UNIDADES & PAREAMENTO ────────────────────────────── */}
+            <TabsContent value="flats" className="space-y-6">
+              <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] dark:border-border shadow-[0_6px_24px_rgba(9,30,38,0.04)] p-6 space-y-4">
+                <div className="flex items-start gap-3.5 border-b border-[#EFEAE2] dark:border-border pb-4">
+                  <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                    <Link2 className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                      Instalação Plug & Play
+                    </span>
+                    <h2 className="text-lg font-extrabold text-[#091E26] dark:text-foreground">
+                      Parear Nova Xiaomi TV Box S (Código de 6 Dígitos)
+                    </h2>
+                    <p className="text-xs text-[#5B6673] mt-0.5">
+                      Ligue a caixinha no HDMI da TV, abra <span className="font-mono font-bold text-[#0F3D4C]">corpflats.com.br/tv</span> e digite abaixo o código exibido na tela.
+                    </p>
+                  </div>
+                </div>
+
                 {pendingCodes.length > 0 && (
-                  <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex flex-wrap items-center gap-2 text-xs">
-                    <Sparkles className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span className="font-semibold">TVs aguardando pareamento agora na rede:</span>
+                  <div className="rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/50 p-3.5 flex flex-wrap items-center gap-2.5 text-xs">
+                    <Sparkles className="w-4 h-4 text-[#8C6D32] shrink-0" />
+                    <span className="font-bold text-[#091E26]">TVs aguardando pareamento agora na rede:</span>
                     {pendingCodes.map((p: any) => (
                       <button
                         key={p.code}
                         type="button"
                         onClick={() => setPairCode(p.code)}
-                        className="px-2.5 py-1 rounded-lg bg-[#091E26] text-[#E5C98B] font-mono font-bold border border-[#C5A059]/40"
+                        className="px-3 py-1 rounded-lg bg-[#091E26] text-[#E5C98B] font-mono font-bold border border-[#C5A059]/50 hover:opacity-90"
                       >
                         Usar código {p.code}
                       </button>
@@ -340,11 +368,11 @@ export default function TvAdminPage() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
                   <div>
-                    <Label className="text-xs font-semibold">Apartamento (Flat)</Label>
+                    <Label className="text-xs font-bold text-[#091E26] dark:text-foreground">Apartamento (Flat)</Label>
                     <select
                       value={pairFlat}
                       onChange={(e) => setPairFlat(e.target.value)}
-                      className="mt-1 w-full h-10 rounded-xl border border-border bg-background px-3 text-sm font-semibold"
+                      className="mt-1 w-full h-10 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2] px-3 text-sm font-bold text-[#091E26]"
                     >
                       {flats.map((f) => (
                         <option key={f.flatNumber} value={f.flatNumber}>
@@ -354,21 +382,21 @@ export default function TvAdminPage() {
                     </select>
                   </div>
                   <div>
-                    <Label className="text-xs font-semibold">Código de 6 Dígitos da TV</Label>
+                    <Label className="text-xs font-bold text-[#091E26] dark:text-foreground">Código de 6 Dígitos</Label>
                     <Input
                       value={pairCode}
                       onChange={(e) => setPairCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
                       placeholder="Ex: 482910"
-                      className="mt-1 font-mono text-base tracking-widest rounded-xl"
+                      className="mt-1 font-mono text-base tracking-widest rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                     />
                   </div>
                   <div>
-                    <Label className="text-xs font-semibold">Modelo / Identificação (Opcional)</Label>
+                    <Label className="text-xs font-bold text-[#091E26] dark:text-foreground">Identificação (Opcional)</Label>
                     <Input
                       value={pairDeviceName}
                       onChange={(e) => setPairDeviceName(e.target.value)}
-                      placeholder="Ex: Xiaomi Box S 3ª Ger"
-                      className="mt-1 rounded-xl"
+                      placeholder="Xiaomi Box S 3ª Ger"
+                      className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                     />
                   </div>
                   <Button
@@ -380,74 +408,86 @@ export default function TvAdminPage() {
                         deviceName: pairDeviceName || undefined
                       })
                     }
-                    className="h-10 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold rounded-xl"
+                    className="h-10 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-extrabold rounded-xl"
                   >
                     Vincular ao Flat {pairFlat}
                   </Button>
                 </div>
-              </CardContent>
-            </Card>
+              </div>
 
-            {/* Grade das 19 Unidades */}
-            {isLoading ? (
-              <p className="text-sm text-muted-foreground">Carregando status das 19 unidades...</p>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {flats.map((f) => (
-                  <Card key={f.flatNumber} className="rounded-2xl border-border shadow-sm flex flex-col justify-between">
-                    <CardHeader className="pb-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <CardTitle className="text-base font-extrabold flex items-center gap-2">
-                          <span>Flat {f.flatNumber}</span>
-                          {f.activeReservation?.isB2b && (
-                            <Badge variant="outline" className="text-[10px] border-[#C5A059] text-[#0F3D4C] dark:text-[#E5C98B]">
-                              B2B
-                            </Badge>
-                          )}
-                        </CardTitle>
-                        <div className="flex items-center gap-1.5">
+              {isLoading ? (
+                <p className="text-sm text-[#5B6673]">Carregando status das 19 unidades...</p>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {flats.map((f) => (
+                    <div
+                      key={f.flatNumber}
+                      className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] dark:border-border shadow-[0_4px_18px_rgba(9,30,38,0.04)] p-5 flex flex-col justify-between gap-4"
+                    >
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <span className="px-2.5 py-1 rounded-lg bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 font-extrabold text-xs">
+                              Flat {f.flatNumber}
+                            </span>
+                            {f.activeReservation?.isB2b && (
+                              <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#C5A059]/50 text-[#8C6D32] text-[10px] font-bold">
+                                B2B
+                              </span>
+                            )}
+                          </div>
                           {f.isOnline ? (
-                            <Badge className="bg-emerald-600 text-white text-[10px]">TV Online</Badge>
+                            <span className="px-2.5 py-0.5 rounded-full bg-emerald-700 text-white text-[10.5px] font-bold">
+                              TV Online
+                            </span>
                           ) : f.paired ? (
-                            <Badge variant="secondary" className="text-[10px]">Pareada (Standby)</Badge>
+                            <span className="px-2.5 py-0.5 rounded-full bg-[#F4EFE7] text-[#0F3D4C] border border-[#E7E0D5] text-[10.5px] font-bold">
+                              Pareada (Standby)
+                            </span>
                           ) : (
-                            <Badge variant="outline" className="text-[10px] text-muted-foreground">Não Pareada</Badge>
+                            <span className="px-2.5 py-0.5 rounded-full bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5] text-[10.5px] font-semibold">
+                              Não Pareada
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-xs text-[#5B6673]">
+                          {f.activeReservation ? (
+                            <span className="font-bold text-[#091E26] dark:text-foreground">
+                              {f.activeReservation.guestName} •{" "}
+                              <span className="font-mono text-[#0F3D4C]">{f.activeReservation.code}</span>
+                            </span>
+                          ) : (
+                            <span>
+                              Disponível hoje • {f.isFlatClean ? "Quarto Limpo" : "Em Preparação"}
+                            </span>
+                          )}
+                        </p>
+
+                        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#5B6673]">
+                          <span>
+                            Wi-Fi: <strong className="text-[#091E26] dark:text-foreground">{f.wifi?.ssid}</strong>
+                          </span>
+                          {f.isPlayingMusic && (
+                            <span className="px-2 py-0.5 rounded-full bg-[#091E26] text-[#E5C98B] text-[10px] font-bold">
+                              Tocando Ambiente
+                            </span>
+                          )}
+                          {f.activeReservation?.dndActive && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold">
+                              <BellOff className="w-3 h-3" />
+                              Não Perturbe
+                            </span>
                           )}
                         </div>
                       </div>
-                      <CardDescription className="text-xs">
-                        {f.activeReservation ? (
-                          <span className="font-medium text-foreground">
-                            Hóspede: {f.activeReservation.guestName} ({f.activeReservation.code})
-                          </span>
-                        ) : (
-                          <span>Sem hóspede em estadia hoje • {f.isFlatClean ? "Quarto Limpo" : "Em Preparação"}</span>
-                        )}
-                      </CardDescription>
-                    </CardHeader>
 
-                    <CardContent className="space-y-3 pt-1">
-                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                        <span>Wi-Fi: <strong className="text-foreground">{f.wifi?.ssid}</strong></span>
-                        {f.isPlayingMusic && (
-                          <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px]">
-                            Tocando Ambiente
-                          </Badge>
-                        )}
-                        {f.activeReservation?.dndActive && (
-                          <Badge className="bg-red-600 text-white text-[10px]">
-                            <BellOff className="w-3 h-3 mr-1" />
-                            Não Perturbe
-                          </Badge>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap gap-1.5 pt-1">
+                      <div className="flex flex-wrap gap-1.5 pt-2 border-t border-[#EFEAE2] dark:border-border">
                         <Button
                           size="sm"
                           variant="outline"
                           onClick={() => setLocation(`/tv/${f.flatNumber}`)}
-                          className="h-8 text-xs rounded-lg border-[#0F3D4C]/40"
+                          className="h-8 text-xs rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-white text-[#0F3D4C] font-bold"
                         >
                           <ExternalLink className="w-3.5 h-3.5 mr-1" />
                           Abrir Tela
@@ -461,7 +501,7 @@ export default function TvAdminPage() {
                               type: "WAKE_AND_PLAY_AMBIENCE"
                             })
                           }
-                          className="h-8 text-xs rounded-lg"
+                          className="h-8 text-xs rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-white text-[#091E26] font-bold"
                         >
                           <Play className="w-3.5 h-3.5 mr-1 text-[#0F3D4C]" />
                           Boas-Vindas
@@ -475,9 +515,9 @@ export default function TvAdminPage() {
                               type: "WIPE_STREAMING_SESSIONS"
                             })
                           }
-                          className="h-8 text-xs rounded-lg"
+                          className="h-8 text-xs rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-white text-[#091E26] font-bold"
                         >
-                          <ShieldCheck className="w-3.5 h-3.5 mr-1 text-emerald-600" />
+                          <ShieldCheck className="w-3.5 h-3.5 mr-1 text-emerald-700" />
                           Limpar Logins
                         </Button>
                         {f.paired && (
@@ -485,37 +525,43 @@ export default function TvAdminPage() {
                             size="sm"
                             variant="ghost"
                             onClick={() => unpairMutation.mutate(f.flatNumber)}
-                            className="h-8 text-xs text-destructive hover:text-destructive"
+                            className="h-8 text-xs text-red-600 hover:text-red-700"
                           >
                             <Unlink className="w-3.5 h-3.5" />
                           </Button>
                         )}
                       </div>
-                    </CardContent>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </TabsContent>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </TabsContent>
 
-          {/* ── ABA 2: MÚSICA AMBIENTE & UPLOAD MP3 LOCAL ──────────────────── */}
-          <TabsContent value="music" className="space-y-6">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <Card className="rounded-2xl">
-                <CardHeader>
-                  <CardTitle className="text-lg font-bold flex items-center gap-2">
-                    <Volume2 className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
-                    <span>Gatilho Automático na Chegada do Hóspede</span>
-                  </CardTitle>
-                  <CardDescription>
-                    A TV só desperta via HDMI-CEC e toca a playlist quando há check-in no dia, o horário liberado chegou e o quarto já está limpo pela governança.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
-                  <div className="flex items-center justify-between rounded-xl border border-border p-3.5">
+            {/* ── ABA 2: MÚSICA AMBIENTE & UPLOAD MP3 LOCAL ──────────────────── */}
+            <TabsContent value="music" className="space-y-6">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] p-6 space-y-4 shadow-[0_4px_20px_rgba(9,30,38,0.04)]">
+                  <div className="flex items-start gap-3 border-b border-[#EFEAE2] pb-3.5">
+                    <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                      <Volume2 className="w-5 h-5" />
+                    </div>
                     <div>
-                      <p className="font-bold text-sm">Música Ambiente Automática no Check-in</p>
-                      <p className="text-xs text-muted-foreground">Desliga sozinha em standby se o hóspede demorar</p>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                        Automação HDMI-CEC
+                      </span>
+                      <h3 className="text-base font-extrabold text-[#091E26]">
+                        Gatilho Automático na Chegada do Hóspede
+                      </h3>
+                      <p className="text-xs text-[#5B6673] mt-0.5">
+                        A TV só desperta e toca a playlist quando há check-in no dia, o horário chegou e o quarto já está limpo.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] p-4">
+                    <div>
+                      <p className="font-extrabold text-sm text-[#091E26]">Música Ambiente Automática</p>
+                      <p className="text-xs text-[#5B6673]">Desliga sozinha em standby se o hóspede demorar</p>
                     </div>
                     <Button
                       variant={settings.welcomeAmbienceEnabled !== false ? "default" : "outline"}
@@ -526,7 +572,7 @@ export default function TvAdminPage() {
                       }
                       className={
                         settings.welcomeAmbienceEnabled !== false
-                          ? "bg-[#0F3D4C] text-white rounded-xl"
+                          ? "bg-[#0F3D4C] text-white rounded-xl font-bold"
                           : "rounded-xl"
                       }
                     >
@@ -536,27 +582,27 @@ export default function TvAdminPage() {
 
                   <div className="grid grid-cols-3 gap-3">
                     <div>
-                      <Label className="text-xs font-semibold">Volume Inicial (%)</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Volume Inicial (%)</Label>
                       <Input
                         type="number"
                         min={5}
                         max={80}
                         defaultValue={settings.defaultVolume ?? 25}
                         onBlur={(e) => saveSettingsMutation.mutate({ defaultVolume: Number(e.target.value) || 25 })}
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-semibold">Silêncio Após</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Silêncio Após</Label>
                       <Input
                         type="time"
                         defaultValue={settings.quietHoursAfter || "21:30"}
                         onBlur={(e) => saveSettingsMutation.mutate({ quietHoursAfter: e.target.value })}
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-semibold">Auto-Standby (min)</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Auto-Standby (min)</Label>
                       <Input
                         type="number"
                         min={30}
@@ -565,175 +611,192 @@ export default function TvAdminPage() {
                         onBlur={(e) =>
                           saveSettingsMutation.mutate({ autoStandbyMinutes: Number(e.target.value) || 180 })
                         }
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                   </div>
-                </CardContent>
-              </Card>
+                </div>
 
-              <Card className="rounded-2xl">
-                <CardHeader>
-                  <CardTitle className="text-lg font-bold flex items-center gap-2">
-                    <Upload className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
-                    <span>Subir Arquivo MP3 para Cache Local nas 19 TVs</span>
-                  </CardTitle>
-                  <CardDescription>
-                    Dê preferência a músicas instrumentais livres de direitos autorais (Royalty-Free) para isenção total de ECAD.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-3">
+                <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] p-6 space-y-4 shadow-[0_4px_20px_rgba(9,30,38,0.04)]">
+                  <div className="flex items-start gap-3 border-b border-[#EFEAE2] pb-3.5">
+                    <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                      <Upload className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                        Nuvem R2 + Cache Offline 32 GB
+                      </span>
+                      <h3 className="text-base font-extrabold text-[#091E26]">
+                        Subir Arquivo MP3 para as 19 TVs
+                      </h3>
+                      <p className="text-xs text-[#5B6673] mt-0.5">
+                        Prefira faixas instrumentais Royalty-Free para isenção total de cobrança do ECAD.
+                      </p>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <Label className="text-xs font-semibold">Título da Faixa</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Título da Faixa</Label>
                       <Input
                         value={trackTitle}
                         onChange={(e) => setTrackTitle(e.target.value)}
                         placeholder="Ex: Bossa Nova Recepção Suave"
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-semibold">Artista / Estilo</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Artista / Estilo</Label>
                       <Input
                         value={trackArtist}
                         onChange={(e) => setTrackArtist(e.target.value)}
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                   </div>
 
                   <div>
-                    <Label className="text-xs font-semibold">Arquivo de Áudio (.mp3, .ogg, .wav até 18 MB)</Label>
+                    <Label className="text-xs font-bold text-[#091E26]">Arquivo de Áudio (.mp3, .ogg, .wav até 18 MB)</Label>
                     <input
                       ref={fileInputRef}
                       type="file"
                       accept=".mp3,.ogg,.wav,.m4a,audio/*"
                       onChange={handleFilePick}
-                      className="mt-1 block w-full text-xs text-muted-foreground file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-[#0F3D4C] file:text-white file:font-semibold"
+                      className="mt-1 block w-full text-xs text-[#5B6673] file:mr-3 file:py-2 file:px-3.5 file:rounded-xl file:border-0 file:bg-[#0F3D4C] file:text-white file:font-bold"
                     />
                   </div>
 
                   <Button
                     disabled={uploadingTrack}
                     onClick={handleUploadTrack}
-                    className="w-full bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold rounded-xl"
+                    className="w-full bg-[#0F3D4C] hover:bg-[#091E26] text-white font-extrabold rounded-xl"
                   >
                     <Plus className="w-4 h-4 mr-1.5" />
                     {uploadingTrack ? "Enviando áudio..." : "Adicionar à Playlist das 19 TVs"}
                   </Button>
-                </CardContent>
-              </Card>
-            </div>
+                </div>
+              </div>
 
-            {/* Lista da Playlist Atual */}
-            <Card className="rounded-2xl">
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base font-bold">Faixas Cadastradas na Playlist Ambiente</CardTitle>
-              </CardHeader>
-              <CardContent className="divide-y divide-border">
-                {playlist.map((track) => (
-                  <div key={track.id} className="py-3 flex flex-wrap items-center justify-between gap-3">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <p className="font-bold text-sm">{track.title}</p>
-                        <Badge variant="outline" className="text-[10px]">
-                          {track.audioUrl ? "MP3 Cache Offline" : "Instrumental Nativo"}
-                        </Badge>
-                        {track.active === false && (
-                          <Badge variant="secondary" className="text-[10px]">Pausada</Badge>
-                        )}
-                      </div>
-                      <p className="text-xs text-muted-foreground">{track.artist}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {track.audioUrl && (
-                        <audio controls src={track.audioUrl} className="h-8 w-44" preload="none" />
-                      )}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleToggleTrack(track.id, track.active === false)}
-                        className="h-8 text-xs rounded-lg"
-                      >
-                        {track.active === false ? "Ativar" : "Desativar"}
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        onClick={() => handleDeleteTrack(track.id)}
-                        className="h-8 text-xs text-destructive"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </CardContent>
-            </Card>
-          </TabsContent>
-
-          {/* ── ABA 3: IPTV CORPORATIVO (CLARO TV+ / ZAPPING) & WI-FI POR FLAT ── */}
-          <TabsContent value="iptv" className="space-y-6">
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-              <Card className="rounded-2xl">
-                <CardHeader>
-                  <CardTitle className="text-lg font-bold flex items-center gap-2">
-                    <Radio className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
-                    <span>Operadora de Canais Fechados via Internet (IPTV B2B)</span>
-                  </CardTitle>
-                  <CardDescription>
-                    Escolha qual aplicativo corporativo de TV por assinatura aparece em destaque como "TV Ao Vivo" na tela inicial das 19 unidades.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  {IPTV_PRESETS.map((preset) => {
-                    const isSelected = settings.iptvProvider?.packageName === preset.packageName;
-                    return (
-                      <div
-                        key={preset.id}
-                        className={`rounded-xl border p-4 flex items-center justify-between gap-3 ${
-                          isSelected ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.05]" : "border-border"
-                        }`}
-                      >
-                        <div>
-                          <p className="font-bold text-sm flex items-center gap-2">
-                            <span>{preset.name}</span>
-                            {isSelected && <CheckCircle2 className="w-4 h-4 text-emerald-600" />}
-                          </p>
-                          <p className="text-xs text-muted-foreground">{preset.subtitle}</p>
-                          <p className="text-[11px] font-mono text-muted-foreground mt-0.5">{preset.packageName}</p>
+              <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] p-6 shadow-[0_4px_20px_rgba(9,30,38,0.04)]">
+                <h3 className="text-base font-extrabold text-[#091E26] pb-3 border-b border-[#EFEAE2]">
+                  Faixas Cadastradas na Playlist Ambiente
+                </h3>
+                <div className="divide-y divide-[#EFEAE2]">
+                  {playlist.map((track) => (
+                    <div key={track.id} className="py-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <p className="font-extrabold text-sm text-[#091E26]">{track.title}</p>
+                          <span className="px-2 py-0.5 rounded-full bg-[#FAF7F2] border border-[#E7E0D5] text-[10px] font-bold text-[#0F3D4C]">
+                            {track.audioUrl ? "MP3 Cache Offline" : "Instrumental Nativo"}
+                          </span>
+                          {track.active === false && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                              Pausada
+                            </span>
+                          )}
                         </div>
+                        <p className="text-xs text-[#5B6673]">{track.artist}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {track.audioUrl && (
+                          <audio controls src={track.audioUrl} className="h-8 w-44" preload="none" />
+                        )}
                         <Button
                           size="sm"
-                          onClick={() =>
-                            saveSettingsMutation.mutate({
-                              iptvProvider: { ...preset, enabled: true }
-                            })
-                          }
-                          className="bg-[#0F3D4C] hover:bg-[#091E26] text-white rounded-xl"
+                          variant="outline"
+                          onClick={() => handleToggleTrack(track.id, track.active === false)}
+                          className="h-8 text-xs rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                         >
-                          {isSelected ? "Selecionado" : "Usar Este App"}
+                          {track.active === false ? "Ativar" : "Desativar"}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => handleDeleteTrack(track.id)}
+                          className="h-8 text-xs text-red-600"
+                        >
+                          <Trash2 className="w-4 h-4" />
                         </Button>
                       </div>
-                    );
-                  })}
-                </CardContent>
-              </Card>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </TabsContent>
 
-              <Card className="rounded-2xl">
-                <CardHeader>
-                  <CardTitle className="text-lg font-bold flex items-center gap-2">
-                    <Wifi className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
-                    <span>Rede Wi-Fi & Senha por Flat (QR Code da TV)</span>
-                  </CardTitle>
-                  <CardDescription>
-                    Personalize o nome da rede (SSID) e a senha de cada flat para gerar o QR Code automático na TV.
-                  </CardDescription>
-                </CardHeader>
-                <CardContent className="space-y-4">
+            {/* ── ABA 3: IPTV CORPORATIVO & WI-FI POR FLAT ───────────────────── */}
+            <TabsContent value="iptv" className="space-y-6">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] p-6 space-y-4 shadow-[0_4px_20px_rgba(9,30,38,0.04)]">
+                  <div className="flex items-start gap-3 border-b border-[#EFEAE2] pb-3.5">
+                    <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                      <Radio className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                        Canais Fechados Sem Cabo
+                      </span>
+                      <h3 className="text-base font-extrabold text-[#091E26]">
+                        Operadora de TV Corporativa (IPTV B2B)
+                      </h3>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    {IPTV_PRESETS.map((preset) => {
+                      const isSelected = settings.iptvProvider?.packageName === preset.packageName;
+                      return (
+                        <div
+                          key={preset.id}
+                          className={`rounded-2xl border-[1.5px] p-4 flex items-center justify-between gap-3 ${
+                            isSelected
+                              ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.04]"
+                              : "border-[#E7E0D5] bg-[#FAF7F2]"
+                          }`}
+                        >
+                          <div>
+                            <p className="font-extrabold text-sm text-[#091E26] flex items-center gap-2">
+                              <span>{preset.name}</span>
+                              {isSelected && <CheckCircle2 className="w-4 h-4 text-emerald-700" />}
+                            </p>
+                            <p className="text-xs text-[#5B6673]">{preset.subtitle}</p>
+                            <p className="text-[11px] font-mono text-[#5B6673] mt-0.5">{preset.packageName}</p>
+                          </div>
+                          <Button
+                            size="sm"
+                            onClick={() =>
+                              saveSettingsMutation.mutate({
+                                iptvProvider: { ...preset, enabled: true }
+                              })
+                            }
+                            className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold rounded-xl"
+                          >
+                            {isSelected ? "Selecionado" : "Usar Este App"}
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="rounded-[22px] bg-white dark:bg-card border border-[#E7E0D5] p-6 space-y-4 shadow-[0_4px_20px_rgba(9,30,38,0.04)]">
+                  <div className="flex items-start gap-3 border-b border-[#EFEAE2] pb-3.5">
+                    <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                      <Wifi className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                        QR Code Automático na TV
+                      </span>
+                      <h3 className="text-base font-extrabold text-[#091E26]">
+                        Rede Wi-Fi & Senha por Apartamento
+                      </h3>
+                    </div>
+                  </div>
+
                   <div>
-                    <Label className="text-xs font-semibold">Selecionar Apartamento</Label>
+                    <Label className="text-xs font-bold text-[#091E26]">Selecionar Apartamento</Label>
                     <select
                       value={wifiDraftFlat}
                       onChange={(e) => {
@@ -743,7 +806,7 @@ export default function TvAdminPage() {
                         setWifiDraftSsid(fObj?.wifi?.ssid || "");
                         setWifiDraftPass(fObj?.wifi?.password || "");
                       }}
-                      className="mt-1 w-full h-10 rounded-xl border border-border bg-background px-3 text-sm font-semibold"
+                      className="mt-1 w-full h-10 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2] px-3 text-sm font-bold text-[#091E26]"
                     >
                       {flats.map((f) => (
                         <option key={f.flatNumber} value={f.flatNumber}>
@@ -755,36 +818,36 @@ export default function TvAdminPage() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <Label className="text-xs font-semibold">Nome do Wi-Fi (SSID)</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Nome do Wi-Fi (SSID)</Label>
                       <Input
                         value={wifiDraftSsid}
                         onChange={(e) => setWifiDraftSsid(e.target.value)}
                         placeholder={`CorpFlats Flat ${wifiDraftFlat}`}
-                        className="mt-1 rounded-xl"
+                        className="mt-1 rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                     <div>
-                      <Label className="text-xs font-semibold">Senha do Wi-Fi</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Senha do Wi-Fi</Label>
                       <Input
                         value={wifiDraftPass}
                         onChange={(e) => setWifiDraftPass(e.target.value)}
                         placeholder="Senha da rede"
-                        className="mt-1 font-mono rounded-xl"
+                        className="mt-1 font-mono rounded-xl border-[#E7E0D5] bg-[#FAF7F2]"
                       />
                     </div>
                   </div>
 
                   <Button
                     onClick={handleSaveFlatWifi}
-                    className="w-full bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold rounded-xl"
+                    className="w-full bg-[#0F3D4C] hover:bg-[#091E26] text-white font-extrabold rounded-xl"
                   >
                     Salvar Wi-Fi do Flat {wifiDraftFlat}
                   </Button>
-                </CardContent>
-              </Card>
-            </div>
-          </TabsContent>
-        </Tabs>
+                </div>
+              </div>
+            </TabsContent>
+          </Tabs>
+        </div>
       </div>
     </Shell>
   );

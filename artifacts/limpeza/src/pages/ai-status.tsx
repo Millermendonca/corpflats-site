@@ -96,6 +96,7 @@ interface TelemetryBucket extends TokenUsageInfo {
   errors: number
   rateLimited429: number
   skippedByCooldown: number
+  estimatedCostUsd?: number
 }
 
 interface RuntimeCallLog {
@@ -111,6 +112,7 @@ interface RuntimeCallLog {
   skippedByCooldown?: boolean
   aborted?: boolean
   usage?: TokenUsageInfo | null
+  estimatedCostUsd?: number
 }
 
 interface AiStatusOverviewResponse {
@@ -163,6 +165,7 @@ interface AiStatusOverviewResponse {
   telemetrySummary?: {
     totals: TelemetryBucket
     totalsByModule: Record<string, TelemetryBucket>
+    totalsByModel?: Record<string, TelemetryBucket>
   }
 }
 
@@ -202,10 +205,11 @@ const MODULE_LABELS: Record<string, string> = {
   gemini_core: "Motor Principal Gemini",
   sofia_whatsapp: "Sofia WhatsApp",
   sofia_assist: "Sofia Assistente Chat",
+  sofia_paused_vehicle_capture: "Captura Veículo (Chat Pausado)",
   admin_copilot: "Copiloto Admin",
   b2b_vouchers: "Vouchers B2B (Zoho)",
   sentiment_ai: "Sentimento IA",
-  precheckin_ocr: "OCR & Biometria Pré-Check-in",
+  precheckin_ocr: "OCR Documental Pré-Check-in",
   maid_triage: "Triagem Camareiras",
   fiscal_nlu: "Conferência Fiscal NFS-e",
   reviews_highlights: "Destaques de Avaliações",
@@ -1241,7 +1245,7 @@ export default function AiStatusPage() {
             <CardContent className="space-y-4">
               {data.telemetrySummary && (
                 <div className="space-y-2.5">
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                  <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
                     <div className="p-2.5 rounded-xl border bg-muted/20">
                       <p className="text-[11px] text-muted-foreground">Chamadas Totais</p>
                       <p className="text-base font-bold font-mono mt-0.5">
@@ -1277,6 +1281,12 @@ export default function AiStatusPage() {
                         </span>
                       </p>
                     </div>
+                    <div className="p-2.5 rounded-xl border border-[#C5A059]/35 bg-[#C5A059]/10">
+                      <p className="text-[11px] text-muted-foreground">Custo Est. (USD)</p>
+                      <p className="text-base font-bold font-mono text-[#0F3D4C] dark:text-[#E5C98B] mt-0.5">
+                        US$ {(data.telemetrySummary.totals.estimatedCostUsd ?? 0).toFixed(4)}
+                      </p>
+                    </div>
                     <div className="p-2.5 rounded-xl border bg-muted/20">
                       <p className="text-[11px] text-muted-foreground">429 / Circuit Breaker</p>
                       <p className="text-base font-bold font-mono mt-0.5">
@@ -1288,8 +1298,28 @@ export default function AiStatusPage() {
                     </div>
                   </div>
 
+                  {data.telemetrySummary.totalsByModel && Object.keys(data.telemetrySummary.totalsByModel).length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-muted-foreground mr-1">Por modelo:</span>
+                      {Object.entries(data.telemetrySummary.totalsByModel)
+                        .sort(([, a], [, b]) => b.calls - a.calls)
+                        .map(([modelKey, bucket]) => (
+                          <span
+                            key={modelKey}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[#0F3D4C]/25 bg-[#0F3D4C]/5 dark:bg-[#0F3D4C]/25 text-[11px]"
+                          >
+                            <strong className="font-mono font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">{modelKey}</strong>
+                            <span className="font-mono text-muted-foreground">
+                              {bucket.calls}x • {bucket.totalTokens.toLocaleString("pt-BR")} tok • US$ {(bucket.estimatedCostUsd ?? 0).toFixed(4)}
+                            </span>
+                          </span>
+                        ))}
+                    </div>
+                  )}
+
                   {Object.keys(data.telemetrySummary.totalsByModule || {}).length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-semibold text-muted-foreground mr-1">Por módulo:</span>
                       {Object.entries(data.telemetrySummary.totalsByModule)
                         .sort(([, a], [, b]) => b.calls - a.calls)
                         .map(([modKey, bucket]) => (
@@ -1300,6 +1330,7 @@ export default function AiStatusPage() {
                             <strong className="font-semibold">{MODULE_LABELS[modKey] || modKey}</strong>
                             <span className="font-mono text-muted-foreground">
                               {bucket.calls}x • {bucket.totalTokens.toLocaleString("pt-BR")} tok
+                              {bucket.estimatedCostUsd ? ` • US$ ${bucket.estimatedCostUsd.toFixed(4)}` : ""}
                             </span>
                           </span>
                         ))}

@@ -19090,11 +19090,17 @@ async function callGeminiGenerateContent(apiKey, contents, telemetryModule = "ge
     thinkingLevel = null,
     signal = null,
     timeoutMs = null,
-    maxOutputTokens = null
+    maxOutputTokens = null,
+    imageResolution = null,
+    documentResolution = null,
+    responseFormat = null
   } = options || {};
   const candidates = await getGeminiCandidateEndpoints(apiKey, role);
   const keyInfo = resolvePrimaryGeminiKeyInfo();
-  const input = convertLegacyContentsToInteractionsInput(contents);
+  const input = convertLegacyContentsToInteractionsInput(contents, {
+    imageResolution,
+    documentResolution
+  });
   const effectiveThinking = thinkingLevel ?? (role === "lite" ? "minimal" : "low");
   const defaultMaxOut = role === "lite" ? 2048 : 4096;
   const effectiveMaxOut = maxOutputTokens ?? defaultMaxOut;
@@ -19110,6 +19116,7 @@ async function callGeminiGenerateContent(apiKey, contents, telemetryModule = "ge
         apiKey,
         model,
         input,
+        responseFormat,
         store: false,
         thinkingLevel: effectiveThinking,
         maxOutputTokens: isGemini4 ? Math.max(effectiveMaxOut, 4096) : effectiveMaxOut,
@@ -19448,6 +19455,22 @@ export function compareBirthDates(docBirthDate, expectedBirthDate) {
 }
 
 async function evaluateGuestIdentityWithAI({ fullName, document, birthDate, selfieBase64, docPhotoBase64, selfieUrl, docPhotoUrl, signal = null, timeoutMs = 10000 }) {
+  const hasSelfieData = typeof selfieBase64 === "string" && /^data:image\/[a-zA-Z0-9+]+;base64,/.test(selfieBase64);
+  const hasDocData = typeof docPhotoBase64 === "string" && /^data:image\/[a-zA-Z0-9+]+;base64,/.test(docPhotoBase64);
+  // Campo de selfie aposentado no pré-check-in: nunca consome cota Gemini sem par real (selfie + documento)
+  if (!hasSelfieData || !hasDocData) {
+    return {
+      status: "heuristic_ok",
+      confidence: 92,
+      isMatch: true,
+      faceMatch: true,
+      dataMatch: true,
+      summary: "Validação documental realizada no pré-check-in (sem selfie biométrica exigida).",
+      notes: "",
+      checkedAt: new Date().toISOString()
+    };
+  }
+
   const apiKey = (process.env.NODE_ENV === "test" || process.env.PORT === "5055")
     ? null
     : (process.env.GEMINI_API_KEY || db.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY);
@@ -19468,7 +19491,7 @@ async function evaluateGuestIdentityWithAI({ fullName, document, birthDate, self
     const parts = [];
     parts.push({
       text: `Você é um perito de segurança e verificação de identidade em hospedagem da CorpFlats.
-Analise a selfie do hóspede (que está segurando o documento oficial) e/ou a foto do documento oficial anexadas.
+Analise a selfie do hóspede (que está segurando o documento oficial) e a foto do documento oficial anexadas.
 Dados fornecidos pelo hóspede:
 - Nome Completo informado: "${fullName || 'Não informado'}"
 - Documento/CPF informado: "${document || 'Não informado'}"
@@ -19509,7 +19532,10 @@ Tarefas:
     addImagePart(selfieBase64);
 
     const geminiResult = await callGeminiGenerateContent(apiKey, [{ parts }], "precheckin_ocr", {
-      role: "flash",
+      role: "lite",
+      thinkingLevel: "low",
+      maxOutputTokens: 512,
+      imageResolution: "medium",
       signal,
       timeoutMs
     });
@@ -19547,6 +19573,44 @@ Tarefas:
     checkedAt: new Date().toISOString()
   };
 }
+
+// Cache em memória (SHA-256) e JSON Schema para OCR de documentos do Pré-Check-in (evita reprocessar o mesmo arquivo)
+const _precheckinDocAiCache = new Map();
+const PRECHECKIN_DOC_CACHE_TTL_MS = 30 * 60 * 1000;
+const PRECHECKIN_DOC_CACHE_MAX = 150;
+
+const PRECHECKIN_DOC_INSPECTION_SCHEMA = {
+  type: "object",
+  properties: {
+    isOfficialDocument: { type: "boolean" },
+    detectedDocumentType: { type: "string" },
+    invalidDocumentReason: { type: "string" },
+    isLegible: { type: "boolean" },
+    legibilityReason: { type: "string" },
+    extractedName: { type: "string" },
+    nameMatches: { type: "boolean" },
+    extractedCpf: { type: "string" },
+    cpfMatches: { type: "boolean" },
+    extractedBirthDate: { type: "string" },
+    birthDateMatches: { type: "boolean" },
+    calculatedAge: { type: "integer" },
+    isMinor: { type: "boolean" },
+    extractedCity: { type: "string" },
+    extractedState: { type: "string" },
+    isCamposResident: { type: "boolean" },
+    summary: { type: "string" }
+  },
+  required: [
+    "isOfficialDocument",
+    "detectedDocumentType",
+    "isLegible",
+    "extractedName",
+    "nameMatches",
+    "extractedCpf",
+    "cpfMatches",
+    "summary"
+  ]
+};
 
 // ── Módulo AI: Inspeção Multimodal de Documentos Oficiais com Foto (Gemini Vision / PDF) ──
 export async function inspectDocumentWithAI({ 
@@ -20125,6 +20189,164 @@ export async function inspectDocumentWithAI({
     : (process.env.GEMINI_API_KEY || db.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY);
 
   if (apiKey) {
+    const docCacheKey = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify([
+          mimeType,
+          crypto.createHash("sha256").update(rawBase64).digest("hex"),
+          cleanProvidedName.toLowerCase(),
+          cleanReservationName.toLowerCase(),
+          cleanProvidedCpf,
+          cleanReservationCpf,
+          effectiveBirthDate,
+          effectiveCity.toLowerCase()
+        ])
+      )
+      .digest("hex");
+
+    const cachedDocEntry = _precheckinDocAiCache.get(docCacheKey);
+    if (cachedDocEntry && (Date.now() - cachedDocEntry.ts) < PRECHECKIN_DOC_CACHE_TTL_MS) {
+      return { ...cachedDocEntry.result, fromCache: true };
+    }
+
+    const evaluateParsedDocResult = (parsed) => {
+      const extBirth = parsed.extractedBirthDate || streamExtractedBirthDate || effectiveBirthDate;
+      const ageFromExt = calculateAge(extBirth);
+      const aiCalculatedAge = ageFromExt !== null ? ageFromExt : (typeof parsed.calculatedAge === "number" ? parsed.calculatedAge : initialCalculatedAge);
+      const aiIsMinor = ageFromExt !== null ? (ageFromExt < 18) : (typeof parsed.isMinor === "boolean" ? parsed.isMinor : initialIsMinor);
+      const aiIsCampos = Boolean(
+        parsed.isCamposResident ||
+        isCamposFromInput ||
+        isCamposDosGoytacazes(parsed.extractedCity, parsed.extractedAddress || "", parsed.extractedState || "")
+      );
+
+      const rawDetectedType = String(parsed.detectedDocumentType || parsed.documentType || detectedWrongDocType || "").trim();
+      const isDetectedVehicleDoc = Boolean(
+        detectedWrongDocType === "Documento de Veículo (CRLV)" ||
+        /\b(crlv|crv|ve[ií]culo|licenciamento|ipva|renavam|carro|autom[oó]vel)\b/i.test(rawDetectedType) ||
+        /\b(crlv|crv|documento de ve[ií]culo|licenciamento de ve[ií]culo)\b/i.test(String(parsed.invalidDocumentReason || parsed.summary || ""))
+      );
+
+      const isOfficial = detectedWrongDocReason
+        ? false
+        : (isDetectedVehicleDoc ? false : Boolean(parsed.isOfficialDocument !== false));
+
+      let invalidDocReason = "";
+      if (!isOfficial) {
+        if (isDetectedVehicleDoc) {
+          invalidDocReason = "Documento de veículo (CRLV) não é aceito. Por favor, insira um documento pessoal seu de identificação (RG, CNH ou Passaporte).";
+        } else if (detectedWrongDocReason) {
+          invalidDocReason = detectedWrongDocReason;
+        } else if (parsed.invalidDocumentReason && String(parsed.invalidDocumentReason).trim()) {
+          invalidDocReason = String(parsed.invalidDocumentReason).trim();
+        } else if (rawDetectedType && !/^(rg|cnh|cin|passaporte|ctps|dni|identidade|desconhecido)$/i.test(rawDetectedType)) {
+          invalidDocReason = `${rawDetectedType} não é aceito como documento de identificação. Por favor, insira um documento pessoal seu (RG, CNH ou Passaporte).`;
+        } else {
+          invalidDocReason = "O arquivo anexado não foi reconhecido como um documento pessoal de identificação (RG, CNH ou Passaporte). Por favor, insira um documento pessoal seu.";
+        }
+      }
+
+      const isLegible = Boolean(parsed.isLegible !== false);
+      const legReason = parsed.legibilityReason || (parsed.isLegible === false ? "Documento ilegível. Por favor, envie uma foto mais nítida ou o PDF original." : "");
+
+      const aiCpfDigits = String(parsed.extractedCpf || "").replace(/\D/g, "");
+      let validAiCpf = aiCpfDigits.length === 11 ? aiCpfDigits : "";
+      // Se o OCR por foto leu 1-2 dígitos com ruído gerando um CPF matematicamente inválido pelo Módulo 11 (ex: leu '8' em vez de '6' ou pegou RG), não reprova CPF válido do próprio titular cujo nome bate
+      if (
+        validAiCpf &&
+        !isValidBrazilianCpf(validAiCpf) &&
+        cleanProvidedCpf.length === 11 &&
+        isValidBrazilianCpf(cleanProvidedCpf) &&
+        parsed.extractedName &&
+        comparePersonNames(parsed.extractedName, cleanProvidedName || cleanReservationName, { cpfMatches: true })
+      ) {
+        let diffDigits = 0;
+        for (let di = 0; di < 11; di++) {
+          if (validAiCpf[di] !== cleanProvidedCpf[di]) diffDigits++;
+        }
+        if (diffDigits <= 2) {
+          validAiCpf = cleanProvidedCpf;
+        } else {
+          // Provavelmente número de RG de 11 dígitos colocado no campo CPF pela IA
+          validAiCpf = "";
+        }
+      }
+      const validStreamCpf = String(streamExtractedCpf || "").replace(/\D/g, "").length === 11
+        ? String(streamExtractedCpf || "").replace(/\D/g, "")
+        : "";
+      const resolvedExtCpf = (streamBelongsToDifferentPerson && validStreamCpf)
+        ? validStreamCpf
+        : (validAiCpf || validStreamCpf || (aiCpfDigits.length === 0 ? "" : (parsed.cpfMatches === false ? aiCpfDigits : cleanProvidedCpf)));
+      const resolvedExtName = (streamBelongsToDifferentPerson && streamExtractedName)
+        ? streamExtractedName
+        : (parsed.extractedName || streamExtractedName || (parsed.nameMatches === false ? "" : cleanProvidedName));
+
+      const verdict = buildIdentityVerdict({
+        isOfficialDoc: isOfficial,
+        isLegibleDoc: isLegible,
+        legibilityReasonStr: legReason,
+        invalidDocReasonStr: invalidDocReason,
+        extName: resolvedExtName,
+        extCpf: resolvedExtCpf,
+        extBirthDate: extBirth,
+        aiNameMatches: parsed.nameMatches,
+        aiCpfMatches: parsed.cpfMatches,
+        aiBirthDateMatches: parsed.birthDateMatches
+      });
+
+      const defaultSummary = !verdict.identityMatches && verdict.mismatchReasons.length > 0
+        ? verdict.mismatchReasons[0]
+        : (aiIsCampos
+          ? "Radar Operacional: Hóspede com documento ou endereço de Campos dos Goytacazes/RJ identificado."
+          : "Documento analisado com sucesso por Inteligência Artificial.");
+
+      return {
+        success: true,
+        isOfficialDocument: isOfficial,
+        documentType: isDetectedVehicleDoc ? "Documento de Veículo (CRLV)" : (rawDetectedType || undefined),
+        detectedDocumentType: isDetectedVehicleDoc ? "Documento de Veículo (CRLV)" : (rawDetectedType || undefined),
+        invalidDocumentReason: invalidDocReason || undefined,
+        isLegible,
+        legibilityReason: legReason,
+        extractedName: verdict.cleanExtName,
+        canonicalGuestName: verdict.canonicalGuestName,
+        nameAutoCorrected: verdict.nameAutoCorrected,
+        nameMatches: verdict.nameMatches,
+        providedNameMatches: verdict.providedNameMatches,
+        reservationName: cleanReservationName,
+        reservationNameMatches: verdict.reservationNameMatches,
+        extractedCpf: verdict.cleanExtCpf,
+        cpfMatches: verdict.cpfMatches,
+        reservationCpfMatches: verdict.reservationCpfMatches,
+        extractedBirthDate: verdict.cleanExtBirth,
+        birthDateMatches: verdict.birthDateMatches,
+        calculatedAge: aiCalculatedAge,
+        isMinor: aiIsMinor,
+        extractedCity: parsed.extractedCity || streamExtractedCity || (aiIsCampos ? "Campos dos Goytacazes" : effectiveCity),
+        extractedState: parsed.extractedState || (aiIsCampos ? "RJ" : effectiveState),
+        isCamposResident: aiIsCampos,
+        identityMatches: verdict.identityMatches,
+        mismatchReasons: verdict.mismatchReasons,
+        summary: !verdict.identityMatches && verdict.mismatchReasons.length > 0 ? verdict.mismatchReasons[0] : (parsed.summary || defaultSummary),
+        status: "ai_evaluated"
+      };
+    };
+
+    const parseJsonSafe = (aiRes) => {
+      if (!aiRes?.ok || !aiRes?.data) return null;
+      const rawText = aiRes.text || aiRes.data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      try {
+        return JSON.parse(rawText);
+      } catch {
+        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          try { return JSON.parse(jsonMatch[0]); } catch {}
+        }
+      }
+      return null;
+    };
+
     try {
       const prompt = `Você é um perito em verificação e autenticação de documentos pessoais oficiais de identificação (RG, CNH, CIN, Passaporte, CTPS, DNI, etc.) para o sistema da CorpFlats.
 Analise com rigor o documento fornecido (${mimeType}) e compare com os dados informados pelo hóspede e pela reserva:
@@ -20137,42 +20359,14 @@ Analise com rigor o documento fornecido (${mimeType}) e compare com os dados inf
 - Origem / Procedência informada: "${effectiveOrigin || 'Não informada'}"
 
 Diretrizes Estritas de Análise:
-1. 'isOfficialDocument', 'detectedDocumentType' e 'invalidDocumentReason': Confirme se o arquivo é de fato um documento PESSOAL oficial de identificação com foto (RG, CNH, CIN, Passaporte, Carteira de Trabalho física ou digital, Carteira de Ordem OAB/CRM/etc, DNI).
-   - ATENÇÃO CRÍTICA: Documento de veículo (CRLV / CRV / Certificado de Registro e Licenciamento de Veículo com placa, chassi ou Renavam) NÃO é documento de identificação pessoal, mesmo que contenha o nome e o CPF do proprietário!
-   - Caso o arquivo seja um documento errado — como Documento de Veículo (CRLV), Comprovante de Pagamento/PIX, Comprovante de Residência (conta de luz/água/internet), Cartão de Embarque/Passagem, Selfie sem documento ou foto aleatória — defina OBRIGATORIAMENTE 'isOfficialDocument': false, informe em 'detectedDocumentType' qual foi o documento detectado (ex: "Documento de Veículo (CRLV)", "Comprovante de Pagamento", "Comprovante de Residência", "Selfie / Foto Pessoal") e escreva em 'invalidDocumentReason' uma mensagem direta e clara dizendo qual documento errado foi anexado e pedindo um documento pessoal seu (ex: "Documento de veículo (CRLV) não é aceito. Por favor, insira um documento pessoal seu de identificação (RG, CNH ou Passaporte).").
-2. 'isLegible': Verifique se as informações textuais do documento estão legíveis. Se a imagem estiver extremamente embaçada, escura, com reflexo que impeça a leitura do nome/CPF, ou cortada faltando os dados principais, defina 'isLegible': false e explique em 'legibilityReason' de maneira clara, educada e amigável em português (ex: "A foto do documento está muito escura ou embaçada, impossibilitando a leitura do nome e CPF. Por favor, anexe uma foto mais nítida e bem iluminada ou o PDF original.").
-3. 'extractedName': Extraia EXATAMENTE o nome completo que consta impresso no documento anexado. NUNCA copie o nome informado se o documento mostrar o nome de outra pessoa.
-4. 'nameMatches': Compare o nome extraído do documento com o nome informado e com o nome da reserva. Seja tolerante a acentos, nomes do meio abreviados/omitidos (ex: "Miller Pessanha" vs "Miller Mendonça Pessanha" = true), apenas sobrenome na reserva, ordem invertida, sufixos como Jr/Filho/Neto/Dr, mudança de sobrenome de casada/solteira quando prenome e CPF/nascimento batem, homóglifos de digitação/OCR como "I" maiúsculo vs "l" minúsculo (ex: "Iago" vs "lago" = true), variações ortográficas (ex: Elisangela/Elizangela) e 1 letra de diferença quando os sobrenomes/CPF conferem. Caso o nome da reserva contenha duas pessoas separadas por "/", "&", "+" ou "e" (ex: "Elisangela/Rosana" — solicitante/hóspede ou dupla), retorne true se o documento corresponder a qualquer uma delas! Porém, se o documento pertencer a outra pessoa diferente, retorne false!
-5. 'extractedCpf': Extraia o número de CPF que consta impresso no documento (apenas os 11 dígitos, ou "" se o documento — como Passaporte ou frente de RG antigo — não exibir número de CPF). NUNCA coloque o número do RG no campo 'extractedCpf'.
-6. 'cpfMatches': Se houver CPF impresso no documento, compare os dígitos com o CPF informado (true se coincidirem, false se pertencer a outro CPF). Se o documento não exibir CPF (ex: Passaporte ou frente de RG sem CPF), retorne true.
-7. 'extractedBirthDate': Extraia a data de nascimento que consta no documento no formato DD/MM/AAAA ou AAAA-MM-DD.
-8. 'birthDateMatches': Compare a data de nascimento do documento com a data informada (true se coincidir ou se não houver divergência).
-9. 'calculatedAge': Calcule a idade aproximada da pessoa com base na data de nascimento e a data atual (ano de referência 2026).
-10. 'isMinor': Se calculatedAge for menor que 18 anos, marque true; caso contrário false.
-11. 'extractedCity' e 'extractedState': Identifique o local de nascimento (naturalidade), cidade do órgão emissor ou endereço impresso no documento.
-12. 'isCamposResident': Se a cidade identificada for "Campos dos Goytacazes", "Campos", "Campos dos Goitacazes", município de Campos dos Goytacazes/RJ ou se a cidade informada for Campos dos Goytacazes, defina true; caso contrário false. ATENÇÃO: NUNCA considere residente de Campos apenas porque o sobrenome da pessoa contém "Campos".
-13. 'summary': Frase síntese do resultado da análise pericial, apontando claramente se a identidade confere, se foi anexado um documento inválido (ex: CRLV de veículo) ou se há divergência de nome/CPF.
-
-Responda ESTRITAMENTE em formato JSON puro (sem markdown, sem blocos de código com crases):
-{
-  "isOfficialDocument": true,
-  "detectedDocumentType": "CNH",
-  "invalidDocumentReason": "",
-  "isLegible": true,
-  "legibilityReason": "",
-  "extractedName": "",
-  "nameMatches": true,
-  "extractedCpf": "",
-  "cpfMatches": true,
-  "extractedBirthDate": "",
-  "birthDateMatches": true,
-  "calculatedAge": 28,
-  "isMinor": false,
-  "extractedCity": "",
-  "extractedState": "",
-  "isCamposResident": false,
-  "summary": "Documento oficial legível e dados compatíveis."
-}`;
+1. 'isOfficialDocument', 'detectedDocumentType' e 'invalidDocumentReason': Confirme se o arquivo é documento PESSOAL oficial com foto (RG, CNH, CIN, Passaporte, CTPS, OAB/CRM, DNI). Documento de veículo (CRLV/CRV com placa/chassi/Renavam), comprovante PIX/residência, passagem ou selfie sem documento NÃO são aceitos -> isOfficialDocument=false, preencha detectedDocumentType e invalidDocumentReason pedindo RG, CNH ou Passaporte.
+2. 'isLegible': false se embaçada, escura, cortada ou com reflexo impedindo leitura de nome/CPF (explique educadamente em legibilityReason).
+3. 'extractedName': Extraia EXATAMENTE o nome completo impresso no documento (nunca copie o informado se for outra pessoa).
+4. 'nameMatches': Compare extractedName com o nome informado e da reserva, tolerando acentos, nomes do meio abreviados/omitidos, ordem invertida, Jr/Filho/Dr, mudança de sobrenome de casada/solteira (se prenome + CPF/nascimento batem), homóglifo I/l (Iago/lago), ortografia (Elisangela/Elizangela), 1 letra de typo quando sobrenomes/CPF batem, ou nomes compostos com "/", "&", "+" ou "e". Se for outra pessoa, false.
+5. 'extractedCpf': Apenas os 11 dígitos impressos do CPF ("" se ausente; NUNCA coloque número de RG). 'cpfMatches': true se coincidir ou se documento não exibir CPF.
+6. 'extractedBirthDate' (DD/MM/AAAA ou AAAA-MM-DD), 'birthDateMatches', 'calculatedAge' (ref 2026), 'isMinor' (<18).
+7. 'extractedCity', 'extractedState', 'isCamposResident' (true somente para município Campos dos Goytacazes/RJ, nunca por sobrenome "Campos").
+8. 'summary': Síntese clara em 1 frase. Responda ESTRITAMENTE em JSON válido.`;
 
       const parts = [
         { text: prompt },
@@ -20184,133 +20378,59 @@ Responda ESTRITAMENTE em formato JSON puro (sem markdown, sem blocos de código 
         }
       ];
 
-      const aiRes = await callGeminiGenerateContent(apiKey, [{ parts }], "precheckin_ocr", { role: "flash", signal, timeoutMs });
-      if (aiRes.ok && aiRes.data) {
-        const rawText = aiRes.data.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]);
-          const extBirth = parsed.extractedBirthDate || streamExtractedBirthDate || effectiveBirthDate;
-          const ageFromExt = calculateAge(extBirth);
-          const aiCalculatedAge = ageFromExt !== null ? ageFromExt : (typeof parsed.calculatedAge === "number" ? parsed.calculatedAge : initialCalculatedAge);
-          const aiIsMinor = ageFromExt !== null ? (ageFromExt < 18) : (typeof parsed.isMinor === "boolean" ? parsed.isMinor : initialIsMinor);
-          const aiIsCampos = Boolean(
-            parsed.isCamposResident ||
-            isCamposFromInput ||
-            isCamposDosGoytacazes(parsed.extractedCity, parsed.extractedAddress || "", parsed.extractedState || "")
-          );
+      const docResponseFormat = {
+        type: "text",
+        mime_type: "application/json",
+        schema: PRECHECKIN_DOC_INSPECTION_SCHEMA
+      };
 
-          const rawDetectedType = String(parsed.detectedDocumentType || parsed.documentType || detectedWrongDocType || "").trim();
-          const isDetectedVehicleDoc = Boolean(
-            detectedWrongDocType === "Documento de Veículo (CRLV)" ||
-            /\b(crlv|crv|ve[ií]culo|licenciamento|ipva|renavam|carro|autom[oó]vel)\b/i.test(rawDetectedType) ||
-            /\b(crlv|crv|documento de ve[ií]culo|licenciamento de ve[ií]culo)\b/i.test(String(parsed.invalidDocumentReason || parsed.summary || ""))
-          );
+      // Estágio 1 (Econômico): Gemini 3.5 Flash-Lite + media_resolution medium/low (560 tok/img vs 1120)
+      const liteRes = await callGeminiGenerateContent(apiKey, [{ parts }], "precheckin_ocr", {
+        role: "lite",
+        thinkingLevel: "low",
+        maxOutputTokens: 768,
+        imageResolution: "medium",
+        documentResolution: "low",
+        responseFormat: docResponseFormat,
+        signal,
+        timeoutMs
+      });
 
-          const isOfficial = detectedWrongDocReason
-            ? false
-            : (isDetectedVehicleDoc ? false : Boolean(parsed.isOfficialDocument !== false));
+      const liteParsed = parseJsonSafe(liteRes);
+      let finalEval = liteParsed ? evaluateParsedDocResult(liteParsed) : null;
 
-          let invalidDocReason = "";
-          if (!isOfficial) {
-            if (isDetectedVehicleDoc) {
-              invalidDocReason = "Documento de veículo (CRLV) não é aceito. Por favor, insira um documento pessoal seu de identificação (RG, CNH ou Passaporte).";
-            } else if (detectedWrongDocReason) {
-              invalidDocReason = detectedWrongDocReason;
-            } else if (parsed.invalidDocumentReason && String(parsed.invalidDocumentReason).trim()) {
-              invalidDocReason = String(parsed.invalidDocumentReason).trim();
-            } else if (rawDetectedType && !/^(rg|cnh|cin|passaporte|ctps|dni|identidade|desconhecido)$/i.test(rawDetectedType)) {
-              invalidDocReason = `${rawDetectedType} não é aceito como documento de identificação. Por favor, insira um documento pessoal seu (RG, CNH ou Passaporte).`;
-            } else {
-              invalidDocReason = "O arquivo anexado não foi reconhecido como um documento pessoal de identificação (RG, CNH ou Passaporte). Por favor, insira um documento pessoal seu.";
-            }
-          }
+      // Estágio 2 (Segunda opinião de alta precisão): escala para 3.8-flash + high SOMENTE se houve falha, ilegibilidade ou divergência
+      const needsHighPrecisionEscalation =
+        !finalEval ||
+        !finalEval.isLegible ||
+        !finalEval.identityMatches ||
+        (!finalEval.isOfficialDocument && !detectedWrongDocReason) ||
+        !finalEval.extractedName;
 
-          const isLegible = Boolean(parsed.isLegible !== false);
-          const legReason = parsed.legibilityReason || (parsed.isLegible === false ? "Documento ilegível. Por favor, envie uma foto mais nítida ou o PDF original." : "");
-
-          const aiCpfDigits = String(parsed.extractedCpf || "").replace(/\D/g, "");
-          let validAiCpf = aiCpfDigits.length === 11 ? aiCpfDigits : "";
-          // Se o OCR por foto leu 1-2 dígitos com ruído gerando um CPF matematicamente inválido pelo Módulo 11 (ex: leu '8' em vez de '6' ou pegou RG), não reprova CPF válido do próprio titular cujo nome bate
-          if (
-            validAiCpf &&
-            !isValidBrazilianCpf(validAiCpf) &&
-            cleanProvidedCpf.length === 11 &&
-            isValidBrazilianCpf(cleanProvidedCpf) &&
-            parsed.extractedName &&
-            comparePersonNames(parsed.extractedName, cleanProvidedName || cleanReservationName, { cpfMatches: true })
-          ) {
-            let diffDigits = 0;
-            for (let di = 0; di < 11; di++) {
-              if (validAiCpf[di] !== cleanProvidedCpf[di]) diffDigits++;
-            }
-            if (diffDigits <= 2) {
-              validAiCpf = cleanProvidedCpf;
-            } else {
-              // Provavelmente número de RG de 11 dígitos colocado no campo CPF pela IA
-              validAiCpf = "";
-            }
-          }
-          const validStreamCpf = String(streamExtractedCpf || "").replace(/\D/g, "").length === 11
-            ? String(streamExtractedCpf || "").replace(/\D/g, "")
-            : "";
-          const resolvedExtCpf = (streamBelongsToDifferentPerson && validStreamCpf)
-            ? validStreamCpf
-            : (validAiCpf || validStreamCpf || (aiCpfDigits.length === 0 ? "" : (parsed.cpfMatches === false ? aiCpfDigits : cleanProvidedCpf)));
-          const resolvedExtName = (streamBelongsToDifferentPerson && streamExtractedName)
-            ? streamExtractedName
-            : (parsed.extractedName || streamExtractedName || (parsed.nameMatches === false ? "" : cleanProvidedName));
-
-          const verdict = buildIdentityVerdict({
-            isOfficialDoc: isOfficial,
-            isLegibleDoc: isLegible,
-            legibilityReasonStr: legReason,
-            invalidDocReasonStr: invalidDocReason,
-            extName: resolvedExtName,
-            extCpf: resolvedExtCpf,
-            extBirthDate: extBirth,
-            aiNameMatches: parsed.nameMatches,
-            aiCpfMatches: parsed.cpfMatches,
-            aiBirthDateMatches: parsed.birthDateMatches
-          });
-
-          const defaultSummary = !verdict.identityMatches && verdict.mismatchReasons.length > 0
-            ? verdict.mismatchReasons[0]
-            : (aiIsCampos
-              ? "Radar Operacional: Hóspede com documento ou endereço de Campos dos Goytacazes/RJ identificado."
-              : "Documento analisado com sucesso por Inteligência Artificial.");
-
-          return {
-            success: true,
-            isOfficialDocument: isOfficial,
-            documentType: isDetectedVehicleDoc ? "Documento de Veículo (CRLV)" : (rawDetectedType || undefined),
-            detectedDocumentType: isDetectedVehicleDoc ? "Documento de Veículo (CRLV)" : (rawDetectedType || undefined),
-            invalidDocumentReason: invalidDocReason || undefined,
-            isLegible,
-            legibilityReason: legReason,
-            extractedName: verdict.cleanExtName,
-            canonicalGuestName: verdict.canonicalGuestName,
-            nameAutoCorrected: verdict.nameAutoCorrected,
-            nameMatches: verdict.nameMatches,
-            providedNameMatches: verdict.providedNameMatches,
-            reservationName: cleanReservationName,
-            reservationNameMatches: verdict.reservationNameMatches,
-            extractedCpf: verdict.cleanExtCpf,
-            cpfMatches: verdict.cpfMatches,
-            reservationCpfMatches: verdict.reservationCpfMatches,
-            extractedBirthDate: verdict.cleanExtBirth,
-            birthDateMatches: verdict.birthDateMatches,
-            calculatedAge: aiCalculatedAge,
-            isMinor: aiIsMinor,
-            extractedCity: parsed.extractedCity || streamExtractedCity || (aiIsCampos ? "Campos dos Goytacazes" : effectiveCity),
-            extractedState: parsed.extractedState || (aiIsCampos ? "RJ" : effectiveState),
-            isCamposResident: aiIsCampos,
-            identityMatches: verdict.identityMatches,
-            mismatchReasons: verdict.mismatchReasons,
-            summary: !verdict.identityMatches && verdict.mismatchReasons.length > 0 ? verdict.mismatchReasons[0] : (parsed.summary || defaultSummary),
-            status: "ai_evaluated"
-          };
+      if (needsHighPrecisionEscalation && !(signal?.aborted)) {
+        const flashRes = await callGeminiGenerateContent(apiKey, [{ parts }], "precheckin_ocr", {
+          role: "flash",
+          thinkingLevel: "low",
+          maxOutputTokens: 1024,
+          imageResolution: "high",
+          documentResolution: "medium",
+          responseFormat: docResponseFormat,
+          signal,
+          timeoutMs
+        });
+        const flashParsed = parseJsonSafe(flashRes);
+        if (flashParsed) {
+          finalEval = evaluateParsedDocResult(flashParsed);
         }
+      }
+
+      if (finalEval) {
+        if (_precheckinDocAiCache.size >= PRECHECKIN_DOC_CACHE_MAX) {
+          const oldestKey = _precheckinDocAiCache.keys().next().value;
+          if (oldestKey) _precheckinDocAiCache.delete(oldestKey);
+        }
+        _precheckinDocAiCache.set(docCacheKey, { ts: Date.now(), result: finalEval });
+        return finalEval;
       }
     } catch (err) {
       console.warn("[inspectDocumentWithAI] Erro ao consultar Gemini AI:", err.message);
@@ -75137,37 +75257,7 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     minorAuthDocBase64 ? uploadImageToStorage(minorAuthDocBase64, `minor_auth_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.minorAuthDocUrl || null)
   ]);
 
-  // Executa Validação com Inteligência Artificial (Biometria Facial / Selfie vs Documento) com AbortController real de 8s
-  let aiVerification = {
-    status: "heuristic_ok",
-    confidence: 90,
-    isMatch: true,
-    faceMatch: true,
-    dataMatch: true,
-    summary: "Validação estrutural realizada com sucesso. Documento e dados cadastrais em conformidade.",
-    checkedAt: new Date().toISOString()
-  };
-  const facialCtrl = new AbortController();
-  const facialTimer = setTimeout(() => facialCtrl.abort(new Error("Timeout AI facial")), 8000);
-  try {
-    aiVerification = await evaluateGuestIdentityWithAI({
-      fullName: validName,
-      document: document || guest.document,
-      birthDate: normalizedBirthDate || guest.birthDate,
-      selfieBase64,
-      docPhotoBase64,
-      selfieUrl,
-      docPhotoUrl,
-      signal: facialCtrl.signal,
-      timeoutMs: 8000
-    });
-  } catch (aiErr) {
-    console.warn("[POST /api/pms/pre-checkin] AI facial verification fallback:", aiErr.message);
-  } finally {
-    clearTimeout(facialTimer);
-  }
-
-  // Executa Inspeção Pericial de Documento Oficial com IA (se já inspecionado na tela, reaproveita resultado)
+  // Executa Inspeção Pericial de Documento Oficial com IA (se já inspecionado na tela, reaproveita resultado sem gastar nova chamada Gemini)
   let aiDocInspection = req.body.aiDocResult || null;
   const docToInspect = docPhotoBase64 || guest.docPhotoUrl;
   if (!aiDocInspection && docToInspect) {
@@ -75200,6 +75290,45 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       console.warn("[POST /api/pms/pre-checkin] Erro/timeout na inspeção IA de documento:", docAiErr.message);
     } finally {
       clearTimeout(docTimer);
+    }
+  }
+
+  // Selfie não é mais solicitada no pré-check-in: deriva aiVerification direto da inspeção documental (0 chamadas extras ao Gemini)
+  const hasNewSelfiePair =
+    typeof selfieBase64 === "string" &&
+    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(selfieBase64) &&
+    typeof docPhotoBase64 === "string" &&
+    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(docPhotoBase64);
+
+  let aiVerification = {
+    status: aiDocInspection?.status === "ai_evaluated" ? "ai_doc_reused" : "heuristic_ok",
+    confidence: aiDocInspection?.identityMatches === false ? 45 : 95,
+    isMatch: aiDocInspection ? aiDocInspection.identityMatches !== false : true,
+    faceMatch: true,
+    dataMatch: aiDocInspection ? (aiDocInspection.nameMatches !== false && aiDocInspection.cpfMatches !== false) : true,
+    summary: aiDocInspection?.summary || "Validação documental realizada com sucesso. Documento e dados cadastrais em conformidade.",
+    checkedAt: new Date().toISOString()
+  };
+
+  if (hasNewSelfiePair) {
+    const facialCtrl = new AbortController();
+    const facialTimer = setTimeout(() => facialCtrl.abort(new Error("Timeout AI facial")), 8000);
+    try {
+      aiVerification = await evaluateGuestIdentityWithAI({
+        fullName: validName,
+        document: document || guest.document,
+        birthDate: normalizedBirthDate || guest.birthDate,
+        selfieBase64,
+        docPhotoBase64,
+        selfieUrl,
+        docPhotoUrl,
+        signal: facialCtrl.signal,
+        timeoutMs: 8000
+      });
+    } catch (aiErr) {
+      console.warn("[POST /api/pms/pre-checkin] AI facial verification fallback:", aiErr.message);
+    } finally {
+      clearTimeout(facialTimer);
     }
   }
 
@@ -94811,7 +94940,16 @@ app.post("/api/ai/analyze-reviews", async (req, res) => {
         try {
           const sampleText = positiveReviews.slice(0, 10).map(r => `- "${r.comment.trim()}" (${r.author || "Hóspede"})`).join("\n");
           const prompt = `Você é um analista de hospitalidade do hotel CorpFlats. A seguir estão comentários REAIS de avaliações positivas de hóspedes:\n${sampleText}\n\nCom base ESTRITAMENTE nesses comentários reais, resuma de 1 a 4 principais pontos fortes ou elogios reais (máximo 12 palavras por item). NUNCA invente nada que não esteja citado nesses comentários.\nRetorne APENAS um JSON no formato: ["ponto 1", "ponto 2"]`;
-          const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "reviews_highlights", { role: "lite", thinkingLevel: "minimal", maxOutputTokens: 1024 });
+          const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "reviews_highlights", {
+            role: "lite",
+            thinkingLevel: "minimal",
+            maxOutputTokens: 384,
+            responseFormat: {
+              type: "text",
+              mime_type: "application/json",
+              schema: { type: "array", items: { type: "string" } }
+            }
+          });
           if (aiRes.ok) {
             const raw = aiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
             const jsonMatch = raw.match(/\[[\s\S]*\]/);
@@ -95010,7 +95148,29 @@ async function analyzeTextSentimentWithAI(text, context) {
   try {
     const prompt = `Você é um analista de experiência do cliente de um hotel boutique brasileiro chamado CorpFlats.\nAnalise o seguinte texto${ctx ? " (" + ctx + ")" : ""} e retorne um JSON estrito com os campos abaixo.\nTexto para análise: """${text}"""\n\nRetorne APENAS um JSON válido (sem markdown) no formato:\n{\n  "score": 82,\n  "tone": "positive",\n  "keywords": ["limpeza", "wi-fi", "ar condicionado"],\n  "positiveKeywords": ["impecável", "rápido", "confortável"],\n  "negativeKeywords": ["gotejando"],\n  "suggestions": ["Verificar ar condicionado do flat 304"],\n  "flatsMentioned": ["304"],\n  "summary": "Hóspede muito satisfeito, elogia limpeza e internet mas relata problema no AC"\n}\nOnde "score" é de 0 (péssimo) a 100 (excelente), "tone" é "positive", "neutral" ou "negative".`;
 
-    const geminiResult = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "sentiment_ai", { role: "lite", thinkingLevel: "minimal", maxOutputTokens: 1024 });
+    const geminiResult = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "sentiment_ai", {
+      role: "lite",
+      thinkingLevel: "minimal",
+      maxOutputTokens: 512,
+      responseFormat: {
+        type: "text",
+        mime_type: "application/json",
+        schema: {
+          type: "object",
+          properties: {
+            score: { type: "integer" },
+            tone: { type: "string" },
+            keywords: { type: "array", items: { type: "string" } },
+            positiveKeywords: { type: "array", items: { type: "string" } },
+            negativeKeywords: { type: "array", items: { type: "string" } },
+            suggestions: { type: "array", items: { type: "string" } },
+            flatsMentioned: { type: "array", items: { type: "string" } },
+            summary: { type: "string" }
+          },
+          required: ["score", "tone", "summary"]
+        }
+      }
+    });
 
     if (geminiResult.ok) {
       const data = geminiResult.data;
@@ -95575,7 +95735,7 @@ app.post("/api/ai/improvements-summary/refresh", async (req, res) => {
           `- [${it.category}] ${it.title} (Flats: ${it.flats.join(", ") || "Geral"} | ${it.mentionsCount}x | menor nota ${it.minScore}⭐): ${it.quotes.slice(0, 2).map(q => `"${q.comment}"`).join("; ")}`
         ).join("\n");
         const prompt = `Você é o consultor de gestão do hotel CorpFlats. Com base ESTRITAMENTE nos pontos de melhoria reais abaixo (extraídos das respostas de hóspedes que deram nota de 1 a 4), escreva um resumo executivo direto (em tópicos curtos, máximo 5 linhas no total) indicando o que deve ser melhorado com prioridade:\n${sample}\nNUNCA invente informações fora da lista.`;
-        const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "nps_improvements", { role: "lite", thinkingLevel: "minimal", maxOutputTokens: 1024 });
+        const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "nps_improvements", { role: "lite", thinkingLevel: "minimal", maxOutputTokens: 384 });
         if (aiRes.ok) {
           return aiRes.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
         }
@@ -96060,6 +96220,9 @@ Mantenha um tom profissional, ágil e focado na tomada de decisão gerencial.`;
         tools: adminTools,
         customPrompt: true,
         requesterRole: "admin",
+        role: "lite",
+        thinkingLevel: "low",
+        maxOutputTokensOverride: 1024,
         telemetryModule: "admin_copilot"
       });
     } catch (gErr) {
@@ -107986,7 +108149,16 @@ Regras:
 
   const startedAt = Date.now();
   try {
-    const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "shopping_list", { role: "lite", thinkingLevel: "minimal", maxOutputTokens: 256 });
+    const aiRes = await callGeminiGenerateContent(apiKey, [{ parts: [{ text: prompt }] }], "shopping_list", {
+      role: "lite",
+      thinkingLevel: "minimal",
+      maxOutputTokens: 160,
+      responseFormat: {
+        type: "text",
+        mime_type: "application/json",
+        schema: { type: "array", items: { type: "string" } }
+      }
+    });
     const latencyMs = aiRes.latencyMs ?? (Date.now() - startedAt);
     if (!aiRes.ok) {
       const classified = classifyGeminiHttpResult(aiRes.status || 500, aiRes.error || "");
@@ -108351,7 +108523,8 @@ app.get("/api/admin/ai-status", async (req, res) => {
   const recentRuntimeCalls = telemetry.recentCalls.slice(0, 30);
   const telemetrySummary = {
     totals: telemetry.totals,
-    totalsByModule: telemetry.totalsByModule
+    totalsByModule: telemetry.totalsByModule,
+    totalsByModel: telemetry.totalsByModel
   };
 
   if (!forceRefresh && _aiStatusOverviewCache.result && (now - _aiStatusOverviewCache.ts) < AI_STATUS_OVERVIEW_CACHE_MS) {
@@ -108405,16 +108578,16 @@ app.get("/api/admin/ai-status", async (req, res) => {
         protocolLabel: GEMINI_INTERACTIONS_PROTOCOL,
         apiKey: keyInfo.primaryKey,
         keySourceLabel: keyInfo.primarySourceLabel,
-        usedBy: ["Agente Sofia (WhatsApp)", "Copiloto IA Admin", "OCR Pré-Check-in", "Vouchers B2B Multimodal"]
+        usedBy: ["Sofia (Turnos Complexos/Mídia)", "OCR Pré-Check-in (Escalonamento)", "Vouchers B2B Escaneados"]
       }),
       buildStandbyProbe({
         id: "gemini_35_flash_lite",
-        label: "Gemini 3.5 Flash-Lite (Triagem & Tarefas Leves)",
+        label: "Gemini 3.5 Flash-Lite (Motor Econômico Padrão)",
         model: GEMINI_LITE_MODEL,
         protocolLabel: GEMINI_INTERACTIONS_PROTOCOL,
         apiKey: keyInfo.primaryKey,
         keySourceLabel: keyInfo.primarySourceLabel,
-        usedBy: ["Camareiras & Triagem", "Sentimento & Avaliações", "Lista de Compras", "Fiscal & Vouchers B2B Texto"]
+        usedBy: ["Sofia (Turnos Comuns)", "Copiloto Admin", "OCR 1º Estágio", "Vouchers B2B Texto", "Triagem/Sentimento/Compras/Fiscal"]
       }),
       buildStandbyProbe({
         id: "gemini_4_argon",
@@ -108590,19 +108763,19 @@ app.get("/api/admin/ai-status", async (req, res) => {
       protocolLabel: GEMINI_INTERACTIONS_PROTOCOL,
       apiKey: keyInfo.primaryKey,
       keySourceLabel: keyInfo.primarySourceLabel,
-      usedBy: ["Agente Sofia (WhatsApp)", "Copiloto IA Admin", "OCR Pré-Check-in", "Vouchers B2B Multimodal"],
+      usedBy: ["Sofia (Turnos Complexos/Mídia)", "OCR Pré-Check-in (Escalonamento)", "Vouchers B2B Escaneados"],
       thinkingLevel: "low",
       telemetryModule: "ai_status_probe",
       bypassCooldown: true
     }),
     probeInteractionsEngine({
       id: "gemini_35_flash_lite",
-      label: "Gemini 3.5 Flash-Lite (Triagem & Tarefas Leves)",
+      label: "Gemini 3.5 Flash-Lite (Motor Econômico Padrão)",
       model: GEMINI_LITE_MODEL,
       protocolLabel: GEMINI_INTERACTIONS_PROTOCOL,
       apiKey: keyInfo.primaryKey,
       keySourceLabel: keyInfo.primarySourceLabel,
-      usedBy: ["Camareiras & Triagem", "Sentimento & Avaliações", "Lista de Compras", "Fiscal & Vouchers B2B Texto"],
+      usedBy: ["Sofia (Turnos Comuns)", "Copiloto Admin", "OCR 1º Estágio", "Vouchers B2B Texto", "Triagem/Sentimento/Compras/Fiscal"],
       thinkingLevel: "minimal",
       telemetryModule: "ai_status_probe",
       bypassCooldown: true
@@ -108754,30 +108927,30 @@ app.get("/api/admin/ai-status", async (req, res) => {
       id: "admin_copilot",
       name: "Copiloto IA Admin",
       area: "Gestão & BI Interno",
-      engineId: sofiaEngineId,
-      configuredModel: sofiaConfiguredModel,
-      protocol: "Interactions API + querySystemData",
+      engineId: "gemini_35_flash_lite",
+      configuredModel: GEMINI_LITE_MODEL,
+      protocol: "Interactions API (Stateful) + querySystemData",
       keySourceLabel: keyInfo.primarySourceLabel || "Sem chave",
-      status: sofiaCanOperate ? (sofiaPrimaryProbe.ok ? "operational" : "degraded") : "fallback_active",
-      statusLabel: sofiaPrimaryProbe.ok
-        ? "IA Ativa"
-        : (flashProbe.ok || liteProbe.ok)
+      status: (liteProbe.ok || flashProbe.ok) ? "operational" : "fallback_active",
+      statusLabel: liteProbe.ok
+        ? "IA Ativa (Econômico)"
+        : flashProbe.ok
           ? "Ativa via fallback enxuto"
           : "Heurística local ativa",
       fallbackStrategy: "Motor local determinístico (generateAdminCopilotLocalResponse)",
-      liveSummary: "Consulta operacional em tempo real de flats, reservas, financeiro, limpeza e café",
-      latencyMs: sofiaPrimaryProbe.ok ? sofiaPrimaryProbe.latencyMs : (flashProbe.ok ? flashProbe.latencyMs : liteProbe.latencyMs),
-      lastError: sofiaCanOperate ? null : sofiaPrimaryProbe.diagnosis
+      liveSummary: "Consulta operacional em tempo real de flats, reservas, financeiro, limpeza e café via 3.5-flash-lite",
+      latencyMs: liteProbe.ok ? liteProbe.latencyMs : flashProbe.latencyMs,
+      lastError: (liteProbe.ok || flashProbe.ok) ? null : liteProbe.diagnosis
     },
     {
       id: "precheckin_ocr",
-      name: "OCR & Validação Biométrica",
+      name: "OCR Documental (Pré-Check-in)",
       area: "Pré-Check-in & Segurança",
-      engineId: "gemini_38_flash",
-      configuredModel: configuredFlashModel,
-      protocol: "Interactions API Multimodal (Visão + PDF)",
+      engineId: "gemini_35_flash_lite",
+      configuredModel: `${GEMINI_LITE_MODEL} → ${configuredFlashModel}`,
+      protocol: "2 Estágios (Lite medium → Flash high) + Cache SHA-256",
       keySourceLabel: keyInfo.primarySourceLabel || "Sem chave",
-      status: flashProbe.ok ? "operational" : "fallback_active",
+      status: (liteProbe.ok || flashProbe.ok) ? "operational" : "fallback_active",
       statusLabel: flashProbe.ok ? "Visão IA Ativa" : "Validação estrutural local",
       fallbackStrategy: "Validação estrutural de CPF/datas + aprovação manual na recepção",
       liveSummary: "Lê RG, CNH e Passaporte, compara selfie x documento e bloqueia CRLV/arquivos inválidos",

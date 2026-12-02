@@ -15,10 +15,58 @@ export const GEMINI_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleap
 export const GEMINI_API_REVISION = "2026-05-20";
 export const GEMINI_INTERACTIONS_PROTOCOL = "Interactions API (v1beta)";
 
+export const GEMINI_ULTRA_LITE_MODEL = "gemini-3.1-flash-lite";
 export const GEMINI_LITE_MODEL = "gemini-3.5-flash-lite";
 export const GEMINI_FLASH_MODEL = "gemini-3.8-flash";
 export const GEMINI_ARGON_MODEL = "gemini-4-argon";
 export const GEMINI_REASONING_MODEL = "gemini-3.8-flash";
+
+const VALID_MEDIA_RESOLUTIONS = new Set(["low", "medium", "high", "ultra_high"]);
+
+export function normalizeMediaResolution(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  return VALID_MEDIA_RESOLUTIONS.has(clean) ? clean : null;
+}
+
+/**
+ * Estima custo em USD de uma chamada Gemini (tabela oficial Standard Paid Tier).
+ * Nota: gemini-3.8-flash dobra de preço em 2027-01-01 ($0.75/$3.75 -> $1.50/$7.50).
+ */
+export function estimateGeminiCallCostUsd(model, usage) {
+  if (!usage || typeof usage !== "object") return 0;
+  const m = String(model || "").toLowerCase();
+  const isPost2026 = Date.now() >= Date.UTC(2027, 0, 1);
+
+  let rates;
+  if (m.includes("3.1-flash-lite")) {
+    rates = { input: 0.25, cachedInput: 0.025, output: 1.50 };
+  } else if (m.includes("flash-lite")) {
+    rates = { input: 0.30, cachedInput: 0.03, output: 2.50 };
+  } else if (m.includes("3.8-flash")) {
+    rates = isPost2026
+      ? { input: 1.50, cachedInput: 0.15, output: 7.50 }
+      : { input: 0.75, cachedInput: 0.075, output: 3.75 };
+  } else if (m.includes("3.6-flash")) {
+    rates = { input: 1.50, cachedInput: 0.15, output: 7.50 };
+  } else if (m.includes("gemini-4")) {
+    rates = { input: 2.00, cachedInput: 0.20, output: 12.00 };
+  } else {
+    rates = { input: 0.75, cachedInput: 0.075, output: 3.75 };
+  }
+
+  const inputTokens = Math.max(0, Number(usage.inputTokens) || 0);
+  const cachedTokens = Math.min(inputTokens, Math.max(0, Number(usage.cachedTokens) || 0));
+  const uncachedInput = Math.max(0, inputTokens - cachedTokens);
+  const outputTokens = Math.max(0, Number(usage.outputTokens) || 0);
+  const thoughtTokens = Math.max(0, Number(usage.thoughtTokens) || 0);
+
+  const usd =
+    (uncachedInput * rates.input +
+      cachedTokens * rates.cachedInput +
+      (outputTokens + thoughtTokens) * rates.output) /
+    1_000_000;
+  return Number(usd.toFixed(6));
+}
 
 export const GEMINI_LITE_FALLBACK_CHAIN = [
   "gemini-3.5-flash-lite",
@@ -99,7 +147,8 @@ function createEmptyModuleTotals() {
     cachedTokens: 0,
     outputTokens: 0,
     thoughtTokens: 0,
-    totalTokens: 0
+    totalTokens: 0,
+    estimatedCostUsd: 0
   };
 }
 
@@ -107,7 +156,8 @@ const _geminiTelemetry = {
   maxEntries: 40,
   recentCalls: [],
   totals: createEmptyModuleTotals(),
-  totalsByModule: {}
+  totalsByModule: {},
+  totalsByModel: {}
 };
 
 function accumulateTelemetryBucket(bucket, entry) {
@@ -122,6 +172,9 @@ function accumulateTelemetryBucket(bucket, entry) {
     bucket.outputTokens += Number(entry.usage.outputTokens) || 0;
     bucket.thoughtTokens += Number(entry.usage.thoughtTokens) || 0;
     bucket.totalTokens += Number(entry.usage.totalTokens) || 0;
+  }
+  if (Number.isFinite(Number(entry.estimatedCostUsd))) {
+    bucket.estimatedCostUsd = Number((bucket.estimatedCostUsd + Number(entry.estimatedCostUsd)).toFixed(6));
   }
 }
 
@@ -139,10 +192,22 @@ export function recordGeminiTelemetryCall({
   usage = null
 } = {}) {
   const modName = String(module || "gemini_untagged").trim() || "gemini_untagged";
+  const normalizedModel = String(model || "unknown").trim() || "unknown";
+  const normalizedUsage = usage && typeof usage === "object"
+    ? {
+        inputTokens: Number(usage.inputTokens) || 0,
+        cachedTokens: Number(usage.cachedTokens) || 0,
+        outputTokens: Number(usage.outputTokens) || 0,
+        thoughtTokens: Number(usage.thoughtTokens) || 0,
+        totalTokens: Number(usage.totalTokens) || 0
+      }
+    : null;
+  const estimatedCostUsd = normalizedUsage ? estimateGeminiCallCostUsd(normalizedModel, normalizedUsage) : 0;
+
   const normalizedEntry = {
     at: new Date().toISOString(),
     module: modName,
-    model: String(model || "unknown"),
+    model: normalizedModel,
     protocol: String(protocol || GEMINI_INTERACTIONS_PROTOCOL),
     ok: Boolean(ok),
     status: status ?? (ok ? 200 : null),
@@ -151,15 +216,8 @@ export function recordGeminiTelemetryCall({
     keySource: keySource || null,
     skippedByCooldown: Boolean(skippedByCooldown),
     aborted: Boolean(aborted),
-    usage: usage && typeof usage === "object"
-      ? {
-          inputTokens: Number(usage.inputTokens) || 0,
-          cachedTokens: Number(usage.cachedTokens) || 0,
-          outputTokens: Number(usage.outputTokens) || 0,
-          thoughtTokens: Number(usage.thoughtTokens) || 0,
-          totalTokens: Number(usage.totalTokens) || 0
-        }
-      : null
+    usage: normalizedUsage,
+    estimatedCostUsd
   };
 
   _geminiTelemetry.recentCalls.unshift(normalizedEntry);
@@ -173,6 +231,11 @@ export function recordGeminiTelemetryCall({
   }
   accumulateTelemetryBucket(_geminiTelemetry.totalsByModule[modName], normalizedEntry);
 
+  if (!_geminiTelemetry.totalsByModel[normalizedModel]) {
+    _geminiTelemetry.totalsByModel[normalizedModel] = createEmptyModuleTotals();
+  }
+  accumulateTelemetryBucket(_geminiTelemetry.totalsByModel[normalizedModel], normalizedEntry);
+
   return normalizedEntry;
 }
 
@@ -181,13 +244,18 @@ export function getGeminiTelemetrySnapshot() {
   for (const [k, v] of Object.entries(_geminiTelemetry.totalsByModule)) {
     byModuleCopy[k] = { ...v };
   }
+  const byModelCopy = {};
+  for (const [k, v] of Object.entries(_geminiTelemetry.totalsByModel)) {
+    byModelCopy[k] = { ...v };
+  }
   return {
     recentCalls: _geminiTelemetry.recentCalls.map(c => ({
       ...c,
       usage: c.usage ? { ...c.usage } : null
     })),
     totals: { ..._geminiTelemetry.totals },
-    totalsByModule: byModuleCopy
+    totalsByModule: byModuleCopy,
+    totalsByModel: byModelCopy
   };
 }
 
@@ -195,6 +263,7 @@ export function resetGeminiTelemetry() {
   _geminiTelemetry.recentCalls = [];
   _geminiTelemetry.totals = createEmptyModuleTotals();
   _geminiTelemetry.totalsByModule = {};
+  _geminiTelemetry.totalsByModel = {};
 }
 
 /**
@@ -314,10 +383,13 @@ export function extractFunctionCallsFromInteractionResponse(data) {
 }
 
 /**
- * Converte parts legados (`{ text }`, `{ inlineData }`, `{ inline_data }`) para Content[] da Interactions API.
+ * Converte parts legados (`{ text }`, `{ inlineData }`, `{ inline_data }`) para Content[] da Interactions API,
+ * preservando `resolution` ("low" | "medium" | "high" | "ultra_high") em imagens e PDFs.
  */
-export function convertLegacyPartsToInteractionContent(parts = []) {
+export function convertLegacyPartsToInteractionContent(parts = [], options = {}) {
   if (!Array.isArray(parts)) return [];
+  const defaultImgRes = normalizeMediaResolution(options?.imageResolution);
+  const defaultDocRes = normalizeMediaResolution(options?.documentResolution);
   const blocks = [];
 
   for (const part of parts) {
@@ -334,22 +406,34 @@ export function convertLegacyPartsToInteractionContent(parts = []) {
       const cleanData = String(inline.data).replace(/^data:[^;]+;base64,/, "").trim();
       if (!cleanData) continue;
 
+      const explicitRes = normalizeMediaResolution(part.resolution || inline.resolution);
+
       if (rawMime.startsWith("image/")) {
-        blocks.push({ type: "image", mime_type: rawMime, data: cleanData });
+        const res = explicitRes || defaultImgRes;
+        blocks.push({ type: "image", mime_type: rawMime, data: cleanData, ...(res ? { resolution: res } : {}) });
       } else if (rawMime === "application/pdf" || rawMime.startsWith("text/")) {
-        blocks.push({ type: "document", mime_type: rawMime, data: cleanData });
+        const res = explicitRes || defaultDocRes;
+        blocks.push({ type: "document", mime_type: rawMime, data: cleanData, ...(res ? { resolution: res } : {}) });
       } else if (rawMime.startsWith("audio/")) {
         blocks.push({ type: "audio", mime_type: rawMime, data: cleanData });
       } else if (rawMime.startsWith("video/")) {
         blocks.push({ type: "video", mime_type: rawMime, data: cleanData });
       } else {
-        blocks.push({ type: "image", mime_type: "image/jpeg", data: cleanData });
+        const res = explicitRes || defaultImgRes;
+        blocks.push({ type: "image", mime_type: "image/jpeg", data: cleanData, ...(res ? { resolution: res } : {}) });
       }
       continue;
     }
 
     // Já está no formato Interactions Content
     if (typeof part.type === "string") {
+      if ((part.type === "image" || part.type === "document") && !part.resolution) {
+        const fallbackRes = part.type === "image" ? defaultImgRes : defaultDocRes;
+        if (fallbackRes) {
+          blocks.push({ ...part, resolution: fallbackRes });
+          continue;
+        }
+      }
       blocks.push(part);
     }
   }
@@ -360,7 +444,7 @@ export function convertLegacyPartsToInteractionContent(parts = []) {
 /**
  * Converte o formato legado `contents` (`[{ role?, parts: [...] }]`) para `input` da Interactions API.
  */
-export function convertLegacyContentsToInteractionsInput(contents) {
+export function convertLegacyContentsToInteractionsInput(contents, options = {}) {
   if (typeof contents === "string") return contents;
   if (!Array.isArray(contents) || contents.length === 0) return "";
 
@@ -369,13 +453,13 @@ export function convertLegacyContentsToInteractionsInput(contents) {
     String(contents[0]?.role || "user").toLowerCase() !== "model";
 
   if (isSingleUserTurn) {
-    const blocks = convertLegacyPartsToInteractionContent(contents[0]?.parts || []);
+    const blocks = convertLegacyPartsToInteractionContent(contents[0]?.parts || [], options);
     return blocks.length > 0 ? blocks : [{ type: "text", text: "" }];
   }
 
   const steps = [];
   for (const turn of contents) {
-    const blocks = convertLegacyPartsToInteractionContent(turn?.parts || []);
+    const blocks = convertLegacyPartsToInteractionContent(turn?.parts || [], options);
     if (blocks.length === 0) continue;
     const role = String(turn?.role || "user").toLowerCase();
     steps.push({
@@ -490,8 +574,22 @@ export function buildInteractionsGenerationConfig(model, { thinkingLevel = "low"
   return Object.keys(cfg).length > 0 ? cfg : undefined;
 }
 
+function stripResolutionFromInput(inputVal) {
+  if (!Array.isArray(inputVal)) return inputVal;
+  return inputVal.map(item => {
+    if (!item || typeof item !== "object") return item;
+    const clone = { ...item };
+    if ("resolution" in clone) delete clone.resolution;
+    if (Array.isArray(clone.content)) {
+      clone.content = stripResolutionFromInput(clone.content);
+    }
+    return clone;
+  });
+}
+
 /**
  * Executa uma chamada nativa à Google Gemini Interactions API (POST /v1beta/interactions).
+ * Suporta continuação stateful (`previousInteractionId` + `store: true`) e `resolution` por mídia.
  */
 export async function createGeminiInteraction({
   apiKey,
@@ -503,6 +601,7 @@ export async function createGeminiInteraction({
   thinkingLevel = "low",
   maxOutputTokens = null,
   store = false,
+  previousInteractionId = null,
   timeoutMs = 25000,
   telemetryModule = null,
   keySourceLabel = null,
@@ -516,6 +615,7 @@ export async function createGeminiInteraction({
       ok: false,
       status: null,
       latencyMs: 0,
+      interactionId: null,
       data: null,
       rawText: "",
       text: "",
@@ -556,6 +656,7 @@ export async function createGeminiInteraction({
         status: cooldownStatus,
         skippedByCooldown: true,
         latencyMs: 0,
+        interactionId: null,
         data: null,
         rawText: "",
         text: "",
@@ -578,13 +679,18 @@ export async function createGeminiInteraction({
     maxOutputTokens
   });
 
-  const buildPayload = (includeThinking = true) => {
+  const cleanPrevId = String(previousInteractionId || "").trim();
+
+  const buildPayload = ({ includeThinking = true, includeResolution = true } = {}) => {
     const payload = {
       model,
-      store: Boolean(store),
-      input
+      store: Boolean(store || cleanPrevId),
+      input: includeResolution ? input : stripResolutionFromInput(input)
     };
-    if (systemInstruction && String(systemInstruction).trim()) {
+    if (cleanPrevId) {
+      payload.previous_interaction_id = cleanPrevId;
+    }
+    if (systemInstruction && String(systemInstruction).trim() && !cleanPrevId) {
       payload.system_instruction = String(systemInstruction);
     }
     if (normalizedTools.length > 0) {
@@ -616,21 +722,34 @@ export async function createGeminiInteraction({
     : timeoutSig;
 
   try {
+    let includeThinking = true;
+    let includeResolution = true;
     let resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
       method: "POST",
       headers,
-      body: JSON.stringify(buildPayload(true)),
+      body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
       signal: combinedSignal
     });
 
     let rawText = await resp.text();
 
-    // Retry automático sem thinking_level se o modelo específico rejeitar o campo com HTTP 400
+    // Retry automático sem thinking_level ou resolution se o modelo específico rejeitar o campo com HTTP 400
     if (resp.status === 400 && generationConfig?.thinking_level && /thinking/i.test(rawText)) {
+      includeThinking = false;
       resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
         method: "POST",
         headers,
-        body: JSON.stringify(buildPayload(false)),
+        body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
+        signal: combinedSignal
+      });
+      rawText = await resp.text();
+    }
+    if (resp.status === 400 && /resolution/i.test(rawText)) {
+      includeResolution = false;
+      resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
         signal: combinedSignal
       });
       rawText = await resp.text();
@@ -677,6 +796,7 @@ export async function createGeminiInteraction({
         ok: false,
         status: resp.status,
         latencyMs,
+        interactionId: parsed?.id ? String(parsed.id) : null,
         data: parsed,
         rawText,
         text: "",
@@ -712,6 +832,7 @@ export async function createGeminiInteraction({
       ok: true,
       status: resp.status,
       latencyMs,
+      interactionId: parsed?.id ? String(parsed.id) : null,
       data: parsed,
       rawText,
       text,
@@ -744,6 +865,7 @@ export async function createGeminiInteraction({
       status: null,
       aborted: isAborted,
       latencyMs,
+      interactionId: null,
       data: null,
       rawText: "",
       text: "",
