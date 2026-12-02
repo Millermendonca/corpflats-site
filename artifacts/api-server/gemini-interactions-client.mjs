@@ -681,10 +681,10 @@ export async function createGeminiInteraction({
 
   const cleanPrevId = String(previousInteractionId || "").trim();
 
-  const buildPayload = ({ includeThinking = true, includeResolution = true } = {}) => {
+  const buildPayload = ({ includeThinking = true, includeResolution = true, includeStore = true } = {}) => {
     const payload = {
       model,
-      store: Boolean(store || cleanPrevId),
+      store: includeStore ? Boolean(store || cleanPrevId) : false,
       input: includeResolution ? input : stripResolutionFromInput(input)
     };
     if (cleanPrevId) {
@@ -724,22 +724,23 @@ export async function createGeminiInteraction({
   try {
     let includeThinking = true;
     let includeResolution = true;
+    let includeStore = true;
     let resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
       method: "POST",
       headers,
-      body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
+      body: JSON.stringify(buildPayload({ includeThinking, includeResolution, includeStore })),
       signal: combinedSignal
     });
 
     let rawText = await resp.text();
 
-    // Retry automático sem thinking_level ou resolution se o modelo específico rejeitar o campo com HTTP 400
+    // Retry automático sem thinking_level, resolution ou store se o modelo/conta específico rejeitar o campo com HTTP 400
     if (resp.status === 400 && generationConfig?.thinking_level && /thinking/i.test(rawText)) {
       includeThinking = false;
       resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
         method: "POST",
         headers,
-        body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
+        body: JSON.stringify(buildPayload({ includeThinking, includeResolution, includeStore })),
         signal: combinedSignal
       });
       rawText = await resp.text();
@@ -749,7 +750,17 @@ export async function createGeminiInteraction({
       resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
         method: "POST",
         headers,
-        body: JSON.stringify(buildPayload({ includeThinking, includeResolution })),
+        body: JSON.stringify(buildPayload({ includeThinking, includeResolution, includeStore })),
+        signal: combinedSignal
+      });
+      rawText = await resp.text();
+    }
+    if (resp.status === 400 && store && !cleanPrevId && /store/i.test(rawText)) {
+      includeStore = false;
+      resp = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(buildPayload({ includeThinking, includeResolution, includeStore })),
         signal: combinedSignal
       });
       rawText = await resp.text();

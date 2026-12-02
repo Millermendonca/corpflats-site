@@ -10,17 +10,19 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { 
   Building2, Star, RotateCcw, Calendar, Users, User, Coffee, ShieldCheck, 
   Sparkles, CheckCircle2, ArrowRight, Clock, KeyRound, 
-  MessageCircle, FileText, Ban, AlertTriangle, ChevronRight,
+  MessageCircle, FileText, Ban, AlertTriangle, ChevronRight, ChevronDown,
   Wifi, HelpCircle, Check, Copy, Phone, UserCheck, ShieldAlert,
   MapPin, Navigation, ExternalLink, Car, ArrowLeft, Search,
   CreditCard, QrCode, RefreshCw, AlertCircle, DoorOpen, MoreVertical,
   Download, Printer, PenTool, Refrigerator, BedDouble, Bell, BellOff,
-  Gift
+  Gift, Receipt
 } from "lucide-react"
 import { format, parseISO, differenceInDays } from "date-fns"
 import { ptBR } from "date-fns/locale"
 import { AddToCalendar } from "@/components/add-to-calendar"
 import { CorpFlatsIcon, CorpFlatsWordmark, CorpFlatsSplashScreen } from "@/components/brand-logo"
+import { PortalHeroPicture } from "@/components/portal-hero-picture"
+import { CorpFlatsLocationExplorer, CorpFlatsWeatherWidget } from "@/components/corpflats-maps-suite"
 import { DirectBookingPerkCard } from "@/components/direct-booking-perk-card"
 import { FinancialDocumentsSection } from "@/components/financial-documents-section"
 import { generateLodgingJsonLd } from "@/lib/calendar-helper"
@@ -104,7 +106,7 @@ const HoldCountdownBadge = memo(function HoldCountdownBadge({
   }, [expiresAt, onExpire])
 
   return (
-    <Badge variant="outline" className="bg-white border-sky-300 font-mono font-bold text-sm px-2.5 py-1 text-sky-700 shrink-0">
+    <Badge variant="outline" className="bg-white border-[#C5A059] font-mono font-bold text-sm px-2.5 py-1 text-[#0F3D4C] shrink-0">
       ⏳ {timeStr}
     </Badge>
   )
@@ -487,6 +489,16 @@ export default function GuestPortal() {
   const [termsModalTab, setTermsModalTab] = useState<"rules" | "contract">("rules")
   const [claimingEarly, setClaimingEarly] = useState(false)
   const [reminderSaved, setReminderSaved] = useState(false)
+
+  // Pure UI accordion disclosure states (closed by default for compact mobile navigation)
+  const [openFinanceSection, setOpenFinanceSection] = useState(false)
+  const [openRulesSection, setOpenRulesSection] = useState(false)
+  const [openCancelSection, setOpenCancelSection] = useState(false)
+
+  const jumpToPortalSection = (sectionId: string) => {
+    if (typeof document === "undefined") return
+    document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth", block: "start" })
+  }
 
   // ── Governança Diária & Enxoval B2B + Não Perturbe Anserve States (M3) ───
   const [dndLoading, setDndLoading] = useState(false)
@@ -1764,13 +1776,14 @@ export default function GuestPortal() {
 
   if (error || !data) {
     return (
-      <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans pb-16">
-        {/* Header Clean */}
-        <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white pb-16">
+        {/* Header Clean CorpFlats */}
+        <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
             <div 
               onClick={() => setLocation("/reservar")}
               className="flex items-center gap-2.5 cursor-pointer hover:opacity-90 transition-opacity shrink-0"
+              translate="no"
             >
               <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
               <CorpFlatsWordmark className="text-base sm:text-lg text-[#0F3D4C]" />
@@ -1780,26 +1793,29 @@ export default function GuestPortal() {
               href="https://wa.me/5522997124021?text=Ol%C3%A1!%20Gostaria%20de%20ajuda%20para%20localizar%20minha%20reserva."
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50/90 hover:bg-emerald-100/90 text-emerald-800 text-xs font-bold transition-all shadow-2xs shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-all shadow-2xs shrink-0"
             >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <MessageCircle className="w-3.5 h-3.5 shrink-0" />
               <span>WhatsApp<span className="hidden sm:inline"> Administração</span></span>
             </a>
           </div>
         </nav>
 
         {/* Content */}
-        <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 max-w-lg mx-auto w-full">
-          <Card className="w-full bg-white border border-slate-200/90 rounded-3xl p-6 sm:p-8 shadow-xl space-y-6">
+        <div className="flex-1 flex flex-col items-center justify-center p-4 sm:p-6 max-w-md mx-auto w-full">
+          <Card className="w-full bg-white border border-[#E7E0D5] rounded-[26px] p-6 sm:p-8 shadow-xl shadow-[#091E26]/8 space-y-6">
             <div className="text-center space-y-2">
-              <div className="w-14 h-14 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200 flex items-center justify-center mx-auto shadow-2xs">
+              <div className="w-14 h-14 rounded-2xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center mx-auto shadow-md">
                 <KeyRound className="w-7 h-7" />
               </div>
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+              <span className="block text-[10px] font-bold uppercase tracking-[0.16em] text-[#8C6D32]">
+                Área do Hóspede • Edifício Soho
+              </span>
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight">
                 Consultar Minha Reserva
               </h1>
-              <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
-                Acesse as informações da sua hospedagem, Wi-Fi e Room Service com facilidade e rapidez.
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
+                Acesse chave de entrada, Wi-Fi, Café da Manhã, Frigobar e garagem com rapidez.
               </p>
             </div>
 
@@ -1824,7 +1840,7 @@ export default function GuestPortal() {
               className="space-y-4"
             >
               <div className="space-y-1.5 text-left">
-                <Label htmlFor="searchQuery" className="text-xs font-bold text-slate-700">
+                <Label htmlFor="searchQuery" className="text-xs font-bold text-[#091E26]">
                   Localizador da Reserva, CPF ou WhatsApp:
                 </Label>
                 <div className="relative">
@@ -1833,29 +1849,29 @@ export default function GuestPortal() {
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Ex: RES-211-0045, CPF ou 22997124021"
-                    className="pl-10 h-11 text-xs sm:text-sm rounded-xl border-slate-200 focus-visible:ring-sky-500"
+                    className="pl-10 h-12 text-xs sm:text-sm rounded-xl bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] font-bold focus-visible:ring-[#0F3D4C]"
                     autoFocus
                   />
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+                  <Search className="w-4 h-4 text-[#8C6D32] absolute left-3.5 top-4" />
                 </div>
               </div>
 
               <Button
                 type="submit"
                 disabled={!searchQuery.trim()}
-                className="w-full h-11 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md gap-2"
+                className="w-full h-12 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm rounded-xl shadow-md gap-2"
               >
-                <Search className="w-4 h-4" />
+                <Search className="w-4 h-4 text-[#E5C98B]" />
                 <span>Localizar Minha Reserva</span>
               </Button>
             </form>
 
-            <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+            <div className="pt-4 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
               <Button
                 type="button"
                 variant="ghost"
                 onClick={() => setLocation("/reservar")}
-                className="text-slate-500 hover:text-slate-800 text-xs font-semibold p-0 h-auto"
+                className="text-[#5B6673] hover:text-[#091E26] text-xs font-semibold p-0 h-auto"
               >
                 ← Fazer uma nova reserva
               </Button>
@@ -2762,7 +2778,7 @@ export default function GuestPortal() {
   const isPortalModalOpen = modifyModalOpen || cancelModalOpen || receiptModalOpen || termsModalOpen
 
   return (
-    <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white pb-20 w-full max-w-full overflow-x-hidden">
+    <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
       <FrozenSlot
         freeze={isPortalModalOpen}
         deps={[
@@ -2796,50 +2812,65 @@ export default function GuestPortal() {
           editingArrival,
           arrivalSuccessNotice,
           selfCheckinNotice,
+          selfCheckinPendingMessage,
           confirmingSelfCheckin,
           copiedGuestLinkIndex,
+          portalPlate,
+          portalBrand,
+          portalModel,
+          portalColor,
+          portalCarEditing,
+          savingCar,
+          portalCarSuccess,
+          openFinanceSection,
+          openRulesSection,
+          openCancelSection,
         ]}
         render={() => (
           <>
-      {/* ── Top Navigation Bar (Header Clean, Sofisticado & 100% Responsivo) ──────────────── */}
-      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
+      {/* ── Top Navigation Bar (Header Clean CorpFlats & 100% Responsivo) ──────────────── */}
+      <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
-          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
-            <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+            <span translate="no" className="shrink-0">
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
+            </span>
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 sm:gap-2">
-                <CorpFlatsWordmark className="text-sm sm:text-base md:text-lg text-[#0F3D4C] leading-none shrink-0" />
+                <span translate="no" className="shrink-0">
+                  <CorpFlatsWordmark className="text-sm sm:text-base md:text-lg text-[#0F3D4C] leading-none shrink-0" />
+                </span>
                 {isCancelled ? (
-                  <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-200 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-1.5 sm:px-2 shrink-0 whitespace-nowrap">
+                  <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-200 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap">
                     ✕ <span className="hidden sm:inline">Reserva Cancelada</span>
                     <span className="sm:hidden">Cancelada</span>
                   </Badge>
                 ) : isExpiredPreReservation ? (
-                  <Badge variant="outline" className="bg-amber-100 text-amber-900 border-amber-400 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-1.5 sm:px-2 shrink-0 whitespace-nowrap">
+                  <Badge variant="outline" className="bg-amber-50 text-amber-900 border-amber-300 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap">
                     ⏳ <span className="hidden sm:inline">Pré-Reserva Expirada</span>
                     <span className="sm:hidden">Expirada</span>
                   </Badge>
                 ) : isPaid ? (
-                  <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200/90 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-1.5 sm:px-2 shrink-0 whitespace-nowrap">
-                    ✓ <span className="hidden sm:inline">{hideFinancialForGuest ? "Reserva Confirmada" : (isOta ? (channelLower.includes("booking") ? "Pago via Booking" : "Pago via Airbnb") : "Reserva Confirmada & Paga")}</span>
+                  <Badge variant="outline" className="bg-emerald-50 text-emerald-800 border-emerald-200 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap">
+                    ✓ <span className="hidden sm:inline">{hideFinancialForGuest ? "Reserva Confirmada" : (isOta ? (channelLower.includes("booking") ? "Pago via Booking" : "Pago via Airbnb") : "Confirmada & Paga")}</span>
                     <span className="sm:hidden">{hideFinancialForGuest ? "Confirmada" : "Pago"}</span>
                   </Badge>
                 ) : isFaturadoBoleto ? (
-                  <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200/90 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-1.5 sm:px-2 shrink-0 whitespace-nowrap">
-                    ✓ <span className="hidden sm:inline">Reserva Confirmada • Faturada</span>
-                    <span className="sm:hidden">Confirmada</span>
+                  <Badge variant="outline" className="bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap">
+                    ✓ <span className="hidden sm:inline">Confirmada • Faturada</span>
+                    <span className="sm:hidden">Faturada</span>
                   </Badge>
                 ) : (
-                  <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-1.5 sm:px-2 animate-pulse shrink-0 whitespace-nowrap">
+                  <Badge variant="outline" className="bg-amber-50 text-amber-900 border-amber-300 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full animate-pulse shrink-0 whitespace-nowrap">
                     ⏳ <span className="hidden sm:inline">Aguardando Pagamento</span>
                     <span className="sm:hidden">Pendente</span>
                   </Badge>
                 )}
               </div>
-              <span className="text-[10.5px] sm:text-[11px] text-slate-500 font-mono font-medium block mt-0.5 truncate">
+              <span className="text-[10.5px] sm:text-[11px] text-[#5B6673] font-mono font-medium block mt-0.5 truncate">
                 <span className="hidden sm:inline">Localizador: </span>
                 <span className="sm:hidden">Loc: </span>
-                <strong className="text-slate-800 font-bold">{reservation.code}</strong>
+                <strong className="text-[#091E26] font-bold">{reservation.code}</strong>
               </span>
             </div>
           </div>
@@ -2851,7 +2882,7 @@ export default function GuestPortal() {
                 type="button"
                 size="sm"
                 onClick={() => setLocation(getCheckinPath(false))}
-                className="hidden md:inline-flex h-9 px-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs items-center gap-2 shadow-sm animate-pulse"
+                className="hidden md:inline-flex h-9 px-3.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs items-center gap-2 shadow-sm animate-pulse"
               >
                 <PenTool className="w-4 h-4 shrink-0" />
                 <span>Assinar Termo Atualizado</span>
@@ -2866,7 +2897,7 @@ export default function GuestPortal() {
                   setActiveGuestIndex(targetG.index)
                   setLocation(getCheckinPath(false, targetG.index))
                 }}
-                className="hidden md:inline-flex h-9 px-3.5 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-900 font-bold text-xs items-center gap-2 shadow-2xs"
+                className="hidden md:inline-flex h-9 px-3.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold text-xs items-center gap-2 shadow-2xs"
               >
                 <PenTool className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                 <span>Assinar por {otherPendingReSignGuests[0].name?.split(" ")[0] || "Acompanhante"}</span>
@@ -2878,9 +2909,9 @@ export default function GuestPortal() {
                 variant="outline"
                 size="sm"
                 onClick={() => setLocation(getCheckinPath(false))}
-                className="hidden md:inline-flex h-9 px-3 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs items-center gap-2 shadow-2xs"
+                className="hidden md:inline-flex h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-2 shadow-2xs"
               >
-                <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                <FileText className="w-4 h-4 text-[#C5A059] shrink-0" />
                 <span>Pré-Check-in</span>
               </Button>
             )}
@@ -2908,9 +2939,9 @@ export default function GuestPortal() {
               variant="outline"
               size="sm"
               onClick={() => setLocation(`/checkout/${encodeURIComponent(individualStayCode)}`)}
-              className="hidden md:inline-flex h-9 px-3 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs items-center gap-2 shadow-2xs"
+              className="hidden md:inline-flex h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-2 shadow-2xs"
             >
-              <DoorOpen className="w-4 h-4 text-slate-600 shrink-0" />
+              <DoorOpen className="w-4 h-4 text-[#C5A059] shrink-0" />
               <span>Check-out</span>
             </Button>
 
@@ -2932,13 +2963,13 @@ export default function GuestPortal() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-8 w-8 p-0 rounded-xl border-slate-200 hover:bg-slate-50 text-slate-700 shadow-2xs flex items-center justify-center shrink-0"
+                    className="h-8 w-8 p-0 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] shadow-2xs flex items-center justify-center shrink-0"
                     aria-label="Atalhos e Opções da Reserva"
                   >
-                    <MoreVertical className="w-4 h-4 text-slate-600" />
+                    <MoreVertical className="w-4 h-4 text-[#0F3D4C]" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-52 bg-white border-slate-200 rounded-2xl shadow-xl p-1.5 text-slate-800">
+                <DropdownMenuContent align="end" className="w-56 bg-white border-[#E7E0D5] rounded-2xl shadow-xl p-1.5 text-[#091E26]">
                   {!hasEnteredFlat && currentGuestNeedsReSignature && (
                     <DropdownMenuItem
                       onClick={() => setLocation(getCheckinPath(false))}
@@ -2964,9 +2995,9 @@ export default function GuestPortal() {
                   {!hasEnteredFlat && !currentGuestNeedsReSignature && otherPendingReSignGuests.length === 0 && !isPreCheckinDone && (
                     <DropdownMenuItem
                       onClick={() => setLocation(getCheckinPath(false))}
-                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-100 text-indigo-700"
+                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2] text-[#0F3D4C]"
                     >
-                      <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <FileText className="w-4 h-4 text-[#C5A059] shrink-0" />
                       <span>Pré-Check-in Digital</span>
                     </DropdownMenuItem>
                   )}
@@ -2982,33 +3013,33 @@ export default function GuestPortal() {
                   {isPreCheckinDone && (
                     <DropdownMenuItem
                       onClick={() => setLocation(getCheckinPath(true))}
-                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium rounded-xl cursor-pointer hover:bg-slate-100 text-slate-600"
+                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium rounded-xl cursor-pointer hover:bg-[#FAF7F2] text-[#5B6673]"
                     >
-                      <FileText className="w-4 h-4 text-slate-500 shrink-0" />
+                      <FileText className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                       <span>Ver Ficha do Check-in</span>
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem
                     onClick={() => setLocation(`/checkout/${encodeURIComponent(individualStayCode)}`)}
-                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-100"
+                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2]"
                   >
-                    <DoorOpen className="w-4 h-4 text-slate-600 shrink-0" />
+                    <DoorOpen className="w-4 h-4 text-[#C5A059] shrink-0" />
                     <span>Check-out Expresso</span>
                   </DropdownMenuItem>
                   {hasBreakfast && !isPreReservaUnpaid && !isExpiredPreReservation && !isCancelled && (
                     <DropdownMenuItem
                       onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/cafe`)}
-                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-100"
+                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2]"
                     >
-                      <Coffee className="w-4 h-4 text-amber-600 shrink-0" />
+                      <Coffee className="w-4 h-4 text-[#8C6D32] shrink-0" />
                       <span>Cardápio do Café</span>
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem
                     onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/frigobar`)}
-                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-100"
+                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2]"
                   >
-                    <Refrigerator className="w-4 h-4 text-cyan-600 shrink-0" />
+                    <Refrigerator className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                     <span>Frigobar & Bebidas</span>
                   </DropdownMenuItem>
                   <DropdownMenuItem
@@ -3016,9 +3047,9 @@ export default function GuestPortal() {
                       setTermsModalTab("rules")
                       setTermsModalOpen(true)
                     }}
-                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-slate-100"
+                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2]"
                   >
-                    <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                     <span>Regras & Contrato</span>
                   </DropdownMenuItem>
                 </DropdownMenuContent>
@@ -3028,27 +3059,119 @@ export default function GuestPortal() {
         </div>
       </nav>
 
+      {/* ── Hero Editorial do Flat Soho (Harmonizado com Café & Frigobar) ─────────────── */}
+      <header className="relative min-h-[215px] sm:min-h-[265px] flex items-end justify-center px-4 sm:px-8 pt-7 pb-12 sm:pb-14 text-center overflow-hidden">
+        <div className="absolute inset-0 z-0">
+          <PortalHeroPicture />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/40 via-[#091E26]/58 to-[#091E26]/88" />
+        </div>
+
+        <div className="relative z-10 max-w-2xl mx-auto space-y-2.5 text-white">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#091E26]/68 border border-[#C5A059]/55 backdrop-blur-sm text-[10px] font-bold uppercase tracking-[0.16em] text-[#E5C98B]">
+            <Building2 className="w-3 h-3 shrink-0" />
+            <span>Edifício Soho Residence • Campos - RJ</span>
+          </div>
+          <h1 className="text-[26px] sm:text-4xl font-extrabold tracking-tight drop-shadow-md text-white leading-tight">
+            Olá, {guestName}!
+          </h1>
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
+            {isCancelled && (
+              <span className="px-2.5 py-1 rounded-full bg-rose-600/90 border border-rose-300/50 text-white text-[11px] font-extrabold">
+                ✕ Cancelada
+              </span>
+            )}
+            <span className="px-2.5 py-1 rounded-full bg-[#091E26]/80 border border-[#C5A059]/60 text-[#E5C98B] text-[11px] font-extrabold">
+              Flat {reservation.flatNumber}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+              {nights} {nights === 1 ? "diária" : "diárias"}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+              {reservation.guestCount || 1} {reservation.guestCount === 1 ? "hóspede" : "hóspedes"}
+            </span>
+            {!isCancelled && hasBreakfast && (
+              <span className="px-2.5 py-1 rounded-full bg-emerald-500/25 backdrop-blur-xs border border-emerald-300/40 text-emerald-100 text-[11px] font-bold">
+                ☕ Café Incluso
+              </span>
+            )}
+          </div>
+        </div>
+      </header>
+
       {/* ── Main Container ──────────────────────────────────────────────── */}
-      <main className="max-w-4xl w-full mx-auto px-4 py-6 sm:py-8 space-y-6">
-        
+      <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-16">
+        {/* ── Barra de Acesso Rápido 1-Toque ("Atalhos da Estadia") ── */}
+        <section
+          aria-label="Atalhos rápidos da estadia"
+          className="bg-white border border-[#E7E0D5] rounded-[22px] p-2.5 sm:p-3 shadow-md shadow-[#091E26]/8"
+        >
+          <div className={`grid ${hasBreakfast ? "grid-cols-3 sm:grid-cols-6" : "grid-cols-3 sm:grid-cols-5"} gap-1.5 sm:gap-2`}>
+            {[
+              { id: "secao-chave", label: "Chave", icon: KeyRound },
+              { id: "secao-wifi", label: "Wi-Fi", icon: Wifi },
+              ...(hasBreakfast ? [{ id: "secao-cafe", label: "Café", icon: Coffee }] : []),
+              { id: "secao-frigobar", label: "Frigobar", icon: Refrigerator },
+              { id: "secao-garagem", label: "Garagem", icon: Car },
+              { id: "secao-mapa", label: "Mapa", icon: MapPin },
+            ].map((shortcut) => {
+              const Icon = shortcut.icon
+              return (
+                <button
+                  key={shortcut.id}
+                  type="button"
+                  onClick={() => jumpToPortalSection(shortcut.id)}
+                  className="flex flex-col items-center justify-center gap-1 py-2 px-1.5 rounded-2xl bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-transparent hover:border-[#C5A059]/60 transition-all min-h-[58px] group cursor-pointer"
+                >
+                  <span className="w-7 h-7 rounded-xl bg-white border border-[#E7E0D5] group-hover:border-[#C5A059] flex items-center justify-center text-[#0F3D4C] shadow-2xs transition-colors">
+                    <Icon className="w-3.5 h-3.5" />
+                  </span>
+                  <span className="text-[11px] font-bold text-[#091E26] leading-none">
+                    {shortcut.label}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        </section>
+
+        {/* ── Banner de Confirmação PIX (quando pago agora) ── */}
+        {paymentSuccessNotice && isPaid && !isCancelled && (
+          <div className="p-4 rounded-[22px] bg-emerald-50 border border-emerald-300 text-emerald-950 shadow-sm flex items-center justify-between gap-3 animate-in fade-in slide-in-from-top-2">
+            <div className="flex items-center gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+              <div className="text-xs sm:text-sm">
+                <strong className="font-extrabold block">Pagamento Confirmado!</strong>
+                <span className="text-emerald-800">Seu pagamento foi identificado com sucesso e sua hospedagem está 100% confirmada.</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPaymentSuccessNotice(false)}
+              className="text-emerald-700 hover:text-emerald-950 text-xs font-bold px-2 py-1 rounded-lg bg-emerald-100 hover:bg-emerald-200 shrink-0"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* ── Banner de Alerta: Re-assinatura Obrigatória para o Hóspede Atual ── */}
         {!isCancelled && currentGuestNeedsReSignature && (
-          <div className="rounded-3xl border-2 border-amber-400 bg-gradient-to-r from-amber-50 via-orange-50/80 to-amber-50 p-5 sm:p-6 shadow-md space-y-3 animate-in fade-in slide-in-from-top-2">
+          <div className="rounded-[22px] border-2 border-amber-400 bg-amber-50 p-4 sm:p-6 shadow-sm space-y-3 animate-in fade-in slide-in-from-top-2">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-start sm:items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
-                  <PenTool className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-2xl bg-amber-600 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
+                  <PenTool className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <Badge className="bg-amber-600 text-white text-[10.5px] font-bold px-2 py-0.5">
+                    <Badge className="bg-amber-700 text-white text-[10px] font-bold px-2 py-0.5">
                       ⚠️ ASSINATURA PENDENTE • ATUALIZAÇÃO OBRIGATÓRIA
                     </Badge>
-                    <span className="text-[11px] text-amber-800 font-semibold font-mono">
+                    <span className="text-[11px] text-amber-900 font-semibold font-mono">
                       Flat {reservation.flatNumber} • {reservation.code}
                     </span>
                   </div>
-                  <h2 className="text-lg sm:text-xl font-black text-amber-950 mt-1">
+                  <h2 className="text-base sm:text-lg font-extrabold text-amber-950 mt-1">
                     Declaração de Check-in Requer Sua Assinatura
                   </h2>
                   <p className="text-xs sm:text-sm text-amber-900/90 mt-0.5 leading-relaxed max-w-2xl">
@@ -3061,7 +3184,7 @@ export default function GuestPortal() {
                 <Button
                   type="button"
                   onClick={() => setLocation(getCheckinPath(false))}
-                  className="w-full sm:w-auto h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-md transition-all cursor-pointer"
+                  className="w-full sm:w-auto h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-700 hover:bg-amber-800 active:scale-95 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-sm transition-all cursor-pointer"
                 >
                   <PenTool className="w-4 h-4 shrink-0" />
                   <span>Assinar Termo Atualizado</span>
@@ -3070,7 +3193,7 @@ export default function GuestPortal() {
               </div>
             </div>
 
-            <div className="p-3 bg-white/80 rounded-xl border border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
+            <div className="p-3 bg-white/85 rounded-xl border border-amber-200/80 text-xs text-amber-900 flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
                 <strong>Seus dados e documentos estão salvos:</strong> você só precisará conferir as novas informações da estadia e assinar digitalmente.
@@ -3091,7 +3214,7 @@ export default function GuestPortal() {
                           ? "bg-amber-200/90 text-amber-950 border border-amber-300"
                           : gDone
                           ? "bg-emerald-100 text-emerald-900 border border-emerald-300"
-                          : "bg-white/80 text-slate-700 border border-slate-200"
+                          : "bg-white/90 text-[#1E293B] border border-[#E7E0D5]"
                       }`}
                     >
                       {gDone ? "✓" : "⏳"} {g.name || `Hóspede ${g.index}`}:{" "}
@@ -3106,30 +3229,30 @@ export default function GuestPortal() {
 
         {/* ── Banner Informativo: Assinatura do Hóspede Atual Concluída, Aguardando Acompanhante ── */}
         {!isCancelled && !currentGuestNeedsReSignature && reservationNeedsReSignature && otherPendingReSignGuests.length > 0 && (
-          <div className="rounded-3xl border-2 border-emerald-400 bg-gradient-to-r from-emerald-50 via-teal-50/70 to-amber-50/70 p-5 sm:p-6 shadow-md space-y-4 animate-in fade-in slide-in-from-top-2">
+          <div className="rounded-[22px] border-2 border-emerald-300 bg-white p-4 sm:p-6 shadow-sm space-y-4 animate-in fade-in slide-in-from-top-2">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-start sm:items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
                   <CheckCircle2 className="w-6 h-6" />
                 </div>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <Badge className="bg-emerald-600 text-white text-[10.5px] font-bold px-2 py-0.5">
+                    <Badge className="bg-emerald-600 text-white text-[10px] font-bold px-2 py-0.5">
                       ✓ SUA ASSINATURA ESTÁ ATUALIZADA
                     </Badge>
-                    <Badge className="bg-amber-100 text-amber-900 border border-amber-300 text-[10.5px] font-bold px-2 py-0.5 animate-pulse">
+                    <Badge className="bg-amber-100 text-amber-900 border border-amber-300 text-[10px] font-bold px-2 py-0.5 animate-pulse">
                       ⏳ FALTA ACOMPANHANTE ({otherPendingReSignGuests.length})
                     </Badge>
-                    <span className="text-[11px] text-slate-600 font-semibold font-mono">
+                    <span className="text-[11px] text-[#5B6673] font-semibold font-mono">
                       Flat {reservation.flatNumber} • {reservation.code}
                     </span>
                   </div>
-                  <h2 className="text-lg sm:text-xl font-black text-slate-900 mt-1">
+                  <h2 className="text-base sm:text-lg font-extrabold text-[#091E26] mt-1">
                     Sua Assinatura foi Atualizada com Sucesso!
                   </h2>
-                  <p className="text-xs sm:text-sm text-slate-700 mt-0.5 leading-relaxed max-w-2xl">
-                    Olá, <strong>{currentGuest?.name || reservation.guestName}</strong>! Sua declaração de check-in para o <strong>Flat {reservation.flatNumber}</strong> já está assinada e registrada. Para a liberação completa do grupo na portaria, falta apenas o preenchimento de:{" "}
-                    <strong>{otherPendingReSignGuests.map((g: any) => g.name || `Hóspede ${g.index}`).join(", ")}</strong>.
+                  <p className="text-xs sm:text-sm text-[#5B6673] mt-0.5 leading-relaxed max-w-2xl">
+                    Olá, <strong className="text-[#091E26]">{currentGuest?.name || reservation.guestName}</strong>! Sua declaração de check-in para o <strong className="text-[#091E26]">Flat {reservation.flatNumber}</strong> já está assinada e registrada. Para a liberação completa do grupo na portaria, falta apenas o preenchimento de:{" "}
+                    <strong className="text-[#091E26]">{otherPendingReSignGuests.map((g: any) => g.name || `Hóspede ${g.index}`).join(", ")}</strong>.
                   </p>
                 </div>
               </div>
@@ -3142,7 +3265,7 @@ export default function GuestPortal() {
                     setActiveGuestIndex(firstPending.index)
                     setLocation(getCheckinPath(false, firstPending.index))
                   }}
-                  className="h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-md transition-all cursor-pointer"
+                  className="h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-700 hover:bg-amber-800 active:scale-95 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-sm transition-all cursor-pointer"
                 >
                   <PenTool className="w-4 h-4 shrink-0" />
                   <span>Preencher por {otherPendingReSignGuests[0].name?.split(" ")[0] || "Acompanhante"}</span>
@@ -3152,7 +3275,7 @@ export default function GuestPortal() {
                   type="button"
                   variant="outline"
                   onClick={() => setLocation(getCheckinPath(true, activeGuestIndex))}
-                  className="h-auto min-h-11 py-2.5 px-4 rounded-xl border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center cursor-pointer"
+                  className="h-auto min-h-11 py-2.5 px-4 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center cursor-pointer"
                 >
                   <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>Ver Minha Ficha</span>
@@ -3161,8 +3284,8 @@ export default function GuestPortal() {
             </div>
 
             {/* Lista detalhada dos ocupantes com status visual isolado */}
-            <div className="bg-white/80 rounded-2xl border border-emerald-200/80 p-3.5 space-y-2.5">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 block">
+            <div className="bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] p-3.5 space-y-2.5">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-[#8C6D32] block">
                 Status Individual dos Hóspedes:
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -3187,12 +3310,12 @@ export default function GuestPortal() {
                             {g.name || `Hóspede ${g.index}`}
                           </span>
                           {Number(g.index) === 1 && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 font-semibold">
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#F4EFE7] text-[#0F3D4C] border border-[#E7E0D5] font-semibold">
                               Titular
                             </span>
                           )}
                           {isCur && (
-                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-sky-200 text-sky-800 font-semibold">
+                            <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#091E26] text-[#E5C98B] font-semibold">
                               Você
                             </span>
                           )}
@@ -3222,7 +3345,7 @@ export default function GuestPortal() {
                                 setActiveGuestIndex(g.index)
                                 setLocation(getCheckinPath(false, g.index))
                               }}
-                              className="h-8 px-2.5 text-[11px] font-bold rounded-lg bg-amber-600 hover:bg-amber-700 text-white shadow-2xs cursor-pointer"
+                              className="h-8 px-2.5 text-[11px] font-bold rounded-lg bg-amber-700 hover:bg-amber-800 text-white shadow-2xs cursor-pointer"
                             >
                               Assinar
                             </Button>
@@ -3268,16 +3391,16 @@ export default function GuestPortal() {
 
         {/* ── Banner de Confirmação: Re-assinatura Concluída com Sucesso ─────────── */}
         {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("resign_success") === "1" && !currentGuestNeedsReSignature && (
-          <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white shadow-lg flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2">
+          <div className="p-4 sm:p-5 rounded-[22px] bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-emerald-800 text-white border border-[#C5A059]/45 shadow-md flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
-                <CheckCircle2 className="w-6 h-6 text-white" />
+              <div className="w-10 h-10 rounded-2xl bg-white/15 border border-[#C5A059]/45 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5 text-[#E5C98B]" />
               </div>
               <div>
-                <h3 className="text-base sm:text-lg font-black tracking-tight">
+                <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
                   ✓ Ficha de Check-in Re-assinada com Sucesso!
                 </h3>
-                <p className="text-xs sm:text-sm text-emerald-50 leading-relaxed mt-0.5">
+                <p className="text-xs text-white/85 leading-relaxed mt-0.5">
                   Todas as declarações atualizadas com as novas datas e acomodação foram autenticadas e enviadas para a portaria. O acesso ao condomínio está 100% liberado!
                 </p>
               </div>
@@ -3287,15 +3410,15 @@ export default function GuestPortal() {
 
         {/* ── Banner de Alerta: Reserva Cancelada ───────────────────────── */}
         {isCancelled && (
-          <div className="rounded-3xl border-2 border-rose-300 bg-gradient-to-br from-rose-50 via-rose-50/90 to-red-50 p-5 sm:p-7 shadow-sm space-y-4">
+          <div className="rounded-[22px] border-2 border-rose-300 bg-rose-50/90 p-5 sm:p-6 shadow-sm space-y-4">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-start sm:items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-rose-500 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
-                  <Ban className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-2xl bg-rose-600 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
+                  <Ban className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge className="bg-rose-600 text-white text-[10.5px] font-bold px-2 py-0.5">
+                    <Badge className="bg-rose-600 text-white text-[10px] font-bold px-2 py-0.5">
                       ✕ Reserva Cancelada
                     </Badge>
                     {reservation.cancelledAt && (
@@ -3304,7 +3427,7 @@ export default function GuestPortal() {
                       </span>
                     )}
                   </div>
-                  <h2 className="text-xl sm:text-2xl font-black text-rose-950 mt-1">
+                  <h2 className="text-lg sm:text-xl font-extrabold text-rose-950 mt-1">
                     Esta reserva foi cancelada
                   </h2>
                   <p className="text-xs sm:text-sm text-rose-800/90 mt-0.5">
@@ -3334,12 +3457,12 @@ export default function GuestPortal() {
               </div>
             </div>
 
-            <div className={`grid grid-cols-1 ${!hideFinancialForGuest ? "sm:grid-cols-2" : ""} gap-3 pt-2 text-xs`}>
+            <div className={`grid grid-cols-1 ${!hideFinancialForGuest ? "sm:grid-cols-2" : ""} gap-3 pt-1 text-xs`}>
               <div className="p-3.5 rounded-2xl bg-white/90 border border-rose-100 shadow-2xs space-y-1">
                 <span className="text-[10px] font-bold text-rose-500 uppercase tracking-wider block">
                   Motivo do Cancelamento
                 </span>
-                <p className="font-semibold text-slate-800">
+                <p className="font-semibold text-[#1E293B]">
                   {reservation.cancellationReason || "Cancelamento solicitado pelo responsável da reserva"}
                 </p>
               </div>
@@ -3348,7 +3471,7 @@ export default function GuestPortal() {
                   <span className="text-[10px] font-bold text-rose-500 uppercase tracking-wider block">
                     Reembolso & Estorno
                   </span>
-                  <p className="font-semibold text-slate-800">
+                  <p className="font-semibold text-[#1E293B]">
                     {formatHonestGuestRefundText(reservation)}
                   </p>
                 </div>
@@ -3359,24 +3482,24 @@ export default function GuestPortal() {
 
         {/* ── Banner de Alerta: Pré-Reserva Expirada ────────────────────── */}
         {isExpiredPreReservation && !isCancelled && (
-          <div className="rounded-3xl border-2 border-amber-400 bg-gradient-to-br from-amber-50 via-amber-50/95 to-orange-50 p-5 sm:p-7 shadow-sm space-y-4">
+          <div className="rounded-[22px] border-2 border-amber-400 bg-amber-50 p-5 sm:p-6 shadow-sm space-y-4">
             <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
               <div className="flex items-start sm:items-center gap-3.5">
-                <div className="w-12 h-12 rounded-2xl bg-amber-500 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
-                  <Clock className="w-6 h-6" />
+                <div className="w-11 h-11 rounded-2xl bg-amber-600 text-white flex items-center justify-center font-bold shadow-sm shrink-0">
+                  <Clock className="w-5 h-5" />
                 </div>
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <Badge className="bg-amber-600 text-white text-[10.5px] font-bold px-2 py-0.5">
+                    <Badge className="bg-amber-700 text-white text-[10px] font-bold px-2 py-0.5">
                       ⏳ Pré-Reserva Expirada
                     </Badge>
                     {(reservation.expiredAt || reservation.expiresAt) && (
-                      <span className="text-[11px] text-amber-800 font-medium">
+                      <span className="text-[11px] text-amber-900 font-medium">
                         Expirou em {format(new Date(reservation.expiredAt || reservation.expiresAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
                       </span>
                     )}
                   </div>
-                  <h2 className="text-xl sm:text-2xl font-black text-amber-950 mt-1">
+                  <h2 className="text-lg sm:text-xl font-extrabold text-amber-950 mt-1">
                     O prazo desta pré-reserva expirou
                   </h2>
                   <p className="text-xs sm:text-sm text-amber-900/90 mt-0.5 leading-relaxed max-w-xl">
@@ -3402,23 +3525,24 @@ export default function GuestPortal() {
 
         {/* Banner de Boas-vindas / Entrada Confirmada */}
         {selfCheckinNotice && (
-          <div className="p-4 sm:p-5 rounded-3xl bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 text-white shadow-lg flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2">
+          <div className="p-4 sm:p-5 rounded-[22px] bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-emerald-800 text-white border border-[#C5A059]/45 shadow-md flex items-center justify-between gap-4 animate-in fade-in slide-in-from-top-2">
             <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-white/20 flex items-center justify-center shrink-0">
-                <CheckCircle2 className="w-6 h-6 text-white" />
+              <div className="w-10 h-10 rounded-2xl bg-white/15 border border-[#C5A059]/45 flex items-center justify-center shrink-0">
+                <CheckCircle2 className="w-5 h-5 text-[#E5C98B]" />
               </div>
               <div>
-                <h3 className="text-base sm:text-lg font-black tracking-tight">
+                <h3 className="text-sm sm:text-base font-extrabold tracking-tight">
                   🎉 Entrada no Flat Confirmada com Sucesso!
                 </h3>
-                <p className="text-xs sm:text-sm text-emerald-50 leading-relaxed mt-0.5">
+                <p className="text-xs text-white/85 leading-relaxed mt-0.5">
                   Seja muito bem-vindo(a) ao Flat {reservation?.flatNumber}! A portaria e nossa equipe de atendimento já foram notificadas da sua chegada.
                 </p>
               </div>
             </div>
             <button
+              type="button"
               onClick={() => setSelfCheckinNotice(false)}
-              className="text-white/80 hover:text-white text-xs font-bold px-2 py-1 rounded-lg bg-black/10 hover:bg-black/20 shrink-0"
+              className="text-white/80 hover:text-white text-xs font-bold px-2 py-1 rounded-lg bg-black/15 hover:bg-black/25 shrink-0"
             >
               ✕
             </button>
@@ -3427,13 +3551,13 @@ export default function GuestPortal() {
 
         {/* Banner de Aviso quando o Flat ainda está em preparação / antes do horário */}
         {selfCheckinPendingMessage && (
-          <div className="p-4 sm:p-5 rounded-3xl bg-amber-50 border border-amber-300 text-amber-950 shadow-md flex items-start justify-between gap-4 animate-in fade-in slide-in-from-top-2">
+          <div className="p-4 sm:p-5 rounded-[22px] bg-amber-50 border border-amber-300 text-amber-950 shadow-sm flex items-start justify-between gap-4 animate-in fade-in slide-in-from-top-2">
             <div className="flex items-start gap-3">
               <div className="w-10 h-10 rounded-2xl bg-amber-100 border border-amber-200 flex items-center justify-center shrink-0 mt-0.5">
                 <Clock className="w-5 h-5 text-amber-700" />
               </div>
               <div>
-                <h3 className="text-sm sm:text-base font-black tracking-tight text-amber-950">
+                <h3 className="text-sm sm:text-base font-extrabold tracking-tight text-amber-950">
                   ⏳ Acomodação ainda em preparação
                 </h3>
                 <p className="text-xs sm:text-sm text-amber-900 leading-relaxed mt-1">
@@ -3442,6 +3566,7 @@ export default function GuestPortal() {
               </div>
             </div>
             <button
+              type="button"
               onClick={() => setSelfCheckinPendingMessage(null)}
               className="text-amber-700 hover:text-amber-950 text-xs font-bold px-2 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 shrink-0"
             >
@@ -3450,53 +3575,17 @@ export default function GuestPortal() {
           </div>
         )}
 
-        {/* ── 1. Hero / Saudação e Resumo da Estadia ─────────────────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-6 sm:p-8 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
-            <div>
-              <span className="text-[11px] font-bold text-sky-600 uppercase tracking-wider block">
-                Área do Hóspede • Minha Reserva
-              </span>
-              <h1 className="text-2xl sm:text-3xl font-black text-slate-900 tracking-tight mt-0.5">
-                Olá, {guestName}! 👋
-              </h1>
-              <p className="text-xs sm:text-sm text-slate-500 mt-1">
-                Sua estadia no <strong>Edifício Soho Residence Service</strong> • Centro, Campos dos Goytacazes - RJ.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              {isCancelled && (
-                <Badge variant="outline" className="bg-rose-50 text-rose-700 border-rose-200 text-xs font-bold py-1 px-2.5">
-                  ✕ Cancelada
-                </Badge>
-              )}
-              <Badge variant="outline" className="bg-slate-50 text-slate-700 border-slate-200 text-xs font-bold py-1 px-2.5">
-                Flat {reservation.flatNumber}
-              </Badge>
-              <Badge variant="outline" className="bg-slate-50 text-slate-700 border-slate-200 text-xs font-bold py-1 px-2.5">
-                {nights} {nights === 1 ? "diária" : "diárias"}
-              </Badge>
-              <Badge variant="outline" className="bg-slate-50 text-slate-700 border-slate-200 text-xs font-bold py-1 px-2.5">
-                {reservation.guestCount || 1} {reservation.guestCount === 1 ? "hóspede" : "hóspedes"}
-              </Badge>
-              {!isCancelled && hasBreakfast && (
-                <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 text-xs font-bold py-1 px-2.5">
-                  ☕ Café Incluso
-                </Badge>
-              )}
-            </div>
-          </div>
-
+        {/* ── 1. Resumo da Estadia (Ocupantes, Check-in / Check-out, Modificar) ─────────── */}
+        <Card className="bg-white rounded-[22px] border border-[#E7E0D5] shadow-sm shadow-[#091E26]/5 p-4 sm:p-6 space-y-4">
           {/* Alternância de Hóspede para reservas com múltiplos ocupantes */}
           {guestsList.length > 1 && (
-            <div className="pt-1 pb-1">
-              <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-2xl bg-slate-50/90 border border-slate-200/80">
-                <span className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5 shrink-0 px-1">
-                  <User className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+            <div className="pb-3.5 border-b border-[#EFEAE2]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-[#5B6673] flex items-center gap-1.5 shrink-0">
+                  <User className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" />
                   Visualizando como:
                 </span>
-                <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+                <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-2xl bg-[#F4EFE7] border border-[#E7E0D5] w-full sm:w-auto">
                   {guestsList.map((g: any, idx: number) => {
                     const gIdx = Number(g.index) || (idx + 1)
                     const isSelected = gIdx === activeGuestIndex
@@ -3527,41 +3616,41 @@ export default function GuestPortal() {
                             window.history.replaceState({}, "", url.toString())
                           } catch {}
                         }}
-                        className={`inline-flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer max-w-full ${
+                        className={`inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer max-w-full ${
                           isSelected
-                            ? "bg-sky-600 text-white shadow-xs"
+                            ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
                             : gNeedsReSign
                             ? "bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300"
                             : gCheckinDone
-                            ? "bg-emerald-50/80 hover:bg-emerald-100 text-emerald-900 border border-emerald-200"
-                            : "bg-white hover:bg-slate-100 text-slate-700 border border-slate-200"
+                            ? "bg-white hover:bg-emerald-50 text-[#091E26] border border-[#E7E0D5]"
+                            : "bg-white hover:bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5]"
                         }`}
                       >
-                        <span className="truncate max-w-[160px] sm:max-w-[220px]">👤 {gDisplayName}</span>
+                        <span className="truncate max-w-[160px] sm:max-w-[220px]">{gDisplayName}</span>
                         {isTitular && (
-                          <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 ${
-                            isSelected ? "bg-sky-700 text-white" : "bg-slate-100 text-slate-600 border border-slate-200"
+                          <span className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
+                            isSelected ? "bg-white/15 text-white" : "bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5]"
                           }`}>
                             Titular
                           </span>
                         )}
                         {gNeedsReSign ? (
-                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ${
-                            isSelected ? "bg-amber-400 text-amber-950 font-black" : "bg-amber-100 text-amber-900 border border-amber-300"
+                          <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ${
+                            isSelected ? "bg-amber-400 text-amber-950 font-black" : "bg-amber-100 text-amber-900"
                           }`}>
                             ⚠️ Re-assinar
                           </span>
                         ) : gCheckinDone ? (
-                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ${
+                          <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ${
                             isSelected ? "bg-emerald-500/30 text-emerald-100" : "bg-emerald-50 text-emerald-700 border border-emerald-200"
                           }`}>
                             ✓ Assinado
                           </span>
                         ) : (
-                          <span className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md shrink-0 ${
-                            isSelected ? "bg-slate-700 text-slate-200" : "bg-slate-100 text-slate-600 border border-slate-200"
+                          <span className={`text-[9.5px] font-medium px-1.5 py-0.5 rounded shrink-0 ${
+                            isSelected ? "bg-white/10 text-white/85" : "bg-[#FAF7F2] text-[#5B6673]"
                           }`}>
-                            Pendente Check-in
+                            Pendente
                           </span>
                         )}
                       </button>
@@ -3574,45 +3663,45 @@ export default function GuestPortal() {
 
           {/* Grid de Entrada e Saída */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <div className="p-4 rounded-2xl bg-slate-50/80 border border-slate-100 space-y-1.5 flex flex-col justify-between">
+            <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2 flex flex-col justify-between">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider block">
+                  <span className="text-[#8C6D32] font-extrabold uppercase text-[10px] tracking-[0.12em] block">
                     Check-in (Entrada)
                   </span>
                   {hasEnteredFlat ? (
-                    <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-300 font-bold text-[10px]">
+                    <Badge variant="outline" className="bg-emerald-50 text-emerald-800 border-emerald-200 font-bold text-[10px] rounded-full">
                       ✓ Entrada Confirmada
                     </Badge>
                   ) : currentGuestNeedsReSignature ? (
-                    <Badge variant="outline" className="bg-amber-100 text-amber-900 border-amber-300 font-bold text-[10px] animate-pulse">
+                    <Badge variant="outline" className="bg-amber-100 text-amber-900 border-amber-300 font-bold text-[10px] rounded-full animate-pulse">
                       ⚠️ Re-assinatura Obrigatória
                     </Badge>
                   ) : otherPendingReSignGuests.length > 0 ? (
-                    <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 font-bold text-[10px] whitespace-normal text-left">
+                    <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-300 font-bold text-[10px] rounded-full whitespace-normal text-left">
                       ✓ Seu Check-in Ok • Acompanhante Pendente
                     </Badge>
                   ) : isCurrentGuestPreCheckinDone ? (
-                    <Badge variant="outline" className="bg-sky-50 text-sky-700 border-sky-300 font-bold text-[10px]">
+                    <Badge variant="outline" className="bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45 font-bold text-[10px] rounded-full">
                       ✓ Dados Enviados
                     </Badge>
                   ) : (
-                    <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded-md">
+                    <span className="text-[10px] font-bold text-[#0F3D4C] bg-white border border-[#E7E0D5] px-2 py-0.5 rounded-full">
                       Autoatendimento
                     </span>
                   )}
                 </div>
-                <span className="text-sm sm:text-base font-bold text-slate-900 block mt-0.5">
+                <span className="text-sm sm:text-base font-extrabold text-[#091E26] block mt-1">
                   {checkinFormatted}
                 </span>
-                <span className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-[11px] text-[#5B6673] font-medium flex items-center gap-1 mt-0.5">
+                  <Clock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>A partir das {data?.checkinTime || "14:00"} (antecipado por cortesia mediante disponibilidade)</span>
                 </span>
               </div>
 
               {currentGuestNeedsReSignature ? (
-                <div className="space-y-2 mt-2">
+                <div className="space-y-2 mt-1">
                   <div className="p-2.5 rounded-xl bg-amber-100/90 border border-amber-300 text-amber-950 text-xs font-medium leading-snug">
                     <span className="font-bold block text-amber-900 mb-0.5">⚠️ Assinatura Atualizada Obrigatória</span>
                     Sua reserva teve as datas ou acomodação alteradas. É obrigatório assinar a declaração atualizada para liberar o acesso ao condomínio.
@@ -3620,14 +3709,14 @@ export default function GuestPortal() {
                   <Button
                     type="button"
                     onClick={() => setLocation(getCheckinPath(false))}
-                    className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs sm:text-sm font-bold rounded-xl bg-amber-600 hover:bg-amber-700 text-white shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs sm:text-sm font-bold rounded-xl bg-amber-700 hover:bg-amber-800 text-white shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <PenTool className="w-4 h-4 shrink-0" />
                     <span>Assinar Termo Atualizado</span>
                   </Button>
                 </div>
               ) : otherPendingReSignGuests.length > 0 ? (
-                <div className="space-y-2 mt-2">
+                <div className="space-y-2 mt-1">
                   <div className="p-2.5 rounded-xl bg-emerald-50/90 border border-emerald-200 text-emerald-950 text-xs font-medium leading-snug">
                     <span className="font-bold block text-emerald-900 mb-0.5">✓ Sua Assinatura está Atualizada</span>
                     Aguardando preenchimento de <strong>{otherPendingReSignGuests.map((g: any) => g.name || `Hóspede ${g.index}`).join(", ")}</strong> para liberação na portaria.
@@ -3640,7 +3729,7 @@ export default function GuestPortal() {
                         setActiveGuestIndex(targetG.index)
                         setLocation(getCheckinPath(false, targetG.index))
                       }}
-                      className="flex-1 min-w-[140px] h-auto min-h-9 py-2 px-3 whitespace-normal leading-tight text-center text-xs font-bold rounded-xl bg-amber-600 hover:bg-amber-700 text-white shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
+                      className="flex-1 min-w-[140px] h-auto min-h-9 py-2 px-3 whitespace-normal leading-tight text-center text-xs font-bold rounded-xl bg-amber-700 hover:bg-amber-800 text-white shadow-2xs flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       <PenTool className="w-3.5 h-3.5 shrink-0" />
                       <span>Preencher por {otherPendingReSignGuests[0].name?.split(" ")[0] || "Acompanhante"}</span>
@@ -3649,7 +3738,7 @@ export default function GuestPortal() {
                       type="button"
                       variant="outline"
                       onClick={() => setLocation(getCheckinPath(true))}
-                      className="flex-1 sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal leading-tight text-center text-xs font-bold rounded-xl border-slate-200 text-slate-700 hover:bg-slate-100 flex items-center justify-center gap-1 cursor-pointer"
+                      className="flex-1 sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal leading-tight text-center text-xs font-bold rounded-xl border-[#E7E0D5] bg-white text-[#0F3D4C] hover:border-[#C5A059] flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <FileText className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                       <span>Ver Minha Ficha</span>
@@ -3657,21 +3746,21 @@ export default function GuestPortal() {
                   </div>
                 </div>
               ) : hasEnteredFlat ? (
-                <div className="space-y-1.5 mt-2">
-                  <div className="w-full h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs sm:text-sm font-bold flex items-center justify-center gap-2">
-                    <CheckCircle2 className="w-4.5 h-4.5 text-emerald-600 shrink-0" />
+                <div className="space-y-1.5 mt-1">
+                  <div className="w-full h-10 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>Entrada Realizada no Flat</span>
                   </div>
                   <button
                     type="button"
                     onClick={() => setLocation(getCheckinPath(true))}
-                    className="text-[11px] text-slate-500 hover:text-slate-700 text-center w-full underline"
+                    className="text-[11px] font-semibold text-[#0F3D4C] hover:underline text-center w-full"
                   >
                     Ver Dados do Check-in
                   </button>
                 </div>
               ) : isPreCheckinDone ? (
-                <div className="space-y-1.5 mt-2">
+                <div className="space-y-1.5 mt-1">
                   {canConfirmSelfCheckin ? (
                     <Button
                       type="button"
@@ -3688,21 +3777,21 @@ export default function GuestPortal() {
                       Seu pré-check-in já está concluído! Lembramos que nosso check-in oficial é <strong>a partir das {data?.checkinTime || "14:00"}</strong> — o check-in antecipado é uma <strong>cortesia mediante disponibilidade</strong> (não é uma regra fixa). Assim que a camareira finalizar a limpeza, você receberá o aviso no WhatsApp!
                     </div>
                   ) : (
-                    <div className="p-2.5 rounded-xl bg-sky-50 border border-sky-200 text-sky-900 text-[11px] leading-snug">
-                      <strong className="block font-bold text-sky-950 mb-0.5">✓ Pré-Check-in Digital Concluído</strong>
+                    <div className="p-2.5 rounded-xl bg-white border border-[#E7E0D5] text-[#1E293B] text-[11px] leading-snug">
+                      <strong className="block font-bold text-[#091E26] mb-0.5">✓ Pré-Check-in Digital Concluído</strong>
                       Seus dados já estão prontos para a recepção! No dia da chegada, nosso check-in oficial é <strong>a partir das {data?.checkinTime || "14:00"}</strong> (com check-in antecipado como cortesia mediante disponibilidade).
                     </div>
                   )}
                   <button
                     type="button"
                     onClick={() => setLocation(getCheckinPath(true))}
-                    className="text-[11px] text-slate-500 hover:text-slate-700 text-center w-full underline"
+                    className="text-[11px] font-semibold text-[#0F3D4C] hover:underline text-center w-full"
                   >
                     Ver Dados do Check-in
                   </button>
                 </div>
               ) : (!isPaid && (reservation.status === "pre_reserva" || reservation.status === "pendente" || data?.preCheckinBlocked)) ? (
-                <div className="space-y-2 mt-2">
+                <div className="space-y-2 mt-1">
                   <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-snug">
                     <strong className="block font-bold text-amber-950 mb-0.5">🔒 Check-in Digital Aguardando Pagamento</strong>
                     Apenas após a confirmação do pagamento sua reserva estará confirmada para liberar o check-in digital e o envio para a recepção/portaria.
@@ -3710,7 +3799,7 @@ export default function GuestPortal() {
                   <Button
                     type="button"
                     disabled
-                    className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs sm:text-sm font-bold rounded-xl bg-slate-200 text-slate-500 cursor-not-allowed flex items-center justify-center gap-2"
+                    className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs font-bold rounded-xl bg-[#E7E0D5] text-[#5B6673] cursor-not-allowed flex items-center justify-center gap-2"
                   >
                     <FileText className="w-4 h-4 shrink-0" />
                     <span>Pré-Check-in Digital (Aguardando Pagamento)</span>
@@ -3720,35 +3809,35 @@ export default function GuestPortal() {
                 <Button
                   type="button"
                   onClick={() => setLocation(getCheckinPath(false))}
-                  className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs sm:text-sm font-bold rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 mt-2"
+                  className="w-full h-auto min-h-10 py-2 px-3 whitespace-normal leading-tight text-xs sm:text-sm font-bold rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 mt-1"
                 >
-                  <FileText className="w-4 h-4 shrink-0" />
+                  <FileText className="w-4 h-4 text-[#E5C98B] shrink-0" />
                   <span>Pré-Check-in Digital</span>
                 </Button>
               )}
             </div>
 
-            <div className="p-4 rounded-2xl bg-slate-50/80 border border-slate-100 space-y-1.5 flex flex-col justify-between">
+            <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2 flex flex-col justify-between">
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider block">
+                  <span className="text-[#8C6D32] font-extrabold uppercase text-[10px] tracking-[0.12em] block">
                     Check-out (Saída)
                   </span>
                   {reservation.status === "completed" || reservation.actualCheckoutAt ? (
-                    <Badge variant="outline" className="bg-slate-100 text-slate-600 border-slate-300 font-bold text-[10px]">
+                    <Badge variant="outline" className="bg-[#F4EFE7] text-[#5B6673] border-[#E7E0D5] font-bold text-[10px] rounded-full">
                       ✓ Saída Realizada
                     </Badge>
                   ) : (
-                    <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-md">
+                    <span className="text-[10px] font-bold text-[#0F3D4C] bg-white border border-[#E7E0D5] px-2 py-0.5 rounded-full">
                       Autoatendimento
                     </span>
                   )}
                 </div>
-                <span className="text-sm sm:text-base font-bold text-slate-900 block mt-0.5">
+                <span className="text-sm sm:text-base font-extrabold text-[#091E26] block mt-1">
                   {checkoutFormatted}
                 </span>
-                <span className="text-[11px] text-slate-500 font-semibold flex items-center gap-1">
-                  <Clock className="w-3.5 h-3.5" />
+                <span className="text-[11px] text-[#5B6673] font-medium flex items-center gap-1 mt-0.5">
+                  <Clock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>Até as {data?.checkoutTime || "12:00"}</span>
                 </span>
               </div>
@@ -3756,9 +3845,9 @@ export default function GuestPortal() {
               <Button
                 type="button"
                 onClick={() => setLocation(`/checkout/${encodeURIComponent(individualStayCode)}`)}
-                className="w-full h-10 text-xs sm:text-sm font-bold rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 mt-2"
+                className="w-full h-10 text-xs sm:text-sm font-bold rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 shadow-xs transition-all active:scale-95 flex items-center justify-center gap-2 mt-1"
               >
-                <DoorOpen className="w-4.5 h-4.5 shrink-0" />
+                <DoorOpen className="w-4 h-4 text-[#E5C98B] shrink-0" />
                 <span>{reservation.status === "completed" || reservation.actualCheckoutAt ? "Ver Confirmação de Saída" : "Check-out Expresso"}</span>
               </Button>
             </div>
@@ -3768,19 +3857,17 @@ export default function GuestPortal() {
           {(() => {
             const directChannels = ["whatsapp", "site", "site_direto", "direto", "balcao"]
             const isDirect = directChannels.includes((reservation.channel || "").toLowerCase())
-            const isCancelled = reservation.status === "cancelada" || reservation.status === "CANCELLED"
-            const canModify = isDirect && !isCancelled && !hideFinancialForGuest
+            const isCancelledLocal = reservation.status === "cancelada" || reservation.status === "CANCELLED"
+            const canModify = isDirect && !isCancelledLocal && !hideFinancialForGuest
 
             if (!canModify) return null
 
             return (
-              <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-                <div className="text-xs text-slate-500 flex items-center gap-2">
-                  <div className="w-6 h-6 rounded-lg bg-sky-50 text-sky-600 flex items-center justify-center shrink-0">
-                    <Calendar className="w-4 h-4" />
-                  </div>
+              <div className="pt-3 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                <div className="text-xs text-[#5B6673] flex items-center gap-2">
+                  <Calendar className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                   <span>
-                    Reserva confirmada via <strong>{reservation.channel === "whatsapp" ? "WhatsApp" : "Site CorpFlats"}</strong> • Precisa ajustar sua estadia?
+                    Reserva confirmada via <strong className="text-[#091E26]">{reservation.channel === "whatsapp" ? "WhatsApp" : "Site CorpFlats"}</strong> • Precisa ajustar sua estadia?
                   </span>
                 </div>
 
@@ -3788,9 +3875,9 @@ export default function GuestPortal() {
                   type="button"
                   variant="outline"
                   onClick={() => handleOpenModifyModal()}
-                  className="h-10 px-4 rounded-xl border border-sky-300 bg-sky-50/70 hover:bg-sky-100 text-sky-800 font-bold text-xs sm:text-sm flex items-center justify-center gap-2 shadow-2xs transition-all active:scale-95 shrink-0"
+                  className="h-9 px-3.5 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs transition-all active:scale-95 shrink-0"
                 >
-                  <Calendar className="w-4.5 h-4.5 text-sky-600 shrink-0" />
+                  <Calendar className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>Modificar Reserva</span>
                 </Button>
               </div>
@@ -3798,19 +3885,19 @@ export default function GuestPortal() {
           })()}
         </Card>
 
-        {/* ── 1.5 Card de Pagamento & Confirmação Financeira ───────────────── */}
+        {/* ── 1.5 Card Financeiro em Destaque (Zona 1: APENAS quando Cancelada, Expirada ou Pendente de Pagamento) ── */}
         {isCancelled ? (
-          <Card className="bg-white rounded-3xl border border-rose-200/90 shadow-md p-5 sm:p-7 space-y-4">
+          <Card className="bg-white rounded-[22px] border border-rose-200/90 shadow-sm p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-2xl bg-rose-50 text-rose-600 border border-rose-200 flex items-center justify-center font-black text-sm shadow-2xs shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 flex items-center justify-center font-black text-sm shadow-2xs shrink-0">
                   <Ban className="w-5 h-5" />
                 </div>
                 <div>
-                  <h2 className="text-base sm:text-lg font-black text-slate-900">
+                  <h2 className="text-base font-extrabold text-[#091E26]">
                     {hideFinancialForGuest ? "Reserva Cancelada" : "Encerramento Financeiro"}
                   </h2>
-                  <span className="text-xs text-slate-500">
+                  <span className="text-xs text-[#5B6673]">
                     Reserva cancelada • Serviços e acessos suspensos
                   </span>
                 </div>
@@ -3833,17 +3920,17 @@ export default function GuestPortal() {
             </div>
           </Card>
         ) : isExpiredPreReservation ? (
-          <Card className="bg-white rounded-3xl border border-amber-300 shadow-md p-5 sm:p-7 space-y-4">
+          <Card className="bg-white rounded-[22px] border border-amber-300 shadow-sm p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-800 border border-amber-300 flex items-center justify-center font-black text-sm shadow-2xs shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 border border-amber-300 flex items-center justify-center font-black text-sm shadow-2xs shrink-0">
                   <Clock className="w-5 h-5 text-amber-600" />
                 </div>
                 <div>
-                  <h2 className="text-base sm:text-lg font-black text-slate-900">
+                  <h2 className="text-base font-extrabold text-[#091E26]">
                     {hideFinancialForGuest ? "Pré-Reserva Expirada" : "Prazo de Pagamento Expirado"}
                   </h2>
-                  <span className="text-xs text-slate-500">
+                  <span className="text-xs text-[#5B6673]">
                     {hideFinancialForGuest
                       ? "A validade desta pré-reserva encerrou."
                       : "A validade desta pré-reserva encerrou e o link de pagamento foi suspenso"}
@@ -3871,551 +3958,358 @@ export default function GuestPortal() {
               </a>
             </div>
           </Card>
-        ) : (
-        <Card className={`rounded-3xl border shadow-md p-5 sm:p-7 space-y-4 transition-all ${
-          (isPaid || isFaturadoBoleto)
-            ? "bg-gradient-to-br from-emerald-50/90 via-white to-emerald-50/40 border-emerald-200/90" 
-            : "bg-white border-amber-300 shadow-lg ring-1 ring-amber-300/60"
-        }`}>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className={`w-10 h-10 rounded-2xl flex items-center justify-center font-black text-sm shadow-2xs shrink-0 ${
-                (isPaid || isFaturadoBoleto) ? "bg-emerald-100 text-emerald-700 border border-emerald-300" : "bg-amber-100 text-amber-800 border border-amber-300"
-              }`}>
-                {(isPaid || isFaturadoBoleto) ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <Clock className="w-5 h-5 text-amber-600" />}
-              </div>
-              <div>
-                <h2 className="text-base sm:text-lg font-black text-slate-900 flex items-center gap-2">
-                  {hideFinancialForGuest
-                    ? ((isPaid || isFaturadoBoleto) ? "Reserva Confirmada & Garantida" : "Reserva Gerenciada pelo Solicitante")
-                    : (isPaid ? "Pagamento Confirmado & Liquidado" : (isFaturadoBoleto ? "Reserva Confirmada • Boleto Faturado" : "Concluir Pagamento da Reserva"))}
-                </h2>
-                <span className="text-xs text-slate-500">
-                  {(isPaid || isFaturadoBoleto)
-                    ? "Sua hospedagem está 100% garantida e o acesso ao condomínio liberado." 
-                    : (hideFinancialForGuest
-                        ? "Confirmação em andamento junto ao solicitante responsável pela reserva."
-                        : "Escolha como deseja pagar para confirmar e garantir a sua estadia.")}
-                </span>
-              </div>
-            </div>
-
-            <Badge className={isPaid ? "bg-emerald-600 text-white font-bold text-xs" : (isFaturadoBoleto ? "bg-indigo-600 text-white font-bold text-xs" : "bg-amber-600 text-white font-bold text-xs")}>
-              {hideFinancialForGuest
-                ? ((isPaid || isFaturadoBoleto) ? "✓ Confirmada" : "⏳ Em Confirmação")
-                : (isPaid ? "✓ Pago" : (isFaturadoBoleto ? "🏦 Faturado a Prazo" : "⏳ Aguardando Pagamento"))}
-            </Badge>
-          </div>
-
-          {!isPaid && isFaturadoBoleto && !hideFinancialForGuest && (
-            <div className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-indigo-950">
-              <div>
-                <span className="font-bold block text-sm">Hospedagem Confirmada • Faturamento via Boleto Banco Inter</span>
-                <span className="text-indigo-800 text-xs">
-                  O pagamento desta reserva ({hasAmount ? `R$ ${totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}` : "a faturar"}) está programado para faturamento via boleto bancário conforme condições acordadas.
-                </span>
-              </div>
-            </div>
-          )}
-
-          {/* Se PAGO mas SEM VALOR PREENCHIDO (ou em modo sigilo): Mostra somente status não-financeiro */}
-          {((isPaid && !hasAmount) || hideFinancialForGuest) && (
-            <div className={`p-4 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs ${
-              (isPaid || isFaturadoBoleto)
-                ? "bg-emerald-50 border-emerald-200 text-emerald-900"
-                : "bg-amber-50 border-amber-200 text-amber-900"
-            }`}>
+        ) : (!isPaid && !isFaturadoBoleto) ? (
+          <Card className="bg-white rounded-[22px] border-2 border-[#C5A059] shadow-md shadow-[#091E26]/8 p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAE2] pb-3">
               <div className="flex items-center gap-2.5">
-                {(isPaid || isFaturadoBoleto) ? (
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                ) : (
-                  <Clock className="w-5 h-5 text-amber-600 shrink-0" />
-                )}
+                <div className="w-9 h-9 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 flex items-center justify-center shrink-0">
+                  <QrCode className="w-4.5 h-4.5" />
+                </div>
                 <div>
-                  <span className="font-bold block text-sm">
-                    {hideFinancialForGuest
-                      ? ((isPaid || isFaturadoBoleto) ? "Reserva 100% Confirmada" : "Aguardando Confirmação")
-                      : "Status: Pago"}
+                  <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                    {hideFinancialForGuest ? "Status da Reserva" : "Confirmação Imediata"}
                   </span>
-                  <span className={`text-xs ${(isPaid || isFaturadoBoleto) ? "text-emerald-800" : "text-amber-800"}`}>
-                    {hideFinancialForGuest
-                      ? (requesterName ? `Reserva gerenciada por ${requesterName}.` : "Reserva gerenciada pelo solicitante responsável.")
-                      : channelLower.includes("booking")
-                        ? "Reserva e pagamento confirmados via Booking.com."
-                        : channelLower.includes("airbnb")
-                          ? "Reserva e pagamento confirmados via Airbnb."
-                          : "Pagamento registrado e confirmado pela administração CorpFlats."}
-                  </span>
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
+                    {hideFinancialForGuest ? "Reserva Gerenciada pelo Solicitante" : "Concluir Pagamento da Reserva"}
+                  </h2>
                 </div>
               </div>
-              <Badge className={`${(isPaid || isFaturadoBoleto) ? "bg-emerald-600" : "bg-amber-600"} text-white font-bold text-xs py-1 px-3 shrink-0`}>
-                {hideFinancialForGuest
-                  ? ((isPaid || isFaturadoBoleto) ? "✓ Confirmada" : "⏳ Em Confirmação")
-                  : "✓ Pago"}
-              </Badge>
+
+              <span className="px-2.5 py-1 rounded-full bg-amber-50 text-amber-900 border border-amber-300 text-[10.5px] font-bold">
+                {hideFinancialForGuest ? "⏳ Em Confirmação" : "⏳ Aguardando Pagamento"}
+              </span>
             </div>
-          )}
 
-          {/* Se PAGO COM VALOR PREENCHIDO (e sem sigilo): Exibe os valores normalmente */}
-          {isPaid && hasAmount && !hideFinancialForGuest && (
-            <>
-              <div className="grid grid-cols-2 gap-2.5 text-xs">
-                <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100">
-                  <span className="text-slate-400 font-bold uppercase text-[10px] block">Valor Total da Estadia</span>
-                  <span className="text-sm sm:text-base font-bold text-slate-900 block mt-0.5">
-                    R$ {totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                  </span>
+            {hideFinancialForGuest ? (
+              <div className="p-4 rounded-2xl border bg-amber-50 border-amber-200 text-amber-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2.5">
+                  <Clock className="w-5 h-5 text-amber-600 shrink-0" />
+                  <div>
+                    <span className="font-bold block text-sm">Aguardando Confirmação</span>
+                    <span className="text-xs text-amber-800">
+                      {requesterName ? `Reserva gerenciada por ${requesterName}.` : "Reserva gerenciada pelo solicitante responsável."}
+                    </span>
+                  </div>
                 </div>
-
-                <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100">
-                  <span className="text-slate-400 font-bold uppercase text-[10px] block">Valor Pago</span>
-                  <span className="text-sm sm:text-base font-bold block mt-0.5 text-emerald-600">
-                    R$ {paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                  </span>
-                </div>
+                <Badge className="bg-amber-600 text-white font-bold text-xs py-1 px-3 shrink-0">
+                  ⏳ Em Confirmação
+                </Badge>
               </div>
+            ) : (
+              <>
+                <div className={`grid grid-cols-1 ${paidAmount > 0 ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-2.5 text-xs`}>
+                  <div className="p-3 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
+                    <span className="text-[#5B6673] font-bold uppercase text-[10px] block">Valor no Cartão de Crédito</span>
+                    <span className="text-sm sm:text-base font-extrabold font-mono text-[#091E26] block mt-0.5">
+                      R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                    </span>
+                  </div>
 
-              {stayPackages.length > 1 || resolvedPayments.length > 1 ? (
-                <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 flex flex-col items-start gap-3 text-xs text-emerald-900">
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 w-full">
-                    <div className="flex items-center gap-2">
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                      <div>
-                        <span className="font-bold block text-sm">Reserva 100% Confirmada & Liquidada!</span>
-                        <span className="text-emerald-800 text-xs">
-                          {stayPackages.length > 1
-                            ? (resolvedPayments.length > 1
-                                ? `Liquidado em ${resolvedPayments.length} pagamentos (${stayPackages.map(p => `${p.channelLabel}: R$ ${p.totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`
-                                : `Liquidado em 1 pagamento (${stayPackages.map(p => `${p.channelLabel}: R$ ${p.totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`)
-                            : `Liquidado em ${resolvedPayments.length} pagamentos (${resolvedPayments.map((p: any, i: number) => `${i + 1}º: R$ ${Number(p.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`}
-                        </span>
-                      </div>
+                  {paidAmount > 0 && (
+                    <div className="p-3 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
+                      <span className="text-[#5B6673] font-bold uppercase text-[10px] block">Valor Recebido</span>
+                      <span className="text-sm sm:text-base font-extrabold font-mono block mt-0.5 text-[#5B6673]">
+                        R$ {paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                      </span>
                     </div>
-                    {reservation.paidAt && (
-                      <span className="text-[11px] font-medium text-emerald-700 bg-white/80 px-2.5 py-1 rounded-xl border border-emerald-200 shrink-0">
-                        Última baixa: {formatPaymentDateTime(reservation.paidAt)}
+                  )}
+
+                  <div className="p-3 bg-emerald-50/85 rounded-2xl border border-emerald-200">
+                    <span className="text-emerald-800 font-bold uppercase text-[10px] block">Valor com Desconto no PIX (-5%)</span>
+                    <span className="text-sm sm:text-base font-extrabold font-mono text-emerald-700 block mt-0.5">
+                      R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                    </span>
+                    {chargesSubtotalInPortal > 0 && ratesSubtotalInPortal > 0 && (
+                      <span className="text-[10.5px] font-medium text-emerald-800/80 block mt-0.5">
+                        Diárias: R$ {ratesSubtotalInPortal.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} + Taxa de Limpeza: R$ {chargesSubtotalInPortal.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                       </span>
                     )}
                   </div>
-
-                  <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-emerald-200/60">
-                    {resolvedPayments.map((p: any, idx: number) => {
-                      const title = getPaymentTitle(p, idx, resolvedPayments.length, stayPackages, resolvedPayments)
-                      const method = formatPaymentMethodDisplay(p.method, p.notes)
-                      const dateStr = formatPaymentDateTime(p.date)
-                      return (
-                        <div key={p.id || idx} className="p-2.5 bg-white/90 rounded-xl border border-emerald-200/80 text-[11px] space-y-1">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-bold text-slate-800 line-clamp-1">{title}</span>
-                            <span className="font-mono font-bold text-emerald-700 shrink-0">
-                              R$ {Number(p.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between text-slate-500 text-[10.5px]">
-                            <span>{method}</span>
-                            {dateStr && <span>{dateStr}</span>}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
                 </div>
-              ) : (
-                <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-emerald-900">
-                  <div className="flex items-center gap-2">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                    <div>
-                      <span className="font-bold block text-sm">Reserva 100% Confirmada!</span>
-                      <span className="text-emerald-800 text-xs">
-                        {isOta 
-                          ? (channelLower.includes("booking") 
-                              ? "Liquidado diretamente via Booking.com." 
-                              : "Liquidado diretamente via Airbnb.")
-                          : (isCardPayment 
-                              ? (isDebitCard ? "Liquidado via Cartão de Débito." : (reservation.mpPaymentId ? "Liquidado via Cartão de Crédito (Mercado Pago)." : "Liquidado via Cartão de Crédito."))
-                              : (channelLower.includes("whatsapp") && !reservation.pixEndToEndId && !reservation.pixTxId
-                                  ? "Liquidado e confirmado via WhatsApp (CorpFlats)." 
-                                  : "Liquidado via PIX Banco Inter."))}
-                      </span>
-                    </div>
-                  </div>
-                  {reservation.paidAt && (
-                    <span className="text-[11px] font-medium text-emerald-700 bg-white/80 px-2.5 py-1 rounded-xl border border-emerald-200">
-                      {formatPaymentDateTime(reservation.paidAt)}
-                    </span>
-                  )}
-                </div>
-              )}
-            </>
-          )}
 
-          {/* Botão de Ver e Baixar Recibo de Pagamento e Receber no WhatsApp */}
-          {isPaid && !hideFinancialForGuest && (
-            <div className="pt-2 border-t border-slate-100/80 grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <Button
-                type="button"
-                onClick={() => setReceiptModalOpen(true)}
-                className="w-full h-auto min-h-11 py-2.5 px-4 rounded-2xl bg-white hover:bg-emerald-50/70 active:scale-[0.99] border border-emerald-300 text-emerald-950 font-bold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-2xs inline-flex items-center justify-center gap-2 transition-all"
-              >
-                <FileText className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Ver / Baixar Recibo</span>
-              </Button>
-
-              <Button
-                type="button"
-                onClick={handleSendWhatsAppVoucher}
-                disabled={sendingWaVoucher}
-                className="w-full h-auto min-h-11 py-2.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-sm inline-flex items-center justify-center gap-2 transition-all disabled:opacity-75"
-              >
-                <WhatsAppIcon className={`w-4 h-4 shrink-0 ${sendingWaVoucher ? "animate-spin" : ""}`} />
-                <span>{waVoucherSent ? "✓ Enviado pro seu WhatsApp!" : (sendingWaVoucher ? "Enviando..." : "Receber no WhatsApp")}</span>
-              </Button>
-            </div>
-          )}
-
-          {/* Boletos Faturados & Notas Fiscais Emitidas (NFS-e) — Exibido apenas quando !hideFinancialForGuest */}
-          {!hideFinancialForGuest && (
-            <FinancialDocumentsSection
-              boletos={Array.isArray(data?.boletos) ? data.boletos : []}
-              preBoletos={Array.isArray(data?.preBoletos) ? data.preBoletos : []}
-              nfseInvoices={Array.isArray(data?.nfseInvoices) ? data.nfseInvoices : []}
-              title="Boletos & Notas Fiscais (NFS-e) desta Reserva"
-            />
-          )}
-
-          {isPaid && reservation?.expiredStayExtension && !reservation?.pendingStayExtension && !hideFinancialForGuest && (
-            <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-300 text-xs text-amber-950 space-y-2">
-              <div className="flex items-start gap-2.5">
-                <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div className="space-y-0.5">
-                  <span className="font-bold block">
-                    ⏳ O prazo da diária extra adicional expirou sem confirmação de pagamento
-                  </span>
-                  <span className="text-[11px] text-amber-900 block leading-relaxed">
-                    Fique tranquilo(a): sua reserva principal de <strong>{formatDate(reservation.checkinDate)}</strong> a <strong>{formatDate(reservation.checkoutDate)}</strong> permanece <strong>100% confirmada e quitada</strong>. Caso ainda deseje prorrogar até {formatDate(reservation.expiredStayExtension.attemptedCheckoutDate)}, fale conosco pelo WhatsApp para verificarmos a disponibilidade.
-                  </span>
-                </div>
-              </div>
-              <a
-                href={`https://wa.me/${finalWaNumber}?text=${encodeURIComponent(`Olá! Gostaria de reativar a diária extra da minha reserva ${reservation.code} (saída em ${formatDate(reservation.expiredStayExtension.attemptedCheckoutDate)}).`)}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs transition-all"
-              >
-                <WhatsAppIcon className="w-3.5 h-3.5" />
-                <span>Solicitar Reativação da Diária Extra</span>
-              </a>
-            </div>
-          )}
-
-          {/* Se NÃO PAGO (exceto Boleto Faturado): Permanece com Resumo Financeiro Completo para Pagamento */}
-          {!isPaid && !isFaturadoBoleto && !hideFinancialForGuest && (
-            <div className={`grid grid-cols-1 ${paidAmount > 0 ? "sm:grid-cols-3" : "sm:grid-cols-2"} gap-2.5 text-xs`}>
-              <div className="p-3 bg-slate-50 rounded-2xl border border-slate-200">
-                <span className="text-slate-500 font-bold uppercase text-[10px] block">Valor no Cartão de Crédito</span>
-                <span className="text-sm sm:text-base font-bold text-slate-900 block mt-0.5">
-                  R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                </span>
-              </div>
-
-              {paidAmount > 0 && (
-                <div className="p-3 bg-slate-50 rounded-2xl border border-slate-100">
-                  <span className="text-slate-400 font-bold uppercase text-[10px] block">Valor Recebido</span>
-                  <span className="text-sm sm:text-base font-bold block mt-0.5 text-slate-600">
-                    R$ {paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                  </span>
-                </div>
-              )}
-
-              <div className="p-3 bg-emerald-50/90 rounded-2xl border border-emerald-200">
-                <span className="text-emerald-800 font-bold uppercase text-[10px] block">Valor com Desconto no PIX (-5%)</span>
-                <span className="text-sm sm:text-base font-black text-emerald-700 block mt-0.5">
-                  R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                </span>
-                {chargesSubtotalInPortal > 0 && ratesSubtotalInPortal > 0 && (
-                  <span className="text-[10.5px] font-medium text-emerald-800/80 block mt-0.5">
-                    Diárias: R$ {ratesSubtotalInPortal.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} + Taxa de Limpeza: R$ {chargesSubtotalInPortal.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                  </span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Se NÃO PAGO (exceto Boleto Faturado): Seletor de Método e Instruções */}
-          {!isPaid && !isFaturadoBoleto && !hideFinancialForGuest && (
-            <div className="space-y-4 pt-2">
-              {reservation.status === "pre_reserva" && reservation.expiresAt && (
-                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5">
-                  <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <span className="font-bold block">
-                      ⏳ Validade desta Pré-Reserva: até {format(new Date(reservation.expiresAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
-                    </span>
-                    <span className="text-[11px] text-amber-800 block">
-                      Conclua o pagamento dentro deste prazo para confirmar sua reserva. Após esse horário sem confirmação de pagamento, a pré-reserva expira automaticamente e o flat é liberado.
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {reservation.status !== "pre_reserva" &&
-                reservation.pendingStayExtension?.isPreReservationHold &&
-                reservation.pendingStayExtension?.status === "pending_payment" &&
-                reservation.pendingStayExtension?.expiresAt && (
-                  <div className="p-3.5 rounded-2xl bg-amber-50 border border-dashed border-amber-400 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-start gap-2.5">
+                <div className="space-y-4 pt-1">
+                  {reservation.status === "pre_reserva" && reservation.expiresAt && (
+                    <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5">
                       <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                       <div className="space-y-0.5">
                         <span className="font-bold block">
-                          ⏳ Pré-Reserva de +{reservation.pendingStayExtension.extraNights || 1} Diária(s) Extra(s): até {format(new Date(reservation.pendingStayExtension.expiresAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
+                          ⏳ Validade desta Pré-Reserva: até {format(new Date(reservation.expiresAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
                         </span>
-                        <span className="text-[11px] text-amber-800 block leading-relaxed">
-                          Conclua o pagamento do saldo adicional dentro deste prazo para confirmar a prorrogação. Caso o tempo expire, apenas a(s) diária(s) extra(s) será(ão) cancelada(s) e sua reserva original permanecerá 100% confirmada.
+                        <span className="text-[11px] text-amber-800 block">
+                          Conclua o pagamento dentro deste prazo para confirmar sua reserva. Após esse horário sem confirmação de pagamento, a pré-reserva expira automaticamente e o flat é liberado.
                         </span>
                       </div>
                     </div>
-                    <HoldCountdownBadge
-                      expiresAt={reservation.pendingStayExtension.expiresAt}
-                      onExpire={() => fetchPortalData()}
-                    />
-                  </div>
-                )}
-
-              <div className="space-y-1.5">
-                <Label className="text-xs font-bold text-slate-700 block">
-                  Selecione ou altere a forma de pagamento:
-                </Label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleChangePaymentMethod("pix")}
-                    disabled={changingMethod}
-                    className={`p-3 rounded-2xl border text-left transition-all flex items-center gap-2.5 ${
-                      paymentMethodTab === "pix"
-                        ? "border-sky-500 bg-sky-50/70 text-sky-900 ring-2 ring-sky-400/40 shadow-xs"
-                        : "border-slate-200 hover:bg-slate-50 text-slate-700"
-                    }`}
-                  >
-                    <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
-                      paymentMethodTab === "pix" ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-600"
-                    }`}>
-                      ⚡
-                    </div>
-                    <div>
-                      <span className="font-bold text-xs sm:text-sm block leading-tight">PIX Instantâneo (-5%)</span>
-                      <span className="text-[10.5px] text-slate-500 hidden sm:block">R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} • Baixa Imediata</span>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => handleChangePaymentMethod("card")}
-                    disabled={changingMethod}
-                    className={`p-3 rounded-2xl border text-left transition-all flex items-center gap-2.5 ${
-                      paymentMethodTab === "card"
-                        ? "border-sky-500 bg-sky-50/70 text-sky-900 ring-2 ring-sky-400/40 shadow-xs"
-                        : "border-slate-200 hover:bg-slate-50 text-slate-700"
-                    }`}
-                  >
-                    <div className={`w-8 h-8 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
-                      paymentMethodTab === "card" ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-600"
-                    }`}>
-                      <CreditCard className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="font-bold text-xs sm:text-sm block leading-tight">Cartão de Crédito</span>
-                      <span className="text-[10.5px] text-slate-500 hidden sm:block">R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} • Mercado Pago</span>
-                    </div>
-                  </button>
-                </div>
-              </div>
-
-              {/* Aba PIX */}
-              {paymentMethodTab === "pix" && (
-                <div id="secao-pix-pagamento" className="p-4 sm:p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4 text-center">
-                  {copiedPix && (
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 animate-in fade-in slide-in-from-top-1 shadow-sm">
-                      <Check className="w-4 h-4 text-emerald-600 shrink-0" />
-                      <span>Código PIX copiado com sucesso! Abra o app do seu banco e cole para pagar.</span>
-                    </div>
                   )}
 
-                  <div className="space-y-1">
-                    <span className="text-sm font-bold text-slate-900 block">
-                      Pague via PIX com Baixa Automática
-                    </span>
-                    <span className="text-xs text-slate-500 block max-w-md mx-auto">
-                      Abra o aplicativo do seu banco, escolha <strong>Pagar com PIX</strong> e escaneie o QR Code abaixo ou copie o código:
-                    </span>
-                  </div>
-
-                  {/* QR Code */}
-                  {reservation.pixCopiaECola ? (
-                    <div className="inline-block p-3 bg-white rounded-2xl border border-slate-200 shadow-sm">
-                      <img
-                        src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(reservation.pixCopiaECola)}`}
-                        alt="QR Code PIX Banco Inter"
-                        className="w-44 h-44 sm:w-48 sm:h-48 mx-auto"
-                      />
-                    </div>
-                  ) : (
-                    <div className="p-6 bg-white rounded-2xl border border-slate-200 text-xs text-slate-500">
-                      Gerando cobrança PIX oficial...
-                    </div>
-                  )}
-
-                  {/* Código Copia e Cola */}
-                  {reservation.pixCopiaECola && (
-                    <div className="space-y-2 max-w-lg mx-auto">
-                      <div className="flex flex-wrap items-center gap-1.5 p-2 bg-white rounded-xl border border-slate-200 text-left">
-                        <span className="font-mono text-[11px] text-slate-600 truncate flex-1 min-w-[140px] px-1 select-all">
-                          {reservation.pixCopiaECola}
-                        </span>
-                        <Button
-                          type="button"
-                          size="sm"
-                          onClick={handleCopyPix}
-                          className={`w-full sm:w-auto h-8 px-3 rounded-lg text-xs font-bold gap-1.5 shrink-0 transition-all ${
-                            copiedPix ? "bg-emerald-600 text-white" : "bg-slate-900 hover:bg-slate-800 text-white"
-                          }`}
-                        >
-                          {copiedPix ? <Check className="w-3.5 h-3.5 shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
-                          <span>{copiedPix ? "Copiado!" : "Copiar Código PIX"}</span>
-                        </Button>
+                  {reservation.status !== "pre_reserva" &&
+                    reservation.pendingStayExtension?.isPreReservationHold &&
+                    reservation.pendingStayExtension?.status === "pending_payment" &&
+                    reservation.pendingStayExtension?.expiresAt && (
+                      <div className="p-3.5 rounded-2xl bg-amber-50 border border-dashed border-amber-400 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-start gap-2.5">
+                          <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <span className="font-bold block">
+                              ⏳ Pré-Reserva de +{reservation.pendingStayExtension.extraNights || 1} Diária(s) Extra(s): até {format(new Date(reservation.pendingStayExtension.expiresAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR })}
+                            </span>
+                            <span className="text-[11px] text-amber-800 block leading-relaxed">
+                              Conclua o pagamento do saldo adicional dentro deste prazo para confirmar a prorrogação. Caso o tempo expire, apenas a(s) diária(s) extra(s) será(ão) cancelada(s) e sua reserva original permanecerá 100% confirmada.
+                            </span>
+                          </div>
+                        </div>
+                        <HoldCountdownBadge
+                          expiresAt={reservation.pendingStayExtension.expiresAt}
+                          onExpire={() => fetchPortalData()}
+                        />
                       </div>
-                    </div>
-                  )}
+                    )}
 
-                  {/* Ações e Polling */}
-                  <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={handleCheckPaymentStatus}
-                      disabled={checkingPayment}
-                      className="w-full sm:w-auto h-auto min-h-10 py-2 px-4 rounded-xl text-xs font-bold border-slate-300 hover:bg-white text-slate-700 gap-2 whitespace-normal leading-tight text-center shadow-sm active:scale-95 transition-all"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${checkingPayment ? "animate-spin text-sky-600" : ""}`} />
-                      <span>{checkingPayment ? "Consultando Banco Inter..." : "Já fiz o PIX • Verificar Pagamento"}</span>
-                    </Button>
-                  </div>
-
-                  {paymentPendingFeedback && (
-                    <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5 text-left max-w-md mx-auto animate-in fade-in">
-                      <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                      <div className="space-y-0.5">
-                        <span className="font-bold block">Aguardando registro no Banco Inter</span>
-                        <p className="text-[11.5px] text-amber-800 leading-relaxed">
-                          Se você acabou de pagar no app do seu banco, pode levar de 15 a 30 segundos para o sistema bancário registrar a compensação. Aguarde alguns instantes e clique novamente em <strong>Verificar Pagamento</strong>.
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  {paymentSuccessNotice && (
-                    <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-900 flex items-center gap-2.5 text-left max-w-md mx-auto animate-in fade-in shadow-xs">
-                      <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
-                      <div>
-                        <span className="font-bold block text-sm">Pagamento Confirmado!</span>
-                        <span className="text-[11.5px] text-emerald-800">Seu PIX foi identificado com sucesso no Banco Inter. Sua reserva está confirmada!</span>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="text-[11px] text-emerald-700 flex items-center justify-center gap-1.5 font-medium">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping shrink-0" />
-                    <span>Verificação automática ativa em tempo real. Assim que pagar, sua página será atualizada!</span>
-                  </div>
-                </div>
-              )}
-
-              {/* Aba Cartão de Crédito (Mercado Pago) */}
-              {paymentMethodTab === "card" && (
-                <div className="p-4 sm:p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4 text-center">
-                  <div className="space-y-1">
-                    <span className="text-sm font-bold text-slate-900 block">
-                      Pagamento no Cartão de Crédito
-                    </span>
-                    <span className="text-xs text-slate-500 block max-w-md mx-auto">
-                      Pagamento 100% seguro processado pelo <strong>Mercado Pago Checkout Pro</strong> com todas as bandeiras.
-                    </span>
-                  </div>
-
-                  <div className="max-w-md mx-auto p-4 bg-white rounded-2xl border border-slate-200 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-1 text-xs border-b border-slate-100 pb-2">
-                      <span className="text-slate-500">Valor no Cartão de Crédito:</span>
-                      <strong className="text-slate-900 text-sm">
-                        R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
-                      </strong>
-                    </div>
-
-                    {reservation.mpInitPoint ? (
-                      <a
-                        href={reservation.mpInitPoint}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-md hover:shadow-lg active:scale-95 transition-all"
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-bold text-[#091E26] block">
+                      Selecione ou altere a forma de pagamento:
+                    </Label>
+                    <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
+                      <button
+                        type="button"
+                        onClick={() => handleChangePaymentMethod("pix")}
+                        disabled={changingMethod}
+                        className={`p-2.5 rounded-xl text-left transition-all flex items-center justify-center sm:justify-start gap-2 ${
+                          paymentMethodTab === "pix"
+                            ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                            : "text-[#5B6673] hover:text-[#091E26]"
+                        }`}
                       >
-                        <CreditCard className="w-4 h-4 shrink-0" />
-                        <span>Pagar no Cartão (Mercado Pago)</span>
-                        <ExternalLink className="w-3.5 h-3.5 opacity-80 shrink-0" />
-                      </a>
-                    ) : (
-                      <Button
+                        <QrCode className="w-4 h-4 shrink-0" />
+                        <div>
+                          <span className="font-extrabold text-xs block leading-tight">PIX (-5% OFF)</span>
+                          <span className={`text-[10px] hidden sm:block ${paymentMethodTab === "pix" ? "text-white/75" : "text-[#5B6673]"}`}>
+                            R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} • Baixa Imediata
+                          </span>
+                        </div>
+                      </button>
+
+                      <button
                         type="button"
                         onClick={() => handleChangePaymentMethod("card")}
                         disabled={changingMethod}
-                        className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-md gap-2"
+                        className={`p-2.5 rounded-xl text-left transition-all flex items-center justify-center sm:justify-start gap-2 ${
+                          paymentMethodTab === "card"
+                            ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                            : "text-[#5B6673] hover:text-[#091E26]"
+                        }`}
                       >
                         <CreditCard className="w-4 h-4 shrink-0" />
-                        <span>{changingMethod ? "Gerando link de pagamento..." : "Gerar Link de Pagamento no Cartão"}</span>
-                      </Button>
-                    )}
-
-                    <div className="pt-2 border-t border-slate-100">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={handleCheckPaymentStatus}
-                        disabled={checkingPayment}
-                        className="w-full h-auto py-1.5 px-2 text-xs text-slate-600 hover:text-slate-900 font-semibold gap-1.5 whitespace-normal leading-tight text-center"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${checkingPayment ? "animate-spin text-sky-600" : ""}`} />
-                        <span>Já realizei o pagamento no cartão (Verificar)</span>
-                      </Button>
+                        <div>
+                          <span className="font-extrabold text-xs block leading-tight">Cartão de Crédito</span>
+                          <span className={`text-[10px] hidden sm:block ${paymentMethodTab === "card" ? "text-white/75" : "text-[#5B6673]"}`}>
+                            R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} • Mercado Pago
+                          </span>
+                        </div>
+                      </button>
                     </div>
                   </div>
-                </div>
-              )}
-            </div>
-          )}
-        </Card>
-        )}
 
-        {/* ── 2. Card: Acomodação & Chave de Acesso / Portaria ───────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-7 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  {/* Aba PIX */}
+                  {paymentMethodTab === "pix" && (
+                    <div id="secao-pix-pagamento" className="p-4 sm:p-6 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-4 text-center">
+                      {copiedPix && (
+                        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 animate-in fade-in slide-in-from-top-1 shadow-sm">
+                          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>Código PIX copiado com sucesso! Abra o app do seu banco e cole para pagar.</span>
+                        </div>
+                      )}
+
+                      <div className="space-y-1">
+                        <span className="text-sm font-extrabold text-[#091E26] block">
+                          Pague via PIX com Baixa Automática
+                        </span>
+                        <span className="text-xs text-[#5B6673] block max-w-md mx-auto">
+                          Abra o aplicativo do seu banco, escolha <strong>Pagar com PIX</strong> e escaneie o QR Code abaixo ou copie o código:
+                        </span>
+                      </div>
+
+                      {/* QR Code */}
+                      {reservation.pixCopiaECola ? (
+                        <div className="inline-block p-3 bg-white rounded-2xl border border-[#E7E0D5] shadow-sm">
+                          <img
+                            src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(reservation.pixCopiaECola)}`}
+                            alt="QR Code PIX Banco Inter"
+                            className="w-44 h-44 sm:w-48 sm:h-48 mx-auto"
+                          />
+                        </div>
+                      ) : (
+                        <div className="p-6 bg-white rounded-2xl border border-[#E7E0D5] text-xs text-[#5B6673]">
+                          Gerando cobrança PIX oficial...
+                        </div>
+                      )}
+
+                      {/* Código Copia e Cola */}
+                      {reservation.pixCopiaECola && (
+                        <div className="space-y-2 max-w-lg mx-auto">
+                          <div className="flex flex-wrap items-center gap-1.5 p-2 bg-white rounded-xl border border-[#E7E0D5] text-left">
+                            <span className="font-mono text-[11px] text-[#5B6673] truncate flex-1 min-w-[140px] px-1 select-all">
+                              {reservation.pixCopiaECola}
+                            </span>
+                            <Button
+                              type="button"
+                              size="sm"
+                              onClick={handleCopyPix}
+                              className={`w-full sm:w-auto h-9 px-3.5 rounded-lg text-xs font-extrabold gap-1.5 shrink-0 transition-all ${
+                                copiedPix
+                                  ? "bg-emerald-600 text-white"
+                                  : "bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50"
+                              }`}
+                            >
+                              {copiedPix ? <Check className="w-3.5 h-3.5 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />}
+                              <span>{copiedPix ? "Copiado!" : "Copiar Código PIX"}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Ações e Polling */}
+                      <div className="flex flex-col sm:flex-row items-center justify-center gap-2 pt-1">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={handleCheckPaymentStatus}
+                          disabled={checkingPayment}
+                          className="w-full sm:w-auto h-auto min-h-10 py-2 px-4 rounded-xl text-xs font-bold bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] gap-2 whitespace-normal leading-tight text-center shadow-2xs active:scale-95 transition-all"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 text-[#C5A059] shrink-0 ${checkingPayment ? "animate-spin" : ""}`} />
+                          <span>{checkingPayment ? "Consultando Banco Inter..." : "Já fiz o PIX • Verificar Pagamento"}</span>
+                        </Button>
+                      </div>
+
+                      {paymentPendingFeedback && (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-start gap-2.5 text-left max-w-md mx-auto animate-in fade-in">
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <span className="font-bold block">Aguardando registro no Banco Inter</span>
+                            <p className="text-[11.5px] text-amber-800 leading-relaxed">
+                              Se você acabou de pagar no app do seu banco, pode levar de 15 a 30 segundos para o sistema bancário registrar a compensação. Aguarde alguns instantes e clique novamente em <strong>Verificar Pagamento</strong>.
+                            </p>
+                          </div>
+                        </div>
+                      )}
+
+                      {paymentSuccessNotice && (
+                        <div className="p-3.5 bg-emerald-50 border border-emerald-300 rounded-xl text-xs text-emerald-900 flex items-center gap-2.5 text-left max-w-md mx-auto animate-in fade-in shadow-xs">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div>
+                            <span className="font-bold block text-sm">Pagamento Confirmado!</span>
+                            <span className="text-[11.5px] text-emerald-800">Seu PIX foi identificado com sucesso no Banco Inter. Sua reserva está confirmada!</span>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="text-[11px] text-emerald-700 flex items-center justify-center gap-1.5 font-medium">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping shrink-0" />
+                        <span>Verificação automática ativa em tempo real. Assim que pagar, sua página será atualizada!</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Aba Cartão de Crédito (Mercado Pago) */}
+                  {paymentMethodTab === "card" && (
+                    <div className="p-4 sm:p-6 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-4 text-center">
+                      <div className="space-y-1">
+                        <span className="text-sm font-extrabold text-[#091E26] block">
+                          Pagamento no Cartão de Crédito
+                        </span>
+                        <span className="text-xs text-[#5B6673] block max-w-md mx-auto">
+                          Pagamento 100% seguro processado pelo <strong>Mercado Pago Checkout Pro</strong> com todas as bandeiras.
+                        </span>
+                      </div>
+
+                      <div className="max-w-md mx-auto p-4 bg-white rounded-2xl border border-[#E7E0D5] space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-1 text-xs border-b border-[#EFEAE2] pb-2">
+                          <span className="text-[#5B6673]">Valor no Cartão de Crédito:</span>
+                          <strong className="text-[#091E26] text-sm font-mono">
+                            R$ {cardPendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                          </strong>
+                        </div>
+
+                        {reservation.mpInitPoint ? (
+                          <a
+                            href={reservation.mpInitPoint}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-md active:scale-95 transition-all"
+                          >
+                            <CreditCard className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                            <span>Pagar no Cartão (Mercado Pago)</span>
+                            <ExternalLink className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
+                          </a>
+                        ) : (
+                          <Button
+                            type="button"
+                            onClick={() => handleChangePaymentMethod("card")}
+                            disabled={changingMethod}
+                            className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-md gap-2"
+                          >
+                            <CreditCard className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                            <span>{changingMethod ? "Gerando link de pagamento..." : "Gerar Link de Pagamento no Cartão"}</span>
+                          </Button>
+                        )}
+
+                        <div className="pt-2 border-t border-[#EFEAE2]">
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleCheckPaymentStatus}
+                            disabled={checkingPayment}
+                            className="w-full h-auto py-1.5 px-2 text-xs text-[#0F3D4C] hover:bg-[#FAF7F2] font-semibold gap-1.5 whitespace-normal leading-tight text-center"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 text-[#C5A059] shrink-0 ${checkingPayment ? "animate-spin" : ""}`} />
+                            <span>Já realizei o pagamento no cartão (Verificar)</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Boletos / Notas Fiscais vinculados se existirem em reserva pendente */}
+                <FinancialDocumentsSection
+                  boletos={Array.isArray(data?.boletos) ? data.boletos : []}
+                  preBoletos={Array.isArray(data?.preBoletos) ? data.preBoletos : []}
+                  nfseInvoices={Array.isArray(data?.nfseInvoices) ? data.nfseInvoices : []}
+                  title="Boletos & Notas Fiscais (NFS-e) desta Reserva"
+                />
+              </>
+            )}
+          </Card>
+        ) : null}
+
+        {/* ── 2. Card: Acomodação & Chave de Acesso / Portaria 24h ───────────── */}
+        <Card
+          id="secao-chave"
+          className="scroll-mt-24 bg-white rounded-[22px] border border-[#E7E0D5] shadow-sm shadow-[#091E26]/5 p-4 sm:p-6 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAE2] pb-3">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center font-black text-sm shrink-0">
-                <Building2 className="w-4 h-4" />
+              <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center shrink-0">
+                <KeyRound className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-base font-black text-slate-900">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                  Acesso & Portaria 24h
+                </span>
+                <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
                   {reservation.roomCategory || "Flat Studio Executivo Soho"}
                 </h2>
-                <span className="text-xs text-slate-500">
-                  Unidade privativa completa, climatizada e com cozinha compacta
-                </span>
               </div>
             </div>
 
             <Badge className={
               isCancelled
-                ? "bg-rose-50 text-rose-700 border-rose-200 font-bold text-xs"
+                ? "bg-rose-50 text-rose-700 border border-rose-200 font-bold text-[10.5px] rounded-full"
                 : data.isCheckinToday 
-                  ? (isFlatReadyEffective ? "bg-emerald-50 text-emerald-700 border-emerald-200 font-bold text-xs" : (isActivelyCleaning || !isPastOrExact14h ? "bg-amber-50 text-amber-700 border-amber-200 font-bold text-xs" : "bg-emerald-50 text-emerald-700 border-emerald-200 font-bold text-xs"))
-                  : "bg-emerald-50 text-emerald-700 border-emerald-200 font-bold text-xs"
+                  ? (isFlatReadyEffective ? "bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10.5px] rounded-full" : (isActivelyCleaning || !isPastOrExact14h ? "bg-amber-50 text-amber-900 border border-amber-200 font-bold text-[10.5px] rounded-full" : "bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10.5px] rounded-full"))
+                  : "bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10.5px] rounded-full"
             }>
               {isCancelled
                 ? "✕ Reserva Cancelada"
@@ -4430,29 +4324,29 @@ export default function GuestPortal() {
             </Badge>
           </div>
 
-          <div className="p-4 sm:p-5 rounded-2xl bg-slate-50/80 border border-slate-100 space-y-3">
+          <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-sky-600 text-white flex items-center justify-center font-black text-xl shadow-xs shrink-0">
+                <div className="w-12 h-12 rounded-2xl bg-[#091E26] border border-[#C5A059]/55 text-[#E5C98B] flex items-center justify-center font-extrabold text-lg font-mono shadow-xs shrink-0">
                   {reservation.flatNumber}
                 </div>
                 <div>
-                  <span className="text-base font-black text-slate-900 block">
+                  <span className="text-sm sm:text-base font-extrabold text-[#091E26] block">
                     Apartamento {reservation.flatNumber}
                   </span>
-                  <span className="text-xs text-slate-500">
-                    Dirija-se à <strong>portaria 24h</strong> e informe seu <strong>nome</strong> e o número do flat.
+                  <span className="text-xs text-[#5B6673]">
+                    Dirija-se à <strong className="text-[#091E26]">portaria 24h</strong> e informe seu <strong className="text-[#091E26]">nome</strong> e o número do flat.
                   </span>
                 </div>
               </div>
 
               {Boolean(accessCode && (isPaid || isB2b || isFaturadoBoleto) && ((data.isCheckinToday && (isPastOrExact14h || isFlatReadyEffective)) || reservation.status === "in_house" || reservation.status === "checkin")) && (
-                <div className="p-3 bg-white rounded-xl border border-slate-200 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+                <div className="p-2.5 px-3 bg-white rounded-xl border border-[#E7E0D5] flex flex-wrap items-center justify-between gap-3 shadow-2xs shrink-0">
                   <div>
-                    <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">
-                      Código de Liberação / Recepção 24h
+                    <span className="text-[9.5px] text-[#8C6D32] uppercase font-bold tracking-wider block">
+                      Código Portaria 24h
                     </span>
-                    <span className="font-mono text-base font-black text-slate-900">
+                    <span className="font-mono text-sm sm:text-base font-extrabold text-[#091E26]">
                       {accessCode}
                     </span>
                   </div>
@@ -4461,9 +4355,9 @@ export default function GuestPortal() {
                     size="sm"
                     variant="outline"
                     onClick={handleCopyKey}
-                    className="h-8 px-2.5 rounded-xl text-xs font-bold border-slate-200 hover:bg-slate-50 text-slate-700 flex items-center gap-1.5"
+                    className="h-8 px-2.5 rounded-lg text-xs font-bold border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#0F3D4C] flex items-center gap-1.5"
                   >
-                    {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <KeyRound className="w-3.5 h-3.5 text-amber-500 shrink-0" />}
+                    {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />}
                     <span>{copiedKey ? "Copiada!" : "Copiar"}</span>
                   </Button>
                 </div>
@@ -4477,7 +4371,7 @@ export default function GuestPortal() {
                   <div className="space-y-3">
                     {isFlatClean && isMinibarPendingEarly ? (
                       <div className="p-3.5 bg-amber-50/90 border border-amber-200/80 rounded-xl flex items-start gap-2.5 text-xs text-amber-900">
-                        <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                         <div className="space-y-1">
                           <span className="font-bold block text-amber-950">Apartamento Higienizado • Aguardando Conferência de Frigobar 🧊</span>
                           <p className="leading-relaxed">
@@ -4490,7 +4384,7 @@ export default function GuestPortal() {
                       </div>
                     ) : (
                       <div className="p-3.5 bg-amber-50/90 border border-amber-200/80 rounded-xl flex items-start gap-2.5 text-xs text-amber-900">
-                        <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                         <div className="space-y-1">
                           <span className="font-bold block text-amber-950">Apartamento em Preparação & Higienização 🧹</span>
                           <p className="leading-relaxed">
@@ -4533,10 +4427,10 @@ export default function GuestPortal() {
                     ) : (
                       <div className="p-3.5 bg-amber-50/90 border border-amber-300/80 rounded-xl space-y-2.5 text-xs text-amber-950">
                         <div className="flex items-start gap-2">
-                          <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                           <div>
                             <strong className="block font-bold">Que horas você pretende chegar hoje? ⏰</strong>
-                            <p className="text-[11px] text-amber-850 leading-relaxed mt-0.5">
+                            <p className="text-[11px] text-amber-900 leading-relaxed mt-0.5">
                               Se você já souber o seu horário, nos avise para priorizarmos a finalização do seu flat ou verificarmos a liberação de uma acomodação pronta para entrada imediata!
                             </p>
                           </div>
@@ -4558,10 +4452,10 @@ export default function GuestPortal() {
                                 setSelectedArrivalTime(t)
                                 setCustomArrivalTime("")
                               }}
-                              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all ${
                                 selectedArrivalTime === t 
-                                  ? "bg-amber-700 text-white shadow-xs scale-105" 
-                                  : "bg-white border border-amber-200 text-amber-900 hover:bg-amber-100"
+                                  ? "bg-[#091E26] text-[#E5C98B] border-[#091E26] shadow-xs" 
+                                  : "bg-white border-amber-300 text-[#091E26] hover:border-[#091E26]"
                               }`}
                             >
                               {t}
@@ -4584,7 +4478,7 @@ export default function GuestPortal() {
                             size="sm"
                             disabled={savingArrival || (!selectedArrivalTime && !customArrivalTime.trim())}
                             onClick={handleSaveEstimatedArrival}
-                            className="h-8 px-3 text-xs bg-amber-700 hover:bg-amber-800 text-white font-bold rounded-lg shrink-0 gap-1.5"
+                            className="h-8 px-3 text-xs bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/45 font-bold rounded-lg shrink-0 gap-1.5"
                           >
                             {savingArrival ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
                             <span>Salvar Previsão</span>
@@ -4595,7 +4489,7 @@ export default function GuestPortal() {
                               variant="ghost"
                               size="sm"
                               onClick={() => setEditingArrival(false)}
-                              className="h-8 px-2 text-xs text-slate-500 hover:text-slate-700 shrink-0"
+                              className="h-8 px-2 text-xs text-[#5B6673] hover:text-[#091E26] shrink-0"
                             >
                               Cancelar
                             </Button>
@@ -4647,48 +4541,759 @@ export default function GuestPortal() {
           </div>
         </Card>
 
+        {/* ── 3. Vitrine de Serviços no Flat: Café da Manhã & Frigobar (Fotos AVIF do Soho) ── */}
+        <section className={hasBreakfast ? "grid grid-cols-1 md:grid-cols-2 gap-4 items-stretch" : "space-y-4"}>
+          {/* Card Café da Manhã (Exibido apenas quando contratado) */}
+          {hasBreakfast && (
+            <Card
+              id="secao-cafe"
+              className="scroll-mt-24 bg-white border border-[#E7E0D5] rounded-[22px] overflow-hidden shadow-sm shadow-[#091E26]/5 flex flex-col justify-between p-0"
+            >
+              <div>
+                <div className="relative h-28 sm:h-32 overflow-hidden">
+                  <picture className="contents">
+                    <source
+                      type="image/avif"
+                      srcSet="/photos/soho/cafe-mesa-quarto-640w.avif 640w, /photos/soho/cafe-mesa-quarto-1024w.avif 1024w"
+                      sizes="(max-width: 768px) 100vw, 380px"
+                    />
+                    <source type="image/webp" srcSet="/photos/soho/cafe-mesa-quarto-640w.webp" />
+                    <img
+                      src="/photos/soho/cafe-mesa-quarto.jpg"
+                      alt="Café da Manhã servido no Flat Soho"
+                      width={640}
+                      height={427}
+                      loading="lazy"
+                      decoding="async"
+                      className="w-full h-full object-cover"
+                    />
+                  </picture>
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#091E26]/85 via-[#091E26]/30 to-transparent" />
+                  <div className="absolute top-2.5 right-2.5 px-2.5 py-0.5 rounded-full bg-[#091E26]/80 border border-[#C5A059]/60 text-[#E5C98B] text-[10px] font-bold backdrop-blur-xs">
+                    ☕ Incluso na Diária
+                  </div>
+                  <div className="absolute bottom-2.5 left-3.5 right-3.5 text-white">
+                    <span className="text-[10px] uppercase tracking-[0.14em] text-[#E5C98B] font-bold block">
+                      05h00 às 09h30 no flat
+                    </span>
+                    <h2 className="text-base font-extrabold leading-tight">Café da Manhã</h2>
+                  </div>
+                </div>
+
+                <div className="p-4 space-y-3">
+                  {!breakfastOrder && (
+                    <p className="text-xs text-[#5B6673] leading-relaxed">
+                      Monte seu pedido escolhendo frutas frescas, pães, bebidas quentes e geladas, e o horário exato de entrega no flat.
+                    </p>
+                  )}
+
+                  {/* Se houver pedido já agendado para a data */}
+                  {breakfastOrder && (
+                    <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="flex items-center gap-1.5 font-extrabold text-[#091E26]">
+                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <span>
+                            Agendado ({(breakfastOrder.date || breakfastOrder.deliveryDate) === format(new Date(), "yyyy-MM-dd") ? "Hoje" : format(parseISO(breakfastOrder.date || breakfastOrder.deliveryDate), "dd/MM", { locale: ptBR })})
+                          </span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-md bg-white border border-[#E7E0D5] text-[#0F3D4C] text-[10.5px] font-bold">
+                          ⏰ {breakfastOrder.deliveryTime || "08:00"}
+                        </span>
+                      </div>
+
+                      {breakfastOrder.items && Array.isArray(breakfastOrder.items) && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {breakfastOrder.items.map((it: any, idx: number) => (
+                            <span key={idx} className="inline-block bg-white border border-[#E7E0D5] text-[#1E293B] px-2 py-0.5 rounded-lg text-[10.5px] font-medium">
+                              {it.quantity > 1 ? `${it.quantity}x ` : ""}{it.name}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#EFEAE2]">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            const targetDt = breakfastOrder.date || breakfastOrder.deliveryDate || ""
+                            const dtQuery = targetDt ? `?date=${encodeURIComponent(targetDt)}` : ""
+                            setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/cafe${dtQuery}`)
+                          }}
+                          className="h-auto min-h-7 py-1 px-2.5 text-[11px] bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] flex items-center gap-1 rounded-lg font-bold"
+                        >
+                          <PenTool className="w-3 h-3 text-[#C5A059] shrink-0" />
+                          <span>Editar</span>
+                        </Button>
+
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => handleToggleFavorite(breakfastOrder.id)}
+                          disabled={favoriteTogglingId === breakfastOrder.id}
+                          className="h-auto min-h-7 py-1 px-2.5 text-[11px] bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#5B6673] flex items-center gap-1 rounded-lg font-bold"
+                        >
+                          <Star className={`w-3 h-3 shrink-0 ${breakfastOrder.isFavorite ? "fill-[#C5A059] text-[#C5A059]" : "text-[#C5A059]"}`} />
+                          <span>{breakfastOrder.isFavorite ? "Favoritado" : "Favoritar"}</span>
+                        </Button>
+
+                        {(reservation.lastBreakfastOrder || breakfastOrder) && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => handleOpenRepeatModal(reservation.lastBreakfastOrder || breakfastOrder)}
+                            className="h-auto min-h-7 py-1 px-2.5 text-[11px] bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#5B6673] flex items-center gap-1 rounded-lg font-bold"
+                          >
+                            <RotateCcw className="w-3 h-3 text-[#0F3D4C] shrink-0" />
+                            <span>Repetir</span>
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Botões de Ação do Café */}
+              <div className="p-4 pt-0 space-y-2">
+                {isPreReservaUnpaid || isExpiredPreReservation || isCancelled ? (
+                  <div className="p-3 rounded-2xl bg-amber-50/90 border border-amber-200/90 text-amber-900 text-[11px] leading-relaxed flex items-start gap-2">
+                    <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                    <div>
+                      <strong className="font-bold block text-amber-950">
+                        {isExpiredPreReservation ? "Pré-reserva expirada" : "Aguardando confirmação da reserva"}
+                      </strong>
+                      <span>
+                        O link para personalizar o cardápio é liberado exclusivamente após a confirmação do pagamento.
+                      </span>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <Button
+                      onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/cafe`)}
+                      className="w-full h-auto min-h-11 py-2.5 px-4 whitespace-normal leading-tight text-center bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 active:scale-[0.99] text-white border border-[#C5A059]/50 font-extrabold text-xs rounded-xl shadow-sm inline-flex items-center justify-center gap-2 transition-all"
+                    >
+                      <Coffee className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                      <span>{breakfastOrder ? "Alterar ou Agendar Outros Dias" : "Personalizar Cardápio do Café"}</span>
+                      <ArrowRight className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
+                    </Button>
+
+                    <button
+                      type="button"
+                      onClick={handleCopyCafeLink}
+                      className="w-full py-1.5 text-[11px] font-bold text-[#5B6673] hover:text-[#0F3D4C] inline-flex items-center justify-center gap-1.5 transition-colors"
+                    >
+                      {copiedCafeLink ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                          <span className="text-emerald-700">Link do Café Copiado!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3 shrink-0" />
+                          <span>Copiar link do café para acompanhante</span>
+                        </>
+                      )}
+                    </button>
+                  </>
+                )}
+              </div>
+            </Card>
+          )}
+
+          {/* Card: Cardápio Digital & Extrato do Frigobar no Flat */}
+          <Card
+            id="secao-frigobar"
+            className="scroll-mt-24 bg-white border border-[#E7E0D5] rounded-[22px] overflow-hidden shadow-sm shadow-[#091E26]/5 flex flex-col justify-between p-0"
+          >
+            <div>
+              <div className="relative h-28 sm:h-32 overflow-hidden">
+                <picture className="contents">
+                  <source
+                    type="image/avif"
+                    srcSet="/images/frigobar/hero-frigobar-a-640w.avif 640w, /images/frigobar/hero-frigobar-a-1024w.avif 1024w"
+                    sizes="(max-width: 768px) 100vw, 380px"
+                  />
+                  <source type="image/webp" srcSet="/images/frigobar/hero-frigobar-a-640w.webp" />
+                  <img
+                    src="/images/frigobar/hero-frigobar-a.jpg"
+                    alt="Frigobar e Bebidas no Flat Soho"
+                    width={640}
+                    height={427}
+                    loading="lazy"
+                    decoding="async"
+                    className="w-full h-full object-cover"
+                  />
+                </picture>
+                <div className="absolute inset-0 bg-gradient-to-t from-[#091E26]/85 via-[#091E26]/30 to-transparent" />
+                <div className="absolute top-2.5 right-2.5 px-2.5 py-0.5 rounded-full bg-[#091E26]/80 border border-[#C5A059]/60 text-[#E5C98B] text-[10px] font-bold backdrop-blur-xs">
+                  Extrato ao Vivo
+                </div>
+                <div className="absolute bottom-2.5 left-3.5 right-3.5 text-white">
+                  <span className="text-[10px] uppercase tracking-[0.14em] text-[#E5C98B] font-bold block">
+                    Bebidas, snacks & cortesias
+                  </span>
+                  <h2 className="text-base font-extrabold leading-tight">Frigobar no Flat</h2>
+                </div>
+              </div>
+
+              <div className="p-4 space-y-2.5">
+                {/* Sub-bloco Segregado: Kit de Boas-Vindas Consumido (Cortesia R$ 0,00) */}
+                {(() => {
+                  const welcomeKit = reservation?.welcomeKitConsumption || data?.welcomeKitConsumption || (data as any)?.minibarStatement?.welcomeKitSummary;
+                  const courtesyWater = Number(welcomeKit?.waterCups ?? welcomeKit?.waterCupsConsumed) || 0;
+                  const courtesyPeanuts = Number(welcomeKit?.mendoratoPeanuts ?? welcomeKit?.peanutsConsumed) || 0;
+                  if (courtesyWater <= 0 && courtesyPeanuts <= 0) return null;
+                  return (
+                    <div className="p-3 rounded-2xl bg-emerald-50/80 border border-emerald-200 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-bold text-emerald-900">
+                          <Gift className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          <span>Kit de Boas-Vindas</span>
+                        </div>
+                        <Badge variant="outline" className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px] font-bold">
+                          Cortesia
+                        </Badge>
+                      </div>
+                      <div className="space-y-1 text-emerald-900 font-medium text-[11px]">
+                        {courtesyWater > 0 && (
+                          <div className="flex items-center justify-between">
+                            <span>💧 {courtesyWater}x Copo d'Água Mineral 200ml</span>
+                            <span className="font-bold text-emerald-700 font-mono">R$ 0,00</span>
+                          </div>
+                        )}
+                        {courtesyPeanuts > 0 && (
+                          <div className="flex items-center justify-between">
+                            <span>🥜 {courtesyPeanuts}x Amendoim Mendorato 27g</span>
+                            <span className="font-bold text-emerald-700 font-mono">R$ 0,00</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {activeMinibarOrders.length > 0 ? (
+                  <div className="space-y-2">
+                    {activeMinibarOrders.map((ord: any) => {
+                      const invUrl = ord.invoice?.invoiceFileUrl || ord.invoice?.fileUrl || ord.invoiceFileUrl || "";
+                      const invName = ord.invoice?.invoiceFileName || ord.invoiceFileName || "Nota_Fiscal_Frigobar.pdf";
+                      const invNum = ord.invoice?.invoiceNumber || ord.invoiceNumber || "";
+                      const isOrdPaid = ord.paymentStatus === "pago" || ord.paymentStatus === "lancamento_quitado" || Boolean(invUrl);
+                      return (
+                        <div
+                          key={ord.id}
+                          className="flex flex-col gap-2 p-3 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-xs"
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-extrabold text-[#091E26]">
+                                Consumo ({ord.guestName || reservation.guestName})
+                              </span>
+                              <Badge
+                                variant="outline"
+                                className={
+                                  isOrdPaid
+                                    ? "bg-emerald-50 text-emerald-800 border-emerald-200 text-[10px] font-bold"
+                                    : "bg-amber-50 text-amber-800 border-amber-200 text-[10px] font-bold"
+                                }
+                              >
+                                {isOrdPaid ? "✓ Pago" : "Pendente"} • R$ {Number(ord.totalAmount || 0).toFixed(2).replace(".", ",")}
+                              </Badge>
+                              {invNum && (
+                                <Badge variant="outline" className="bg-white text-[#0F3D4C] border-[#C5A059]/45 text-[10px] font-bold">
+                                  NF #{invNum}
+                                </Badge>
+                              )}
+                            </div>
+                            {Array.isArray(ord.items) && ord.items.length > 0 && (
+                              <p className="text-[11px] text-[#5B6673]">
+                                {ord.items.map((it: any) => `${it.quantity}x ${it.productName || it.name}`).join(", ")}
+                              </p>
+                            )}
+                          </div>
+
+                          {invUrl ? (
+                            <a
+                              href={invUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              download={invName}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-[11px] shadow-2xs transition-all self-start"
+                            >
+                              <FileText className="w-3.5 h-3.5 text-[#E5C98B]" />
+                              <span>Baixar Nota Fiscal</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : isOrdPaid ? (
+                            <Badge variant="outline" className="bg-white text-[#5B6673] border-[#E7E0D5] text-[10px] self-start">
+                              NF em emissão
+                            </Badge>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-[#5B6673] leading-relaxed">
+                    Consulte preços, lançamentos diários, cortesias, pagamentos e Notas Fiscais do frigobar.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="p-4 pt-0">
+              <Button
+                onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/frigobar`)}
+                className="w-full h-auto min-h-11 py-2.5 px-4 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 active:scale-[0.99] text-white border border-[#C5A059]/50 font-extrabold text-xs rounded-xl shadow-sm inline-flex items-center justify-center gap-2 transition-all"
+              >
+                <Refrigerator className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                <span>Abrir Frigobar (Flat {reservation.flatNumber})</span>
+                <ArrowRight className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
+              </Button>
+            </div>
+          </Card>
+        </section>
+
+        {/* ── 4 & 5. Conforto no Flat: Rede Wi-Fi & Garagem Coberta ──────────────── */}
+        <section className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+          {/* Card: Rede Wi-Fi */}
+          <Card
+            id="secao-wifi"
+            className="scroll-mt-24 bg-white rounded-[22px] border border-[#E7E0D5] shadow-sm shadow-[#091E26]/5 p-4 sm:p-5 space-y-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAE2] pb-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center shrink-0">
+                  <Wifi className="w-4 h-4" />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                    Internet Privativa
+                  </span>
+                  <h2 className="text-sm font-extrabold text-[#091E26]">Rede Wi-Fi do Flat</h2>
+                </div>
+              </div>
+              <Badge variant="outline" className="bg-emerald-50 text-emerald-800 border-emerald-200 text-[10px] font-bold rounded-full">
+                ✓ Liberado
+              </Badge>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              <div className="p-3 bg-[#FAF7F2] rounded-xl border border-[#E7E0D5] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[9.5px] text-[#5B6673] uppercase font-bold tracking-wider block">Rede Wi-Fi (SSID)</span>
+                  <span className="font-mono font-extrabold text-[#091E26] text-sm block truncate">{wifiNetwork}</span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleCopySsid}
+                  className="h-8 px-2.5 rounded-lg text-xs font-bold bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] flex items-center gap-1 shrink-0"
+                >
+                  {copiedSsid ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />}
+                  <span>{copiedSsid ? "Copiada!" : "Copiar"}</span>
+                </Button>
+              </div>
+
+              <div className="p-3 bg-[#FAF7F2] rounded-xl border border-[#E7E0D5] flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[9.5px] text-[#5B6673] uppercase font-bold tracking-wider block">Senha de Acesso</span>
+                  <span className="font-mono font-extrabold text-[#091E26] text-sm block truncate">{wifiPassword}</span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={handleCopyWifi}
+                  className="h-8 px-2.5 rounded-lg text-xs font-bold bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] flex items-center gap-1 shrink-0"
+                >
+                  {copiedWifi ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />}
+                  <span>{copiedWifi ? "Copiada!" : "Copiar"}</span>
+                </Button>
+              </div>
+            </div>
+          </Card>
+
+          {/* Card: Estacionamento & Garagem Rotativa Gratuita */}
+          <Card
+            id="secao-garagem"
+            className="scroll-mt-24 bg-white rounded-[22px] border border-[#E7E0D5] shadow-sm shadow-[#091E26]/5 p-4 sm:p-5 space-y-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#EFEAE2] pb-2.5">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center shrink-0">
+                  <Car className="w-4 h-4" />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                    Estacionamento
+                  </span>
+                  <h2 className="text-sm font-extrabold text-[#091E26]">Garagem Rotativa Gratuita</h2>
+                </div>
+              </div>
+              <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                reservation.vehicle?.plate 
+                  ? "bg-emerald-50 text-emerald-800 border border-emerald-200" 
+                  : "bg-[#F4EFE7] text-[#0F3D4C] border border-[#C5A059]/45"
+              }`}>
+                {reservation.vehicle?.plate ? "✓ Veículo Liberado" : "Gratuito"}
+              </span>
+            </div>
+
+            {portalCarSuccess && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-bold flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>✓ Veículo salvo e liberado para acesso ao estacionamento na portaria 24h!</span>
+              </div>
+            )}
+
+            {reservation.vehicle?.plate && !portalCarEditing ? (
+              <div className="p-3.5 bg-[#FAF7F2] rounded-xl border border-[#E7E0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <span className="text-[9.5px] text-[#8C6D32] font-bold uppercase tracking-wider block">Veículo Liberado na Portaria</span>
+                  <span className="text-base font-extrabold font-mono text-[#091E26] tracking-wider">
+                    {reservation.vehicle.plate}
+                  </span>
+                  <span className="text-xs text-[#5B6673] block mt-0.5">
+                    {reservation.vehicle.brand} {reservation.vehicle.model} {reservation.vehicle.color ? `• ${reservation.vehicle.color}` : ""}
+                  </span>
+                  <span className="text-[11px] text-[#5B6673] block mt-1">
+                    Estacionamento rotativo coberto: estacione em qualquer vaga livre.
+                  </span>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setPortalPlate(reservation.vehicle?.plate || "")
+                    setPortalBrand(reservation.vehicle?.brand || "")
+                    setPortalModel(reservation.vehicle?.model || "")
+                    setPortalColor(reservation.vehicle?.color || "")
+                    setPortalCarEditing(true)
+                  }}
+                  className="text-xs font-bold bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] rounded-xl self-start sm:self-auto shrink-0"
+                >
+                  Alterar Carro
+                </Button>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveVehicle} className="space-y-2.5 text-xs">
+                <p className="text-[#5B6673] leading-relaxed text-[11.5px]">
+                  Cadastre a placa para a portaria 24h liberar a entrada na garagem rotativa gratuita (estacione em qualquer vaga livre):
+                </p>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[#091E26] font-bold text-[11px]">Placa do Veículo *</Label>
+                    <Input
+                      value={portalPlate}
+                      onChange={e => setPortalPlate(e.target.value.toUpperCase())}
+                      required
+                      placeholder="ABC1D23"
+                      className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] font-mono font-bold uppercase text-xs rounded-xl h-9"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[#091E26] text-[11px]">Modelo</Label>
+                    <Input
+                      value={portalModel}
+                      onChange={e => setPortalModel(e.target.value)}
+                      placeholder="Ex: Corolla"
+                      className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] text-xs rounded-xl h-9"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[#091E26] text-[11px]">Marca</Label>
+                    <Input
+                      value={portalBrand}
+                      onChange={e => setPortalBrand(e.target.value)}
+                      placeholder="Ex: Toyota"
+                      className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] text-xs rounded-xl h-9"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[#091E26] text-[11px]">Cor</Label>
+                    <Input
+                      value={portalColor}
+                      onChange={e => setPortalColor(e.target.value)}
+                      placeholder="Ex: Prata"
+                      className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] text-xs rounded-xl h-9"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  {portalCarEditing && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPortalCarEditing(false)}
+                      className="border-[#E7E0D5] text-[#5B6673] text-xs rounded-xl"
+                    >
+                      Cancelar
+                    </Button>
+                  )}
+                  <Button
+                    type="submit"
+                    disabled={savingCar}
+                    className="flex-1 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold text-xs rounded-xl h-auto min-h-9 py-2 whitespace-normal leading-tight"
+                  >
+                    {savingCar ? "Salvando..." : "Salvar e Liberar Estacionamento"}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </Card>
+        </section>
+
+        {/* ── Card Unificado: Privacidade & Modo Não Perturbe (B2B + Demais Canais com > 1 diária) ── */}
+        {(() => {
+          const anserveDnd = (data as any)?.anserveDnd || null
+          const b2bHk = data?.b2bHousekeeping || null
+          const stayNightsCount = Number(anserveDnd?.stayNights || nights || 1)
+          const isDndEligible =
+            !isCancelled &&
+            !isExpiredPreReservation &&
+            !isPreReservaUnpaid &&
+            (isB2b
+              ? Boolean(b2bHk || anserveDnd?.eligible !== false)
+              : Boolean(anserveDnd?.eligible) && stayNightsCount > 1)
+
+          if (!isDndEligible) return null
+
+          const isDndActive = isB2b
+            ? Boolean(b2bHk?.doNotDisturb ?? anserveDnd?.active)
+            : Boolean(anserveDnd?.active)
+          const activeMode: "today" | "stay" = isB2b
+            ? ((b2bHk?.doNotDisturbMode || anserveDnd?.mode || "stay") as "today" | "stay")
+            : ((anserveDnd?.mode || "today") as "today" | "stay")
+          const includesBreakfastDishes = Boolean(!isB2b && (anserveDnd?.includesBreakfastDishes ?? hasBreakfast))
+
+          const scopeSubtitle = isB2b
+            ? "Controle de privacidade para arrumação diária (governança) e reposição de frigobar"
+            : includesBreakfastDishes
+              ? "Controle de privacidade para recolhimento de louças do café e reposição de frigobar"
+              : "Controle de privacidade para reposição diária do frigobar"
+
+          const inactiveDescription = isB2b
+            ? "Ative o modo Não Perturbe caso prefira que a equipe de governança (arrumação diária) e a equipe de reposição do frigobar não entrem no seu flat."
+            : includesBreakfastDishes
+              ? "Ative o modo Não Perturbe caso prefira que ninguém entre no seu flat para recolher as louças do café da manhã nem para conferência/reposição diária do frigobar."
+              : "Sua reserva não possui entrada diária de camareira — apenas a equipe de reposição passa diariamente para conferir o frigobar. Ative abaixo caso prefira que ninguém bata ou entre no seu flat."
+
+          const activeDescription =
+            activeMode === "today"
+              ? isB2b
+                ? "Camareira e equipe do frigobar foram avisadas para não entrar no seu flat hoje. O modo desativa automaticamente à meia-noite."
+                : includesBreakfastDishes
+                  ? "Camareiras (louça do café) e equipe do frigobar foram avisadas para não entrar no seu flat hoje. O modo desativa automaticamente à meia-noite."
+                  : "A equipe de reposição do frigobar foi avisada para não entrar no seu flat hoje. O modo desativa automaticamente à meia-noite."
+              : isB2b
+                ? "Camareira e equipe do frigobar não entrarão no seu flat até você desativar (conferência final somente após seu check-out)."
+                : includesBreakfastDishes
+                  ? "Recolhimento de louças do café e reposição do frigobar estão suspensos até você desativar (conferência final somente após seu check-out)."
+                  : "A equipe de reposição do frigobar não entrará no seu flat até você desativar (conferência final somente após seu check-out)."
+
+          return (
+            <Card
+              className={`rounded-[22px] p-4 sm:p-6 shadow-sm space-y-4 border transition-colors ${
+                isDndActive
+                  ? "bg-rose-50/85 border-rose-300"
+                  : "bg-white border-[#E7E0D5] shadow-[#091E26]/5"
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#EFEAE2] pb-3.5">
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`w-10 h-10 rounded-xl border flex items-center justify-center shrink-0 ${
+                      isDndActive
+                        ? "bg-rose-100 text-rose-700 border-rose-300"
+                        : "bg-[#FAF7F2] text-[#0F3D4C] border-[#C5A059]/35"
+                    }`}
+                  >
+                    {isDndActive ? (
+                      <BellOff className="w-5 h-5" aria-hidden="true" />
+                    ) : (
+                      <Bell className="w-5 h-5" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm sm:text-base font-extrabold tracking-tight text-[#091E26] leading-snug">
+                        Privacidade &amp; Não Perturbe
+                      </h2>
+                      {isDndActive ? (
+                        <Badge className="bg-rose-600 text-white border-none text-[10px] font-bold">
+                          {activeMode === "today" ? "🔕 Ativo Hoje" : "🔕 Toda a Estadia"}
+                        </Badge>
+                      ) : (
+                        <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
+                          Atendimento Liberado
+                        </Badge>
+                      )}
+                    </div>
+                    <span className="text-xs text-[#5B6673] font-medium block mt-0.5">
+                      {scopeSubtitle}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Serviços cobertos pelo Não Perturbe nesta reserva */}
+              <div className="flex flex-wrap items-center gap-2">
+                {isB2b && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] text-[#0F3D4C] text-[11px] font-bold">
+                    <BedDouble className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                    <span>Arrumação Diária (Governança)</span>
+                  </span>
+                )}
+                {includesBreakfastDishes && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200/90 text-amber-950 text-[11px] font-bold">
+                    <Coffee className="w-3.5 h-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                    <span>Recolhimento de Louça do Café</span>
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] text-[#1E293B] text-[11px] font-bold">
+                  <Refrigerator className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" aria-hidden="true" />
+                  <span>Reposição Diária do Frigobar</span>
+                </span>
+              </div>
+
+              <p className="text-xs text-[#5B6673] leading-relaxed">
+                {inactiveDescription}
+              </p>
+
+              {(includesBreakfastDishes || (isB2b && hasBreakfast)) && (
+                <div className="p-3 rounded-2xl bg-amber-50/75 border border-amber-200/80 text-[11px] text-amber-950 flex items-start gap-2 leading-relaxed">
+                  <Coffee className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>
+                    <strong>Sobre o Café da Manhã:</strong> o modo Não Perturbe suspende apenas o recolhimento de louças e visitas de reposição/arrumação. Se você tiver um café agendado, a <strong>entrega no horário escolhido continua normalmente</strong>.
+                  </span>
+                </div>
+              )}
+
+              {isDndActive ? (
+                <div className="p-4 rounded-2xl bg-rose-100/70 border border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="text-xs text-rose-950 space-y-0.5">
+                    <strong className="font-extrabold block text-rose-900">
+                      {activeMode === "today"
+                        ? "🔕 Não Perturbe ativado para hoje!"
+                        : "🔕 Não Perturbe ativado para toda a sua estadia!"}
+                    </strong>
+                    <span className="text-[11px] text-rose-800 block leading-relaxed">
+                      {activeDescription}
+                    </span>
+                  </div>
+
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    disabled={dndLoading}
+                    onClick={() => handleToggleDnd(false, activeMode, !isB2b)}
+                    className="min-h-[42px] px-4 rounded-xl text-xs font-bold shrink-0 gap-1.5"
+                  >
+                    {dndLoading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Bell className="w-4 h-4" aria-hidden="true" />
+                    )}
+                    <span>Desativar Não Perturbe</span>
+                  </Button>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <Button
+                    type="button"
+                    disabled={dndLoading}
+                    onClick={() => handleToggleDnd(true, "today", !isB2b)}
+                    className="min-h-[42px] rounded-xl text-xs font-bold gap-2 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-xs"
+                  >
+                    {dndLoading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <BellOff className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+                    )}
+                    <span>Não Perturbe Apenas Hoje</span>
+                  </Button>
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={dndLoading}
+                    onClick={() => handleToggleDnd(true, "stay", !isB2b)}
+                    className="min-h-[42px] rounded-xl text-xs font-bold gap-2 bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] text-[#091E26]"
+                  >
+                    {dndLoading ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <BellOff className="w-4 h-4 text-[#0F3D4C]" aria-hidden="true" />
+                    )}
+                    <span>Durante Toda a Estadia</span>
+                  </Button>
+                </div>
+              )}
+
+              <div role="status" aria-live="polite" aria-atomic="true">
+                {dndSuccessNotice && (
+                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 font-medium">
+                    {dndSuccessNotice}
+                  </p>
+                )}
+              </div>
+            </Card>
+          )
+        })()}
+
         {/* ── Card: Governança Diária & Roupas de Cama (Exclusivo Reservas B2B) ── */}
         {isB2b && data?.b2bHousekeeping && (() => {
           const b2bHk = data.b2bHousekeeping
-          const isDndActive = Boolean(b2bHk.doNotDisturb)
           const tracking = b2bHk.linenTracking
           const pendingList = b2bHk.pendingLinenRequests || []
 
           return (
-            <Card className="bg-gradient-to-b from-indigo-50/50 via-white to-purple-50/20 border border-indigo-200/80 rounded-3xl p-5 sm:p-6 shadow-md space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-indigo-100 pb-3.5">
+            <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-6 shadow-sm shadow-[#091E26]/5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#EFEAE2] pb-3.5">
                 <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-2xl bg-indigo-100/80 text-indigo-700 border border-indigo-200 flex items-center justify-center shrink-0 shadow-2xs">
+                  <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center shrink-0">
                     <BedDouble className="w-5 h-5" />
                   </div>
                   <div>
-                    <h2 className="text-base sm:text-lg font-black text-slate-900 leading-snug">
+                    <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                      Benefício Corporativo B2B
+                    </span>
+                    <h2 className="text-sm sm:text-base font-extrabold text-[#091E26] leading-snug">
                       Governança Diária & Enxoval
                     </h2>
-                    <span className="text-xs text-indigo-950/80 font-medium block mt-0.5">
-                      Serviço diário de arrumação e troca de roupa de cama e toalhas
-                    </span>
                   </div>
                 </div>
 
-                <div className="flex items-center self-start sm:self-auto gap-2">
-                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-100/70 border border-indigo-200 text-indigo-900 text-xs font-bold shrink-0">
-                    🏢 Benefício B2B
-                  </span>
-                </div>
+                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#F4EFE7] border border-[#C5A059]/45 text-[#0F3D4C] text-[11px] font-bold self-start sm:self-auto shrink-0">
+                  🏢 Incluso B2B
+                </span>
               </div>
 
               {/* Status da Estadia */}
               {tracking && (
-                <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-indigo-50/60 rounded-2xl border border-indigo-100 text-xs">
-                  <span className="font-bold text-indigo-950 flex items-center gap-1.5">
-                    <Calendar className="w-4 h-4 text-indigo-600" />
+                <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] text-xs">
+                  <span className="font-bold text-[#091E26] flex items-center gap-1.5">
+                    <Calendar className="w-4 h-4 text-[#C5A059]" />
                     <span>Estadia: Dia {tracking.stayDayNumber || 1} de {tracking.totalStayNights || 1}</span>
                   </span>
-                  <div className="flex items-center gap-3 text-slate-600 font-medium">
-                    <span>Cama: há <strong>{tracking.daysSinceBeddingChange ?? 0}d</strong></span>
+                  <div className="flex items-center gap-3 text-[#5B6673] font-medium">
+                    <span>Cama: há <strong className="text-[#091E26]">{tracking.daysSinceBeddingChange ?? 0}d</strong></span>
                     <span>•</span>
-                    <span>Toalhas: há <strong>{tracking.daysSinceTowelsChange ?? 0}d</strong></span>
+                    <span>Toalhas: há <strong className="text-[#091E26]">{tracking.daysSinceTowelsChange ?? 0}d</strong></span>
                   </div>
                 </div>
               )}
@@ -4696,7 +5301,7 @@ export default function GuestPortal() {
               {/* Alerta de 3 dias sem troca de cama */}
               {tracking?.needsBeddingChangeAlert && (
                 <div className="p-3 bg-amber-50 border border-amber-200 rounded-2xl text-xs text-amber-900 flex items-start gap-2.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                   <div>
                     <strong className="block font-bold text-amber-950">Sugestão de Troca de Roupa de Cama 🛏️</strong>
                     <span>Sua roupa de cama já completou {tracking.daysSinceBeddingChange} dias sem troca. Que tal agendar a troca para a limpeza de amanhã?</span>
@@ -4704,103 +5309,15 @@ export default function GuestPortal() {
                 </div>
               )}
 
-              {/* Seção Não Perturbe (B2B: Governança + Anserve) */}
-              {(() => {
-                const activeB2bDndMode = b2bHk.doNotDisturbMode || (data as any)?.anserveDnd?.mode || "stay"
-                return (
-                  <div className={`p-4 rounded-2xl border space-y-3 ${isDndActive ? "bg-rose-50/90 border-rose-300" : "bg-slate-50 border-slate-200/80"}`}>
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-start gap-2.5">
-                        {isDndActive ? (
-                          <BellOff className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-                        ) : (
-                          <Bell className="w-5 h-5 text-indigo-600 shrink-0 mt-0.5" />
-                        )}
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-slate-900 text-xs sm:text-sm">
-                              Modo Não Perturbe (DND)
-                            </span>
-                            {isDndActive && (
-                              <Badge className="bg-rose-600 text-white border-none text-[10px] font-bold">
-                                {activeB2bDndMode === "today" ? "Ativo Hoje" : "Toda a Estadia"}
-                              </Badge>
-                            )}
-                          </div>
-                          <span className="text-[11px] text-slate-600 block mt-0.5 leading-relaxed">
-                            {isDndActive
-                              ? activeB2bDndMode === "today"
-                                ? "🔕 Ativo hoje: Camareira e equipe do frigobar (Anserve) não entrarão no seu flat hoje (desativa automaticamente à meia-noite)."
-                                : "🔕 Ativo para toda a estadia: Camareira e equipe do frigobar (Anserve) não entrarão até você desativar."
-                              : "🔔 Desativado: Governança e reposição de frigobar realizadas normalmente."}
-                          </span>
-                        </div>
-                      </div>
-
-                      {isDndActive && (
-                        <Button
-                          type="button"
-                          variant="destructive"
-                          size="sm"
-                          disabled={dndLoading}
-                          onClick={() => handleToggleDnd(false)}
-                          className="h-9 px-3.5 rounded-xl text-xs font-bold shrink-0 gap-1.5"
-                        >
-                          {dndLoading ? (
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                          ) : (
-                            <Bell className="w-3.5 h-3.5" />
-                          )}
-                          <span>Desativar Não Perturbe</span>
-                        </Button>
-                      )}
-                    </div>
-
-                    {!isDndActive && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={dndLoading}
-                          onClick={() => handleToggleDnd(true, "today")}
-                          className="h-9 px-3 rounded-xl text-xs font-bold gap-1.5 bg-white border-rose-200 text-rose-700 hover:bg-rose-50"
-                        >
-                          {dndLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BellOff className="w-3.5 h-3.5" />}
-                          <span>Não Perturbe Apenas Hoje</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          disabled={dndLoading}
-                          onClick={() => handleToggleDnd(true, "stay")}
-                          className="h-9 px-3 rounded-xl text-xs font-bold gap-1.5 bg-white border-slate-300 text-slate-800 hover:bg-slate-100"
-                        >
-                          {dndLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BellOff className="w-3.5 h-3.5" />}
-                          <span>Durante Toda a Estadia</span>
-                        </Button>
-                      </div>
-                    )}
-
-                    {dndSuccessNotice && (
-                      <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-2 font-medium">
-                        {dndSuccessNotice}
-                      </p>
-                    )}
-                  </div>
-                )
-              })()}
-
               {/* Seção Solicitação de Troca de Enxoval */}
-              <div className="p-4 bg-white rounded-2xl border border-indigo-100 space-y-3.5 shadow-2xs">
+              <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-3.5">
                 <div>
-                  <h3 className="text-xs sm:text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                    <Sparkles className="w-4 h-4 text-indigo-600" />
+                  <h3 className="text-xs sm:text-sm font-extrabold text-[#091E26] flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-[#C5A059]" />
                     <span>Solicitar Troca de Enxoval</span>
                   </h3>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    As trocas solicitadas são executadas pela governança sempre no <strong>dia seguinte</strong> durante o horário matinal de arrumação.
+                  <p className="text-[11px] text-[#5B6673] mt-0.5">
+                    As trocas solicitadas são executadas pela governança sempre no <strong className="text-[#091E26]">dia seguinte</strong> durante o horário matinal de arrumação.
                   </p>
                 </div>
 
@@ -4810,8 +5327,8 @@ export default function GuestPortal() {
                     onClick={() => setLinenRequestType("towels")}
                     className={`p-2.5 rounded-xl border text-xs font-bold text-center transition-all ${
                       linenRequestType === "towels"
-                        ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                        ? "bg-[#091E26] text-[#E5C98B] border-[#091E26] shadow-xs"
+                        : "bg-white border-[#E7E0D5] text-[#5B6673] hover:border-[#C5A059] hover:text-[#091E26]"
                     }`}
                   >
                     Toalhas
@@ -4821,8 +5338,8 @@ export default function GuestPortal() {
                     onClick={() => setLinenRequestType("bedding")}
                     className={`p-2.5 rounded-xl border text-xs font-bold text-center transition-all ${
                       linenRequestType === "bedding"
-                        ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                        ? "bg-[#091E26] text-[#E5C98B] border-[#091E26] shadow-xs"
+                        : "bg-white border-[#E7E0D5] text-[#5B6673] hover:border-[#C5A059] hover:text-[#091E26]"
                     }`}
                   >
                     Cama
@@ -4832,8 +5349,8 @@ export default function GuestPortal() {
                     onClick={() => setLinenRequestType("both")}
                     className={`p-2.5 rounded-xl border text-xs font-bold text-center transition-all ${
                       linenRequestType === "both"
-                        ? "bg-indigo-600 text-white border-indigo-600 shadow-xs"
-                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                        ? "bg-[#091E26] text-[#E5C98B] border-[#091E26] shadow-xs"
+                        : "bg-white border-[#E7E0D5] text-[#5B6673] hover:border-[#C5A059] hover:text-[#091E26]"
                     }`}
                   >
                     Ambos
@@ -4845,7 +5362,7 @@ export default function GuestPortal() {
                     placeholder="Observações opcionais para a camareira..."
                     value={linenRequestNotes}
                     onChange={e => setLinenRequestNotes(e.target.value)}
-                    className="h-8 text-xs bg-slate-50 border-slate-200 rounded-xl"
+                    className="h-9 text-xs bg-white border-[#E7E0D5] rounded-xl text-[#091E26]"
                   />
                 </div>
 
@@ -4853,12 +5370,12 @@ export default function GuestPortal() {
                   type="button"
                   disabled={requestingLinen}
                   onClick={handleRequestLinen}
-                  className="w-full h-9 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold gap-1.5 shadow-xs"
+                  className="w-full h-10 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 text-xs font-bold gap-1.5 shadow-xs"
                 >
                   {requestingLinen ? (
                     <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Check className="w-3.5 h-3.5" />
+                    <Check className="w-3.5 h-3.5 text-[#E5C98B]" />
                   )}
                   <span>
                     Agendar Troca ({linenRequestType === "towels" ? "Toalhas" : linenRequestType === "bedding" ? "Roupa de Cama" : "Cama e Toalhas"}) para Amanhã
@@ -4866,32 +5383,32 @@ export default function GuestPortal() {
                 </Button>
 
                 {linenSuccessNotice && (
-                  <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-2 font-medium">
+                  <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl p-2 font-medium">
                     {linenSuccessNotice}
                   </p>
                 )}
 
                 {/* Solicitações Pendentes */}
                 {pendingList.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100 space-y-2">
-                    <span className="text-[11px] font-bold text-slate-700 block uppercase tracking-wider">
+                  <div className="pt-2 border-t border-[#EFEAE2] space-y-2">
+                    <span className="text-[10.5px] font-extrabold text-[#8C6D32] block uppercase tracking-wider">
                       Solicitações Agendadas
                     </span>
                     <div className="space-y-1.5">
                       {pendingList.map((req: any) => {
                         const typeLabel = req.type === "towels" ? "Toalhas de Banho" : req.type === "bedding" ? "Roupa de Cama" : "Cama & Toalhas"
                         return (
-                          <div key={req.id} className="p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200/70 flex items-center justify-between gap-2 text-xs">
+                          <div key={req.id} className="p-2.5 rounded-xl bg-white border border-[#E7E0D5] flex items-center justify-between gap-2 text-xs">
                             <div>
-                              <div className="font-bold text-indigo-950 flex items-center gap-1.5">
+                              <div className="font-bold text-[#091E26] flex items-center gap-1.5 flex-wrap">
                                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                                 <span>{typeLabel}</span>
-                                <Badge variant="outline" className="bg-white text-indigo-800 border-indigo-200 text-[10px] font-bold">
+                                <Badge variant="outline" className="bg-[#FAF7F2] text-[#0F3D4C] border-[#C5A059]/45 text-[10px] font-bold">
                                   Amanhã ({formatDate(req.targetDate)})
                                 </Badge>
                               </div>
                               {req.notes && (
-                                <p className="text-[11px] text-slate-500 mt-0.5 italic">"{req.notes}"</p>
+                                <p className="text-[11px] text-[#5B6673] mt-0.5 italic">"{req.notes}"</p>
                               )}
                             </div>
                             <Button
@@ -4918,577 +5435,6 @@ export default function GuestPortal() {
             </Card>
           )
         })()}
-
-        {/* ── 3. Card: Room Service & Café da Manhã (Exibido apenas quando contratado) ── */}
-        {hasBreakfast && (
-          <Card className="bg-gradient-to-b from-amber-50/50 via-white to-amber-50/20 border border-amber-200/70 rounded-3xl p-5 sm:p-6 shadow-md space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-amber-200/50 pb-3.5">
-              <div className="flex items-center gap-3">
-                <div className="w-11 h-11 rounded-2xl bg-amber-100/70 text-amber-700 border border-amber-200/60 flex items-center justify-center shrink-0 shadow-2xs">
-                  <Coffee className="w-5 h-5" />
-                </div>
-                <div>
-                  <h2 className="text-base sm:text-lg font-black text-slate-900 leading-snug">
-                    Room Service & Café da Manhã
-                  </h2>
-                  <span className="text-xs text-amber-900/80 font-medium block mt-0.5">
-                    Entregas diárias das 05h às 09h30 servidas pontualmente no flat
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex items-center self-start sm:self-auto">
-                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-100/60 border border-amber-200/50 text-amber-800 text-xs font-semibold shrink-0">
-                  ☕ Incluso na Diária
-                </span>
-              </div>
-            </div>
-
-            <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-              Monte o seu pedido selecionando frutas frescas, opções de pães, bebidas quentes e geladas de sua preferência, além do horário exato de entrega no flat.
-            </p>
-
-            {/* Se houver pedido já agendado para a data */}
-            {breakfastOrder && (
-              <div className="p-4 bg-white/95 rounded-2xl border border-amber-200 space-y-3 shadow-2xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="flex items-center gap-1.5 font-bold text-amber-900 text-xs sm:text-sm">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>
-                      Pedido Agendado ({(breakfastOrder.date || breakfastOrder.deliveryDate) === format(new Date(), "yyyy-MM-dd") ? "Hoje" : format(parseISO(breakfastOrder.date || breakfastOrder.deliveryDate), "dd/MM", { locale: ptBR })})
-                    </span>
-                  </span>
-                  <Badge variant="outline" className="bg-amber-50 text-amber-800 border-amber-200 text-[10px] font-bold">
-                    ⏰ Entrega às {breakfastOrder.deliveryTime || "08:00"}
-                  </Badge>
-                </div>
-
-                {breakfastOrder.items && Array.isArray(breakfastOrder.items) && (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {breakfastOrder.items.map((it: any, idx: number) => (
-                      <span key={idx} className="inline-block bg-amber-50/80 border border-amber-200/80 text-amber-900 px-2.5 py-0.5 rounded-lg text-[10.5px] font-medium">
-                        {it.quantity > 1 ? `${it.quantity}x ` : ""}{it.name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-amber-100">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      const targetDt = breakfastOrder.date || breakfastOrder.deliveryDate || ""
-                      const dtQuery = targetDt ? `?date=${encodeURIComponent(targetDt)}` : ""
-                      setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/cafe${dtQuery}`)
-                    }}
-                    className="flex-1 sm:flex-initial text-xs h-auto min-h-8 py-1.5 px-3 whitespace-normal leading-tight bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100 flex items-center justify-center gap-1.5 rounded-xl font-bold"
-                  >
-                    <PenTool className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>Editar este Pedido</span>
-                  </Button>
-
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleToggleFavorite(breakfastOrder.id)}
-                    disabled={favoriteTogglingId === breakfastOrder.id}
-                    className="flex-1 sm:flex-initial text-xs h-auto min-h-8 py-1.5 px-3 whitespace-normal leading-tight bg-white border-amber-200 text-amber-800 hover:bg-amber-50 flex items-center justify-center gap-1.5 rounded-xl font-semibold"
-                  >
-                    <Star className={`w-3.5 h-3.5 shrink-0 ${breakfastOrder.isFavorite ? "fill-amber-500 text-amber-500" : ""}`} />
-                    <span>{breakfastOrder.isFavorite ? "Favoritado ⭐" : "Favoritar"}</span>
-                  </Button>
-
-                  {(reservation.lastBreakfastOrder || breakfastOrder) && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => handleOpenRepeatModal(reservation.lastBreakfastOrder || breakfastOrder)}
-                      className="flex-1 sm:flex-initial text-xs h-auto min-h-8 py-1.5 px-3 whitespace-normal leading-tight bg-white border-amber-200 text-amber-800 hover:bg-amber-50 flex items-center justify-center gap-1.5 rounded-xl font-semibold sm:ml-auto"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      <span>Repetir para Amanhã</span>
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Botões de Ação do Café */}
-            {isPreReservaUnpaid || isExpiredPreReservation || isCancelled ? (
-              <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-200/90 text-amber-900 text-xs leading-relaxed flex items-start gap-2.5">
-                <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                <div>
-                  <strong className="font-bold block text-amber-950">
-                    {isExpiredPreReservation ? "Pré-reserva expirada" : "Aguardando confirmação da reserva"}
-                  </strong>
-                  <span>
-                    O link para personalizar o cardápio e agendar o horário de entrega do seu café da manhã é liberado exclusivamente após a confirmação do pagamento da reserva.
-                  </span>
-                </div>
-              </div>
-            ) : (
-              <div className="flex flex-col gap-2.5 pt-1 w-full">
-                <Button
-                  onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/cafe`)}
-                  className="w-full h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center bg-amber-700 hover:bg-amber-800 active:scale-[0.99] text-white font-semibold text-xs sm:text-sm rounded-2xl shadow-sm shadow-amber-900/10 inline-flex items-center justify-center gap-2.5 transition-all"
-                >
-                  <Coffee className="w-5 h-5 shrink-0" />
-                  <span>{breakfastOrder ? "Alterar ou Agendar Outros Dias" : "Personalizar Cardápio & Horário do Café"}</span>
-                  <ArrowRight className="w-5 h-5 shrink-0" />
-                </Button>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={handleCopyCafeLink}
-                  className="w-full h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-2xl bg-stone-50 hover:bg-stone-100 border border-stone-200/90 text-stone-700 font-semibold text-xs sm:text-sm shadow-2xs transition-all inline-flex items-center justify-center gap-2"
-                >
-                  {copiedCafeLink ? (
-                    <>
-                      <Check className="w-5 h-5 shrink-0 text-emerald-600" />
-                      <span>Link do Café Copiado para a Área de Transferência!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-5 h-5 shrink-0 text-stone-500" />
-                      <span>Copiar Link do Café</span>
-                    </>
-                  )}
-                </Button>
-              </div>
-            )}
-          </Card>
-        )}
-
-        {/* ── Card Próprio: Modo Não Perturbe — Reposição do Frigobar (Canais Airbnb, Booking, Site e WhatsApp com > 1 diária) ── */}
-        {!isB2b &&
-          Boolean((data as any)?.anserveDnd?.eligible) &&
-          Number((data as any)?.anserveDnd?.stayNights || nights || 1) > 1 &&
-          !isCancelled &&
-          !isExpiredPreReservation &&
-          !isPreReservaUnpaid && (() => {
-            const anserveDnd = (data as any)?.anserveDnd || {}
-            const isAnserveDndActive = Boolean(anserveDnd.active)
-            const activeMode = anserveDnd.mode || "today"
-
-            return (
-              <Card
-                className={`rounded-3xl p-5 sm:p-6 shadow-md space-y-4 border ${
-                  isAnserveDndActive
-                    ? "bg-gradient-to-b from-rose-50/90 via-white to-rose-50/40 border-rose-300"
-                    : "bg-gradient-to-b from-slate-50/80 via-white to-cyan-50/20 border-slate-200/90"
-                }`}
-              >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200/70 pb-3.5">
-                  <div className="flex items-center gap-3">
-                    <div
-                      className={`w-11 h-11 rounded-2xl border flex items-center justify-center shrink-0 shadow-2xs ${
-                        isAnserveDndActive
-                          ? "bg-rose-100 text-rose-700 border-rose-300"
-                          : "bg-cyan-100/70 text-cyan-800 border-cyan-200"
-                      }`}
-                    >
-                      {isAnserveDndActive ? <BellOff className="w-5 h-5" /> : <Bell className="w-5 h-5" />}
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h2 className="text-base sm:text-lg font-black text-slate-900 leading-snug">
-                          Modo Não Perturbe — Frigobar
-                        </h2>
-                        {isAnserveDndActive && (
-                          <Badge className="bg-rose-600 text-white border-none text-[10px] font-bold">
-                            {activeMode === "today" ? "🔕 Ativo Hoje" : "🔕 Toda a Estadia"}
-                          </Badge>
-                        )}
-                      </div>
-                      <span className="text-xs text-slate-600 font-medium block mt-0.5">
-                        Controle de privacidade para visitas diárias de reposição da equipe Anserve
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Sua reserva não possui entrada diária de camareira durante a estadia — apenas a equipe parceira{" "}
-                  <strong>Anserve</strong> passa diariamente para conferência e reposição de itens do frigobar. Ative abaixo caso prefira que ninguém bata ou entre no seu flat.
-                </p>
-
-                {isAnserveDndActive ? (
-                  <div className="p-4 rounded-2xl bg-rose-100/70 border border-rose-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="text-xs text-rose-950 space-y-0.5">
-                      <strong className="font-black block text-rose-900">
-                        {activeMode === "today"
-                          ? "🔕 Não Perturbe ativado para hoje!"
-                          : "🔕 Não Perturbe ativado para toda a sua estadia!"}
-                      </strong>
-                      <span className="text-[11px] text-rose-800 block leading-relaxed">
-                        {activeMode === "today"
-                          ? "A equipe Anserve foi avisada para não entrar no seu flat hoje. O aviso desativa automaticamente à meia-noite."
-                          : "A equipe Anserve não entrará no seu flat até você desativar (a conferência final ocorrerá somente após seu check-out)."}
-                      </span>
-                    </div>
-
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="sm"
-                      disabled={dndLoading}
-                      onClick={() => handleToggleDnd(false, "today", true)}
-                      className="h-9 px-4 rounded-xl text-xs font-bold shrink-0 gap-1.5"
-                    >
-                      {dndLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
-                      <span>Desativar Não Perturbe</span>
-                    </Button>
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={dndLoading}
-                      onClick={() => handleToggleDnd(true, "today", true)}
-                      className="h-10 rounded-2xl text-xs font-bold gap-2 bg-rose-50/70 hover:bg-rose-100 border-rose-200 text-rose-800"
-                    >
-                      {dndLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <BellOff className="w-4 h-4" />}
-                      <span>Não Perturbe Apenas Hoje</span>
-                    </Button>
-
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={dndLoading}
-                      onClick={() => handleToggleDnd(true, "stay", true)}
-                      className="h-10 rounded-2xl text-xs font-bold gap-2 bg-slate-50 hover:bg-slate-100 border-slate-300 text-slate-800"
-                    >
-                      {dndLoading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <BellOff className="w-4 h-4" />}
-                      <span>Durante Toda a Estadia</span>
-                    </Button>
-                  </div>
-                )}
-
-                {dndSuccessNotice && (
-                  <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-2.5 font-medium">
-                    {dndSuccessNotice}
-                  </p>
-                )}
-              </Card>
-            )
-          })()}
-
-        {/* ── Card: Cardápio Digital & Extrato do Frigobar no Flat ── */}
-        <Card className="bg-gradient-to-b from-cyan-50/60 via-white to-cyan-50/30 border border-cyan-200/80 rounded-3xl p-5 sm:p-6 shadow-md space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-cyan-100/80 text-cyan-700 border border-cyan-300/70 flex items-center justify-center shrink-0 shadow-xs">
-                <Refrigerator className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-base sm:text-lg font-black text-slate-900 leading-snug">
-                  Cardápio & Extrato do Frigobar
-                </h2>
-                <span className="text-xs text-cyan-950/80 font-medium block mt-0.5">
-                  Consulte preços, cortesias, pagamentos e Notas Fiscais do frigobar
-                </span>
-              </div>
-            </div>
-          </div>
-
-          {/* Sub-bloco Segregado: Kit de Boas-Vindas Consumido (Cortesia R$ 0,00) */}
-          {(() => {
-            const welcomeKit = reservation?.welcomeKitConsumption || data?.welcomeKitConsumption || (data as any)?.minibarStatement?.welcomeKitSummary;
-            const courtesyWater = Number(welcomeKit?.waterCups ?? welcomeKit?.waterCupsConsumed) || 0;
-            const courtesyPeanuts = Number(welcomeKit?.mendoratoPeanuts ?? welcomeKit?.peanutsConsumed) || 0;
-            if (courtesyWater <= 0 && courtesyPeanuts <= 0) return null;
-            return (
-              <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-bold text-emerald-800">
-                    <Gift className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span>Kit de Boas-Vindas</span>
-                  </div>
-                  <Badge variant="outline" className="bg-emerald-100 text-emerald-700 border-emerald-300 text-[10px] font-bold">
-                    Cortesia
-                  </Badge>
-                </div>
-                <div className="space-y-1 text-emerald-900 font-medium text-[11px]">
-                  {courtesyWater > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span>💧 {courtesyWater}x Copo d'Água Mineral 200ml</span>
-                      <span className="font-bold text-emerald-700 font-mono">R$ 0,00</span>
-                    </div>
-                  )}
-                  {courtesyPeanuts > 0 && (
-                    <div className="flex items-center justify-between">
-                      <span>🥜 {courtesyPeanuts}x Amendoim Mendorato 27g</span>
-                      <span className="font-bold text-emerald-700 font-mono">R$ 0,00</span>
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-
-          {activeMinibarOrders.length > 0 && (
-            <div className="space-y-2 pt-1">
-              {activeMinibarOrders.map((ord: any) => {
-                  const invUrl = ord.invoice?.invoiceFileUrl || ord.invoice?.fileUrl || ord.invoiceFileUrl || "";
-                  const invName = ord.invoice?.invoiceFileName || ord.invoiceFileName || "Nota_Fiscal_Frigobar.pdf";
-                  const invNum = ord.invoice?.invoiceNumber || ord.invoiceNumber || "";
-                  const isOrdPaid = ord.paymentStatus === "pago" || ord.paymentStatus === "lancamento_quitado" || Boolean(invUrl);
-                  return (
-                    <div
-                      key={ord.id}
-                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-2xl bg-white border border-cyan-200/80 shadow-xs text-xs"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-black text-slate-800">
-                            Consumo Frigobar ({ord.guestName || reservation.guestName})
-                          </span>
-                          <Badge
-                            variant="outline"
-                            className={
-                              isOrdPaid
-                                ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-bold"
-                                : "bg-amber-50 text-amber-700 border-amber-200 text-[10px] font-bold"
-                            }
-                          >
-                            {isOrdPaid ? "✓ Pago" : "Pendente"} • R$ {Number(ord.totalAmount || 0).toFixed(2).replace(".", ",")}
-                          </Badge>
-                          {invNum && (
-                            <Badge variant="outline" className="bg-cyan-50 text-cyan-800 border-cyan-200 text-[10px] font-bold">
-                              NF #{invNum}
-                            </Badge>
-                          )}
-                        </div>
-                        {Array.isArray(ord.items) && ord.items.length > 0 && (
-                          <p className="text-[11px] text-slate-500">
-                            {ord.items.map((it: any) => `${it.quantity}x ${it.productName || it.name}`).join(", ")}
-                          </p>
-                        )}
-                      </div>
-
-                      {invUrl ? (
-                        <a
-                          href={invUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          download={invName}
-                          className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-700 hover:bg-cyan-800 text-white font-bold text-xs shadow-xs transition-all shrink-0"
-                        >
-                          <FileText className="w-3.5 h-3.5" />
-                          <span>Baixar Nota Fiscal</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                      ) : isOrdPaid ? (
-                        <Badge variant="outline" className="bg-slate-50 text-slate-600 border-slate-200 text-[10px] self-start sm:self-center shrink-0">
-                          NF em emissão
-                        </Badge>
-                      ) : null}
-                    </div>
-                  );
-                })}
-            </div>
-          )}
-
-          <Button
-            onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(individualStayCode)}/frigobar`)}
-            className="w-full h-auto min-h-12 py-3 px-5 bg-cyan-700 hover:bg-cyan-800 active:scale-[0.99] text-white font-bold text-xs sm:text-sm rounded-2xl shadow-sm inline-flex items-center justify-center gap-2.5 transition-all"
-          >
-            <Refrigerator className="w-5 h-5 shrink-0" />
-            <span>Abrir Frigobar (Flat {reservation.flatNumber})</span>
-            <ArrowRight className="w-5 h-5 shrink-0" />
-          </Button>
-        </Card>
-
-        {/* ── 4. Card: Rede Wi-Fi ──────────────────────────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-200 flex items-center justify-center font-black text-sm shrink-0">
-                <Wifi className="w-4 h-4" />
-              </div>
-              <div>
-                <h2 className="text-base font-black text-slate-900">Rede Wi-Fi</h2>
-              </div>
-            </div>
-            <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-bold">
-              ✓ Liberado
-            </Badge>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-            <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Rede Wi-Fi (SSID)</span>
-                <span className="font-bold text-slate-900 text-sm block truncate">{wifiNetwork}</span>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={handleCopySsid}
-                className="h-8 px-2.5 rounded-xl text-xs font-bold border-slate-200 hover:bg-white text-slate-700 flex items-center gap-1.5 shrink-0"
-              >
-                {copiedSsid ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-slate-600 shrink-0" />}
-                <span>{copiedSsid ? "Copiada!" : "Copiar"}</span>
-              </Button>
-            </div>
-
-            <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Senha de Acesso</span>
-                <span className="font-mono font-bold text-slate-900 text-sm block truncate">{wifiPassword}</span>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={handleCopyWifi}
-                className="h-8 px-2.5 rounded-xl text-xs font-bold border-slate-200 hover:bg-white text-slate-700 flex items-center gap-1.5 shrink-0"
-              >
-                {copiedWifi ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-slate-600 shrink-0" />}
-                <span>{copiedWifi ? "Copiada!" : "Copiar"}</span>
-              </Button>
-            </div>
-          </div>
-        </Card>
-
-        {/* ── 5. Card: Estacionamento & Garagem Rotativa Gratuita ────────────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-6 space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-2xl bg-blue-50 text-blue-600 border border-blue-200/70 flex items-center justify-center font-black text-sm shrink-0 shadow-2xs">
-                <Car className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-base font-black text-slate-900">Estacionamento Rotativo Gratuito</h2>
-                <span className="text-xs text-slate-500">Ampla garagem sem vaga demarcada, com segurança 24h e portão eletrônico</span>
-              </div>
-            </div>
-            <div className="flex items-center self-start sm:self-auto">
-              <span className={`inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold shrink-0 ${
-                reservation.vehicle?.plate 
-                  ? "bg-emerald-50 text-emerald-700 border border-emerald-200" 
-                  : "bg-sky-50 text-sky-700 border border-sky-200"
-              }`}>
-                {reservation.vehicle?.plate ? "✓ Veículo Liberado" : "Gratuito para Hóspedes"}
-              </span>
-            </div>
-          </div>
-
-          {portalCarSuccess && (
-            <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-800 font-bold flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>✓ Veículo salvo e liberado para acesso ao estacionamento na portaria 24h!</span>
-            </div>
-          )}
-
-          {reservation.vehicle?.plate && !portalCarEditing ? (
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">Veículo Liberado na Portaria</span>
-                <span className="text-base font-black font-mono text-slate-900 tracking-wider">
-                  {reservation.vehicle.plate}
-                </span>
-                <span className="text-xs text-slate-500 block mt-0.5">
-                  {reservation.vehicle.brand} {reservation.vehicle.model} {reservation.vehicle.color ? `• ${reservation.vehicle.color}` : ""}
-                </span>
-                <span className="text-[11px] text-slate-400 block mt-1">
-                  Estacionamento rotativo: você pode estacionar em qualquer vaga livre disponível.
-                </span>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setPortalPlate(reservation.vehicle?.plate || "")
-                  setPortalBrand(reservation.vehicle?.brand || "")
-                  setPortalModel(reservation.vehicle?.model || "")
-                  setPortalColor(reservation.vehicle?.color || "")
-                  setPortalCarEditing(true)
-                }}
-                className="text-xs font-bold border-slate-200 text-slate-700 hover:bg-white rounded-xl self-start sm:self-auto"
-              >
-                Alterar Carro
-              </Button>
-            </div>
-          ) : (
-            <form onSubmit={handleSaveVehicle} className="space-y-3 text-xs">
-              <p className="text-slate-600 leading-relaxed">
-                Cadastre a placa do seu veículo para que a portaria 24h do Edifício Soho libere a sua entrada no estacionamento rotativo gratuito (estacione em qualquer vaga livre):
-              </p>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <Label className="text-slate-700 font-bold text-[11px]">Placa do Veículo *</Label>
-                  <Input
-                    value={portalPlate}
-                    onChange={e => setPortalPlate(e.target.value.toUpperCase())}
-                    required
-                    placeholder="ABC1D23"
-                    className="bg-white border-slate-200 text-slate-900 font-mono font-bold uppercase text-xs rounded-xl"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-slate-700 text-[11px]">Modelo do Carro</Label>
-                  <Input
-                    value={portalModel}
-                    onChange={e => setPortalModel(e.target.value)}
-                    placeholder="Ex: Corolla, Civic"
-                    className="bg-white border-slate-200 text-slate-900 text-xs rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <Label className="text-slate-700 text-[11px]">Marca</Label>
-                  <Input
-                    value={portalBrand}
-                    onChange={e => setPortalBrand(e.target.value)}
-                    placeholder="Ex: Toyota"
-                    className="bg-white border-slate-200 text-slate-900 text-xs rounded-xl"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-slate-700 text-[11px]">Cor</Label>
-                  <Input
-                    value={portalColor}
-                    onChange={e => setPortalColor(e.target.value)}
-                    placeholder="Ex: Prata"
-                    className="bg-white border-slate-200 text-slate-900 text-xs rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="flex gap-2 pt-1">
-                {portalCarEditing && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setPortalCarEditing(false)}
-                    className="border-slate-200 text-slate-600 text-xs rounded-xl"
-                  >
-                    Cancelar
-                  </Button>
-                )}
-                <Button
-                  type="submit"
-                  disabled={savingCar}
-                  className="flex-1 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl h-auto min-h-10 py-2 whitespace-normal leading-tight"
-                >
-                  {savingCar ? "Salvando..." : "Salvar e Liberar Estacionamento"}
-                </Button>
-              </div>
-            </form>
-          )}
-        </Card>
 
         {/* ── 6. Card: Adicionar ao Calendário ────────────────────────────── */}
         <AddToCalendar
@@ -5527,185 +5473,460 @@ export default function GuestPortal() {
           }}
         />
 
-        {/* ── 7. Card: Localização & Como Chegar ──────────────────────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-600 border border-rose-200 flex items-center justify-center font-black text-sm shrink-0">
-                <MapPin className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-base font-black text-slate-900">Localização & Como Chegar</h2>
-                <span className="text-xs text-slate-500 block">Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ</span>
-              </div>
-            </div>
-            <Badge variant="outline" className="bg-sky-50 text-sky-700 border-sky-200 text-[10px] font-bold">
-              Soho Residence Service
-            </Badge>
-          </div>
+        {/* ── 6.5 Clima em Campos dos Goytacazes (Google Weather API • Estética Boutique) ── */}
+        <CorpFlatsWeatherWidget variant="portal" />
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-            <a
-              href={data?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2"}
-              target="_blank"
-              rel="noreferrer"
-              className="py-2.5 px-3 rounded-2xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors"
-            >
-              <MapPin className="w-4 h-4 shrink-0" />
-              <span>Abrir no Google Maps</span>
-              <ExternalLink className="w-3.5 h-3.5 opacity-70 shrink-0" />
-            </a>
+        {/* ── 7. Card: Localização, Mapa Interativo, Rotas & Guia do Entorno (Estética Boutique) ── */}
+        <div id="secao-mapa" className="scroll-mt-24">
+          <CorpFlatsLocationExplorer
+            variant="portal"
+            googleMapsUrlFallback={data?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2"}
+            hotelAddressFallback={data?.hotelAddress || "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ"}
+          />
+        </div>
 
-            <a
-              href={`https://waze.com/ul?q=${encodeURIComponent(data?.hotelAddress || "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ")}`}
-              target="_blank"
-              rel="noreferrer"
-              className="py-2.5 px-3 rounded-2xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors"
-            >
-              <Navigation className="w-4 h-4 text-sky-400 shrink-0" />
-              <span>Abrir no Waze</span>
-              <ExternalLink className="w-3.5 h-3.5 opacity-70 shrink-0" />
-            </a>
-          </div>
-        </Card>
+        {/* ── ZONA 3: ACORDEÕES RECOLHÍVEIS (DETALHES FINANCEIROS, REGRAS & POLÍTICAS) ── */}
+        <section className="space-y-2.5">
+          <span className="block text-[10.5px] font-extrabold uppercase tracking-[0.14em] text-[#8C6D32] px-1">
+            Detalhes Financeiros, Regras & Políticas
+          </span>
 
-        {/* ── 8. Card: Regras de Convivência & Contrato ───────────────────── */}
-        <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-6 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-            <div className="flex items-center gap-2">
-              <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
-              <h2 className="text-base font-bold text-slate-900">Regras dos Flats & Contrato</h2>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button 
-                variant="outline" 
-                size="sm" 
-                onClick={() => { setTermsModalTab("rules"); setTermsModalOpen(true); }}
-                className="text-xs bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 rounded-xl"
-              >
-                🏡 Regras da Casa
-              </Button>
-              <Button 
-                variant="outline" 
-                size="sm" 
-                onClick={() => { setTermsModalTab("contract"); setTermsModalOpen(true); }}
-                className="text-xs bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100 rounded-xl"
-              >
-                📜 Contrato Completo
-              </Button>
-            </div>
-          </div>
+          {/* Acordeão 1: Financeiro Quitado / Faturado (Apenas quando pago ou faturado; pendente fica aberto na Zona 1) */}
+          {(isPaid || isFaturadoBoleto) && !isCancelled && !isExpiredPreReservation && (() => {
+            const hasExpiredExtensionAlert = Boolean(isPaid && reservation?.expiredStayExtension && !reservation?.pendingStayExtension && !hideFinancialForGuest)
+            const isFinanceExpanded = openFinanceSection || paymentSuccessNotice || hasExpiredExtensionAlert
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs text-slate-600">
-            <div className="p-3 bg-rose-50/70 border border-rose-200/70 rounded-2xl">
-              <span className="font-bold text-rose-900 block mb-1">🚭 100% Não Fumante</span>
-              <span className="text-rose-800">Proibido fumar nos quartos e sacadas. Sujeito a taxa de higienização.</span>
-            </div>
-            <div className="p-3 bg-slate-50 border border-slate-100 rounded-2xl">
-              <span className="font-bold text-slate-900 block mb-1">🐾 Pet de Pequeno Porte</span>
-              <span>Até 10 kg, taxa fixa, transporte pelo elevador de serviço e no colo.</span>
-            </div>
-            <div className="p-3 bg-slate-50 border border-slate-100 rounded-2xl">
-              <span className="font-bold text-slate-900 block mb-1">👥 Capacidade Máxima</span>
-              <span>
-                {reservation.guestCount || 1} {reservation.guestCount === 1 ? "pessoa autorizada (conforme contratado)" : "pessoas autorizadas (conforme contratado)"}.
-              </span>
-            </div>
-          </div>
-        </Card>
-
-
-        {/* ── 10. Card: Política de Cancelamento & Estorno ────────────────── */}
-        {(() => {
-          const isPaidConfirmedCard = !hideFinancialForGuest && (Number(reservation.paidAmount) > 0 || reservation.paymentStatus === "pago_total" || reservation.paymentStatus === "pago")
-          const effectivePaidCard = hideFinancialForGuest
-            ? 0
-            : Number(reservation.paidAmount) > 0
-              ? Number(reservation.paidAmount)
-              : (isPaidConfirmedCard ? Number(reservation.totalAmount || 0) : 0)
-          const cancelPol = calculateCancellationPolicy(
-            reservation.createdAt || reservation.checkinDate,
-            reservation.checkinDate,
-            effectivePaidCard,
-            reservation.checkinTime || "14:00"
-          )
-          const isCancelledRes = isCancelled || reservation.status === "cancelada" || reservation.status === "CANCELLED" || reservation.isCancelled
-
-          return (
-            <Card className="bg-white rounded-3xl border border-slate-200/80 shadow-md p-5 sm:p-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-                <div className="flex items-center gap-2">
-                  <ShieldAlert className="w-5 h-5 text-sky-600 shrink-0" />
-                  <h2 className="text-base font-bold text-slate-900">
-                    {hideFinancialForGuest ? "Alterações & Cancelamento" : "Política de Cancelamento & Estorno"}
-                  </h2>
-                </div>
-                <Badge variant="outline" className={isCancelledRes ? "bg-rose-50 text-rose-700 border-rose-200 text-[10px] font-bold" : hideFinancialForGuest ? "bg-slate-100 text-slate-700 border-slate-200 text-[10px] font-bold" : cancelPol.policyType === "flexivel" ? "bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px] font-bold" : "bg-amber-50 text-amber-700 border-amber-200 text-[10px] font-bold"}>
-                  {isCancelledRes ? "✕ Reserva Cancelada" : hideFinancialForGuest ? "Gestão pelo Solicitante" : cancelPol.badgeText}
-                </Badge>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-100 space-y-3 text-xs">
-                {isCancelledRes ? (
-                  <div className="space-y-2">
-                    <p className="text-rose-600 font-bold">Esta reserva foi cancelada.</p>
-                    {!hideFinancialForGuest && (
-                      <p className="text-slate-600 text-[11px] font-medium">
-                        {formatHonestGuestRefundText(reservation)}
-                      </p>
-                    )}
-                  </div>
-                ) : hideFinancialForGuest ? (
-                  <div className="space-y-1">
-                    <p className="text-slate-600 font-medium leading-relaxed">
-                      Alterações de datas, ocupação ou cancelamento desta acomodação são gerenciados diretamente pelo solicitante / empresa responsável pela reserva.
-                    </p>
-                  </div>
-                ) : (
-                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                    <div className="space-y-1">
-                      <p className="text-slate-600 font-medium leading-relaxed">
-                        {cancelPol.explanation}
-                      </p>
-                      {cancelPol.isEligibleForRefund && (
-                        <p className="text-emerald-600 font-bold text-[11px]">
-                          {effectivePaidCard > 0
-                            ? `✓ Elegível a 100% de estorno integral (R$ ${effectivePaidCard.toFixed(2)})`
-                            : "✓ Cancelamento gratuito sem cobrança dentro do prazo oficial"}
-                        </p>
-                      )}
+            return (
+              <div className="bg-white border border-[#E7E0D5] rounded-[20px] overflow-hidden shadow-2xs">
+                <button
+                  type="button"
+                  aria-expanded={isFinanceExpanded}
+                  onClick={() => setOpenFinanceSection((v) => !v)}
+                  className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[#FAF7F2]/70 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 ${
+                      isPaid
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                        : "bg-[#FAF7F2] border-[#C5A059]/40 text-[#0F3D4C]"
+                    }`}>
+                      <Receipt className="w-4 h-4" />
                     </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs sm:text-sm font-extrabold text-[#091E26]">
+                          {hideFinancialForGuest
+                            ? "Confirmação da Reserva"
+                            : (isPaid ? "Pagamento & Recibo Oficial" : "Faturamento via Boleto")}
+                        </span>
+                        <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                          isPaid || hideFinancialForGuest
+                            ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                            : "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45"
+                        }`}>
+                          {hideFinancialForGuest
+                            ? "✓ Confirmada"
+                            : isPaid
+                              ? (hasAmount ? `✓ Quitado • R$ ${paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}` : "✓ Pago")
+                              : "🏦 Faturado"}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-[#5B6673] block truncate mt-0.5">
+                        {hideFinancialForGuest
+                          ? (requesterName ? `Gerenciada por ${requesterName}` : "Gerenciada pelo solicitante responsável")
+                          : (isPaid
+                              ? "Toque para ver recibo, comprovante e Notas Fiscais (NFS-e)"
+                              : "Toque para ver boletos e Notas Fiscais (NFS-e) desta reserva")}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-[#C5A059] shrink-0 transition-transform ${isFinanceExpanded ? "rotate-180" : ""}`}
+                  />
+                </button>
 
-                    <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
-                      {["whatsapp", "site", "site_direto", "direto", "balcao"].includes((reservation.channel || "").toLowerCase()) && (
+                {isFinanceExpanded && (
+                  <div className="px-4 pb-4 pt-3.5 border-t border-[#EFEAE2] space-y-4">
+                    {!isPaid && isFaturadoBoleto && !hideFinancialForGuest && (
+                      <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#C5A059]/45 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-[#091E26]">
+                        <div>
+                          <span className="font-extrabold block text-sm">Hospedagem Confirmada • Faturamento via Boleto Banco Inter</span>
+                          <span className="text-[#5B6673] text-xs">
+                            O pagamento desta reserva ({hasAmount ? `R$ ${totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}` : "a faturar"}) está programado para faturamento via boleto bancário conforme condições acordadas.
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Se PAGO mas SEM VALOR PREENCHIDO (ou em modo sigilo): Mostra somente status não-financeiro */}
+                    {((isPaid && !hasAmount) || hideFinancialForGuest) && (
+                      <div className="p-4 rounded-2xl border bg-emerald-50/80 border-emerald-200 text-emerald-900 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2.5">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div>
+                            <span className="font-bold block text-sm">
+                              {hideFinancialForGuest ? "Reserva 100% Confirmada" : "Status: Pago"}
+                            </span>
+                            <span className="text-xs text-emerald-800">
+                              {hideFinancialForGuest
+                                ? (requesterName ? `Reserva gerenciada por ${requesterName}.` : "Reserva gerenciada pelo solicitante responsável.")
+                                : channelLower.includes("booking")
+                                  ? "Reserva e pagamento confirmados via Booking.com."
+                                  : channelLower.includes("airbnb")
+                                    ? "Reserva e pagamento confirmados via Airbnb."
+                                    : "Pagamento registrado e confirmado pela administração CorpFlats."}
+                            </span>
+                          </div>
+                        </div>
+                        <Badge className="bg-emerald-600 text-white font-bold text-xs py-1 px-3 shrink-0">
+                          {hideFinancialForGuest ? "✓ Confirmada" : "✓ Pago"}
+                        </Badge>
+                      </div>
+                    )}
+
+                    {/* Se PAGO COM VALOR PREENCHIDO (e sem sigilo): Exibe os valores normalmente */}
+                    {isPaid && hasAmount && !hideFinancialForGuest && (
+                      <>
+                        <div className="grid grid-cols-2 gap-2.5 text-xs">
+                          <div className="p-3 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
+                            <span className="text-[#8C6D32] font-bold uppercase text-[10px] block">Valor Total da Estadia</span>
+                            <span className="text-sm sm:text-base font-extrabold font-mono text-[#091E26] block mt-0.5">
+                              R$ {totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                            </span>
+                          </div>
+
+                          <div className="p-3 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
+                            <span className="text-[#8C6D32] font-bold uppercase text-[10px] block">Valor Pago</span>
+                            <span className="text-sm sm:text-base font-extrabold font-mono block mt-0.5 text-emerald-700">
+                              R$ {paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                        </div>
+
+                        {stayPackages.length > 1 || resolvedPayments.length > 1 ? (
+                          <div className="p-4 bg-emerald-50/75 rounded-2xl border border-emerald-200 flex flex-col items-start gap-3 text-xs text-emerald-900">
+                            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 w-full">
+                              <div className="flex items-center gap-2">
+                                <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                                <div>
+                                  <span className="font-bold block text-sm">Reserva 100% Confirmada & Liquidada!</span>
+                                  <span className="text-emerald-800 text-xs">
+                                    {stayPackages.length > 1
+                                      ? (resolvedPayments.length > 1
+                                          ? `Liquidado em ${resolvedPayments.length} pagamentos (${stayPackages.map(p => `${p.channelLabel}: R$ ${p.totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`
+                                          : `Liquidado em 1 pagamento (${stayPackages.map(p => `${p.channelLabel}: R$ ${p.totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`)
+                                      : `Liquidado em ${resolvedPayments.length} pagamentos (${resolvedPayments.map((p: any, i: number) => `${i + 1}º: R$ ${Number(p.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}`).join(" + ")})`}
+                                  </span>
+                                </div>
+                              </div>
+                              {reservation.paidAt && (
+                                <span className="text-[11px] font-medium text-emerald-700 bg-white/85 px-2.5 py-1 rounded-xl border border-emerald-200 shrink-0">
+                                  Última baixa: {formatPaymentDateTime(reservation.paidAt)}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 border-t border-emerald-200/60">
+                              {resolvedPayments.map((p: any, idx: number) => {
+                                const title = getPaymentTitle(p, idx, resolvedPayments.length, stayPackages, resolvedPayments)
+                                const method = formatPaymentMethodDisplay(p.method, p.notes)
+                                const dateStr = formatPaymentDateTime(p.date)
+                                return (
+                                  <div key={p.id || idx} className="p-2.5 bg-white/95 rounded-xl border border-emerald-200/80 text-[11px] space-y-1">
+                                    <div className="flex items-center justify-between gap-1">
+                                      <span className="font-bold text-[#091E26] line-clamp-1">{title}</span>
+                                      <span className="font-mono font-bold text-emerald-700 shrink-0">
+                                        R$ {Number(p.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center justify-between text-[#5B6673] text-[10.5px]">
+                                      <span>{method}</span>
+                                      {dateStr && <span>{dateStr}</span>}
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="p-4 bg-emerald-50/75 rounded-2xl border border-emerald-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-emerald-900">
+                            <div className="flex items-center gap-2">
+                              <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                              <div>
+                                <span className="font-bold block text-sm">Reserva 100% Confirmada!</span>
+                                <span className="text-emerald-800 text-xs">
+                                  {isOta 
+                                    ? (channelLower.includes("booking") 
+                                        ? "Liquidado diretamente via Booking.com." 
+                                        : "Liquidado diretamente via Airbnb.")
+                                    : (isCardPayment 
+                                        ? (isDebitCard ? "Liquidado via Cartão de Débito." : (reservation.mpPaymentId ? "Liquidado via Cartão de Crédito (Mercado Pago)." : "Liquidado via Cartão de Crédito."))
+                                        : (channelLower.includes("whatsapp") && !reservation.pixEndToEndId && !reservation.pixTxId
+                                            ? "Liquidado e confirmado via WhatsApp (CorpFlats)." 
+                                            : "Liquidado via PIX Banco Inter."))}
+                                </span>
+                              </div>
+                            </div>
+                            {reservation.paidAt && (
+                              <span className="text-[11px] font-medium text-emerald-700 bg-white/85 px-2.5 py-1 rounded-xl border border-emerald-200">
+                                {formatPaymentDateTime(reservation.paidAt)}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    )}
+
+                    {/* Botão de Ver e Baixar Recibo de Pagamento e Receber no WhatsApp */}
+                    {isPaid && !hideFinancialForGuest && (
+                      <div className="pt-2 border-t border-[#EFEAE2] grid grid-cols-1 sm:grid-cols-2 gap-2">
                         <Button
                           type="button"
-                          variant="outline"
-                          size="sm"
-                          onClick={() => handleOpenModifyModal()}
-                          className="w-full sm:w-auto justify-center text-xs sm:text-sm font-bold rounded-xl h-10 px-4 border-sky-300 bg-sky-50/70 hover:bg-sky-100 text-sky-800 flex items-center gap-2 shadow-2xs"
+                          onClick={() => setReceiptModalOpen(true)}
+                          className="w-full h-auto min-h-10 py-2.5 px-4 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] active:scale-[0.99] text-white border border-[#C5A059]/45 font-bold text-xs whitespace-normal leading-tight text-center shadow-2xs inline-flex items-center justify-center gap-2 transition-all"
                         >
-                          <Calendar className="w-4.5 h-4.5 text-sky-600 shrink-0" />
-                          <span>Modificar Reserva</span>
+                          <FileText className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                          <span>Ver / Baixar Recibo</span>
                         </Button>
+
+                        <Button
+                          type="button"
+                          onClick={handleSendWhatsAppVoucher}
+                          disabled={sendingWaVoucher}
+                          className="w-full h-auto min-h-10 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold text-xs whitespace-normal leading-tight text-center shadow-sm inline-flex items-center justify-center gap-2 transition-all disabled:opacity-75"
+                        >
+                          <WhatsAppIcon className={`w-4 h-4 shrink-0 ${sendingWaVoucher ? "animate-spin" : ""}`} />
+                          <span>{waVoucherSent ? "✓ Enviado pro seu WhatsApp!" : (sendingWaVoucher ? "Enviando..." : "Receber no WhatsApp")}</span>
+                        </Button>
+                      </div>
+                    )}
+
+                    {/* Boletos Faturados & Notas Fiscais Emitidas (NFS-e) */}
+                    {!hideFinancialForGuest && (
+                      <FinancialDocumentsSection
+                        boletos={Array.isArray(data?.boletos) ? data.boletos : []}
+                        preBoletos={Array.isArray(data?.preBoletos) ? data.preBoletos : []}
+                        nfseInvoices={Array.isArray(data?.nfseInvoices) ? data.nfseInvoices : []}
+                        title="Boletos & Notas Fiscais (NFS-e) desta Reserva"
+                      />
+                    )}
+
+                    {hasExpiredExtensionAlert && (
+                      <div className="p-3.5 rounded-2xl bg-amber-50/90 border border-amber-300 text-xs text-amber-950 space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                          <div className="space-y-0.5">
+                            <span className="font-bold block">
+                              ⏳ O prazo da diária extra adicional expirou sem confirmação de pagamento
+                            </span>
+                            <span className="text-[11px] text-amber-900 block leading-relaxed">
+                              Fique tranquilo(a): sua reserva principal de <strong>{formatDate(reservation.checkinDate)}</strong> a <strong>{formatDate(reservation.checkoutDate)}</strong> permanece <strong>100% confirmada e quitada</strong>. Caso ainda deseje prorrogar até {formatDate(reservation.expiredStayExtension.attemptedCheckoutDate)}, fale conosco pelo WhatsApp para verificarmos a disponibilidade.
+                            </span>
+                          </div>
+                        </div>
+                        <a
+                          href={`https://wa.me/${finalWaNumber}?text=${encodeURIComponent(`Olá! Gostaria de reativar a diária extra da minha reserva ${reservation.code} (saída em ${formatDate(reservation.expiredStayExtension.attemptedCheckoutDate)}).`)}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-bold text-xs transition-all"
+                        >
+                          <WhatsAppIcon className="w-3.5 h-3.5" />
+                          <span>Solicitar Reativação da Diária Extra</span>
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })()}
+
+          {/* Acordeão 2: Regras de Convivência & Contrato */}
+          <div className="bg-white border border-[#E7E0D5] rounded-[20px] overflow-hidden shadow-2xs">
+            <button
+              type="button"
+              aria-expanded={openRulesSection}
+              onClick={() => setOpenRulesSection((v) => !v)}
+              className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[#FAF7F2]/70 transition-colors cursor-pointer"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/35 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                  <ShieldCheck className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block">
+                    Regras dos Flats & Contrato
+                  </span>
+                  <span className="text-[11px] text-[#5B6673] block truncate mt-0.5">
+                    🚭 Não fumante • 🐾 Pet até 10 kg • 👥 Capacidade: {reservation.guestCount || 1} {(reservation.guestCount || 1) === 1 ? "hóspede" : "hóspedes"}
+                  </span>
+                </div>
+              </div>
+              <ChevronDown
+                className={`w-4 h-4 text-[#C5A059] shrink-0 transition-transform ${openRulesSection ? "rotate-180" : ""}`}
+              />
+            </button>
+
+            {openRulesSection && (
+              <div className="px-4 pb-4 pt-3 border-t border-[#EFEAE2] space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[#5B6673]">
+                  <div className="p-3 bg-rose-50/75 border border-rose-200/80 rounded-xl">
+                    <span className="font-extrabold text-rose-900 block mb-0.5">🚭 100% Não Fumante</span>
+                    <span className="text-[11px] text-rose-800">Proibido fumar nos quartos e sacadas. Sujeito a taxa de higienização.</span>
+                  </div>
+                  <div className="p-3 bg-[#FAF7F2] border border-[#E7E0D5] rounded-xl">
+                    <span className="font-extrabold text-[#091E26] block mb-0.5">🐾 Pet de Pequeno Porte</span>
+                    <span className="text-[11px]">Até 10 kg, taxa fixa, transporte pelo elevador de serviço e no colo.</span>
+                  </div>
+                  <div className="p-3 bg-[#FAF7F2] border border-[#E7E0D5] rounded-xl">
+                    <span className="font-extrabold text-[#091E26] block mb-0.5">👥 Capacidade Máxima</span>
+                    <span className="text-[11px]">
+                      {reservation.guestCount || 1} {reservation.guestCount === 1 ? "pessoa autorizada (conforme contratado)" : "pessoas autorizadas (conforme contratado)"}.
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <Button 
+                    type="button"
+                    variant="outline" 
+                    size="sm" 
+                    onClick={() => { setTermsModalTab("rules"); setTermsModalOpen(true); }}
+                    className="h-8 px-3 text-xs font-bold bg-[#FAF7F2] border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] rounded-xl"
+                  >
+                    🏡 Ler Regras Completas
+                  </Button>
+                  <Button 
+                    type="button"
+                    variant="outline" 
+                    size="sm" 
+                    onClick={() => { setTermsModalTab("contract"); setTermsModalOpen(true); }}
+                    className="h-8 px-3 text-xs font-bold bg-[#FAF7F2] border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] rounded-xl"
+                  >
+                    📜 Contrato Completo
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Acordeão 3: Política de Cancelamento & Estorno */}
+          {(() => {
+            const isPaidConfirmedCard = !hideFinancialForGuest && (Number(reservation.paidAmount) > 0 || reservation.paymentStatus === "pago_total" || reservation.paymentStatus === "pago")
+            const effectivePaidCard = hideFinancialForGuest
+              ? 0
+              : Number(reservation.paidAmount) > 0
+                ? Number(reservation.paidAmount)
+                : (isPaidConfirmedCard ? Number(reservation.totalAmount || 0) : 0)
+            const cancelPol = calculateCancellationPolicy(
+              reservation.createdAt || reservation.checkinDate,
+              reservation.checkinDate,
+              effectivePaidCard,
+              reservation.checkinTime || "14:00"
+            )
+            const isCancelledRes = isCancelled || reservation.status === "cancelada" || reservation.status === "CANCELLED" || reservation.isCancelled
+
+            return (
+              <div className="bg-white border border-[#E7E0D5] rounded-[20px] overflow-hidden shadow-2xs">
+                <button
+                  type="button"
+                  aria-expanded={openCancelSection}
+                  onClick={() => setOpenCancelSection((v) => !v)}
+                  className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-[#FAF7F2]/70 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/35 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                      <ShieldAlert className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs sm:text-sm font-extrabold text-[#091E26]">
+                          {hideFinancialForGuest ? "Alterações & Cancelamento" : "Política de Cancelamento & Estorno"}
+                        </span>
+                        <Badge variant="outline" className={isCancelledRes ? "bg-rose-50 text-rose-700 border-rose-200 text-[10px] font-bold rounded-full" : hideFinancialForGuest ? "bg-[#F4EFE7] text-[#5B6673] border-[#E7E0D5] text-[10px] font-bold rounded-full" : cancelPol.policyType === "flexivel" ? "bg-emerald-50 text-emerald-800 border-emerald-200 text-[10px] font-bold rounded-full" : "bg-amber-50 text-amber-800 border-amber-200 text-[10px] font-bold rounded-full"}>
+                          {isCancelledRes ? "✕ Reserva Cancelada" : hideFinancialForGuest ? "Gestão pelo Solicitante" : cancelPol.badgeText}
+                        </Badge>
+                      </div>
+                      <span className="text-[11px] text-[#5B6673] block truncate mt-0.5">
+                        {isCancelledRes
+                          ? "Toque para revisar detalhes do cancelamento e estorno"
+                          : hideFinancialForGuest
+                            ? "Alterações gerenciadas pelo solicitante / empresa responsável"
+                            : "Toque para consultar prazos, modificar ou cancelar a reserva"}
+                      </span>
+                    </div>
+                  </div>
+                  <ChevronDown
+                    className={`w-4 h-4 text-[#C5A059] shrink-0 transition-transform ${openCancelSection ? "rotate-180" : ""}`}
+                  />
+                </button>
+
+                {openCancelSection && (
+                  <div className="px-4 pb-4 pt-3 border-t border-[#EFEAE2] space-y-3 text-xs">
+                    <div className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-3">
+                      {isCancelledRes ? (
+                        <div className="space-y-2">
+                          <p className="text-rose-700 font-bold">Esta reserva foi cancelada.</p>
+                          {!hideFinancialForGuest && (
+                            <p className="text-[#5B6673] text-[11px] font-medium">
+                              {formatHonestGuestRefundText(reservation)}
+                            </p>
+                          )}
+                        </div>
+                      ) : hideFinancialForGuest ? (
+                        <div className="space-y-1">
+                          <p className="text-[#5B6673] font-medium leading-relaxed">
+                            Alterações de datas, ocupação ou cancelamento desta acomodação são gerenciados diretamente pelo solicitante / empresa responsável pela reserva.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <p className="text-[#5B6673] font-medium leading-relaxed">
+                              {cancelPol.explanation}
+                            </p>
+                            {cancelPol.isEligibleForRefund && (
+                              <p className="text-emerald-700 font-bold text-[11px]">
+                                {effectivePaidCard > 0
+                                  ? `✓ Elegível a 100% de estorno integral (R$ ${effectivePaidCard.toFixed(2)})`
+                                  : "✓ Cancelamento gratuito sem cobrança dentro do prazo oficial"}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
+                            {["whatsapp", "site", "site_direto", "direto", "balcao"].includes((reservation.channel || "").toLowerCase()) && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                onClick={() => handleOpenModifyModal()}
+                                className="w-full sm:w-auto justify-center text-xs font-bold rounded-xl h-9 px-3.5 border-[#E7E0D5] bg-white hover:border-[#C5A059] text-[#0F3D4C] flex items-center gap-1.5 shadow-2xs"
+                              >
+                                <Calendar className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
+                                <span>Modificar Reserva</span>
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="sm"
+                              onClick={() => setCancelModalOpen(true)}
+                              className="w-full sm:w-auto justify-center text-xs font-bold rounded-xl h-9 px-3.5 flex items-center gap-1.5"
+                            >
+                              <Ban className="w-3.5 h-3.5 shrink-0" />
+                              <span>Cancelar Reserva</span>
+                            </Button>
+                          </div>
+                        </div>
                       )}
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        size="sm"
-                        onClick={() => setCancelModalOpen(true)}
-                        className="w-full sm:w-auto justify-center text-xs sm:text-sm font-bold rounded-xl h-10 px-4 flex items-center gap-1.5"
-                      >
-                        <Ban className="w-4 h-4 shrink-0" />
-                        <span>Cancelar Reserva</span>
-                      </Button>
                     </div>
                   </div>
                 )}
               </div>
-            </Card>
-          )
-        })()}
+            )
+          })()}
+        </section>
 
         {/* ── Card: Benefício Reserva Direta Zero-Spam (Próxima Estadia) ───── */}
         {!isCancelled &&
@@ -5720,59 +5941,61 @@ export default function GuestPortal() {
             />
           )}
 
-        {/* ── Card: Central de Atendimento & Suporte ao Hóspede ───────────── */}
-        <Card className="bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950 text-white rounded-3xl p-6 sm:p-8 shadow-xl border border-slate-800 space-y-4 overflow-hidden relative">
-          {/* Brilhos decorativos de fundo */}
-          <div className="absolute -right-12 -top-12 w-44 h-44 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
-          <div className="absolute -left-12 -bottom-12 w-44 h-44 bg-sky-500/10 rounded-full blur-3xl pointer-events-none" />
+        {/* ── Card: Central de Atendimento & Concierge 24h (Petróleo Noite + Bronze Champagne) ── */}
+        <Card className="bg-gradient-to-br from-[#091E26] via-[#0D2B36] to-[#0F3D4C] text-white rounded-[24px] p-5 sm:p-7 shadow-lg shadow-[#091E26]/15 border border-[#C5A059]/45 space-y-4 overflow-hidden relative">
+          {/* Brilho decorativo bronze champagne */}
+          <div className="absolute -right-12 -top-12 w-44 h-44 bg-[#C5A059]/12 rounded-full blur-3xl pointer-events-none" />
+          <div className="absolute -left-12 -bottom-12 w-44 h-44 bg-[#C5A059]/10 rounded-full blur-3xl pointer-events-none" />
 
           <div className="relative z-10 flex flex-col sm:flex-row items-center justify-between gap-5 text-center sm:text-left">
             <div className="flex flex-col sm:flex-row items-center gap-4">
-              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center shrink-0 shadow-inner">
+              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-white/10 border border-[#C5A059]/45 text-[#E5C98B] flex items-center justify-center shrink-0">
                 <WhatsAppIcon className="w-6 h-6 sm:w-7 sm:h-7" />
               </div>
               <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-[10.5px] font-bold uppercase tracking-wider">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 border border-[#C5A059]/45 text-[#E5C98B] text-[10px] font-bold uppercase tracking-[0.14em]">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  Atendimento & Concierge 24h
+                  <span>Atendimento & Concierge 24h</span>
                 </div>
-                <h3 className="text-lg sm:text-xl font-black text-white tracking-tight">
+                <h3 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">
                   Dúvidas ou solicitações na estadia?
                 </h3>
-                <p className="text-xs sm:text-sm text-slate-300 max-w-md leading-relaxed">
+                <p className="text-xs sm:text-sm text-white/80 max-w-md leading-relaxed">
                   Fale diretamente com nossa equipe de hospitalidade pelo WhatsApp para qualquer suporte ou comodidade no Flat {reservation.flatNumber}.
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-col items-center sm:items-end gap-2 shrink-0 w-full sm:w-auto">
+            <div className="flex flex-col items-center sm:items-end gap-1.5 shrink-0 w-full sm:w-auto">
               <a 
                 href={whatsappUrl} 
                 target="_blank" 
                 rel="noreferrer"
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-3 py-3.5 px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-sm sm:text-base shadow-lg shadow-emerald-500/25 active:scale-[0.98] transition-all hover:shadow-emerald-500/40 shrink-0"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 py-3 px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-[#091E26] font-extrabold text-sm shadow-lg shadow-emerald-950/30 active:scale-[0.98] transition-all shrink-0"
               >
-                <WhatsAppIcon className="w-5 h-5 sm:w-6 sm:h-6 shrink-0" />
+                <WhatsAppIcon className="w-5 h-5 shrink-0" />
                 <span>Conversar no WhatsApp</span>
               </a>
-              <span className="text-[11px] text-slate-400 font-mono font-medium">
+              <span className="text-[11px] text-[#E5C98B]/90 font-mono font-medium">
                 {formatPhoneDisplay(adminWhatsApp)}
               </span>
             </div>
           </div>
         </Card>
-
-        {/* Rodapé institucional discreto */}
-        <div className="text-center pt-2 pb-6 space-y-1">
-          <p className="text-[11px] text-slate-400 font-medium">
-            CorpFlats Hospedagem • Edifício Soho Residence Service
-          </p>
-          <p className="text-[10px] text-slate-400/80">
-            Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
-          </p>
-        </div>
-
       </main>
+
+      {/* Rodapé institucional CorpFlats */}
+      <footer className="bg-white border-t border-[#E7E0D5] py-6 px-4 text-center text-xs text-[#5B6673] space-y-1.5 mt-auto">
+        <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+          <CorpFlatsIcon className="w-6 h-6" />
+          <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+          <span className="text-[#D6CCBD]">•</span>
+          <span className="text-[#5B6673] font-semibold text-xs">Portal do Hóspede</span>
+        </div>
+        <p className="text-[10.5px] text-[#5B6673]/80">
+          Edifício Soho Residence Service • Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
+        </p>
+      </footer>
           </>
         )}
       />
@@ -5790,21 +6013,21 @@ export default function GuestPortal() {
           setModifyModalOpen(open)
         }}
       >
-        <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white border border-slate-200 text-slate-900 rounded-3xl p-5 sm:p-7 shadow-2xl">
-          <DialogHeader className="border-b border-slate-100 pb-3">
+        <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-7 shadow-2xl">
+          <DialogHeader className="border-b border-[#EFEAE2] pb-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-2xl bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center font-bold shadow-2xs shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/40 flex items-center justify-center font-bold shadow-2xs shrink-0">
                   <Calendar className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <DialogTitle className="text-base sm:text-lg font-black text-slate-900 leading-snug">
+                  <DialogTitle className="text-base sm:text-lg font-extrabold text-[#091E26] leading-snug">
                     {modStep === "preview" && "Modificar Estadia & Hóspedes"}
                     {modStep === "checkout" && "Pagamento da Alteração"}
                     {modStep === "success" && "Alteração Confirmada!"}
                   </DialogTitle>
-                  <DialogDescription className="text-xs text-slate-500">
-                    Flat {modTargetFlat?.flatNumber || reservation?.flatNumber} • Localizador: <strong className="font-mono text-slate-700">{modTargetFlat?.code || individualStayCode}</strong>
+                  <DialogDescription className="text-xs text-[#5B6673]">
+                    Flat {modTargetFlat?.flatNumber || reservation?.flatNumber} • Localizador: <strong className="font-mono text-[#091E26]">{modTargetFlat?.code || individualStayCode}</strong>
                   </DialogDescription>
                 </div>
               </div>
@@ -5812,19 +6035,19 @@ export default function GuestPortal() {
               {/* Indicador de Etapa */}
               <div className="flex items-center gap-1 shrink-0">
                 <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
-                  modStep === "preview" ? "bg-sky-600 text-white" : "bg-emerald-100 text-emerald-700"
+                  modStep === "preview" ? "bg-[#091E26] text-[#E5C98B]" : "bg-emerald-100 text-emerald-700"
                 }`}>
                   1
                 </span>
-                <span className="w-3 h-0.5 bg-slate-200" />
+                <span className="w-3 h-0.5 bg-[#E7E0D5]" />
                 <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
-                  modStep === "checkout" ? "bg-sky-600 text-white" : (modStep === "success" ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-400")
+                  modStep === "checkout" ? "bg-[#091E26] text-[#E5C98B]" : (modStep === "success" ? "bg-emerald-100 text-emerald-700" : "bg-[#F4EFE7] text-[#5B6673]")
                 }`}>
                   2
                 </span>
-                <span className="w-3 h-0.5 bg-slate-200" />
+                <span className="w-3 h-0.5 bg-[#E7E0D5]" />
                 <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs font-bold ${
-                  modStep === "success" ? "bg-emerald-600 text-white" : "bg-slate-100 text-slate-400"
+                  modStep === "success" ? "bg-emerald-600 text-white" : "bg-[#F4EFE7] text-[#5B6673]"
                 }`}>
                   3
                 </span>
@@ -5849,7 +6072,7 @@ export default function GuestPortal() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <Label className="text-slate-700 font-bold text-[11px]">Nova Data de Check-in (Entrada)</Label>
+                  <Label className="text-[#091E26] font-bold text-[11px]">Nova Data de Check-in (Entrada)</Label>
                   <Input
                     type="date"
                     value={modCheckinDate}
@@ -5859,11 +6082,11 @@ export default function GuestPortal() {
                       if (val && modCheckoutDate) handleRunPreview(val, modCheckoutDate, modGuestCount)
                     }}
                     required
-                    className="bg-white border-slate-200 text-slate-900 rounded-xl text-xs h-10"
+                    className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs h-10"
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-slate-700 font-bold text-[11px]">Nova Data de Check-out (Saída)</Label>
+                  <Label className="text-[#091E26] font-bold text-[11px]">Nova Data de Check-out (Saída)</Label>
                   <Input
                     type="date"
                     value={modCheckoutDate}
@@ -5874,13 +6097,13 @@ export default function GuestPortal() {
                     }}
                     required
                     min={modCheckinDate || undefined}
-                    className="bg-white border-slate-200 text-slate-900 rounded-xl text-xs h-10"
+                    className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs h-10"
                   />
                 </div>
               </div>
 
               <div className="space-y-1">
-                <Label className="text-slate-700 font-bold text-[11px]">Quantidade de Hóspedes</Label>
+                <Label className="text-[#091E26] font-bold text-[11px]">Quantidade de Hóspedes</Label>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   {[1, 2, 3, 4].map(num => (
                     <Button
@@ -5893,8 +6116,8 @@ export default function GuestPortal() {
                       }}
                       className={`h-9 rounded-xl text-xs font-bold ${
                         modGuestCount === num 
-                          ? "bg-slate-900 text-white shadow-xs" 
-                          : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                          ? "bg-[#091E26] text-[#E5C98B] border-[#091E26] shadow-xs" 
+                          : "bg-[#FAF7F2] border-[#E7E0D5] text-[#0F3D4C] hover:bg-[#F4EFE7] hover:border-[#C5A059]"
                       }`}
                     >
                       <Users className="w-3.5 h-3.5 mr-1 shrink-0" />
@@ -5905,19 +6128,19 @@ export default function GuestPortal() {
               </div>
 
               <div className="space-y-1">
-                <Label className="text-slate-700 text-[11px]">Motivo da alteração (opcional):</Label>
+                <Label className="text-[#091E26] text-[11px]">Motivo da alteração (opcional):</Label>
                 <Input
                   value={modReason}
                   onChange={e => setModReason(e.target.value)}
                   placeholder="Ex: Extensão a trabalho, reagendamento..."
-                  className="bg-white border-slate-200 text-xs h-9 rounded-xl text-slate-900"
+                  className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs h-9 rounded-xl text-[#091E26]"
                 />
               </div>
 
               {/* Status de Disponibilidade & Feedback */}
               {previewLoading && (
-                <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100 flex items-center justify-center gap-2 text-slate-600 font-semibold">
-                  <RefreshCw className="w-4 h-4 animate-spin text-sky-600" />
+                <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] flex items-center justify-center gap-2 text-[#5B6673] font-semibold">
+                  <RefreshCw className="w-4 h-4 animate-spin text-[#C5A059]" />
                   <span>Consultando disponibilidade e calculando valores...</span>
                 </div>
               )}
@@ -5926,7 +6149,7 @@ export default function GuestPortal() {
                 <div className="space-y-3 pt-1">
                   {/* Badge de Disponibilidade */}
                   <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    <span className="text-[10.5px] font-extrabold uppercase tracking-wider text-[#8C6D32]">
                       Status do Calendário
                     </span>
                     {previewData.available ? (
@@ -5943,57 +6166,57 @@ export default function GuestPortal() {
                   </div>
 
                   {/* Detalhamento de Custos */}
-                  <div className="p-4 bg-slate-50/90 border border-slate-200/80 rounded-2xl space-y-2.5">
-                    <div className="flex flex-wrap justify-between items-center gap-1 text-slate-600">
+                  <div className="p-4 bg-[#FAF7F2] border border-[#E7E0D5] rounded-2xl space-y-2.5">
+                    <div className="flex flex-wrap justify-between items-center gap-1 text-[#5B6673]">
                       <span>Duração da Estadia:</span>
-                      <span className="font-bold text-slate-900">
+                      <span className="font-bold text-[#091E26]">
                         {previewData.originalDates?.nights} diárias → {previewData.newDates?.nights} diárias
                         {previewData.extraNights > 0 && (
-                          <span className="text-sky-600 font-bold ml-1">(+{previewData.extraNights})</span>
+                          <span className="text-[#0F3D4C] font-bold ml-1">(+{previewData.extraNights})</span>
                         )}
                       </span>
                     </div>
 
-                    <div className="flex flex-wrap justify-between items-center gap-1 text-slate-600">
+                    <div className="flex flex-wrap justify-between items-center gap-1 text-[#5B6673]">
                       <span>Valor da Diária Base:</span>
-                      <span className="font-bold text-slate-900">
+                      <span className="font-bold text-[#091E26] font-mono">
                         R$ {Number(previewData.dailyRate).toFixed(2)}
                       </span>
                     </div>
 
                     {previewData.recalculatesPackagePix && (
-                      <div className="space-y-1.5 pt-2 border-t border-indigo-200/80">
+                      <div className="space-y-1.5 pt-2 border-t border-[#C5A059]/35">
                         {previewData.newDates?.totalAmount !== undefined && (
-                          <div className="flex flex-wrap justify-between items-center gap-1 text-slate-700 font-semibold">
+                          <div className="flex flex-wrap justify-between items-center gap-1 text-[#1E293B] font-semibold">
                             <span>Novo Valor deste Flat:</span>
-                            <span className="font-mono text-slate-900 font-bold">
+                            <span className="font-mono text-[#091E26] font-bold">
                               R$ {Number(previewData.newDates.totalAmount).toFixed(2)}
                             </span>
                           </div>
                         )}
-                        <div className="flex flex-wrap justify-between items-center gap-1 font-bold text-indigo-950">
+                        <div className="flex flex-wrap justify-between items-center gap-1 font-bold text-[#091E26]">
                           <span>Novo Total PIX Único do Pacote:</span>
-                          <span className="text-base text-indigo-700 font-mono">
+                          <span className="text-base text-[#0F3D4C] font-mono">
                             R$ {Number(previewData.projectedPackagePixTotal ?? data?.packageSummary?.pendingAmount ?? 0).toFixed(2)} (recalculado automaticamente)
                           </span>
                         </div>
-                        <p className="text-[11px] text-indigo-800 leading-relaxed">
+                        <p className="text-[11px] text-[#5B6673] leading-relaxed">
                           {previewData.policyNotice || "Ao confirmar, o QR Code PIX único do pacote será atualizado automaticamente com o novo período."}
                         </p>
                       </div>
                     )}
 
                     {!previewData.recalculatesPackagePix && previewData.extraNights > 0 && (
-                      <div className="space-y-1.5 pt-2 border-t border-slate-200/60">
-                        <div className="flex flex-wrap justify-between items-center gap-1 font-bold text-slate-800">
+                      <div className="space-y-1.5 pt-2 border-t border-[#EFEAE2]">
+                        <div className="flex flex-wrap justify-between items-center gap-1 font-bold text-[#1E293B]">
                           <span>Acréscimo no Cartão de Crédito:</span>
-                          <span className="text-sm text-slate-900 font-mono">
+                          <span className="text-sm text-[#091E26] font-mono">
                             + R$ {Number(previewData.additionalCardAmountToPay || computeCardAmount(previewData.additionalAmountToPay)).toFixed(2)}
                           </span>
                         </div>
                         <div className="flex flex-wrap justify-between items-center gap-1 font-bold text-emerald-950">
                           <span>Acréscimo com Desconto no PIX (-5%):</span>
-                          <span className="text-base text-emerald-600 font-mono">
+                          <span className="text-base text-emerald-700 font-mono">
                             + R$ {Number(previewData.additionalAmountToPay).toFixed(2)}
                           </span>
                         </div>
@@ -6001,9 +6224,9 @@ export default function GuestPortal() {
                     )}
 
                     {!previewData.recalculatesPackagePix && previewData.refundAmount > 0 && (
-                      <div className="flex flex-wrap justify-between items-center gap-1 pt-2 border-t border-slate-200/60 font-bold text-emerald-950">
+                      <div className="flex flex-wrap justify-between items-center gap-1 pt-2 border-t border-[#EFEAE2] font-bold text-emerald-950">
                         <span>Estorno / Crédito Elegível:</span>
-                        <span className="text-base text-emerald-600 font-mono">
+                        <span className="text-base text-emerald-700 font-mono">
                           - R$ {Number(previewData.refundAmount).toFixed(2)}
                         </span>
                       </div>
@@ -6013,9 +6236,9 @@ export default function GuestPortal() {
                       previewData.refundAmount <= 0 &&
                       !previewData.recalculatesPackagePix &&
                       !(previewData.extraNights > 0) && (
-                        <div className="flex flex-wrap justify-between items-center gap-1 pt-2 border-t border-slate-200/60 font-bold text-slate-800">
+                        <div className="flex flex-wrap justify-between items-center gap-1 pt-2 border-t border-[#EFEAE2] font-bold text-[#1E293B]">
                           <span>Acréscimo Financeiro:</span>
-                          <span className="text-emerald-600 font-bold">R$ 0,00 (Sem custo adicional)</span>
+                          <span className="text-emerald-700 font-bold">R$ 0,00 (Sem custo adicional)</span>
                         </div>
                       )}
                   </div>
@@ -6023,7 +6246,7 @@ export default function GuestPortal() {
                   {/* Aviso da Regra de 24h */}
                   {previewData.isUnder24h && previewData.nonRefundableReduction && (
                     <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2.5">
-                      <AlertTriangle className="w-4.5 h-4.5 text-amber-600 shrink-0 mt-0.5" />
+                      <AlertTriangle className="w-4.5 h-4.5 text-amber-700 shrink-0 mt-0.5" />
                       <div className="space-y-1">
                         <strong className="block font-bold">Regra de Cancelamento / Redução (Menos de 24h)</strong>
                         <p className="text-[11px] leading-relaxed text-amber-800">
@@ -6035,12 +6258,12 @@ export default function GuestPortal() {
                 </div>
               )}
 
-              <DialogFooter className="gap-2 sm:gap-0 pt-3 border-t border-slate-100">
+              <DialogFooter className="gap-2 sm:gap-0 pt-3 border-t border-[#EFEAE2]">
                 <Button
                   type="button"
                   variant="outline"
                   onClick={() => setModifyModalOpen(false)}
-                  className="rounded-xl border-slate-200 text-slate-700"
+                  className="rounded-xl border-[#E7E0D5] text-[#5B6673] hover:text-[#091E26]"
                 >
                   Cancelar
                 </Button>
@@ -6050,10 +6273,10 @@ export default function GuestPortal() {
                     type="button"
                     disabled={checkoutLoading}
                     onClick={handleProceedToCheckout}
-                    className="h-auto min-h-10 py-2 px-4 font-bold text-xs rounded-xl bg-sky-600 hover:bg-sky-700 text-white whitespace-normal leading-tight text-center shadow-xs gap-1.5"
+                    className="h-auto min-h-10 py-2 px-4 font-extrabold text-xs rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 whitespace-normal leading-tight text-center shadow-xs gap-1.5"
                   >
                     <span>{checkoutLoading ? "Gerando Cobrança..." : `Continuar para Pagamento (PIX R$ ${Number(previewData.additionalAmountToPay).toFixed(2)})`}</span>
-                    <ArrowRight className="w-4 h-4 shrink-0" />
+                    <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" />
                   </Button>
                 )}
 
@@ -6091,12 +6314,12 @@ export default function GuestPortal() {
               )}
 
               {/* Banner de Hold Provisório com Cronômetro */}
-              <div className="p-3.5 bg-sky-50 rounded-2xl border border-sky-200 flex flex-wrap items-center justify-between gap-3 text-sky-950">
+              <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#C5A059]/50 flex flex-wrap items-center justify-between gap-3 text-[#091E26]">
                 <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <Clock className="w-5 h-5 text-sky-600 shrink-0" />
+                  <Clock className="w-5 h-5 text-[#C5A059] shrink-0" />
                   <div className="min-w-0">
                     <span className="font-bold block text-xs">Bloqueio Provisório de 30 Minutos</span>
-                    <span className="text-[11px] text-sky-800">Suas datas estão reservadas enquanto conclui o pagamento.</span>
+                    <span className="text-[11px] text-[#5B6673]">Suas datas estão reservadas enquanto conclui o pagamento.</span>
                   </div>
                 </div>
                 <HoldCountdownBadge
@@ -6106,25 +6329,25 @@ export default function GuestPortal() {
               </div>
 
               {/* Caixa de Valor Adicional */}
-              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/90 space-y-2.5">
+              <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2.5">
                 <div>
-                  <span className="text-[10px] font-black uppercase tracking-wider text-slate-500 block">
+                  <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#8C6D32] block">
                     Valor Adicional a Liquidar
                   </span>
-                  <span className="text-xs text-slate-600">
+                  <span className="text-xs text-[#5B6673]">
                     Novas datas: {checkoutData.newDates?.checkinDate} até {checkoutData.newDates?.checkoutDate}
                   </span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                  <div className="p-2.5 bg-white rounded-xl border border-slate-200">
-                    <span className="text-[10px] font-bold uppercase text-slate-500 block">Valor no Cartão de Crédito</span>
-                    <span className="text-base font-black text-slate-900 font-mono">
+                  <div className="p-2.5 bg-white rounded-xl border border-[#E7E0D5]">
+                    <span className="text-[10px] font-bold uppercase text-[#5B6673] block">Valor no Cartão de Crédito</span>
+                    <span className="text-base font-extrabold text-[#091E26] font-mono">
                       R$ {Number(checkoutData.additionalCardAmountToPay || computeCardAmount(checkoutData.additionalAmountToPay)).toFixed(2)}
                     </span>
                   </div>
                   <div className="p-2.5 bg-emerald-50 rounded-xl border border-emerald-200">
                     <span className="text-[10px] font-bold uppercase text-emerald-800 block">Valor com Desconto no PIX (-5%)</span>
-                    <span className="text-base font-black text-emerald-700 font-mono">
+                    <span className="text-base font-extrabold text-emerald-700 font-mono">
                       R$ {Number(checkoutData.additionalAmountToPay).toFixed(2)}
                     </span>
                   </div>
@@ -6132,14 +6355,14 @@ export default function GuestPortal() {
               </div>
 
               {/* Seletor de Método de Pagamento */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
                 <button
                   type="button"
                   onClick={() => setModPaymentMethod("pix")}
-                  className={`p-3 rounded-2xl border text-center font-bold text-xs flex items-center justify-center gap-2 transition-all ${
+                  className={`p-2.5 rounded-xl text-center font-extrabold text-xs flex items-center justify-center gap-2 transition-all ${
                     modPaymentMethod === "pix"
-                      ? "bg-slate-900 text-white border-slate-900 shadow-xs"
-                      : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                      : "text-[#5B6673] hover:text-[#091E26]"
                   }`}
                 >
                   <QrCode className="w-4 h-4 shrink-0" />
@@ -6149,10 +6372,10 @@ export default function GuestPortal() {
                 <button
                   type="button"
                   onClick={() => setModPaymentMethod("card")}
-                  className={`p-3 rounded-2xl border text-center font-bold text-xs flex items-center justify-center gap-2 transition-all ${
+                  className={`p-2.5 rounded-xl text-center font-extrabold text-xs flex items-center justify-center gap-2 transition-all ${
                     modPaymentMethod === "card"
-                      ? "bg-slate-900 text-white border-slate-900 shadow-xs"
-                      : "bg-white text-slate-700 border-slate-200 hover:bg-slate-50"
+                      ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                      : "text-[#5B6673] hover:text-[#091E26]"
                   }`}
                 >
                   <CreditCard className="w-4 h-4 shrink-0" />
@@ -6162,17 +6385,17 @@ export default function GuestPortal() {
 
               {/* ABA PIX */}
               {modPaymentMethod === "pix" && (
-                <div className="space-y-3.5 p-4 rounded-2xl bg-white border border-slate-200/80 shadow-2xs">
+                <div className="space-y-3.5 p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5]">
                   {checkoutData.pixQrCodeUrl && (
                     <div className="flex flex-col items-center justify-center space-y-2">
-                      <div className="p-2.5 bg-white border border-slate-200 rounded-2xl shadow-xs">
+                      <div className="p-2.5 bg-white border border-[#E7E0D5] rounded-2xl shadow-xs">
                         <img
                           src={checkoutData.pixQrCodeUrl}
                           alt="QR Code PIX para Alteração"
                           className="w-44 h-44 rounded-xl"
                         />
                       </div>
-                      <span className="text-[11px] text-slate-500 font-medium text-center">
+                      <span className="text-[11px] text-[#5B6673] font-medium text-center">
                         Abra o app do seu banco e aponte a câmera para o QR Code.
                       </span>
                     </div>
@@ -6181,7 +6404,7 @@ export default function GuestPortal() {
                   {checkoutData.pixCopiaECola && (
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap justify-between items-center gap-1">
-                        <span className="text-[11px] font-bold text-slate-700">PIX Copia e Cola:</span>
+                        <span className="text-[11px] font-bold text-[#091E26]">PIX Copia e Cola:</span>
                         <button
                           type="button"
                           onClick={() => {
@@ -6189,14 +6412,14 @@ export default function GuestPortal() {
                             setModCopiedPix(true)
                             setTimeout(() => setModCopiedPix(false), 3000)
                           }}
-                          className="text-xs font-bold text-sky-700 hover:text-sky-800 flex items-center gap-1"
+                          className="text-xs font-bold text-[#0F3D4C] hover:text-[#091E26] flex items-center gap-1"
                         >
-                          {modCopiedPix ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 shrink-0" />}
+                          {modCopiedPix ? <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />}
                           <span>{modCopiedPix ? "Código Copiado!" : "Copiar Código PIX"}</span>
                         </button>
                       </div>
 
-                      <div className="p-2.5 bg-slate-50 rounded-xl border border-slate-200 font-mono text-[11px] text-slate-700 break-all select-all max-h-16 overflow-y-auto">
+                      <div className="p-2.5 bg-white rounded-xl border border-[#E7E0D5] font-mono text-[11px] text-[#5B6673] break-all select-all max-h-16 overflow-y-auto">
                         {checkoutData.pixCopiaECola}
                       </div>
 
@@ -6207,16 +6430,16 @@ export default function GuestPortal() {
                           setModCopiedPix(true)
                           setTimeout(() => setModCopiedPix(false), 3000)
                         }}
-                        className="w-full h-auto min-h-10 py-2 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs flex items-center justify-center gap-2 whitespace-normal leading-tight text-center mt-2 shadow-xs"
+                        className="w-full h-auto min-h-10 py-2 px-4 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold text-xs flex items-center justify-center gap-2 whitespace-normal leading-tight text-center mt-2 shadow-xs"
                       >
-                        {modCopiedPix ? <Check className="w-4 h-4 text-emerald-400 shrink-0" /> : <Copy className="w-4 h-4 shrink-0" />}
+                        {modCopiedPix ? <Check className="w-4 h-4 text-emerald-400 shrink-0" /> : <Copy className="w-4 h-4 text-[#E5C98B] shrink-0" />}
                         <span>{modCopiedPix ? "Código PIX Copiado com Sucesso!" : "Copiar Código PIX"}</span>
                       </Button>
                     </div>
                   )}
 
                   {/* Feedback de Polling Ativo */}
-                  <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded-xl flex items-center justify-center gap-2 text-emerald-800 font-semibold text-xs text-center">
+                  <div className="p-3 bg-emerald-50/75 border border-emerald-200 rounded-xl flex items-center justify-center gap-2 text-emerald-800 font-semibold text-xs text-center">
                     <RefreshCw className="w-3.5 h-3.5 animate-spin text-emerald-600 shrink-0" />
                     <span>Aguardando confirmação bancária em tempo real...</span>
                   </div>
@@ -6225,11 +6448,11 @@ export default function GuestPortal() {
 
               {/* ABA CARTÃO DE CRÉDITO */}
               {modPaymentMethod === "card" && (
-                <div className="space-y-3.5 p-4 rounded-2xl bg-white border border-slate-200/80 shadow-2xs">
+                <div className="space-y-3.5 p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5]">
                   <div className="text-center space-y-2 py-2">
-                    <CreditCard className="w-10 h-10 text-sky-600 mx-auto" />
-                    <h4 className="font-bold text-slate-900 text-sm">Checkout Seguro Mercado Pago</h4>
-                    <p className="text-xs text-slate-500 max-w-sm mx-auto leading-relaxed">
+                    <CreditCard className="w-10 h-10 text-[#0F3D4C] mx-auto" />
+                    <h4 className="font-extrabold text-[#091E26] text-sm">Checkout Seguro Mercado Pago</h4>
+                    <p className="text-xs text-[#5B6673] max-w-sm mx-auto leading-relaxed">
                       Você será redirecionado para o ambiente protegido do Mercado Pago para efetuar o pagamento com cartão de crédito.
                     </p>
                   </div>
@@ -6239,22 +6462,22 @@ export default function GuestPortal() {
                       href={checkoutData.mpCheckoutUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-xs transition-colors"
+                      className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold text-xs flex items-center justify-center gap-2 whitespace-normal leading-tight text-center shadow-xs transition-all"
                     >
-                      <CreditCard className="w-4 h-4 shrink-0" />
+                      <CreditCard className="w-4 h-4 text-[#E5C98B] shrink-0" />
                       <span>Pagar no Mercado Pago ↗</span>
                     </a>
                   )}
 
                   {/* Feedback de Polling Ativo */}
-                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl flex items-center justify-center gap-2 text-slate-600 font-semibold text-xs text-center">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-sky-600 shrink-0" />
+                  <div className="p-3 bg-white border border-[#E7E0D5] rounded-xl flex items-center justify-center gap-2 text-[#5B6673] font-semibold text-xs text-center">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#C5A059] shrink-0" />
                     <span>Após concluir o pagamento, esta tela atualizará automaticamente.</span>
                   </div>
                 </div>
               )}
 
-              <DialogFooter className="flex flex-col sm:flex-row justify-between gap-2 pt-3 border-t border-slate-100">
+              <DialogFooter className="flex flex-col sm:flex-row justify-between gap-2 pt-3 border-t border-[#EFEAE2]">
                 <Button
                   type="button"
                   variant="outline"
@@ -6269,7 +6492,7 @@ export default function GuestPortal() {
                   type="button"
                   variant="ghost"
                   onClick={() => setModStep("preview")}
-                  className="h-auto min-h-10 py-2 px-4 rounded-xl text-slate-600 text-xs font-semibold whitespace-normal leading-tight text-center"
+                  className="h-auto min-h-10 py-2 px-4 rounded-xl text-[#5B6673] hover:text-[#091E26] text-xs font-semibold whitespace-normal leading-tight text-center"
                 >
                   ← Voltar à Simulação
                 </Button>
@@ -6287,7 +6510,7 @@ export default function GuestPortal() {
                   <CheckCircle2 className="w-6 h-6" />
                 </div>
                 <div>
-                  <h3 className="text-sm sm:text-base font-black text-emerald-950">
+                  <h3 className="text-sm sm:text-base font-extrabold text-emerald-950">
                     Estadia Alterada com Sucesso!
                   </h3>
                   <p className="text-xs text-emerald-800 mt-0.5">
@@ -6297,19 +6520,19 @@ export default function GuestPortal() {
               </div>
 
               {/* Demonstrativo das Novas Datas */}
-              <div className="p-4 bg-slate-50 border border-slate-200/80 rounded-2xl space-y-2 text-slate-700">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block border-b border-slate-200 pb-1">
+              <div className="p-4 bg-[#FAF7F2] border border-[#E7E0D5] rounded-2xl space-y-2 text-[#5B6673]">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#8C6D32] block border-b border-[#EFEAE2] pb-1">
                   Resumo da Hospedagem Atualizada
                 </span>
                 <div className="flex flex-wrap justify-between gap-1">
                   <span>Novo Período:</span>
-                  <strong className="text-slate-900 font-bold">
+                  <strong className="text-[#091E26] font-bold">
                     {modifySuccessInfo.newCheckinDate} até {modifySuccessInfo.newCheckoutDate}
                   </strong>
                 </div>
                 <div className="flex flex-wrap justify-between gap-1">
                   <span>Acomodação:</span>
-                  <strong className="text-slate-900 font-bold">
+                  <strong className="text-[#091E26] font-bold">
                     Flat {modifySuccessInfo.newFlatNumber}
                   </strong>
                 </div>
@@ -6319,7 +6542,7 @@ export default function GuestPortal() {
               {modifySuccessInfo.needsReSignature && (
                 <div className="p-4 sm:p-5 rounded-2xl bg-amber-50 border-2 border-amber-300 shadow-xs space-y-3">
                   <div className="flex items-start gap-3">
-                    <div className="w-9 h-9 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-2xs mt-0.5">
+                    <div className="w-9 h-9 rounded-xl bg-amber-600 text-white flex items-center justify-center shrink-0 shadow-2xs mt-0.5">
                       <FileText className="w-5 h-5" />
                     </div>
                     <div>
@@ -6338,7 +6561,7 @@ export default function GuestPortal() {
                       setModifyModalOpen(false)
                       setLocation(modifySuccessInfo.reSignatureUrl || `/pre-checkin/${encodeURIComponent(modTargetFlat?.code || individualStayCode)}?resign=1`)
                     }}
-                    className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-sm flex items-center justify-center gap-2 transition-all active:scale-95"
+                    className="w-full h-auto min-h-11 py-2.5 px-4 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-extrabold text-xs sm:text-sm whitespace-normal leading-tight text-center shadow-sm flex items-center justify-center gap-2 transition-all active:scale-95"
                   >
                     <FileText className="w-4.5 h-4.5 shrink-0" />
                     <span>Assinar Nova Ficha de Check-in Agora →</span>
@@ -6351,7 +6574,7 @@ export default function GuestPortal() {
                   type="button"
                   variant="outline"
                   onClick={() => setModifyModalOpen(false)}
-                  className="w-full h-auto min-h-10 py-2 px-4 rounded-xl border-slate-200 text-slate-700 font-bold text-xs whitespace-normal leading-tight text-center"
+                  className="w-full h-auto min-h-10 py-2 px-4 rounded-xl border-[#E7E0D5] text-[#0F3D4C] hover:border-[#C5A059] font-bold text-xs whitespace-normal leading-tight text-center"
                 >
                   Concluir e Voltar ao Painel
                 </Button>
@@ -6363,13 +6586,13 @@ export default function GuestPortal() {
 
       {/* ── Modal: Confirmação de Cancelamento ──────────────────────────── */}
       <Dialog open={cancelModalOpen} onOpenChange={setCancelModalOpen}>
-        <DialogContent className="sm:max-w-md bg-white border border-slate-200 text-slate-900 rounded-3xl p-5 sm:p-6 shadow-2xl">
+        <DialogContent className="sm:max-w-md bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-6 shadow-2xl">
           <DialogHeader>
-            <DialogTitle className="text-lg font-black text-rose-600 flex items-center gap-2">
+            <DialogTitle className="text-lg font-extrabold text-rose-600 flex items-center gap-2">
               <AlertTriangle className="w-5 h-5 shrink-0" />
               Confirmar Cancelamento da Reserva
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
+            <DialogDescription className="text-xs text-[#5B6673]">
               Revise o valor do estorno calculado pelo sistema de acordo com a política vigente.
             </DialogDescription>
           </DialogHeader>
@@ -6395,7 +6618,7 @@ export default function GuestPortal() {
                 }`}>
                   <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-sm">
                     <span>Reembolso Estimado:</span>
-                    <span className="text-base font-black">
+                    <span className="text-base font-extrabold font-mono">
                       {cancelPol.policyType === "flexivel"
                         ? (effectivePaidModal > 0
                             ? `R$ ${effectivePaidModal.toFixed(2)} (100%)`
@@ -6403,23 +6626,23 @@ export default function GuestPortal() {
                         : "R$ 0,00 (Sem Reembolso)"}
                     </span>
                   </div>
-                  <p className="text-[11px] leading-relaxed text-slate-600">
+                  <p className="text-[11px] leading-relaxed text-[#5B6673]">
                     {cancelPol.explanation}
                   </p>
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold text-slate-700">Motivo do cancelamento (opcional):</Label>
+                  <Label className="text-xs font-bold text-[#091E26]">Motivo do cancelamento (opcional):</Label>
                   <Input
                     value={cancelReason}
                     onChange={e => setCancelReason(e.target.value)}
                     placeholder="Ex: Imprevisto de trabalho, remarcação..."
-                    className="bg-white border-slate-200 text-xs h-9 rounded-xl text-slate-900"
+                    className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs h-9 rounded-xl text-[#091E26]"
                   />
                 </div>
 
                 <DialogFooter className="gap-2 sm:gap-0 pt-2">
-                  <Button variant="outline" onClick={() => setCancelModalOpen(false)} className="rounded-xl border-slate-200 text-slate-700">
+                  <Button variant="outline" onClick={() => setCancelModalOpen(false)} className="rounded-xl border-[#E7E0D5] text-[#0F3D4C]">
                     Manter Reserva
                   </Button>
                   <Button
@@ -6483,18 +6706,18 @@ export default function GuestPortal() {
 
       {/* ── Modal: Recibo Oficial de Pagamento & Quitação ─────────────── */}
       <Dialog open={receiptModalOpen} onOpenChange={setReceiptModalOpen}>
-        <DialogContent className="sm:max-w-xl max-h-[92vh] overflow-y-auto bg-white border border-slate-200 text-slate-900 rounded-3xl p-5 sm:p-7 shadow-2xl">
-          <DialogHeader className="border-b border-slate-100 pb-3">
+        <DialogContent className="sm:max-w-xl max-h-[92vh] overflow-y-auto bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-7 shadow-2xl">
+          <DialogHeader className="border-b border-[#EFEAE2] pb-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-600 border border-emerald-200/80 flex items-center justify-center font-bold shadow-2xs shrink-0">
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200/80 flex items-center justify-center font-bold shadow-2xs shrink-0">
                   <FileText className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <DialogTitle className="text-base sm:text-lg font-black text-slate-900 leading-snug">
+                  <DialogTitle className="text-base sm:text-lg font-extrabold text-[#091E26] leading-snug">
                     Recibo Oficial de Pagamento
                   </DialogTitle>
-                  <DialogDescription className="text-xs text-slate-500">
+                  <DialogDescription className="text-xs text-[#5B6673]">
                     Comprovante de quitação e confirmação de reserva
                   </DialogDescription>
                 </div>
@@ -6508,70 +6731,70 @@ export default function GuestPortal() {
           {/* Área Formatada para Impressão e Visualização */}
           <div id="corpflats-receipt-content" className="space-y-3.5 pt-2">
             {/* Cabeçalho do Recibo */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3.5 bg-slate-50 rounded-2xl border border-slate-200/70">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
               <div>
-                <span className="text-xs font-black text-slate-900 tracking-tight block">
+                <span className="text-xs font-extrabold text-[#091E26] tracking-tight block">
                   CORPFLATS HOSPEDAGENS LTDA
                 </span>
-                <span className="text-[11px] text-slate-500 block">
+                <span className="text-[11px] text-[#5B6673] block">
                   CNPJ: 47.964.813/0001-65 • Campos dos Goytacazes - RJ
                 </span>
               </div>
               <div className="text-left sm:text-right">
-                <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Recibo Nº</span>
-                <span className="font-mono text-xs font-black text-slate-800">
+                <span className="text-[10px] text-[#8C6D32] uppercase font-bold tracking-wider block">Recibo Nº</span>
+                <span className="font-mono text-xs font-extrabold text-[#091E26]">
                   REC-{receiptLocatorCode}
                 </span>
               </div>
             </div>
 
             {/* Dados do Hóspede e Reserva */}
-            <div className="p-3.5 bg-slate-50/70 rounded-2xl border border-slate-100 space-y-2 text-xs">
-              <span className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider block border-b border-slate-200/60 pb-1">
+            <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2 text-xs">
+              <span className="text-[10.5px] font-extrabold text-[#8C6D32] uppercase tracking-wider block border-b border-[#EFEAE2] pb-1">
                 Identificação da Reserva
               </span>
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">{receiptHolderLabel}:</span>
-                <span className="font-bold text-slate-900">{receiptHolderName}</span>
+                <span className="text-[#5B6673]">{receiptHolderLabel}:</span>
+                <span className="font-bold text-[#091E26]">{receiptHolderName}</span>
               </div>
               {receiptHolderDoc && (
                 <div className="flex flex-wrap justify-between gap-1">
-                  <span className="text-slate-500">CPF / CNPJ:</span>
-                  <span className="font-mono font-semibold text-slate-800">{receiptHolderDoc}</span>
+                  <span className="text-[#5B6673]">CPF / CNPJ:</span>
+                  <span className="font-mono font-semibold text-[#091E26]">{receiptHolderDoc}</span>
                 </div>
               )}
               {receiptHolderPhone && (
                 <div className="flex flex-wrap justify-between gap-1">
-                  <span className="text-slate-500">Telefone / WhatsApp:</span>
-                  <span className="font-semibold text-slate-800">{formatPhoneDisplay(receiptHolderPhone)}</span>
+                  <span className="text-[#5B6673]">Telefone / WhatsApp:</span>
+                  <span className="font-semibold text-[#091E26]">{formatPhoneDisplay(receiptHolderPhone)}</span>
                 </div>
               )}
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Código Localizador:</span>
-                <span className="font-mono font-bold text-sky-700">{receiptLocatorCode}</span>
+                <span className="text-[#5B6673]">Código Localizador:</span>
+                <span className="font-mono font-extrabold text-[#0F3D4C]">{receiptLocatorCode}</span>
               </div>
             </div>
 
             {/* Detalhes da Acomodação */}
-            <div className="p-3.5 bg-slate-50/70 rounded-2xl border border-slate-100 space-y-2 text-xs">
-              <span className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider block border-b border-slate-200/60 pb-1">
+            <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2 text-xs">
+              <span className="text-[10.5px] font-extrabold text-[#8C6D32] uppercase tracking-wider block border-b border-[#EFEAE2] pb-1">
                 Acomodação & Estadia
               </span>
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Unidade:</span>
-                <span className="font-bold text-slate-900">{receiptUnitsLabel}</span>
+                <span className="text-[#5B6673]">Unidade:</span>
+                <span className="font-bold text-[#091E26]">{receiptUnitsLabel}</span>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Check-in:</span>
-                <span className="font-semibold text-slate-800">{checkinFormatted} (a partir das 14:00)</span>
+                <span className="text-[#5B6673]">Check-in:</span>
+                <span className="font-semibold text-[#091E26]">{checkinFormatted} (a partir das 14:00)</span>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Check-out:</span>
-                <span className="font-semibold text-slate-800">{checkoutFormatted} (até as 12:00)</span>
+                <span className="text-[#5B6673]">Check-out:</span>
+                <span className="font-semibold text-[#091E26]">{checkoutFormatted} (até as 12:00)</span>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Período Contratado:</span>
-                <span className="font-semibold text-slate-800">
+                <span className="text-[#5B6673]">Período Contratado:</span>
+                <span className="font-semibold text-[#091E26]">
                   {pkgActiveReceiptItems.length > 1
                     ? `${pkgActiveReceiptItems.length} flats confirmados no pacote`
                     : `${nights} diária${nights > 1 ? "s" : ""} • ${reservation.guestCount || 1} hóspede${(reservation.guestCount || 1) > 1 ? "s" : ""}`}
@@ -6580,24 +6803,24 @@ export default function GuestPortal() {
             </div>
 
             {/* Composição da Estadia & Taxas por Origem / Período */}
-            <div className="p-3.5 bg-slate-50/70 rounded-2xl border border-slate-100 space-y-3 text-xs">
-              <span className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider block border-b border-slate-200/60 pb-1">
+            <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-3 text-xs">
+              <span className="text-[10.5px] font-extrabold text-[#8C6D32] uppercase tracking-wider block border-b border-[#EFEAE2] pb-1">
                 Composição da Estadia & Taxas
               </span>
 
               {/* 1. Agrupamento por origem / período */}
               <div className="space-y-2">
                 {stayPackages.map((pkg, idx) => (
-                  <div key={pkg.id || idx} className="p-2.5 bg-white rounded-xl border border-slate-200/80 space-y-1">
+                  <div key={pkg.id || idx} className="p-2.5 bg-white rounded-xl border border-[#E7E0D5] space-y-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900 text-xs">
+                      <span className="font-bold text-[#091E26] text-xs">
                         {pkg.title}
                       </span>
-                      <span className="font-mono font-bold text-slate-900 text-xs shrink-0">
+                      <span className="font-mono font-bold text-[#091E26] text-xs shrink-0">
                         R$ {pkg.totalAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-500 leading-snug">
+                    <div className="text-[11px] text-[#5B6673] leading-snug">
                       {pkg.nightsCount} diária{pkg.nightsCount > 1 ? "s" : ""} ({formatDate(pkg.startDate)} a {formatDate(pkg.endDate)} — R$ {pkg.ratesSum.toLocaleString("pt-BR", { minimumFractionDigits: 2 })})
                       {pkg.chargesSum > 0 && ` + ${pkg.chargesDescription || "Taxa de Limpeza"} (R$ ${pkg.chargesSum.toLocaleString("pt-BR", { minimumFractionDigits: 2 })})`}
                     </div>
@@ -6607,22 +6830,22 @@ export default function GuestPortal() {
 
               {/* 2. Detalhamento dia a dia das diárias e taxas */}
               {!pkgReceiptSummary && Array.isArray((reservation as any)?.dailyRates) && (reservation as any).dailyRates.length > 0 && (
-                <div className="pt-2 border-t border-slate-200/60 space-y-1.5">
-                  <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">
+                <div className="pt-2 border-t border-[#EFEAE2] space-y-1.5">
+                  <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-wider block">
                     Detalhamento Dia a Dia ({(reservation as any).dailyRates.length} diárias + taxas)
                   </span>
-                  <div className="divide-y divide-slate-100 rounded-xl bg-white border border-slate-200/70 overflow-hidden">
+                  <div className="divide-y divide-[#EFEAE2] rounded-xl bg-white border border-[#E7E0D5] overflow-hidden">
                     {(reservation as any).dailyRates.map((dr: any, idx: number) => {
                       const chLabel = formatChannelName(dr.channel)
                       return (
                         <div key={idx} className="flex items-center justify-between px-3 py-1.5 text-[11px]">
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="font-mono font-semibold text-slate-700">{formatDate(dr.date)}:</span>
-                            <span className="text-slate-500 truncate">
+                            <span className="font-mono font-semibold text-[#091E26]">{formatDate(dr.date)}:</span>
+                            <span className="text-[#5B6673] truncate">
                               {chLabel}{dr.notes ? ` • ${dr.notes}` : ""}
                             </span>
                           </div>
-                          <span className="font-mono font-bold text-slate-800 shrink-0 ml-2">
+                          <span className="font-mono font-bold text-[#091E26] shrink-0 ml-2">
                             R$ {Number(dr.rate || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                           </span>
                         </div>
@@ -6630,18 +6853,18 @@ export default function GuestPortal() {
                     })}
                     {Array.isArray((reservation as any)?.charges) && (reservation as any).charges.length > 0 ? (
                       (reservation as any).charges.map((c: any, idx: number) => (
-                        <div key={`charge_${idx}`} className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-slate-50/50">
-                          <span className="text-slate-600 font-medium">{c.title || "Taxa"}</span>
-                          <span className="font-mono font-bold text-slate-800 shrink-0 ml-2">
+                        <div key={`charge_${idx}`} className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-[#FAF7F2]/60">
+                          <span className="text-[#5B6673] font-medium">{c.title || "Taxa"}</span>
+                          <span className="font-mono font-bold text-[#091E26] shrink-0 ml-2">
                             R$ {Number(c.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                           </span>
                         </div>
                       ))
                     ) : (
                       Number((reservation as any)?.cleaningFee) > 0 ? (
-                        <div className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-slate-50/50">
-                          <span className="text-slate-600 font-medium">Taxa de Limpeza</span>
-                          <span className="font-mono font-bold text-slate-800 shrink-0 ml-2">
+                        <div className="flex items-center justify-between px-3 py-1.5 text-[11px] bg-[#FAF7F2]/60">
+                          <span className="text-[#5B6673] font-medium">Taxa de Limpeza</span>
+                          <span className="font-mono font-bold text-[#091E26] shrink-0 ml-2">
                             R$ {Number((reservation as any).cleaningFee).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                           </span>
                         </div>
@@ -6653,9 +6876,9 @@ export default function GuestPortal() {
             </div>
 
             {/* Detalhamento Financeiro & Liquidação em Cards Numerados */}
-            <div className="p-3.5 bg-slate-50/70 rounded-2xl border border-slate-100 space-y-3 text-xs">
-              <div className="flex items-center justify-between border-b border-slate-200/60 pb-1">
-                <span className="text-[10.5px] font-bold text-slate-400 uppercase tracking-wider block">
+            <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-3 text-xs">
+              <div className="flex items-center justify-between border-b border-[#EFEAE2] pb-1">
+                <span className="text-[10.5px] font-extrabold text-[#8C6D32] uppercase tracking-wider block">
                   Detalhamento Financeiro & Liquidação
                 </span>
                 <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-full">
@@ -6671,25 +6894,25 @@ export default function GuestPortal() {
                   const isOtaPayment = /booking|airbnb/i.test(p.method || "")
 
                   return (
-                    <div key={p.id || idx} className="p-3 bg-white rounded-xl border border-slate-200/80 shadow-2xs space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-1 border-b border-slate-100 pb-1.5">
-                        <span className="font-bold text-slate-900 text-xs">
+                    <div key={p.id || idx} className="p-3 bg-white rounded-xl border border-[#E7E0D5] shadow-2xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-1 border-b border-[#EFEAE2] pb-1.5">
+                        <span className="font-bold text-[#091E26] text-xs">
                           {title}
                         </span>
-                        <span className="font-mono font-black text-emerald-700 text-xs">
+                        <span className="font-mono font-extrabold text-emerald-700 text-xs">
                           R$ {Number(p.amount || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                         </span>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                         <div>
-                          <span className="text-[10px] text-slate-400 font-medium block">Meio de Liquidação:</span>
-                          <span className="font-semibold text-slate-800">{method}</span>
+                          <span className="text-[10px] text-[#5B6673] font-medium block">Meio de Liquidação:</span>
+                          <span className="font-semibold text-[#091E26]">{method}</span>
                         </div>
                         {dateStr && (
                           <div>
-                            <span className="text-[10px] text-slate-400 font-medium block">Data e Hora do Pagamento:</span>
-                            <span className="font-semibold text-slate-800">{dateStr}</span>
+                            <span className="text-[10px] text-[#5B6673] font-medium block">Data e Hora do Pagamento:</span>
+                            <span className="font-semibold text-[#091E26]">{dateStr}</span>
                           </div>
                         )}
                       </div>
@@ -6697,8 +6920,8 @@ export default function GuestPortal() {
                       {/* Identificadores específicos deste pagamento */}
                       {!isOtaPayment && p.endToEndId && (
                         <div className="space-y-0.5 pt-1">
-                          <span className="text-[10px] text-slate-400 font-medium block">End-to-End ID (Banco Central - SPI):</span>
-                          <span className="font-mono text-[10.5px] text-emerald-800 font-bold break-all block bg-slate-50 p-1.5 rounded-lg border border-slate-200/70 select-all">
+                          <span className="text-[10px] text-[#5B6673] font-medium block">End-to-End ID (Banco Central - SPI):</span>
+                          <span className="font-mono text-[10.5px] text-emerald-800 font-bold break-all block bg-[#FAF7F2] p-1.5 rounded-lg border border-[#E7E0D5] select-all">
                             {p.endToEndId}
                           </span>
                         </div>
@@ -6706,8 +6929,8 @@ export default function GuestPortal() {
 
                       {!isOtaPayment && p.txId && (
                         <div className="space-y-0.5 pt-1">
-                          <span className="text-[10px] text-slate-400 font-medium block">Identificador TxID (Banco Inter):</span>
-                          <span className="font-mono text-[10.5px] text-slate-700 font-bold break-all block bg-slate-50 p-1.5 rounded-lg border border-slate-200/70 select-all">
+                          <span className="text-[10px] text-[#5B6673] font-medium block">Identificador TxID (Banco Inter):</span>
+                          <span className="font-mono text-[10.5px] text-[#091E26] font-bold break-all block bg-[#FAF7F2] p-1.5 rounded-lg border border-[#E7E0D5] select-all">
                             {p.txId}
                           </span>
                         </div>
@@ -6715,8 +6938,8 @@ export default function GuestPortal() {
 
                       {!isOtaPayment && p.mpPaymentId && (
                         <div className="space-y-0.5 pt-1">
-                          <span className="text-[10px] text-slate-400 font-medium block">Identificador da Transação (Mercado Pago):</span>
-                          <span className="font-mono text-[10.5px] text-sky-800 font-bold break-all block bg-slate-50 p-1.5 rounded-lg border border-slate-200/70 select-all">
+                          <span className="text-[10px] text-[#5B6673] font-medium block">Identificador da Transação (Mercado Pago):</span>
+                          <span className="font-mono text-[10.5px] text-[#0F3D4C] font-bold break-all block bg-[#FAF7F2] p-1.5 rounded-lg border border-[#E7E0D5] select-all">
                             {p.mpPaymentId}
                           </span>
                         </div>
@@ -6730,40 +6953,40 @@ export default function GuestPortal() {
             {/* Caixa de Valor Total Quitado */}
             <div className="p-4 bg-emerald-50 rounded-2xl border border-emerald-200 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <span className="text-[10px] font-black uppercase tracking-wider text-emerald-800 block">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-800 block">
                   Total Liquidado
                 </span>
                 <span className="text-xs text-emerald-700 font-medium">
                   Saldo Restante: R$ 0,00
                 </span>
               </div>
-              <span className="text-xl sm:text-2xl font-black text-emerald-800 font-mono">
+              <span className="text-xl sm:text-2xl font-extrabold text-emerald-800 font-mono">
                 R$ {paidAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
               </span>
             </div>
 
-            <div className="p-2.5 bg-slate-50 rounded-xl border border-dashed border-slate-200 text-center text-[10.5px] text-slate-500 leading-relaxed">
+            <div className="p-2.5 bg-[#FAF7F2] rounded-xl border border-dashed border-[#E7E0D5] text-center text-[10.5px] text-[#5B6673] leading-relaxed">
               Este documento comprova a quitação integral dos valores descritos e garante o acesso à unidade nas datas e horários estipulados.
             </div>
           </div>
 
-          <DialogFooter className="flex flex-col sm:flex-row gap-2 pt-3 border-t border-slate-100">
+          <DialogFooter className="flex flex-col sm:flex-row gap-2 pt-3 border-t border-[#EFEAE2]">
             <Button
               type="button"
               variant="outline"
               onClick={handleCopyReceipt}
-              className="h-auto min-h-11 py-2.5 px-4 rounded-2xl text-xs font-bold border-slate-200 hover:bg-slate-50 text-slate-700 flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center flex-1"
+              className="h-auto min-h-11 py-2.5 px-4 rounded-xl text-xs font-bold border-[#E7E0D5] bg-[#FAF7F2] hover:border-[#C5A059] text-[#0F3D4C] flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center flex-1"
             >
-              {copiedReceipt ? <Check className="w-4 h-4 text-emerald-600 shrink-0" /> : <Copy className="w-4 h-4 text-slate-500 shrink-0" />}
+              {copiedReceipt ? <Check className="w-4 h-4 text-emerald-600 shrink-0" /> : <Copy className="w-4 h-4 text-[#C5A059] shrink-0" />}
               <span>{copiedReceipt ? "Comprovante Copiado!" : "Copiar Dados"}</span>
             </Button>
 
             <Button
               type="button"
               onClick={handlePrintReceipt}
-              className="h-auto min-h-11 py-2.5 px-4 rounded-2xl text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center shadow-sm flex-1"
+              className="h-auto min-h-11 py-2.5 px-4 rounded-xl text-xs font-extrabold bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 flex items-center justify-center gap-1.5 whitespace-normal leading-tight text-center shadow-sm flex-1"
             >
-              <Download className="w-4 h-4 shrink-0" />
+              <Download className="w-4 h-4 text-[#E5C98B] shrink-0" />
               <span>Imprimir / Salvar em PDF</span>
             </Button>
           </DialogFooter>
@@ -6772,25 +6995,25 @@ export default function GuestPortal() {
 
       {/* ── Modal: Regras da Casa & Contrato ────────────────────────────── */}
       <Dialog open={termsModalOpen} onOpenChange={setTermsModalOpen}>
-        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-white border border-slate-200 text-slate-900 rounded-3xl p-5 sm:p-6 shadow-2xl">
+        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-6 shadow-2xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-lg font-bold text-slate-900">
-              <ShieldCheck className="w-5 h-5 text-sky-600 shrink-0" />
+            <DialogTitle className="flex items-center gap-2 text-lg font-extrabold text-[#091E26]">
+              <ShieldCheck className="w-5 h-5 text-[#0F3D4C] shrink-0" />
               Regras dos Flats & Contrato de Hospedagem
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
+            <DialogDescription className="text-xs text-[#5B6673]">
               Termos aceitos no momento da reserva para a garantia de uma excelente estadia.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 border-b border-slate-100 pb-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-1.5 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
             <button
               type="button"
               onClick={() => setTermsModalTab("rules")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors leading-snug ${
+              className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-colors leading-snug ${
                 termsModalTab === "rules"
-                  ? "bg-amber-500 text-white shadow-xs"
-                  : "bg-slate-100 text-slate-600 hover:text-slate-900"
+                  ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                  : "text-[#5B6673] hover:text-[#091E26]"
               }`}
             >
               🏡 1. Regras do Imóvel e Convivência
@@ -6798,17 +7021,17 @@ export default function GuestPortal() {
             <button
               type="button"
               onClick={() => setTermsModalTab("contract")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors leading-snug ${
+              className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-colors leading-snug ${
                 termsModalTab === "contract"
-                  ? "bg-indigo-600 text-white shadow-xs"
-                  : "bg-slate-100 text-slate-600 hover:text-slate-900"
+                  ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                  : "text-[#5B6673] hover:text-[#091E26]"
               }`}
             >
               📜 2. Termos e Condições Contratuais
             </button>
           </div>
 
-          <div className="py-3 text-xs leading-relaxed text-slate-600 whitespace-pre-line bg-slate-50 p-4 rounded-2xl border border-slate-100 font-sans max-h-96 overflow-y-auto">
+          <div className="py-3 text-xs leading-relaxed text-[#1E293B] whitespace-pre-line bg-[#FAF7F2] p-4 rounded-2xl border border-[#E7E0D5] font-sans max-h-96 overflow-y-auto">
             {termsModalTab === "rules" ? (
               data?.houseRules || termsAndRules
             ) : (
@@ -6817,7 +7040,7 @@ export default function GuestPortal() {
           </div>
 
           <DialogFooter>
-            <Button onClick={() => setTermsModalOpen(false)} className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl h-10">
+            <Button onClick={() => setTermsModalOpen(false)} className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold text-xs rounded-xl h-10">
               Fechar
             </Button>
           </DialogFooter>

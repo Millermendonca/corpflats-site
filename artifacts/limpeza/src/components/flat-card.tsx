@@ -30,7 +30,7 @@ import {
   User, CheckCircle2, AlertCircle, Clock, PlayCircle, Sparkles, 
   Flame, Wrench, ClipboardCheck, DoorOpen, RotateCcw, AlertTriangle, Check, CalendarX,
   PackageOpen, Camera, BedDouble, Image as ImageIcon, UserX, Calendar, CloudOff, Loader2,
-  DollarSign, CalendarDays, Trash2, Coins, Bell, BellOff, RefreshCw, X, Star
+  DollarSign, CalendarDays, Trash2, Coins, Bell, BellOff, RefreshCw, X, Star, Coffee
 } from "lucide-react"
 import { compressImage } from "@/lib/image-compression"
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip"
@@ -230,10 +230,19 @@ export function FlatCard({
   const [isTogglingBeds, setIsTogglingBeds] = useState(false)
   const [isTogglingPriority, setIsTogglingPriority] = useState(false)
 
-  // ── Stayover B2B & Troca de Enxoval States (M4) ────────────────────
+  // ── Stayover B2B, Recolhimento de Louça de Café & Enxoval States (M4) ──
   const isStayover = Boolean(request?.source === "stayover" || request?.cleaningType === "stayover")
+  const isBreakfastDishes = Boolean(
+    flat?.isBreakfastDishesOnly ||
+    request?.isBreakfastDishesOnly ||
+    request?.source === "breakfast_dishes" ||
+    request?.cleaningType === "breakfast_dishes" ||
+    request?.type === "breakfast_dishes"
+  )
+  const breakfastDeliveryTime = flat?.breakfastDeliveryTime || request?.breakfastDeliveryTime || null
+  const breakfastOrderStatus = flat?.breakfastOrderStatus || request?.breakfastOrderStatus || null
   const linenTracking = request?.linenTracking
-  const isDnd = Boolean(request?.doNotDisturb || linenTracking?.doNotDisturb)
+  const isDnd = Boolean(flat?.doNotDisturb || request?.doNotDisturb || linenTracking?.doNotDisturb)
   const [stayoverModalOpen, setStayoverModalOpen] = useState(false)
   const [towelsChanged, setTowelsChanged] = useState<boolean>(true)
   const [beddingChanged, setBeddingChanged] = useState<boolean>(false)
@@ -1304,10 +1313,12 @@ export function FlatCard({
 
   // Status transition handler
   const handleStatusChange = async (newStatus: FlatStatus) => {
-    if (isDnd) {
+    if (isDnd && !isAdmin) {
       toast({
         title: "🔕 Não Perturbe Ativo",
-        description: "O hóspede ativou o modo Não Perturbe no portal. Esta limpeza não pode ser iniciada nem concluída.",
+        description: isBreakfastDishes
+          ? "O hóspede ativou o modo Não Perturbe no portal. O recolhimento de louça está suspenso."
+          : "O hóspede ativou o modo Não Perturbe no portal. Esta limpeza não pode ser iniciada nem concluída.",
         variant: "destructive"
       })
       return
@@ -1327,7 +1338,7 @@ export function FlatCard({
       return
     }
 
-    if (newStatus === "clean") {
+    if (newStatus === "clean" && !isBreakfastDishes) {
       if (request?.cleaningStartedAt && !isServiceCleaning && !isInstruction && !isStayover) {
         const started = new Date(request.cleaningStartedAt).getTime()
         const mins = (Date.now() - started) / 60000
@@ -1570,9 +1581,15 @@ export function FlatCard({
     <>
       <Card className={cn(
         "overflow-hidden transition-all duration-200 border rounded-2xl shadow-xs hover:shadow-md flex flex-col justify-between h-full bg-card relative",
-        conf.cardBg,
+        isBreakfastDishes
+          ? currentStatus === "clean"
+            ? "bg-emerald-50/75 border-emerald-200/90 text-emerald-950 dark:bg-emerald-950/20 dark:border-emerald-900/40"
+            : isDnd
+              ? "bg-rose-50/80 border-rose-300 text-rose-950 dark:bg-rose-950/25 dark:border-rose-800/60"
+              : "bg-amber-50/65 border-[#C5A059]/60 text-[#091E26] dark:bg-amber-950/20 dark:border-[#C5A059]/45 dark:text-slate-100"
+          : conf.cardBg,
         isSelected && "ring-2 ring-primary ring-offset-1 shadow-md",
-        isPriority && !isInstruction && "border-rose-400 dark:border-rose-800 shadow-rose-100/50 dark:shadow-none",
+        isPriority && !isInstruction && !isBreakfastDishes && "border-rose-400 dark:border-rose-800 shadow-rose-100/50 dark:shadow-none",
         Boolean(flat.serviceInProgress) && "border-amber-500/90 dark:border-amber-600 shadow-amber-100/50"
       )}>
         {/* Pergunta em Destaque sobre Fumo (Toma 100% da área do card no momento da conclusão) */}
@@ -1662,7 +1679,7 @@ export function FlatCard({
             {/* Top Bar - Linha 1: Identificação do Flat (Sem corte) e Ocupação */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 shrink-0">
-                {selectable && currentStatus === "dirty" && !isAssignedToOther && !isInstruction && !isCleaningBlockedByService && (
+                {selectable && currentStatus === "dirty" && !isAssignedToOther && !isInstruction && !isBreakfastDishes && !isCleaningBlockedByService && (
                   <input
                     type="checkbox"
                     checked={isSelected}
@@ -1692,7 +1709,7 @@ export function FlatCard({
                       <span>Prioridade</span>
                     </Badge>
                   )}
-                  {hasSmoked && !isServiceCleaning && (
+                  {hasSmoked && !isServiceCleaning && !isBreakfastDishes && (
                     <Badge 
                       variant="destructive" 
                       data-smoking-badge="true"
@@ -1710,34 +1727,41 @@ export function FlatCard({
                 </div>
               </div>
 
-              {/* Botão de Ocupação (Ocupado / Desocupado) */}
-              <button 
-                onClick={toggleOccupancy}
-                className={cn(
-                  "px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1.5 transition-colors border shadow-2xs shrink-0 whitespace-nowrap", 
-                  isOccupied 
-                    ? "bg-amber-100/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 hover:bg-amber-200" 
-                    : "bg-emerald-100/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-950 dark:text-emerald-200 hover:bg-emerald-200"
-                )}
-                title="Clique para alternar ocupação"
-                disabled={updateOccupancy.isPending}
-              >
-                {isOccupied ? (
-                  <>
-                    <User className="w-3 h-3 text-amber-700 dark:text-amber-400 shrink-0" />
-                    <span>Ocupado</span>
-                  </>
-                ) : (
-                  <>
-                    <DoorOpen className="w-3 h-3 text-emerald-700 dark:text-emerald-400 shrink-0" />
-                    <span>Desocupado</span>
-                  </>
-                )}
-              </button>
+              {/* Botão de Ocupação (Ocupado / Desocupado) — somente leitura em Recolhimento de Louça */}
+              {isBreakfastDishes ? (
+                <span className="px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1.5 border bg-[#091E26]/5 dark:bg-white/10 border-[#C5A059]/45 text-[#091E26] dark:text-[#E5C98B] shrink-0 whitespace-nowrap">
+                  <Coffee className="w-3 h-3 text-[#C5A059] shrink-0" aria-hidden="true" />
+                  <span>Em Estadia</span>
+                </span>
+              ) : (
+                <button 
+                  onClick={toggleOccupancy}
+                  className={cn(
+                    "px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1.5 transition-colors border shadow-2xs shrink-0 whitespace-nowrap", 
+                    isOccupied 
+                      ? "bg-amber-100/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-950 dark:text-amber-200 hover:bg-amber-200" 
+                      : "bg-emerald-100/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-950 dark:text-emerald-200 hover:bg-emerald-200"
+                  )}
+                  title="Clique para alternar ocupação"
+                  disabled={updateOccupancy.isPending}
+                >
+                  {isOccupied ? (
+                    <>
+                      <User className="w-3 h-3 text-amber-700 dark:text-amber-400 shrink-0" />
+                      <span>Ocupado</span>
+                    </>
+                  ) : (
+                    <>
+                      <DoorOpen className="w-3 h-3 text-emerald-700 dark:text-emerald-400 shrink-0" />
+                      <span>Desocupado</span>
+                    </>
+                  )}
+                </button>
+              )}
             </div>
 
-            {/* Top Bar - Linha 2 (Exclusiva para Administrador: Ação Rápida de Prioridade em Limpezas Normais, oculta quando Limpo) */}
-            {isAdmin && !isInstruction && currentStatus !== "clean" && (
+            {/* Top Bar - Linha 2 (Exclusiva para Administrador: Ação Rápida de Prioridade em Limpezas Normais, oculta quando Limpo ou Louça) */}
+            {isAdmin && !isInstruction && !isBreakfastDishes && currentStatus !== "clean" && (
               <div className="flex items-center gap-1.5 pt-0.5 flex-wrap">
                 {/* Botão / Ícone de Prioridade: Desativado por padrão, 1 clique para ativar */}
                 <button
@@ -1775,7 +1799,9 @@ export function FlatCard({
                   <User className="w-3.5 h-3.5 text-current shrink-0" />
                   <div className="flex-1 min-w-0 break-words">
                     <span className="font-semibold text-muted-foreground mr-1 text-[11px]">
-                      {currentStatus === "clean" ? (isInstruction ? "Executado por:" : "Limpo por:") : (isInstruction ? "Responsável:" : "Camareira:")}
+                      {currentStatus === "clean"
+                        ? (isBreakfastDishes ? "Recolhido por:" : isInstruction ? "Executado por:" : "Limpo por:")
+                        : (isBreakfastDishes || isInstruction ? "Responsável:" : "Camareira:")}
                     </span>
                     <strong className="capitalize font-black text-foreground text-xs">
                       {request.assignedUserName || request.assignedUsername}
@@ -1792,9 +1818,17 @@ export function FlatCard({
 
             {/* Badges de Status, Check-in e Duração */}
             <div className="flex flex-wrap items-center gap-1.5">
-              <Badge variant="outline" className={cn("font-bold text-[11px] px-2.5 py-0.5 rounded-lg", conf.badgeClass)}>
-                <Icon className="w-3 h-3 mr-1" />
-                {conf.label}
+              <Badge variant="outline" className={cn("font-bold text-[11px] px-2.5 py-0.5 rounded-lg", isBreakfastDishes && currentStatus !== "clean" ? "bg-amber-100 text-amber-950 border-amber-300" : conf.badgeClass)}>
+                <Icon className="w-3 h-3 mr-1" aria-hidden="true" />
+                {isBreakfastDishes
+                  ? currentStatus === "clean"
+                    ? "Louça Recolhida"
+                    : currentStatus === "will_clean"
+                      ? "Vou Recolher"
+                      : currentStatus === "cleaning_now"
+                        ? "Recolhendo"
+                        : "Aguardando Recolhimento"
+                  : conf.label}
               </Badge>
 
               {currentStatus === "clean" && Boolean(flat?.isMinibarPendingForCheckin || request?.isMinibarPendingForCheckin) && (
@@ -1815,11 +1849,16 @@ export function FlatCard({
                 </Badge>
               )}
 
-              {/* Badge Stayover B2B vs Limpeza/Conferência Pós-Serviço vs Check-out */}
+              {/* Badge Stayover B2B vs Recolhimento de Louça de Café vs Limpeza/Conferência Pós-Serviço vs Check-out */}
               {isStayover ? (
                 <Badge className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg">
                   <BedDouble className="w-3 h-3 shrink-0" />
                   <span>Stayover B2B (Diária)</span>
+                </Badge>
+              ) : isBreakfastDishes ? (
+                <Badge className="bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/50 font-bold text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg">
+                  <Coffee className="w-3 h-3 shrink-0 text-[#C5A059]" aria-hidden="true" />
+                  <span>Recolher Louça de Café</span>
                 </Badge>
               ) : isServiceCleaning ? (
                 <Badge className="bg-cyan-600 hover:bg-cyan-700 text-white font-bold text-[10.5px] shadow-2xs px-2 py-0.5 flex items-center gap-1 rounded-lg">
@@ -1829,6 +1868,17 @@ export function FlatCard({
               ) : (
                 <Badge variant="outline" className="border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-bold text-[10.5px] px-2 py-0.5 rounded-lg">
                   <span>Check-out</span>
+                </Badge>
+              )}
+
+              {/* Horário do Café no card de recolhimento de louça */}
+              {isBreakfastDishes && breakfastDeliveryTime && (
+                <Badge variant="outline" className="bg-white/90 dark:bg-slate-900/60 border-[#C5A059]/50 text-[#091E26] dark:text-[#E5C98B] font-bold text-[10px] px-2 py-0.5 rounded-lg flex items-center gap-1">
+                  <Clock className="w-3 h-3 text-[#C5A059] shrink-0" aria-hidden="true" />
+                  <span>Café às {breakfastDeliveryTime}</span>
+                  {breakfastOrderStatus === "delivered" && (
+                    <span className="text-emerald-700 dark:text-emerald-400 font-extrabold ml-0.5">• Entregue</span>
+                  )}
                 </Badge>
               )}
 
@@ -1964,12 +2014,17 @@ export function FlatCard({
             </div>
 
             {/* Guest Info - Admin View (Nomes dos hóspedes em box limpo) */}
-            {isAdmin && !isInstruction && (flat?.leavingGuest || flat?.arrivingGuest || flat?.activeReservation?.guestName) && (
+            {isAdmin && !isInstruction && (flat?.leavingGuest || flat?.arrivingGuest || flat?.activeReservation?.guestName || (isBreakfastDishes && (request?.guestName || flat?.currentGuest))) && (
               <div className="text-[11px] bg-muted/40 rounded-xl p-2.5 border border-border/70 space-y-1">
                 {isStayover ? (
                   <div className="flex items-start gap-1.5 text-indigo-700 dark:text-indigo-400">
                     <span className="font-bold text-indigo-600 dark:text-indigo-500 shrink-0">Hóspede em Estadia B2B:</span>
                     <span className="font-semibold break-words">{request?.guestName || flat.activeReservation?.guestName || flat.leavingGuest}</span>
+                  </div>
+                ) : isBreakfastDishes ? (
+                  <div className="flex items-start gap-1.5 text-[#0F3D4C] dark:text-[#E5C98B]">
+                    <span className="font-bold shrink-0">Hóspede (Café no Flat):</span>
+                    <span className="font-semibold break-words">{request?.guestName || flat.currentGuest || flat.activeReservation?.guestName}</span>
                   </div>
                 ) : (
                   flat.leavingGuest && (
@@ -1995,7 +2050,7 @@ export function FlatCard({
                     <span className="font-semibold break-words">{flat.arrivingGuest}</span>
                   </div>
                 )}
-                {!isStayover && flat.activeReservation?.guestName && flat.activeReservation.guestName !== flat.leavingGuest && flat.activeReservation.guestName !== flat.arrivingGuest && (
+                {!isStayover && !isBreakfastDishes && flat.activeReservation?.guestName && flat.activeReservation.guestName !== flat.leavingGuest && flat.activeReservation.guestName !== flat.arrivingGuest && (
                   <div className="flex items-start gap-1.5 text-amber-700 dark:text-amber-400">
                     <span className="font-bold text-amber-600 dark:text-amber-500 shrink-0">Hóspede no quarto:</span>
                     <span className="font-semibold break-words">{flat.activeReservation.guestName}</span>
@@ -2008,11 +2063,30 @@ export function FlatCard({
             {isDnd && (
               <div className="bg-rose-100/90 dark:bg-rose-950/40 border-2 border-rose-400 dark:border-rose-700/80 rounded-xl p-3 text-xs text-rose-950 dark:text-rose-200 shadow-2xs space-y-1">
                 <div className="flex items-center gap-1.5 font-black text-rose-900 dark:text-rose-300">
-                  <BellOff className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                  <span>🔕 Não Perturbe — Hóspede dispensou limpeza</span>
+                  <BellOff className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" aria-hidden="true" />
+                  <span>
+                    {isBreakfastDishes
+                      ? "🔕 Não Perturbe — Oculto para camareiras"
+                      : "🔕 Não Perturbe — Hóspede dispensou limpeza"}
+                  </span>
                 </div>
                 <p className="text-[11px] font-semibold text-rose-900/90 dark:text-rose-200">
-                  O hóspede ativou o modo Não Perturbe no portal. O apartamento não deve ser limpo hoje.
+                  {isBreakfastDishes
+                    ? "O hóspede ativou o modo Não Perturbe no portal. O recolhimento de louça está suspenso e oculto na tela das camareiras."
+                    : "O hóspede ativou o modo Não Perturbe no portal. O apartamento não deve ser limpo hoje."}
+                </p>
+              </div>
+            )}
+
+            {/* Box Informativo Exclusivo de Recolhimento de Louça de Café */}
+            {isBreakfastDishes && !isDnd && (
+              <div className="bg-white/85 dark:bg-slate-900/50 border border-[#C5A059]/45 rounded-xl p-2.5 text-xs text-[#1E293B] dark:text-slate-200 space-y-1">
+                <div className="flex items-center gap-1.5 font-bold text-[11px] text-[#0F3D4C] dark:text-[#E5C98B]">
+                  <Coffee className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                  <span>Somente Recolhimento de Louça</span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                  Retirar apenas bandejas, garrafas térmicas e louças do café da manhã. <strong>Não realizar limpeza do quarto.</strong>
                 </p>
               </div>
             )}
@@ -2416,14 +2490,16 @@ export function FlatCard({
 
           {/* Action Buttons */}
           <div className="pt-3 border-t border-slate-200/70 mt-2">
-            {isDnd ? (
+            {isDnd && (!isAdmin || !isBreakfastDishes) ? (
               <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 rounded-xl text-center space-y-1">
                 <p className="text-xs font-bold text-rose-800 dark:text-rose-300 flex items-center justify-center gap-1.5">
-                  <BellOff className="w-4 h-4 text-rose-600" />
+                  <BellOff className="w-4 h-4 text-rose-600" aria-hidden="true" />
                   <span>🔕 Não Perturbe Ativo</span>
                 </p>
                 <p className="text-[11px] text-rose-700 dark:text-rose-400">
-                  Hóspede dispensou limpeza hoje no portal. Ações bloqueadas.
+                  {isBreakfastDishes
+                    ? "Hóspede dispensou recolhimento de louça hoje no portal. Ações bloqueadas."
+                    : "Hóspede dispensou limpeza hoje no portal. Ações bloqueadas."}
                 </p>
               </div>
             ) : isAssignedToOther ? (
@@ -2432,6 +2508,84 @@ export function FlatCard({
                 className="text-center py-2 px-2.5 bg-slate-100 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-xl text-xs font-semibold text-slate-700 dark:text-slate-300 whitespace-normal break-words"
               >
                 🔒 Assumido por <strong className="capitalize font-black">{request.assignedUserName || request.assignedUsername}</strong>
+              </div>
+            ) : isBreakfastDishes ? (
+              <div className="space-y-2">
+                {(currentStatus === "dirty" || (currentStatus as string) === "pending") && (
+                  <div className="flex flex-col sm:flex-row gap-1.5">
+                    <Button
+                      size="sm"
+                      className="flex-1 min-h-[40px] bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold shadow-2xs text-xs border border-[#C5A059]/40 gap-1.5"
+                      onClick={() => handleStatusChange("clean")}
+                      disabled={isProcessing}
+                    >
+                      <CheckCircle2 className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                      <span>Louça Recolhida</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="min-h-[40px] border-[#0F3D4C]/35 text-[#091E26] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/5 font-bold text-xs gap-1"
+                      onClick={() => handleStatusChange("will_clean")}
+                      disabled={isProcessing}
+                    >
+                      <Coffee className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                      <span>Vou Recolher</span>
+                    </Button>
+                  </div>
+                )}
+
+                {(currentStatus === "will_clean" || currentStatus === "cleaning_now") && (
+                  <div className="flex gap-1.5">
+                    <Button
+                      size="sm"
+                      className="flex-1 min-h-[40px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-2xs text-xs gap-1.5"
+                      onClick={() => handleStatusChange("clean")}
+                      disabled={isProcessing}
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                      <span>Louça Recolhida</span>
+                    </Button>
+                    {(isAssignedToMe || isAdmin) && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="min-h-[40px] text-xs text-slate-600 border-slate-300 hover:bg-slate-100"
+                        onClick={handleRelease}
+                        disabled={isProcessing}
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 mr-1" aria-hidden="true" /> Devolver
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                {currentStatus === "clean" && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="w-full min-h-[38px] text-xs text-slate-600 border-slate-300 hover:bg-slate-100"
+                    onClick={() => setRevertDirtyModalOpen(true)}
+                    disabled={isProcessing}
+                    title="Reabrir recolhimento de louça como pendente"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 mr-1" aria-hidden="true" /> Reabrir Recolhimento
+                  </Button>
+                )}
+
+                {isAdmin && currentStatus !== "clean" && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setDeleteCardModalOpen(true)}
+                    disabled={isProcessing || isDeletingCard}
+                    className="w-full text-[11px] font-semibold h-7 gap-1 text-slate-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/30"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Excluir Card</span>
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="space-y-2">
@@ -2797,14 +2951,18 @@ export function FlatCard({
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-amber-600">
               <RotateCcw className="w-5 h-5" />
-              {isInstruction 
-                ? `Reabrir Instrução no Apt ${flat.flatNumber}?` 
-                : `Devolver Quarto ${flat.flatNumber} para Sujo?`}
+              {isBreakfastDishes
+                ? `Reabrir Recolhimento de Louça no Apt ${flat.flatNumber}?`
+                : isInstruction 
+                  ? `Reabrir Instrução no Apt ${flat.flatNumber}?` 
+                  : `Devolver Quarto ${flat.flatNumber} para Sujo?`}
             </DialogTitle>
             <DialogDescription>
-              {isInstruction 
-                ? "Deseja reabrir esta instrução como pendente na lista de tarefas operacionais?" 
-                : <>Tem certeza que deseja devolver este apartamento para o estado <strong>Sujo</strong>? Isso cancelará a conclusão da limpeza registrada e recolocará o quarto na lista de pendências para ser limpo novamente.</>}
+              {isBreakfastDishes
+                ? "Deseja reabrir o recolhimento de louça de café deste apartamento como pendente?"
+                : isInstruction 
+                  ? "Deseja reabrir esta instrução como pendente na lista de tarefas operacionais?" 
+                  : <>Tem certeza que deseja devolver este apartamento para o estado <strong>Sujo</strong>? Isso cancelará a conclusão da limpeza registrada e recolocará o quarto na lista de pendências para ser limpo novamente.</>}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter className="gap-2 sm:gap-0 mt-4">

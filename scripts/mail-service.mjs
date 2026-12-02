@@ -9,6 +9,57 @@ import {
   getCheckinUrl as getSerproCheckinUrl
 } from "./fnrh-serpro-service.mjs";
 import { rebuildFnrhPdfOnTheFly } from "./fnrh-pdf-service.mjs";
+import {
+  HOTEL_OFFICIAL_ADDRESS,
+  isGoogleMapsServerKeyConfigured
+} from "./google-maps-platform-service.mjs";
+
+export function buildHotelLocationMiniMapEmailHtml({ hostBase = "", settings = null, db = null } = {}) {
+  const cleanBase = String(
+    hostBase || settings?.baseUrl || (typeof process !== "undefined" && process.env?.SERVER_BASE_URL) || "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+  const googleMapsUrl =
+    db?.siteConfig?.branding?.googleMapsUrl ||
+    settings?.googleMapsUrl ||
+    db?.settings?.googleMapsUrl ||
+    "https://share.google/LHu3541d5lhkdvbL2";
+  const wazeUrl = `https://waze.com/ul?q=${encodeURIComponent(HOTEL_OFFICIAL_ADDRESS)}&navigate=yes`;
+  const staticMapUrl = `${cleanBase}/api/public/google-maps/static-map?size=600x260&zoom=16`;
+  const showStaticImg = isGoogleMapsServerKeyConfigured();
+
+  return `
+    <div style="margin-top: 22px; margin-bottom: 16px; background-color: #FAF7F2; border: 1px solid #E7E0D5; border-left: 4px solid #C5A059; border-radius: 12px; padding: 16px;">
+      <div style="font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 1.2px; color: #8C6D32; margin-bottom: 4px;">
+        Localização &amp; Como Chegar • Edifício Soho
+      </div>
+      <div style="font-size: 14px; font-weight: 700; color: #091E26; margin-bottom: 4px;">
+        CorpFlats — Edifício Soho Residence Service
+      </div>
+      <div style="font-size: 12.5px; color: #5B6673; margin-bottom: 12px; line-height: 1.45;">
+        ${HOTEL_OFFICIAL_ADDRESS} • Portaria 24h &amp; Garagem Coberta
+      </div>
+      ${showStaticImg ? `
+      <div style="margin-bottom: 12px;">
+        <a href="${googleMapsUrl}" target="_blank" style="text-decoration: none; display: block;">
+          <img
+            src="${staticMapUrl}"
+            alt="Mapa de localização CorpFlats — Rua Conselheiro Otaviano, 209, Centro, Campos dos Goytacazes - RJ"
+            width="560"
+            style="display: block; width: 100%; max-width: 560px; height: auto; border-radius: 10px; border: 1px solid #E7E0D5;"
+          />
+        </a>
+      </div>` : ""}
+      <div>
+        <a href="${googleMapsUrl}" target="_blank" style="display: inline-block; background-color: #0F3D4C; color: #FFFFFF !important; font-weight: 700; font-size: 12.5px; padding: 9px 16px; border-radius: 8px; text-decoration: none; margin-right: 8px; margin-bottom: 4px;">
+          📍 Abrir no Google Maps
+        </a>
+        <a href="${wazeUrl}" target="_blank" style="display: inline-block; background-color: #FFFFFF; color: #0F3D4C !important; border: 1px solid #E7E0D5; font-weight: 700; font-size: 12.5px; padding: 8px 16px; border-radius: 8px; text-decoration: none; margin-bottom: 4px;">
+          🧭 Navegar no Waze
+        </a>
+      </div>
+    </div>
+  `;
+}
 
 const EMAIL_LIST_TOKEN_REGEX =
   /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
@@ -1590,6 +1641,7 @@ export function renderReservationConfirmationEmail({ reservation, flat, settings
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Saída (Check-out):</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${checkoutDateBr} (até às ${checkoutTime})</td></tr>
       </table>
     </div>
+    ${buildHotelLocationMiniMapEmailHtml({ hostBase, settings, db })}
   `;
 
   const badge = `<span class="badge badge-checkin" style="display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; background-color: #ECFDF5; color: #047857; border: 1px solid #A7F3D0;">Reserva Confirmada</span>`;
@@ -1747,6 +1799,7 @@ export function renderAccessInstructionsEmail({ reservation, flat, settings, bas
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailChannelLabel(reservation)}</td></tr>
       </table>
     </div>
+    ${buildHotelLocationMiniMapEmailHtml({ hostBase, settings, db })}
   `;
 
   const badge = `<span class="badge badge-general" style="display: inline-block; padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; background-color: #F9FAFB; color: #374151; border: 1px solid #E5E7EB;">Instruções de Acesso</span>`;
@@ -1928,6 +1981,8 @@ export function renderB2bAgencyCredentialRequestEmail({
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${escapeHtml(formatEmailChannelLabel(reservation))}</td></tr>
       </table>
     </div>
+
+    ${buildHotelLocationMiniMapEmailHtml({ hostBase, settings, db })}
 
     <p style="font-size: 13.5px; color: #4B5563; margin: 16px 0 0 0; line-height: 1.5;">
       Permanecemos à inteira disposição por este e-mail ou pelo nosso WhatsApp de Atendimento para qualquer suporte adicional. Muito obrigado pela atenção!

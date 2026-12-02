@@ -13,7 +13,8 @@ import {
   CheckCircle2, Plus, Trash2, Star, Eye, Layers, HelpCircle,
   MessageSquare, Coffee, Wifi, Wind, Car, Utensils, Tv, Dumbbell, Waves,
   MapPin, Phone, Mail, ShieldCheck, Award, Heart, ShieldAlert,
-  BadgeDollarSign, Building2, Receipt, Coins, Search, TrendingUp, Copy, Check
+  BadgeDollarSign, Building2, Receipt, Coins, Search, TrendingUp, Copy, Check,
+  RefreshCw, Cloud
 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import {
@@ -21,6 +22,8 @@ import {
   SEO_LANDING_PAGES,
   getLandingPageSpec,
   computeDynamicRatingSummary,
+  DEFAULT_GBP_RATING_VALUE,
+  DEFAULT_GBP_REVIEW_COUNT,
   GOOGLE_BUSINESS_PROFILE_UTM_URL,
   CHANNEX_GOOGLE_HOTELS_CUSTOM_URL,
   type LandingPageSlug,
@@ -97,6 +100,8 @@ export default function SiteEditor() {
   const [activeTab, setActiveTab] = useState("hero")
   const [selectedSeoSlug, setSelectedSeoSlug] = useState<LandingPageSlug>("home")
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const [googleSyncStatus, setGoogleSyncStatus] = useState<any>(null)
+  const [syncingGoogleReviews, setSyncingGoogleReviews] = useState(false)
 
   const handleCopySnippet = async (key: string, value: string, label: string) => {
     try {
@@ -144,7 +149,58 @@ export default function SiteEditor() {
 
   useEffect(() => {
     fetchSiteContent()
+    fetchGoogleReviewsSyncStatus()
   }, [])
+
+  const fetchGoogleReviewsSyncStatus = async () => {
+    try {
+      const res = await fetch("/api/admin/google-reviews/sync-status")
+      if (res.ok) {
+        const data = await res.json()
+        setGoogleSyncStatus(data)
+      }
+    } catch (_) {
+      // Silencioso caso sessão ainda esteja carregando
+    }
+  }
+
+  const handleSyncGoogleReviewsNow = async () => {
+    try {
+      setSyncingGoogleReviews(true)
+      const res = await fetch("/api/admin/google-reviews/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ placeId: config?.gbpPlaceId || undefined }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (data?.status) setGoogleSyncStatus(data.status)
+      if (res.ok && data?.ok) {
+        await fetchSiteContent()
+        toast({
+          title: data?.cached ? "Avaliações já atualizadas" : "Google sincronizado com sucesso!",
+          description:
+            data?.message ||
+            `Nota ${Number(data.rating || ratingSummary.ratingValue).toFixed(1).replace(".", ",")} ★ com ${data.userRatingCount || ratingSummary.reviewCount} avaliações ao vivo.`,
+        })
+      } else {
+        toast({
+          title: data?.reason === "not_configured" ? "Chave de API ainda não configurada" : "Falha ao sincronizar Google",
+          description:
+            data?.error ||
+            "Configure a variável GOOGLE_PLACES_API_KEY no Render para ativar a sincronização automática 24/7.",
+          variant: "destructive",
+        })
+      }
+    } catch {
+      toast({
+        title: "Erro de conexão",
+        description: "Não foi possível consultar o servidor para sincronizar as avaliações do Google.",
+        variant: "destructive",
+      })
+    } finally {
+      setSyncingGoogleReviews(false)
+    }
+  }
 
   const fetchSiteContent = async () => {
     try {
@@ -1418,7 +1474,145 @@ export default function SiteEditor() {
                 </Button>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="p-4 rounded-2xl border border-amber-200/80 dark:border-amber-800/50 bg-amber-50/60 dark:bg-amber-950/20 grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
+                <div className="p-4 rounded-2xl border border-[#C5A059]/40 bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white shadow-sm space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-[#E5C98B]">
+                          <Cloud className="w-3.5 h-3.5 text-[#C5A059]" />
+                          Automação 24/7 na Nuvem
+                        </span>
+                        {googleSyncStatus?.configured && googleSyncStatus?.liveActive ? (
+                          <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[10px] font-bold hover:bg-emerald-500/20">
+                            Ativo • Google Places API (New)
+                          </Badge>
+                        ) : googleSyncStatus?.configured ? (
+                          <Badge className="bg-amber-500/20 text-amber-200 border border-amber-400/40 text-[10px] font-bold hover:bg-amber-500/20">
+                            Chave Configurada • Aguardando Sync
+                          </Badge>
+                        ) : (
+                          <Badge className="bg-amber-500/20 text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold hover:bg-amber-500/20">
+                            Aguardando GOOGLE_PLACES_API_KEY no Render
+                          </Badge>
+                        )}
+                      </div>
+                      <h4 className="text-sm font-bold text-white">
+                        Suíte Google Maps Platform CorpFlats (Avaliações, Mapa, Rotas, Clima &amp; E-mails)
+                      </h4>
+                      <p className="text-[11px] text-slate-300 leading-relaxed max-w-2xl">
+                        Sincroniza avaliações e resumo IA a cada{" "}
+                        <strong className="text-[#E5C98B]">{googleSyncStatus?.refreshIntervalHours || 24}h</strong>, além de alimentar mapa interativo, guia do entorno com horários reais, rotas com trânsito, clima ao vivo (Portal &amp; TV) e mini-mapa nos e-mails.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {[
+                          { label: "Places API (Avaliações + Resumo IA + Entorno)", active: Boolean(googleSyncStatus?.configured) },
+                          { label: "Routes API (Trânsito)", active: Boolean(googleSyncStatus?.configured) },
+                          { label: "Weather API (Portal & TV)", active: Boolean(googleSyncStatus?.configured) },
+                          { label: "Maps Static API (E-mails)", active: Boolean(googleSyncStatus?.configured) },
+                          { label: "Maps Embed API (Mapa Interativo)", active: Boolean(googleSyncStatus?.browserEmbedConfigured) }
+                        ].map((mod) => (
+                          <span
+                            key={mod.label}
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                              mod.active
+                                ? "bg-emerald-500/15 text-emerald-200 border-emerald-400/35"
+                                : "bg-white/5 text-slate-300 border-white/15"
+                            }`}
+                          >
+                            {mod.active ? "✓ " : "○ "}
+                            {mod.label}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      disabled={syncingGoogleReviews}
+                      onClick={handleSyncGoogleReviewsNow}
+                      className="bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-extrabold text-xs h-9 px-4 rounded-xl gap-1.5 shrink-0 border border-[#E5C98B]/60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${syncingGoogleReviews ? "animate-spin" : ""}`} />
+                      {syncingGoogleReviews ? "Sincronizando..." : "Sincronizar Agora"}
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-white/10">
+                    <div className="space-y-1">
+                      <Label className="text-[10px] font-bold uppercase tracking-wider text-[#E5C98B]">
+                        Google Place ID da CorpFlats
+                      </Label>
+                      <Input
+                        value={config.gbpPlaceId || googleSyncStatus?.placeId || "ChIJV6u4FRTVvQARAKQO7n-p-BA"}
+                        onChange={(e) => setConfig({ ...config, gbpPlaceId: e.target.value.trim() })}
+                        placeholder="ChIJV6u4FRTVvQARAKQO7n-p-BA"
+                        className="h-8 text-xs font-mono bg-[#091E26]/80 border-[#C5A059]/35 text-white placeholder:text-slate-400"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#E5C98B] block">
+                        Última Consulta Automática
+                      </span>
+                      <p className="text-xs font-semibold text-white">
+                        {googleSyncStatus?.lastSuccessAt
+                          ? new Date(googleSyncStatus.lastSuccessAt).toLocaleString("pt-BR")
+                          : (config.gbpLastSyncedAt
+                              ? `${new Date(config.gbpLastSyncedAt).toLocaleDateString("pt-BR")} (base local)`
+                              : "Ainda não executada")}
+                      </p>
+                      {googleSyncStatus?.liveData?.expiresAt && (
+                        <span className="text-[10px] text-slate-300 block">
+                          Próxima renovação: {new Date(googleSyncStatus.liveData.expiresAt).toLocaleString("pt-BR")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-[#E5C98B] block">
+                        Fonte em Exibição no Site
+                      </span>
+                      <p className="text-xs font-semibold text-white">
+                        {googleSyncStatus?.liveActive
+                          ? `Places API ao vivo (${googleSyncStatus.liveData?.rating?.toFixed?.(1)?.replace(".", ",") ?? "4,9"} ★ • ${googleSyncStatus.liveData?.userRatingCount ?? ratingSummary.reviewCount} avaliações)`
+                          : `Base curada do site (${ratingSummary.ratingValuePtBr} ★ • ${ratingSummary.reviewCount} avaliações)`}
+                      </p>
+                      {googleSyncStatus?.lastError && (
+                        <span className="text-[10px] text-rose-300 block truncate" title={googleSyncStatus.lastError}>
+                          Erro: {googleSyncStatus.lastError}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {googleSyncStatus && (!googleSyncStatus.configured || !googleSyncStatus.browserEmbedConfigured) && (
+                    <div className="p-3 rounded-xl bg-[#091E26]/75 border border-[#C5A059]/30 text-[11px] text-slate-200 leading-relaxed space-y-1">
+                      <strong className="text-[#E5C98B] block">Como ativar 100% na nuvem no Render:</strong>
+                      {!googleSyncStatus.configured && (
+                        <p>
+                          1. Cadastre <code className="px-1.5 py-0.5 rounded bg-white/10 text-[#E5C98B] font-mono">GOOGLE_PLACES_API_KEY</code> (chave server-side restrita às APIs: <em>Places API (New)</em>, <em>Routes API</em>, <em>Weather API</em> e <em>Maps Static API</em>).
+                        </p>
+                      )}
+                      {!googleSyncStatus.browserEmbedConfigured && (
+                        <p>
+                          {googleSyncStatus.configured ? "1." : "2."} Cadastre <code className="px-1.5 py-0.5 rounded bg-white/10 text-[#E5C98B] font-mono">GOOGLE_MAPS_BROWSER_KEY</code> (chave pública restrita ao domínio <code className="text-[#E5C98B]">https://corpflats.com.br/*</code> e somente à <em>Maps Embed API</em> — uso gratuito ilimitado).
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {Array.isArray(googleSyncStatus?.recentSubFiveAlerts) && googleSyncStatus.recentSubFiveAlerts.length > 0 && (
+                    <div className="p-3 rounded-xl bg-rose-950/60 border border-rose-400/40 text-[11px] text-rose-100 space-y-1">
+                      <strong className="text-rose-200 block">
+                        Atenção: avaliação recente abaixo de 5★ detectada no Google
+                      </strong>
+                      {googleSyncStatus.recentSubFiveAlerts.map((al: any, i: number) => (
+                        <p key={i} className="text-rose-100/90">
+                          • <strong>{al.name}</strong> ({al.rating}★{al.relativeTime ? ` — ${al.relativeTime}` : ""}): {al.comment || "Sem comentário escrito."}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-4 rounded-2xl border border-[#C5A059]/40 bg-[#F8FAFC] dark:bg-[#091E26]/50 grid grid-cols-1 sm:grid-cols-3 gap-4 items-end">
                   <div className="space-y-1.5">
                     <Label className="text-xs font-bold text-slate-800 dark:text-slate-200">
                       Nota Média Oficial no Google (1.0 a 5.0)
@@ -1428,11 +1622,11 @@ export default function SiteEditor() {
                       step="0.1"
                       min="1"
                       max="5"
-                      value={config.gbpRatingValue ?? 4.9}
+                      value={config.gbpRatingValue ?? DEFAULT_GBP_RATING_VALUE}
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          gbpRatingValue: Math.min(5, Math.max(1, Number(e.target.value) || 4.9)),
+                          gbpRatingValue: Math.min(5, Math.max(1, Number(e.target.value) || DEFAULT_GBP_RATING_VALUE)),
                         })
                       }
                       className="h-9 text-xs font-bold bg-white dark:bg-slate-900"
@@ -1446,11 +1640,11 @@ export default function SiteEditor() {
                       type="number"
                       min="1"
                       step="1"
-                      value={config.gbpReviewCount ?? 29}
+                      value={config.gbpReviewCount ?? DEFAULT_GBP_REVIEW_COUNT}
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          gbpReviewCount: Math.max(1, Math.round(Number(e.target.value) || 29)),
+                          gbpReviewCount: Math.max(1, Math.round(Number(e.target.value) || DEFAULT_GBP_REVIEW_COUNT)),
                         })
                       }
                       className="h-9 text-xs font-bold bg-white dark:bg-slate-900"
@@ -1486,16 +1680,25 @@ export default function SiteEditor() {
                       key={t.id || idx}
                       className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs space-y-3 relative group"
                     >
-                      <button
-                        onClick={() => {
-                          const updated = (config.testimonials || []).filter((_: any, i: number) => i !== idx)
-                          setConfig({ ...config, testimonials: updated })
-                        }}
-                        title="Excluir avaliação"
-                        className="absolute top-3 right-3 p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {t.source === "google_places_live" ? (
+                        <Badge
+                          variant="outline"
+                          className="absolute top-3 right-3 text-[10px] font-bold bg-[#091E26] text-[#E5C98B] border-[#C5A059]/40"
+                        >
+                          Google ao vivo
+                        </Badge>
+                      ) : (
+                        <button
+                          onClick={() => {
+                            const updated = (config.testimonials || []).filter((_: any, i: number) => i !== idx)
+                            setConfig({ ...config, testimonials: updated })
+                          }}
+                          title="Excluir avaliação"
+                          className="absolute top-3 right-3 p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
 
                       <div className="flex items-center gap-2.5">
                         {t.avatar ? (

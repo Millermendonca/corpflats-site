@@ -316,3 +316,19 @@ test("Item 6: resolution por mídia e B2B voucher text-only Pass 1 + escalonamen
   const flashCost = estimateGeminiCallCostUsd(GEMINI_FLASH_MODEL, usageSample);
   assert.ok(liteCost > 0 && flashCost > liteCost, `Esperava lite (${liteCost}) < flash (${flashCost})`);
 });
+
+test("Contingência heurística local funciona sem erro quando Gemini retorna indisponível", async () => {
+  const res = await generateAiWhatsAppResponse({
+    db: {
+      flats: [{ id: 1, number: "408", isActive: true }],
+      faqItems: [{ id: "f1", status: "ativo", category: "wifi", question: "Qual o wi-fi?", answer: "Rede apto 408" }],
+      reservations: []
+    },
+    phone: "5522999887766",
+    messageText: "Qual a senha do wi-fi?",
+    aiClientMock: {
+      callGeminiAi: async () => ({ ok: false, error: "HTTP 429 simulado" })
+    }
+  });
+  assert.ok(res && typeof res.replyText === "string" && res.replyText.length > 10, "Deve responder via fallback heurístico sem ReferenceError");
+});

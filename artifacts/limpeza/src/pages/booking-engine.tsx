@@ -18,6 +18,7 @@ import { AddToCalendar } from "@/components/add-to-calendar"
 import { AuthModal } from "@/components/auth-modal"
 import { CompleteProfileModal } from "@/components/complete-profile-modal"
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo"
+import { CorpFlatsLocationExplorer, CorpFlatsReviewSummaryCard } from "@/components/corpflats-maps-suite"
 import { calculateCancellationPolicy } from "@/lib/cancellation-helper"
 import { cancelGoogleOneTap, getCurrentSession, logoutAccount } from "@/lib/auth-client"
 import {
@@ -1330,6 +1331,48 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Equipado com alguns utensílios de cozinha pra fazer refeições rápidas no local. Cama confortável."
+    },
+    {
+      id: 13,
+      name: "Leticia Lacerda",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Flat aconchegante e com ótima localização"
+    },
+    {
+      id: 14,
+      name: "José Marcos da Silva Marcos",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Nota 10 em todos os requisitos"
+    },
+    {
+      id: 15,
+      name: "Ricardo Henrique",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Ótima experiência, aliás sempre foi! Pois sempre estou a trabalho em Campos me hospedou com vcs! Faz meu fim de dia ser perfeito. Local o de encontro um descanso digno."
+    },
+    {
+      id: 16,
+      name: "Carla Monteiro",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Excelente quarto e localização."
+    },
+    {
+      id: 17,
+      name: "Grandson Galindo",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Quatro limpo, organizado e ótimo café da manhã"
+    },
+    {
+      id: 18,
+      name: "Patricia Bonfim",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro."
     }
   ]
 
@@ -1396,7 +1439,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
   }
 
   return (
-    <div className="min-h-dvh bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white w-full max-w-full overflow-x-clip">
+    <div className="min-h-dvh bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-clip">
       {/* ── Barra Fixa Flutuante do Editor Visual Ao Vivo ── */}
       {isVisualEditMode && (
         <div className="sticky top-0 z-50 bg-amber-500 text-slate-950 px-4 py-2.5 shadow-xl flex flex-wrap items-center justify-between gap-3 border-b-2 border-amber-600 font-sans">
@@ -1482,7 +1525,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       </div>
 
       {/* ── Top Navigation Bar (Silo Local + Navegação Limpa) ───────── */}
-      <nav className={`${isVisualEditMode ? "relative" : "sticky top-0"} z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/70 px-4 sm:px-8 py-2.5 sm:py-3 w-full max-w-full`}>
+      <nav className={`${isVisualEditMode ? "relative" : "sticky top-0"} z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] shadow-2xs px-4 sm:px-8 py-2.5 sm:py-3 w-full max-w-full`}>
         <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
           {/* Logo CorpFlats */}
           <a
@@ -1528,7 +1571,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 contentEditable={isVisualEditMode}
                 suppressContentEditableWarning={true}
                 onBlur={(e) => updateNestedConfig("branding.logoSubtext", e.currentTarget.innerText)}
-                className={`text-[9.5px] sm:text-[10px] text-slate-500 font-medium tracking-wide block mt-0.5 ${
+                className={`text-[9.5px] sm:text-[10px] text-[#5B6673] font-medium tracking-wide block mt-0.5 ${
                   isVisualEditMode ? "outline-dashed outline-1 outline-[#C5A059] cursor-text rounded px-1" : ""
                 }`}
               >
@@ -1538,7 +1581,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           </a>
 
           {/* Links desktop semânticos do Silo Local + âncoras */}
-          <div className="hidden lg:flex items-center gap-3.5 xl:gap-5 whitespace-nowrap text-xs font-medium text-slate-600">
+          <div className="hidden lg:flex items-center gap-3.5 xl:gap-5 whitespace-nowrap text-xs font-medium text-[#5B6673]">
             <a
               href="/"
               onClick={(e) => handleSiloLinkClick(e, "/")}
@@ -1593,7 +1636,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                   type="button"
                   variant="ghost"
                   onClick={() => setLocation("/minha-conta")}
-                  className="h-9 px-2 sm:px-2.5 text-slate-700 font-medium text-xs hover:bg-slate-100 rounded-lg flex items-center gap-1.5"
+                  className="h-9 px-2 sm:px-2.5 text-[#091E26] font-semibold text-xs hover:bg-[#F4EFE7] rounded-xl flex items-center gap-1.5"
                   title="Acessar Minha Conta"
                 >
                   <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -1606,7 +1649,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                   variant="ghost"
                   size="sm"
                   onClick={handleLogout}
-                  className="h-9 w-9 p-0 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg"
+                  className="h-9 w-9 p-0 text-[#5B6673] hover:text-rose-600 hover:bg-rose-50 rounded-xl"
                   title="Sair da conta"
                 >
                   <LogOut className="w-3.5 h-3.5" />
@@ -1617,9 +1660,9 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 type="button"
                 variant="ghost"
                 onClick={() => setAuthModalOpen(true)}
-                className="h-9 px-2.5 sm:px-3 text-slate-600 hover:text-slate-900 font-medium text-xs hover:bg-slate-100 rounded-lg flex items-center gap-1.5 shrink-0"
+                className="h-9 px-2.5 sm:px-3 text-[#5B6673] hover:text-[#091E26] font-semibold text-xs hover:bg-[#F4EFE7] rounded-xl flex items-center gap-1.5 shrink-0"
               >
-                <User className="w-3.5 h-3.5 text-slate-500" />
+                <User className="w-3.5 h-3.5 text-[#5B6673]" />
                 <span>Entrar</span>
               </Button>
             )}
@@ -1629,7 +1672,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 const el = document.getElementById("reserva-rapida")
                 if (el) el.scrollIntoView({ behavior: "smooth" })
               }}
-              className="hidden sm:inline-flex bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-semibold text-xs h-9 px-3.5 rounded-lg shadow-xs transition-all shrink-0"
+              className="hidden sm:inline-flex bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold text-xs h-9 px-4 rounded-xl shadow-xs transition-all shrink-0"
             >
               Reservar
             </Button>
@@ -1658,7 +1701,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               className="w-full h-full object-cover object-[center_68%] lg:object-[78%_68%] block"
             />
           </picture>
-          <div className="absolute inset-x-0 top-0 h-[56%] sm:h-[48%] lg:h-[52%] bg-gradient-to-b from-slate-950/85 via-slate-950/35 to-transparent pointer-events-none" />
+          <div className="absolute inset-x-0 top-0 h-[56%] sm:h-[48%] lg:h-[52%] bg-gradient-to-b from-[#091E26]/85 via-[#091E26]/35 to-transparent pointer-events-none" />
           <div className="hidden lg:block absolute inset-y-0 right-0 w-24 xl:w-44 bg-gradient-to-r from-transparent via-[#091E26]/65 to-[#091E26] pointer-events-none" />
 
           {isVisualEditMode && (
@@ -1685,7 +1728,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
         <div className="relative z-10 row-start-1 col-start-1 lg:col-start-1 lg:col-span-7 self-start p-3.5 sm:p-6 lg:pt-7 lg:pl-8 xl:pl-12 lg:pr-6 text-left pointer-events-none">
           {activeSlug !== "home" && (
             <nav aria-label="Breadcrumb" className="pointer-events-auto mb-1.5">
-              <ol className="inline-flex items-center gap-1.5 text-[10.5px] sm:text-xs font-medium text-slate-200/95 bg-slate-950/55 backdrop-blur-xs px-2.5 py-0.5 rounded-full border border-white/15">
+              <ol className="inline-flex items-center gap-1.5 text-[10.5px] sm:text-xs font-medium text-white/95 bg-[#091E26]/60 backdrop-blur-xs px-2.5 py-0.5 rounded-full border border-[#C5A059]/35">
                 <li>
                   <a
                     href="/"
@@ -1695,7 +1738,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     <span translate="no">CorpFlats</span> Campos
                   </a>
                 </li>
-                <li aria-hidden="true" className="text-slate-400">›</li>
+                <li aria-hidden="true" className="text-[#E5C98B]/60">›</li>
                 <li aria-current="page" className="text-[#E5C98B] font-semibold truncate max-w-[200px] sm:max-w-none">
                   {lpSpec.breadcrumbLabel}
                 </li>
@@ -1705,7 +1748,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
           <a
             href="#avaliacoes"
-            className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/65 hover:bg-slate-950/85 backdrop-blur-xs border border-[#C5A059]/50 text-[10.5px] sm:text-xs font-semibold text-white shadow-xs transition-colors mb-1.5 sm:mb-2"
+            className="pointer-events-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#091E26]/68 hover:bg-[#091E26]/88 backdrop-blur-xs border border-[#C5A059]/55 text-[10.5px] sm:text-xs font-semibold text-white shadow-xs transition-colors mb-1.5 sm:mb-2"
           >
             <Star className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-amber-400 text-amber-400 shrink-0" aria-hidden="true" />
             <span>{ratingSummary.ratingValuePtBr} ★ no Google • {ratingSummary.reviewCount} avaliações</span>
@@ -1726,7 +1769,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             contentEditable={isVisualEditMode}
             suppressContentEditableWarning={true}
             onBlur={(e) => updateNestedConfig("hero.highlightText", e.currentTarget.innerText)}
-            className={`pointer-events-auto max-w-lg text-xs md:text-sm font-medium text-slate-100/95 tracking-wide drop-shadow-xs text-pretty mt-1 sm:mt-1.5 ${
+            className={`pointer-events-auto max-w-lg text-xs md:text-sm font-medium text-white/90 tracking-wide drop-shadow-xs text-pretty mt-1 sm:mt-1.5 ${
               isVisualEditMode ? "block outline-dashed outline-1 outline-amber-400 cursor-text rounded p-1" : "hidden sm:block"
             }`}
           >
@@ -1735,18 +1778,18 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
         </div>
 
         {/* ── Card de Reserva: Abaixo da foto no Celular (row-2) e Ancorado à Direita no Desktop (col 8-12) ── */}
-        <div className="relative z-20 row-start-2 col-start-1 lg:row-start-1 lg:col-start-8 lg:col-span-5 lg:self-center bg-slate-50 lg:bg-transparent px-3 sm:px-6 py-4 lg:py-6 lg:pl-2 lg:pr-6 xl:pr-10">
+        <div className="relative z-20 row-start-2 col-start-1 lg:row-start-1 lg:col-start-8 lg:col-span-5 lg:self-center bg-[#FAF7F2] lg:bg-transparent px-3 sm:px-6 py-4 lg:py-6 lg:pl-2 lg:pr-6 xl:pr-10">
           <div
             id="reserva-rapida"
             onPointerEnter={preloadBookingFunnelModal}
             onFocus={preloadBookingFunnelModal}
             className="w-full max-w-lg lg:max-w-[416px] xl:max-w-md mx-auto lg:ml-auto lg:mr-0 text-left"
           >
-            <div className="bg-white lg:bg-white/97 lg:backdrop-blur-md rounded-2xl sm:rounded-3xl shadow-xl lg:shadow-2xl shadow-slate-900/10 lg:shadow-slate-950/35 border border-slate-200/80 lg:border-white/60 p-3.5 sm:p-5 space-y-2.5 sm:space-y-3">
+            <div className="bg-white lg:bg-white/97 lg:backdrop-blur-md rounded-[22px] sm:rounded-[26px] shadow-xl lg:shadow-2xl shadow-[#091E26]/8 lg:shadow-[#091E26]/35 border border-[#E7E0D5] lg:border-white/70 p-3.5 sm:p-5 space-y-2.5 sm:space-y-3">
               {/* Atalhos rápidos de duração para Estadia Longa (7, 14, 30 noites) */}
               {lpSpec.showLongStayQuickPills && (
                 <div className="flex items-center justify-between gap-1.5 pb-1">
-                  <span className="text-[10.5px] font-bold text-slate-600">Período rápido:</span>
+                  <span className="text-[10.5px] font-bold text-[#5B6673]">Período rápido:</span>
                   <div className="inline-flex items-center gap-1">
                     {[7, 14, 30].map((targetNights) => (
                       <button
@@ -1761,7 +1804,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                         className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border transition-all ${
                           nights === targetNights
                             ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
-                            : "bg-slate-50 text-slate-700 border-slate-200 hover:border-[#0F3D4C]"
+                            : "bg-[#FAF7F2] text-[#1E293B] border-[#E7E0D5] hover:border-[#C5A059]"
                         }`}
                       >
                         {targetNights} noites
@@ -1772,9 +1815,9 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               )}
 
               {/* Seletor Compacto de Datas (font >= 16px no mobile contra iOS auto-zoom e min-h 44px) */}
-              <div className="grid grid-cols-2 gap-2 pb-2.5 border-b border-slate-100">
+              <div className="grid grid-cols-2 gap-2 pb-2.5 border-b border-[#EFEAE2]">
                 <div className="space-y-1">
-                  <label htmlFor="hero-checkin-input" className="text-[10.5px] font-semibold text-slate-500 flex items-center gap-1">
+                  <label htmlFor="hero-checkin-input" className="text-[10.5px] font-semibold text-[#5B6673] flex items-center gap-1">
                     <Calendar className="w-3 h-3 text-[#0F3D4C]" aria-hidden="true" />
                     <span>Entrada (a partir das 14h)</span>
                   </label>
@@ -1792,12 +1835,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                         } catch {}
                       }
                     }} 
-                    className="bg-slate-50/80 border-slate-200 text-base sm:text-xs text-slate-900 min-h-[44px] sm:h-9 font-bold rounded-xl"
+                    className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-base sm:text-xs text-[#091E26] min-h-[44px] sm:h-9 font-bold rounded-xl"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label htmlFor="hero-checkout-input" className="text-[10.5px] font-semibold text-slate-500 flex items-center gap-1">
+                  <label htmlFor="hero-checkout-input" className="text-[10.5px] font-semibold text-[#5B6673] flex items-center gap-1">
                     <Calendar className="w-3 h-3 text-[#0F3D4C]" aria-hidden="true" />
                     <span>Saída (até as 12h)</span>
                   </label>
@@ -1807,7 +1850,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     value={checkout} 
                     min={checkin || format(new Date(), "yyyy-MM-dd")}
                     onChange={e => setCheckout(e.target.value)} 
-                    className="bg-slate-50/80 border-slate-200 text-base sm:text-xs text-slate-900 min-h-[44px] sm:h-9 font-bold rounded-xl"
+                    className="bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-base sm:text-xs text-[#091E26] min-h-[44px] sm:h-9 font-bold rounded-xl"
                   />
                 </div>
               </div>
@@ -1815,18 +1858,18 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               {/* Seletor de Tarifas */}
               <div id="tarifas" className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-xs font-bold text-slate-900">
+                  <h2 className="text-xs font-extrabold text-[#091E26]">
                     Escolha sua tarifa
                   </h2>
                   <div className="flex items-center gap-1.5">
-                    <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200/80" role="group" aria-label="Quantidade de hóspedes">
+                    <div className="inline-flex items-center rounded-xl bg-[#F4EFE7] p-0.5 border border-[#E7E0D5]" role="group" aria-label="Quantidade de hóspedes">
                       <button
                         type="button"
                         onClick={() => updateRoom(rooms[0]?.id ?? 1, "adults", 1)}
-                        className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition-all min-h-[28px] ${
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all min-h-[28px] ${
                           (rooms[0]?.adults ?? 1) === 1
-                            ? "bg-white text-[#091E26] shadow-2xs"
-                            : "text-slate-500 hover:text-slate-800"
+                            ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                            : "text-[#5B6673] hover:text-[#091E26]"
                         }`}
                       >
                         1 hósp.
@@ -1834,10 +1877,10 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       <button
                         type="button"
                         onClick={() => updateRoom(rooms[0]?.id ?? 1, "adults", 2)}
-                        className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition-all min-h-[28px] ${
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all min-h-[28px] ${
                           (rooms[0]?.adults ?? 1) === 2
-                            ? "bg-white text-[#091E26] shadow-2xs"
-                            : "text-slate-500 hover:text-slate-800"
+                            ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                            : "text-[#5B6673] hover:text-[#091E26]"
                         }`}
                       >
                         2 hósp.
@@ -1846,17 +1889,17 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                         <button
                           type="button"
                           onClick={() => updateRoom(rooms[0]?.id ?? 1, "adults", 3)}
-                          className={`px-2.5 py-1 rounded-md text-[10px] font-bold transition-all min-h-[28px] ${
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all min-h-[28px] ${
                             (rooms[0]?.adults ?? 1) === 3
-                              ? "bg-white text-[#091E26] shadow-2xs"
-                              : "text-slate-500 hover:text-slate-800"
+                              ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                              : "text-[#5B6673] hover:text-[#091E26]"
                           }`}
                         >
                           3 hósp.
                         </button>
                       )}
                     </div>
-                    <span className="text-[10.5px] text-slate-500 font-medium">
+                    <span className="text-[10.5px] text-[#5B6673] font-medium">
                       • {nights} {nights === 1 ? "noite" : "noites"}
                     </span>
                   </div>
@@ -1868,8 +1911,8 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     onClick={() => setRatePlan("with_breakfast")}
                     className={`cursor-pointer p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
                       ratePlan === "with_breakfast"
-                        ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.05] text-slate-900 ring-2 ring-[#C5A059]/35 shadow-xs"
-                        : "border-slate-200 hover:border-slate-300 bg-white text-slate-700"
+                        ? "border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
+                        : "border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
                     }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
@@ -1882,7 +1925,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                         }}
                         aria-label="Ampliar foto do café da manhã servido no flat"
                         title="Clique para ampliar a foto do café da manhã"
-                        className="rounded-lg overflow-hidden border border-[#C5A059]/40 shrink-0 group/bf focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
+                        className="rounded-lg overflow-hidden border border-[#C5A059]/45 shrink-0 group/bf focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
                       >
                         <img
                           src="/photos/soho/cafe-mesa-close-160w.webp"
@@ -1897,24 +1940,24 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       </button>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 leading-none">
-                          <span className="font-bold text-xs text-slate-900">COM CAFÉ</span>
+                          <span className="font-extrabold text-xs text-[#091E26]">COM CAFÉ</span>
                           {ratePlan === "with_breakfast" && (
                             <span className="text-[8.5px] font-bold text-[#091E26] bg-[#C5A059]/25 border border-[#C5A059]/50 px-1.5 py-0.5 rounded leading-none">Ativa</span>
                           )}
                         </div>
-                        <p className="text-[10.5px] text-slate-500 leading-tight mt-0.5">No flat das 05:00 às 09:30</p>
+                        <p className="text-[10.5px] text-[#5B6673] leading-tight mt-0.5">No flat das 05:00 às 09:30</p>
                       </div>
                     </div>
                     <div className="text-right shrink-0 pl-2">
                       {otaWithBreakfastDailyRate > withBreakfastConfig.dailyRate && (
-                        <div translate="no" className="text-[10px] text-slate-400 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
+                        <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
                           R$ {formatBrl(otaWithBreakfastDailyRate)}
                         </div>
                       )}
-                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-slate-900 leading-none">
+                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
                         R$ {formatBrl(withBreakfastConfig.dailyRate)}
                       </div>
-                      <span className="text-[9px] text-slate-400 block mt-0.5">/ noite no <span translate="no">PIX</span></span>
+                      <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
                     </div>
                   </div>
 
@@ -1923,36 +1966,36 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     onClick={() => setRatePlan("room_only")}
                     className={`cursor-pointer p-2.5 sm:p-3 rounded-xl border transition-all flex items-center justify-between ${
                       ratePlan === "room_only"
-                        ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.05] text-slate-900 ring-2 ring-[#C5A059]/35 shadow-xs"
-                        : "border-slate-200 hover:border-slate-300 bg-white text-slate-700"
+                        ? "border-[#0F3D4C] bg-gradient-to-b from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.07] text-[#091E26] ring-2 ring-[#C5A059]/35 shadow-xs"
+                        : "border-[#E7E0D5] hover:border-[#C5A059] bg-white text-[#1E293B]"
                     }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
                       <div className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
-                        ratePlan === "room_only" ? "bg-[#091E26] text-[#C5A059] border border-[#C5A059]/40" : "bg-slate-100 text-slate-600"
+                        ratePlan === "room_only" ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45" : "bg-[#FAF7F2] border border-[#E7E0D5] text-[#5B6673]"
                       }`}>
                         <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
                       </div>
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 leading-none">
-                          <span className="font-bold text-xs text-slate-900">SEM CAFÉ</span>
+                          <span className="font-extrabold text-xs text-[#091E26]">SEM CAFÉ</span>
                           {ratePlan === "room_only" && (
                             <span className="text-[8.5px] font-bold text-[#091E26] bg-[#C5A059]/25 border border-[#C5A059]/50 px-1.5 py-0.5 rounded leading-none">Ativa</span>
                           )}
                         </div>
-                        <p className="text-[10.5px] text-slate-500 truncate mt-0.5">Somente hospedagem</p>
+                        <p className="text-[10.5px] text-[#5B6673] truncate mt-0.5">Somente hospedagem</p>
                       </div>
                     </div>
                     <div className="text-right shrink-0 pl-2">
                       {otaRoomOnlyDailyRate > roomOnlyConfig.dailyRate && (
-                        <div translate="no" className="text-[10px] text-slate-400 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
+                        <div translate="no" className="text-[10px] text-[#5B6673]/75 line-through leading-none mb-0.5" title="Valor no Booking e Airbnb">
                           R$ {formatBrl(otaRoomOnlyDailyRate)}
                         </div>
                       )}
-                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-slate-900 leading-none">
+                      <div translate="no" className="font-extrabold text-xs sm:text-sm text-[#091E26] leading-none">
                         R$ {formatBrl(roomOnlyConfig.dailyRate)}
                       </div>
-                      <span className="text-[9px] text-slate-400 block mt-0.5">/ noite no <span translate="no">PIX</span></span>
+                      <span className="text-[9px] text-[#5B6673] block mt-0.5">/ noite no <span translate="no">PIX</span></span>
                     </div>
                   </div>
                 </div>
@@ -1963,13 +2006,13 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     <button
                       type="button"
                       onClick={() => addRoom()}
-                      className="w-full py-2 px-3 rounded-xl border border-dashed border-[#0F3D4C]/45 bg-[#0F3D4C]/[0.04] hover:bg-[#0F3D4C]/[0.09] text-[#0F3D4C] text-[11px] font-bold transition-colors flex items-center justify-center gap-1.5"
+                      className="w-full py-2 px-3 rounded-xl border border-dashed border-[#C5A059]/70 bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] text-[11px] font-bold transition-colors flex items-center justify-center gap-1.5"
                     >
                       <Building2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>+ Adicionar mais flats (Pacote c/ pagamento único)</span>
                     </button>
                   ) : (
-                    <div className="p-2.5 rounded-xl border border-[#0F3D4C]/35 bg-[#0F3D4C]/[0.06] space-y-1.5">
+                    <div className="p-2.5 rounded-xl border border-[#C5A059]/50 bg-[#FAF7F2] space-y-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11px] font-extrabold text-[#091E26] flex items-center gap-1.5">
                           <Building2 className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" aria-hidden="true" />
@@ -1980,7 +2023,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                             type="button"
                             onClick={() => removeRoom(rooms[rooms.length - 1].id)}
                             aria-label="Remover um flat do pacote"
-                            className="h-6 px-2 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 text-[11px] font-bold"
+                            className="h-6 px-2 rounded-lg bg-white border border-[#E7E0D5] hover:bg-[#F4EFE7] text-[#091E26] text-[11px] font-bold"
                           >
                             − 1
                           </button>
@@ -1994,7 +2037,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                           </button>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-600">
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-[#5B6673]">
                         <span>Datas, café e hóspedes ajustáveis por flat</span>
                         <span translate="no" className="font-extrabold text-[#0F3D4C] shrink-0">
                           Total PIX: R$ {formatBrl(pixTotalAmount)}
@@ -2013,7 +2056,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1 text-[10px] text-slate-600 font-semibold px-0.5">
+                  <div className="grid grid-cols-2 gap-1 text-[10px] text-[#5B6673] font-semibold px-0.5">
                     <span className="flex items-center gap-1 truncate">
                       <Check className="w-3 h-3 text-emerald-600 shrink-0" aria-hidden="true" />
                       <span>Menor Preço Garantido</span>
@@ -2051,7 +2094,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       ? availableFlatsCount !== null && availableFlatsCount <= 5
                         ? "bg-amber-50/90 border-amber-200/90 text-amber-900"
                         : "bg-emerald-50/90 border-emerald-200/90 text-emerald-900"
-                      : "bg-slate-50 border-slate-200/80 text-slate-500"
+                      : "bg-[#FAF7F2] border-[#E7E0D5] text-[#5B6673]"
                   }`}
                 >
                   {isSoldOut ? (
@@ -2097,12 +2140,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     </span>
                   ) : availabilityError ? (
                     <span className="flex items-center gap-1.5 leading-snug">
-                      <CheckCircle2 className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#5B6673] shrink-0" aria-hidden="true" />
                       <span>Consultando disponibilidade ao avançar para a reserva.</span>
                     </span>
                   ) : (
                     <span className="flex items-center gap-1.5 leading-snug">
-                      <span className="w-2 h-2 rounded-full bg-slate-400 animate-pulse shrink-0" aria-hidden="true" />
+                      <span className="w-2 h-2 rounded-full bg-[#C5A059] animate-pulse shrink-0" aria-hidden="true" />
                       <span>Verificando disponibilidade em tempo real...</span>
                     </span>
                   )}
@@ -2112,7 +2155,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                   onClick={() => handleStartBooking()}
                   aria-disabled={isBookingBlocked || undefined}
                   aria-describedby="hero-availability-status"
-                  className={`w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/50 font-bold text-xs sm:text-sm min-h-[46px] rounded-xl shadow-md shadow-[#091E26]/20 transition-all flex items-center justify-center gap-2 ${
+                  className={`w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm min-h-[46px] rounded-xl shadow-md shadow-[#091E26]/20 transition-all flex items-center justify-center gap-2 ${
                     isBookingBlocked ? "opacity-55 cursor-not-allowed" : "hover:brightness-110"
                   }`}
                 >
@@ -2128,7 +2171,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                   <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
                 </Button>
 
-                <div className="flex items-center justify-center gap-1.5 text-[10.5px] text-slate-500 font-medium">
+                <div className="flex items-center justify-center gap-1.5 text-[10.5px] text-[#5B6673] font-medium">
                   <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
                   <span>Cancelamento grátis até 24h antes do check-in</span>
                 </div>
@@ -2137,7 +2180,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 <button
                   type="button"
                   onClick={() => handleOpenConcierge("booking_card")}
-                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200/90 hover:border-emerald-300 hover:bg-emerald-50/50 text-[11px] font-semibold text-slate-600 hover:text-emerald-800 transition-colors flex items-center justify-center gap-1.5"
+                  className="w-full min-h-[38px] px-3 py-1.5 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2]/60 hover:border-emerald-300 hover:bg-emerald-50/60 text-[11px] font-semibold text-[#1E293B] hover:text-emerald-800 transition-colors flex items-center justify-center gap-1.5"
                 >
                   <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
                   <span className="truncate">Dúvida rápida ou reserva PJ? Concierge 24h</span>
@@ -2151,33 +2194,41 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       <main className="flex-1 w-full min-w-0">
       {/* ── Diferenciais Reais do Edifício Soho + Comparativo Site Oficial vs. OTAs ── */}
       <section id="beneficios" className="w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-8 sm:py-10 space-y-6">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 text-slate-700 max-w-2xl mx-auto">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4 text-[#091E26] max-w-2xl mx-auto">
           <div className="flex items-center gap-2.5">
-            <KeyRound className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
-            <span className="text-xs sm:text-sm font-medium">Recepção 24h (NFC)</span>
+            <span className="w-7 h-7 rounded-lg bg-white border border-[#E7E0D5] shadow-2xs flex items-center justify-center shrink-0">
+              <KeyRound className="w-3.5 h-3.5 text-[#0F3D4C]" aria-hidden="true" />
+            </span>
+            <span className="text-xs sm:text-sm font-semibold">Recepção 24h (NFC)</span>
           </div>
           <div className="flex items-center gap-2.5">
-            <Car className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
-            <span className="text-xs sm:text-sm font-medium">1 vaga coberta</span>
+            <span className="w-7 h-7 rounded-lg bg-white border border-[#E7E0D5] shadow-2xs flex items-center justify-center shrink-0">
+              <Car className="w-3.5 h-3.5 text-[#0F3D4C]" aria-hidden="true" />
+            </span>
+            <span className="text-xs sm:text-sm font-semibold">1 vaga coberta</span>
           </div>
           <div className="flex items-center gap-2.5">
-            <Sparkles className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
-            <span className="text-xs sm:text-sm font-medium">Jacuzzi aquecida</span>
+            <span className="w-7 h-7 rounded-lg bg-white border border-[#E7E0D5] shadow-2xs flex items-center justify-center shrink-0">
+              <Sparkles className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+            </span>
+            <span className="text-xs sm:text-sm font-semibold">Jacuzzi aquecida</span>
           </div>
           <div className="flex items-center gap-2.5">
-            <Wifi className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
-            <span className="text-xs sm:text-sm font-medium">Wi-Fi & bancada</span>
+            <span className="w-7 h-7 rounded-lg bg-white border border-[#E7E0D5] shadow-2xs flex items-center justify-center shrink-0">
+              <Wifi className="w-3.5 h-3.5 text-[#0F3D4C]" aria-hidden="true" />
+            </span>
+            <span className="text-xs sm:text-sm font-semibold">Wi-Fi & bancada</span>
           </div>
         </div>
 
         {/* Selo Comparativo CRO: Site Oficial CorpFlats vs. Plataformas (Booking / Airbnb) */}
-        <div className="rounded-2xl border border-[#C5A059]/45 bg-white shadow-xs p-4 sm:p-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100">
+        <div className="rounded-[22px] border border-[#C5A059]/45 bg-white shadow-sm shadow-[#091E26]/5 p-4 sm:p-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#EFEAE2]">
             <div>
-              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#0F3D4C] bg-[#0F3D4C]/8 px-2 py-0.5 rounded-md">
+              <span className="inline-block text-[10px] font-extrabold uppercase tracking-[0.12em] text-[#8C6D32] bg-[#FAF7F2] border border-[#C5A059]/35 px-2.5 py-0.5 rounded-md">
                 Transparência de Tarifa Direta
               </span>
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-900 mt-1">
+              <h2 className="text-sm sm:text-base font-extrabold text-[#091E26] mt-1">
                 Por que reservar direto no Site Oficial <span translate="no">CorpFlats</span>?
               </h2>
             </div>
@@ -2188,19 +2239,19 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 const el = document.getElementById("reserva-rapida")
                 if (el) el.scrollIntoView({ behavior: "smooth" })
               }}
-              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs min-h-[38px] px-3.5 rounded-xl self-start sm:self-auto"
+              className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold text-xs min-h-[38px] px-3.5 rounded-xl self-start sm:self-auto"
             >
               Simular Economia Agora
             </Button>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-3 text-xs">
-            <div className="p-3.5 rounded-xl bg-emerald-50/60 border border-emerald-200/80 space-y-2">
-              <div className="font-extrabold text-emerald-900 flex items-center justify-between">
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200/80 space-y-2">
+              <div className="font-extrabold text-emerald-950 flex items-center justify-between">
                 <span>⭐ Site Oficial CorpFlats</span>
                 <span className="text-[10px] bg-emerald-700 text-white px-2 py-0.5 rounded-full">Melhor Condição</span>
               </div>
-              <ul className="space-y-1.5 text-slate-700 text-[11.5px]">
+              <ul className="space-y-1.5 text-[#1E293B] text-[11.5px]">
                 <li className="flex items-start gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
                   <span><strong>Menor Preço Garantido</strong> sem comissões de intermediários + <strong>5% OFF no <span translate="no">PIX</span></strong></span>
@@ -2216,22 +2267,22 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               </ul>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2 text-slate-500">
-              <div className="font-bold text-slate-700 flex items-center justify-between">
+            <div className="p-3.5 rounded-xl bg-[#F4EFE7]/85 border border-[#E7E0D5] space-y-2 text-[#5B6673]">
+              <div className="font-bold text-[#1E293B] flex items-center justify-between">
                 <span>Booking.com / Airbnb</span>
-                <span className="text-[10px] bg-slate-200 text-slate-600 px-2 py-0.5 rounded-full">+15% em média</span>
+                <span className="text-[10px] bg-[#E7E0D5] text-[#5B6673] px-2 py-0.5 rounded-full">+15% em média</span>
               </div>
               <ul className="space-y-1.5 text-[11.5px]">
                 <li className="flex items-start gap-1.5">
-                  <Ban className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <Ban className="w-3.5 h-3.5 text-[#5B6673]/70 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>Acréscimo médio de ~15% referente a taxas de serviço e comissões da plataforma</span>
                 </li>
                 <li className="flex items-start gap-1.5">
-                  <Ban className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <Ban className="w-3.5 h-3.5 text-[#5B6673]/70 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>Sem desconto adicional de 5% no <span translate="no">PIX</span> direto Banco Inter</span>
                 </li>
                 <li className="flex items-start gap-1.5">
-                  <Ban className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" aria-hidden="true" />
+                  <Ban className="w-3.5 h-3.5 text-[#5B6673]/70 shrink-0 mt-0.5" aria-hidden="true" />
                   <span>Faturamento PJ e ajustes de estadia sujeitos à intermediação externa</span>
                 </li>
               </ul>
@@ -2242,12 +2293,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Pilares Específicos da Página (Silo Local / Intenção de Busca) ── */}
       {lpSpec.valuePillars && lpSpec.valuePillars.length > 0 && (
-        <section id="diferenciais-perfil" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-8 border-t border-slate-200/60 space-y-5">
+        <section id="diferenciais-perfil" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-8 border-t border-[#E7E0D5] space-y-5">
           <div className="space-y-1">
-            <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+            <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
               {lpSpec.sectionHeading}
             </h2>
-            <p className="text-xs sm:text-sm text-slate-600 max-w-2xl leading-relaxed text-pretty">
+            <p className="text-xs sm:text-sm text-[#5B6673] max-w-2xl leading-relaxed text-pretty">
               {lpSpec.sectionSubtitle}
             </p>
           </div>
@@ -2256,17 +2307,17 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             {lpSpec.valuePillars.map((pillar: { title: string; description: string; badge?: string }, idx: number) => (
               <div
                 key={idx}
-                className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/70 space-y-2 hover:border-[#C5A059]/60 transition-colors"
+                className="p-4 sm:p-5 rounded-2xl bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-2 hover:border-[#C5A059]/75 transition-colors"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-bold text-xs sm:text-sm text-slate-900">{pillar.title}</h3>
+                  <h3 className="font-extrabold text-xs sm:text-sm text-[#091E26]">{pillar.title}</h3>
                   {pillar.badge && (
-                    <span className="text-[10px] font-semibold text-[#0F3D4C] bg-[#0F3D4C]/[0.07] px-2 py-0.5 rounded-md shrink-0">
+                    <span className="text-[10px] font-bold text-[#8C6D32] bg-[#FAF7F2] border border-[#E7E0D5] px-2 py-0.5 rounded-md shrink-0">
                       {pillar.badge}
                     </span>
                   )}
                 </div>
-                <p className="text-xs text-slate-600 leading-relaxed text-pretty">{pillar.description}</p>
+                <p className="text-xs text-[#5B6673] leading-relaxed text-pretty">{pillar.description}</p>
               </div>
             ))}
           </div>
@@ -2274,12 +2325,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       )}
 
       {/* ── Galeria de Fotos Reais (13 fotos horizontais otimizadas em WebP) ── */}
-      <section id="galeria" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-6">
+      <section id="galeria" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-6">
         <div className="text-center space-y-1">
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
             Fotos Reais do Flat & Área de Lazer
           </h2>
-          <p className="text-xs sm:text-sm text-slate-500 max-w-lg mx-auto text-pretty">
+          <p className="text-xs sm:text-sm text-[#5B6673] max-w-lg mx-auto text-pretty">
             Conheça por dentro o padrão dos apartamentos e a cobertura completa do Edifício <span translate="no">Soho Residence Service</span>.
           </p>
         </div>
@@ -2291,7 +2342,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             const activeBase = normalizeSohoPhotoBase(activeImgUrl)
             const isLocalSoho = activeBase.startsWith("/photos/soho/")
             return (
-              <div className="relative aspect-[3/2] max-h-[440px] w-full rounded-2xl overflow-hidden bg-slate-200 shadow-sm group">
+              <div className="relative aspect-[3/2] max-h-[440px] w-full rounded-2xl overflow-hidden bg-[#F4EFE7] border border-[#E7E0D5] shadow-sm shadow-[#091E26]/8 group">
                 <picture>
                   {isLocalSoho && (
                     <source
@@ -2316,7 +2367,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       type="button"
                       aria-label="Foto anterior"
                       onClick={() => setActivePhotoIdx((prev) => (prev - 1 + orderedGalleryList.length) % orderedGalleryList.length)}
-                      className="absolute left-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-slate-900/65 hover:bg-slate-900/85 text-white flex items-center justify-center backdrop-blur-xs transition-all"
+                      className="absolute left-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-[#091E26]/70 hover:bg-[#091E26]/90 border border-[#C5A059]/35 text-white flex items-center justify-center backdrop-blur-xs transition-all"
                     >
                       <ChevronLeft className="w-5 h-5" aria-hidden="true" />
                     </button>
@@ -2324,14 +2375,14 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       type="button"
                       aria-label="Próxima foto"
                       onClick={() => setActivePhotoIdx((prev) => (prev + 1) % orderedGalleryList.length)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-slate-900/65 hover:bg-slate-900/85 text-white flex items-center justify-center backdrop-blur-xs transition-all"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-[#091E26]/70 hover:bg-[#091E26]/90 border border-[#C5A059]/35 text-white flex items-center justify-center backdrop-blur-xs transition-all"
                     >
                       <ChevronRight className="w-5 h-5" aria-hidden="true" />
                     </button>
                   </>
                 )}
                 <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 text-white text-xs font-semibold">
-                  <div className="bg-slate-900/75 backdrop-blur-md px-3 py-1.5 rounded-lg min-w-0 flex items-center gap-2">
+                  <div className="bg-[#091E26]/80 border border-[#C5A059]/30 backdrop-blur-md px-3 py-1.5 rounded-lg min-w-0 flex items-center gap-2">
                     {activePhoto?.category && (
                       <span className="text-[10px] uppercase tracking-wider text-[#E5C98B] font-bold shrink-0">
                         {activePhoto.category}
@@ -2339,7 +2390,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     )}
                     <span className="truncate">{activePhoto?.title || "Flat Soho Residence"}</span>
                   </div>
-                  <span className="bg-slate-900/75 backdrop-blur-md px-2.5 py-1.5 rounded-lg text-[11px] shrink-0">
+                  <span className="bg-[#091E26]/80 border border-[#C5A059]/30 backdrop-blur-md px-2.5 py-1.5 rounded-lg text-[11px] shrink-0">
                     {activePhotoIdx + 1} / {orderedGalleryList.length}
                   </span>
                 </div>
@@ -2385,14 +2436,14 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       </section>
 
       {/* ── O Flat: Padrão Único & Itens Reais ───────────────────────────── */}
-      <section id="detalhes" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-6">
+      <section id="detalhes" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-6">
         <div className="space-y-1.5">
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
             {siteConfig?.about?.title && !siteConfig.about.title.includes("Boutique")
               ? siteConfig.about.title
               : "O Flat: padrão único, equipado para morar ou trabalhar"}
           </h2>
-          <p className="text-xs sm:text-sm text-slate-600 max-w-2xl leading-relaxed text-pretty">
+          <p className="text-xs sm:text-sm text-[#5B6673] max-w-2xl leading-relaxed text-pretty">
             {siteConfig?.about?.description && !siteConfig.about.description.includes("Macaé") && !siteConfig.about.description.includes("hóspedes exigentes")
               ? siteConfig.about.description
               : "Operamos 19 flats de mesmo padrão no Edifício Soho Residence Service, dimensionados para até 2 pessoas. Todos entregam enxoval de cama e banho higienizado, ar-condicionado, mesa de trabalho, Wi-Fi individual e cozinha equipada para preparar refeições rápidas."}
@@ -2400,24 +2451,24 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/70 space-y-2.5">
-            <h3 className="font-bold text-xs sm:text-sm text-slate-900 flex items-center gap-2">
+          <div className="p-4 sm:p-5 rounded-2xl bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-2.5">
+            <h3 className="font-extrabold text-xs sm:text-sm text-[#091E26] flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-[#C5A059]" aria-hidden="true"></span>
               Quarto, Estar & Trabalho
             </h3>
-            <ul className="text-xs text-slate-600 space-y-1.5 font-normal leading-relaxed">
+            <ul className="text-xs text-[#5B6673] space-y-1.5 font-normal leading-relaxed">
               {aboutRoomItems.map((item, i) => (
                 <li key={i} className="text-pretty">• {item}</li>
               ))}
             </ul>
           </div>
 
-          <div className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/70 space-y-2.5">
-            <h3 className="font-bold text-xs sm:text-sm text-slate-900 flex items-center gap-2">
+          <div className="p-4 sm:p-5 rounded-2xl bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-2.5">
+            <h3 className="font-extrabold text-xs sm:text-sm text-[#091E26] flex items-center gap-2">
               <span className="w-2 h-2 rounded-full bg-[#C5A059]" aria-hidden="true"></span>
               Cozinha & Apoio
             </h3>
-            <ul className="text-xs text-slate-600 space-y-1.5 font-normal leading-relaxed">
+            <ul className="text-xs text-[#5B6673] space-y-1.5 font-normal leading-relaxed">
               {aboutKitchenItems.map((item, i) => (
                 <li key={i} className="text-pretty">• {item}</li>
               ))}
@@ -2427,12 +2478,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       </section>
 
       {/* ── Estrutura do Edifício Soho Residence ─────────────────────────── */}
-      <section id="comodidades" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-6">
+      <section id="comodidades" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-6">
         <div className="space-y-1">
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
             Estrutura do <span translate="no">Soho Residence</span>
           </h2>
-          <p className="text-xs sm:text-sm text-slate-500 text-pretty">
+          <p className="text-xs sm:text-sm text-[#5B6673] text-pretty">
             Todas as áreas comuns do edifício estão liberadas para uso durante sua hospedagem.
           </p>
         </div>
@@ -2441,21 +2492,21 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           {amenitiesList.map((amenity: any, idx: number) => (
             <div
               key={amenity.id || idx}
-              className="p-4 rounded-2xl bg-white border border-slate-200/70 space-y-2 hover:border-[#C5A059]/60 transition-colors"
+              className="p-4 rounded-2xl bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-2 hover:border-[#C5A059]/75 transition-colors"
             >
               <div className="flex items-center justify-between gap-2">
-                <div className="w-8 h-8 rounded-lg bg-[#0F3D4C]/8 text-[#0F3D4C] border border-[#C5A059]/25 flex items-center justify-center">
+                <div className="w-8 h-8 rounded-lg bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center">
                   {renderAmenityIcon(amenity.icon)}
                 </div>
                 {amenity.badge && (
-                  <span className="text-[10px] font-semibold text-[#0F3D4C] bg-[#0F3D4C]/[0.06] px-2 py-0.5 rounded-md">
+                  <span className="text-[10px] font-bold text-[#8C6D32] bg-[#FAF7F2] border border-[#E7E0D5] px-2 py-0.5 rounded-md">
                     {amenity.badge}
                   </span>
                 )}
               </div>
               <div>
-                <h3 className="font-bold text-xs sm:text-sm text-slate-900">{amenity.title}</h3>
-                <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed text-pretty">{amenity.description}</p>
+                <h3 className="font-extrabold text-xs sm:text-sm text-[#091E26]">{amenity.title}</h3>
+                <p className="text-[11px] text-[#5B6673] mt-0.5 leading-relaxed text-pretty">{amenity.description}</p>
               </div>
             </div>
           ))}
@@ -2463,59 +2514,42 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       </section>
 
       {/* ── Localização no Centro de Campos & Distâncias Hiperlocais ───────── */}
-      <section id="localizacao" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-5">
+      <section id="localizacao" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-5">
         <div className="space-y-1">
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
             Localização Central em Campos dos Goytacazes
           </h2>
-          <p className="text-xs sm:text-sm text-slate-500 text-pretty">
+          <p className="text-xs sm:text-sm text-[#5B6673] text-pretty">
             Na Rua Conselheiro Otaviano, 209 (Centro) — a 80 m do Hospital Geral Dr. Beda, próximo às universidades, fóruns, clínicas, gastronomia e saídas para a BR-101 e Porto do Açu.
           </p>
         </div>
 
-        <div className="p-5 rounded-2xl bg-white border border-slate-200/70 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-9 h-9 rounded-xl bg-[#0F3D4C]/8 text-[#0F3D4C] border border-[#C5A059]/25 flex items-center justify-center shrink-0 mt-0.5">
-              <MapPin className="w-5 h-5" aria-hidden="true" />
-            </div>
-            <div className="space-y-0.5">
-              <p translate="no" className="font-bold text-xs sm:text-sm text-slate-900">
-                CorpFlats — Edifício Soho Residence Service
-              </p>
-              <p className="text-xs text-slate-500 text-pretty">
-                Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ, CEP 28010-140
-              </p>
-            </div>
-          </div>
-
-          <a
-            href={siteConfig?.branding?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2"}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#0F3D4C] hover:text-[#091E26] bg-[#0F3D4C]/8 hover:bg-[#0F3D4C]/15 border border-[#C5A059]/30 px-3.5 py-2.5 min-h-[40px] rounded-xl transition-colors shrink-0"
-          >
-            <span>Abrir no Google Maps</span>
-            <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-          </a>
-        </div>
+        <CorpFlatsLocationExplorer
+          variant="site"
+          googleMapsUrlFallback={siteConfig?.branding?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2"}
+          hotelAddressFallback={
+            siteConfig?.branding?.address ||
+            "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ, CEP 28010-140"
+          }
+        />
 
         {lpSpec.distanceGroups && lpSpec.distanceGroups.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
             {lpSpec.distanceGroups.map((group: { category: string; items: Array<{ place: string; distance: string; note: string }> }, gIdx: number) => (
-              <div key={gIdx} className="p-4 rounded-2xl bg-white border border-slate-200/70 space-y-2.5">
-                <h3 className="text-xs font-extrabold uppercase tracking-wider text-[#0F3D4C]">
+              <div key={gIdx} className="p-4 rounded-[22px] bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-2.5">
+                <h3 className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#8C6D32]">
                   {group.category}
                 </h3>
                 <ul className="space-y-2.5 text-xs">
                   {group.items.map((item: { place: string; distance: string; note: string }, iIdx: number) => (
-                    <li key={iIdx} className="border-t border-slate-100 pt-2 first:border-t-0 first:pt-0">
+                    <li key={iIdx} className="border-t border-[#EFEAE2] pt-2 first:border-t-0 first:pt-0">
                       <div className="flex items-baseline justify-between gap-2">
-                        <span className="font-bold text-slate-900">{item.place}</span>
-                        <span className="text-[10.5px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0">
+                        <span className="font-bold text-[#091E26]">{item.place}</span>
+                        <span className="text-[10.5px] font-bold text-[#0F3D4C] bg-[#FAF7F2] border border-[#E7E0D5] px-2 py-0.5 rounded-full shrink-0">
                           {item.distance}
                         </span>
                       </div>
-                      <p className="text-[11px] text-slate-500 mt-0.5 leading-snug">{item.note}</p>
+                      <p className="text-[11px] text-[#5B6673] mt-0.5 leading-snug">{item.note}</p>
                     </li>
                   ))}
                 </ul>
@@ -2527,19 +2561,19 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Avaliações Reais dos Hóspedes no Google ───────────────────────── */}
       {testimonialsList.length > 0 && (
-        <section id="avaliacoes" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-6">
+        <section id="avaliacoes" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1">
-              <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+              <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
                 {lpSpec.reviewsHeading || "Avaliações de Hóspedes"}
               </h2>
-              <p className="text-xs sm:text-sm text-slate-500 text-pretty">
+              <p className="text-xs sm:text-sm text-[#5B6673] text-pretty">
                 Relatos reais de quem já se hospedou conosco no <span translate="no">Soho Residence</span>.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3 shrink-0">
               <div
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-200/80 text-xs font-bold text-slate-900"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-50 border border-amber-200/90 text-xs font-bold text-[#091E26]"
                 aria-label={`Nota ${ratingSummary.ratingValuePtBr} de 5 estrelas no Google com ${ratingSummary.reviewCount} avaliações`}
               >
                 <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-400 shrink-0" aria-hidden="true" />
@@ -2557,11 +2591,13 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             </div>
           </div>
 
+          <CorpFlatsReviewSummaryCard summary={siteConfig?.gbpReviewSummary} />
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {(showAllReviews ? testimonialsList : testimonialsList.slice(0, 6)).map((t: any, idx: number) => (
               <div
                 key={t.id || idx}
-                className="p-4 sm:p-5 rounded-2xl bg-white border border-slate-200/70 space-y-3 flex flex-col justify-between"
+                className="p-4 sm:p-5 rounded-2xl bg-white border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 space-y-3 flex flex-col justify-between"
               >
                 <div className="space-y-2">
                   <div className="flex items-center gap-0.5 text-amber-400" aria-label={`Nota ${t.rating || 5} de 5 estrelas`}>
@@ -2569,11 +2605,11 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       <Star key={i} className="w-3.5 h-3.5 fill-amber-400" aria-hidden="true" />
                     ))}
                   </div>
-                  <blockquote className="text-xs text-slate-600 leading-relaxed text-pretty">
+                  <blockquote className="text-xs text-[#5B6673] leading-relaxed text-pretty">
                     &ldquo;{t.comment}&rdquo;
                   </blockquote>
                 </div>
-                <div className="flex items-center gap-2.5 pt-2 border-t border-slate-100">
+                <div className="flex items-center gap-2.5 pt-2 border-t border-[#EFEAE2]">
                   {t.avatar && !String(t.avatar).includes("images.unsplash.com") ? (
                     <img
                       src={t.avatar}
@@ -2582,16 +2618,16 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       height={32}
                       loading="lazy"
                       decoding="async"
-                      className="w-8 h-8 aspect-square rounded-full object-cover border border-slate-200 shrink-0 block"
+                      className="w-8 h-8 aspect-square rounded-full object-cover border border-[#E7E0D5] shrink-0 block"
                     />
                   ) : (
-                    <div className="w-8 h-8 rounded-full bg-[#0F3D4C] text-[#E5C98B] flex items-center justify-center font-bold text-xs shrink-0" aria-hidden="true">
+                    <div className="w-8 h-8 rounded-full bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 flex items-center justify-center font-bold text-xs shrink-0" aria-hidden="true">
                       {(t.name || "H").trim().charAt(0).toUpperCase()}
                     </div>
                   )}
                   <div>
-                    <span translate="no" className="font-bold text-xs text-slate-900 block">{t.name}</span>
-                    {t.city && <span className="text-[10px] text-slate-400 block">{t.city}</span>}
+                    <span translate="no" className="font-bold text-xs text-[#091E26] block">{t.name}</span>
+                    {t.city && <span className="text-[10px] text-[#5B6673]/80 block">{t.city}</span>}
                   </div>
                 </div>
               </div>
@@ -2605,7 +2641,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 variant="outline"
                 size="sm"
                 onClick={() => setShowAllReviews((prev) => !prev)}
-                className="rounded-xl border-slate-300 text-[#0F3D4C] hover:bg-slate-50 text-xs font-semibold h-9 px-4 gap-1.5"
+                className="rounded-xl bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] hover:bg-[#FAF7F2] text-xs font-bold h-9 px-4 gap-1.5"
               >
                 <span>
                   {showAllReviews
@@ -2613,7 +2649,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     : `Mostrar mais ${testimonialsList.length - 6} comentários verificados do Google`}
                 </span>
                 <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform ${showAllReviews ? "rotate-180" : ""}`}
+                  className={`w-3.5 h-3.5 text-[#C5A059] transition-transform ${showAllReviews ? "rotate-180" : ""}`}
                   aria-hidden="true"
                 />
               </Button>
@@ -2623,12 +2659,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       )}
 
       {/* ── Perguntas Frequentes (FAQ semântico da página) ────────────────── */}
-      <section id="faq" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-6">
+      <section id="faq" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-6">
         <div className="space-y-1">
-          <h2 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight text-balance">
+          <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight text-balance">
             {lpSpec.faqHeading || "Dúvidas Frequentes"}
           </h2>
-          <p className="text-xs sm:text-sm text-slate-500 text-pretty">
+          <p className="text-xs sm:text-sm text-[#5B6673] text-pretty">
             Informações diretas sobre tarifas diretas, <span translate="no">NFS-e</span>, horários, acesso, pets, garagem e cancelamento.
           </p>
         </div>
@@ -2639,19 +2675,19 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             return (
               <div
                 key={idx}
-                className="bg-white rounded-xl border border-slate-200/70 overflow-hidden"
+                className="bg-white rounded-2xl border border-[#E7E0D5] shadow-2xs shadow-[#091E26]/4 overflow-hidden"
               >
                 <button
                   type="button"
                   aria-expanded={isOpen}
                   onClick={() => setFaqOpen(isOpen ? null : idx)}
-                  className="w-full p-4 min-h-[48px] text-left flex items-center justify-between gap-3 font-semibold text-xs sm:text-sm text-slate-900 hover:text-[#0F3D4C] transition-colors"
+                  className="w-full p-4 min-h-[48px] text-left flex items-center justify-between gap-3 font-bold text-xs sm:text-sm text-[#091E26] hover:text-[#0F3D4C] transition-colors"
                 >
                   <span>{item.q}</span>
-                  <ChevronDown className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${isOpen ? "rotate-180 text-[#0F3D4C]" : ""}`} aria-hidden="true" />
+                  <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${isOpen ? "rotate-180 text-[#C5A059]" : "text-[#5B6673]"}`} aria-hidden="true" />
                 </button>
                 {isOpen && (
-                  <div className="px-4 pb-4 text-xs text-slate-600 leading-relaxed font-normal border-t border-slate-50 pt-3 text-pretty">
+                  <div className="px-4 pb-4 text-xs text-[#5B6673] leading-relaxed font-normal border-t border-[#EFEAE2] pt-3 text-pretty">
                     {item.a}
                   </div>
                 )}
@@ -2663,14 +2699,14 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Cross-Linking Interno do Silo Local (5 Páginas Indexáveis) ────── */}
       {lpSpec.relatedLinks && lpSpec.relatedLinks.length > 0 && (
-        <section id="explorar-perfis" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-slate-200/60 space-y-5">
+        <section id="explorar-perfis" className="cv-auto-section w-full min-w-0 max-w-4xl mx-auto px-4 sm:px-8 py-10 border-t border-[#E7E0D5] space-y-5">
           <div className="space-y-1">
-            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 tracking-tight text-balance">
+            <h2 className="text-lg sm:text-xl font-extrabold text-[#091E26] tracking-tight text-balance">
               {activeSlug === "home"
                 ? "Encontre o perfil ideal para sua estadia em Campos"
                 : "Veja também outras modalidades de hospedagem direta"}
             </h2>
-            <p className="text-xs sm:text-sm text-slate-500 text-pretty">
+            <p className="text-xs sm:text-sm text-[#5B6673] text-pretty">
               Condições diretas pensadas para viagens corporativas, finais de semana a dois, compromissos médicos/universitários e estadias longas.
             </p>
           </div>
@@ -2681,17 +2717,17 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 key={rel.path}
                 href={rel.path}
                 onClick={(e) => handleSiloLinkClick(e, rel.path)}
-                className="group p-4 rounded-2xl bg-white border border-slate-200/80 hover:border-[#0F3D4C] hover:shadow-sm transition-all flex items-start justify-between gap-3"
+                className="group p-4 rounded-2xl bg-white border border-[#E7E0D5] hover:border-[#C5A059] shadow-2xs hover:shadow-sm transition-all flex items-start justify-between gap-3"
               >
                 <div className="space-y-1 min-w-0">
-                  <span className="font-bold text-xs sm:text-sm text-slate-900 group-hover:text-[#0F3D4C] transition-colors block">
+                  <span className="font-extrabold text-xs sm:text-sm text-[#091E26] group-hover:text-[#0F3D4C] transition-colors block">
                     {rel.label}
                   </span>
-                  <p className="text-[11.5px] text-slate-500 leading-relaxed text-pretty">
+                  <p className="text-[11.5px] text-[#5B6673] leading-relaxed text-pretty">
                     {rel.desc}
                   </p>
                 </div>
-                <ArrowRight className="w-4 h-4 text-slate-400 group-hover:text-[#0F3D4C] group-hover:translate-x-0.5 transition-all shrink-0 mt-0.5" aria-hidden="true" />
+                <ArrowRight className="w-4 h-4 text-[#C5A059] group-hover:text-[#0F3D4C] group-hover:translate-x-0.5 transition-all shrink-0 mt-0.5" aria-hidden="true" />
               </a>
             ))}
           </div>
@@ -2700,7 +2736,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       </main>
 
       {/* ── Rodapé Oficial CorpFlats (NAP Padronizado Google Meu Negócio + Links do Silo) ── */}
-      <footer className="w-full min-w-0 bg-white border-t border-slate-200/80 py-10 px-4 sm:px-8 text-xs text-slate-600 mt-12 pb-28 sm:pb-12">
+      <footer className="w-full min-w-0 bg-white border-t border-[#E7E0D5] py-10 px-4 sm:px-8 text-xs text-[#5B6673] mt-12 pb-28 sm:pb-12">
         <div className="max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-8 text-left">
           {/* Coluna 1: NAP Oficial idêntico ao Google Business Profile */}
           <div className="space-y-2.5">
@@ -2710,10 +2746,10 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 <CorpFlatsWordmark className="text-sm text-[#0F3D4C]" />
               </span>
             </div>
-            <p className="font-bold text-slate-800 text-xs">
+            <p className="font-extrabold text-[#091E26] text-xs">
               <span translate="no">CorpFlats — Edifício Soho Residence Service</span>
             </p>
-            <address className="not-italic text-[11.5px] text-slate-500 space-y-1 leading-relaxed">
+            <address className="not-italic text-[11.5px] text-[#5B6673] space-y-1 leading-relaxed">
               <p>Rua Conselheiro Otaviano, 209 - Centro</p>
               <p>Campos dos Goytacazes - RJ, CEP 28010-140</p>
               <p translate="no">CNPJ: 47.964.813/0001-65</p>
@@ -2729,9 +2765,9 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               </button>
               <a
                 href={`mailto:${siteConfig?.branding?.email || "reservas@corpflats.com.br"}`}
-                className="text-slate-600 hover:text-[#0F3D4C] break-all inline-flex items-center gap-1.5 w-fit"
+                className="text-[#5B6673] hover:text-[#0F3D4C] break-all inline-flex items-center gap-1.5 w-fit"
               >
-                <Mail className="w-3.5 h-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+                <Mail className="w-3.5 h-3.5 text-[#5B6673] shrink-0" aria-hidden="true" />
                 <span translate="no">{siteConfig?.branding?.email || "reservas@corpflats.com.br"}</span>
               </a>
             </div>
@@ -2739,7 +2775,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
           {/* Coluna 2: Navegação Semântica do Silo Local */}
           <div className="space-y-2.5">
-            <h3 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider">
+            <h3 className="font-extrabold text-[#091E26] text-xs uppercase tracking-wider">
               Hospedagem Direta em Campos
             </h3>
             <ul className="space-y-2 text-[11.5px]">
@@ -2773,10 +2809,10 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
           {/* Coluna 3: Garantias Oficiais & Redes */}
           <div className="space-y-2.5">
-            <h3 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider">
+            <h3 className="font-extrabold text-[#091E26] text-xs uppercase tracking-wider">
               Garantias do Site Oficial
             </h3>
-            <ul className="space-y-1.5 text-[11.5px] text-slate-600">
+            <ul className="space-y-1.5 text-[11.5px] text-[#5B6673]">
               <li>✓ Menor Preço Garantido vs. Booking / Airbnb</li>
               <li>✓ +5% de desconto instantâneo no <span translate="no">PIX</span></li>
               <li>✓ 1 vaga de garagem coberta inclusa</li>
@@ -2796,7 +2832,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                 href={instagramUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="text-slate-700 hover:text-[#0F3D4C] font-semibold inline-flex items-center gap-1"
+                className="text-[#091E26] hover:text-[#0F3D4C] font-semibold inline-flex items-center gap-1"
               >
                 <Instagram className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" aria-hidden="true" />
                 <span translate="no">{instagramHandle.startsWith("@") ? instagramHandle : `@${instagramHandle}`}</span>
@@ -2805,7 +2841,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           </div>
         </div>
 
-        <div className="max-w-5xl mx-auto pt-6 mt-8 border-t border-slate-100 text-center text-slate-400 text-[11px]">
+        <div className="max-w-5xl mx-auto pt-6 mt-8 border-t border-[#EFEAE2] text-center text-[#5B6673]/80 text-[11px]">
           © {new Date().getFullYear()} <span translate="no">{brandName}</span>. Todos os direitos reservados.
         </div>
       </footer>
@@ -2816,7 +2852,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           type="button"
           onClick={() => handleOpenConcierge("desktop_sticky_pill")}
           aria-label="Falar com Concierge 24h no WhatsApp"
-          className="hidden sm:inline-flex fixed bottom-5 right-5 z-30 items-center gap-2 px-4 min-h-[44px] rounded-full bg-white/95 hover:bg-emerald-50 text-slate-800 hover:text-emerald-900 border border-slate-200 hover:border-emerald-300 shadow-lg backdrop-blur-md text-xs font-bold transition-all animate-in fade-in slide-in-from-bottom-2"
+          className="hidden sm:inline-flex fixed bottom-5 right-5 z-30 items-center gap-2 px-4 min-h-[44px] rounded-full bg-white/95 hover:bg-emerald-50 text-[#091E26] hover:text-emerald-900 border border-[#E7E0D5] hover:border-emerald-300 shadow-lg shadow-[#091E26]/10 backdrop-blur-md text-xs font-bold transition-all animate-in fade-in slide-in-from-bottom-2"
         >
           <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
           <MessageCircle className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
@@ -2826,19 +2862,19 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Touchpoint B (Mobile): Barra Única Inferior c/ Safe-Area, WhatsApp 44px + Reservar Protagonista ── */}
       <div
-        className={`sm:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 px-3.5 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom,0px))] flex items-center justify-between gap-2 shadow-lg transition-transform duration-300 ${
+        className={`sm:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/94 backdrop-blur-md border-t border-[#E7E0D5] px-3.5 pt-2 pb-[max(0.625rem,env(safe-area-inset-bottom,0px))] flex items-center justify-between gap-2 shadow-[0_-8px_28px_rgba(9,30,38,0.08)] transition-transform duration-300 ${
           showStickyBottom && !checkoutModalOpen && !authModalOpen
             ? "translate-y-0"
             : "translate-y-full pointer-events-none"
         }`}
       >
         <div className="min-w-0">
-          <span className="text-[10px] text-slate-500 font-medium block truncate">
+          <span className="text-[10px] text-[#5B6673] font-semibold block truncate">
             {ratePlan === "with_breakfast" ? "Com café no flat" : "Sem café"} • -5% PIX
           </span>
-          <div className="text-xs font-bold text-slate-900 flex items-baseline gap-1.5">
+          <div className="text-xs font-extrabold text-[#091E26] flex items-baseline gap-1.5">
             {otaReferenceMarkupPercent > 0 && (
-              <span translate="no" className="text-[10px] font-normal text-slate-400 line-through">
+              <span translate="no" className="text-[10px] font-normal text-[#5B6673]/75 line-through">
                 R$ {formatBrl(ratePlan === "with_breakfast" ? otaWithBreakfastDailyRate : otaRoomOnlyDailyRate)}
               </span>
             )}
@@ -2846,7 +2882,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
               <span translate="no">
                 R$ {formatBrl(ratePlan === "with_breakfast" ? withBreakfastConfig.dailyRate : roomOnlyConfig.dailyRate)}
               </span>
-              <span className="text-[10px] font-normal text-slate-500"> /noite</span>
+              <span className="text-[10px] font-normal text-[#5B6673]"> /noite</span>
             </span>
           </div>
         </div>
@@ -2857,7 +2893,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             onClick={() => handleOpenConcierge("mobile_sticky_bar")}
             aria-label="Tirar dúvida no WhatsApp 24h"
             title="Tirar dúvida no WhatsApp 24h"
-            className="w-11 h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 transition-colors"
+            className="w-11 h-11 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2] hover:bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0 transition-colors"
           >
             <MessageCircle className="w-5 h-5" aria-hidden="true" />
           </button>
@@ -2866,8 +2902,8 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             onClick={() => handleStartBooking()}
             aria-disabled={isBookingBlocked || undefined}
             aria-describedby="hero-availability-status"
-            className={`bg-[#0F3D4C] text-white border border-[#C5A059]/40 font-bold text-xs min-h-[44px] px-4 rounded-xl shadow-xs ${
-              isBookingBlocked ? "opacity-55 cursor-not-allowed" : "hover:bg-[#091E26]"
+            className={`bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/50 font-extrabold text-xs min-h-[44px] px-4 rounded-xl shadow-md shadow-[#091E26]/15 ${
+              isBookingBlocked ? "opacity-55 cursor-not-allowed" : "hover:brightness-110"
             }`}
           >
             {isSoldOut ? "Indisponível" : rooms.length > 1 ? `Reservar (${rooms.length})` : "Reservar"}
@@ -2875,21 +2911,28 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
         </div>
       </div>
 
-      {/* ── Modal de Zoom da Foto do Café da Manhã (WebP 640w + fallback JPG) ── */}
+      {/* ── Modal de Zoom da Foto do Café da Manhã (AVIF + WebP + JPG) ── */}
       <Dialog open={breakfastZoomOpen} onOpenChange={setBreakfastZoomOpen}>
-        <DialogContent className="sm:max-w-xl p-4 sm:p-5 rounded-3xl bg-white border border-slate-200 space-y-3">
+        <DialogContent className="sm:max-w-xl p-4 sm:p-6 rounded-[26px] bg-white border border-[#E7E0D5] shadow-xl shadow-[#091E26]/10 space-y-3">
           <DialogHeader>
-            <DialogTitle className="text-base sm:text-lg font-extrabold text-slate-900 flex items-center gap-2 text-balance">
-              <Coffee className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
+            <DialogTitle className="text-base sm:text-lg font-extrabold text-[#091E26] flex items-center gap-2 text-balance">
+              <span className="w-8 h-8 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/40 flex items-center justify-center shrink-0">
+                <Coffee className="w-4 h-4 text-[#0F3D4C]" aria-hidden="true" />
+              </span>
               <span>Café da manhã servido no seu flat</span>
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500 text-pretty">
+            <DialogDescription className="text-xs text-[#5B6673] text-pretty">
               Entregue diretamente no apartamento entre 05:00 e 09:30, no horário escolhido por você no Portal do Hóspede.
             </DialogDescription>
           </DialogHeader>
 
-          <div className="rounded-2xl overflow-hidden border border-slate-200 bg-slate-100">
+          <div className="rounded-2xl overflow-hidden border border-[#E7E0D5] bg-[#F4EFE7]">
             <picture>
+              <source
+                type="image/avif"
+                srcSet="/photos/soho/cafe-mesa-close-640w.avif 640w, /photos/soho/cafe-mesa-close-1024w.avif 1024w"
+                sizes="(max-width: 640px) 92vw, 560px"
+              />
               <source type="image/webp" srcSet="/photos/soho/cafe-mesa-close-640w.webp" />
               <img
                 src="/photos/soho/cafe-mesa-close.jpg"
@@ -2904,13 +2947,13 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           </div>
 
           <DialogFooter className="sm:justify-between items-center gap-2">
-            <span className="text-[11px] text-slate-500 font-medium">
+            <span className="text-[11px] text-[#5B6673] font-medium">
               Pães, pão de queijo quentinho, frios, frutas frescas, ovos mexidos, bolo, suco e café.
             </span>
             <Button
               type="button"
               onClick={() => setBreakfastZoomOpen(false)}
-              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs min-h-[40px] px-4 rounded-xl shrink-0"
+              className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold text-xs min-h-[40px] px-4 rounded-xl shrink-0"
             >
               Continuar na reserva
             </Button>
@@ -2950,34 +2993,34 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Modal de Pagamento PIX Banco Inter ────────────────────────────── */}
       <Dialog open={pixModalOpen} onOpenChange={setPixModalOpen}>
-        <DialogContent className="sm:max-w-md bg-white border border-slate-200 rounded-3xl p-6 text-center space-y-4">
+        <DialogContent className="sm:max-w-md bg-white border border-[#E7E0D5] shadow-xl shadow-[#091E26]/10 rounded-[26px] p-6 text-center space-y-4">
           <DialogHeader>
-            <DialogTitle className="text-xl font-black text-slate-900 flex items-center justify-center gap-2">
+            <DialogTitle className="text-xl font-extrabold text-[#091E26] flex items-center justify-center gap-2">
               <QrCode className="w-6 h-6 text-[#0F3D4C]" />
               Pagamento PIX Banco Inter
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
+            <DialogDescription className="text-xs text-[#5B6673]">
               Escaneie o QR Code ou copie o código Copia e Cola para confirmação automática.
             </DialogDescription>
           </DialogHeader>
 
           {interPixData?.pixCopiaECola && (
             <div className="space-y-4 py-2">
-              <div className="bg-slate-50 p-4 rounded-2xl border border-slate-200 inline-block mx-auto">
+              <div className="bg-[#FAF7F2] p-4 rounded-2xl border border-[#E7E0D5] inline-block mx-auto">
                 <img
                   src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(interPixData.pixCopiaECola)}`}
                   alt="QR Code PIX"
-                  className="w-44 h-44 mx-auto rounded-xl"
+                  className="w-44 h-44 mx-auto rounded-xl bg-white p-1.5"
                 />
               </div>
 
               <div className="space-y-2 text-left">
-                <Label className="text-xs font-bold text-slate-700">PIX Copia e Cola</Label>
+                <Label className="text-xs font-bold text-[#091E26]">PIX Copia e Cola</Label>
                 <div className="flex gap-2">
                   <Input
                     readOnly
                     value={interPixData.pixCopiaECola}
-                    className="text-xs font-mono bg-slate-50 h-9 rounded-xl"
+                    className="text-xs font-mono bg-[#FAF7F2] border-[#E7E0D5] text-[#091E26] h-9 rounded-xl"
                   />
                   <Button
                     size="sm"
@@ -2988,16 +3031,16 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                     }}
                     className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs h-9 px-3 rounded-xl shrink-0"
                   >
-                    {pixCopied ? <Check className="w-4 h-4 text-[#C5A059]" /> : <Copy className="w-4 h-4" />}
+                    {pixCopied ? <Check className="w-4 h-4 text-[#E5C98B]" /> : <Copy className="w-4 h-4 text-[#E5C98B]" />}
                     <span>{pixCopied ? "Copiado!" : "Copiar"}</span>
                   </Button>
                 </div>
 
                 {/* Alternativa via Chave CNPJ Banco Inter */}
-                <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs bg-slate-50 p-2.5 rounded-xl">
+                <div className="pt-2 border-t border-[#EFEAE2] flex flex-wrap items-center justify-between gap-2 text-xs bg-[#FAF7F2] border border-[#E7E0D5] p-2.5 rounded-xl">
                   <div className="text-left">
-                    <span className="text-[10px] text-slate-500 font-semibold block">Chave Oficial (CNPJ Banco Inter):</span>
-                    <span className="font-mono font-bold text-slate-800 text-xs">47.964.813/0001-65</span>
+                    <span className="text-[10px] text-[#5B6673] font-semibold block">Chave Oficial (CNPJ Banco Inter):</span>
+                    <span className="font-mono font-bold text-[#091E26] text-xs">47.964.813/0001-65</span>
                   </div>
                   <Button
                     size="sm"
@@ -3007,15 +3050,15 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
                       setPixKeyCopied(true)
                       setTimeout(() => setPixKeyCopied(false), 3000)
                     }}
-                    className="h-8 text-xs font-semibold border-slate-300 text-[#0F3D4C] hover:bg-slate-100 rounded-xl px-3 shrink-0"
+                    className="h-8 text-xs font-bold bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] hover:bg-[#F4EFE7] rounded-xl px-3 shrink-0"
                   >
-                    {pixKeyCopied ? <Check className="w-3.5 h-3.5 mr-1 text-[#0F3D4C]" /> : <Copy className="w-3.5 h-3.5 mr-1" />}
+                    {pixKeyCopied ? <Check className="w-3.5 h-3.5 mr-1 text-[#0F3D4C]" /> : <Copy className="w-3.5 h-3.5 mr-1 text-[#C5A059]" />}
                     <span>{pixKeyCopied ? "Copiado!" : "Copiar CNPJ"}</span>
                   </Button>
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-slate-100">
+              <div className="pt-2 border-t border-[#EFEAE2]">
                 <AddToCalendar
                   variant="compact"
                   reservation={{
@@ -3034,7 +3077,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
           <DialogFooter>
             <Button
-              className="w-full bg-[#091E26] hover:bg-[#0F3D4C] text-white font-bold text-xs rounded-xl"
+              className="w-full h-11 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold text-xs rounded-xl shadow-md"
               onClick={() => setPixModalOpen(false)}
             >
               Já realizei o pagamento
@@ -3045,55 +3088,55 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
 
       {/* ── Modal de Pagamento Cartão de Crédito Mercado Pago ──────────────── */}
       <Dialog open={cardModalOpen} onOpenChange={setCardModalOpen}>
-        <DialogContent className="sm:max-w-md bg-white border border-slate-200 rounded-3xl p-6 text-center space-y-4">
+        <DialogContent className="sm:max-w-md bg-white border border-[#E7E0D5] shadow-xl shadow-[#091E26]/10 rounded-[26px] p-6 text-center space-y-4">
           <DialogHeader>
-            <DialogTitle className="text-xl font-black text-slate-900 flex items-center justify-center gap-2">
+            <DialogTitle className="text-xl font-extrabold text-[#091E26] flex items-center justify-center gap-2">
               <CreditCard className="w-6 h-6 text-[#0F3D4C] shrink-0" />
               <span>Pagamento com Cartão de Crédito</span>
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
+            <DialogDescription className="text-xs text-[#5B6673]">
               Checkout Seguro do Mercado Pago para Cartão de Crédito.
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4 py-2 text-left">
-            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+            <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2">
               <div className="flex justify-between items-center gap-2 text-xs">
-                <span className="text-slate-600 font-medium shrink-0">Código da Reserva:</span>
-                <span className="font-mono font-black text-[#0F3D4C] text-right">{mpResData?.code || mpResData?.reservationCode || "CORPFLATS"}</span>
+                <span className="text-[#5B6673] font-medium shrink-0">Código da Reserva:</span>
+                <span className="font-mono font-extrabold text-[#0F3D4C] text-right">{mpResData?.code || mpResData?.reservationCode || "CORPFLATS"}</span>
               </div>
               <div className="flex justify-between items-center gap-2 text-xs">
-                <span className="text-slate-600 font-medium shrink-0">Hóspede:</span>
-                <span className="font-bold text-slate-900 text-right break-words">{guestName}</span>
+                <span className="text-[#5B6673] font-medium shrink-0">Hóspede:</span>
+                <span className="font-bold text-[#091E26] text-right break-words">{guestName}</span>
               </div>
               <div className="flex justify-between items-center gap-2 text-xs">
-                <span className="text-slate-600 font-medium shrink-0">Período:</span>
-                <span className="font-bold text-slate-900 text-right">{nights} {nights === 1 ? 'noite' : 'noites'}</span>
+                <span className="text-[#5B6673] font-medium shrink-0">Período:</span>
+                <span className="font-bold text-[#091E26] text-right">{nights} {nights === 1 ? 'noite' : 'noites'}</span>
               </div>
-              <div className="border-t border-slate-200 pt-2 flex justify-between items-center gap-2">
-                <span className="text-xs font-black text-slate-900">Valor no Cartão de Crédito:</span>
-                <span className="text-lg font-black text-[#0F3D4C] shrink-0">R$ {cardTotalAmount.toLocaleString('pt-BR')}</span>
+              <div className="border-t border-[#E7E0D5] pt-2 flex justify-between items-center gap-2">
+                <span className="text-xs font-extrabold text-[#091E26]">Valor no Cartão de Crédito:</span>
+                <span className="text-lg font-extrabold font-mono text-[#0F3D4C] shrink-0">R$ {cardTotalAmount.toLocaleString('pt-BR')}</span>
               </div>
             </div>
 
             {mpInitPoint && (
               <div className="space-y-3">
                 <Button
-                  className="w-full bg-[#091E26] hover:bg-[#0F3D4C] text-white font-black text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-2xl shadow-md gap-2 flex items-center justify-center"
+                  className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-2xl shadow-md gap-2 flex items-center justify-center"
                   onClick={() => window.open(mpInitPoint, "_blank")}
                 >
-                  <CreditCard className="w-5 h-5 text-[#C5A059] shrink-0" />
+                  <CreditCard className="w-5 h-5 text-[#E5C98B] shrink-0" />
                   <span>Ir para Pagamento com Cartão</span>
-                  <ExternalLink className="w-4 h-4 opacity-75 shrink-0" />
+                  <ExternalLink className="w-4 h-4 text-[#E5C98B]/85 shrink-0" />
                 </Button>
-                
-                <p className="text-[11px] text-center text-slate-500 font-medium">
+
+                <p className="text-[11px] text-center text-[#5B6673] font-medium">
                   🔒 Ambiente 100% criptografado e exclusivo para Cartão de Crédito via Mercado Pago.
                 </p>
               </div>
             )}
 
-            <div className="pt-2 border-t border-slate-100">
+            <div className="pt-2 border-t border-[#EFEAE2]">
               <AddToCalendar
                 variant="compact"
                 reservation={{
@@ -3112,7 +3155,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           <DialogFooter className="flex-col sm:flex-row gap-2">
             <Button
               variant="outline"
-              className="w-full border-slate-300 text-slate-700 font-bold text-xs rounded-xl"
+              className="w-full bg-white hover:bg-[#FAF7F2] border-[#E7E0D5] text-[#1E293B] font-bold text-xs rounded-xl"
               onClick={() => setCardModalOpen(false)}
             >
               Fechar Janela

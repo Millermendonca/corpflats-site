@@ -188,14 +188,14 @@ export function getBoletoStatusBadgeMeta(displayStatus: string, daysOverdue = 0)
   if (displayStatus === "aguardando_emissao") {
     return {
       label: "Aguardando Emissão",
-      className: "bg-slate-600 text-white border-slate-600",
-      cardClassName: "bg-slate-50 border-slate-200 dark:bg-slate-900/60 dark:border-slate-800",
+      className: "bg-[#5B6673] text-white border-[#5B6673]",
+      cardClassName: "bg-[#FAF7F2] border-[#E7E0D5] dark:bg-slate-900/60 dark:border-slate-800",
     }
   }
   return {
     label: "Pendente / Em Aberto",
-    className: "bg-indigo-600 text-white border-indigo-600",
-    cardClassName: "bg-indigo-50/40 border-indigo-200 dark:bg-indigo-950/20 dark:border-indigo-900",
+    className: "bg-[#0F3D4C] text-[#E5C98B] border-[#C5A059]/50",
+    cardClassName: "bg-[#FAF7F2] border-[#C5A059]/45 dark:bg-slate-900/40 dark:border-slate-700",
   }
 }
 
@@ -246,11 +246,11 @@ export function FinancialDocumentsSection({
   }
 
   return (
-    <div className={compact ? "space-y-2.5 pt-2" : "space-y-3 pt-3 border-t border-slate-100 dark:border-slate-800"}>
+    <div className={compact ? "space-y-2.5 pt-2" : "space-y-3 pt-3 border-t border-[#EFEAE2] dark:border-slate-800"}>
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Receipt className="w-4 h-4 text-[#0F3D4C] dark:text-sky-400 shrink-0" />
-          <h3 className={compact ? "text-xs font-black text-slate-900 dark:text-slate-100" : "text-sm font-black text-slate-900 dark:text-slate-100"}>
+          <Receipt className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0" />
+          <h3 className={compact ? "text-xs font-black text-[#091E26] dark:text-slate-100" : "text-sm font-black text-[#091E26] dark:text-slate-100"}>
             {title}
           </h3>
         </div>
@@ -281,18 +281,18 @@ export function FinancialDocumentsSection({
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Building2 className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400 shrink-0" />
-                      <span className="font-black text-xs text-slate-900 dark:text-slate-100">
+                      <Building2 className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0" />
+                      <span className="font-black text-xs text-[#091E26] dark:text-slate-100">
                         Boleto #{b.code}
                       </span>
                       <Badge className={`text-[10px] font-bold px-2 py-0.5 border ${meta.className}`}>
                         {meta.label}
                       </Badge>
-                      <span className="text-[10px] font-semibold text-slate-500">• {scopeLabel}</span>
+                      <span className="text-[10px] font-semibold text-[#5B6673]">• {scopeLabel}</span>
                     </div>
-                    <div className="text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                    <div className="text-[11px] text-[#5B6673] dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                       <span>
-                        Vencimento: <strong className="text-slate-900 dark:text-slate-200">{formatDateBrShort(b.dueDate)}</strong>
+                        Vencimento: <strong className="text-[#091E26] dark:text-slate-200">{formatDateBrShort(b.dueDate)}</strong>
                       </span>
                       {b.payerName && <span>Pagador: {b.payerName}</span>}
                       {b.isPaid && b.paidAt && (
@@ -304,7 +304,7 @@ export function FinancialDocumentsSection({
                   </div>
 
                   <div className="text-right shrink-0">
-                    <div className="font-mono font-black text-sm text-slate-900 dark:text-slate-100">
+                    <div className="font-mono font-black text-sm text-[#091E26] dark:text-slate-100">
                       R$ {formatMoneyBr(b.isPaid ? (b.paidAmount || b.amount) : b.amount)}
                     </div>
                     {b.isOverdue && b.updatedTotalWithCharges && b.updatedTotalWithCharges > b.amount && (
@@ -321,7 +321,7 @@ export function FinancialDocumentsSection({
                     href={b.pdfUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 px-3 min-h-8 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] transition-colors"
+                    className="inline-flex items-center justify-center gap-1.5 px-3 min-h-8 py-1.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-[11px] transition-colors"
                   >
                     <Download className="w-3.5 h-3.5 shrink-0" />
                     <span>{b.isPaid ? "Baixar PDF do Boleto" : "Baixar Boleto (PDF)"}</span>
@@ -333,7 +333,7 @@ export function FinancialDocumentsSection({
                       size="sm"
                       variant="outline"
                       onClick={() => triggerCopy(`linha_${b.id}`, copyLinha, "Linha digitável")}
-                      className="min-h-8 h-auto py-1.5 px-3 rounded-xl text-[11px] font-bold gap-1.5 bg-white dark:bg-slate-900"
+                      className="min-h-8 h-auto py-1.5 px-3 rounded-xl text-[11px] font-bold gap-1.5 bg-white border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] dark:bg-slate-900"
                     >
                       {copiedKey === `linha_${b.id}` ? (
                         <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -378,7 +378,7 @@ export function FinancialDocumentsSection({
                       href={b.copyPageUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center gap-1 px-2.5 min-h-8 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 text-slate-700 dark:text-slate-200 font-bold text-[11px]"
+                      className="inline-flex items-center justify-center gap-1 px-2.5 min-h-8 py-1.5 rounded-xl border border-[#E7E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#C5A059] text-[#0F3D4C] dark:text-slate-200 font-bold text-[11px]"
                     >
                       <ExternalLink className="w-3 h-3 shrink-0" />
                       <span>Pagar / QR</span>
@@ -403,21 +403,21 @@ export function FinancialDocumentsSection({
               >
                 <div className="space-y-0.5 min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                    <span className="font-bold text-xs text-slate-900 dark:text-slate-100">
+                    <Clock className="w-3.5 h-3.5 text-[#5B6673] shrink-0" />
+                    <span className="font-bold text-xs text-[#091E26] dark:text-slate-100">
                       Boleto Faturado Programado
                     </span>
                     <Badge className={`text-[10px] font-bold px-2 py-0.5 border ${meta.className}`}>
                       {meta.label}
                     </Badge>
                   </div>
-                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  <p className="text-[11px] text-[#5B6673] dark:text-slate-400">
                     Vencimento previsto: <strong>{formatDateBrShort(pre.dueDate)}</strong>
                     {pre.payerName ? ` • Pagador: ${pre.payerName}` : ""}
                     {" • O PDF e a linha digitável ficarão disponíveis automaticamente assim que o boleto for emitido."}
                   </p>
                 </div>
-                <div className="font-mono font-black text-sm text-slate-800 dark:text-slate-200 shrink-0">
+                <div className="font-mono font-black text-sm text-[#091E26] dark:text-slate-200 shrink-0">
                   R$ {formatMoneyBr(pre.amount)}
                 </div>
               </div>
@@ -432,26 +432,26 @@ export function FinancialDocumentsSection({
           {nfseInvoices.map((inv) => (
             <div
               key={`nfse_${inv.id || inv.numeroNfse}`}
-              className="p-3.5 rounded-2xl border border-sky-200 dark:border-sky-900 bg-sky-50/50 dark:bg-sky-950/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              className="p-3.5 rounded-2xl border border-[#E7E0D5] dark:border-slate-700 bg-[#FAF7F2] dark:bg-slate-900/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
             >
               <div className="space-y-0.5 min-w-0">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  <span className="font-black text-xs text-slate-900 dark:text-slate-100">
+                  <span className="font-black text-xs text-[#091E26] dark:text-slate-100">
                     NFS-e Nº {inv.numeroNfse}
                   </span>
                   <Badge className="bg-emerald-600 text-white text-[10px] font-bold px-2 py-0.5">
                     Emitida / Autorizada
                   </Badge>
                   {inv.isConsolidated && (
-                    <Badge variant="outline" className="text-[10px] font-semibold">
+                    <Badge variant="outline" className="text-[10px] font-semibold border-[#E7E0D5] text-[#0F3D4C]">
                       Consolidada
                     </Badge>
                   )}
                 </div>
-                <div className="text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <div className="text-[11px] text-[#5B6673] dark:text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                   <span>Emissão: <strong>{formatDateBrShort(inv.dataEmissao)}</strong></span>
-                  <span>Valor: <strong className="font-mono text-slate-900 dark:text-slate-100">R$ {formatMoneyBr(inv.valorServico)}</strong></span>
+                  <span>Valor: <strong className="font-mono text-[#091E26] dark:text-slate-100">R$ {formatMoneyBr(inv.valorServico)}</strong></span>
                   {inv.tomadorNome && <span className="truncate max-w-[260px]">Tomador: {inv.tomadorNome}</span>}
                 </div>
               </div>
@@ -470,7 +470,7 @@ export function FinancialDocumentsSection({
                   href={inv.xmlUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1.5 px-3 min-h-8 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 text-slate-800 dark:text-slate-200 font-bold text-[11px] transition-colors"
+                  className="inline-flex items-center justify-center gap-1.5 px-3 min-h-8 py-1.5 rounded-xl border border-[#E7E0D5] dark:border-slate-700 bg-white dark:bg-slate-900 hover:border-[#C5A059] text-[#0F3D4C] dark:text-slate-200 font-bold text-[11px] transition-colors"
                 >
                   <FileCode2 className="w-3.5 h-3.5 shrink-0" />
                   <span>XML</span>

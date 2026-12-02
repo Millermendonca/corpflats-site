@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { useRoute, useLocation } from "wouter";
 import { CorpFlatsIcon, CorpFlatsWordmark, CorpFlatsLogo } from "@/components/brand-logo";
+import { CorpFlatsWeatherWidget } from "@/components/corpflats-maps-suite";
 import { BreakfastItemPicture, BreakfastStandardPicture } from "@/components/breakfast-picture";
 import {
   BREAKFAST_COFFEE_ITEMS,
@@ -1275,8 +1276,9 @@ export default function GuestTvPage() {
             </button>
           </div>
 
-          {/* Relógio & Data */}
+          {/* Clima Ao Vivo + Relógio & Data */}
           <div className="flex items-center gap-3">
+            <CorpFlatsWeatherWidget variant="tv" />
             <div className="text-right">
               <p className="text-2xl font-extrabold tracking-tight text-[#091E26] font-mono leading-none">
                 {clockStr || tvData?.serverTime?.time || "14:00"}
@@ -1581,13 +1583,17 @@ export default function GuestTvPage() {
                     </div>
                     <div>
                       <span className="font-extrabold text-sm text-[#091E26] block leading-snug">
-                        {tvData?.dnd?.scope === "b2b_all" ? "Não Perturbe" : "Não Perturbe Frigobar"}
+                        Não Perturbe
                       </span>
                       <span className="text-xs text-[#5B6673] mt-0.5 block">
                         {tvData?.dnd?.active
                           ? "Ativado no momento"
                           : tvData?.dnd?.available
-                            ? "Silenciar batidas na porta"
+                            ? tvData?.dnd?.scope === "b2b_all"
+                              ? "Governança e frigobar"
+                              : tvData?.dnd?.scope === "breakfast_and_minibar"
+                                ? "Louça do café e frigobar"
+                                : "Reposição do frigobar"
                             : "Estadia de 1 diária"}
                       </span>
                     </div>
@@ -2256,6 +2262,12 @@ export default function GuestTvPage() {
                     {tvData?.dnd?.active ? "ATIVO" : "LIBERADO"}
                   </span>
                 </div>
+
+                {tvData?.dnd?.scope === "breakfast_and_minibar" && (
+                  <div className="rounded-2xl bg-amber-50/80 border border-amber-200/80 px-4 py-3 text-xs text-amber-950 font-medium">
+                    <strong>Café da Manhã:</strong> o modo Não Perturbe suspende apenas o recolhimento de louças e a reposição do frigobar. A entrega do café agendado continua normalmente no horário escolhido.
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                   <button

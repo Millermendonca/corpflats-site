@@ -217,7 +217,7 @@ export function syncMaidCredits(db, userId) {
     : (userId === 2 || userId === 3 ? 15.00 : defaultStayoverRate);
 
   const cleanings = (db.cleaningRequests || []).filter(r => {
-    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false) return false;
+    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false || r.isBreakfastDishesOnly || r.source === "breakfast_dishes" || r.cleaningType === "breakfast_dishes" || r.type === "breakfast_dishes") return false;
     if (r.id === 1 && (r.flatId === 22 || r.requestDate === "2026-09-01")) return false;
     return r.assignedUserId === userId;
   });
@@ -369,7 +369,7 @@ export function getMaidPeriodFinances(db, userId, startDate = null, endDate = nu
     : (userId === 2 || userId === 3 ? 15.00 : defaultStayoverRate);
 
   const cleanings = (db?.cleaningRequests || []).filter(r => {
-    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false) return false;
+    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false || r.isBreakfastDishesOnly || r.source === "breakfast_dishes" || r.cleaningType === "breakfast_dishes" || r.type === "breakfast_dishes") return false;
     if (r.assignedUserId !== userId) return false;
     const effectiveDate = r.completedAt ? getExecutionDateStr(r.completedAt) : (r.effectiveDate || r.requestDate);
     return effectiveDate >= startD && effectiveDate <= endD;
@@ -497,7 +497,7 @@ export function getMaidStats(db, maidUserId, targetDateStr = null) {
 
   // Limpezas de Hoje da Camareira
   const todayCleanings = (db.cleaningRequests || []).filter(r => {
-    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false) return false;
+    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false || r.isBreakfastDishesOnly || r.source === "breakfast_dishes" || r.cleaningType === "breakfast_dishes" || r.type === "breakfast_dishes") return false;
     if (r.assignedUserId !== maidUserId) return false;
     const effectiveDate = r.completedAt ? getExecutionDateStr(r.completedAt) : (r.effectiveDate || r.requestDate);
     return effectiveDate === todayStr;
@@ -530,7 +530,7 @@ export function getMaidStats(db, maidUserId, targetDateStr = null) {
 
   // Limpezas da Quinzena (para o agrupamento de dias)
   const quinzenaCleanings = (db.cleaningRequests || []).filter(r => {
-    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false) return false;
+    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false || r.isBreakfastDishesOnly || r.source === "breakfast_dishes" || r.cleaningType === "breakfast_dishes" || r.type === "breakfast_dishes") return false;
     if (r.assignedUserId !== maidUserId) return false;
     const effectiveDate = r.completedAt ? getExecutionDateStr(r.completedAt) : (r.effectiveDate || r.requestDate);
     return effectiveDate >= quinzenaStart && effectiveDate <= quinzenaEnd;
@@ -1185,6 +1185,7 @@ export function resolveMaidCleaningForReservation(db, reservation, options = {})
     if (c.isBedAdjustmentOnly || c.isInstructionOnly) return false;
     if (c.type === "instruction" || c.type === "bed_adjustment_only") return false;
     if (c.source === "manual_instruction") return false;
+    if (c.isBreakfastDishesOnly || c.source === "breakfast_dishes" || c.cleaningType === "breakfast_dishes" || c.type === "breakfast_dishes") return false;
     if (c.isPaidCleaning === false) return false;
     if (c.id === 1 && (c.flatId === 22 || c.requestDate === "2026-09-01")) return false;
     return true;
@@ -3115,7 +3116,11 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
         const ongoingCleanings = (db.cleaningRequests || []).filter(r => 
           (r.status === "cleaning_now" || r.status === "in_progress") && 
           r.cleaningStartedAt && 
-          !r.overtimeAlertSentAt
+          !r.overtimeAlertSentAt &&
+          !r.isBreakfastDishesOnly &&
+          r.source !== "breakfast_dishes" &&
+          r.cleaningType !== "breakfast_dishes" &&
+          r.type !== "breakfast_dishes"
         );
 
         for (const reqItem of ongoingCleanings) {

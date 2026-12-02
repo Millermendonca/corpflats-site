@@ -249,6 +249,21 @@ import {
   buildOfficialHotelVcard
 } from "./seo-prerender.mjs";
 import {
+  DEFAULT_CORPFLATS_PLACE_ID,
+  syncGoogleReviewsFromPlacesApi,
+  applyLiveGoogleReviewsOverlay,
+  buildEffectiveDbWithLiveGoogleReviews,
+  getGoogleReviewsSyncStatus,
+  startGooglePlacesReviewsScheduler
+} from "./google-places-reviews-service.mjs";
+import {
+  getPublicGoogleMapsConfig,
+  fetchNearbyPlacesForHotel,
+  computeRouteToHotel,
+  fetchHotelWeather,
+  fetchStaticHotelMapImage
+} from "./google-maps-platform-service.mjs";
+import {
   isPackageCode,
   generatePackageCode,
   isPackageItemCancelled,
@@ -4643,11 +4658,12 @@ const DEFAULT_SITE_CONFIG = {
       imageUrl: "/photos/soho/12-fachada-garagem.jpg"
     }
   ],
+  gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 29,
+  gbpReviewCount: 48,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-11-16T14:04:27.000Z",
-  gbpSyncVersion: "2026-11-16-29",
+  gbpLastSyncedAt: "2026-12-02T17:29:19.927Z",
+  gbpSyncVersion: "2026-12-02-48-18",
   testimonials: [
     {
       id: 1,
@@ -4743,6 +4759,54 @@ const DEFAULT_SITE_CONFIG = {
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Equipado com alguns utensílios de cozinha pra fazer refeições rápidas no local. Cama confortável.",
+      avatar: ""
+    },
+    {
+      id: 13,
+      name: "Leticia Lacerda",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Flat aconchegante e com ótima localização",
+      avatar: ""
+    },
+    {
+      id: 14,
+      name: "José Marcos da Silva Marcos",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Nota 10 em todos os requisitos",
+      avatar: ""
+    },
+    {
+      id: 15,
+      name: "Ricardo Henrique",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Ótima experiência, aliás sempre foi! Pois sempre estou a trabalho em Campos me hospedou com vcs! Faz meu fim de dia ser perfeito. Local o de encontro um descanso digno.",
+      avatar: ""
+    },
+    {
+      id: 16,
+      name: "Carla Monteiro",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Excelente quarto e localização.",
+      avatar: ""
+    },
+    {
+      id: 17,
+      name: "Grandson Galindo",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Quatro limpo, organizado e ótimo café da manhã",
+      avatar: ""
+    },
+    {
+      id: 18,
+      name: "Patricia Bonfim",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro.",
       avatar: ""
     }
   ],
@@ -25506,7 +25570,8 @@ function getFlatRealtimeStatus(flatId, flatNumber, dateStr = getTodayStr(), prec
     !c.isInstructionOnly &&
     c.source !== "manual_instruction" &&
     c.type !== "instruction" &&
-    c.type !== "bed_adjustment_only";
+    c.type !== "bed_adjustment_only" &&
+    !isBreakfastDishesRequest(c);
 
   const todayReq = dailyRequests.find(isCleaningCandidate);
 
@@ -27821,7 +27886,7 @@ app.patch("/api/cleaning/requests/:requestId/admin-instructions", (req, res) => 
     item.manualExtraMattress = true;
   }
   if (typeof isPaidCleaning === "boolean") {
-    item.isPaidCleaning = isPaidCleaning;
+    item.isPaidCleaning = isBreakfastDishesRequest(item) ? false : isPaidCleaning;
   }
   const targetDate = requestDate || item.requestDate || getTodayStr();
   if (adminNote !== undefined) {
@@ -28342,10 +28407,47 @@ function isReservationAnserveDndActiveForDate(r, dateStr) {
   return true;
 }
 
+function isBreakfastDishesRequest(r) {
+  if (!r) return false;
+  return Boolean(
+    r.isBreakfastDishesOnly === true ||
+    r.source === "breakfast_dishes" ||
+    r.cleaningType === "breakfast_dishes" ||
+    r.type === "breakfast_dishes" ||
+    r.cleaningRequest?.isBreakfastDishesOnly === true ||
+    r.cleaningRequest?.source === "breakfast_dishes" ||
+    r.cleaningRequest?.cleaningType === "breakfast_dishes" ||
+    r.cleaningRequest?.type === "breakfast_dishes"
+  );
+}
+
+function findActiveBreakfastOrderForReservationOnDate(reservation, dateStr) {
+  if (!reservation || !dateStr) return null;
+  const targetDate = String(dateStr).substring(0, 10);
+  const fNum = String(
+    reservation.flatNumber || (db.flats || []).find(f => Number(f.id) === Number(reservation.flatId))?.number || ""
+  ).trim();
+  const resCode = reservation.code || reservation.reservationCode || null;
+  const resId = reservation.id;
+
+  return (db.breakfastOrders || []).find(o => {
+    if (!o || o.status === "cancelled" || o.cancelledByCheckout) return false;
+    const oDate = String(o.date || o.deliveryDate || "").substring(0, 10);
+    if (oDate !== targetDate) return false;
+    const hasExplicitResRef = Boolean(o.reservationCode || o.reservationId);
+    const matchesByRes =
+      (resCode && o.reservationCode && String(o.reservationCode) === String(resCode)) ||
+      (resId !== undefined && resId !== null && o.reservationId !== undefined && o.reservationId !== null && Number(o.reservationId) === Number(resId));
+    if (hasExplicitResRef) return matchesByRes;
+    return Boolean(fNum && String(o.roomNumber || o.flatNumber || "").trim() === fNum);
+  }) || null;
+}
+
 function buildGuestAnserveDndPayload(r, dateStr) {
   if (!r) return null;
   const targetDate = String(dateStr || getBrasiliaNow().date).substring(0, 10);
   const isB2b = isB2bReservation(r);
+  const hasBreakfast = hasReservationBreakfast(r);
   const stayNights = getReservationStayNightsCount(r);
   const checkedOutOrClosed = isReservationCheckedOutForDnd(r) || isPreReservationBlocked(r);
   const eligible = !checkedOutOrClosed && (isB2b ? true : stayNights > 1);
@@ -28358,7 +28460,12 @@ function buildGuestAnserveDndPayload(r, dateStr) {
     eligible,
     stayNights,
     isB2b,
+    hasBreakfast,
     scope: isB2b ? "all" : "anserve_only",
+    dndScopeDetail: isB2b ? "b2b_all" : (hasBreakfast ? "breakfast_and_minibar" : "minibar_only"),
+    includesHousekeeping: isB2b,
+    includesBreakfastDishes: !isB2b && hasBreakfast,
+    includesMinibar: true,
     active,
     mode: active ? rawMode : null,
     targetDate: active ? rawDate : null,
@@ -28372,6 +28479,13 @@ function notifyRestockersAboutGuestDnd(r, isActive, mode, isB2b) {
     const flatNum = String(r.flatNumber || r.flatId || "").trim() || "S/N";
     const guestFirst = String(r.guestName || "Hóspede").trim().split(" ")[0];
     const modeLabel = mode === "today" ? "Apenas Hoje" : "Durante toda a estadia";
+    const hasBreakfast = hasReservationBreakfast(r);
+    const serviceScopeText = isB2b
+      ? "reposição ou governança"
+      : (hasBreakfast ? "reposição de frigobar ou recolhimento de louça de café" : "reposição de frigobar");
+    const releasedScopeText = isB2b
+      ? "Reposição e governança liberadas."
+      : (hasBreakfast ? "Reposição de frigobar e recolhimento de louça liberados." : "Reposição liberada.");
     const notif = {
       id: Date.now() + Math.floor(Math.random() * 1000),
       category: "minibar",
@@ -28380,8 +28494,8 @@ function notifyRestockersAboutGuestDnd(r, isActive, mode, isB2b) {
         ? `🔕 Flat ${flatNum} ativou Não Perturbe`
         : `🔔 Flat ${flatNum} desativou Não Perturbe`,
       message: isActive
-        ? `${guestFirst} ativou Não Perturbe (${modeLabel}). Não entre no Flat ${flatNum} para reposição${isB2b ? " ou governança" : ""}.`
-        : `${guestFirst} desativou o modo Não Perturbe no Flat ${flatNum}. Reposição liberada.`,
+        ? `${guestFirst} ativou Não Perturbe (${modeLabel}). Não entre no Flat ${flatNum} para ${serviceScopeText}.`
+        : `${guestFirst} desativou o modo Não Perturbe no Flat ${flatNum}. ${releasedScopeText}`,
       targetUrl: "/frigobar-reposicao",
       read: false,
       metadata: {
@@ -28389,7 +28503,8 @@ function notifyRestockersAboutGuestDnd(r, isActive, mode, isB2b) {
         reservationCode: r.code || null,
         dndActive: Boolean(isActive),
         dndMode: mode || null,
-        dndScope: isB2b ? "all" : "anserve_only"
+        dndScope: isB2b ? "all" : "anserve_only",
+        dndScopeDetail: isB2b ? "b2b_all" : (hasBreakfast ? "breakfast_and_minibar" : "minibar_only")
       },
       createdAt: new Date().toISOString()
     };
@@ -28552,7 +28667,7 @@ function getRequestsForDate(dateStr, isNested = false) {
       if (!r || r.isDeleted || r.status === "deleted") return false;
       const isSameFlat = (String(r.flatNumber) === String(fNumber)) || (fId && Number(r.flatId) === Number(fId));
       if (!isSameFlat) return false;
-      const isInst = Boolean(r.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.isBedAdjustmentOnly);
+      const isInst = Boolean(r.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.isBedAdjustmentOnly || isBreakfastDishesRequest(r));
       if (isInst) return false;
       if (!r.requestDate || r.requestDate < "2026-09-01" || r.requestDate >= targetDate) return false;
       if (r.status === "clean" || r.status === "extended" || r.status === "no_show") return false;
@@ -28565,6 +28680,7 @@ function getRequestsForDate(dateStr, isNested = false) {
         c.source !== "manual_instruction" &&
         c.type !== "instruction" &&
         c.type !== "bed_adjustment_only" &&
+        !isBreakfastDishesRequest(c) &&
         (c.effectiveDate || (c.completedAt ? toBrlDateStr(c.completedAt) : c.requestDate)) >= r.requestDate &&
         (c.effectiveDate || (c.completedAt ? toBrlDateStr(c.completedAt) : c.requestDate)) <= targetDate &&
         c.status === "clean"
@@ -28741,6 +28857,130 @@ function getRequestsForDate(dateStr, isNested = false) {
     }
 
     requestsForDate.push(card);
+    existingFlatNumbersForDate.add(fNumber);
+  }
+
+  // 1.3. Identifica e gera cards de Recolhimento de Louça de Café da Manhã (NÃO remunerados)
+  // Exclusivo para reservas NÃO-B2B em dias intermediários (checkinDate < dateStr < checkoutDate)
+  // com café incluso e pedido de café ativo (não cancelado) para a data consultada.
+  const nonB2bBreakfastStayoversForDate = (db.reservations || []).filter(r =>
+    r.status !== "cancelada" &&
+    r.status !== "cancelado" &&
+    r.status !== "cancelled" &&
+    r.status !== "expirada" &&
+    r.status !== "pre_reserva" &&
+    r.status !== "pendente" &&
+    r.status !== "no_show" &&
+    r.status !== "completed" &&
+    r.status !== "checked_out" &&
+    !r.checkoutDone &&
+    !r.earlyCheckout &&
+    r.checkinDate &&
+    r.checkoutDate &&
+    r.checkinDate < dateStr &&
+    r.checkoutDate > dateStr &&
+    !isB2bReservation(r) &&
+    hasReservationBreakfast(r)
+  );
+
+  for (const bfRes of nonB2bBreakfastStayoversForDate) {
+    const fNumber = String(bfRes.flatNumber || (db.flats.find(f => f.id === bfRes.flatId)?.number || ""));
+    if (!fNumber || existingFlatNumbersForDate.has(fNumber)) continue;
+
+    const activeBfOrder = findActiveBreakfastOrderForReservationOnDate(bfRes, dateStr);
+    if (!activeBfOrder) continue;
+
+    const flat = db.flats.find(f => String(f.number) === fNumber) || { id: bfRes.flatId, number: fNumber, isOccupied: true };
+
+    const deletedDishes = (db.cleaningRequests || []).find(c =>
+      (String(c.flatNumber) === fNumber || Number(c.flatId) === Number(flat.id)) &&
+      c.requestDate === dateStr &&
+      isBreakfastDishesRequest(c) &&
+      (c.isDeleted || c.status === "deleted")
+    );
+
+    const existingDishes = (db.cleaningRequests || []).find(c =>
+      (String(c.flatNumber) === fNumber || Number(c.flatId) === Number(flat.id)) &&
+      c.requestDate === dateStr &&
+      isBreakfastDishesRequest(c) &&
+      !c.isDeleted && c.status !== "deleted"
+    );
+
+    if (deletedDishes && !existingDishes) {
+      continue;
+    }
+
+    const dndActiveForDate = isReservationAnserveDndActiveForDate(bfRes, dateStr);
+    let dishesCard;
+    if (existingDishes) {
+      dishesCard = existingDishes;
+      dishesCard.source = "breakfast_dishes";
+      dishesCard.cleaningType = "breakfast_dishes";
+      dishesCard.type = "breakfast_dishes";
+      dishesCard.isBreakfastDishesOnly = true;
+      dishesCard.isPaidCleaning = false;
+      dishesCard.reservationId = bfRes.id;
+      dishesCard.autoReservationId = bfRes.id;
+      dishesCard.autoReservationCode = bfRes.code || null;
+      dishesCard.currentGuest = bfRes.guestName || bfRes.title || "Hóspede";
+      dishesCard.guestName = bfRes.guestName || bfRes.title || "Hóspede";
+      dishesCard.doNotDisturb = dndActiveForDate;
+      dishesCard.breakfastOrderId = activeBfOrder.id || null;
+      dishesCard.breakfastDeliveryTime = activeBfOrder.deliveryTime || "08:00";
+      dishesCard.breakfastOrderStatus = activeBfOrder.status || "pending";
+      dishesCard.isVacant = false;
+    } else {
+      const maxId = db.cleaningRequests.length > 0 ? Math.max(...db.cleaningRequests.map(r => Number(r.id) || 0)) : 0;
+      dishesCard = {
+        id: maxId + 1,
+        flatId: flat.id,
+        flatNumber: flat.number,
+        requestDate: dateStr,
+        source: "breakfast_dishes",
+        cleaningType: "breakfast_dishes",
+        type: "breakfast_dishes",
+        isBreakfastDishesOnly: true,
+        isPaidCleaning: false,
+        status: "dirty",
+        assignedUserId: null,
+        assignedUsername: null,
+        assignedUserName: null,
+        isVacant: false,
+        isVacantExplicitlySet: false,
+        vacantSource: null,
+        isPriority: false,
+        isExtended: false,
+        twinBeds: false,
+        extraMattress: false,
+        reservationId: bfRes.id,
+        autoReservationCode: bfRes.code || null,
+        autoReservationId: bfRes.id || null,
+        breakfastOrderId: activeBfOrder.id || null,
+        breakfastDeliveryTime: activeBfOrder.deliveryTime || "08:00",
+        breakfastOrderStatus: activeBfOrder.status || "pending",
+        adminNote: null,
+        leavingGuest: null,
+        currentGuest: bfRes.guestName || bfRes.title || "Hóspede",
+        guestName: bfRes.guestName || bfRes.title || "Hóspede",
+        arrivingGuest: null,
+        pendingObservation: null,
+        doNotDisturb: dndActiveForDate,
+        towelsChanged: false,
+        beddingChanged: false,
+        smokedInRoom: false,
+        guestSmoked: false,
+        willCleanAt: null,
+        cleaningStartedAt: null,
+        completedAt: null,
+        durationMinutes: null,
+        createdAt: `${dateStr}T08:00:00.000Z`,
+        updatedAt: `${dateStr}T08:00:00.000Z`
+      };
+      db.cleaningRequests.push(dishesCard);
+      shouldSaveDb = true;
+    }
+
+    requestsForDate.push(dishesCard);
     existingFlatNumbersForDate.add(fNumber);
   }
 
@@ -29258,9 +29498,12 @@ function getRequestsForDate(dateStr, isNested = false) {
     }
     const fNumber = String(r.flatNumber || "");
     const isInst = Boolean(r.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.isBedAdjustmentOnly);
+    const isDishes = isBreakfastDishesRequest(r);
     // Instrução: concluiu, sumiu! Não exibe no painel de pendências ativas
     if (isInst && r.status === "clean") continue;
-    if (!isInst && isOrphanCheckoutRequest(r, fNumber)) continue;
+    // Card de recolhimento de louça órfão/cancelado ainda não concluído não deve reaparecer se não passou pelo bloco 1.3
+    if (isDishes && r.status !== "clean") continue;
+    if (!isInst && !isDishes && isOrphanCheckoutRequest(r, fNumber)) continue;
     if (r.requestDate === dateStr && (!existingFlatNumbersForDate.has(fNumber) || isInst)) {
       if (stayoverFlatNumbers.has(fNumber) && r.source === "checkout" && !r.twinBeds && !r.extraMattress && !r.adminNote && !r.pendingObservation) continue;
       requestsForDate.push(r);
@@ -29273,7 +29516,7 @@ function getRequestsForDate(dateStr, isNested = false) {
     if (r.isDeleted || r.status === "deleted") continue;
     const fNumber = String(r.flatNumber || "");
     const isInst = Boolean(r.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.isBedAdjustmentOnly);
-    if (isInst) continue; // Instruções nunca são transferidas para outra data
+    if (isInst || isBreakfastDishesRequest(r)) continue; // Instruções e recolhimentos de louça nunca são transferidos para outra data
     if (isOrphanCheckoutRequest(r, fNumber)) continue;
     if (!existingFlatNumbersForDate.has(fNumber)) {
       const execDate = r.effectiveDate ||
@@ -29298,7 +29541,7 @@ function getRequestsForDate(dateStr, isNested = false) {
       if (r.isDeleted || r.status === "deleted") return false;
       const fNumber = String(r.flatNumber || "");
       const isInst = Boolean(r.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.isBedAdjustmentOnly);
-      if (isInst) return false;
+      if (isInst || isBreakfastDishesRequest(r)) return false;
       if (r.source === "stayover" || r.cleaningType === "stayover") {
         if (!stayoverFlatNumbers.has(fNumber)) return false;
       }
@@ -29325,7 +29568,7 @@ function getRequestsForDate(dateStr, isNested = false) {
       // ele já foi higienizado e NÃO deve ser considerado pendência nem reaparecer para limpar!
       const alreadyCleanedOnOrAfter = (db.cleaningRequests || []).some(c => {
         if (String(c.flatNumber) !== fNumber && c.flatId !== r.flatId) return false;
-        if (c.isInstructionOnly || c.isBedAdjustmentOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only") return false;
+        if (c.isInstructionOnly || c.isBedAdjustmentOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || isBreakfastDishesRequest(c)) return false;
         if (c.status !== "clean") return false;
         const cExecDate = c.effectiveDate || (c.completedAt ? toBrlDateStr(c.completedAt) : c.requestDate);
         return Boolean(cExecDate && cExecDate >= r.requestDate && cExecDate <= dateStr);
@@ -29499,6 +29742,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
 
   const result = requestsForDate.map(req_ => {
     const isStayover = Boolean(req_.source === "stayover" || req_.cleaningType === "stayover");
+    const isBreakfastDishes = isBreakfastDishesRequest(req_);
     const flat = resolveCanonicalFlat(req_.flatId, req_.flatNumber) || { id: req_.flatId, number: req_.flatNumber || String(req_.flatId), isOccupied: true };
     const assignedUser = db.users.find(u => u.id === req_.assignedUserId);
     const checkinResToday = (db.reservations || []).find(r =>
@@ -29537,7 +29781,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
     }
 
     const pendingSurveys = [];
-    if (!isStayover) {
+    if (!isStayover && !isBreakfastDishes) {
       for (const s of activeSurveys) {
         // Se a vistoria tiver flatIds especificados, só se aplica aos flats selecionados
         const appliesToFlat = !Array.isArray(s.flatIds) || s.flatIds.length === 0 || s.flatIds.map(Number).includes(Number(flat.id));
@@ -29586,9 +29830,9 @@ app.get("/api/reservations/checkouts", (req, res) => {
       ) && Boolean(req_.isVacant))
     );
 
-    // Stayover preserva flat ocupado: isOccupied = true, isVacant = false
-    const isVacant = isStayover ? false : isExplicitlyVacant;
-    const isOccupied = isStayover ? true : !isVacant;
+    // Stayover e Recolhimento de Louça preservam flat ocupado: isOccupied = true, isVacant = false
+    const isVacant = (isStayover || isBreakfastDishes) ? false : isExplicitlyVacant;
+    const isOccupied = (isStayover || isBreakfastDishes) ? true : !isVacant;
 
     // Check for arriving reservation setup preferences or admin custom instructions
     const isManualTwin = Boolean(req_.manualTwinBeds || req_.isManualInstruction);
@@ -29654,7 +29898,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const cleanPendingObs = sanitizeCardNote(req_.pendingObservation);
     const isInst = Boolean(req_.isInstructionOnly || req_.source === "manual_instruction" || req_.type === "instruction" || req_.type === "bed_adjustment_only" || req_.isBedAdjustmentOnly);
     const isServiceCleaning = Boolean(req_.source === "service_order" || req_.cleaningType === "service_order" || req_.type === "service_cleaning");
-    const isPaid = typeof req_.isPaidCleaning === "boolean" ? req_.isPaidCleaning : ((isInst || isServiceCleaning) ? false : true);
+    const isPaid = isBreakfastDishes ? false : (typeof req_.isPaidCleaning === "boolean" ? req_.isPaidCleaning : ((isInst || isServiceCleaning) ? false : true));
     const instAutoParts = [];
     if (req_.twinBeds) instAutoParts.push("Separar as camas, colocar como 2 solteiras");
     if (req_.extraMattress) instAutoParts.push("Colocar 1 colchão extra");
@@ -29667,6 +29911,13 @@ app.get("/api/reservations/checkouts", (req, res) => {
       specialRequests: instText,
       adminNote: instText,
       guestName: req_.arrivingGuest || null
+    } : isBreakfastDishes ? {
+      twinBeds: false,
+      extraMattress: false,
+      prefersHighFloor: false,
+      specialRequests: null,
+      adminNote: null,
+      guestName: null
     } : {
       twinBeds: hasTwinBeds,
       extraMattress: hasExtraMattress,
@@ -29683,7 +29934,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
       r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show" &&
       r.checkinDate < dateStr && r.checkoutDate > dateStr
     );
-    const hasFutureCheckoutOnly = !isInst && !isStayover && !isServiceCleaning && Boolean(activeResToday && activeResToday.checkoutDate > dateStr && !req_.leavingGuest && req_.source !== "guest_checkout" && !req_.isVacant);
+    const hasFutureCheckoutOnly = !isInst && !isStayover && !isServiceCleaning && !isBreakfastDishes && Boolean(activeResToday && activeResToday.checkoutDate > dateStr && !req_.leavingGuest && req_.source !== "guest_checkout" && !req_.isVacant);
 
     // Identifica a reserva B2B ativa de stayover
     const stayoverRes = isStayover ? ((db.reservations || []).find(r =>
@@ -29701,8 +29952,18 @@ app.get("/api/reservations/checkouts", (req, res) => {
       )
     ) || activeResToday) : null;
 
+    // Identifica a reserva não-B2B ativa para recolhimento de louça de café
+    const dishesRes = isBreakfastDishes ? ((db.reservations || []).find(r =>
+      r.id === req_.reservationId ||
+      r.id === req_.autoReservationId ||
+      (req_.autoReservationCode && r.code === req_.autoReservationCode)
+    ) || activeResToday) : null;
+    const liveBfOrderForCard = isBreakfastDishes && dishesRes
+      ? findActiveBreakfastOrderForReservationOnDate(dishesRes, dateStr)
+      : null;
+
     // Identifica a reserva do hóspede saindo hoje ou ativa no flat
-    const checkoutRes = (isInst || isServiceCleaning) ? null : (stayoverRes || (req_.checkoutReservationId ? (db.reservations || []).find(r =>
+    const checkoutRes = (isInst || isServiceCleaning || isBreakfastDishes) ? null : (stayoverRes || (req_.checkoutReservationId ? (db.reservations || []).find(r =>
       Number(r.id) === Number(req_.checkoutReservationId) &&
       r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" &&
       r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show"
@@ -29724,13 +29985,29 @@ app.get("/api/reservations/checkouts", (req, res) => {
 
     const currentGuest = isStayover
       ? (stayoverRes?.guestName || req_.currentGuest || req_.guestName || activeResToday?.guestName || "Hóspede")
-      : null;
+      : isBreakfastDishes
+        ? (dishesRes?.guestName || req_.currentGuest || req_.guestName || activeResToday?.guestName || "Hóspede")
+        : null;
 
     const doNotDisturb = isStayover
       ? (stayoverRes ? isReservationB2bDndActiveForDate(stayoverRes, dateStr) : Boolean(req_.doNotDisturb))
-      : false;
+      : isBreakfastDishes
+        ? (dishesRes ? isReservationAnserveDndActiveForDate(dishesRes, dateStr) : Boolean(req_.doNotDisturb))
+        : false;
+    const doNotDisturbMode = doNotDisturb
+      ? (isStayover ? (stayoverRes?.doNotDisturbMode || "stay") : (dishesRes?.anserveDoNotDisturbMode || "today"))
+      : null;
+    const resolvedBfDeliveryTime = isBreakfastDishes
+      ? (liveBfOrderForCard?.deliveryTime || req_.breakfastDeliveryTime || "08:00")
+      : null;
+    const resolvedBfOrderStatus = isBreakfastDishes
+      ? (liveBfOrderForCard?.status || req_.breakfastOrderStatus || "pending")
+      : null;
+    const resolvedBfOrderId = isBreakfastDishes
+      ? (liveBfOrderForCard?.id || req_.breakfastOrderId || null)
+      : null;
 
-    const arrivingChannelNorm = (!isInst && !isStayover && hasCheckinToday && arrivingTodayRes)
+    const arrivingChannelNorm = (!isInst && !isStayover && !isBreakfastDishes && hasCheckinToday && arrivingTodayRes)
       ? normalizeReservationChannel(arrivingTodayRes.channel || arrivingTodayRes.source || "site")
       : null;
     const hasDirect10hCheckinToday = Boolean(
@@ -29739,6 +30016,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const isEarlyCheckinAuthorized = Boolean(
       !isInst &&
       !isStayover &&
+      !isBreakfastDishes &&
       hasCheckinToday &&
       arrivingTodayRes &&
       (arrivingTodayRes.earlyCheckinAuthorized || arrivingTodayRes.pendingEarlyCheckin?.status === "paid")
@@ -29746,21 +30024,26 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const isMinibarPendingForCheckin = Boolean(
       !isInst &&
       !isStayover &&
+      !isBreakfastDishes &&
       req_.status === "clean" &&
       dateStr === getTodayStr() &&
       hasCheckinToday &&
       arrivingTodayRes &&
       evaluateFlatCheckinReadiness(db, arrivingTodayRes).isMinibarPendingForEarlyCheckin
     );
-    const effectiveCardPriority = req_.status === "clean"
+    const effectiveCardPriority = (req_.status === "clean" || isBreakfastDishes)
       ? false
       : Boolean(req_.isPriority || arrivingTodayRes?.isPriority);
 
     return {
       flatId: flat.id,
       flatNumber: flat.number,
-      source: isStayover ? "stayover" : (isServiceCleaning ? "service_order" : (req_.source || "checkout")),
-      cleaningType: isStayover ? "stayover" : (isServiceCleaning ? "service_order" : (req_.cleaningType || "checkout")),
+      source: isStayover ? "stayover" : (isBreakfastDishes ? "breakfast_dishes" : (isServiceCleaning ? "service_order" : (req_.source || "checkout"))),
+      cleaningType: isStayover ? "stayover" : (isBreakfastDishes ? "breakfast_dishes" : (isServiceCleaning ? "service_order" : (req_.cleaningType || "checkout"))),
+      isBreakfastDishesOnly: isBreakfastDishes,
+      breakfastOrderId: resolvedBfOrderId,
+      breakfastDeliveryTime: resolvedBfDeliveryTime,
+      breakfastOrderStatus: resolvedBfOrderStatus,
       serviceOrderId: req_.serviceOrderId || null,
       serviceTitle: req_.serviceTitle || null,
       serviceWorkerName: req_.serviceWorkerName || null,
@@ -29768,7 +30051,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
       serviceReason: req_.serviceReason || null,
       serviceInProgress: getFlatServiceInProgress(flat.id, flat.number),
       checkoutDate: req_.requestDate,
-      hasCheckinToday: isInst || isStayover ? false : hasCheckinToday,
+      hasCheckinToday: (isInst || isStayover || isBreakfastDishes) ? false : hasCheckinToday,
       arrivingChannel: arrivingChannelNorm,
       hasDirect10hCheckinToday,
       isEarlyCheckinAuthorized,
@@ -29776,18 +30059,24 @@ app.get("/api/reservations/checkouts", (req, res) => {
       isOccupied: isInst ? false : isOccupied,
       isVacant: isInst ? true : isVacant,
       isPriority: effectiveCardPriority,
-      isExtended: (isInst || isServiceCleaning) ? false : (req_.isExtended || req_.status === "extended"),
-      isPendingFromPreviousDay: Boolean(req_.isPendingFromPreviousDay),
+      isExtended: (isInst || isServiceCleaning || isBreakfastDishes) ? false : (req_.isExtended || req_.status === "extended"),
+      isPendingFromPreviousDay: isBreakfastDishes ? false : Boolean(req_.isPendingFromPreviousDay),
       originalRequestDate: req_.originalRequestDate || null,
-      leavingGuest: (isInst || isStayover || isServiceCleaning) ? null : (req_.leavingGuest || null),
-      arrivingGuest: (isInst || isStayover) ? null : (resolvedArrivingGuest || (arrivingTodayRes?.guestName || null)),
+      leavingGuest: (isInst || isStayover || isServiceCleaning || isBreakfastDishes) ? null : (req_.leavingGuest || null),
+      arrivingGuest: (isInst || isStayover || isBreakfastDishes) ? null : (resolvedArrivingGuest || (arrivingTodayRes?.guestName || null)),
       currentGuest: currentGuest,
       doNotDisturb: doNotDisturb,
+      doNotDisturbMode: doNotDisturbMode,
       linenTracking: linenTracking,
       activeReservation: isStayover && stayoverRes ? {
         guestName: stayoverRes.guestName,
         checkinDate: stayoverRes.checkinDate,
         checkoutDate: stayoverRes.checkoutDate,
+        isFutureCheckout: true
+      } : isBreakfastDishes && dishesRes ? {
+        guestName: dishesRes.guestName,
+        checkinDate: dishesRes.checkinDate,
+        checkoutDate: dishesRes.checkoutDate,
         isFutureCheckout: true
       } : (activeResToday ? {
         guestName: activeResToday.guestName,
@@ -29808,18 +30097,18 @@ app.get("/api/reservations/checkouts", (req, res) => {
       } : null,
       hasFutureCheckoutOnly,
       setupInfo,
-      pendingPeriodicTasks: (isInst || isServiceCleaning) ? [] : pendingTasks,
-      pendingSurveys: (isInst || isStayover || isServiceCleaning) ? [] : pendingSurveys,
+      pendingPeriodicTasks: (isInst || isServiceCleaning || isBreakfastDishes) ? [] : pendingTasks,
+      pendingSurveys: (isInst || isStayover || isServiceCleaning || isBreakfastDishes) ? [] : pendingSurveys,
       isInstructionOnly: isInst,
       isBedAdjustmentOnly: Boolean(req_.isBedAdjustmentOnly || req_.type === "bed_adjustment_only"),
       isPaidCleaning: isPaid,
       instructionText: instText,
-      smokedInRoom: isServiceCleaning
+      smokedInRoom: (isServiceCleaning || isBreakfastDishes)
         ? false
         : ((typeof req_.smokedInRoom === "boolean" || typeof req_.guestSmoked === "boolean")
             ? Boolean(req_.smokedInRoom || req_.guestSmoked)
             : Boolean(!isInst && req_.status === "clean" && (checkoutRes?.smokedInRoom || checkoutRes?.guestSmoked))),
-      guestSmoked: isServiceCleaning
+      guestSmoked: (isServiceCleaning || isBreakfastDishes)
         ? false
         : ((typeof req_.smokedInRoom === "boolean" || typeof req_.guestSmoked === "boolean")
             ? Boolean(req_.smokedInRoom || req_.guestSmoked)
@@ -29829,37 +30118,42 @@ app.get("/api/reservations/checkouts", (req, res) => {
         flatId: req_.flatId,
         flatNumber: flat.number,
         requestDate: req_.requestDate,
-        source: isStayover ? "stayover" : (isServiceCleaning ? "service_order" : req_.source),
-        cleaningType: isStayover ? "stayover" : (isServiceCleaning ? "service_order" : (req_.cleaningType || "checkout")),
+        source: isStayover ? "stayover" : (isBreakfastDishes ? "breakfast_dishes" : (isServiceCleaning ? "service_order" : req_.source)),
+        cleaningType: isStayover ? "stayover" : (isBreakfastDishes ? "breakfast_dishes" : (isServiceCleaning ? "service_order" : (req_.cleaningType || "checkout"))),
+        isBreakfastDishesOnly: isBreakfastDishes,
+        breakfastOrderId: resolvedBfOrderId,
+        breakfastDeliveryTime: resolvedBfDeliveryTime,
+        breakfastOrderStatus: resolvedBfOrderStatus,
         serviceOrderId: req_.serviceOrderId || null,
         serviceTitle: req_.serviceTitle || null,
         serviceWorkerName: req_.serviceWorkerName || null,
         serviceOrigin: req_.serviceOrigin || null,
         serviceReason: req_.serviceReason || null,
         status: req_.status,
-        type: req_.type || (isStayover ? "stayover" : (isServiceCleaning ? "service_cleaning" : (isInst ? "instruction" : "cleaning"))),
+        type: req_.type || (isStayover ? "stayover" : (isBreakfastDishes ? "breakfast_dishes" : (isServiceCleaning ? "service_cleaning" : (isInst ? "instruction" : "cleaning")))),
         isInstructionOnly: isInst,
         isBedAdjustmentOnly: Boolean(req_.isBedAdjustmentOnly || req_.type === "bed_adjustment_only"),
         isPaidCleaning: isPaid,
         instructionText: instText,
-        smokedInRoom: isServiceCleaning
+        smokedInRoom: (isServiceCleaning || isBreakfastDishes)
           ? false
           : ((typeof req_.smokedInRoom === "boolean" || typeof req_.guestSmoked === "boolean")
               ? Boolean(req_.smokedInRoom || req_.guestSmoked)
               : Boolean(!isInst && req_.status === "clean" && (checkoutRes?.smokedInRoom || checkoutRes?.guestSmoked))),
-        guestSmoked: isServiceCleaning
+        guestSmoked: (isServiceCleaning || isBreakfastDishes)
           ? false
           : ((typeof req_.smokedInRoom === "boolean" || typeof req_.guestSmoked === "boolean")
               ? Boolean(req_.smokedInRoom || req_.guestSmoked)
               : Boolean(!isInst && req_.status === "clean" && (checkoutRes?.smokedInRoom || checkoutRes?.guestSmoked))),
-        twinBeds: hasTwinBeds,
-        extraMattress: hasExtraMattress,
-        adminNote: resolvedSpecialRequests,
-        pendingObservation: req_.status === "pending_issue" ? (cleanPendingObs || resolvedSpecialRequests) : resolvedSpecialRequests,
-        arrivingGuest: isStayover ? null : (arrivingTodayRes?.guestName || req_.arrivingGuest || null),
-        leavingGuest: (isStayover || isServiceCleaning) ? null : (req_.leavingGuest || null),
+        twinBeds: isBreakfastDishes ? false : hasTwinBeds,
+        extraMattress: isBreakfastDishes ? false : hasExtraMattress,
+        adminNote: isBreakfastDishes ? null : resolvedSpecialRequests,
+        pendingObservation: isBreakfastDishes ? (req_.status === "pending_issue" ? cleanPendingObs : null) : (req_.status === "pending_issue" ? (cleanPendingObs || resolvedSpecialRequests) : resolvedSpecialRequests),
+        arrivingGuest: (isStayover || isBreakfastDishes) ? null : (arrivingTodayRes?.guestName || req_.arrivingGuest || null),
+        leavingGuest: (isStayover || isServiceCleaning || isBreakfastDishes) ? null : (req_.leavingGuest || null),
         currentGuest: currentGuest,
         doNotDisturb: doNotDisturb,
+        doNotDisturbMode: doNotDisturbMode,
         linenTracking: linenTracking,
         towelsChanged: Boolean(req_.towelsChanged),
         beddingChanged: Boolean(req_.beddingChanged),
@@ -29868,8 +30162,8 @@ app.get("/api/reservations/checkouts", (req, res) => {
         hasDirect10hCheckinToday,
         isEarlyCheckinAuthorized,
         arrivingChannel: arrivingChannelNorm,
-        isExtended: req_.isExtended || req_.status === "extended",
-        isPendingFromPreviousDay: Boolean(req_.isPendingFromPreviousDay),
+        isExtended: isBreakfastDishes ? false : (req_.isExtended || req_.status === "extended"),
+        isPendingFromPreviousDay: isBreakfastDishes ? false : Boolean(req_.isPendingFromPreviousDay),
         originalRequestDate: req_.originalRequestDate || null,
         assignedUserId: req_.assignedUserId,
         assignedUsername: assignedUser ? assignedUser.username : null,
@@ -29887,7 +30181,14 @@ app.get("/api/reservations/checkouts", (req, res) => {
     };
   });
 
-  result.sort((a, b) => {
+  // Oculta cards de recolhimento de louça com Não Perturbe ativo para camareiras (Admin continua vendo o status)
+  const callerUser = getAuthUser(req);
+  const isCamareiraCaller = callerUser?.role === "camareira" || callerUser?.role === "cleaner";
+  const visibleResult = isCamareiraCaller
+    ? result.filter(item => !(item.isBreakfastDishesOnly && item.doNotDisturb && item.cleaningRequest?.status !== "clean"))
+    : result;
+
+  visibleResult.sort((a, b) => {
     if (a.isPriority && !b.isPriority) return -1;
     if (!a.isPriority && b.isPriority) return 1;
     const aEarlyAuth = a.cleaningRequest?.status !== "clean" && Boolean(a.isEarlyCheckinAuthorized);
@@ -29903,7 +30204,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
     return a.flatNumber.localeCompare(b.flatNumber, undefined, { numeric: true });
   });
 
-  res.json(result);
+  res.json(visibleResult);
 });
 
 app.get("/api/reservations/checkins", (req, res) => {
@@ -30055,12 +30356,27 @@ app.get("/api/dashboard/summary", (req, res) => {
   triggerBackgroundSync();
   const dateStr = req.query.date || getTodayStr();
   const requestsForDate = getRequestsForDate(dateStr);
+  const callerUser = getAuthUser(req);
+  const isCamareiraCaller = callerUser?.role === "camareira" || callerUser?.role === "cleaner";
 
   let totalClean = 0, totalPending = 0, totalCleaning = 0, totalWillClean = 0, totalDirty = 0;
+  let totalBreakfastDishes = 0, totalBreakfastDishesPending = 0, totalBreakfastDishesDone = 0;
   for (const r of requestsForDate) {
     const isInst = Boolean(r.isInstructionOnly || r.cleaningRequest?.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.cleaningRequest?.type === "bed_adjustment_only");
     if (isInst) {
       // Instruções avulsas / favores operacionais não poluem contagem de quartos sujos/faxinas
+      continue;
+    }
+    if (isBreakfastDishesRequest(r)) {
+      const dishesRes = (db.reservations || []).find(resItem =>
+        resItem.id === r.reservationId || resItem.id === r.autoReservationId || (r.autoReservationCode && resItem.code === r.autoReservationCode)
+      );
+      const dishesDnd = dishesRes ? isReservationAnserveDndActiveForDate(dishesRes, dateStr) : Boolean(r.doNotDisturb);
+      const st = r.cleaningRequest?.status || r.status;
+      if (isCamareiraCaller && dishesDnd && st !== "clean") continue;
+      totalBreakfastDishes++;
+      if (st === "clean") totalBreakfastDishesDone++;
+      else if (!dishesDnd) totalBreakfastDishesPending++;
       continue;
     }
     const status = r.cleaningRequest?.status || r.status;
@@ -30078,6 +30394,7 @@ app.get("/api/dashboard/summary", (req, res) => {
   for (const r of requestsForDate) {
     const isInst = Boolean(r.isInstructionOnly || r.cleaningRequest?.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.cleaningRequest?.type === "bed_adjustment_only");
     const isSvcCleaning = Boolean(r.source === "service_order" || r.cleaningRequest?.source === "service_order" || r.cleaningType === "service_order" || r.type === "service_cleaning");
+    if (isBreakfastDishesRequest(r)) continue;
     if ((isInst || isSvcCleaning) && r.isPaidCleaning === false) continue;
     const assignedId = r.cleaningRequest?.assignedUserId || r.assignedUserId;
     if (!assignedId) continue;
@@ -30095,7 +30412,7 @@ app.get("/api/dashboard/summary", (req, res) => {
   const regularTurnovers = requestsForDate.filter(r => {
     const isInst = Boolean(r.isInstructionOnly || r.cleaningRequest?.isInstructionOnly || r.source === "manual_instruction" || r.type === "instruction" || r.type === "bed_adjustment_only" || r.cleaningRequest?.type === "bed_adjustment_only");
     const st = r.cleaningRequest?.status || r.status;
-    return !isInst && st !== "no_show";
+    return !isInst && !isBreakfastDishesRequest(r) && st !== "no_show";
   });
 
   res.json({
@@ -30106,6 +30423,9 @@ app.get("/api/dashboard/summary", (req, res) => {
     totalCleaning,
     totalWillClean,
     totalDirty,
+    totalBreakfastDishes,
+    totalBreakfastDishesPending,
+    totalBreakfastDishesDone,
     byUser: Object.values(byUserMap),
   });
 });
@@ -30385,15 +30705,16 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
   const targetDate = date || item.requestDate || item.effectiveDate || getTodayStr();
   const isInst = Boolean(item.isInstructionOnly || item.source === "manual_instruction" || item.type === "instruction" || item.type === "bed_adjustment_only" || item.isBedAdjustmentOnly);
   const isStayover = Boolean(item.source === "stayover" || item.cleaningType === "stayover");
+  const isBreakfastDishes = isBreakfastDishesRequest(item);
   const flatNumClean = String(item.flatNumber || "").replace(/\D/g, "");
   const relatedFlat = (db.flats || []).find(f => Number(f.id) === Number(item.flatId) || (flatNumClean && String(f.number).replace(/\D/g, "") === flatNumClean));
 
   // Coleta todos os registros correlacionados deste flat na data (incluindo carry-overs ou duplicatas)
-  const correlatedRecords = isInst
+  const correlatedRecords = (isInst || isBreakfastDishes)
     ? [item]
     : (db.cleaningRequests || []).filter(c => {
         if (!c || c.isDeleted || c.status === "deleted") return false;
-        const cInst = Boolean(c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly);
+        const cInst = Boolean(c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly || isBreakfastDishesRequest(c));
         if (cInst) return false;
         const sameFlat =
           (item.flatId && Number(c.flatId) === Number(item.flatId)) ||
@@ -30431,7 +30752,7 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
   const wasVacant = typeof explicitIsVacant === "boolean"
     ? explicitIsVacant
     : Boolean(
-        !isStayover && (
+        !isStayover && !isBreakfastDishes && (
           item.isVacant ||
           snap?.isVacant ||
           correlatedRecords.some(c => c.isVacant) ||
@@ -30542,7 +30863,7 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
     c.revertedToDirtyAt = now;
     c.revertedBy = userAuth ? (userAuth.name || userAuth.username) : "Sistema";
 
-    if (isStayover) {
+    if (isStayover || isBreakfastDishes) {
       c.isVacant = false;
     } else if (wasVacant) {
       c.isVacant = true;
@@ -30577,7 +30898,7 @@ function revertCleaningRequestToDirty(item, { date = null, userAuth = null, now 
     c.updatedAt = now;
   }
 
-  if (relatedFlat && !isStayover && wasVacant) {
+  if (relatedFlat && !isStayover && !isBreakfastDishes && wasVacant) {
     relatedFlat.isOccupied = false;
     relatedFlat.updatedAt = now;
   }
@@ -30700,7 +31021,8 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
     item.cleaningType === "service_order" ||
     item.type === "service_cleaning"
   );
-  if (!isInstResolve && !isServiceResolve) {
+  const isDishesResolve = isBreakfastDishesRequest(item);
+  if (!isInstResolve && !isServiceResolve && !isDishesResolve) {
     item.executedPeriodicTaskIds = recordPeriodicTaskExecutionsForFlat({
       flatId: item.flatId,
       flatNumber: item.flatNumber,
@@ -30722,7 +31044,7 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
   const assignedUser = db.users.find(u => u.id === item.assignedUserId);
 
   const isStayoverResolve = Boolean(item.source === "stayover" || item.cleaningType === "stayover");
-  if (!isStayoverResolve) {
+  if (!isStayoverResolve && !isDishesResolve) {
     const flatNum = flat ? flat.number : (item.flatNumber || String(item.flatId));
     const reqBaseUrl = resolvePublicBaseUrl(req);
     triggerRoomReadyWhatsApp(db, saveDatabase, item.flatId, flatNum, reqBaseUrl).catch(e =>
@@ -30805,6 +31127,7 @@ function findOrUpsertCleaningRequest(reqId, flatNumber, flatId, dateStr = null) 
       );
 
       const isVirtualStayover = Boolean(virtualCard?.source === "stayover" || virtualCard?.cleaningType === "stayover");
+      const isVirtualBreakfastDishes = isBreakfastDishesRequest(virtualCard);
 
       item = {
         id: newId,
@@ -30812,23 +31135,29 @@ function findOrUpsertCleaningRequest(reqId, flatNumber, flatId, dateStr = null) 
         flatNumber: targetFlatObj ? targetFlatObj.number : (virtualCard?.flatNumber || String(flatNumber || "113")),
         requestDate: targetDate,
         source: virtualCard?.source || "checkout",
-        cleaningType: virtualCard?.cleaningType || (isVirtualStayover ? "stayover" : "checkout"),
+        cleaningType: virtualCard?.cleaningType || (isVirtualStayover ? "stayover" : (isVirtualBreakfastDishes ? "breakfast_dishes" : "checkout")),
+        type: virtualCard?.type || (isVirtualBreakfastDishes ? "breakfast_dishes" : undefined),
+        isBreakfastDishesOnly: isVirtualBreakfastDishes,
+        isPaidCleaning: isVirtualBreakfastDishes ? false : (typeof virtualCard?.isPaidCleaning === "boolean" ? virtualCard.isPaidCleaning : undefined),
+        breakfastOrderId: virtualCard?.breakfastOrderId || null,
+        breakfastDeliveryTime: virtualCard?.breakfastDeliveryTime || null,
+        breakfastOrderStatus: virtualCard?.breakfastOrderStatus || null,
         status: virtualCard?.status || "dirty",
         assignedUserId: virtualCard?.assignedUserId || null,
         assignedUsername: virtualCard?.assignedUsername || null,
         assignedUserName: virtualCard?.assignedUserName || null,
-        isVacant: Boolean(virtualCard?.isVacant),
-        isVacantExplicitlySet: Boolean(virtualCard?.isVacantExplicitlySet || virtualCard?.isVacant),
-        vacantSource: virtualCard?.vacantSource || (virtualCard?.isVacant ? "admin" : null),
-        isPriority: Boolean(virtualCard?.isPriority),
+        isVacant: (isVirtualStayover || isVirtualBreakfastDishes) ? false : Boolean(virtualCard?.isVacant),
+        isVacantExplicitlySet: (isVirtualStayover || isVirtualBreakfastDishes) ? false : Boolean(virtualCard?.isVacantExplicitlySet || virtualCard?.isVacant),
+        vacantSource: (isVirtualStayover || isVirtualBreakfastDishes) ? null : (virtualCard?.vacantSource || (virtualCard?.isVacant ? "admin" : null)),
+        isPriority: isVirtualBreakfastDishes ? false : Boolean(virtualCard?.isPriority),
         isExtended: false,
         twinBeds: Boolean(virtualCard?.twinBeds),
         extraMattress: Boolean(virtualCard?.extraMattress),
-        reservationId: isVirtualStayover
+        reservationId: (isVirtualStayover || isVirtualBreakfastDishes)
           ? (virtualCard?.reservationId || virtualCard?.autoReservationId || null)
           : (virtualCard?.checkoutReservationId || virtualCard?.reservationId || null),
-        checkoutReservationId: !isVirtualStayover ? (virtualCard?.checkoutReservationId || null) : null,
-        checkoutReservationCode: !isVirtualStayover ? (virtualCard?.checkoutReservationCode || null) : null,
+        checkoutReservationId: (!isVirtualStayover && !isVirtualBreakfastDishes) ? (virtualCard?.checkoutReservationId || null) : null,
+        checkoutReservationCode: (!isVirtualStayover && !isVirtualBreakfastDishes) ? (virtualCard?.checkoutReservationCode || null) : null,
         adminNote: virtualCard?.adminNote || null,
         leavingGuest: virtualCard?.leavingGuest || null,
         currentGuest: virtualCard?.currentGuest || null,
@@ -31276,6 +31605,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
   const userAuth = getAuthUser(req);
   const now = new Date().toISOString();
   const isStayover = Boolean(item.source === "stayover" || item.cleaningType === "stayover");
+  const isBreakfastDishes = isBreakfastDishesRequest(item);
   const targetDate = item.requestDate || date || item.effectiveDate || getTodayStr();
 
   // Se for stayover, identifica a reserva B2B ativa no flat
@@ -31293,13 +31623,36 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
     )
   ) : null;
 
-  // Trava de Não Perturbe (DND) para camareiras
+  // Se for recolhimento de louça de café, identifica a reserva não-B2B ativa no flat
+  const dishesActiveRes = isBreakfastDishes ? (db.reservations || []).find(r =>
+    r.id === item.reservationId ||
+    r.id === item.autoReservationId ||
+    (item.autoReservationCode && r.code === item.autoReservationCode) ||
+    (
+      r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" &&
+      r.status !== "no_show" && r.status !== "completed" && r.status !== "checked_out" &&
+      !r.checkoutDone && !r.earlyCheckout &&
+      (r.flatId === item.flatId || String(r.flatNumber) === String(item.flatNumber)) &&
+      r.checkinDate < targetDate && r.checkoutDate > targetDate &&
+      !isB2bReservation(r)
+    )
+  ) : null;
+
+  // Trava de Não Perturbe (DND) para camareiras (Stayover B2B e Recolhimento de Louça de Café)
   const isStayoverB2bDndActive = stayoverActiveRes
     ? isReservationB2bDndActiveForDate(stayoverActiveRes, targetDate)
     : Boolean(item.doNotDisturb);
   if (isStayover && isStayoverB2bDndActive && (status === "cleaning_now" || status === "clean") && userAuth?.role !== "admin" && userAuth?.role !== "dev") {
     return res.status(422).json({
       error: "Não é possível iniciar ou concluir a limpeza. Hóspede ativou o modo Não Perturbe."
+    });
+  }
+  const isDishesDndActive = dishesActiveRes
+    ? isReservationAnserveDndActiveForDate(dishesActiveRes, targetDate)
+    : Boolean(item.doNotDisturb);
+  if (isBreakfastDishes && isDishesDndActive && (status === "will_clean" || status === "cleaning_now" || status === "clean") && userAuth?.role !== "admin" && userAuth?.role !== "dev") {
+    return res.status(422).json({
+      error: "Não é possível iniciar ou concluir o recolhimento de louça. Hóspede ativou o modo Não Perturbe."
     });
   }
 
@@ -31318,7 +31671,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
   }
 
   if (typeof isVacant === "boolean") {
-    if (isStayover) {
+    if (isStayover || isBreakfastDishes) {
       item.isVacant = false;
       const relatedFlat = db.flats.find(f => f.id === item.flatId || String(f.number) === String(item.flatNumber));
       if (relatedFlat) {
@@ -31403,10 +31756,13 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
     }
   }
 
-  // Minimum time enforcement: 10 minutes minimum from cleaningStartedAt (bypassed for instructions / adjustments, stayovers and post-service cleanings/conferences)
+  // Minimum time enforcement: 10 minutes minimum from cleaningStartedAt (bypassed for instructions / adjustments, stayovers, breakfast dish collections and post-service cleanings/conferences)
   const isInstructionRequest = Boolean(item.isInstructionOnly || item.isBedAdjustmentOnly || item.type === "instruction" || item.type === "bed_adjustment_only" || item.source === "manual_instruction");
   const isServiceOrderCleaning = Boolean(item.source === "service_order" || item.cleaningType === "service_order" || item.type === "service_cleaning");
-  if (status === "clean" && item.cleaningStartedAt && !customCompletedAt && !isInstructionRequest && !isStayover && !isServiceOrderCleaning) {
+  if (isBreakfastDishes) {
+    item.isPaidCleaning = false;
+  }
+  if (status === "clean" && item.cleaningStartedAt && !customCompletedAt && !isInstructionRequest && !isStayover && !isServiceOrderCleaning && !isBreakfastDishes) {
     const started = new Date(item.cleaningStartedAt).getTime();
     const elapsedMinutes = (Date.now() - started) / 60000;
     if (elapsedMinutes < 10 && userAuth?.role !== "admin" && userAuth?.role !== "dev") {
@@ -31428,8 +31784,8 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
 
   // Regra de Negócio: Sempre que um card de CHECKOUT for marcado como limpeza iniciada (ou concluída),
   // considera-se automaticamente como desocupado e check-out realizado caso ainda não esteja.
-  // Em STAYOVER ou LIMPEZA/CONFERÊNCIA PÓS-SERVIÇO, NÃO realiza check-out automático de reserva ativa!
-  if (!isInstructionRequest && !isStayover && !isServiceOrderCleaning && (status === "cleaning_now" || status === "in_progress" || status === "clean")) {
+  // Em STAYOVER, RECOLHIMENTO DE LOUÇA DE CAFÉ ou LIMPEZA/CONFERÊNCIA PÓS-SERVIÇO, NÃO realiza check-out automático de reserva ativa!
+  if (!isInstructionRequest && !isStayover && !isServiceOrderCleaning && !isBreakfastDishes && (status === "cleaning_now" || status === "in_progress" || status === "clean")) {
     const autoSource = status === "clean" ? "cleaning_completed" : "cleaning_started";
     if (!item.isVacant || !item.isVacantExplicitlySet) {
       item.isVacant = true;
@@ -31492,7 +31848,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
         reason: `Cancelado: card de limpeza marcado como ${status === "clean" ? "limpo" : "limpeza iniciada"}`
       });
     }
-  } else if (isStayover) {
+  } else if (isStayover || isBreakfastDishes) {
     item.isVacant = false;
     const relatedFlat = db.flats.find(f => f.id === item.flatId || String(f.number) === String(item.flatNumber));
     if (relatedFlat) {
@@ -31655,7 +32011,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
             item.durationMinutes = Math.max(1, Math.round((endMs - startMs) / 60000));
           }
         } else if (!item.durationMinutes) {
-          item.durationMinutes = 35;
+          item.durationMinutes = isBreakfastDishes ? 1 : 35;
         }
       }
 
@@ -31672,7 +32028,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
         });
       }
 
-      if (status === "clean" && !isInstructionRequest && !isServiceOrderCleaning) {
+      if (status === "clean" && !isInstructionRequest && !isServiceOrderCleaning && !isBreakfastDishes) {
         const explicitTaskIds = Array.isArray(executedPeriodicTaskIds) && executedPeriodicTaskIds.length > 0
           ? executedPeriodicTaskIds
           : undefined;
@@ -31775,7 +32131,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
   });
 
   // ── WhatsApp: Notificar hóspedes que chegam hoje neste flat + Alertar Anserve se faltar frigobar ──
-  if (status === "clean" && !isStayover && !isInstructionRequest) {
+  if (status === "clean" && !isStayover && !isInstructionRequest && !isBreakfastDishes) {
     const flatNum = flat ? flat.number : (item.flatNumber || String(item.flatId));
     const reqBaseUrl = resolvePublicBaseUrl(req);
     triggerRoomReadyWhatsApp(db, saveDatabase, item.flatId, flatNum, reqBaseUrl).catch(e =>
@@ -31866,6 +32222,13 @@ app.post("/api/cleaning/assignments/batch-claim", (req, res) => {
       if (activeService && !activeService.allowSimultaneousCleaning && !isAdminUser) {
         continue;
       }
+      if (isBreakfastDishesRequest(item) && !isAdminUser) {
+        const dishesRes = (db.reservations || []).find(r =>
+          r.id === item.reservationId || r.id === item.autoReservationId || (item.autoReservationCode && r.code === item.autoReservationCode)
+        );
+        const dishesDnd = dishesRes ? isReservationAnserveDndActiveForDate(dishesRes, todayStr) : Boolean(item.doNotDisturb);
+        if (dishesDnd) continue;
+      }
       item.status = "will_clean";
       item.assignedUserId = userAuth ? userAuth.id : 2;
       const assignedU = db.users.find(u => u.id === item.assignedUserId);
@@ -31888,7 +32251,7 @@ app.get("/api/cleaning/history", (req, res) => {
   const endDate = req.query.endDate || "2099-12-31";
 
   let list = db.cleaningRequests.filter(r => {
-    if (r.status !== "clean") return false;
+    if (r.status !== "clean" || isBreakfastDishesRequest(r)) return false;
     const effectiveDate = r.effectiveDate || (r.completedAt ? getExecutionDateStr(r.completedAt) : r.requestDate);
     if (effectiveDate < "2026-09-01") return false;
     if (effectiveDate < startDate || effectiveDate > endDate) return false;
@@ -38016,7 +38379,7 @@ app.get("/api/analytics/report", (req, res) => {
 
   // Filtra limpezas concluídas no período [startDate, endDate]
   const completedCleanings = (db.cleaningRequests || []).filter(r => {
-    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false) return false;
+    if (r.status !== "clean" || r.isBedAdjustmentOnly || r.isInstructionOnly || r.type === "instruction" || r.source === "manual_instruction" || r.isPaidCleaning === false || isBreakfastDishesRequest(r)) return false;
     const effectiveDate = r.effectiveDate || (r.completedAt ? getExecutionDateStr(r.completedAt) : r.requestDate);
     if (effectiveDate < "2026-09-01") return false;
     return effectiveDate >= startDate && effectiveDate <= endDate;
@@ -38673,17 +39036,7 @@ app.get("/api/site-content", (req, res) => {
     about: { ...DEFAULT_SITE_CONFIG.about, ...(current.about || {}) },
     amenities: Array.isArray(current.amenities) && current.amenities.length > 0 ? current.amenities : DEFAULT_SITE_CONFIG.amenities,
     gallery: Array.isArray(current.gallery) && current.gallery.length > 0 ? current.gallery : DEFAULT_SITE_CONFIG.gallery,
-    gbpRatingValue: Number.isFinite(Number(current.gbpRatingValue)) && Number(current.gbpRatingValue) >= 1 && Number(current.gbpRatingValue) <= 5
-      ? Number(current.gbpRatingValue)
-      : DEFAULT_SITE_CONFIG.gbpRatingValue,
-    gbpReviewCount: Math.max(
-      Number(DEFAULT_SITE_CONFIG.gbpReviewCount || 29),
-      Number(current.gbpReviewCount || 0),
-      Array.isArray(current.testimonials) ? current.testimonials.length : 0
-    ),
-    gbpReviewsUrl: current.gbpReviewsUrl || DEFAULT_SITE_CONFIG.gbpReviewsUrl,
-    gbpLastSyncedAt: current.gbpLastSyncedAt || DEFAULT_SITE_CONFIG.gbpLastSyncedAt,
-    testimonials: Array.isArray(current.testimonials) ? current.testimonials : DEFAULT_SITE_CONFIG.testimonials,
+    ...applyLiveGoogleReviewsOverlay(current, DEFAULT_SITE_CONFIG),
     faq: Array.isArray(current.faq) && current.faq.length > 0 ? current.faq : DEFAULT_SITE_CONFIG.faq,
     showDirectBookingFooter: current.showDirectBookingFooter !== false,
     seoPages: (() => {
@@ -38745,8 +39098,20 @@ function syncSiteConfigToSettings(update) {
   }
 }
 
+function sanitizeSiteConfigUpdateForPersistence(rawUpdate) {
+  const clean = { ...(rawUpdate || {}) };
+  // Campos voláteis da Google Places API nunca devem ser gravados permanentemente no PostgreSQL
+  delete clean.gbpLiveSync;
+  delete clean.gbpGoogleMapsUri;
+  delete clean.gbpReviewSummary;
+  if (Array.isArray(clean.testimonials)) {
+    clean.testimonials = clean.testimonials.filter((t) => t && t.source !== "google_places_live");
+  }
+  return clean;
+}
+
 app.post("/api/site-content", (req, res) => {
-  const update = req.body || {};
+  const update = sanitizeSiteConfigUpdateForPersistence(req.body);
   db.siteConfig = {
     ...(db.siteConfig || DEFAULT_SITE_CONFIG),
     ...update,
@@ -38758,7 +39123,7 @@ app.post("/api/site-content", (req, res) => {
 });
 
 app.put("/api/site-content", (req, res) => {
-  const update = req.body || {};
+  const update = sanitizeSiteConfigUpdateForPersistence(req.body);
   db.siteConfig = {
     ...(db.siteConfig || DEFAULT_SITE_CONFIG),
     ...update,
@@ -38770,7 +39135,7 @@ app.put("/api/site-content", (req, res) => {
 });
 
 app.patch("/api/site-content", (req, res) => {
-  const update = req.body || {};
+  const update = sanitizeSiteConfigUpdateForPersistence(req.body);
   db.siteConfig = {
     ...(db.siteConfig || DEFAULT_SITE_CONFIG),
     ...update,
@@ -38779,6 +39144,88 @@ app.patch("/api/site-content", (req, res) => {
   syncSiteConfigToSettings(update);
   saveDatabase();
   res.json({ success: true, siteConfig: db.siteConfig });
+});
+
+app.get("/api/admin/google-reviews/sync-status", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  return res.json(getGoogleReviewsSyncStatus(db));
+});
+
+app.post("/api/admin/google-reviews/sync", async (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  const requestedPlaceId = String(req.body?.placeId || "").trim();
+  if (requestedPlaceId && /^[A-Za-z0-9_-]{10,120}$/.test(requestedPlaceId)) {
+    if (!db.siteConfig) db.siteConfig = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG));
+    if (db.siteConfig.gbpPlaceId !== requestedPlaceId) {
+      db.siteConfig.gbpPlaceId = requestedPlaceId;
+      saveDatabase("site_config_gbp_place_id");
+    }
+  }
+  const result = await syncGoogleReviewsFromPlacesApi({
+    db,
+    trigger: "admin_manual",
+    force: true,
+    createNotification,
+    logAuditEvent
+  });
+  return res.status(result.ok || result.skipped ? 200 : 502).json(result);
+});
+
+// ── Google Maps Platform Public Suite (Maps Embed, Nearby, Routes, Weather, Static Map) ──
+app.get("/api/public/google-maps/config", (req, res) => {
+  res.setHeader("Cache-Control", "public, max-age=300");
+  return res.json(getPublicGoogleMapsConfig(db));
+});
+
+app.get("/api/public/google-maps/nearby", async (req, res) => {
+  const category = String(req.query?.category || "restaurants").trim().toLowerCase();
+  const result = await fetchNearbyPlacesForHotel({ category });
+  res.setHeader("Cache-Control", "public, max-age=600");
+  return res.status(200).json(result);
+});
+
+app.get("/api/public/google-maps/route", async (req, res) => {
+  const preset = req.query?.preset ? String(req.query.preset).trim().toLowerCase() : null;
+  const travelMode = String(req.query?.mode || "DRIVE").trim().toUpperCase();
+  const originLat = req.query?.originLat ?? null;
+  const originLng = req.query?.originLng ?? null;
+  const originAddress = req.query?.originAddress ? String(req.query.originAddress).trim() : null;
+  const result = await computeRouteToHotel({
+    db,
+    preset,
+    originLat,
+    originLng,
+    originAddress,
+    travelMode
+  });
+  res.setHeader("Cache-Control", "public, max-age=180");
+  return res.status(200).json(result);
+});
+
+app.get("/api/public/google-maps/weather", async (req, res) => {
+  const result = await fetchHotelWeather();
+  res.setHeader("Cache-Control", "public, max-age=600");
+  return res.status(200).json(result);
+});
+
+app.get("/api/public/google-maps/static-map", async (req, res) => {
+  const size = String(req.query?.size || "600x260").trim();
+  const zoom = Number(req.query?.zoom || 16);
+  const result = await fetchStaticHotelMapImage({ size, zoom });
+  if (!result.ok || !result.buffer) {
+    return res.status(result.status || 503).json({
+      error: "Mini-mapa estático indisponível no momento (configure GOOGLE_PLACES_API_KEY e ative Maps Static API)."
+    });
+  }
+  res.setHeader("Content-Type", result.contentType || "image/png");
+  res.setHeader("Cache-Control", "public, max-age=3600");
+  return res.status(200).send(result.buffer);
 });
 
 app.post("/api/site-content/reset", (req, res) => {
@@ -55820,7 +56267,7 @@ app.post("/api/pms/guest-portal/:code/anserve-do-not-disturb", (req, res) => {
   const stayNights = getReservationStayNightsCount(r);
   if (stayNights <= 1) {
     return res.status(400).json({
-      error: "O Modo Não Perturbe de reposição diária está disponível apenas em reservas com mais de 1 diária."
+      error: "O Modo Não Perturbe está disponível apenas em reservas com mais de 1 diária."
     });
   }
 
@@ -55832,19 +56279,42 @@ app.post("/api/pms/guest-portal/:code/anserve-do-not-disturb", (req, res) => {
   r.updatedAt = new Date().toISOString();
 
   const effectiveToday = isReservationAnserveDndActiveForDate(r, todayStr);
+  const hasBreakfast = hasReservationBreakfast(r);
+
+  // Replicar imediatamente no card de recolhimento de louça de café de hoje, se existir
+  if (!db.cleaningRequests) db.cleaningRequests = [];
+  const todayDishesCard = db.cleaningRequests.find(c =>
+    (c.reservationId === r.id || String(c.flatNumber) === String(r.flatNumber)) &&
+    c.requestDate === todayStr &&
+    isBreakfastDishesRequest(c) &&
+    !c.isDeleted && c.status !== "deleted"
+  );
+  if (todayDishesCard) {
+    todayDishesCard.doNotDisturb = effectiveToday;
+  }
+  invalidateRequestsForDateCache();
+
   saveDatabase("guest_portal_anserve_do_not_disturb");
   notifyRestockersAboutGuestDnd(r, effectiveToday, resolvedMode, false);
+
+  const message = effectiveToday
+    ? resolvedMode === "today"
+      ? hasBreakfast
+        ? "Modo Não Perturbe ativado para hoje! Não haverá recolhimento de louça do café nem reposição de frigobar hoje (a entrega do café agendado continua normalmente)."
+        : "Modo Não Perturbe ativado para hoje! A equipe do frigobar (Anserve) não entrará no seu flat hoje."
+      : hasBreakfast
+        ? "Modo Não Perturbe ativado para toda a estadia! Recolhimento de louça do café e reposição de frigobar suspensos até você desativar (a entrega do café agendado continua normalmente)."
+        : "Modo Não Perturbe ativado para toda a estadia! A equipe do frigobar (Anserve) não entrará até você desativar (exceto conferência após seu check-out)."
+    : hasBreakfast
+      ? "Modo Não Perturbe desativado! Recolhimento de louça do café e reposição de frigobar liberados normalmente."
+      : "Modo Não Perturbe desativado! A reposição diária do frigobar poderá ocorrer normalmente.";
 
   res.json({
     success: true,
     doNotDisturb: effectiveToday,
     mode: resolvedMode,
     anserveDnd: buildGuestAnserveDndPayload(r, todayStr),
-    message: effectiveToday
-      ? resolvedMode === "today"
-        ? "Modo Não Perturbe ativado para hoje! A equipe do frigobar (Anserve) não entrará no seu flat hoje."
-        : "Modo Não Perturbe ativado para toda a estadia! A equipe do frigobar (Anserve) não entrará até você desativar (exceto conferência após seu check-out)."
-      : "Modo Não Perturbe desativado! A reposição diária do frigobar poderá ocorrer normalmente."
+    message
   });
 });
 
@@ -87941,6 +88411,7 @@ app.get("/api/breakfast/orders", (req, res) => {
         (cr.flatId === matchingRes.flatId || String(cr.flatNumber) === String(matchingRes.flatNumber)) &&
         !cr.isDeleted && cr.status !== "deleted" &&
         !cr.isInstructionOnly && !cr.isBedAdjustmentOnly &&
+        !isBreakfastDishesRequest(cr) &&
         cr.source !== "stayover" && cr.cleaningType !== "stayover" && cr.type !== "stayover" &&
         Boolean(cr.isVacant && cr.isVacantExplicitlySet) &&
         cr.requestDate > matchingRes.checkinDate &&
@@ -90126,6 +90597,7 @@ app.post("/api/breakfast/orders", (req, res) => {
     }
   }
 
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
 
   createNotification({
@@ -90309,6 +90781,7 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
     db.breakfastOrders.unshift(savedOrder);
   }
 
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
 
   createNotification({
@@ -90361,6 +90834,7 @@ app.patch("/api/breakfast/orders/:id/status", (req, res) => {
     order.cancelledManually = true;
   }
   order.updatedAt = new Date().toISOString();
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
 
   res.json({ success: true, order });
@@ -90393,6 +90867,7 @@ app.delete("/api/breakfast/orders/:id", (req, res) => {
   }
 
   db.breakfastOrders.splice(idx, 1);
+  if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
 
   res.json({ success: true, message: "Pedido cancelado com sucesso." });
@@ -106565,11 +107040,12 @@ function serveSpaWithMetadata(distFolder, req, res) {
         )
       : "";
 
-    const headExtraHtml = buildSeoHeadExtraHtml(seoPolicy, db, { trackingHeadStubHtml });
+    const effectiveDbForSeo = buildEffectiveDbWithLiveGoogleReviews(db, DEFAULT_SITE_CONFIG);
+    const headExtraHtml = buildSeoHeadExtraHtml(seoPolicy, effectiveDbForSeo, { trackingHeadStubHtml });
     html = html.replace("<!-- __SEO_HEAD_EXTRA__ -->", () => headExtraHtml);
 
     const ssrSnapshotHtml = seoPolicy.isIndexable && seoPolicy.routeSpec
-      ? buildSsrSemanticSnapshotHtml(seoPolicy.routeSpec, db)
+      ? buildSsrSemanticSnapshotHtml(seoPolicy.routeSpec, effectiveDbForSeo)
       : "";
     html = html.replace("<!-- __SSR_SEO_SNAPSHOT__ -->", () => ssrSnapshotHtml);
 
@@ -126269,6 +126745,14 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
         });
       }, 90000);
     }, 40000);
+
+    // Sincronização automática 24/7 das avaliações do Google via Places API (New) — cache volátil de 24h (~30 chamadas/mês)
+    startGooglePlacesReviewsScheduler({
+      db,
+      isDatabaseReady: () => !pgPool || pgHydratedSuccessfully,
+      createNotification,
+      logAuditEvent
+    });
   }
 });
 httpServer.on("error", (err) => {

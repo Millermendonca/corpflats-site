@@ -40,7 +40,7 @@ export const PUBLIC_SEO_SLUGS = [
 ];
 
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 29;
+export const DEFAULT_GBP_REVIEW_COUNT = 48;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 
@@ -136,6 +136,48 @@ const DEFAULT_FALLBACK_TESTIMONIALS = [
     rating: 5,
     comment:
       "Equipado com alguns utensílios de cozinha pra fazer refeições rápidas no local. Cama confortável.",
+  },
+  {
+    id: 13,
+    name: "Leticia Lacerda",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Flat aconchegante e com ótima localização",
+  },
+  {
+    id: 14,
+    name: "José Marcos da Silva Marcos",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Nota 10 em todos os requisitos",
+  },
+  {
+    id: 15,
+    name: "Ricardo Henrique",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Ótima experiência, aliás sempre foi! Pois sempre estou a trabalho em Campos me hospedou com vcs! Faz meu fim de dia ser perfeito. Local o de encontro um descanso digno.",
+  },
+  {
+    id: 16,
+    name: "Carla Monteiro",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Excelente quarto e localização.",
+  },
+  {
+    id: 17,
+    name: "Grandson Galindo",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Quatro limpo, organizado e ótimo café da manhã",
+  },
+  {
+    id: 18,
+    name: "Patricia Bonfim",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro.",
   },
 ];
 

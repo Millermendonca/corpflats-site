@@ -30,7 +30,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Textarea } from "@/components/ui/textarea"
 import { 
   ChevronLeft, ChevronRight, CheckSquare, PlusCircle, Sparkles, Filter, X, RefreshCw, Upload, FileSpreadsheet,
-  Calendar as CalendarIcon, UserCheck, CheckCircle2, BedDouble, Coins, MessageSquare, RotateCcw
+  Calendar as CalendarIcon, UserCheck, CheckCircle2, BedDouble, Coins, MessageSquare, RotateCcw, Coffee
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
@@ -251,24 +251,42 @@ export default function Dashboard() {
     })
   }, [checkouts])
 
+  const isBreakfastDishesCard = (f: any) =>
+    Boolean(
+      f?.isBreakfastDishesOnly ||
+      f?.cleaningRequest?.isBreakfastDishesOnly ||
+      f?.source === "breakfast_dishes" ||
+      f?.cleaningType === "breakfast_dishes" ||
+      f?.type === "breakfast_dishes" ||
+      f?.cleaningRequest?.source === "breakfast_dishes" ||
+      f?.cleaningRequest?.cleaningType === "breakfast_dishes" ||
+      f?.cleaningRequest?.type === "breakfast_dishes"
+    )
+
   // Filtered flats according to active status filter
   const filteredFlats = useMemo(() => {
     if (!sortedFlats || !Array.isArray(sortedFlats)) return []
     // Instruções operacionais: concluiu, sumiu! Não exibe no painel de quartos quando concluídas
-    // Para camareiras, quartos com No Show não entram na fila de quartos para higienização
+    // Para camareiras, quartos com No Show e recolhimentos de louça com Não Perturbe ativo não entram na fila
     const baseFlats = sortedFlats.filter((f: any) => {
       const isInst = Boolean(f?.isInstructionOnly || f?.cleaningRequest?.isInstructionOnly || f?.type === "instruction" || f?.source === "manual_instruction" || f?.isBedAdjustmentOnly || f?.cleaningRequest?.isBedAdjustmentOnly)
+      const isDishes = isBreakfastDishesCard(f)
+      const isDnd = Boolean(f?.doNotDisturb || f?.cleaningRequest?.doNotDisturb)
       const st = f?.cleaningRequest?.status || f?.status || "dirty"
       if (isInst && st === "clean") return false
       if (!isAdmin && st === "no_show") return false
+      if (!isAdmin && isDishes && isDnd && st !== "clean") return false
       return true
     })
 
     if (statusFilter === "all") return baseFlats
+    if (statusFilter === "breakfast_dishes") {
+      return baseFlats.filter((f: any) => isBreakfastDishesCard(f))
+    }
     if (statusFilter === "cleaning_now") {
       return baseFlats.filter((f: any) => {
         const isInst = Boolean(f?.isInstructionOnly || f?.cleaningRequest?.isInstructionOnly || f?.type === "instruction" || f?.source === "manual_instruction" || f?.isBedAdjustmentOnly || f?.cleaningRequest?.isBedAdjustmentOnly)
-        if (isInst) return false
+        if (isInst || isBreakfastDishesCard(f)) return false
         const st = f?.cleaningRequest?.status || "dirty"
         return st === "cleaning_now" || st === "will_clean"
       })
@@ -276,7 +294,7 @@ export default function Dashboard() {
     if (statusFilter === "dirty") {
       return baseFlats.filter((f: any) => {
         const isInst = Boolean(f?.isInstructionOnly || f?.cleaningRequest?.isInstructionOnly || f?.type === "instruction" || f?.source === "manual_instruction" || f?.isBedAdjustmentOnly || f?.cleaningRequest?.isBedAdjustmentOnly)
-        if (isInst) return false
+        if (isInst || isBreakfastDishesCard(f)) return false
         const st = f?.cleaningRequest?.status || "dirty"
         return st === "dirty"
       })
@@ -284,12 +302,13 @@ export default function Dashboard() {
     if (statusFilter === "clean") {
       return baseFlats.filter((f: any) => {
         const isInst = Boolean(f?.isInstructionOnly || f?.cleaningRequest?.isInstructionOnly || f?.type === "instruction" || f?.source === "manual_instruction" || f?.isBedAdjustmentOnly || f?.cleaningRequest?.isBedAdjustmentOnly)
-        if (isInst) return false // Instrução não é quarto limpo
+        if (isInst || isBreakfastDishesCard(f)) return false // Instrução e louça não são quartos limpos pagos
         const st = f?.cleaningRequest?.status || "dirty"
         return st === "clean"
       })
     }
     return baseFlats.filter((f: any) => {
+      if (isBreakfastDishesCard(f)) return false
       const st = f?.cleaningRequest?.status || "dirty"
       return st === statusFilter
     })
@@ -568,14 +587,51 @@ export default function Dashboard() {
               </div>
             )}
 
+            {/* Chip dedicado de Recolhimento de Louça de Café (quando houver cards no dia) */}
+            {Number((summary as any)?.totalBreakfastDishes || 0) > 0 && (
+              <button
+                type="button"
+                onClick={() => toggleFilter("breakfast_dishes")}
+                className={cn(
+                  "w-full sm:w-auto inline-flex items-center justify-between sm:justify-start gap-2.5 px-4 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer shadow-2xs",
+                  statusFilter === "breakfast_dishes"
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] ring-2 ring-[#C5A059]/40"
+                    : "bg-amber-50/80 dark:bg-amber-950/25 border-[#C5A059]/50 text-[#091E26] dark:text-[#E5C98B] hover:bg-amber-100/70"
+                )}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <Coffee className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                  <span>Recolher Louça de Café</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-[11px]">
+                  <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 font-extrabold px-2 py-0 text-[10px]">
+                    {Number((summary as any)?.totalBreakfastDishesPending || 0)} pendente{Number((summary as any)?.totalBreakfastDishesPending || 0) === 1 ? "" : "s"}
+                  </Badge>
+                  {Number((summary as any)?.totalBreakfastDishesDone || 0) > 0 && (
+                    <Badge className="bg-emerald-600 text-white border-none font-bold px-2 py-0 text-[10px]">
+                      {Number((summary as any)?.totalBreakfastDishesDone || 0)} recolhida{Number((summary as any)?.totalBreakfastDishesDone || 0) === 1 ? "" : "s"}
+                    </Badge>
+                  )}
+                </span>
+              </button>
+            )}
+
             {/* Active Filter Notice */}
             {statusFilter !== "all" && (
               <div className="flex flex-wrap items-center justify-between gap-2 bg-muted/60 border border-border/80 px-3.5 py-2 rounded-xl text-xs">
                 <div className="flex items-center gap-2 text-slate-700 dark:text-slate-300 font-medium">
                   <Filter className="w-3.5 h-3.5 text-primary shrink-0" />
                   <span>
-                    Exibindo apenas quartos: <strong>
-                      {statusFilter === "dirty" ? "Sujos" : statusFilter === "clean" ? "Limpos" : statusFilter === "cleaning_now" ? "Limpando" : "Pendências"}
+                    Exibindo apenas: <strong>
+                      {statusFilter === "dirty"
+                        ? "Sujos"
+                        : statusFilter === "clean"
+                          ? "Limpos"
+                          : statusFilter === "cleaning_now"
+                            ? "Limpando"
+                            : statusFilter === "breakfast_dishes"
+                              ? "Recolhimento de Louça de Café"
+                              : "Pendências"}
                     </strong> ({filteredFlats.length})
                   </span>
                 </div>

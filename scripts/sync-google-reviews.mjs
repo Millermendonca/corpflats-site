@@ -42,8 +42,11 @@ function readCurrentStatus() {
   const ratingMatch = lpCode.match(/export const DEFAULT_GBP_RATING_VALUE = ([0-9.]+);/);
   const countMatch = lpCode.match(/export const DEFAULT_GBP_REVIEW_COUNT = (\d+);/);
 
+  const demoCode = fs.readFileSync(demoApiPath, "utf-8");
+  const lastSyncedMatch = demoCode.match(/gbpLastSyncedAt:\s*"([^"]*)"/);
+
   const prerenderCode = fs.readFileSync(prerenderApiPath, "utf-8");
-  const blockMatch = prerenderCode.match(/const DEFAULT_FALLBACK_TESTIMONIALS = \[([\s\S]*?)\n\];/);
+  const blockMatch = prerenderCode.match(/const DEFAULT_FALLBACK_TESTIMONIALS = \[([\s\S]*?)\r?\n\];/);
   const existingAuthors = [];
   if (blockMatch) {
     const nameRegex = /name:\s*"([^"]+)"/g;
@@ -56,6 +59,7 @@ function readCurrentStatus() {
   return {
     gbpRatingValue: ratingMatch ? Number(ratingMatch[1]) : null,
     gbpReviewCount: countMatch ? Number(countMatch[1]) : null,
+    gbpLastSyncedAt: lastSyncedMatch ? lastSyncedMatch[1] : null,
     existingCount: existingAuthors.length,
     existingAuthors,
   };
@@ -118,6 +122,7 @@ fs.writeFileSync(lpPath, lpCode, "utf-8");
 
 // 2. Atualiza seo-prerender.mjs + espelho scripts/seo-prerender.mjs
 let prerenderCode = fs.readFileSync(prerenderApiPath, "utf-8");
+const prerenderEol = prerenderCode.includes("\r\n") ? "\r\n" : "\n";
 prerenderCode = prerenderCode
   .replace(/export const DEFAULT_GBP_RATING_VALUE = [0-9.]+;/, `export const DEFAULT_GBP_RATING_VALUE = ${ratingFixed};`)
   .replace(/export const DEFAULT_GBP_REVIEW_COUNT = \d+;/, `export const DEFAULT_GBP_REVIEW_COUNT = ${count};`);
@@ -126,12 +131,13 @@ if (newReviewsToAdd.length > 0) {
   let nextId = current.existingCount + 1;
   const entriesStr = newReviewsToAdd
     .map(
-      (r) => `  {\n    id: ${nextId++},\n    name: ${JSON.stringify(r.name)},\n    city: "Avaliação 5★ no Google",\n    rating: 5,\n    comment: ${JSON.stringify(r.comment)},\n  },`
+      (r) =>
+        `  {${prerenderEol}    id: ${nextId++},${prerenderEol}    name: ${JSON.stringify(r.name)},${prerenderEol}    city: "Avaliação 5★ no Google",${prerenderEol}    rating: 5,${prerenderEol}    comment: ${JSON.stringify(r.comment)},${prerenderEol}  },`
     )
-    .join("\n");
+    .join(prerenderEol);
   prerenderCode = prerenderCode.replace(
-    /(const DEFAULT_FALLBACK_TESTIMONIALS = \[[\s\S]*?)(\n\];)/,
-    `$1\n${entriesStr}$2`
+    /(const DEFAULT_FALLBACK_TESTIMONIALS = \[[\s\S]*?)(\r?\n\];)/,
+    `$1${prerenderEol}${entriesStr}$2`
   );
 }
 fs.writeFileSync(prerenderApiPath, prerenderCode, "utf-8");
@@ -139,6 +145,7 @@ fs.copyFileSync(prerenderApiPath, prerenderScriptPath);
 
 // 3. Atualiza demo-server.mjs + espelho scripts/demo-server.mjs
 let demoCode = fs.readFileSync(demoApiPath, "utf-8");
+const demoEol = demoCode.includes("\r\n") ? "\r\n" : "\n";
 demoCode = demoCode
   .replace(/gbpRatingValue:\s*[0-9.]+,/, `gbpRatingValue: ${ratingFixed},`)
   .replace(/gbpReviewCount:\s*\d+,/, `gbpReviewCount: ${count},`)
@@ -149,12 +156,13 @@ if (newReviewsToAdd.length > 0) {
   let nextId = current.existingCount + 1;
   const demoEntries = newReviewsToAdd
     .map(
-      (r) => `    {\n      id: ${nextId++},\n      name: ${JSON.stringify(r.name)},\n      city: "Avaliação 5★ no Google",\n      rating: 5,\n      comment: ${JSON.stringify(r.comment)},\n      avatar: ""\n    }`
+      (r) =>
+        `    {${demoEol}      id: ${nextId++},${demoEol}      name: ${JSON.stringify(r.name)},${demoEol}      city: "Avaliação 5★ no Google",${demoEol}      rating: 5,${demoEol}      comment: ${JSON.stringify(r.comment)},${demoEol}      avatar: ""${demoEol}    }`
     )
-    .join(",\n");
+    .join(`,${demoEol}`);
   demoCode = demoCode.replace(
-    /(gbpSyncVersion:\s*"[^"]*",\s*testimonials:\s*\[[\s\S]*?)(\n  \],)/,
-    `$1,\n${demoEntries}$2`
+    /(gbpSyncVersion:\s*"[^"]*",\s*testimonials:\s*\[[\s\S]*?)(\r?\n  \],)/,
+    `$1,${demoEol}${demoEntries}$2`
   );
 }
 fs.writeFileSync(demoApiPath, demoCode, "utf-8");
@@ -163,15 +171,17 @@ fs.copyFileSync(demoApiPath, demoScriptPath);
 // 4. Atualiza booking-engine.tsx se houver novos comentários
 if (newReviewsToAdd.length > 0) {
   let beCode = fs.readFileSync(bookingEnginePath, "utf-8");
+  const beEol = beCode.includes("\r\n") ? "\r\n" : "\n";
   let nextId = current.existingCount + 1;
   const beEntries = newReviewsToAdd
     .map(
-      (r) => `    {\n      id: ${nextId++},\n      name: ${JSON.stringify(r.name)},\n      city: "Avaliação 5★ no Google",\n      rating: 5,\n      comment: ${JSON.stringify(r.comment)}\n    }`
+      (r) =>
+        `    {${beEol}      id: ${nextId++},${beEol}      name: ${JSON.stringify(r.name)},${beEol}      city: "Avaliação 5★ no Google",${beEol}      rating: 5,${beEol}      comment: ${JSON.stringify(r.comment)}${beEol}    }`
     )
-    .join(",\n");
+    .join(`,${beEol}`);
   beCode = beCode.replace(
-    /(const DEFAULT_GOOGLE_TESTIMONIALS = \[[\s\S]*?)(\n  \])/,
-    `$1,\n${beEntries}$2`
+    /(const DEFAULT_GOOGLE_TESTIMONIALS = \[[\s\S]*?)(\r?\n  \])/,
+    `$1,${beEol}${beEntries}$2`
   );
   fs.writeFileSync(bookingEnginePath, beCode, "utf-8");
 }

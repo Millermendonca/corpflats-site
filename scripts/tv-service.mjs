@@ -864,7 +864,13 @@ export function registerTvRoutes(app, deps) {
       const bfMenuData = bfMenuRes.ok ? bfMenuRes.data : {};
       const bfSlotsData = bfSlotsRes.ok ? bfSlotsRes.data : {};
 
-      // 2. Regra estrita do Não Perturbe: B2B (Governança + Frigobar) vs Demais Canais (Apenas Frigobar Anserve)
+      // 2. Café da Manhã (calculado antes do DND para definir escopo exato)
+      const hasBf =
+        typeof hasReservationBreakfast === "function"
+          ? Boolean(hasReservationBreakfast(activeRes))
+          : Boolean(portalData?.hasBreakfast);
+
+      // 3. Regra estrita do Não Perturbe: B2B (Governança + Frigobar) vs Não-B2B com Café (Louça do Café + Frigobar) vs Sem Café (Frigobar)
       const b2bDndActive = Boolean(portalData?.reservation?.doNotDisturb);
       const anserveDndObj = portalData?.anserveDnd || minibarData?.anserveDnd || {};
       const anserveDndActive = Boolean(anserveDndObj.active ?? portalData?.reservation?.anserveDoNotDisturb);
@@ -873,16 +879,44 @@ export function registerTvRoutes(app, deps) {
         ? {
             available: true,
             scope: "b2b_all",
+            includesHousekeeping: true,
+            includesBreakfastDishes: false,
+            includesMinibar: true,
+            hasBreakfast: hasBf,
             title: "Não Perturbe (Governança & Frigobar)",
             subtitle: "Reserva Corporativa B2B • Suspende arrumação diária e reposição do frigobar",
             active: b2bDndActive,
             mode: activeRes.doNotDisturbMode || "today",
             reasonUnavailable: null
           }
+        : hasBf
+        ? {
+            available: stayNights > 1,
+            scope: "breakfast_and_minibar",
+            includesHousekeeping: false,
+            includesBreakfastDishes: true,
+            includesMinibar: true,
+            hasBreakfast: true,
+            title: "Não Perturbe (Louça do Café & Frigobar)",
+            subtitle:
+              stayNights > 1
+                ? "Suspende o recolhimento de louças do café e a reposição diária do frigobar (a entrega do café agendado continua normalmente)"
+                : "Estadia de 1 diária: não há visitas intermediárias durante a hospedagem",
+            active: stayNights > 1 ? anserveDndActive : false,
+            mode: activeRes.anserveDoNotDisturbMode || "today",
+            reasonUnavailable:
+              stayNights <= 1
+                ? "Sua reserva possui 1 diária, portanto nenhuma equipe baterá na porta para recolhimento de louça ou reposição durante sua estadia."
+                : null
+          }
         : {
             available: stayNights > 1,
             scope: "anserve_only",
-            title: "Não Perturbe do Frigobar",
+            includesHousekeeping: false,
+            includesBreakfastDishes: false,
+            includesMinibar: true,
+            hasBreakfast: false,
+            title: "Não Perturbe (Frigobar)",
             subtitle:
               stayNights > 1
                 ? "Suspende batidas na porta da equipe de conferência/reposição diária do frigobar"
@@ -895,11 +929,6 @@ export function registerTvRoutes(app, deps) {
                 : null
           };
 
-      // 3. Café da Manhã
-      const hasBf =
-        typeof hasReservationBreakfast === "function"
-          ? Boolean(hasReservationBreakfast(activeRes))
-          : Boolean(portalData?.hasBreakfast);
       const bfTargetDate = bNow.hour >= 10 ? addDaysYmd(todayStr, 1) : (activeRes.checkinDate === todayStr ? addDaysYmd(todayStr, 1) : todayStr);
       const canOrderBfForTargetDate = bfTargetDate > activeRes.checkinDate && bfTargetDate <= activeRes.checkoutDate;
 

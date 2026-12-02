@@ -9491,8 +9491,9 @@ export async function callGeminiAi({
             telemetryModule
           });
 
-          // Se a continuação stateful falhar com HTTP 400/404, cai perfeitamente para o modo stateless
-          if (!nextRes.ok && (nextRes.status === 400 || nextRes.status === 404)) {
+          // Se a continuação stateful falhar (400/404/5xx ou saída vazia sem novas chamadas), cai perfeitamente para o modo stateless
+          const statefulReturnedEmpty = nextRes.ok && !nextRes.text && (!Array.isArray(nextRes.functionCalls) || nextRes.functionCalls.length === 0);
+          if ((!nextRes.ok && (nextRes.status === 400 || nextRes.status === 404 || nextRes.status >= 500 || !nextRes.status)) || statefulReturnedEmpty) {
             activeInteractionId = null;
             nextRes = await createGeminiInteraction({
               apiKey,
@@ -9716,6 +9717,10 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
 
   const clientScopedFaqs = allFaqItems
     .filter(faq => faq && faq.status === "ativo" && isClientScopedFaq(faq) && isFaqApplicableToClient(faq, phone));
+
+  // Mantém lista unificada para contingência heurística local (preservando filtro de preço)
+  const applicableFaqs = [...globalStaticFaqs, ...clientScopedFaqs]
+    .filter(faq => !(isPricingQuery && isOperationalNonPricingFaq(faq)));
 
   const globalFaqStaticSection = globalStaticFaqs.length > 0
     ? `\n## FAQS OFICIAIS ATIVAS:\n${globalStaticFaqs.map(formatFaqEntry).join("\n")}\n`
@@ -15589,46 +15594,92 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
   return "";
 }
 
+const NON_PLATE_3LETTER_PREFIXES = new Set([
+  "RES", "PKG", "CPF", "CEP", "PIX", "NFS", "BRL", "USD", "EUR",
+  "TEL", "CEL", "OBS", "EXT", "DOC", "REF", "COD", "APT", "FLT",
+  "POR", "COM", "ANO", "DIA", "ATE", "QUE", "UMA", "NAO", "SIM",
+  "TEM", "SAO", "VAI", "VOU", "PRA", "PRO", "MAS", "SEU", "MEU",
+  "NOS", "DOS", "DAS", "UNS", "NUM", "MES", "VER", "SER", "TER",
+  "DAR", "FOI", "ERA", "SUL", "RUA", "VIA", "AVN", "HOR", "MIN",
+  "SEG", "QUA", "QUI", "SEX", "SAB", "DOM", "JAN", "FEV", "MAR",
+  "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ"
+]);
+
+export function hasExplicitVehiclePlate(text = "") {
+  const raw = String(text || "");
+  if (!raw) return false;
+  const matches = raw.matchAll(/(?:^|[^a-zA-Z0-9])([a-zA-Z]{3})([\s./-]*)(\d)[\s-]*([a-zA-Z0-9])[\s-]*(\d{2})(?=$|[^a-zA-Z0-9])/g);
+  for (const m of matches) {
+    const letters = String(m[1] || "").toUpperCase();
+    const sep = String(m[2] || "");
+    const d1 = String(m[3] || "");
+    const c5 = String(m[4] || "").toUpperCase();
+    const d67 = String(m[5] || "");
+    const isMercosul = /[A-Z]/.test(c5);
+    if (NON_PLATE_3LETTER_PREFIXES.has(letters) && (!isMercosul || /^\s+$/.test(sep))) {
+      continue;
+    }
+    // Evita falso positivo em anos (ex: "em 2026" ou "ate 2027") quando separado por espaço no padrão antigo
+    if (!isMercosul && /\s/.test(sep) && /^20[23]\d$/.test(`${d1}${c5}${d67}`)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 const PAUSED_VEHICLE_SIGNAL_RE =
-  /\b(?:[a-z]{3}[\s-]?\d[a-z0-9]\d{2}|garagem|estaciona\w*|vaga|ve[ií]culo|carro|autom[oó]vel|moto|caminhonete|suv|pickup|picape|placa|locadora|alugad[oa]|localiza|movida|unidas|crlv|sedan|hatch|fiat|volks\w*|vw|chevrolet|ford|toyota|honda|hyundai|renault|jeep|nissan|peugeot|citro[eë]n|byd|chery|caoa|mitsubishi|kia|bmw|mercedes|audi|volvo|ram|onix|hb20|polo|gol|voyage|virtus|t-?cross|nivus|taos|corolla|hilux|yaris|sw4|civic|hr-?v|city|fit|creta|kwid|sandero|logan|duster|kicks|versa|argo|mobi|cronos|pulse|fastback|strada|toro|uno|palio|compass|renegade|commander|tracker|spin|cruze|s10|ranger|ecosport|dolphin|song|tiggo|saveiro|montana|oroch|frontier|l200|triton|pajero|208|2008|c3|branc[oa]|pret[oa]|prat[ao]|cinza|vermelh[oa]|azul|chumbo|grafite|bege|vinho|dourad[oa])\b/i;
+  /\b(?:garagem|estaciona\w*|vaga|manobrista|subsolo|ve[ií]culo|carro|autom[oó]vel|moto|motocicleta|scooter|caminhonete|camionete|suv|pickup|pick-?up|picape|utilit[aá]rio|furg[aã]o|van|frota|placa|renavam|chassi|locadora|alugad[oa]|aluguei|localiza|movida|unidas|crlv|sedan|sed[aã]|hatch|fiat|volks\w*|vw|chevrolet|gm|ford|toyota|honda|hyundai|renault|jeep|nissan|peugeot|citro[eë]n|byd|chery|caoa|mitsubishi|kia|bmw|mercedes|audi|volvo|ram|gwm|haval|suzuki|subaru|land\s*rover|porsche|mini|dodge|iveco|jac|geely|omoda|jaecoo|yamaha|kawasaki|ducati|triumph|onix|prisma|celta|corsa|classic|cobalt|agile|astra|vectra|equinox|trailblazer|s10|silverado|tracker|spin|cruze|montana|hb20s?|creta|ix35|tucson|santa\s*fe|azera|kona|i30|elantra|polo|gol|voyage|virtus|t-?cross|nivus|taos|fox|spacefox|crossfox|up|jetta|passat|tiguan|amarok|saveiro|tera|corolla|hilux|yaris|sw4|etios|rav4|prius|camry|civic|hr-?v|wr-?v|zr-?v|cr-?v|city|fit|accord|kwid|sandero|logan|stepway|duster|captur|kardian|oroch|clio|megane|fluence|master|kangoo|kicks|versa|sentra|march|frontier|argo|mobi|cronos|pulse|fastback|strada|toro|titano|uno|palio|siena|punto|bravo|idea|doblo|fiorino|ducato|compass|renegade|commander|ka|fiesta|focus|fusion|ranger|ecosport|bronco|maverick|territory|dolphin|song|seal|yuan|king|shark|tiggo|arrizo|l200|triton|pajero|outlander|asx|eclipse|sportage|sorento|cerato|soul|picanto|niro|206|207|208|307|308|408|2008|3008|5008|c3|c4|cactus|aircross|basalt|xc40|xc60|xc90|ex30|jimny|vitara|evoque|discovery|defender|rampage|sprinter|transit|biz|titan|bros|xre|pcx|nmax|fazer|lander|branc[oa]|pret[oa]|prat[ao]|pratead[oa]|cinza|vermelh[oa]|azul|verde|amarel[oa]|laranja|marrom|chumbo|grafite|bege|vinho|bord[oô]|dourad[oa]|champag?ne|p[eé]rola|perolad[oa]|met[aá]lic[oa])\b/i;
 
 const PAUSED_NON_VEHICLE_CAPTION_RE =
   /\b(?:comprovante|pix|pagamento|boleto|nota\s*fiscal|nfse|recibo|identidade|selfie|passaporte|voucher|fatura|extrato)\b/i;
 
 const PAUSED_OUTBOUND_VEHICLE_PROMPT_RE =
-  /\b(?:placa|ve[ií]culo|carro|garagem|estacionamento|modelo\s+e\s+cor|qual\s+flat.*(?:carro|ve[ií]culo|placa)|liberar\s+na\s+garagem)\b/i;
+  /(?:(?:envi[ae]|mand[ae]|inform[ae]|pass[ae]|cadastr[ae]|confirm[ae]|qual(?:\s+[eé])?|vai\s+vir|vem\s+de|est[aá]\s+de|tem|precisa|liberar|atualizar|trocar|substituir)[^\n.!?]{0,70}\b(?:placa|ve[ií]culo|carro|garagem|estacionamento|modelo|cor)\b|\b(?:placa|modelo\s+e\s+cor|dados\s+do\s+(?:carro|ve[ií]culo)|qual\s+flat[^\n.!?]{0,45}(?:carro|ve[ií]culo|placa)|liberar\s+na\s+garagem|autoriza[cç][aã]o\s+(?:de\s+|da\s+)?garagem)\b)/i;
+
+const PAUSED_TRIVIAL_ACK_RE =
+  /^(?:ok|okay|blz|beleza|certo|entendi|obrigad[oa]|muito\s+obrigad[oa]|valeu|tmj|show|perfeito|combinado|tudo\s+bem|sim|n[aã]o|claro|pode\s+deixar|👍|🙏|✅|👌)[.!?\s]*$/i;
 
 /**
- * Pré-filtro operacional leve para evitar chamadas Gemini desnecessárias em conversas
- * pausadas/operador/copilot para mensagens comuns ("ok", "obrigado", "bom dia", comprovante PIX, etc.).
+ * Pré-filtro operacional leve (0 tokens Gemini) para disparar a extração silenciosa de veículo
+ * apenas quando houver sinal real de veículo/placa/garagem, evitando chamadas de IA em mensagens comuns.
  */
 export function shouldEvaluatePausedVehicleCapture({
   text = "",
   incomingInfo = null,
   history = [],
   guestContext = null,
-  conv = null
+  conv = null,
+  matchedGuest = null
 } = {}) {
   const cleanText = String(text || "").trim();
+  const quotedText = String(incomingInfo?.quotedText || "").trim();
   const hasDraft = Boolean(
     guestContext?.contextoSessao?.veiculo_rascunho ||
     guestContext?.contextoSessao?.reserva_atual?.veiculo_rascunho ||
     conv?.pendingVehicleDraft ||
-    guestContext?.matchedGuest?.pendingVehicleDraft
+    guestContext?.matchedGuest?.pendingVehicleDraft ||
+    matchedGuest?.pendingVehicleDraft
   );
   if (hasDraft) return { shouldCall: true, reason: "pending_vehicle_draft" };
 
-  // Verifica se o operador ou o bot perguntou sobre veículo/garagem nas últimas 2 mensagens enviadas (< 12h)
+  // Verifica se o hóspede citou/respondeu diretamente uma mensagem anterior pedindo dados do veículo/garagem
+  const quotedVehiclePrompt = Boolean(quotedText && PAUSED_OUTBOUND_VEHICLE_PROMPT_RE.test(quotedText));
+  if (quotedVehiclePrompt && cleanText && !isPureSocialGreeting(cleanText) && !PAUSED_TRIVIAL_ACK_RE.test(cleanText)) {
+    return { shouldCall: true, reason: "quoted_vehicle_prompt" };
+  }
+
+  // Verifica se o operador ou o bot perguntou sobre veículo/garagem nas últimas 3 mensagens enviadas (< 24h)
   const recentOutbound = (Array.isArray(history) ? history : [])
     .filter(m => m && m.fromMe && m.text)
-    .slice(-2);
+    .slice(-3);
   const nowMs = Date.now();
   const recentlyAskedVehicle = recentOutbound.some(m => {
     const tsMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
-    const isRecent = !tsMs || !Number.isFinite(tsMs) || (nowMs - tsMs) <= 12 * 60 * 60 * 1000;
+    const isRecent = !tsMs || !Number.isFinite(tsMs) || (nowMs - tsMs) <= 24 * 60 * 60 * 1000;
     return isRecent && PAUSED_OUTBOUND_VEHICLE_PROMPT_RE.test(String(m.text));
   });
-  if (recentlyAskedVehicle && cleanText && !isPureSocialGreeting(cleanText) && !/^(?:ok|okay|blz|beleza|certo|obrigad[oa]|valeu|tmj|show|perfeito|combinado|👍|🙏|✅)[.!?\s]*$/i.test(cleanText)) {
+  if (recentlyAskedVehicle && cleanText && !isPureSocialGreeting(cleanText) && !PAUSED_TRIVIAL_ACK_RE.test(cleanText)) {
     return { shouldCall: true, reason: "recent_outbound_vehicle_prompt" };
   }
 
@@ -15639,29 +15690,38 @@ export function shouldEvaluatePausedVehicleCapture({
   );
   if (hasMedia) {
     const itemType = String(incomingInfo?.type || incomingInfo?.mediaAttachments?.[0]?.type || "").toLowerCase();
-    const caption = String(incomingInfo?.caption || (cleanText && !/^\[(image|audio|document)\]$/i.test(cleanText) ? cleanText : "")).trim();
+    if (itemType === "sticker") {
+      return { shouldCall: false, reason: "sticker_ignored" };
+    }
+    const caption = String(incomingInfo?.caption || (cleanText && !/^\[(image|audio|document|video|sticker)\]$/i.test(cleanText) ? cleanText : "")).trim();
     const fileName = String(incomingInfo?.fileName || incomingInfo?.mediaAttachments?.[0]?.fileName || "").trim();
-    if (caption && PAUSED_NON_VEHICLE_CAPTION_RE.test(caption) && !PAUSED_VEHICLE_SIGNAL_RE.test(caption)) {
+    const normalizedFileName = fileName.replace(/[_\-.]+/g, " ");
+    const captionHasVehicle = PAUSED_VEHICLE_SIGNAL_RE.test(caption) || hasExplicitVehiclePlate(caption);
+    if (caption && PAUSED_NON_VEHICLE_CAPTION_RE.test(caption) && !captionHasVehicle) {
       return { shouldCall: false, reason: "media_non_vehicle_caption" };
     }
     if (itemType === "document" || /\.pdf$/i.test(fileName)) {
       const hasDocVehicleHint =
-        PAUSED_VEHICLE_SIGNAL_RE.test(caption) ||
-        /\b(?:crlv|crv|veic|placa|loca|movida|localiza|unidas|carro|renavam)\b/i.test(fileName);
-      if (!hasDocVehicleHint && !recentlyAskedVehicle) {
+        captionHasVehicle ||
+        hasExplicitVehiclePlate(normalizedFileName) ||
+        /\b(?:crlv|crv|veic\w*|placa|loca\w*|movida|localiza|unidas|carro|renavam|auto|garagem)\b/i.test(normalizedFileName);
+      if (!hasDocVehicleHint && !recentlyAskedVehicle && !quotedVehiclePrompt) {
         return { shouldCall: false, reason: "document_without_vehicle_hint" };
       }
     }
     return { shouldCall: true, reason: "media_candidate" };
   }
 
+  if (hasExplicitVehiclePlate(cleanText)) {
+    return { shouldCall: true, reason: "explicit_vehicle_plate" };
+  }
   if (!cleanText || cleanText.length < 3) {
     return { shouldCall: false, reason: "empty_or_short_text" };
   }
   if (isPureSocialGreeting(cleanText)) {
     return { shouldCall: false, reason: "pure_greeting" };
   }
-  if (/^(?:ok|okay|blz|beleza|certo|entendi|obrigad[oa]|muito\s+obrigad[oa]|valeu|show|perfeito|combinado|tudo\s+bem|sim|n[aã]o|claro|pode\s+deixar|👍|🙏|✅|👌)[.!?\s]*$/i.test(cleanText)) {
+  if (PAUSED_TRIVIAL_ACK_RE.test(cleanText)) {
     return { shouldCall: false, reason: "trivial_ack" };
   }
   if (PAUSED_VEHICLE_SIGNAL_RE.test(cleanText)) {
@@ -15685,11 +15745,13 @@ function buildCompactVehicleContextJson(contextoSessao = {}) {
     : undefined;
   return JSON.stringify({
     data_hoje: String(contextoSessao?.data_hora_atual || "").slice(0, 10),
+    estado_atual: contextoSessao?.estado_atual || null,
     hospede: contextoSessao?.dados_hospede?.nome || null,
     reserva_atual: res
       ? {
           reserva_id: res.reserva_id || res.id,
           nome_imovel: res.nome_imovel,
+          papel_remetente: res.papel_remetente || null,
           veiculo: res.veiculo || null,
           veiculo_rascunho: res.veiculo_rascunho || null,
           ...(compactPkg ? { pacote_multi_flat: compactPkg } : {})
@@ -15704,7 +15766,7 @@ const COMPACT_PAUSED_VEHICLE_TOOLS = [
     functionDeclarations: [
       {
         name: "atualizar_dados_hospede",
-        description: "Cadastra/atualiza dados de veículo (placa, marca, modelo, cor) na reserva ou pacote para liberação da garagem.",
+        description: "Cadastra/atualiza dados de veículo (placa, marca, modelo, cor) na reserva, pacote ou pré-captura para liberação da garagem.",
         parameters: {
           type: "OBJECT",
           properties: {
@@ -15738,31 +15800,40 @@ async function tryAutoRegisterVehicleInPausedConversation({
   try {
     const botSettings = getBotActionsSettings(db);
     if (!botSettings || botSettings.apiActionsEnabled === false || botSettings.allowedActions?.atualizar_dados_hospede === false) {
-      return { handled: false };
+      return { handled: false, skippedReason: "vehicle_action_disabled" };
     }
 
     const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
     if (!apiKey && typeof aiClientMock?.callGeminiAi !== "function") {
-      return { handled: false };
+      return { handled: false, skippedReason: "missing_gemini_key" };
     }
 
     const prevPaused = conv ? conv.aiPaused : undefined;
     const prevPausedAt = conv ? conv.aiPausedAt : undefined;
     const prevPausedReason = conv ? conv.aiPausedReason : undefined;
 
-    const history = Array.isArray(conv?.messages) ? conv.messages.slice(-4) : [];
-    const guestContext = buildGuestContext({ db, phone: cleanTarget, history });
-    guestContext.history = history;
+    // Usa até 12 mensagens no pré-filtro JS (0 tokens) e apenas as 4 últimas no prompt enviado ao Gemini
+    const gateHistory = Array.isArray(conv?.messages) ? conv.messages.slice(-12) : [];
+    const llmHistory = gateHistory.slice(-4);
+    const guestContext = buildGuestContext({ db, phone: cleanTarget, history: llmHistory });
+    guestContext.history = llmHistory;
+
+    const matchedDbGuest = Array.isArray(db?.guests)
+      ? db.guests.find(g => g && matchClientPhone(g.phone || g.whatsapp, cleanTarget))
+      : null;
+    const hasPendingPreResProposal = Array.isArray(db?.pendingPreReservationProposals) && db.pendingPreReservationProposals.some(
+      p => p && p.status === "pending_manager" && matchClientPhone(p.guestPhone, cleanTarget)
+    );
 
     const hasActiveOrFutureStay = Boolean(
-      guestContext?.contextoSessao?.reserva_ativa ||
-      guestContext?.contextoSessao?.reserva_atual ||
+      (guestContext?.estadoAtual !== "POS_CHECKOUT" && (
+        guestContext?.contextoSessao?.reserva_ativa ||
+        guestContext?.contextoSessao?.reserva_atual
+      )) ||
       conv?.pendingVehicleDraft ||
-      guestContext?.matchedGuest?.pendingVehicleDraft
+      matchedDbGuest?.pendingVehicleDraft ||
+      hasPendingPreResProposal
     );
-    if (!hasActiveOrFutureStay) {
-      return { handled: false, skippedReason: "no_active_stay_for_paused_vehicle" };
-    }
 
     const effectiveMsgText = String(
       incomingInfo?.text ||
@@ -15770,18 +15841,27 @@ async function tryAutoRegisterVehicleInPausedConversation({
       (incomingInfo?.type && incomingInfo.type !== "text" ? `[${incomingInfo.type}]` : "")
     ).trim();
 
-    // Pré-filtro operacional (economiza 70-90% de chamadas Gemini em conversas conduzidas por humanos/copilot)
-    if (!aiClientMock) {
-      const gate = shouldEvaluatePausedVehicleCapture({
-        text: effectiveMsgText,
-        incomingInfo,
-        history,
-        guestContext,
-        conv
-      });
-      if (!gate.shouldCall) {
-        return { handled: false, skippedReason: `paused_vehicle_pre_gate:${gate.reason}` };
-      }
+    // Pré-filtro operacional (0 tokens Gemini — garante que mensagens comuns nunca acionem IA)
+    const gate = shouldEvaluatePausedVehicleCapture({
+      text: effectiveMsgText,
+      incomingInfo,
+      history: gateHistory,
+      guestContext,
+      conv,
+      matchedGuest: matchedDbGuest
+    });
+    if (!gate.shouldCall) {
+      return { handled: false, skippedReason: `paused_vehicle_pre_gate:${gate.reason}` };
+    }
+
+    // Sem reserva ativa/futura, só permite pré-captura se houver placa explícita ou declaração clara de veículo/garagem
+    const hasStrongStandaloneVehicleSignal = Boolean(
+      gate.reason === "explicit_vehicle_plate" ||
+      gate.reason === "pending_vehicle_draft" ||
+      (gate.reason === "vehicle_keyword_or_plate" && /\b(?:placa|garagem|estaciona\w*|meu\s+carro|ve[ií]culo|locadora|crlv)\b/i.test(effectiveMsgText))
+    );
+    if (!hasActiveOrFutureStay && !hasStrongStandaloneVehicleSignal) {
+      return { handled: false, skippedReason: "no_active_stay_for_paused_vehicle" };
     }
 
     if (guestContext?.contextoSessao) {
@@ -15812,9 +15892,10 @@ async function tryAutoRegisterVehicleInPausedConversation({
     }
 
     const backgroundSystemInstruction = [
-      `# EXTRATOR SILENCIOSO DE VEÍCULO/GARAGEM (CONVERSA COM OPERADOR HUMANO)`,
+      `# EXTRATOR SILENCIOSO DE VEÍCULO/GARAGEM`,
       `Sua ÚNICA tarefa é detectar se a mensagem/mídia atual informa, complementa ou troca dados de VEÍCULO (placa, marca, modelo, cor, 2º carro ou flat alvo do veículo no pacote).`,
-      `- Se SIM: chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto seguindo \`instrucao_para_ia\` (sem abrir novos assuntos).`,
+      `- Se SIM (mesmo só placa, só modelo/cor, foto de carro/placa/CRLV, áudio com dados do veículo ou resposta indicando o flat do pacote): chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto e cordial seguindo \`instrucao_para_ia\` (sem abrir outros assuntos).`,
+      `- Se já existir um veículo na reserva, ainda assim chame \`atualizar_dados_hospede\` se o cliente estiver atualizando, complementando ou trocando os dados.`,
       `- Se NÃO for veículo (saudação, pagamento, RG/CNH sem carro, dúvida geral): NÃO chame ferramentas e responda exatamente \`NO_VEHICLE_ACTION\`.`,
       `# CONTEXTO ATUAL: ${buildCompactVehicleContextJson(guestContext.contextoSessao)}`
     ].join("\n");
@@ -15823,12 +15904,12 @@ async function tryAutoRegisterVehicleInPausedConversation({
       ? aiClientMock.callGeminiAi
       : callGeminiAi;
 
-    const geminiRes = await invokeGemini({
+    const baseInvokeArgs = {
       apiKey,
       systemInstruction: backgroundSystemInstruction,
       prompt: effectiveMsgText,
       quotedText: String(incomingInfo?.quotedText || "").trim(),
-      history,
+      history: llmHistory,
       db,
       tools: COMPACT_PAUSED_VEHICLE_TOOLS,
       requesterRole: "guest",
@@ -15839,13 +15920,37 @@ async function tryAutoRegisterVehicleInPausedConversation({
       conversation: conv,
       guestContext,
       mediaContentBlocks,
-      role: "lite",
-      thinkingLevel: mediaContentBlocks.length > 0 ? "low" : "minimal",
-      maxOutputTokensOverride: 384,
+      maxOutputTokensOverride: 768,
       telemetryModule: "sofia_paused_vehicle_capture"
+    };
+
+    let geminiRes = await invokeGemini({
+      ...baseInvokeArgs,
+      role: "lite",
+      thinkingLevel: "low"
     });
 
-    if (!geminiRes?.ok || geminiRes.functionCall?.name !== "atualizar_dados_hospede") {
+    // Escalonamento cirúrgico para 3.8-flash SOMENTE se o modelo lite falhar/não extrair em mídia ou placa explícita
+    const liteCalledTool = geminiRes?.functionCall?.name === "atualizar_dados_hospede";
+    const shouldEscalateToFlash = Boolean(
+      !aiClientMock &&
+      !liteCalledTool &&
+      (mediaContentBlocks.length > 0 || gate.reason === "explicit_vehicle_plate" || hasExplicitVehiclePlate(effectiveMsgText)) &&
+      (!geminiRes?.ok || !/^NO_VEHICLE_ACTION$/i.test(String(geminiRes?.text || "").trim()) || hasExplicitVehiclePlate(effectiveMsgText))
+    );
+    if (shouldEscalateToFlash) {
+      const flashRes = await invokeGemini({
+        ...baseInvokeArgs,
+        role: "reasoning",
+        thinkingLevel: "low"
+      });
+      if (flashRes?.functionCall?.name === "atualizar_dados_hospede") {
+        geminiRes = flashRes;
+      }
+    }
+
+    const calledVehicleTool = geminiRes?.functionCall?.name === "atualizar_dados_hospede";
+    if (!calledVehicleTool || (!geminiRes?.ok && !geminiRes?.functionResult)) {
       return { handled: false };
     }
 
@@ -15876,7 +15981,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
 
     const rawCandidate = String(geminiRes.text || "").trim();
     let replyText = (rawCandidate && !/^NO_VEHICLE_ACTION$/i.test(rawCandidate))
-      ? stripRedundantGreetingForOngoingConversation(rawCandidate, history, effectiveMsgText, guestContext)
+      ? stripRedundantGreetingForOngoingConversation(rawCandidate, llmHistory, effectiveMsgText, guestContext)
       : buildFallbackVehicleConfirmationFromToolResult(fnResult);
 
     if (!replyText) {
@@ -16015,12 +16120,7 @@ export async function processAiInboundMessage({
   const aiConfig = getWhatsAppAiConfig(db);
   const aiChannel = db?.zapiConfig?.channels?.ai_agent || null;
 
-  // 1. Verifica se a IA está habilitada globalmente ou no canal ai_agent
-  if (aiConfig.enabled === false || aiChannel?.enabled === false) {
-    return { skipped: true, reason: "ai_disabled" };
-  }
-
-  // 1.5. Verifica Blacklist do canal ai_agent
+  // 1. Verifica Blacklist do canal ai_agent
   const targetNorm = cleanWhatsAppPhone(cleanTarget);
   if (Array.isArray(aiChannel?.blacklist) && aiChannel.blacklist.length > 0) {
     const isBlacklisted = aiChannel.blacklist
@@ -16033,7 +16133,7 @@ export async function processAiInboundMessage({
     }
   }
 
-  // 2. Obtém ou cria a conversa antes da checagem de modo de teste / pausa
+  // 2. Obtém a conversa antes da checagem de Sofia desativada / modo de teste / pausa
   let conv = (db?.whatsappConversations || []).find(c => {
     const p = cleanWhatsAppPhone(c.phone);
     return p && (p.endsWith(cleanTarget.slice(-8)) || cleanTarget.endsWith(p.slice(-8)));
@@ -16043,6 +16143,107 @@ export async function processAiInboundMessage({
   const isPendingEmailCorrectionReply = !isDev && hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv);
   const isPendingGuestPhoneCorrectionReply = !isDev && hasActivePendingGuestPhoneCorrectionForRequester(db, cleanTarget, conv);
   const isPendingCorrectionReply = isPendingEmailCorrectionReply || isPendingGuestPhoneCorrectionReply;
+
+  // 2.1. Quando a Sofia está DESATIVADA globalmente ou no canal ai_agent:
+  // NÃO processa mensagens comuns com IA (0 tokens Gemini), mas mantém ativas as ações operacionais
+  // direcionadas: captura automática de placa/veículo (somente sob sinal real no pré-filtro),
+  // coleta de CPF/CNPJ pendente pós-checkout, aprovações do gestor e detecção de pré-reserva (0 tokens).
+  if ((aiConfig.enabled === false || aiChannel?.enabled === false) && !isPendingCorrectionReply) {
+    if (isDev) {
+      cleanupStaleManagerProposals(db, saveDatabase);
+      const devApprovals = [
+        handleManagerMaintenanceReply,
+        handleManagerExtensionReply,
+        handleManagerCancellationReply,
+        handleManagerPreReservationReply,
+        handleManagerFiscalApprovalReply
+      ];
+      for (const approvalFn of devApprovals) {
+        try {
+          const apRes = await approvalFn({
+            db,
+            cleanTarget,
+            messageText: incomingInfo.text,
+            conv,
+            sendZapiMessage,
+            appendMessageFn,
+            saveDatabase,
+            createNotification
+          });
+          if (apRes && apRes.handled) {
+            return apRes;
+          }
+        } catch (err) {
+          console.warn("[WhatsApp AI Disabled Manager Reply] Aviso:", err?.message || err);
+        }
+      }
+    }
+
+    const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      allowAutonomousReply: true
+    });
+    if (disabledVehRes?.handled) {
+      return disabledVehRes;
+    }
+
+    if (!isDev && conv?.awaitingMissingDocForCheckoutNfse && incomingInfo.text) {
+      try {
+        const missingDocRes = await handleWhatsAppFiscalFlow({
+          db,
+          cleanTarget,
+          messageText: incomingInfo.text,
+          senderName: incomingInfo.senderName,
+          conv,
+          quotedText: incomingInfo.quotedText || "",
+          referenceMessageId: incomingInfo.referenceMessageId || "",
+          sendZapiMessage,
+          appendMessageFn,
+          saveDatabase,
+          createNotification,
+          aiClientMock
+        });
+        if (missingDocRes && missingDocRes.handled) {
+          return missingDocRes;
+        }
+      } catch (err) {
+        console.warn("[WhatsApp AI Disabled Missing Doc Flow] Aviso:", err?.message || err);
+      }
+    }
+
+    let activePreResDisabledEval = null;
+    if (!isDev && conv && isOperatorConductingConversation(conv, db, incomingInfo)) {
+      try {
+        activePreResDisabledEval = await evaluateAndNotifyActivePreReservation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn
+        });
+      } catch (err) {
+        console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa com Sofia desativada:", err.message);
+      }
+    }
+
+    return {
+      skipped: true,
+      reason: "ai_disabled",
+      ...(activePreResDisabledEval ? { activePreReservation: activePreResDisabledEval } : {})
+    };
+  }
 
   // 2.5. Verifica se o canal ai_agent está em Modo de Teste (independente de guest_schedule)
   const isAiTestMode = aiChannel
@@ -16058,6 +16259,23 @@ export async function processAiInboundMessage({
       .filter(Boolean);
     const isAllowed = isDev || allowed.some(a => targetNorm.endsWith(a.slice(-8)) || a.endsWith(targetNorm.slice(-8)));
     if (!isAllowed && aiChannel?.redirectToWhitelistOnTest !== true) {
+      const testModeVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: true
+      });
+      if (testModeVehRes?.handled) {
+        return testModeVehRes;
+      }
+
       let activePreResTestEval = null;
       if (!isDev && conv && isOperatorConductingConversation(conv, db, incomingInfo)) {
         try {

@@ -14045,7 +14045,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             incomingInfo,
             isTest: false
           });
-        } else if (!incomingInfo.isGroup && incomingInfo.text && cleanTarget) {
+        } else if (!incomingInfo.isGroup && (incomingInfo.text || incomingInfo.mediaUrl || incomingInfo.mediaBase64) && cleanTarget) {
           const isFromApi = Boolean(req.body?.fromApi === true || String(req.body?.status || "").toUpperCase() === "SENT");
           const isBot = isFromApi ||
                         isBotMessage(incomingInfo.text) ||
@@ -14054,6 +14054,16 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           const isSelfHotelTarget = isOwnHotelWhatsAppPhone(cleanTarget, db, req.body?.connectedPhone);
           if (!isSelfHotelTarget && !isBot && (!incomingInfo.fromMe || isDeveloperPhone(cleanTarget, db))) {
             const effectiveIncoming = incomingInfo.fromMe ? { ...incomingInfo, fromMe: false, senderName: "Miller" } : incomingInfo;
+            const incomingMediaItem = (effectiveIncoming.mediaUrl || effectiveIncoming.mediaBase64)
+              ? {
+                  type: effectiveIncoming.type,
+                  mediaUrl: effectiveIncoming.mediaUrl || "",
+                  mediaBase64: effectiveIncoming.mediaBase64 || "",
+                  mimeType: effectiveIncoming.mimeType || "",
+                  fileName: effectiveIncoming.fileName || "",
+                  caption: effectiveIncoming.caption || ""
+                }
+              : null;
             const debounceWindowMs = req.body?.debounceMs !== undefined
               ? Number(req.body.debounceMs)
               : ((process.env.NODE_ENV === "test" || req.body?.bypassDebounce || isDeveloperPhone(cleanTarget, db)) ? 0 : 5000);
@@ -14067,10 +14077,24 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               if (existingBuf) {
                 clearTimeout(existingBuf.timer);
                 existingBuf.texts.push(String(effectiveIncoming.text || "").trim());
-                existingBuf.lastIncoming = effectiveIncoming;
+                if (incomingMediaItem) {
+                  if (!Array.isArray(existingBuf.mediaAttachments)) existingBuf.mediaAttachments = [];
+                  existingBuf.mediaAttachments.push(incomingMediaItem);
+                }
+                existingBuf.lastIncoming = {
+                  ...effectiveIncoming,
+                  mediaUrl: effectiveIncoming.mediaUrl || existingBuf.lastIncoming?.mediaUrl || null,
+                  mediaBase64: effectiveIncoming.mediaBase64 || existingBuf.lastIncoming?.mediaBase64 || null,
+                  mimeType: effectiveIncoming.mimeType || existingBuf.lastIncoming?.mimeType || null,
+                  fileName: effectiveIncoming.fileName || existingBuf.lastIncoming?.fileName || null,
+                  type: effectiveIncoming.type !== "text" ? effectiveIncoming.type : (existingBuf.lastIncoming?.type || "text"),
+                  quotedText: effectiveIncoming.quotedText || existingBuf.lastIncoming?.quotedText || "",
+                  referenceMessageId: effectiveIncoming.referenceMessageId || existingBuf.lastIncoming?.referenceMessageId || ""
+                };
               } else {
                 bufMap.set(cleanTarget, {
                   texts: [String(effectiveIncoming.text || "").trim()],
+                  mediaAttachments: incomingMediaItem ? [incomingMediaItem] : [],
                   lastIncoming: effectiveIncoming,
                   timer: null
                 });
@@ -14078,11 +14102,20 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               const entry = bufMap.get(cleanTarget);
               entry.timer = setTimeout(async () => {
                 bufMap.delete(cleanTarget);
-                const combinedText = entry.texts.filter(Boolean).join("\n");
+                const nonPlaceholderTexts = entry.texts.filter(
+                  t => Boolean(t) && !/^\[(image|audio|video|document|location)\]$/i.test(t)
+                );
+                const combinedText = nonPlaceholderTexts.length > 0
+                  ? nonPlaceholderTexts.join("\n")
+                  : entry.texts.filter(Boolean).join("\n");
                 try {
                   await processAiInboundMessage({
                     db,
-                    incomingInfo: { ...entry.lastIncoming, text: combinedText },
+                    incomingInfo: {
+                      ...entry.lastIncoming,
+                      text: combinedText,
+                      mediaAttachments: entry.mediaAttachments || []
+                    },
                     cleanTarget,
                     saveDatabase,
                     createNotification,
@@ -14097,7 +14130,10 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               try {
                 await processAiInboundMessage({
                   db,
-                  incomingInfo: effectiveIncoming,
+                  incomingInfo: {
+                    ...effectiveIncoming,
+                    ...(incomingMediaItem ? { mediaAttachments: [incomingMediaItem] } : {})
+                  },
                   cleanTarget,
                   saveDatabase,
                   createNotification,

@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo";
 import { DirectBookingPerkCard } from "@/components/direct-booking-perk-card";
 import { FrigobarPicture, warmFrigobarThumbnailsIdle } from "@/components/frigobar-picture";
+import { MinibarHeroPicture } from "@/components/minibar-hero-picture";
 import { formatSmartPhone } from "@/lib/phone-mask";
 import {
   Refrigerator,
@@ -211,12 +212,12 @@ export default function GuestMinibar() {
     eligible: boolean;
     stayNights: number;
     isB2b: boolean;
+    hasBreakfast?: boolean;
+    includesBreakfastDishes?: boolean;
     scope: "all" | "anserve_only";
     active: boolean;
     mode: "today" | "stay" | null;
   } | null>(null);
-  const [dndToggling, setDndToggling] = useState(false);
-  const [dndFeedback, setDndFeedback] = useState<string | null>(null);
 
   // Novo Modo Operacional: Extrato Diário Lançado pela Repositora + Trava de Pagamento Pré-Checkout
   const [isCheckedOut, setIsCheckedOut] = useState<boolean>(false);
@@ -795,35 +796,6 @@ export default function GuestMinibar() {
     }
   };
 
-  const handleToggleMinibarDnd = async (enable: boolean, mode: "today" | "stay" = "today") => {
-    const targetCode = reservation?.reservationCode || codeFromUrl;
-    if (!targetCode) return;
-    setDndToggling(true);
-    setDndFeedback(null);
-    try {
-      const res = await fetch(`/api/pms/guest-portal/${encodeURIComponent(targetCode)}/anserve-do-not-disturb`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ doNotDisturb: enable, mode })
-      });
-      const json = await res.json();
-      if (res.ok && json.success) {
-        if (json.anserveDnd) {
-          setAnserveDnd(json.anserveDnd);
-        }
-        setDndFeedback(json.message || (enable ? "Modo Não Perturbe ativado." : "Modo Não Perturbe desativado."));
-        setTimeout(() => setDndFeedback(null), 5000);
-        refreshCurrentContextSilently();
-      } else {
-        setOrderError(json.error || "Não foi possível atualizar o Não Perturbe.");
-      }
-    } catch {
-      setOrderError("Erro de conexão ao atualizar o modo Não Perturbe.");
-    } finally {
-      setDndToggling(false);
-    }
-  };
-
   // Recarrega extrato silenciosamente
   const refreshCurrentContextSilently = async () => {
     const code = reservation?.reservationCode || codeFromUrl;
@@ -1326,16 +1298,21 @@ export default function GuestMinibar() {
   // ─────────────────────────────────────────────────────────────────────────────
   if (step === "loading") {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-6">
-        <div className="w-16 h-16 rounded-3xl bg-cyan-950/80 border border-cyan-800/60 flex items-center justify-center mb-4 text-cyan-400 shadow-xl shadow-cyan-950/50 animate-pulse">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col items-center justify-center p-6 font-sans">
+        <div className="w-16 h-16 rounded-3xl bg-[#091E26] border border-[#C5A059]/55 flex items-center justify-center mb-4 text-[#E5C98B] shadow-xl shadow-[#091E26]/15 animate-pulse">
           <Refrigerator className="w-8 h-8" />
         </div>
-        <h1 className="text-xl font-bold tracking-tight text-white mb-2">Extrato do Frigobar</h1>
-        <p className="text-xs text-slate-400 text-center max-w-xs mb-6">
+        <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#8C6D32] mb-1">
+          Frigobar • Edifício Soho
+        </span>
+        <h1 className="text-xl font-extrabold tracking-tight text-[#091E26] mb-1.5">
+          Extrato do Frigobar
+        </h1>
+        <p className="text-xs text-[#5B6673] text-center max-w-xs mb-6">
           Carregando os lançamentos diários do seu flat...
         </p>
-        <div className="flex items-center gap-2 text-cyan-400 text-xs font-semibold">
-          <RefreshCw className="w-4 h-4 animate-spin" />
+        <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-white border border-[#E7E0D5] text-[#0F3D4C] text-xs font-bold shadow-2xs">
+          <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#C5A059]" />
           <span>Autenticando...</span>
         </div>
       </div>
@@ -1347,32 +1324,35 @@ export default function GuestMinibar() {
   // ─────────────────────────────────────────────────────────────────────────────
   if (step === "manual_lookup") {
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-4 sm:p-6">
-        <Card className="w-full max-w-md bg-slate-900/95 border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-8 space-y-6">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col items-center justify-center p-4 sm:p-6 font-sans">
+        <Card className="w-full max-w-md bg-white border border-[#E7E0D5] shadow-xl shadow-[#091E26]/8 rounded-[26px] p-6 sm:p-8 space-y-6">
           <div className="text-center space-y-2">
-            <div className="w-14 h-14 rounded-2xl bg-cyan-600/20 border border-cyan-500/30 text-cyan-400 flex items-center justify-center mx-auto">
+            <div className="w-14 h-14 rounded-2xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center mx-auto shadow-md">
               <Refrigerator className="w-7 h-7" />
             </div>
-            <h1 className="text-xl font-black text-white">Localizar Frigobar</h1>
-            <p className="text-xs text-slate-400">
+            <span className="block text-[10px] font-bold uppercase tracking-[0.16em] text-[#8C6D32]">
+              Frigobar • Edifício Soho
+            </span>
+            <h1 className="text-xl font-extrabold text-[#091E26] tracking-tight">Localizar Frigobar</h1>
+            <p className="text-xs text-[#5B6673] leading-relaxed">
               Digite o código da sua reserva (ex: RES-605) para acessar o extrato e realizar o pagamento do frigobar.
             </p>
           </div>
 
           <div className="space-y-4">
             <div className="space-y-1.5">
-              <Label className="text-xs text-slate-300 font-semibold">Código da Reserva</Label>
+              <Label className="text-xs text-[#091E26] font-bold">Código da Reserva</Label>
               <Input
                 placeholder="Ex: RES-605"
                 value={manualInput}
                 onChange={(e) => setManualInput(e.target.value)}
-                className="h-12 bg-slate-800 border-slate-700 text-white placeholder:text-slate-500 rounded-xl"
+                className="h-12 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/60 font-bold rounded-xl"
               />
             </div>
 
             {manualError && (
-              <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-xl text-xs text-rose-300 flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 flex items-center gap-2 font-medium">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                 <span>{manualError}</span>
               </div>
             )}
@@ -1387,10 +1367,10 @@ export default function GuestMinibar() {
                 }
                 loadContextByReservationCode(val);
               }}
-              className="w-full h-12 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold rounded-xl"
+              className="w-full h-12 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold rounded-xl shadow-md"
             >
               <span>Acessar Extrato do Frigobar</span>
-              <ArrowRight className="w-4 h-4 ml-1" />
+              <ArrowRight className="w-4 h-4 ml-1 text-[#E5C98B]" />
             </Button>
           </div>
         </Card>
@@ -1405,224 +1385,247 @@ export default function GuestMinibar() {
     const isPaymentReleased = Boolean(!isConsumptionFaturado && isCheckedOut && hasFinalCheckoutInspection);
     const canPayNow = isPaymentReleased && pendingBalance > 0 && paymentSelectionSummary.amountToPay > 0;
     const sharesList: any[] = Array.isArray(splitBreakdown?.shares) ? splitBreakdown.shares : [];
+    const findProductImage = (productId: string) =>
+      catalog.find((p) => p.id === productId)?.imageUrl || null;
+    const catalogMosaicImages = (() => {
+      const paidWithImg = catalog.filter(
+        (p) => !(p.isCourtesy || p.category === "Kit de Boas-Vindas") && Boolean(p.imageUrl)
+      );
+      const picked: string[] = [];
+      for (const p of paidWithImg) {
+        const low = `${p.id} ${p.name}`.toLowerCase();
+        if (
+          picked.length < 4 &&
+          (low.includes("coca") || low.includes("heineken") || low.includes("pringles") || low.includes("kinder")) &&
+          p.imageUrl &&
+          !picked.includes(p.imageUrl)
+        ) {
+          picked.push(p.imageUrl);
+        }
+      }
+      for (const p of paidWithImg) {
+        if (picked.length >= 4) break;
+        if (p.imageUrl && !picked.includes(p.imageUrl)) picked.push(p.imageUrl);
+      }
+      return picked;
+    })();
 
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 pb-36">
-        {/* Topo / Header Mobile Enxuto */}
-        <header className="sticky top-0 z-30 bg-[#091E26]/95 backdrop-blur-md border-b border-[#C5A059]/30 px-4 py-3 sm:px-6">
-          <div className="max-w-xl mx-auto flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <CorpFlatsIcon className="w-9 h-9" />
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <h1 className="text-sm sm:text-base font-black text-white leading-tight">
-                    Frigobar Flat {reservation?.flatNumber}
-                  </h1>
-                  <Badge
-                    variant="outline"
-                    className={
-                      isConsumptionFaturado
-                        ? "bg-indigo-950/70 text-indigo-300 border-indigo-600/80 text-[10px] font-bold"
-                        : isPaymentReleased
-                        ? "bg-emerald-950/70 text-emerald-300 border-emerald-700/80 text-[10px] font-bold"
-                        : "bg-cyan-950/60 text-cyan-300 border-cyan-800/80 text-[10px] font-bold"
-                    }
-                  >
-                    {isConsumptionFaturado
-                      ? "🏢 Consumo Faturado"
-                      : isPaymentReleased
-                      ? "✓ Conferência Finalizada"
-                      : `Reserva ${reservation?.reservationCode || ""}`}
-                  </Badge>
-                </div>
-                <p className="text-xs text-slate-400 truncate">
-                  {reservationGuests[0]?.name || reservation?.guestName}
-                </p>
-              </div>
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+        {/* Navbar Light Clean CorpFlats (gêmea ao Café da Manhã) */}
+        <nav className="sticky top-0 z-40 bg-white/92 backdrop-blur-md border-b border-[#E7E0D5] px-4 sm:px-8 py-2.5 shadow-2xs">
+          <div className="max-w-4xl mx-auto flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 sm:gap-2.5 min-w-0" translate="no">
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
+              <CorpFlatsWordmark className="text-sm sm:text-lg text-[#0F3D4C] leading-none whitespace-nowrap" />
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <Button
-                variant="outline"
-                size="sm"
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <button
+                type="button"
                 onClick={() => {
                   setShowReferenceCatalog(true);
                   setTimeout(() => {
                     document
                       .getElementById("minibar-catalog-section")
-                      ?.scrollIntoView({ behavior: "smooth" });
+                      ?.scrollIntoView({ behavior: "smooth", block: "start" });
                   }, 100);
                 }}
-                className="text-[11px] font-bold text-cyan-300 border-cyan-800/70 bg-cyan-950/40 hover:bg-cyan-900/50 rounded-xl h-8 px-2.5"
+                className="inline-flex items-center gap-1.5 py-1.5 sm:py-2 px-2.5 sm:px-3.5 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] font-bold text-xs border border-[#E7E0D5] hover:border-[#C5A059] transition-colors whitespace-nowrap"
               >
-                <Sparkles className="w-3.5 h-3.5 mr-1 text-cyan-400" />
+                <Sparkles className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                 <span>Ver Cardápio</span>
-              </Button>
+              </button>
               {reservation?.reservationCode && (
                 <Button
+                  type="button"
                   variant="ghost"
                   size="sm"
                   onClick={() => setLocation(`/minha-reserva/${reservation.reservationCode}`)}
-                  className="text-xs text-slate-400 hover:text-white rounded-xl h-8 px-2"
+                  className="h-8 sm:h-9 px-2 sm:px-2.5 text-[#5B6673] hover:text-[#091E26] hover:bg-[#F4EFE7] font-semibold text-xs rounded-xl"
                 >
                   <Home className="w-4 h-4" />
                 </Button>
               )}
             </div>
           </div>
+        </nav>
+
+        {/* Hero Editorial Gêmeo ao Café da Manhã (Hero A oficial) */}
+        <header className="relative min-h-[210px] sm:min-h-[260px] flex items-end justify-center px-4 sm:px-8 pt-7 pb-11 sm:pb-14 text-center overflow-hidden">
+          <div className="absolute inset-0 z-0">
+            <MinibarHeroPicture />
+            <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/35 via-[#091E26]/55 to-[#091E26]/85" />
+          </div>
+
+          <div className="relative z-10 max-w-xl mx-auto space-y-2 text-white">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#091E26]/65 border border-[#C5A059]/50 backdrop-blur-sm text-[10px] font-bold uppercase tracking-[0.16em] text-[#E5C98B]">
+              <Refrigerator className="w-3 h-3 shrink-0" />
+              <span>Frigobar • Edifício Soho</span>
+            </div>
+            <h1 className="text-[26px] sm:text-4xl font-extrabold tracking-tight drop-shadow-md text-white leading-tight">
+              Frigobar no Flat
+            </h1>
+            <p className="text-xs sm:text-sm font-normal text-white/90 drop-shadow-sm flex items-center justify-center gap-2 whitespace-nowrap">
+              <span>Extrato diário em tempo real</span>
+              <span className="text-[#E5C98B]">•</span>
+              <span>Bebidas e snacks</span>
+            </p>
+          </div>
         </header>
 
-        <main className="max-w-xl mx-auto p-4 sm:p-6 space-y-4">
+        <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-36">
           {orderError && (
-            <div className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-2xl text-xs text-rose-300 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-800 flex items-center gap-2 font-medium shadow-2xs">
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
               <span>{orderError}</span>
             </div>
           )}
 
-          {/* ── 0. Controle de Privacidade: Modo Não Perturbe (Anserve / Estadias > 1 diária ou B2B) ── */}
-          {anserveDnd?.eligible && !isCheckedOut && (
-            <Card
-              className={`rounded-3xl p-4 sm:p-5 space-y-3 shadow-lg border ${
-                anserveDnd.active
-                  ? "bg-rose-950/40 border-rose-500/60"
-                  : "bg-slate-900 border-slate-800"
-              }`}
+          {/* ── 0. Selo Informativo Discreto: Modo Não Perturbe Ativo (gerenciado no Portal da Reserva) ── */}
+          {anserveDnd?.active && !isCheckedOut && (
+            <div
+              role="status"
+              className="rounded-[22px] p-4 bg-rose-50/90 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm"
             >
-              <div className="flex items-start justify-between gap-3">
-                <div className="flex items-start gap-2.5">
-                  <div
-                    className={`w-9 h-9 rounded-2xl flex items-center justify-center shrink-0 border ${
-                      anserveDnd.active
-                        ? "bg-rose-500/20 border-rose-500/40 text-rose-300"
-                        : "bg-cyan-500/15 border-cyan-500/30 text-cyan-300"
-                    }`}
-                  >
-                    {anserveDnd.active ? <BellOff className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
+              <div className="flex items-start gap-3">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 border border-rose-300 text-rose-700 flex items-center justify-center shrink-0">
+                  <BellOff className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs sm:text-sm font-extrabold text-[#091E26]">
+                      Não Perturbe Ativo
+                    </span>
+                    <Badge className="bg-rose-600 text-white border-none text-[10px] font-bold">
+                      {anserveDnd.mode === "today" ? "Apenas Hoje" : "Toda a Estadia"}
+                    </Badge>
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h2 className="text-xs sm:text-sm font-black text-white">
-                        Modo Não Perturbe — Reposição
-                      </h2>
-                      {anserveDnd.active && (
-                        <Badge className="bg-rose-600 text-white border-none text-[10px] font-bold">
-                          {anserveDnd.mode === "today" ? "🔕 Ativo Hoje" : "🔕 Toda a Estadia"}
-                        </Badge>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
-                      {anserveDnd.active
-                        ? anserveDnd.mode === "today"
-                          ? "A equipe Anserve foi avisada para não entrar no quarto hoje (desativa automaticamente à meia-noite)."
-                          : "A equipe Anserve não entrará para reposição durante sua estadia até você desativar."
-                        : anserveDnd.isB2b
-                        ? "Ative caso não queira entrada de governança e da equipe Anserve no seu flat."
-                        : "Ative caso não queira que a equipe Anserve entre no flat para conferência/reposição diária do frigobar."}
-                    </p>
-                  </div>
+                  <p className="text-[11.5px] text-[#5B6673] leading-snug">
+                    A reposição diária do frigobar está suspensa. Para alterar, acesse Privacidade &amp; Não Perturbe no Portal da Reserva.
+                  </p>
                 </div>
               </div>
-
-              {anserveDnd.active ? (
+              {(reservation?.reservationCode || codeFromUrl) && (
                 <Button
                   type="button"
-                  variant="destructive"
+                  variant="outline"
                   size="sm"
-                  disabled={dndToggling}
-                  onClick={() => handleToggleMinibarDnd(false)}
-                  className="w-full h-9 rounded-2xl text-xs font-bold gap-1.5"
+                  onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(reservation?.reservationCode || codeFromUrl)}`)}
+                  className="min-h-[38px] px-3.5 rounded-xl text-[11px] font-bold bg-[#091E26] hover:bg-[#0F3D4C] border-[#C5A059]/45 text-[#E5C98B] hover:text-white shrink-0 gap-1.5"
                 >
-                  {dndToggling ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Bell className="w-3.5 h-3.5" />}
-                  <span>Desativar Não Perturbe</span>
+                  <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Gerenciar no Portal</span>
                 </Button>
-              ) : (
-                <div className="grid grid-cols-2 gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={dndToggling}
-                    onClick={() => handleToggleMinibarDnd(true, "today")}
-                    className="h-9 rounded-2xl text-[11px] sm:text-xs font-bold gap-1.5 bg-rose-950/30 border-rose-500/40 text-rose-200 hover:bg-rose-900/50 hover:text-white"
-                  >
-                    {dndToggling ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BellOff className="w-3.5 h-3.5" />}
-                    <span>Apenas Hoje</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={dndToggling}
-                    onClick={() => handleToggleMinibarDnd(true, "stay")}
-                    className="h-9 rounded-2xl text-[11px] sm:text-xs font-bold gap-1.5 bg-slate-950 border-slate-700 text-slate-200 hover:bg-slate-800 hover:text-white"
-                  >
-                    {dndToggling ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <BellOff className="w-3.5 h-3.5" />}
-                    <span>Toda a Estadia</span>
-                  </Button>
-                </div>
               )}
-
-              {dndFeedback && (
-                <div className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-[11px] text-emerald-300 font-semibold">
-                  {dndFeedback}
-                </div>
-              )}
-            </Card>
+            </div>
           )}
 
-          {/* ── 1. Resumo Único do Consumo do Quarto + Status de Pagamento ── */}
-          <Card className="bg-slate-900 border-slate-800 rounded-3xl p-4 sm:p-5 flex items-center justify-between gap-4 shadow-lg">
-            <div className="space-y-1">
-              <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wide block">
-                Total Consumido no Quarto
-              </span>
-              <strong className="text-2xl sm:text-3xl font-black text-cyan-400 font-mono block">
-                {formatBRL(totalLaunchedAmount)}
-              </strong>
-              <span className="text-[11px] text-slate-400 flex items-center gap-1.5 pt-0.5">
+          {/* ── 1. Resumo Único do Consumo do Quarto + Identificação do Flat ── */}
+          <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-6 shadow-sm shadow-[#091E26]/5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3.5 border-b border-[#EFEAE2]">
+              <div className="min-w-0">
+                <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                  Sua Hospedagem
+                </span>
+                <h2 className="text-lg sm:text-xl font-extrabold text-[#091E26] tracking-tight truncate">
+                  {reservationGuests[0]?.name || reservation?.guestName}
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {reservation?.flatNumber && (
+                  <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 font-bold text-xs">
+                    Flat {reservation.flatNumber}
+                  </span>
+                )}
+                <Badge
+                  variant="outline"
+                  className={
+                    isConsumptionFaturado
+                      ? "bg-[#0F3D4C]/10 text-[#0F3D4C] border-[#0F3D4C]/30 text-[11px] font-bold rounded-lg px-2.5 py-1"
+                      : isPaymentReleased
+                      ? "bg-emerald-50 text-emerald-800 border-emerald-200 text-[11px] font-bold rounded-lg px-2.5 py-1"
+                      : "bg-[#F4EFE7] text-[#0F3D4C] border-[#E7E0D5] text-[11px] font-bold rounded-lg px-2.5 py-1"
+                  }
+                >
+                  {isConsumptionFaturado
+                    ? "🏢 Consumo Faturado"
+                    : isPaymentReleased
+                    ? "✓ Conferência Finalizada"
+                    : `Reserva ${reservation?.reservationCode || ""}`}
+                </Badge>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+              <div className="space-y-1">
+                <span className="text-[11px] font-extrabold text-[#5B6673] uppercase tracking-[0.08em] block">
+                  Total Consumido no Quarto
+                </span>
+                <strong className="text-3xl sm:text-4xl font-extrabold text-[#0F3D4C] font-mono tracking-tight block">
+                  {formatBRL(totalLaunchedAmount)}
+                </strong>
+              </div>
+
+              <div
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold border ${
+                  isConsumptionFaturado
+                    ? "bg-[#FAF7F2] text-[#0F3D4C] border-[#C5A059]/45"
+                    : isPaymentReleased
+                    ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                    : "bg-amber-50 text-amber-900 border-amber-200"
+                }`}
+              >
                 {isConsumptionFaturado ? (
                   <>
-                    <CheckCircle2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                    <span className="text-indigo-300 font-semibold">
+                    <CheckCircle2 className="w-4 h-4 text-[#0F3D4C] shrink-0" />
+                    <span>
                       Consumo faturado junto à reserva/empresa (sem cobrança individual no PIX/Cartão)
                     </span>
                   </>
                 ) : isPaymentReleased ? (
                   <>
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="text-emerald-300 font-semibold">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
                       Conferência pós check-out concluída • Pagamento liberado
                     </span>
                   </>
                 ) : (
                   <>
-                    <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <Lock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                     <span>
                       Liberado para pagamento após a conferência pós check-out
                     </span>
                   </>
                 )}
-              </span>
+              </div>
             </div>
           </Card>
 
           {/* ── 2. Extrato de Consumo por Dia & Divisão ── */}
-          <Card className="bg-slate-900 border-slate-800 rounded-3xl p-4 sm:p-5 space-y-4 shadow-xl">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Receipt className="w-4 h-4 text-cyan-400 shrink-0" />
-                <h2 className="text-sm sm:text-base font-black text-white">
-                  Extrato de Consumo por Dia
-                </h2>
+          <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-6 space-y-4 shadow-sm shadow-[#091E26]/5">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#EFEAE2]">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/35 flex items-center justify-center shrink-0">
+                  <Receipt className="w-4 h-4" />
+                </div>
+                <div>
+                  <span className="block text-[10px] font-bold uppercase tracking-[0.14em] text-[#8C6D32]">
+                    Detalhamento Diário
+                  </span>
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
+                    Extrato de Consumo por Dia
+                  </h2>
+                </div>
               </div>
               <Button
+                type="button"
                 variant="ghost"
                 size="sm"
                 onClick={refreshCurrentContextSilently}
-                className="h-7 px-2 text-[11px] text-cyan-400 hover:text-cyan-300 rounded-lg"
+                className="h-8 px-2.5 text-xs font-bold text-[#0F3D4C] hover:bg-[#FAF7F2] rounded-xl"
               >
-                <RefreshCw className="w-3 h-3 mr-1" />
+                <RefreshCw className="w-3.5 h-3.5 mr-1 text-[#C5A059]" />
                 <span>Atualizar</span>
               </Button>
             </div>
@@ -1630,20 +1633,20 @@ export default function GuestMinibar() {
             {/* ── Seletor Rápido de Divisão (Exibido apenas quando há saldo pendente > R$ 0,00 e 2+ hóspedes reais cadastrados) ── */}
             {pendingBalance > 0 && canSplitBill && (
               <div className="space-y-2">
-                <span className="text-[11px] font-bold text-slate-300 flex items-center gap-1.5">
-                  <Users className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                <span className="text-xs font-bold text-[#091E26] flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" />
                   <span>Como dividir a conta?</span>
                 </span>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
                   {/* 100% Titular (Padrão) */}
                   <button
                     type="button"
                     onClick={() => handleSelectSplitMode("titular")}
-                    className={`p-2.5 rounded-xl border text-center text-[11px] font-bold transition-all ${
+                    className={`py-2 px-2 rounded-xl text-center text-[11px] font-bold transition-all min-h-[38px] ${
                       splitMode === "titular"
-                        ? "bg-cyan-600 text-slate-950 border-cyan-400 shadow-md shadow-cyan-600/20"
-                        : "bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700"
+                        ? "bg-[#091E26] text-[#E5C98B] shadow-xs"
+                        : "text-[#5B6673] hover:text-[#091E26] hover:bg-white/60"
                     }`}
                   >
                     100% Titular
@@ -1651,10 +1654,10 @@ export default function GuestMinibar() {
                   <button
                     type="button"
                     onClick={() => handleSelectSplitMode("half_and_half")}
-                    className={`p-2.5 rounded-xl border text-center text-[11px] font-bold transition-all ${
+                    className={`py-2 px-2 rounded-xl text-center text-[11px] font-bold transition-all min-h-[38px] ${
                       splitMode === "half_and_half"
-                        ? "bg-cyan-600 text-slate-950 border-cyan-400 shadow-md shadow-cyan-600/20"
-                        : "bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700"
+                        ? "bg-[#091E26] text-[#E5C98B] shadow-xs"
+                        : "text-[#5B6673] hover:text-[#091E26] hover:bg-white/60"
                     }`}
                   >
                     Dividir Meio a Meio
@@ -1662,10 +1665,10 @@ export default function GuestMinibar() {
                   <button
                     type="button"
                     onClick={() => handleSelectSplitMode("by_item")}
-                    className={`p-2.5 rounded-xl border text-center text-[11px] font-bold transition-all ${
+                    className={`py-2 px-2 rounded-xl text-center text-[11px] font-bold transition-all min-h-[38px] ${
                       splitMode === "by_item"
-                        ? "bg-cyan-600 text-slate-950 border-cyan-400 shadow-md shadow-cyan-600/20"
-                        : "bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700"
+                        ? "bg-[#091E26] text-[#E5C98B] shadow-xs"
+                        : "text-[#5B6673] hover:text-[#091E26] hover:bg-white/60"
                     }`}
                   >
                     Marcar por Item
@@ -1676,41 +1679,59 @@ export default function GuestMinibar() {
 
             {/* ── Sub-bloco Segregado: Cortesias Consumidas do Kit de Boas-Vindas (R$ 0,00) ── */}
             {consumedCourtesyItems.length > 0 && (
-              <div className="rounded-2xl border border-emerald-500/35 bg-emerald-950/25 p-3.5 space-y-2 shadow-sm">
-                <div className="flex items-center justify-between gap-2 border-b border-emerald-500/15 pb-2">
+              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 border-b border-emerald-200/70 pb-2">
                   <div className="flex items-center gap-2">
-                    <Gift className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span className="text-xs font-black text-white">
+                    <Gift className="w-4 h-4 text-emerald-700 shrink-0" />
+                    <span className="text-xs font-extrabold text-emerald-950">
                       Kit de Boas-Vindas
                     </span>
                   </div>
-                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+                  <Badge className="bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
                     Cortesia
                   </Badge>
                 </div>
 
-                <div className="divide-y divide-emerald-500/10">
-                  {consumedCourtesyItems.map((cItem: any) => (
-                    <div key={cItem.productId} className="py-1.5 flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        <span className="font-bold text-white">
-                          {cItem.quantity}x {cItem.productName}
-                        </span>
+                <div className="divide-y divide-emerald-200/50">
+                  {consumedCourtesyItems.map((cItem: any) => {
+                    const cImg = findProductImage(cItem.productId);
+                    return (
+                      <div key={cItem.productId} className="py-2 flex items-center justify-between gap-2.5 text-xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {cImg ? (
+                            <div className="w-9 h-9 rounded-lg bg-white border border-emerald-200/80 p-0.5 flex items-center justify-center shrink-0 overflow-hidden">
+                              <FrigobarPicture
+                                src={cImg}
+                                alt={cItem.productName}
+                                width={36}
+                                height={36}
+                                sizes="36px"
+                                loading="lazy"
+                                hideOnError
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                          )}
+                          <span className="font-bold text-emerald-950 truncate">
+                            {cItem.quantity}x {cItem.productName}
+                          </span>
+                        </div>
+                        <strong className="text-emerald-700 font-mono font-extrabold text-xs shrink-0">
+                          R$ 0,00
+                        </strong>
                       </div>
-                      <strong className="text-emerald-400 font-mono font-black text-xs">
-                        R$ 0,00
-                      </strong>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
 
-            {/* ── Extrato Agrupado por Dia com Preço Unitário e Subtotal Visíveis ── */}
+            {/* ── Extrato Agrupado por Dia com Miniaturas 40×40px, Preço Unitário e Subtotal Visíveis ── */}
             {dailyLaunches.length === 0 ? (
-              <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800/80 text-center">
-                <p className="text-xs font-medium text-slate-400">
+              <div className="p-5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-center">
+                <p className="text-xs font-medium text-[#5B6673]">
                   Nenhum consumo lançado até o momento.
                 </p>
               </div>
@@ -1718,19 +1739,19 @@ export default function GuestMinibar() {
               <div className="space-y-3">
                 {dailyLaunches.map((group) => (
                   <div
-                    key={group.date}
-                    className="rounded-2xl bg-slate-950/80 border border-slate-800 overflow-hidden"
+                    key={group.dateYmd || group.dateBr}
+                    className="rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] overflow-hidden"
                   >
-                    <div className="px-3.5 py-2 bg-slate-900/70 border-b border-slate-800/80 flex items-center justify-between text-xs">
-                      <span className="font-bold text-slate-200">
-                        📅 Dia {group.dateBr}
+                    <div className="px-3.5 py-2.5 bg-[#F4EFE7] border-b border-[#E7E0D5] flex items-center justify-between text-xs">
+                      <span className="font-extrabold text-[#091E26]">
+                        Dia {group.dateBr}
                       </span>
-                      <span className="font-bold text-cyan-300 font-mono">
+                      <span className="font-extrabold text-[#0F3D4C] font-mono">
                         Subtotal: {formatBRL(group.totalDayAmount)}
                       </span>
                     </div>
 
-                    <div className="divide-y divide-slate-800/60 px-3.5">
+                    <div className="divide-y divide-[#EFEAE2] px-3.5 bg-white">
                       {group.items.map((item, idx) => {
                         const isPaid = item.paymentStatus === "pago";
                         const itemKey =
@@ -1749,26 +1770,43 @@ export default function GuestMinibar() {
                           Boolean(itemAssignments[itemKey]) ||
                           Boolean(item.allocation?.isExplicitlyMarked);
                         const isExpandedUnits = expandedUnitItemKey === itemKey;
+                        const itemImg = findProductImage(item.productId);
 
                         return (
-                          <div key={itemKey} className="py-2.5 space-y-1.5 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <span className="font-bold text-white block truncate">
-                                  {item.quantity}x {item.productName}
-                                </span>
-                                <span className="text-[11px] text-slate-400 block">
-                                  {item.isCourtesy
-                                    ? "Gratuito (Cortesia)"
-                                    : `${formatBRL(item.unitPrice)} un.`}
-                                </span>
+                          <div key={itemKey} className="py-3 space-y-2 text-xs">
+                            <div className="flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                {itemImg && (
+                                  <div className="w-10 h-10 rounded-xl bg-white border border-[#E7E0D5] p-1 flex items-center justify-center shrink-0 overflow-hidden shadow-2xs">
+                                    <FrigobarPicture
+                                      src={itemImg}
+                                      alt={item.productName}
+                                      width={40}
+                                      height={40}
+                                      sizes="40px"
+                                      loading="lazy"
+                                      hideOnError
+                                      className="w-full h-full object-contain"
+                                    />
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <span className="font-extrabold text-[#091E26] block truncate">
+                                    {item.quantity}x {item.productName}
+                                  </span>
+                                  <span className="text-[11px] text-[#5B6673] block">
+                                    {item.isCourtesy
+                                      ? "Gratuito (Cortesia)"
+                                      : `${formatBRL(item.unitPrice)} un.`}
+                                  </span>
+                                </div>
                               </div>
 
                               <strong
                                 className={
                                   item.isCourtesy || isPaid
-                                    ? "text-emerald-400 font-mono shrink-0"
-                                    : "text-cyan-400 font-mono shrink-0"
+                                    ? "text-emerald-700 font-mono font-extrabold text-sm shrink-0"
+                                    : "text-[#0F3D4C] font-mono font-extrabold text-sm shrink-0"
                                 }
                               >
                                 {item.isCourtesy ? "Cortesia" : formatBRL(item.totalPrice)}
@@ -1777,7 +1815,7 @@ export default function GuestMinibar() {
 
                             {/* Controles rápidos de atribuição apenas no modo "Marcar por Item" */}
                             {canAssignItem && (
-                              <div className="pt-1 flex flex-col gap-2">
+                              <div className={`${itemImg ? "pl-[52px]" : ""} pt-0.5 flex flex-col gap-2`}>
                                 <div className="flex items-center gap-1.5 flex-wrap">
                                   {reservationGuests.map((g) => {
                                     const gQty = Number(currentAlloc[g.index] || 0);
@@ -1795,12 +1833,12 @@ export default function GuestMinibar() {
                                         }
                                         className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all flex items-center gap-1 ${
                                           isFullAssignedToG
-                                            ? "bg-cyan-500 text-slate-950 border-cyan-400 shadow-sm"
+                                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C] ring-1 ring-[#C5A059]/40 shadow-2xs"
                                             : isPartialAssignedToG
-                                            ? "bg-cyan-950/80 text-cyan-300 border-cyan-500/60"
+                                            ? "bg-[#0F3D4C]/10 text-[#0F3D4C] border-[#0F3D4C]/40"
                                             : isDefaultFallbackToG
-                                            ? "bg-slate-900 text-amber-300 border-amber-500/40 hover:border-cyan-400"
-                                            : "bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-600"
+                                            ? "bg-amber-50 text-amber-900 border-amber-300 hover:border-[#0F3D4C]"
+                                            : "bg-[#FAF7F2] text-[#5B6673] border-[#E7E0D5] hover:border-[#C5A059]"
                                         }`}
                                       >
                                         <UserCheck className="w-3 h-3 shrink-0" />
@@ -1820,8 +1858,8 @@ export default function GuestMinibar() {
                                       }
                                       className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
                                         isExpandedUnits
-                                          ? "bg-amber-500/20 text-amber-300 border-amber-500/50"
-                                          : "bg-slate-900 text-cyan-400 border-slate-700 hover:border-cyan-500/50"
+                                          ? "bg-amber-50 text-amber-900 border-amber-300"
+                                          : "bg-white text-[#0F3D4C] border-[#E7E0D5] hover:border-[#C5A059]"
                                       }`}
                                     >
                                       ÷ Dividir {remQty} un.
@@ -1830,15 +1868,15 @@ export default function GuestMinibar() {
                                 </div>
 
                                 {remQty > 1 && isExpandedUnits && (
-                                  <div className="p-2.5 rounded-xl bg-slate-900/95 border border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                  <div className="p-2.5 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] grid grid-cols-1 sm:grid-cols-2 gap-2">
                                     {reservationGuests.map((g) => {
                                       const gQty = Number(currentAlloc[g.index] || 0);
                                       return (
                                         <div
                                           key={g.index}
-                                          className="flex items-center justify-between bg-slate-950/80 px-2.5 py-1.5 rounded-lg border border-slate-800"
+                                          className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-lg border border-[#E7E0D5]"
                                         >
-                                          <span className="text-[11px] font-bold text-slate-200 truncate">
+                                          <span className="text-[11px] font-bold text-[#091E26] truncate">
                                             {g.firstName || g.name}
                                           </span>
                                           <div className="flex items-center gap-1.5">
@@ -1854,11 +1892,11 @@ export default function GuestMinibar() {
                                                 )
                                               }
                                               disabled={gQty <= 0}
-                                              className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white flex items-center justify-center"
+                                              className="w-6 h-6 rounded-md bg-[#F4EFE7] hover:bg-[#E7E0D5] disabled:opacity-40 text-[#091E26] flex items-center justify-center"
                                             >
                                               <Minus className="w-3 h-3" />
                                             </button>
-                                            <span className="w-5 text-center text-xs font-black text-cyan-400">
+                                            <span className="w-5 text-center text-xs font-extrabold text-[#0F3D4C]">
                                               {gQty}
                                             </span>
                                             <button
@@ -1873,7 +1911,7 @@ export default function GuestMinibar() {
                                                 )
                                               }
                                               disabled={gQty >= remQty}
-                                              className="w-6 h-6 rounded bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 text-slate-950 font-bold flex items-center justify-center"
+                                              className="w-6 h-6 rounded-md bg-[#0F3D4C] hover:bg-[#091E26] disabled:opacity-40 text-white font-bold flex items-center justify-center"
                                             >
                                               <Plus className="w-3 h-3" />
                                             </button>
@@ -1896,15 +1934,15 @@ export default function GuestMinibar() {
 
             {/* ── Hóspedes do Flat — Cobrança e Nota Fiscal por Consumidor (Visível apenas nos modos de divisão com saldo pendente e 2+ hóspedes reais) ── */}
             {pendingBalance > 0 && canSplitBill && splitMode !== "titular" && (
-              <div className="pt-3 border-t border-slate-800 space-y-2.5">
+              <div className="pt-3.5 border-t border-[#EFEAE2] space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-slate-200">
+                  <span className="text-xs font-extrabold text-[#091E26]">
                     Divisão por Hóspede
                   </span>
                   <button
                     type="button"
                     onClick={() => handleStartEditGuest(undefined)}
-                    className="text-[11px] font-bold text-cyan-400 hover:text-cyan-300 inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-cyan-950/40 border border-cyan-800/50 shrink-0"
+                    className="text-[11px] font-bold text-[#0F3D4C] hover:bg-[#0F3D4C] hover:text-white inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] transition-colors shrink-0"
                   >
                     <UserPlus className="w-3 h-3" />
                     <span>+ Adicionar Hóspede</span>
@@ -1914,9 +1952,7 @@ export default function GuestMinibar() {
                 <div className="space-y-2">
                   {reservationGuests.map((g) => {
                     const share = sharesList.find((s) => Number(s.guestIndex) === Number(g.index));
-                    const guestAmount = Number(
-                      share?.amount ?? (g.index === 1 && splitMode === "titular" ? pendingBalance : 0)
-                    );
+                    const guestAmount = Number(share?.amount ?? 0);
                     const guestPaidAmount = Number(share?.paidAmount || 0);
                     const isSharePaid = Boolean(share?.isSharePaid) || (guestPaidAmount > 0 && guestAmount <= 0);
                     const cleanDoc = (g.cpf || g.document || "").replace(/\D/g, "");
@@ -1929,15 +1965,15 @@ export default function GuestMinibar() {
                     return (
                       <div
                         key={g.index}
-                        className="p-3 rounded-2xl bg-slate-950/80 border border-slate-800 space-y-2"
+                        className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2.5"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                            <span className="text-xs sm:text-sm font-bold text-white truncate">
+                            <span className="text-xs sm:text-sm font-extrabold text-[#091E26] truncate">
                               {g.name}
                             </span>
                             {isSharePaid && (
-                              <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-bold">
+                              <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[9px] font-bold">
                                 ✓ Pago
                               </Badge>
                             )}
@@ -1947,7 +1983,7 @@ export default function GuestMinibar() {
                                 onClick={() =>
                                   isEditingThis ? setEditingGuestIndex(null) : handleStartEditGuest(g)
                                 }
-                                className="px-2 py-0.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold hover:bg-amber-500/25 transition-all"
+                                className="px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold hover:bg-amber-100 transition-all"
                               >
                                 {isEditingThis ? "Fechar" : "Preencher dados"}
                               </button>
@@ -1958,7 +1994,7 @@ export default function GuestMinibar() {
                                   isEditingThis ? setEditingGuestIndex(null) : handleStartEditGuest(g)
                                 }
                                 title="Editar dados do hóspede"
-                                className="text-slate-500 hover:text-cyan-400 p-1 rounded-md transition-colors"
+                                className="text-[#5B6673] hover:text-[#0F3D4C] p-1 rounded-md transition-colors"
                               >
                                 <Edit3 className="w-3 h-3" />
                               </button>
@@ -1967,12 +2003,12 @@ export default function GuestMinibar() {
 
                           <div className="flex items-center gap-2 shrink-0">
                             <strong
-                              className={`text-sm font-black font-mono ${
+                              className={`text-sm font-extrabold font-mono ${
                                 guestAmount > 0
-                                  ? "text-cyan-400"
+                                  ? "text-[#0F3D4C]"
                                   : isSharePaid
-                                  ? "text-emerald-400"
-                                  : "text-slate-500"
+                                  ? "text-emerald-700"
+                                  : "text-[#5B6673]"
                               }`}
                             >
                               {isSharePaid && guestAmount <= 0 ? "R$ 0,00" : formatBRL(guestAmount)}
@@ -1983,7 +2019,7 @@ export default function GuestMinibar() {
                                 type="button"
                                 size="sm"
                                 onClick={() => handleStartPayGuestShare(g.index)}
-                                className="h-7 px-2.5 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-black text-[11px] rounded-xl"
+                                className="h-8 px-3 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-[11px] rounded-xl"
                               >
                                 Pagar
                               </Button>
@@ -1993,7 +2029,7 @@ export default function GuestMinibar() {
 
                         {/* Formulário Inline exibido apenas quando precisa preencher dados ou clicou em editar */}
                         {isEditingThis && (
-                          <div className="p-3 bg-slate-900 border border-cyan-500/40 rounded-xl space-y-2.5 mt-1">
+                          <div className="p-3 bg-white border border-[#C5A059]/50 rounded-xl space-y-2.5 mt-1">
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                               <Input
                                 placeholder="Nome Completo *"
@@ -2001,7 +2037,7 @@ export default function GuestMinibar() {
                                 onChange={(e) =>
                                   setGuestEditForm((p) => ({ ...p, name: e.target.value }))
                                 }
-                                className="h-9 bg-slate-950 border-slate-700 text-xs text-white rounded-lg"
+                                className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                               />
                               <Input
                                 type="tel"
@@ -2011,7 +2047,7 @@ export default function GuestMinibar() {
                                 onChange={(e) =>
                                   setGuestEditForm((p) => ({ ...p, phone: formatSmartPhone(e.target.value) }))
                                 }
-                                className="h-9 bg-slate-950 border-slate-700 text-xs text-white rounded-lg"
+                                className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                               />
                               <Input
                                 placeholder="CPF ou CNPJ"
@@ -2022,7 +2058,7 @@ export default function GuestMinibar() {
                                     cpf: formatDocMask(e.target.value)
                                   }))
                                 }
-                                className="h-9 bg-slate-950 border-slate-700 text-xs text-white rounded-lg"
+                                className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                               />
                               <Input
                                 type="email"
@@ -2031,7 +2067,7 @@ export default function GuestMinibar() {
                                 onChange={(e) =>
                                   setGuestEditForm((p) => ({ ...p, email: e.target.value }))
                                 }
-                                className="h-9 bg-slate-950 border-slate-700 text-xs text-white rounded-lg"
+                                className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                               />
                             </div>
                             <div className="flex items-center justify-end gap-2">
@@ -2040,7 +2076,7 @@ export default function GuestMinibar() {
                                 variant="ghost"
                                 size="sm"
                                 onClick={() => setEditingGuestIndex(null)}
-                                className="h-8 text-xs text-slate-400"
+                                className="h-8 text-xs text-[#5B6673] hover:text-[#091E26]"
                               >
                                 Cancelar
                               </Button>
@@ -2048,7 +2084,7 @@ export default function GuestMinibar() {
                                 type="button"
                                 size="sm"
                                 onClick={handleSaveGuestInline}
-                                className="h-8 px-4 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs rounded-lg"
+                                className="h-8 px-4 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs rounded-lg"
                               >
                                 Salvar
                               </Button>
@@ -2061,9 +2097,9 @@ export default function GuestMinibar() {
 
                   {/* Formulário para Adicionar Novo Hóspede ao Flat */}
                   {isAddingNewGuest && editingGuestIndex !== null && (
-                    <div className="p-3 bg-slate-950 border border-cyan-500/40 rounded-2xl space-y-2.5">
+                    <div className="p-3.5 bg-white border border-[#C5A059]/50 rounded-2xl space-y-2.5 shadow-2xs">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-cyan-300">
+                        <span className="text-xs font-extrabold text-[#0F3D4C]">
                           Novo Hóspede ({guestEditForm.index}º)
                         </span>
                         <button
@@ -2072,7 +2108,7 @@ export default function GuestMinibar() {
                             setIsAddingNewGuest(false);
                             setEditingGuestIndex(null);
                           }}
-                          className="text-xs text-slate-400 hover:text-white"
+                          className="text-xs text-[#5B6673] hover:text-[#091E26]"
                         >
                           Fechar
                         </button>
@@ -2084,7 +2120,7 @@ export default function GuestMinibar() {
                           onChange={(e) =>
                             setGuestEditForm((p) => ({ ...p, name: e.target.value }))
                           }
-                          className="h-9 bg-slate-900 border-slate-700 text-xs text-white rounded-lg"
+                          className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                         />
                         <Input
                           type="tel"
@@ -2094,7 +2130,7 @@ export default function GuestMinibar() {
                           onChange={(e) =>
                             setGuestEditForm((p) => ({ ...p, phone: formatSmartPhone(e.target.value) }))
                           }
-                          className="h-9 bg-slate-900 border-slate-700 text-xs text-white rounded-lg"
+                          className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                         />
                         <Input
                           placeholder="CPF ou CNPJ"
@@ -2105,7 +2141,7 @@ export default function GuestMinibar() {
                               cpf: formatDocMask(e.target.value)
                             }))
                           }
-                          className="h-9 bg-slate-900 border-slate-700 text-xs text-white rounded-lg"
+                          className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                         />
                         <Input
                           type="email"
@@ -2114,14 +2150,14 @@ export default function GuestMinibar() {
                           onChange={(e) =>
                             setGuestEditForm((p) => ({ ...p, email: e.target.value }))
                           }
-                          className="h-9 bg-slate-900 border-slate-700 text-xs text-white rounded-lg"
+                          className="h-9 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-xs text-[#091E26] rounded-lg"
                         />
                       </div>
                       <Button
                         type="button"
                         onClick={handleSaveGuestInline}
                         disabled={!guestEditForm.name.trim()}
-                        className="w-full h-9 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs rounded-xl"
+                        className="w-full h-9 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs rounded-xl"
                       >
                         Salvar Hóspede
                       </Button>
@@ -2134,15 +2170,15 @@ export default function GuestMinibar() {
 
           {/* ── 4. Pagamentos Realizados & Notas Fiscais do Frigobar ── */}
           {paidOrdersHistory.length > 0 && (
-            <Card className="bg-slate-900/80 border-emerald-500/30 rounded-2xl p-4 space-y-3 shadow-lg">
+            <Card className="bg-white border border-emerald-200 rounded-[22px] p-4 sm:p-5 space-y-3 shadow-sm shadow-[#091E26]/5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-emerald-400" />
-                  <span className="text-xs sm:text-sm font-black text-white">
+                  <FileText className="w-4 h-4 text-emerald-700" />
+                  <span className="text-xs sm:text-sm font-extrabold text-[#091E26]">
                     Pagamentos & Notas Fiscais do Frigobar
                   </span>
                 </div>
-                <Badge variant="outline" className="bg-emerald-950/60 text-emerald-300 border-emerald-800 text-[10px]">
+                <Badge variant="outline" className="bg-emerald-50 text-emerald-800 border-emerald-200 text-[10px] font-bold">
                   ✓ Quitado
                 </Badge>
               </div>
@@ -2151,9 +2187,9 @@ export default function GuestMinibar() {
                 <div
                   role="status"
                   aria-live="polite"
-                  className="p-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-xs text-emerald-200 flex items-center gap-2 font-medium"
+                  className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2 font-medium"
                 >
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                   <span>{lateRequestFeedback.text}</span>
                 </div>
               )}
@@ -2176,25 +2212,25 @@ export default function GuestMinibar() {
                   return (
                     <div
                       key={ord.id}
-                      className="text-xs text-slate-300 bg-slate-950/70 p-3 rounded-xl border border-slate-800 space-y-2.5"
+                      className="text-xs text-[#1E293B] bg-[#FAF7F2] p-3.5 rounded-2xl border border-[#E7E0D5] space-y-2.5"
                     >
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                         <div className="space-y-0.5">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span>
-                              Pago por <strong className="text-white">{ord.guestName}</strong>
+                              Pago por <strong className="text-[#091E26]">{ord.guestName}</strong>
                             </span>
-                            <span className="text-emerald-400 font-black">
+                            <span className="text-emerald-700 font-extrabold font-mono">
                               ({formatBRL(ord.totalAmount)})
                             </span>
                             {invoiceNum && (
-                              <Badge className="bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px]">
+                              <Badge className="bg-[#0F3D4C]/10 text-[#0F3D4C] border border-[#0F3D4C]/25 text-[10px] font-bold">
                                 NF #{invoiceNum}
                               </Badge>
                             )}
                           </div>
                           {Array.isArray(ord.items) && ord.items.length > 0 && (
-                            <p className="text-[11px] text-slate-400">
+                            <p className="text-[11px] text-[#5B6673]">
                               {ord.items
                                 .map((it: any) => `${it.quantity}x ${it.productName || it.name}`)
                                 .join(", ")}
@@ -2208,17 +2244,17 @@ export default function GuestMinibar() {
                             target="_blank"
                             rel="noreferrer"
                             download={invoiceName}
-                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs shadow-md shadow-cyan-500/20 transition-all shrink-0"
+                            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs shadow-sm transition-colors shrink-0"
                           >
-                            <FileText className="w-3.5 h-3.5" />
+                            <FileText className="w-3.5 h-3.5 text-[#E5C98B]" />
                             <span>Baixar Nota Fiscal</span>
-                            <ExternalLink className="w-3 h-3" />
+                            <ExternalLink className="w-3 h-3 text-[#E5C98B]" />
                           </a>
                         ) : isDispensed ? (
                           <div className="flex items-center gap-2 flex-wrap self-start sm:self-center shrink-0">
                             <Badge
                               variant="outline"
-                              className="bg-slate-900 text-slate-400 border-slate-700 text-[10px]"
+                              className="bg-white text-[#5B6673] border-[#E7E0D5] text-[10px]"
                             >
                               Sem NF solicitada
                             </Badge>
@@ -2230,7 +2266,7 @@ export default function GuestMinibar() {
                                 onClick={() =>
                                   isOpenLateForm ? setLateRequestOrderId(null) : handleOpenLateInvoiceRequest(ord)
                                 }
-                                className="h-7 px-2.5 text-[11px] font-bold border-cyan-700/70 bg-cyan-950/40 text-cyan-300 hover:bg-cyan-900/50 hover:text-white rounded-lg"
+                                className="h-8 px-3 text-[11px] font-bold border-[#0F3D4C]/30 bg-white text-[#0F3D4C] hover:bg-[#0F3D4C] hover:text-white rounded-xl"
                               >
                                 {isOpenLateForm ? "Cancelar" : "Solicitar Nota Fiscal"}
                               </Button>
@@ -2239,7 +2275,7 @@ export default function GuestMinibar() {
                         ) : (
                           <Badge
                             variant="outline"
-                            className="bg-amber-950/40 text-amber-300 border-amber-800/60 text-[10px] self-start sm:self-center shrink-0"
+                            className="bg-amber-50 text-amber-900 border-amber-200 text-[10px] font-bold self-start sm:self-center shrink-0"
                           >
                             NF solicitada (em emissão)
                           </Badge>
@@ -2247,9 +2283,9 @@ export default function GuestMinibar() {
                       </div>
 
                       {isOpenLateForm && (
-                        <div className="pt-2.5 border-t border-slate-800 space-y-3">
+                        <div className="pt-2.5 border-t border-[#E7E0D5] space-y-3">
                           <fieldset className="space-y-1.5">
-                            <legend className="text-[11px] font-bold text-cyan-300">
+                            <legend className="text-[11px] font-bold text-[#0F3D4C]">
                               Como deseja a descrição na Nota Fiscal?
                             </legend>
                             <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 pt-1">
@@ -2273,10 +2309,10 @@ export default function GuestMinibar() {
                                     />
                                     <label
                                       htmlFor={radioId}
-                                      className={`block cursor-pointer p-2 rounded-lg border text-center text-[11px] font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 ${
+                                      className={`block cursor-pointer p-2 rounded-xl border text-center text-[11px] font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-[#C5A059] ${
                                         active
-                                          ? "bg-cyan-600 text-slate-950 border-cyan-400"
-                                          : "bg-slate-900 text-slate-300 border-slate-700 hover:border-slate-600"
+                                          ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                                          : "bg-white text-[#1E293B] border-[#E7E0D5] hover:border-[#C5A059]"
                                       }`}
                                     >
                                       {opt.label}
@@ -2289,7 +2325,7 @@ export default function GuestMinibar() {
 
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             <div className="space-y-1">
-                              <Label htmlFor={`late-nf-doc-${ord.id}`} className="text-[11px] text-slate-300">
+                              <Label htmlFor={`late-nf-doc-${ord.id}`} className="text-[11px] font-bold text-[#091E26]">
                                 CPF ou CNPJ na Nota *
                               </Label>
                               <Input
@@ -2304,12 +2340,12 @@ export default function GuestMinibar() {
                                   setLateRequestDoc(formatDocMask(e.target.value));
                                   if (lateRequestFeedback?.type === "error") setLateRequestFeedback(null);
                                 }}
-                                className="h-9 bg-slate-900 border-slate-700 text-white rounded-lg text-xs"
+                                className="h-9 bg-white border-[#E7E0D5] text-[#091E26] rounded-lg text-xs"
                               />
                             </div>
                             {lateRequestDoc.replace(/\D/g, "").length === 14 && (
                               <div className="space-y-1">
-                                <Label htmlFor={`late-nf-comp-${ord.id}`} className="text-[11px] text-slate-300">
+                                <Label htmlFor={`late-nf-comp-${ord.id}`} className="text-[11px] font-bold text-[#091E26]">
                                   Razão Social (opcional)
                                 </Label>
                                 <Input
@@ -2319,7 +2355,7 @@ export default function GuestMinibar() {
                                   placeholder="Nome da empresa"
                                   value={lateRequestCompany}
                                   onChange={(e) => setLateRequestCompany(e.target.value)}
-                                  className="h-9 bg-slate-900 border-slate-700 text-white rounded-lg text-xs"
+                                  className="h-9 bg-white border-[#E7E0D5] text-[#091E26] rounded-lg text-xs"
                                 />
                               </div>
                             )}
@@ -2330,9 +2366,9 @@ export default function GuestMinibar() {
                             lateRequestFeedback.type === "error" && (
                               <div
                                 role="alert"
-                                className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-300 flex items-center gap-1.5"
+                                className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-800 flex items-center gap-1.5 font-medium"
                               >
-                                <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                                 <span>{lateRequestFeedback.text}</span>
                               </div>
                             )}
@@ -2343,7 +2379,7 @@ export default function GuestMinibar() {
                               size="sm"
                               disabled={isSubmittingLateRequest}
                               onClick={() => handleSubmitLateInvoiceRequest(ord)}
-                              className="h-8 px-3.5 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold text-xs rounded-lg"
+                              className="h-9 px-4 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs rounded-xl"
                             >
                               {isSubmittingLateRequest ? "Enviando..." : "Confirmar Solicitação de NF"}
                             </Button>
@@ -2357,64 +2393,89 @@ export default function GuestMinibar() {
             </Card>
           )}
 
-          {/* ── 5. Cardápio Digital do Frigobar (Recolhido por Padrão e Posicionado Abaixo do Extrato) ── */}
-          <Card id="minibar-catalog-section" className="bg-gradient-to-br from-slate-900 via-slate-900 to-cyan-950/30 border-slate-800 rounded-3xl overflow-hidden shadow-xl">
+          {/* ── 5. Cardápio Digital do Frigobar (Recolhido com Mosaico → Aberto Vitrine 2/3 Colunas) ── */}
+          <Card id="minibar-catalog-section" className="bg-white border border-[#E7E0D5] rounded-[22px] overflow-hidden shadow-sm shadow-[#091E26]/5">
             <button
               type="button"
               onClick={() => setShowReferenceCatalog((v) => !v)}
-              className="w-full p-4 sm:p-5 flex items-center justify-between text-left hover:bg-slate-800/30 transition-all"
+              className="w-full text-left hover:bg-[#FAF7F2]/60 transition-colors"
             >
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl bg-cyan-500/15 border border-cyan-500/30 flex items-center justify-center shrink-0">
-                  <Sparkles className="w-5 h-5 text-cyan-400" />
+              {/* Mosaico convidativo gêmeo ao card "Montar / Personalizar" do Café */}
+              {!showReferenceCatalog && catalogMosaicImages.length > 0 && (
+                <div className="grid grid-cols-4 gap-2 px-4 sm:px-6 pt-4 pb-1 bg-gradient-to-b from-[#F4EFE7]/80 to-white">
+                  {catalogMosaicImages.map((src) => (
+                    <div
+                      key={src}
+                      className="aspect-[4/3] rounded-xl bg-white border border-[#E7E0D5] p-1.5 flex items-center justify-center overflow-hidden shadow-2xs"
+                    >
+                      <FrigobarPicture
+                        src={src}
+                        alt=""
+                        width={120}
+                        height={90}
+                        sizes="90px"
+                        loading="lazy"
+                        hideOnError
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                  ))}
                 </div>
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-sm sm:text-base font-black text-white">
-                      Cardápio Digital do Frigobar
-                    </h2>
-                    <Badge className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 text-[10px]">
-                      {catalog.length} itens
-                    </Badge>
+              )}
+
+              <div className="p-4 sm:p-6 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/40 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                    <Sparkles className="w-4 h-4 text-[#C5A059]" />
                   </div>
-                  <span className="text-[11px] text-slate-400 block mt-0.5">
-                    Consultar produtos e tabela de preços
-                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
+                        Cardápio Digital do Frigobar
+                      </h2>
+                      <Badge className="bg-[#F4EFE7] text-[#0F3D4C] border border-[#E7E0D5] text-[10px] font-bold">
+                        {catalog.length} itens
+                      </Badge>
+                    </div>
+                    <span className="text-[11.5px] text-[#5B6673] block mt-0.5">
+                      Consultar produtos, cortesias e tabela de preços
+                    </span>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs font-bold text-cyan-400 shrink-0">
-                <span className="hidden sm:inline">{showReferenceCatalog ? "Recolher" : "Abrir"}</span>
-                {showReferenceCatalog ? (
-                  <ChevronUp className="w-4 h-4 text-cyan-400" />
-                ) : (
-                  <ChevronDown className="w-4 h-4 text-cyan-400" />
-                )}
+                <div className="inline-flex items-center gap-1 text-xs font-extrabold text-[#0F3D4C] shrink-0">
+                  <span className="hidden sm:inline">{showReferenceCatalog ? "Recolher" : "Abrir"}</span>
+                  {showReferenceCatalog ? (
+                    <ChevronUp className="w-4 h-4 text-[#C5A059]" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-[#C5A059]" />
+                  )}
+                </div>
               </div>
             </button>
 
             {showReferenceCatalog && (
-              <div className="p-4 sm:p-5 pt-0 border-t border-slate-800/80 space-y-4">
+              <div className="p-4 sm:p-6 pt-0 border-t border-[#EFEAE2] space-y-5">
                 {/* ── Kit de Boas-Vindas ── */}
-                <div className="mt-3 p-4 sm:p-5 rounded-3xl bg-gradient-to-br from-emerald-950/60 via-slate-900 to-slate-900 border border-emerald-500/40 shadow-xl space-y-3">
+                <div className="mt-4 p-4 sm:p-5 rounded-2xl bg-gradient-to-br from-emerald-50/90 via-white to-[#FAF7F2] border border-emerald-200 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
-                      <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center shrink-0">
-                        <Gift className="w-4 h-4 text-emerald-400" />
+                      <div className="w-8 h-8 rounded-xl bg-emerald-100 border border-emerald-200 flex items-center justify-center shrink-0">
+                        <Gift className="w-4 h-4 text-emerald-700" />
                       </div>
-                      <h3 className="text-sm sm:text-base font-black text-white">
+                      <h3 className="text-sm sm:text-base font-extrabold text-[#091E26]">
                         Kit de Boas-Vindas
                       </h3>
                     </div>
-                    <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-bold">
+                    <Badge className="bg-emerald-100 text-emerald-800 border border-emerald-200 text-[10px] font-bold">
                       Cortesia
                     </Badge>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {/* Copo d'Água Mineral 200ml */}
-                    <div className="p-3 rounded-2xl bg-slate-950/80 border border-emerald-500/25 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-12 rounded-xl bg-white border border-slate-700/60 flex items-center justify-center shrink-0 overflow-hidden p-1">
+                    <div className="p-3 rounded-2xl bg-white border border-emerald-200/80 flex items-center justify-between gap-3 shadow-2xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-12 h-12 rounded-xl bg-white border border-[#EFEAE2] flex items-center justify-center shrink-0 overflow-hidden p-1">
                           <FrigobarPicture
                             src={
                               catalog.find((p) => p.id === "prod_agua_mineral_copo")?.imageUrl ||
@@ -2430,23 +2491,23 @@ export default function GuestMinibar() {
                           />
                         </div>
                         <div className="min-w-0">
-                          <span className="font-black text-white text-xs block truncate">
+                          <span className="font-extrabold text-[#091E26] text-xs block truncate">
                             Copo d'Água Mineral 200ml
                           </span>
-                          <span className="text-[11px] text-slate-400 block">
+                          <span className="text-[11px] text-[#5B6673] block">
                             2 unidades
                           </span>
                         </div>
                       </div>
-                      <strong className="text-emerald-400 font-mono text-sm font-black shrink-0">
+                      <strong className="text-emerald-700 font-mono text-sm font-extrabold shrink-0">
                         R$ 0,00
                       </strong>
                     </div>
 
                     {/* Amendoim Mendorato 27g */}
-                    <div className="p-3 rounded-2xl bg-slate-950/80 border border-emerald-500/25 flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-12 rounded-xl bg-white border border-slate-700/60 flex items-center justify-center shrink-0 overflow-hidden p-1">
+                    <div className="p-3 rounded-2xl bg-white border border-emerald-200/80 flex items-center justify-between gap-3 shadow-2xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-12 h-12 rounded-xl bg-white border border-[#EFEAE2] flex items-center justify-center shrink-0 overflow-hidden p-1">
                           <FrigobarPicture
                             src={
                               catalog.find((p) => p.id === "prod_amendoim_mendorato")?.imageUrl ||
@@ -2462,67 +2523,68 @@ export default function GuestMinibar() {
                           />
                         </div>
                         <div className="min-w-0">
-                          <span className="font-black text-white text-xs block truncate">
+                          <span className="font-extrabold text-[#091E26] text-xs block truncate">
                             Amendoim Mendorato 27g
                           </span>
-                          <span className="text-[11px] text-slate-400 block">
+                          <span className="text-[11px] text-[#5B6673] block">
                             2 unidades
                           </span>
                         </div>
                       </div>
-                      <strong className="text-emerald-400 font-mono text-sm font-black shrink-0">
+                      <strong className="text-emerald-700 font-mono text-sm font-extrabold shrink-0">
                         R$ 0,00
                       </strong>
                     </div>
                   </div>
 
-                  <p className="text-[11px] text-slate-400">
+                  <p className="text-[11px] text-[#5B6673]">
                     Disponível apenas na chegada, sem reposição durante a estadia.
                   </p>
                 </div>
 
-                {/* Separador nítido para os produtos pagos */}
-                <div className="pt-2 pb-1 border-t border-slate-800">
+                {/* Separador nítido + Filtros de Categoria para os produtos pagos */}
+                <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2">
-                      <Refrigerator className="w-4 h-4 text-cyan-400" />
-                      <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    <div className="flex items-center gap-1.5">
+                      <Refrigerator className="w-4 h-4 text-[#0F3D4C]" />
+                      <h3 className="text-[11px] font-extrabold uppercase tracking-[0.08em] text-[#0F3D4C]">
                         Produtos do Frigobar (Valores por Unidade)
                       </h3>
                     </div>
-                    <span className="text-[10px] text-slate-400 font-medium">
+                    <span className="text-[11px] text-[#5B6673] font-medium">
                       Cobrança apenas do que for consumido
                     </span>
                   </div>
+
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    {[
+                      { id: "todos", label: "Todos" },
+                      { id: "bebidas", label: "Bebidas" },
+                      { id: "snacks", label: "Petiscos & Snacks" },
+                      { id: "cervejas", label: "Cervejas & Alcoólicos" },
+                      { id: "cortesias", label: "Cafés & Cortesias" }
+                    ].map((cat) => {
+                      const active = menuCategoryFilter === cat.id;
+                      return (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          onClick={() => setMenuCategoryFilter(cat.id)}
+                          className={`px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap border transition-all min-h-[36px] ${
+                            active
+                              ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs"
+                              : "bg-[#FAF7F2] text-[#1E293B] border-[#E7E0D5] hover:border-[#C5A059] hover:bg-white"
+                          }`}
+                        >
+                          {cat.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-1 no-scrollbar">
-                  {[
-                    { id: "todos", label: "✨ Todos" },
-                    { id: "bebidas", label: "💧 Bebidas" },
-                    { id: "snacks", label: "🍫 Petiscos & Snacks" },
-                    { id: "cervejas", label: "🍺 Cervejas & Alcoólicos" },
-                    { id: "cortesias", label: "☕ Cafés & Cortesias" }
-                  ].map((cat) => {
-                    const active = menuCategoryFilter === cat.id;
-                    return (
-                      <button
-                        key={cat.id}
-                        type="button"
-                        onClick={() => setMenuCategoryFilter(cat.id)}
-                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold whitespace-nowrap border transition-all ${
-                          active
-                            ? "bg-cyan-500 text-slate-950 border-cyan-400 shadow-md shadow-cyan-500/20"
-                            : "bg-slate-950/80 text-slate-300 border-slate-800 hover:border-slate-700"
-                        }`}
-                      >
-                        {cat.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Vitrine Editorial 2 Colunas (Celular) / 3 Colunas (Desktop) */}
+                <div className="cf-breakfast-deferred-cat grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3.5">
                   {catalog
                     .filter((prod) => {
                       const isCourtesyKit = prod.isCourtesy || prod.category === "Kit de Boas-Vindas";
@@ -2577,71 +2639,64 @@ export default function GuestMinibar() {
                       return (
                         <div
                           key={prod.id}
-                          className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 transition-all ${
+                          className={`group rounded-2xl border overflow-hidden flex flex-col transition-all shadow-2xs hover:shadow-md hover:shadow-[#091E26]/6 ${
                             isCourtesyItem
-                              ? "bg-gradient-to-br from-emerald-950/30 via-slate-950/90 to-slate-950/90 border-emerald-500/30 hover:border-emerald-500/50"
-                              : "bg-slate-950/85 border-slate-800/90 hover:border-cyan-500/40"
+                              ? "border-emerald-200 hover:border-emerald-400 bg-white"
+                              : "border-[#E7E0D5] hover:border-[#C5A059] bg-white"
                           }`}
                         >
-                          <div className="flex items-center gap-3 min-w-0">
-                            <div
-                              className={`w-12 h-12 rounded-2xl border flex items-center justify-center shrink-0 overflow-hidden shadow-inner ${
-                                prod.imageUrl
-                                  ? "bg-white border-slate-700/50"
-                                  : isCourtesyItem
-                                  ? "bg-emerald-950/60 border-emerald-700/50"
-                                  : "bg-white border-slate-700/50"
-                              }`}
-                            >
-                              {prod.imageUrl ? (
-                                <FrigobarPicture
-                                  src={prod.imageUrl}
-                                  alt={prod.name}
-                                  width={48}
-                                  height={48}
-                                  sizes="48px"
-                                  loading="lazy"
-                                  hideOnError
-                                  className="w-full h-full object-contain p-0.5"
-                                />
-                              ) : prod.category === "cafe" || prod.category === "cafe_capsulas" || isCourtesyItem ? (
-                                <Coffee className="w-5 h-5 text-amber-400" />
-                              ) : (
-                                <Refrigerator className="w-5 h-5 text-cyan-400" />
-                              )}
-                            </div>
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-xs sm:text-sm font-black text-white leading-tight">
+                          <div className="aspect-[4/3] bg-white p-3 flex items-center justify-center border-b border-[#F4EFE7]">
+                            {prod.imageUrl ? (
+                              <FrigobarPicture
+                                src={prod.imageUrl}
+                                alt={prod.name}
+                                width={180}
+                                height={135}
+                                sizes="(max-width: 640px) 44vw, 220px"
+                                loading="lazy"
+                                hideOnError
+                                className="w-full h-full object-contain transition-transform duration-300 group-hover:scale-[1.05]"
+                              />
+                            ) : prod.category === "cafe" || prod.category === "cafe_capsulas" || isCourtesyItem ? (
+                              <Coffee className="w-8 h-8 text-[#C5A059]" />
+                            ) : (
+                              <Refrigerator className="w-8 h-8 text-[#0F3D4C]" />
+                            )}
+                          </div>
+
+                          <div className="p-3 flex flex-col justify-between gap-2 flex-1 bg-gradient-to-b from-white to-[#FAF7F2]/50">
+                            <div>
+                              <div className="flex items-start justify-between gap-1 flex-wrap">
+                                <span className="font-extrabold text-[12.5px] sm:text-[13px] text-[#091E26] leading-tight block">
                                   {prod.name}
                                 </span>
                                 {isCourtesyItem && (
-                                  <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-bold">
+                                  <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-[9px] font-bold">
                                     Cortesia
                                   </Badge>
                                 )}
                               </div>
-                              <span className="text-[10px] text-slate-400 block">
-                                Disponível no frigobar: {nominalStandard} {nominalStandard === 1 ? "unidade" : "unidades"}
+                              <span className="text-[10.5px] text-[#5B6673] block mt-0.5">
+                                No frigobar: {nominalStandard} {nominalStandard === 1 ? "un." : "un."}
                               </span>
                             </div>
-                          </div>
 
-                          <div className="text-right shrink-0">
-                            {isCourtesyFree ? (
-                              <strong className="text-xs font-black text-emerald-400">
-                                Cortesia
-                              </strong>
-                            ) : (
-                              <div className="leading-tight">
-                                <strong className="text-sm font-black text-cyan-400 font-mono block">
-                                  {formatBRL(prod.price)}
+                            <div className="flex items-baseline justify-between gap-1 pt-1.5 border-t border-[#EFEAE2]">
+                              {isCourtesyFree ? (
+                                <strong className="text-xs font-extrabold text-emerald-700">
+                                  Cortesia
                                 </strong>
-                                <span className="text-[10px] text-slate-400 font-medium block">
-                                  por unidade
-                                </span>
-                              </div>
-                            )}
+                              ) : (
+                                <>
+                                  <strong className="text-sm sm:text-[15px] font-extrabold text-[#0F3D4C] font-mono">
+                                    {formatBRL(prod.price)}
+                                  </strong>
+                                  <span className="text-[10px] text-[#5B6673] font-medium">
+                                    un.
+                                  </span>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
                       );
@@ -2651,28 +2706,41 @@ export default function GuestMinibar() {
             )}
           </Card>
 
-          {/* Benefício Reserva Direta Zero-Spam (Modo Escuro Compacto) */}
+          {/* Benefício Reserva Direta Zero-Spam (Modo Claro Harmonizado) */}
           <DirectBookingPerkCard
             portalSource="guest_minibar"
-            variant="dark"
+            variant="light"
             compact={true}
           />
         </main>
 
+        {/* Footer Institucional */}
+        <footer className="bg-white border-t border-[#E7E0D5] py-6 pb-28 px-4 text-center text-xs text-[#5B6673] space-y-2 mt-auto">
+          <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+            <CorpFlatsIcon className="w-6 h-6" />
+            <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+            <span className="text-[#D6CCBD]">•</span>
+            <span className="text-[#5B6673] font-semibold text-xs">Frigobar</span>
+          </div>
+          <p className="text-[10px] text-[#5B6673]/80">
+            © {new Date().getFullYear()} CorpFlats. Todos os direitos reservados.
+          </p>
+        </footer>
+
         {/* ── Barra Fixa Inferior (Bloqueada antes da Conferência Pós Check-out / Liberada após Conferência) ── */}
-        <div className="fixed bottom-0 inset-x-0 bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 p-4 z-40 shadow-2xl">
-          <div className="max-w-xl mx-auto flex items-center justify-between gap-3">
-            <div>
-              <span className="text-[11px] text-slate-400 block font-medium">
+        <div className="fixed bottom-0 inset-x-0 z-40 bg-white/94 backdrop-blur-md border-t border-[#E7E0D5] shadow-[0_-8px_28px_rgba(9,30,38,0.08)] px-3.5 sm:px-6 py-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))]">
+          <div className="max-w-3xl mx-auto flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <span className="text-[11px] text-[#5B6673] block font-semibold truncate">
                 {isConsumptionFaturado
                   ? "🏢 Modalidade Faturada na Reserva"
                   : !isPaymentReleased
-                  ? "🔒 Pagamento após conferência pós check-out"
+                  ? "Pagamento após conferência pós check-out"
                   : pendingBalance <= 0
                   ? "Tudo quitado nesta estadia"
                   : `Total a pagar (${activeConsumerGuest.firstName})`}
               </span>
-              <div className="text-lg sm:text-xl font-black text-cyan-400">
+              <div className="text-lg sm:text-xl font-extrabold text-[#0F3D4C] font-mono leading-tight">
                 {formatBRL(isConsumptionFaturado ? totalLaunchedAmount : (pendingBalance > 0 ? paymentSelectionSummary.amountToPay : 0))}
               </div>
             </div>
@@ -2681,18 +2749,18 @@ export default function GuestMinibar() {
               <Button
                 type="button"
                 disabled
-                className="h-12 px-4 sm:px-5 rounded-2xl font-bold text-xs bg-indigo-950/70 text-indigo-300 border border-indigo-500/40 cursor-not-allowed flex items-center gap-2 opacity-95"
+                className="h-11 px-4 sm:px-5 rounded-xl font-bold text-xs bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/45 cursor-not-allowed flex items-center gap-2 shrink-0 opacity-95"
               >
-                <CheckCircle2 className="w-4 h-4 text-indigo-400 shrink-0" />
+                <CheckCircle2 className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                 <span>Consumo Faturado</span>
               </Button>
             ) : !isPaymentReleased ? (
               <Button
                 type="button"
                 disabled
-                className="h-12 px-4 sm:px-5 rounded-2xl font-bold text-xs bg-slate-800 text-amber-300/90 border border-amber-500/30 cursor-not-allowed flex items-center gap-2 opacity-95"
+                className="h-11 px-4 sm:px-5 rounded-xl font-bold text-xs bg-[#F4EFE7] text-[#8C6D32] border border-[#C5A059]/45 cursor-not-allowed flex items-center gap-1.5 shrink-0 opacity-95"
               >
-                <Lock className="w-4 h-4 text-amber-400 shrink-0" />
+                <Lock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                 <span>Após Conferência Check-out</span>
               </Button>
             ) : (
@@ -2706,14 +2774,14 @@ export default function GuestMinibar() {
                   setStep("checkout");
                 }}
                 disabled={!canPayNow}
-                className={`h-12 px-6 rounded-2xl font-bold text-xs sm:text-sm shadow-xl flex items-center gap-2 transition-all ${
+                className={`h-11 sm:h-12 px-5 sm:px-6 rounded-xl font-extrabold text-xs sm:text-sm flex items-center gap-2 shrink-0 transition-all ${
                   canPayNow
-                    ? "bg-cyan-600 hover:bg-cyan-500 text-slate-950 shadow-cyan-600/30 active:scale-[0.98]"
-                    : "bg-slate-800 text-slate-500 cursor-not-allowed"
+                    ? "bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 shadow-lg shadow-[#091E26]/20 active:scale-[0.98]"
+                    : "bg-[#E7E0D5] text-[#5B6673] cursor-not-allowed"
                 }`}
               >
                 <span>Pagar Agora</span>
-                <ArrowRight className="w-4 h-4" />
+                <ArrowRight className={`w-4 h-4 ${canPayNow ? "text-[#E5C98B]" : ""}`} />
               </Button>
             )}
           </div>
@@ -2736,47 +2804,48 @@ export default function GuestMinibar() {
       (wantsInvoice === true && (effectiveDocDigits.length === 11 || effectiveDocDigits.length === 14));
 
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 pb-28">
-        <header className="sticky top-0 z-30 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-4 py-3 sm:px-6">
-          <div className="max-w-xl mx-auto flex items-center justify-between">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] pb-20 font-sans">
+        <header className="sticky top-0 z-30 bg-white/92 backdrop-blur-md border-b border-[#E7E0D5] px-4 py-2.5 sm:px-6">
+          <div className="max-w-2xl mx-auto flex items-center justify-between">
             <Button
+              type="button"
               variant="ghost"
               size="sm"
               onClick={() => setStep("catalog")}
-              className="text-xs text-slate-400 hover:text-white rounded-xl h-9 px-2"
+              className="text-xs font-bold text-[#5B6673] hover:text-[#091E26] hover:bg-[#F4EFE7] rounded-xl h-9 px-2.5"
             >
               <ArrowLeft className="w-4 h-4 mr-1" />
               <span>Voltar</span>
             </Button>
-            <span className="text-xs font-bold text-slate-300">
+            <span className="text-xs font-extrabold text-[#091E26]">
               Pagamento • {activeConsumerGuest.firstName}
             </span>
           </div>
         </header>
 
-        <main className="max-w-xl mx-auto p-4 sm:p-6 space-y-4">
+        <main className="max-w-2xl mx-auto p-4 sm:p-6 space-y-4">
           {/* Resumo Enxuto do Pagamento */}
-          <Card className="bg-slate-900 border-slate-800 rounded-2xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
+          <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-5 space-y-3 shadow-sm shadow-[#091E26]/5">
+            <div className="flex items-center justify-between gap-2">
               <div>
-                <span className="text-[11px] font-bold text-slate-400 uppercase block">
+                <span className="text-[10.5px] font-extrabold text-[#8C6D32] uppercase tracking-wider block">
                   Total a Pagar — Flat {reservation?.flatNumber}
                 </span>
-                <strong className="text-xl font-black text-cyan-400">
+                <strong className="text-2xl font-extrabold text-[#0F3D4C] font-mono">
                   {formatBRL(checkoutAmount)}
                 </strong>
               </div>
-              <Badge variant="outline" className="bg-cyan-950/60 text-cyan-300 border-cyan-800 text-[10px]">
+              <Badge variant="outline" className="bg-[#091E26] text-[#E5C98B] border-[#C5A059]/45 text-[11px] font-bold rounded-lg px-2.5 py-1">
                 {activeConsumerGuest.name}
               </Badge>
             </div>
 
             {paymentSelectionSummary.summaryLines.length > 0 && (
-              <div className="pt-2 border-t border-slate-800/80 space-y-1.5 text-xs">
+              <div className="pt-2.5 border-t border-[#EFEAE2] space-y-1.5 text-xs">
                 {paymentSelectionSummary.summaryLines.map((line, idx) => (
-                  <div key={idx} className="flex items-center justify-between text-slate-300">
+                  <div key={idx} className="flex items-center justify-between text-[#5B6673]">
                     <span>{line.label}</span>
-                    <strong className="text-slate-200 font-mono">{formatBRL(line.subtotal)}</strong>
+                    <strong className="text-[#091E26] font-mono">{formatBRL(line.subtotal)}</strong>
                   </div>
                 ))}
               </div>
@@ -2785,22 +2854,22 @@ export default function GuestMinibar() {
 
           {/* Nota Fiscal: Escolha Obrigatória (Sim / Não) + Preferência de Discriminação */}
           <Card
-            className={`bg-slate-900 rounded-2xl p-4 space-y-4 transition-all border ${
-              wantsInvoice === null ? "border-amber-500/40" : "border-slate-800"
+            className={`bg-white rounded-[22px] p-4 sm:p-5 space-y-4 shadow-sm transition-all border ${
+              wantsInvoice === null ? "border-amber-300" : "border-[#E7E0D5]"
             }`}
           >
             <fieldset className="space-y-2.5">
-              <legend className="w-full flex items-center justify-between gap-2 text-xs font-bold text-white">
+              <legend className="w-full flex items-center justify-between gap-2 text-xs font-extrabold text-[#091E26]">
                 <span className="flex items-center gap-1.5">
-                  <FileText className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                  <FileText className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                   <span>Deseja emissão de Nota Fiscal?</span>
                 </span>
                 <Badge
                   variant="outline"
                   className={
                     wantsInvoice === null
-                      ? "bg-amber-950/60 text-amber-300 border-amber-700/70 text-[10px] font-bold"
-                      : "bg-emerald-950/60 text-emerald-300 border-emerald-700/70 text-[10px] font-bold"
+                      ? "bg-amber-50 text-amber-900 border-amber-200 text-[10px] font-bold"
+                      : "bg-emerald-50 text-emerald-800 border-emerald-200 text-[10px] font-bold"
                   }
                 >
                   {wantsInvoice === null ? "Obrigatório" : "✓ Selecionado"}
@@ -2824,14 +2893,14 @@ export default function GuestMinibar() {
                   />
                   <label
                     htmlFor="wants-invoice-yes"
-                    className={`min-h-12 p-3 rounded-xl border cursor-pointer flex items-center justify-between gap-2 text-xs font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 ${
+                    className={`min-h-12 p-3 rounded-xl border-[1.5px] cursor-pointer flex items-center justify-between gap-2 text-xs font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-[#C5A059] ${
                       wantsInvoice === true
-                        ? "bg-cyan-600 text-slate-950 border-cyan-400 shadow-md shadow-cyan-600/20"
-                        : "bg-slate-950 text-slate-200 border-slate-800 hover:border-slate-700"
+                        ? "bg-[#0F3D4C] text-white border-[#0F3D4C] ring-2 ring-[#C5A059]/30"
+                        : "bg-[#FAF7F2] text-[#091E26] border-[#E7E0D5] hover:border-[#C5A059]"
                     }`}
                   >
                     <span>Sim, preciso de Nota Fiscal</span>
-                    {wantsInvoice === true && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+                    {wantsInvoice === true && <CheckCircle2 className="w-4 h-4 text-[#E5C98B] shrink-0" />}
                   </label>
                 </div>
 
@@ -2850,10 +2919,10 @@ export default function GuestMinibar() {
                   />
                   <label
                     htmlFor="wants-invoice-no"
-                    className={`min-h-12 p-3 rounded-xl border cursor-pointer flex items-center justify-between gap-2 text-xs font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 ${
+                    className={`min-h-12 p-3 rounded-xl border-[1.5px] cursor-pointer flex items-center justify-between gap-2 text-xs font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-[#C5A059] ${
                       wantsInvoice === false
-                        ? "bg-emerald-500 text-slate-950 border-emerald-400 shadow-md shadow-emerald-500/20"
-                        : "bg-slate-950 text-slate-200 border-slate-800 hover:border-slate-700"
+                        ? "bg-emerald-700 text-white border-emerald-700"
+                        : "bg-[#FAF7F2] text-[#091E26] border-[#E7E0D5] hover:border-[#C5A059]"
                     }`}
                   >
                     <span>Não preciso de Nota Fiscal</span>
@@ -2864,22 +2933,22 @@ export default function GuestMinibar() {
             </fieldset>
 
             {wantsInvoice === null && (
-              <p className="text-[11px] text-amber-300/90 font-medium">
+              <p className="text-[11px] text-amber-800 font-medium">
                 Selecione uma opção acima para liberar a geração do PIX ou pagamento por Cartão.
               </p>
             )}
 
             {wantsInvoice === false && (
-              <div className="p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-800/50 text-[11px] text-emerald-300 flex items-center gap-2">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 flex items-center gap-2 font-medium">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                 <span>Pagamento rápido liberado sem emissão de Nota Fiscal.</span>
               </div>
             )}
 
             {wantsInvoice === true && (
-              <div className="pt-3 border-t border-slate-800 space-y-3.5">
+              <div className="pt-3 border-t border-[#EFEAE2] space-y-3.5">
                 <fieldset className="space-y-2">
-                  <legend className="text-xs font-bold text-slate-200">
+                  <legend className="text-xs font-bold text-[#091E26]">
                     Como deseja emitir os itens na Nota Fiscal?
                   </legend>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
@@ -2903,10 +2972,10 @@ export default function GuestMinibar() {
                           />
                           <label
                             htmlFor={optId}
-                            className={`min-h-11 p-2.5 rounded-xl border cursor-pointer flex items-center justify-center text-center text-[11px] font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 ${
+                            className={`min-h-11 p-2.5 rounded-xl border-[1.5px] cursor-pointer flex items-center justify-center text-center text-[11px] font-bold transition-all peer-focus-visible:ring-2 peer-focus-visible:ring-[#C5A059] ${
                               active
-                                ? "bg-cyan-600 text-slate-950 border-cyan-400 shadow-md shadow-cyan-600/20"
-                                : "bg-slate-950 text-slate-300 border-slate-800 hover:border-slate-700"
+                                ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                                : "bg-[#FAF7F2] text-[#1E293B] border-[#E7E0D5] hover:border-[#C5A059]"
                             }`}
                           >
                             {opt.label}
@@ -2917,11 +2986,11 @@ export default function GuestMinibar() {
                   </div>
                 </fieldset>
 
-                <div className="pt-2.5 border-t border-slate-800 space-y-2.5">
+                <div className="pt-2.5 border-t border-[#EFEAE2] space-y-2.5">
                   {!showCustomFiscalInputs ? (
                     <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
-                      <span className="text-slate-300">
-                        CPF/CNPJ na Nota: <strong className="text-white">{formatDocMask(registeredCpfDigits)}</strong>
+                      <span className="text-[#5B6673]">
+                        CPF/CNPJ na Nota: <strong className="text-[#091E26]">{formatDocMask(registeredCpfDigits)}</strong>
                       </span>
                       <button
                         type="button"
@@ -2931,7 +3000,7 @@ export default function GuestMinibar() {
                           }
                           setIsEditingContact(true);
                         }}
-                        className="text-[11px] font-bold text-cyan-400 hover:underline"
+                        className="text-[11px] font-bold text-[#0F3D4C] hover:underline"
                       >
                         Usar outro CPF/CNPJ ou alterar contato
                       </button>
@@ -2939,7 +3008,7 @@ export default function GuestMinibar() {
                   ) : (
                     <div className="space-y-2.5">
                       <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold text-slate-200">
+                        <span className="text-xs font-bold text-[#091E26]">
                           Dados obrigatórios para emissão e envio da NF
                         </span>
                         {hasRegisteredCpf && (
@@ -2953,7 +3022,7 @@ export default function GuestMinibar() {
                               setIsEditingContact(false);
                               setOrderError(null);
                             }}
-                            className="text-[11px] text-slate-400 hover:text-white"
+                            className="text-[11px] font-bold text-[#5B6673] hover:text-[#091E26]"
                           >
                             Usar cadastro padrão
                           </button>
@@ -2962,7 +3031,7 @@ export default function GuestMinibar() {
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                         <div className="space-y-1">
-                          <Label htmlFor="checkout-fiscal-doc" className="text-[11px] text-slate-300">
+                          <Label htmlFor="checkout-fiscal-doc" className="text-[11px] font-bold text-[#091E26]">
                             CPF ou CNPJ na Nota *
                           </Label>
                           <Input
@@ -2985,12 +3054,12 @@ export default function GuestMinibar() {
                               setCustomDocument(formatDocMask(e.target.value));
                               setOrderError(null);
                             }}
-                            className="h-11 bg-slate-950 border-slate-800 text-white rounded-xl text-xs"
+                            className="h-11 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs"
                           />
                         </div>
                         {customDocument.replace(/\D/g, "").length === 14 && (
                           <div className="space-y-1">
-                            <Label htmlFor="checkout-company-name" className="text-[11px] text-slate-300">
+                            <Label htmlFor="checkout-company-name" className="text-[11px] font-bold text-[#091E26]">
                               Razão Social (opcional)
                             </Label>
                             <Input
@@ -3000,12 +3069,12 @@ export default function GuestMinibar() {
                               placeholder="Razão Social da Empresa"
                               value={customCompanyName}
                               onChange={(e) => setCustomCompanyName(e.target.value)}
-                              className="h-11 bg-slate-950 border-slate-800 text-white rounded-xl text-xs"
+                              className="h-11 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs"
                             />
                           </div>
                         )}
                         <div className="space-y-1">
-                          <Label htmlFor="checkout-fiscal-phone" className="text-[11px] text-slate-300">
+                          <Label htmlFor="checkout-fiscal-phone" className="text-[11px] font-bold text-[#091E26]">
                             WhatsApp p/ receber NF
                           </Label>
                           <Input
@@ -3016,11 +3085,11 @@ export default function GuestMinibar() {
                             placeholder="(22) 99999-9999"
                             value={invoicePhone}
                             onChange={(e) => setInvoicePhone(formatSmartPhone(e.target.value))}
-                            className="h-11 bg-slate-950 border-slate-800 text-white rounded-xl text-xs"
+                            className="h-11 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs"
                           />
                         </div>
                         <div className="space-y-1">
-                          <Label htmlFor="checkout-fiscal-email" className="text-[11px] text-slate-300">
+                          <Label htmlFor="checkout-fiscal-email" className="text-[11px] font-bold text-[#091E26]">
                             E-mail p/ receber NF
                           </Label>
                           <Input
@@ -3032,7 +3101,7 @@ export default function GuestMinibar() {
                             placeholder="voce@email.com"
                             value={invoiceEmail}
                             onChange={(e) => setInvoiceEmail(e.target.value)}
-                            className="h-11 bg-slate-950 border-slate-800 text-white rounded-xl text-xs"
+                            className="h-11 bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] rounded-xl text-xs"
                           />
                         </div>
                       </div>
@@ -3045,9 +3114,9 @@ export default function GuestMinibar() {
 
           {/* Seleção do Meio de Pagamento */}
           {checkoutAmount > 0 && (
-            <Card className="bg-slate-900 border-slate-800 rounded-2xl p-4 space-y-3">
-              <span className="text-xs font-bold text-white flex items-center gap-1.5">
-                <CreditCard className="w-3.5 h-3.5 text-cyan-400" />
+            <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-5 space-y-3 shadow-sm">
+              <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-1.5">
+                <CreditCard className="w-4 h-4 text-[#0F3D4C]" />
                 <span>Forma de Pagamento</span>
               </span>
 
@@ -3060,14 +3129,14 @@ export default function GuestMinibar() {
                     setOrderError(null);
                   }}
                   aria-pressed={paymentMethod === "pix"}
-                  className={`p-3 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all ${
+                  className={`p-3.5 rounded-2xl border-[1.5px] flex flex-col items-center justify-center gap-1.5 transition-all ${
                     paymentMethod === "pix"
-                      ? "bg-cyan-950/60 border-cyan-500 text-cyan-300 shadow-md shadow-cyan-950/50"
-                      : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+                      ? "bg-gradient-to-b from-[#0F3D4C]/[0.06] to-[#C5A059]/[0.08] border-[#0F3D4C] ring-2 ring-[#C5A059]/30 text-[#091E26]"
+                      : "bg-[#FAF7F2] border-[#E7E0D5] text-[#5B6673] hover:border-[#C5A059]"
                   }`}
                 >
-                  <QrCode className="w-5 h-5 text-cyan-400" />
-                  <span className="text-xs font-bold">PIX</span>
+                  <QrCode className="w-5 h-5 text-[#0F3D4C]" />
+                  <span className="text-xs font-extrabold">PIX</span>
                 </button>
 
                 <button
@@ -3078,14 +3147,14 @@ export default function GuestMinibar() {
                     setOrderError(null);
                   }}
                   aria-pressed={paymentMethod === "credit_card"}
-                  className={`p-3 rounded-xl border flex flex-col items-center justify-center gap-1 transition-all ${
+                  className={`p-3.5 rounded-2xl border-[1.5px] flex flex-col items-center justify-center gap-1.5 transition-all ${
                     paymentMethod === "credit_card"
-                      ? "bg-cyan-950/60 border-cyan-500 text-cyan-300 shadow-md shadow-cyan-950/50"
-                      : "bg-slate-950 border-slate-800 text-slate-400 hover:text-white"
+                      ? "bg-gradient-to-b from-[#0F3D4C]/[0.06] to-[#C5A059]/[0.08] border-[#0F3D4C] ring-2 ring-[#C5A059]/30 text-[#091E26]"
+                      : "bg-[#FAF7F2] border-[#E7E0D5] text-[#5B6673] hover:border-[#C5A059]"
                   }`}
                 >
-                  <CreditCard className="w-5 h-5 text-indigo-400" />
-                  <span className="text-xs font-bold">Cartão de Crédito</span>
+                  <CreditCard className="w-5 h-5 text-[#0F3D4C]" />
+                  <span className="text-xs font-extrabold">Cartão de Crédito</span>
                 </button>
               </div>
             </Card>
@@ -3095,13 +3164,13 @@ export default function GuestMinibar() {
             <div
               role="alert"
               aria-live="assertive"
-              className="p-4 bg-amber-500/15 border border-amber-500/40 rounded-2xl text-xs text-amber-100 space-y-3"
+              className="p-4 bg-amber-50 border border-amber-300 rounded-2xl text-xs text-amber-950 space-y-3 shadow-2xs"
             >
               <div className="flex items-start gap-2.5">
-                <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <p className="font-bold text-amber-200">PIX momentaneamente indisponível no Banco Inter</p>
-                  <p className="text-amber-100/90 leading-relaxed">{pixUnavailableError}</p>
+                  <p className="font-extrabold text-amber-950">PIX momentaneamente indisponível no Banco Inter</p>
+                  <p className="text-amber-900 leading-relaxed">{pixUnavailableError}</p>
                 </div>
               </div>
               <Button
@@ -3111,9 +3180,9 @@ export default function GuestMinibar() {
                   setPixUnavailableError(null);
                   setOrderError(null);
                 }}
-                className="w-full h-10 bg-indigo-500 hover:bg-indigo-400 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-lg shadow-indigo-950/40"
+                className="w-full h-10 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-sm"
               >
-                <CreditCard className="w-4 h-4" />
+                <CreditCard className="w-4 h-4 text-[#E5C98B]" />
                 <span>Pagar com Cartão agora ({formatBRL(checkoutAmount)})</span>
               </Button>
             </div>
@@ -3123,9 +3192,9 @@ export default function GuestMinibar() {
             <div
               role="alert"
               aria-live="assertive"
-              className="p-3 bg-rose-500/10 border border-rose-500/30 rounded-2xl text-xs text-rose-300 flex items-center gap-2"
+              className="p-3 bg-rose-50 border border-rose-200 rounded-2xl text-xs text-rose-800 flex items-center gap-2 font-medium"
             >
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+              <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
               <span>{orderError}</span>
             </div>
           )}
@@ -3136,10 +3205,10 @@ export default function GuestMinibar() {
             onClick={handleCheckoutSubmit}
             disabled={isSubmittingOrder}
             aria-disabled={!isInvoiceFormReady || isSubmittingOrder}
-            className={`w-full h-12 font-bold rounded-2xl text-sm flex items-center justify-center gap-2 transition-all ${
+            className={`w-full h-12 font-extrabold rounded-2xl text-sm flex items-center justify-center gap-2 transition-all ${
               isInvoiceFormReady
-                ? "bg-cyan-600 hover:bg-cyan-500 text-slate-950 shadow-xl shadow-cyan-600/20 active:scale-[0.99]"
-                : "bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-70"
+                ? "bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 shadow-lg shadow-[#091E26]/20 active:scale-[0.99]"
+                : "bg-[#E7E0D5] text-[#5B6673] border border-[#D6CCBD] cursor-not-allowed opacity-85"
             }`}
           >
             {isSubmittingOrder ? (
@@ -3154,12 +3223,12 @@ export default function GuestMinibar() {
               </>
             ) : paymentMethod === "pix" ? (
               <>
-                <QrCode className="w-4 h-4" />
+                <QrCode className="w-4 h-4 text-[#E5C98B]" />
                 <span>Gerar PIX ({formatBRL(checkoutAmount)})</span>
               </>
             ) : (
               <>
-                <CreditCard className="w-4 h-4" />
+                <CreditCard className="w-4 h-4 text-[#E5C98B]" />
                 <span>Pagar com Cartão ({formatBRL(checkoutAmount)})</span>
               </>
             )}
@@ -3177,70 +3246,72 @@ export default function GuestMinibar() {
     const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=260x260&data=${encodeURIComponent(pixCode)}`;
 
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-4 sm:p-6 pb-12">
-        <Card className="w-full max-w-md bg-slate-900 border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-7 space-y-5 text-center">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-950/80 border border-cyan-800/80 text-cyan-400 text-xs font-bold">
-              <Clock className="w-3.5 h-3.5" />
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col items-center justify-center p-4 sm:p-6 pb-12 font-sans">
+        <Card className="w-full max-w-md bg-white border border-[#E7E0D5] shadow-xl shadow-[#091E26]/8 rounded-[26px] p-6 sm:p-7 space-y-5 text-center">
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FAF7F2] border border-[#C5A059]/45 text-[#0F3D4C] text-xs font-bold">
+              <Clock className="w-3.5 h-3.5 text-[#C5A059]" />
               <span>Aguardando Pagamento</span>
             </div>
-            <h1 className="text-xl font-black text-white pt-1">
+            <h1 className="text-3xl font-extrabold text-[#091E26] font-mono pt-1">
               {formatBRL(activeOrder?.totalAmount || paymentSelectionSummary.amountToPay)}
             </h1>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-[#5B6673]">
               Flat {reservation?.flatNumber} • {activeConsumerGuest.name}
             </p>
           </div>
 
           {paymentMethod === "pix" ? (
             <div className="space-y-4">
-              <div className="p-4 bg-white rounded-2xl w-56 h-56 mx-auto shadow-inner flex items-center justify-center">
+              <div className="p-4 bg-[#FAF7F2] border border-[#E7E0D5] rounded-2xl w-56 h-56 mx-auto shadow-inner flex items-center justify-center">
                 <img
                   src={qrImageUrl}
                   alt="QR Code PIX Banco Inter"
-                  className="w-full h-full object-contain"
+                  className="w-full h-full object-contain rounded-lg bg-white p-1.5"
                 />
               </div>
 
               <Button
+                type="button"
                 onClick={handleCopyPix}
-                className="w-full h-12 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-cyan-600/20"
+                className="w-full h-12 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 shadow-md"
               >
                 {copiedPix ? (
                   <>
-                    <Check className="w-4 h-4 text-emerald-950" />
+                    <Check className="w-4 h-4 text-[#E5C98B]" />
                     <span>Código PIX Copiado!</span>
                   </>
                 ) : (
                   <>
-                    <Copy className="w-4 h-4" />
+                    <Copy className="w-4 h-4 text-[#E5C98B]" />
                     <span>Copiar Código PIX</span>
                   </>
                 )}
               </Button>
 
-              <div className="p-2.5 bg-slate-800/80 border border-slate-700/60 rounded-xl flex items-center justify-center gap-2 text-xs text-cyan-300">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+              <div className="p-2.5 bg-[#FAF7F2] border border-[#E7E0D5] rounded-xl flex items-center justify-center gap-2 text-xs text-[#0F3D4C] font-semibold">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#C5A059]" />
                 <span>Aguardando confirmação...</span>
               </div>
             </div>
           ) : (
             <div className="space-y-4">
-              <div className="p-5 bg-slate-800/60 rounded-2xl border border-slate-700 text-center space-y-3">
-                <CreditCard className="w-9 h-9 text-indigo-400 mx-auto" />
+              <div className="p-5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] text-center space-y-3">
+                <CreditCard className="w-9 h-9 text-[#0F3D4C] mx-auto" />
                 {activeOrder?.initPoint && (
                   <Button
+                    type="button"
                     onClick={() => window.open(activeOrder.initPoint, "_blank")}
-                    className="w-full h-11 bg-indigo-600 hover:bg-indigo-500 text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2"
+                    className="w-full h-11 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md"
                   >
                     <span>Abrir Pagamento por Cartão</span>
-                    <ExternalLink className="w-4 h-4" />
+                    <ExternalLink className="w-4 h-4 text-[#E5C98B]" />
                   </Button>
                 )}
               </div>
 
-              <div className="p-2.5 bg-slate-800/80 border border-slate-700/60 rounded-xl flex items-center justify-center gap-2 text-xs text-indigo-300">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-400" />
+              <div className="p-2.5 bg-[#FAF7F2] border border-[#E7E0D5] rounded-xl flex items-center justify-center gap-2 text-xs text-[#0F3D4C] font-semibold">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#C5A059]" />
                 <span>Aguardando aprovação...</span>
               </div>
             </div>
@@ -3248,6 +3319,7 @@ export default function GuestMinibar() {
 
           <div className="pt-1">
             <Button
+              type="button"
               variant="ghost"
               size="sm"
               onClick={() => {
@@ -3257,7 +3329,7 @@ export default function GuestMinibar() {
                 }
                 setStep("catalog");
               }}
-              className="text-xs text-slate-400 hover:text-white"
+              className="text-xs font-bold text-[#5B6673] hover:text-[#091E26]"
             >
               Voltar
             </Button>
@@ -3280,91 +3352,103 @@ export default function GuestMinibar() {
     const settledOrderId = activeOrder?.orderId || activeOrder?.order?.id || "";
 
     return (
-      <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center justify-center p-4 sm:p-6">
-        <Card className="w-full max-w-md bg-slate-900 border-slate-800 shadow-2xl rounded-3xl p-6 sm:p-8 space-y-5 text-center">
-          <div className="w-16 h-16 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mx-auto shadow-lg shadow-emerald-500/20">
-            <CheckCircle2 className="w-10 h-10" />
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col items-center justify-center p-4 py-8 font-sans">
+        <Card className="w-full max-w-lg bg-white border border-[#E7E0D5] rounded-[26px] overflow-hidden shadow-xl shadow-[#091E26]/8 text-center">
+          <div className="relative h-28 overflow-hidden">
+            <MinibarHeroPicture className="w-full h-full object-cover" />
+            <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/30 to-[#091E26]/85" />
           </div>
 
-          <div className="space-y-1">
-            <h1 className="text-xl sm:text-2xl font-black text-white">
-              Pagamento Confirmado!
-            </h1>
-            <div className="text-2xl font-black text-emerald-400 pt-1">
-              {formatBRL(activeOrder?.totalAmount || paymentSelectionSummary.amountToPay)}
+          <div className="relative z-10 -mt-7 w-14 h-14 rounded-2xl bg-[#091E26] border-2 border-[#C5A059] text-[#E5C98B] flex items-center justify-center mx-auto shadow-lg">
+            <CheckCircle2 className="w-7 h-7" />
+          </div>
+
+          <div className="p-5 sm:p-7 pt-4 space-y-5">
+            <div className="space-y-1">
+              <span className="block text-[10px] font-bold uppercase tracking-[0.16em] text-[#8C6D32]">
+                Frigobar • Quitado
+              </span>
+              <h1 className="text-2xl font-extrabold text-[#091E26] tracking-tight">
+                Pagamento Confirmado!
+              </h1>
+              <div className="text-2xl font-extrabold text-emerald-700 font-mono pt-1">
+                {formatBRL(activeOrder?.totalAmount || paymentSelectionSummary.amountToPay)}
+              </div>
             </div>
-          </div>
 
-          {orderRequestedInvoice ? (
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Sua solicitação de Nota Fiscal foi registrada e ela será enviada automaticamente para o seu WhatsApp e e-mail cadastrados assim que emitida.
-            </p>
-          ) : (
-            <div className="space-y-2">
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Seu consumo de frigobar já consta como quitado! Conforme sua escolha, não abrimos solicitação de Nota Fiscal.
+            {orderRequestedInvoice ? (
+              <p className="text-xs text-[#5B6673] leading-relaxed max-w-sm mx-auto">
+                Sua solicitação de Nota Fiscal foi registrada e ela será enviada automaticamente para o seu WhatsApp e e-mail cadastrados assim que emitida.
               </p>
-              {settledOrderId && (
-                <button
+            ) : (
+              <div className="space-y-2 max-w-sm mx-auto">
+                <p className="text-xs text-[#5B6673] leading-relaxed">
+                  Seu consumo de frigobar já consta como quitado! Conforme sua escolha, não abrimos solicitação de Nota Fiscal.
+                </p>
+                {settledOrderId && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await refreshCurrentContextSilently();
+                      handleOpenLateInvoiceRequest({
+                        id: settledOrderId,
+                        guestName: activeConsumerGuest.name,
+                        documentNumber: activeConsumerGuest.cpf || reservation?.document || ""
+                      });
+                      setStep("catalog");
+                    }}
+                    className="text-[11px] font-bold text-[#0F3D4C] hover:underline"
+                  >
+                    Mudou de ideia? Solicitar Nota Fiscal agora
+                  </button>
+                )}
+              </div>
+            )}
+
+            {(activeOrder?.invoice?.invoiceFileUrl || activeOrder?.invoice?.fileUrl || activeOrder?.invoiceFileUrl) && (
+              <a
+                href={activeOrder?.invoice?.invoiceFileUrl || activeOrder?.invoice?.fileUrl || activeOrder?.invoiceFileUrl}
+                target="_blank"
+                rel="noreferrer"
+                download={activeOrder?.invoice?.invoiceFileName || activeOrder?.invoiceFileName || "Nota_Fiscal_Frigobar.pdf"}
+                className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm shadow-sm transition-colors"
+              >
+                <FileText className="w-4 h-4" />
+                <span>Baixar Nota Fiscal Agora</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
+
+            {/* Avaliação 5★ no Google + Benefício Reserva Direta Zero-Spam */}
+            <DirectBookingPerkCard
+              portalSource="guest_minibar"
+              variant="light"
+              showGoogleReviewCta={true}
+            />
+
+            <div className="space-y-2 pt-1">
+              <Button
+                type="button"
+                onClick={async () => {
+                  await refreshCurrentContextSilently();
+                  setStep("catalog");
+                }}
+                className="w-full h-11 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold rounded-xl text-xs sm:text-sm shadow-md"
+              >
+                <span>Voltar ao Extrato do Frigobar</span>
+              </Button>
+              {reservation?.reservationCode && (
+                <Button
                   type="button"
-                  onClick={async () => {
-                    await refreshCurrentContextSilently();
-                    handleOpenLateInvoiceRequest({
-                      id: settledOrderId,
-                      guestName: activeConsumerGuest.name,
-                      documentNumber: activeConsumerGuest.cpf || reservation?.document || ""
-                    });
-                    setStep("catalog");
-                  }}
-                  className="text-[11px] font-bold text-cyan-400 hover:underline"
+                  variant="outline"
+                  onClick={() => setLocation(`/minha-reserva/${reservation.reservationCode}`)}
+                  className="w-full h-10 bg-white hover:bg-[#FAF7F2] border-[#E7E0D5] text-[#1E293B] font-bold rounded-xl text-xs"
                 >
-                  Mudou de ideia? Solicitar Nota Fiscal agora
-                </button>
+                  <span>Voltar à Minha Reserva</span>
+                  <ArrowRight className="w-4 h-4 ml-1 text-[#C5A059]" />
+                </Button>
               )}
             </div>
-          )}
-
-          {(activeOrder?.invoice?.invoiceFileUrl || activeOrder?.invoice?.fileUrl || activeOrder?.invoiceFileUrl) && (
-            <a
-              href={activeOrder?.invoice?.invoiceFileUrl || activeOrder?.invoice?.fileUrl || activeOrder?.invoiceFileUrl}
-              target="_blank"
-              rel="noreferrer"
-              download={activeOrder?.invoice?.invoiceFileName || activeOrder?.invoiceFileName || "Nota_Fiscal_Frigobar.pdf"}
-              className="w-full h-11 inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-xs sm:text-sm shadow-md shadow-emerald-500/20 transition-all"
-            >
-              <FileText className="w-4 h-4" />
-              <span>Baixar Nota Fiscal Agora</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
-          )}
-
-          {/* Avaliação 5★ no Google + Benefício Reserva Direta Zero-Spam */}
-          <DirectBookingPerkCard
-            portalSource="guest_minibar"
-            variant="dark"
-            showGoogleReviewCta={true}
-          />
-
-          <div className="space-y-2 pt-2">
-            <Button
-              onClick={async () => {
-                await refreshCurrentContextSilently();
-                setStep("catalog");
-              }}
-              className="w-full h-12 bg-cyan-600 hover:bg-cyan-500 text-slate-950 font-bold rounded-2xl text-xs sm:text-sm"
-            >
-              <span>Voltar ao Extrato do Frigobar</span>
-            </Button>
-            {reservation?.reservationCode && (
-              <Button
-                variant="ghost"
-                onClick={() => setLocation(`/minha-reserva/${reservation.reservationCode}`)}
-                className="w-full h-10 text-slate-400 hover:text-white rounded-xl text-xs"
-              >
-                <span>Voltar à Minha Reserva</span>
-                <ArrowRight className="w-4 h-4 ml-1" />
-              </Button>
-            )}
           </div>
         </Card>
       </div>

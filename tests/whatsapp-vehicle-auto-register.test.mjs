@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {
   processAiInboundMessage,
-  resolveInboundMediaForGemini
+  resolveInboundMediaForGemini,
+  shouldEvaluatePausedVehicleCapture,
+  hasExplicitVehiclePlate
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 import {
   injectSessionContext,
@@ -688,6 +690,244 @@ async function runTests() {
     assert.equal(leadPausedRes.reason, "conversation_ai_paused");
     assert.equal(geminiCallsForLead, 0, "Contato sem reserva ativa em conversa pausada não deve acionar Gemini");
     console.log("[PASS] 7. Regressão #INS-071: filtro status=completed, modo copilot sem disparo autônomo e zero chamadas Gemini sem estadia ativa");
+  }
+
+  // 8. Sofia DESATIVADA (aiAgent.enabled=false e channels.ai_agent.enabled=false):
+  //    - Mensagens comuns consomem 0 chamadas Gemini e retornam ai_disabled
+  //    - Mensagem com dados de veículo cadastra na reserva/CRM, dispara garagem e confirma via WhatsApp (canal guest_schedule)
+  //    - Mesmo se a síntese textual do Gemini falhar pós-tool (ok: false), confirmação determinística é enviada
+  {
+    const db = createBaseDb();
+    db.zapiConfig.aiAgent.enabled = false;
+    db.zapiConfig.channels.ai_agent.enabled = false;
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    db.reservations.push({
+      id: 801,
+      code: "RES-113-0801",
+      flatId: 1,
+      flatNumber: "113",
+      guestName: "Fernanda Costa",
+      guestPhone: "5522991234567",
+      checkinDate: todayIso,
+      checkoutDate: tomorrowIso,
+      status: "confirmada",
+      paymentStatus: "pago_total",
+      guests: [{ name: "Fernanda Costa", phone: "5522991234567" }],
+      preCheckinDrafts: { "1": {} }
+    });
+    const convDisabled = {
+      id: "conv_disabled_1",
+      phone: "5522991234567",
+      name: "Fernanda Costa",
+      messages: [
+        { fromMe: true, senderName: "Sistema", text: "Olá Fernanda! Acesse o portal com instruções de Wi-Fi, recepção 24h e estacionamento gratuito." }
+      ]
+    };
+    db.whatsappConversations.push(convDisabled);
+
+    let geminiCallsDisabled = 0;
+    const commonMsgs = [
+      { text: "Bom dia!", type: "text" },
+      { text: "Qual a senha do wi-fi?", type: "text" },
+      { text: "Obrigado!", type: "text" },
+      { text: "Chego às 16h", type: "text" },
+      { text: "Segue comprovante pix", caption: "Segue comprovante pix", type: "image", mediaUrl: "https://ex.com/pix.jpg" },
+      { text: "[sticker]", type: "sticker", mediaUrl: "https://ex.com/st.webp" }
+    ];
+    for (const msg of commonMsgs) {
+      const r = await processAiInboundMessage({
+        db,
+        incomingInfo: { fromMe: false, isGroup: false, senderName: "Fernanda Costa", ...msg },
+        cleanTarget: "5522991234567",
+        saveDatabase: () => {},
+        createNotification: () => {},
+        sendZapiMessage: async (_cfg, payload) => {
+          sentWhatsApp.push(payload);
+          return { success: true };
+        },
+        appendMessageFn: () => convDisabled,
+        aiClientMock: {
+          callGeminiAi: async () => {
+            geminiCallsDisabled++;
+            return { ok: true, text: "NO_VEHICLE_ACTION" };
+          }
+        }
+      });
+      assert.equal(r.skipped, true, `Msg comum "${msg.text}" deve ser pulada com Sofia desativada`);
+      assert.equal(r.reason, "ai_disabled");
+    }
+    assert.equal(geminiCallsDisabled, 0, "Mensagens comuns com Sofia desativada devem fazer ZERO chamadas Gemini");
+    assert.equal(sentWhatsApp.length, 0);
+
+    // 8b: Envio real de veículo com placa espaçada + falha na síntese textual pós-tool -> ainda salva e confirma no WhatsApp!
+    const vehDisabledRes = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Fernanda Costa",
+        text: "Oi, meu carro é um Nissan Kicks Cinza, placa RJA - 4B12",
+        type: "text"
+      },
+      cleanTarget: "5522991234567",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_disabled_veh" };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        convDisabled.messages.push(msg);
+        return convDisabled;
+      },
+      aiClientMock: {
+        callGeminiAi: async (params) => {
+          geminiCallsDisabled++;
+          const fnRes = await atualizarDadosHospedeTool.execute(
+            { placa_veiculo: "RJA - 4B12", marca_veiculo: "Nissan", modelo_veiculo: "Kicks", cor_veiculo: "Cinza" },
+            params.guestContext.contextoSessao
+          );
+          // Simula falha da 2ª etapa de síntese textual após tool executada com sucesso
+          return {
+            ok: false,
+            error: "Falha simulada na síntese pós-ferramenta",
+            functionCall: {
+              name: "atualizar_dados_hospede",
+              args: { placa_veiculo: "RJA - 4B12", marca_veiculo: "Nissan", modelo_veiculo: "Kicks", cor_veiculo: "Cinza" }
+            },
+            functionResult: fnRes,
+            text: ""
+          };
+        }
+      }
+    });
+
+    assert.equal(geminiCallsDisabled, 1, "Deve acionar Gemini apenas 1x para a mensagem de veículo");
+    assert.equal(vehDisabledRes.handled, true, "Captura de veículo deve funcionar com Sofia desativada");
+    assert.equal(db.reservations[0].vehicle?.plate, "RJA4B12");
+    assert.equal(db.reservations[0].vehicle?.model, "Kicks");
+    assert.equal(db.reservations[0].guests[0].vehicle?.plate, "RJA4B12");
+    assert.equal(db.reservations[0].preCheckinDrafts["1"].vehiclePlate, "RJA4B12");
+    assert.equal(sentEmails.length, 1, "Deve disparar e-mail de liberação para a garagem");
+    assert.equal(sentWhatsApp.length, 1, "Deve enviar confirmação no WhatsApp via fallback determinístico");
+    assert.equal(sentWhatsApp[0].channelId, "guest_schedule");
+    assert.match(sentWhatsApp[0].message, /RJA4B12/);
+    console.log("[PASS] 8. Sofia DESATIVADA: 0 chamadas Gemini em msgs comuns + captura, salva, libera garagem e confirma veículo (mesmo com falha na síntese textual)");
+  }
+
+  // 9. Sofia em MODO DE TESTE (ai_agent.testMode=true):
+  //    - Hóspede real fora da whitelist com msg comum -> 0 Gemini, test_mode_not_allowed
+  //    - Hóspede real fora da whitelist com placa -> captura, salva e confirma via WhatsApp
+  {
+    const db = createBaseDb();
+    db.zapiConfig.aiAgent.enabled = true;
+    db.zapiConfig.aiAgent.testMode = true;
+    db.zapiConfig.channels.ai_agent.enabled = true;
+    db.zapiConfig.channels.ai_agent.testMode = true;
+    db.zapiConfig.channels.ai_agent.whitelist = ["22998505276"];
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    globalThis.triggerGarageEmailNotification = createMockGarageTrigger(sentEmails);
+
+    db.reservations.push({
+      id: 901,
+      code: "RES-205-0901",
+      flatId: 2,
+      flatNumber: "205",
+      guestName: "Lucas Pereira",
+      guestPhone: "5521981112222",
+      checkinDate: todayIso,
+      checkoutDate: tomorrowIso,
+      status: "confirmada",
+      paymentStatus: "pago_total"
+    });
+
+    let callsTestMode = 0;
+    const skippedNormal = await processAiInboundMessage({
+      db,
+      incomingInfo: { fromMe: false, isGroup: false, senderName: "Lucas Pereira", text: "Tem ferro de passar no flat?", type: "text" },
+      cleanTarget: "5521981112222",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => { sentWhatsApp.push(payload); return { success: true }; },
+      appendMessageFn: () => {},
+      aiClientMock: { callGeminiAi: async () => { callsTestMode++; return { ok: true, text: "NO_VEHICLE_ACTION" }; } }
+    });
+    assert.equal(skippedNormal.skipped, true);
+    assert.equal(skippedNormal.reason, "test_mode_not_allowed");
+    assert.equal(callsTestMode, 0);
+
+    const capturedInTestMode = await processAiInboundMessage({
+      db,
+      incomingInfo: { fromMe: false, isGroup: false, senderName: "Lucas Pereira", text: "Placa KXY9C11, Jeep Compass Preto", type: "text" },
+      cleanTarget: "5521981112222",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => { sentWhatsApp.push(payload); return { success: true }; },
+      appendMessageFn: () => {},
+      aiClientMock: {
+        callGeminiAi: async (params) => {
+          callsTestMode++;
+          const fnRes = await atualizarDadosHospedeTool.execute(
+            { placa_veiculo: "KXY9C11", marca_veiculo: "Jeep", modelo_veiculo: "Compass", cor_veiculo: "Preto" },
+            params.guestContext.contextoSessao
+          );
+          return {
+            ok: true,
+            model: "gemini-3.5-flash-lite",
+            functionCall: { name: "atualizar_dados_hospede", args: { placa_veiculo: "KXY9C11" } },
+            functionResult: fnRes,
+            text: "Prontinho! Veículo KXY9C11 cadastrado no Flat 205 e liberado na garagem! 🚗✅"
+          };
+        }
+      }
+    });
+    assert.equal(callsTestMode, 1);
+    assert.equal(capturedInTestMode.handled, true);
+    assert.equal(db.reservations[0].vehicle?.plate, "KXY9C11");
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentWhatsApp.length, 1);
+    console.log("[PASS] 9. Sofia em MODO DE TESTE: 0 Gemini em msgs comuns + captura/confirma veículo de hóspede real");
+  }
+
+  // 10. Pré-filtro de placa/veículo (variações brasileiras + exclusão de falsos positivos)
+  {
+    assert.equal(hasExplicitVehiclePlate("RJA - 4B12"), true);
+    assert.equal(hasExplicitVehiclePlate("ABC.1234"), true);
+    assert.equal(hasExplicitVehiclePlate("rja 4b 12"), true);
+    assert.equal(hasExplicitVehiclePlate("Placa:TZN5A80"), true);
+    assert.equal(hasExplicitVehiclePlate("ano 2026"), false);
+    assert.equal(hasExplicitVehiclePlate("por 1500"), false);
+    assert.equal(hasExplicitVehiclePlate("RES-113-0101"), false);
+    assert.equal(shouldEvaluatePausedVehicleCapture({ text: "Ka vermelho" }).shouldCall, true);
+    assert.equal(shouldEvaluatePausedVehicleCapture({ text: "C4 Cactus verde" }).shouldCall, true);
+    assert.equal(shouldEvaluatePausedVehicleCapture({ text: "Haval cinza" }).shouldCall, true);
+    assert.equal(
+      shouldEvaluatePausedVehicleCapture({
+        text: "[document]",
+        incomingInfo: { type: "document", fileName: "CRLV_ABC1D23.pdf", mediaUrl: "https://ex.com/a.pdf" }
+      }).shouldCall,
+      true
+    );
+    assert.equal(
+      shouldEvaluatePausedVehicleCapture({
+        text: "Sim, do flat 205",
+        incomingInfo: { quotedText: "Pode me informar a placa e modelo do carro?" }
+      }).shouldCall,
+      true
+    );
+    assert.equal(
+      shouldEvaluatePausedVehicleCapture({
+        text: "Qual o horário do café?",
+        history: [{ fromMe: true, text: "Flat completo com estacionamento gratuito e Wi-Fi.", timestamp: new Date().toISOString() }]
+      }).shouldCall,
+      false
+    );
+    console.log("[PASS] 10. Pré-filtro de veículo: placas espaçadas/pontuadas, CRLV com underscore, citação e zero falsos positivos");
   }
 
   console.log("\n✅ TODOS OS CENÁRIOS DO TESTE PONTUAL PASSARAM COM SUCESSO!");

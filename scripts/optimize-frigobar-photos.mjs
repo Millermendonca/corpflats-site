@@ -77,9 +77,57 @@ const VARIANTS = [
   { width: 1024, webpQuality: 82, avifQuality: 52 },
 ];
 
+const HERO_WIDTHS = [640, 1024, 1600];
+
+async function optimizeHeroBanners() {
+  const heroJpgs = fs
+    .readdirSync(frigobarDir)
+    .filter((f) => /^hero-frigobar-[a-z0-9_-]+\.jpg$/i.test(f))
+    .sort();
+
+  for (const file of heroJpgs) {
+    const base = file.replace(/\.jpg$/i, "");
+    const srcPath = path.join(frigobarDir, file);
+    const srcBuf = fs.readFileSync(srcPath);
+
+    for (const width of HERO_WIDTHS) {
+      const webpOut = path.join(frigobarDir, `${base}-${width}w.webp`);
+      await sharp(srcBuf)
+        .rotate()
+        .resize({ width, withoutEnlargement: true })
+        .webp({ quality: 78, effort: 5 })
+        .toFile(webpOut);
+
+      const avifOut = path.join(frigobarDir, `${base}-${width}w.avif`);
+      await sharp(srcBuf)
+        .rotate()
+        .resize({ width, withoutEnlargement: true })
+        .avif({ quality: 52, effort: 5 })
+        .toFile(avifOut);
+    }
+
+    const optJpg = await sharp(srcBuf)
+      .rotate()
+      .resize({ width: 1600, withoutEnlargement: true })
+      .jpeg({ quality: 82, progressive: true, mozjpeg: true })
+      .toBuffer();
+    fs.writeFileSync(srcPath, optJpg);
+
+    const a640 = (fs.statSync(path.join(frigobarDir, `${base}-640w.avif`)).size / 1024).toFixed(1);
+    const a1024 = (fs.statSync(path.join(frigobarDir, `${base}-1024w.avif`)).size / 1024).toFixed(1);
+    console.log(`  Hero ${base}: ${a640} KB (640w AVIF) | ${a1024} KB (1024w AVIF) | ${(optJpg.length / 1024).toFixed(1)} KB (JPG fallback)`);
+  }
+}
+
 async function run() {
   if (!fs.existsSync(frigobarDir)) {
     throw new Error(`Diretório não encontrado: ${frigobarDir}`);
+  }
+
+  if (process.argv.includes("--hero-only")) {
+    console.log("Otimizando capas Hero do Frigobar (AVIF + WebP + JPG)...");
+    await optimizeHeroBanners();
+    return;
   }
 
   const pngFiles = fs
@@ -153,6 +201,8 @@ async function run() {
     ).toFixed(1)} KB (WebP)`
   );
   console.log("======================================================================");
+
+  await optimizeHeroBanners();
 }
 
 run().catch((err) => {
