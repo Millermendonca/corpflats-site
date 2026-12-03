@@ -264,6 +264,20 @@ import {
   fetchStaticHotelMapImage
 } from "./google-maps-platform-service.mjs";
 import {
+  DEFAULT_POWER_OUTAGE_TEMPLATES,
+  TUYA_REGIONS,
+  ensurePowerOutageCollections,
+  getSanitizedPowerOutageConfig,
+  sanitizeTimeHHMM,
+  generateWebhookToken as generatePowerWebhookToken,
+  testTuyaConnection,
+  resolvePowerOutageRecipients,
+  resolvePowerRecoveryRecipients,
+  renderPowerOutageTemplate,
+  createPowerOutageController,
+  formatDurationBr
+} from "./power-outage-service.mjs";
+import {
   isPackageCode,
   generatePackageCode,
   isPackageItemCancelled,
@@ -2517,6 +2531,9 @@ let db = {
   reservations: [],
   reservationCommunications: [],
   broadcastCampaigns: [],
+  powerOutageConfig: null,
+  powerOutageState: null,
+  powerOutageIncidents: [],
   roomBlocks: [],
   notifications: [],
   fnrhAuditDocuments: [],
@@ -2570,8 +2587,9 @@ let db = {
   siteConfig: null
 };
 
-// Inicialização segura de coleções do módulo de RH
+// Inicialização segura de coleções do módulo de RH e Monitor de Energia
 ensureHrCollections(db);
+ensurePowerOutageCollections(db);
 
 // ── Channel Manager (Channex.io v1 & WebBookingPro) Callbacks, Mode, Availability & Pricing ───────────
 if (pgPool) {
@@ -14543,6 +14561,7 @@ async function _loadDatabaseImpl() {
       reconcileUniversalIntegrity(loaded);
       sanitizeReservationFlags();
       ensureHrCollections(db);
+      ensurePowerOutageCollections(db);
       if (ensureSystemUsers(db)) {
         saveDatabase("manual_migrate_system_users_dev_and_gestor");
       }
@@ -14693,6 +14712,7 @@ async function _loadDatabaseImpl() {
 
           if (!Array.isArray(db.periodicTasks)) db.periodicTasks = [];
           if (!Array.isArray(db.periodicExecutions)) db.periodicExecutions = [];
+          ensurePowerOutageCollections(db);
           console.log("[PostgreSQL] Estado restaurado da nuvem com sucesso!");
           try { pruneDatabase(); } catch (_) {}
           try { sanitizeAndRecoverCleanings(); } catch (e) { console.warn("[PostgreSQL] Aviso em sanitizeAndRecoverCleanings:", e.message); }
@@ -21805,7 +21825,8 @@ function pruneDatabase() {
     fnrhAuditDocuments: 300,
     wbpInbox: 200,
     wbpQuarantine: 150,
-    broadcastCampaigns: 40
+    broadcastCampaigns: 40,
+    powerOutageIncidents: 50
   };
 
   // 1. Blindagem Preventiva: Garante que nenhuma coleção de RH seja incluída em LIMITS
@@ -88260,6 +88281,9 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
     return false;
   });
 
+  const isB2bRes = isB2bReservation(r);
+  const anserveDndPayload = buildGuestAnserveDndPayload(r, todayStr);
+
   // Map each breakfast date with its live status and cutoff
   const daysInfo = bDates.map(dateStr => {
     const isPast = dateStr < todayStr;
@@ -88268,6 +88292,10 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
     const isClosedTodayAfter5am = isToday && (nowBrl.hour >= 5);
     const isClosedTomorrowAfter22h = false;
     const isOpen = !isCancelled && !isPreReservation && !isPast && (!isToday || nowBrl.hour < 5);
+    const isDndActiveForDate = isB2bRes
+      ? isReservationB2bDndActiveForDate(r, dateStr)
+      : isReservationAnserveDndActiveForDate(r, dateStr);
+    const isCheckoutDay = dateStr === checkoutStr;
 
     const existing =
       reservationOrders.find(o => o.date === dateStr && o.status !== "cancelled") ||
@@ -88298,6 +88326,8 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
       isToday,
       isTomorrow,
       isPast,
+      isCheckoutDay,
+      isDndActiveForDate,
       isClosedTodayAfter5am,
       isClosedTomorrowAfter22h,
       isOpen,
@@ -88328,6 +88358,7 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
       checkinDate: r.checkinDate,
       checkoutDate: r.checkoutDate,
       status: r.status,
+      isB2b: isB2bRes,
       isCancelled,
       isPreReservation,
       preReservationBlocked: isPreReservation,
@@ -88335,6 +88366,9 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
       paymentStatus: r.paymentStatus || (isPreReservation ? "pendente" : "pago"),
       includeBreakfast: hasBreakfast,
       hasBreakfast,
+      doNotDisturb: isB2bRes ? isReservationB2bDndActiveForDate(r, todayStr) : isReservationAnserveDndActiveForDate(r, todayStr),
+      doNotDisturbMode: isB2bRes ? (r.doNotDisturb ? (r.doNotDisturbMode || "stay") : null) : (r.anserveDoNotDisturb ? (r.anserveDoNotDisturbMode || "today") : null),
+      anserveDnd: anserveDndPayload,
       notes: r.notes
     },
     breakfastDates: daysInfo,
@@ -92642,6 +92676,541 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
   });
 });
 
+// ══════════════════════════════════════════════════════════════════════════════
+// MÓDULO: MONITOR DE ENERGIA & BROADCAST AUTOMÁTICO DE FALTA DE LUZ (TUYA + CLIMA)
+// ══════════════════════════════════════════════════════════════════════════════
+
+function startEmergencyBroadcastCampaign({
+  name,
+  messageTemplate,
+  recipients = [],
+  minDelaySeconds = 1,
+  maxDelaySeconds = 3,
+  createdBy = "Monitor Automático de Energia",
+  category = "power_outage",
+  incidentId = null,
+  triggerSource = "tuya_auto"
+}) {
+  if (reconcileOrphanedBroadcastCampaigns()) {
+    saveDatabase();
+  }
+
+  // Pausa qualquer campanha comum em andamento para garantir envio imediato do alerta crítico
+  const runningCampaigns = (db.broadcastCampaigns || []).filter((c) => c && c.status === "running");
+  for (const running of runningCampaigns) {
+    running.status = "paused";
+    running.pausedByEmergency = true;
+    running.updatedAt = new Date().toISOString();
+    const ctrl = activeBroadcastWorkers.get(running.id);
+    if (ctrl && typeof ctrl.cancelSleep === "function") {
+      ctrl.cancelSleep();
+    }
+  }
+
+  const seenPhones = new Set();
+  const sanitizedRecipients = [];
+  for (const r of recipients) {
+    if (!r) continue;
+    const cleanPh = cleanWhatsAppPhone(r.phone || "");
+    if (!cleanPh || cleanPh.length < 10) continue;
+    if (seenPhones.has(cleanPh)) continue;
+    seenPhones.add(cleanPh);
+
+    sanitizedRecipients.push({
+      guestKey: r.guestKey || `phone_${cleanPh}`,
+      guestId: r.guestId || null,
+      reservationId: r.reservationId || null,
+      reservationCode: r.reservationCode || null,
+      reservationIds: Array.isArray(r.reservationIds) ? r.reservationIds : r.reservationId ? [r.reservationId] : [],
+      reservationCodes: Array.isArray(r.reservationCodes) ? r.reservationCodes : r.reservationCode ? [r.reservationCode] : [],
+      name: r.name || "Hóspede",
+      firstName: r.firstName || toTitleCasePtBr(String(r.name || "Hóspede").split(/\s+/)[0]),
+      fullName: r.fullName || r.name || "Hóspede",
+      phone: cleanPh,
+      formattedPhone: r.formattedPhone || formatBroadcastPhoneDisplay(cleanPh),
+      city: r.city || "",
+      state: r.state || "",
+      channel: r.channel || "site_proprio",
+      channelLabel: r.channelLabel || "Hospedado",
+      flatNumber: r.flatNumber || "",
+      unitsLabel: r.unitsLabel || r.flatNumber || "",
+      checkinDate: r.checkinDate || "",
+      checkinTime: r.checkinTime || "14:00",
+      checkoutDate: r.checkoutDate || "",
+      checkoutTime: r.checkoutTime || "12:00",
+      isCompanion: Boolean(r.isCompanion),
+      role: r.role || (r.isCompanion ? "acompanhante" : "titular"),
+      originType: "filter",
+      status: "pending",
+      sentAt: null,
+      processedAt: null,
+      error: null,
+      messageId: null
+    });
+  }
+
+  if (sanitizedRecipients.length === 0) return null;
+
+  const safeMin = Math.max(1, Math.min(30, Number(minDelaySeconds) || 1));
+  const safeMax = Math.max(safeMin, Math.min(60, Number(maxDelaySeconds) || 3));
+  const nowIso = new Date().toISOString();
+  const campaignId = `bcast_pwr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const campaign = {
+    id: campaignId,
+    name: String(name || "⚡ Alerta de Energia • CorpFlats"),
+    messageTemplate: String(messageTemplate || ""),
+    minDelaySeconds: safeMin,
+    maxDelaySeconds: safeMax,
+    status: "running",
+    isEmergency: true,
+    category,
+    incidentId,
+    triggerSource,
+    createdBy,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    completedAt: null,
+    totalCount: sanitizedRecipients.length,
+    sentCount: 0,
+    failedCount: 0,
+    pendingCount: sanitizedRecipients.length,
+    filtersSnapshot: {
+      filteredCount: sanitizedRecipients.length,
+      excludedCount: 0,
+      manualCount: 0,
+      finalCount: sanitizedRecipients.length,
+      powerOutageMode: true
+    },
+    recipients: sanitizedRecipients
+  };
+
+  if (!Array.isArray(db.broadcastCampaigns)) db.broadcastCampaigns = [];
+  db.broadcastCampaigns.unshift(campaign);
+  saveDatabase("power_outage_emergency_broadcast_started");
+
+  runBroadcastCampaignWorker(campaign.id).catch((err) => {
+    console.error("[PowerOutage Broadcast Worker Error]:", err);
+  });
+
+  return campaign;
+}
+
+const powerOutageController = createPowerOutageController({
+  getDb: () => db,
+  saveDatabase,
+  startEmergencyBroadcast: startEmergencyBroadcastCampaign,
+  notifyAdminWhatsApp: (message, triggerEvent) => notifyAdminMaintenanceWhatsApp(message, triggerEvent),
+  createNotification: (payload) =>
+    createNotification({
+      ...payload,
+      targetUrl: "/disparo-inteligente?tab=energia"
+    }),
+  logAuditEvent,
+  isDatabaseReady: () => !pgPool || pgHydratedSuccessfully
+});
+
+function buildPowerOutageWebhookUrl(req) {
+  ensurePowerOutageCollections(db);
+  const proto = req.headers["x-forwarded-proto"] || req.protocol || "https";
+  const host = req.headers["x-forwarded-host"] || req.get("host") || "corpflats.com.br";
+  const base = `${String(proto).split(",")[0].trim()}://${String(host).split(",")[0].trim()}`;
+  return `${base}/api/power-outage/webhook?token=${encodeURIComponent(db.powerOutageConfig.webhookToken)}`;
+}
+
+// 1. GET /api/power-outage/status — Estado completo, configuração mascarada, clima, público elegível agora e histórico
+app.get("/api/power-outage/status", (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    ensurePowerOutageCollections(db);
+    const eligiblePreview = resolvePowerOutageRecipients(db);
+    const activeIncident = db.powerOutageState.activeIncidentId
+      ? (db.powerOutageIncidents || []).find((i) => i && i.id === db.powerOutageState.activeIncidentId) || null
+      : null;
+    const recoveryPreview = activeIncident ? resolvePowerRecoveryRecipients(db, activeIncident) : null;
+
+    res.json({
+      success: true,
+      config: getSanitizedPowerOutageConfig(db),
+      state: db.powerOutageState,
+      activeIncident,
+      incidents: (db.powerOutageIncidents || []).slice(0, 25),
+      eligiblePreview,
+      recoveryPreview,
+      tuyaRegions: Object.values(TUYA_REGIONS),
+      defaultTemplates: DEFAULT_POWER_OUTAGE_TEMPLATES,
+      webhookUrl: buildPowerOutageWebhookUrl(req),
+      zapiConfigured: Boolean(db.zapiConfig?.instanceId && db.zapiConfig?.token),
+      testModeOnly: Boolean(db.zapiConfig?.testModeOnly !== false),
+      adminWhatsApp: db.settings?.adminWhatsApp || "5522997124021"
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 2. PUT /api/power-outage/config — Atualiza parâmetros, credenciais Tuya e templates
+app.put("/api/power-outage/config", (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    ensurePowerOutageCollections(db);
+    const body = req.body || {};
+    const cfg = db.powerOutageConfig;
+
+    if (body.enabled !== undefined) cfg.enabled = Boolean(body.enabled);
+    if (body.dryRunMode !== undefined) cfg.dryRunMode = Boolean(body.dryRunMode);
+    if (body.outageDebounceSeconds !== undefined) {
+      cfg.outageDebounceSeconds = Math.max(0, Math.min(1800, Number(body.outageDebounceSeconds) || 0));
+    }
+    if (body.recoveryDebounceSeconds !== undefined) {
+      cfg.recoveryDebounceSeconds = Math.max(0, Math.min(1800, Number(body.recoveryDebounceSeconds) || 0));
+    }
+    if (body.pollIntervalSeconds !== undefined) {
+      cfg.pollIntervalSeconds = Math.max(15, Math.min(300, Number(body.pollIntervalSeconds) || 30));
+    }
+    if (body.checkinIncludeFromTime !== undefined) {
+      cfg.checkinIncludeFromTime = sanitizeTimeHHMM(body.checkinIncludeFromTime, "10:00");
+    }
+    if (body.checkoutCutoffTime !== undefined) {
+      cfg.checkoutCutoffTime = sanitizeTimeHHMM(body.checkoutCutoffTime, "12:00");
+    }
+    if (body.respectApprovedLateCheckout !== undefined) {
+      cfg.respectApprovedLateCheckout = Boolean(body.respectApprovedLateCheckout);
+    }
+    if (body.includeCompanions !== undefined) {
+      cfg.includeCompanions = Boolean(body.includeCompanions);
+    }
+    if (body.minDelaySeconds !== undefined) {
+      cfg.minDelaySeconds = Math.max(1, Math.min(30, Number(body.minDelaySeconds) || 1));
+    }
+    if (body.maxDelaySeconds !== undefined) {
+      cfg.maxDelaySeconds = Math.max(cfg.minDelaySeconds, Math.min(60, Number(body.maxDelaySeconds) || 3));
+    }
+    if (body.weatherStormEnabled !== undefined) {
+      cfg.weatherStormEnabled = Boolean(body.weatherStormEnabled);
+    }
+    if (body.notifyAdminOnEvents !== undefined) {
+      cfg.notifyAdminOnEvents = Boolean(body.notifyAdminOnEvents);
+    }
+    if (body.notifyAdminOnInternetDrop !== undefined) {
+      cfg.notifyAdminOnInternetDrop = Boolean(body.notifyAdminOnInternetDrop);
+    }
+
+    if (body.tuya && typeof body.tuya === "object") {
+      if (body.tuya.region !== undefined && TUYA_REGIONS[String(body.tuya.region).toLowerCase()]) {
+        cfg.tuya.region = String(body.tuya.region).toLowerCase();
+      }
+      if (body.tuya.accessId !== undefined) {
+        cfg.tuya.accessId = String(body.tuya.accessId || "").trim();
+      }
+      if (body.tuya.accessSecret !== undefined) {
+        const incomingSecret = String(body.tuya.accessSecret || "").trim();
+        // Só sobrescreve o segredo se o usuário digitou um valor real (não vazio e não mascarado)
+        if (incomingSecret && !incomingSecret.includes("•")) {
+          cfg.tuya.accessSecret = incomingSecret;
+        } else if (body.tuya.clearAccessSecret === true) {
+          cfg.tuya.accessSecret = "";
+        }
+      }
+      if (body.tuya.primaryDeviceId !== undefined) {
+        cfg.tuya.primaryDeviceId = String(body.tuya.primaryDeviceId || "").trim();
+      }
+      if (body.tuya.referenceDeviceId !== undefined) {
+        cfg.tuya.referenceDeviceId = String(body.tuya.referenceDeviceId || "").trim();
+      }
+    }
+
+    if (body.templates && typeof body.templates === "object") {
+      if (body.templates.outageNormal !== undefined) {
+        cfg.templates.outageNormal =
+          String(body.templates.outageNormal || "").trim() || DEFAULT_POWER_OUTAGE_TEMPLATES.outageNormal;
+      }
+      if (body.templates.outageStorm !== undefined) {
+        cfg.templates.outageStorm =
+          String(body.templates.outageStorm || "").trim() || DEFAULT_POWER_OUTAGE_TEMPLATES.outageStorm;
+      }
+      if (body.templates.restored !== undefined) {
+        cfg.templates.restored =
+          String(body.templates.restored || "").trim() || DEFAULT_POWER_OUTAGE_TEMPLATES.restored;
+      }
+    }
+
+    cfg.updatedAt = new Date().toISOString();
+    saveDatabase("power_outage_config_updated");
+    powerOutageController.reschedulePolling();
+
+    res.json({
+      success: true,
+      config: getSanitizedPowerOutageConfig(db),
+      eligiblePreview: resolvePowerOutageRecipients(db)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. POST /api/power-outage/tuya/test — Testa autenticação Tuya Cloud e consulta tomada(s)
+app.post("/api/power-outage/tuya/test", async (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    ensurePowerOutageCollections(db);
+    const savedTuya = db.powerOutageConfig.tuya || {};
+    const override = req.body?.tuya || {};
+    const incomingSecret = String(override.accessSecret || "").trim();
+    const effectiveTuya = {
+      region: override.region || savedTuya.region || "us",
+      accessId: override.accessId !== undefined ? String(override.accessId).trim() : savedTuya.accessId,
+      accessSecret:
+        incomingSecret && !incomingSecret.includes("•") ? incomingSecret : savedTuya.accessSecret,
+      primaryDeviceId:
+        override.primaryDeviceId !== undefined
+          ? String(override.primaryDeviceId).trim()
+          : savedTuya.primaryDeviceId,
+      referenceDeviceId:
+        override.referenceDeviceId !== undefined
+          ? String(override.referenceDeviceId).trim()
+          : savedTuya.referenceDeviceId
+    };
+
+    const result = await testTuyaConnection(effectiveTuya);
+    if (result.ok) {
+      db.powerOutageState.sensorStatus = {
+        primaryOnline: result.primary?.online ?? null,
+        primaryName: result.primary?.name || savedTuya.primaryDeviceName || "",
+        referenceOnline: result.reference?.ok ? result.reference.online : null,
+        referenceName: result.reference?.ok ? result.reference.name : savedTuya.referenceDeviceName || "",
+        source: "tuya_test",
+        updatedAt: result.checkedAt
+      };
+      db.powerOutageState.lastPollAt = result.checkedAt;
+      db.powerOutageState.lastPollError = null;
+      if (result.primary?.name) db.powerOutageConfig.tuya.primaryDeviceName = result.primary.name;
+      if (result.reference?.ok && result.reference?.name) {
+        db.powerOutageConfig.tuya.referenceDeviceName = result.reference.name;
+      }
+      saveDatabase("power_outage_tuya_tested");
+    }
+    res.status(result.ok ? 200 : 400).json({ success: result.ok, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. POST /api/power-outage/tuya/poll — Executa verificação imediata da tomada Tuya na máquina de estados
+app.post("/api/power-outage/tuya/poll", async (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    const result = await powerOutageController.pollTuyaOnce({ force: true });
+    res.json({
+      success: Boolean(result?.ok),
+      result,
+      state: db.powerOutageState
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5. POST /api/power-outage/weather/refresh — Consulta clima ao vivo em Campos (Google Weather + backup Open-Meteo)
+app.post("/api/power-outage/weather/refresh", async (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    const weather = await powerOutageController.refreshWeatherNow();
+    res.json({ success: true, weather });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 6. POST /api/power-outage/manual-trigger — Acionamento manual de falta de energia em 1 clique
+app.post("/api/power-outage/manual-trigger", async (req, res) => {
+  const userAuth = requireBroadcastAccess(req, res);
+  if (!userAuth) return;
+  try {
+    const { weatherMode = "auto", dryRun } = req.body || {};
+    const safeWeatherMode = ["auto", "storm", "normal"].includes(String(weatherMode)) ? String(weatherMode) : "auto";
+    const result = await powerOutageController.activateOutage({
+      source: "manual",
+      weatherMode: safeWeatherMode,
+      dryRunOverride: dryRun !== undefined ? Boolean(dryRun) : undefined,
+      triggeredBy: userAuth.name || userAuth.username || "Administrador"
+    });
+    res.json({
+      success: true,
+      ...result,
+      state: db.powerOutageState
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 7. POST /api/power-outage/manual-restore — Informa energia restabelecida e dispara aviso aos notificados
+app.post("/api/power-outage/manual-restore", async (req, res) => {
+  const userAuth = requireBroadcastAccess(req, res);
+  if (!userAuth) return;
+  try {
+    const { sendBroadcast = true, dryRun } = req.body || {};
+    const result = await powerOutageController.completeRecovery({
+      source: "manual",
+      sendBroadcast: Boolean(sendBroadcast),
+      dryRunOverride: dryRun !== undefined ? Boolean(dryRun) : undefined,
+      triggeredBy: userAuth.name || userAuth.username || "Administrador"
+    });
+    res.json({
+      success: true,
+      ...result,
+      state: db.powerOutageState
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 8. POST /api/power-outage/cancel — Cancela alerta/debounce sem enviar mensagem de restabelecimento
+app.post("/api/power-outage/cancel", (req, res) => {
+  const userAuth = requireBroadcastAccess(req, res);
+  if (!userAuth) return;
+  try {
+    const reason = String(req.body?.reason || "Cancelado manualmente no painel").trim();
+    const result = powerOutageController.cancelActiveOutage({
+      triggeredBy: userAuth.name || userAuth.username || "Administrador",
+      reason
+    });
+    res.json({ success: true, ...result, state: db.powerOutageState });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 9. POST /api/power-outage/test-send — Envia prévia de um dos 3 templates para o WhatsApp do operador/admin
+app.post("/api/power-outage/test-send", async (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    ensurePowerOutageCollections(db);
+    const { templateKey = "outageNormal", customText = "", testPhone = "" } = req.body || {};
+    const targetRaw = testPhone || db.settings?.adminWhatsApp || "5522997124021";
+    const cleanTarget = cleanWhatsAppPhone(targetRaw);
+    if (!cleanTarget || cleanTarget.length < 10) {
+      return res.status(400).json({ error: "Informe um número de WhatsApp válido para o teste." });
+    }
+    const safeKey = ["outageNormal", "outageStorm", "restored"].includes(String(templateKey))
+      ? String(templateKey)
+      : "outageNormal";
+    const templateText =
+      String(customText || "").trim() ||
+      db.powerOutageConfig.templates?.[safeKey] ||
+      DEFAULT_POWER_OUTAGE_TEMPLATES[safeKey];
+
+    const sampleRecipient = {
+      firstName: "Carlos",
+      fullName: "Carlos Eduardo Mendes",
+      name: "Carlos Eduardo Mendes",
+      flatNumber: "509",
+      unitsLabel: "509",
+      checkinDate: getTodayStr(),
+      checkoutDate: addDaysToIsoDateStr(getTodayStr(), 2)
+    };
+
+    const rendered = renderPowerOutageTemplate(templateText, sampleRecipient, {
+      conditionLabel:
+        db.powerOutageState?.lastWeatherSnapshot?.conditionLabel ||
+        (safeKey === "outageStorm" ? "Tempestade" : "Tempo firme"),
+      durationMs: 25 * 60 * 1000
+    });
+
+    const labelMap = {
+      outageNormal: "QUEDA DE ENERGIA (NORMAL)",
+      outageStorm: "QUEDA DE ENERGIA (COM TEMPORAL)",
+      restored: "ENERGIA RESTABELECIDA"
+    };
+    const testMessage = `🧪 *[TESTE — ${labelMap[safeKey]}]*\n\n${rendered}`;
+
+    const apiRes = await sendZapiMessage(db.zapiConfig, {
+      phone: cleanTarget,
+      message: testMessage,
+      channelId: "stay_operations",
+      recipientRole: "developer",
+      triggerEvent: "manual_broadcast_test",
+      bypassTestMode: true,
+      db
+    });
+
+    res.json({
+      success: Boolean(apiRes?.success),
+      simulated: Boolean(apiRes?.simulated),
+      phone: cleanTarget,
+      renderedMessage: testMessage,
+      error: apiRes?.error || null
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 10. POST /api/power-outage/webhook/rotate-token — Rotaciona o token secreto do Webhook externo
+app.post("/api/power-outage/webhook/rotate-token", (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  try {
+    ensurePowerOutageCollections(db);
+    db.powerOutageConfig.webhookToken = generatePowerWebhookToken();
+    db.powerOutageConfig.updatedAt = new Date().toISOString();
+    saveDatabase("power_outage_webhook_token_rotated");
+    res.json({
+      success: true,
+      webhookToken: db.powerOutageConfig.webhookToken,
+      webhookUrl: buildPowerOutageWebhookUrl(req)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 11. POST & GET /api/power-outage/webhook — Gatilho externo autenticado por token (IFTTT / Home Assistant / MacroDroid / Shelly)
+async function handlePowerOutageWebhookHttp(req, res) {
+  try {
+    ensurePowerOutageCollections(db);
+    const expectedToken = String(db.powerOutageConfig.webhookToken || "").trim();
+    const authHeader = String(req.headers["authorization"] || "");
+    const bearerToken = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+    const providedToken = String(
+      req.headers["x-power-webhook-token"] || bearerToken || req.query?.token || req.body?.token || ""
+    ).trim();
+
+    if (!expectedToken || !providedToken) {
+      return res.status(401).json({ success: false, error: "Token do webhook ausente." });
+    }
+
+    const bufA = Buffer.from(expectedToken, "utf8");
+    const bufB = Buffer.from(providedToken, "utf8");
+    const tokenValid = bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    if (!tokenValid) {
+      return res.status(403).json({ success: false, error: "Token do webhook inválido." });
+    }
+
+    const event = req.body?.event || req.query?.event || "";
+    const immediate = String(req.body?.immediate ?? req.query?.immediate ?? "false").toLowerCase() === "true";
+    const deviceName = String(req.body?.deviceName || req.query?.deviceName || "Sensor Webhook").trim();
+
+    const result = await powerOutageController.handleWebhook({
+      event,
+      immediate,
+      source: "webhook",
+      deviceName
+    });
+
+    res.status(result.ok ? 200 : 400).json({
+      success: Boolean(result.ok),
+      result,
+      state: db.powerOutageState
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+app.post("/api/power-outage/webhook", handlePowerOutageWebhookHttp);
+app.get("/api/power-outage/webhook", handlePowerOutageWebhookHttp);
+
 // ── Storage & Cloudflare R2 Management Endpoints ─────────────────────────
 app.get("/api/storage/config", (req, res) => {
   const r2 = db.storageConfig?.r2 || {
@@ -94954,6 +95523,36 @@ app.get("/api/live-ops/metrics", (req, res) => {
     // 12. Radar de Alertas Operacionais Críticos (Pulsantes no Topo)
     const criticalAlerts = [];
 
+    // Alerta prioritário de Falta de Energia Geral (Monitor Tuya / Manual)
+    ensurePowerOutageCollections(db);
+    const pwrState = db.powerOutageState || {};
+    const activePowerIncident = pwrState.activeIncidentId
+      ? (db.powerOutageIncidents || []).find((i) => i && i.id === pwrState.activeIncidentId) || null
+      : null;
+    if (pwrState.status === "outage_active" || pwrState.status === "recovery_pending_debounce") {
+      const startedMs = activePowerIncident?.startedAt
+        ? new Date(activePowerIncident.startedAt).getTime()
+        : (pwrState.lastOutageStartedAt ? new Date(pwrState.lastOutageStartedAt).getTime() : Date.now());
+      const elapsedLabel = formatDurationBr(Math.max(0, Date.now() - startedMs));
+      const stormTag = activePowerIncident?.isStormMode ? " • ⛈️ TEMPORAL EM CAMPOS" : "";
+      const dryTag = activePowerIncident?.dryRun ? " [SIMULAÇÃO]" : "";
+      criticalAlerts.push({
+        id: "power_outage_active",
+        severity: "critical",
+        category: "energia",
+        title: `⚡ FALTA DE ENERGIA GERAL${dryTag} (${elapsedLabel})${stormTag} — Áreas comuns no gerador • ${activePowerIncident?.eligibleCount ?? 0} hóspede(s) notificado(s)`,
+        flatNumber: null
+      });
+    } else if (pwrState.status === "outage_pending_debounce") {
+      criticalAlerts.push({
+        id: "power_outage_debounce",
+        severity: "warning",
+        category: "energia",
+        title: "⚡ SENSOR DE ENERGIA OFFLINE — Validando debounce antes do disparo automático aos hóspedes...",
+        flatNumber: null
+      });
+    }
+
     checkinsEnriched.forEach(ci => {
       if (!ci.isDone && ci.cleanStatus !== "clean") {
         if (currentMinutesOfDay >= 13 * 60 + 30) {
@@ -95082,6 +95681,20 @@ app.get("/api/live-ops/metrics", (req, res) => {
       totalFlats,
       systemHealth,
       criticalAlerts,
+      powerOutage: {
+        status: pwrState.status || "normal",
+        enabled: Boolean(db.powerOutageConfig?.enabled),
+        dryRunMode: Boolean(db.powerOutageConfig?.dryRunMode),
+        activeIncidentId: pwrState.activeIncidentId || null,
+        startedAt: activePowerIncident?.startedAt || pwrState.lastOutageStartedAt || null,
+        startedTimeBr: activePowerIncident?.startedTimeBr || null,
+        isStormMode: Boolean(activePowerIncident?.isStormMode),
+        dryRun: Boolean(activePowerIncident?.dryRun),
+        eligibleCount: activePowerIncident?.eligibleCount ?? 0,
+        eligibleFlatsCount: activePowerIncident?.eligibleFlatsCount ?? 0,
+        weatherLabel: activePowerIncident?.weatherSnapshot?.conditionLabel || pwrState.lastWeatherSnapshot?.conditionLabel || null,
+        internetSuspectedDown: Boolean(pwrState.internetSuspectedDown)
+      },
       soundCounters,
       flatsGrid,
       turnarounds,
@@ -126753,6 +127366,9 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       createNotification,
       logAuditEvent
     });
+
+    // Monitoramento automático 24/7 de Falta de Energia (Tomada Tuya / Smart Life / Positivo)
+    powerOutageController.startPolling();
   }
 });
 httpServer.on("error", (err) => {

@@ -277,6 +277,7 @@ export default function GuestTvPage() {
 
   const [busyAction, setBusyAction] = useState(false);
   const [dndModeChoice, setDndModeChoice] = useState<"today" | "stay">("today");
+  const [pendingTvDndMode, setPendingTvDndMode] = useState<"today" | "stay" | null>(null);
 
   // Café da Manhã Editorial (Agrupado por Hora + Cards Fotográficos)
   const [bfTimeSlot, setBfTimeSlot] = useState("08:00");
@@ -1963,6 +1964,27 @@ export default function GuestTvPage() {
                   </div>
                 </div>
 
+                {/* Aviso de Recolhimento das Louças (10:00 + guardar no frigobar) */}
+                {(() => {
+                  const dndActiveForBfTarget = Boolean(
+                    tvData?.dnd?.active &&
+                    (tvData?.dnd?.mode === "stay" || tvData?.breakfast?.targetDate === tvData?.now?.date)
+                  );
+                  if (dndActiveForBfTarget) {
+                    return (
+                      <div className="rounded-2xl bg-rose-50/90 border border-rose-200 px-4 py-3 text-xs text-rose-950 font-medium">
+                        <strong>🔕 Modo Não Perturbe ativo:</strong> seu café será entregue normalmente no horário escolhido, mas <strong>as louças não serão recolhidas</strong> enquanto o Não Perturbe estiver ativo.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="rounded-2xl bg-[#0F3D4C]/[0.04] border border-[#C5A059]/45 px-4 py-3 text-xs text-[#1E293B] leading-relaxed">
+                      <strong className="text-[#091E26]">Recolhimento das louças (a partir das 10:00):</strong> nossa equipe passa a partir das <strong>10:00 em diante</strong> para recolher as louças do café.{" "}
+                      <strong>Caso queira manter algum item no flat para depois, guarde-o dentro do frigobar</strong> para que não seja recolhido.
+                    </div>
+                  );
+                })()}
+
                 {/* Barra Final de Confirmação */}
                 <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
                   <p className="text-xs text-[#5B6673]">
@@ -2269,41 +2291,95 @@ export default function GuestTvPage() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                  <button
-                    type="button"
-                    data-tv-focusable="true"
-                    data-tv-autofocus="true"
-                    disabled={busyAction}
-                    onClick={() => handleToggleDnd(true, "today")}
-                    className={`p-5 rounded-2xl bg-[#FAF7F2] hover:bg-white border-[1.5px] border-[#E7E0D5] text-left space-y-1 ${boutiqueFocus}`}
-                  >
-                    <p className="font-extrabold text-[#091E26]">Ativar Só Hoje</p>
-                    <p className="text-xs text-[#5B6673]">Suspende batidas na porta apenas na data de hoje.</p>
-                  </button>
+                {pendingTvDndMode ? (
+                  <div className="rounded-2xl bg-rose-50/95 border-2 border-rose-300 p-5 sm:p-6 space-y-4">
+                    <div className="space-y-1.5">
+                      <p className="text-base sm:text-lg font-extrabold text-rose-950">
+                        Atenção: as louças do café NÃO serão recolhidas
+                      </p>
+                      <p className="text-xs sm:text-sm text-rose-900 leading-relaxed">
+                        Com o Modo Não Perturbe ativado ({pendingTvDndMode === "stay" ? "Durante Toda a Estadia" : "Apenas Hoje"}), nossa equipe não entrará no flat — portanto{" "}
+                        <strong>as louças e bandejas do café da manhã NÃO serão recolhidas</strong>. A entrega do café agendado continua normalmente.
+                      </p>
+                      <p className="text-xs sm:text-sm font-extrabold text-[#091E26] pt-1">
+                        Deseja confirmar a ativação do Modo Não Perturbe?
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus="true"
+                        disabled={busyAction}
+                        onClick={() => setPendingTvDndMode(null)}
+                        className={`p-4 rounded-2xl bg-white hover:bg-[#FAF7F2] border-[1.5px] border-[#E7E0D5] text-center font-extrabold text-[#091E26] ${boutiqueFocus}`}
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        disabled={busyAction}
+                        onClick={async () => {
+                          const modeToApply = pendingTvDndMode;
+                          setPendingTvDndMode(null);
+                          await handleToggleDnd(true, modeToApply);
+                        }}
+                        className={`p-4 rounded-2xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border-[1.5px] border-[#C5A059]/60 text-center font-extrabold ${boutiqueFocus}`}
+                      >
+                        Sim, Confirmar e Ativar
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      data-tv-autofocus="true"
+                      disabled={busyAction}
+                      onClick={() => {
+                        if (tvData?.dnd?.hasBreakfast || tvData?.dnd?.scope === "breakfast_and_minibar") {
+                          setPendingTvDndMode("today");
+                        } else {
+                          handleToggleDnd(true, "today");
+                        }
+                      }}
+                      className={`p-5 rounded-2xl bg-[#FAF7F2] hover:bg-white border-[1.5px] border-[#E7E0D5] text-left space-y-1 ${boutiqueFocus}`}
+                    >
+                      <p className="font-extrabold text-[#091E26]">Ativar Só Hoje</p>
+                      <p className="text-xs text-[#5B6673]">Suspende batidas na porta apenas na data de hoje.</p>
+                    </button>
 
-                  <button
-                    type="button"
-                    data-tv-focusable="true"
-                    disabled={busyAction}
-                    onClick={() => handleToggleDnd(true, "stay")}
-                    className={`p-5 rounded-2xl bg-[#FAF7F2] hover:bg-white border-[1.5px] border-[#E7E0D5] text-left space-y-1 ${boutiqueFocus}`}
-                  >
-                    <p className="font-extrabold text-[#091E26]">Toda a Estadia</p>
-                    <p className="text-xs text-[#5B6673]">Mantém ativo todos os dias até você desativar.</p>
-                  </button>
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      disabled={busyAction}
+                      onClick={() => {
+                        if (tvData?.dnd?.hasBreakfast || tvData?.dnd?.scope === "breakfast_and_minibar") {
+                          setPendingTvDndMode("stay");
+                        } else {
+                          handleToggleDnd(true, "stay");
+                        }
+                      }}
+                      className={`p-5 rounded-2xl bg-[#FAF7F2] hover:bg-white border-[1.5px] border-[#E7E0D5] text-left space-y-1 ${boutiqueFocus}`}
+                    >
+                      <p className="font-extrabold text-[#091E26]">Toda a Estadia</p>
+                      <p className="text-xs text-[#5B6673]">Mantém ativo todos os dias até você desativar.</p>
+                    </button>
 
-                  <button
-                    type="button"
-                    data-tv-focusable="true"
-                    disabled={busyAction || !tvData?.dnd?.active}
-                    onClick={() => handleToggleDnd(false, dndModeChoice)}
-                    className={`p-5 rounded-2xl bg-[#0F3D4C] text-white border-[1.5px] border-[#0F3D4C] text-left space-y-1 disabled:opacity-40 ${boutiqueFocus}`}
-                  >
-                    <p className="font-extrabold">Desativar Agora</p>
-                    <p className="text-xs text-white/85">Volta a liberar o atendimento normalmente.</p>
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      disabled={busyAction || !tvData?.dnd?.active}
+                      onClick={() => handleToggleDnd(false, dndModeChoice)}
+                      className={`p-5 rounded-2xl bg-[#0F3D4C] text-white border-[1.5px] border-[#0F3D4C] text-left space-y-1 disabled:opacity-40 ${boutiqueFocus}`}
+                    >
+                      <p className="font-extrabold">Desativar Agora</p>
+                      <p className="text-xs text-white/85">Volta a liberar o atendimento normalmente.</p>
+                    </button>
+                  </div>
+                )}
               </>
             )}
           </div>

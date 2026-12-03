@@ -502,6 +502,10 @@ export default function GuestPortal() {
 
   // ── Governança Diária & Enxoval B2B + Não Perturbe Anserve States (M3) ───
   const [dndLoading, setDndLoading] = useState(false)
+  const [pendingDndConfirm, setPendingDndConfirm] = useState<{
+    mode: "today" | "stay"
+    forceAnserveOnly: boolean
+  } | null>(null)
   const [linenRequestType, setLinenRequestType] = useState<"bedding" | "towels" | "both">("both")
   const [linenRequestNotes, setLinenRequestNotes] = useState("")
   const [requestingLinen, setRequestingLinen] = useState(false)
@@ -4655,6 +4659,16 @@ export default function GuestPortal() {
                       </div>
                     </div>
                   )}
+
+                  {/* Aviso de Recolhimento de Louças (a partir das 10:00) quando Não Perturbe NÃO está ativo */}
+                  {!(isB2b ? Boolean(data?.b2bHousekeeping?.doNotDisturb ?? (data as any)?.anserveDnd?.active) : Boolean((data as any)?.anserveDnd?.active)) && (
+                    <div className="p-3 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/35 text-[11px] text-[#1E293B] leading-relaxed flex items-start gap-2">
+                      <Clock className="w-3.5 h-3.5 text-[#C5A059] shrink-0 mt-0.5" aria-hidden="true" />
+                      <span>
+                        <strong>Recolhimento das louças:</strong> a partir das <strong>10:00</strong> em diante. Caso queira guardar algum alimento ou bebida para consumir depois, <strong>coloque dentro do frigobar</strong> para não ser recolhido.
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -5216,8 +5230,14 @@ export default function GuestPortal() {
                   <Button
                     type="button"
                     disabled={dndLoading}
-                    onClick={() => handleToggleDnd(true, "today", !isB2b)}
-                    className="min-h-[42px] rounded-xl text-xs font-bold gap-2 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-xs"
+                    onClick={() => {
+                      if (hasBreakfast) {
+                        setPendingDndConfirm({ mode: "today", forceAnserveOnly: !isB2b })
+                      } else {
+                        handleToggleDnd(true, "today", !isB2b)
+                      }
+                    }}
+                    className="min-h-[44px] rounded-xl text-xs font-bold gap-2 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-xs"
                   >
                     {dndLoading ? (
                       <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -5231,8 +5251,14 @@ export default function GuestPortal() {
                     type="button"
                     variant="outline"
                     disabled={dndLoading}
-                    onClick={() => handleToggleDnd(true, "stay", !isB2b)}
-                    className="min-h-[42px] rounded-xl text-xs font-bold gap-2 bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] text-[#091E26]"
+                    onClick={() => {
+                      if (hasBreakfast) {
+                        setPendingDndConfirm({ mode: "stay", forceAnserveOnly: !isB2b })
+                      } else {
+                        handleToggleDnd(true, "stay", !isB2b)
+                      }
+                    }}
+                    className="min-h-[44px] rounded-xl text-xs font-bold gap-2 bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] text-[#091E26]"
                   >
                     {dndLoading ? (
                       <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
@@ -5941,26 +5967,22 @@ export default function GuestPortal() {
             />
           )}
 
-        {/* ── Card: Central de Atendimento & Concierge 24h (Petróleo Noite + Bronze Champagne) ── */}
-        <Card className="bg-gradient-to-br from-[#091E26] via-[#0D2B36] to-[#0F3D4C] text-white rounded-[24px] p-5 sm:p-7 shadow-lg shadow-[#091E26]/15 border border-[#C5A059]/45 space-y-4 overflow-hidden relative">
-          {/* Brilho decorativo bronze champagne */}
-          <div className="absolute -right-12 -top-12 w-44 h-44 bg-[#C5A059]/12 rounded-full blur-3xl pointer-events-none" />
-          <div className="absolute -left-12 -bottom-12 w-44 h-44 bg-[#C5A059]/10 rounded-full blur-3xl pointer-events-none" />
-
-          <div className="relative z-10 flex flex-col sm:flex-row items-center justify-between gap-5 text-center sm:text-left">
-            <div className="flex flex-col sm:flex-row items-center gap-4">
-              <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-white/10 border border-[#C5A059]/45 text-[#E5C98B] flex items-center justify-center shrink-0">
-                <WhatsAppIcon className="w-6 h-6 sm:w-7 sm:h-7" />
+        {/* ── Card: Central de Atendimento & Concierge 24h (Hotel Boutique Matinal) ── */}
+        <Card className="bg-gradient-to-br from-white via-[#FAF7F2]/60 to-[#F4EFE7]/45 text-[#091E26] rounded-[22px] p-5 sm:p-6 shadow-sm shadow-[#091E26]/5 border border-[#E7E0D5] overflow-hidden relative">
+          <div className="relative z-10 flex flex-col sm:flex-row items-center justify-between gap-4 sm:gap-5 text-center sm:text-left">
+            <div className="flex flex-col sm:flex-row items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/45 text-emerald-700 flex items-center justify-center shrink-0 shadow-2xs">
+                <WhatsAppIcon className="w-6 h-6" />
               </div>
               <div className="space-y-1">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/10 border border-[#C5A059]/45 text-[#E5C98B] text-[10px] font-bold uppercase tracking-[0.14em]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-extrabold uppercase tracking-[0.14em]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                   <span>Atendimento & Concierge 24h</span>
                 </div>
-                <h3 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">
+                <h3 className="text-base sm:text-lg font-extrabold text-[#091E26] tracking-tight">
                   Dúvidas ou solicitações na estadia?
                 </h3>
-                <p className="text-xs sm:text-sm text-white/80 max-w-md leading-relaxed">
+                <p className="text-xs sm:text-sm text-[#5B6673] max-w-md leading-relaxed">
                   Fale diretamente com nossa equipe de hospitalidade pelo WhatsApp para qualquer suporte ou comodidade no Flat {reservation.flatNumber}.
                 </p>
               </div>
@@ -5971,12 +5993,12 @@ export default function GuestPortal() {
                 href={whatsappUrl} 
                 target="_blank" 
                 rel="noreferrer"
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 py-3 px-6 rounded-2xl bg-emerald-500 hover:bg-emerald-400 text-[#091E26] font-extrabold text-sm shadow-lg shadow-emerald-950/30 active:scale-[0.98] transition-all shrink-0"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 py-3 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm shadow-xs active:scale-[0.98] transition-all shrink-0"
               >
-                <WhatsAppIcon className="w-5 h-5 shrink-0" />
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
                 <span>Conversar no WhatsApp</span>
               </a>
-              <span className="text-[11px] text-[#E5C98B]/90 font-mono font-medium">
+              <span className="text-[11px] text-[#8C6D32] font-mono font-semibold">
                 {formatPhoneDisplay(adminWhatsApp)}
               </span>
             </div>
@@ -6581,6 +6603,82 @@ export default function GuestPortal() {
               </DialogFooter>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* ── Modal: Confirmação de Não Perturbe (Reservas com Café da Manhã) ── */}
+      <Dialog open={Boolean(pendingDndConfirm)} onOpenChange={(open) => { if (!open) setPendingDndConfirm(null) }}>
+        <DialogContent className="sm:max-w-md bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-6 shadow-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base sm:text-lg font-extrabold text-[#091E26] flex items-center gap-2">
+              <BellOff className="w-5 h-5 text-rose-600 shrink-0" aria-hidden="true" />
+              <span>Confirmar Modo Não Perturbe?</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs text-[#5B6673]">
+              {pendingDndConfirm?.mode === "stay"
+                ? "Você selecionou ativar o Modo Não Perturbe durante toda a sua estadia."
+                : "Você selecionou ativar o Modo Não Perturbe apenas para hoje."}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-1">
+            <div className="p-4 rounded-2xl bg-rose-50/90 border-2 border-rose-200 text-xs text-rose-950 space-y-1.5 leading-relaxed">
+              <div className="flex items-center gap-1.5 font-extrabold text-rose-900 text-xs sm:text-sm">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" aria-hidden="true" />
+                <span>Atenção: as louças do café NÃO serão recolhidas</span>
+              </div>
+              <p className="text-xs text-rose-900/90">
+                Com o Modo Não Perturbe ativado, nossa equipe não entrará no apartamento — portanto{" "}
+                <strong>as louças, garrafas e bandejas do café da manhã NÃO serão recolhidas</strong>{" "}
+                {pendingDndConfirm?.mode === "stay" ? "durante a estadia" : "hoje"}
+                {isB2b
+                  ? " (nem será feita a arrumação diária nem a reposição do frigobar)."
+                  : " (e também não haverá reposição diária do frigobar)."}
+              </p>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-amber-50/75 border border-amber-200/80 text-[11px] text-amber-950 flex items-start gap-2 leading-relaxed">
+              <Coffee className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                A entrega do seu café da manhã agendado continua normalmente no horário escolhido. Você poderá desativar o Não Perturbe a qualquer momento pelo Portal.
+              </span>
+            </div>
+
+            <p className="text-xs font-bold text-[#091E26] pt-0.5">
+              Deseja confirmar e ativar o Modo Não Perturbe?
+            </p>
+          </div>
+
+          <DialogFooter className="gap-2 sm:gap-2 pt-2">
+            <Button
+              type="button"
+              variant="outline"
+              autoFocus
+              disabled={dndLoading}
+              onClick={() => setPendingDndConfirm(null)}
+              className="min-h-[44px] rounded-xl text-xs font-bold border-[#E7E0D5] text-[#1E293B] hover:bg-[#FAF7F2]"
+            >
+              Cancelar
+            </Button>
+            <Button
+              type="button"
+              disabled={dndLoading}
+              onClick={async () => {
+                if (!pendingDndConfirm) return
+                const { mode, forceAnserveOnly } = pendingDndConfirm
+                setPendingDndConfirm(null)
+                await handleToggleDnd(true, mode, forceAnserveOnly)
+              }}
+              className="min-h-[44px] rounded-xl text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 gap-1.5"
+            >
+              {dndLoading ? (
+                <RefreshCw className="w-4 h-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <BellOff className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+              )}
+              <span>Confirmar e Ativar</span>
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

@@ -585,7 +585,7 @@ export async function computeRouteToHotel({
 /**
  * 4. Weather API (currentConditions + forecast/days) — Clima ao vivo em Campos dos Goytacazes.
  */
-export async function fetchHotelWeather({ fetchImpl = globalThis.fetch } = {}) {
+export async function fetchHotelWeather({ fetchImpl = globalThis.fetch, forceRefresh = false } = {}) {
   const apiKey = resolveGooglePlacesApiKey();
   const nowMs = Date.now();
 
@@ -597,7 +597,7 @@ export async function fetchHotelWeather({ fetchImpl = globalThis.fetch } = {}) {
     };
   }
 
-  if (weatherCache && weatherCache.expiresAtMs > nowMs) {
+  if (!forceRefresh && weatherCache && weatherCache.expiresAtMs > nowMs) {
     return {
       ...weatherCache.data,
       cached: true
@@ -709,7 +709,14 @@ export async function fetchHotelWeather({ fetchImpl = globalThis.fetch } = {}) {
       rainChancePct: Number.isFinite(Number(cur?.precipitation?.probability?.percent))
         ? Math.round(Number(cur.precipitation.probability.percent))
         : 0,
+      precipitationMm: Number.isFinite(Number(cur?.precipitation?.qpf?.quantity))
+        ? Math.round(Number(cur.precipitation.qpf.quantity) * 10) / 10
+        : null,
+      thunderstormProbabilityPct: Number.isFinite(Number(cur?.thunderstormProbability))
+        ? Math.round(Number(cur.thunderstormProbability))
+        : null,
       windKmh: Number.isFinite(Number(cur?.wind?.speed?.value)) ? Math.round(Number(cur.wind.speed.value)) : null,
+      windGustKmh: Number.isFinite(Number(cur?.wind?.gust?.value)) ? Math.round(Number(cur.wind.gust.value)) : null,
       maxTemp24hC: Number.isFinite(Number(cur?.currentConditionsHistory?.maxTemperature?.degrees))
         ? Math.round(Number(cur.currentConditionsHistory.maxTemperature.degrees))
         : null,
@@ -779,7 +786,6 @@ export async function fetchStaticHotelMapImage({
   url.searchParams.set("region", "BR");
   url.searchParams.set("markers", `color:0x0F3D4C|label:C|${HOTEL_OFFICIAL_ADDRESS}`);
   url.searchParams.set("key", apiKey);
-  url.searchParams.set("solution_id", GOOGLE_MAPS_SOLUTION_ID);
 
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
@@ -787,6 +793,9 @@ export async function fetchStaticHotelMapImage({
   try {
     const response = await fetchImpl(url.toString(), {
       method: "GET",
+      headers: {
+        "X-Goog-Maps-Solution-ID": GOOGLE_MAPS_SOLUTION_ID
+      },
       ...(controller ? { signal: controller.signal } : {})
     });
     if (!response.ok) {

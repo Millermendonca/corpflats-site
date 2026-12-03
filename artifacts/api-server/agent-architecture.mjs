@@ -38,6 +38,7 @@ import {
   evaluateFlatCheckinReadiness,
 } from './zapi-service.mjs';
 import { validateGuestEmailAddress, updateGuestEmailAndResendRecentPending } from './mail-service.mjs';
+import { buildSofiaPowerOutageContext } from './power-outage-service.mjs';
 import { WbpPricingManager, calculateSebraeRate, STANDARD_SEBRAE_SEASONALITY_FACTORS } from './wbp/pricing.mjs';
 import {
   generatePackageCode,
@@ -705,6 +706,8 @@ export function injectSessionContext(params = {}) {
     matchedGuest?.pendingVehicleDraft ||
     null;
 
+  const alertaOperacionalEnergia = buildSofiaPowerOutageContext(db);
+
   const sessionCtx = {
     data_hora_atual: isoNow,
     telefone_remetente: cleanPhone ? `+${cleanPhone}` : String(phone || ''),
@@ -715,6 +718,7 @@ export function injectSessionContext(params = {}) {
     dados_hospede: dadosHospede,
     reserva_ativa: reservaSessao,
     reserva_atual: reservaSessao,
+    ...(alertaOperacionalEnergia ? { alerta_operacional_energia: alertaOperacionalEnergia } : {}),
     ...(alertasTelefoneHospedeInvalido.length > 0 ? { alertas_telefone_hospede_invalido: alertasTelefoneHospedeInvalido } : {}),
     veiculo_pendente: veiculoPendente,
     veiculo_rascunho: veiculoRascunho,
@@ -766,6 +770,9 @@ export function buildContextoSessaoJson(context) {
       estado_atual: context?.estado_atual || 'COMERCIAL_VENDAS',
       dados_hospede: context?.dados_hospede || context?.hospede || null,
       reserva_atual: sanitizedRes,
+      ...(context?.alerta_operacional_energia
+        ? { alerta_operacional_energia: context.alerta_operacional_energia }
+        : {}),
       ...(context?.veiculo_pendente ? { veiculo_pendente: context.veiculo_pendente } : {}),
       ...(context?.veiculo_rascunho ? { veiculo_rascunho: context.veiculo_rascunho } : {}),
       ...(Array.isArray(context?.alertas_telefone_hospede_invalido) && context.alertas_telefone_hospede_invalido.length > 0
@@ -6186,6 +6193,43 @@ export const abrirChamadoManutencaoTool = {
 
       const db = context.runtime?.db;
       const flatNumber = reserva.nome_imovel.replace(/^Flat\s+/i, '').trim();
+
+      // Trava determinística (Lei 2 & Lei 3): durante falta de energia geral ativa no prédio,
+      // bloqueia abertura de OS individual de falta de luz (salvo risco físico como fumaça/faísca/queimado).
+      const powerStatus = db?.powerOutageState?.status || 'normal';
+      const isBuildingPowerOutageActive =
+        powerStatus === 'outage_active' || powerStatus === 'recovery_pending_debounce';
+      if (isBuildingPowerOutageActive && String(args.categoria_item || '').toUpperCase() === 'ELETRICA_ILUMINACAO') {
+        const descLower = String(args.descricao_problema || '').toLowerCase();
+        const hasPhysicalElectricHazard =
+          /fuma[çc]a|fogo|inc[êe]ndio|fa[íi]sca|queimad|queimando|choque|curto[- ]?circuito|explos[ãa]o|estouro|derret/.test(
+            descLower
+          );
+        if (!hasPhysicalElectricHazard) {
+          const sofiaPowerCtx = buildSofiaPowerOutageContext(db);
+          const causaTexto = sofiaPowerCtx?.causa_temporal_campos
+            ? 'a rede elétrica de Campos dos Goytacazes está passando por instabilidades devido ao temporal que atinge a cidade neste momento'
+            : 'há uma falta de energia geral na rede externa da rua afetando todos os apartamentos do prédio';
+          const msg =
+            `NÃO abra chamado individual de manutenção nem diga que enviará técnico agora. ` +
+            `Tranquilize o hóspede do Flat ${flatNumber} com empatia explicando que ${causaTexto} (não é um defeito isolado no flat dele). ` +
+            `Explique claramente que os corredores, elevadores e a recepção do Edifício Soho continuam funcionando normalmente porque são atendidos pelo gerador de emergência do condomínio. ` +
+            `Informe que já estamos acompanhando junto à concessionária e avisaremos aqui no WhatsApp assim que a energia for restabelecida.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'FALTA_ENERGIA_GERAL_ATIVA',
+            dados: {
+              flatNumber,
+              faltaEnergiaGeralAtiva: true,
+              causaTemporalCampos: Boolean(sofiaPowerCtx?.causa_temporal_campos),
+              resumoClima: sofiaPowerCtx?.resumo_clima || null,
+            },
+            instrucao_para_ia: msg,
+            instrucao_resposta_ia: msg,
+          };
+        }
+      }
+
       const protocoloOs = `OS-${Date.now().toString(36).slice(-5).toUpperCase()}`;
       const todayStr = String(context.data_hora_atual || new Date().toISOString()).slice(0, 10);
       const checkoutStr = String(reserva.data_checkout || todayStr).slice(0, 10);

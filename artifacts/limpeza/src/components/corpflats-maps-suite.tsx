@@ -468,7 +468,6 @@ export function CorpFlatsLocationExplorer({
   // URL oficial do Maps Embed API (quando GOOGLE_MAPS_BROWSER_KEY estiver configurada)
   const embedSrc = useMemo(() => {
     if (!mapsCfg?.embedEnabled || !mapsCfg?.embedKey) return null;
-    const sol = mapsCfg.solutionId || "gmp_git_agentskills_v1";
     const key = encodeURIComponent(mapsCfg.embedKey);
     const placeId = encodeURIComponent(mapsCfg.placeId || "ChIJV6u4FRTVvQARAKQO7n-p-BA");
 
@@ -477,7 +476,7 @@ export function CorpFlatsLocationExplorer({
         ? `${geoOrigin.lat.toFixed(6)},${geoOrigin.lng.toFixed(6)}`
         : routeData?.originAddressParam || "Rodoviária Roberto Silveira, Campos dos Goytacazes - RJ";
       const modeParam = travelMode === "WALK" ? "walking" : "driving";
-      return `https://www.google.com/maps/embed/v1/directions?key=${key}&origin=${encodeURIComponent(originParam)}&destination=place_id:${placeId}&mode=${modeParam}&language=pt-BR&region=BR&solution_id=${sol}`;
+      return `https://www.google.com/maps/embed/v1/directions?key=${key}&origin=${encodeURIComponent(originParam)}&destination=place_id:${placeId}&mode=${modeParam}&language=pt-BR&region=BR`;
     }
 
     if (activePanel === "nearby") {
@@ -488,10 +487,10 @@ export function CorpFlatsLocationExplorer({
         leisure: "parques e shoppings perto de Rua Conselheiro Otaviano 209 Campos dos Goytacazes"
       };
       const q = queryByCat[nearbyCategory] || queryByCat.restaurants;
-      return `https://www.google.com/maps/embed/v1/search?key=${key}&q=${encodeURIComponent(q)}&zoom=16&language=pt-BR&region=BR&solution_id=${sol}`;
+      return `https://www.google.com/maps/embed/v1/search?key=${key}&q=${encodeURIComponent(q)}&zoom=16&language=pt-BR&region=BR`;
     }
 
-    return `https://www.google.com/maps/embed/v1/place?key=${key}&q=place_id:${placeId}&zoom=16&language=pt-BR&region=BR&solution_id=${sol}`;
+    return `https://www.google.com/maps/embed/v1/place?key=${key}&q=place_id:${placeId}&zoom=16&language=pt-BR&region=BR`;
   }, [mapsCfg, activePanel, geoOrigin, routeData?.originAddressParam, travelMode, nearbyCategory]);
 
   const googleMapsLink = mapsCfg?.googleMapsUrl || googleMapsUrlFallback;

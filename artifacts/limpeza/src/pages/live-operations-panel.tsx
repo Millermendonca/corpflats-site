@@ -279,6 +279,9 @@ export default function LiveOperationsPanel() {
   }
   const traffic = data?.traffic || { visitorsToday: 0, convertedToday: 0, conversionRate: "0%", cartAbandonmentCount: 0 }
   const events: any[] = data?.liveEvents || []
+  const powerOutage = data?.powerOutage || null
+  const isPowerOutageActive =
+    powerOutage?.status === "outage_active" || powerOutage?.status === "recovery_pending_debounce"
 
   // Estilização semântica dos Cards dos 15 Flats
   const getFlatCardStyle = (flat: any) => {
@@ -344,6 +347,28 @@ export default function LiveOperationsPanel() {
 
   return (
     <div className="h-screen w-screen bg-slate-950 text-slate-100 p-2.5 xl:p-3.5 font-sans select-none flex flex-col justify-between overflow-hidden">
+      {/* Faixa Crítica Dedicada de Falta de Energia Geral */}
+      {isPowerOutageActive && (
+        <div className="mb-2 px-4 py-2 rounded-xl bg-gradient-to-r from-rose-950 via-rose-900 to-[#091E26] border border-rose-500/80 shadow-[0_0_24px_rgba(244,63,94,0.35)] flex items-center justify-between gap-3 shrink-0 animate-pulse">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Zap className="w-5 h-5 text-amber-300 shrink-0" />
+            <span className="text-xs xl:text-sm font-black tracking-wide text-white truncate">
+              FALTA DE ENERGIA GERAL ATIVA{powerOutage?.dryRun ? " [SIMULAÇÃO]" : ""}
+              {powerOutage?.startedTimeBr ? ` (desde ${powerOutage.startedTimeBr})` : ""}
+              {powerOutage?.isStormMode ? " • ⛈️ TEMPORAL EM CAMPOS" : ""} — Corredores, elevadores e recepção no gerador
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 text-[10px] font-black">
+              {powerOutage?.eligibleCount ?? 0} hóspede(s) notificado(s)
+            </Badge>
+            <Badge className="bg-rose-600 text-white border-0 text-[10px] font-black">
+              SOFIA CIENTE
+            </Badge>
+          </div>
+        </div>
+      )}
+
       {/* ════════════════════════════════════════════════════════════════════════
           🧭 ZONA A — BARRA DE COMANDO, RADAR DE URGÊNCIAS & SAÚDE TÉCNICA
       ════════════════════════════════════════════════════════════════════════ */}

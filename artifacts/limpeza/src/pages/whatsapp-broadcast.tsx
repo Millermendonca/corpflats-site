@@ -47,8 +47,10 @@ import {
   ShieldCheck,
   RefreshCw,
   Layers,
-  Info
+  Info,
+  Zap
 } from "lucide-react"
+import { PowerOutageMonitorPanel } from "@/components/power-outage-monitor-panel"
 
 interface BroadcastGuest {
   guestKey: string
@@ -500,6 +502,35 @@ export function renderWhatsAppFormattedText(text: string): React.ReactNode {
 export default function WhatsappBroadcastPage() {
   const { toast } = useToast()
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
+  // Aba ativa do módulo (/disparo-inteligente vs ?tab=energia)
+  const [activePageTab, setActivePageTab] = useState<"broadcast" | "energia">(() => {
+    try {
+      const params = new URLSearchParams(window.location.search)
+      return params.get("tab") === "energia" ? "energia" : "broadcast"
+    } catch {
+      return "broadcast"
+    }
+  })
+  const [powerOutageLiveStatus, setPowerOutageLiveStatus] = useState<string>("normal")
+
+  useEffect(() => {
+    let mounted = true
+    const checkPowerStatus = async () => {
+      try {
+        const res = await fetch("/api/power-outage/status")
+        if (!res.ok) return
+        const d = await res.json()
+        if (mounted && d?.state?.status) {
+          setPowerOutageLiveStatus(d.state.status)
+        }
+      } catch {}
+    }
+    checkPowerStatus()
+    return () => {
+      mounted = false
+    }
+  }, [])
 
   // Metadados carregados do backend (Cidades DISTINCT, Estados, Canais, Flats)
   const [localities, setLocalities] = useState<LocalityOption[]>([])
@@ -1434,7 +1465,60 @@ export default function WhatsappBroadcastPage() {
           </Card>
         )}
 
-        {/* Layout Principal em 3 Colunas */}
+        {/* Barra de Abas do Módulo (Disparo Segmentado | Monitor de Energia) */}
+        <div className="flex items-center gap-2 flex-wrap bg-card border border-border rounded-2xl p-1.5 shadow-xs">
+          <button
+            type="button"
+            onClick={() => setActivePageTab("broadcast")}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold transition-all ${
+              activePageTab === "broadcast"
+                ? "bg-[#0F3D4C] text-white border border-[#C5A059]/40 shadow-sm"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
+            }`}
+          >
+            <Send className="w-3.5 h-3.5" />
+            Disparo Segmentado (CRM &amp; PMS)
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActivePageTab("energia")}
+            className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-extrabold transition-all ${
+              activePageTab === "energia"
+                ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 shadow-sm"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
+            }`}
+          >
+            <Zap
+              className={`w-3.5 h-3.5 ${
+                powerOutageLiveStatus === "outage_active" || powerOutageLiveStatus === "recovery_pending_debounce"
+                  ? "text-rose-400 animate-pulse"
+                  : powerOutageLiveStatus === "outage_pending_debounce"
+                    ? "text-amber-400 animate-pulse"
+                    : "text-[#C5A059]"
+              }`}
+            />
+            Monitor de Energia
+            {(powerOutageLiveStatus === "outage_active" || powerOutageLiveStatus === "recovery_pending_debounce") && (
+              <Badge className="bg-rose-600 text-white border-0 text-[9px] font-black px-1.5 py-0 animate-pulse">
+                SEM ENERGIA
+              </Badge>
+            )}
+            {powerOutageLiveStatus === "outage_pending_debounce" && (
+              <Badge className="bg-amber-500 text-slate-950 border-0 text-[9px] font-black px-1.5 py-0">
+                VALIDANDO
+              </Badge>
+            )}
+          </button>
+        </div>
+
+        {/* Layout Principal: Monitor de Energia OU Disparo Segmentado em 3 Colunas */}
+        {activePageTab === "energia" ? (
+          <PowerOutageMonitorPanel
+            onInspectCampaign={(campaignId) => openCampaignDetails(campaignId)}
+            onStatusChange={(st) => setPowerOutageLiveStatus(st)}
+          />
+        ) : (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           {/* ══════════════════════════════════════════════════════════════════
               COLUNA 1 (ESQUERDA): CONSTRUTOR DE FILTROS COMBINÁVEIS (3 cols)
@@ -2793,6 +2877,7 @@ export default function WhatsappBroadcastPage() {
             </div>
           </div>
         </div>
+        )}
       </div>
 
       {/* Modal de Confirmação de Disparo em Lote */}

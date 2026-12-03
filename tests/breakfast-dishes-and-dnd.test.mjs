@@ -416,4 +416,39 @@ describe('Dedicated Test: Breakfast Dishes Cards + Unified DND', () => {
       'Flat 105 uncompleted dish card must disappear once its breakfast order is cancelled'
     );
   });
+
+  it('5. Breakfast reservation-context exposes per-date isDndActiveForDate for today vs stay DND modes', async () => {
+    // 1. No DND active -> isDndActiveForDate is false for today and tomorrow
+    const ctxOffRes = await fetch(`${BASE_URL}/api/breakfast/reservation-context?res=RES-OTA-BF-101`);
+    assert.strictEqual(ctxOffRes.status, 200);
+    const ctxOff = await ctxOffRes.json();
+    assert.strictEqual(ctxOff.reservation.doNotDisturb, false);
+    const todayInfoOff = ctxOff.breakfastDates.find(d => d.date === todayStr);
+    const tomorrowInfoOff = ctxOff.breakfastDates.find(d => d.date === tomorrowStr);
+    assert.strictEqual(todayInfoOff?.isDndActiveForDate, false);
+    assert.strictEqual(tomorrowInfoOff?.isDndActiveForDate, false);
+
+    // 2. Activate DND for TODAY only -> true for today, false for tomorrow
+    await fetch(`${BASE_URL}/api/pms/guest-portal/RES-OTA-BF-101/anserve-do-not-disturb`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doNotDisturb: true, mode: 'today' })
+    });
+    const ctxTodayRes = await fetch(`${BASE_URL}/api/breakfast/reservation-context?res=RES-OTA-BF-101`);
+    const ctxToday = await ctxTodayRes.json();
+    assert.strictEqual(ctxToday.reservation.doNotDisturb, true);
+    assert.strictEqual(ctxToday.breakfastDates.find(d => d.date === todayStr)?.isDndActiveForDate, true);
+    assert.strictEqual(ctxToday.breakfastDates.find(d => d.date === tomorrowStr)?.isDndActiveForDate, false);
+
+    // 3. Activate DND for STAY -> true for both today and tomorrow
+    await fetch(`${BASE_URL}/api/pms/guest-portal/RES-OTA-BF-101/anserve-do-not-disturb`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ doNotDisturb: true, mode: 'stay' })
+    });
+    const ctxStayRes = await fetch(`${BASE_URL}/api/breakfast/reservation-context?res=RES-OTA-BF-101`);
+    const ctxStay = await ctxStayRes.json();
+    assert.strictEqual(ctxStay.breakfastDates.find(d => d.date === todayStr)?.isDndActiveForDate, true);
+    assert.strictEqual(ctxStay.breakfastDates.find(d => d.date === tomorrowStr)?.isDndActiveForDate, true);
+  });
 });

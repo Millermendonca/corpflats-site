@@ -67,45 +67,45 @@ export function AddToCalendar({ reservation, variant = "card", className = "" }:
   }
 
   return (
-    <Card className={`rounded-3xl border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden ${className}`}>
-      <CardContent className="p-5 space-y-4">
+    <Card className={`rounded-[22px] border-[#E7E0D5] dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm shadow-[#091E26]/5 overflow-hidden ${className}`}>
+      <CardContent className="p-4 sm:p-5 space-y-3.5">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-2xl bg-[#0F3D4C]/8 text-[#0F3D4C] border border-[#C5A059]/30 flex items-center justify-center font-bold shrink-0">
-              <Calendar className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-[#FAF7F2] text-[#0F3D4C] border border-[#C5A059]/40 flex items-center justify-center font-bold shrink-0">
+              <Calendar className="w-4.5 h-4.5" />
             </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
-                <h4 className="font-black text-sm text-slate-900 dark:text-slate-100">
+                <h4 className="font-extrabold text-sm text-[#091E26] dark:text-slate-100">
                   Sincronizar com seu Calendário
                 </h4>
-                <Badge className="bg-[#0F3D4C]/10 text-[#0F3D4C] border border-[#C5A059]/30 text-[10px] font-bold shrink-0">
+                <Badge className="bg-[#FAF7F2] text-[#8C6D32] border border-[#C5A059]/40 text-[10px] font-bold shrink-0">
                   Check-in 14:00
                 </Badge>
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
+              <p className="text-xs text-[#5B6673] dark:text-slate-400">
                 Adicione as datas da sua estada no Flat {reservation.flatNumber} à sua agenda pessoal.
               </p>
             </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
           <Button
             onClick={handleOpenGoogle}
-            className="w-full bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs h-10 rounded-2xl shadow-xs flex items-center justify-center gap-2"
+            className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-bold text-xs h-10 rounded-xl shadow-2xs flex items-center justify-center gap-2"
           >
             <Calendar className="w-4 h-4 text-[#E5C98B]" />
             <span>Google Agenda</span>
-            <ExternalLink className="w-3 h-3 opacity-60 ml-auto sm:ml-0" />
+            <ExternalLink className="w-3 h-3 opacity-70 ml-auto sm:ml-0" />
           </Button>
 
           <Button
             variant="outline"
             onClick={handleOpenOutlook}
-            className="w-full font-bold text-xs h-10 rounded-2xl border-slate-200 hover:bg-slate-50 text-slate-800 dark:text-slate-200 flex items-center justify-center gap-2"
+            className="w-full font-bold text-xs h-10 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] dark:text-slate-200 flex items-center justify-center gap-2"
           >
-            <Calendar className="w-4 h-4 text-[#0F3D4C]" />
+            <Calendar className="w-4 h-4 text-[#C5A059]" />
             <span>Outlook / Office 365</span>
             <ExternalLink className="w-3 h-3 opacity-60 ml-auto sm:ml-0" />
           </Button>
@@ -113,16 +113,16 @@ export function AddToCalendar({ reservation, variant = "card", className = "" }:
           <Button
             variant="outline"
             onClick={handleDownloadIcs}
-            className="w-full font-bold text-xs h-10 rounded-2xl border-slate-200 hover:bg-slate-50 text-slate-800 dark:text-slate-200 flex items-center justify-center gap-2"
+            className="w-full font-bold text-xs h-10 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] text-[#0F3D4C] dark:text-slate-200 flex items-center justify-center gap-2"
           >
             {downloaded ? (
               <>
-                <Check className="w-4 h-4 text-[#0F3D4C]" />
+                <Check className="w-4 h-4 text-emerald-600" />
                 <span>Arquivo Baixado!</span>
               </>
             ) : (
               <>
-                <Download className="w-4 h-4 text-[#0F3D4C]" />
+                <Download className="w-4 h-4 text-[#C5A059]" />
                 <span>Apple / Arquivo .ICS</span>
               </>
             )}

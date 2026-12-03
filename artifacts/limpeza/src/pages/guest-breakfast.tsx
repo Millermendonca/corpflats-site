@@ -8,7 +8,7 @@ import { Textarea } from "@/components/ui/textarea"
 import { 
   Coffee, Clock, Home as HomeIcon, CheckCircle2, 
   Sparkles, ChevronRight, Utensils, Copy, Apple, Cookie, Milk, User, Users,
-  AlertTriangle, Layers, MessageCircle, ArrowLeft, Check, Calendar, Pencil, ZoomIn
+  AlertTriangle, Layers, MessageCircle, ArrowLeft, Check, Calendar, Pencil, ZoomIn, BellOff
 } from "lucide-react"
 import { format, addDays, parseISO } from "date-fns"
 import { ptBR } from "date-fns/locale"
@@ -1060,16 +1060,49 @@ export default function GuestBreakfast() {
               </div>
             )}
 
-            {/* Aviso das Louças & Porcelanas */}
-            <div className="p-3.5 bg-[#0F3D4C]/[0.04] border border-[#C5A059]/40 rounded-2xl text-left space-y-1">
-              <div className="flex items-center gap-1.5 text-[#091E26] font-bold text-xs">
-                <Sparkles className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
-                <span>Louças & Porcelanas CorpFlats</span>
-              </div>
-              <p className="text-[11px] text-[#5B6673] leading-relaxed">
-                Ao finalizar, mantenha as louças, garrafas e bandejas dentro do apartamento para recolhimento da nossa equipe (não entregue no restaurante nem deixe no corredor).
-              </p>
-            </div>
+            {/* Aviso das Louças & Porcelanas + Recolhimento a partir das 10:00 */}
+            {(() => {
+              const orderedDates: string[] = Array.isArray(orderSuccess.deliveryDates) && orderSuccess.deliveryDates.length > 0
+                ? orderSuccess.deliveryDates
+                : (orderSuccess.deliveryDate ? [orderSuccess.deliveryDate] : [])
+              const allOrderedHaveDnd = orderedDates.length > 0 && orderedDates.every((d) => {
+                const matchDay = breakfastDates.find((bd: any) => bd.date === d)
+                if (matchDay && typeof matchDay.isDndActiveForDate === "boolean") {
+                  return matchDay.isDndActiveForDate
+                }
+                return Boolean(reservationData?.anserveDnd?.active && reservationData?.anserveDnd?.mode === "stay")
+              })
+
+              if (allOrderedHaveDnd) {
+                return (
+                  <div className="p-3.5 bg-rose-50/90 border border-rose-200 rounded-2xl text-left space-y-1">
+                    <div className="flex items-center gap-1.5 text-rose-900 font-bold text-xs">
+                      <BellOff className="w-3.5 h-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+                      <span>🔕 Modo Não Perturbe Ativo — Louças do Café</span>
+                    </div>
+                    <p className="text-[11px] text-rose-900/90 leading-relaxed">
+                      Seu café será entregue normalmente no horário agendado, mas <strong>as louças não serão recolhidas enquanto o Modo Não Perturbe estiver ativo</strong>. Mantenha-as dentro do apartamento (não entregue no restaurante nem deixe no corredor).
+                    </p>
+                  </div>
+                )
+              }
+
+              return (
+                <div className="p-3.5 bg-[#0F3D4C]/[0.04] border border-[#C5A059]/45 rounded-2xl text-left space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[#091E26] font-bold text-xs">
+                    <Clock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                    <span>Recolhimento das Louças (a partir das 10:00)</span>
+                  </div>
+                  <p className="text-[11px] text-[#1E293B] leading-relaxed">
+                    A partir das <strong>10:00 em diante</strong>, nossa equipe passará para recolher as louças, garrafas e bandejas do café da manhã.{" "}
+                    <strong>Caso queira manter algum alimento ou bebida no flat e não queira que seja recolhido, guarde-o dentro do frigobar.</strong>
+                  </p>
+                  <p className="text-[10.5px] text-[#5B6673] leading-relaxed">
+                    Mantenha as louças dentro do apartamento (não entregue no restaurante do prédio nem deixe no corredor).
+                  </p>
+                </div>
+              )
+            })()}
 
             {/* Benefício Reserva Direta Zero-Spam (Compacto) */}
             <DirectBookingPerkCard
@@ -2266,20 +2299,48 @@ export default function GuestBreakfast() {
           </Card>
         )}
 
-        {/* Card Aviso de Louças & Porcelanas */}
-        {!isWaitingFlatSelection && (
-          <Card className="bg-gradient-to-br from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.08] border border-[#C5A059]/40 rounded-[20px] p-4 sm:p-5 shadow-2xs flex items-start gap-3">
-            <Sparkles className="w-4 h-4 text-[#C5A059] shrink-0 mt-0.5" />
-            <div className="space-y-1">
-              <div className="text-[#091E26] font-extrabold text-xs uppercase tracking-wider">
-                Louças & Porcelanas CorpFlats
+        {/* Card Aviso de Louças & Porcelanas + Recolhimento a partir das 10:00 */}
+        {!isWaitingFlatSelection && (() => {
+          const isDndActiveForSelectedDate =
+            typeof (currentDayInfo as any)?.isDndActiveForDate === "boolean"
+              ? Boolean((currentDayInfo as any).isDndActiveForDate)
+              : Boolean(reservationData?.anserveDnd?.active && reservationData?.anserveDnd?.mode === "stay")
+
+          if (isDndActiveForSelectedDate) {
+            return (
+              <Card className="bg-rose-50/90 border border-rose-200 rounded-[20px] p-4 sm:p-5 shadow-2xs flex items-start gap-3">
+                <BellOff className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <div className="text-rose-950 font-extrabold text-xs uppercase tracking-wider">
+                    🔕 Modo Não Perturbe Ativo — Louças do Café
+                  </div>
+                  <p className="text-xs text-rose-900/90 leading-relaxed font-medium">
+                    Seu café da manhã será entregue normalmente no horário escolhido, porém{" "}
+                    <strong>as louças e bandejas não serão recolhidas</strong> enquanto o Modo Não Perturbe estiver ativo. Mantenha-as dentro do apartamento (não entregue no restaurante do prédio nem deixe no corredor).
+                  </p>
+                </div>
+              </Card>
+            )
+          }
+
+          return (
+            <Card className="bg-gradient-to-br from-[#0F3D4C]/[0.05] to-[#C5A059]/[0.08] border border-[#C5A059]/45 rounded-[20px] p-4 sm:p-5 shadow-2xs flex items-start gap-3">
+              <Clock className="w-4 h-4 text-[#C5A059] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-1.5">
+                <div className="text-[#091E26] font-extrabold text-xs uppercase tracking-wider">
+                  Recolhimento das Louças (a partir das 10:00)
+                </div>
+                <p className="text-xs text-[#1E293B] leading-relaxed font-medium">
+                  A partir das <strong>10:00 em diante</strong>, nossa equipe passará para recolher as louças, garrafas e bandejas do café da manhã.{" "}
+                  <strong>Caso não queira que algum alimento ou bebida seja recolhido, guarde-o dentro do frigobar</strong> — o que permanecer sobre a mesa/bandeja será recolhido.
+                </p>
+                <p className="text-[11px] text-[#5B6673] leading-relaxed">
+                  Ao finalizar, mantenha todas as louças dentro do apartamento (não entregue no restaurante do prédio nem deixe no corredor).
+                </p>
               </div>
-              <p className="text-xs text-[#1E293B]/85 leading-relaxed font-medium">
-                Ao finalizar seu café, mantenha as louças, garrafas e bandejas <strong>dentro do apartamento</strong> para recolhimento da nossa equipe (não entregue no restaurante do prédio nem deixe no corredor).
-              </p>
-            </div>
-          </Card>
-        )}
+            </Card>
+          )
+        })()}
       </main>
 
       {/* ── Barra Fixa Discreta no Rodapé (Resumo Vivo + Botão de Envio Consolidado) ── */}
