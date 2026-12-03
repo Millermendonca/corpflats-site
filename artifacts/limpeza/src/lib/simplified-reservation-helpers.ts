@@ -901,3 +901,130 @@ export function validateSimplifiedReservationSubmit({
 
   return null;
 }
+
+export type SimpleWhatsappPaymentMode = "pre_reserva" | "paid";
+
+export interface SimpleWhatsappPaymentState {
+  mode: SimpleWhatsappPaymentMode;
+  status: "confirmada" | "pre_reserva";
+  paymentStatus: "pendente" | "pago_total";
+  paymentMethod: "pix" | "boleto_faturado";
+  holdPreset?: "2h";
+  holdDurationMinutes?: number;
+  holdDurationLabel?: string;
+  forceResetSyntheticPayment: boolean;
+  clearPayments: boolean;
+}
+
+/**
+ * Regra oficial do Modo Simplificado para canal WhatsApp:
+ * - Quando não é Faturado (Boleto) nem Cobrar no Check-in, o padrão é NÃO PAGO (Pré-Reserva com validade de 2h).
+ * - Quando marcado como Pago, entra como Confirmada + Pago Total automaticamente.
+ * - Faturado (Boleto) e Cobrar no Check-in permanecem Confirmada + Pendente.
+ */
+export function resolveSimpleWhatsappPaymentState({
+  mode = "pre_reserva",
+  isFaturadoBoleto = false,
+  collectAtCheckin = false,
+}: {
+  mode?: SimpleWhatsappPaymentMode;
+  isFaturadoBoleto?: boolean;
+  collectAtCheckin?: boolean;
+} = {}): SimpleWhatsappPaymentState {
+  if (isFaturadoBoleto) {
+    return {
+      mode: "pre_reserva",
+      status: "confirmada",
+      paymentStatus: "pendente",
+      paymentMethod: "boleto_faturado",
+      forceResetSyntheticPayment: false,
+      clearPayments: true,
+    };
+  }
+  if (collectAtCheckin) {
+    return {
+      mode: "pre_reserva",
+      status: "confirmada",
+      paymentStatus: "pendente",
+      paymentMethod: "pix",
+      forceResetSyntheticPayment: false,
+      clearPayments: true,
+    };
+  }
+  if (mode === "paid") {
+    return {
+      mode: "paid",
+      status: "confirmada",
+      paymentStatus: "pago_total",
+      paymentMethod: "pix",
+      forceResetSyntheticPayment: true,
+      clearPayments: false,
+    };
+  }
+  return {
+    mode: "pre_reserva",
+    status: "pre_reserva",
+    paymentStatus: "pendente",
+    paymentMethod: "pix",
+    holdPreset: "2h",
+    holdDurationMinutes: 120,
+    holdDurationLabel: "2 horas",
+    forceResetSyntheticPayment: false,
+    clearPayments: true,
+  };
+}
+
+export function canSwitchToSimplifiedMode({
+  flatsCount,
+  guestCount,
+  requesterType,
+  status,
+  channel,
+  isFaturadoBoleto,
+  collectAtCheckin,
+  paymentStatus,
+  paymentsCount,
+  pkgExtraChargesCount,
+  hasNonCleaningFlatCharges,
+  holdPreset,
+}: {
+  flatsCount: number;
+  guestCount: string;
+  requesterType: string;
+  status: "confirmada" | "pre_reserva";
+  channel: string;
+  isFaturadoBoleto: boolean;
+  collectAtCheckin: boolean;
+  paymentStatus: string;
+  paymentsCount: number;
+  pkgExtraChargesCount: number;
+  hasNonCleaningFlatCharges: boolean;
+  holdPreset: string;
+}): { allowed: boolean; isWhatsappPreReserva2h: boolean } {
+  const isDeferredSimplePay = Boolean(isFaturadoBoleto || collectAtCheckin);
+  const isWhatsappPreReserva2h =
+    channel === "whatsapp" &&
+    status === "pre_reserva" &&
+    !isDeferredSimplePay &&
+    holdPreset === "2h" &&
+    paymentsCount === 0;
+
+  const hasUnsupportedPreReserva = status === "pre_reserva" && !isWhatsappPreReserva2h;
+  const hasAdvancedPaymentState =
+    (!isDeferredSimplePay && !isWhatsappPreReserva2h && paymentStatus !== "pago_total") ||
+    paymentsCount > 1 ||
+    pkgExtraChargesCount > 0 ||
+    hasNonCleaningFlatCharges;
+
+  const allowed = !(
+    flatsCount > 1 ||
+    guestCount === "3" ||
+    (requesterType !== "guest" && requesterType !== "company") ||
+    hasUnsupportedPreReserva ||
+    channel === "b2b" ||
+    channel === "site" ||
+    hasAdvancedPaymentState
+  );
+
+  return { allowed, isWhatsappPreReserva2h };
+}

@@ -111,6 +111,9 @@ import {
   computeChannelTransition,
   validateSimplifiedReservationSubmit,
   shouldKeepPhoneOnCrmUnlink,
+  resolveSimpleWhatsappPaymentState,
+  canSwitchToSimplifiedMode,
+  type SimpleWhatsappPaymentMode,
 } from "@/lib/simplified-reservation-helpers"
 import {
   buildIndexedCrmGuests,
@@ -3574,6 +3577,10 @@ export default function PmsCalendar(props?: {
 
   useEffect(() => {
     if (!formHoldManuallyChosen) {
+      if (!selectedRes && resCreateMode === "simple") {
+        setFormHoldPreset("2h")
+        return
+      }
       if (selectedRes && formStatus !== "pre_reserva") {
         const { baseCin, baseCout } = getSelectedResExtensionBaseline(selectedRes)
         const extStart = formCheckin < baseCin ? formCheckin : baseCout
@@ -3584,28 +3591,29 @@ export default function PmsCalendar(props?: {
       }
       setFormHoldPreset(getDefaultHoldPresetForCheckin(formCheckin))
     }
-  }, [formCheckin, formCheckout, formHoldManuallyChosen, selectedRes?.id, formStatus])
+  }, [formCheckin, formCheckout, formHoldManuallyChosen, selectedRes?.id, formStatus, resCreateMode])
 
-  const computeHoldExpirationInfo = () => {
+  const computeHoldExpirationInfo = (presetOverride?: "10m" | "30m" | "2h" | "until_2359" | "custom") => {
+    const activeHoldPreset = presetOverride || formHoldPreset
     const now = new Date()
     const nowMs = now.getTime()
     let expiresAtMs = nowMs + 120 * 60 * 1000
     let holdDurationMinutes = 120
     let holdDurationLabel = "2 horas"
 
-    if (formHoldPreset === "10m") {
+    if (activeHoldPreset === "10m") {
       holdDurationMinutes = 10
       expiresAtMs = nowMs + 10 * 60 * 1000
       holdDurationLabel = "10 minutos"
-    } else if (formHoldPreset === "30m") {
+    } else if (activeHoldPreset === "30m") {
       holdDurationMinutes = 30
       expiresAtMs = nowMs + 30 * 60 * 1000
       holdDurationLabel = "30 minutos"
-    } else if (formHoldPreset === "2h") {
+    } else if (activeHoldPreset === "2h") {
       holdDurationMinutes = 120
       expiresAtMs = nowMs + 120 * 60 * 1000
       holdDurationLabel = "2 horas"
-    } else if (formHoldPreset === "until_2359") {
+    } else if (activeHoldPreset === "until_2359") {
       const endOfToday = new Date(now)
       endOfToday.setHours(23, 59, 59, 999)
       if (endOfToday.getTime() <= nowMs + 5 * 60 * 1000) {
@@ -3617,7 +3625,7 @@ export default function PmsCalendar(props?: {
         holdDurationMinutes = Math.max(1, Math.round((expiresAtMs - nowMs) / 60000))
         holdDurationLabel = "até 23:59 de hoje"
       }
-    } else if (formHoldPreset === "custom") {
+    } else if (activeHoldPreset === "custom") {
       if (formHoldCustomMode === "datetime" && formHoldCustomDateTime) {
         const parsed = new Date(formHoldCustomDateTime)
         if (!isNaN(parsed.getTime()) && parsed.getTime() > nowMs + 60 * 1000) {
@@ -3681,7 +3689,7 @@ export default function PmsCalendar(props?: {
 
     return {
       expiresAt: expDate.toISOString(),
-      holdPreset: formHoldPreset,
+      holdPreset: activeHoldPreset,
       holdDurationMinutes,
       holdDurationLabel,
       formattedDeadline,
@@ -8326,6 +8334,7 @@ export default function PmsCalendar(props?: {
       source?: "company" | "guest"
       sourceFlats?: FlatReservationFormItem[]
       targetChannel?: string
+      overrideStatus?: "confirmada" | "pre_reserva"
       overridePaymentMethod?: string
       overrideFaturadoBoleto?: boolean
       overrideCollectAtCheckin?: boolean
@@ -8363,12 +8372,30 @@ export default function PmsCalendar(props?: {
       }
     })
     setFormFlats(nextFlats)
-    if (!formChannel) {
+    const wasChannelUnset = !formChannel
+    if (wasChannelUnset) {
       setFormChannel(effChan)
     }
+    const isFat = opts?.overrideFaturadoBoleto ?? formIsFaturadoBoleto
+    const isCheckin = opts?.overrideCollectAtCheckin ?? formCollectAtCheckin
+    const resolvedStatus: "confirmada" | "pre_reserva" = opts?.overrideStatus
+      ? opts.overrideStatus
+      : isFat || isCheckin
+        ? "confirmada"
+        : resCreateModeRef.current === "simple" && effChan === "whatsapp"
+          ? (wasChannelUnset ? "pre_reserva" : formStatus)
+          : formStatus
+    if (resolvedStatus === "pre_reserva") {
+      setFormStatus("pre_reserva")
+      if (resCreateModeRef.current === "simple") {
+        setFormHoldPreset("2h")
+        setFormHoldManuallyChosen(false)
+      }
+    } else {
+      setFormStatus("confirmada")
+    }
     if (syncTotalsAndPaymentsRef.current) {
-      const isFat = opts?.overrideFaturadoBoleto ?? formIsFaturadoBoleto
-      const isCheckin = opts?.overrideCollectAtCheckin ?? formCollectAtCheckin
+      const isPendingTarget = resolvedStatus === "pre_reserva" || isFat || isCheckin
       syncTotalsAndPaymentsRef.current(
         nextFlats,
         pkgExtraCharges,
@@ -8377,17 +8404,18 @@ export default function PmsCalendar(props?: {
         undefined,
         undefined,
         {
-          overrideStatus: "confirmada",
-          overridePaymentStatus: isFat || isCheckin ? "pendente" : "pago_total",
+          overrideStatus: resolvedStatus,
+          overridePaymentStatus: isPendingTarget ? "pendente" : "pago_total",
           overrideFaturadoBoleto: isFat,
           overrideCollectAtCheckin: isCheckin,
-          forceResetSyntheticPayment: !isFat && !isCheckin,
+          forceResetSyntheticPayment: !isPendingTarget,
         }
       )
     }
   }
 
   const resetCrmInheritedReservationLinks = () => {
+    const hadDeferredBilling = Boolean(formIsFaturadoBoleto || formCollectAtCheckin)
     setFormIsMonthlyGuest(false)
     setFormAutoInvoice(false)
     setFormCollectAtCheckin(false)
@@ -8409,6 +8437,19 @@ export default function PmsCalendar(props?: {
       setFormRecFinResp(true)
       setFormRecSendEmail(true)
       setFormRecSendWhatsapp(true)
+      if (!selectedRes && resCreateModeRef.current === "simple" && formChannel === "whatsapp" && hadDeferredBilling) {
+        const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" })
+        setFormStatus(waDefault.status)
+        setFormPaymentMethod(waDefault.paymentMethod)
+        setFormPaymentStatus(waDefault.paymentStatus)
+        setFormPayments([])
+        setFormPaidAmount("0")
+        if (waDefault.holdPreset) {
+          setFormHoldPreset(waDefault.holdPreset)
+          setFormHoldManuallyChosen(false)
+          setFormSendExpirationReminder(true)
+        }
+      }
     }
   }
 
@@ -8446,6 +8487,26 @@ export default function PmsCalendar(props?: {
       setFormAutoInvoice(Boolean(g1?.autoEmitInvoice))
     }
     if (!selectedRes && formChannel !== "booking" && formChannel !== "airbnb") {
+      const simpleWaState = resCreateModeRef.current === "simple"
+        ? resolveSimpleWhatsappPaymentState({
+            mode: "pre_reserva",
+            isFaturadoBoleto: isGuestFat,
+            collectAtCheckin: isGuestCheckin,
+          })
+        : null
+      if (simpleWaState) {
+        setFormStatus(simpleWaState.status)
+        setFormPaymentStatus(simpleWaState.paymentStatus)
+        if (simpleWaState.holdPreset) {
+          setFormHoldPreset(simpleWaState.holdPreset)
+          setFormHoldManuallyChosen(false)
+          setFormSendExpirationReminder(true)
+        }
+        if (simpleWaState.clearPayments) {
+          setFormPayments([])
+          setFormPaidAmount("0")
+        }
+      }
       const guestTariff = resolveEntityFixedTariff(g1, "guest", {
         guestCount: primaryFlat.guestCount || "1",
         includeBreakfast: Boolean(primaryFlat.includeBreakfast),
@@ -8454,10 +8515,18 @@ export default function PmsCalendar(props?: {
         applyFixedTariffToFormFlats(guestTariff, {
           entity: g1,
           source: "guest",
+          overrideStatus: simpleWaState ? simpleWaState.status : "confirmada",
           overrideFaturadoBoleto: isGuestFat,
           overrideCollectAtCheckin: isGuestCheckin,
         })
       } else if (syncTotalsAndPaymentsRef.current) {
+        const nextStatus = simpleWaState ? simpleWaState.status : "confirmada"
+        const nextPayStatus = simpleWaState
+          ? simpleWaState.paymentStatus
+          : (isGuestFat || isGuestCheckin ? "pendente" : "pago_total")
+        const shouldResetSynth = simpleWaState
+          ? simpleWaState.forceResetSyntheticPayment
+          : (!isGuestFat && !isGuestCheckin)
         syncTotalsAndPaymentsRef.current(
           formFlats,
           pkgExtraCharges,
@@ -8466,11 +8535,11 @@ export default function PmsCalendar(props?: {
           undefined,
           undefined,
           {
-            overrideStatus: "confirmada",
-            overridePaymentStatus: isGuestFat || isGuestCheckin ? "pendente" : "pago_total",
+            overrideStatus: nextStatus,
+            overridePaymentStatus: nextPayStatus,
             overrideFaturadoBoleto: isGuestFat,
             overrideCollectAtCheckin: isGuestCheckin,
-            forceResetSyntheticPayment: !isGuestFat && !isGuestCheckin,
+            forceResetSyntheticPayment: shouldResetSynth,
           }
         )
       }
@@ -8706,8 +8775,22 @@ export default function PmsCalendar(props?: {
             setFormPaymentStatus("pendente")
             if (!formChannel) setFormChannel("whatsapp")
           } else if (!isSameGuest) {
+            const hadDeferred = Boolean(formIsFaturadoBoleto || formCollectAtCheckin)
             setFormIsFaturadoBoleto(false)
             setFormCollectAtCheckin(false)
+            if (resCreateModeRef.current === "simple" && formChannel === "whatsapp" && hadDeferred) {
+              const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" })
+              setFormStatus(waDefault.status)
+              setFormPaymentMethod(waDefault.paymentMethod)
+              setFormPaymentStatus(waDefault.paymentStatus)
+              setFormPayments([])
+              setFormPaidAmount("0")
+              if (waDefault.holdPreset) {
+                setFormHoldPreset(waDefault.holdPreset)
+                setFormHoldManuallyChosen(false)
+                setFormSendExpirationReminder(true)
+              }
+            }
           }
 
           const guestTariff = resolveEntityFixedTariff(g, "guest", {
@@ -9147,6 +9230,18 @@ export default function PmsCalendar(props?: {
       if (formPaymentMethod === "boleto_faturado" || formPaymentMethod === "faturado_boleto") {
         setFormPaymentMethod("pix")
       }
+      if (!selectedRes && resCreateModeRef.current === "simple" && !isOtaChannel && formChannel !== "b2b") {
+        const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" })
+        setFormStatus(waDefault.status)
+        setFormPaymentStatus(waDefault.paymentStatus)
+        setFormPayments([])
+        setFormPaidAmount("0")
+        if (waDefault.holdPreset) {
+          setFormHoldPreset(waDefault.holdPreset)
+          setFormHoldManuallyChosen(false)
+          setFormSendExpirationReminder(true)
+        }
+      }
     }
 
     if (!selectedRes && !isOtaChannel && formChannel !== "b2b") {
@@ -9156,11 +9251,16 @@ export default function PmsCalendar(props?: {
         includeBreakfast: Boolean(refFlat?.includeBreakfast),
       })
       if (compTariff) {
+        const defaultSimpleStatus: "confirmada" | "pre_reserva" =
+          !hasBilling && !isCheckinPay && resCreateModeRef.current === "simple"
+            ? "pre_reserva"
+            : "confirmada"
         applyFixedTariffToFormFlats(compTariff, {
           entity: c,
           source: "company",
           sourceFlats: opts?.sourceFlats,
           targetChannel: formChannel || "whatsapp",
+          overrideStatus: defaultSimpleStatus,
           overridePaymentMethod: hasBilling ? "boleto_faturado" : "pix",
           overrideFaturadoBoleto: hasBilling,
           overrideCollectAtCheckin: isCheckinPay,
@@ -10913,7 +11013,6 @@ export default function PmsCalendar(props?: {
     }
 
     setFormChannel("whatsapp");
-    setFormStatus("confirmada");
     if (mode === "company") {
       setFormRequesterType("company");
       setFormInvoiceRecipientType("company");
@@ -10926,15 +11025,30 @@ export default function PmsCalendar(props?: {
       if (existingComp) {
         applyCompanyBillingDefaultsToForm(existingComp);
       } else {
+        const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" });
+        setFormIsFaturadoBoleto(false);
+        setFormCollectAtCheckin(false);
+        setFormStatus(waDefault.status);
+        setFormPaymentStatus(waDefault.paymentStatus);
+        setFormPaymentMethod(waDefault.paymentMethod);
+        setFormPayments([]);
+        setFormPaidAmount("0");
+        if (waDefault.holdPreset) {
+          setFormHoldPreset(waDefault.holdPreset);
+          setFormHoldManuallyChosen(false);
+          setFormSendExpirationReminder(true);
+        }
         const nextFlats = formFlats.map((fl) => ({
           ...fl,
           dailyRates: fl.dailyRates.map((d) => ({ ...d, channel: "whatsapp" })),
         }));
         setFormFlats(nextFlats);
-        syncTotalsAndPayments(nextFlats, pkgExtraCharges, "whatsapp", "pix", undefined, undefined, {
-          overrideStatus: "confirmada",
-          overridePaymentStatus: "pago_total",
-          forceResetSyntheticPayment: true,
+        syncTotalsAndPayments(nextFlats, pkgExtraCharges, "whatsapp", waDefault.paymentMethod, undefined, undefined, {
+          overrideStatus: waDefault.status,
+          overridePaymentStatus: waDefault.paymentStatus,
+          overrideFaturadoBoleto: false,
+          overrideCollectAtCheckin: false,
+          forceResetSyntheticPayment: waDefault.forceResetSyntheticPayment,
         });
       }
     } else {
@@ -10953,14 +11067,28 @@ export default function PmsCalendar(props?: {
       const gMode = linkedGuest?.defaultPaymentMode || (linkedGuest?.billingEnabled ? "faturado_boleto" : "pix_antecipado");
       const isGFat = gMode === "faturado_boleto";
       const isGCheckin = gMode === "collect_at_checkin";
+      const waResolved = resolveSimpleWhatsappPaymentState({
+        mode: "pre_reserva",
+        isFaturadoBoleto: isGFat,
+        collectAtCheckin: isGCheckin,
+      });
       setFormIsFaturadoBoleto(isGFat);
       setFormCollectAtCheckin(isGCheckin);
+      setFormStatus(waResolved.status);
+      setFormPaymentStatus(waResolved.paymentStatus);
+      setFormPaymentMethod(waResolved.paymentMethod);
+      if (waResolved.holdPreset) {
+        setFormHoldPreset(waResolved.holdPreset);
+        setFormHoldManuallyChosen(false);
+        setFormSendExpirationReminder(true);
+      }
+      if (waResolved.clearPayments) {
+        setFormPayments([]);
+        setFormPaidAmount("0");
+      }
       if (isGFat) {
-        setFormPaymentMethod("boleto_faturado");
         setFormBoletoPayerType("guest");
         setFormBoletoTermDays(Number(linkedGuest?.defaultBoletoTermDays) || 30);
-      } else {
-        setFormPaymentMethod("pix");
       }
       const gTariff = resolveEntityFixedTariff(linkedGuest, "guest", {
         guestCount: primaryFlat.guestCount || "1",
@@ -10971,6 +11099,8 @@ export default function PmsCalendar(props?: {
           entity: linkedGuest,
           source: "guest",
           targetChannel: "whatsapp",
+          overrideStatus: waResolved.status,
+          overridePaymentMethod: waResolved.paymentMethod,
           overrideFaturadoBoleto: isGFat,
           overrideCollectAtCheckin: isGCheckin,
         });
@@ -10985,19 +11115,54 @@ export default function PmsCalendar(props?: {
           nextFlats,
           pkgExtraCharges,
           "whatsapp",
-          isGFat ? "boleto_faturado" : "pix",
+          waResolved.paymentMethod,
           undefined,
           undefined,
           {
-            overrideStatus: "confirmada",
-            overridePaymentStatus: isGFat || isGCheckin ? "pendente" : "pago_total",
+            overrideStatus: waResolved.status,
+            overridePaymentStatus: waResolved.paymentStatus,
             overrideFaturadoBoleto: isGFat,
             overrideCollectAtCheckin: isGCheckin,
-            forceResetSyntheticPayment: !isGFat && !isGCheckin,
+            forceResetSyntheticPayment: waResolved.forceResetSyntheticPayment,
           }
         );
       }
     }
+  };
+
+  const handleSimpleWhatsappPaymentMode = (mode: SimpleWhatsappPaymentMode) => {
+    const resolved = resolveSimpleWhatsappPaymentState({
+      mode,
+      isFaturadoBoleto: formIsFaturadoBoleto,
+      collectAtCheckin: formCollectAtCheckin,
+    });
+    setFormStatus(resolved.status);
+    setFormPaymentStatus(resolved.paymentStatus);
+    setFormPaymentMethod(resolved.paymentMethod);
+    if (resolved.holdPreset) {
+      setFormHoldPreset(resolved.holdPreset);
+      setFormHoldManuallyChosen(false);
+      setFormSendExpirationReminder(true);
+    }
+    if (resolved.clearPayments) {
+      setFormPayments([]);
+      setFormPaidAmount("0");
+    }
+    syncTotalsAndPayments(
+      formFlats,
+      pkgExtraCharges,
+      formChannel || "whatsapp",
+      resolved.paymentMethod,
+      undefined,
+      undefined,
+      {
+        overrideStatus: resolved.status,
+        overridePaymentStatus: resolved.paymentStatus,
+        overrideFaturadoBoleto: formIsFaturadoBoleto,
+        overrideCollectAtCheckin: formCollectAtCheckin,
+        forceResetSyntheticPayment: resolved.forceResetSyntheticPayment,
+      }
+    );
   };
 
   const handleSimpleDatesChange = (newCin: string, newCout: string) => {
@@ -11147,6 +11312,9 @@ export default function PmsCalendar(props?: {
   const handleSwitchToAdvanced = () => {
     tariffQuoteAbortRef.current?.abort();
     setLoadingTariffQuote(false);
+    if (formChannel === "whatsapp" && formStatus === "pre_reserva" && formHoldPreset === "2h") {
+      setFormHoldManuallyChosen(true);
+    }
     setResCreateMode("advanced");
     setSimpleSubmitAttempted(false);
     setSimpleTotalDraft(null);
@@ -11185,33 +11353,41 @@ export default function PmsCalendar(props?: {
   const handleSwitchToSimple = () => {
     const hasNonCleaningFlatCharges = (primaryFlat.charges || []).some((c) => c && c.type !== "cleaning");
     const isDeferredSimplePay = Boolean(formIsFaturadoBoleto || formCollectAtCheckin);
-    const hasAdvancedPaymentState =
-      (!isDeferredSimplePay && formPaymentStatus !== "pago_total") ||
-      formPayments.length > 1 ||
-      pkgExtraCharges.length > 0 ||
-      hasNonCleaningFlatCharges;
-    if (
-      formFlats.length > 1 ||
-      primaryFlat.guestCount === "3" ||
-      (formRequesterType !== "guest" && formRequesterType !== "company") ||
-      formStatus === "pre_reserva" ||
-      formChannel === "b2b" ||
-      formChannel === "site" ||
-      hasAdvancedPaymentState
-    ) {
+    const { allowed, isWhatsappPreReserva2h } = canSwitchToSimplifiedMode({
+      flatsCount: formFlats.length,
+      guestCount: primaryFlat.guestCount,
+      requesterType: formRequesterType,
+      status: formStatus,
+      channel: formChannel,
+      isFaturadoBoleto: formIsFaturadoBoleto,
+      collectAtCheckin: formCollectAtCheckin,
+      paymentStatus: formPaymentStatus,
+      paymentsCount: formPayments.length,
+      pkgExtraChargesCount: pkgExtraCharges.length,
+      hasNonCleaningFlatCharges,
+      holdPreset: formHoldPreset,
+    });
+    if (!allowed) {
       toast({
         title: "Opções avançadas ativas",
         description:
-          "O Modo Simplificado atende 1 flat (1–2 hóspedes) em Booking, Airbnb, WhatsApp ou Empresa PJ sem taxas extras ou pré-reserva. Continue no Modo Avançado.",
+          "O Modo Simplificado atende 1 flat (1–2 hóspedes) em Booking, Airbnb, WhatsApp ou Empresa PJ (pago ou pré-reserva 2h), sem taxas extras ou prazo personalizado. Continue no Modo Avançado.",
       });
       return;
     }
     setResCreateMode("simple");
     setSimpleSubmitAttempted(false);
     setSimpleTotalDraft(null);
-    setFormStatus("confirmada");
-    if (!isDeferredSimplePay) {
-      setFormPaymentStatus("pago_total");
+    if (isWhatsappPreReserva2h) {
+      setFormStatus("pre_reserva");
+      setFormPaymentStatus("pendente");
+      setFormHoldPreset("2h");
+      setFormHoldManuallyChosen(false);
+    } else {
+      setFormStatus("confirmada");
+      if (!isDeferredSimplePay) {
+        setFormPaymentStatus("pago_total");
+      }
     }
     if (primaryFlat.forceOverbooking) {
       setFormFlats((prev) =>
@@ -11970,6 +12146,26 @@ export default function PmsCalendar(props?: {
           normalizedPayments = []
           resolvedPaidAmount = 0
           resolvedPaymentStatus = "pendente"
+        } else if (
+          isSimpleCreateSubmit &&
+          formChannel === "whatsapp" &&
+          statusToSave === "confirmada" &&
+          !formIsFaturadoBoleto &&
+          !formCollectAtCheckin &&
+          totalAmount > 0 &&
+          resolvedPaidAmount < totalAmount
+        ) {
+          resolvedPaymentStatus = "pago_total"
+          resolvedPaidAmount = totalAmount
+          resolvedMethod = resolvedMethod && resolvedMethod !== "booking" && resolvedMethod !== "airbnb" ? resolvedMethod : "pix"
+          normalizedPayments = [{
+            id: normalizedPayments[0]?.id || `pay_${Date.now()}`,
+            amount: totalAmount,
+            method: resolvedMethod,
+            category: "quitacao",
+            date: normalizedPayments[0]?.date || format(new Date(), "yyyy-MM-dd'T'HH:mm"),
+            notes: normalizedPayments[0]?.notes || "Pagamento integral"
+          }]
         } else if (resolvedPaidAmount > 0 && statusToSave === "pre_reserva") {
           statusToSave = "confirmada"
         }
@@ -12160,7 +12356,9 @@ export default function PmsCalendar(props?: {
       const serializedFlats = formFlats.map((fl, idx) => serializeFlatPayload(fl, idx))
       const primaryPayloadFlat = serializedFlats[0]
 
-      const holdInfoForSave = statusToSave === "pre_reserva" ? computeHoldExpirationInfo() : null
+      const holdInfoForSave = statusToSave === "pre_reserva"
+        ? computeHoldExpirationInfo(isSimpleCreateSubmit ? "2h" : undefined)
+        : null
       const saveBaselineMeta = getSelectedResExtensionBaseline(selectedRes, { paid: resolvedPaidAmount, total: totalAmount })
       const baseExtCinForSave = saveBaselineMeta.baseCin
       const baseExtCoutForSave = saveBaselineMeta.baseCout
@@ -12549,9 +12747,17 @@ export default function PmsCalendar(props?: {
           }))
           setSelectedRes(savedRes)
         }
+        const isCreatedPreReserva = !selectedRes && (savedRes?.status === "pre_reserva" || payload.status === "pre_reserva")
+        const flatNumLabel = data.flats.find(f => f.id === Number(pFlat.flatId))?.number || pFlat.flatId
         toast({
-          title: selectedRes ? "Reserva Atualizada" : "Reserva Criada com Sucesso",
-          description: `${payload.guestName || resolvedRequesterNameForPkg} • Flat ${data.flats.find(f => f.id === Number(pFlat.flatId))?.number || pFlat.flatId}`
+          title: selectedRes
+            ? "Reserva Atualizada"
+            : isCreatedPreReserva
+              ? `⏳ Pré-Reserva Criada (${holdInfoForSave?.holdDurationLabel || "2 horas"})`
+              : "Reserva Criada com Sucesso",
+          description: isCreatedPreReserva
+            ? `${payload.guestName || resolvedRequesterNameForPkg} • Flat ${flatNumLabel} • Pagamento pendente (validade de ${holdInfoForSave?.holdDurationLabel || "2 horas"})`
+            : `${payload.guestName || resolvedRequesterNameForPkg} • Flat ${flatNumLabel}`
         })
       }
 
@@ -15586,7 +15792,15 @@ export default function PmsCalendar(props?: {
                 {selectedRes
                   ? "Gerencie os dados da estadia, consulte o histórico de e-mails transacionais ou envie novas mensagens."
                   : resCreateMode === "simple"
-                    ? "Criação rápida (Booking / Airbnb) • Status Confirmada e Pago automático."
+                    ? formChannel === "booking" || formChannel === "airbnb"
+                      ? `Criação rápida (${formChannel === "booking" ? "Booking.com" : "Airbnb"}) • Status Confirmada e Pago automático.`
+                      : formChannel === "whatsapp"
+                        ? formIsFaturadoBoleto || formCollectAtCheckin
+                          ? `WhatsApp • Confirmada automaticamente (${formIsFaturadoBoleto ? "Faturado Boleto" : "Cobrar no Check-in"}).`
+                          : formStatus === "pre_reserva"
+                            ? "WhatsApp • Padrão: Pré-Reserva (2h) com pagamento pendente. Marque Pago abaixo se já quitou."
+                            : "WhatsApp • Marcada como Pago — entra Confirmada automaticamente."
+                        : "Criação rápida: Booking/Airbnb confirmam como pago; WhatsApp entra como Pré-Reserva (2h) por padrão."
                     : "Modo completo: todos os canais, pré-reserva, múltiplos flats, solicitante/B2B e NFS-e."}
               </DialogDescription>
               {!selectedRes && (
@@ -15735,12 +15949,24 @@ export default function PmsCalendar(props?: {
                         setFormPaidAmount("0");
                         setFormPaymentStatus("pendente");
                       } else {
-                        setFormPaymentMethod("pix");
-                        syncTotalsAndPayments(formFlats, pkgExtraCharges, formChannel || "whatsapp", "pix", undefined, undefined, {
-                          overrideStatus: "confirmada",
-                          overridePaymentStatus: "pago_total",
+                        const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" });
+                        setFormCollectAtCheckin(false);
+                        setFormPaymentMethod(waDefault.paymentMethod);
+                        setFormStatus(waDefault.status);
+                        setFormPaymentStatus(waDefault.paymentStatus);
+                        setFormPayments([]);
+                        setFormPaidAmount("0");
+                        if (waDefault.holdPreset) {
+                          setFormHoldPreset(waDefault.holdPreset);
+                          setFormHoldManuallyChosen(false);
+                          setFormSendExpirationReminder(true);
+                        }
+                        syncTotalsAndPayments(formFlats, pkgExtraCharges, formChannel || "whatsapp", waDefault.paymentMethod, undefined, undefined, {
+                          overrideStatus: waDefault.status,
+                          overridePaymentStatus: waDefault.paymentStatus,
                           overrideFaturadoBoleto: false,
-                          forceResetSyntheticPayment: true,
+                          overrideCollectAtCheckin: false,
+                          forceResetSyntheticPayment: waDefault.forceResetSyntheticPayment,
                         });
                       }
                     }}
@@ -15883,6 +16109,8 @@ export default function PmsCalendar(props?: {
                     loadingTariffQuote={loadingTariffQuote}
                     tariffQuote={tariffQuote}
                     onRecalculateTariff={handleRecalculateSimpleTariff}
+                    whatsappPaymentMode={formStatus === "pre_reserva" ? "pre_reserva" : "paid"}
+                    onChangeWhatsappPaymentMode={handleSimpleWhatsappPaymentMode}
                     submitAttempted={simpleSubmitAttempted}
                     fieldRefs={{
                       channelBookingRef: simpleChannelBookingRef,
@@ -20964,10 +21192,27 @@ export default function PmsCalendar(props?: {
                     type="submit"
                     size="sm"
                     disabled={savingRes || (!selectedRes && resCreateMode === "simple" && loadingFairShare && !formFlatId)}
-                    className="font-bold text-xs bg-primary hover:bg-primary/90 text-primary-foreground min-w-[100px] shadow-sm"
+                    className={cn(
+                      "font-bold text-xs min-w-[100px] shadow-sm",
+                      !selectedRes &&
+                        resCreateMode === "simple" &&
+                        formChannel === "whatsapp" &&
+                        !formIsFaturadoBoleto &&
+                        !formCollectAtCheckin &&
+                        formStatus === "pre_reserva"
+                        ? "bg-amber-600 hover:bg-amber-700 text-white"
+                        : "bg-primary hover:bg-primary/90 text-primary-foreground"
+                    )}
                   >
                     {savingRes || (!selectedRes && resCreateMode === "simple" && loadingFairShare && !formFlatId) ? (
                       <RefreshCw className="w-3.5 h-3.5 animate-spin mr-1" />
+                    ) : !selectedRes &&
+                      resCreateMode === "simple" &&
+                      formChannel === "whatsapp" &&
+                      !formIsFaturadoBoleto &&
+                      !formCollectAtCheckin &&
+                      formStatus === "pre_reserva" ? (
+                      <Clock className="w-3.5 h-3.5 mr-1" aria-hidden="true" />
                     ) : null}
                     {!savingRes && !selectedRes && resCreateMode === "simple" && loadingFairShare && !formFlatId
                       ? "Verificando flats..."
@@ -20975,7 +21220,14 @@ export default function PmsCalendar(props?: {
                         ? "Salvar Alterações"
                         : isMultiFlat
                           ? `Criar Pacote (${formFlats.length} Flats)`
-                          : "Criar Reserva"}
+                          : resCreateMode === "simple" &&
+                              formChannel === "whatsapp" &&
+                              !formIsFaturadoBoleto &&
+                              !formCollectAtCheckin
+                            ? formStatus === "pre_reserva"
+                              ? "Criar Pré-Reserva (2h)"
+                              : "Criar Reserva Confirmada"
+                            : "Criar Reserva"}
                   </Button>
                 </div>
               </DialogFooter>

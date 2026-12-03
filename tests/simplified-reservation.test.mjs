@@ -27,6 +27,8 @@ import {
   shouldKeepPhoneOnCrmUnlink,
   computeChannelTransition,
   validateSimplifiedReservationSubmit,
+  resolveSimpleWhatsappPaymentState,
+  canSwitchToSimplifiedMode,
 } from "../artifacts/limpeza/src/lib/simplified-reservation-helpers.ts";
 
 function sha256(filePath) {
@@ -931,6 +933,122 @@ describe("Channel Switching Integrity (computeChannelTransition)", () => {
     assert.equal(backToAirbnb.nextFlats[0].charges.length, 1);
     assert.equal(backToAirbnb.nextFlats[0].charges[0].amount, 50);
     assert.equal(backToAirbnb.nextFlats[0].rateioTargetInput, "650");
+  });
+});
+
+describe("Simplified Mode WhatsApp Payment & Pre-Reservation (2h Default vs Paid)", () => {
+  it("defaults WhatsApp in Simplified Mode to unpaid pre_reserva with 2h hold duration", () => {
+    const def = resolveSimpleWhatsappPaymentState();
+    assert.equal(def.mode, "pre_reserva");
+    assert.equal(def.status, "pre_reserva");
+    assert.equal(def.paymentStatus, "pendente");
+    assert.equal(def.paymentMethod, "pix");
+    assert.equal(def.holdPreset, "2h");
+    assert.equal(def.holdDurationMinutes, 120);
+    assert.equal(def.holdDurationLabel, "2 horas");
+    assert.equal(def.clearPayments, true);
+    assert.equal(def.forceResetSyntheticPayment, false);
+  });
+
+  it("confirms automatically as pago_total when marked as Paid in Simplified Mode", () => {
+    const paid = resolveSimpleWhatsappPaymentState({ mode: "paid" });
+    assert.equal(paid.mode, "paid");
+    assert.equal(paid.status, "confirmada");
+    assert.equal(paid.paymentStatus, "pago_total");
+    assert.equal(paid.paymentMethod, "pix");
+    assert.equal(paid.holdPreset, undefined);
+    assert.equal(paid.clearPayments, false);
+    assert.equal(paid.forceResetSyntheticPayment, true);
+  });
+
+  it("keeps Faturado (Boleto) and Cobrar no Check-in as confirmada + pendente (not pre_reserva)", () => {
+    const faturado = resolveSimpleWhatsappPaymentState({
+      mode: "pre_reserva",
+      isFaturadoBoleto: true,
+    });
+    assert.equal(faturado.status, "confirmada");
+    assert.equal(faturado.paymentStatus, "pendente");
+    assert.equal(faturado.paymentMethod, "boleto_faturado");
+    assert.equal(faturado.holdPreset, undefined);
+    assert.equal(faturado.clearPayments, true);
+
+    const checkinPay = resolveSimpleWhatsappPaymentState({
+      mode: "pre_reserva",
+      collectAtCheckin: true,
+    });
+    assert.equal(checkinPay.status, "confirmada");
+    assert.equal(checkinPay.paymentStatus, "pendente");
+    assert.equal(checkinPay.paymentMethod, "pix");
+    assert.equal(checkinPay.holdPreset, undefined);
+    assert.equal(checkinPay.clearPayments, true);
+  });
+
+  it("allows switching back to Simplified Mode for WhatsApp 2h pre-reserva, while blocking custom holds or partial payments", () => {
+    const waPre2h = canSwitchToSimplifiedMode({
+      flatsCount: 1,
+      guestCount: "2",
+      requesterType: "guest",
+      status: "pre_reserva",
+      channel: "whatsapp",
+      isFaturadoBoleto: false,
+      collectAtCheckin: false,
+      paymentStatus: "pendente",
+      paymentsCount: 0,
+      pkgExtraChargesCount: 0,
+      hasNonCleaningFlatCharges: false,
+      holdPreset: "2h",
+    });
+    assert.equal(waPre2h.allowed, true);
+    assert.equal(waPre2h.isWhatsappPreReserva2h, true);
+
+    const waPreCustomHold = canSwitchToSimplifiedMode({
+      flatsCount: 1,
+      guestCount: "1",
+      requesterType: "guest",
+      status: "pre_reserva",
+      channel: "whatsapp",
+      isFaturadoBoleto: false,
+      collectAtCheckin: false,
+      paymentStatus: "pendente",
+      paymentsCount: 0,
+      pkgExtraChargesCount: 0,
+      hasNonCleaningFlatCharges: false,
+      holdPreset: "until_2359",
+    });
+    assert.equal(waPreCustomHold.allowed, false);
+
+    const waPaidConfirmed = canSwitchToSimplifiedMode({
+      flatsCount: 1,
+      guestCount: "1",
+      requesterType: "guest",
+      status: "confirmada",
+      channel: "whatsapp",
+      isFaturadoBoleto: false,
+      collectAtCheckin: false,
+      paymentStatus: "pago_total",
+      paymentsCount: 1,
+      pkgExtraChargesCount: 0,
+      hasNonCleaningFlatCharges: false,
+      holdPreset: "2h",
+    });
+    assert.equal(waPaidConfirmed.allowed, true);
+    assert.equal(waPaidConfirmed.isWhatsappPreReserva2h, false);
+
+    const waPartialSinal = canSwitchToSimplifiedMode({
+      flatsCount: 1,
+      guestCount: "1",
+      requesterType: "guest",
+      status: "confirmada",
+      channel: "whatsapp",
+      isFaturadoBoleto: false,
+      collectAtCheckin: false,
+      paymentStatus: "sinal_pago",
+      paymentsCount: 1,
+      pkgExtraChargesCount: 0,
+      hasNonCleaningFlatCharges: false,
+      holdPreset: "2h",
+    });
+    assert.equal(waPartialSinal.allowed, false);
   });
 });
 

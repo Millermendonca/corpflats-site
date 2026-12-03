@@ -13,6 +13,7 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Clock,
   SlidersHorizontal,
   Building2,
   DollarSign,
@@ -36,6 +37,7 @@ import {
 import {
   evaluateSimpleFlatAvailability,
   type SimpleCrmGuestInspection,
+  type SimpleWhatsappPaymentMode,
 } from "@/lib/simplified-reservation-helpers";
 import { getBestCrmGuestDisplayName } from "@/lib/crm-guest-search";
 
@@ -129,6 +131,9 @@ export interface SimplifiedReservationFormProps {
   loadingTariffQuote: boolean;
   tariffQuote: PmsTariffQuoteResponse | null;
   onRecalculateTariff: () => void;
+
+  whatsappPaymentMode?: SimpleWhatsappPaymentMode;
+  onChangeWhatsappPaymentMode?: (mode: SimpleWhatsappPaymentMode) => void;
 
   submitAttempted: boolean;
   inheritedCrmContext?: SimpleCrmGuestInspection;
@@ -269,6 +274,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   loadingTariffQuote,
   tariffQuote,
   onRecalculateTariff,
+  whatsappPaymentMode = "pre_reserva",
+  onChangeWhatsappPaymentMode,
   submitAttempted,
   inheritedCrmContext,
   fieldRefs,
@@ -295,6 +302,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   const cleaningFeeId = `${uid}-cleaning-fee`;
   const totalAmountId = `${uid}-total-amount`;
   const totalErrorId = `${uid}-total-error`;
+  const whatsappPreReservaId = `${uid}-wa-payment-pre-reserva`;
+  const whatsappPaidId = `${uid}-wa-payment-paid`;
 
   const [showCrmSuggestions, setShowCrmSuggestions] = useState(false);
   const [nameEdited, setNameEdited] = useState(false);
@@ -437,6 +446,11 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
 
   const isOtaChannel = channel === "booking" || channel === "airbnb";
   const isTariffQuotedChannel = channel === "booking" || channel === "airbnb" || channel === "whatsapp";
+  const showWhatsappPaymentSelector =
+    channel === "whatsapp" &&
+    !isFaturadoBoleto &&
+    !collectAtCheckin &&
+    Boolean(onChangeWhatsappPaymentMode);
 
   const sortedBookingCompanies = useMemo(() => {
     return [...(companies || [])].sort((a: any, b: any) => {
@@ -1838,6 +1852,134 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
           </div>
         )}
       </div>
+
+      {/* ========================================================= */}
+      {/* 7. PAGAMENTO & STATUS (WhatsApp: Pré-Reserva 2h vs Pago)  */}
+      {/* ========================================================= */}
+      {showWhatsappPaymentSelector && onChangeWhatsappPaymentMode && (
+        <fieldset
+          className={cn(
+            "p-3.5 rounded-2xl border transition-colors space-y-2.5",
+            whatsappPaymentMode === "pre_reserva"
+              ? "border-amber-300/90 dark:border-amber-700/70 bg-amber-50/60 dark:bg-amber-950/25"
+              : "border-emerald-300/90 dark:border-emerald-700/70 bg-emerald-50/60 dark:bg-emerald-950/25"
+          )}
+        >
+          <legend className="sr-only">7. Pagamento e Status da Reserva</legend>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div aria-hidden="true" className="text-xs font-extrabold text-foreground flex items-center gap-1.5">
+              <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-primary text-primary-foreground text-[10.5px] font-black">
+                7
+              </span>
+              <span>Pagamento &amp; Status</span>
+            </div>
+
+            {whatsappPaymentMode === "pre_reserva" ? (
+              <Badge className="text-[10px] font-bold bg-amber-600 text-white">
+                ⏳ Pré-Reserva • 2h
+              </Badge>
+            ) : (
+              <Badge className="text-[10px] font-bold bg-emerald-600 text-white">
+                ✅ Confirmada • Pago
+              </Badge>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {/* Pré-Reserva (2h) — Não pago (Padrão) */}
+            <label
+              htmlFor={whatsappPreReservaId}
+              className={cn(
+                "relative flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[52px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+                whatsappPaymentMode === "pre_reserva"
+                  ? "border-amber-600 bg-amber-50 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 shadow-xs ring-2 ring-amber-500/25"
+                  : "border-border bg-background hover:border-amber-400/80 text-foreground"
+              )}
+            >
+              <input
+                id={whatsappPreReservaId}
+                type="radio"
+                name="simplified_whatsapp_payment_mode"
+                value="pre_reserva"
+                checked={whatsappPaymentMode === "pre_reserva"}
+                onChange={() => onChangeWhatsappPaymentMode("pre_reserva")}
+                className="sr-only peer"
+              />
+              <div className="min-w-0">
+                <span className="flex items-center gap-1.5 font-extrabold text-sm sm:text-xs flex-wrap">
+                  <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" aria-hidden="true" />
+                  <span>Pré-Reserva (2h)</span>
+                  <span className="text-[9.5px] px-1.5 py-0.5 rounded-full font-extrabold bg-amber-200/90 dark:bg-amber-900/80 text-amber-950 dark:text-amber-100">
+                    Padrão
+                  </span>
+                </span>
+                <span className="text-[10.5px] text-muted-foreground block leading-tight mt-0.5">
+                  Não pago • Pagamento pendente
+                </span>
+              </div>
+              {whatsappPaymentMode === "pre_reserva" && (
+                <span className="w-5 h-5 rounded-full bg-amber-600 text-white flex items-center justify-center shrink-0">
+                  <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
+                </span>
+              )}
+            </label>
+
+            {/* Pago — Confirmada automaticamente */}
+            <label
+              htmlFor={whatsappPaidId}
+              className={cn(
+                "relative flex items-center justify-between gap-2 px-3.5 py-2.5 min-h-[52px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
+                whatsappPaymentMode === "paid"
+                  ? "border-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 text-emerald-950 dark:text-emerald-100 shadow-xs ring-2 ring-emerald-500/25"
+                  : "border-border bg-background hover:border-emerald-400/80 text-foreground"
+              )}
+            >
+              <input
+                id={whatsappPaidId}
+                type="radio"
+                name="simplified_whatsapp_payment_mode"
+                value="paid"
+                checked={whatsappPaymentMode === "paid"}
+                onChange={() => onChangeWhatsappPaymentMode("paid")}
+                className="sr-only peer"
+              />
+              <div className="min-w-0">
+                <span className="flex items-center gap-1.5 font-extrabold text-sm sm:text-xs">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                  <span>Pago</span>
+                </span>
+                <span className="text-[10.5px] text-muted-foreground block leading-tight mt-0.5">
+                  Confirmada automaticamente
+                </span>
+              </div>
+              {whatsappPaymentMode === "paid" && (
+                <span className="w-5 h-5 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                  <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
+                </span>
+              )}
+            </label>
+          </div>
+
+          {whatsappPaymentMode === "pre_reserva" ? (
+            <div className="pt-1.5 border-t border-amber-300/60 dark:border-amber-800/50 flex items-center justify-between gap-2 flex-wrap text-[11px] text-amber-950 dark:text-amber-200">
+              <span>
+                ⏳ Entra como <strong>Pré-Reserva com duração de 2 horas</strong> (pagamento pendente). Se não houver pagamento no prazo, sai do mapa automaticamente.
+              </span>
+              <button
+                type="button"
+                onClick={onSwitchToAdvanced}
+                className="text-[10.5px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline shrink-0 cursor-pointer"
+              >
+                Outro prazo? Avançado
+              </button>
+            </div>
+          ) : (
+            <div className="pt-1.5 border-t border-emerald-300/60 dark:border-emerald-800/50 text-[11px] text-emerald-950 dark:text-emerald-200">
+              ✅ Valor integral (<strong>R$ {formatBrl(displayedTotal)}</strong>) marcado como <strong>Pago</strong> — a reserva já entra <strong>Confirmada</strong> automaticamente.
+            </div>
+          )}
+        </fieldset>
+      )}
     </div>
   );
 });
