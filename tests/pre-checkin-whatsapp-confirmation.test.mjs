@@ -7,7 +7,12 @@ import {
   triggerImmediateWhatsApp,
   sanitizeButtonsForHydratedTemplate,
   extractIncomingMessageInfo,
-  appendMessageToConversation
+  appendMessageToConversation,
+  ensureCorpFlatsBootMigrations,
+  sendZapiMessage,
+  recordZapiDeliveryConfirmation,
+  markZapiWebhookAlive,
+  clearZapiDeliveryWatchdogStateForTest
 } from "../artifacts/api-server/zapi-service.mjs";
 
 function createMockDb() {
@@ -87,10 +92,10 @@ test("Template tpl_pre_checkin_completed existe e contém todas as instruções 
   assert.doesNotMatch(rendered, /Acompanhante Pendente/i);
 
   const buttons = renderTemplateButtons(tpl.buttons, reservation, db, "https://corpflats.onrender.com", "guest", tpl);
-  assert.equal(buttons.length, 2);
+  assert.equal(buttons.length, 1);
   assert.equal(buttons[0].id, "btn_portal");
-  assert.equal(buttons[1].id, "btn_admin");
-  assert.equal(buttons[1].type, "CALL");
+  assert.equal(buttons[0].type, "URL");
+  assert.ok(!buttons.some(b => b.type === "CALL" || b.id === "btn_admin"), "Não deve incluir botão CALL no pre_checkin_completed");
 });
 
 test("Disparo de pre_checkin_completed em reserva com 2 hóspedes: Titular recebe link do 2º hóspede e Acompanhante recebe confirmação individual", async () => {
@@ -243,4 +248,210 @@ test("sanitizeButtonsForHydratedTemplate protege contra descarte silencioso (sha
   assert.equal(conv.messages.length, 1, "Não deve duplicar a bolha da mensagem de confirmação no chat interno");
   assert.equal(conv.messages[0].zapiMessageId, "3EB0ABCDEF123456");
   assert.equal(conv.messages[0].whatsappSentConfirmed, true);
+});
+
+test("Migração de boot e renderTemplateButtons removem botão CALL do tpl_pre_checkin_completed (inclusive para acompanhante ?guest=2)", () => {
+  const db = createMockDb();
+  // Simula banco de produção antigo que já tinha flags de nov/2026 mas ainda possuía btn_admin CALL no template
+  db.zapiConfig.corpflatsIntroReactivated20261126 = true;
+  db.zapiConfig.whatsappButtonBodyLimit20261126 = true;
+  db.zapiConfig.requesterConfirmationMigration20261128 = true;
+  const legacyPreTpl = db.whatsappTemplates.find(t => t.id === "tpl_pre_checkin_completed");
+  legacyPreTpl.buttons = [
+    { id: "btn_portal", type: "URL", label: "🏨 Portal do Hóspede", url: "{{link_portal_hospede}}" },
+    { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+  ];
+
+  // 1) Filtro defensivo em runtime já bloqueia CALL mesmo antes da migração
+  const reservation = {
+    id: 979,
+    code: "RES-211-0979",
+    flatNumber: "211",
+    guestName: "Marcellus Praça Sasso",
+    guestPhone: "79988261793",
+    checkinDate: "2026-12-02",
+    checkoutDate: "2026-12-07",
+    guestCount: 2,
+    adults: 2,
+    channel: "booking",
+    status: "confirmada",
+    guests: [
+      { index: 1, name: "Marcellus Praça Sasso", phone: "79988261793", hasCompletedCheckin: true },
+      { index: 2, name: "Janaina Praça Sasso", phone: "21964101225", hasCompletedCheckin: true }
+    ]
+  };
+  const renderedBtnsBeforeMigration = renderTemplateButtons(legacyPreTpl.buttons, reservation, db, "https://corpflats.com.br", "guest_2", legacyPreTpl);
+  assert.equal(renderedBtnsBeforeMigration.length, 1);
+  assert.equal(renderedBtnsBeforeMigration[0].id, "btn_portal");
+  assert.equal(renderedBtnsBeforeMigration[0].url, "https://corpflats.com.br/minha-reserva/RES-211-0979?guest=2");
+  assert.ok(!renderedBtnsBeforeMigration.some(b => b.type === "CALL" || b.id === "btn_admin"));
+
+  // 2) ensureCorpFlatsBootMigrations remove definitivamente o CALL salvo no banco e dispara saveDatabase
+  let savedCount = 0;
+  const migrated = ensureCorpFlatsBootMigrations(db, () => { savedCount++; });
+  assert.equal(migrated, true);
+  assert.equal(savedCount, 1);
+  assert.equal(db.zapiConfig.preCheckinNoCallMigration20261202, true);
+  assert.ok(!legacyPreTpl.buttons.some(b => b.type === "CALL" || b.id === "btn_admin"));
+  assert.equal(legacyPreTpl.buttons.length, 1);
+  assert.equal(legacyPreTpl.buttons[0].id, "btn_portal");
+});
+
+test("Watchdog de entrega real reenvia automaticamente via /send-link ou /send-text quando /send-button-actions sofre descarte silencioso (sem echo), e NÃO duplica quando o echo chega (inclusive 9º dígito)", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // ── Cenário A: Descarte silencioso (webhook vivo, mas sem echo do card) ──
+    clearZapiDeliveryWatchdogStateForTest();
+    markZapiWebhookAlive(Date.now());
+    const dbA = createMockDb();
+    dbA.zapiConfig.instanceId = "TEST_INST";
+    dbA.zapiConfig.token = "TEST_TOKEN";
+    dbA.zapiConfig.portalPreviewImage = "https://corpflats.com.br/previews/v3/portal-preview.jpg";
+
+    const callsA = [];
+    globalThis.fetch = async (url, init) => {
+      callsA.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      if (String(url).includes("/send-button-actions")) {
+        return { ok: true, status: 200, json: async () => ({ messageId: "3EB0SILENTDROP0001" }) };
+      }
+      if (String(url).includes("/send-link")) {
+        return { ok: true, status: 200, json: async () => ({ messageId: "3EB0WATCHDOGLINK01" }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ messageId: "3EB0WATCHDOGTXT01" }) };
+    };
+
+    const msgA = "Olá, *Janaina*! ✅🎉\nSeu *Check-in Online* foi concluído e já está *tudo pronto* para sua chegada!";
+    let savedA = 0;
+    const resA = await sendZapiMessage(dbA.zapiConfig, {
+      phone: "5521964101225",
+      message: msgA,
+      footer: "CorpFlats • Check-in Online Confirmado",
+      buttons: [{ id: "btn_portal", type: "URL", label: "🏨 Portal do Hóspede", url: "https://corpflats.com.br/minha-reserva/RES-211-0979?guest=2" }],
+      channelId: "guest_schedule",
+      triggerEvent: "pre_checkin_completed",
+      db: dbA,
+      saveDatabase: () => { savedA++; },
+      _deliveryWatchdogDelayMs: 40
+    });
+    assert.equal(resA.success, true);
+    assert.equal(resA.messageId, "3EB0SILENTDROP0001");
+
+    // Simula persistência feita por dispatchTemplateToTarget com status honesto "sent"
+    appendMessageToConversation(dbA, {
+      phone: "5521964101225",
+      senderName: "CorpFlats",
+      fromMe: true,
+      text: msgA,
+      type: "text",
+      triggerEvent: "pre_checkin_completed",
+      reservationCode: "RES-211-0979",
+      status: "sent",
+      timestamp: new Date().toISOString(),
+      messageId: resA.messageId
+    });
+    dbA.whatsappHistory.push({
+      id: "auto_test_a",
+      reservationCode: "RES-211-0979",
+      guestPhone: "5521964101225",
+      triggerEvent: "pre_checkin_completed",
+      status: "sent",
+      sentAt: new Date().toISOString()
+    });
+
+    // Aguarda watchdog disparar (40ms + margem)
+    await new Promise(r => setTimeout(r, 150));
+
+    assert.equal(callsA.length, 2, "Watchdog deve disparar 1 fallback seguro quando não chega echo");
+    assert.match(callsA[0].url, /\/send-button-actions$/);
+    assert.match(callsA[1].url, /\/send-link$/);
+    assert.equal(dbA.whatsappConversations[0].messages[0].watchdogFallbackTriggered, true);
+    assert.equal(dbA.whatsappConversations[0].messages[0].watchdogFallbackMethod, "watchdog_send_link");
+    assert.equal(dbA.whatsappConversations[0].messages[0].watchdogFallbackMessageId, "3EB0WATCHDOGLINK01");
+    assert.equal(dbA.whatsappHistory[0].watchdogFallbackTriggered, true);
+    assert.ok(savedA >= 1, "saveDatabase deve ser chamado após o fallback do watchdog");
+
+    // ── Cenário B: Entrega confirmada pelo echo (com variação de 9º dígito) -> ZERO duplicata ──
+    clearZapiDeliveryWatchdogStateForTest();
+    markZapiWebhookAlive(Date.now());
+    const dbB = createMockDb();
+    dbB.zapiConfig.instanceId = "TEST_INST";
+    dbB.zapiConfig.token = "TEST_TOKEN";
+    const callsB = [];
+    globalThis.fetch = async (url, init) => {
+      callsB.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      return { ok: true, status: 200, json: async () => ({ messageId: "3EB0CONFIRMED9DIG" }) };
+    };
+
+    const msgB = "Olá, *Marcellus*! ✅🎉\nSeu *Check-in Online* foi concluído e já está *tudo pronto* para sua chegada!";
+    const resB = await sendZapiMessage(dbB.zapiConfig, {
+      phone: "5579988261793",
+      message: msgB,
+      footer: "CorpFlats • Check-in Online Confirmado",
+      buttons: [{ id: "btn_portal", type: "URL", label: "🏨 Portal do Hóspede", url: "https://corpflats.com.br/minha-reserva/RES-211-0979" }],
+      channelId: "guest_schedule",
+      triggerEvent: "pre_checkin_completed",
+      db: dbB,
+      _deliveryWatchdogDelayMs: 60
+    });
+    appendMessageToConversation(dbB, {
+      phone: "5579988261793",
+      senderName: "CorpFlats",
+      fromMe: true,
+      text: msgB,
+      type: "text",
+      triggerEvent: "pre_checkin_completed",
+      reservationCode: "RES-211-0979",
+      status: "sent",
+      timestamp: new Date().toISOString(),
+      messageId: resB.messageId
+    });
+    // Simula echo chegando no número SEM o 9º dígito antes do timeout do watchdog
+    recordZapiDeliveryConfirmation({
+      messageId: "3EB0CONFIRMED9DIG",
+      phone: "557988261793",
+      text: msgB
+    });
+    appendMessageToConversation(dbB, {
+      phone: "557988261793",
+      senderName: "CorpFlats",
+      fromMe: true,
+      text: msgB,
+      type: "text",
+      status: "delivered",
+      timestamp: new Date().toISOString(),
+      messageId: "3EB0CONFIRMED9DIG"
+    });
+
+    await new Promise(r => setTimeout(r, 140));
+    assert.equal(callsB.length, 1, "Watchdog NÃO pode reenviar quando o echo já confirmou a entrega");
+    const origConvB = dbB.whatsappConversations.find(c => c.phone === "5579988261793");
+    assert.equal(origConvB.messages[0].whatsappSentConfirmed, true, "Echo em conversa irmã sem 9º dígito deve confirmar a mensagem original");
+    assert.equal(origConvB.messages[0].status, "delivered", "Status 'sent' deve ser promovido para 'delivered' ao receber echo");
+
+    // ── Cenário C: Webhook globalmente sem atividade (>60min) -> NÃO dispara reenvio em massa ──
+    clearZapiDeliveryWatchdogStateForTest();
+    const dbC = createMockDb();
+    dbC.zapiConfig.instanceId = "TEST_INST";
+    dbC.zapiConfig.token = "TEST_TOKEN";
+    const callsC = [];
+    globalThis.fetch = async (url, init) => {
+      callsC.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      return { ok: true, status: 200, json: async () => ({ messageId: "3EB0NOHOOK00001" }) };
+    };
+    await sendZapiMessage(dbC.zapiConfig, {
+      phone: "5521988887777",
+      message: msgA,
+      footer: "CorpFlats • Check-in Online Confirmado",
+      buttons: [{ id: "btn_portal", type: "URL", label: "🏨 Portal do Hóspede", url: "https://corpflats.com.br/minha-reserva/RES-211-0979" }],
+      channelId: "guest_schedule",
+      triggerEvent: "pre_checkin_completed",
+      db: dbC,
+      _deliveryWatchdogDelayMs: 40
+    });
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(callsC.length, 1, "Watchdog NÃO deve reenviar se o webhook estiver globalmente inativo (>60min)");
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZapiDeliveryWatchdogStateForTest();
+  }
 });
