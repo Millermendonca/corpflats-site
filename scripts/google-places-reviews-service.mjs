@@ -16,6 +16,8 @@
  * - Nunca utiliza conteúdo do Google Maps Platform para treinar ou ajustar modelos de IA.
  */
 
+import crypto from "node:crypto";
+
 export const DEFAULT_CORPFLATS_PLACE_ID = "ChIJV6u4FRTVvQARAKQO7n-p-BA";
 export const GOOGLE_PLACES_FIELD_MASK = "id,rating,userRatingCount,googleMapsUri,reviews,reviewSummary,location";
 export const GOOGLE_MAPS_SOLUTION_ID = "gmp_git_agentskills_v1";
@@ -26,6 +28,7 @@ const MAX_REFRESH_HOURS = 24;
 const MIN_MANUAL_SYNC_COOLDOWN_MS = 60 * 1000;
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000; // Verifica a cada 6h se o cache de 24h venceu
 const REQUEST_TIMEOUT_MS = 12000;
+const MAX_PERSISTED_ALERT_KEYS = 100;
 
 let liveCache = null;
 let inFlightSyncPromise = null;
@@ -33,6 +36,59 @@ let schedulerIntervalHandle = null;
 let schedulerBootTimeoutHandle = null;
 
 const seenAlertKeys = new Set();
+
+function buildReviewAlertHash(rawAlertKey) {
+  return crypto.createHash("sha256").update(String(rawAlertKey || ""), "utf8").digest("hex").slice(0, 24);
+}
+
+function getPersistedAlertKeySet(db) {
+  const arr = db?.siteConfig?.gbpSeenReviewAlertKeys;
+  if (!Array.isArray(arr)) return new Set();
+  return new Set(arr.filter((item) => typeof item === "string" && item.trim().length > 0));
+}
+
+function persistReviewAlertHash(db, alertHash) {
+  if (!db || typeof db !== "object" || !alertHash) return false;
+  if (!db.siteConfig || typeof db.siteConfig !== "object") {
+    db.siteConfig = {};
+  }
+  const current = Array.isArray(db.siteConfig.gbpSeenReviewAlertKeys)
+    ? db.siteConfig.gbpSeenReviewAlertKeys.filter((item) => typeof item === "string" && item.trim().length > 0)
+    : [];
+  if (current.includes(alertHash)) return false;
+  current.push(alertHash);
+  db.siteConfig.gbpSeenReviewAlertKeys = current.slice(-MAX_PERSISTED_ALERT_KEYS);
+  return true;
+}
+
+function hasExistingNotificationForReview(db, review) {
+  if (!db || !Array.isArray(db.notifications) || !review) return false;
+  const ratingStr = String(review.rating || "");
+  const normAuthor = normalizeAuthorKey(review.name);
+  if (!normAuthor || !ratingStr) return false;
+  const normCommentPrefix = normalizeAuthorKey(String(review.comment || "").slice(0, 40));
+
+  return db.notifications.some((n) => {
+    if (!n || typeof n !== "object") return false;
+    const meta = n.metadata && typeof n.metadata === "object" ? n.metadata : null;
+    if (meta?.source === "google_places_api_new") {
+      if (review.publishTime && meta.publishTime && String(meta.publishTime) === String(review.publishTime)) {
+        return true;
+      }
+      if (normalizeAuthorKey(meta.authorName) === normAuthor && String(meta.rating || "") === ratingStr) {
+        return true;
+      }
+    }
+    // Compatibilidade retroativa com notificações antigas emitidas antes da migração estruturada
+    const combined = normalizeAuthorKey(`${n.title || ""} ${n.message || ""}`);
+    if (!combined.includes("google") || !combined.includes(normAuthor)) return false;
+    if (!combined.includes(`${ratingStr}★`) && !combined.includes(`avaliacao ${ratingStr}`)) return false;
+    if (normCommentPrefix.length >= 12) {
+      return combined.includes(normCommentPrefix.slice(0, 24));
+    }
+    return true;
+  });
+}
 
 const syncTelemetry = {
   lastAttemptAt: null,
@@ -136,6 +192,7 @@ export async function syncGoogleReviewsFromPlacesApi({
   force = false,
   createNotification = null,
   logAuditEvent = null,
+  saveDatabase = null,
   fetchImpl = globalThis.fetch
 } = {}) {
   const apiKey = resolveGooglePlacesApiKey();
@@ -319,26 +376,82 @@ export async function syncGoogleReviewsFromPlacesApi({
       }));
 
       if (typeof createNotification === "function") {
-        if (prevCount > 0 && totalCount > prevCount) {
-          const delta = totalCount - prevCount;
+        let persistedKeysMutated = false;
+        const lastAlertedCount = Number(db?.siteConfig?.gbpLastAlertedReviewCount || 0);
+        const effectivePrevCount = Math.max(prevCount, lastAlertedCount);
+
+        if (effectivePrevCount > 0 && totalCount > effectivePrevCount) {
+          const delta = totalCount - effectivePrevCount;
+          if (db && typeof db === "object") {
+            if (!db.siteConfig || typeof db.siteConfig !== "object") db.siteConfig = {};
+            db.siteConfig.gbpLastAlertedReviewCount = totalCount;
+            persistedKeysMutated = true;
+          }
           try {
-            createNotification(
-              "info",
-              `Google Avaliações atualizado automaticamente: ${ratingFixed.toFixed(1).replace(".", ",")} ★ (${totalCount} avaliações, +${delta} nova${delta > 1 ? "s" : ""}).`
-            );
+            createNotification({
+              category: "review_info",
+              title: `⭐ Google Avaliações Atualizado (${ratingFixed.toFixed(1).replace(".", ",")} ★)`,
+              message: `Total atualizado automaticamente para ${totalCount} avaliações (+${delta} nova${delta > 1 ? "s" : ""}).`,
+              severity: "info",
+              metadata: {
+                source: "google_places_api_new",
+                rating: ratingFixed,
+                userRatingCount: totalCount,
+                delta
+              },
+              targetUrl: "/avaliacoes-ia"
+            });
           } catch (_) {}
         }
+
+        const persistedAlertKeys = getPersistedAlertKeySet(db);
+
         for (const r of subFiveNow) {
           const alertKey = `${normalizeAuthorKey(r.name)}|${r.rating}|${r.publishTime || r.comment.slice(0, 40)}`;
-          if (!seenAlertKeys.has(alertKey)) {
+          const alertHash = buildReviewAlertHash(alertKey);
+          const alreadySeen =
+            seenAlertKeys.has(alertKey) ||
+            seenAlertKeys.has(alertHash) ||
+            persistedAlertKeys.has(alertHash);
+
+          if (!alreadySeen) {
             seenAlertKeys.add(alertKey);
-            try {
-              createNotification(
-                "alerta",
-                `Nova avaliação ${r.rating}★ no Google (${r.name}): ${r.comment ? r.comment.slice(0, 140) : "Sem comentário escrito."}`
-              );
-            } catch (_) {}
+            seenAlertKeys.add(alertHash);
+            persistedAlertKeys.add(alertHash);
+            if (persistReviewAlertHash(db, alertHash)) {
+              persistedKeysMutated = true;
+            }
+
+            // Se já existe notificação anterior dessa mesma avaliação no painel (ex.: alerta legado pré-migração),
+            // apenas consolida o hash persistido sem re-emitir duplicata no boot
+            if (!hasExistingNotificationForReview(db, r)) {
+              try {
+                createNotification({
+                  category: "review_alert",
+                  title: `⭐ Nova Avaliação ${r.rating}★ no Google (${r.name})`,
+                  message: r.comment
+                    ? r.comment.slice(0, 200)
+                    : "Avaliação sem comentário escrito.",
+                  severity: r.rating <= 2 ? "critical" : "warning",
+                  metadata: {
+                    source: "google_places_api_new",
+                    rating: r.rating,
+                    authorName: r.name,
+                    publishTime: r.publishTime || null,
+                    reviewUri: r.reviewUri || liveCache.googleMapsUri || null,
+                    alertHash
+                  },
+                  targetUrl: "/avaliacoes-ia"
+                });
+              } catch (_) {}
+            }
           }
+        }
+
+        if (persistedKeysMutated && typeof saveDatabase === "function") {
+          try {
+            saveDatabase("google_places_review_alert_keys");
+          } catch (_) {}
         }
       }
 
@@ -558,7 +671,8 @@ export function startGooglePlacesReviewsScheduler({
   db,
   isDatabaseReady = () => true,
   createNotification = null,
-  logAuditEvent = null
+  logAuditEvent = null,
+  saveDatabase = null
 } = {}) {
   if (schedulerBootTimeoutHandle) clearTimeout(schedulerBootTimeoutHandle);
   if (schedulerIntervalHandle) clearInterval(schedulerIntervalHandle);
@@ -571,7 +685,8 @@ export function startGooglePlacesReviewsScheduler({
       trigger,
       force: false,
       createNotification,
-      logAuditEvent
+      logAuditEvent,
+      saveDatabase
     }).catch((err) => {
       console.warn(`[Google Places Reviews Sync] Aviso (${trigger}):`, err?.message || err);
     });

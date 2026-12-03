@@ -22677,11 +22677,15 @@ function createNotification(arg1, arg2, arg3) {
     if (typeof arg1 === "string") {
       // Suporte à chamada posicional: createNotification("alerta", "Mensagem...", { metadata })
       const isAlert = arg1 === "alerta" || arg1 === "error";
-      const cat = isAlert ? "contingency" : arg1;
+      const msgText = String(arg2 || "");
+      const isFnrhSerproAlert = /fnrh|serpro/i.test(msgText);
+      const cat = isAlert ? (isFnrhSerproAlert ? "contingency" : "general") : arg1;
       payload = {
         category: cat,
-        title: arg1 === "alerta" ? "⚠️ Contingência FNRH SERPRO" : (arg1 === "reserva" ? "📅 Reserva Confirmada" : (arg1 === "demanda_ia" ? "📋 Demanda Mapeada" : "Notificação")),
-        message: String(arg2 || ""),
+        title: arg1 === "alerta"
+          ? (isFnrhSerproAlert ? "⚠️ Contingência FNRH SERPRO" : "⚠️ Alerta Operacional")
+          : (arg1 === "reserva" ? "📅 Reserva Confirmada" : (arg1 === "demanda_ia" ? "📋 Demanda Mapeada" : "Notificação")),
+        message: msgText,
         severity: isAlert ? "warning" : "info",
         metadata: typeof arg3 === "object" ? (arg3 || {}) : {},
         targetUrl: arg3?.reservationCode ? `/reservas?code=${arg3.reservationCode}` : (arg3?.link || "/reservas")
@@ -22750,7 +22754,9 @@ function createNotification(arg1, arg2, arg3) {
       service_order: true,
       cleaning_priority: true,
       cleaning_info: true,
-      guest_alert: true
+      guest_alert: true,
+      review_alert: true,
+      review_info: true
     };
 
     // Registra no Audit Log Fail-Safe simultaneamente com categoria adequada
@@ -22758,6 +22764,7 @@ function createNotification(arg1, arg2, arg3) {
       ["checkout", "abandoned_cart", "reservation", "checkin", "pre_checkin", "guest_alert"].includes(category) ? "reservation" :
       ["whatsapp", "communication"].includes(category) ? "communication" :
       ["contingency", "fnrh_contingency"].includes(category) ? "integration" :
+      ["review_alert", "review_info"].includes(category) ? "seo_reviews" :
       category === "system_error" ? "system" :
       category === "breakfast" ? "breakfast" : "cleaning";
 
@@ -39215,7 +39222,8 @@ app.post("/api/admin/google-reviews/sync", async (req, res) => {
     trigger: "admin_manual",
     force: true,
     createNotification,
-    logAuditEvent
+    logAuditEvent,
+    saveDatabase
   });
   return res.status(result.ok || result.skipped ? 200 : 502).json(result);
 });
@@ -127386,7 +127394,8 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       db,
       isDatabaseReady: () => !pgPool || pgHydratedSuccessfully,
       createNotification,
-      logAuditEvent
+      logAuditEvent,
+      saveDatabase
     });
 
     // Monitoramento automático 24/7 de Falta de Energia (Tomada Tuya / Smart Life / Positivo)
