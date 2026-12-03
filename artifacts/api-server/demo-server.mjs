@@ -384,7 +384,8 @@ import {
   enableAutoEmitInvoiceForGuestAndReservations,
   findExistingInvoiceForReservation,
   isUnpaidDirectReservationForEmission,
-  getManagerWhatsAppPhone
+  getManagerWhatsAppPhone,
+  reprocessRetroactiveVehicleForReservation
 } from "./whatsapp-ai-service.mjs";
 import { createWbpCallbackRouter, WbpBackgroundWorker, verifyChannexHmacSignature } from "./wbp/callbacks.mjs";
 import { getIntegrationMode, isWbpEnabled, setIntegrationMode, getChannexConfig, updateChannexConfig, WBP_MODES } from "./wbp/config.mjs";
@@ -14789,6 +14790,27 @@ async function _loadDatabaseImpl() {
                   console.warn("[Minibar Boot Audit PG] Aviso:", err?.message || err);
                 });
               }
+              reprocessRetroactiveVehicleForReservation({
+                db,
+                reservationCode: "RES-212-1084",
+                migrationKey: "retroactive_vehicle_capture_RES_212_1084_v1",
+                saveDatabase,
+                createNotification,
+                sendZapiMessage,
+                appendMessageFn: appendMessageToConversation
+              }).then(r => {
+                if (r?.executed || r?.handled) {
+                  console.log("[Retroactive Vehicle Capture] RES-212-1084 concluído:", JSON.stringify({
+                    plate: r.plate,
+                    phone: r.phone,
+                    handled: r.handled
+                  }));
+                } else if (r?.reason && r.reason !== "already_migrated" && r.reason !== "vehicle_already_registered") {
+                  console.warn("[Retroactive Vehicle Capture] RES-212-1084 não processado:", JSON.stringify(r));
+                }
+              }).catch(err => {
+                console.warn("[Retroactive Vehicle Capture] Aviso RES-212-1084:", err?.message || err);
+              });
               ensureZohoWebhookRegistered(db, saveDatabase, {
                 baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br"
               })

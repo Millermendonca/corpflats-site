@@ -3,7 +3,8 @@ import {
   processAiInboundMessage,
   resolveInboundMediaForGemini,
   shouldEvaluatePausedVehicleCapture,
-  hasExplicitVehiclePlate
+  hasExplicitVehiclePlate,
+  reprocessRetroactiveVehicleForReservation
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 import {
   injectSessionContext,
@@ -928,6 +929,132 @@ async function runTests() {
       false
     );
     console.log("[PASS] 10. Pré-filtro de veículo: placas espaçadas/pontuadas, CRLV com underscore, citação e zero falsos positivos");
+  }
+
+  // 11. Reprocessamento retroativo exclusivo e idempotente para RES-212-1084 (não toca em outras reservas;
+  //     prioriza mensagem de placa mesmo se houver foto posterior sem legenda; executa apenas 1 vez)
+  {
+    const db = createBaseDb();
+    db.zapiConfig.aiAgent.enabled = false;
+    db.zapiConfig.channels.ai_agent.enabled = false;
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    const notifications = [];
+    globalThis.triggerGarageEmailNotification = createMockGarageTrigger(sentEmails);
+
+    const tBase = Date.now() - 12 * 60 * 60 * 1000;
+    db.reservations.push(
+      {
+        id: 1084,
+        code: "RES-212-1084",
+        flatId: 5,
+        flatNumber: "212",
+        guestName: "Mariana Souza",
+        guestPhone: "5521994445566",
+        checkinDate: todayIso,
+        checkoutDate: tomorrowIso,
+        status: "confirmada",
+        paymentStatus: "pago_total",
+        guests: [{ name: "Mariana Souza", phone: "5521994445566" }],
+        preCheckinDrafts: { "1": {} }
+      },
+      {
+        id: 1085,
+        code: "RES-113-1085",
+        flatId: 1,
+        flatNumber: "113",
+        guestName: "Outro Hóspede",
+        guestPhone: "5521993332211",
+        checkinDate: todayIso,
+        checkoutDate: tomorrowIso,
+        status: "confirmada",
+        paymentStatus: "pago_total"
+      }
+    );
+
+    const conv212 = {
+      id: "conv_212_1084",
+      phone: "5521994445566",
+      name: "Mariana Souza",
+      messages: [
+        { fromMe: false, text: "Oi! Vou de carro", timestamp: new Date(tBase).toISOString() },
+        { fromMe: false, text: "Honda HR-V prata placa LQR8D22", timestamp: new Date(tBase + 20 * 1000).toISOString() },
+        { fromMe: false, type: "image", text: "[image]", mediaUrl: "https://ex.com/comprovante.jpg", timestamp: new Date(tBase + 3 * 60 * 60 * 1000).toISOString() }
+      ]
+    };
+    const convOther = {
+      id: "conv_other_1085",
+      phone: "5521993332211",
+      name: "Outro Hóspede",
+      messages: [
+        { fromMe: false, text: "Placa ABC1D23 Onix preto", timestamp: new Date(tBase).toISOString() }
+      ]
+    };
+    db.whatsappConversations.push(conv212, convOther);
+
+    let retroCalls = 0;
+    let capturedPrompt = "";
+    const runRetro = () => reprocessRetroactiveVehicleForReservation({
+      db,
+      reservationCode: "RES-212-1084",
+      migrationKey: "retroactive_vehicle_capture_RES_212_1084_v1",
+      saveDatabase: () => {},
+      createNotification: (n) => notifications.push(n),
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_retro_212" };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        conv212.messages.push(msg);
+        return conv212;
+      },
+      aiClientMock: {
+        callGeminiAi: async (params) => {
+          retroCalls++;
+          capturedPrompt = params.prompt;
+          const fnRes = await atualizarDadosHospedeTool.execute(
+            {
+              placa_veiculo: "LQR8D22",
+              marca_veiculo: "Honda",
+              modelo_veiculo: "HR-V",
+              cor_veiculo: "Prata",
+              codigo_reserva_alvo: "RES-212-1084"
+            },
+            params.guestContext.contextoSessao
+          );
+          return {
+            ok: true,
+            model: "gemini-3.5-flash-lite",
+            functionCall: { name: "atualizar_dados_hospede", args: { placa_veiculo: "LQR8D22" } },
+            functionResult: fnRes,
+            text: "Prontinho, Mariana! Já cadastrei o seu veículo (*Honda HR-V Prata — Placa LQR8D22*) no *Flat 212* e enviei a autorização para a garagem! 🚗✅"
+          };
+        }
+      }
+    });
+
+    const r1 = await runRetro();
+    assert.equal(r1.executed, true);
+    assert.equal(r1.plate, "LQR8D22");
+    assert.equal(retroCalls, 1);
+    assert.match(capturedPrompt, /LQR8D22/, "Deve priorizar o cluster da placa explícita sobre imagem genérica posterior");
+    assert.equal(db.reservations[0].vehicle?.plate, "LQR8D22");
+    assert.equal(db.reservations[0].guests[0].vehicle?.plate, "LQR8D22");
+    assert.equal(db.reservations[0].preCheckinDrafts["1"].vehiclePlate, "LQR8D22");
+    assert.equal(db.reservations[1].vehicle, undefined, "Jamais deve alterar outras reservas");
+    assert.equal(sentEmails.length, 1);
+    assert.equal(sentWhatsApp.length, 1);
+    assert.equal(sentWhatsApp[0].phone, "5521994445566");
+    assert.equal(notifications.length, 1);
+    assert.ok(db.systemMigrations.includes("retroactive_vehicle_capture_RES_212_1084_v1"));
+
+    // 2ª execução (restart seguinte): 100% idempotente, 0 chamadas Gemini, 0 reenvios WhatsApp
+    const r2 = await runRetro();
+    assert.equal(r2.executed, false);
+    assert.equal(r2.reason, "already_migrated");
+    assert.equal(retroCalls, 1);
+    assert.equal(sentWhatsApp.length, 1);
+    console.log("[PASS] 11. Reprocessamento retroativo exclusivo RES-212-1084: prioriza placa, salva, dispara garagem, confirma no WhatsApp, isola outras reservas e garante idempotência");
   }
 
   console.log("\n✅ TODOS OS CENÁRIOS DO TESTE PONTUAL PASSARAM COM SUCESSO!");

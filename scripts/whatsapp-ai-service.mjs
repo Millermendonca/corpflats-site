@@ -15795,7 +15795,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
   sendZapiMessage,
   appendMessageFn,
   aiClientMock = null,
-  allowAutonomousReply = true
+  allowAutonomousReply = true,
+  forceTargetReservationCode = null
 }) {
   try {
     const botSettings = getBotActionsSettings(db);
@@ -15818,6 +15819,36 @@ async function tryAutoRegisterVehicleInPausedConversation({
     const guestContext = buildGuestContext({ db, phone: cleanTarget, history: llmHistory });
     guestContext.history = llmHistory;
 
+    const cleanForceCode = String(forceTargetReservationCode || "").trim().toUpperCase();
+    const forcedResObj = cleanForceCode && Array.isArray(db?.reservations)
+      ? db.reservations.find(r => r && String(r.code || r.reservationCode || "").trim().toUpperCase() === cleanForceCode)
+      : null;
+
+    if (forcedResObj && guestContext?.contextoSessao) {
+      const curRawId = guestContext.contextoSessao.reserva_atual?.raw_id ?? guestContext.contextoSessao.reserva_ativa?.raw_id;
+      const curCode = String(guestContext.contextoSessao.reserva_atual?.reserva_id || guestContext.contextoSessao.reserva_ativa?.id || "").trim().toUpperCase();
+      if (Number(curRawId) !== Number(forcedResObj.id) && curCode !== cleanForceCode) {
+        const forcedSessRes = {
+          id: String(forcedResObj.code || forcedResObj.reservationCode || cleanForceCode),
+          reserva_id: String(forcedResObj.code || forcedResObj.reservationCode || cleanForceCode),
+          raw_id: forcedResObj.id ?? null,
+          imovel_id: String(forcedResObj.flatId || `flat_${forcedResObj.flatNumber || ""}`),
+          nome_imovel: `Flat ${forcedResObj.flatNumber || "S/N"}`,
+          data_checkin: String(forcedResObj.checkinDate || "").slice(0, 10),
+          data_checkout: String(forcedResObj.checkoutDate || "").slice(0, 10),
+          papel_remetente: "HOSPEDE_TITULAR",
+          veiculo: forcedResObj.vehicle || null,
+          veiculo_rascunho: forcedResObj.pendingVehicleDraft || null
+        };
+        guestContext.contextoSessao.reserva_ativa = forcedSessRes;
+        guestContext.contextoSessao.reserva_atual = forcedSessRes;
+        if (guestContext.estadoAtual === "COMERCIAL_VENDAS" || guestContext.estadoAtual === "POS_CHECKOUT") {
+          guestContext.estadoAtual = "PRE_CHECKIN";
+          guestContext.contextoSessao.estado_atual = "PRE_CHECKIN";
+        }
+      }
+    }
+
     const matchedDbGuest = Array.isArray(db?.guests)
       ? db.guests.find(g => g && matchClientPhone(g.phone || g.whatsapp, cleanTarget))
       : null;
@@ -15826,6 +15857,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
     );
 
     const hasActiveOrFutureStay = Boolean(
+      forcedResObj ||
       (guestContext?.estadoAtual !== "POS_CHECKOUT" && (
         guestContext?.contextoSessao?.reserva_ativa ||
         guestContext?.contextoSessao?.reserva_atual
@@ -15897,6 +15929,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
       `- Se SIM (mesmo só placa, só modelo/cor, foto de carro/placa/CRLV, áudio com dados do veículo ou resposta indicando o flat do pacote): chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto e cordial seguindo \`instrucao_para_ia\` (sem abrir outros assuntos).`,
       `- Se já existir um veículo na reserva, ainda assim chame \`atualizar_dados_hospede\` se o cliente estiver atualizando, complementando ou trocando os dados.`,
       `- Se NÃO for veículo (saudação, pagamento, RG/CNH sem carro, dúvida geral): NÃO chame ferramentas e responda exatamente \`NO_VEHICLE_ACTION\`.`,
+      ...(forcedResObj ? [`# RESERVA ALVO EXATA: ${cleanForceCode} (Flat ${forcedResObj.flatNumber || ""}) — sempre passe codigo_reserva_alvo="${cleanForceCode}".`] : []),
       `# CONTEXTO ATUAL: ${buildCompactVehicleContextJson(guestContext.contextoSessao)}`
     ].join("\n");
 
@@ -16068,6 +16101,321 @@ async function tryAutoRegisterVehicleInPausedConversation({
     console.warn("[WhatsApp AI Paused Vehicle Capture] Aviso:", err?.message || err);
     return { handled: false };
   }
+}
+
+/**
+ * Reprocessamento retroativo pontual e idempotente de captura de veículo/placa
+ * para UMA reserva específica (ex.: RES-212-1084), relendo a mensagem enviada pela hóspede
+ * no histórico do WhatsApp, salvando no cadastro/garagem e enviando a confirmação via WhatsApp.
+ */
+export async function reprocessRetroactiveVehicleForReservation({
+  db,
+  reservationCode,
+  migrationKey = null,
+  force = false,
+  saveDatabase = null,
+  createNotification = null,
+  sendZapiMessage = null,
+  appendMessageFn = null,
+  aiClientMock = null
+} = {}) {
+  const targetCode = String(reservationCode || "").trim().toUpperCase();
+  if (!db || !targetCode) {
+    return { executed: false, reason: "invalid_params" };
+  }
+
+  if (!Array.isArray(db.systemMigrations)) db.systemMigrations = [];
+  if (migrationKey && !force && db.systemMigrations.includes(migrationKey)) {
+    return { executed: false, reason: "already_migrated", migrationKey, reservationCode: targetCode };
+  }
+
+  const markMigrationDone = async (reasonTag) => {
+    if (migrationKey && !db.systemMigrations.includes(migrationKey)) {
+      db.systemMigrations.push(migrationKey);
+      if (typeof saveDatabase === "function") {
+        try { await saveDatabase(reasonTag || migrationKey); } catch (_) {}
+      }
+    }
+  };
+
+  const reservations = Array.isArray(db.reservations) ? db.reservations : [];
+  const codeMatchParts = targetCode.match(/^RES-([A-Z0-9]+)-0*(\d+)$/);
+  const targetRes = reservations.find(r => {
+    if (!r) return false;
+    const rc = String(r.code || r.reservationCode || "").trim().toUpperCase();
+    if (rc === targetCode) return true;
+    if (codeMatchParts && String(r.flatNumber || "").trim().toUpperCase() === codeMatchParts[1] && Number(r.id) === Number(codeMatchParts[2])) {
+      return true;
+    }
+    return false;
+  });
+
+  if (!targetRes) {
+    return { executed: false, reason: "reservation_not_found", reservationCode: targetCode };
+  }
+
+  const existingPlate = String(targetRes.vehicle?.plate || targetRes.vehiclePlate || "").trim().toUpperCase();
+  if (existingPlate && !force) {
+    await markMigrationDone(`retroactive_vehicle_already_present_${targetCode}`);
+    return { executed: false, reason: "vehicle_already_registered", reservationCode: targetCode, plate: existingPlate };
+  }
+
+  const stLower = String(targetRes.status || "").toLowerCase().trim();
+  if (["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"].includes(stLower) && !force) {
+    await markMigrationDone(`retroactive_vehicle_cancelled_${targetCode}`);
+    return { executed: false, reason: "reservation_cancelled", reservationCode: targetCode };
+  }
+
+  const candidatePhones = [];
+  const pushPhone = (p) => {
+    const clean = cleanWhatsAppPhone(p);
+    if (clean && clean.length >= 8 && !candidatePhones.includes(clean)) {
+      candidatePhones.push(clean);
+    }
+  };
+  pushPhone(targetRes.guestPhone);
+  pushPhone(targetRes.phone);
+  pushPhone(targetRes.whatsappPhone);
+  if (Array.isArray(targetRes.guests)) {
+    for (const g of targetRes.guests) {
+      pushPhone(g?.phone);
+      pushPhone(g?.whatsapp);
+      pushPhone(g?.whatsappPhone);
+    }
+  }
+  pushPhone(targetRes.requesterInfo?.whatsapp);
+  pushPhone(targetRes.requesterInfo?.phone);
+  pushPhone(targetRes.requesterPhone);
+  if (targetRes.guestId && Array.isArray(db.guests)) {
+    const crmG = db.guests.find(g => g && Number(g.id) === Number(targetRes.guestId));
+    if (crmG) {
+      pushPhone(crmG.phone);
+      pushPhone(crmG.whatsapp);
+    }
+  }
+
+  const normName = (s) =>
+    String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const targetGuestNameNorm = normName(targetRes.guestName);
+  const targetNameWords = targetGuestNameNorm.split(" ").filter(w => w.length >= 2);
+
+  const conversations = Array.isArray(db.whatsappConversations) ? db.whatsappConversations : [];
+  let matchingConvs = conversations.filter(c => {
+    if (!c) return false;
+    const cPhone = cleanWhatsAppPhone(c.phone);
+    if (cPhone && candidatePhones.some(p => matchClientPhone(cPhone, p))) return true;
+    if (String(c.reservationCode || "").trim().toUpperCase() === targetCode) return true;
+    return false;
+  });
+
+  if (matchingConvs.length === 0 && targetNameWords.length >= 2) {
+    matchingConvs = conversations.filter(c => {
+      if (!c || !c.name) return false;
+      const cn = normName(c.name);
+      return cn === targetGuestNameNorm || targetNameWords.every(w => cn.includes(w));
+    });
+  }
+
+  if (matchingConvs.length === 0) {
+    return { executed: false, reason: "conversation_not_found", reservationCode: targetCode, candidatePhones };
+  }
+
+  const nowMs = Date.now();
+  const resCreatedMs = targetRes.createdAt ? new Date(targetRes.createdAt).getTime() : 0;
+  const minWindowMs = Math.min(
+    nowMs - 21 * 24 * 60 * 60 * 1000,
+    Number.isFinite(resCreatedMs) && resCreatedMs > 0 ? resCreatedMs - 3 * 24 * 60 * 60 * 1000 : nowMs - 21 * 24 * 60 * 60 * 1000
+  );
+
+  const candidateClusters = [];
+  const usedMsgKeys = new Set();
+  const reasonPriority = (reason) => {
+    if (reason === "explicit_vehicle_plate") return 4;
+    if (reason === "vehicle_keyword_or_plate" || reason === "pending_vehicle_draft") return 3;
+    if (reason === "quoted_vehicle_prompt" || reason === "recent_outbound_vehicle_prompt") return 2;
+    return 1; // media_candidate
+  };
+
+  for (const conv of matchingConvs) {
+    const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.fromMe || m.isGroup) continue;
+      const mTs = m.timestamp ? new Date(m.timestamp).getTime() : nowMs;
+      if (Number.isFinite(mTs) && mTs < minWindowMs) break;
+
+      const msgKey = `${conv.id || conv.phone}:${i}`;
+      if (usedMsgKeys.has(msgKey)) continue;
+
+      const msgType = String(m.type || "text").toLowerCase();
+      if (msgType === "sticker") continue;
+
+      const mIncoming = {
+        fromMe: false,
+        isGroup: false,
+        senderName: m.senderName || targetRes.guestName || conv.name || "Hóspede",
+        text: String(m.text || m.caption || "").trim(),
+        caption: String(m.caption || "").trim(),
+        type: msgType,
+        mediaUrl: m.mediaUrl || "",
+        mediaBase64: m.mediaBase64 || "",
+        mimeType: m.mimeType || "",
+        fileName: m.fileName || "",
+        quotedText: String(m.quotedText || "").trim(),
+        timestamp: m.timestamp || ""
+      };
+      const priorMsgs = msgs.slice(Math.max(0, i - 12), i);
+      const gate = shouldEvaluatePausedVehicleCapture({
+        text: mIncoming.text || mIncoming.caption || (msgType !== "text" ? `[${msgType}]` : ""),
+        incomingInfo: mIncoming,
+        history: priorMsgs,
+        conv
+      });
+
+      if (!gate.shouldCall) continue;
+
+      // Agrupa mensagens consecutivas da hóspede em janela de ±15 minutos (caso tenha dividido placa/modelo/foto)
+      const cluster = [];
+      for (let j = Math.max(0, i - 5); j <= Math.min(msgs.length - 1, i + 5); j++) {
+        const cand = msgs[j];
+        if (!cand || cand.fromMe || cand.isGroup) continue;
+        const cType = String(cand.type || "text").toLowerCase();
+        if (cType === "sticker") continue;
+        const cTs = cand.timestamp ? new Date(cand.timestamp).getTime() : mTs;
+        if (Number.isFinite(cTs) && Number.isFinite(mTs) && Math.abs(cTs - mTs) > 15 * 60 * 1000) continue;
+        const cText = String(cand.text || cand.caption || "").trim();
+        if (j !== i && (!cText && !cand.mediaUrl && !cand.mediaBase64)) continue;
+        if (j !== i && isPureSocialGreeting(cText) && !cand.mediaUrl && !cand.mediaBase64) continue;
+        usedMsgKeys.add(`${conv.id || conv.phone}:${j}`);
+        cluster.push(cand);
+      }
+
+      const finalCluster = cluster.length > 0 ? cluster : [m];
+      const clusterJoinedText = finalCluster.map(x => String(x.text || x.caption || "")).join("\n");
+      const effectivePriority = hasExplicitVehiclePlate(clusterJoinedText)
+        ? 4
+        : reasonPriority(gate.reason);
+
+      candidateClusters.push({
+        conv,
+        cluster: finalCluster,
+        priority: effectivePriority,
+        ts: Number.isFinite(mTs) ? mTs : 0,
+        reason: gate.reason
+      });
+    }
+  }
+
+  if (candidateClusters.length === 0) {
+    return {
+      executed: false,
+      reason: "no_vehicle_message_found",
+      reservationCode: targetCode,
+      checkedConversations: matchingConvs.map(c => c.phone)
+    };
+  }
+
+  // Prioriza placa explícita > palavras de veículo > resposta a pedido de veículo > mídia avulsa (mais recente dentro da mesma prioridade)
+  candidateClusters.sort((a, b) => (b.priority - a.priority) || (b.ts - a.ts));
+
+  let lastCaptureRes = null;
+  let lastCleanTarget = candidatePhones[0] || "";
+
+  for (const cand of candidateClusters.slice(0, 3)) {
+    const selectedConv = cand.conv;
+    const selectedCluster = cand.cluster;
+    const nonPlaceholderTexts = selectedCluster
+      .map(m => String(m.text || m.caption || "").trim())
+      .filter(t => Boolean(t) && !/^\[(image|audio|video|document|location|sticker)\]$/i.test(t));
+    const mediaAttachments = selectedCluster
+      .filter(m => Boolean(m.mediaUrl || m.mediaBase64))
+      .map(m => ({
+        type: String(m.type || "image").toLowerCase(),
+        mediaUrl: m.mediaUrl || "",
+        mediaBase64: m.mediaBase64 || "",
+        mimeType: m.mimeType || "",
+        fileName: m.fileName || "",
+        caption: String(m.caption || "").trim()
+      }));
+    const primaryMedia = mediaAttachments[0] || null;
+    const combinedText = nonPlaceholderTexts.join("\n") || (primaryMedia ? `[${primaryMedia.type}]` : "");
+    const quotedFromCluster = selectedCluster.map(m => String(m.quotedText || "").trim()).find(Boolean) || "";
+    const cleanTarget = cleanWhatsAppPhone(selectedConv.phone) || candidatePhones[0];
+    lastCleanTarget = cleanTarget;
+
+    const reconstructedIncoming = {
+      fromMe: false,
+      isGroup: false,
+      senderName: targetRes.guestName || selectedConv.name || "Hóspede",
+      text: combinedText,
+      caption: primaryMedia?.caption || "",
+      type: primaryMedia?.type || "text",
+      mediaUrl: primaryMedia?.mediaUrl || "",
+      mediaBase64: primaryMedia?.mediaBase64 || "",
+      mimeType: primaryMedia?.mimeType || "",
+      fileName: primaryMedia?.fileName || "",
+      quotedText: quotedFromCluster,
+      ...(mediaAttachments.length > 0 ? { mediaAttachments } : {})
+    };
+
+    const captureRes = await tryAutoRegisterVehicleInPausedConversation({
+      db,
+      conv: selectedConv,
+      cleanTarget,
+      incomingInfo: reconstructedIncoming,
+      aiConfig: getWhatsAppAiConfig(db),
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      allowAutonomousReply: true,
+      forceTargetReservationCode: targetCode
+    });
+    lastCaptureRes = captureRes;
+
+    const savedPlate = String(targetRes.vehicle?.plate || targetRes.vehiclePlate || "").trim().toUpperCase();
+    if (captureRes?.handled || savedPlate) {
+      await markMigrationDone(`retroactive_vehicle_capture_${targetCode}`);
+      if (typeof createNotification === "function") {
+        try {
+          createNotification({
+            category: "garage",
+            title: `🚗 Veículo retroativo salvo (${targetCode})`,
+            message: savedPlate
+              ? `Placa ${savedPlate} vinculada à reserva ${targetCode} (Flat ${targetRes.flatNumber || ""}) e confirmação enviada à hóspede via WhatsApp.`
+              : `Dados de veículo da reserva ${targetCode} processados e confirmação enviada à hóspede via WhatsApp.`,
+            type: "garage_vehicle_retroactive",
+            targetUrl: "/garagem",
+            link: "/garagem"
+          });
+        } catch (_) {}
+      }
+      return {
+        executed: true,
+        handled: Boolean(captureRes?.handled),
+        reservationCode: targetCode,
+        phone: cleanTarget,
+        plate: savedPlate || null,
+        vehicle: targetRes.vehicle || null,
+        replyText: captureRes?.replyText || null
+      };
+    }
+  }
+
+  return {
+    executed: false,
+    handled: false,
+    reason: lastCaptureRes?.skippedReason || "capture_not_completed",
+    reservationCode: targetCode,
+    phone: lastCleanTarget
+  };
 }
 
 export async function processAiInboundMessage({

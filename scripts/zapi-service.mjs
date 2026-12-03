@@ -24,6 +24,7 @@ import {
   getWhatsAppAiConfig,
   generateAiWhatsAppResponse,
   processAiInboundMessage,
+  reprocessRetroactiveVehicleForReservation,
   DEFAULT_AI_CONFIG,
   autoCreatePendingFaq,
   isPotentialGuestQuestion,
@@ -2094,6 +2095,118 @@ export function isZapiDeliveryConfirmed({ messageId = "", phone = "", text = "",
     }
   }
   return false;
+}
+
+export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase = null) {
+  if (!body || typeof body !== "object") return { confirmed: false, updatedCount: 0 };
+  const now = Date.now();
+  markZapiWebhookAlive(now);
+
+  const rawType = String(body.type || body.event || "").toLowerCase();
+  const rawStatus = String(body.status || "").toUpperCase().trim();
+  const isFromMe = Boolean(
+    body.fromMe ||
+    body.isFromMe ||
+    body.isMyMessage ||
+    body.fromApi === true ||
+    body.data?.fromMe ||
+    body.data?.key?.fromMe ||
+    body.key?.fromMe ||
+    body.data?.isFromMe
+  );
+  const isStatusCallback =
+    rawType.includes("messagestatus") ||
+    rawType.includes("message_status") ||
+    rawType === "deliverycallback" ||
+    Array.isArray(body.ids);
+
+  if (!isFromMe && !isStatusCallback) {
+    return { confirmed: false, updatedCount: 0 };
+  }
+
+  const phone = String(body.phone || body.chatId || body.recipientPhone || body.recipient || body.to || "").replace(/\D/g, "");
+  const ids = [];
+  if (Array.isArray(body.ids)) {
+    for (const idItem of body.ids) {
+      const s = String(idItem || "").trim();
+      if (s) ids.push(s);
+    }
+  }
+  for (const cand of [body.messageId, body.id, body.zaapId, body.data?.key?.id, body.key?.id]) {
+    const s = String(cand || "").trim();
+    if (s && !ids.includes(s)) ids.push(s);
+  }
+
+  const candidateText = String(
+    (typeof body.text === "string" && body.text.trim() ? body.text : "") ||
+    (body.text && typeof body.text.message === "string" && body.text.message.trim() ? body.text.message : "") ||
+    body.hydratedTemplate?.message ||
+    body.hydratedTemplate?.hydratedContentText ||
+    body.hydratedTemplate?.contentText ||
+    body.hydratedTemplate?.caption ||
+    body.buttonsMessage?.message ||
+    body.buttonsMessage?.contentText ||
+    body.buttonsMessage?.text ||
+    body.image?.caption ||
+    body.caption ||
+    ""
+  ).trim();
+
+  let confirmed = false;
+  if (ids.length > 0) {
+    for (const msgId of ids) {
+      recordZapiDeliveryConfirmation({ messageId: msgId, phone, text: candidateText, timestamp: now });
+      confirmed = true;
+    }
+  } else if (phone || candidateText) {
+    recordZapiDeliveryConfirmation({ messageId: "", phone, text: candidateText, timestamp: now });
+    confirmed = true;
+  }
+
+  // Promove status real de entrega/leitura (MessageStatusCallback / DeliveryCallback / echo fromMe) no chat interno
+  let updatedCount = 0;
+  const targetStatus =
+    rawStatus === "READ" || rawStatus === "READ_BY_ME" || rawStatus === "PLAYED"
+      ? "read"
+      : (rawStatus === "RECEIVED" || rawStatus === "DELIVERED" || rawType === "deliverycallback" || isFromMe)
+        ? "delivered"
+        : null;
+
+  if (targetStatus && ids.length > 0 && db && Array.isArray(db.whatsappConversations)) {
+    const idSet = new Set(ids.filter(id => !id.startsWith("msg_") && !id.startsWith("mock_") && id !== "ok"));
+    if (idSet.size > 0) {
+      const statusRank = { failed: 0, sent: 1, delivered: 2, read: 3 };
+      for (const conv of db.whatsappConversations) {
+        if (!conv || !Array.isArray(conv.messages)) continue;
+        for (let i = conv.messages.length - 1; i >= 0; i--) {
+          const m = conv.messages[i];
+          if (!m || !m.fromMe) continue;
+          if (
+            idSet.has(String(m.messageId || "")) ||
+            idSet.has(String(m.zapiMessageId || "")) ||
+            idSet.has(String(m.fallbackMessageId || "")) ||
+            idSet.has(String(m.watchdogFallbackMessageId || ""))
+          ) {
+            m.whatsappSentConfirmed = true;
+            const curRank = statusRank[String(m.status || "sent").toLowerCase()] ?? 1;
+            const nextRank = statusRank[targetStatus] ?? 2;
+            if (nextRank > curRank) {
+              m.status = targetStatus;
+              if (conv.lastMessage && conv.lastMessage.timestamp === m.timestamp) {
+                conv.lastMessage.status = targetStatus;
+              }
+            }
+            updatedCount++;
+          }
+        }
+      }
+      if (updatedCount > 0 && typeof saveDatabase === "function") {
+        try { saveDatabase(); } catch (_) {}
+      }
+    }
+  }
+
+  return { confirmed, updatedCount, ids, targetStatus };
 }
 
 export function clearZapiDeliveryWatchdogStateForTest() {
@@ -8469,10 +8582,16 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         }
 
         // Watchdog anti-descarte silencioso de HydratedFourRowTemplate (/send-button-actions):
-        // Se o WhatsApp aceitar HTTP 200 mas não emitir webhook echo (ReceivedCallback fromMe) em 20s enquanto o webhook está vivo,
-        // reenvia automaticamente em formato seguro (/send-link LARGE ou /send-text) para garantir que o hóspede nunca fique sem a confirmação.
+        // DESATIVADO por padrão (opt-in explícito via config.enableButtonDeliveryWatchdog ou rawOpts._enableDeliveryWatchdog)
+        // porque a Z-API nem sempre emite ReceivedCallback fromMe em <20s para cards /send-button-actions com imagem
+        // (ex.: confirmação de check-out), o que gerava falso positivo e enviava uma 2ª mensagem (/send-link LARGE) 20s depois.
         const hasCustomWatchdogDelay = rawOpts._deliveryWatchdogDelayMs !== undefined && rawOpts._deliveryWatchdogDelayMs !== null;
+        const watchdogExplicitlyEnabled = Boolean(
+          rawOpts._enableDeliveryWatchdog === true ||
+          config?.enableButtonDeliveryWatchdog === true
+        );
         const shouldArmDeliveryWatchdog = Boolean(
+          watchdogExplicitlyEnabled &&
           fallbackToText &&
           !rawOpts._isWatchdogFallback &&
           resolvedBtnMsgId &&
@@ -9818,6 +9937,7 @@ export async function syncZapiWebhooks(config, appBaseUrl) {
   const disconnectedWebhookUrl = `${cleanAppUrl}/api/whatsapp/webhook/disconnected`;
   const connectedWebhookUrl = `${cleanAppUrl}/api/whatsapp/webhook/connected`;
   const receivedWebhookUrl = `${cleanAppUrl}/api/whatsapp/webhook/received`;
+  const messageStatusWebhookUrl = `${cleanAppUrl}/api/whatsapp/webhook/message-status`;
 
   const headers = { "Content-Type": "application/json" };
   if (clientToken) headers["Client-Token"] = clientToken;
@@ -9826,9 +9946,11 @@ export async function syncZapiWebhooks(config, appBaseUrl) {
     disconnected: { ok: false },
     connected: { ok: false },
     received: { ok: false },
+    messageStatus: { ok: false },
     disconnectedUrl: disconnectedWebhookUrl,
     connectedUrl: connectedWebhookUrl,
-    receivedUrl: receivedWebhookUrl
+    receivedUrl: receivedWebhookUrl,
+    messageStatusUrl: messageStatusWebhookUrl
   };
 
   try {
@@ -9885,13 +10007,27 @@ export async function syncZapiWebhooks(config, appBaseUrl) {
     results.notifySentByMe = { ok: false, error: err.message };
   }
 
-  const overallSuccess = results.disconnected.ok || results.connected.ok || results.received.ok || results.notifySentByMe?.ok;
+  try {
+    const resStatus = await fetch(`${baseUrl}/instances/${instanceId}/token/${token}/update-webhook-message-status`, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ value: messageStatusWebhookUrl })
+    });
+    results.messageStatus.ok = resStatus.ok;
+    results.messageStatus.status = resStatus.status;
+    results.messageStatus.data = await resStatus.json().catch(() => ({}));
+  } catch (err) {
+    results.messageStatus.error = err.message;
+  }
+
+  const overallSuccess = results.disconnected.ok || results.connected.ok || results.received.ok || results.notifySentByMe?.ok || results.messageStatus?.ok;
   return {
     success: overallSuccess,
     results,
     disconnectedUrl: disconnectedWebhookUrl,
     connectedUrl: connectedWebhookUrl,
-    receivedUrl: receivedWebhookUrl
+    receivedUrl: receivedWebhookUrl,
+    messageStatusUrl: messageStatusWebhookUrl
   };
 }
 
@@ -10111,28 +10247,43 @@ export function extractIncomingMessageInfo(body) {
     senderName = "Você (CorpFlats)";
   }
 
-  let text = "";
-  if (typeof body.text === "string") {
-    text = body.text;
-  } else if (body.text && typeof body.text.message === "string") {
-    text = body.text.message;
-  } else if (body.hydratedTemplate && typeof body.hydratedTemplate.message === "string") {
-    text = body.hydratedTemplate.message;
-  } else if (body.buttonsMessage && typeof body.buttonsMessage.message === "string") {
-    text = body.buttonsMessage.message;
-  } else if (body.message) {
-    if (typeof body.message === "string") text = body.message;
-    else if (body.message.conversation) text = body.message.conversation;
-    else if (body.message.extendedTextMessage?.text) text = body.message.extendedTextMessage.text;
-  } else if (body.data?.message) {
-    if (typeof body.data.message === "string") text = body.data.message;
-    else if (body.data.message.conversation) text = body.data.message.conversation;
-    else if (body.data.message.extendedTextMessage?.text) text = body.data.message.extendedTextMessage.text;
-  } else if (typeof body.body === "string") {
-    text = body.body;
-  } else if (typeof body.content === "string") {
-    text = body.content;
-  }
+  const pickNonEmptyText = (...candidates) => {
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) return c;
+    }
+    return "";
+  };
+  const text = pickNonEmptyText(
+    typeof body.text === "string" ? body.text : "",
+    body.text?.message,
+    body.hydratedTemplate?.message,
+    body.hydratedTemplate?.hydratedContentText,
+    body.hydratedTemplate?.contentText,
+    body.hydratedTemplate?.text,
+    body.hydratedTemplate?.caption,
+    body.hydratedTemplate?.title,
+    body.buttonsMessage?.message,
+    body.buttonsMessage?.contentText,
+    body.buttonsMessage?.text,
+    body.buttonsMessage?.caption,
+    body.buttonsResponseMessage?.message,
+    body.buttonsResponseMessage?.selectedDisplayText,
+    body.templateMessage?.hydratedTemplate?.hydratedContentText,
+    body.templateMessage?.hydratedTemplate?.message,
+    body.interactiveMessage?.body?.text,
+    typeof body.message === "string" ? body.message : "",
+    body.message?.conversation,
+    body.message?.extendedTextMessage?.text,
+    body.message?.templateMessage?.hydratedTemplate?.hydratedContentText,
+    body.message?.buttonsMessage?.contentText,
+    typeof body.data?.message === "string" ? body.data.message : "",
+    body.data?.message?.conversation,
+    body.data?.message?.extendedTextMessage?.text,
+    body.data?.message?.templateMessage?.hydratedTemplate?.hydratedContentText,
+    body.data?.message?.buttonsMessage?.contentText,
+    typeof body.body === "string" ? body.body : "",
+    typeof body.content === "string" ? body.content : ""
+  );
 
   let type = "text";
   let mediaUrl = null;
@@ -13900,9 +14051,16 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       db.zapiRawWebhookLogs = db.zapiRawWebhookLogs.slice(0, 30);
     }
 
+    // Registra confirmação real de entrega/status (fromMe, DeliveryCallback, MessageStatusCallback) ANTES do filtro de texto vazio
+    const earlyDeliveryAck = recordZapiWebhookDeliveryOrStatus(req.body, db, saveDatabase);
+
     const incomingInfo = extractIncomingMessageInfo(req.body);
     if (!incomingInfo || (!incomingInfo.text && !incomingInfo.mediaUrl && incomingInfo.type === "text")) {
-      return res.status(200).json({ success: true, message: "Mensagem vazia ignorada" });
+      return res.status(200).json({
+        success: true,
+        message: earlyDeliveryAck.confirmed ? "Confirmação de entrega/status registrada" : "Mensagem vazia ignorada",
+        deliveryConfirmed: earlyDeliveryAck.confirmed
+      });
     }
 
     if (incomingInfo.fromMe) {
@@ -14386,12 +14544,28 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     res.status(200).json({ success: true, message: "Evento de conexão processado com sucesso" });
   });
 
+  // 19b. Webhook Z-API: Status de Entrega/Leitura (/api/whatsapp/webhook/message-status)
+  app.post("/api/whatsapp/webhook/message-status", async (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const expectedSecret = process.env.ZAPI_WEBHOOK_SECRET || db.zapiConfig?.webhookSecret;
+    if (expectedSecret) {
+      const providedToken = req.headers["client-token"] || req.headers["x-webhook-secret"] || req.query?.secret || "";
+      if (providedToken !== expectedSecret) {
+        return res.status(401).json({ error: "Unauthorized webhook request." });
+      }
+    }
+    const statusOut = recordZapiWebhookDeliveryOrStatus(req.body, db, saveDatabase);
+    return res.status(200).json({ success: true, ...statusOut });
+  });
+
   // 20. Webhook Z-API: Genérico / Fallback (/api/whatsapp/webhook)
   app.post("/api/whatsapp/webhook", async (req, res) => {
     const db = getDb();
     ensureDbDefaults();
     const eventType = String(req.body?.event || req.body?.type || "").toLowerCase();
     console.log(`[Z-API Webhook Geral] Evento '${eventType}':`, JSON.stringify(req.body));
+    recordZapiWebhookDeliveryOrStatus(req.body, db, saveDatabase);
 
     if (eventType.includes("disconnect") || req.body?.connected === false || req.body?.status === "disconnected") {
       await handleDisconnectionEvent({
@@ -15440,6 +15614,31 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     }
   });
 
+  // 5.0.6 Reprocessamento retroativo pontual de captura de veículo para 1 reserva específica
+  app.post("/api/whatsapp/reprocess-vehicle-capture", async (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const { reservationCode, force = false } = req.body || {};
+    if (!reservationCode) {
+      return res.status(400).json({ error: "Informe reservationCode (ex: RES-212-1084)." });
+    }
+    try {
+      const result = await reprocessRetroactiveVehicleForReservation({
+        db,
+        reservationCode: String(reservationCode).trim().toUpperCase(),
+        force: Boolean(force),
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn: appendMessageToConversation
+      });
+      res.json(result);
+    } catch (err) {
+      console.error("[Retroactive Vehicle Capture Endpoint] Erro:", err?.message || err);
+      res.status(500).json({ error: err?.message || "Erro ao reprocessar veículo retroativamente." });
+    }
+  });
+
   app.post("/api/whatsapp/chat/:phone/execute-action", async (req, res) => {
     const db = getDb();
     ensureDbDefaults();
@@ -15453,6 +15652,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
 
     const nowIso = new Date().toISOString();
     let executionResult = { success: false, message: "Ação não reconhecida." };
+    let checkedOutResForReplyGuard = null;
 
     try {
       if (actionType === "register_vehicle_plate") {
@@ -15551,6 +15751,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           notes: "Check-out confirmado em 1 clique via Sofia Assist no Chat"
         });
         const checkedOutRes = outResult?.reservation || targetRes || null;
+        checkedOutResForReplyGuard = checkedOutRes;
         cancelPendingStayRemindersForCheckout(db, saveDatabase, {
           reservation: checkedOutRes,
           flatNumber: outResult?.flatNumber || payload.flatNumber || targetRes?.flatNumber,
@@ -15598,7 +15799,17 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
 
       let sentReplyResult = null;
       const replyToSend = String(confirmReplyText || payload.confirmReply || "").trim();
-      if (sendConfirmReply && replyToSend && cleanPhone) {
+      const skipRedundantCheckoutReply = Boolean(
+        actionType === "confirm_guest_checkout" &&
+        checkedOutResForReplyGuard &&
+        (db.whatsappHistory || []).some(h =>
+          ((checkedOutResForReplyGuard.code && h.reservationCode === checkedOutResForReplyGuard.code) ||
+            (checkedOutResForReplyGuard.id && h.reservationId === checkedOutResForReplyGuard.id)) &&
+          (h.triggerEvent === "checkout_completed" || h.triggerEvent === "on_checkout") &&
+          isWhatsappHistorySuccessStatus(h.status)
+        )
+      );
+      if (sendConfirmReply && replyToSend && cleanPhone && !skipRedundantCheckoutReply) {
         const reqProto = req.headers["x-forwarded-proto"]
       ? String(req.headers["x-forwarded-proto"]).split(",")[0].trim()
       : (req.protocol || "https");

@@ -11,6 +11,8 @@ import {
   ensureCorpFlatsBootMigrations,
   sendZapiMessage,
   recordZapiDeliveryConfirmation,
+  recordZapiWebhookDeliveryOrStatus,
+  isZapiDeliveryConfirmed,
   markZapiWebhookAlive,
   clearZapiDeliveryWatchdogStateForTest
 } from "../artifacts/api-server/zapi-service.mjs";
@@ -297,10 +299,100 @@ test("Migração de boot e renderTemplateButtons removem botão CALL do tpl_pre_
   assert.equal(legacyPreTpl.buttons[0].id, "btn_portal");
 });
 
-test("Watchdog de entrega real reenvia automaticamente via /send-link ou /send-text quando /send-button-actions sofre descarte silencioso (sem echo), e NÃO duplica quando o echo chega (inclusive 9º dígito)", async () => {
+test("Por padrão (produção), /send-button-actions aceito pela Z-API NÃO dispara reenvio duplicado de check-out após 20s; parser lê hydratedTemplate mesmo com text.message vazio e MessageStatusCallback confirma entrega", async () => {
   const originalFetch = globalThis.fetch;
   try {
-    // ── Cenário A: Descarte silencioso (webhook vivo, mas sem echo do card) ──
+    // 1) Regressão real (check-out com 2 botões): com watchdog desativado por padrão, NÃO envia 2ª msg (/send-link) mesmo sem echo
+    clearZapiDeliveryWatchdogStateForTest();
+    markZapiWebhookAlive(Date.now());
+    const dbDefault = createMockDb();
+    dbDefault.zapiConfig.instanceId = "TEST_INST";
+    dbDefault.zapiConfig.token = "TEST_TOKEN";
+    dbDefault.zapiConfig.portalPreviewImage = "https://corpflats.com.br/previews/v3/portal-preview.jpg";
+
+    const callsDefault = [];
+    globalThis.fetch = async (url, init) => {
+      callsDefault.push({ url: String(url), body: JSON.parse(init?.body || "{}") });
+      return { ok: true, status: 200, json: async () => ({ messageId: "3EB0CHECKOUTOK001" }) };
+    };
+
+    const checkoutMsg = "Olá, *Evandro*! 🚪✨\nConfirmamos o seu check-out no *Flat 408* do *CorpFlats*.";
+    const resCheckout = await sendZapiMessage(dbDefault.zapiConfig, {
+      phone: "5511996439300",
+      message: checkoutMsg,
+      footer: "CorpFlats • Check-out Concluído",
+      buttons: [
+        { id: "btn_portal", type: "URL", label: "🏨 Ver Minha Reserva", url: "https://corpflats.com.br/minha-reserva/RES-212-1000" },
+        { id: "btn_site", type: "URL", label: "🌐 Reservar Novamente", url: "https://corpflats.com.br" }
+      ],
+      channelId: "guest_schedule",
+      triggerEvent: "checkout_completed",
+      db: dbDefault,
+      _deliveryWatchdogDelayMs: 30
+    });
+    assert.equal(resCheckout.success, true);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(callsDefault.length, 1, "Sem opt-in explícito, NÃO pode enviar 2ª mensagem (/send-link) após /send-button-actions aceito");
+    assert.match(callsDefault[0].url, /\/send-button-actions$/);
+
+    // 2) Parser extractIncomingMessageInfo: text: { message: "" } não pode bloquear hydratedTemplate.message
+    const parsedEmptyTextObj = extractIncomingMessageInfo({
+      type: "ReceivedCallback",
+      phone: "5511996439300",
+      fromMe: true,
+      fromApi: true,
+      messageId: "3EB0CHECKOUTOK001",
+      text: { message: "" },
+      hydratedTemplate: {
+        message: checkoutMsg,
+        footer: "CorpFlats • Check-out Concluído"
+      }
+    });
+    assert.equal(parsedEmptyTextObj.text, checkoutMsg, "Deve extrair hydratedTemplate.message mesmo quando text.message vier vazio");
+    assert.equal(parsedEmptyTextObj.fromMe, true);
+
+    // 3) recordZapiWebhookDeliveryOrStatus com MessageStatusCallback confirma entrega e promove sent -> delivered -> read
+    appendMessageToConversation(dbDefault, {
+      phone: "5511996439300",
+      senderName: "CorpFlats",
+      fromMe: true,
+      text: checkoutMsg,
+      type: "text",
+      triggerEvent: "checkout_completed",
+      reservationCode: "RES-212-1000",
+      status: "sent",
+      timestamp: new Date().toISOString(),
+      messageId: "3EB0CHECKOUTOK001"
+    });
+    const stDelivered = recordZapiWebhookDeliveryOrStatus({
+      type: "MessageStatusCallback",
+      status: "RECEIVED",
+      ids: ["3EB0CHECKOUTOK001"],
+      phone: "5511996439300"
+    }, dbDefault);
+    assert.equal(stDelivered.confirmed, true);
+    assert.equal(isZapiDeliveryConfirmed({ messageId: "3EB0CHECKOUTOK001", phone: "5511996439300", db: dbDefault }), true);
+    assert.equal(dbDefault.whatsappConversations[0].messages[0].status, "delivered");
+    assert.equal(dbDefault.whatsappConversations[0].messages[0].whatsappSentConfirmed, true);
+
+    const stRead = recordZapiWebhookDeliveryOrStatus({
+      type: "MessageStatusCallback",
+      status: "READ",
+      ids: ["3EB0CHECKOUTOK001"],
+      phone: "5511996439300"
+    }, dbDefault);
+    assert.equal(stRead.confirmed, true);
+    assert.equal(dbDefault.whatsappConversations[0].messages[0].status, "read");
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearZapiDeliveryWatchdogStateForTest();
+  }
+});
+
+test("Watchdog opt-in (_enableDeliveryWatchdog) reenvia automaticamente via /send-link ou /send-text quando /send-button-actions sofre descarte silencioso (sem echo), e NÃO duplica quando o echo chega (inclusive 9º dígito)", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // ── Cenário A: Descarte silencioso (webhook vivo, opt-in ativo, mas sem echo do card) ──
     clearZapiDeliveryWatchdogStateForTest();
     markZapiWebhookAlive(Date.now());
     const dbA = createMockDb();
@@ -331,6 +423,7 @@ test("Watchdog de entrega real reenvia automaticamente via /send-link ou /send-t
       triggerEvent: "pre_checkin_completed",
       db: dbA,
       saveDatabase: () => { savedA++; },
+      _enableDeliveryWatchdog: true,
       _deliveryWatchdogDelayMs: 40
     });
     assert.equal(resA.success, true);
@@ -391,6 +484,7 @@ test("Watchdog de entrega real reenvia automaticamente via /send-link ou /send-t
       channelId: "guest_schedule",
       triggerEvent: "pre_checkin_completed",
       db: dbB,
+      _enableDeliveryWatchdog: true,
       _deliveryWatchdogDelayMs: 60
     });
     appendMessageToConversation(dbB, {
@@ -446,6 +540,7 @@ test("Watchdog de entrega real reenvia automaticamente via /send-link ou /send-t
       channelId: "guest_schedule",
       triggerEvent: "pre_checkin_completed",
       db: dbC,
+      _enableDeliveryWatchdog: true,
       _deliveryWatchdogDelayMs: 40
     });
     await new Promise(r => setTimeout(r, 120));
