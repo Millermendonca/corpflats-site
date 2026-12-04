@@ -860,6 +860,20 @@ async function transmitViaMunicipalAdnIntegrator({
   };
 }
 
+// Gerador monotônico de nDPS de fallback para evitar colisões quando múltiplas notas são emitidas no mesmo segundo
+let _lastFallbackDpsNumber = 0;
+export function nextUniqueFallbackDpsNumber(currentNDps = "") {
+  const timeBased = Math.floor(Date.now() / 1000) % 900000 + 100000;
+  const currentNum = Number(String(currentNDps || "").replace(/\D/g, "")) || 0;
+  const candidate = Math.max(
+    _lastFallbackDpsNumber + 1,
+    timeBased,
+    currentNum >= 100000 ? currentNum + 1 : 0
+  );
+  _lastFallbackDpsNumber = candidate;
+  return String(candidate);
+}
+
 export async function processNationalInvoiceEmission({
   invoiceData,
   maxRetries = 1
@@ -996,13 +1010,13 @@ export async function processNationalInvoiceEmission({
     } else {
       sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
 
-      // Se o nDPS já tiver sido utilizado anteriormente na série (duplicidade de DPS), incrementa automaticamente
+      // Se o nDPS já tiver sido utilizado anteriormente na série (duplicidade de DPS), incrementa automaticamente sem colisão no mesmo segundo
       const dupErrors = sefinResult?.response?.erros || [];
       if (
         Array.isArray(dupErrors) &&
         dupErrors.some(e => /E0008|E0009|E0010|duplic|j[áa]\s+existe|j[áa]\s+foi\s+informad/i.test(`${e.Codigo || ""} ${e.Descricao || ""} ${e.Complemento || ""}`))
       ) {
-        currentNDps = String(Math.floor(Date.now() / 1000) % 900000 + 100000);
+        currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
         const retryInfDps = buildCanonicalInfDpsXml({
           idDPS: currentIdDps,
@@ -1034,7 +1048,7 @@ export async function processNationalInvoiceEmission({
         missingEndErrors.some(e => /end|endere[cç]o|xLgr|CEP|cMun|E02/i.test(`${e.Codigo || ""} ${e.Descricao || ""} ${e.Complemento || ""}`))
       ) {
         tomaXml = buildTomaXml(cMunToma, cepToma, true);
-        currentNDps = String(Math.floor(Date.now() / 1000) % 900000 + 100000);
+        currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
         const retryWithEndInfDps = buildCanonicalInfDpsXml({
           idDPS: currentIdDps,
@@ -1075,7 +1089,7 @@ export async function processNationalInvoiceEmission({
           endNac.CEP = cepToma;
         }
         tomaXml = buildTomaXml(cMunToma, cepToma);
-        currentNDps = String(Math.floor(Date.now() / 1000) % 900000 + 100000);
+        currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
         const retryCepInfDps = buildCanonicalInfDpsXml({
           idDPS: currentIdDps,

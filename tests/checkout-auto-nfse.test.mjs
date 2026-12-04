@@ -9,8 +9,11 @@ import {
   runCheckoutAutoBillingAndNfse,
   normalizeFiscalChannelKey,
   normalizeNfseChannelRules,
+  resolveNfseDeliveryPlan,
+  findCheckoutReservationForCleaningAction,
   setCheckoutAutoNfseTestHooks
 } from "../artifacts/api-server/demo-server.mjs";
+import { nextUniqueFallbackDpsNumber } from "../artifacts/api-server/national-nfse.mjs";
 import { buildOfficialNfseDraftForReservation } from "../artifacts/api-server/chat-service.mjs";
 import { handleWhatsAppFiscalFlow, handleInformCheckout } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 import { gerenciarNotaFiscalNfseTool } from "../artifacts/api-server/agent-architecture.mjs";
@@ -663,6 +666,8 @@ test("8. Hóspede comum (não-dev) pede NF no WhatsApp antes do check-out -> ati
     autoEmitInvoice: false
   };
   db.guests.push(guest);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const futureOutIso = new Date(Date.now() + 4 * 86400000).toISOString().slice(0, 10);
   const resInStay = {
     id: 9701,
     code: "RES-WA-REQ-01",
@@ -671,8 +676,8 @@ test("8. Hóspede comum (não-dev) pede NF no WhatsApp antes do check-out -> ati
     channel: "booking",
     status: "hospedado",
     checkoutDone: false,
-    checkinDate: "2026-11-18",
-    checkoutDate: "2026-11-22",
+    checkinDate: todayIso,
+    checkoutDate: futureOutIso,
     totalAmount: 900,
     paidAmount: 900,
     paymentStatus: "pago_total",
@@ -758,4 +763,243 @@ test("8. Hóspede comum (não-dev) pede NF no WhatsApp antes do check-out -> ati
   assert.equal(emittedInvoices().length, 1);
   assert.equal(emittedInvoices()[0].tomadorCpfCnpj, CPF_B);
   assert.ok(repliesAfter.some(m => /Nota Fiscal Emitida com Sucesso/i.test(m.message)));
+});
+
+test("9. Emissão em massa (4 reservas de Marcella solicitante + Viviane hóspede, mix sigilo true/false) envia 4/4 exclusivamente para Marcella e 0 para Viviane", async () => {
+  resetTestData();
+  const compMarcella = {
+    id: 77,
+    corporateName: "Clinica Marcella LTDA",
+    tradeName: "Clinica Marcella",
+    cnpj: CNPJ_A,
+    financialEmail: "marcella@clinica.com.br",
+    phone: "22999881111",
+    requesters: [{ id: "req_m1", name: "Marcella Costa", phone: "22999881111", email: "marcella@clinica.com.br", isDefault: true }]
+  };
+  db.companies.push(compMarcella);
+
+  const ids = [9801, 9802, 9803, 9804];
+  ids.forEach((id, idx) => {
+    db.reservations.push({
+      id,
+      code: `RES-MARC-${idx + 1}`,
+      flatId: 101 + idx,
+      flatNumber: String(113 + idx),
+      channel: "whatsapp",
+      status: "completed",
+      checkoutDone: true,
+      checkinDate: `2026-10-0${idx + 1}`,
+      checkoutDate: `2026-10-0${idx + 2}`,
+      totalAmount: 350,
+      paidAmount: 350,
+      paymentStatus: "pago_total",
+      guestName: "Viviane Hospede",
+      guestDocument: CPF_B,
+      guestPhone: "22999772222",
+      guestEmail: "viviane@pessoal.com",
+      companyId: 77,
+      requesterIsGuest1: false,
+      requesterType: "company",
+      requesterName: "Marcella Costa",
+      requesterPhone: "22999881111",
+      requesterInfo: { name: "Marcella Costa", phone: "22999881111", email: "marcella@clinica.com.br" },
+      invoiceRecipientType: "company",
+      // 2 com sigilo true e 2 com sigilo false (exatamente o cenário relatado!)
+      nfHideFromGuest: idx < 2
+    });
+  });
+
+  const resp = await fetch(`${baseUrl}/api/nfse/emit-batch`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items: ids })
+  });
+  assert.equal(resp.status, 200);
+  const data = await resp.json();
+  assert.equal(data.authorizedCount, 4);
+  assert.equal(data.failedCount, 0);
+  assert.equal(data.whatsappDeliveredCount, 4);
+  assert.equal(sentNfseWhatsapps.length, 4);
+  // Todas as 4 devem ter ido EXCLUSIVAMENTE para a Marcella (22999881111), NENHUMA para a Viviane (22999772222)
+  for (const w of sentNfseWhatsapps) {
+    assert.ok(String(w.opts.phone || "").endsWith("999881111"), `Esperava Marcella, recebeu ${w.opts.phone}`);
+    assert.ok(!String(w.opts.phone || "").endsWith("999772222"), "Nunca deve enviar para Viviane!");
+    assert.ok(Array.isArray(w.opts.phones) && w.opts.phones.every(t => !String(t.phone || "").endsWith("999772222")));
+  }
+  // E-mails nunca devem ir para viviane@pessoal.com
+  assert.ok(sentEmails.length > 0);
+  assert.ok(sentEmails.every(e => e.recipient !== "viviane@pessoal.com" && !(e.cc || []).includes("viviane@pessoal.com")));
+});
+
+test("10. Empresa com Sigilo Tarifário trava Hóspede no CRM/Modal; Empresa sem Sigilo com Hóspede+Solicitante marcados envia para ambos", async () => {
+  resetTestData();
+  // 10A. Criar empresa com sigilo=true tentando mandar guest=true -> backend força guest=false
+  const createResp = await fetch(`${baseUrl}/api/companies`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      corporateName: "Empresa Sigilosa S/A",
+      cnpj: CNPJ_B,
+      financialEmail: "fin@sigilosa.com.br",
+      defaultHideFinancialForGuest: true,
+      autoEmitInvoice: true,
+      defaultBillingRecipients: { guest: true, requester: true, company: true, financialResponsible: true }
+    })
+  });
+  assert.equal(createResp.status, 201);
+  const compSigilosa = await createResp.json();
+  assert.equal(compSigilosa.defaultHideFinancialForGuest, true);
+  assert.equal(compSigilosa.autoEmitInvoice, true);
+  assert.equal(compSigilosa.defaultBillingRecipients.guest, false);
+
+  const resSig = {
+    id: 9901,
+    code: "RES-COMP-SIG",
+    flatId: 101,
+    flatNumber: "113",
+    status: "completed",
+    checkoutDone: true,
+    guestName: "Viviane Hospede",
+    guestPhone: "22999772222",
+    guestEmail: "viviane@pessoal.com",
+    companyId: compSigilosa.id,
+    requesterIsGuest1: false,
+    requesterInfo: { name: "Marcella Costa", phone: "22999881111", email: "marcella@sigilosa.com.br" },
+    invoiceRecipientType: "company",
+    nfHideFromGuest: false // Mesmo false na reserva, empresa impõe sigilo!
+  };
+  const invSig = {
+    id: 99010,
+    numeroNfse: "99010",
+    reservationId: 9901,
+    reservationCode: "RES-COMP-SIG",
+    companyId: compSigilosa.id,
+    tomadorNome: compSigilosa.corporateName,
+    tomadorCpfCnpj: CNPJ_B,
+    guestName: "Viviane Hospede",
+    guestPhone: "22999772222",
+    invoiceRecipientType: "company",
+    status: "autorizada"
+  };
+  db.reservations.push(resSig);
+  db.invoices.push(invSig);
+
+  const recResp = await fetch(`${baseUrl}/api/nfse/whatsapp-recipients/99010`);
+  assert.equal(recResp.status, 200);
+  const recPlan = await recResp.json();
+  assert.equal(recPlan.isHiddenFromGuest, true);
+  assert.equal(recPlan.companyTariffPrivacy, true);
+  const vivianeCand = recPlan.candidates.find(c => c.role === "guest");
+  const marcellaCand = recPlan.candidates.find(c => c.role === "requester");
+  assert.equal(vivianeCand?.blockedByPrivacy, true);
+  assert.equal(vivianeCand?.selected, false);
+  assert.equal(marcellaCand?.selected, true);
+  assert.equal(recPlan.targets.length, 1);
+  assert.ok(recPlan.targets[0].phone.endsWith("999881111"));
+
+  // 10B. Desativar sigilo via PATCH /api/companies/:id e marcar guest=true E requester=true -> seleciona AMBOS (Marcella + Viviane)!
+  const patchResp = await fetch(`${baseUrl}/api/companies/${compSigilosa.id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      defaultHideFinancialForGuest: false,
+      defaultBillingRecipients: { guest: true, requester: true, company: false, financialResponsible: false }
+    })
+  });
+  assert.equal(patchResp.status, 200);
+  const planBoth = resolveNfseDeliveryPlan({ invoice: invSig, targetDb: db });
+  assert.equal(planBoth.isHiddenFromGuest, false);
+  assert.equal(planBoth.whatsappTargets.length, 2);
+  assert.ok(planBoth.whatsappTargets.some(t => t.phone.endsWith("999881111")));
+  assert.ok(planBoth.whatsappTargets.some(t => t.phone.endsWith("999772222")));
+});
+
+test("11. Auto-emissão herda autoEmitInvoice da Solicitante e da Empresa; Chave Mestra Global pausada grava motivo claro", async () => {
+  resetTestData();
+  // Solicitante Marcella tem autoEmitInvoice=true no CRM, enquanto Viviane (hóspede) e a reserva têm false e canal booking está off
+  db.guests.push(
+    { id: 301, fullName: "Viviane Hospede", documentNumber: CPF_B, phone: "22999772222", autoEmitInvoice: false },
+    { id: 302, fullName: "Marcella Solicitante", documentNumber: CPF_A, phone: "22999881111", email: "marcella@teste.com", autoEmitInvoice: true, tags: ["solicitante_terceiro"] }
+  );
+  const resReqAuto = {
+    id: 9911,
+    code: "RES-REQ-AUTO",
+    flatId: 101,
+    flatNumber: "113",
+    channel: "booking",
+    status: "completed",
+    checkoutDone: true,
+    checkinDate: "2026-11-18",
+    checkoutDate: "2026-11-20",
+    totalAmount: 420,
+    paidAmount: 420,
+    paymentStatus: "pago_total",
+    guestId: 301,
+    guestName: "Viviane Hospede",
+    guestPhone: "22999772222",
+    requesterIsGuest1: false,
+    requesterType: "other_person",
+    requesterInfo: { guestId: 302, name: "Marcella Solicitante", cpf: CPF_A, phone: "22999881111", email: "marcella@teste.com" },
+    invoiceRecipientType: "requester",
+    autoEmitInvoice: false
+  };
+  db.reservations.push(resReqAuto);
+
+  // 11A. Com Chave Mestra Global desligada -> bloqueia e grava autoInvoiceLastError claro
+  db.nfseConfig.channelRules.autoCheckout = false;
+  const outPaused = await runCheckoutAutoBillingAndNfse(resReqAuto, { triggerSource: "cleaning_completed" });
+  assert.equal(outPaused.skipped, true);
+  assert.equal(outPaused.reason, "global_auto_checkout_disabled");
+  assert.equal(resReqAuto.autoInvoiceStatus, "skipped_disabled_global");
+  assert.match(resReqAuto.autoInvoiceLastError || "", /Chave Mestra Global/i);
+
+  // 11B. Religando Chave Mestra Global -> herda autoEmitInvoice da Solicitante Marcella, emite e manda WhatsApp só para Marcella!
+  db.nfseConfig.channelRules.autoCheckout = true;
+  const outEmitted = await runCheckoutAutoBillingAndNfse(resReqAuto, { triggerSource: "cleaning_completed" });
+  assert.equal(outEmitted.autoInvoiceEmitted, true);
+  assert.equal(outEmitted.invoice.tomadorCpfCnpj, CPF_A);
+  assert.equal(sentNfseWhatsapps.length, 1);
+  assert.ok(String(sentNfseWhatsapps[0].opts.phone || "").endsWith("999881111"));
+});
+
+test("12. Carryover de limpeza (dia seguinte via checkoutReservationId) localiza reserva e nDPS fallback nunca colide no mesmo ms", () => {
+  resetTestData();
+  db.reservations.push({
+    id: 9921,
+    code: "RES-CARRYOVER",
+    flatId: 101,
+    flatNumber: "113",
+    status: "hospedado",
+    checkinDate: "2026-11-15",
+    checkoutDate: "2026-11-18",
+    checkoutDone: false
+  });
+  // Limpeza rodando no dia seguinte (2026-11-19) para check-out de 2026-11-18
+  const matchedById = findCheckoutReservationForCleaningAction(db, {
+    item: { flatId: 101, flatNumber: "113", checkoutReservationId: 9921, requestDate: "2026-11-18" },
+    flatId: 101,
+    flatNumber: "113",
+    targetDate: "2026-11-19",
+    todayStr: "2026-11-19"
+  });
+  assert.equal(matchedById?.id, 9921);
+
+  // Mesmo sem checkoutReservationId, fallback recente (últimos 7 dias) encontra a reserva pendente de checkout
+  const matchedCarryoverFallback = findCheckoutReservationForCleaningAction(db, {
+    item: { flatId: 101, flatNumber: "113", source: "checkout", requestDate: "2026-11-19" },
+    flatId: 101,
+    flatNumber: "113",
+    targetDate: "2026-11-19",
+    todayStr: "2026-11-19"
+  });
+  assert.equal(matchedCarryoverFallback?.id, 9921);
+
+  // 4 chamadas imediatas de nDPS fallback no mesmo milissegundo nunca colidem
+  const generated = new Set([
+    nextUniqueFallbackDpsNumber("100"),
+    nextUniqueFallbackDpsNumber("100"),
+    nextUniqueFallbackDpsNumber("100"),
+    nextUniqueFallbackDpsNumber("100")
+  ]);
+  assert.equal(generated.size, 4);
 });

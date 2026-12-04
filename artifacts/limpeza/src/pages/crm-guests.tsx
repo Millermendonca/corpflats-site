@@ -328,6 +328,8 @@ export default function CrmGuests() {
   const [compRecRequester, setCompRecRequester] = useState(true)
   const [compRecCompany, setCompRecCompany] = useState(true)
   const [compRecFinResp, setCompRecFinResp] = useState(true)
+  const [compHideFinancialForGuest, setCompHideFinancialForGuest] = useState(false)
+  const [compAutoEmitInvoice, setCompAutoEmitInvoice] = useState(false)
   const [compHasFixedRate, setCompHasFixedRate] = useState(false)
   const [compFixedRateMode, setCompFixedRateMode] = useState<FixedRateMode>("flat")
   const [compFixedDailyRate, setCompFixedDailyRate] = useState("")
@@ -1252,6 +1254,8 @@ export default function CrmGuests() {
     setCompRecRequester(true)
     setCompRecCompany(true)
     setCompRecFinResp(true)
+    setCompHideFinancialForGuest(false)
+    setCompAutoEmitInvoice(false)
     setCompHasFixedRate(false)
     setCompFixedRateMode("flat")
     setCompFixedDailyRate("")
@@ -1336,7 +1340,10 @@ export default function CrmGuests() {
     setCompFinRespPhone(mergedFinPhones[0] || "")
     setCompFinancialPhonesList(mergedFinPhones.length > 0 ? mergedFinPhones : [""])
     const dr = c.defaultBillingRecipients || {}
-    setCompRecGuest(Boolean(dr.guest))
+    const hasPrivacy = Boolean(c.defaultHideFinancialForGuest || c.hideFinancialForGuest || c.nfHideFromGuest)
+    setCompHideFinancialForGuest(hasPrivacy)
+    setCompAutoEmitInvoice(Boolean(c.autoEmitInvoice))
+    setCompRecGuest(hasPrivacy ? false : Boolean(dr.guest))
     setCompRecRequester(dr.requester !== false)
     setCompRecCompany(dr.company !== false)
     setCompRecFinResp(dr.financialResponsible !== false)
@@ -1503,8 +1510,13 @@ export default function CrmGuests() {
           email: unifiedFinEmails,
           phone: cleanFinPhones[0] || ""
         },
+        defaultHideFinancialForGuest: compHideFinancialForGuest,
+        hideFinancialForGuest: compHideFinancialForGuest,
+        nfHideFromGuest: compHideFinancialForGuest,
+        autoEmitInvoice: compAutoEmitInvoice,
+        defaultAutoEmitInvoice: compAutoEmitInvoice,
         defaultBillingRecipients: {
-          guest: compRecGuest,
+          guest: compHideFinancialForGuest ? false : compRecGuest,
           requester: compRecRequester,
           company: compRecCompany,
           financialResponsible: compRecFinResp,
@@ -5353,19 +5365,103 @@ export default function CrmGuests() {
                       </div>
                     )}
 
-                    <div className="space-y-1 pt-0.5">
-                      <div className="text-[10.5px] font-bold text-muted-foreground">
-                        Quem recebe Boletos e Notas Fiscais (usa os contatos do Setor Financeiro + Solicitante cadastrados acima):
-                      </div>
-                      <div className="flex flex-wrap gap-3 text-[11px] font-semibold">
-                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecGuest} onChange={e => setCompRecGuest(e.target.checked)} /> 👤 Hóspede</label>
-                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecRequester} onChange={e => setCompRecRequester(e.target.checked)} /> 📋 Solicitante da Reserva</label>
-                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecCompany} onChange={e => setCompRecCompany(e.target.checked)} /> 🏢 Setor Financeiro (E-mails/WhatsApps)</label>
-                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecFinResp} onChange={e => setCompRecFinResp(e.target.checked)} /> 💼 Resp. Financeiro</label>
-                      </div>
-                    </div>
                   </div>
                 )}
+
+                {/* Regras de Entrega de NFS-e / Boletos & Sigilo Tarifário (Sempre visível para qualquer empresa) */}
+                <div className="pt-2.5 mt-2 border-t border-[#0F3D4C]/15 space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <label className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition-colors ${compHideFinancialForGuest ? "bg-amber-500/10 border-amber-500/40" : "bg-background border-border hover:border-[#0F3D4C]/40"}`}>
+                      <input
+                        type="checkbox"
+                        checked={compHideFinancialForGuest}
+                        onChange={e => {
+                          const enabled = e.target.checked
+                          setCompHideFinancialForGuest(enabled)
+                          if (enabled) setCompRecGuest(false)
+                        }}
+                        className="mt-0.5 accent-[#0F3D4C]"
+                      />
+                      <span className="text-[11px] leading-tight">
+                        <strong className="block text-foreground">🔒 Sigilo Tarifário para Hóspede</strong>
+                        <span className="text-[10px] text-muted-foreground">
+                          Oculta valores, boletos e impede envio de NFS-e ao hóspede
+                        </span>
+                      </span>
+                    </label>
+
+                    <label className={`flex items-start gap-2 p-2.5 rounded-xl border cursor-pointer transition-colors ${compAutoEmitInvoice ? "bg-[#0F3D4C]/10 border-[#0F3D4C]/40" : "bg-background border-border hover:border-[#0F3D4C]/40"}`}>
+                      <input
+                        type="checkbox"
+                        checked={compAutoEmitInvoice}
+                        onChange={e => setCompAutoEmitInvoice(e.target.checked)}
+                        className="mt-0.5 accent-[#0F3D4C]"
+                      />
+                      <span className="text-[11px] leading-tight">
+                        <strong className="block text-foreground">⚡ Auto-emitir NFS-e no Check-out</strong>
+                        <span className="text-[10px] text-muted-foreground">
+                          Emite e envia automaticamente a nota ao confirmar saída
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[10.5px] font-bold text-[#0F3D4C] dark:text-[#E5C98B]">
+                      Quem recebe Notas Fiscais (NFS-e) e Boletos (WhatsApp + E-mail):
+                    </div>
+                    <div className="flex flex-wrap gap-3 text-[11px] font-semibold">
+                      <label
+                        className={`flex items-center gap-1.5 ${compHideFinancialForGuest ? "opacity-55 cursor-not-allowed" : "cursor-pointer"}`}
+                        title={compHideFinancialForGuest ? "Bloqueado: Sigilo tarifário ativo para o hóspede" : "Enviar NFS-e também para o hóspede da estadia"}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={compHideFinancialForGuest ? false : compRecGuest}
+                          disabled={compHideFinancialForGuest}
+                          onChange={e => {
+                            if (compHideFinancialForGuest) return
+                            setCompRecGuest(e.target.checked)
+                          }}
+                          className="accent-[#0F3D4C]"
+                        />
+                        <span>👤 Hóspede</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={compRecRequester}
+                          onChange={e => setCompRecRequester(e.target.checked)}
+                          className="accent-[#0F3D4C]"
+                        />
+                        <span>📋 Solicitante da Reserva</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={compRecCompany}
+                          onChange={e => setCompRecCompany(e.target.checked)}
+                          className="accent-[#0F3D4C]"
+                        />
+                        <span>🏢 Setor Financeiro (E-mails/WhatsApps)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={compRecFinResp}
+                          onChange={e => setCompRecFinResp(e.target.checked)}
+                          className="accent-[#0F3D4C]"
+                        />
+                        <span>💼 Resp. Financeiro</span>
+                      </label>
+                    </div>
+                    {compHideFinancialForGuest && (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/35 text-[10.5px] font-semibold text-amber-800 dark:text-amber-300">
+                        🔒 Sigilo tarifário ativo para hóspede — a opção <strong>Hóspede</strong> está bloqueada e as notas/boletos irão somente para os destinatários corporativos marcados.
+                      </div>
+                    )}
+                  </div>
+                </div>
               </div>
 
               <div className="space-y-1">

@@ -13681,7 +13681,28 @@ function propagateCompanyFinancialEmailsToReservations(targetDb = db, company = 
       };
       changed = true;
     }
-    if (!r.billingRecipients || r.billingRecipients.company !== true || r.billingRecipients.financialResponsible !== true) {
+    const compDefRec = company.defaultBillingRecipients && typeof company.defaultBillingRecipients === "object"
+      ? company.defaultBillingRecipients
+      : null;
+    const compEnforcesPrivacy = Boolean(
+      company.defaultHideFinancialForGuest || company.hideFinancialForGuest || company.nfHideFromGuest
+    );
+    if (compDefRec) {
+      const nextRec = {
+        guest: (compEnforcesPrivacy || r.nfHideFromGuest || r.hideFinancialForGuest) ? false : Boolean(compDefRec.guest),
+        requester: compDefRec.requester !== false,
+        company: compDefRec.company !== false,
+        financialResponsible: compDefRec.financialResponsible !== false,
+        sendEmail: compDefRec.sendEmail !== false,
+        sendWhatsapp: (compDefRec.sendWhatsapp ?? compDefRec.sendWhatsApp) !== false,
+        sendWhatsApp: (compDefRec.sendWhatsapp ?? compDefRec.sendWhatsApp) !== false
+      };
+      if (JSON.stringify(r.billingRecipients || null) !== JSON.stringify(nextRec)) {
+        r.billingRecipients = nextRec;
+        if (r.billingDeliveryRecipients) r.billingDeliveryRecipients = { ...nextRec };
+        changed = true;
+      }
+    } else if (!r.billingRecipients || r.billingRecipients.company !== true || r.billingRecipients.financialResponsible !== true) {
       r.billingRecipients = {
         guest: false,
         requester: true,
@@ -27369,12 +27390,13 @@ app.patch("/api/flats/:id", (req, res) => {
     }
 
     const authUser = getAuthUser(req);
-    const checkoutRes = (db.reservations || []).find(r =>
-      r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" &&
-      r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show" &&
-      (r.flatId === f.id || String(r.flatNumber) === String(f.number)) &&
-      (r.checkoutDate === todayStr || r.earlyCheckoutDate === todayStr)
-    );
+    const checkoutRes = findCheckoutReservationForCleaningAction(db, {
+      item: cleanReq || null,
+      flatId: f.id,
+      flatNumber: f.number,
+      targetDate: todayStr,
+      todayStr
+    });
     if (checkoutRes) {
       if (checkoutRes.isRoomMoveHistoricalSegment) {
         if (!req.body.isOccupied) {
@@ -31779,18 +31801,16 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
       }
 
       const todayRefVacant = getTodayStr();
-      const checkoutRes = targetDate <= todayRefVacant ? (db.reservations || []).find(r =>
-        r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" &&
-        r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show" &&
-        (r.flatId === item.flatId || String(r.flatNumber) === String(item.flatNumber || relatedFlat?.number || "")) &&
-        (r.checkoutDate <= todayRefVacant || r.earlyCheckoutDate <= todayRefVacant) &&
-        (
-          r.checkoutDate === targetDate ||
-          r.checkoutDate === (date || todayRefVacant) ||
-          r.earlyCheckoutDate === targetDate ||
-          r.earlyCheckoutDate === (date || todayRefVacant)
-        )
-      ) : null;
+      const checkoutRes = targetDate <= todayRefVacant
+        ? findCheckoutReservationForCleaningAction(db, {
+            item,
+            flatId: item.flatId,
+            flatNumber: item.flatNumber || relatedFlat?.number || "",
+            targetDate,
+            date,
+            todayStr: todayRefVacant
+          })
+        : null;
       if (checkoutRes) {
         if (checkoutRes.isRoomMoveHistoricalSegment) {
           if (isVacant) {
@@ -31889,13 +31909,16 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
     }
 
     const todayRefClean = getTodayStr();
-    const checkoutRes = targetDate <= todayRefClean ? (db.reservations || []).find(r =>
-      r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" &&
-      r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show" &&
-      (r.flatId === item.flatId || String(r.flatNumber) === String(item.flatNumber || relatedFlat?.number || "")) &&
-      r.checkoutDate <= todayRefClean &&
-      (r.checkoutDate === targetDate || r.checkoutDate === (date || todayRefClean))
-    ) : null;
+    const checkoutRes = targetDate <= todayRefClean
+      ? findCheckoutReservationForCleaningAction(db, {
+          item,
+          flatId: item.flatId,
+          flatNumber: item.flatNumber || relatedFlat?.number || "",
+          targetDate,
+          date,
+          todayStr: todayRefClean
+        })
+      : null;
     if (checkoutRes) {
       if (checkoutRes.isRoomMoveHistoricalSegment) {
         checkoutRes.checkoutDone = true;
@@ -49906,9 +49929,16 @@ app.post("/api/pms/reservations", async (req, res) => {
   const explicitSingleHideInput = req.body.hideFinancialForGuest !== undefined
     ? req.body.hideFinancialForGuest
     : (nfHideFromGuest !== null && nfHideFromGuest !== undefined ? nfHideFromGuest : null);
-  const resolvedNfHideFromGuest = explicitSingleHideInput !== null
-    ? Boolean(explicitSingleHideInput)
-    : (!resolvedRequesterIsGuest1 || (isB2b && resolvedInvRecipient !== "guest"));
+  const companyEnforcesTariffPrivacy = Boolean(
+    resolvedCompany?.defaultHideFinancialForGuest ||
+    resolvedCompany?.hideFinancialForGuest ||
+    resolvedCompany?.nfHideFromGuest
+  );
+  const resolvedNfHideFromGuest = companyEnforcesTariffPrivacy
+    ? true
+    : (explicitSingleHideInput !== null
+        ? Boolean(explicitSingleHideInput)
+        : (!resolvedRequesterIsGuest1 || (isB2b && resolvedInvRecipient !== "guest")));
   const singleResPortalToken = String(req.body.requesterPortalToken || `REQ_${crypto.randomBytes(12).toString("hex")}`).trim();
   const isCorporateCreateBilling = !isB2b && Boolean(
     resolvedCompany ||
@@ -70815,6 +70845,65 @@ function isReservationCheckoutClosedForNfse(resObj) {
   );
 }
 
+function findCheckoutReservationForCleaningAction(activeDb, { item = null, flatId = null, flatNumber = "", targetDate = "", date = "", todayStr = "" } = {}) {
+  const reservations = Array.isArray(activeDb?.reservations) ? activeDb.reservations : [];
+  if (reservations.length === 0) return null;
+  const refToday = todayStr || (typeof getTodayStr === "function" ? getTodayStr() : new Date().toISOString().slice(0, 10));
+  const refDate = targetDate || date || refToday;
+  const isInactiveStatus = (r) => {
+    const st = String(r?.status || "").trim().toLowerCase();
+    return ["cancelada", "cancelled", "cancelado", "expirada", "pre_reserva", "pendente", "no_show"].includes(st);
+  };
+  const matchesFlat = (r) => Boolean(
+    (flatId != null && Number(r.flatId) === Number(flatId)) ||
+    (flatNumber && String(r.flatNumber || "") === String(flatNumber))
+  );
+  const isEligibleOutDate = (r) => Boolean(
+    (r.checkoutDate && String(r.checkoutDate).slice(0, 10) <= refToday) ||
+    (r.earlyCheckoutDate && String(r.earlyCheckoutDate).slice(0, 10) <= refToday)
+  );
+
+  // 1) Prioridade máxima: reserva vinculada explicitamente ao card de limpeza (corrige carryover para o dia seguinte!)
+  const linkedIds = [item?.checkoutReservationId, item?.leavingReservationId, item?.source === "checkout" ? item?.reservationId : null]
+    .filter(v => v !== null && v !== undefined && v !== "");
+  for (const lid of linkedIds) {
+    const byId = reservations.find(r =>
+      r && !isInactiveStatus(r) &&
+      (Number(r.id) === Number(lid) || String(r.code || "") === String(lid)) &&
+      isEligibleOutDate(r)
+    );
+    if (byId) return byId;
+  }
+
+  // 2) Match exato por data de saída prevista ou check-out antecipado
+  const exactMatch = reservations.find(r =>
+    r && !isInactiveStatus(r) && matchesFlat(r) && isEligibleOutDate(r) && (
+      r.checkoutDate === refDate ||
+      r.checkoutDate === (date || refToday) ||
+      r.earlyCheckoutDate === refDate ||
+      r.earlyCheckoutDate === (date || refToday) ||
+      (item?.requestDate && (r.checkoutDate === item.requestDate || r.earlyCheckoutDate === item.requestDate))
+    )
+  );
+  if (exactMatch) return exactMatch;
+
+  // 3) Fallback seguro para limpeza carryover recente (últimos 7 dias) cuja saída ainda não teve check-out/NFS-e processados
+  const refTodayMs = new Date(`${refToday}T12:00:00Z`).getTime();
+  const recentCarryover = reservations
+    .filter(r => {
+      if (!r || isInactiveStatus(r) || !matchesFlat(r) || !isEligibleOutDate(r)) return false;
+      const outStr = String(r.earlyCheckoutDate || r.checkoutDate || "").slice(0, 10);
+      if (!outStr) return false;
+      const outMs = new Date(`${outStr}T12:00:00Z`).getTime();
+      if (!Number.isFinite(outMs) || !Number.isFinite(refTodayMs)) return false;
+      const diffDays = Math.round((refTodayMs - outMs) / 86400000);
+      if (diffDays < 0 || diffDays > 7) return false;
+      return Boolean(!r.checkoutDone || !r.invoiceId);
+    })
+    .sort((a, b) => String(b.earlyCheckoutDate || b.checkoutDate || "").localeCompare(String(a.earlyCheckoutDate || a.checkoutDate || "")))[0];
+  return recentCarryover || null;
+}
+
 function findMatchedCrmGuestForAutoNfse(r) {
   if (!r || !Array.isArray(db.guests)) return null;
   const rDocDigits = onlyDigits(r.guestDocument || r.guestCpf || r.document || "");
@@ -71085,9 +71174,11 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       return result;
     }
 
-    // 2.1 Chave Mestra Global ("Auto-Emissão no Check-out")
+    // 2.1 Chave Mestra Global ("Auto-Emissão no Check-out" — freio de emergência com visibilidade na reserva)
     if (!options.forceEmitAfterDocCollected && channelRules.autoCheckout === false) {
       reservation.autoInvoiceStatus = "skipped_disabled_global";
+      reservation.autoInvoiceLastError = "Auto-emissão pausada: Chave Mestra Global desligada em /notas → Configurações.";
+      saveDatabase("checkout_auto_nfse_disabled_global");
       result.skipped = true;
       result.reason = "global_auto_checkout_disabled";
       return result;
@@ -71132,6 +71223,30 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       : reservation;
 
     const matchedGuest = findMatchedCrmGuestForAutoNfse(primaryRes) || findMatchedCrmGuestForAutoNfse(reservation);
+    const matchedRequesterGuest = (() => {
+      if (!Array.isArray(db.guests)) return null;
+      const reqInfo = primaryRes.requesterInfo || reservation.requesterInfo || null;
+      const reqId = reqInfo?.guestId ? Number(reqInfo.guestId) : null;
+      const reqCpf = onlyDigits(reqInfo?.cpf || reqInfo?.document || primaryRes.requesterDocument || reservation.requesterDocument || "");
+      const reqPh = cleanPhone(reqInfo?.whatsapp || reqInfo?.phone || primaryRes.requesterPhone || reservation.requesterPhone || "");
+      const reqEm = String(reqInfo?.email || primaryRes.requesterEmail || reservation.requesterEmail || "").trim().toLowerCase();
+      if (!reqId && reqCpf.length !== 11 && reqPh.length < 10 && !reqEm) return null;
+      return db.guests.find(g => {
+        if (!g) return false;
+        if (reqId && Number(g.id) === reqId) return true;
+        const gd = onlyDigits(g.documentNumber || g.document || g.cpf || "");
+        if (reqCpf.length === 11 && gd === reqCpf) return true;
+        const gp = cleanPhone(g.phone || g.phoneNumber || "");
+        if (reqPh.length >= 10 && gp.length >= 10 && (gp === reqPh || gp.slice(-8) === reqPh.slice(-8))) return true;
+        const ge = String(g.email || "").trim().toLowerCase();
+        if (reqEm && ge && ge === reqEm) return true;
+        return false;
+      }) || null;
+    })();
+    const autoCheckCompId = primaryRes.companyId || reservation.companyId || matchedGuest?.companyId || null;
+    const matchedCompanyForAutoFlag = autoCheckCompId && Array.isArray(db.companies)
+      ? db.companies.find(c => c && (Number(c.id) === Number(autoCheckCompId) || String(c.id) === String(autoCheckCompId)))
+      : null;
     const normalizedChannel = normalizeFiscalChannelKey(primaryRes.channel || reservation.channel, primaryRes);
     const isChannelAutoEnabled = Boolean(channelRules[normalizedChannel]);
     const pkgAnyAutoRequested = targetResList.some(item => Boolean(item.autoEmitInvoice || item.confirmedFiscalData));
@@ -71139,6 +71254,8 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       reservation.autoEmitInvoice ||
       primaryRes.autoEmitInvoice ||
       matchedGuest?.autoEmitInvoice ||
+      matchedRequesterGuest?.autoEmitInvoice ||
+      matchedCompanyForAutoFlag?.autoEmitInvoice ||
       reservation.confirmedFiscalData ||
       primaryRes.confirmedFiscalData ||
       pkgAnyAutoRequested
@@ -71217,26 +71334,6 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       ? (tomadorDoc.length === 14 && isValidCnpj(tomadorDoc))
       : ((tomadorDoc.length === 11 && isValidCpf(tomadorDoc)) || (tomadorDoc.length === 14 && isValidCnpj(tomadorDoc) && Boolean(confFiscal?.tomadorCpfCnpj)));
 
-    const resolvedHideFromGuest = targetResList.some(item => Boolean(item?.nfHideFromGuest));
-    const guestPersonalPhonesSet = resolvedHideFromGuest
-      ? (typeof collectReservationGuestPersonalPhones === "function"
-          ? collectReservationGuestPersonalPhones(targetResList, db)
-          : new Set(targetResList.flatMap(x => [
-              x?.guestPhone,
-              x?.phone,
-              x?.requesterIsGuest1 ? (x?.requesterPhone || x?.requesterInfo?.phone) : "",
-              ...(Array.isArray(x?.guests) ? x.guests.map(g => g?.phone || g?.phoneNumber) : [])
-            ]).map(p => cleanPhone(p || "")).filter(p => p.length >= 8)))
-      : new Set();
-    const isPersonalGuestPhoneSafe = (raw) => {
-      const p = cleanPhone(raw || "");
-      if (!p || p.length < 8) return false;
-      if (typeof isGuestPersonalPhone === "function") {
-        return isGuestPersonalPhone(p, guestPersonalPhonesSet);
-      }
-      return Array.from(guestPersonalPhonesSet).some(gp => gp === p || gp.slice(-8) === p.slice(-8));
-    };
-
     const companyId = officialDraft?.companyId || primaryRes.companyId || matchedGuest?.companyId || null;
     const company = companyId && Array.isArray(db.companies)
       ? db.companies.find(c => c && (Number(c.id) === Number(companyId) || String(c.id) === String(companyId)))
@@ -71246,27 +71343,28 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       ? db.agencies.find(a => a && (Number(a.id) === Number(agencyId) || String(a.id) === String(agencyId)))
       : null;
 
-    const candidateNonGuestPhones = [
-      !primaryRes.requesterIsGuest1 ? (primaryRes.requesterInfo?.whatsapp || primaryRes.requesterInfo?.phone || primaryRes.requesterPhone) : "",
-      expectedRecipientType === "agency" ? (primaryRes.agencyAgentPhone || agency?.phone) : "",
-      expectedRecipientType === "company" ? company?.phone : "",
-      confFiscal?.tomadorTelefone,
-      officialDraft?.tomadorTelefone
-    ].map(p => cleanPhone(p || "")).filter(p => p.length >= 10 && (!resolvedHideFromGuest || !isPersonalGuestPhoneSafe(p)));
-
-    const safeWhatsappTargetPhone = resolvedHideFromGuest
-      ? (candidateNonGuestPhones[0] || "")
-      : (
-          cleanPhone(
-            (expectedRecipientType === "requester" ? (primaryRes.requesterInfo?.whatsapp || primaryRes.requesterInfo?.phone) : "") ||
-            confFiscal?.tomadorTelefone ||
-            officialDraft?.tomadorTelefone ||
-            primaryRes.guestPhone ||
-            matchedGuest?.phone ||
-            candidateNonGuestPhones[0] ||
-            ""
-          )
-        );
+    const autoDeliveryPlan = resolveNfseDeliveryPlan({
+      reservation: primaryRes,
+      reservations: targetResList,
+      company,
+      agency,
+      guest: matchedGuest,
+      overrides: {
+        invoiceRecipientType: expectedRecipientType,
+        companyId: company ? Number(company.id) : (companyId ? Number(companyId) : null),
+        agencyId: agency ? Number(agency.id) : (agencyId ? Number(agencyId) : null),
+        ...(Array.isArray(officialDraft?.nfDeliveryEmails) && officialDraft.nfDeliveryEmails.length > 0 ? { emails: officialDraft.nfDeliveryEmails } : {})
+      },
+      targetDb: db
+    });
+    const resolvedHideFromGuest = autoDeliveryPlan.isHiddenFromGuest;
+    const safeWhatsappTargetPhone =
+      autoDeliveryPlan.primaryPhone ||
+      (
+        !resolvedHideFromGuest && !autoDeliveryPlan.hasSeparateRequester
+          ? cleanPhone(confFiscal?.tomadorTelefone || officialDraft?.tomadorTelefone || primaryRes.guestPhone || matchedGuest?.phone || "")
+          : ""
+      );
 
     // 2.5 Falta de CPF/CNPJ válido para o tomador escolhido → Pergunta automaticamente no WhatsApp!
     if (!tomadorNome || !hasValidTomadorDoc) {
@@ -71278,8 +71376,8 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
         item.autoInvoiceLastError = missingErr;
       }
 
-      const displayContactName = resolvedHideFromGuest
-        ? (primaryRes.requesterInfo?.name || company?.tradeName || company?.corporateName || agency?.tradeName || "Cliente")
+      const displayContactName = (resolvedHideFromGuest || autoDeliveryPlan.hasSeparateRequester)
+        ? (autoDeliveryPlan.primaryRecipientName || primaryRes.requesterInfo?.name || company?.tradeName || company?.corporateName || agency?.tradeName || "Cliente")
         : (primaryRes.guestName || tomadorNome || "Hóspede");
       const firstName = String(displayContactName).trim().split(/\s+/)[0] || "Hóspede";
       const flatsLabel = isMultiFlatPkg
@@ -71485,9 +71583,10 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       requesterIsGuest1: Boolean(primaryRes.requesterIsGuest1),
       tomadorNome: toTitleCase(tomadorNome),
       tomadorCpfCnpj: tomadorDoc,
-      tomadorEmail: String(officialDraft?.tomadorEmail || "").trim().toLowerCase(),
-      tomadorTelefone: resolvedHideFromGuest ? safeWhatsappTargetPhone : cleanPhone(officialDraft?.tomadorTelefone || safeWhatsappTargetPhone || ""),
+      tomadorEmail: String(getPrimaryEmail(autoDeliveryPlan.allowedEmails) || officialDraft?.tomadorEmail || "").trim().toLowerCase(),
+      tomadorTelefone: (resolvedHideFromGuest || autoDeliveryPlan.hasSeparateRequester) ? safeWhatsappTargetPhone : cleanPhone(officialDraft?.tomadorTelefone || safeWhatsappTargetPhone || ""),
       whatsappTargetPhone: safeWhatsappTargetPhone,
+      whatsappTargetPhones: autoDeliveryPlan.whatsappTargets,
       tomadorEndereco: String(officialDraft?.tomadorEndereco || "").trim(),
       tomadorNumero: String(officialDraft?.tomadorNumero || "").trim(),
       tomadorComplemento: String(officialDraft?.tomadorComplemento || "").trim(),
@@ -71500,8 +71599,8 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       discriminacao: payloadDiscriminacao,
       descricaoServico: payloadDiscriminacao,
       nfHideFromGuest: resolvedHideFromGuest,
-      nfDeliveryEmails: Array.isArray(officialDraft?.nfDeliveryEmails) ? officialDraft.nfDeliveryEmails : (Array.isArray(primaryRes.nfDeliveryEmails) ? primaryRes.nfDeliveryEmails : undefined),
-      skipAutoWhatsapp: Boolean(resolvedHideFromGuest && !safeWhatsappTargetPhone)
+      nfDeliveryEmails: autoDeliveryPlan.allowedEmails.length > 0 ? autoDeliveryPlan.allowedEmails : (Array.isArray(officialDraft?.nfDeliveryEmails) ? officialDraft.nfDeliveryEmails : (Array.isArray(primaryRes.nfDeliveryEmails) ? primaryRes.nfDeliveryEmails : undefined)),
+      skipAutoWhatsapp: Boolean((resolvedHideFromGuest || !autoDeliveryPlan.flags.guest) && !safeWhatsappTargetPhone && autoDeliveryPlan.whatsappTargets.length === 0)
     };
 
     const nfseOut = await executeNfseEmissionInternal(nfsePayload);
@@ -84644,21 +84743,39 @@ export async function executeNfseEmissionInternal(payload) {
     });
 
     let whatsappDispatch = null;
+    const deliveryPlanForAutoWa = resolveNfseDeliveryPlan({
+      invoice: newInvoice,
+      reservation: matchedRes || null,
+      targetDb: db
+    });
+    const explicitAutoWaPhones = Array.isArray(payload.whatsappTargetPhones) && payload.whatsappTargetPhones.length > 0
+      ? payload.whatsappTargetPhones
+      : (payload.whatsappTargetPhone ? [payload.whatsappTargetPhone] : undefined);
     const canAttemptAutoWhatsapp = Boolean(
       !payload.skipAutoWhatsapp &&
-      (!newInvoice.nfHideFromGuest || Boolean(payload.whatsappTargetPhone))
+      (
+        (Array.isArray(explicitAutoWaPhones) && explicitAutoWaPhones.length > 0) ||
+        deliveryPlanForAutoWa.whatsappTargets.length > 0
+      )
     );
     if ((process.env.NODE_ENV !== "test" || _checkoutAutoNfseTestHooks?.dispatchNfseWhatsapp) && canAttemptAutoWhatsapp) {
       try {
+        const primaryAutoWaPhone =
+          payload.whatsappTargetPhone ||
+          deliveryPlanForAutoWa.primaryPhone ||
+          undefined;
         if (_checkoutAutoNfseTestHooks?.dispatchNfseWhatsapp) {
           whatsappDispatch = await _checkoutAutoNfseTestHooks.dispatchNfseWhatsapp(newInvoice, {
             autoTriggered: true,
-            phone: payload.whatsappTargetPhone || undefined
+            phone: primaryAutoWaPhone,
+            phones: explicitAutoWaPhones || deliveryPlanForAutoWa.whatsappTargets,
+            deliveryPlan: deliveryPlanForAutoWa
           });
         } else {
           whatsappDispatch = await dispatchNfseInvoiceWhatsApp(newInvoice, {
             autoTriggered: true,
-            phone: payload.whatsappTargetPhone || undefined
+            phone: !explicitAutoWaPhones ? undefined : (explicitAutoWaPhones.length === 1 && typeof explicitAutoWaPhones[0] === "string" ? explicitAutoWaPhones[0] : undefined),
+            phones: explicitAutoWaPhones && !(explicitAutoWaPhones.length === 1 && typeof explicitAutoWaPhones[0] === "string") ? explicitAutoWaPhones : undefined
           });
         }
       } catch (waErr) {
@@ -84689,7 +84806,13 @@ export async function executeNfseEmissionInternal(payload) {
       linkPrefeitura: newInvoice.linkPrefeitura,
       qrCodeUrl: newInvoice.qrCodeUrl,
       whatsappSent: Boolean(whatsappDispatch?.sent || whatsappDispatch?.pdfSent),
-      whatsappPhone: whatsappDispatch?.phone || null,
+      whatsappPhone: whatsappDispatch?.phone || deliveryPlanForAutoWa.primaryPhone || null,
+      whatsappRecipientName: whatsappDispatch?.recipientName || deliveryPlanForAutoWa.primaryRecipientName || null,
+      whatsappSentCount: Number(whatsappDispatch?.sentCount ?? (whatsappDispatch?.sent || whatsappDispatch?.pdfSent ? 1 : 0)),
+      whatsappFailedCount: Number(whatsappDispatch?.failedCount ?? 0),
+      whatsappDeliveries: Array.isArray(whatsappDispatch?.deliveries) ? whatsappDispatch.deliveries : [],
+      whatsappBlockedByPrivacy: Boolean(whatsappDispatch?.blockedByPrivacy || (deliveryPlanForAutoWa.isHiddenFromGuest && !canAttemptAutoWhatsapp)),
+      whatsappError: whatsappDispatch?.error || (!canAttemptAutoWhatsapp && !payload.skipAutoWhatsapp ? (deliveryPlanForAutoWa.isHiddenFromGuest ? "Sigilo tarifário ativo sem telefone de solicitante/financeiro cadastrado." : "Sem telefone WhatsApp elegível para envio.") : null),
       emailSent: Boolean(emailDispatch?.sent),
       emailsSent: Array.isArray(emailDispatch?.emailsSent) ? emailDispatch.emailsSent : []
     };
@@ -85462,6 +85585,24 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
             : (batchGuestPhoneSet instanceof Set && rawBatchTel && rawBatchTel.length >= 8 && Array.from(batchGuestPhoneSet).some(gp => gp && gp.length >= 8 && (gp === rawBatchTel || gp.slice(-8) === rawBatchTel.slice(-8))))
         )) ? "" : rawBatchTel;
 
+        const batchDeliveryPlan = resolveNfseDeliveryPlan({
+          reservation: reservationObj,
+          company,
+          agency,
+          guest,
+          overrides: {
+            invoiceRecipientType: isAg ? "agency" : (isReq ? "requester" : (isPj ? "company" : "guest")),
+            companyId: company?.id ? Number(company.id) : null,
+            agencyId: agency?.id ? Number(agency.id) : null
+          },
+          targetDb: db
+        });
+        const effectiveBatchHide = batchDeliveryPlan.isHiddenFromGuest;
+        const effectiveBatchEmails = batchDeliveryPlan.allowedEmails.length > 0
+          ? batchDeliveryPlan.allowedEmails
+          : safeBatchDeliveryList;
+        const effectiveBatchTel = batchDeliveryPlan.primaryPhone || (effectiveBatchHide ? safeBatchTel : (batchDeliveryPlan.flags.guest ? safeBatchTel : ""));
+
         const rmSummaryBatch = reservationObj.roomMoveGroupId ? computeRoomMoveConsolidatedSummary(db, reservationObj) : null;
         const hasRmBatch = Boolean(rmSummaryBatch && rmSummaryBatch.segments.length > 1);
         const batchBreakdown = computeReservationAccommodationAndConsumption(reservationObj, db);
@@ -85482,14 +85623,16 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
           agencyId: agency?.id ? Number(agency.id) : null,
           invoiceRecipientType: isAg ? "agency" : (isReq ? "requester" : (isPj ? "company" : "guest")),
           requesterIsGuest1: Boolean(reservationObj.requesterIsGuest1),
-          nfDeliveryEmails: safeBatchDeliveryList,
-          nfHideFromGuest: batchHideFromGuest,
+          nfDeliveryEmails: effectiveBatchEmails,
+          nfHideFromGuest: effectiveBatchHide,
+          whatsappTargetPhone: batchDeliveryPlan.primaryPhone || "",
+          whatsappTargetPhones: batchDeliveryPlan.whatsappTargets,
           consolidatedGuestEmails: Array.from(batchGuestPersonalSet),
           sistemaEmissor: "padrao_nacional",
           tomadorNome,
           tomadorCpfCnpj: tomadorDoc,
-          tomadorEmail: getPrimaryEmail(safeBatchTomadorEmails),
-          tomadorTelefone: safeBatchTel,
+          tomadorEmail: getPrimaryEmail(effectiveBatchEmails.length > 0 ? effectiveBatchEmails : safeBatchTomadorEmails),
+          tomadorTelefone: effectiveBatchTel,
           tomadorEndereco: isAg ? (agency.address || agency.logradouro) : (isReq ? (reqCrm?.address || reqCrm?.logradouro || reqCrm?.street) : (isPj ? (company?.address || company?.logradouro || guest?.address) : (guest?.address || guest?.logradouro))),
           tomadorNumero: isAg ? agency.number : (isReq ? (reqCrm?.number || reqCrm?.streetNumber) : (isPj ? (company?.number || guest?.number) : guest?.number)),
           tomadorComplemento: isAg ? agency.complement : (isReq ? reqCrm?.complement : (isPj ? (company?.complement || guest?.complement) : guest?.complement)),
@@ -85683,10 +85826,36 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
                             ? (company?.phone || (!objHide ? guest?.phone : "") || "")
                             : (!objHide ? (reservationObj.guestPhone || guest?.phone || "") : ""))))
             );
+            const objDeliveryPlan = resolveNfseDeliveryPlan({
+              reservation: reservationObj,
+              company,
+              agency,
+              guest,
+              overrides: {
+                invoiceRecipientType: payload.invoiceRecipientType,
+                companyId: payload.companyId || null,
+                agencyId: payload.agencyId || null,
+                ...(payload.nfHideFromGuest !== undefined ? { nfHideFromGuest: Boolean(payload.nfHideFromGuest) } : {}),
+                ...(Array.isArray(payload.nfDeliveryEmails) && payload.nfDeliveryEmails.length > 0 ? { emails: payload.nfDeliveryEmails } : {})
+              },
+              targetDb: db
+            });
+            payload.nfHideFromGuest = objDeliveryPlan.isHiddenFromGuest;
+            payload.nfDeliveryEmails = objDeliveryPlan.allowedEmails;
+            if (!payload.tomadorEmail) {
+              payload.tomadorEmail = getPrimaryEmail(objDeliveryPlan.allowedEmails);
+            }
+            if (!payload.whatsappTargetPhone && objDeliveryPlan.primaryPhone) {
+              payload.whatsappTargetPhone = objDeliveryPlan.primaryPhone;
+            }
+            if (!Array.isArray(payload.whatsappTargetPhones) || payload.whatsappTargetPhones.length === 0) {
+              payload.whatsappTargetPhones = objDeliveryPlan.whatsappTargets;
+            }
             const isObjGuestPh = typeof isGuestPersonalPhone === "function"
               ? isGuestPersonalPhone(rawObjTel, objGuestPhoneSet)
               : (objGuestPhoneSet instanceof Set && rawObjTel && rawObjTel.length >= 8 && Array.from(objGuestPhoneSet).some(gp => gp && gp.length >= 8 && (gp === rawObjTel || gp.slice(-8) === rawObjTel.slice(-8))));
-            payload.tomadorTelefone = (objHide && isObjGuestPh) ? "" : rawObjTel;
+            const fallbackSafeObjTel = ((payload.nfHideFromGuest || !objDeliveryPlan.flags.guest) && isObjGuestPh) ? "" : rawObjTel;
+            payload.tomadorTelefone = objDeliveryPlan.primaryPhone || fallbackSafeObjTel;
           }
         }
       }
@@ -85721,11 +85890,25 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
             invoice: existingInv,
             numeroNfse: existingInv.numeroNfse,
             danfseUrl: existingInv.danfseUrl,
-            reservationId: payload.reservationId
+            pdfUrl: existingInv.pdfUrl,
+            reservationId: payload.reservationId,
+            reservationCode: payload.reservationCode || reservationObj?.code || null,
+            flatNumber: payload.flatNumber || reservationObj?.flatNumber || "",
+            guestName: reservationObj?.guestName || existingInv.guestName || "",
+            tomadorNome: existingInv.tomadorNome || payload.tomadorNome || "",
+            whatsappSent: Boolean(existingInv.lastWhatsappSentAt),
+            whatsappDeliveries: Array.isArray(existingInv.lastWhatsappDeliveries) ? existingInv.lastWhatsappDeliveries : [],
+            emailSent: Array.isArray(existingInv.emailedRecipients) && existingInv.emailedRecipients.length > 0,
+            emailsSent: Array.isArray(existingInv.emailedRecipients) ? existingInv.emailedRecipients : []
           });
           authorizedCount++;
           continue;
         }
+      }
+
+      // Espaçamento seguro entre itens do lote para evitar rajadas na SEFIN e rate-limit na Z-API
+      if (results.length > 0 && process.env.NODE_ENV !== "test") {
+        await new Promise(resolve => setTimeout(resolve, 1500));
       }
 
       const emissionResult = await executeNfseEmissionInternal(payload);
@@ -85740,7 +85923,22 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
           invoice: emissionResult.invoice,
           numeroNfse: emissionResult.numeroNfse,
           danfseUrl: emissionResult.danfseUrl,
-          reservationId: payload?.reservationId || null
+          pdfUrl: emissionResult.pdfUrl,
+          reservationId: payload?.reservationId || null,
+          reservationCode: payload?.reservationCode || reservationObj?.code || null,
+          flatNumber: payload?.flatNumber || reservationObj?.flatNumber || "",
+          guestName: reservationObj?.guestName || emissionResult.invoice?.guestName || "",
+          tomadorNome: emissionResult.invoice?.tomadorNome || payload?.tomadorNome || "",
+          whatsappSent: Boolean(emissionResult.whatsappSent),
+          whatsappPhone: emissionResult.whatsappPhone || null,
+          whatsappRecipientName: emissionResult.whatsappRecipientName || null,
+          whatsappSentCount: Number(emissionResult.whatsappSentCount || 0),
+          whatsappFailedCount: Number(emissionResult.whatsappFailedCount || 0),
+          whatsappDeliveries: Array.isArray(emissionResult.whatsappDeliveries) ? emissionResult.whatsappDeliveries : [],
+          whatsappBlockedByPrivacy: Boolean(emissionResult.whatsappBlockedByPrivacy),
+          whatsappError: emissionResult.whatsappError || null,
+          emailSent: Boolean(emissionResult.emailSent),
+          emailsSent: Array.isArray(emissionResult.emailsSent) ? emissionResult.emailsSent : []
         });
       } else {
         failedCount++;
@@ -85748,7 +85946,11 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
           success: false,
           error: emissionResult.error,
           reservationId: payload?.reservationId || item?.reservationId || (typeof item === "number" ? item : null),
-          retryQueued: emissionResult.retryQueued
+          reservationCode: payload?.reservationCode || reservationObj?.code || null,
+          flatNumber: payload?.flatNumber || reservationObj?.flatNumber || "",
+          guestName: reservationObj?.guestName || "",
+          tomadorNome: payload?.tomadorNome || "",
+          retryQueued: Boolean(emissionResult.retryQueued)
         });
       }
     } catch (err) {
@@ -85762,12 +85964,16 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
   }
 
   saveDatabase();
+  const whatsappDeliveredCount = results.filter(r => r.success && r.whatsappSent).length;
+  const whatsappPendingOrFailedCount = results.filter(r => r.success && !r.alreadyEmitted && !r.whatsappSent).length;
   res.json({
     success: failedCount === 0,
     total: items.length,
     processedCount: items.length,
     authorizedCount,
     failedCount,
+    whatsappDeliveredCount,
+    whatsappPendingOrFailedCount,
     results
   });
 });
@@ -88047,19 +88253,21 @@ app.post("/api/nfse/adn-sync", async (req, res) => {
 });
 
 // Helper central de disparo da NFS-e (PDF + link) no WhatsApp com bypass da trava de teste (exclusivo NFS-e)
-async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
-  if (!inv) return { success: false, sent: false, pdfSent: false };
+function resolveNfseDeliveryPlan({
+  invoice = null,
+  reservation = null,
+  reservations = null,
+  company = null,
+  agency = null,
+  guest = null,
+  overrides = null,
+  targetDb = null
+} = {}) {
+  const activeDb = targetDb || db;
+  const inv = invoice || null;
 
-  const linkedRes = Array.isArray(db.reservations)
-    ? db.reservations.find(r =>
-        r && (
-          (inv.reservationId && Number(r.id) === Number(inv.reservationId)) ||
-          (inv.reservationCode && String(r.code) === String(inv.reservationCode))
-        )
-      )
-    : null;
-  const linkedResList = Array.isArray(db.reservations)
-    ? db.reservations.filter(r =>
+  const matchedResFromInv = inv && Array.isArray(activeDb?.reservations)
+    ? activeDb.reservations.filter(r =>
         r && (
           (inv.reservationId && Number(r.id) === Number(inv.reservationId)) ||
           (inv.reservationCode && String(r.code) === String(inv.reservationCode)) ||
@@ -88068,213 +88276,767 @@ async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
         )
       )
     : [];
-  const effectiveLinkedResList = linkedResList.length > 0 ? linkedResList : (linkedRes ? [linkedRes] : []);
-  const invDocClean = onlyDigits(inv.tomadorCpfCnpj || "");
-  const normInvRecType = String(inv.invoiceRecipientType || "").trim().toLowerCase();
+  const rawResList = [
+    ...(Array.isArray(reservations) ? reservations : []),
+    ...(reservation ? [reservation] : []),
+    ...matchedResFromInv
+  ].filter(Boolean);
+  const seenResKeys = new Set();
+  const effectiveLinkedResList = [];
+  for (const r of rawResList) {
+    const rk = r.id != null ? `id:${r.id}` : (r.code ? `code:${r.code}` : null);
+    if (rk && seenResKeys.has(rk)) continue;
+    if (rk) seenResKeys.add(rk);
+    effectiveLinkedResList.push(r);
+  }
+  const primaryRes = reservation || effectiveLinkedResList[0] || null;
+
+  const invDocClean = onlyDigits(inv?.tomadorCpfCnpj || "");
+  const normInvRecType = String(
+    overrides?.invoiceRecipientType ||
+    inv?.invoiceRecipientType ||
+    primaryRes?.invoiceRecipientType ||
+    ""
+  ).trim().toLowerCase();
+
+  const anyRequesterIsGuest1 = effectiveLinkedResList.some(r => r?.requesterIsGuest1 === true);
   const isInvThirdPartyRequester = Boolean(
     invDocClean.length === 11 &&
     ["requester", "requester_pf", "other_person", "third_party"].includes(normInvRecType) &&
-    !effectiveLinkedResList.some(r => Boolean(r?.requesterIsGuest1)) &&
+    !anyRequesterIsGuest1 &&
     !effectiveLinkedResList.some(r => {
       const rDoc = onlyDigits(r?.guestDocument || r?.document || "");
       if (rDoc && rDoc === invDocClean) return true;
       return Array.isArray(r?.guests) && r.guests.some(rg => onlyDigits(rg?.cpf || rg?.document || rg?.documentNumber || "") === invDocClean);
     })
   );
-  const linkedGuest = Array.isArray(db.guests)
-    ? db.guests.find(g => {
+
+  const resolvedGuest = guest || (Array.isArray(activeDb?.guests)
+    ? activeDb.guests.find(g => {
         if (!g) return false;
         if (isInvThirdPartyRequester) {
           const gDoc = onlyDigits(g.documentNumber || g.document || g.cpf || "");
           if (gDoc && gDoc === invDocClean) return false;
-          if (linkedRes?.requesterInfo?.guestId && Number(g.id) === Number(linkedRes.requesterInfo.guestId)) return false;
+          if (primaryRes?.requesterInfo?.guestId && Number(g.id) === Number(primaryRes.requesterInfo.guestId)) return false;
           if (effectiveLinkedResList.some(r => r?.requesterInfo?.guestId && Number(g.id) === Number(r.requesterInfo.guestId))) return false;
-          if (Array.isArray(g.tags) && g.tags.includes("solicitante_terceiro") && linkedRes?.guestName && String(g.fullName || g.name || "").trim().toLowerCase() !== String(linkedRes.guestName).trim().toLowerCase()) return false;
+          if (Array.isArray(g.tags) && g.tags.includes("solicitante_terceiro") && primaryRes?.guestName && String(g.fullName || g.name || "").trim().toLowerCase() !== String(primaryRes.guestName).trim().toLowerCase()) return false;
         }
         return (
-          (inv.guestId && Number(g.id) === Number(inv.guestId)) ||
-          (linkedRes?.guestId && Number(g.id) === Number(linkedRes.guestId)) ||
-          (inv.guestName && String(g.fullName || g.name || "").trim().toLowerCase() === String(inv.guestName).trim().toLowerCase())
+          (primaryRes?.guestId && Number(g.id) === Number(primaryRes.guestId)) ||
+          (inv?.guestId && !isInvThirdPartyRequester && Number(g.id) === Number(inv.guestId)) ||
+          (primaryRes?.guestName && String(g.fullName || g.name || "").trim().toLowerCase() === String(primaryRes.guestName).trim().toLowerCase()) ||
+          (inv?.guestName && String(g.fullName || g.name || "").trim().toLowerCase() === String(inv.guestName).trim().toLowerCase())
         );
       })
-    : null;
+    : null);
 
-  const isHiddenFromGuest = Boolean(inv.nfHideFromGuest || linkedRes?.nfHideFromGuest || effectiveLinkedResList.some(r => Boolean(r?.nfHideFromGuest)));
-  const extraWaPhoneSources = [
-    inv.guestPhone,
-    linkedGuest?.phone,
-    linkedGuest?.phoneNumber
+  const compId = overrides?.companyId ?? inv?.companyId ?? primaryRes?.companyId ?? resolvedGuest?.companyId ?? null;
+  const resolvedCompany = company || (compId && Array.isArray(activeDb?.companies)
+    ? activeDb.companies.find(c => c && (Number(c.id) === Number(compId) || String(c.id) === String(compId)))
+    : null);
+
+  const agId = overrides?.agencyId ?? inv?.agencyId ?? primaryRes?.agencyId ?? resolvedGuest?.agencyId ?? null;
+  const resolvedAgency = agency || (agId && Array.isArray(activeDb?.agencies)
+    ? activeDb.agencies.find(a => a && (Number(a.id) === Number(agId) || String(a.id) === String(agId)))
+    : null);
+
+  const companyTariffPrivacy = Boolean(
+    resolvedCompany?.defaultHideFinancialForGuest ||
+    resolvedCompany?.hideFinancialForGuest ||
+    resolvedCompany?.nfHideFromGuest
+  );
+  const agencyTariffPrivacy = Boolean(
+    resolvedAgency?.defaultHideFinancialForGuest ||
+    resolvedAgency?.hideFinancialForGuest ||
+    resolvedAgency?.nfHideFromGuest
+  );
+  const reservationTariffPrivacy = Boolean(
+    inv?.nfHideFromGuest ||
+    primaryRes?.nfHideFromGuest ||
+    primaryRes?.hideFinancialForGuest ||
+    effectiveLinkedResList.some(r => Boolean(r?.nfHideFromGuest || r?.hideFinancialForGuest))
+  );
+  const isHiddenFromGuest = Boolean(
+    overrides?.nfHideFromGuest !== undefined
+      ? (Boolean(overrides.nfHideFromGuest) || companyTariffPrivacy || agencyTariffPrivacy)
+      : (reservationTariffPrivacy || companyTariffPrivacy || agencyTariffPrivacy)
+  );
+
+  // Detecta se existe Solicitante diferente do Hóspede usando a lógica canônica do sistema
+  const recips = primaryRes && typeof getReservationRecipients === "function"
+    ? getReservationRecipients(primaryRes, activeDb)
+    : null;
+  const explicitReqName = String(primaryRes?.requesterInfo?.name || primaryRes?.requesterName || "").trim();
+  const explicitReqPhone = cleanPhone(
+    primaryRes?.validatedRequesterWhatsapp ||
+    primaryRes?.requesterInfo?.whatsapp ||
+    primaryRes?.requesterInfo?.phone ||
+    primaryRes?.requesterPhone ||
+    primaryRes?.agencyAgentPhone ||
+    ""
+  );
+  const explicitReqEmail = parseEmailList([
+    primaryRes?.requesterInfo?.email,
+    primaryRes?.requesterEmail,
+    primaryRes?.agencyAgentEmail
+  ])[0] || "";
+  const stayGuestName = String(primaryRes?.guestName || inv?.guestName || resolvedGuest?.fullName || resolvedGuest?.name || "").trim();
+  const stayGuestPhone = cleanPhone(
+    primaryRes?.guestPhone ||
+    primaryRes?.guests?.[0]?.phone ||
+    resolvedGuest?.phone ||
+    resolvedGuest?.phoneNumber ||
+    (!isHiddenFromGuest ? inv?.guestPhone : "") ||
+    ""
+  );
+  const stayGuestEmail = parseEmailList([
+    primaryRes?.guestEmail,
+    primaryRes?.guests?.[0]?.email,
+    resolvedGuest?.email
+  ])[0] || "";
+
+  const phonesDiffer = (a, b) => {
+    const ca = cleanPhone(a || "");
+    const cb = cleanPhone(b || "");
+    if (ca.length < 8 || cb.length < 8) return false;
+    return ca !== cb && ca.slice(-8) !== cb.slice(-8);
+  };
+  const companyHasOwnContactOrRequester = Boolean(
+    resolvedCompany && (
+      (Array.isArray(resolvedCompany.requesters) && resolvedCompany.requesters.some(cr => cr && (cr.phone || cr.email || cr.name))) ||
+      cleanPhone(resolvedCompany.phone || resolvedCompany.whatsapp || resolvedCompany.telefone || "").length >= 10 ||
+      (typeof parsePhoneList === "function" && parsePhoneList([resolvedCompany.financialPhones, resolvedCompany.financialResponsible?.phone, resolvedCompany.financialResponsiblePhone].filter(Boolean).join("; ")).length > 0) ||
+      parseEmailList([resolvedCompany.financialEmail, resolvedCompany.emailFinanceiro, resolvedCompany.financialResponsible?.email, resolvedCompany.financialResponsibleEmail]).length > 0 ||
+      Boolean(resolvedCompany.defaultBillingRecipients) ||
+      companyTariffPrivacy
+    )
+  );
+  const hasExplicitThirdPartyRequester = Boolean(
+    primaryRes?.requesterIsGuest1 === false ||
+    ["other_person", "third_party", "agency", "agency_b2b"].includes(String(primaryRes?.requesterType || "").trim().toLowerCase()) ||
+    ["requester", "other_person", "third_party", "agency"].includes(normInvRecType) ||
+    isInvThirdPartyRequester ||
+    Boolean(resolvedAgency) ||
+    (explicitReqPhone && (!stayGuestPhone || phonesDiffer(explicitReqPhone, stayGuestPhone))) ||
+    (explicitReqEmail && (!stayGuestEmail || explicitReqEmail !== stayGuestEmail)) ||
+    (explicitReqName && stayGuestName && !areGuestNamesCompatible(explicitReqName, stayGuestName))
+  );
+  const hasSeparateRequester = Boolean(
+    !anyRequesterIsGuest1 && (
+      hasExplicitThirdPartyRequester ||
+      companyHasOwnContactOrRequester ||
+      (Boolean(recips?.requester?.isDifferentFromGuest) && (hasExplicitThirdPartyRequester || companyHasOwnContactOrRequester || isHiddenFromGuest))
+    )
+  );
+
+  // Coleta telefones e e-mails pessoais do hóspede (nunca contaminando com telefone/e-mail do solicitante terceiro)
+  const extraGuestPhones = [
+    resolvedGuest?.phone,
+    resolvedGuest?.phoneNumber,
+    (!isHiddenFromGuest && !hasSeparateRequester && inv?.guestPhone) ? inv.guestPhone : ""
   ];
-  if (effectiveLinkedResList.length === 0) {
-    if (!isInvThirdPartyRequester && inv.guestId && Array.isArray(db.guests)) {
-      const gRec = db.guests.find(g => g && Number(g.id) === Number(inv.guestId));
-      if (gRec?.phone) extraWaPhoneSources.push(gRec.phone);
-      if (gRec?.phoneNumber) extraWaPhoneSources.push(gRec.phoneNumber);
-    }
-    if (Array.isArray(db.guestAccounts)) {
-      for (const acc of db.guestAccounts) {
-        if (!acc) continue;
-        const aDoc = onlyDigits(acc.documentNumber || acc.document || acc.cpf || "");
-        if ((!isInvThirdPartyRequester && inv.guestId && Number(acc.guestId) === Number(inv.guestId)) || (!isInvThirdPartyRequester && invDocClean.length === 11 && aDoc === invDocClean)) {
-          if (acc.phone) extraWaPhoneSources.push(acc.phone);
-          if (acc.phoneNumber) extraWaPhoneSources.push(acc.phoneNumber);
-        }
-      }
+  if (effectiveLinkedResList.length === 0 && inv) {
+    if (!isInvThirdPartyRequester && inv.guestPhone) extraGuestPhones.push(inv.guestPhone);
+    if (!isInvThirdPartyRequester && inv.guestId && Array.isArray(activeDb?.guests)) {
+      const gRec = activeDb.guests.find(g => g && Number(g.id) === Number(inv.guestId));
+      if (gRec?.phone) extraGuestPhones.push(gRec.phone);
+      if (gRec?.phoneNumber) extraGuestPhones.push(gRec.phoneNumber);
     }
   }
-  const waGuestPhoneSet = typeof collectReservationGuestPersonalPhones === "function"
-    ? collectReservationGuestPersonalPhones(effectiveLinkedResList, db, extraWaPhoneSources)
+  const guestPersonalPhoneSet = typeof collectReservationGuestPersonalPhones === "function"
+    ? collectReservationGuestPersonalPhones(effectiveLinkedResList, activeDb, extraGuestPhones)
     : (() => {
-        const phSet = new Set();
-        const addPh = (raw) => {
+        const s = new Set();
+        const add = (raw) => {
           const p = cleanPhone(raw || "");
           if (p && p.length >= 8) {
-            phSet.add(p);
-            if (p.length >= 12 && p.startsWith("55")) phSet.add(p.slice(2));
+            s.add(p);
+            if (p.length >= 12 && p.startsWith("55")) s.add(p.slice(2));
           }
         };
-        for (const s of extraWaPhoneSources) addPh(s);
-        const gIds = new Set(!isInvThirdPartyRequester && inv.guestId ? [Number(inv.guestId)] : []);
-        const gDocs = new Set(!isInvThirdPartyRequester && invDocClean.length === 11 ? [invDocClean] : []);
+        for (const p of extraGuestPhones) add(p);
         for (const r of effectiveLinkedResList) {
-          if (!r) continue;
-          if (r.guestId) gIds.add(Number(r.guestId));
-          const rDoc = onlyDigits(r.guestDocument || r.document || "");
-          if (rDoc && rDoc.length !== 14) gDocs.add(rDoc);
-          addPh(r.guestPhone || r.phone || r.whatsapp);
-          if (r.requesterIsGuest1) addPh(r.requesterPhone || r.requesterInfo?.phone || r.requesterInfo?.whatsapp);
-          if (Array.isArray(r.guests)) {
-            for (const rg of r.guests) {
-              if (!rg) continue;
-              if (rg.guestId) gIds.add(Number(rg.guestId));
-              const rgD = onlyDigits(rg.cpf || rg.document || rg.documentNumber || "");
-              if (rgD && rgD.length !== 14) gDocs.add(rgD);
-              addPh(rg.phone || rg.phoneNumber || rg.whatsapp);
-            }
+          add(r?.guestPhone || r?.phone || r?.whatsapp);
+          if (r?.requesterIsGuest1) add(r?.requesterPhone || r?.requesterInfo?.phone || r?.requesterInfo?.whatsapp);
+          if (Array.isArray(r?.guests)) {
+            for (const rg of r.guests) add(rg?.phone || rg?.phoneNumber || rg?.whatsapp);
           }
         }
-        for (const g of (Array.isArray(db.guests) ? db.guests : [])) {
-          if (!g) continue;
-          const gd = onlyDigits(g.documentNumber || g.document || g.cpf || "");
-          const gp = cleanPhone(g.phone || g.phoneNumber || "");
-          if ((g.id && gIds.has(Number(g.id))) || (gd && gDocs.has(gd)) || (gp && gp.length >= 8 && Array.from(phSet).some(p => p === gp || p.slice(-8) === gp.slice(-8)))) addPh(gp);
-        }
-        for (const acc of (Array.isArray(db.guestAccounts) ? db.guestAccounts : [])) {
-          if (!acc) continue;
-          const ad = onlyDigits(acc.documentNumber || acc.document || acc.cpf || "");
-          const ap = cleanPhone(acc.phone || acc.phoneNumber || "");
-          if ((acc.guestId && gIds.has(Number(acc.guestId))) || (ad && gDocs.has(ad)) || (ap && ap.length >= 8 && Array.from(phSet).some(p => p === ap || p.slice(-8) === ap.slice(-8)))) addPh(ap);
-        }
-        return phSet;
+        return s;
       })();
-  const isWaGuestPhone = (raw) => {
+
+  const extraGuestEmails = [
+    resolvedGuest?.email,
+    ...effectiveLinkedResList.map(r => r?.guestEmail)
+  ];
+  const guestPersonalEmailSet = typeof collectReservationGuestPersonalEmails === "function"
+    ? collectReservationGuestPersonalEmails(effectiveLinkedResList, activeDb, extraGuestEmails)
+    : new Set(parseEmailList([
+        ...extraGuestEmails,
+        ...effectiveLinkedResList.flatMap(r => [
+          r?.email,
+          r?.requesterIsGuest1 ? (r?.requesterEmail || r?.requesterInfo?.email) : "",
+          ...(Array.isArray(r?.guests) ? r.guests.map(g => g?.email || g?.guestEmail) : [])
+        ])
+      ]));
+
+  const isGuestPh = (raw) => {
     const p = cleanPhone(raw || "");
     if (!p || p.length < 8) return false;
     return typeof isGuestPersonalPhone === "function"
-      ? isGuestPersonalPhone(p, waGuestPhoneSet)
-      : (waGuestPhoneSet instanceof Set && Array.from(waGuestPhoneSet).some(gp => gp && gp.length >= 8 && (gp === p || gp.slice(-8) === p.slice(-8))));
+      ? isGuestPersonalPhone(p, guestPersonalPhoneSet)
+      : Array.from(guestPersonalPhoneSet).some(gp => gp && gp.length >= 8 && (gp === p || gp.slice(-8) === p.slice(-8)));
   };
-  const rawPhone =
-    opts.phone ||
-    (!isHiddenFromGuest && (inv.guestPhone || linkedRes?.guestPhone || linkedRes?.guests?.[0]?.phone || linkedGuest?.phone)) ||
-    inv.tomadorTelefone ||
-    (!isHiddenFromGuest ? (linkedRes?.guestPhone || linkedGuest?.phone) : "") ||
-    "";
-  const cleanPhoneNum = onlyDigits(rawPhone);
-  if (isHiddenFromGuest && (!cleanPhoneNum || isWaGuestPhone(cleanPhoneNum))) {
-    return { success: false, sent: false, pdfSent: false, blockedByPrivacy: true };
+  const isGuestEm = (raw) => {
+    const em = String(raw || "").trim().toLowerCase();
+    return Boolean(em && guestPersonalEmailSet.has(em));
+  };
+
+  // Resolve flags efetivas de destinatários (Overrides > Reserva > Empresa > Agência > Padrão Seguro)
+  const explicitRecSrc =
+    overrides?.recipients ||
+    primaryRes?.billingRecipients ||
+    primaryRes?.billingDeliveryRecipients ||
+    resolvedCompany?.defaultBillingRecipients ||
+    resolvedAgency?.defaultBillingRecipients ||
+    null;
+
+  const hasCompanyOrAgency = Boolean(resolvedCompany || resolvedAgency);
+  const hasFinancialResp = Boolean(
+    primaryRes?.financialResponsible?.phone ||
+    primaryRes?.financialResponsible?.email ||
+    resolvedCompany?.financialPhones ||
+    resolvedCompany?.financialResponsible?.phone ||
+    resolvedCompany?.financialResponsible?.email ||
+    resolvedCompany?.financialResponsiblePhone ||
+    resolvedCompany?.financialResponsibleEmail ||
+    resolvedAgency?.financialEmail
+  );
+
+  let flags;
+  if (explicitRecSrc && typeof explicitRecSrc === "object") {
+    flags = {
+      guest: Boolean(explicitRecSrc.guest),
+      requester: explicitRecSrc.requester !== undefined ? Boolean(explicitRecSrc.requester) : hasSeparateRequester,
+      company: explicitRecSrc.company !== undefined ? Boolean(explicitRecSrc.company) : hasCompanyOrAgency,
+      financialResponsible: explicitRecSrc.financialResponsible !== undefined ? Boolean(explicitRecSrc.financialResponsible) : hasFinancialResp
+    };
+  } else if (hasSeparateRequester) {
+    // Padrão seguro: quando há solicitante diferente do hóspede (empresa, agência ou PF terceiro),
+    // envia SOMENTE para Solicitante / Financeiro — nunca para o hóspede por padrão.
+    flags = {
+      guest: false,
+      requester: true,
+      company: hasCompanyOrAgency,
+      financialResponsible: hasFinancialResp
+    };
+  } else {
+    flags = {
+      guest: true,
+      requester: false,
+      company: false,
+      financialResponsible: false
+    };
   }
-  const displayRecipientName = (!isHiddenFromGuest && (inv.guestName || linkedRes?.guestName || linkedGuest?.fullName || linkedGuest?.name)) || inv.tomadorNome || "Hóspede";
-  const firstName = String(displayRecipientName).trim().split(/\s+/)[0] || "Hóspede";
+
+  // Trava absoluta: Sigilo Tarifário impede envio ao hóspede
+  if (isHiddenFromGuest) {
+    flags.guest = false;
+  }
+
+  // Localiza solicitante cadastrado na empresa ou no CRM (para buscar telefone/e-mail atualizados)
+  const compRequesters = Array.isArray(resolvedCompany?.requesters) ? resolvedCompany.requesters : [];
+  const normReqNm = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+  const explicitCompReqId = String(primaryRes?.requesterInfo?.companyRequesterId || primaryRes?.companyRequesterId || "").trim();
+  const matchedCompReq =
+    (explicitCompReqId ? compRequesters.find(cr => cr && String(cr.id) === explicitCompReqId) : null) ||
+    (explicitReqName ? compRequesters.find(cr => cr && normReqNm(cr.name) === normReqNm(explicitReqName)) : null) ||
+    (explicitReqPhone ? compRequesters.find(cr => cr && cr.phone && !phonesDiffer(cr.phone, explicitReqPhone)) : null) ||
+    (compRequesters.find(cr => cr && cr.isDefault) || compRequesters[0] || null);
+
+  const reqCrmGuest = hasSeparateRequester && Array.isArray(activeDb?.guests)
+    ? activeDb.guests.find(g => {
+        if (!g) return false;
+        if (primaryRes?.requesterInfo?.guestId && Number(g.id) === Number(primaryRes.requesterInfo.guestId)) return true;
+        const reqCpf = onlyDigits(primaryRes?.requesterInfo?.cpf || primaryRes?.requesterInfo?.document || primaryRes?.requesterDocument || "");
+        const gDoc = onlyDigits(g.documentNumber || g.document || g.cpf || "");
+        if (reqCpf.length === 11 && gDoc === reqCpf) return true;
+        const gPh = cleanPhone(g.phone || g.phoneNumber || "");
+        if (explicitReqPhone.length >= 10 && gPh.length >= 10 && !phonesDiffer(gPh, explicitReqPhone)) return true;
+        return false;
+      })
+    : null;
+
+  // Monta lista de candidatos WhatsApp (para o modal rápido e para o envio automático)
+  const whatsappCandidates = [];
+  const seenCandidateKeys = new Set();
+  const phoneKey = (raw) => {
+    const p = cleanPhone(raw || "");
+    if (p.length < 10) return "";
+    return p.slice(-8);
+  };
+  const pushWaCandidate = ({ role, roleLabel, name, phone, selected, blockedByPrivacy = false, blockedReason = "" }) => {
+    const cp = cleanPhone(phone || "");
+    if (cp.length < 10) return;
+    const key = phoneKey(cp);
+    // Para hóspede bloqueado por sigilo, ainda mostramos no modal como bloqueado mesmo se outro papel não tiver aquele número
+    if (seenCandidateKeys.has(key)) {
+      // Se já existe um candidato com esse mesmo número e o atual está marcado, preserva selected se permitido
+      const existing = whatsappCandidates.find(c => phoneKey(c.phone) === key);
+      if (existing && selected && !existing.blockedByPrivacy && !blockedByPrivacy) {
+        existing.selected = true;
+      }
+      return;
+    }
+    seenCandidateKeys.add(key);
+    whatsappCandidates.push({
+      role,
+      roleLabel,
+      name: String(name || roleLabel || "Destinatário").trim(),
+      phone: cp,
+      selected: Boolean(selected && !blockedByPrivacy),
+      blockedByPrivacy: Boolean(blockedByPrivacy),
+      blockedReason: blockedByPrivacy ? (blockedReason || "Sigilo tarifário ativo para o hóspede") : ""
+    });
+  };
+
+  const allowPhoneForNonGuest = (raw) => {
+    const cp = cleanPhone(raw || "");
+    if (cp.length < 10) return false;
+    if ((isHiddenFromGuest || !flags.guest) && isGuestPh(cp)) return false;
+    return true;
+  };
+
+  // 1) Solicitante (sempre primeira prioridade quando há solicitante diferente do hóspede)
+  if (hasSeparateRequester || flags.requester) {
+    const reqPhoneCandidates = [
+      primaryRes?.validatedRequesterWhatsapp,
+      primaryRes?.requesterInfo?.whatsapp,
+      primaryRes?.requesterInfo?.phone,
+      primaryRes?.requesterPhone,
+      matchedCompReq?.phone,
+      reqCrmGuest?.phone,
+      reqCrmGuest?.phoneNumber,
+      primaryRes?.agencyAgentPhone,
+      recips?.requester?.phone,
+      (normInvRecType === "requester" || isInvThirdPartyRequester) ? inv?.tomadorTelefone : ""
+    ].filter(p => allowPhoneForNonGuest(p));
+    const resolvedReqName =
+      explicitReqName ||
+      matchedCompReq?.name ||
+      reqCrmGuest?.fullName ||
+      reqCrmGuest?.name ||
+      (recips?.requester?.name && !areGuestNamesCompatible(recips.requester.name, stayGuestName) ? recips.requester.name : "") ||
+      resolvedAgency?.agents?.[0]?.name ||
+      (isInvThirdPartyRequester ? inv?.tomadorNome : "") ||
+      "Solicitante";
+    if (reqPhoneCandidates[0]) {
+      pushWaCandidate({
+        role: "requester",
+        roleLabel: "Solicitante",
+        name: resolvedReqName,
+        phone: reqPhoneCandidates[0],
+        selected: Boolean(flags.requester)
+      });
+    }
+  }
+
+  // 2) Responsável Financeiro / Setor Financeiro da Empresa
+  const finPhonesRaw = typeof parsePhoneList === "function"
+    ? parsePhoneList([
+        primaryRes?.financialResponsible?.whatsapp,
+        primaryRes?.financialResponsible?.phone,
+        resolvedCompany?.financialPhones,
+        resolvedCompany?.financialResponsible?.phone,
+        resolvedCompany?.financialResponsiblePhone
+      ].filter(Boolean).join("; "))
+    : [];
+  const finRespName =
+    primaryRes?.financialResponsible?.name ||
+    resolvedCompany?.financialResponsible?.name ||
+    resolvedCompany?.tradeName ||
+    resolvedCompany?.corporateName ||
+    "Financeiro";
+  for (const fp of finPhonesRaw) {
+    if (!allowPhoneForNonGuest(fp)) continue;
+    pushWaCandidate({
+      role: "financialResponsible",
+      roleLabel: "Financeiro",
+      name: finRespName,
+      phone: fp,
+      selected: Boolean(flags.financialResponsible || flags.company)
+    });
+  }
+
+  // 3) Telefone Geral da Empresa / Agência
+  const compAgencyPhonesRaw = typeof parsePhoneList === "function"
+    ? parsePhoneList([
+        resolvedAgency?.whatsapp,
+        resolvedAgency?.phone,
+        resolvedCompany?.whatsapp,
+        resolvedCompany?.phone,
+        resolvedCompany?.telefone,
+        (["company", "agency"].includes(normInvRecType) && inv?.tomadorTelefone) ? inv.tomadorTelefone : ""
+      ].filter(Boolean).join("; "))
+    : [];
+  const compAgencyName =
+    resolvedAgency?.tradeName ||
+    resolvedAgency?.corporateName ||
+    resolvedCompany?.tradeName ||
+    resolvedCompany?.corporateName ||
+    inv?.tomadorNome ||
+    "Empresa";
+  for (const cp of compAgencyPhonesRaw) {
+    if (!allowPhoneForNonGuest(cp)) continue;
+    pushWaCandidate({
+      role: resolvedAgency ? "agency" : "company",
+      roleLabel: resolvedAgency ? "Agência" : "Empresa",
+      name: compAgencyName,
+      phone: cp,
+      selected: Boolean(flags.company)
+    });
+  }
+
+  // 4) Hóspede (bloqueado se sigilo tarifário ativo; desmarcado por padrão se houver solicitante separado)
+  if (stayGuestPhone.length >= 10) {
+    pushWaCandidate({
+      role: "guest",
+      roleLabel: "Hóspede",
+      name: stayGuestName || "Hóspede",
+      phone: stayGuestPhone,
+      selected: Boolean(flags.guest && !isHiddenFromGuest),
+      blockedByPrivacy: isHiddenFromGuest,
+      blockedReason: companyTariffPrivacy
+        ? "Sigilo tarifário ativo no cadastro da Empresa"
+        : (agencyTariffPrivacy ? "Sigilo tarifário ativo na Agência" : "Sigilo tarifário ativo na Reserva")
+    });
+  }
+
+  // 5) Nota avulsa sem reserva vinculada (fallback para tomadorTelefone / guestPhone da própria nota)
+  if (effectiveLinkedResList.length === 0 && inv && whatsappCandidates.length === 0) {
+    const standalonePh = cleanPhone(inv.tomadorTelefone || (!isHiddenFromGuest ? inv.guestPhone : "") || "");
+    if (standalonePh.length >= 10 && (!isHiddenFromGuest || !isGuestPh(standalonePh))) {
+      pushWaCandidate({
+        role: normInvRecType === "company" ? "company" : (normInvRecType === "agency" ? "agency" : (normInvRecType === "requester" ? "requester" : "guest")),
+        roleLabel: normInvRecType === "company" ? "Empresa" : (normInvRecType === "agency" ? "Agência" : "Tomador"),
+        name: inv.tomadorNome || inv.guestName || "Cliente",
+        phone: standalonePh,
+        selected: true
+      });
+    }
+  }
+
+  const whatsappTargets = whatsappCandidates.filter(c => c.selected && !c.blockedByPrivacy);
+
+  // Monta lista de e-mails permitidos respeitando flags + sigilo tarifário
+  const blockGuestEmails = Boolean(isHiddenFromGuest || !flags.guest);
+  const rawEmailCandidates = parseEmailList([
+    overrides?.emails,
+    inv?.nfDeliveryEmails,
+    ...effectiveLinkedResList.map(r => r?.nfDeliveryEmails),
+    flags.requester
+      ? [
+          primaryRes?.requesterInfo?.email,
+          primaryRes?.requesterEmail,
+          matchedCompReq?.email,
+          reqCrmGuest?.email,
+          primaryRes?.agencyAgentEmail,
+          recips?.requester?.email
+        ]
+      : "",
+    (flags.company || flags.financialResponsible)
+      ? [
+          resolvedCompany?.financialEmail,
+          resolvedCompany?.emailFinanceiro,
+          resolvedCompany?.financialResponsible?.email,
+          resolvedCompany?.financialResponsibleEmail,
+          resolvedCompany?.email,
+          primaryRes?.financialResponsible?.email,
+          resolvedAgency?.financialEmail,
+          resolvedAgency?.email,
+          primaryRes?.agencyAgentEmail
+        ]
+      : "",
+    inv?.tomadorEmail,
+    (flags.guest && !isHiddenFromGuest)
+      ? [
+          primaryRes?.guestEmail,
+          resolvedGuest?.email,
+          ...effectiveLinkedResList.map(r => r?.guestEmail)
+        ]
+      : ""
+  ]);
+
+  const allowedEmails = blockGuestEmails
+    ? rawEmailCandidates.filter(e => !isGuestEm(e))
+    : rawEmailCandidates;
+
+  const primaryPhone = whatsappTargets[0]?.phone || "";
+  const primaryRecipientName = whatsappTargets[0]?.name || (hasSeparateRequester ? (explicitReqName || compAgencyName) : (stayGuestName || inv?.tomadorNome || "Hóspede"));
+
+  return {
+    primaryRes,
+    effectiveLinkedResList,
+    company: resolvedCompany,
+    agency: resolvedAgency,
+    guest: resolvedGuest,
+    isHiddenFromGuest,
+    companyTariffPrivacy,
+    agencyTariffPrivacy,
+    reservationTariffPrivacy,
+    hasSeparateRequester,
+    isInvThirdPartyRequester,
+    flags,
+    guestPersonalPhoneSet,
+    guestPersonalEmailSet,
+    isGuestPhone: isGuestPh,
+    isGuestEmail: isGuestEm,
+    whatsappCandidates,
+    whatsappTargets,
+    primaryPhone,
+    primaryRecipientName,
+    allowedEmails,
+    rawEmailCandidates
+  };
+}
+globalThis.resolveNfseDeliveryPlan = (args = {}) => resolveNfseDeliveryPlan(args);
+
+// Helper central de disparo do PDF Oficial da NFS-e no WhatsApp (multi-destinatário com pausa, retry e sigilo tarifário)
+async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
+  if (!inv) return { success: false, sent: false, pdfSent: false, deliveries: [] };
+
+  const plan = resolveNfseDeliveryPlan({
+    invoice: inv,
+    reservation: opts.reservation || null,
+    overrides: opts.recipientsOverride ? { recipients: opts.recipientsOverride } : null,
+    targetDb: db
+  });
+  const linkedRes = plan.primaryRes;
+  const isHiddenFromGuest = plan.isHiddenFromGuest;
+  const normInvRecType = String(inv.invoiceRecipientType || "").trim().toLowerCase();
+
+  // Constrói lista de alvos: aceita opts.phones (array), opts.phone (string), ou usa plan.whatsappTargets automaticamente
+  let targetList = [];
+  const seenTargetKeys = new Set();
+  const addTarget = (rawPhone, name = "", role = "") => {
+    const cleanNum = onlyDigits(cleanPhone(rawPhone || "") || rawPhone || "");
+    if (cleanNum.length < 10) return;
+    if (isHiddenFromGuest && plan.isGuestPhone(cleanNum)) return;
+    const key = cleanNum.slice(-8);
+    if (seenTargetKeys.has(key)) return;
+    seenTargetKeys.add(key);
+    targetList.push({
+      phone: cleanNum,
+      name: String(name || "").trim() || plan.primaryRecipientName || inv.tomadorNome || "Cliente",
+      role: role || (plan.hasSeparateRequester ? "requester" : "guest")
+    });
+  };
+
+  if (Array.isArray(opts.phones) && opts.phones.length > 0) {
+    for (const entry of opts.phones) {
+      if (typeof entry === "string") {
+        const matchedCand = plan.whatsappCandidates.find(c => c.phone.slice(-8) === cleanPhone(entry).slice(-8));
+        addTarget(entry, matchedCand?.name || "", matchedCand?.role || "");
+      } else if (entry && typeof entry === "object") {
+        addTarget(entry.phone, entry.name, entry.role);
+      }
+    }
+  } else if (opts.phone && String(opts.phone).trim()) {
+    const matchedCand = plan.whatsappCandidates.find(c => c.phone.slice(-8) === cleanPhone(opts.phone).slice(-8));
+    addTarget(opts.phone, opts.recipientName || matchedCand?.name || "", opts.recipientRole || matchedCand?.role || "");
+  } else {
+    for (const t of plan.whatsappTargets) {
+      addTarget(t.phone, t.name, t.role);
+    }
+  }
+
   const numNota = String(inv.numeroNfse || inv.numeroNota || inv.id);
   const hostBaseWa = (process.env.SERVER_BASE_URL || "https://corpflats.com.br").replace(/\/+$/, "");
   const danfseUrl = `${hostBaseWa}/api/nfse/danfse/${numNota}`;
   const pdfUrl = `${hostBaseWa}/api/nfse/pdf/${numNota}`;
   const fileName = `NFSe_${numNota}_CorpFlats.pdf`;
 
-  const nfWaRole = (inv.companyId || linkedRes?.companyId) && (normInvRecType === "company" || isHiddenFromGuest)
-    ? "company"
-    : (inv.agencyId || linkedRes?.agencyId) && (normInvRecType === "agency" || isHiddenFromGuest)
-    ? "agency"
-    : (isInvThirdPartyRequester || normInvRecType === "requester" || isHiddenFromGuest)
-    ? "requester"
-    : "guest";
-  const nfWaHubSpec = resolveFinancialHubSpecForReservationAndRecipient(linkedRes || null, {
-    role: nfWaRole,
-    companyId: inv.companyId || linkedRes?.companyId || null,
-    agencyId: inv.agencyId || linkedRes?.agencyId || null,
-    guestId: !isHiddenFromGuest ? (inv.guestId || linkedRes?.guestId || null) : null,
-    email: !isHiddenFromGuest ? (inv.tomadorEmail || linkedRes?.guestEmail || "") : (inv.tomadorEmail || ""),
-    phone: cleanPhoneNum,
-    name: displayRecipientName,
-    document: inv.tomadorCpfCnpj || ""
-  }, db);
-  const nfWaHubUrl = nfWaHubSpec ? resolveFinancialHubUrlForEntity(db, nfWaHubSpec, hostBaseWa).url : "";
+  if (targetList.length === 0) {
+    return {
+      success: !isHiddenFromGuest,
+      sent: false,
+      pdfSent: false,
+      textSent: false,
+      phone: "",
+      totalTargets: 0,
+      sentCount: 0,
+      failedCount: 0,
+      deliveries: [],
+      blockedByPrivacy: Boolean(isHiddenFromGuest),
+      noEligibleTarget: true,
+      fileName,
+      pdfBytes: 0,
+      pdfUrl,
+      danfseUrl
+    };
+  }
 
-  const captionText =
-    `Olá, *${firstName}*! Tudo bem? 🧾\n\n` +
-    `Segue em anexo o *PDF oficial da sua Nota Fiscal de Serviços Eletrônica (NFS-e Padrão Nacional Nº ${numNota})* — *CorpFlats (Rental Miller's LTDA)*${inv.flatNumber ? ` referente ao Flat ${inv.flatNumber}` : ""}.\n\n` +
-    `🔑 *Chave de Acesso Nacional (Gov.br):*\n${inv.chaveAcesso || ""}\n\n` +
-    `📄 *Link direto do PDF:* ${pdfUrl}\n` +
-    (nfWaHubUrl ? `📊 *Painel com todas as suas Notas e Boletos:* ${nfWaHubUrl}\n` : "") +
-    `\nAgradecemos a sua preferência e esperamos você de volta em breve! ✨`;
-
-  const whatsappUrl = `https://wa.me/${cleanPhoneNum.startsWith("55") ? cleanPhoneNum : `55${cleanPhoneNum}`}?text=${encodeURIComponent(captionText)}`;
-
-  let pdfSent = false;
-  let textSent = false;
-  let zapiResult = null;
+  // Gera o PDF 1 única vez em bloco try/catch isolado para que eventual erro de PDF NÃO impeça o fallback de texto!
+  let pdfBuf = null;
   let pdfBytes = 0;
-
+  let pdfGenError = null;
   try {
-    const pdfBuf = await generateNfsePdfBuffer(inv);
-    pdfBytes = pdfBuf.length;
-    try {
-      const vaultDir = path.join(process.cwd(), "storage/invoices_vault");
-      fs.mkdirSync(vaultDir, { recursive: true });
-      fs.writeFileSync(path.join(vaultDir, fileName), pdfBuf);
-    } catch (_) {}
+    pdfBuf = await generateNfsePdfBuffer(inv);
+    pdfBytes = pdfBuf ? pdfBuf.length : 0;
+    if (pdfBuf && pdfBytes > 0) {
+      try {
+        const vaultDir = path.join(process.cwd(), "storage/invoices_vault");
+        fs.mkdirSync(vaultDir, { recursive: true });
+        fs.writeFileSync(path.join(vaultDir, fileName), pdfBuf);
+      } catch (_) {}
+    }
+  } catch (pdfErr) {
+    pdfGenError = pdfErr?.message || String(pdfErr);
+    console.warn("[NFS-e WhatsApp PDF Generation Error]:", pdfGenError);
+  }
 
-    if (cleanPhoneNum.length >= 10 && opts.sendZapi !== false) {
-      const dispatchChannelId = opts.channelId || "reservations";
-      const dispatchSenderName = opts.senderName || "CorpFlats";
-      const dispatchBypassTest = opts.bypassTestMode !== undefined ? Boolean(opts.bypassTestMode) : true;
-      const pdfBase64Uri = `data:application/pdf;base64,${pdfBuf.toString("base64")}`;
-      zapiResult = await sendZapiDocument(db.zapiConfig || {}, {
-        phone: cleanPhoneNum,
-        document: pdfBase64Uri,
-        fileName,
-        caption: captionText,
-        channelId: dispatchChannelId,
-        recipientRole: "guest",
-        triggerEvent: "nfse_pdf_dispatch",
-        bypassTestMode: dispatchBypassTest,
-        db
-      });
-      pdfSent = Boolean(zapiResult?.success);
+  const pdfBase64Uri = pdfBuf && pdfBytes > 0
+    ? `data:application/pdf;base64,${pdfBuf.toString("base64")}`
+    : null;
 
-      if (!pdfSent && typeof sendZapiMessage === "function") {
-        zapiResult = await sendZapiMessage(db.zapiConfig || {}, {
-          phone: cleanPhoneNum,
-          message: captionText,
-          channelId: dispatchChannelId,
-          recipientRole: "guest",
-          triggerEvent: "nfse_dispatch",
-          bypassTestMode: dispatchBypassTest,
-          db
-        });
-        textSent = Boolean(zapiResult?.success);
+  const dispatchChannelId = opts.channelId || "reservations";
+  const dispatchSenderName = opts.senderName || "CorpFlats";
+  const dispatchBypassTest = opts.bypassTestMode !== undefined ? Boolean(opts.bypassTestMode) : true;
+  const delayBetweenTargetsMs = opts.delayMs !== undefined
+    ? Number(opts.delayMs)
+    : (process.env.NODE_ENV === "test" ? 0 : 1500);
+
+  const deliveries = [];
+  let lastZapiResult = null;
+  let firstCaptionText = "";
+  let firstHubUrl = null;
+  let firstWhatsappUrl = "";
+
+  for (let idx = 0; idx < targetList.length; idx++) {
+    const target = targetList[idx];
+    if (idx > 0 && delayBetweenTargetsMs > 0 && opts.sendZapi !== false) {
+      await new Promise(resolve => setTimeout(resolve, delayBetweenTargetsMs));
+    }
+
+    const firstName = String(target.name || "Cliente").trim().split(/\s+/)[0] || "Cliente";
+    const nfWaRole = target.role === "company" || ((inv.companyId || linkedRes?.companyId) && (normInvRecType === "company" || target.role === "financialResponsible"))
+      ? "company"
+      : (target.role === "agency" || ((inv.agencyId || linkedRes?.agencyId) && normInvRecType === "agency"))
+      ? "agency"
+      : (target.role === "requester" || plan.isInvThirdPartyRequester || normInvRecType === "requester" || isHiddenFromGuest)
+      ? "requester"
+      : "guest";
+
+    const nfWaHubSpec = resolveFinancialHubSpecForReservationAndRecipient(linkedRes || null, {
+      role: nfWaRole,
+      companyId: inv.companyId || linkedRes?.companyId || null,
+      agencyId: inv.agencyId || linkedRes?.agencyId || null,
+      guestId: (!isHiddenFromGuest && nfWaRole === "guest") ? (inv.guestId || linkedRes?.guestId || null) : null,
+      email: (!isHiddenFromGuest && nfWaRole === "guest") ? (inv.tomadorEmail || linkedRes?.guestEmail || "") : (inv.tomadorEmail || ""),
+      phone: target.phone,
+      name: target.name,
+      document: inv.tomadorCpfCnpj || ""
+    }, db);
+    const nfWaHubUrl = nfWaHubSpec ? resolveFinancialHubUrlForEntity(db, nfWaHubSpec, hostBaseWa).url : "";
+    if (!firstHubUrl && nfWaHubUrl) firstHubUrl = nfWaHubUrl;
+
+    const stayGuestSuffix = (plan.hasSeparateRequester && linkedRes?.guestName && nfWaRole !== "guest")
+      ? ` (Hóspede: ${linkedRes.guestName})`
+      : "";
+    const captionText =
+      `Olá, *${firstName}*! Tudo bem? 🧾\n\n` +
+      `Segue em anexo o *PDF oficial da sua Nota Fiscal de Serviços Eletrônica (NFS-e Padrão Nacional Nº ${numNota})* — *CorpFlats (Rental Miller's LTDA)*${inv.flatNumber ? ` referente ao Flat ${inv.flatNumber}` : ""}${stayGuestSuffix}.\n\n` +
+      `🔑 *Chave de Acesso Nacional (Gov.br):*\n${inv.chaveAcesso || ""}\n\n` +
+      `📄 *Link direto do PDF:* ${pdfUrl}\n` +
+      (nfWaHubUrl ? `📊 *Painel com todas as suas Notas e Boletos:* ${nfWaHubUrl}\n` : "") +
+      `\nAgradecemos a sua preferência e esperamos você de volta em breve! ✨`;
+
+    const waUrl = `https://wa.me/${target.phone.startsWith("55") ? target.phone : `55${target.phone}`}?text=${encodeURIComponent(captionText)}`;
+    if (!firstCaptionText) firstCaptionText = captionText;
+    if (!firstWhatsappUrl) firstWhatsappUrl = waUrl;
+
+    let itemPdfSent = false;
+    let itemTextSent = false;
+    let itemZapiResult = null;
+    let itemError = pdfGenError || null;
+
+    if (opts.sendZapi !== false) {
+      // 1) Tenta enviar PDF via Z-API (com 1 retentativa automática para falhas transitórias de rede/rate-limit)
+      if (pdfBase64Uri && typeof sendZapiDocument === "function") {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            itemZapiResult = await sendZapiDocument(db.zapiConfig || {}, {
+              phone: target.phone,
+              document: pdfBase64Uri,
+              fileName,
+              caption: captionText,
+              channelId: dispatchChannelId,
+              recipientRole: nfWaRole === "guest" ? "guest" : "requester",
+              triggerEvent: "nfse_pdf_dispatch",
+              bypassTestMode: dispatchBypassTest,
+              db
+            });
+            itemPdfSent = Boolean(itemZapiResult?.success);
+            if (itemPdfSent) {
+              itemError = null;
+              break;
+            }
+            itemError = itemZapiResult?.error || "Falha ao enviar PDF via Z-API";
+            const isPermanentBlock = Boolean(
+              itemZapiResult?.blockedByChannelPause ||
+              itemZapiResult?.blockedByBlacklist ||
+              itemZapiResult?.blockedByWhitelist ||
+              itemZapiResult?.noWhatsAppAccount
+            );
+            if (isPermanentBlock) break;
+            if (attempt === 0 && process.env.NODE_ENV !== "test") {
+              await new Promise(resolve => setTimeout(resolve, 1200));
+            }
+          } catch (docErr) {
+            itemError = docErr?.message || String(docErr);
+            if (attempt === 0 && process.env.NODE_ENV !== "test") {
+              await new Promise(resolve => setTimeout(resolve, 1200));
+            }
+          }
+        }
       }
 
-      if ((pdfSent || textSent) && typeof appendMessageToConversation === "function") {
+      // 2) Fallback de mensagem de texto + link direto do PDF (desacoplado de erro de PDF!)
+      const isPermanentPolicyBlock = Boolean(
+        itemZapiResult?.blockedByChannelPause ||
+        itemZapiResult?.blockedByBlacklist ||
+        itemZapiResult?.noWhatsAppAccount
+      );
+      if (!itemPdfSent && !isPermanentPolicyBlock && typeof sendZapiMessage === "function") {
+        try {
+          itemZapiResult = await sendZapiMessage(db.zapiConfig || {}, {
+            phone: target.phone,
+            message: captionText,
+            channelId: dispatchChannelId,
+            recipientRole: nfWaRole === "guest" ? "guest" : "requester",
+            triggerEvent: "nfse_dispatch",
+            bypassTestMode: dispatchBypassTest,
+            db
+          });
+          itemTextSent = Boolean(itemZapiResult?.success);
+          if (itemTextSent) itemError = null;
+          else if (itemZapiResult?.error) itemError = itemZapiResult.error;
+        } catch (txtErr) {
+          itemError = txtErr?.message || String(txtErr);
+        }
+      }
+
+      lastZapiResult = itemZapiResult;
+
+      if ((itemPdfSent || itemTextSent) && typeof appendMessageToConversation === "function") {
         appendMessageToConversation(db, {
-          phone: cleanPhoneNum,
+          phone: target.phone,
           senderName: dispatchSenderName,
           fromMe: true,
           text: captionText,
-          type: pdfSent ? "document" : "text",
-          documentName: pdfSent ? fileName : undefined,
-          documentUrl: pdfSent ? `/api/nfse/pdf/${numNota}` : undefined,
+          type: itemPdfSent ? "document" : "text",
+          documentName: itemPdfSent ? fileName : undefined,
+          documentUrl: itemPdfSent ? `/api/nfse/pdf/${numNota}` : undefined,
           triggerEvent: "nfse_pdf_dispatch",
           reservationCode: inv.reservationCode || linkedRes?.code || null,
           status: "delivered",
@@ -88282,92 +89044,76 @@ async function dispatchNfseInvoiceWhatsApp(inv, opts = {}) {
         });
       }
     }
-  } catch (err) {
-    console.warn("[NFS-e WhatsApp PDF Dispatch Error]:", err.message);
+
+    deliveries.push({
+      phone: target.phone,
+      name: target.name,
+      role: target.role,
+      sent: Boolean(itemPdfSent || itemTextSent),
+      pdfSent: itemPdfSent,
+      textSent: itemTextSent,
+      error: (itemPdfSent || itemTextSent) ? null : itemError,
+      blockedByChannelPause: Boolean(itemZapiResult?.blockedByChannelPause),
+      noWhatsAppAccount: Boolean(itemZapiResult?.noWhatsAppAccount),
+      whatsappUrl: waUrl
+    });
+  }
+
+  const sentDeliveries = deliveries.filter(d => d.sent);
+  const failedDeliveries = deliveries.filter(d => !d.sent);
+  const firstDelivered = sentDeliveries[0] || deliveries[0];
+
+  if (sentDeliveries.length > 0) {
+    inv.lastWhatsappSentAt = new Date().toISOString();
+    inv.lastWhatsappDeliveries = sentDeliveries.map(d => ({
+      phone: d.phone,
+      name: d.name,
+      role: d.role,
+      pdfSent: d.pdfSent,
+      sentAt: inv.lastWhatsappSentAt
+    }));
   }
 
   return {
     success: true,
-    sent: Boolean(pdfSent || textSent),
-    pdfSent,
-    textSent,
-    phone: cleanPhoneNum,
+    sent: sentDeliveries.length > 0,
+    pdfSent: deliveries.some(d => d.pdfSent),
+    textSent: deliveries.some(d => d.textSent),
+    phone: firstDelivered?.phone || "",
+    recipientName: firstDelivered?.name || "",
+    totalTargets: deliveries.length,
+    sentCount: sentDeliveries.length,
+    failedCount: failedDeliveries.length,
+    deliveries,
+    error: sentDeliveries.length === 0 ? (failedDeliveries[0]?.error || null) : null,
     fileName,
     pdfBytes,
     pdfUrl,
     danfseUrl,
-    financialHubUrl: nfWaHubUrl || null,
-    captionText,
-    whatsappUrl,
-    zapiResult
+    financialHubUrl: firstHubUrl,
+    captionText: firstCaptionText,
+    whatsappUrl: firstWhatsappUrl,
+    zapiResult: lastZapiResult
   };
 }
 
-// Helper central de disparo da NFS-e (PDF + link oficial) por E-mail respeitando Sigilo Tarifário (nfHideFromGuest)
+// Helper central de disparo da NFS-e (PDF + link oficial) por E-mail respeitando Sigilo Tarifário e destinatários da Empresa
 async function dispatchNfseInvoiceEmail(inv, opts = {}) {
   if (!inv) return { success: false, sent: false, emailsSent: [] };
 
-  const linkedResList = Array.isArray(db.reservations)
-    ? db.reservations.filter(r =>
-        r && (
-          (inv.reservationId && Number(r.id) === Number(inv.reservationId)) ||
-          (inv.reservationCode && String(r.code) === String(inv.reservationCode)) ||
-          (Array.isArray(inv.reservationIds) && inv.reservationIds.some(rid => Number(r.id) === Number(rid))) ||
-          (Array.isArray(inv.reservationCodes) && inv.reservationCodes.some(rc => String(r.code) === String(rc)))
-        )
-      )
-    : [];
-  const linkedRes = opts.reservation || linkedResList[0] || null;
-  const effectiveLinkedResList = linkedResList.length > 0 ? linkedResList : (linkedRes ? [linkedRes] : []);
-  const isHiddenFromGuest = Boolean(
-    inv.nfHideFromGuest ||
-    linkedRes?.nfHideFromGuest ||
-    effectiveLinkedResList.some(r => Boolean(r?.nfHideFromGuest))
-  );
-
-  const compRec = (inv.companyId || linkedRes?.companyId)
-    ? (db.companies || []).find(c => c && Number(c.id) === Number(inv.companyId || linkedRes?.companyId))
-    : null;
-  const agRec = (inv.agencyId || linkedRes?.agencyId)
-    ? (db.agencies || []).find(a => a && Number(a.id) === Number(inv.agencyId || linkedRes?.agencyId))
-    : null;
-
-  const guestPersonalEmailSet = isHiddenFromGuest
-    ? (typeof collectReservationGuestPersonalEmails === "function"
-        ? collectReservationGuestPersonalEmails(effectiveLinkedResList, db)
-        : new Set(parseEmailList(effectiveLinkedResList.flatMap(r => [
-            r?.guestEmail,
-            r?.email,
-            r?.requesterIsGuest1 ? (r?.requesterEmail || r?.requesterInfo?.email) : "",
-            ...(Array.isArray(r?.guests) ? r.guests.map(g => g?.email || g?.guestEmail) : [])
-          ]))))
-    : new Set();
-
-  const rawCandidates = parseEmailList([
-    opts.emails,
-    inv.nfDeliveryEmails,
-    ...effectiveLinkedResList.map(r => r?.nfDeliveryEmails),
-    inv.invoiceRecipientType === "company"
-      ? [
-          compRec?.financialEmail,
-          compRec?.emailFinanceiro,
-          compRec?.financialResponsible?.email,
-          compRec?.financialResponsibleEmail,
-          compRec?.email,
-          ...(compRec?.defaultBillingRecipients?.requester !== false
-            ? effectiveLinkedResList.flatMap(r => (!r?.requesterIsGuest1 ? [r?.requesterInfo?.email, r?.requesterEmail] : []))
-            : [])
-        ]
-      : "",
-    inv.invoiceRecipientType === "agency" ? [linkedRes?.agencyAgentEmail, agRec?.financialEmail, agRec?.email] : "",
-    inv.invoiceRecipientType === "requester" ? linkedRes?.requesterInfo?.email : "",
-    inv.tomadorEmail,
-    !isHiddenFromGuest ? [linkedRes?.guestEmail] : ""
-  ]);
-
-  const allowedEmails = isHiddenFromGuest
-    ? rawCandidates.filter(e => !guestPersonalEmailSet.has(e))
-    : rawCandidates;
+  const plan = resolveNfseDeliveryPlan({
+    invoice: inv,
+    reservation: opts.reservation || null,
+    overrides: {
+      ...(opts.emails ? { emails: opts.emails } : {}),
+      ...(opts.recipientsOverride ? { recipients: opts.recipientsOverride } : {})
+    },
+    targetDb: db
+  });
+  const linkedRes = plan.primaryRes;
+  const isHiddenFromGuest = plan.isHiddenFromGuest;
+  const rawCandidates = plan.rawEmailCandidates;
+  const allowedEmails = plan.allowedEmails;
 
   const alreadySentSet = new Set(Array.isArray(inv.emailedRecipients) ? inv.emailedRecipients.map(e => String(e).toLowerCase()) : []);
   const targetEmails = opts.force ? allowedEmails : allowedEmails.filter(e => !alreadySentSet.has(e));
@@ -88377,7 +89123,7 @@ async function dispatchNfseInvoiceEmail(inv, opts = {}) {
       success: true,
       sent: false,
       emailsSent: [],
-      blockedByPrivacy: Boolean(isHiddenFromGuest && rawCandidates.length > 0 && allowedEmails.length === 0)
+      blockedByPrivacy: Boolean((isHiddenFromGuest || !plan.flags.guest) && rawCandidates.length > 0 && allowedEmails.length === 0)
     };
   }
 
@@ -88504,7 +89250,38 @@ globalThis.dispatchNfseInvoiceEmail = (inv, opts = {}, callerDb = null) => {
   return dispatchNfseInvoiceEmail(inv, opts);
 };
 
-// Disparo Integrado do PDF Oficial da NFS-e no WhatsApp (Z-API send-document/pdf + Link Fallback)
+// Consulta os destinatários WhatsApp resolvidos para o Modal Rápido de envio/reenvio manual
+app.get("/api/nfse/whatsapp-recipients/:id", (req, res) => {
+  getFiscalData();
+  const inv = findNfseInvoiceByAnyId(req.params.id);
+  if (!inv) return res.status(404).json({ error: "Nota não encontrada" });
+
+  const plan = resolveNfseDeliveryPlan({ invoice: inv, targetDb: db });
+  const numNota = String(inv.numeroNfse || inv.numeroNota || inv.id);
+  const hostBase = (process.env.SERVER_BASE_URL || "https://corpflats.com.br").replace(/\/+$/, "");
+
+  res.json({
+    invoiceId: inv.id,
+    numeroNfse: numNota,
+    tomadorNome: inv.tomadorNome || "",
+    guestName: inv.guestName || plan.primaryRes?.guestName || "",
+    flatNumber: inv.flatNumber || plan.primaryRes?.flatNumber || "",
+    reservationCode: inv.reservationCode || plan.primaryRes?.code || "",
+    pdfUrl: `${hostBase}/api/nfse/pdf/${numNota}`,
+    isHiddenFromGuest: plan.isHiddenFromGuest,
+    companyTariffPrivacy: plan.companyTariffPrivacy,
+    agencyTariffPrivacy: plan.agencyTariffPrivacy,
+    reservationTariffPrivacy: plan.reservationTariffPrivacy,
+    hasSeparateRequester: plan.hasSeparateRequester,
+    flags: plan.flags,
+    candidates: plan.whatsappCandidates,
+    targets: plan.whatsappTargets,
+    lastWhatsappSentAt: inv.lastWhatsappSentAt || null,
+    lastWhatsappDeliveries: Array.isArray(inv.lastWhatsappDeliveries) ? inv.lastWhatsappDeliveries : []
+  });
+});
+
+// Disparo Integrado do PDF Oficial da NFS-e no WhatsApp (Z-API send-document/pdf + Link Fallback + Multi-destinatário)
 app.post("/api/nfse/whatsapp/:id", async (req, res) => {
   getFiscalData();
   const inv = findNfseInvoiceByAnyId(req.params.id);
@@ -88512,8 +89289,15 @@ app.post("/api/nfse/whatsapp/:id", async (req, res) => {
 
   const dispatchResult = await dispatchNfseInvoiceWhatsApp(inv, {
     phone: req.body?.phone,
+    phones: Array.isArray(req.body?.phones) ? req.body.phones : undefined,
+    recipientName: req.body?.recipientName,
+    recipientRole: req.body?.recipientRole,
     sendZapi: req.body?.sendZapi
   });
+
+  if (dispatchResult?.sent) {
+    saveDatabase("nfse_whatsapp_manual_sent_" + inv.id);
+  }
 
   res.json(dispatchResult);
 });
@@ -103790,8 +104574,20 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     if (parsed !== undefined) entity.fixedBreakfastAddon = parsed;
   }
 
-  if (body.defaultAutoEmitInvoice !== undefined) {
-    entity.autoEmitInvoice = Boolean(body.defaultAutoEmitInvoice);
+  if (body.defaultAutoEmitInvoice !== undefined || body.autoEmitInvoice !== undefined) {
+    entity.autoEmitInvoice = Boolean(body.defaultAutoEmitInvoice ?? body.autoEmitInvoice);
+  }
+
+  // Sigilo Tarifário padrão para hóspedes da Empresa/Agência (bloqueia envio de valores, boletos e NFS-e ao hóspede)
+  const rawDefaultHideFinancial =
+    body.defaultHideFinancialForGuest ??
+    body.hideFinancialForGuest ??
+    body.nfHideFromGuest;
+  if (rawDefaultHideFinancial !== undefined) {
+    const hideFlag = Boolean(rawDefaultHideFinancial);
+    entity.defaultHideFinancialForGuest = hideFlag;
+    entity.hideFinancialForGuest = hideFlag;
+    entity.nfHideFromGuest = hideFlag;
   }
 
   if (body.isConsumptionFaturado === false && body.defaultBoletoConsumptionMode === undefined && body.boletoConsumptionMode === undefined) {
@@ -103880,8 +104676,11 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     const src = body.defaultBillingRecipients || body.billingRecipients || body.billingDeliveryRecipients || {};
     if (src && typeof src === "object") {
       const sendWa = (src.sendWhatsapp ?? src.sendWhatsApp) !== false;
+      const entityHasTariffPrivacy = Boolean(
+        entity.defaultHideFinancialForGuest || entity.hideFinancialForGuest || entity.nfHideFromGuest
+      );
       entity.defaultBillingRecipients = {
-        guest: Boolean(src.guest),
+        guest: entityHasTariffPrivacy ? false : Boolean(src.guest),
         requester: Boolean(src.requester),
         company: Boolean(src.company),
         financialResponsible: Boolean(src.financialResponsible),
@@ -103890,6 +104689,15 @@ function applyCrmBillingConfigFields(entity, body = {}) {
         sendWhatsApp: sendWa
       };
     }
+  } else if (
+    (entity.defaultHideFinancialForGuest || entity.hideFinancialForGuest || entity.nfHideFromGuest) &&
+    entity.defaultBillingRecipients &&
+    typeof entity.defaultBillingRecipients === "object"
+  ) {
+    entity.defaultBillingRecipients = {
+      ...entity.defaultBillingRecipients,
+      guest: false
+    };
   }
   return entity;
 }
@@ -128520,7 +129328,9 @@ export {
   runCheckoutAutoBillingAndNfse,
   normalizeFiscalChannelKey,
   normalizeNfseChannelRules,
+  resolveNfseDeliveryPlan,
   dispatchNfseInvoiceEmail,
+  findCheckoutReservationForCleaningAction,
   setCheckoutAutoNfseTestHooks,
   filterCanonicalVisibleMinibarOrders,
   formatAggregatedMinibarItemsSummary,

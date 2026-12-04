@@ -255,6 +255,16 @@ export default function FiscalInvoicesPage() {
   const [batchEmitting, setBatchEmitting] = useState(false)
   const [batchResults, setBatchResults] = useState<any | null>(null)
 
+  // ── Modal Rápido de Envio / Reenvio Manual de NFS-e via WhatsApp ────────────
+  const [waModalOpen, setWaModalOpen] = useState(false)
+  const [waModalInvoice, setWaModalInvoice] = useState<any | null>(null)
+  const [waModalLoading, setWaModalLoading] = useState(false)
+  const [waModalPlan, setWaModalPlan] = useState<any | null>(null)
+  const [waModalSelectedPhones, setWaModalSelectedPhones] = useState<string[]>([])
+  const [waModalCustomPhone, setWaModalCustomPhone] = useState("")
+  const [waModalCustomName, setWaModalCustomName] = useState("")
+  const [waModalSending, setWaModalSending] = useState(false)
+
   // ── Faturamento B2B Consolidado State ───────────────────────────────────────
   const [consolidatedModalOpen, setConsolidatedModalOpen] = useState(false)
   const [consolidatedTargetType, setConsolidatedTargetType] = useState<"company" | "agency">("company")
@@ -3070,6 +3080,115 @@ export default function FiscalInvoicesPage() {
     })
   }
 
+  // Abre o Modal Rápido de WhatsApp pré-preenchido com os destinatários corretos pela regra da Empresa/Reserva
+  const handleOpenWaDispatchModal = async (inv: any) => {
+    if (!inv) return
+    const invId = inv.numeroNfse || inv.numeroNota || inv.id
+    setWaModalInvoice(inv)
+    setWaModalPlan(null)
+    setWaModalSelectedPhones([])
+    setWaModalCustomPhone("")
+    setWaModalCustomName("")
+    setWaModalOpen(true)
+    setWaModalLoading(true)
+    try {
+      const res = await fetch(`/api/nfse/whatsapp-recipients/${invId}`, {
+        credentials: "include",
+        cache: "no-store"
+      })
+      if (res.ok) {
+        const plan = await res.json()
+        setWaModalPlan(plan)
+        const preselected = Array.isArray(plan.candidates)
+          ? plan.candidates.filter((c: any) => c.selected && !c.blockedByPrivacy).map((c: any) => c.phone)
+          : []
+        setWaModalSelectedPhones(preselected)
+      } else {
+        toast({
+          title: "Não foi possível carregar destinatários",
+          description: "Você ainda pode digitar o número de WhatsApp manualmente abaixo.",
+          variant: "destructive"
+        })
+      }
+    } catch {
+      toast({
+        title: "Erro de conexão",
+        description: "Você pode digitar o número de WhatsApp manualmente abaixo.",
+        variant: "destructive"
+      })
+    } finally {
+      setWaModalLoading(false)
+    }
+  }
+
+  const handleConfirmWaDispatch = async () => {
+    if (!waModalInvoice) return
+    const invId = waModalInvoice.numeroNfse || waModalInvoice.numeroNota || waModalInvoice.id
+    const candidates: any[] = Array.isArray(waModalPlan?.candidates) ? waModalPlan.candidates : []
+    const chosenTargets: Array<{ phone: string; name: string; role: string }> = []
+    for (const ph of waModalSelectedPhones) {
+      const c = candidates.find(x => x.phone === ph && !x.blockedByPrivacy)
+      if (c) chosenTargets.push({ phone: c.phone, name: c.name, role: c.role })
+    }
+    const cleanCustom = waModalCustomPhone.replace(/\D/g, "")
+    if (cleanCustom.length >= 10) {
+      chosenTargets.push({
+        phone: cleanCustom,
+        name: waModalCustomName.trim() || waModalInvoice.tomadorNome || "Cliente",
+        role: "requester"
+      })
+    }
+    if (chosenTargets.length === 0) {
+      toast({
+        title: "Selecione ao menos um destinatário",
+        description: "Marque um contato liberado ou informe um telefone válido com DDD.",
+        variant: "destructive"
+      })
+      return
+    }
+    setWaModalSending(true)
+    try {
+      const r = await fetch(`/api/nfse/whatsapp/${invId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phones: chosenTargets,
+          sendZapi: true
+        }),
+        credentials: "include"
+      })
+      const d = await r.json()
+      if (r.ok && (d.sent || d.pdfSent)) {
+        const sentList = Array.isArray(d.deliveries)
+          ? d.deliveries.filter((x: any) => x.sent).map((x: any) => `${x.name} (${formatSmartPhone(x.phone)})`)
+          : [`${d.recipientName || "Destinatário"} (${formatSmartPhone(d.phone || "")})`]
+        const failedList = Array.isArray(d.deliveries)
+          ? d.deliveries.filter((x: any) => !x.sent)
+          : []
+        toast({
+          title: failedList.length > 0 ? "⚠️ PDF Enviado Parcialmente" : "📄 PDF da NFS-e Enviado no WhatsApp!",
+          description: `Entregue para: ${sentList.join(", ")}${failedList.length > 0 ? ` • Falha em ${failedList.length} contato(s).` : ""}`
+        })
+        fetchInvoices()
+        setWaModalOpen(false)
+      } else {
+        toast({
+          title: d.blockedByPrivacy ? "🔒 Bloqueado por Sigilo Tarifário" : "Falha ao enviar no WhatsApp",
+          description: d.error || (d.blockedByPrivacy ? "O telefone informado pertence ao hóspede e o sigilo tarifário está ativo." : "Verifique a conexão Z-API ou tente pelo WhatsApp Web."),
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro ao disparar WhatsApp",
+        description: err?.message || "Falha de comunicação com o servidor.",
+        variant: "destructive"
+      })
+    } finally {
+      setWaModalSending(false)
+    }
+  }
+
   // Emissão em Lote Sequencial
   const handleBatchEmitSelected = async () => {
     if (selectedPendingIds.length === 0) return
@@ -3080,14 +3199,22 @@ export default function FiscalInvoicesPage() {
     const selectedItems = pendingReservationsList.filter(r => selectedPendingIds.includes(String(r.id || r.code)))
     const results: any[] = []
 
+    const batchPayloadItems = selectedItems.map(item => ({
+      reservationId: item.id,
+      reservationCode: item.code,
+      invoiceRecipientType: item.activeTomadorType,
+      companyId: item.activeTomadorType === "company" ? (item.company?.id || item.companyId || null) : (item.company?.id || item.companyId || null),
+      agencyId: item.activeTomadorType === "agency" ? (item.agency?.id || item.agencyId || null) : (item.agency?.id || item.agencyId || null)
+    }))
+
     try {
-      // Tenta chamar o endpoint de lote primário
+      // Tenta chamar o endpoint de lote primário enviando overrides de tomador da UI
       const res = await fetch("/api/nfse/emit-batch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           sistemaEmissor,
-          items: selectedPendingIds,
+          items: batchPayloadItems.length > 0 ? batchPayloadItems : selectedPendingIds,
           reservationIds: selectedPendingIds
         }),
         credentials: "include"
@@ -4265,46 +4392,9 @@ export default function FiscalInvoicesPage() {
                   <Button
                     size="sm"
                     variant="outline"
-                    {...bindZapiClickOrHoldWaWeb({
-                      toast,
-                      onClickZapi: async () => {
-                        const invId = lastEmittedInvoice.numeroNfse || lastEmittedInvoice.id
-                        const phone = ((!lastEmittedInvoice.nfHideFromGuest && lastEmittedInvoice.guestPhone) || lastEmittedInvoice.tomadorTelefone || "").replace(/\D/g, "")
-                        try {
-                          const r = await fetch(`/api/nfse/whatsapp/${invId}`, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ phone, sendZapi: true }),
-                            credentials: "include"
-                          })
-                          const d = await r.json()
-                          if (r.ok && (d.pdfSent || d.sent)) {
-                            toast({
-                              title: "📄 PDF da NFS-e Enviado no WhatsApp!",
-                              description: `Arquivo ${d.fileName} entregue via Z-API para ${lastEmittedInvoice.guestName || lastEmittedInvoice.tomadorNome}.`
-                            })
-                            return
-                          }
-                        } catch {}
-                        const message = `Olá, ${lastEmittedInvoice.guestName || lastEmittedInvoice.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${lastEmittedInvoice.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                        await sendDirectZapiWithFallback({
-                          phone: phone ? (phone.startsWith("55") ? phone : `55${phone}`) : "",
-                          message,
-                          recipientName: lastEmittedInvoice.guestName || lastEmittedInvoice.tomadorNome || "Tomador",
-                          triggerEvent: "nfse_dispatch",
-                          label: `NFS-e Nº ${lastEmittedInvoice.numeroNfse}`,
-                          toast
-                        })
-                      },
-                      getWaUrl: () => {
-                        const invId = lastEmittedInvoice.numeroNfse || lastEmittedInvoice.id
-                        const targetPhone = (!lastEmittedInvoice.nfHideFromGuest && lastEmittedInvoice.guestPhone) || lastEmittedInvoice.tomadorTelefone
-                        const message = `Olá, ${lastEmittedInvoice.guestName || lastEmittedInvoice.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${lastEmittedInvoice.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                        return buildDirectWaWebUrl(targetPhone, message)
-                      }
-                    })}
+                    onClick={() => handleOpenWaDispatchModal(lastEmittedInvoice)}
                     className="font-bold text-xs rounded-xl min-h-[44px] sm:min-h-0 sm:h-8.5 gap-1.5 text-emerald-600 border-emerald-500/30 hover:bg-emerald-500/10"
-                    title="Clique: enviar via Z-API | Segure 2s: abrir no WhatsApp Web"
+                    title="Escolher destinatário e enviar PDF via WhatsApp"
                     aria-label={`Enviar NFS-e Nº ${lastEmittedInvoice.numeroNfse} pelo WhatsApp`}
                   >
                     <MessageSquare className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -5233,6 +5323,24 @@ export default function FiscalInvoicesPage() {
               R3: ABA FATURAMENTO & LOTE (RESERVAS PENDENTES & B2B CONSOLIDADO)
              ══════════════════════════════════════════════════════════════════════ */}
           <TabsContent value="batch" className="space-y-4 m-0 min-w-0">
+            {channelRules.autoCheckout === false && (
+              <div className="p-3.5 rounded-2xl border border-amber-500/40 bg-amber-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                    <strong>Chave Mestra Global de Auto-Emissão está desligada:</strong> nenhuma reserva (mesmo com emissão automática marcada) será emitida automaticamente no check-out até reativá-la em Configurações.
+                  </div>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setActiveTab("settings")}
+                  className="shrink-0 h-8 rounded-xl text-[11px] font-bold border-amber-500/40 text-amber-800 dark:text-amber-200 hover:bg-amber-500/15"
+                >
+                  Abrir Configurações
+                </Button>
+              </div>
+            )}
             <Card className="rounded-2xl sm:rounded-3xl border border-border shadow-sm overflow-hidden min-w-0">
               <CardHeader className="p-3.5 sm:p-5 border-b border-border flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div className="min-w-0">
@@ -5624,17 +5732,17 @@ export default function FiscalInvoicesPage() {
                                 {displayTomadorDoc || "Sem CPF/CNPJ informado"}
                               </div>
 
-                              {res.autoInvoiceStatus && res.autoInvoiceStatus !== "emitted" && res.autoInvoiceStatus !== "skipped_rule_off" && res.autoInvoiceStatus !== "skipped_disabled_global" && (
+                              {res.autoInvoiceStatus && res.autoInvoiceStatus !== "emitted" && res.autoInvoiceStatus !== "skipped_rule_off" && (
                                 <div className="pt-0.5">
                                   <Badge
                                     variant="outline"
                                     title={res.autoInvoiceLastError || res.autoInvoiceStatus}
                                     className={`text-[10px] h-auto py-0.5 px-2 whitespace-normal leading-tight ${
                                       res.autoInvoiceStatus === "awaiting_document_whatsapp"
-                                        ? "border-sky-500/40 text-sky-700 dark:text-sky-300 bg-sky-500/10"
+                                        ? "border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] bg-[#0F3D4C]/10"
                                         : res.autoInvoiceStatus === "waiting_package_last_checkout"
                                           ? "border-violet-500/40 text-violet-700 dark:text-violet-300 bg-violet-500/10"
-                                          : res.autoInvoiceStatus === "queued_retry"
+                                          : res.autoInvoiceStatus === "queued_retry" || res.autoInvoiceStatus === "skipped_disabled_global"
                                             ? "border-amber-500/40 text-amber-700 dark:text-amber-300 bg-amber-500/10"
                                             : "border-rose-500/40 text-rose-700 dark:text-rose-300 bg-rose-500/10"
                                     }`}
@@ -5643,11 +5751,13 @@ export default function FiscalInvoicesPage() {
                                       ? "💬 Aguardando CPF/CNPJ no WhatsApp"
                                       : res.autoInvoiceStatus === "waiting_package_last_checkout"
                                         ? "📦 Aguardando último flat do pacote"
-                                        : res.autoInvoiceStatus === "blocked_unpaid"
-                                          ? "⛔ Bloqueada: pagamento pendente"
-                                          : res.autoInvoiceStatus === "queued_retry"
-                                            ? "⏳ Na fila automática SEFIN"
-                                            : "⚠️ Erro na auto-emissão"}
+                                        : res.autoInvoiceStatus === "skipped_disabled_global"
+                                          ? "⏸ Auto-NFS-e pausada (Chave Mestra Global)"
+                                          : res.autoInvoiceStatus === "blocked_unpaid"
+                                            ? "⛔ Bloqueada: pagamento pendente"
+                                            : res.autoInvoiceStatus === "queued_retry"
+                                              ? "⏳ Na fila automática SEFIN"
+                                              : "⚠️ Erro na auto-emissão"}
                                   </Badge>
                                 </div>
                               )}
@@ -6514,46 +6624,9 @@ export default function FiscalInvoicesPage() {
                                 <Button
                                   size="sm"
                                   variant="outline"
-                                  {...bindZapiClickOrHoldWaWeb({
-                                    toast,
-                                    onClickZapi: async () => {
-                                      const invId = inv.numeroNfse || inv.id
-                                      const phone = ((!inv.nfHideFromGuest && inv.guestPhone) || inv.tomadorTelefone || "").replace(/\D/g, "")
-                                      try {
-                                        const r = await fetch(`/api/nfse/whatsapp/${invId}`, {
-                                          method: "POST",
-                                          headers: { "Content-Type": "application/json" },
-                                          body: JSON.stringify({ phone, sendZapi: true }),
-                                          credentials: "include"
-                                        })
-                                        const d = await r.json()
-                                        if (r.ok && (d.pdfSent || d.sent)) {
-                                          toast({
-                                            title: "📄 PDF da NFS-e Enviado no WhatsApp!",
-                                            description: `Arquivo ${d.fileName} entregue via Z-API para ${inv.guestName || inv.tomadorNome}.`
-                                          })
-                                          return
-                                        }
-                                      } catch {}
-                                      const message = `Olá, ${inv.guestName || inv.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${inv.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                                      await sendDirectZapiWithFallback({
-                                        phone: phone ? (phone.startsWith("55") ? phone : `55${phone}`) : "",
-                                        message,
-                                        recipientName: inv.guestName || inv.tomadorNome || "Tomador",
-                                        triggerEvent: "nfse_dispatch",
-                                        label: `NFS-e Nº ${inv.numeroNfse}`,
-                                        toast
-                                      })
-                                    },
-                                    getWaUrl: () => {
-                                      const invId = inv.numeroNfse || inv.id
-                                      const targetPhone = (!inv.nfHideFromGuest && inv.guestPhone) || inv.tomadorTelefone
-                                      const message = `Olá, ${inv.guestName || inv.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${inv.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                                      return buildDirectWaWebUrl(targetPhone, message)
-                                    }
-                                  })}
+                                  onClick={() => handleOpenWaDispatchModal(inv)}
                                   className="min-h-[42px] h-auto py-1.5 px-2 text-[11px] font-bold rounded-xl gap-1 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/10 justify-center"
-                                  title="Clique: enviar via Z-API | Segure 2s: abrir no WhatsApp Web"
+                                  title="Escolher destinatário e enviar PDF via WhatsApp"
                                   aria-label={`Enviar NFS-e ${invNum} pelo WhatsApp`}
                                 >
                                   <MessageSquare className="w-3.5 h-3.5 text-emerald-600 shrink-0" aria-hidden="true" />
@@ -6763,50 +6836,13 @@ export default function FiscalInvoicesPage() {
                                       <Download className="w-3 h-3" aria-hidden="true" />
                                     </Button>
 
-                                    {/* WhatsApp Z-API e Web Click/Hold */}
+                                    {/* Modal Rápido de WhatsApp (pré-seleciona destinatários pela regra da Empresa/Reserva) */}
                                     <Button
                                       size="sm"
                                       variant="ghost"
-                                      {...bindZapiClickOrHoldWaWeb({
-                                        toast,
-                                        onClickZapi: async () => {
-                                          const invId = inv.numeroNfse || inv.id
-                                          const phone = ((!inv.nfHideFromGuest && inv.guestPhone) || inv.tomadorTelefone || "").replace(/\D/g, "")
-                                          try {
-                                            const r = await fetch(`/api/nfse/whatsapp/${invId}`, {
-                                              method: "POST",
-                                              headers: { "Content-Type": "application/json" },
-                                              body: JSON.stringify({ phone, sendZapi: true }),
-                                              credentials: "include"
-                                            })
-                                            const d = await r.json()
-                                            if (r.ok && (d.pdfSent || d.sent)) {
-                                              toast({
-                                                title: "📄 PDF da NFS-e Enviado no WhatsApp!",
-                                                description: `Arquivo ${d.fileName} entregue via Z-API para ${inv.guestName || inv.tomadorNome}.`
-                                              })
-                                              return
-                                            }
-                                          } catch {}
-                                          const message = `Olá, ${inv.guestName || inv.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${inv.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                                          await sendDirectZapiWithFallback({
-                                            phone: phone ? (phone.startsWith("55") ? phone : `55${phone}`) : "",
-                                            message,
-                                            recipientName: inv.guestName || inv.tomadorNome || "Tomador",
-                                            triggerEvent: "nfse_dispatch",
-                                            label: `NFS-e Nº ${inv.numeroNfse}`,
-                                            toast
-                                          })
-                                        },
-                                        getWaUrl: () => {
-                                          const invId = inv.numeroNfse || inv.id
-                                          const targetPhone = (!inv.nfHideFromGuest && inv.guestPhone) || inv.tomadorTelefone
-                                          const message = `Olá, ${inv.guestName || inv.tomadorNome}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${inv.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
-                                          return buildDirectWaWebUrl(targetPhone, message)
-                                        }
-                                      })}
+                                      onClick={() => handleOpenWaDispatchModal(inv)}
                                       className="h-7 px-1.5 text-[11px] font-bold rounded-lg text-emerald-600 hover:bg-emerald-500/10"
-                                      title="Clique: enviar via Z-API | Segure 2s: abrir no WhatsApp Web"
+                                      title="Escolher destinatário e enviar PDF via WhatsApp"
                                       aria-label={`Enviar NFS-e ${invNum} pelo WhatsApp`}
                                     >
                                       <MessageSquare className="w-3 h-3" aria-hidden="true" />
@@ -7781,6 +7817,328 @@ export default function FiscalInvoicesPage() {
                 className="w-full font-bold text-xs rounded-xl min-h-[44px] sm:h-10"
               >
                 Voltar e Corrigir
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Modal de Resultado da Emissão em Lote (SEFIN + Entrega WhatsApp/E-mail por item) */}
+        <Dialog open={batchModalOpen} onOpenChange={open => { if (!batchEmitting) setBatchModalOpen(open) }}>
+          <DialogContent className="sm:max-w-2xl bg-card border border-border rounded-t-3xl sm:rounded-3xl max-h-[90dvh] overflow-y-auto overscroll-contain p-4 sm:p-6 shadow-2xl">
+            <DialogHeader className="pb-2 border-b border-border">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-[#0F3D4C] text-[#E5C98B] flex items-center justify-center shrink-0 border border-[#C5A059]/40">
+                  {batchEmitting ? <RefreshCw className="w-5 h-5 animate-spin" aria-hidden="true" /> : <Zap className="w-5 h-5" aria-hidden="true" />}
+                </div>
+                <div className="min-w-0">
+                  <DialogTitle className="fiscal-heading-balance text-base sm:text-lg font-black text-foreground">
+                    {batchEmitting ? "Emitindo Lote de NFS-e..." : "Resultado da Emissão em Massa"}
+                  </DialogTitle>
+                  <DialogDescription className="text-xs text-muted-foreground">
+                    {batchEmitting
+                      ? "Transmitindo notas à SEFIN Nacional e espaçando os envios de PDF no WhatsApp para evitar bloqueios."
+                      : "Confira nota a nota a autorização SEFIN e exatamente quem recebeu o PDF no WhatsApp e E-mail."}
+                  </DialogDescription>
+                </div>
+              </div>
+            </DialogHeader>
+
+            {batchEmitting && !batchResults ? (
+              <div className="py-10 flex flex-col items-center justify-center gap-3 text-center">
+                <RefreshCw className="w-8 h-8 animate-spin text-[#0F3D4C] dark:text-[#E5C98B]" aria-hidden="true" />
+                <div className="text-sm font-bold text-foreground">Processando lote selecionado...</div>
+                <p className="text-xs text-muted-foreground max-w-sm">
+                  Aguarde sem fechar esta janela. Cada nota é autorizada na SEFIN e enviada aos destinatários liberados com intervalo seguro.
+                </p>
+              </div>
+            ) : batchResults && (
+              <div className="space-y-4 py-2">
+                {/* Cards de Resumo */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="p-2.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/30">
+                    <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-300">Autorizadas</div>
+                    <div className="text-lg font-black text-emerald-700 dark:text-emerald-300">{batchResults.authorizedCount ?? 0}</div>
+                  </div>
+                  <div className="p-2.5 rounded-2xl bg-[#0F3D4C]/10 border border-[#0F3D4C]/30">
+                    <div className="text-[10px] font-bold uppercase text-[#0F3D4C] dark:text-[#E5C98B]">WhatsApp OK</div>
+                    <div className="text-lg font-black text-[#0F3D4C] dark:text-[#E5C98B]">
+                      {batchResults.whatsappDeliveredCount ?? (Array.isArray(batchResults.results) ? batchResults.results.filter((x: any) => x.success && x.whatsappSent).length : 0)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-2xl bg-amber-500/10 border border-amber-500/30">
+                    <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">WA Pendente</div>
+                    <div className="text-lg font-black text-amber-700 dark:text-amber-300">
+                      {batchResults.whatsappPendingOrFailedCount ?? (Array.isArray(batchResults.results) ? batchResults.results.filter((x: any) => x.success && !x.alreadyEmitted && !x.whatsappSent).length : 0)}
+                    </div>
+                  </div>
+                  <div className="p-2.5 rounded-2xl bg-rose-500/10 border border-rose-500/30">
+                    <div className="text-[10px] font-bold uppercase text-rose-700 dark:text-rose-300">Erros / Retry</div>
+                    <div className="text-lg font-black text-rose-700 dark:text-rose-300">{batchResults.failedCount ?? batchResults.errorCount ?? 0}</div>
+                  </div>
+                </div>
+
+                {/* Lista Linha a Linha */}
+                <div className="space-y-2 max-h-[45dvh] overflow-y-auto pr-1">
+                  {(Array.isArray(batchResults.results) ? batchResults.results : []).map((row: any, idx: number) => {
+                    const invObj = row.invoice || row.data?.invoice || null
+                    const numNfse = row.numeroNfse || invObj?.numeroNfse || row.data?.numeroNfse || null
+                    const deliveries: any[] = Array.isArray(row.whatsappDeliveries) ? row.whatsappDeliveries : []
+                    const sentDeliveries = deliveries.filter(d => d.sent)
+                    const failedDeliveries = deliveries.filter(d => !d.sent)
+                    return (
+                      <div
+                        key={row.reservationId || idx}
+                        className={`p-3 rounded-2xl border text-xs space-y-1.5 ${
+                          row.success
+                            ? (row.whatsappSent ? "bg-card border-emerald-500/30" : "bg-amber-500/5 border-amber-500/35")
+                            : "bg-rose-500/5 border-rose-500/35"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="font-black text-foreground">
+                              {numNfse ? `NFS-e Nº ${numNfse}` : (row.reservationCode || `Reserva #${row.reservationId || idx + 1}`)}
+                            </span>
+                            {row.flatNumber && (
+                              <Badge variant="outline" className="text-[10px] h-5 px-1.5">Flat {row.flatNumber}</Badge>
+                            )}
+                            {row.alreadyEmitted && (
+                              <Badge variant="outline" className="text-[10px] h-5 px-1.5 border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B]">Já emitida antes</Badge>
+                            )}
+                            {row.retryQueued && (
+                              <Badge variant="outline" className="text-[10px] h-5 px-1.5 border-amber-500/40 text-amber-700 bg-amber-500/10">⏳ Na fila SEFIN</Badge>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            {row.success && invObj && (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleOpenWaDispatchModal(invObj)}
+                                  className="h-7 px-2 text-[10.5px] font-bold rounded-lg gap-1 border-emerald-500/40 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/10"
+                                >
+                                  <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                                  <span>{row.whatsappSent ? "Reenviar WA" : "Enviar WA"}</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => window.open(`/api/nfse/pdf/${numNfse || invObj.id}`, "_blank")}
+                                  className="h-7 px-2 text-[10.5px] font-bold rounded-lg gap-1"
+                                >
+                                  <FileText className="w-3 h-3" aria-hidden="true" />
+                                  <span>PDF</span>
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-[11px] text-muted-foreground flex flex-wrap gap-x-3 gap-y-0.5">
+                          {row.tomadorNome && <span><strong>Tomador:</strong> {row.tomadorNome}</span>}
+                          {row.guestName && row.guestName !== row.tomadorNome && <span><strong>Hóspede:</strong> {row.guestName}</span>}
+                        </div>
+
+                        {row.success ? (
+                          <div className="flex flex-col gap-1 pt-0.5 text-[11px]">
+                            {sentDeliveries.length > 0 ? (
+                              <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                                ✓ WhatsApp enviado para: {sentDeliveries.map(d => `${d.name} (${formatSmartPhone(d.phone)})`).join(", ")}
+                              </div>
+                            ) : row.whatsappSent && row.whatsappPhone ? (
+                              <div className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                                ✓ WhatsApp enviado para: {row.whatsappRecipientName || "Destinatário"} ({formatSmartPhone(row.whatsappPhone)})
+                              </div>
+                            ) : (
+                              <div className="text-amber-700 dark:text-amber-300 font-semibold">
+                                ⚠️ WhatsApp não enviado: {failedDeliveries[0]?.error || row.whatsappError || (row.alreadyEmitted ? "Nota já existia (clique em Enviar WA para reenviar)." : "Nenhum telefone elegível ou falha Z-API.")}
+                              </div>
+                            )}
+                            {Array.isArray(row.emailsSent) && row.emailsSent.length > 0 && (
+                              <div className="text-muted-foreground">
+                                ✉️ E-mail enviado para: {row.emailsSent.join(", ")}
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-300 font-semibold">
+                            ❌ {row.error || "Falha na emissão da nota."}
+                          </div>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
+            <DialogFooter className="pt-2 border-t border-border">
+              <Button
+                variant="outline"
+                disabled={batchEmitting}
+                onClick={() => setBatchModalOpen(false)}
+                className="w-full sm:w-auto font-bold text-xs rounded-xl min-h-[42px] sm:h-9.5 border-[#0F3D4C]/30"
+              >
+                Fechar Resumo
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* Modal Rápido de Envio / Reenvio Manual de NFS-e via WhatsApp */}
+        <Dialog open={waModalOpen} onOpenChange={open => { if (!waModalSending) setWaModalOpen(open) }}>
+          <DialogContent className="sm:max-w-lg bg-card border border-border rounded-t-3xl sm:rounded-3xl max-h-[90dvh] overflow-y-auto overscroll-contain p-4 sm:p-6 shadow-2xl">
+            <DialogHeader className="pb-2 border-b border-border">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-[#0F3D4C] text-[#E5C98B] flex items-center justify-center shrink-0 border border-[#C5A059]/40">
+                  <MessageSquare className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <DialogTitle className="fiscal-heading-balance text-base font-black text-foreground">
+                    Enviar NFS-e Nº {waModalInvoice?.numeroNfse || waModalInvoice?.id} via WhatsApp
+                  </DialogTitle>
+                  <DialogDescription className="text-xs text-muted-foreground truncate">
+                    {waModalInvoice?.tomadorNome || "Tomador"}
+                    {waModalInvoice?.flatNumber ? ` • Flat ${waModalInvoice.flatNumber}` : ""}
+                  </DialogDescription>
+                </div>
+              </div>
+            </DialogHeader>
+
+            {waModalLoading ? (
+              <div className="py-8 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                <RefreshCw className="w-6 h-6 animate-spin text-[#0F3D4C] dark:text-[#E5C98B]" aria-hidden="true" />
+                <span>Carregando destinatários permitidos pela regra da empresa/reserva...</span>
+              </div>
+            ) : (
+              <div className="space-y-3.5 py-2 text-xs">
+                {waModalPlan?.isHiddenFromGuest && (
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-800 dark:text-amber-200 flex items-start gap-2">
+                    <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" aria-hidden="true" />
+                    <div className="leading-snug">
+                      <strong>Sigilo Tarifário Ativo:</strong> o envio para o hóspede está bloqueado automaticamente. Somente Solicitante / Financeiro podem receber esta nota.
+                    </div>
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <Label className="text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] uppercase tracking-wide">
+                    Destinatários Encontrados
+                  </Label>
+                  {Array.isArray(waModalPlan?.candidates) && waModalPlan.candidates.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {waModalPlan.candidates.map((cand: any) => {
+                        const isChecked = !cand.blockedByPrivacy && waModalSelectedPhones.includes(cand.phone)
+                        return (
+                          <label
+                            key={`${cand.role}-${cand.phone}`}
+                            className={`flex items-center justify-between gap-2 p-2.5 rounded-xl border transition-colors ${
+                              cand.blockedByPrivacy
+                                ? "bg-muted/40 border-border opacity-60 cursor-not-allowed"
+                                : isChecked
+                                  ? "bg-[#0F3D4C]/10 border-[#0F3D4C]/40 cursor-pointer"
+                                  : "bg-background border-border hover:border-[#0F3D4C]/30 cursor-pointer"
+                            }`}
+                          >
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <input
+                                type="checkbox"
+                                disabled={Boolean(cand.blockedByPrivacy)}
+                                checked={isChecked}
+                                onChange={e => {
+                                  if (cand.blockedByPrivacy) return
+                                  if (e.target.checked) {
+                                    setWaModalSelectedPhones(prev => Array.from(new Set([...prev, cand.phone])))
+                                  } else {
+                                    setWaModalSelectedPhones(prev => prev.filter(p => p !== cand.phone))
+                                  }
+                                }}
+                                className="mt-0.5 accent-[#0F3D4C]"
+                              />
+                              <div className="min-w-0">
+                                <div className="font-bold text-foreground flex items-center gap-1.5 flex-wrap">
+                                  <span>{cand.name}</span>
+                                  <Badge variant="outline" className="text-[9.5px] h-4.5 px-1.5 border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B]">
+                                    {cand.roleLabel || cand.role}
+                                  </Badge>
+                                </div>
+                                <div className="font-mono text-[11px] text-muted-foreground">
+                                  {formatSmartPhone(cand.phone)}
+                                </div>
+                                {cand.blockedByPrivacy && (
+                                  <div className="text-[10.5px] font-semibold text-amber-700 dark:text-amber-300 mt-0.5">
+                                    🔒 {cand.blockedReason || "Bloqueado por sigilo tarifário"}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </label>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-muted/40 border border-border text-muted-foreground text-[11px]">
+                      Nenhum telefone vinculado automaticamente a esta nota. Informe um número abaixo para enviar.
+                    </div>
+                  )}
+                </div>
+
+                {/* Telefone Adicional / Avulso */}
+                <div className="space-y-1.5 pt-1 border-t border-border">
+                  <Label className="text-[11px] font-bold text-muted-foreground">
+                    Enviar também para outro número (opcional)
+                  </Label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <Input
+                      value={waModalCustomPhone}
+                      onChange={e => setWaModalCustomPhone(e.target.value)}
+                      placeholder="WhatsApp com DDD (ex: 22 99999-9999)"
+                      className="h-9 text-xs rounded-xl font-mono"
+                    />
+                    <Input
+                      value={waModalCustomName}
+                      onChange={e => setWaModalCustomName(e.target.value)}
+                      placeholder="Nome para saudação (opcional)"
+                      className="h-9 text-xs rounded-xl"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <DialogFooter className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-border">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={waModalSending}
+                onClick={() => {
+                  const invId = waModalInvoice?.numeroNfse || waModalInvoice?.id
+                  const firstSelectedPhone = waModalSelectedPhones[0] || waModalCustomPhone.replace(/\D/g, "")
+                  const matchedCand = (waModalPlan?.candidates || []).find((c: any) => c.phone === firstSelectedPhone)
+                  const recName = matchedCand?.name || waModalCustomName.trim() || waModalInvoice?.tomadorNome || "Cliente"
+                  const message = `Olá, ${recName}! Segue o PDF da sua Nota Fiscal de Hospedagem CorpFlats (NFS-e Nº ${waModalInvoice?.numeroNfse}): https://corpflats.com.br/api/nfse/pdf/${invId}`
+                  const url = buildDirectWaWebUrl(firstSelectedPhone, message)
+                  window.open(url, "_blank")
+                }}
+                className="w-full sm:w-auto font-bold text-xs rounded-xl min-h-[42px] sm:h-9.5 gap-1.5"
+              >
+                <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>WhatsApp Web</span>
+              </Button>
+              <Button
+                type="button"
+                disabled={waModalSending || waModalLoading || (waModalSelectedPhones.length === 0 && waModalCustomPhone.replace(/\D/g, "").length < 10)}
+                onClick={handleConfirmWaDispatch}
+                className="w-full sm:flex-1 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-bold text-xs rounded-xl min-h-[42px] sm:h-9.5 gap-1.5"
+              >
+                {waModalSending ? <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" /> : <Send className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />}
+                <span>
+                  {waModalSending
+                    ? "Enviando PDF..."
+                    : `Enviar PDF (${waModalSelectedPhones.length + (waModalCustomPhone.replace(/\D/g, "").length >= 10 ? 1 : 0)})`}
+                </span>
               </Button>
             </DialogFooter>
           </DialogContent>
