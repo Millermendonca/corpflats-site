@@ -263,6 +263,9 @@ export default function FiscalInvoicesPage() {
   const [waModalSelectedPhones, setWaModalSelectedPhones] = useState<string[]>([])
   const [waModalCustomPhone, setWaModalCustomPhone] = useState("")
   const [waModalCustomName, setWaModalCustomName] = useState("")
+  const [waModalContactQuery, setWaModalContactQuery] = useState("")
+  const [waModalContactHits, setWaModalContactHits] = useState<Array<{ name: string; phone: string; sourceLabel: string; companyName?: string }>>([])
+  const [waModalSaveAsRequester, setWaModalSaveAsRequester] = useState(true)
   const [waModalSending, setWaModalSending] = useState(false)
 
   // ── Faturamento B2B Consolidado State ───────────────────────────────────────
@@ -3089,6 +3092,9 @@ export default function FiscalInvoicesPage() {
     setWaModalSelectedPhones([])
     setWaModalCustomPhone("")
     setWaModalCustomName("")
+    setWaModalContactQuery("")
+    setWaModalContactHits([])
+    setWaModalSaveAsRequester(true)
     setWaModalOpen(true)
     setWaModalLoading(true)
     try {
@@ -3106,19 +3112,36 @@ export default function FiscalInvoicesPage() {
       } else {
         toast({
           title: "Não foi possível carregar destinatários",
-          description: "Você ainda pode digitar o número de WhatsApp manualmente abaixo.",
+          description: "Você ainda pode buscar ou digitar o número de WhatsApp manualmente abaixo.",
           variant: "destructive"
         })
       }
     } catch {
       toast({
         title: "Erro de conexão",
-        description: "Você pode digitar o número de WhatsApp manualmente abaixo.",
+        description: "Você pode buscar ou digitar o número de WhatsApp manualmente abaixo.",
         variant: "destructive"
       })
     } finally {
       setWaModalLoading(false)
     }
+  }
+
+  const handleSearchWaModalContacts = async (query: string) => {
+    setWaModalContactQuery(query)
+    if (query.trim().length < 2) {
+      setWaModalContactHits([])
+      return
+    }
+    try {
+      const res = await fetch(`/api/nfse/search-whatsapp-contacts?q=${encodeURIComponent(query.trim())}`, {
+        credentials: "include"
+      })
+      if (res.ok) {
+        const data = await res.json()
+        setWaModalContactHits(Array.isArray(data.contacts) ? data.contacts : [])
+      }
+    } catch {}
   }
 
   const handleConfirmWaDispatch = async () => {
@@ -3131,17 +3154,18 @@ export default function FiscalInvoicesPage() {
       if (c) chosenTargets.push({ phone: c.phone, name: c.name, role: c.role })
     }
     const cleanCustom = waModalCustomPhone.replace(/\D/g, "")
+    const customNameFinal = waModalCustomName.trim() || waModalInvoice.tomadorNome || "Solicitante"
     if (cleanCustom.length >= 10) {
       chosenTargets.push({
         phone: cleanCustom,
-        name: waModalCustomName.trim() || waModalInvoice.tomadorNome || "Cliente",
+        name: customNameFinal,
         role: "requester"
       })
     }
     if (chosenTargets.length === 0) {
       toast({
         title: "Selecione ao menos um destinatário",
-        description: "Marque um contato liberado ou informe um telefone válido com DDD.",
+        description: "Marque um contato liberado ou busque/informe um telefone válido com DDD.",
         variant: "destructive"
       })
       return
@@ -3153,7 +3177,10 @@ export default function FiscalInvoicesPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           phones: chosenTargets,
-          sendZapi: true
+          sendZapi: true,
+          ...(cleanCustom.length >= 10 && waModalSaveAsRequester
+            ? { saveAsRequester: true, requesterToSave: { name: customNameFinal, phone: cleanCustom } }
+            : {})
         }),
         credentials: "include"
       })
@@ -8085,25 +8112,80 @@ export default function FiscalInvoicesPage() {
                   )}
                 </div>
 
-                {/* Telefone Adicional / Avulso */}
-                <div className="space-y-1.5 pt-1 border-t border-border">
-                  <Label className="text-[11px] font-bold text-muted-foreground">
-                    Enviar também para outro número (opcional)
-                  </Label>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {/* Busca Rápida no CRM / WhatsApp + Telefone Adicional */}
+                <div className="space-y-2 pt-2 border-t border-border">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                      <Search className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Buscar Solicitante / Contato (CRM ou WhatsApp)</span>
+                    </Label>
                     <Input
-                      value={waModalCustomPhone}
-                      onChange={e => setWaModalCustomPhone(e.target.value)}
-                      placeholder="WhatsApp com DDD (ex: 22 99999-9999)"
-                      className="h-9 text-xs rounded-xl font-mono"
-                    />
-                    <Input
-                      value={waModalCustomName}
-                      onChange={e => setWaModalCustomName(e.target.value)}
-                      placeholder="Nome para saudação (opcional)"
+                      value={waModalContactQuery}
+                      onChange={e => handleSearchWaModalContacts(e.target.value)}
+                      placeholder="Digite o nome (ex: Marcella) ou telefone..."
                       className="h-9 text-xs rounded-xl"
                     />
+                    {waModalContactHits.length > 0 && (
+                      <div className="max-h-36 overflow-y-auto rounded-xl border border-[#0F3D4C]/25 bg-background divide-y divide-border">
+                        {waModalContactHits.map(hit => (
+                          <button
+                            key={hit.phone}
+                            type="button"
+                            onClick={() => {
+                              setWaModalCustomPhone(formatSmartPhone(hit.phone))
+                              setWaModalCustomName(hit.name)
+                              setWaModalContactQuery("")
+                              setWaModalContactHits([])
+                            }}
+                            className="w-full text-left px-2.5 py-2 hover:bg-[#0F3D4C]/10 transition-colors flex items-center justify-between gap-2 cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold text-foreground truncate">{hit.name}</div>
+                              <div className="text-[10.5px] text-muted-foreground font-mono">
+                                {formatSmartPhone(hit.phone)}
+                                {hit.companyName ? ` • ${hit.companyName}` : ""}
+                              </div>
+                            </div>
+                            <Badge variant="outline" className="text-[9.5px] shrink-0 border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B]">
+                              {hit.sourceLabel}
+                            </Badge>
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-bold text-muted-foreground">
+                      Ou informe o WhatsApp diretamente
+                    </Label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <Input
+                        value={waModalCustomPhone}
+                        onChange={e => setWaModalCustomPhone(e.target.value)}
+                        placeholder="WhatsApp com DDD (ex: 22 99999-9999)"
+                        className="h-9 text-xs rounded-xl font-mono"
+                      />
+                      <Input
+                        value={waModalCustomName}
+                        onChange={e => setWaModalCustomName(e.target.value)}
+                        placeholder="Nome para saudação (ex: Marcella)"
+                        className="h-9 text-xs rounded-xl"
+                      />
+                    </div>
+                  </div>
+
+                  {waModalCustomPhone.replace(/\D/g, "").length >= 10 && (
+                    <label className="flex items-center gap-2 p-2 rounded-xl bg-[#0F3D4C]/5 border border-[#0F3D4C]/25 cursor-pointer text-[11px] font-semibold text-foreground">
+                      <input
+                        type="checkbox"
+                        checked={waModalSaveAsRequester}
+                        onChange={e => setWaModalSaveAsRequester(e.target.checked)}
+                        className="accent-[#0F3D4C]"
+                      />
+                      <span>Salvar como Solicitante permanente desta Empresa / Reserva</span>
+                    </label>
+                  )}
                 </div>
               </div>
             )}

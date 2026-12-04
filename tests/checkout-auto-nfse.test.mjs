@@ -1003,3 +1003,78 @@ test("12. Carryover de limpeza (dia seguinte via checkoutReservationId) localiza
   ]);
   assert.equal(generated.size, 4);
 });
+
+test("13. Nota PJ substituída (cenário Fas Engenharia/NFS-e 60) sem requesterInfo na reserva antiga localiza solicitante Marcella pelo CNPJ/outras reservas e busca rápida CRM funciona", async () => {
+  resetTestData();
+  const fasCnpj = "31308448000109";
+  db.companies.push({
+    id: 88,
+    corporateName: "Fas Engenharia LTDA",
+    tradeName: "Fas Engenharia",
+    cnpj: fasCnpj,
+    phone: "",
+    requesters: []
+  });
+  // Reserva antiga da Viviane (sem requesterInfo e sem companyId!)
+  db.reservations.push({
+    id: 9931,
+    code: "RES-FAS-OLD",
+    flatId: 116,
+    flatNumber: "116",
+    status: "completed",
+    checkoutDone: true,
+    guestName: "Viviane Miranda D Oliveira",
+    guestPhone: "21985067855",
+    companyName: "Fas Engenharia LTDA",
+    invoiceRecipientType: "company",
+    nfHideFromGuest: false
+  });
+  // Pré-reserva de hoje feita pela Marcella para a mesma Fas Engenharia LTDA
+  db.reservations.push({
+    id: 9932,
+    code: "RES-FAS-PRE",
+    flatId: 116,
+    flatNumber: "116",
+    status: "pre_reserva",
+    guestName: "Viviane Miranda D Oliveira",
+    guestPhone: "21985067855",
+    companyId: 88,
+    companyCnpj: fasCnpj,
+    companyName: "Fas Engenharia LTDA",
+    requesterIsGuest1: false,
+    requesterName: "Marcella Solicitante",
+    requesterPhone: "21999112233",
+    requesterInfo: { name: "Marcella Solicitante", whatsapp: "21999112233" },
+    createdAt: new Date().toISOString()
+  });
+  // Nota 60 emitida em nome da Fas Engenharia (com companyId nulo, apenas CNPJ)
+  db.invoices.push({
+    id: 60,
+    numeroNfse: "60",
+    reservationId: 9931,
+    reservationCode: "RES-FAS-OLD",
+    companyId: null,
+    tomadorNome: "Fas Engenharia LTDA",
+    tomadorCpfCnpj: fasCnpj,
+    guestName: "Viviane Miranda D Oliveira",
+    guestPhone: "21985067855",
+    flatNumber: "116",
+    invoiceRecipientType: "company",
+    status: "autorizada"
+  });
+
+  const recResp = await fetch(`${baseUrl}/api/nfse/whatsapp-recipients/60`);
+  assert.equal(recResp.status, 200);
+  const recPlan = await recResp.json();
+  const marcella = recPlan.candidates.find(c => String(c.phone).endsWith("999112233"));
+  const viviane = recPlan.candidates.find(c => String(c.phone).endsWith("985067855"));
+  assert.ok(marcella, "Marcella deve aparecer nos destinatários encontrados");
+  assert.equal(marcella.selected, true, "Marcella deve vir pré-marcada automaticamente");
+  assert.equal(viviane?.selected, false, "Viviane (hóspede) não deve vir marcada");
+
+  // Busca rápida por nome encontra Marcella
+  const searchResp = await fetch(`${baseUrl}/api/nfse/search-whatsapp-contacts?q=marcella`);
+  assert.equal(searchResp.status, 200);
+  const searchData = await searchResp.json();
+  assert.ok(searchData.contacts.some(c => String(c.phone).endsWith("999112233")));
+});
