@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useId, useEffect, memo } from "react";
 import { format, addDays, parseISO, differenceInDays } from "date-fns";
+import { ptBR } from "date-fns/locale";
 import {
   Calendar as CalendarIcon,
   CalendarDays,
@@ -9,6 +10,9 @@ import {
   RefreshCw,
   Trash2,
   Plus,
+  Minus,
+  ChevronDown,
+  ChevronUp,
   Sparkles,
   AlertCircle,
   Check,
@@ -29,6 +33,7 @@ import { cn } from "@/lib/utils";
 import {
   getCleaningFeeSummary,
   round2Money,
+  formatEntityTariffBadge,
   type SimpleDailyRateItem,
   type SimpleChargeItem,
   type PmsTariffQuoteResponse,
@@ -48,6 +53,12 @@ export interface SimplePhoneVerificationEntry {
   canonicalPhone?: string;
 }
 
+import {
+  CompanyRequesterSelector,
+} from "@/components/company-requester-selector";
+import type { CompanyRequester } from "@/lib/company-requesters";
+import { validateCompanyRequesterSelection } from "@/lib/company-requesters";
+
 export interface SimplifiedReservationFormProps {
   channel: string;
   onSelectChannel: (channel: "booking" | "airbnb" | "whatsapp", mode?: "direct" | "company") => void;
@@ -59,12 +70,26 @@ export interface SimplifiedReservationFormProps {
   companyName?: string;
   onSelectCompany?: (companyId: string) => void;
   onUnlinkCompany?: () => void;
+  companyRequesterId?: string;
+  onSelectCompanyRequesterId?: (id: string, matched?: CompanyRequester | null) => void;
   requesterName?: string;
   requesterPhone?: string;
+  requesterEmail?: string;
+  requesterRole?: string;
   financialEmails?: string;
   onChangeRequesterName?: (val: string) => void;
   onChangeRequesterPhone?: (val: string) => void;
+  onChangeRequesterEmail?: (val: string) => void;
+  onChangeRequesterRole?: (val: string) => void;
   onChangeFinancialEmails?: (val: string) => void;
+  saveCompanyRequesterToCrm?: boolean;
+  onChangeSaveCompanyRequesterToCrm?: (val: boolean) => void;
+  updateCompanyRequesterInCrm?: boolean;
+  onChangeUpdateCompanyRequesterInCrm?: (val: boolean) => void;
+  onQuickSaveCompanyRequesterNow?: () => Promise<void> | void;
+  savingQuickCompanyRequester?: boolean;
+  companyRequesterError?: string | null;
+  companyRequesterRef?: React.RefObject<HTMLFieldSetElement | null>;
   isFaturadoBoleto?: boolean;
   boletoTermDays?: number;
   onChangeBoletoTermDays?: (days: number) => void;
@@ -122,6 +147,8 @@ export interface SimplifiedReservationFormProps {
   charges: SimpleChargeItem[];
   totalDraft: number | null;
   onChangeDailyRate: (val: number) => void;
+  onChangeNightRate?: (nightIndex: number, rate: number) => void;
+  onAdjustAllNightsDelta?: (delta: number) => void;
   onChangeTotalAmount: (val: number) => void;
   onChangeCleaningFee: (val: number) => void;
   onRemoveCleaningFee: () => void;
@@ -216,12 +243,26 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   companyName = "",
   onSelectCompany,
   onUnlinkCompany,
+  companyRequesterId = "",
+  onSelectCompanyRequesterId,
   requesterName = "",
   requesterPhone = "",
+  requesterEmail = "",
+  requesterRole = "",
   financialEmails = "",
   onChangeRequesterName,
   onChangeRequesterPhone,
+  onChangeRequesterEmail,
+  onChangeRequesterRole,
   onChangeFinancialEmails,
+  saveCompanyRequesterToCrm = true,
+  onChangeSaveCompanyRequesterToCrm,
+  updateCompanyRequesterInCrm = true,
+  onChangeUpdateCompanyRequesterInCrm,
+  onQuickSaveCompanyRequesterNow,
+  savingQuickCompanyRequester = false,
+  companyRequesterError = null,
+  companyRequesterRef,
   isFaturadoBoleto = false,
   boletoTermDays = 30,
   onChangeBoletoTermDays,
@@ -266,6 +307,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   charges,
   totalDraft,
   onChangeDailyRate,
+  onChangeNightRate,
+  onAdjustAllNightsDelta,
   onChangeTotalAmount,
   onChangeCleaningFee,
   onRemoveCleaningFee,
@@ -309,6 +352,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   const [nameEdited, setNameEdited] = useState(false);
   const [nameBlurred, setNameBlurred] = useState(false);
   const [totalBlurred, setTotalBlurred] = useState(false);
+  const [showPerNightEditor, setShowPerNightEditor] = useState(false);
 
   useEffect(() => {
     if (totalDraft === null) {
@@ -681,10 +725,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
                 {sortedBookingCompanies.map((c: any) => {
                   const hasBill = c.billingEnabled === true || c.defaultPaymentMode === "faturado_boleto";
                   const daysLbl = c.defaultBoletoTermDays || 30;
-                  const rateLbl =
-                    c.hasFixedRate && c.fixedDailyRate != null
-                      ? ` • 💎 R$ ${Number(c.fixedDailyRate).toFixed(0)}/d + R$ ${Number(c.fixedCleaningFee ?? 0).toFixed(0)}`
-                      : "";
+                  const tariffBadgeText = formatEntityTariffBadge(c);
+                  const rateLbl = tariffBadgeText ? ` • 💎 ${tariffBadgeText}` : "";
                   return (
                     <SelectItem key={c.id} value={String(c.id)}>
                       <span className="font-bold">{c.tradeName || c.corporateName}</span>
@@ -716,8 +758,9 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
                     </Badge>
                   )}
                   {activeFixedTariff && activeFixedTariff.sourceKind === "company" && (
-                    <Badge className="bg-emerald-600 text-white text-[10px] font-bold">
-                      💎 R$ {formatBrl(activeFixedTariff.dailyRate)}/dia + R$ {formatBrl(activeFixedTariff.cleaningFee)} limp.
+                    <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
+                      💎 {activeFixedTariff.summaryLabel}
+                      {activeFixedTariff.cleaningFee > 0 ? ` + R$ ${formatBrl(activeFixedTariff.cleaningFee)} limp.` : ""}
                     </Badge>
                   )}
                 </div>
@@ -753,63 +796,63 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               </div>
             )}
 
-            {/* Contatos Corporativos (Solicitante WhatsApp + E-mails Financeiro p/ Notas e Boletos) */}
+            {/* Contatos Corporativos (Seletor de Funcionário Solicitante + E-mails Financeiro p/ Notas e Boletos) */}
             {(selectedCompanyObj || companyName) && (onChangeRequesterPhone || onChangeFinancialEmails) && (
-              <div className="pt-2 border-t border-indigo-200/60 dark:border-indigo-800/50 space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {onChangeRequesterName && (
-                    <div className="space-y-1">
-                      <Label
-                        htmlFor={`${channelCompanyId}-req-name`}
-                        className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
-                      >
-                        Solicitante (Empresa)
-                      </Label>
-                      <Input
-                        id={`${channelCompanyId}-req-name`}
-                        name="company_requester_name"
-                        type="text"
-                        autoComplete="name"
-                        value={requesterName}
-                        onChange={(e) => onChangeRequesterName(e.target.value)}
-                        placeholder="Nome de quem solicita"
-                        className="h-8 text-xs bg-background"
-                      />
-                    </div>
-                  )}
-                  {onChangeRequesterPhone && (
-                    <div className="space-y-1">
-                      <Label
-                        htmlFor={`${channelCompanyId}-req-phone`}
-                        className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
-                      >
-                        WhatsApp do Solicitante (Confirmação)
-                      </Label>
-                      <Input
-                        id={`${channelCompanyId}-req-phone`}
-                        name="company_requester_phone"
-                        type="tel"
-                        inputMode="tel"
-                        autoComplete="tel"
-                        value={requesterPhone}
-                        onChange={(e) => onChangeRequesterPhone(formatSmartPhone(e.target.value))}
-                        onBlur={() => {
-                          if (onVerifyPhone && String(requesterPhone || "").replace(/\D/g, "").length >= 10) {
-                            onVerifyPhone(requesterPhone);
-                          }
-                        }}
-                        placeholder="(22) 99999-9999"
-                        className="h-8 text-xs bg-background"
-                      />
-                    </div>
-                  )}
-                </div>
+              <div className="space-y-2">
+                {onSelectCompanyRequesterId && onChangeRequesterName && onChangeRequesterPhone ? (
+                  <CompanyRequesterSelector
+                    company={selectedCompanyObj}
+                    selectedRequesterId={companyRequesterId}
+                    onSelectRequesterId={onSelectCompanyRequesterId}
+                    requesterName={requesterName}
+                    requesterPhone={requesterPhone}
+                    requesterEmail={requesterEmail}
+                    requesterRole={requesterRole}
+                    onChangeRequesterName={onChangeRequesterName}
+                    onChangeRequesterPhone={onChangeRequesterPhone}
+                    onChangeRequesterEmail={onChangeRequesterEmail}
+                    onChangeRequesterRole={onChangeRequesterRole}
+                    saveToCrm={saveCompanyRequesterToCrm}
+                    onChangeSaveToCrm={(val) => onChangeSaveCompanyRequesterToCrm?.(val)}
+                    updateInCrm={updateCompanyRequesterInCrm}
+                    onChangeUpdateInCrm={(val) => onChangeUpdateCompanyRequesterInCrm?.(val)}
+                    onQuickSaveRequesterNow={onQuickSaveCompanyRequesterNow}
+                    savingQuickRequester={savingQuickCompanyRequester}
+                    onVerifyPhone={onVerifyPhone}
+                    phoneVerification={
+                      requesterPhone && phoneVerificationMap
+                        ? phoneVerificationMap[getPhoneVerifyKeyLocal(requesterPhone)]
+                        : undefined
+                    }
+                    showValidationError={Boolean(
+                      companyRequesterError ||
+                        (submitAttempted &&
+                          !validateCompanyRequesterSelection({
+                            requesterType,
+                            company: selectedCompanyObj,
+                            selectedRequesterId: companyRequesterId,
+                            requesterName,
+                          }).valid)
+                    )}
+                    validationErrorMessage={
+                      companyRequesterError ||
+                      validateCompanyRequesterSelection({
+                        requesterType,
+                        company: selectedCompanyObj,
+                        selectedRequesterId: companyRequesterId,
+                        requesterName,
+                      }).message
+                    }
+                    compact
+                    containerRef={companyRequesterRef}
+                  />
+                ) : null}
 
                 {onChangeFinancialEmails && (
-                  <div className="space-y-1">
+                  <div className="space-y-1 pt-1 border-t border-[#0F3D4C]/15 dark:border-[#C5A059]/20">
                     <Label
                       htmlFor={`${channelCompanyId}-fin-emails`}
-                      className="text-[10.5px] font-bold text-indigo-950 dark:text-indigo-200"
+                      className="text-[10.5px] font-bold text-[#091E26] dark:text-[#E5C98B]"
                     >
                       E-mails Financeiro p/ Notas e Boletos (separe por ;)
                     </Label>
@@ -1696,9 +1739,67 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
                 className="text-base sm:text-sm h-11 sm:h-10 pl-9 pr-3 font-extrabold text-right bg-background"
               />
             </div>
+            {/* Ajuste rápido de +10/-10 em todas as diárias (alta demanda / última hora) */}
+            {dailyRates.length > 0 && (
+              <div className="flex items-center justify-between gap-1 pt-0.5 flex-wrap">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAdjustAllNightsDelta
+                        ? onAdjustAllNightsDelta(-10)
+                        : onChangeDailyRate(Math.max(0, round2Money(avgDailyRate - 10)))
+                    }
+                    className="h-6 px-2 rounded-md border border-border bg-background hover:border-[#0F3D4C] text-[10.5px] font-extrabold text-foreground transition-colors cursor-pointer"
+                    title="Diminuir R$ 10 em todas as diárias"
+                  >
+                    −R$ 10
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAdjustAllNightsDelta
+                        ? onAdjustAllNightsDelta(10)
+                        : onChangeDailyRate(round2Money(avgDailyRate + 10))
+                    }
+                    className="h-6 px-2 rounded-md border border-[#C5A059]/60 bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] hover:bg-[#0F3D4C] hover:text-white text-[10.5px] font-extrabold text-[#0F3D4C] dark:text-[#E5C98B] transition-colors cursor-pointer"
+                    title="Aumentar R$ 10 em todas as diárias (alta demanda / última hora)"
+                  >
+                    +R$ 10
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onAdjustAllNightsDelta
+                        ? onAdjustAllNightsDelta(20)
+                        : onChangeDailyRate(round2Money(avgDailyRate + 20))
+                    }
+                    className="h-6 px-2 rounded-md border border-[#C5A059]/50 bg-background hover:border-[#0F3D4C] text-[10.5px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] transition-colors cursor-pointer"
+                    title="Aumentar R$ 20 em todas as diárias"
+                  >
+                    +R$ 20
+                  </button>
+                </div>
+                {onChangeNightRate && dailyRates.length >= 1 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPerNightEditor((prev) => !prev)}
+                    aria-expanded={showPerNightEditor || hasMixedRates}
+                    className="text-[10.5px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline flex items-center gap-0.5 cursor-pointer"
+                  >
+                    <span>Dia a dia ({dailyRates.length})</span>
+                    {showPerNightEditor || hasMixedRates ? (
+                      <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                    )}
+                  </button>
+                )}
+              </div>
+            )}
             {hasMixedRates && !isManualPrice && (
               <span className="text-[10px] text-muted-foreground block">
-                Tarifas variam por dia (ex: fim de semana)
+                Tarifas variam por dia (edite individualmente abaixo)
               </span>
             )}
           </div>
@@ -1751,6 +1852,84 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             )}
           </div>
         </div>
+
+        {/* Ajuste individual por diária (-R$ 10 / valor direto / +R$ 10) */}
+        {onChangeNightRate && dailyRates.length >= 1 && (showPerNightEditor || hasMixedRates) && (
+          <div className="p-2.5 rounded-xl bg-background/90 border border-[#C5A059]/40 space-y-1.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="text-[10.5px] uppercase tracking-wider font-extrabold text-[#091E26] dark:text-[#E5C98B] flex items-center gap-1.5">
+                <CalendarDays className="w-3 h-3 text-[#C5A059]" aria-hidden="true" />
+                <span>Valores Individuais por Diária</span>
+              </span>
+              <span className="text-[10px] text-muted-foreground">
+                Use −10 / +10 ou digite o valor de cada noite
+              </span>
+            </div>
+            <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+              {dailyRates.map((d, idx) => {
+                let dayLbl = d.date;
+                try {
+                  dayLbl = format(parseISO(d.date), "dd/MM (EEE)", { locale: ptBR });
+                } catch {}
+                const curRate = round2Money(Number(d.rate) || 0);
+                return (
+                  <div
+                    key={`${d.date || idx}_${idx}`}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-50/80 dark:bg-slate-900/60 border border-border/70"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-mono text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] shrink-0">
+                        #{idx + 1}
+                      </span>
+                      <span className="text-[11px] font-bold text-foreground capitalize truncate">
+                        {dayLbl}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onChangeNightRate(idx, Math.max(0, round2Money(curRate - 10)))}
+                        aria-label={`Diminuir R$ 10 na diária ${idx + 1}`}
+                        className="h-7 px-1.5 text-[10.5px] font-extrabold rounded-lg border-border hover:border-[#0F3D4C] cursor-pointer"
+                      >
+                        <Minus className="w-2.5 h-2.5 mr-0.5" aria-hidden="true" />
+                        10
+                      </Button>
+                      <div className="relative w-24">
+                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[10px] font-bold text-muted-foreground pointer-events-none">
+                          R$
+                        </span>
+                        <Input
+                          type="text"
+                          inputMode="numeric"
+                          aria-label={`Valor da diária ${idx + 1} (${dayLbl})`}
+                          value={formatCentsMask(curRate)}
+                          onFocus={keepCursorAtEnd}
+                          onClick={keepCursorAtEnd}
+                          onChange={(e) => onChangeNightRate(idx, parseCentsMask(e.target.value))}
+                          className="h-7 pl-6.5 pr-1.5 text-xs font-extrabold text-right bg-background rounded-lg"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onChangeNightRate(idx, round2Money(curRate + 10))}
+                        aria-label={`Aumentar R$ 10 na diária ${idx + 1}`}
+                        className="h-7 px-1.5 text-[10.5px] font-extrabold rounded-lg border-[#C5A059]/60 bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C] hover:text-white cursor-pointer"
+                      >
+                        <Plus className="w-2.5 h-2.5 mr-0.5" aria-hidden="true" />
+                        10
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* Taxa de Limpeza editável / removível quando ativa */}
         {hasCleaningCharge ? (

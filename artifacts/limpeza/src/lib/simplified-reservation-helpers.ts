@@ -1,4 +1,5 @@
 import { validateEmailList, formatEmailList } from "./email-utils.ts";
+import { validateCompanyRequesterSelection } from "./company-requesters.ts";
 import {
   getCleaningFeeSummary,
   round2Money,
@@ -699,6 +700,10 @@ export function computeChannelTransition<TFlat extends ChannelTransitionFlatLike
     methodLower === "airbnb" ||
     methodLower === "vcn_b2b" ||
     methodLower === "faturado_b2b" ||
+    methodLower === "boleto_faturado" ||
+    methodLower === "faturado_boleto" ||
+    methodLower === "boleto" ||
+    methodLower === "faturado_pj" ||
     methodLower === "";
 
   let nextPaymentMethod = currentPaymentMethod;
@@ -754,6 +759,7 @@ export type SimplifiedSubmitBlockReason =
   | {
       code:
         | "missing_channel"
+        | "missing_company_requester"
         | "invalid_dates"
         | "loading_fair_share"
         | "full_occupancy"
@@ -764,13 +770,16 @@ export type SimplifiedSubmitBlockReason =
         | "total_below_charges";
       title: string;
       description: string;
-      focusTarget: "channel" | "checkin" | "flat" | "guestName" | "total" | "none";
+      focusTarget: "channel" | "companyRequester" | "checkin" | "flat" | "guestName" | "total" | "none";
     };
 
 export function validateSimplifiedReservationSubmit({
   channel,
   requesterType = "guest",
   companyId = "",
+  selectedCompany = null,
+  companyRequesterId = "",
+  requesterName = "",
   informGuestsLater = false,
   checkinDate,
   checkoutDate,
@@ -786,6 +795,9 @@ export function validateSimplifiedReservationSubmit({
   channel: string;
   requesterType?: "guest" | "other_person" | "company" | "agency_b2b";
   companyId?: string;
+  selectedCompany?: any;
+  companyRequesterId?: string;
+  requesterName?: string;
   informGuestsLater?: boolean;
   checkinDate: string;
   checkoutDate: string;
@@ -814,6 +826,23 @@ export function validateSimplifiedReservationSubmit({
       description: "Selecione a Empresa Parceira (ex: Goal Prime) ou cadastre uma nova.",
       focusTarget: "channel",
     };
+  }
+
+  if (requesterType === "company" && selectedCompany) {
+    const reqCheck = validateCompanyRequesterSelection({
+      requesterType,
+      company: selectedCompany,
+      selectedRequesterId: companyRequesterId,
+      requesterName,
+    });
+    if (!reqCheck.valid) {
+      return {
+        code: "missing_company_requester",
+        title: "Selecione o solicitante da empresa",
+        description: reqCheck.message,
+        focusTarget: "companyRequester",
+      };
+    }
   }
 
   if (!checkinDate || !checkoutDate || checkoutDate <= checkinDate) {

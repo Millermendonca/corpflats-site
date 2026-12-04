@@ -3999,11 +3999,22 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       );
     }
     if (companyObj) {
+      const compRequesters = Array.isArray(companyObj.requesters) ? companyObj.requesters : [];
+      const explicitCompReqId = String(reservation.requesterInfo?.companyRequesterId || reservation.companyRequesterId || "").trim();
+      const _normCorpReq = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+      const matchedCompReq =
+        (explicitCompReqId ? compRequesters.find(cr => cr && String(cr.id) === explicitCompReqId) : null) ||
+        (reservation.requesterInfo?.name
+          ? compRequesters.find(cr => cr && _normCorpReq(cr.name) === _normCorpReq(reservation.requesterInfo.name))
+          : null) ||
+        null;
+
       requesterPhone = (
         reservation.validatedRequesterWhatsapp ||
         reservation.requesterInfo?.whatsapp ||
         reservation.requesterInfo?.phone ||
         reservation.requesterPhone ||
+        matchedCompReq?.phone ||
         reservation.companyData?.companyPhone ||
         companyObj.whatsapp ||
         companyObj.phone ||
@@ -4014,14 +4025,14 @@ export function getReservationRecipients(reservation = {}, db = {}) {
         companyObj.financialResponsiblePhone ||
         ""
       ).trim();
-      requesterEmail = normalizeEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || reservation.companyData?.companyEmail || companyObj.email || companyObj.financialEmail || companyObj.emailFinanceiro);
+      requesterEmail = normalizeEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || matchedCompReq?.email || reservation.companyData?.companyEmail || companyObj.email || companyObj.financialEmail || companyObj.emailFinanceiro);
       requesterCompany = companyObj.tradeName || companyObj.corporateName || requesterCompany;
-      const _normCorpReq = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
       const _reqPhDigits = String(requesterPhone).replace(/\D/g, "");
       const _isPollutedStayGuestName = (cand) => {
         const cn = _normCorpReq(cand);
         if (!cn) return true;
         if (reservation.requesterIsGuest1 === true) return false;
+        if (matchedCompReq && _normCorpReq(matchedCompReq.name) === cn) return false;
         if (guestName && cn === _normCorpReq(guestName) && (!_reqPhDigits || !cleanGuestDigits || !matchClientPhone(_reqPhDigits, cleanGuestDigits))) {
           return true;
         }
@@ -4040,6 +4051,11 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       };
       const _compNamesSet = new Set([companyObj.corporateName, companyObj.razaoSocial, companyObj.tradeName, companyObj.nomeFantasia, reservation.companyName].map(_normCorpReq).filter(Boolean));
       const _pickCorpReqName = () => {
+        if (matchedCompReq) {
+          const explicitName = String(reservation.requesterInfo?.name || reservation.requesterName || matchedCompReq.name || "").trim();
+          if (explicitName && !_compNamesSet.has(_normCorpReq(explicitName))) return explicitName;
+          return String(matchedCompReq.name).trim();
+        }
         if (!_isPollutedStayGuestName(companyObj.contactPerson) && !_compNamesSet.has(_normCorpReq(companyObj.contactPerson)) && (_isPollutedStayGuestName(reservation.requesterInfo?.name) || _compNamesSet.has(_normCorpReq(reservation.requesterInfo?.name)))) {
           return String(companyObj.contactPerson).trim();
         }

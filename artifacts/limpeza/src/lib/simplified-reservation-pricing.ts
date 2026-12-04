@@ -306,6 +306,13 @@ export function applyTariffQuoteToFlatState<
   };
 }
 
+export type FixedRateMode = "flat" | "duration_tiers" | "first_night_extra";
+
+export interface FixedDurationTier {
+  minNights: number;
+  rate: number;
+}
+
 export interface FixedTariffEntityLike {
   id?: number | string | null;
   corporateName?: string | null;
@@ -313,7 +320,10 @@ export interface FixedTariffEntityLike {
   name?: string | null;
   fullName?: string | null;
   hasFixedRate?: boolean | null;
+  fixedRateMode?: FixedRateMode | string | null;
   fixedDailyRate?: number | string | null;
+  fixedAdditionalDailyRate?: number | string | null;
+  fixedDurationTiers?: Array<{ minNights: number | string; rate: number | string }> | null;
   fixedCleaningFee?: number | string | null;
   fixedDailyRateDouble?: number | string | null;
   fixedBreakfastAddon?: number | string | null;
@@ -323,9 +333,15 @@ export interface ResolvedFixedTariff {
   active: true;
   sourceKind: "company" | "guest";
   sourceLabel: string;
+  mode: FixedRateMode;
+  nights: number;
   dailyRate: number;
+  nightRates: number[];
   cleaningFee: number;
   baseDailyRate: number;
+  additionalDailyRate: number | null;
+  appliedTierMinNights: number | null;
+  summaryLabel: string;
   usedDoubleRate: boolean;
   usedBreakfastAddon: boolean;
 }
@@ -337,25 +353,152 @@ function parseOptionalNonNeg(val: unknown): number | null {
   return round2Money(n);
 }
 
+export function normalizeFixedDurationTiers(
+  rawTiers: Array<{ minNights: number | string; rate: number | string }> | null | undefined
+): FixedDurationTier[] {
+  if (!Array.isArray(rawTiers)) return [];
+  const byMin = new Map<number, number>();
+  for (const item of rawTiers) {
+    if (!item || typeof item !== "object") continue;
+    const minN = Math.round(Number(item.minNights));
+    const rate = parseOptionalNonNeg(item.rate);
+    if (!Number.isFinite(minN) || minN < 1 || rate === null) continue;
+    byMin.set(minN, rate);
+  }
+  return Array.from(byMin.entries())
+    .map(([minNights, rate]) => ({ minNights, rate }))
+    .sort((a, b) => a.minNights - b.minNights);
+}
+
+export function resolveEntityFixedRateMode(entity: FixedTariffEntityLike | null | undefined): FixedRateMode {
+  if (!entity) return "flat";
+  const raw = String(entity.fixedRateMode || "").trim().toLowerCase();
+  if (raw === "duration_tiers" || raw === "first_night_extra" || raw === "flat") {
+    return raw;
+  }
+  if (normalizeFixedDurationTiers(entity.fixedDurationTiers).length > 0) {
+    return "duration_tiers";
+  }
+  if (parseOptionalNonNeg(entity.fixedAdditionalDailyRate) !== null) {
+    return "first_night_extra";
+  }
+  return "flat";
+}
+
+function countNightsBetweenIso(cin?: string, cout?: string): number {
+  if (!cin || !cout || cout <= cin) return 1;
+  const start = new Date(`${cin}T12:00:00Z`);
+  const end = new Date(`${cout}T12:00:00Z`);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) return 1;
+  return Math.max(1, Math.round((end.getTime() - start.getTime()) / 86400000));
+}
+
+function fmtCompactMoney(val: number): string {
+  return Number.isInteger(val) ? String(val) : val.toFixed(2).replace(".", ",");
+}
+
+export function formatEntityTariffBadge(entity: FixedTariffEntityLike | null | undefined): string {
+  if (!entity || !entity.hasFixedRate) return "";
+  const mode = resolveEntityFixedRateMode(entity);
+  const tiers = normalizeFixedDurationTiers(entity.fixedDurationTiers);
+  const baseDaily = parseOptionalNonNeg(entity.fixedDailyRate) ?? (tiers[0]?.rate ?? null);
+  if (baseDaily === null) return "";
+  const cleaning = parseOptionalNonNeg(entity.fixedCleaningFee) ?? 0;
+  const cleanSuffix = cleaning > 0 ? ` + R$ ${fmtCompactMoney(cleaning)} limp.` : "";
+
+  if (mode === "duration_tiers" && tiers.length > 0) {
+    const effTiers = tiers.some((t) => t.minNights === 1)
+      ? tiers
+      : [{ minNights: 1, rate: baseDaily }, ...tiers];
+    const parts = effTiers.map((t) =>
+      t.minNights === 1 ? `1d R$ ${fmtCompactMoney(t.rate)}` : `${t.minNights}+d R$ ${fmtCompactMoney(t.rate)}`
+    );
+    return `${parts.join(" • ")}${cleanSuffix}`;
+  }
+  if (mode === "first_night_extra") {
+    const addRate = parseOptionalNonNeg(entity.fixedAdditionalDailyRate) ?? baseDaily;
+    if (addRate !== baseDaily) {
+      return `1ª R$ ${fmtCompactMoney(baseDaily)} • Demais R$ ${fmtCompactMoney(addRate)}${cleanSuffix}`;
+    }
+  }
+  return `R$ ${fmtCompactMoney(baseDaily)}/d${cleanSuffix}`;
+}
+
 export function resolveEntityFixedTariff(
   entity: FixedTariffEntityLike | null | undefined,
   sourceKind: "company" | "guest",
-  opts: { guestCount?: number | string; includeBreakfast?: boolean } = {}
+  opts: {
+    guestCount?: number | string;
+    includeBreakfast?: boolean;
+    nights?: number;
+    checkinDate?: string;
+    checkoutDate?: string;
+  } = {}
 ): ResolvedFixedTariff | null {
   if (!entity || !entity.hasFixedRate) return null;
-  const baseDaily = parseOptionalNonNeg(entity.fixedDailyRate);
+  const mode = resolveEntityFixedRateMode(entity);
+  const normalizedTiers = normalizeFixedDurationTiers(entity.fixedDurationTiers);
+  const baseDaily = parseOptionalNonNeg(entity.fixedDailyRate) ?? (normalizedTiers[0]?.rate ?? null);
   if (baseDaily === null) return null;
+
+  const nights =
+    opts.nights !== undefined && Number.isFinite(Number(opts.nights)) && Number(opts.nights) >= 1
+      ? Math.round(Number(opts.nights))
+      : countNightsBetweenIso(opts.checkinDate, opts.checkoutDate);
 
   const occ = Math.max(1, Number(opts.guestCount || 1) || 1);
   const doubleRate = parseOptionalNonNeg(entity.fixedDailyRateDouble);
   const usedDoubleRate = occ >= 2 && doubleRate !== null;
-  let dailyRate = usedDoubleRate ? doubleRate : baseDaily;
 
   const bfAddon = parseOptionalNonNeg(entity.fixedBreakfastAddon);
   const usedBreakfastAddon = Boolean(opts.includeBreakfast && bfAddon !== null && bfAddon > 0);
-  if (usedBreakfastAddon && bfAddon !== null) {
-    dailyRate = round2Money(dailyRate + bfAddon);
+  const bfExtra = usedBreakfastAddon && bfAddon !== null ? bfAddon : 0;
+
+  let nightRates: number[] = [];
+  let appliedTierMinNights: number | null = null;
+  let additionalDailyRate: number | null = parseOptionalNonNeg(entity.fixedAdditionalDailyRate);
+  let summaryLabel = `R$ ${fmtCompactMoney(baseDaily)}/d`;
+
+  if (mode === "duration_tiers" && normalizedTiers.length > 0) {
+    const effTiers = normalizedTiers.some((t) => t.minNights === 1)
+      ? normalizedTiers
+      : [{ minNights: 1, rate: baseDaily }, ...normalizedTiers];
+    let matchedTier = effTiers[0];
+    for (const t of effTiers) {
+      if (t.minNights <= nights) {
+        matchedTier = t;
+      }
+    }
+    appliedTierMinNights = matchedTier.minNights;
+    const chosenRate = usedDoubleRate && doubleRate !== null ? doubleRate : matchedTier.rate;
+    const perNight = round2Money(chosenRate + bfExtra);
+    nightRates = Array.from({ length: nights }, () => perNight);
+    summaryLabel = effTiers
+      .map((t) => (t.minNights === 1 ? `1d R$ ${fmtCompactMoney(t.rate)}` : `${t.minNights}+d R$ ${fmtCompactMoney(t.rate)}`))
+      .join(" • ");
+  } else if (mode === "first_night_extra") {
+    const extraRate = additionalDailyRate ?? baseDaily;
+    additionalDailyRate = extraRate;
+    const firstBase = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
+    const restBase = usedDoubleRate && doubleRate !== null ? doubleRate : extraRate;
+    nightRates = Array.from({ length: nights }, (_, idx) =>
+      round2Money((idx === 0 ? firstBase : restBase) + bfExtra)
+    );
+    summaryLabel =
+      extraRate !== baseDaily
+        ? `1ª R$ ${fmtCompactMoney(baseDaily)} • Demais R$ ${fmtCompactMoney(extraRate)}`
+        : `R$ ${fmtCompactMoney(baseDaily)}/d`;
+  } else {
+    const chosenRate = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
+    const perNight = round2Money(chosenRate + bfExtra);
+    nightRates = Array.from({ length: nights }, () => perNight);
+    summaryLabel = `R$ ${fmtCompactMoney(chosenRate)}/d`;
   }
+
+  const dailyRate =
+    nightRates.length > 0
+      ? round2Money(nightRates.reduce((acc, r) => acc + r, 0) / nightRates.length)
+      : round2Money(baseDaily + bfExtra);
 
   const cleaningFee = parseOptionalNonNeg(entity.fixedCleaningFee) ?? 0;
   const sourceLabel =
@@ -368,11 +511,74 @@ export function resolveEntityFixedTariff(
     active: true,
     sourceKind,
     sourceLabel: String(sourceLabel).trim(),
+    mode,
+    nights,
     dailyRate,
+    nightRates,
     cleaningFee,
     baseDailyRate: baseDaily,
+    additionalDailyRate,
+    appliedTierMinNights,
+    summaryLabel,
     usedDoubleRate,
     usedBreakfastAddon,
+  };
+}
+
+export function applyPerNightRateEdit(
+  dailyRates: SimpleDailyRateItem[],
+  charges: SimpleChargeItem[],
+  nightIndex: number,
+  nextRate: number
+): {
+  dailyRates: SimpleDailyRateItem[];
+  avgDailyRate: number;
+  nightsSubtotal: number;
+  totalAmount: number;
+} {
+  const safeRate = Math.max(0, round2Money(nextRate));
+  const nextDailyRates = (dailyRates || []).map((d, idx) =>
+    idx === nightIndex ? { ...d, rate: safeRate } : d
+  );
+  const nightsSubtotal = round2Money(
+    nextDailyRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0)
+  );
+  const avgDailyRate =
+    nextDailyRates.length > 0 ? round2Money(nightsSubtotal / nextDailyRates.length) : safeRate;
+  const { totalCharges } = getCleaningFeeSummary(charges);
+  return {
+    dailyRates: nextDailyRates,
+    avgDailyRate,
+    nightsSubtotal,
+    totalAmount: Math.max(0, round2Money(nightsSubtotal + totalCharges)),
+  };
+}
+
+export function applyAllNightsDelta(
+  dailyRates: SimpleDailyRateItem[],
+  charges: SimpleChargeItem[],
+  delta: number
+): {
+  dailyRates: SimpleDailyRateItem[];
+  avgDailyRate: number;
+  nightsSubtotal: number;
+  totalAmount: number;
+} {
+  const nextDailyRates = (dailyRates || []).map((d) => ({
+    ...d,
+    rate: Math.max(0, round2Money((Number(d.rate) || 0) + delta)),
+  }));
+  const nightsSubtotal = round2Money(
+    nextDailyRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0)
+  );
+  const avgDailyRate =
+    nextDailyRates.length > 0 ? round2Money(nightsSubtotal / nextDailyRates.length) : 0;
+  const { totalCharges } = getCleaningFeeSummary(charges);
+  return {
+    dailyRates: nextDailyRates,
+    avgDailyRate,
+    nightsSubtotal,
+    totalAmount: Math.max(0, round2Money(nightsSubtotal + totalCharges)),
   };
 }
 
@@ -422,12 +628,22 @@ export function applyFixedTariffToFlatState<
   ) => SimpleDailyRateItem[] = defaultBuildDailyRates,
   chargeIdFactory: () => string = () => `charge_${Date.now()}_${Math.random().toString(36).slice(2, 6)}_clean`
 ): { nextFlat: TFlat; totalAmount: number } {
-  const rebuiltRates = buildDailyRatesFn(
+  const baseRebuiltRates = buildDailyRatesFn(
     flat.checkinDate,
     flat.checkoutDate,
     tariff.dailyRate,
     channel || "whatsapp"
   );
+  const rebuiltRates = baseRebuiltRates.map((item, idx) => {
+    const expected =
+      Array.isArray(tariff.nightRates) && tariff.nightRates.length > 0
+        ? (tariff.nightRates[idx] ?? tariff.nightRates[tariff.nightRates.length - 1] ?? tariff.dailyRate)
+        : tariff.dailyRate;
+    return {
+      ...item,
+      rate: round2Money(expected),
+    };
+  });
   const nonCleaningCharges = (flat.charges || []).filter((c) => c && c.type !== "cleaning");
   const existingCleaning = (flat.charges || []).find((c) => c && c.type === "cleaning");
   const nextCharges: SimpleChargeItem[] =
@@ -448,6 +664,8 @@ export function applyFixedTariffToFlatState<
   const nightsSubtotal = round2Money(
     rebuiltRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0)
   );
+  const avgDailyRate =
+    rebuiltRates.length > 0 ? round2Money(nightsSubtotal / rebuiltRates.length) : tariff.dailyRate;
   const chargesSum = round2Money(
     nextCharges.reduce((acc, c) => acc + (Number(c.amount) || 0), 0)
   );
@@ -456,7 +674,7 @@ export function applyFixedTariffToFlatState<
   return {
     nextFlat: {
       ...flat,
-      dailyRate: String(tariff.dailyRate),
+      dailyRate: String(avgDailyRate),
       dailyRates: rebuiltRates,
       charges: nextCharges,
       rateioTargetInput: String(totalAmount),

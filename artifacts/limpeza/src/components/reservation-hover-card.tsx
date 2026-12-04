@@ -670,12 +670,15 @@ export function ReservationHoverCard({
           {requesterDisplayName && (
             <div
               className="mt-0.5 flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 font-medium truncate"
-              title={`Solicitante: ${requesterDisplayName}`}
+              title={`Solicitante: ${requesterDisplayName}${resItem.requesterInfo?.role ? ` (${resItem.requesterInfo.role})` : ""}`}
             >
               <span className="shrink-0">👥</span>
               <span className="text-slate-500 dark:text-slate-400 shrink-0">Solicitante:</span>
               <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
                 {requesterDisplayName}
+                {resItem.requesterInfo?.role ? (
+                  <span className="font-normal text-slate-500 dark:text-slate-400"> ({resItem.requesterInfo.role})</span>
+                ) : null}
               </span>
             </div>
           )}

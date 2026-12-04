@@ -14,6 +14,14 @@ import {
 import { useToast } from "@/hooks/use-toast"
 import { copyTextReliably } from "@/components/financial-documents-section"
 
+export interface FinancialHubQuickRecipient {
+  id?: string
+  label: string
+  roleLabel?: string
+  phone?: string
+  email?: string
+}
+
 interface AdminFinancialHubLinkActionsProps {
   kind: "company" | "agency" | "guest" | "requester"
   companyId?: number | null
@@ -24,6 +32,7 @@ interface AdminFinancialHubLinkActionsProps {
   phone?: string
   document?: string
   compact?: boolean
+  quickRecipients?: FinancialHubQuickRecipient[]
 }
 
 export function AdminFinancialHubLinkActions({
@@ -36,6 +45,7 @@ export function AdminFinancialHubLinkActions({
   phone,
   document,
   compact = false,
+  quickRecipients,
 }: AdminFinancialHubLinkActionsProps) {
   const { toast } = useToast()
   const [modalOpen, setModalOpen] = useState(false)
@@ -102,8 +112,8 @@ export function AdminFinancialHubLinkActions({
   }
 
   const handleOpenModal = async () => {
-    setTargetPhone(phone || "")
-    setTargetEmail(email || "")
+    setTargetPhone(phone || quickRecipients?.[0]?.phone || "")
+    setTargetEmail(email || quickRecipients?.[0]?.email || "")
     setConfirmRegenerate(false)
     setModalOpen(true)
     setLoadingLink(true)
@@ -191,8 +201,8 @@ export function AdminFinancialHubLinkActions({
           disabled={loadingLink}
           className={
             compact
-              ? "h-7 px-2 text-[10px] font-bold rounded-lg gap-1 text-[#0F3D4C] dark:text-sky-300 border-sky-300 dark:border-sky-800"
-              : "h-8 px-3 text-xs font-bold rounded-xl gap-1.5 text-[#0F3D4C] dark:text-sky-300 border-sky-300 dark:border-sky-800"
+              ? "h-7 px-2 text-[10px] font-bold rounded-lg gap-1 text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/60 hover:bg-[#0F3D4C]/5"
+              : "h-8 px-3 text-xs font-bold rounded-xl gap-1.5 text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/60 hover:bg-[#0F3D4C]/5"
           }
           title="Copiar link exclusivo do Painel Financeiro (Boletos e Notas)"
         >
@@ -203,7 +213,7 @@ export function AdminFinancialHubLinkActions({
           ) : (
             <Link2 className="w-3 h-3" />
           )}
-          <span>{copied ? "Copiado!" : compact ? "Painel Fin." : "Copiar Link Financeiro"}</span>
+          <span>{copied ? "Copiado!" : compact ? "Central Fin." : "Copiar Link da Central"}</span>
         </Button>
 
         <Button
@@ -227,11 +237,11 @@ export function AdminFinancialHubLinkActions({
         <DialogContent className="sm:max-w-lg rounded-3xl p-6 bg-card border border-border">
           <DialogHeader>
             <DialogTitle className="text-base font-black flex items-center gap-2">
-              <Link2 className="w-4 h-4 text-sky-600" />
-              <span>Link do Painel Financeiro • {label || "Cliente"}</span>
+              <Link2 className="w-4 h-4 text-[#0F3D4C] dark:text-[#C5A059]" />
+              <span>Central Financeira • {label || "Cliente"}</span>
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Link exclusivo sem senha com acesso a todos os boletos (status Pago, Vence Hoje, Pendente, Em Atraso, Aguardando Emissão), notas fiscais (NFS-e) e reservas vinculadas.
+              Link exclusivo sem senha com acesso a todos os boletos (status Pago, Vence Hoje, Pendente, Em Atraso, Aguardando Emissão), 2ª via, notas fiscais (NFS-e) e reservas vinculadas. Pode ser enviado ao Setor Financeiro e a qualquer Funcionário Solicitante.
             </DialogDescription>
           </DialogHeader>
 
@@ -276,10 +286,60 @@ export function AdminFinancialHubLinkActions({
               </div>
             </div>
 
+            {quickRecipients && quickRecipients.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t border-border">
+                <Label className="text-[11px] font-bold text-[#091E26] dark:text-[#E5C98B]">
+                  Escolher destinatário cadastrado (Financeiro ou Solicitante)
+                </Label>
+                <div className="flex flex-wrap gap-1.5">
+                  {quickRecipients.map((rc, idx) => {
+                    const isSelected =
+                      (rc.phone || "") === targetPhone.trim() &&
+                      (rc.email || "") === targetEmail.trim()
+                    return (
+                      <button
+                        key={rc.id || `${rc.label}_${idx}`}
+                        type="button"
+                        onClick={() => {
+                          setTargetPhone(rc.phone || "")
+                          setTargetEmail(rc.email || "")
+                        }}
+                        className={`px-2.5 py-1.5 rounded-xl border text-left transition-all cursor-pointer ${
+                          isSelected
+                            ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] shadow-xs"
+                            : "bg-muted/30 hover:bg-muted/70 text-foreground border-border"
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] font-bold leading-tight">{rc.label}</span>
+                          {rc.roleLabel && (
+                            <span
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded-md ${
+                                isSelected
+                                  ? "bg-[#C5A059]/20 text-[#E5C98B]"
+                                  : "bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B]"
+                              }`}
+                            >
+                              {rc.roleLabel}
+                            </span>
+                          )}
+                        </div>
+                        <div className={`text-[9.5px] mt-0.5 ${isSelected ? "text-[#E5C98B]/80" : "text-muted-foreground"}`}>
+                          {[rc.phone, rc.email].filter(Boolean).join(" • ") || "Sem contato cadastrado"}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border">
               <div className="space-y-1">
                 <Label className="text-[11px] font-bold">WhatsApp de Envio</Label>
                 <Input
+                  type="tel"
+                  inputMode="tel"
                   value={targetPhone}
                   onChange={(e) => setTargetPhone(e.target.value)}
                   placeholder="(22) 99999-9999"
@@ -289,6 +349,10 @@ export function AdminFinancialHubLinkActions({
               <div className="space-y-1">
                 <Label className="text-[11px] font-bold">E-mail de Envio</Label>
                 <Input
+                  type="text"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
                   value={targetEmail}
                   onChange={(e) => setTargetEmail(e.target.value)}
                   placeholder="financeiro@empresa.com"
@@ -313,7 +377,7 @@ export function AdminFinancialHubLinkActions({
                 size="sm"
                 disabled={sending || !targetEmail.trim()}
                 onClick={() => handleSend({ whatsapp: false, email: true })}
-                className="bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl gap-1.5"
+                className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs rounded-xl gap-1.5"
               >
                 <Mail className="w-3.5 h-3.5" />
                 <span>Enviar E-mail</span>

@@ -26,6 +26,15 @@ import {
 import { compressImage } from "@/lib/image-compression"
 import { useToast } from "@/hooks/use-toast"
 import { PmsCancelRefundDialog } from "@/components/pms-cancel-refund-dialog"
+import { CompanyRequesterSelector } from "@/components/company-requester-selector"
+import {
+  type CompanyRequester,
+  NEW_COMPANY_REQUESTER_VALUE,
+  getCompanyRequestersList,
+  resolveInitialCompanyRequesterSelection,
+  matchReservationCompanyRequester,
+  validateCompanyRequesterSelection,
+} from "@/lib/company-requesters"
 import { 
   format, addDays, subDays, startOfMonth, endOfMonth, eachDayOfInterval, 
   isSameDay, isToday, isYesterday, parseISO, differenceInDays, differenceInCalendarDays,
@@ -96,9 +105,12 @@ import {
   applySimpleTotalEdit,
   applySimpleCleaningFeeEdit,
   applySimpleCleaningFeeRemove,
+  applyPerNightRateEdit,
+  applyAllNightsDelta,
   applyTariffQuoteToFlatState,
   applyFixedTariffToFlatState,
   resolveEntityFixedTariff,
+  formatEntityTariffBadge,
   getCleaningFeeSummary,
   type PmsTariffQuoteResponse,
   type ResolvedFixedTariff,
@@ -675,6 +687,17 @@ function isCompanyBillingActive(c: any): boolean {
   return true
 }
 
+function isFaturadoPaymentMethodId(method?: string | null): boolean {
+  const pm = String(method || "").toLowerCase().trim()
+  return (
+    pm === "boleto_faturado" ||
+    pm === "faturado_boleto" ||
+    pm === "boleto" ||
+    pm === "faturado_pj" ||
+    pm === "faturado_b2b"
+  )
+}
+
 const MemoCompanySelect = memo(function MemoCompanySelect({
   value,
   onValueChange,
@@ -713,9 +736,8 @@ const MemoCompanySelect = memo(function MemoCompanySelect({
         : isCheckinPay
         ? " • Cobrar no Check-in"
         : (isInvOnly ? " • Só NFS-e" : " • Sem Faturamento")
-      const fixedLabel = c.hasFixedRate && Number(c.fixedDailyRate) > 0
-        ? ` • 💎 R$ ${Number(c.fixedDailyRate)}/d${c.fixedCleaningFee !== null && c.fixedCleaningFee !== undefined && c.fixedCleaningFee !== "" ? ` + R$ ${Number(c.fixedCleaningFee)}` : ""}`
-        : ""
+      const tariffBadge = formatEntityTariffBadge(c)
+      const fixedLabel = tariffBadge ? ` • 💎 ${tariffBadge}` : ""
       return (
         <SelectItem key={c.id} value={String(c.id)}>
           <span className="font-semibold">{c.tradeName || c.corporateName}</span>
@@ -1296,6 +1318,7 @@ interface FlatReservationCardProps {
   onDeleteNightForFlat: (uid: string, nightIndex: number) => void;
   onEqualizeNightsForFlat: (uid: string) => void;
   onUpdateNightForFlat: (uid: string, nightIndex: number, patch: Partial<DailyRateItem>) => void;
+  onAdjustAllNightsForFlat?: (uid: string, delta: number) => void;
   onAddChargeForFlat: (uid: string, type: ReservationChargeItem["type"], title: string, amount: number) => void;
   onUpdateChargeForFlat: (uid: string, chargeId: string, field: "title" | "amount" | "type", val: any) => void;
   onRemoveChargeForFlat: (uid: string, chargeId: string) => void;
@@ -1347,6 +1370,7 @@ const FlatReservationCard = memo(function FlatReservationCard({
   onDeleteNightForFlat,
   onEqualizeNightsForFlat,
   onUpdateNightForFlat,
+  onAdjustAllNightsForFlat,
   onAddChargeForFlat,
   onUpdateChargeForFlat,
   onRemoveChargeForFlat,
@@ -2706,6 +2730,30 @@ const FlatReservationCard = memo(function FlatReservationCard({
               </span>
             </div>
             <div className="flex items-center gap-1.5 flex-wrap">
+              {onAdjustAllNightsForFlat && flat.dailyRates.length > 0 && (
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onAdjustAllNightsForFlat(flat.uid, -10)}
+                    className="h-7 px-2 text-[10.5px] font-extrabold border-border hover:border-[#0F3D4C] cursor-pointer"
+                    title="Diminuir R$ 10 em todas as diárias deste flat"
+                  >
+                    −R$ 10 todas
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onAdjustAllNightsForFlat(flat.uid, 10)}
+                    className="h-7 px-2 text-[10.5px] font-extrabold border-[#C5A059]/60 bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C] hover:text-white cursor-pointer"
+                    title="Aumentar R$ 10 em todas as diárias deste flat (alta demanda / última hora)"
+                  >
+                    +R$ 10 todas
+                  </Button>
+                </div>
+              )}
               <Button
                 type="button"
                 variant="outline"
@@ -2781,21 +2829,43 @@ const FlatReservationCard = memo(function FlatReservationCard({
                       </Select>
                     </div>
 
-                    <div className="w-28 relative shrink-0">
-                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px] font-bold text-muted-foreground pointer-events-none">R$</span>
-                      <Input
-                        type="text"
-                        inputMode="numeric"
-                        placeholder="0,00"
-                        value={formatCentsMaskValue(d.rate)}
-                        onFocus={keepCurrencyCursorAtEnd}
-                        onClick={keepCurrencyCursorAtEnd}
-                        onChange={(e) => {
-                          const val = parseCentsMaskInput(e.target.value);
-                          onUpdateNightForFlat(flat.uid, nIdx, { rate: val });
-                        }}
-                        className="h-8 sm:h-7 pl-7 pr-2 text-xs font-bold text-right w-full"
-                      />
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onUpdateNightForFlat(flat.uid, nIdx, { rate: Math.max(0, round2((Number(d.rate) || 0) - 10)) })}
+                        aria-label={`Diminuir R$ 10 na diária ${nIdx + 1}`}
+                        className="h-8 sm:h-7 px-1.5 text-[10.5px] font-extrabold border-border hover:border-[#0F3D4C] cursor-pointer"
+                      >
+                        −10
+                      </Button>
+                      <div className="w-24 sm:w-26 relative shrink-0">
+                        <span className="absolute left-2 top-1/2 -translate-y-1/2 text-[10px] font-bold text-muted-foreground pointer-events-none">R$</span>
+                        <Input
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="0,00"
+                          value={formatCentsMaskValue(d.rate)}
+                          onFocus={keepCurrencyCursorAtEnd}
+                          onClick={keepCurrencyCursorAtEnd}
+                          onChange={(e) => {
+                            const val = parseCentsMaskInput(e.target.value);
+                            onUpdateNightForFlat(flat.uid, nIdx, { rate: val });
+                          }}
+                          className="h-8 sm:h-7 pl-6.5 pr-1.5 text-xs font-bold text-right w-full"
+                        />
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => onUpdateNightForFlat(flat.uid, nIdx, { rate: round2((Number(d.rate) || 0) + 10) })}
+                        aria-label={`Aumentar R$ 10 na diária ${nIdx + 1}`}
+                        className="h-8 sm:h-7 px-1.5 text-[10.5px] font-extrabold border-[#C5A059]/60 bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C] hover:text-white cursor-pointer"
+                      >
+                        +10
+                      </Button>
                     </div>
 
                     {flat.dailyRates.length > 1 && (
@@ -4325,6 +4395,13 @@ export default function PmsCalendar(props?: {
   const [formRequesterCpf, setFormRequesterCpf] = useState("")
   const [formCompanyId, setFormCompanyId] = useState("")
   const [formCompanyName, setFormCompanyName] = useState("")
+  const [formCompanyRequesterId, setFormCompanyRequesterId] = useState("")
+  const [formCompanyRequesterRole, setFormCompanyRequesterRole] = useState("")
+  const [formSaveCompanyRequesterToCrm, setFormSaveCompanyRequesterToCrm] = useState(true)
+  const [formUpdateCompanyRequesterInCrm, setFormUpdateCompanyRequesterInCrm] = useState(true)
+  const [savingQuickCompanyRequester, setSavingQuickCompanyRequester] = useState(false)
+  const [companyRequesterError, setCompanyRequesterError] = useState<string | null>(null)
+  const companyRequesterSectionRef = useRef<HTMLFieldSetElement | null>(null)
   const [formCostCenter, setFormCostCenter] = useState("")
   const [companies, setCompanies] = useState<any[]>(() => initialAuxCacheRef.current?.companies || [])
   const [agencies, setAgencies] = useState<any[]>(() => initialAuxCacheRef.current?.agencies || [])
@@ -4428,6 +4505,7 @@ export default function PmsCalendar(props?: {
   const [newCompFinancialEmail, setNewCompFinancialEmail] = useState("")
   const [newCompPhone, setNewCompPhone] = useState("")
   const [newCompContactPerson, setNewCompContactPerson] = useState("")
+  const [newCompRequesters, setNewCompRequesters] = useState<Array<{ name: string; phone: string; email: string; role: string }>>([])
   const [newCompBillingTerms, setNewCompBillingTerms] = useState("")
   const [newCompNotes, setNewCompNotes] = useState("")
   const [savingNewCompany, setSavingNewCompany] = useState(false)
@@ -6880,6 +6958,11 @@ export default function PmsCalendar(props?: {
     setShowRequesterSuggestions(false)
     setFormCompanyId("")
     setFormCompanyName("")
+    setFormCompanyRequesterId("")
+    setFormCompanyRequesterRole("")
+    setFormSaveCompanyRequesterToCrm(true)
+    setFormUpdateCompanyRequesterInCrm(true)
+    setCompanyRequesterError(null)
     setFormAgencyId("")
     setFormAgencyName("")
     setFormAgencyCnpj("")
@@ -7369,6 +7452,18 @@ export default function PmsCalendar(props?: {
     setFormCompanyId(resItem.companyId ? String(resItem.companyId) : (matchedCompany ? String(matchedCompany.id) : ""))
     setFormCompanyName(resItem.companyName || matchedCompany?.tradeName || matchedCompany?.corporateName || "")
     setFormCompanyCnpj(resItem.companyCnpj || matchedCompany?.cnpj || "")
+    if (resolvedReqType === "company" && matchedCompany) {
+      const matchedCompReqId = matchReservationCompanyRequester(matchedCompany, resItem)
+      const matchedCompReqObj = getCompanyRequestersList(matchedCompany).find(cr => cr.id === matchedCompReqId) || null
+      setFormCompanyRequesterId(matchedCompReqId)
+      setFormCompanyRequesterRole(String(resItem.requesterInfo?.role || matchedCompReqObj?.role || ""))
+    } else {
+      setFormCompanyRequesterId("")
+      setFormCompanyRequesterRole(String(resItem.requesterInfo?.role || ""))
+    }
+    setFormSaveCompanyRequesterToCrm(true)
+    setFormUpdateCompanyRequesterInCrm(true)
+    setCompanyRequesterError(null)
     setInlineCompanyData(null)
     setInlineCnpjExpanded(false)
     setPkgExtraCharges([])
@@ -8303,6 +8398,8 @@ export default function PmsCalendar(props?: {
     const tariffOpts = {
       guestCount: primaryFlat.guestCount || "1",
       includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      checkinDate: primaryFlat.checkinDate,
+      checkoutDate: primaryFlat.checkoutDate,
     }
     if (formCompanyId && (formRequesterType === "company" || formInvoiceRecipientType === "company")) {
       const comp = companies.find((c: any) => String(c.id) === String(formCompanyId))
@@ -8324,6 +8421,8 @@ export default function PmsCalendar(props?: {
     crmGuests,
     primaryFlat.guestCount,
     primaryFlat.includeBreakfast,
+    primaryFlat.checkinDate,
+    primaryFlat.checkoutDate,
     primaryFlat.guest1.guestId,
   ])
 
@@ -8354,12 +8453,16 @@ export default function PmsCalendar(props?: {
     setSimpleTotalDraft(null)
 
     const currentFlats = opts?.sourceFlats || formFlatsRef.current || formFlats
-    const nextFlats = currentFlats.map((fl) => {
+    const nextFlats = currentFlats.map((fl, flIdx) => {
+      const effCin = flIdx > 0 && fl.sameDatesAsPrimary ? currentFlats[0]?.checkinDate : fl.checkinDate
+      const effCout = flIdx > 0 && fl.sameDatesAsPrimary ? currentFlats[0]?.checkoutDate : fl.checkoutDate
       const flTariff =
         opts?.entity && opts?.source
           ? resolveEntityFixedTariff(opts.entity, opts.source, {
               guestCount: fl.guestCount || "1",
               includeBreakfast: Boolean(fl.includeBreakfast),
+              checkinDate: effCin,
+              checkoutDate: effCout,
             }) || tariff
           : tariff
       const { nextFlat } = applyFixedTariffToFlatState(fl as any, flTariff, effChan)
@@ -8425,6 +8528,9 @@ export default function PmsCalendar(props?: {
       setFormCompanyCnpj("")
       setFormInvoiceRecipientType("guest")
       setFormIsFaturadoBoleto(false)
+      if (isFaturadoPaymentMethodId(formPaymentMethod)) {
+        setFormPaymentMethod("pix")
+      }
       setFormBoletoTermDays(15)
       setFormBoletoConsumptionMode("not_billed")
       setFormFinRespName("")
@@ -8457,6 +8563,9 @@ export default function PmsCalendar(props?: {
     setFormCompanyId("")
     setFormCompanyName("")
     setFormCompanyCnpj("")
+    setFormCompanyRequesterId("")
+    setFormCompanyRequesterRole("")
+    setCompanyRequesterError(null)
     setInlineCompanyData(null)
     setInlineCnpjExpanded(false)
     if (formChannel !== "b2b") {
@@ -8510,6 +8619,8 @@ export default function PmsCalendar(props?: {
       const guestTariff = resolveEntityFixedTariff(g1, "guest", {
         guestCount: primaryFlat.guestCount || "1",
         includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+        checkinDate: primaryFlat.checkinDate,
+        checkoutDate: primaryFlat.checkoutDate,
       })
       if (guestTariff) {
         applyFixedTariffToFormFlats(guestTariff, {
@@ -8649,6 +8760,8 @@ export default function PmsCalendar(props?: {
           const compTariff = resolveEntityFixedTariff(explicitComp, "company", {
             guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
             includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+            checkinDate: nextFlatsWithGuest[0]?.checkinDate,
+            checkoutDate: nextFlatsWithGuest[0]?.checkoutDate,
           })
           if (compTariff) {
             applyFixedTariffToFormFlats(compTariff, {
@@ -8664,23 +8777,25 @@ export default function PmsCalendar(props?: {
         setFormCompanyCnpj(linkedComp.cnpj || "")
         setFormRequesterType("company")
         setFormInvoiceRecipientType("company")
-        const g1CurName = (nextFlatsWithGuest[0]?.guest1?.name || "").trim().toLowerCase()
-        const compNamesLower = [linkedComp.corporateName, linkedComp.razaoSocial, linkedComp.tradeName, linkedComp.nomeFantasia]
-          .map((x: any) => String(x || "").trim().toLowerCase())
-          .filter(Boolean)
-        const rawContact = String(linkedComp.contactPerson || "").trim()
-        const cleanCompContact = rawContact &&
-          (!g1CurName || rawContact.toLowerCase() !== g1CurName) &&
-          !compNamesLower.includes(rawContact.toLowerCase())
-          ? rawContact
-          : ""
-        setFormRequesterName(cleanCompContact)
-        const cPhone = linkedComp.whatsapp || linkedComp.phone || linkedComp.telefone || linkedComp.financialResponsible?.phone || ""
-        setFormRequesterPhone(cPhone)
-        if (cPhone) {
-          verifyGuestPhoneWhatsApp(cPhone)
+        const initReqSel = resolveInitialCompanyRequesterSelection(linkedComp)
+        setFormCompanyRequesterId(initReqSel.selectedId)
+        setCompanyRequesterError(null)
+        setFormSaveCompanyRequesterToCrm(true)
+        setFormUpdateCompanyRequesterInCrm(true)
+        if (initReqSel.mode === "selected" && initReqSel.requester) {
+          setFormRequesterName(initReqSel.requester.name)
+          setFormRequesterPhone(initReqSel.requester.phone || "")
+          setFormRequesterEmail(formatEmailList(initReqSel.requester.email || ""))
+          setFormCompanyRequesterRole(initReqSel.requester.role || "")
+          if (initReqSel.requester.phone) {
+            verifyGuestPhoneWhatsApp(initReqSel.requester.phone)
+          }
+        } else {
+          setFormRequesterName("")
+          setFormRequesterPhone("")
+          setFormRequesterEmail("")
+          setFormCompanyRequesterRole("")
         }
-        setFormRequesterEmail(formatEmailList(linkedComp.email || ""))
         applyCompanyBillingDefaultsToForm(linkedComp, { sourceFlats: nextFlatsWithGuest })
         syncSigiloAutoDefault("company", nextFlatsWithGuest.length)
       } else {
@@ -8768,6 +8883,9 @@ export default function PmsCalendar(props?: {
             if (!formChannel) setFormChannel("whatsapp")
           } else if (isGuestCheckin) {
             setFormIsFaturadoBoleto(false)
+            if (isFaturadoPaymentMethodId(formPaymentMethod)) {
+              setFormPaymentMethod("pix")
+            }
             setFormCollectAtCheckin(true)
             setFormStatus("confirmada")
             setFormPayments([])
@@ -8778,6 +8896,9 @@ export default function PmsCalendar(props?: {
             const hadDeferred = Boolean(formIsFaturadoBoleto || formCollectAtCheckin)
             setFormIsFaturadoBoleto(false)
             setFormCollectAtCheckin(false)
+            if (isFaturadoPaymentMethodId(formPaymentMethod)) {
+              setFormPaymentMethod("pix")
+            }
             if (resCreateModeRef.current === "simple" && formChannel === "whatsapp" && hadDeferred) {
               const waDefault = resolveSimpleWhatsappPaymentState({ mode: "pre_reserva" })
               setFormStatus(waDefault.status)
@@ -8796,6 +8917,8 @@ export default function PmsCalendar(props?: {
           const guestTariff = resolveEntityFixedTariff(g, "guest", {
             guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
             includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+            checkinDate: nextFlatsWithGuest[0]?.checkinDate,
+            checkoutDate: nextFlatsWithGuest[0]?.checkoutDate,
           })
           if (guestTariff) {
             applyFixedTariffToFormFlats(guestTariff, {
@@ -9249,6 +9372,8 @@ export default function PmsCalendar(props?: {
       const compTariff = resolveEntityFixedTariff(c, "company", {
         guestCount: refFlat?.guestCount || "1",
         includeBreakfast: Boolean(refFlat?.includeBreakfast),
+        checkinDate: refFlat?.checkinDate,
+        checkoutDate: refFlat?.checkoutDate,
       })
       if (compTariff) {
         const defaultSimpleStatus: "confirmada" | "pre_reserva" =
@@ -9290,6 +9415,7 @@ export default function PmsCalendar(props?: {
     setNewCompFinancialEmail("")
     setNewCompPhone("")
     setNewCompContactPerson("")
+    setNewCompRequesters([])
     setNewCompBillingTerms(isRequesterCtx ? "30 dias" : "")
     setNewCompNotes("")
     setNewCompAddressData({})
@@ -9361,13 +9487,39 @@ export default function PmsCalendar(props?: {
           ? Math.max(0, Number(String(newCompFixedCleaningFee).replace(",", ".")) || 0)
           : 0
       const hasValidFixedRate = Boolean(newCompHasFixedRate && !isNaN(parsedFixedDaily) && parsedFixedDaily > 0)
+      const extraReqs = newCompRequesters
+        .map(r => ({
+          name: r.name.trim(),
+          phone: r.phone.trim(),
+          email: formatEmailList(r.email) || r.email.trim(),
+          role: r.role.trim(),
+        }))
+        .filter(r => r.name.length > 0)
+      const primaryReqFromQuick = newCompContactPerson.trim()
+        ? [{ name: newCompContactPerson.trim(), phone: newCompPhone.trim(), email: "", role: "", isDefault: true }]
+        : []
+      const combinedQuickRequesters = [...primaryReqFromQuick, ...extraReqs]
+      for (const rq of combinedQuickRequesters) {
+        if (rq.email) {
+          const rqCheck = validateEmailList(rq.email)
+          if (!rqCheck.valid) {
+            toast({
+              title: `E-mail inválido (${rq.name})`,
+              description: `Corrija: ${rqCheck.invalidTokens.join(", ")}.`,
+              variant: "destructive"
+            })
+            return
+          }
+        }
+      }
       const payload = {
         corporateName: newCompCorporateName.trim(),
         tradeName: (newCompTradeName || newCompCorporateName).trim(),
         cnpj: newCompCnpj.trim() || "Isento / Não informado",
         financialEmail: normalizedFinEmails,
         phone: newCompPhone.trim(),
-        contactPerson: newCompContactPerson.trim(),
+        contactPerson: newCompContactPerson.trim() || combinedQuickRequesters[0]?.name || "",
+        ...(combinedQuickRequesters.length > 0 ? { requesters: combinedQuickRequesters } : {}),
         companyRole: newCompAllowsDirectReservations ? "booking_partner" : "invoice_only",
         allowsDirectReservations: newCompAllowsDirectReservations,
         isInvoiceOnly: !newCompAllowsDirectReservations,
@@ -9407,6 +9559,20 @@ export default function PmsCalendar(props?: {
             setFormRequesterType("company")
           }
           setFormInvoiceRecipientType("company")
+          const initSelCreated = resolveInitialCompanyRequesterSelection(createdComp)
+          setFormCompanyRequesterId(initSelCreated.selectedId)
+          setCompanyRequesterError(null)
+          if (initSelCreated.mode === "selected" && initSelCreated.requester) {
+            setFormRequesterName(initSelCreated.requester.name)
+            setFormRequesterPhone(initSelCreated.requester.phone || createdComp.phone || "")
+            setFormRequesterEmail(formatEmailList(initSelCreated.requester.email || ""))
+            setFormCompanyRequesterRole(initSelCreated.requester.role || "")
+          } else {
+            setFormRequesterName("")
+            setFormRequesterPhone("")
+            setFormRequesterEmail("")
+            setFormCompanyRequesterRole("")
+          }
           applyCompanyBillingDefaultsToForm(createdComp)
         }
 
@@ -9835,18 +10001,24 @@ export default function PmsCalendar(props?: {
     const isBooking = targetChannel === "booking";
     const isB2b = targetChannel === "b2b";
     const isOtaTarget = isBooking || targetChannel === "airbnb";
-    const resolvedMethod =
+    const rawResolvedMethod =
       targetMethod ||
       (isBooking ? "booking" : (targetChannel === "airbnb" ? "airbnb" : (isB2b ? (formB2bPaymentType === "FATURADO" ? "faturado_b2b" : "vcn_b2b") : formPaymentMethod)));
+    const explicitFaturadoDisabled = opts?.overrideFaturadoBoleto === false;
+    const resolvedMethod = explicitFaturadoDisabled && isFaturadoPaymentMethodId(rawResolvedMethod)
+      ? (isOtaTarget ? targetChannel : (isB2b ? "vcn_b2b" : "pix"))
+      : rawResolvedMethod;
     const rmLower = String(resolvedMethod || "").toLowerCase();
-    const isFaturadoSync = Boolean(
-      (effectiveIsFaturado && !isOtaTarget) ||
-      rmLower === "boleto_faturado" ||
-      rmLower === "faturado_boleto" ||
-      rmLower === "boleto" ||
-      rmLower === "faturado_pj" ||
-      rmLower === "faturado_b2b"
-    );
+    const isFaturadoSync = explicitFaturadoDisabled
+      ? false
+      : Boolean(
+          (effectiveIsFaturado && !isOtaTarget) ||
+          rmLower === "boleto_faturado" ||
+          rmLower === "faturado_boleto" ||
+          rmLower === "boleto" ||
+          rmLower === "faturado_pj" ||
+          rmLower === "faturado_b2b"
+        );
     const isCollectAtCheckinSync = Boolean(effectiveIsCollectAtCheckin && !isOtaTarget && !isFaturadoSync && !isB2b);
 
     if (!selectedRes && isBooking) {
@@ -10551,6 +10723,38 @@ export default function PmsCalendar(props?: {
     });
   };
 
+  const handleAdjustAllNightsForFlat = (uid: string, delta: number) => {
+    if (!selectedRes) {
+      simplePriceManuallyEditedRef.current = true;
+      setSimplePriceManuallyEdited(true);
+    }
+    let nextFlats = formFlats.map(f => {
+      if (f.uid !== uid) return f;
+      const nextRates = f.dailyRates.map((item) => {
+        const { baseRate: _b, ...cleanItem } = item;
+        return { ...cleanItem, rate: Math.max(0, round2((Number(item.rate) || 0) + delta)) };
+      });
+      const avg = nextRates.length > 0
+        ? round2(nextRates.reduce((s, r) => s + (Number(r.rate) || 0), 0) / nextRates.length)
+        : (Number(f.dailyRate) || 0);
+      return { ...f, dailyRates: nextRates, dailyRate: String(avg) };
+    });
+    let nextPkgCharges = pkgExtraCharges;
+    if (packagePricingMode !== "sum") {
+      const cleaned = stripRateioSnapshotsKeepEdits(nextFlats, pkgExtraCharges);
+      nextFlats = cleaned.cleanFlats;
+      nextPkgCharges = cleaned.cleanPkgCharges;
+      setPackagePricingMode("sum");
+      setPackagePricingInput("");
+      setPkgExtraCharges(nextPkgCharges);
+      setFormFlats(nextFlats);
+      syncTotalsAndPayments(nextFlats, nextPkgCharges, formChannel, undefined, "sum", "");
+      return;
+    }
+    setFormFlats(nextFlats);
+    syncTotalsAndPayments(nextFlats, nextPkgCharges, formChannel);
+  };
+
   const handleUpdateNightForFlat = (uid: string, nightIndex: number, patch: Partial<DailyRateItem>) => {
     if (!selectedRes && patch.rate !== undefined) {
       simplePriceManuallyEditedRef.current = true;
@@ -10874,18 +11078,27 @@ export default function PmsCalendar(props?: {
         const entityObj = compEntity || guestEntity;
 
         let anyChanged = false;
-        const nextFlats = latestFlats.map((fl) => {
+        const nextFlats = latestFlats.map((fl, flIdx) => {
+          const effCin = flIdx > 0 && fl.sameDatesAsPrimary ? latestFlats[0]?.checkinDate : fl.checkinDate;
+          const effCout = flIdx > 0 && fl.sameDatesAsPrimary ? latestFlats[0]?.checkoutDate : fl.checkoutDate;
           const flTariff = entityObj
             ? resolveEntityFixedTariff(entityObj, activeFixedTariff.sourceKind, {
                 guestCount: fl.guestCount || "1",
                 includeBreakfast: Boolean(fl.includeBreakfast),
+                checkinDate: effCin,
+                checkoutDate: effCout,
               }) || activeFixedTariff
             : activeFixedTariff;
           const cleanSum = getCleaningFeeSummary(fl.charges as any);
           const expectedCleanEnabled = flTariff.cleaningFee > 0;
+          const expectedNights = flTariff.nightRates || [];
           const ratesMatch =
             fl.dailyRates.length > 0 &&
-            fl.dailyRates.every((d) => Number(d.rate) === flTariff.dailyRate && d.channel === effChan);
+            (expectedNights.length === 0 || fl.dailyRates.length === expectedNights.length) &&
+            fl.dailyRates.every((d, idx) => {
+              const expRate = expectedNights[idx] ?? flTariff.dailyRate;
+              return Number(d.rate) === expRate && d.channel === effChan;
+            });
           const cleanMatches =
             cleanSum.hasCleaningCharge === expectedCleanEnabled &&
             (!expectedCleanEnabled || cleanSum.cleaningFee === flTariff.cleaningFee);
@@ -11093,6 +11306,8 @@ export default function PmsCalendar(props?: {
       const gTariff = resolveEntityFixedTariff(linkedGuest, "guest", {
         guestCount: primaryFlat.guestCount || "1",
         includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+        checkinDate: primaryFlat.checkinDate,
+        checkoutDate: primaryFlat.checkoutDate,
       });
       if (gTariff) {
         applyFixedTariffToFormFlats(gTariff, {
@@ -11217,6 +11432,46 @@ export default function PmsCalendar(props?: {
     setSimplePriceManuallyEdited(true);
     setSimpleTotalDraft(null);
     const res = applySimpleDailyRateEdit(primaryFlat.dailyRates, primaryFlat.charges, val);
+    const nextFlats = formFlats.map((fl, idx) =>
+      idx === 0
+        ? {
+            ...fl,
+            dailyRates: res.dailyRates,
+            dailyRate: String(res.avgDailyRate),
+            rateioTargetInput: String(res.totalAmount),
+          }
+        : fl
+    );
+    setFormFlats(nextFlats);
+    const isOta = formChannel === "booking" || formChannel === "airbnb";
+    syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel || "whatsapp", isOta ? formChannel : undefined);
+  };
+
+  const handleSimpleNightRateChange = (nightIndex: number, rate: number) => {
+    simplePriceManuallyEditedRef.current = true;
+    setSimplePriceManuallyEdited(true);
+    setSimpleTotalDraft(null);
+    const res = applyPerNightRateEdit(primaryFlat.dailyRates, primaryFlat.charges, nightIndex, rate);
+    const nextFlats = formFlats.map((fl, idx) =>
+      idx === 0
+        ? {
+            ...fl,
+            dailyRates: res.dailyRates,
+            dailyRate: String(res.avgDailyRate),
+            rateioTargetInput: String(res.totalAmount),
+          }
+        : fl
+    );
+    setFormFlats(nextFlats);
+    const isOta = formChannel === "booking" || formChannel === "airbnb";
+    syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel || "whatsapp", isOta ? formChannel : undefined);
+  };
+
+  const handleSimpleAdjustAllNightsDelta = (delta: number) => {
+    simplePriceManuallyEditedRef.current = true;
+    setSimplePriceManuallyEdited(true);
+    setSimpleTotalDraft(null);
+    const res = applyAllNightsDelta(primaryFlat.dailyRates, primaryFlat.charges, delta);
     const nextFlats = formFlats.map((fl, idx) =>
       idx === 0
         ? {
@@ -11570,9 +11825,25 @@ export default function PmsCalendar(props?: {
       })
       return
     }
+    if (formChannel === "b2b" || formRequesterType === "agency_b2b") {
+      toast({
+        title: "Reserva B2B / Agência",
+        description: "Reservas de agências B2B são sempre confirmadas pela agência. Altere o canal para Direta/WhatsApp se desejar transformar em Pré-Reserva."
+      })
+      return
+    }
     const hasManualPayments = Boolean(selectedRes) && formPayments.some(p => Number(p.amount) > 0)
     if (hasManualPayments && !confirm("Pré-reserva integral da reserva não pode ter valor pago.\n\nOs pagamentos lançados nesta reserva serão removidos. Deseja continuar?")) {
       return
+    }
+    const wasFaturadoBeforePre = Boolean(formIsFaturadoBoleto)
+    setFormIsFaturadoBoleto(false)
+    setFormCollectAtCheckin(false)
+    if (isFaturadoPaymentMethodId(formPaymentMethod)) {
+      setFormPaymentMethod("pix")
+    }
+    if (formB2bPaymentType === "FATURADO") {
+      setFormB2bPaymentType("VIRTUAL_CARD")
     }
     setFormStatus("pre_reserva")
     setFormPayments([])
@@ -11580,6 +11851,12 @@ export default function PmsCalendar(props?: {
     setFormPaymentStatus("pendente")
     if (!formHoldManuallyChosen) {
       setFormHoldPreset(getDefaultHoldPresetForCheckin(formCheckin))
+    }
+    if (wasFaturadoBeforePre) {
+      toast({
+        title: "⏳ Pré-Reserva selecionada",
+        description: "O faturamento a prazo foi desativado automaticamente para que a reserva fique em Pré-Reserva aguardando pagamento via PIX/Cartão."
+      })
     }
   }
 
@@ -11692,10 +11969,16 @@ export default function PmsCalendar(props?: {
         checkoutDate: pFlat.checkoutDate,
         flatId: pFlat.flatId,
       })
+      const simpleSelectedComp = formCompanyId
+        ? companies.find((c: any) => String(c.id) === String(formCompanyId)) || null
+        : null
       const blockReason = validateSimplifiedReservationSubmit({
         channel: formChannel,
         requesterType: formRequesterType,
         companyId: formCompanyId,
+        selectedCompany: simpleSelectedComp,
+        companyRequesterId: formCompanyRequesterId,
+        requesterName: formRequesterName,
         informGuestsLater: Boolean(pFlat.informGuestsLater),
         checkinDate: pFlat.checkinDate,
         checkoutDate: pFlat.checkoutDate,
@@ -11711,12 +11994,19 @@ export default function PmsCalendar(props?: {
       if (blockReason) {
         const isPendingNotice =
           blockReason.code === "loading_fair_share" || blockReason.code === "loading_tariff_quote"
+        if (blockReason.code === "missing_company_requester") {
+          setCompanyRequesterError(blockReason.description)
+        }
         toast({
           title: blockReason.title,
           description: blockReason.description,
           ...(isPendingNotice ? {} : { variant: "destructive" as const }),
         })
         if (blockReason.focusTarget === "channel") simpleChannelBookingRef.current?.focus()
+        else if (blockReason.focusTarget === "companyRequester") {
+          companyRequesterSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })
+          companyRequesterSectionRef.current?.focus()
+        }
         else if (blockReason.focusTarget === "checkin") simpleCheckinRef.current?.focus()
         else if (blockReason.focusTarget === "flat") simpleFlatTriggerRef.current?.focus()
         else if (blockReason.focusTarget === "guestName") simpleGuestNameRef.current?.focus()
@@ -11778,6 +12068,28 @@ export default function PmsCalendar(props?: {
         return
       }
     }
+
+    if (formRequesterType === "company" && formCompanyId) {
+      const selectedCompForReqVal = companies.find((c: any) => String(c.id) === String(formCompanyId)) || null
+      const compReqVal = validateCompanyRequesterSelection({
+        requesterType: formRequesterType,
+        company: selectedCompForReqVal,
+        selectedRequesterId: formCompanyRequesterId,
+        requesterName: formRequesterName,
+      })
+      if (!compReqVal.valid) {
+        setCompanyRequesterError(compReqVal.message)
+        toast({
+          title: "Selecione o solicitante da empresa",
+          description: compReqVal.message,
+          variant: "destructive"
+        })
+        companyRequesterSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })
+        companyRequesterSectionRef.current?.focus()
+        return
+      }
+    }
+    setCompanyRequesterError(null)
 
     for (let i = 0; i < formFlats.length; i++) {
       const fl = formFlats[i]
@@ -12082,7 +12394,11 @@ export default function PmsCalendar(props?: {
         ? cleanedFormPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0)
         : (formIsFaturadoBoleto ? 0 : (Number(formPaidAmount) || 0))
       let resolvedPaidAmount = round2(sumPaidFromList)
-      let resolvedMethod = formIsFaturadoBoleto ? "boleto_faturado" : formPaymentMethod
+      let resolvedMethod = formIsFaturadoBoleto
+        ? (isB2b ? "faturado_b2b" : "boleto_faturado")
+        : (isFaturadoPaymentMethodId(formPaymentMethod)
+            ? (isOta ? formChannel : (isB2b ? "vcn_b2b" : "pix"))
+            : formPaymentMethod)
       let normalizedPayments = cleanedFormPayments
       let resolvedPaymentStatus = "pendente"
 
@@ -12427,10 +12743,14 @@ export default function PmsCalendar(props?: {
         if (!primaryPayloadFlat.requesterIsGuest1 && g1TrimmedForGuard && cc.toLowerCase() === g1TrimmedForGuard.toLowerCase()) return ""
         return cc
       })()
+      const explicitCompanyRequesterIdForSave =
+        resolvedReqType === "company" && formCompanyRequesterId && formCompanyRequesterId !== NEW_COMPANY_REQUESTER_VALUE
+          ? formCompanyRequesterId
+          : null
       const safeFormReqNameForSave = (() => {
         const fn = formRequesterName.trim()
         if (!fn) return ""
-        if (!isGuestSelfRequester && !primaryPayloadFlat.requesterIsGuest1 && g1TrimmedForGuard && fn.toLowerCase() === g1TrimmedForGuard.toLowerCase() && resolvedReqType === "company") {
+        if (!explicitCompanyRequesterIdForSave && !isGuestSelfRequester && !primaryPayloadFlat.requesterIsGuest1 && g1TrimmedForGuard && fn.toLowerCase() === g1TrimmedForGuard.toLowerCase() && resolvedReqType === "company") {
           return safeCompContactForSave
         }
         return fn
@@ -12484,8 +12804,14 @@ export default function PmsCalendar(props?: {
         requesterPhone: resolvedRequesterPhoneForPkg,
         requesterEmail: resolvedRequesterEmailForPkg,
         requesterDocument: resolvedRequesterDocForPkg,
+        companyRequesterId: explicitCompanyRequesterIdForSave,
+        companyRequesterRole: resolvedReqType === "company" ? formCompanyRequesterRole.trim() : "",
+        saveCompanyRequesterToCrm: resolvedReqType === "company" && formCompanyRequesterId === NEW_COMPANY_REQUESTER_VALUE ? Boolean(formSaveCompanyRequesterToCrm) : false,
+        updateCompanyRequesterInCrm: resolvedReqType === "company" && Boolean(explicitCompanyRequesterIdForSave) ? Boolean(formUpdateCompanyRequesterInCrm) : false,
         requesterInfo: (resolvedReqType === "other_person" || resolvedReqType === "company") ? {
-          guestId: resolvedRequesterGuestId,
+          guestId: resolvedReqType === "other_person" ? resolvedRequesterGuestId : null,
+          ...(resolvedReqType === "company" && explicitCompanyRequesterIdForSave ? { companyRequesterId: explicitCompanyRequesterIdForSave } : {}),
+          ...(resolvedReqType === "company" && formCompanyRequesterRole.trim() ? { role: formCompanyRequesterRole.trim() } : {}),
           name: safeFormReqNameForSave || (resolvedReqType === "company" ? (safeCompContactForSave || resolvedCompName) : ""),
           cpf: formRequesterCpf.trim(),
           phone: formRequesterPhone.trim() || (resolvedReqType === "company" ? resolvedCompPhoneFallback : ""),
@@ -12519,7 +12845,9 @@ export default function PmsCalendar(props?: {
         b2bCommissionAmount: isB2b ? commAmt : undefined,
         b2bNetAmount: isB2b ? netAmt : undefined,
         b2bNetRate: isB2b ? (primaryPayloadFlat.dailyRates.length > 0 ? Number((netAmt / primaryPayloadFlat.dailyRates.length).toFixed(2)) : netAmt) : undefined,
-        b2bPaymentType: isB2b ? formB2bPaymentType : undefined,
+        b2bPaymentType: isB2b
+          ? (!formIsFaturadoBoleto && formB2bPaymentType === "FATURADO" ? "VIRTUAL_CARD" : formB2bPaymentType)
+          : null,
         b2bCardBrand: isB2b ? formB2bCardBrand.trim() : undefined,
         b2bCardMasked: isB2b ? formB2bCardMasked.trim() : undefined,
         b2bVcnToken: isB2b ? formB2bVcnToken.trim() : undefined,
@@ -13632,6 +13960,107 @@ export default function PmsCalendar(props?: {
     }
   })
 
+  const handleSelectCompanyRequester = useStableCallback((reqId: string, matched?: CompanyRequester | null) => {
+    setCompanyRequesterError(null)
+    setFormCompanyRequesterId(reqId)
+    if (reqId === NEW_COMPANY_REQUESTER_VALUE) {
+      setFormRequesterName("")
+      setFormRequesterPhone("")
+      setFormRequesterEmail("")
+      setFormCompanyRequesterRole("")
+      setFormSaveCompanyRequesterToCrm(true)
+      syncRequesterFieldToGuest1Flats({ name: "", phone: "", email: "" })
+      return
+    }
+    if (!reqId) {
+      setFormRequesterName("")
+      setFormRequesterPhone("")
+      setFormRequesterEmail("")
+      setFormCompanyRequesterRole("")
+      syncRequesterFieldToGuest1Flats({ name: "", phone: "", email: "" })
+      return
+    }
+    const selComp = companies.find(comp => String(comp.id) === String(formCompanyId))
+    const resolved = matched || getCompanyRequestersList(selComp).find(cr => cr.id === reqId) || null
+    if (resolved) {
+      setFormRequesterName(resolved.name)
+      setFormRequesterPhone(resolved.phone || "")
+      setFormRequesterEmail(formatEmailList(resolved.email || "") || resolved.email || "")
+      setFormCompanyRequesterRole(resolved.role || "")
+      setFormUpdateCompanyRequesterInCrm(true)
+      syncRequesterFieldToGuest1Flats({
+        name: resolved.name,
+        phone: resolved.phone || "",
+        email: formatEmailList(resolved.email || "") || resolved.email || ""
+      })
+      if (resolved.phone && cleanWhatsAppPhone(resolved.phone).length >= 10) {
+        verifyGuestPhoneWhatsApp(resolved.phone)
+      }
+    }
+  })
+
+  const handleQuickSaveCompanyRequesterNow = useStableCallback(async () => {
+    if (!formCompanyId || !formRequesterName.trim()) return
+    const reqEmailTrim = formRequesterEmail.trim()
+    if (reqEmailTrim) {
+      const check = validateEmailList(reqEmailTrim)
+      if (!check.valid) {
+        toast({
+          title: "E-mail do solicitante inválido",
+          description: `Corrija: ${check.invalidTokens.join(", ")}.`,
+          variant: "destructive"
+        })
+        return
+      }
+    }
+    setSavingQuickCompanyRequester(true)
+    try {
+      const res = await fetch(`/api/companies/${formCompanyId}/requesters`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: formRequesterName.trim(),
+          phone: formRequesterPhone.trim(),
+          email: formatEmailList(reqEmailTrim) || reqEmailTrim,
+          role: formCompanyRequesterRole.trim()
+        }),
+        credentials: "include"
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        toast({
+          title: "Não foi possível salvar solicitante",
+          description: json.error || "Verifique os dados informados.",
+          variant: "destructive"
+        })
+        return
+      }
+      if (json.company?.id) {
+        setCompanies(prev => prev.map(c => Number(c.id) === Number(json.company.id) ? { ...c, ...json.company } : c))
+      }
+      if (json.requester?.id) {
+        setFormCompanyRequesterId(String(json.requester.id))
+        setFormRequesterName(json.requester.name || formRequesterName.trim())
+        setFormRequesterPhone(json.requester.phone || formRequesterPhone.trim())
+        setFormRequesterEmail(json.requester.email || reqEmailTrim)
+        setFormCompanyRequesterRole(json.requester.role || formCompanyRequesterRole.trim())
+        setCompanyRequesterError(null)
+      }
+      toast({
+        title: "Solicitante salvo na empresa!",
+        description: `${json.requester?.name || formRequesterName.trim()} foi adicionado(a) à lista de solicitantes da empresa.`
+      })
+    } catch (err: any) {
+      toast({
+        title: "Erro de conexão",
+        description: err?.message || "Não foi possível salvar o solicitante agora.",
+        variant: "destructive"
+      })
+    } finally {
+      setSavingQuickCompanyRequester(false)
+    }
+  })
+
   const stableSelectCompanyCorporate = useStableCallback((val: string) => {
     if (val === "__NEW_COMPANY__") {
       handleOpenNewCompanyModal("requester_corporate")
@@ -13640,27 +14069,32 @@ export default function PmsCalendar(props?: {
     setFormCompanyId(val)
     setInlineCompanyData(null)
     setInlineCnpjExpanded(false)
+    setCompanyRequesterError(null)
+    setFormSaveCompanyRequesterToCrm(true)
+    setFormUpdateCompanyRequesterInCrm(true)
     const c = companies.find(comp => String(comp.id) === val) as any
     if (c) {
       setFormCompanyName(c.tradeName || c.corporateName)
       setFormCompanyCnpj(c.cnpj || "")
-      const g1CurName = primaryFlat.guest1.name.trim().toLowerCase()
-      const compNamesLower = [c.corporateName, c.razaoSocial, c.tradeName, c.nomeFantasia]
-        .map((x: any) => String(x || "").trim().toLowerCase())
-        .filter(Boolean)
-      const rawContact = String(c.contactPerson || "").trim()
-      const cleanCompContact = rawContact &&
-        (!g1CurName || primaryFlat.requesterIsGuest1 || rawContact.toLowerCase() !== g1CurName) &&
-        !compNamesLower.includes(rawContact.toLowerCase())
-        ? rawContact
-        : ""
-      setFormRequesterName(cleanCompContact)
-      const cPhone = c.whatsapp || c.phone || c.telefone || c.financialResponsible?.phone || ""
-      setFormRequesterPhone(cPhone)
-      if (cPhone) {
-        verifyGuestPhoneWhatsApp(cPhone)
+      const initReqSel = resolveInitialCompanyRequesterSelection(c)
+      setFormCompanyRequesterId(initReqSel.selectedId)
+      if (initReqSel.mode === "selected" && initReqSel.requester) {
+        const reqPhone = initReqSel.requester.phone || c.whatsapp || c.phone || c.telefone || ""
+        const reqEmail = formatEmailList(initReqSel.requester.email || c.email || "")
+        setFormRequesterName(initReqSel.requester.name)
+        setFormRequesterPhone(reqPhone)
+        setFormRequesterEmail(reqEmail)
+        setFormCompanyRequesterRole(initReqSel.requester.role || "")
+        if (reqPhone) {
+          verifyGuestPhoneWhatsApp(reqPhone)
+        }
+      } else {
+        // 2+ solicitantes (exige escolha explícita) OU 0 solicitantes (novo cadastro limpo)
+        setFormRequesterName("")
+        setFormRequesterPhone("")
+        setFormRequesterEmail("")
+        setFormCompanyRequesterRole("")
       }
-      setFormRequesterEmail(formatEmailList(c.email || ""))
       applyCompanyBillingDefaultsToForm(c)
       syncSigiloAutoDefault("company", formFlats.length)
     }
@@ -15738,7 +16172,7 @@ export default function PmsCalendar(props?: {
           <DialogContent className="w-full max-w-[100vw] sm:max-w-2xl max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto overflow-x-hidden p-3.5 sm:p-6">
             <FrozenSlot
               freeze={newCompanyModalOpen}
-              deps={[companies, formCompanyId, formCompanyName, formRequesterType, selectedRes?.id]}
+              deps={[companies, formCompanyId, formCompanyName, formRequesterType, formCompanyRequesterId, selectedRes?.id]}
               render={() => (
                 <>
             <DialogHeader>
@@ -15922,12 +16356,29 @@ export default function PmsCalendar(props?: {
                     companyName={formCompanyName}
                     onSelectCompany={stableSelectCompanyCorporate}
                     onUnlinkCompany={handleUnlinkCorporateFromGuest}
+                    companyRequesterId={formCompanyRequesterId}
+                    onSelectCompanyRequesterId={handleSelectCompanyRequester}
                     requesterName={formRequesterName}
                     requesterPhone={formRequesterPhone}
+                    requesterEmail={formRequesterEmail}
+                    requesterRole={formCompanyRequesterRole}
                     financialEmails={formFinRespEmail || formNfDeliveryEmails}
-                    onChangeRequesterName={setFormRequesterName}
+                    onChangeRequesterName={(val) => {
+                      setFormRequesterName(val)
+                      setCompanyRequesterError(null)
+                    }}
                     onChangeRequesterPhone={setFormRequesterPhone}
+                    onChangeRequesterEmail={setFormRequesterEmail}
+                    onChangeRequesterRole={setFormCompanyRequesterRole}
                     onChangeFinancialEmails={handleChangeUnifiedFinancialEmails}
+                    saveCompanyRequesterToCrm={formSaveCompanyRequesterToCrm}
+                    onChangeSaveCompanyRequesterToCrm={setFormSaveCompanyRequesterToCrm}
+                    updateCompanyRequesterInCrm={formUpdateCompanyRequesterInCrm}
+                    onChangeUpdateCompanyRequesterInCrm={setFormUpdateCompanyRequesterInCrm}
+                    onQuickSaveCompanyRequesterNow={handleQuickSaveCompanyRequesterNow}
+                    savingQuickCompanyRequester={savingQuickCompanyRequester}
+                    companyRequesterError={companyRequesterError}
+                    companyRequesterRef={companyRequesterSectionRef}
                     isFaturadoBoleto={formIsFaturadoBoleto}
                     boletoTermDays={formBoletoTermDays}
                     onChangeBoletoTermDays={(days) => {
@@ -16101,6 +16552,8 @@ export default function PmsCalendar(props?: {
                     charges={primaryFlat.charges}
                     totalDraft={simpleTotalDraft}
                     onChangeDailyRate={handleSimpleDailyRateChange}
+                    onChangeNightRate={handleSimpleNightRateChange}
+                    onAdjustAllNightsDelta={handleSimpleAdjustAllNightsDelta}
                     onChangeTotalAmount={handleSimpleTotalAmountChange}
                     onChangeCleaningFee={handleSimpleCleaningFeeChange}
                     onRemoveCleaningFee={handleSimpleCleaningFeeRemove}
@@ -16854,6 +17307,9 @@ export default function PmsCalendar(props?: {
                         setFormRequesterPhone("")
                         setFormRequesterEmail("")
                         setFormRequesterCpf("")
+                        setFormCompanyRequesterId("")
+                        setFormCompanyRequesterRole("")
+                        setCompanyRequesterError(null)
                         const nextInv = (formInvoiceRecipientType === "requester" || formInvoiceRecipientType === "agency")
                           ? (formCompanyId ? "company" : "guest")
                           : formInvoiceRecipientType
@@ -16903,7 +17359,20 @@ export default function PmsCalendar(props?: {
                           stableSelectChannel("whatsapp")
                         }
                         setFormRequesterType("company")
-                        if (!primaryFlat.requesterIsGuest1 && primaryFlat.guest1.name.trim() && formRequesterName.trim().toLowerCase() === primaryFlat.guest1.name.trim().toLowerCase()) {
+                        setCompanyRequesterError(null)
+                        if (formCompanyId && !formCompanyRequesterId) {
+                          const existingCompObj = companies.find((comp: any) => String(comp.id) === String(formCompanyId))
+                          if (existingCompObj) {
+                            const initSel = resolveInitialCompanyRequesterSelection(existingCompObj)
+                            setFormCompanyRequesterId(initSel.selectedId)
+                            if (initSel.mode === "selected" && initSel.requester) {
+                              setFormRequesterName(initSel.requester.name)
+                              setFormRequesterPhone(initSel.requester.phone || "")
+                              setFormRequesterEmail(formatEmailList(initSel.requester.email || ""))
+                              setFormCompanyRequesterRole(initSel.requester.role || "")
+                            }
+                          }
+                        } else if (!primaryFlat.requesterIsGuest1 && primaryFlat.guest1.name.trim() && formRequesterName.trim().toLowerCase() === primaryFlat.guest1.name.trim().toLowerCase()) {
                           setFormRequesterName("")
                         }
                         if (!selectedRes) {
@@ -17791,6 +18260,8 @@ export default function PmsCalendar(props?: {
                         const compFixed = resolveEntityFixedTariff(selCompObj, "company", {
                           guestCount: primaryFlat.guestCount || "1",
                           includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+                          checkinDate: primaryFlat.checkinDate,
+                          checkoutDate: primaryFlat.checkoutDate,
                         })
                         return (
                           <div className="space-y-1 mt-0.5">
@@ -17817,9 +18288,10 @@ export default function PmsCalendar(props?: {
                               </button>
                             </div>
                             {compFixed && (
-                              <div className="text-[10px] text-violet-700 dark:text-violet-300 bg-violet-500/10 border border-violet-500/30 rounded-lg px-2 py-1 flex items-center justify-between gap-2 flex-wrap">
+                              <div className="text-[10px] text-[#091E26] dark:text-[#E5C98B] bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] border border-[#C5A059]/45 rounded-lg px-2 py-1 flex items-center justify-between gap-2 flex-wrap">
                                 <span>
-                                  💎 <strong>Tarifa Fixa Acordada:</strong> R$ {compFixed.dailyRate.toFixed(2)}/diária + R$ {compFixed.cleaningFee.toFixed(2)} limpeza
+                                  💎 <strong>Tarifa Acordada:</strong> {compFixed.summaryLabel}
+                                  {compFixed.cleaningFee > 0 ? ` + R$ ${compFixed.cleaningFee.toFixed(2)} limpeza` : ""}
                                 </span>
                                 {!selectedRes && simplePriceManuallyEdited && (
                                   <button
@@ -17827,7 +18299,7 @@ export default function PmsCalendar(props?: {
                                     onClick={handleReapplyFixedTariff}
                                     className="text-[10px] font-bold underline cursor-pointer"
                                   >
-                                    Reaplicar tarifa fixa
+                                    Reaplicar tarifa acordada
                                   </button>
                                 )}
                               </div>
@@ -17836,85 +18308,53 @@ export default function PmsCalendar(props?: {
                         )
                       })()}
 
-                      <div className="pt-2 border-t border-border/40 space-y-1.5">
-                        <span className="text-[10px] uppercase font-black text-slate-700 dark:text-slate-300 block">
-                          Contato Solicitante da Empresa (Receberá o Link de Credenciamento do Hóspede)
-                        </span>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
-                          <Input
-                            value={formRequesterName}
-                            onChange={e => {
-                              const val = e.target.value
+                      {(() => {
+                        const selCompForReq = formCompanyId
+                          ? companies.find((comp: any) => String(comp.id) === String(formCompanyId)) || null
+                          : null
+                        const compVerKey = getPhoneVerifyKey(formRequesterPhone)
+                        const compPhoneVer = compVerKey ? phoneVerificationMap[compVerKey] : undefined
+                        return (
+                          <CompanyRequesterSelector
+                            company={selCompForReq}
+                            selectedRequesterId={formCompanyRequesterId}
+                            onSelectRequesterId={handleSelectCompanyRequester}
+                            requesterName={formRequesterName}
+                            requesterPhone={formRequesterPhone}
+                            requesterEmail={formRequesterEmail}
+                            requesterRole={formCompanyRequesterRole}
+                            onChangeRequesterName={(val) => {
                               setFormRequesterName(val)
+                              setCompanyRequesterError(null)
                               syncRequesterFieldToGuest1Flats({ name: val })
                             }}
-                            placeholder="Nome do Solicitante na Empresa"
-                            className="text-xs h-8"
-                          />
-                          {(() => {
-                            const compVerKey = getPhoneVerifyKey(formRequesterPhone)
-                            const compPhoneVer = compVerKey ? phoneVerificationMap[compVerKey] : undefined
-                            return (
-                              <div className="space-y-1">
-                                <div className="relative">
-                                  <Input
-                                    type="tel"
-                                    inputMode="tel"
-                                    value={formRequesterPhone}
-                                    onChange={e => {
-                                      const formatted = formatBrazilPhone(e.target.value)
-                                      setFormRequesterPhone(formatted)
-                                      syncRequesterFieldToGuest1Flats({ phone: formatted })
-                                    }}
-                                    onBlur={() => {
-                                      if (cleanWhatsAppPhone(formRequesterPhone).length >= 10) {
-                                        verifyGuestPhoneWhatsApp(formRequesterPhone)
-                                      }
-                                    }}
-                                    placeholder="WhatsApp (Ex: 22999999999)"
-                                    className={cn(
-                                      "text-xs h-8 pr-7",
-                                      compPhoneVer?.checked && compPhoneVer.exists === false
-                                        ? "border-amber-500 bg-amber-500/5 focus-visible:ring-amber-500"
-                                        : compPhoneVer?.checked && compPhoneVer.exists === true
-                                        ? "border-emerald-500/80 bg-emerald-500/5"
-                                        : ""
-                                    )}
-                                  />
-                                  {compPhoneVer?.checking && (
-                                    <span className="absolute right-2 top-2 text-[10px] text-muted-foreground flex items-center gap-1">
-                                      <RefreshCw className="w-2.5 h-2.5 animate-spin text-muted-foreground" />
-                                    </span>
-                                  )}
-                                </div>
-                                {compPhoneVer && compPhoneVer.checked && compPhoneVer.exists === false && (
-                                  <div className="text-[10px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded flex items-center gap-1 leading-tight">
-                                    <span>⚠️</span>
-                                    <span>Número sem WhatsApp ativo (verifique digitação).</span>
-                                  </div>
-                                )}
-                                {compPhoneVer && compPhoneVer.checked && compPhoneVer.exists === true && (
-                                  <div className="text-[10px] text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 rounded flex items-center gap-1 leading-tight">
-                                    <span>✓</span>
-                                    <span>WhatsApp verificado e ativo.</span>
-                                  </div>
-                                )}
-                              </div>
-                            )
-                          })()}
-                          <Input
-                            type="text"
-                            value={formRequesterEmail}
-                            onChange={e => {
-                              const val = e.target.value
+                            onChangeRequesterPhone={(formatted) => {
+                              setFormRequesterPhone(formatted)
+                              syncRequesterFieldToGuest1Flats({ phone: formatted })
+                            }}
+                            onChangeRequesterEmail={(val) => {
                               setFormRequesterEmail(val)
                               syncRequesterFieldToGuest1Flats({ email: val })
                             }}
-                            placeholder="E-mail(s) do Solicitante — separe por ;"
-                            className="text-xs h-8"
+                            onChangeRequesterRole={setFormCompanyRequesterRole}
+                            saveToCrm={formSaveCompanyRequesterToCrm}
+                            onChangeSaveToCrm={setFormSaveCompanyRequesterToCrm}
+                            updateInCrm={formUpdateCompanyRequesterInCrm}
+                            onChangeUpdateInCrm={setFormUpdateCompanyRequesterInCrm}
+                            onQuickSaveRequesterNow={handleQuickSaveCompanyRequesterNow}
+                            savingQuickRequester={savingQuickCompanyRequester}
+                            onVerifyPhone={(ph) => {
+                              if (cleanWhatsAppPhone(ph).length >= 10) {
+                                verifyGuestPhoneWhatsApp(ph)
+                              }
+                            }}
+                            phoneVerification={compPhoneVer}
+                            showValidationError={Boolean(companyRequesterError)}
+                            validationErrorMessage={companyRequesterError || undefined}
+                            containerRef={companyRequesterSectionRef}
                           />
-                        </div>
-                      </div>
+                        )
+                      })()}
                     </div>
                   )}
                   </div>
@@ -19024,6 +19464,7 @@ export default function PmsCalendar(props?: {
                         onDeleteNightForFlat={handleDeleteNightForFlat}
                         onEqualizeNightsForFlat={handleEqualizeNightsForFlat}
                         onUpdateNightForFlat={handleUpdateNightForFlat}
+                        onAdjustAllNightsForFlat={handleAdjustAllNightsForFlat}
                         onAddChargeForFlat={handleAddChargeForFlat}
                         onUpdateChargeForFlat={handleUpdateChargeForFlat}
                         onRemoveChargeForFlat={handleRemoveChargeForFlat}
@@ -19960,7 +20401,8 @@ export default function PmsCalendar(props?: {
                             const nextVal = !formIsFaturadoBoleto;
                             setFormIsFaturadoBoleto(nextVal);
                             if (nextVal) {
-                              setFormPaymentMethod("boleto_faturado");
+                              setFormCollectAtCheckin(false);
+                              setFormPaymentMethod(formChannel === "b2b" ? "faturado_b2b" : "boleto_faturado");
                               setFormAutoInvoice(true);
                               if (formStatus === "pre_reserva") setFormStatus("confirmada");
                               const realPays = formPayments.filter(p =>
@@ -19975,6 +20417,20 @@ export default function PmsCalendar(props?: {
                                 setFormPayments(realPays);
                                 setFormPaidAmount(String(realSum));
                                 setFormPaymentStatus(realSum > 0 ? "sinal_pago" : "pendente");
+                              }
+                            } else {
+                              setFormCollectAtCheckin(false);
+                              if (isFaturadoPaymentMethodId(formPaymentMethod)) {
+                                const fallbackMethod =
+                                  formChannel === "booking" || formChannel === "airbnb"
+                                    ? formChannel
+                                    : formChannel === "b2b"
+                                      ? "vcn_b2b"
+                                      : "pix";
+                                setFormPaymentMethod(fallbackMethod);
+                              }
+                              if (formB2bPaymentType === "FATURADO") {
+                                setFormB2bPaymentType("VIRTUAL_CARD");
                               }
                             }
                           }}
@@ -23311,6 +23767,77 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                     className="h-8 text-xs rounded-xl" 
                   />
                 </div>
+              </div>
+
+              {/* Outros Funcionários Solicitantes da Empresa (Opcional) */}
+              <div className="p-2.5 rounded-2xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-bold text-[#091E26] dark:text-[#E5C98B] block">
+                      Funcionários Solicitantes Adicionais (Opcional)
+                    </span>
+                    <span className="text-[10px] text-muted-foreground block">
+                      Cadastre outras pessoas desta empresa que também costumam pedir reservas
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setNewCompRequesters(prev => [...prev, { name: "", phone: "", email: "", role: "" }])}
+                    className="h-7 px-2 text-[10.5px] font-bold rounded-xl border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] gap-1 cursor-pointer shrink-0"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Adicionar</span>
+                  </Button>
+                </div>
+                {newCompRequesters.length > 0 && (
+                  <div className="space-y-1.5">
+                    {newCompRequesters.map((rq, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                        <Input
+                          value={rq.name}
+                          onChange={e => {
+                            const val = e.target.value
+                            setNewCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, name: val } : it))
+                          }}
+                          placeholder="Nome"
+                          className="col-span-4 h-7.5 text-xs rounded-lg bg-background"
+                        />
+                        <Input
+                          type="tel"
+                          inputMode="tel"
+                          value={rq.phone}
+                          onChange={e => {
+                            const val = formatBrazilPhone(e.target.value)
+                            setNewCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, phone: val } : it))
+                          }}
+                          placeholder="WhatsApp"
+                          className="col-span-3 h-7.5 text-xs rounded-lg bg-background"
+                        />
+                        <Input
+                          value={rq.role}
+                          onChange={e => {
+                            const val = e.target.value
+                            setNewCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, role: val } : it))
+                          }}
+                          placeholder="Cargo/Setor"
+                          className="col-span-4 h-7.5 text-xs rounded-lg bg-background"
+                        />
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          onClick={() => setNewCompRequesters(prev => prev.filter((_, i) => i !== idx))}
+                          className="col-span-1 h-7.5 w-7.5 text-rose-500 hover:bg-rose-500/10 rounded-lg"
+                          aria-label="Remover solicitante"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Switch Explícito: Pagamento Faturado (Boleto a Prazo) */}

@@ -9444,6 +9444,12 @@ function sanitizeReservationFlags() {
       console.log("[Auto-Fix] Contatos de empresas e solicitantes higienizados contra contaminação por nome de hóspede.");
     } catch (_) {}
   }
+  if (typeof ensureCompanyRequestersBackfill === "function" && ensureCompanyRequestersBackfill(db)) {
+    try {
+      saveDatabase("backfill_company_requesters");
+      console.log("[Auto-Fix] Lista de funcionários solicitantes por empresa migrada/sincronizada.");
+    } catch (_) {}
+  }
 }
 
 
@@ -13276,11 +13282,18 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
         : "not_billed",
       defaultBoletoPayerType: "company",
       hasFixedRate: true,
+      fixedRateMode: "duration_tiers",
       fixedDailyRate: 200,
+      fixedAdditionalDailyRate: 190,
+      fixedDurationTiers: [
+        { minNights: 1, rate: 200 },
+        { minNights: 2, rate: 190 }
+      ],
       fixedCleaningFee: 20,
       fixedDailyRateDouble: null,
       fixedBreakfastAddon: null,
       autoEmitInvoice: true,
+      financialPhones: inferredPhone,
       financialResponsible: latestGoalRes?.financialResponsible || {
         name: "",
         email: inferredEmails,
@@ -13307,8 +13320,9 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
       uf: "RJ",
       ibgeCode: "3301009",
       codigoMunicipio: "3301009",
-      notes: "Acordo corporativo fixo: Diária R$ 200,00 + Taxa de Limpeza R$ 20,00 • Faturamento 30 dias.",
+      notes: "Acordo corporativo escalonado: 1 diária R$ 200,00 | 2+ diárias R$ 190,00 + Taxa de Limpeza R$ 20,00 • Faturamento 30 dias.",
       _goalPrimeDefaultsInitializedV1: true,
+      _goalPrimeTieredRateV2: true,
       createdAt: new Date().toISOString()
     };
     targetDb.companies.push(goalComp);
@@ -13356,6 +13370,27 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
     }
 
     goalComp._goalPrimeDefaultsInitializedV1 = true;
+    changed = true;
+  }
+
+  // Upgrade único da tarifa escalonada Goal Prime (1 diária R$ 200 / 2+ diárias R$ 190) — só se ainda não personalizada
+  if (goalComp && !goalComp._goalPrimeTieredRateV2) {
+    const hasCustomTiers = Array.isArray(goalComp.fixedDurationTiers) && goalComp.fixedDurationTiers.length > 0;
+    const hasCustomMode = goalComp.fixedRateMode && goalComp.fixedRateMode !== "flat";
+    if (!hasCustomTiers && !hasCustomMode) {
+      goalComp.hasFixedRate = true;
+      goalComp.fixedRateMode = "duration_tiers";
+      goalComp.fixedDailyRate = 200;
+      goalComp.fixedAdditionalDailyRate = 190;
+      goalComp.fixedDurationTiers = [
+        { minNights: 1, rate: 200 },
+        { minNights: 2, rate: 190 }
+      ];
+      if (goalComp.fixedCleaningFee === undefined || goalComp.fixedCleaningFee === null) {
+        goalComp.fixedCleaningFee = 20;
+      }
+    }
+    goalComp._goalPrimeTieredRateV2 = true;
     changed = true;
   }
 
@@ -40433,21 +40468,26 @@ export function resolveValidatedCrmEntitiesForAccount(account, targetDb = db) {
 
   const matchesEntity = (ent) => {
     if (!ent) return false;
+    const reqList = Array.isArray(ent.requesters) ? ent.requesters : [];
     const entEmails = _fhParseEmails([
       ent.financialEmail,
       ent.emailFinanceiro,
       ent.email,
       ent.contactEmail,
       ent.financialResponsible?.email,
-      ent.financialResponsibleEmail
+      ent.financialResponsibleEmail,
+      ...reqList.map(rq => rq?.email)
     ]);
     if (primaryAuthEmail && entEmails.includes(primaryAuthEmail)) return true;
+    const rawFinPhones = typeof parsePhoneList === "function"
+      ? parsePhoneList([ent.financialPhones, ent.financialResponsible?.phone, ent.financialResponsiblePhone])
+      : [ent.financialResponsible?.phone, ent.financialResponsiblePhone].filter(Boolean);
     const entPhones = [
       ent.phone,
       ent.telefone,
       ent.whatsapp,
-      ent.financialResponsible?.phone,
-      ent.financialResponsiblePhone
+      ...rawFinPhones,
+      ...reqList.map(rq => rq?.phone || rq?.whatsapp)
     ].filter(Boolean);
     if (accPhone && accPhone.length >= 8 && entPhones.some(ep => phonesMatch(ep, accPhone))) return true;
     return false;
@@ -41105,6 +41145,15 @@ export function sanitizePollutedCompanyContactsAndRequesters(targetDb = db) {
     if (!r || r.requesterIsGuest1) continue;
     if (r.requesterType !== "company" && r.requesterType !== "other_person" && !r.companyId && !r.companyName) continue;
     const comp = r.companyId ? companies.find(c => c && Number(c.id) === Number(r.companyId)) : null;
+    const compRequesters = Array.isArray(comp?.requesters) ? comp.requesters : [];
+    const explicitReqId = String(r.requesterInfo?.companyRequesterId || r.companyRequesterId || "").trim();
+    if (explicitReqId && compRequesters.some(cr => cr && String(cr.id) === explicitReqId)) {
+      continue;
+    }
+    const authorizedReqNames = new Set(compRequesters.map(cr => normStr(cr?.name)).filter(Boolean));
+    if (authorizedReqNames.size > 0 && authorizedReqNames.has(normStr(r.requesterInfo?.name || r.requesterName))) {
+      continue;
+    }
     const compNamesSet = new Set([comp?.corporateName, comp?.razaoSocial, comp?.tradeName, comp?.nomeFantasia, r.companyName].map(normStr).filter(Boolean));
     const reqPhone = r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || (r.requesterType === "company" ? (comp?.phone || comp?.telefone || "") : "") || "";
     const stayGuestNormSet = new Set();
@@ -41152,6 +41201,427 @@ export function sanitizePollutedCompanyContactsAndRequesters(targetDb = db) {
     if (topPolluted) {
       r.requesterName = cleanReqName;
       changed = true;
+    }
+  }
+
+  return changed;
+}
+
+export function parsePhoneList(raw) {
+  const tokens = [];
+  const collect = (v) => {
+    if (v === null || v === undefined) return;
+    if (Array.isArray(v)) {
+      v.forEach(collect);
+      return;
+    }
+    String(v)
+      .split(/[;,\n\r/]+/)
+      .map(s => s.trim())
+      .filter(Boolean)
+      .forEach(t => tokens.push(t));
+  };
+  collect(raw);
+  const seenTail = new Set();
+  const out = [];
+  for (const tok of tokens) {
+    const digits = tok.replace(/\D/g, "");
+    if (digits.length < 8) continue;
+    const tail = digits.slice(-8);
+    if (seenTail.has(tail)) continue;
+    seenTail.add(tail);
+    out.push(tok);
+  }
+  return out;
+}
+
+// ── Múltiplos Funcionários Solicitantes por Empresa (PJ) ─────────────────────
+// Entidade 100% independente de db.guests (hóspedes): representa exclusivamente
+// os funcionários autorizados de cada empresa que solicitam reservas.
+function _normCompanyReqText(v) {
+  return String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function _isInvalidCompanyRequesterName(name, compNamesSet = null) {
+  const nn = _normCompanyReqText(name);
+  if (!nn || nn.length < 2) return true;
+  if (/^(h[oó]spede|solicitante|cliente|empresa|a definir|aguardando|sem nome|whatsapp|webservice|nao informado|n\/a|\d+)$/i.test(nn)) return true;
+  if (/^webservice\b/i.test(nn)) return true;
+  if (compNamesSet && compNamesSet.has(nn)) return true;
+  return false;
+}
+
+function _buildCompanyRequesterId(companyId, name, idx = 0) {
+  const slug = _normCompanyReqText(name).replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 18) || "sol";
+  const rand = crypto.randomBytes(3).toString("hex");
+  return `creq_${companyId || "0"}_${slug}_${idx}_${rand}`;
+}
+
+export function normalizeCompanyRequesterEntry(raw, companyId = 0, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = String(raw.name || raw.fullName || raw.nome || "").trim();
+  if (!name) return null;
+  const phone = String(raw.phone || raw.whatsapp || raw.telefone || "").trim();
+  const rawEmail = String(raw.email || "").trim();
+  const formattedEmail = rawEmail ? (formatEmailList(rawEmail) || rawEmail) : "";
+  const role = String(raw.role || raw.department || raw.cargo || raw.setor || "").trim();
+  const id = String(raw.id || "").trim() || _buildCompanyRequesterId(companyId, name, idx);
+  const nowIso = new Date().toISOString();
+  return {
+    id,
+    name,
+    phone,
+    email: formattedEmail,
+    role,
+    isDefault: Boolean(raw.isDefault || raw.primary),
+    createdAt: raw.createdAt || nowIso,
+    updatedAt: raw.updatedAt || nowIso
+  };
+}
+
+export function normalizeCompanyRequestersList(rawList, companyId = 0) {
+  if (!Array.isArray(rawList)) return [];
+  const result = [];
+  const normPhonesEq = (a, b) => {
+    const da = String(a || "").replace(/\D/g, "");
+    const dbp = String(b || "").replace(/\D/g, "");
+    if (da.length < 8 || dbp.length < 8) return false;
+    return da === dbp || da.slice(-8) === dbp.slice(-8);
+  };
+  rawList.forEach((raw, idx) => {
+    const entry = normalizeCompanyRequesterEntry(raw, companyId, idx);
+    if (!entry) return;
+    const entryNormName = _normCompanyReqText(entry.name);
+    const existing = result.find(item =>
+      (item.id && entry.id && item.id === entry.id) ||
+      (_normCompanyReqText(item.name) === entryNormName)
+    );
+    if (existing) {
+      if (!existing.phone && entry.phone) existing.phone = entry.phone;
+      if (!existing.email && entry.email) existing.email = entry.email;
+      if (!existing.role && entry.role) existing.role = entry.role;
+      if (entry.isDefault) existing.isDefault = true;
+      return;
+    }
+    // Se mesmo telefone e um nome é prefixo do outro (ex: "Maria" vs "Maria Silva"), mantém o mais completo
+    if (entry.phone) {
+      const samePhone = result.find(item => item.phone && normPhonesEq(item.phone, entry.phone));
+      if (samePhone) {
+        const exN = _normCompanyReqText(samePhone.name);
+        if (exN && entryNormName && (exN.startsWith(entryNormName) || entryNormName.startsWith(exN))) {
+          if (entry.name.length > samePhone.name.length) samePhone.name = entry.name;
+          if (!samePhone.email && entry.email) samePhone.email = entry.email;
+          if (!samePhone.role && entry.role) samePhone.role = entry.role;
+          if (entry.isDefault) samePhone.isDefault = true;
+          return;
+        }
+      }
+    }
+    result.push(entry);
+  });
+
+  if (result.length > 0) {
+    let defaultSeen = false;
+    for (const item of result) {
+      if (item.isDefault && !defaultSeen) {
+        defaultSeen = true;
+      } else {
+        item.isDefault = false;
+      }
+    }
+    if (!defaultSeen) {
+      result[0].isDefault = true;
+    }
+  }
+  return result;
+}
+
+export function syncCompanyLegacyContactFromRequesters(company) {
+  if (!company || !Array.isArray(company.requesters)) return;
+  if (company.requesters.length === 0) return;
+  const primary = company.requesters.find(r => r.isDefault) || company.requesters[0];
+  if (!primary) return;
+  if (!String(company.contactPerson || "").trim()) {
+    company.contactPerson = primary.name;
+    company.contato = primary.name;
+  }
+  if (!String(company.phone || company.telefone || "").trim() && primary.phone) {
+    company.phone = primary.phone;
+    company.telefone = primary.phone;
+  }
+}
+
+export function upsertCompanyRequesterEntry(company, input = {}, opts = {}) {
+  if (!company) return { requester: null, created: false, updated: false };
+  if (!Array.isArray(company.requesters)) company.requesters = [];
+
+  const compNamesSet = new Set(
+    [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
+      .map(_normCompanyReqText)
+      .filter(Boolean)
+  );
+  const name = String(input.name || input.fullName || "").trim();
+  const phone = String(input.phone || input.whatsapp || input.telefone || "").trim();
+  const rawEmail = String(input.email || "").trim();
+  const email = rawEmail ? (formatEmailList(rawEmail) || rawEmail) : "";
+  const role = String(input.role || input.department || input.cargo || "").trim();
+  const targetId = String(input.id || "").trim();
+
+  if (!targetId && _isInvalidCompanyRequesterName(name, compNamesSet)) {
+    return { requester: null, created: false, updated: false };
+  }
+
+  let existing = targetId
+    ? company.requesters.find(r => r && String(r.id) === targetId) || null
+    : null;
+  if (!existing && name) {
+    const targetNorm = _normCompanyReqText(name);
+    existing = company.requesters.find(r => r && _normCompanyReqText(r.name) === targetNorm) || null;
+  }
+
+  const nowIso = new Date().toISOString();
+  if (existing) {
+    let updated = false;
+    if (opts.updateExisting) {
+      if (name && !_isInvalidCompanyRequesterName(name, compNamesSet) && existing.name !== name) {
+        existing.name = name;
+        updated = true;
+      }
+      if (input.phone !== undefined || input.whatsapp !== undefined) {
+        if (existing.phone !== phone) {
+          existing.phone = phone;
+          updated = true;
+        }
+      }
+      if (input.email !== undefined) {
+        if (existing.email !== email) {
+          existing.email = email;
+          updated = true;
+        }
+      }
+      if (input.role !== undefined || input.department !== undefined || input.cargo !== undefined) {
+        if (existing.role !== role) {
+          existing.role = role;
+          updated = true;
+        }
+      }
+      if (input.isDefault === true && !existing.isDefault) {
+        company.requesters.forEach(r => { if (r) r.isDefault = false; });
+        existing.isDefault = true;
+        updated = true;
+      }
+    } else {
+      if (!existing.phone && phone) { existing.phone = phone; updated = true; }
+      if (!existing.email && email) { existing.email = email; updated = true; }
+      if (!existing.role && role) { existing.role = role; updated = true; }
+    }
+    if (updated) {
+      existing.updatedAt = nowIso;
+      company.updatedAt = nowIso;
+      if (existing.isDefault) {
+        company.contactPerson = existing.name;
+        company.contato = existing.name;
+        if (existing.phone) {
+          company.phone = existing.phone;
+          company.telefone = existing.phone;
+        }
+      }
+    }
+    return { requester: existing, created: false, updated };
+  }
+
+  if (_isInvalidCompanyRequesterName(name, compNamesSet)) {
+    return { requester: null, created: false, updated: false };
+  }
+  const makeDefault = Boolean(input.isDefault) || company.requesters.length === 0;
+  if (makeDefault) {
+    company.requesters.forEach(r => { if (r) r.isDefault = false; });
+  }
+  const createdEntry = {
+    id: _buildCompanyRequesterId(company.id, name, company.requesters.length),
+    name,
+    phone,
+    email,
+    role,
+    isDefault: makeDefault,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  company.requesters.push(createdEntry);
+  company._requestersBackfilledAt = company._requestersBackfilledAt || nowIso;
+  company.updatedAt = nowIso;
+  syncCompanyLegacyContactFromRequesters(company);
+  return { requester: createdEntry, created: true, updated: true };
+}
+
+export function syncReservationCompanyRequesterToCrm(targetCompany, body = {}, opts = {}) {
+  if (!targetCompany) return { companyRequesterId: null, requester: null, companyUpdated: false };
+  if (!Array.isArray(targetCompany.requesters)) targetCompany.requesters = [];
+
+  const reqInfo = body.requesterInfo && typeof body.requesterInfo === "object" ? body.requesterInfo : {};
+  const explicitReqId = String(body.companyRequesterId || reqInfo.companyRequesterId || "").trim();
+  const reqName = String(reqInfo.name || body.requesterName || "").trim();
+  const reqPhone = String(reqInfo.whatsapp || reqInfo.phone || body.requesterPhone || "").trim();
+  const reqEmail = String(reqInfo.email || body.requesterEmail || "").trim();
+  const reqRole = String(reqInfo.role || body.companyRequesterRole || "").trim();
+  const saveNew = Boolean(body.saveCompanyRequesterToCrm);
+  const updateExisting = Boolean(body.updateCompanyRequesterInCrm);
+  const guestNameNorm = _normCompanyReqText(opts.guestName || "");
+  const isGuestSelf = Boolean(opts.requesterIsGuest1);
+
+  if (isGuestSelf) {
+    return { companyRequesterId: null, requester: null, companyUpdated: false };
+  }
+
+  // 1) Se um solicitante existente foi selecionado por ID
+  if (explicitReqId && explicitReqId !== "__NEW__") {
+    const matched = targetCompany.requesters.find(r => r && String(r.id) === explicitReqId) || null;
+    if (matched) {
+      if (updateExisting) {
+        const up = upsertCompanyRequesterEntry(
+          targetCompany,
+          { id: matched.id, name: reqName || matched.name, phone: reqPhone, email: reqEmail, role: reqRole !== "" ? reqRole : matched.role },
+          { updateExisting: true }
+        );
+        return { companyRequesterId: matched.id, requester: up.requester || matched, companyUpdated: Boolean(up.updated) };
+      }
+      return { companyRequesterId: matched.id, requester: matched, companyUpdated: false };
+    }
+  }
+
+  // 2) Se solicitou salvar um novo solicitante no cadastro da empresa
+  const reqNameNorm = _normCompanyReqText(reqName);
+  const collidesWithStayGuest = Boolean(guestNameNorm && reqNameNorm && reqNameNorm === guestNameNorm);
+  if (saveNew && reqName && !collidesWithStayGuest) {
+    const up = upsertCompanyRequesterEntry(
+      targetCompany,
+      { name: reqName, phone: reqPhone, email: reqEmail, role: reqRole },
+      { updateExisting: Boolean(updateExisting) }
+    );
+    if (up.requester) {
+      return {
+        companyRequesterId: up.requester.id,
+        requester: up.requester,
+        companyUpdated: Boolean(up.created || up.updated)
+      };
+    }
+  }
+
+  // 3) Mesmo sem flag de salvar, tenta vincular passivamente a um solicitante já cadastrado pelo nome
+  if (reqNameNorm) {
+    const passiveMatch = targetCompany.requesters.find(r => r && _normCompanyReqText(r.name) === reqNameNorm) || null;
+    if (passiveMatch) {
+      return { companyRequesterId: passiveMatch.id, requester: passiveMatch, companyUpdated: false };
+    }
+  }
+
+  return { companyRequesterId: explicitReqId && explicitReqId !== "__NEW__" ? explicitReqId : null, requester: null, companyUpdated: false };
+}
+
+export function ensureCompanyRequestersBackfill(targetDb = db) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  const companies = Array.isArray(targetDb.companies) ? targetDb.companies : [];
+  const reservations = Array.isArray(targetDb.reservations) ? targetDb.reservations : [];
+  const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
+  const phonesEq = (a, b) => {
+    const da = digitsOnly(a);
+    const dbp = digitsOnly(b);
+    if (da.length < 8 || dbp.length < 8) return false;
+    return da === dbp || da.slice(-8) === dbp.slice(-8);
+  };
+
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  for (const comp of companies) {
+    if (!comp) continue;
+    if (Array.isArray(comp.requesters) && comp._requestersBackfilledAt) continue;
+
+    const compCnpj = digitsOnly(comp.cnpj);
+    const compNamesSet = new Set(
+      [comp.corporateName, comp.razaoSocial, comp.tradeName, comp.nomeFantasia]
+        .map(_normCompanyReqText)
+        .filter(Boolean)
+    );
+    const compReservations = reservations.filter(r =>
+      r && !["cancelada", "cancelled"].includes(String(r.status || "").toLowerCase()) && (
+        (comp.id && Number(r.companyId) === Number(comp.id)) ||
+        (compCnpj.length === 14 && digitsOnly(r.companyCnpj) === compCnpj) ||
+        (r.companyName && compNamesSet.has(_normCompanyReqText(r.companyName)))
+      )
+    );
+
+    const compPhone = String(comp.whatsapp || comp.phone || comp.telefone || "").trim();
+    const stayGuestNormSet = new Set();
+    for (const r of compReservations) {
+      if (r.requesterIsGuest1) continue;
+      const gn = _normCompanyReqText(r.guestName);
+      if (gn && !_isInvalidCompanyRequesterName(gn) && (!compPhone || !r.guestPhone || !phonesEq(compPhone, r.guestPhone))) {
+        stayGuestNormSet.add(gn);
+      }
+      if (Array.isArray(r.guests)) {
+        for (const rg of r.guests) {
+          const rgn = _normCompanyReqText(rg?.name || rg?.fullName);
+          if (rgn && !_isInvalidCompanyRequesterName(rgn) && (!compPhone || !(rg?.phone || rg?.whatsapp) || !phonesEq(compPhone, rg.phone || rg.whatsapp))) {
+            stayGuestNormSet.add(rgn);
+          }
+        }
+      }
+    }
+
+    const candidates = Array.isArray(comp.requesters) ? [...comp.requesters] : [];
+
+    // 1) Migra contactPerson principal da empresa (se válido e não contaminado por hóspede)
+    const legacyContact = String(comp.contactPerson || comp.contato || "").trim();
+    const legacyContactNorm = _normCompanyReqText(legacyContact);
+    if (legacyContact && !_isInvalidCompanyRequesterName(legacyContact, compNamesSet) && !stayGuestNormSet.has(legacyContactNorm)) {
+      candidates.push({
+        name: legacyContact,
+        phone: compPhone,
+        email: String(comp.email || "").trim(),
+        role: "",
+        isDefault: true
+      });
+    }
+
+    // 2) Importa solicitantes distintos de reservas anteriores da empresa (excluindo hóspedes e agências B2B)
+    for (const r of compReservations) {
+      if (r.requesterIsGuest1) continue;
+      if (r.agencyId || r.requesterType === "agency_b2b" || r.channel === "b2b") continue;
+      if (r.requesterType && r.requesterType !== "company") continue;
+      const candName = String(r.requesterInfo?.name || r.requesterName || "").trim();
+      const candNorm = _normCompanyReqText(candName);
+      if (!candName || _isInvalidCompanyRequesterName(candName, compNamesSet) || stayGuestNormSet.has(candNorm)) {
+        continue;
+      }
+      const candPhone = String(r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || "").trim();
+      const candEmail = String(r.requesterInfo?.email || r.requesterEmail || "").trim();
+      candidates.push({
+        name: candName,
+        phone: candPhone,
+        email: candEmail,
+        role: String(r.requesterInfo?.role || "").trim(),
+        isDefault: false
+      });
+    }
+
+    comp.requesters = normalizeCompanyRequestersList(candidates, comp.id);
+    comp._requestersBackfilledAt = nowIso;
+    changed = true;
+
+    // 3) Vincula retroativamente companyRequesterId nas reservas da empresa sem sobrescrever nome/telefone salvo
+    if (comp.requesters.length > 0) {
+      for (const r of compReservations) {
+        if (r.requesterIsGuest1 || r.agencyId || r.requesterType === "agency_b2b" || r.channel === "b2b") continue;
+        if (r.requesterInfo?.companyRequesterId) continue;
+        const rNameNorm = _normCompanyReqText(r.requesterInfo?.name || r.requesterName);
+        if (!rNameNorm) continue;
+        const matchedReq = comp.requesters.find(cr => _normCompanyReqText(cr.name) === rNameNorm);
+        if (matchedReq) {
+          r.requesterInfo = { ...(r.requesterInfo || {}), companyRequesterId: matchedReq.id };
+          r.companyRequesterId = matchedReq.id;
+        }
+      }
     }
   }
 
@@ -46577,12 +47047,18 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
 
   const chanLower = String(channel || "").toLowerCase();
   const isB2b = chanLower.includes("b2b") || Boolean(agencyId || agencyName || b2bReservationNumber);
-  const normPayMethod = normalizePaymentMethodId(paymentMethod) || "pix";
-  const isFaturadoPkg = Boolean(
-    isFaturadoBoleto ||
-    isFaturadoBoletoMethod(normPayMethod) ||
-    String(b2bPaymentType || "").toUpperCase() === "FATURADO"
-  );
+  const isExplicitlyDisabledFaturadoPkg = payload?.isFaturadoBoleto === false;
+  let normPayMethod = normalizePaymentMethodId(paymentMethod) || "pix";
+  const isFaturadoPkg = isExplicitlyDisabledFaturadoPkg
+    ? false
+    : Boolean(
+        isFaturadoBoleto ||
+        isFaturadoBoletoMethod(normPayMethod) ||
+        String(b2bPaymentType || "").toUpperCase() === "FATURADO"
+      );
+  if (isExplicitlyDisabledFaturadoPkg && isFaturadoBoletoMethod(normPayMethod)) {
+    normPayMethod = isB2b ? "vcn_b2b" : "pix";
+  }
   const effectivePayMethod = isFaturadoPkg && (!normPayMethod || normPayMethod === "pix")
     ? (isB2b ? "faturado_b2b" : "boleto_faturado")
     : normPayMethod;
@@ -47226,6 +47702,34 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     }
   }
 
+  // Sincronização do Funcionário Solicitante da Empresa (100% separado de db.guests)
+  let resolvedPkgCompanyRequesterId = String(payload.companyRequesterId || requesterInfo?.companyRequesterId || "").trim() || null;
+  let resolvedPkgCompanyRequesterRole = String(requesterInfo?.role || payload.companyRequesterRole || "").trim();
+  if (requesterType === "company" && resolvedCompany && !payload.requesterIsGuest1 && !packageFlats[0]?.requesterIsGuest1) {
+    const compReqSync = syncReservationCompanyRequesterToCrm(
+      resolvedCompany,
+      {
+        companyRequesterId: resolvedPkgCompanyRequesterId,
+        saveCompanyRequesterToCrm: payload.saveCompanyRequesterToCrm,
+        updateCompanyRequesterInCrm: payload.updateCompanyRequesterInCrm,
+        companyRequesterRole: resolvedPkgCompanyRequesterRole,
+        requesterName: solName,
+        requesterPhone: solPhone,
+        requesterEmail: solEmail,
+        requesterInfo: {
+          ...(requesterInfo || {}),
+          name: solName,
+          phone: solPhone,
+          email: solEmail,
+          role: resolvedPkgCompanyRequesterRole
+        }
+      },
+      { guestName: payload.guestName || packageFlats[0]?.guestName || packageFlats[0]?.guests?.[0]?.name || "", requesterIsGuest1: false }
+    );
+    if (compReqSync.companyRequesterId) resolvedPkgCompanyRequesterId = compReqSync.companyRequesterId;
+    if (compReqSync.requester?.role && !resolvedPkgCompanyRequesterRole) resolvedPkgCompanyRequesterRole = compReqSync.requester.role;
+  }
+
   let nextResId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
   const authUser = ctx.authUser || null;
   const creatorName = authUser ? (authUser.username || authUser.name || "Operador PMS") : (ctx.sourceLabel || solName || "Sistema");
@@ -47702,9 +48206,12 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       requesterName: solName,
       requesterPhone: solPhone,
       requesterEmail: solEmail,
+      companyRequesterId: childReqType === "company" ? (resolvedPkgCompanyRequesterId || null) : null,
       requesterInfo: {
         type: childReqType === "guest" ? "other_person" : childReqType,
         guestId: resolvedRequesterGuestId || null,
+        ...(childReqType === "company" && resolvedPkgCompanyRequesterId ? { companyRequesterId: resolvedPkgCompanyRequesterId } : {}),
+        ...(childReqType === "company" && resolvedPkgCompanyRequesterRole ? { role: resolvedPkgCompanyRequesterRole } : {}),
         name: solName,
         phone: solPhone,
         whatsapp: solPhone,
@@ -47727,7 +48234,9 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       b2bLocatorRloc: String(b2bLocatorRloc || b2bReservationNumber || "").trim() || undefined,
       b2bRatePolicy: isB2b ? String(b2bRatePolicy || resolvedAgency?.defaultRatePolicy || "NET").toUpperCase() : undefined,
       b2bCommissionPct: isB2b && b2bCommissionPct !== null ? Number(b2bCommissionPct) : undefined,
-      b2bPaymentType: isB2b && b2bPaymentType ? String(b2bPaymentType) : undefined,
+      b2bPaymentType: isB2b && b2bPaymentType
+        ? (isExplicitlyDisabledFaturadoPkg && String(b2bPaymentType).toUpperCase() === "FATURADO" ? "VIRTUAL_CARD" : String(b2bPaymentType))
+        : undefined,
       invoiceRecipientType: resolvedInvRecipient,
       nfRecipientType: resolvedInvRecipient,
       invoicingInstructions: invoicingInstructions ? String(invoicingInstructions).trim() : "",
@@ -48893,15 +49402,23 @@ app.post("/api/pms/reservations", async (req, res) => {
   }
 
   let resolvedPaymentMethod = normalizePaymentMethodId(paymentMethod);
-  const isFaturadoOnCreate = Boolean(
-    req.body.isFaturadoBoleto ||
-    isFaturadoBoletoMethod(resolvedPaymentMethod) ||
-    String(b2bPaymentType || "").toUpperCase() === "FATURADO"
-  );
+  const isExplicitlyDisabledFaturadoOnCreate = req.body.isFaturadoBoleto === false;
+  const isFaturadoOnCreate = isExplicitlyDisabledFaturadoOnCreate
+    ? false
+    : Boolean(
+        req.body.isFaturadoBoleto ||
+        isFaturadoBoletoMethod(resolvedPaymentMethod) ||
+        String(b2bPaymentType || "").toUpperCase() === "FATURADO"
+      );
+  if (isExplicitlyDisabledFaturadoOnCreate && isFaturadoBoletoMethod(resolvedPaymentMethod)) {
+    resolvedPaymentMethod = isB2b
+      ? "vcn_b2b"
+      : (isOta ? (chanLower.includes("booking") ? "booking" : "airbnb") : "pix");
+  }
   if (isFaturadoOnCreate && (!resolvedPaymentMethod || resolvedPaymentMethod === "pix")) {
     resolvedPaymentMethod = isB2b ? "faturado_b2b" : "boleto_faturado";
   } else if (!resolvedPaymentMethod || ((isOta || isB2b) && resolvedPaymentMethod === "pix")) {
-    if (isB2b) resolvedPaymentMethod = b2bPaymentType === "FATURADO" ? "faturado_b2b" : "vcn_b2b";
+    if (isB2b) resolvedPaymentMethod = (!isExplicitlyDisabledFaturadoOnCreate && b2bPaymentType === "FATURADO") ? "faturado_b2b" : "vcn_b2b";
     else if (chanLower.includes("booking")) resolvedPaymentMethod = "booking";
     else if (chanLower.includes("airbnb")) resolvedPaymentMethod = "airbnb";
     else if (chanLower.includes("site")) resolvedPaymentMethod = "pix";
@@ -49245,6 +49762,28 @@ app.post("/api/pms/reservations", async (req, res) => {
     }
   }
 
+  // Sincronização do Funcionário Solicitante da Empresa (100% separado de db.guests)
+  let resolvedSingleCompanyRequesterId = String(req.body.companyRequesterId || finalRequesterInfo?.companyRequesterId || "").trim() || null;
+  if (requesterType === "company" && resolvedCompany && !req.body.requesterIsGuest1) {
+    const compReqSync = syncReservationCompanyRequesterToCrm(
+      resolvedCompany,
+      {
+        ...req.body,
+        companyRequesterId: resolvedSingleCompanyRequesterId,
+        requesterInfo: finalRequesterInfo || req.body.requesterInfo || {}
+      },
+      { guestName: primaryName, requesterIsGuest1: Boolean(req.body.requesterIsGuest1) }
+    );
+    if (compReqSync.companyRequesterId) {
+      resolvedSingleCompanyRequesterId = compReqSync.companyRequesterId;
+      finalRequesterInfo = {
+        ...(finalRequesterInfo || {}),
+        companyRequesterId: compReqSync.companyRequesterId,
+        ...(compReqSync.requester?.role && !finalRequesterInfo?.role ? { role: compReqSync.requester.role } : {})
+      };
+    }
+  }
+
   const extResNum = String(b2bReservationNumber || externalReservationNumber || "").trim();
   const resolvedCode = req.body.code
     ? String(req.body.code).trim()
@@ -49380,9 +49919,10 @@ app.post("/api/pms/reservations", async (req, res) => {
     requesterType: isB2b ? "agency_b2b" : (requesterType === "agency_b2b" ? "agency_b2b" : requesterType),
     requesterIsGuest1: resolvedRequesterIsGuest1,
     requesterPortalToken: singleResPortalToken,
+    companyRequesterId: requesterType === "company" ? (resolvedSingleCompanyRequesterId || null) : null,
     requesterName: (() => {
       const rawReqNm = String(req.body.requesterName || finalRequesterInfo?.name || "").trim();
-      if (!resolvedRequesterIsGuest1 && rawReqNm && primaryName && rawReqNm.toLowerCase() === primaryName.toLowerCase()) {
+      if (!resolvedRequesterIsGuest1 && !resolvedSingleCompanyRequesterId && rawReqNm && primaryName && rawReqNm.toLowerCase() === primaryName.toLowerCase()) {
         return String(resolvedCompany?.contactPerson || resolvedCompany?.tradeName || "").trim();
       }
       return rawReqNm || (resolvedRequesterIsGuest1 ? primaryName : String(resolvedCompany?.contactPerson || "").trim());
@@ -49425,6 +49965,7 @@ app.post("/api/pms/reservations", async (req, res) => {
         if (!resolvedRequesterIsGuest1 && requesterType === "company" && (compFallbackPhone || resolvedCompany?.contactPerson || resolvedCompany?.email)) {
           return {
             type: "company",
+            ...(resolvedSingleCompanyRequesterId ? { companyRequesterId: resolvedSingleCompanyRequesterId } : {}),
             name: String(resolvedCompany?.contactPerson || resolvedCompany?.tradeName || resolvedCompany?.corporateName || "").trim(),
             phone: compFallbackPhone,
             whatsapp: compFallbackPhone,
@@ -49433,10 +49974,14 @@ app.post("/api/pms/reservations", async (req, res) => {
         }
         return null;
       }
-      const enrichedReqInfo = compFallbackPhone && !finalRequesterInfo.phone && !finalRequesterInfo.whatsapp
-        ? { ...finalRequesterInfo, phone: compFallbackPhone, whatsapp: compFallbackPhone }
-        : finalRequesterInfo;
-      if (!resolvedRequesterIsGuest1 && enrichedReqInfo.name && primaryName && String(enrichedReqInfo.name).trim().toLowerCase() === primaryName.toLowerCase()) {
+      const enrichedReqInfo = {
+        ...finalRequesterInfo,
+        ...(compFallbackPhone && !finalRequesterInfo.phone && !finalRequesterInfo.whatsapp
+          ? { phone: compFallbackPhone, whatsapp: compFallbackPhone }
+          : {}),
+        ...(requesterType === "company" && resolvedSingleCompanyRequesterId ? { companyRequesterId: resolvedSingleCompanyRequesterId } : {})
+      };
+      if (!resolvedRequesterIsGuest1 && !resolvedSingleCompanyRequesterId && enrichedReqInfo.name && primaryName && String(enrichedReqInfo.name).trim().toLowerCase() === primaryName.toLowerCase()) {
         return {
           ...enrichedReqInfo,
           name: String(resolvedCompany?.contactPerson || resolvedCompany?.tradeName || "").trim()
@@ -49467,7 +50012,11 @@ app.post("/api/pms/reservations", async (req, res) => {
     b2bCommissionPct: resolvedCommPct,
     b2bCommissionAmount: resolvedCommAmt,
     b2bNetAmount: resolvedNetAmt,
-    b2bPaymentType: isB2b ? String(b2bPaymentType || "VIRTUAL_CARD") : undefined,
+    b2bPaymentType: isB2b
+      ? (isExplicitlyDisabledFaturadoOnCreate && String(b2bPaymentType || "").toUpperCase() === "FATURADO"
+          ? "VIRTUAL_CARD"
+          : String(b2bPaymentType || "VIRTUAL_CARD"))
+      : undefined,
     b2bCardBrand: isB2b ? String(b2bCardBrand || "") : undefined,
     b2bCardMasked: isB2b ? String(b2bCardMasked || "") : undefined,
     b2bVcnToken: isB2b ? String(b2bVcnToken || "") : undefined,
@@ -49486,15 +50035,7 @@ app.post("/api/pms/reservations", async (req, res) => {
     nfHideFromGuest: resolvedNfHideFromGuest,
     invoiceDetails: invoiceDetails || null,
     // Regras de Faturamento a Prazo (Boleto Banco Inter), Responsável Financeiro e Destinatários
-    isFaturadoBoleto: Boolean(
-      req.body.isFaturadoBoleto ||
-      resolvedPaymentMethod === "faturado_boleto" ||
-      resolvedPaymentMethod === "boleto_faturado" ||
-      resolvedPaymentMethod === "boleto" ||
-      resolvedPaymentMethod === "faturado_pj" ||
-      resolvedPaymentMethod === "faturado_b2b" ||
-      b2bPaymentType === "FATURADO"
-    ),
+    isFaturadoBoleto: Boolean(isFaturadoOnCreate),
     boletoTermDays: Number(
       req.body.boletoTermDays ??
       resolvedCompany?.defaultBoletoTermDays ??
@@ -49503,7 +50044,7 @@ app.post("/api/pms/reservations", async (req, res) => {
       15
     ),
     boletoCustomDueDate: req.body.boletoCustomDueDate || null,
-    boletoConsumptionMode: req.body.isConsumptionFaturado === false
+    boletoConsumptionMode: (!isFaturadoOnCreate || req.body.isConsumptionFaturado === false)
       ? "not_billed"
       : normalizeBoletoConsumptionMode(
           req.body.boletoConsumptionMode ||
@@ -49514,15 +50055,7 @@ app.post("/api/pms/reservations", async (req, res) => {
           "not_billed"
         ),
     isConsumptionFaturado: Boolean(
-      (
-        req.body.isFaturadoBoleto ||
-        resolvedPaymentMethod === "faturado_boleto" ||
-        resolvedPaymentMethod === "boleto_faturado" ||
-        resolvedPaymentMethod === "boleto" ||
-        resolvedPaymentMethod === "faturado_pj" ||
-        resolvedPaymentMethod === "faturado_b2b" ||
-        b2bPaymentType === "FATURADO"
-      ) &&
+      isFaturadoOnCreate &&
       req.body.isConsumptionFaturado !== false &&
       normalizeBoletoConsumptionMode(
         req.body.boletoConsumptionMode ||
@@ -51502,7 +52035,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     "adults", "children", "notes", "prefersHighFloor", "twinBeds",
     "extraMattress", "specialRequests", "isMonthlyGuest", "clientType", "includeBreakfast",
     "autoEmitInvoice", "earlyCheckinAuthorized", "receptionNotes",
-    "guestCount", "guests", "guestDocument", "guestPhone", "guestEmail", "requesterType", "requesterName", "requesterPhone", "requesterEmail", "requesterDocument", "requesterInfo", "requesterIsGuest1", "hideFinancialForGuest",
+    "guestCount", "guests", "guestDocument", "guestPhone", "guestEmail", "requesterType", "requesterName", "requesterPhone", "requesterEmail", "requesterDocument", "requesterInfo", "requesterIsGuest1", "companyRequesterId", "hideFinancialForGuest",
     "companyId", "companyName", "companyCnpj", "companyAddress", "companyNumber", "companyComplement", "companyNeighborhood", "companyCep", "companyCity", "companyState", "companyIbgeCode", "costCenter",
     "agencyId", "agencyName", "agencyTradeName", "agencyCorporateName", "agencyCnpj", "agencyPosUnit", "agencyAgentName", "agencyAgentEmail", "agencyAgentPhone",
     "b2bReservationNumber", "externalReservationNumber", "b2bLocatorRloc", "b2bOriginType",
@@ -51709,17 +52242,66 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       document: String(req.body.financialResponsibleDocument ?? inFr.document ?? prevFr.document ?? "").trim()
     };
   }
+  if (r.paymentMethod) {
+    r.paymentMethod = normalizePaymentMethodId(r.paymentMethod) || r.paymentMethod;
+  }
+  const isExplicitlyDisabledFaturadoOnPut = req.body.isFaturadoBoleto === false;
+  const putChanInitLower = String(r.channel || "").toLowerCase();
+  const isB2bPutInit = putChanInitLower.includes("b2b") || Boolean(r.b2bReservationNumber);
+  const isOtaPutInit = putChanInitLower.includes("booking") || putChanInitLower.includes("airbnb");
+  if (isExplicitlyDisabledFaturadoOnPut) {
+    r.isFaturadoBoleto = false;
+    r.isConsumptionFaturado = false;
+    if (req.body.boletoConsumptionMode === undefined) {
+      r.boletoConsumptionMode = "not_billed";
+    }
+    if (isFaturadoBoletoMethod(r.paymentMethod)) {
+      r.paymentMethod = isB2bPutInit
+        ? "vcn_b2b"
+        : (isOtaPutInit
+            ? (putChanInitLower.includes("booking") ? "booking" : "airbnb")
+            : "pix");
+    }
+    if (String(r.b2bPaymentType || "").toUpperCase() === "FATURADO") {
+      if (isB2bPutInit) {
+        r.b2bPaymentType = "VIRTUAL_CARD";
+      } else {
+        delete r.b2bPaymentType;
+      }
+    }
+  } else if (
+    r.paymentMethod === "faturado_boleto" ||
+    r.paymentMethod === "boleto_faturado" ||
+    r.paymentMethod === "boleto" ||
+    r.paymentMethod === "faturado_pj" ||
+    r.paymentMethod === "faturado_b2b" ||
+    r.b2bPaymentType === "FATURADO"
+  ) {
+    r.isFaturadoBoleto = true;
+  }
+  if (r.isFaturadoBoleto) {
+    if (!r.paymentMethod || r.paymentMethod === "pix") {
+      r.paymentMethod = isB2bPutInit ? "faturado_b2b" : "boleto_faturado";
+    }
+    if (!r.pixEndToEndId) {
+      r.pixTxId = null;
+      r.pixCopiaECola = "";
+      r.pixChargedAmount = 0;
+    }
+  }
   if (req.body.isConsumptionFaturado === false && req.body.boletoConsumptionMode === undefined) {
     r.boletoConsumptionMode = "not_billed";
   }
   if (req.body.boletoConsumptionMode !== undefined) {
-    r.boletoConsumptionMode = normalizeBoletoConsumptionMode(req.body.boletoConsumptionMode);
+    r.boletoConsumptionMode = isExplicitlyDisabledFaturadoOnPut
+      ? "not_billed"
+      : normalizeBoletoConsumptionMode(req.body.boletoConsumptionMode);
     r.isConsumptionFaturado = Boolean(isFaturadoBoletoReservation(r) && r.boletoConsumptionMode !== "not_billed");
   } else if (req.body.isConsumptionFaturado !== undefined) {
-    if (req.body.isConsumptionFaturado === true && r.boletoConsumptionMode === "not_billed") {
+    if (!isExplicitlyDisabledFaturadoOnPut && req.body.isConsumptionFaturado === true && r.boletoConsumptionMode === "not_billed") {
       r.boletoConsumptionMode = "single";
     }
-    r.isConsumptionFaturado = Boolean(req.body.isConsumptionFaturado);
+    r.isConsumptionFaturado = Boolean(isFaturadoBoletoReservation(r) && req.body.isConsumptionFaturado);
   }
   if (req.body.billingRecipients !== undefined || req.body.billingDeliveryRecipients !== undefined) {
     const src = req.body.billingRecipients || req.body.billingDeliveryRecipients || {};
@@ -51732,30 +52314,6 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         sendWhatsapp: waFlag !== false,
         sendWhatsApp: waFlag !== false
       };
-    }
-  }
-  if (r.paymentMethod) {
-    r.paymentMethod = normalizePaymentMethodId(r.paymentMethod) || r.paymentMethod;
-  }
-  if (
-    r.paymentMethod === "faturado_boleto" ||
-    r.paymentMethod === "boleto_faturado" ||
-    r.paymentMethod === "boleto" ||
-    r.paymentMethod === "faturado_pj" ||
-    r.paymentMethod === "faturado_b2b" ||
-    r.b2bPaymentType === "FATURADO"
-  ) {
-    r.isFaturadoBoleto = true;
-  }
-  if (r.isFaturadoBoleto) {
-    const isB2bPutInit = String(r.channel || "").toLowerCase().includes("b2b") || Boolean(r.b2bReservationNumber);
-    if (!r.paymentMethod || r.paymentMethod === "pix") {
-      r.paymentMethod = isB2bPutInit ? "faturado_b2b" : "boleto_faturado";
-    }
-    if (!r.pixEndToEndId) {
-      r.pixTxId = null;
-      r.pixCopiaECola = "";
-      r.pixChargedAmount = 0;
     }
   }
   if (req.body.isCamposResident !== undefined) {
@@ -52454,12 +53012,13 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     const ruleIsOta = ruleChan.includes("booking") || ruleChan.includes("airbnb");
     const ruleIsB2b = ruleChan === "b2b" || ruleChan.includes("b2b") || Boolean(r.b2bReservationNumber);
     if (!ruleIsB2b) {
-      // Reservas fora do canal B2B (WhatsApp, Site, Direta, Booking, Airbnb) não mantêm comissão B2B residual
+      // Reservas fora do canal B2B (WhatsApp, Site, Direta, Booking, Airbnb) não mantêm comissão/modalidade B2B residual
       delete r.b2bRatePolicy;
       delete r.b2bCommissionPct;
       delete r.b2bCommissionAmount;
       delete r.b2bNetAmount;
       delete r.b2bNetRate;
+      delete r.b2bPaymentType;
     }
     if (!ruleIsOta && !ruleIsB2b) {
       if (isFaturadoPut && r.status === "pre_reserva") {
@@ -52776,6 +53335,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   // Comparação de alterações (diffReservationFields) SOMENTE após a normalização completa do pagamento
   const normalizedDiffPayload = {
     ...req.body,
+    status: r.status,
+    paymentMethod: r.paymentMethod,
+    isFaturadoBoleto: r.isFaturadoBoleto,
+    isConsumptionFaturado: r.isConsumptionFaturado,
     totalAmount: r.totalAmount,
     paidAmount: r.paidAmount,
     paymentStatus: r.paymentStatus,
@@ -53117,6 +53680,28 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       const targetGuestForPut = r.guestId && db.guests
         ? db.guests.find(g => g && Number(g.id) === Number(r.guestId))
         : matchedGuest;
+      if (targetCompForPut && r.requesterType === "company" && !r.requesterIsGuest1) {
+        const compReqPutSync = syncReservationCompanyRequesterToCrm(
+          targetCompForPut,
+          {
+            ...req.body,
+            companyRequesterId: req.body.companyRequesterId || req.body.requesterInfo?.companyRequesterId || r.companyRequesterId || r.requesterInfo?.companyRequesterId || "",
+            requesterName: req.body.requesterName ?? r.requesterInfo?.name ?? r.requesterName,
+            requesterPhone: req.body.requesterPhone ?? r.requesterInfo?.phone ?? r.requesterPhone,
+            requesterEmail: req.body.requesterEmail ?? r.requesterInfo?.email ?? r.requesterEmail,
+            requesterInfo: req.body.requesterInfo || r.requesterInfo || {}
+          },
+          { guestName: r.guestName || r.guests?.[0]?.name || "", requesterIsGuest1: Boolean(r.requesterIsGuest1) }
+        );
+        if (compReqPutSync.companyRequesterId) {
+          r.companyRequesterId = compReqPutSync.companyRequesterId;
+          r.requesterInfo = {
+            ...(r.requesterInfo || {}),
+            companyRequesterId: compReqPutSync.companyRequesterId,
+            ...(compReqPutSync.requester?.role && !r.requesterInfo?.role ? { role: compReqPutSync.requester.role } : {})
+          };
+        }
+      }
       crmSyncOnPut = syncReservationBillingAndTariffToCrm(db, r, req.body, {
         company: targetCompForPut,
         guest: targetGuestForPut,
@@ -54257,9 +54842,43 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         }
       }
     } else if (isPreReservationBlocked(r)) {
+      if (oldStatus !== "pre_reserva" && oldStatus !== "pendente" && oldStatus !== "expirada") {
+        const nowCancelIso = new Date().toISOString();
+        const rCodeUpperPre = String(r.code || "").trim().toUpperCase();
+        const rIdStrPre = r.id !== undefined && r.id !== null ? String(r.id) : "";
+        const isSameResQueueItem = (item) => Boolean(
+          item && (
+            (rCodeUpperPre && String(item.reservationCode || "").trim().toUpperCase() === rCodeUpperPre) ||
+            (rIdStrPre && (String(item.reservationId || "") === rIdStrPre || String(item.reservationCode || "") === rIdStrPre))
+          )
+        );
+        if (Array.isArray(db.whatsappQueue)) {
+          for (const qItem of db.whatsappQueue) {
+            if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
+            if (qItem.triggerEvent === "payment_pending" || qItem.triggerEvent === "pre_reservation_expiring_soon") continue;
+            if (isSameResQueueItem(qItem)) {
+              qItem.status = "cancelled";
+              qItem.error = "Cancelado: reserva revertida para pré-reserva aguardando pagamento";
+              qItem.updatedAt = nowCancelIso;
+            }
+          }
+        }
+        if (Array.isArray(db.emailQueue)) {
+          for (const eItem of db.emailQueue) {
+            if (!eItem || (eItem.status !== "scheduled" && eItem.status !== "pending")) continue;
+            if (isSameResQueueItem(eItem)) {
+              eItem.status = "cancelled";
+              eItem.error = "Cancelado: reserva revertida para pré-reserva aguardando pagamento";
+              eItem.updatedAt = nowCancelIso;
+            }
+          }
+        }
+        saveDatabase();
+      }
       const preResModified = Boolean(
         isDatesOrFlatChanged ||
         holdWasUpdatedOnPut ||
+        oldStatus !== "pre_reserva" ||
         oldStatus === "expirada" ||
         Math.abs(pendingAmt - oldPendingAmount) > 0.01 ||
         Math.abs(totalAmt - oldTotalAmount) > 0.01 ||
@@ -54827,10 +55446,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
   const shouldSyncSchedulers = !isPreReservationBlocked(r);
   const runDeferredPostUpdateHousekeeping = () => {
-    if (shouldSyncSchedulers) {
+    if (shouldSyncSchedulers || r.status === "pre_reserva") {
       try {
         scheduleUpcomingReservationTriggers(db, saveDatabase);
-        ensureReservationScheduledEmails(db, saveDatabase, r);
+        if (shouldSyncSchedulers) {
+          ensureReservationScheduledEmails(db, saveDatabase, r);
+        }
       } catch (schedErr) {
         console.warn("[Scheduler Sync] Erro ao atualizar filas de comunicação na edição da reserva:", schedErr.message);
       }
@@ -55385,14 +56006,19 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
 
     let financialHubUrl = null;
     if (hasTokenMatch || isStaffAuth) {
-      const hubRole = r.companyId ? "company" : (r.agencyId || isB2b ? "agency" : "requester");
+      const matchedCompForPortal =
+        (r.companyId ? (db.companies || []).find(c => c && Number(c.id) === Number(r.companyId)) : null) ||
+        (r.companyCnpj ? (db.companies || []).find(c => c && onlyDigits(c.cnpj) === onlyDigits(r.companyCnpj) && onlyDigits(c.cnpj).length === 14) : null) ||
+        (r.companyName ? (db.companies || []).find(c => c && (String(c.tradeName || "").toLowerCase() === String(r.companyName).toLowerCase() || String(c.corporateName || "").toLowerCase() === String(r.companyName).toLowerCase())) : null);
+      const effectivePortalCompId = matchedCompForPortal?.id || r.companyId || null;
+      const hubRole = effectivePortalCompId ? "company" : (r.agencyId || isB2b ? "agency" : "requester");
       const hubSpec = resolveFinancialHubSpecForReservationAndRecipient(r, {
         role: hubRole,
         email: reqEmail,
         phone: reqPhone,
         name: reqName,
         document: reqDocument,
-        companyId: r.companyId || null,
+        companyId: effectivePortalCompId,
         agencyId: r.agencyId || null
       }, db);
       const hubOut = resolveFinancialHubUrlForEntity(db, hubSpec, baseUrl);
@@ -87610,7 +88236,18 @@ async function dispatchNfseInvoiceEmail(inv, opts = {}) {
     opts.emails,
     inv.nfDeliveryEmails,
     ...effectiveLinkedResList.map(r => r?.nfDeliveryEmails),
-    inv.invoiceRecipientType === "company" ? [compRec?.financialEmail, compRec?.email] : "",
+    inv.invoiceRecipientType === "company"
+      ? [
+          compRec?.financialEmail,
+          compRec?.emailFinanceiro,
+          compRec?.financialResponsible?.email,
+          compRec?.financialResponsibleEmail,
+          compRec?.email,
+          ...(compRec?.defaultBillingRecipients?.requester !== false
+            ? effectiveLinkedResList.flatMap(r => (!r?.requesterIsGuest1 ? [r?.requesterInfo?.email, r?.requesterEmail] : []))
+            : [])
+        ]
+      : "",
     inv.invoiceRecipientType === "agency" ? [linkedRes?.agencyAgentEmail, agRec?.financialEmail, agRec?.email] : "",
     inv.invoiceRecipientType === "requester" ? linkedRes?.requesterInfo?.email : "",
     inv.tomadorEmail,
@@ -89010,6 +89647,9 @@ app.get("/api/companies", (req, res) => {
   if (ensureB2bSeedData(db)) {
     setImmediate(() => saveDatabase("b2b_companies_backfill"));
   }
+  if (ensureCompanyRequestersBackfill(db)) {
+    setImmediate(() => saveDatabase("companies_requesters_backfill"));
+  }
   const enrichedCompanies = (db.companies || []).map(c => {
     const compId = Number(c.id);
     const compCnpj = onlyDigits(c.cnpj || "");
@@ -89023,6 +89663,7 @@ app.get("/api/companies", (req, res) => {
     const paidBoletos = compBoletos.filter(b => b.status === "pago");
     return {
       ...c,
+      requesters: Array.isArray(c.requesters) ? c.requesters : [],
       boletosCount: compBoletos.length,
       openBoletosCount: openBoletos.length,
       openBoletosAmount: Number(openBoletos.reduce((s, b) => s + (Number(b.amount) || 0), 0).toFixed(2)),
@@ -89033,6 +89674,9 @@ app.get("/api/companies", (req, res) => {
 });
 
 app.get(["/api/companies/:id", "/api/pms/companies/:id"], (req, res) => {
+  if (ensureCompanyRequestersBackfill(db)) {
+    setImmediate(() => saveDatabase("company_detail_requesters_backfill"));
+  }
   const id = Number(req.params.id);
   const company = (db.companies || []).find(c => Number(c.id) === id);
   if (!company) return res.status(404).json({ error: "Empresa não encontrada" });
@@ -89072,10 +89716,28 @@ app.get(["/api/companies/:id", "/api/pms/companies/:id"], (req, res) => {
     .reduce((acc, r) => acc + (Number(r.totalAmount) || 0), 0);
 
   const boletosSummary = computeBoletosSummaryMetrics(boletos);
+  const activeReservationsForCounts = reservations.filter(r => r.status !== "cancelada" && r.status !== "cancelled");
+  const enrichedRequesters = (Array.isArray(company.requesters) ? company.requesters : []).map(reqItem => {
+    const reqIdStr = String(reqItem.id || "");
+    const reqNameNorm = _normCompanyReqText(reqItem.name);
+    const reqDigits = String(reqItem.phone || "").replace(/\D/g, "");
+    const matchedCount = activeReservationsForCounts.filter(r => {
+      if (r.requesterIsGuest1) return false;
+      const rReqId = String(r.requesterInfo?.companyRequesterId || r.companyRequesterId || "");
+      if (reqIdStr && rReqId && rReqId === reqIdStr) return true;
+      const rNameNorm = _normCompanyReqText(r.requesterInfo?.name || r.requesterName);
+      if (reqNameNorm && rNameNorm && rNameNorm === reqNameNorm) return true;
+      const rDigits = String(r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || "").replace(/\D/g, "");
+      if (reqDigits.length >= 8 && rDigits.length >= 8 && (reqDigits === rDigits || reqDigits.slice(-8) === rDigits.slice(-8))) return true;
+      return false;
+    }).length;
+    return { ...reqItem, reservationsCount: matchedCount };
+  });
 
   res.json({
     ...company,
-    company,
+    requesters: enrichedRequesters,
+    company: { ...company, requesters: enrichedRequesters },
     reservations,
     invoices,
     boletos,
@@ -89153,6 +89815,20 @@ app.post("/api/companies", (req, res) => {
   }
   const resolvedPhone = (phone || telefone || "").trim();
   const resolvedContact = (contactPerson || contato || "").trim();
+  if (Array.isArray(req.body.requesters)) {
+    for (const rq of req.body.requesters) {
+      const rqEmail = String(rq?.email || "").trim();
+      if (rqEmail) {
+        const rqCheck = validateEmailList(rqEmail);
+        if (!rqCheck.valid) {
+          return res.status(400).json({
+            error: `E-mail do solicitante "${rq?.name || ""}" inválido (${rqCheck.invalidTokens.join(", ")}). Use endereços válidos separados por ";".`,
+            invalidTokens: rqCheck.invalidTokens
+          });
+        }
+      }
+    }
+  }
   const resolvedAllowsDirect = allowsDirectReservations !== undefined
     ? Boolean(allowsDirectReservations)
     : (companyRole === "invoice_only" || isInvoiceOnly === true ? false : true);
@@ -89250,14 +89926,33 @@ app.post("/api/companies", (req, res) => {
       existingCompByCnpj.billingEnabled = true;
       if (!existingCompByCnpj.billingTerms) existingCompByCnpj.billingTerms = resolvedBilling;
     }
+    if (Array.isArray(req.body.requesters) && req.body.requesters.length > 0) {
+      const mergedReqs = [
+        ...(Array.isArray(existingCompByCnpj.requesters) ? existingCompByCnpj.requesters : []),
+        ...req.body.requesters
+      ];
+      existingCompByCnpj.requesters = normalizeCompanyRequestersList(mergedReqs, existingCompByCnpj.id);
+      existingCompByCnpj._requestersBackfilledAt = existingCompByCnpj._requestersBackfilledAt || new Date().toISOString();
+      syncCompanyLegacyContactFromRequesters(existingCompByCnpj);
+    } else if (resolvedContact) {
+      upsertCompanyRequesterEntry(existingCompByCnpj, { name: resolvedContact, phone: resolvedPhone }, { updateExisting: false });
+    }
     applyCrmBillingConfigFields(existingCompByCnpj, req.body);
     existingCompByCnpj.updatedAt = new Date().toISOString();
     saveDatabase("company_reused_" + existingCompByCnpj.id);
     return res.status(200).json(existingCompByCnpj);
   }
 
+  const nextNewCompId = db.companies.length > 0 ? Math.max(...db.companies.map(c => Number(c.id) || 0)) + 1 : 1;
+  const initialRequestersRaw = Array.isArray(req.body.requesters)
+    ? req.body.requesters
+    : (resolvedContact ? [{ name: resolvedContact, phone: resolvedPhone, email: "", role: "", isDefault: true }] : []);
+  const normalizedInitialRequesters = normalizeCompanyRequestersList(initialRequestersRaw, nextNewCompId);
+  const effectiveLegacyContact = resolvedContact || normalizedInitialRequesters[0]?.name || "";
+  const effectiveLegacyPhone = resolvedPhone || normalizedInitialRequesters[0]?.phone || "";
+
   const newCompany = {
-    id: db.companies.length > 0 ? Math.max(...db.companies.map(c => Number(c.id) || 0)) + 1 : 1,
+    id: nextNewCompId,
     corporateName: resolvedCorporateName,
     razaoSocial: resolvedCorporateName,
     tradeName: resolvedTradeName,
@@ -89269,10 +89964,12 @@ app.post("/api/companies", (req, res) => {
     inscricaoMunicipal: resolvedMunReg,
     financialEmail: resolvedEmail,
     emailFinanceiro: resolvedEmail,
-    phone: resolvedPhone,
-    telefone: resolvedPhone,
-    contactPerson: resolvedContact,
-    contato: resolvedContact,
+    phone: effectiveLegacyPhone,
+    telefone: effectiveLegacyPhone,
+    contactPerson: effectiveLegacyContact,
+    contato: effectiveLegacyContact,
+    requesters: normalizedInitialRequesters,
+    _requestersBackfilledAt: new Date().toISOString(),
     companyRole: resolvedRole,
     allowsDirectReservations: resolvedAllowsDirect,
     isInvoiceOnly: !resolvedAllowsDirect,
@@ -89376,6 +90073,37 @@ const handleUpdateCompany = (req, res) => {
     company.contactPerson = val;
     company.contato = val;
   }
+  if (b.requesters !== undefined && Array.isArray(b.requesters)) {
+    for (const rq of b.requesters) {
+      const rqEmail = String(rq?.email || "").trim();
+      if (rqEmail) {
+        const rqCheck = validateEmailList(rqEmail);
+        if (!rqCheck.valid) {
+          return res.status(400).json({
+            error: `E-mail do solicitante "${rq?.name || ""}" inválido (${rqCheck.invalidTokens.join(", ")}). Use endereços válidos separados por ";".`,
+            invalidTokens: rqCheck.invalidTokens
+          });
+        }
+      }
+    }
+    company.requesters = normalizeCompanyRequestersList(b.requesters, company.id);
+    company._requestersBackfilledAt = new Date().toISOString();
+    const defReq = company.requesters.find(r => r.isDefault) || company.requesters[0] || null;
+    if (defReq && (b.contactPerson === undefined && b.contato === undefined || !String(company.contactPerson || "").trim())) {
+      company.contactPerson = defReq.name;
+      company.contato = defReq.name;
+    }
+    if (defReq && defReq.phone && !String(company.phone || company.telefone || "").trim()) {
+      company.phone = defReq.phone;
+      company.telefone = defReq.phone;
+    }
+  } else if ((b.contactPerson !== undefined || b.contato !== undefined) && company.contactPerson) {
+    upsertCompanyRequesterEntry(company, {
+      name: company.contactPerson,
+      phone: company.phone || company.telefone || "",
+      isDefault: !Array.isArray(company.requesters) || company.requesters.length === 0
+    }, { updateExisting: false });
+  }
   if (b.allowsDirectReservations !== undefined || b.companyRole !== undefined || b.isInvoiceOnly !== undefined) {
     const allowsDirect = b.allowsDirectReservations !== undefined
       ? Boolean(b.allowsDirectReservations)
@@ -89478,16 +90206,22 @@ const handleUpdateCompany = (req, res) => {
   }
 
   // Sincroniza reservas corporativas vinculadas cujo solicitante estava vazio, antigo ou contaminado por nome de hóspede
+  // Nunca sobrescreve reservas que já possuem um funcionário solicitante explícito (companyRequesterId ou nome em company.requesters)
   const nextContactPerson = String(company.contactPerson || "").trim();
   if (Array.isArray(db.reservations) && (nextContactPerson || company.phone || company.financialEmail)) {
     const normSync = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase();
     const compNamesNorm = new Set([company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia].map(normSync).filter(Boolean));
+    const authorizedReqIds = new Set((Array.isArray(company.requesters) ? company.requesters : []).map(cr => String(cr?.id || "")).filter(Boolean));
+    const authorizedReqNames = new Set((Array.isArray(company.requesters) ? company.requesters : []).map(cr => normSync(cr?.name)).filter(Boolean));
     for (const r of db.reservations) {
       if (!r || r.requesterIsGuest1 || Number(r.companyId) !== Number(company.id)) continue;
       if (r.requesterType && r.requesterType !== "company") continue;
+      const rReqId = String(r.requesterInfo?.companyRequesterId || r.companyRequesterId || "").trim();
+      if (rReqId && authorizedReqIds.has(rReqId)) continue;
       const curReqNm = normSync(r.requesterInfo?.name || r.requesterName);
+      if (curReqNm && authorizedReqNames.has(curReqNm) && curReqNm !== normSync(prevContactPerson)) continue;
       const guestNm = normSync(r.guestName);
-      const isStaleOrPolluted = !curReqNm || curReqNm === normSync(prevContactPerson) || (guestNm && curReqNm === guestNm) || compNamesNorm.has(curReqNm);
+      const isStaleOrPolluted = !curReqNm || (prevContactPerson && curReqNm === normSync(prevContactPerson)) || (guestNm && curReqNm === guestNm) || compNamesNorm.has(curReqNm);
       if (nextContactPerson && isStaleOrPolluted) {
         r.requesterName = nextContactPerson;
         r.requesterInfo = {
@@ -89531,6 +90265,116 @@ app.delete("/api/companies/:id", (req, res) => {
     source: "CRM Empresas"
   });
   res.json({ success: true });
+});
+
+// ── Funcionários Solicitantes da Empresa (Sub-recurso CRUD) ─────────────────
+app.post("/api/companies/:id/requesters", (req, res) => {
+  const compId = Number(req.params.id);
+  const company = (db.companies || []).find(c => c && Number(c.id) === compId);
+  if (!company) return res.status(404).json({ error: "Empresa não encontrada." });
+
+  const name = String(req.body?.name || req.body?.fullName || "").trim();
+  if (!name) return res.status(400).json({ error: "Nome do solicitante é obrigatório." });
+  const rawEmail = String(req.body?.email || "").trim();
+  if (rawEmail) {
+    const emailCheck = validateEmailList(rawEmail);
+    if (!emailCheck.valid) {
+      return res.status(400).json({
+        error: `E-mail inválido (${emailCheck.invalidTokens.join(", ")}). Use endereços válidos separados por ";".`,
+        invalidTokens: emailCheck.invalidTokens
+      });
+    }
+  }
+
+  ensureCompanyRequestersBackfill(db);
+  const resUp = upsertCompanyRequesterEntry(
+    company,
+    {
+      name,
+      phone: String(req.body?.phone || req.body?.whatsapp || "").trim(),
+      email: rawEmail,
+      role: String(req.body?.role || req.body?.department || req.body?.cargo || "").trim(),
+      isDefault: Boolean(req.body?.isDefault)
+    },
+    { updateExisting: true }
+  );
+  if (!resUp.requester) {
+    return res.status(400).json({ error: "Nome do solicitante inválido ou igual ao nome da empresa." });
+  }
+  saveDatabase("company_requester_added_" + compId);
+  logAuditEvent({
+    level: "info",
+    category: "company",
+    action: resUp.created ? "COMPANY_REQUESTER_CREATED" : "COMPANY_REQUESTER_UPDATED",
+    actor: req.user || { name: "Usuário", role: "admin" },
+    details: { companyId: compId, requester: resUp.requester },
+    source: "CRM Empresas / Reserva"
+  });
+  res.status(resUp.created ? 201 : 200).json({ requester: resUp.requester, company });
+});
+
+app.patch("/api/companies/:id/requesters/:reqId", (req, res) => {
+  const compId = Number(req.params.id);
+  const reqId = String(req.params.reqId || "").trim();
+  const company = (db.companies || []).find(c => c && Number(c.id) === compId);
+  if (!company) return res.status(404).json({ error: "Empresa não encontrada." });
+
+  ensureCompanyRequestersBackfill(db);
+  const existing = (company.requesters || []).find(r => r && String(r.id) === reqId);
+  if (!existing) return res.status(404).json({ error: "Solicitante não encontrado nesta empresa." });
+
+  const rawEmail = req.body?.email !== undefined ? String(req.body.email || "").trim() : undefined;
+  if (rawEmail) {
+    const emailCheck = validateEmailList(rawEmail);
+    if (!emailCheck.valid) {
+      return res.status(400).json({
+        error: `E-mail inválido (${emailCheck.invalidTokens.join(", ")}). Use endereços válidos separados por ";".`,
+        invalidTokens: emailCheck.invalidTokens
+      });
+    }
+  }
+
+  const resUp = upsertCompanyRequesterEntry(
+    company,
+    {
+      id: reqId,
+      name: req.body?.name !== undefined ? String(req.body.name || "").trim() : existing.name,
+      phone: req.body?.phone !== undefined || req.body?.whatsapp !== undefined ? String(req.body.phone ?? req.body.whatsapp ?? "").trim() : existing.phone,
+      email: rawEmail !== undefined ? rawEmail : existing.email,
+      role: req.body?.role !== undefined || req.body?.department !== undefined ? String(req.body.role ?? req.body.department ?? "").trim() : existing.role,
+      isDefault: req.body?.isDefault !== undefined ? Boolean(req.body.isDefault) : existing.isDefault
+    },
+    { updateExisting: true }
+  );
+  saveDatabase("company_requester_updated_" + compId);
+  res.json({ requester: resUp.requester || existing, company });
+});
+
+app.delete("/api/companies/:id/requesters/:reqId", (req, res) => {
+  const compId = Number(req.params.id);
+  const reqId = String(req.params.reqId || "").trim();
+  const company = (db.companies || []).find(c => c && Number(c.id) === compId);
+  if (!company) return res.status(404).json({ error: "Empresa não encontrada." });
+
+  ensureCompanyRequestersBackfill(db);
+  const beforeLen = (company.requesters || []).length;
+  const removed = (company.requesters || []).find(r => r && String(r.id) === reqId) || null;
+  company.requesters = (company.requesters || []).filter(r => r && String(r.id) !== reqId);
+  if (company.requesters.length === beforeLen) {
+    return res.status(404).json({ error: "Solicitante não encontrado nesta empresa." });
+  }
+  company._requestersBackfilledAt = company._requestersBackfilledAt || new Date().toISOString();
+  if (company.requesters.length > 0 && !company.requesters.some(r => r.isDefault)) {
+    company.requesters[0].isDefault = true;
+  }
+  if (removed && _normCompanyReqText(company.contactPerson) === _normCompanyReqText(removed.name)) {
+    const nextDef = company.requesters.find(r => r.isDefault) || company.requesters[0] || null;
+    company.contactPerson = nextDef ? nextDef.name : "";
+    company.contato = company.contactPerson;
+  }
+  company.updatedAt = new Date().toISOString();
+  saveDatabase("company_requester_deleted_" + compId);
+  res.json({ success: true, company });
 });
 
 // ── Agências de Viagens B2B / Travel Agencies CRM & 360º Endpoints ──────────
@@ -94518,10 +95362,20 @@ app.post("/api/admin/financial-hub-link/send", async (req, res) => {
     const relPath = `/painel-financeiro/${encodeURIComponent(out.record.token)}`;
     const hubUrl = `${baseUrl}${relPath}`;
     const displayLabel = spec.label || out.record.label || "Cliente";
+    const recipientGreeting = String(body.recipientName || "").trim() || displayLabel;
 
-    const targetPhone = normalizePhone(body.targetPhone || body.phone || spec.phone || "");
-    const targetEmails = _fhParseEmails([body.targetEmail, body.email, spec.email]);
-    const sendWhatsapp = body.sendWhatsapp !== false && targetPhone.length >= 10;
+    const rawPhoneSource = String(body.targetPhone || "").trim()
+      ? body.targetPhone
+      : (body.phone || spec.phone || "");
+    const targetPhones = parsePhoneList(rawPhoneSource)
+      .map((p) => normalizePhone(p))
+      .filter((p) => p.length >= 10);
+    const targetEmails = _fhParseEmails(
+      String(body.targetEmail || "").trim()
+        ? [body.targetEmail]
+        : [body.email, spec.email]
+    );
+    const sendWhatsapp = body.sendWhatsapp !== false && targetPhones.length > 0;
     const sendEmail = body.sendEmail !== false && targetEmails.length > 0;
 
     let whatsappSent = false;
@@ -94529,45 +95383,47 @@ app.post("/api/admin/financial-hub-link/send", async (req, res) => {
 
     if (sendWhatsapp && typeof sendZapiMessage === "function") {
       const waText =
-        `Olá, *${displayLabel}*! Tudo bem? 📊\n\n` +
-        `Disponibilizamos o seu *Painel Financeiro & Reservas CorpFlats*, onde você pode acompanhar e baixar a qualquer momento:\n` +
-        `• 🏦 *Boletos faturados* (status Pago, Vence Hoje, Pendente, Em Atraso, PDF, Linha Digitável e PIX)\n` +
+        `Olá, *${recipientGreeting}*! Tudo bem? 📊\n\n` +
+        `Disponibilizamos o acesso à *Central Financeira & Reservas CorpFlats (${displayLabel})*, onde você pode acompanhar e baixar a qualquer momento:\n` +
+        `• 🏦 *Boletos faturados* (status Pago, Vence Hoje, Pendente, Em Atraso, 2ª via PDF, Linha Digitável e PIX)\n` +
         `• 🧾 *Notas Fiscais (NFS-e)* emitidas (PDF/DANFSe e XML)\n` +
         `• 📅 *Histórico de reservas*\n\n` +
         `🔗 *Acesse diretamente pelo link exclusivo:*\n${hubUrl}`;
-      try {
-        const zRes = await sendZapiMessage(db.zapiConfig || {}, {
-          phone: targetPhone,
-          message: waText,
-          buttons: [{ id: `btn_fhub_${Date.now()}`, type: "URL", label: "📊 Abrir Painel Financeiro", url: hubUrl }],
-          sendMode: "buttons",
-          fallbackToText: true,
-          channelId: "reservations",
-          recipientRole: spec.kind === "guest" ? "guest" : "company",
-          triggerEvent: "financial_hub_link_dispatch",
-          bypassTestMode: true,
-          db
-        });
-        whatsappSent = Boolean(zRes?.success);
-      } catch (waErr) {
-        console.warn("[Financial Hub Send WA Error]:", waErr?.message || waErr);
+      for (const targetPhone of targetPhones) {
+        try {
+          const zRes = await sendZapiMessage(db.zapiConfig || {}, {
+            phone: targetPhone,
+            message: waText,
+            buttons: [{ id: `btn_fhub_${Date.now()}`, type: "URL", label: "📊 Abrir Painel Financeiro", url: hubUrl }],
+            sendMode: "buttons",
+            fallbackToText: true,
+            channelId: "reservations",
+            recipientRole: spec.kind === "guest" ? "guest" : "company",
+            triggerEvent: "financial_hub_link_dispatch",
+            bypassTestMode: true,
+            db
+          });
+          if (zRes?.success) whatsappSent = true;
+        } catch (waErr) {
+          console.warn("[Financial Hub Send WA Error]:", waErr?.message || waErr);
+        }
       }
     }
 
     if (sendEmail && typeof sendEmailAsync === "function") {
-      const subject = `📊 Seu Painel Financeiro (Boletos e Notas Fiscais) — CorpFlats`;
+      const subject = `📊 Central Financeira (Boletos e Notas Fiscais) — ${displayLabel} | CorpFlats`;
       const bodyHtml = wrapEmailTemplate({
-        title: "Painel Financeiro & Reservas — CorpFlats",
+        title: "Central Financeira & Reservas — CorpFlats",
         subtitle: displayLabel,
         contentHtml: `
-          <p style="font-size:14px;color:#334155;">Olá, <strong>${displayLabel}</strong>!</p>
+          <p style="font-size:14px;color:#334155;">Olá, <strong>${recipientGreeting}</strong>!</p>
           <p style="font-size:13.5px;color:#475569;line-height:1.6;">
-            Compartilhamos o acesso exclusivo ao seu <strong>Painel Financeiro &amp; Reservas CorpFlats</strong>.
-            Por ele, você acompanha em tempo real o status de todos os seus <strong>Boletos</strong> (Pago, Vence Hoje, Pendente, Em Atraso ou Aguardando Emissão), baixa <strong>PDFs</strong>, copia <strong>Linha Digitável / PIX</strong> e faz download de todas as <strong>Notas Fiscais (NFS-e PDF e XML)</strong>.
+            Compartilhamos o acesso exclusivo à <strong>Central Financeira &amp; Reservas CorpFlats (${displayLabel})</strong>.
+            Por ela, você acompanha em tempo real o status de todos os <strong>Boletos</strong> (Pago, Vence Hoje, Pendente, Em Atraso ou Aguardando Emissão), baixa <strong>2ª via em PDF</strong>, copia <strong>Linha Digitável / PIX</strong> e faz download de todas as <strong>Notas Fiscais (NFS-e PDF e XML)</strong>.
           </p>
           <div style="margin:18px 0;">
             <a href="${hubUrl}" target="_blank" style="display:inline-block;background:#0F3D4C;color:#FFFFFF;font-size:13px;font-weight:700;text-decoration:none;padding:12px 20px;border-radius:10px;">
-              📊 Acessar Painel Financeiro (Boletos e Notas)
+              📊 Acessar Central Financeira (Boletos e Notas)
             </a>
           </div>
           <p style="font-size:12px;color:#64748B;">
@@ -102754,7 +103610,7 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     }
   }
 
-  // Tarifa Fixa Acordada (Diária + Limpeza + Opcionais 2+ hóspedes / Café)
+  // Tarifa Fixa / Escalonada Acordada (Diária + Faixas por Duração / 1ª Noite + Limpeza + Opcionais)
   if (body.hasFixedRate !== undefined) {
     entity.hasFixedRate = Boolean(body.hasFixedRate);
   }
@@ -102763,9 +103619,39 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     const n = Number(String(v).replace(",", "."));
     return Number.isNaN(n) ? undefined : Math.max(0, Math.round(n * 100) / 100);
   };
+  if (body.fixedRateMode !== undefined) {
+    const rawMode = String(body.fixedRateMode || "").trim().toLowerCase();
+    if (rawMode === "flat" || rawMode === "duration_tiers" || rawMode === "first_night_extra") {
+      entity.fixedRateMode = rawMode;
+    }
+  }
   if (body.fixedDailyRate !== undefined) {
     const parsed = parseNullableMoney(body.fixedDailyRate);
     if (parsed !== undefined) entity.fixedDailyRate = parsed;
+  }
+  if (body.fixedAdditionalDailyRate !== undefined) {
+    const parsed = parseNullableMoney(body.fixedAdditionalDailyRate);
+    if (parsed !== undefined) entity.fixedAdditionalDailyRate = parsed;
+  }
+  if (body.fixedDurationTiers !== undefined) {
+    if (Array.isArray(body.fixedDurationTiers)) {
+      const byMin = new Map();
+      for (const t of body.fixedDurationTiers) {
+        if (!t || typeof t !== "object") continue;
+        const minN = Math.round(Number(t.minNights));
+        const rate = parseNullableMoney(t.rate);
+        if (!Number.isFinite(minN) || minN < 1 || rate === null || rate === undefined) continue;
+        byMin.set(minN, rate);
+      }
+      entity.fixedDurationTiers = Array.from(byMin.entries())
+        .map(([minNights, rate]) => ({ minNights, rate }))
+        .sort((a, b) => a.minNights - b.minNights);
+      if (entity.fixedDurationTiers.length > 0 && (entity.fixedDailyRate === null || entity.fixedDailyRate === undefined)) {
+        entity.fixedDailyRate = entity.fixedDurationTiers[0].rate;
+      }
+    } else if (body.fixedDurationTiers === null) {
+      entity.fixedDurationTiers = [];
+    }
   }
   if (body.fixedCleaningFee !== undefined) {
     const parsed = parseNullableMoney(body.fixedCleaningFee);
@@ -102825,11 +103711,22 @@ function applyCrmBillingConfigFields(entity, body = {}) {
   }
 
   if (
+    body.financialPhones !== undefined ||
+    body.financialPhone !== undefined ||
+    body.telefonesFinanceiro !== undefined
+  ) {
+    const rawFinPhonesInput = body.financialPhones ?? body.financialPhone ?? body.telefonesFinanceiro ?? "";
+    const normalizedFinPhonesList = parsePhoneList(rawFinPhonesInput);
+    entity.financialPhones = normalizedFinPhonesList.join("; ");
+  }
+
+  if (
     body.financialResponsible !== undefined ||
     body.financialResponsibleName !== undefined ||
     body.financialResponsibleEmail !== undefined ||
     body.financialResponsiblePhone !== undefined ||
-    body.financialResponsibleDocument !== undefined
+    body.financialResponsibleDocument !== undefined ||
+    body.financialPhones !== undefined
   ) {
     const prevFr = entity.financialResponsible || {};
     const inFr = typeof body.financialResponsible === "object" && body.financialResponsible ? body.financialResponsible : {};
@@ -102837,7 +103734,12 @@ function applyCrmBillingConfigFields(entity, body = {}) {
     const rawFrEmail = String(body.financialResponsibleEmail ?? inFr.email ?? prevFr.email ?? entity.financialResponsibleEmail ?? "").trim();
     const frEmailCheck = validateEmailList(rawFrEmail);
     const email = frEmailCheck.valid && frEmailCheck.emails.length > 0 ? frEmailCheck.emails.join("; ") : rawFrEmail;
-    const phone = String(body.financialResponsiblePhone ?? inFr.phone ?? inFr.whatsapp ?? prevFr.phone ?? entity.financialResponsiblePhone ?? "").trim();
+    const finPhonesArr = parsePhoneList(entity.financialPhones || "");
+    const rawPhoneCand = String(body.financialResponsiblePhone ?? inFr.phone ?? inFr.whatsapp ?? prevFr.phone ?? entity.financialResponsiblePhone ?? "").trim();
+    const phone = rawPhoneCand || finPhonesArr[0] || "";
+    if (!entity.financialPhones && phone) {
+      entity.financialPhones = parsePhoneList(phone).join("; ");
+    }
     const document = String(body.financialResponsibleDocument ?? inFr.document ?? prevFr.document ?? entity.financialResponsibleDocument ?? "").trim();
     entity.financialResponsible = { name, email, phone, document };
     entity.financialResponsibleName = name;
@@ -103158,7 +104060,12 @@ function syncReservationBillingAndTariffToCrm(currentDb, reservation, body = {},
       const resolvedClean = Number(reservation.cleaningFee ?? 0);
       if (!Number.isNaN(resolvedDaily) && resolvedDaily >= 0) {
         rateTarget.hasFixedRate = true;
-        rateTarget.fixedDailyRate = Math.round(resolvedDaily * 100) / 100;
+        const hasTieredConfig =
+          rateTarget.fixedRateMode === "duration_tiers" ||
+          rateTarget.fixedRateMode === "first_night_extra";
+        if (!hasTieredConfig) {
+          rateTarget.fixedDailyRate = Math.round(resolvedDaily * 100) / 100;
+        }
         rateTarget.fixedCleaningFee = !Number.isNaN(resolvedClean) && resolvedClean >= 0
           ? Math.round(resolvedClean * 100) / 100
           : 0;
@@ -103956,22 +104863,37 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
 
   const candidates = [];
 
-  const pushEmailExpandedCandidates = ({ role, roleLabel, name, rawEmails, phone, document }) => {
+  const pushEmailExpandedCandidates = ({ role, roleLabel, name, rawEmails, phone, rawPhones, document }) => {
     const emailList = parseEmailList(rawEmails);
-    if (emailList.length === 0) {
-      candidates.push({ role, roleLabel, name, email: "", phone, document });
+    const phoneList = parsePhoneList([rawPhones, phone])
+      .map(p => maskRecipientPhone(p))
+      .filter(Boolean);
+    const dedupPhones = [];
+    const seenP = new Set();
+    for (const p of phoneList) {
+      const tail = String(p).replace(/\D/g, "").slice(-8);
+      if (tail.length >= 8 && seenP.has(tail)) continue;
+      if (tail.length >= 8) seenP.add(tail);
+      dedupPhones.push(p);
+    }
+    const maxLen = Math.max(emailList.length, dedupPhones.length);
+    if (maxLen === 0) {
+      candidates.push({ role, roleLabel, name, email: "", phone: "", document });
       return;
     }
-    emailList.forEach((emailAddr, idx) => {
+    for (let idx = 0; idx < maxLen; idx++) {
+      const emailAddr = emailList[idx] || "";
+      const phoneVal = dedupPhones[idx] || "";
+      const suffix = idx === 0 ? "" : (emailAddr && phoneVal ? " (Contato Adicional)" : (emailAddr ? " (E-mail Adicional)" : " (WhatsApp Adicional)"));
       candidates.push({
         role,
-        roleLabel: idx === 0 ? roleLabel : `${roleLabel} (E-mail Adicional)`,
+        roleLabel: `${roleLabel}${suffix}`,
         name,
         email: emailAddr,
-        phone: idx === 0 ? phone : "",
+        phone: phoneVal,
         document: idx === 0 ? document : ""
       });
-    });
+    }
   };
 
   if (recFlags.guest && !hideGuestNfse) {
@@ -104041,7 +104963,15 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
     };
 
     let resolvedReqName = "";
+    const explicitCompReqIdForBill = String(reqInfo.companyRequesterId || r?.companyRequesterId || "").trim();
+    const matchedCompReqForBill = explicitCompReqIdForBill && Array.isArray(company?.requesters)
+      ? company.requesters.find(cr => cr && String(cr.id) === explicitCompReqIdForBill) || null
+      : null;
+    if (matchedCompReqForBill) {
+      resolvedReqName = String(reqInfo.name || r?.requesterName || matchedCompReqForBill.name || "").trim();
+    }
     if (
+      !resolvedReqName &&
       (r?.requesterType === "company" || (company && !r?.requesterType)) &&
       _isCleanPersonRequester(company?.contactPerson) &&
       !compNamesNorm.has(_normName(company?.contactPerson)) &&
@@ -104117,17 +105047,25 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
     if (hideGuestNfse && guestPersonalSet.size > 0) {
       orgEmailList = orgEmailList.filter(e => !guestPersonalSet.has(e));
     }
+    const orgFinPhones = parsePhoneList([
+      targetOrg?.financialPhones,
+      targetOrg?.financialResponsible?.phone,
+      targetOrg?.financialResponsiblePhone
+    ]);
+    const fallbackOrgPhone = orgFinPhones.length > 0
+      ? orgFinPhones
+      : [targetOrg?.phone || targetOrg?.telefone || r?.agencyAgentPhone || ""];
     pushEmailExpandedCandidates({
       role: "company",
-      roleLabel: company ? "Empresa Contratante" : (agency ? "Agência B2B" : "Empresa"),
+      roleLabel: company ? "Setor Financeiro / Empresa" : (agency ? "Agência B2B" : "Empresa"),
       name: targetOrg?.corporateName || targetOrg?.tradeName || r?.companyName || r?.agencyName || "Empresa",
       rawEmails: orgEmailList,
-      phone: maskRecipientPhone(targetOrg?.phone || targetOrg?.telefone || r?.agencyAgentPhone || ""),
+      rawPhones: fallbackOrgPhone,
       document: onlyDigits(targetOrg?.cnpj || r?.companyCnpj || r?.agencyCnpj || "")
     });
   }
 
-  if (recFlags.financialResponsible && (finResp.name || finResp.email || finResp.phone)) {
+  if (recFlags.financialResponsible && (finResp.name || finResp.email || finResp.phone || company?.financialPhones)) {
     let finRespEmails = parseEmailList(finResp.email);
     if (hideGuestNfse && guestPersonalSet.size > 0) {
       finRespEmails = finRespEmails.filter(e => !guestPersonalSet.has(e));
@@ -104137,7 +105075,7 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
       roleLabel: "Responsável Financeiro",
       name: finResp.name || "Responsável Financeiro",
       rawEmails: finRespEmails,
-      phone: maskRecipientPhone(finResp.phone),
+      rawPhones: [company?.financialPhones, finResp.phone],
       document: onlyDigits(finResp.document)
     });
   }

@@ -20,13 +20,16 @@ import {
   FileText, Building2, Building, ExternalLink, Download, Send, MapPin, 
   CheckCircle2, UserCheck, Eye, Sparkles, RefreshCw, Trash2, Heart, Award, 
   Car, Coffee, Filter, ZoomIn, Camera, PenTool, Maximize2, AlertTriangle,
-  BarChart3, TrendingUp, Target, Lock, Globe, CopyPlus
+  BarChart3, TrendingUp, Target, Lock, Globe, CopyPlus, Link2, Receipt
 } from "lucide-react"
 
 import { AccessDenied } from "@/components/access-denied"
 import { PdfViewerDialog } from "@/components/pdf-preview"
 import { DuplicateReservationModal } from "@/components/duplicate-reservation-modal"
-import { AdminFinancialHubLinkActions } from "@/components/admin-financial-hub-link-actions"
+import {
+  AdminFinancialHubLinkActions,
+  type FinancialHubQuickRecipient,
+} from "@/components/admin-financial-hub-link-actions"
 import type { DuplicateHandoffDraft } from "@/lib/duplicate-reservation"
 import { useToast } from "@/hooks/use-toast"
 import { useBackLayer, useBackTabState } from "@/lib/back-navigation"
@@ -34,10 +37,34 @@ import { sendDirectZapiWithFallback, bindZapiClickOrHoldWaWeb, buildDirectWaWebU
 import { formatSmartPhone } from "@/lib/phone-mask"
 import { parseEmailList, validateEmailList, formatEmailList } from "@/lib/email-utils"
 import {
+  formatEntityTariffBadge,
+  normalizeFixedDurationTiers,
+  resolveEntityFixedRateMode,
+  resolveEntityFixedTariff,
+  type FixedRateMode,
+} from "@/lib/simplified-reservation-pricing"
+import {
   buildIndexedCrmGuests,
   searchIndexedCrmList,
   normalizeCrmSearchText,
 } from "@/lib/crm-guest-search"
+
+function parsePhoneListUI(raw: string): string[] {
+  const parts = String(raw || "")
+    .split(/[;,\n/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const p of parts) {
+    const digits = p.replace(/\D/g, "")
+    const key = digits.length >= 8 ? digits.slice(-8) : digits || p.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(p)
+  }
+  return out
+}
 
 const PmsCalendarLazy = lazy(() => import("@/pages/pms-calendar"))
 
@@ -226,6 +253,12 @@ export default function CrmGuests() {
   const [compFinancialEmail, setCompFinancialEmail] = useState("")
   const [compPhone, setCompPhone] = useState("")
   const [compContactPerson, setCompContactPerson] = useState("")
+  const [compRequesters, setCompRequesters] = useState<Array<{ id?: string; name: string; phone: string; email: string; role: string; isDefault?: boolean }>>([])
+  const [detailNewReqName, setDetailNewReqName] = useState("")
+  const [detailNewReqPhone, setDetailNewReqPhone] = useState("")
+  const [detailNewReqEmail, setDetailNewReqEmail] = useState("")
+  const [detailNewReqRole, setDetailNewReqRole] = useState("")
+  const [savingDetailReq, setSavingDetailReq] = useState(false)
   const [compBillingTerms, setCompBillingTerms] = useState("")
   const [compAllowsDirectReservations, setCompAllowsDirectReservations] = useState(true)
   const [compBillingEnabled, setCompBillingEnabled] = useState(false)
@@ -290,15 +323,23 @@ export default function CrmGuests() {
   const [compFinRespName, setCompFinRespName] = useState("")
   const [compFinRespEmail, setCompFinRespEmail] = useState("")
   const [compFinRespPhone, setCompFinRespPhone] = useState("")
+  const [compFinancialPhonesList, setCompFinancialPhonesList] = useState<string[]>([""])
   const [compRecGuest, setCompRecGuest] = useState(false)
   const [compRecRequester, setCompRecRequester] = useState(true)
   const [compRecCompany, setCompRecCompany] = useState(true)
   const [compRecFinResp, setCompRecFinResp] = useState(true)
   const [compHasFixedRate, setCompHasFixedRate] = useState(false)
+  const [compFixedRateMode, setCompFixedRateMode] = useState<FixedRateMode>("flat")
   const [compFixedDailyRate, setCompFixedDailyRate] = useState("")
+  const [compFixedAdditionalDailyRate, setCompFixedAdditionalDailyRate] = useState("")
+  const [compFixedDurationTiers, setCompFixedDurationTiers] = useState<Array<{ minNights: string; rate: string }>>([
+    { minNights: "1", rate: "200" },
+    { minNights: "2", rate: "190" },
+  ])
   const [compFixedCleaningFee, setCompFixedCleaningFee] = useState("")
   const [compFixedDailyRateDouble, setCompFixedDailyRateDouble] = useState("")
   const [compFixedBreakfastAddon, setCompFixedBreakfastAddon] = useState("")
+  const [sendingCentralToReqId, setSendingCentralToReqId] = useState<string | null>(null)
 
   const [agencyBoletoTermDays, setAgencyBoletoTermDays] = useState("15")
   const [agencyBoletoConsumptionMode, setAgencyBoletoConsumptionMode] = useState<"not_billed" | "single" | "separate">("not_billed")
@@ -1184,6 +1225,7 @@ export default function CrmGuests() {
     setCompFinancialEmail("")
     setCompPhone("")
     setCompContactPerson("")
+    setCompRequesters([])
     setCompAllowsDirectReservations(true)
     setCompBillingEnabled(false)
     setCompDefaultPaymentMode("pix_antecipado")
@@ -1205,12 +1247,19 @@ export default function CrmGuests() {
     setCompFinRespName("")
     setCompFinRespEmail("")
     setCompFinRespPhone("")
+    setCompFinancialPhonesList([""])
     setCompRecGuest(false)
     setCompRecRequester(true)
     setCompRecCompany(true)
     setCompRecFinResp(true)
     setCompHasFixedRate(false)
+    setCompFixedRateMode("flat")
     setCompFixedDailyRate("")
+    setCompFixedAdditionalDailyRate("")
+    setCompFixedDurationTiers([
+      { minNights: "1", rate: "200" },
+      { minNights: "2", rate: "190" },
+    ])
     setCompFixedCleaningFee("")
     setCompFixedDailyRateDouble("")
     setCompFixedBreakfastAddon("")
@@ -1231,10 +1280,30 @@ export default function CrmGuests() {
     setCompCnpj(c.cnpj || "")
     setCompStateReg(c.stateRegistration || c.inscricaoEstadual || "")
     setCompMunReg(c.municipalRegistration || c.inscricaoMunicipal || "")
-    const rawCompEmail = c.financialEmail || c.emailFinanceiro || ""
-    setCompFinancialEmail(formatEmailList(rawCompEmail) || rawCompEmail)
+    const fr = c.financialResponsible || {}
+    const mergedFinEmails = Array.from(
+      new Set([
+        ...parseEmailList(c.financialEmail || c.emailFinanceiro || ""),
+        ...parseEmailList(fr.email || c.financialResponsibleEmail || ""),
+      ])
+    ).join("; ")
+    setCompFinancialEmail(mergedFinEmails)
     setCompPhone(c.phone || c.telefone || "")
     setCompContactPerson(c.contactPerson || c.contato || "")
+    setCompRequesters(
+      Array.isArray(c.requesters)
+        ? c.requesters.map((r: any) => ({
+            id: r.id,
+            name: String(r.name || ""),
+            phone: String(r.phone || r.whatsapp || ""),
+            email: String(r.email || ""),
+            role: String(r.role || r.department || ""),
+            isDefault: Boolean(r.isDefault),
+          }))
+        : (c.contactPerson
+            ? [{ name: String(c.contactPerson), phone: String(c.phone || c.telefone || ""), email: String(c.email || ""), role: "", isDefault: true }]
+            : [])
+    )
     setCompAllowsDirectReservations(!isInvOnly)
     setCompBillingEnabled(hasBill)
     setCompDefaultPaymentMode(compPayMode)
@@ -1259,18 +1328,36 @@ export default function CrmGuests() {
     setCompConsumptionSamePayer(c.defaultConsumptionSamePayerAndDue !== false)
     setCompConsumptionPayerType(c.defaultConsumptionPayerType === "company" ? "company" : "guest")
     setCompConsumptionTermDays(String(c.defaultConsumptionTermDays ?? 15))
-    const fr = c.financialResponsible || {}
     setCompFinRespName(fr.name || "")
-    const rawCompFrEmail = fr.email || c.financialResponsibleEmail || ""
-    setCompFinRespEmail(formatEmailList(rawCompFrEmail) || rawCompFrEmail)
-    setCompFinRespPhone(fr.phone || "")
+    setCompFinRespEmail(mergedFinEmails)
+    const mergedFinPhones = parsePhoneListUI(
+      [c.financialPhones, fr.phone, c.financialResponsiblePhone].filter(Boolean).join("; ")
+    )
+    setCompFinRespPhone(mergedFinPhones[0] || "")
+    setCompFinancialPhonesList(mergedFinPhones.length > 0 ? mergedFinPhones : [""])
     const dr = c.defaultBillingRecipients || {}
     setCompRecGuest(Boolean(dr.guest))
     setCompRecRequester(dr.requester !== false)
     setCompRecCompany(dr.company !== false)
     setCompRecFinResp(dr.financialResponsible !== false)
     setCompHasFixedRate(Boolean(c.hasFixedRate))
+    const resolvedMode = resolveEntityFixedRateMode(c)
+    setCompFixedRateMode(resolvedMode)
     setCompFixedDailyRate(c.fixedDailyRate !== undefined && c.fixedDailyRate !== null ? String(c.fixedDailyRate) : "")
+    setCompFixedAdditionalDailyRate(
+      c.fixedAdditionalDailyRate !== undefined && c.fixedAdditionalDailyRate !== null
+        ? String(c.fixedAdditionalDailyRate)
+        : ""
+    )
+    const normTiers = normalizeFixedDurationTiers(c.fixedDurationTiers)
+    setCompFixedDurationTiers(
+      normTiers.length > 0
+        ? normTiers.map((t) => ({ minNights: String(t.minNights), rate: String(t.rate) }))
+        : [
+            { minNights: "1", rate: c.fixedDailyRate !== undefined && c.fixedDailyRate !== null ? String(c.fixedDailyRate) : "200" },
+            { minNights: "2", rate: c.fixedAdditionalDailyRate !== undefined && c.fixedAdditionalDailyRate !== null ? String(c.fixedAdditionalDailyRate) : "190" },
+          ]
+    )
     setCompFixedCleaningFee(c.fixedCleaningFee !== undefined && c.fixedCleaningFee !== null ? String(c.fixedCleaningFee) : "")
     setCompFixedDailyRateDouble(c.fixedDailyRateDouble !== undefined && c.fixedDailyRateDouble !== null ? String(c.fixedDailyRateDouble) : "")
     setCompFixedBreakfastAddon(c.fixedBreakfastAddon !== undefined && c.fixedBreakfastAddon !== null ? String(c.fixedBreakfastAddon) : "")
@@ -1290,20 +1377,79 @@ export default function CrmGuests() {
       })
       return
     }
-    const compFrEmailCheck = validateEmailList(compFinRespEmail)
-    if (!compFrEmailCheck.valid) {
-      toast({
-        title: "E-mail do Responsável Financeiro inválido",
-        description: `Corrija: ${compFrEmailCheck.invalidTokens.join(", ")}. Use endereços válidos separados por ";".`,
-        variant: "destructive"
-      })
-      return
+    const cleanFinPhones = parsePhoneListUI(compFinancialPhonesList.join("; "))
+    const unifiedFinEmails = formatEmailList(compFinancialEmail)
+
+    let parsedTiers: Array<{ minNights: number; rate: number }> = []
+    let effectiveDailyRate: number | null = null
+    let effectiveAdditionalDailyRate: number | null = null
+    if (compHasFixedRate) {
+      if (compFixedRateMode === "duration_tiers") {
+        parsedTiers = compFixedDurationTiers
+          .map((t) => ({
+            minNights: Math.max(1, Math.round(Number(String(t.minNights || "").replace(",", ".")))),
+            rate: Number(String(t.rate || "").replace(",", ".")),
+          }))
+          .filter((t) => Number.isFinite(t.minNights) && t.minNights >= 1 && Number.isFinite(t.rate) && t.rate >= 0)
+          .sort((a, b) => a.minNights - b.minNights)
+        if (parsedTiers.length === 0) {
+          toast({
+            title: "Configure ao menos uma faixa de duração",
+            description: "Informe o mínimo de diárias e o valor (R$) em pelo menos uma faixa.",
+            variant: "destructive",
+          })
+          return
+        }
+        effectiveDailyRate = parsedTiers[0].rate
+        effectiveAdditionalDailyRate = parsedTiers.length > 1 ? parsedTiers[1].rate : parsedTiers[0].rate
+      } else if (compFixedRateMode === "first_night_extra") {
+        const firstVal = Number(String(compFixedDailyRate || "").replace(",", "."))
+        const addVal = Number(String(compFixedAdditionalDailyRate || "").replace(",", "."))
+        if (!compFixedDailyRate.trim() || !Number.isFinite(firstVal) || firstVal < 0 || !compFixedAdditionalDailyRate.trim() || !Number.isFinite(addVal) || addVal < 0) {
+          toast({
+            title: "Informe a 1ª diária e as demais diárias",
+            description: "Preencha valores válidos para a 1ª diária e da 2ª diária em diante.",
+            variant: "destructive",
+          })
+          return
+        }
+        effectiveDailyRate = firstVal
+        effectiveAdditionalDailyRate = addVal
+      } else {
+        effectiveDailyRate = compFixedDailyRate.trim() !== "" ? Number(compFixedDailyRate.replace(",", ".")) : null
+        effectiveAdditionalDailyRate = null
+      }
+    }
+
+    const cleanedRequesters = compRequesters
+      .map(r => ({
+        ...(r.id ? { id: r.id } : {}),
+        name: r.name.trim(),
+        phone: r.phone.trim(),
+        email: formatEmailList(r.email) || r.email.trim(),
+        role: r.role.trim(),
+        isDefault: Boolean(r.isDefault),
+      }))
+      .filter(r => r.name.length > 0)
+    for (const rq of cleanedRequesters) {
+      if (rq.email) {
+        const rqCheck = validateEmailList(rq.email)
+        if (!rqCheck.valid) {
+          toast({
+            title: `E-mail do solicitante "${rq.name}" inválido`,
+            description: `Corrija: ${rqCheck.invalidTokens.join(", ")}. Use endereços válidos separados por ";".`,
+            variant: "destructive"
+          })
+          return
+        }
+      }
     }
 
     setSavingCompany(true)
     try {
       const termDaysNum = Number(compBoletoTermDays) || 30
       const effectiveCompBilling = compAllowsDirectReservations && compDefaultPaymentMode === "faturado_boleto"
+      const primaryReqObj = cleanedRequesters.find(r => r.isDefault) || cleanedRequesters[0] || null
       const payload = {
         corporateName: compCorporateName.trim(),
         razaoSocial: compCorporateName.trim(),
@@ -1312,9 +1458,11 @@ export default function CrmGuests() {
         cnpj: compCnpj.trim(),
         stateRegistration: compStateReg.trim(),
         municipalRegistration: compMunReg.trim(),
-        financialEmail: formatEmailList(compFinancialEmail),
-        phone: compPhone.trim(),
-        contactPerson: compContactPerson.trim(),
+        financialEmail: unifiedFinEmails,
+        financialPhones: cleanFinPhones.join("; "),
+        phone: compPhone.trim() || primaryReqObj?.phone || "",
+        contactPerson: primaryReqObj?.name || compContactPerson.trim(),
+        requesters: cleanedRequesters,
         companyRole: compAllowsDirectReservations ? "booking_partner" : "invoice_only",
         allowsDirectReservations: compAllowsDirectReservations,
         isInvoiceOnly: !compAllowsDirectReservations,
@@ -1322,7 +1470,10 @@ export default function CrmGuests() {
         billingEnabled: effectiveCompBilling,
         billingTerms: effectiveCompBilling ? (compBillingTerms.trim() || `${termDaysNum} dias`) : "",
         hasFixedRate: Boolean(compHasFixedRate),
-        fixedDailyRate: compHasFixedRate && compFixedDailyRate.trim() !== "" ? Number(compFixedDailyRate.replace(",", ".")) : null,
+        fixedRateMode: compHasFixedRate ? compFixedRateMode : "flat",
+        fixedDailyRate: compHasFixedRate ? effectiveDailyRate : null,
+        fixedAdditionalDailyRate: compHasFixedRate ? effectiveAdditionalDailyRate : null,
+        fixedDurationTiers: compHasFixedRate && compFixedRateMode === "duration_tiers" ? parsedTiers : [],
         fixedCleaningFee: compHasFixedRate ? (compFixedCleaningFee.trim() !== "" ? Number(compFixedCleaningFee.replace(",", ".")) : 0) : null,
         fixedDailyRateDouble: compHasFixedRate && compFixedDailyRateDouble.trim() !== "" ? Number(compFixedDailyRateDouble.replace(",", ".")) : null,
         fixedBreakfastAddon: compHasFixedRate && compFixedBreakfastAddon.trim() !== "" ? Number(compFixedBreakfastAddon.replace(",", ".")) : null,
@@ -1349,8 +1500,8 @@ export default function CrmGuests() {
         defaultConsumptionTermDays: Number(compConsumptionTermDays) || termDaysNum,
         financialResponsible: {
           name: compFinRespName.trim(),
-          email: formatEmailList(compFinRespEmail),
-          phone: compFinRespPhone.trim()
+          email: unifiedFinEmails,
+          phone: cleanFinPhones[0] || ""
         },
         defaultBillingRecipients: {
           guest: compRecGuest,
@@ -1397,12 +1548,128 @@ export default function CrmGuests() {
   const handleOpenCompanyDetail = async (c: any) => {
     setLoadingCompanyDetail(true)
     setCompanyDetailModalOpen(true)
+    setDetailNewReqName("")
+    setDetailNewReqPhone("")
+    setDetailNewReqEmail("")
+    setDetailNewReqRole("")
     try {
       const res = await fetch(`/api/companies/${c.id}`, { credentials: "include" })
       const data = await res.json()
       setActiveCompanyDetail(data)
     } finally {
       setLoadingCompanyDetail(false)
+    }
+  }
+
+  const handleAddDetailCompanyRequester = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!activeCompanyDetail?.id || !detailNewReqName.trim()) return
+    const rawMail = detailNewReqEmail.trim()
+    if (rawMail) {
+      const check = validateEmailList(rawMail)
+      if (!check.valid) {
+        toast({
+          title: "E-mail do solicitante inválido",
+          description: `Corrija: ${check.invalidTokens.join(", ")}.`,
+          variant: "destructive"
+        })
+        return
+      }
+    }
+    setSavingDetailReq(true)
+    try {
+      const res = await fetch(`/api/companies/${activeCompanyDetail.id}/requesters`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: detailNewReqName.trim(),
+          phone: detailNewReqPhone.trim(),
+          email: formatEmailList(rawMail) || rawMail,
+          role: detailNewReqRole.trim(),
+        }),
+        credentials: "include"
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        toast({ title: "Erro ao adicionar solicitante", description: json.error || "Verifique os dados.", variant: "destructive" })
+        return
+      }
+      setDetailNewReqName("")
+      setDetailNewReqPhone("")
+      setDetailNewReqEmail("")
+      setDetailNewReqRole("")
+      toast({ title: "Solicitante adicionado!", description: `${json.requester?.name || "Funcionário"} salvo na empresa.` })
+      fetchCompanies()
+      handleOpenCompanyDetail(activeCompanyDetail)
+    } finally {
+      setSavingDetailReq(false)
+    }
+  }
+
+  const handleDeleteDetailCompanyRequester = async (reqId: string, reqName: string) => {
+    if (!activeCompanyDetail?.id) return
+    const res = await fetch(`/api/companies/${activeCompanyDetail.id}/requesters/${encodeURIComponent(reqId)}`, {
+      method: "DELETE",
+      credentials: "include"
+    })
+    if (res.ok) {
+      toast({ title: "Solicitante removido", description: `${reqName} foi removido(a) da lista da empresa.` })
+      fetchCompanies()
+      handleOpenCompanyDetail(activeCompanyDetail)
+    }
+  }
+
+  const handleSendCentralToRequester = async (rq: any) => {
+    if (!activeCompanyDetail?.id) return
+    const phone = String(rq.phone || rq.whatsapp || "").trim()
+    const email = String(rq.email || "").trim()
+    if (!phone && !email) {
+      toast({
+        title: "Sem WhatsApp ou e-mail cadastrado",
+        description: `Cadastre o WhatsApp ou e-mail de ${rq.name} para enviar o link da Central da Empresa.`,
+        variant: "destructive",
+      })
+      return
+    }
+    const key = String(rq.id || rq.name)
+    setSendingCentralToReqId(key)
+    try {
+      const res = await fetch("/api/admin/financial-hub-link/send", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: "company",
+          companyId: activeCompanyDetail.id,
+          label: activeCompanyDetail.tradeName || activeCompanyDetail.corporateName,
+          document: activeCompanyDetail.cnpj || "",
+          recipientName: rq.name,
+          targetPhone: phone,
+          targetEmail: email,
+          sendWhatsapp: Boolean(phone),
+          sendEmail: Boolean(email),
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(json.error || "Falha ao enviar acesso à Central.")
+      toast({
+        title: `Acesso à Central enviado para ${rq.name}!`,
+        description:
+          [
+            json.whatsappSent ? "WhatsApp enviado" : null,
+            json.emailSent ? "E-mail enviado" : null,
+          ]
+            .filter(Boolean)
+            .join(" • ") || "Link da Central da Empresa gerado com sucesso.",
+      })
+    } catch (err: any) {
+      toast({
+        title: "Erro ao enviar Central",
+        description: err?.message || "Não foi possível disparar o link.",
+        variant: "destructive",
+      })
+    } finally {
+      setSendingCentralToReqId(null)
     }
   }
 
@@ -1761,14 +2028,20 @@ export default function CrmGuests() {
     const digits = rawTrimmed.replace(/\D/g, "")
     const rawLower = rawTrimmed.toLowerCase()
     return companies.filter(c => {
+      const reqStr = (Array.isArray(c.requesters) ? c.requesters : [])
+        .map((rq: any) => `${rq.name || ""} ${rq.role || ""} ${rq.email || ""} ${rq.phone || ""}`)
+        .join(" ")
       const hayNorm = normalizeCrmSearchText(
-        `${c.corporateName || ""} ${c.razaoSocial || ""} ${c.tradeName || ""} ${c.nomeFantasia || ""} ${c.contactPerson || ""}`
+        `${c.corporateName || ""} ${c.razaoSocial || ""} ${c.tradeName || ""} ${c.nomeFantasia || ""} ${c.contactPerson || ""} ${reqStr}`
       )
       const cnpjDigits = String(c.cnpj || "").replace(/\D/g, "")
-      const emailHay = `${c.financialEmail || c.emailFinanceiro || ""} ${c.financialResponsible?.email || c.financialResponsibleEmail || ""}`.toLowerCase()
+      const reqPhonesDigits = (Array.isArray(c.requesters) ? c.requesters : [])
+        .map((rq: any) => String(rq.phone || "").replace(/\D/g, ""))
+        .join(" ")
+      const emailHay = `${c.financialEmail || c.emailFinanceiro || ""} ${c.financialResponsible?.email || c.financialResponsibleEmail || ""} ${reqStr}`.toLowerCase()
       return (
         (termNorm && (hayNorm.includes(termNorm) || (tokens.length > 1 && tokens.every(t => hayNorm.includes(t))))) ||
-        (digits.length >= 2 && cnpjDigits.includes(digits)) ||
+        (digits.length >= 2 && (cnpjDigits.includes(digits) || reqPhonesDigits.includes(digits))) ||
         emailHay.includes(rawLower)
       )
     })
@@ -2418,7 +2691,26 @@ export default function CrmGuests() {
                           </td>
 
                           <td className="p-3.5">
-                            <div className="font-semibold text-foreground">{c.contactPerson || "—"}</div>
+                            {(() => {
+                              const reqList = Array.isArray(c.requesters) ? c.requesters.filter((r: any) => r?.name) : []
+                              const primaryReq = reqList.find((r: any) => r.isDefault) || reqList[0] || null
+                              const displayContact = primaryReq?.name || c.contactPerson || "—"
+                              return (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-semibold text-foreground">{displayContact}</span>
+                                  {reqList.length >= 2 && (
+                                    <Badge
+                                      variant="outline"
+                                      title={reqList.map((r: any) => `${r.name}${r.role ? ` (${r.role})` : ""}`).join(" • ")}
+                                      className="text-[9.5px] font-bold px-1.5 py-0 border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] bg-[#C5A059]/10"
+                                    >
+                                      <UserCheck className="w-2.5 h-2.5 mr-0.5" />
+                                      {reqList.length} solicitantes
+                                    </Badge>
+                                  )}
+                                </div>
+                              )
+                            })()}
                             {(() => {
                               const rawFin = c.financialEmail || c.emailFinanceiro || ""
                               const finEmails = parseEmailList(rawFin)
@@ -2477,11 +2769,15 @@ export default function CrmGuests() {
                                   À Vista / Sem Faturamento
                                 </Badge>
                               )}
-                              {Boolean(c.hasFixedRate && c.fixedDailyRate !== undefined && c.fixedDailyRate !== null) && (
-                                <Badge className="text-[10px] font-bold bg-amber-600 text-white">
-                                  💎 Diária R$ {Number(c.fixedDailyRate).toFixed(2)} + Limp. R$ {Number(c.fixedCleaningFee ?? 0).toFixed(2)}
-                                </Badge>
-                              )}
+                              {(() => {
+                                const tariffBadge = formatEntityTariffBadge(c)
+                                if (!tariffBadge) return null
+                                return (
+                                  <Badge className="text-[10px] font-bold bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50">
+                                    💎 {tariffBadge}
+                                  </Badge>
+                                )
+                              })()}
                             </div>
                           </td>
 
@@ -4265,19 +4561,246 @@ export default function CrmGuests() {
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <Label className="font-bold">
-                  {compBillingEnabled ? "E-mail Financeiro" : "E-mail da Empresa (Opcional — deixe vazio p/ enviar NFS-e só ao hóspede)"}
-                </Label>
-                <Input
-                  value={compFinancialEmail}
-                  onChange={e => setCompFinancialEmail(e.target.value)}
-                  placeholder={compBillingEnabled ? "financeiro@empresa.com; fiscal@empresa.com" : "Opcional — separe múltiplos por ;"}
-                  className="h-9 text-xs rounded-xl"
-                />
-                <p className="text-[10px] text-muted-foreground">
-                  Aceita múltiplos e-mails separados por ponto e vírgula (<code className="font-mono">;</code>).
-                </p>
+              {/* Setor Financeiro — Boletos e Notas Fiscais (Separado dos Solicitantes) */}
+              <div className="p-3.5 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/80 border border-[#0F3D4C]/30 dark:border-[#C5A059]/35 rounded-2xl space-y-2.5">
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div>
+                    <Label className="font-extrabold text-xs text-[#091E26] dark:text-[#E5C98B] flex items-center gap-1.5">
+                      <Receipt className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#C5A059]" />
+                      <span>Setor Financeiro — Boletos e Notas Fiscais (NFS-e)</span>
+                    </Label>
+                    <p className="text-[10px] text-muted-foreground mt-0.5">
+                      E-mails e WhatsApps do financeiro/contas a pagar. Recebem <strong>exclusivamente boletos e notas fiscais</strong> (não recebem confirmações operacionais de reserva).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    <Badge className="text-[9.5px] font-bold bg-[#0F3D4C] text-white border-0 px-1.5 py-0.5">
+                      ✓ Boletos &amp; NFS-e
+                    </Badge>
+                    <Badge variant="outline" className="text-[9.5px] font-semibold border-border text-muted-foreground px-1.5 py-0.5">
+                      ✗ Sem confirmação de reserva
+                    </Badge>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-bold">Responsável / Setor Financeiro (Opcional)</Label>
+                    <Input
+                      value={compFinRespName}
+                      onChange={e => setCompFinRespName(e.target.value)}
+                      placeholder="Ex: Contas a Pagar / Maria Financeiro"
+                      className="h-8.5 text-xs rounded-xl bg-background"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-[11px] font-bold">
+                      E-mails para Boletos e Notas {compBillingEnabled ? "" : "(Opcional)"}
+                    </Label>
+                    <Input
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={compFinancialEmail}
+                      onChange={e => {
+                        setCompFinancialEmail(e.target.value)
+                        setCompFinRespEmail(e.target.value)
+                      }}
+                      placeholder="financeiro@empresa.com; fiscal@empresa.com"
+                      className="h-8.5 text-xs rounded-xl bg-background"
+                    />
+                    <p className="text-[10px] text-muted-foreground">
+                      Separe múltiplos e-mails por ponto e vírgula (<code className="font-mono">;</code>).
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-[11px] font-bold">
+                      Telefones / WhatsApp Financeiro (Boletos e Notas)
+                    </Label>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setCompFinancialPhonesList(prev => [...prev, ""])}
+                      className="h-6.5 px-2 text-[10px] font-bold rounded-lg border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10 gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>Adicionar WhatsApp</span>
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {compFinancialPhonesList.map((finPhone, fIdx) => (
+                      <div key={`fin_phone_${fIdx}`} className="flex items-center gap-1">
+                        <Input
+                          type="tel"
+                          inputMode="tel"
+                          value={finPhone}
+                          onChange={e => {
+                            const formatted = formatSmartPhone(e.target.value)
+                            setCompFinancialPhonesList(prev => {
+                              const next = prev.map((it, i) => (i === fIdx ? formatted : it))
+                              setCompFinRespPhone(next.find(p => p.trim()) || "")
+                              return next
+                            })
+                          }}
+                          placeholder={`WhatsApp Financeiro ${fIdx + 1} — (22) 99999-9999`}
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
+                        />
+                        {compFinancialPhonesList.length > 1 && (
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            onClick={() =>
+                              setCompFinancialPhonesList(prev => {
+                                const next = prev.filter((_, i) => i !== fIdx)
+                                setCompFinRespPhone(next.find(p => p.trim()) || "")
+                                return next.length > 0 ? next : [""]
+                              })
+                            }
+                            className="h-8 w-8 text-rose-500 hover:bg-rose-500/10 rounded-lg shrink-0 cursor-pointer"
+                            aria-label="Remover telefone financeiro"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Funcionários Solicitantes da Empresa (Quem solicita reservas — separado de hóspedes e do financeiro) */}
+              <div className="p-3.5 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/70 border border-[#C5A059]/45 rounded-2xl space-y-2.5">
+                <div className="flex items-start justify-between gap-2 flex-wrap">
+                  <div>
+                    <Label className="font-extrabold text-xs text-[#091E26] dark:text-[#E5C98B] flex items-center gap-1.5">
+                      <UserCheck className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#C5A059]" />
+                      <span>Funcionários Solicitantes da Empresa ({compRequesters.length})</span>
+                    </Label>
+                    <p className="text-[10px] text-muted-foreground mt-0.5">
+                      Quem solicita reservas pela empresa (RH, Logística, Compras etc.). Recebem <strong>Confirmação de Reserva + Boletos/NFS-e</strong> e têm <strong>acesso à Central da Empresa</strong> (status, 2ª via e notas). Não se mistura com hóspedes.
+                    </p>
+                    <div className="flex items-center gap-1 flex-wrap mt-1.5">
+                      <Badge className="text-[9.5px] font-bold bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 px-1.5 py-0">
+                        ✓ Confirmação de Reserva
+                      </Badge>
+                      <Badge className="text-[9.5px] font-bold bg-[#0F3D4C] text-white border-0 px-1.5 py-0">
+                        ✓ Boletos &amp; NFS-e
+                      </Badge>
+                      <Badge variant="outline" className="text-[9.5px] font-bold border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] px-1.5 py-0">
+                        ✓ Acesso à Central da Empresa
+                      </Badge>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      setCompRequesters(prev => [
+                        ...prev,
+                        { name: "", phone: "", email: "", role: "", isDefault: prev.length === 0 }
+                      ])
+                    }
+                    className="h-7 px-2.5 text-[11px] font-bold rounded-xl border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10 gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Adicionar Solicitante</span>
+                  </Button>
+                </div>
+
+                {compRequesters.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground italic">
+                    Nenhum solicitante cadastrado ainda. Clique em "+ Adicionar Solicitante" ou cadastre direto ao criar uma reserva.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {compRequesters.map((reqItem, idx) => (
+                      <div key={reqItem.id || `req_row_${idx}`} className="p-2 rounded-xl bg-background border border-border/80 space-y-1.5">
+                        <div className="grid grid-cols-12 gap-1.5 items-center">
+                          <Input
+                            value={reqItem.name}
+                            onChange={e => {
+                              const val = e.target.value
+                              setCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, name: val } : it))
+                            }}
+                            placeholder="Nome do Solicitante *"
+                            className="col-span-5 h-8 text-xs rounded-xl"
+                          />
+                          <Input
+                            value={reqItem.role}
+                            onChange={e => {
+                              const val = e.target.value
+                              setCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, role: val } : it))
+                            }}
+                            placeholder="Cargo / Setor (ex: RH)"
+                            className="col-span-4 h-8 text-xs rounded-xl"
+                          />
+                          <div className="col-span-3 flex items-center justify-end gap-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={reqItem.isDefault ? "default" : "outline"}
+                              onClick={() =>
+                                setCompRequesters(prev => prev.map((it, i) => ({ ...it, isDefault: i === idx })))
+                              }
+                              title="Marcar como contato principal da empresa"
+                              className={`h-7 px-2 text-[10px] font-bold rounded-lg gap-1 cursor-pointer ${
+                                reqItem.isDefault
+                                  ? "bg-[#0F3D4C] hover:bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40"
+                                  : "text-muted-foreground"
+                              }`}
+                            >
+                              <Star className={`w-3 h-3 ${reqItem.isDefault ? "fill-[#C5A059] text-[#C5A059]" : ""}`} />
+                              <span className="hidden sm:inline">{reqItem.isDefault ? "Principal" : "Padrão"}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              onClick={() => setCompRequesters(prev => prev.filter((_, i) => i !== idx))}
+                              className="h-7 w-7 text-rose-500 hover:bg-rose-500/10 rounded-lg cursor-pointer"
+                              aria-label="Remover solicitante"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                          <Input
+                            type="tel"
+                            inputMode="tel"
+                            value={reqItem.phone}
+                            onChange={e => {
+                              const val = formatSmartPhone(e.target.value)
+                              setCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, phone: val } : it))
+                            }}
+                            placeholder="WhatsApp (22) 99999-9999"
+                            className="h-8 text-xs rounded-xl"
+                          />
+                          <Input
+                            type="text"
+                            autoCorrect="off"
+                            autoCapitalize="none"
+                            spellCheck={false}
+                            value={reqItem.email}
+                            onChange={e => {
+                              const val = e.target.value
+                              setCompRequesters(prev => prev.map((it, i) => i === idx ? { ...it, email: val } : it))
+                            }}
+                            placeholder="E-mail do solicitante (opcional)"
+                            className="h-8 text-xs rounded-xl"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Endereço Fiscal da Empresa */}
@@ -4340,48 +4863,315 @@ export default function CrmGuests() {
                 </div>
               </div>
 
-              {/* Tarifa Fixa Corporativa Acordada (Empresa PJ — Ignora Mapa de Tarifas) */}
-              <div className="p-3 bg-amber-500/5 border border-amber-500/30 rounded-2xl space-y-2.5">
+              {/* Tarifa Corporativa Acordada (Flexível por Duração — Ignora Mapa de Tarifas) */}
+              <div className="p-3.5 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/75 border border-[#C5A059]/45 rounded-2xl space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <div className="font-bold text-amber-800 dark:text-amber-300 text-xs">
-                      💎 Tarifa Fixa Acordada da Empresa (Ignora Mapa de Tarifas)
+                    <div className="font-extrabold text-[#091E26] dark:text-[#E5C98B] text-xs">
+                      💎 Tarifa Corporativa Acordada (Ignora Mapa de Tarifas)
                     </div>
                     <span className="text-[10px] text-muted-foreground block">
-                      Ex: Goal Prime = Diária R$ 200,00 + Limpeza R$ 20,00 — entra sozinho ao selecionar a empresa
+                      Configure valor fixo único, faixas por duração (ex: Goal Prime — 1 diária R$ 200 / 2+ diárias R$ 190) ou 1ª diária + demais. Na reserva, você ainda pode ajustar de R$ 10 em R$ 10 ou editar dia a dia.
                     </span>
                   </div>
                   <Switch checked={compHasFixedRate} onCheckedChange={setCompHasFixedRate} />
                 </div>
 
                 {compHasFixedRate && (
-                  <div className="pt-2 border-t border-amber-500/20 space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
-                        <Input
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          value={compFixedDailyRate}
-                          onChange={e => setCompFixedDailyRate(e.target.value)}
-                          placeholder="Ex: 200"
-                          className="h-8 text-xs rounded-xl font-mono"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
-                        <Input
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          value={compFixedCleaningFee}
-                          onChange={e => setCompFixedCleaningFee(e.target.value)}
-                          placeholder="Ex: 20 (0 = isento)"
-                          className="h-8 text-xs rounded-xl font-mono"
-                        />
+                  <div className="pt-2.5 border-t border-[#C5A059]/25 space-y-3">
+                    {/* Seletor do modelo de precificação (3 radio cards) */}
+                    <div className="space-y-1">
+                      <Label className="text-[11px] font-bold text-[#091E26] dark:text-[#E5C98B]">
+                        Modelo de Tarifa Corporativa
+                      </Label>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5" role="radiogroup" aria-label="Modelo de tarifa corporativa">
+                        {[
+                          {
+                            id: "flat" as FixedRateMode,
+                            title: "Valor Fixo Único",
+                            desc: "Mesma diária em qualquer estadia",
+                          },
+                          {
+                            id: "duration_tiers" as FixedRateMode,
+                            title: "Faixas por Duração",
+                            desc: "Ex: 1d = R$ 200 • 2+d = R$ 190 todas",
+                          },
+                          {
+                            id: "first_night_extra" as FixedRateMode,
+                            title: "1ª Diária + Demais",
+                            desc: "Ex: 1ª R$ 200 • 2ª em diante R$ 190",
+                          },
+                        ].map((modeOpt) => {
+                          const active = compFixedRateMode === modeOpt.id
+                          return (
+                            <button
+                              key={modeOpt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => {
+                                setCompFixedRateMode(modeOpt.id)
+                                if (modeOpt.id === "duration_tiers" && compFixedDurationTiers.length === 0) {
+                                  setCompFixedDurationTiers([
+                                    { minNights: "1", rate: compFixedDailyRate || "200" },
+                                    { minNights: "2", rate: compFixedAdditionalDailyRate || "190" },
+                                  ])
+                                }
+                                if (modeOpt.id === "first_night_extra") {
+                                  if (!compFixedDailyRate) setCompFixedDailyRate(compFixedDurationTiers[0]?.rate || "200")
+                                  if (!compFixedAdditionalDailyRate) setCompFixedAdditionalDailyRate(compFixedDurationTiers[1]?.rate || "190")
+                                }
+                              }}
+                              className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
+                                active
+                                  ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] shadow-xs"
+                                  : "bg-background border-border text-foreground hover:border-[#C5A059]/60"
+                              }`}
+                            >
+                              <span className="text-[11px] font-extrabold block">{modeOpt.title}</span>
+                              <span className={`text-[9.5px] block mt-0.5 ${active ? "text-[#E5C98B]/80" : "text-muted-foreground"}`}>
+                                {modeOpt.desc}
+                              </span>
+                            </button>
+                          )
+                        })}
                       </div>
                     </div>
+
+                    {/* Campos específicos por modelo */}
+                    {compFixedRateMode === "flat" && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={compFixedDailyRate}
+                            onChange={e => setCompFixedDailyRate(e.target.value)}
+                            placeholder="Ex: 200"
+                            className="h-8 text-xs rounded-xl font-mono bg-background"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={compFixedCleaningFee}
+                            onChange={e => setCompFixedCleaningFee(e.target.value)}
+                            placeholder="Ex: 20 (0 = isento)"
+                            className="h-8 text-xs rounded-xl font-mono bg-background"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {compFixedRateMode === "duration_tiers" && (
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <Label className="text-[11px] font-bold">
+                            Faixas por Quantidade de Diárias (aplica o valor da faixa em todas as noites)
+                          </Label>
+                          <div className="flex items-center gap-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() =>
+                                setCompFixedDurationTiers([
+                                  { minNights: "1", rate: "200" },
+                                  { minNights: "2", rate: "190" },
+                                ])
+                              }
+                              className="h-6.5 px-2 text-[10px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10 rounded-lg cursor-pointer"
+                            >
+                              Padrão 200 / 190
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                const lastMin = compFixedDurationTiers.reduce(
+                                  (max, t) => Math.max(max, Number(t.minNights) || 0),
+                                  0
+                                )
+                                const lastRate = compFixedDurationTiers[compFixedDurationTiers.length - 1]?.rate || "180"
+                                setCompFixedDurationTiers(prev => [
+                                  ...prev,
+                                  { minNights: String(Math.max(1, lastMin + 1)), rate: String(Math.max(0, Number(lastRate) - 10)) },
+                                ])
+                              }}
+                              className="h-6.5 px-2 text-[10px] font-bold rounded-lg border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Adicionar Faixa</span>
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="space-y-1.5">
+                          {compFixedDurationTiers.map((tier, tIdx) => (
+                            <div key={`tier_${tIdx}`} className="grid grid-cols-12 gap-1.5 items-center bg-background p-1.5 rounded-xl border border-border">
+                              <div className="col-span-5 flex items-center gap-1.5">
+                                <span className="text-[10.5px] font-semibold text-muted-foreground whitespace-nowrap">
+                                  A partir de
+                                </span>
+                                <Input
+                                  type="number"
+                                  min={1}
+                                  step={1}
+                                  value={tier.minNights}
+                                  onChange={e =>
+                                    setCompFixedDurationTiers(prev =>
+                                      prev.map((it, i) => (i === tIdx ? { ...it, minNights: e.target.value } : it))
+                                    )
+                                  }
+                                  className="h-7.5 w-16 text-xs rounded-lg font-mono text-center"
+                                />
+                                <span className="text-[10.5px] font-semibold text-muted-foreground">
+                                  {Number(tier.minNights) === 1 ? "diária" : "diárias"}
+                                </span>
+                              </div>
+                              <div className="col-span-5 flex items-center gap-1.5">
+                                <span className="text-[10.5px] font-bold text-muted-foreground">R$</span>
+                                <Input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  value={tier.rate}
+                                  onChange={e =>
+                                    setCompFixedDurationTiers(prev =>
+                                      prev.map((it, i) => (i === tIdx ? { ...it, rate: e.target.value } : it))
+                                    )
+                                  }
+                                  placeholder="190"
+                                  className="h-7.5 text-xs rounded-lg font-mono"
+                                />
+                                <span className="text-[10px] text-muted-foreground whitespace-nowrap">/noite</span>
+                              </div>
+                              <div className="col-span-2 flex justify-end">
+                                {compFixedDurationTiers.length > 1 && (
+                                  <Button
+                                    type="button"
+                                    size="icon"
+                                    variant="ghost"
+                                    onClick={() =>
+                                      setCompFixedDurationTiers(prev => prev.filter((_, i) => i !== tIdx))
+                                    }
+                                    className="h-7 w-7 text-rose-500 hover:bg-rose-500/10 rounded-lg cursor-pointer"
+                                    aria-label="Remover faixa"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-0.5">
+                          <div className="space-y-1">
+                            <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
+                            <Input
+                              type="number"
+                              min={0}
+                              step="0.01"
+                              value={compFixedCleaningFee}
+                              onChange={e => setCompFixedCleaningFee(e.target.value)}
+                              placeholder="Ex: 20 (0 = isento)"
+                              className="h-8 text-xs rounded-xl font-mono bg-background"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {compFixedRateMode === "first_night_extra" && (
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-bold">1ª Diária (R$) *</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={compFixedDailyRate}
+                            onChange={e => setCompFixedDailyRate(e.target.value)}
+                            placeholder="Ex: 200"
+                            className="h-8 text-xs rounded-xl font-mono bg-background"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-bold">Demais Diárias — 2ª+ (R$) *</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={compFixedAdditionalDailyRate}
+                            onChange={e => setCompFixedAdditionalDailyRate(e.target.value)}
+                            placeholder="Ex: 190"
+                            className="h-8 text-xs rounded-xl font-mono bg-background"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label className="text-[11px] font-bold">Taxa de Limpeza Fixa (R$)</Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            step="0.01"
+                            value={compFixedCleaningFee}
+                            onChange={e => setCompFixedCleaningFee(e.target.value)}
+                            placeholder="Ex: 20 (0 = isento)"
+                            className="h-8 text-xs rounded-xl font-mono bg-background"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Simulação ao vivo (1, 2 e 3 noites) */}
+                    {(() => {
+                      const draftEntity = {
+                        hasFixedRate: true,
+                        fixedRateMode: compFixedRateMode,
+                        fixedDailyRate:
+                          compFixedRateMode === "duration_tiers"
+                            ? Number(compFixedDurationTiers[0]?.rate || 0)
+                            : Number(String(compFixedDailyRate || "").replace(",", ".")),
+                        fixedAdditionalDailyRate:
+                          compFixedRateMode === "first_night_extra"
+                            ? Number(String(compFixedAdditionalDailyRate || "").replace(",", "."))
+                            : null,
+                        fixedDurationTiers:
+                          compFixedRateMode === "duration_tiers"
+                            ? compFixedDurationTiers
+                                .map((t) => ({
+                                  minNights: Math.max(1, Math.round(Number(t.minNights || 1))),
+                                  rate: Number(String(t.rate || "").replace(",", ".")),
+                                }))
+                                .filter((t) => Number.isFinite(t.rate) && t.rate >= 0)
+                            : [],
+                        fixedCleaningFee: Number(String(compFixedCleaningFee || "0").replace(",", ".")) || 0,
+                      }
+                      const sim1 = resolveEntityFixedTariff(draftEntity, "company", { nights: 1 })
+                      const sim2 = resolveEntityFixedTariff(draftEntity, "company", { nights: 2 })
+                      const sim3 = resolveEntityFixedTariff(draftEntity, "company", { nights: 3 })
+                      if (!sim1 || !sim2 || !sim3) return null
+                      const sumArr = (arr: number[]) => arr.reduce((a, b) => a + b, 0)
+                      const fmtBRL = (v: number) => `R$ ${v.toFixed(0)}`
+                      return (
+                        <div className="p-2 rounded-xl bg-[#091E26] text-[#F8FAFC] border border-[#C5A059]/45 text-[10.5px] space-y-0.5">
+                          <div className="font-bold text-[#E5C98B]">
+                            Prévia automática ao criar reserva (sem contar limpeza de {fmtBRL(sim1.cleaningFee)}):
+                          </div>
+                          <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[#F8FAFC]/90 font-mono">
+                            <span>1 noite = <strong>{fmtBRL(sumArr(sim1.nightRates))}</strong></span>
+                            <span>• 2 noites = <strong>{fmtBRL(sumArr(sim2.nightRates))}</strong> ({sim2.nightRates.map(r => r.toFixed(0)).join(" + ")})</span>
+                            <span>• 3 noites = <strong>{fmtBRL(sumArr(sim3.nightRates))}</strong> ({sim3.nightRates.map(r => r.toFixed(0)).join(" + ")})</span>
+                          </div>
+                        </div>
+                      )
+                    })()}
+
                     <div className="grid grid-cols-2 gap-2">
                       <div className="space-y-1">
                         <Label className="text-[10px] text-muted-foreground">Diária p/ 2+ Hóspedes (Opcional)</Label>
@@ -4392,7 +5182,7 @@ export default function CrmGuests() {
                           value={compFixedDailyRateDouble}
                           onChange={e => setCompFixedDailyRateDouble(e.target.value)}
                           placeholder="Vazio = mesmo valor"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                       <div className="space-y-1">
@@ -4404,7 +5194,7 @@ export default function CrmGuests() {
                           value={compFixedBreakfastAddon}
                           onChange={e => setCompFixedBreakfastAddon(e.target.value)}
                           placeholder="Vazio = sem acréscimo"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                     </div>
@@ -4563,16 +5353,16 @@ export default function CrmGuests() {
                       </div>
                     )}
 
-                    <div className="grid grid-cols-3 gap-1.5">
-                      <Input value={compFinRespName} onChange={e => setCompFinRespName(e.target.value)} placeholder="Nome Resp. Financeiro" className="h-8 text-xs rounded-xl" />
-                      <Input value={compFinRespEmail} onChange={e => setCompFinRespEmail(e.target.value)} placeholder="E-mails Notas/Boletos (separe por ;)" className="h-8 text-xs rounded-xl" />
-                      <Input type="tel" inputMode="tel" value={compFinRespPhone} onChange={e => setCompFinRespPhone(formatSmartPhone(e.target.value))} placeholder="WhatsApp Resp. Fin." className="h-8 text-xs rounded-xl font-mono" />
-                    </div>
-                    <div className="flex flex-wrap gap-3 text-[11px] font-semibold pt-0.5">
-                      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecGuest} onChange={e => setCompRecGuest(e.target.checked)} /> 👤 Hóspede</label>
-                      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecRequester} onChange={e => setCompRecRequester(e.target.checked)} /> 📋 Solicitante</label>
-                      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecCompany} onChange={e => setCompRecCompany(e.target.checked)} /> 🏢 Empresa</label>
-                      <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecFinResp} onChange={e => setCompRecFinResp(e.target.checked)} /> 💼 Resp. Financeiro</label>
+                    <div className="space-y-1 pt-0.5">
+                      <div className="text-[10.5px] font-bold text-muted-foreground">
+                        Quem recebe Boletos e Notas Fiscais (usa os contatos do Setor Financeiro + Solicitante cadastrados acima):
+                      </div>
+                      <div className="flex flex-wrap gap-3 text-[11px] font-semibold">
+                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecGuest} onChange={e => setCompRecGuest(e.target.checked)} /> 👤 Hóspede</label>
+                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecRequester} onChange={e => setCompRecRequester(e.target.checked)} /> 📋 Solicitante da Reserva</label>
+                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecCompany} onChange={e => setCompRecCompany(e.target.checked)} /> 🏢 Setor Financeiro (E-mails/WhatsApps)</label>
+                        <label className="flex items-center gap-1 cursor-pointer"><input type="checkbox" checked={compRecFinResp} onChange={e => setCompRecFinResp(e.target.checked)} /> 💼 Resp. Financeiro</label>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -4585,7 +5375,7 @@ export default function CrmGuests() {
 
               <DialogFooter className="gap-2 pt-2">
                 <Button type="button" variant="outline" onClick={() => setCompanyModalOpen(false)} className="rounded-xl h-9 text-xs font-bold">Cancelar</Button>
-                <Button type="submit" disabled={savingCompany} className="rounded-xl h-9 text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white">
+                <Button type="submit" disabled={savingCompany} className="rounded-xl h-9 text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40">
                   {savingCompany ? "Salvando..." : "Salvar Empresa"}
                 </Button>
               </DialogFooter>
@@ -5298,38 +6088,83 @@ export default function CrmGuests() {
         <Dialog open={companyDetailModalOpen} onOpenChange={setCompanyDetailModalOpen}>
           <DialogContent className="sm:max-w-4xl bg-card border border-border rounded-3xl max-h-[90vh] overflow-y-auto p-6">
             <DialogHeader>
-              <DialogTitle className="text-base font-black flex items-center justify-between gap-2">
+              <DialogTitle className="text-base font-black flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
-                  <Building2 className="w-5 h-5 text-indigo-600" />
+                  <Building2 className="w-5 h-5 text-[#0F3D4C] dark:text-[#C5A059]" />
                   <span>Visão 360º da Empresa • {activeCompanyDetail?.tradeName || activeCompanyDetail?.corporateName || "Empresa PJ"}</span>
                 </div>
-                {activeCompanyDetail && (
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <AdminFinancialHubLinkActions
-                      kind="company"
-                      companyId={activeCompanyDetail.id}
-                      label={activeCompanyDetail.tradeName || activeCompanyDetail.corporateName}
-                      email={activeCompanyDetail.financialResponsible?.email || activeCompanyDetail.financialEmail || activeCompanyDetail.emailFinanceiro || activeCompanyDetail.email || ""}
-                      phone={activeCompanyDetail.financialResponsible?.phone || activeCompanyDetail.phone || activeCompanyDetail.telefone || ""}
-                      document={activeCompanyDetail.cnpj || ""}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        setCompanyDetailModalOpen(false)
-                        handleEditCompany(activeCompanyDetail)
-                      }}
-                      className="h-8 px-3 text-xs font-bold rounded-xl gap-1"
-                    >
-                      <Edit2 className="w-3.5 h-3.5" />
-                      <span>Editar Cadastro / Prazo</span>
-                    </Button>
-                  </div>
-                )}
+                {activeCompanyDetail && (() => {
+                  const finEmailsJoined = Array.from(
+                    new Set([
+                      ...parseEmailList(activeCompanyDetail.financialEmail || activeCompanyDetail.emailFinanceiro || ""),
+                      ...parseEmailList(activeCompanyDetail.financialResponsible?.email || activeCompanyDetail.financialResponsibleEmail || ""),
+                    ])
+                  ).join("; ")
+                  const finPhonesJoined = parsePhoneListUI(
+                    [
+                      activeCompanyDetail.financialPhones,
+                      activeCompanyDetail.financialResponsible?.phone,
+                      activeCompanyDetail.financialResponsiblePhone,
+                    ]
+                      .filter(Boolean)
+                      .join("; ")
+                  ).join("; ")
+                  const quickRecipients: FinancialHubQuickRecipient[] = []
+                  if (finEmailsJoined || finPhonesJoined) {
+                    quickRecipients.push({
+                      id: "fin_sector",
+                      label: activeCompanyDetail.financialResponsible?.name || "Setor Financeiro",
+                      roleLabel: "Financeiro",
+                      phone: finPhonesJoined,
+                      email: finEmailsJoined,
+                    })
+                  }
+                  for (const rq of activeCompanyDetail.requesters || []) {
+                    if (!rq?.name) continue
+                    quickRecipients.push({
+                      id: rq.id || `rq_${rq.name}`,
+                      label: rq.name,
+                      roleLabel: rq.role ? `Solicitante • ${rq.role}` : "Solicitante",
+                      phone: String(rq.phone || rq.whatsapp || "").trim(),
+                      email: String(rq.email || "").trim(),
+                    })
+                  }
+                  return (
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <AdminFinancialHubLinkActions
+                        kind="company"
+                        companyId={activeCompanyDetail.id}
+                        label={activeCompanyDetail.tradeName || activeCompanyDetail.corporateName}
+                        email={finEmailsJoined || activeCompanyDetail.email || ""}
+                        phone={finPhonesJoined || activeCompanyDetail.phone || activeCompanyDetail.telefone || ""}
+                        document={activeCompanyDetail.cnpj || ""}
+                        quickRecipients={quickRecipients}
+                      />
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setCompanyDetailModalOpen(false)
+                          handleEditCompany(activeCompanyDetail)
+                        }}
+                        className="h-8 px-3 text-xs font-bold rounded-xl gap-1"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>Editar Cadastro / Tarifa</span>
+                      </Button>
+                    </div>
+                  )
+                })()}
               </DialogTitle>
-              <DialogDescription className="text-xs">
-                CNPJ: {activeCompanyDetail?.cnpj || "—"} • Prazo padrão boleto: {activeCompanyDetail?.defaultBoletoTermDays ?? 28} dias após check-out
+              <DialogDescription className="text-xs flex items-center gap-2 flex-wrap">
+                <span>
+                  CNPJ: {activeCompanyDetail?.cnpj || "—"} • Prazo padrão boleto: {activeCompanyDetail?.defaultBoletoTermDays ?? 28} dias após check-out
+                </span>
+                {activeCompanyDetail && formatEntityTariffBadge(activeCompanyDetail) && (
+                  <Badge className="text-[10px] font-bold bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50">
+                    💎 {formatEntityTariffBadge(activeCompanyDetail)}
+                  </Badge>
+                )}
               </DialogDescription>
             </DialogHeader>
 
@@ -5339,9 +6174,9 @@ export default function CrmGuests() {
               <div className="space-y-4 text-xs pt-2">
                 {/* KPIs de Boletos da Empresa */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <Card className="p-3 rounded-2xl border border-indigo-500/30 bg-indigo-500/5">
-                    <div className="text-[10px] font-bold uppercase text-indigo-600">Em Aberto</div>
-                    <div className="text-lg font-black text-indigo-600 mt-0.5">
+                  <Card className="p-3 rounded-2xl border border-[#0F3D4C]/30 bg-[#0F3D4C]/5">
+                    <div className="text-[10px] font-bold uppercase text-[#0F3D4C] dark:text-[#E5C98B]">Em Aberto</div>
+                    <div className="text-lg font-black text-[#0F3D4C] dark:text-[#E5C98B] mt-0.5">
                       R$ {Number(activeCompanyDetail.boletosSummary?.openAmount || 0).toFixed(2)}
                     </div>
                     <div className="text-[10px] text-muted-foreground">{activeCompanyDetail.boletosSummary?.openCount || 0} boleto(s)</div>
@@ -5363,10 +6198,13 @@ export default function CrmGuests() {
                     <div className="text-[10px] text-muted-foreground">{activeCompanyDetail.boletosSummary?.paidCount || 0} boleto(s)</div>
                   </Card>
 
-                  <Card className="p-3 rounded-2xl border border-border bg-muted/20">
-                    <div className="text-[10px] font-bold uppercase text-muted-foreground">Responsável Financeiro</div>
+                  <Card className="p-3 rounded-2xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60">
+                    <div className="text-[10px] font-bold uppercase text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1">
+                      <Receipt className="w-3 h-3" />
+                      <span>Setor Financeiro (Boletos/NFS-e)</span>
+                    </div>
                     <div className="text-xs font-bold text-foreground mt-0.5 truncate">
-                      {activeCompanyDetail.financialResponsible?.name || activeCompanyDetail.contactPerson || "Não definido"}
+                      {activeCompanyDetail.financialResponsible?.name || "Contas a Pagar / Financeiro"}
                     </div>
                     {(() => {
                       const rawResp = activeCompanyDetail.financialResponsible?.email || activeCompanyDetail.financialResponsibleEmail || ""
@@ -5374,31 +6212,235 @@ export default function CrmGuests() {
                       const respEmails = parseEmailList(rawResp)
                       const compEmails = parseEmailList(rawComp).filter(em => !respEmails.includes(em))
                       const allEmails = [...respEmails, ...compEmails]
-                      if (allEmails.length > 0) {
-                        return (
-                          <div className="flex flex-wrap gap-1 mt-1">
-                            {allEmails.map(em => (
-                              <Badge
-                                key={em}
-                                variant="outline"
-                                title={em}
-                                className="text-[10px] font-normal px-1.5 py-0 max-w-full break-all"
-                              >
-                                {em}
-                              </Badge>
-                            ))}
-                          </div>
-                        )
-                      }
-                      const rawFallback = rawResp || rawComp
+                      const allFinPhones = parsePhoneListUI(
+                        [
+                          activeCompanyDetail.financialPhones,
+                          activeCompanyDetail.financialResponsible?.phone,
+                          activeCompanyDetail.financialResponsiblePhone,
+                        ]
+                          .filter(Boolean)
+                          .join("; ")
+                      )
                       return (
-                        <div className="text-[10px] text-muted-foreground mt-0.5 break-all">
-                          {rawFallback || "—"}
+                        <div className="space-y-1 mt-1">
+                          {allEmails.length > 0 ? (
+                            <div className="flex flex-wrap gap-1">
+                              {allEmails.map(em => (
+                                <Badge
+                                  key={em}
+                                  variant="outline"
+                                  title={em}
+                                  className="text-[9.5px] font-normal px-1.5 py-0 max-w-full break-all"
+                                >
+                                  <Mail className="w-2.5 h-2.5 mr-1 shrink-0" />
+                                  {em}
+                                </Badge>
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-muted-foreground">Sem e-mail financeiro</div>
+                          )}
+                          {allFinPhones.length > 0 && (
+                            <div className="flex flex-wrap gap-1">
+                              {allFinPhones.map(ph => (
+                                <Badge
+                                  key={ph}
+                                  variant="outline"
+                                  className="text-[9.5px] font-mono px-1.5 py-0 border-emerald-500/40 text-emerald-700 dark:text-emerald-300"
+                                >
+                                  <Phone className="w-2.5 h-2.5 mr-1 shrink-0" />
+                                  {ph}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )
                     })()}
                   </Card>
                 </div>
+
+                {/* Funcionários Solicitantes da Empresa (Quem pede reservas) */}
+                <div className="p-3.5 rounded-2xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/70 space-y-2.5">
+                  <div className="flex items-start justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="font-black text-[#091E26] dark:text-[#E5C98B] flex items-center gap-1.5">
+                        <UserCheck className="w-4 h-4 text-[#0F3D4C] dark:text-[#C5A059]" />
+                        <span>Funcionários Solicitantes da Empresa ({(activeCompanyDetail.requesters || []).length})</span>
+                      </div>
+                      <span className="text-[10px] text-muted-foreground block mt-0.5">
+                        Recebem Confirmação de Reserva + Boletos/NFS-e e podem acessar a Central da Empresa (ver boletos, status, 2ª via e notas) usando seu próprio e-mail/WhatsApp ou pelo link direto.
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <Badge className="text-[9px] font-bold bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40">
+                        ✓ Confirmação + Boletos/NFS-e + Central
+                      </Badge>
+                    </div>
+                  </div>
+
+                  {(activeCompanyDetail.requesters || []).length === 0 ? (
+                    <div className="p-3 rounded-xl border border-dashed border-border text-center text-muted-foreground text-[11px]">
+                      Nenhum funcionário solicitante cadastrado nesta empresa ainda.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {(activeCompanyDetail.requesters || []).map((rq: any) => {
+                        const reqKey = String(rq.id || rq.name)
+                        const isSendingThis = sendingCentralToReqId === reqKey
+                        const hasContact = Boolean((rq.phone || rq.whatsapp || "").trim() || (rq.email || "").trim())
+                        return (
+                        <div
+                          key={reqKey}
+                          className="p-2.5 rounded-xl bg-background border border-border flex items-start justify-between gap-2"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="font-bold text-foreground flex items-center gap-1.5 flex-wrap">
+                              <span className="truncate">{rq.name}</span>
+                              {rq.role && (
+                                <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">
+                                  {rq.role}
+                                </Badge>
+                              )}
+                              {rq.isDefault && (
+                                <Badge className="text-[9px] px-1.5 py-0 bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40">
+                                  Principal
+                                </Badge>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              {rq.phone && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Phone className="w-2.5 h-2.5" /> {rq.phone}
+                                </span>
+                              )}
+                              {rq.email && (
+                                <span className="inline-flex items-center gap-0.5 break-all">
+                                  <Mail className="w-2.5 h-2.5" /> {rq.email}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">
+                              {Number(rq.reservationsCount || 0)} {Number(rq.reservationsCount || 0) === 1 ? "reserva solicitada" : "reservas solicitadas"}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={!hasContact || isSendingThis}
+                              onClick={() => handleSendCentralToRequester(rq)}
+                              className="h-7 px-2 text-[10px] font-bold rounded-lg border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10 gap-1 cursor-pointer"
+                              title={`Enviar link da Central Financeira da Empresa para ${rq.name}`}
+                            >
+                              <Link2 className="w-3 h-3" />
+                              <span>{isSendingThis ? "Enviando..." : "Enviar Central"}</span>
+                            </Button>
+                            {rq.id && (
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                onClick={() => handleDeleteDetailCompanyRequester(rq.id, rq.name)}
+                                className="h-7 w-7 text-rose-500 hover:bg-rose-500/10 rounded-lg shrink-0 cursor-pointer"
+                                title={`Remover ${rq.name}`}
+                                aria-label={`Remover ${rq.name}`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                        )
+                      })}
+                    </div>
+                  )}
+
+                  {/* Adição rápida de solicitante direto na Visão 360º */}
+                  <form onSubmit={handleAddDetailCompanyRequester} className="pt-2 border-t border-[#C5A059]/25 grid grid-cols-1 sm:grid-cols-12 gap-1.5 items-center">
+                    <Input
+                      value={detailNewReqName}
+                      onChange={e => setDetailNewReqName(e.target.value)}
+                      placeholder="Nome do novo solicitante *"
+                      required
+                      className="sm:col-span-3 h-8 text-xs rounded-xl bg-background"
+                    />
+                    <Input
+                      type="tel"
+                      inputMode="tel"
+                      value={detailNewReqPhone}
+                      onChange={e => setDetailNewReqPhone(formatSmartPhone(e.target.value))}
+                      placeholder="WhatsApp"
+                      className="sm:col-span-3 h-8 text-xs rounded-xl bg-background"
+                    />
+                    <Input
+                      type="text"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      value={detailNewReqEmail}
+                      onChange={e => setDetailNewReqEmail(e.target.value)}
+                      placeholder="E-mail (opcional)"
+                      className="sm:col-span-2 h-8 text-xs rounded-xl bg-background"
+                    />
+                    <Input
+                      value={detailNewReqRole}
+                      onChange={e => setDetailNewReqRole(e.target.value)}
+                      placeholder="Cargo/Setor"
+                      className="sm:col-span-2 h-8 text-xs rounded-xl bg-background"
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={savingDetailReq || !detailNewReqName.trim()}
+                      className="sm:col-span-2 h-8 text-[11px] font-bold rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{savingDetailReq ? "Salvando..." : "Adicionar"}</span>
+                    </Button>
+                  </form>
+                </div>
+
+                {/* Reservas da Empresa com destaque para quem solicitou */}
+                {(activeCompanyDetail.reservations || []).length > 0 && (
+                  <div className="space-y-2">
+                    <div className="font-black text-foreground flex items-center justify-between">
+                      <span>📅 Reservas da Empresa ({(activeCompanyDetail.reservations || []).length})</span>
+                    </div>
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                      {[...(activeCompanyDetail.reservations || [])]
+                        .sort((a: any, b: any) => String(b.checkinDate || "").localeCompare(String(a.checkinDate || "")))
+                        .slice(0, 20)
+                        .map((r: any) => {
+                          const reqNm = String(r.requesterInfo?.name || r.requesterName || "").trim()
+                          const reqRl = String(r.requesterInfo?.role || "").trim()
+                          return (
+                            <div key={r.id || r.code} className="p-2.5 rounded-xl bg-muted/20 border border-border flex items-center justify-between gap-2 flex-wrap">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-bold font-mono text-[#0F3D4C] dark:text-[#E5C98B]">{r.code || `#${r.id}`}</span>
+                                  <span className="text-foreground font-semibold">{r.guestName || "Hóspede"}</span>
+                                  <span className="text-[10px] text-muted-foreground">
+                                    • Flat {r.flatNumber || "-"} • {r.checkinDate} → {r.checkoutDate}
+                                  </span>
+                                </div>
+                                {reqNm && (
+                                  <div className="text-[10px] text-muted-foreground mt-0.5 flex items-center gap-1">
+                                    <UserCheck className="w-3 h-3 text-[#C5A059] shrink-0" />
+                                    <span>Solicitante: <strong className="text-foreground">{reqNm}</strong>{reqRl ? ` (${reqRl})` : ""}</span>
+                                  </div>
+                                )}
+                              </div>
+                              <span className="font-mono font-bold text-foreground">
+                                R$ {Number(r.totalAmount || 0).toFixed(2)}
+                              </span>
+                            </div>
+                          )
+                        })}
+                    </div>
+                  </div>
+                )}
 
                 {/* Lista de Boletos da Empresa */}
                 <div className="space-y-2">
