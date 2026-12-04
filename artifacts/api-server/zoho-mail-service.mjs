@@ -172,6 +172,12 @@ export function ensureWebmailCollections(db) {
   if (!Array.isArray(db.processedB2bCancelEmailKeys)) {
     db.processedB2bCancelEmailKeys = [];
   }
+  if (!Array.isArray(db.processedB2bParsedEmailKeys)) {
+    db.processedB2bParsedEmailKeys = [];
+  }
+  if (!Array.isArray(db.processedB2bAiEmailKeys)) {
+    db.processedB2bAiEmailKeys = [];
+  }
 
   // Semeia mensagens iniciais de demonstração operacional na Caixa de Entrada caso esteja vazia,
   // permitindo testar leitura em thread, resposta rápida, anexos e vínculo com reservas imediatamente.
@@ -298,6 +304,76 @@ function markProcessedZohoB2bCancelKey(db, keys = []) {
   if (db.processedB2bCancelEmailKeys.length > 2000) {
     db.processedB2bCancelEmailKeys.length = 2000;
   }
+}
+
+export function hasProcessedZohoB2bParsedKey(db, keys = []) {
+  if (!db || !Array.isArray(db.processedB2bParsedEmailKeys)) return false;
+  return keys.some(k => k && db.processedB2bParsedEmailKeys.includes(k));
+}
+
+export function markProcessedZohoB2bParsedKey(db, keys = []) {
+  if (!db) return;
+  if (!Array.isArray(db.processedB2bParsedEmailKeys)) {
+    db.processedB2bParsedEmailKeys = [];
+  }
+  for (const k of keys) {
+    if (!k) continue;
+    if (!db.processedB2bParsedEmailKeys.includes(k)) {
+      db.processedB2bParsedEmailKeys.unshift(k);
+    }
+  }
+  if (db.processedB2bParsedEmailKeys.length > 3000) {
+    db.processedB2bParsedEmailKeys.length = 3000;
+  }
+}
+
+export function hasProcessedZohoB2bAiKey(db, keys = []) {
+  if (!db || !Array.isArray(db.processedB2bAiEmailKeys)) return false;
+  return keys.some(k => k && db.processedB2bAiEmailKeys.includes(k));
+}
+
+export function markProcessedZohoB2bAiKey(db, keys = []) {
+  if (!db) return;
+  if (!Array.isArray(db.processedB2bAiEmailKeys)) {
+    db.processedB2bAiEmailKeys = [];
+  }
+  for (const k of keys) {
+    if (!k) continue;
+    if (!db.processedB2bAiEmailKeys.includes(k)) {
+      db.processedB2bAiEmailKeys.unshift(k);
+    }
+  }
+  if (db.processedB2bAiEmailKeys.length > 3000) {
+    db.processedB2bAiEmailKeys.length = 3000;
+  }
+}
+
+function isNonB2bSystemSender(fromEmail = "") {
+  const fromLower = String(fromEmail || "").toLowerCase();
+  return (
+    fromLower.includes("corpflats.com.br") ||
+    fromLower.includes("@booking.com") ||
+    fromLower.includes("@airbnb.com") ||
+    fromLower.includes("@expedia.com") ||
+    fromLower.includes("@decolar.com") ||
+    fromLower.includes("@channex.io") ||
+    fromLower.includes("mailer-daemon") ||
+    fromLower.includes("postmaster@") ||
+    fromLower.includes("pfbestacionamentos") ||
+    fromLower.includes("@zoho.com") ||
+    fromLower.includes("@zohocorp.com") ||
+    fromLower.includes("@google.com") ||
+    fromLower.includes("@accounts.google.com") ||
+    fromLower.includes("@facebookmail.com") ||
+    fromLower.includes("@instagram.com") ||
+    fromLower.includes("@linkedin.com") ||
+    fromLower.includes("@stone.com.br") ||
+    fromLower.includes("@mercadopago") ||
+    fromLower.includes("@bancointer") ||
+    fromLower.includes("@inter.co") ||
+    fromLower.includes("@render.com") ||
+    fromLower.includes("@github.com")
+  );
 }
 
 /**
@@ -1194,9 +1270,22 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         rawZohoMessages.push(...msgRes.data);
       }
     } else if (folder === "inbox" || folder === "newsletters" || folder === "starred" || folder === "archive") {
-      // Sincroniza em paralelo TODAS as caixas de entrada do Zoho (Inbox principal + Notification + Newsletter)
-      const targetFolders = zohoFolderMap.inboxFolderIds.length > 0
-        ? zohoFolderMap.inboxFolderIds.slice(0, 6)
+      // Para sincronização da Caixa de Entrada principal, exclui pastas de newsletter/marketing/spam/lixeira e limita a 3 pastas
+      // para evitar estouro/evicção do cache local zohoMessagesCache (que disparava reprocessamento infinito).
+      const rawInboxIds = zohoFolderMap.inboxFolderIds.length > 0
+        ? zohoFolderMap.inboxFolderIds
+        : (zohoFolderMap.inbox ? [zohoFolderMap.inbox] : [null]);
+      const filteredInboxIds =
+        folder === "inbox"
+          ? rawInboxIds
+              .filter(fId => {
+                const fName = String(zohoFolderMap.folderNameById?.[String(fId || "")] || "").toLowerCase();
+                return !/newsletter|marketing|spam|trash|lixeira|junk|promo/i.test(fName);
+              })
+              .slice(0, 3)
+          : rawInboxIds.slice(0, 6);
+      const targetFolders = filteredInboxIds.length > 0
+        ? filteredInboxIds
         : (zohoFolderMap.inbox ? [zohoFolderMap.inbox] : [null]);
 
       const requests = targetFolders.map(fId => {
@@ -1224,8 +1313,10 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
 
     let addedOrUpdated = 0;
     let b2bCancelProcessedMutated = false;
+    let b2bLedgerMutated = false;
     const nowSyncMs = Date.now();
     const MAX_AUTONOMOUS_CANCEL_AGE_MS = 24 * 60 * 60 * 1000; // 24 horas (evita disparar alertas retroativos de e-mails antigos)
+    const MAX_BACKGROUND_B2B_AI_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias (e-mails históricos antigos não acionam Gemini em background)
 
     // Ordena cronologicamente (mais antigos primeiro) para que confirmações cheguem ao banco antes de seus cancelamentos
     // quando ambos forem recebidos na mesma janela de sincronização, mantendo os mais novos no topo via unshift ao final.
@@ -1282,11 +1373,24 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         created_at: isoDate,
         source: "zoho_api"
       };
+      const fromLower = String(mapped.fromEmail || "").toLowerCase();
+      const folderNameLower = String(mapped.zohoFolderName || "").toLowerCase();
+      const isNonB2bSystemOrMarketing =
+        resolvedFolder !== "inbox" ||
+        /newsletter|marketing|spam|trash|lixeira|junk|sent|enviado/i.test(folderNameLower) ||
+        isNonB2bSystemSender(mapped.fromEmail);
+
+      const hasB2bContextCue =
+        fromLower.includes("b2breservas") ||
+        /\b(?:b2b\s*reservas|reserva|voucher|hospedagem|check-?in|hotel|tarifa|di[aá]ria|ag[eê]ncia|tour|viagens|travel|turismo|conf_reserva|ordem\s+de\s+hospedagem|faturado|h[oó]spede)\b/i.test(
+          `${mapped.fromEmail || ""} ${mapped.subject || ""} ${mapped.snippet || ""}`
+        );
+
       const subjResMatch =
         String(mapped.subject || "").match(/Confirma[cç][aã]o\s+(?:d[ae]\s+)?(?:Reserva\s*)?[\s:\-#]*(\d{7,10})/i) ||
         String(mapped.subject || "").match(/Cancelamento\s+(?:d[aeo]\s+)?(?:Reserva\s*)?[\s:\-#]*(\d{6,12})/i) ||
         String(mapped.subject || "").match(/Reserva(?:\s+B2B)?\s*[\s:\-#]+(\d{7,10})/i) ||
-        String(mapped.subject || "").match(/\b(2[4-9]\d{6})\b/);
+        (hasB2bContextCue ? String(mapped.subject || "").match(/\b(2[4-9]\d{6})\b/) : null);
       const subjResNum = subjResMatch ? String(subjResMatch[1] || "").trim() : "";
 
       const extractAttList = (attRes) => {
@@ -1297,18 +1401,6 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
         if (Array.isArray(attRes.raw?.data)) return attRes.raw.data;
         return [];
       };
-
-      const fromLower = String(mapped.fromEmail || "").toLowerCase();
-      const folderNameLower = String(mapped.zohoFolderName || "").toLowerCase();
-      const isNonB2bSystemOrMarketing =
-        resolvedFolder !== "inbox" ||
-        /newsletter|marketing|spam|trash|lixeira|sent|enviado/i.test(folderNameLower) ||
-        fromLower.includes("corpflats.com.br") ||
-        fromLower.includes("@booking.com") ||
-        fromLower.includes("@airbnb.com") ||
-        fromLower.includes("@expedia.com") ||
-        fromLower.includes("@decolar.com") ||
-        fromLower.includes("@channex.io");
 
       const messagePreview = {
         subject: mapped.subject,
@@ -1456,6 +1548,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
 
       const isB2bConfirmationEmail =
         mapped.direction === "inbound" &&
+        !isNonB2bSystemOrMarketing &&
         !mapped.b2bCancelled &&
         !previewIntent.isCancellation &&
         !isB2bCancellationCandidate &&
@@ -1479,7 +1572,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
               r.checkinDate &&
               r.agencyName &&
               r.agencyCnpj &&
-              r.agencyAgentEmail &&
+              (r.agencyAgentEmail || r.agencyAgentPhone) &&
               r.companyName &&
               r.companyCnpj &&
               Array.isArray(r.nfDeliveryEmails) &&
@@ -1492,16 +1585,42 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             )
         );
 
+      const isStaleForBackgroundAi = msgTimeMs > 0 && (nowSyncMs - msgTimeMs) > MAX_BACKGROUND_B2B_AI_AGE_MS;
+      if (existingMsg?.b2bParsed && !hasProcessedZohoB2bParsedKey(db, [zId])) {
+        markProcessedZohoB2bParsedKey(db, [zId]);
+        b2bLedgerMutated = true;
+      }
+      if (existingMsg?.b2bAiAttempted && !hasProcessedZohoB2bAiKey(db, [zId])) {
+        markProcessedZohoB2bAiKey(db, [zId]);
+        b2bLedgerMutated = true;
+      }
+      const alreadyParsedPersistently = Boolean(
+        existingMsg?.b2bParsed || hasProcessedZohoB2bParsedKey(db, [zId])
+      );
+      const alreadyAiAttemptedPersistently = Boolean(
+        existingMsg?.b2bAiAttempted || hasProcessedZohoB2bAiKey(db, [zId])
+      );
+      if (alreadyAiAttemptedPersistently) {
+        mapped.b2bAiAttempted = true;
+      }
+
       const prevParseAttempts = Number(existingMsg?.b2bParseAttempts || 0);
       const prevParseAtMs = existingMsg?.b2bLastParseAt ? new Date(existingMsg.b2bLastParseAt).getTime() : 0;
       const withinParseCooldown = prevParseAtMs > 0 && (Date.now() - prevParseAtMs) < 6 * 60 * 60 * 1000;
-      const canRetryIncompleteB2b = Boolean(subjResNum && !hasCompleteB2bReservation && prevParseAttempts < 2 && !withinParseCooldown);
+      const canRetryIncompleteB2b = Boolean(
+        existingMsg &&
+        subjResNum &&
+        !isStaleForBackgroundAi &&
+        !hasCompleteB2bReservation &&
+        prevParseAttempts < 2 &&
+        !withinParseCooldown
+      );
 
       const needsB2bParse =
         !mapped.b2bCancelled &&
         !isKnownCancelledB2b &&
         isB2bConfirmationEmail &&
-        (!existingMsg?.b2bParsed || canRetryIncompleteB2b);
+        (!alreadyParsedPersistently || canRetryIncompleteB2b);
 
       if (needsB2bParse) {
         mapped.b2bParseAttempts = prevParseAttempts + 1;
@@ -1587,8 +1706,12 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             mapped.b2bCancelProcessed = true;
             mapped.b2bCancelled = true;
             mapped.b2bParsed = true;
+            mapped.b2bAiAttempted = true;
             markProcessedZohoB2bCancelKey(db, [zId, cancelSig]);
+            markProcessedZohoB2bParsedKey(db, [zId]);
+            markProcessedZohoB2bAiKey(db, [zId]);
             b2bCancelProcessedMutated = true;
+            b2bLedgerMutated = true;
             if (!isStaleHistoricalEmail) {
               const cancelRes = await executeAutonomousB2bCancellation(
                 db,
@@ -1605,6 +1728,20 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
               if (cancelRes.cancelled) addedOrUpdated++;
             }
           } else {
+            const hasPayloadToParse = Boolean(combinedRawText || fetchedHtml || attachmentPdfBuffers.length > 0);
+            const skipAiForThisMsg = Boolean(
+              alreadyAiAttemptedPersistently ||
+              isStaleForBackgroundAi ||
+              hasCompleteB2bReservation ||
+              !hasPayloadToParse
+            );
+            if (!skipAiForThisMsg) {
+              mapped.b2bAiAttempted = true;
+              if (!hasProcessedZohoB2bAiKey(db, [zId])) {
+                markProcessedZohoB2bAiKey(db, [zId]);
+                b2bLedgerMutated = true;
+              }
+            }
             const parsedB2b = await fetchAndParseB2bVoucher({
               rawText: combinedRawText,
               emailBodyText: mapped.snippet || "",
@@ -1615,10 +1752,16 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
               cc: mapped.cc || "",
               replyTo: mapped.replyTo || "",
               pdfBuffers: attachmentPdfBuffers,
-              skipAi: Boolean(existingMsg?.b2bAiAttempted),
+              skipAi: skipAiForThisMsg,
               db
             });
-            mapped.b2bAiAttempted = true;
+            if (isStaleForBackgroundAi || !skipAiForThisMsg) {
+              mapped.b2bAiAttempted = true;
+              if (!hasProcessedZohoB2bAiKey(db, [zId])) {
+                markProcessedZohoB2bAiKey(db, [zId]);
+                b2bLedgerMutated = true;
+              }
+            }
             if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
               const ingestRes = ingestB2bVoucherIntoDb(db, parsedB2b, {
                 saveDatabase,
@@ -1632,17 +1775,25 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             const gotCompleteAgency = Boolean(
               parsedB2b.agencyName &&
               parsedB2b.agencyAgentName &&
-              parsedB2b.agencyAgentEmail &&
-              parsedB2b.agencyAgentPhone
+              (parsedB2b.agencyAgentEmail || parsedB2b.agencyAgentPhone)
             );
-            if ((!contentFetchFailed && !attFetchFailed) || gotCompleteAgency) {
+            const shouldMarkParsed =
+              (!contentFetchFailed && !attFetchFailed) ||
+              gotCompleteAgency ||
+              (!parsedB2b.b2bReservationNumber && !contentFetchFailed) ||
+              isStaleForBackgroundAi;
+            if (shouldMarkParsed) {
               mapped.b2bParsed = true;
+              if (!hasProcessedZohoB2bParsedKey(db, [zId])) {
+                markProcessedZohoB2bParsedKey(db, [zId]);
+                b2bLedgerMutated = true;
+              }
             }
           }
         } catch (b2bErr) {
           console.warn("[B2B Sync Parse] Aviso ao processar voucher B2B:", b2bErr?.message || b2bErr);
         }
-      } else if (existingMsg?.b2bParsed || isKnownCancelledB2b) {
+      } else if (alreadyParsedPersistently || isKnownCancelledB2b) {
         mapped.b2bParsed = true;
       }
 
@@ -1724,6 +1875,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
           existingMsg.isStarred !== mapped.isStarred ||
           existingMsg.folder !== mapped.folder ||
           (!existingMsg.b2bParsed && mapped.b2bParsed) ||
+          (!existingMsg.b2bAiAttempted && mapped.b2bAiAttempted) ||
           (!existingMsg.b2bCancelProcessed && mapped.b2bCancelProcessed) ||
           (!existingMsg.guestBounceProcessed && mapped.guestBounceProcessed) ||
           (!existingMsg.receptionBounceProcessed && mapped.receptionBounceProcessed);
@@ -1737,8 +1889,8 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
 
     reconcileFalsePositiveEmailAlerts(db, saveDatabase);
 
-    if (b2bCancelProcessedMutated && typeof saveDatabase === "function") {
-      saveDatabase("zoho_b2b_cancel_processed");
+    if ((b2bCancelProcessedMutated || b2bLedgerMutated) && typeof saveDatabase === "function") {
+      saveDatabase(b2bCancelProcessedMutated ? "zoho_b2b_cancel_processed" : "zoho_b2b_ledger_sync");
     }
 
     zohoTokenCache.lastFolderSyncAt[folder] = Date.now();
@@ -2768,10 +2920,12 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
   }
 
   // Se for confirmação de reserva B2B AINDA NÃO PROCESSADA, extrai dados do voucher e garante vínculo das 4 pontas no banco
+  const detailAlreadyParsed = Boolean(target.b2bParsed || hasProcessedZohoB2bParsedKey(db, [target.id]));
   if (
-    !target.b2bParsed &&
+    !detailAlreadyParsed &&
     !target.b2bCancelled &&
     target.direction === "inbound" &&
+    !isNonB2bSystemSender(target.fromEmail) &&
     (String(target.fromEmail || "").toLowerCase().includes("b2breservas") ||
       /Confirma[cç][aã]o\s+d[ae]\s+Reserva\s*[-:]?\s*\d{7,10}/i.test(target.subject || "") ||
       /\bVOUCHER\b/i.test(target.subject || ""))
@@ -2811,13 +2965,24 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
     if (detailIntent.isCancellation) {
       target.b2bCancelled = true;
       target.b2bParsed = true;
+      target.b2bAiAttempted = true;
+      markProcessedZohoB2bParsedKey(db, [target.id]);
+      markProcessedZohoB2bAiKey(db, [target.id]);
       const cached = (db.zohoMessagesCache || []).find(c => c.id === target.id);
       if (cached) {
         cached.b2bCancelled = true;
         cached.b2bParsed = true;
+        cached.b2bAiAttempted = true;
         cacheMutated = true;
       }
     } else {
+      const detailAlreadyAi = Boolean(
+        target.b2bAiAttempted ||
+        target.b2bParsed ||
+        hasProcessedZohoB2bAiKey(db, [target.id])
+      );
+      target.b2bAiAttempted = true;
+      markProcessedZohoB2bAiKey(db, [target.id]);
       const parsedB2b = await fetchAndParseB2bVoucher({
         rawText: combinedBody,
         emailBodyText: emailBodyPlain,
@@ -2828,10 +2993,9 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
         cc: target.cc || "",
         replyTo: target.replyTo || "",
         pdfBuffers: attachmentPdfBuffers,
-        skipAi: Boolean(target.b2bAiAttempted || target.b2bParsed),
+        skipAi: detailAlreadyAi,
         db
       });
-      target.b2bAiAttempted = true;
       if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
         const ingestRes = ingestB2bVoucherIntoDb(db, parsedB2b, { saveDatabase, autoSendCredentialEmail: false });
         if (ingestRes?.ok) {
@@ -2842,11 +3006,12 @@ export async function getWebmailMessageDetail(db, saveDatabase, messageId, optio
         }
       }
       target.b2bParsed = true;
+      markProcessedZohoB2bParsedKey(db, [target.id]);
+      cacheMutated = true;
       const cached = (db.zohoMessagesCache || []).find(c => c.id === target.id);
       if (cached) {
         cached.b2bParsed = true;
         cached.b2bAiAttempted = true;
-        cacheMutated = true;
       }
     }
   }
@@ -5862,13 +6027,13 @@ export async function extractB2bVoucherWithGeminiAI({
         telemetryModule: "b2b_vouchers"
       });
       const parsedTextOnly = parseB2bJson(textOnlyRes);
+      // Como o Pass 1 já recebe todo o texto nativo do PDF (>=300 chars) + HTML + corpo do e-mail,
+      // evita dobrar o gasto acionando Pass 2 visual só porque um voucher não imprimiu CNPJ ou telefone no PDF.
       const isComplete = Boolean(
         parsedTextOnly &&
         parsedTextOnly.b2bReservationNumber &&
         parsedTextOnly.guestName &&
-        parsedTextOnly.checkinDate &&
-        (parsedTextOnly.agencyAgentEmail || parsedTextOnly.agencyAgentPhone) &&
-        parsedTextOnly.companyCnpj
+        parsedTextOnly.checkinDate
       );
       if (isComplete) {
         return parsedTextOnly;
@@ -6211,8 +6376,7 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
     parsed.guestName &&
     parsed.checkinDate &&
     parsed.agencyName &&
-    parsed.agencyAgentEmail &&
-    parsed.agencyAgentPhone &&
+    (parsed.agencyAgentEmail || parsed.agencyAgentPhone) &&
     parsed.companyName &&
     parsed.companyCnpj &&
     Number(parsed.dailyRate) > 0 &&
@@ -6222,9 +6386,24 @@ export async function fetchAndParseB2bVoucher(input = {}, htmlArg = "", subjectA
   const hasUnreadableMedia =
     collectedImages.length > 0 ||
     (collectedPdfBuffers.length > 0 && extractedPdfTextLen < 80);
+  const combinedHintHay = `${baseOpts.subject || subjectArg || ""} ${baseOpts.fromEmail || ""} ${baseOpts.rawText || baseOpts.text || ""}`.slice(0, 4000);
+  const hasVoucherArtifactOrSignal = Boolean(
+    baseOpts.forceAi === true ||
+    collectedImages.length > 0 ||
+    collectedPdfBuffers.length > 0 ||
+    parsed.b2bReservationNumber ||
+    parsed.voucherUrl ||
+    String(baseOpts.fromEmail || "").toLowerCase().includes("b2breservas") ||
+    /\b(?:b2b\s*reservas|confirma[cç][aã]o\s+d[ae]\s+reserva|ordem\s+de\s+hospedagem|voucher|check-?in|check-?out|di[aá]ria|h[oó]spede)\b/i.test(combinedHintHay)
+  );
   const needsAiExtraction = Boolean(baseOpts.forceAi === true) || hasUnreadableMedia || !hasCoreDetFields;
 
-  if (allowAiCall && needsAiExtraction && (collectedImages.length > 0 || collectedPdfBuffers.length > 0 || baseOpts.rawText || baseOpts.htmlText)) {
+  if (
+    allowAiCall &&
+    needsAiExtraction &&
+    hasVoucherArtifactOrSignal &&
+    (collectedImages.length > 0 || collectedPdfBuffers.length > 0 || baseOpts.rawText || baseOpts.htmlText)
+  ) {
     const aiExtracted = await extractB2bVoucherWithGeminiAI({
       rawText: baseOpts.rawText || baseOpts.text || "",
       htmlText: baseOpts.htmlText || baseOpts.html || "",
@@ -9021,7 +9200,10 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
     r.b2bRepairAttempts = Number(r.b2bRepairAttempts || 0) + 1;
     r.b2bRepairLastAttemptAt = new Date().toISOString();
     metadataMutated = true;
-    const skipAiOnRepair = Boolean(r.b2bRepairAiAttempted);
+    const repairResKey = `repair_res_${r.id}`;
+    const skipAiOnRepair = Boolean(
+      r.b2bRepairAiAttempted || hasProcessedZohoB2bAiKey(db, [repairResKey])
+    );
 
     const beforeSig = JSON.stringify([
       r.agencyId || "",
@@ -9099,6 +9281,14 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
         }
 
         try {
+          const skipAiForRepairMsg = Boolean(
+            skipAiOnRepair ||
+            msg.b2bAiAttempted ||
+            hasProcessedZohoB2bAiKey(db, [msg.id, repairResKey])
+          );
+          r.b2bRepairAiAttempted = true;
+          msg.b2bAiAttempted = true;
+          markProcessedZohoB2bAiKey(db, [msg.id, repairResKey]);
           const parsed = await fetchAndParseB2bVoucher({
             rawText: [msg.snippet || "", pdfText].filter(Boolean).join("\n"),
             htmlText,
@@ -9108,10 +9298,9 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
             replyTo: msg.replyTo || msg.replyToAddress || "",
             voucherUrl: r.voucherUrl || r.b2bVoucherUrl || "",
             pdfBuffers,
-            skipAi: skipAiOnRepair,
+            skipAi: skipAiForRepairMsg,
             db
           });
-          r.b2bRepairAiAttempted = true;
           if (parsed.b2bReservationNumber || resNum) {
             if (!parsed.b2bReservationNumber) parsed.b2bReservationNumber = resNum;
             if (!parsed.guestName) parsed.guestName = r.guestName;
@@ -9130,14 +9319,20 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
     const savedVoucherUrl = r.voucherUrl || r.b2bVoucherUrl || "";
     if (stillMissingContact && savedVoucherUrl && process.env.NODE_ENV !== "test") {
       try {
+        const skipAiForUrl = Boolean(
+          skipAiOnRepair ||
+          r.b2bRepairAiAttempted ||
+          hasProcessedZohoB2bAiKey(db, [repairResKey])
+        );
+        r.b2bRepairAiAttempted = true;
+        markProcessedZohoB2bAiKey(db, [repairResKey]);
         const parsedFromUrl = await fetchAndParseB2bVoucher({
           rawText: "",
           voucherUrl: savedVoucherUrl,
           forceFetch: true,
-          skipAi: skipAiOnRepair || Boolean(r.b2bRepairAiAttempted),
+          skipAi: skipAiForUrl,
           db
         });
-        r.b2bRepairAiAttempted = true;
         if (parsedFromUrl.agencyName && !r.agencyName) {
           r.agencyName = parsedFromUrl.agencyName;
           r.agencyTradeName = parsedFromUrl.agencyName;
@@ -9359,6 +9554,10 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
   if (intent.isCancellation) {
     if (!hasProcessedZohoB2bCancelKey(db, webhookCancelKeys)) {
       markProcessedZohoB2bCancelKey(db, webhookCancelKeys);
+      if (webhookZId) {
+        markProcessedZohoB2bParsedKey(db, [webhookZId]);
+        markProcessedZohoB2bAiKey(db, [webhookZId]);
+      }
       try {
         directCancelResult = await executeAutonomousB2bCancellation(db, emailData, {
           saveDatabase
@@ -9369,12 +9568,19 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
     }
   } else {
     const isB2bCandidate =
-      (rawSubj &&
+      !isNonB2bSystemSender(rawFrom) &&
+      ((rawSubj &&
         (rawFrom.toLowerCase().includes("b2breservas") ||
           /(?:Confirma[cç][aã]o\s+d[ae]\s+Reserva|Reserva\s+Confirmada|\bVoucher\b)[\s\S]*?\b\d{6,12}\b/i.test(rawSubj))) ||
-      /Confirma[cç][aã]o\s+d[ae]\s+Reserva|\bVOUCHER\b|b2breservas\.com\.br/i.test(`${combinedRawText}\n${rawHtml}`);
+        /Confirma[cç][aã]o\s+d[ae]\s+Reserva|\bVOUCHER\b|b2breservas\.com\.br/i.test(`${combinedRawText}\n${rawHtml}`));
 
-    if (isB2bCandidate) {
+    const webhookAlreadyParsed = webhookZId ? hasProcessedZohoB2bParsedKey(db, [webhookZId]) : false;
+    const webhookAlreadyAi = webhookZId ? hasProcessedZohoB2bAiKey(db, [webhookZId]) : false;
+
+    if (isB2bCandidate && !webhookAlreadyParsed) {
+      if (webhookZId) {
+        markProcessedZohoB2bAiKey(db, [webhookZId]);
+      }
       try {
         const parsedB2b = await fetchAndParseB2bVoucher({
           rawText: combinedRawText,
@@ -9386,8 +9592,12 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
           cc: rawCc,
           replyTo: rawReplyTo,
           pdfBuffers: attachmentPdfBuffers,
+          skipAi: webhookAlreadyAi,
           db
         });
+        if (webhookZId) {
+          markProcessedZohoB2bParsedKey(db, [webhookZId]);
+        }
         if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
           directIngest = ingestB2bVoucherIntoDb(db, parsedB2b, {
             saveDatabase,
@@ -9435,7 +9645,8 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
 
   const syncRes = await syncZohoMessagesToCache(db, {
     folder: "inbox",
-    limit: 40,
+    limit: 25,
+    incremental: true,
     saveDatabase
   });
 

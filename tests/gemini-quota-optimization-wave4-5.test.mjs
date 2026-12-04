@@ -8,6 +8,9 @@ import {
   getGeminiTelemetrySnapshot,
   resetGeminiTelemetry,
   clearGeminiCooldowns,
+  checkGeminiModuleRateLimit,
+  resetGeminiModuleRateLimits,
+  GEMINI_MODULE_RATE_LIMITS,
   GEMINI_LITE_MODEL,
   GEMINI_FLASH_MODEL
 } from "../artifacts/api-server/gemini-interactions-client.mjs";
@@ -22,7 +25,14 @@ import {
   getBotActionsSettings
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 
-import { extractB2bVoucherWithGeminiAI } from "../artifacts/api-server/zoho-mail-service.mjs";
+import {
+  extractB2bVoucherWithGeminiAI,
+  fetchAndParseB2bVoucher,
+  syncZohoMessagesToCache,
+  handleZohoIncomingWebhook,
+  hasProcessedZohoB2bParsedKey,
+  hasProcessedZohoB2bAiKey
+} from "../artifacts/api-server/zoho-mail-service.mjs";
 
 test("Item 2: pré-filtro paused vehicle bloqueia mensagens triviais e deixa passar sinais de veículo", () => {
   const trivial = [
@@ -331,4 +341,380 @@ test("Contingência heurística local funciona sem erro quando Gemini retorna in
     }
   });
   assert.ok(res && typeof res.replyText === "string" && res.replyText.length > 10, "Deve responder via fallback heurístico sem ReferenceError");
+});
+
+function createMockZohoAndGeminiFetch({ messagesByFolder, contentByMsgId, geminiResponseObj }) {
+  const stats = { geminiCalls: 0, zohoContentCalls: 0, zohoFolderViews: [] };
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url || "");
+    if (u.includes("generativelanguage.googleapis.com")) {
+      stats.geminiCalls++;
+      return new Response(
+        JSON.stringify({
+          id: `int_mock_${stats.geminiCalls}`,
+          steps: [
+            {
+              type: "model_output",
+              content: [{ type: "text", text: JSON.stringify(geminiResponseObj || {}) }]
+            }
+          ],
+          usage: { total_input_tokens: 900, total_output_tokens: 250, total_tokens: 1150 }
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.includes("/oauth/v2/token")) {
+      return new Response(JSON.stringify({ access_token: "mock_zoho_token", expires_in: 3600 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    if (u.includes("/folders") && !u.includes("/messages/")) {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { folderId: "f_inbox", folderName: "Inbox", folderPath: "/Inbox" },
+            { folderId: "f_news", folderName: "Newsletter", folderPath: "/Newsletter" }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (u.includes("/messages/view")) {
+      const m = u.match(/folderId=([^&]+)/);
+      const fid = m ? decodeURIComponent(m[1]) : "f_inbox";
+      stats.zohoFolderViews.push(fid);
+      return new Response(JSON.stringify({ data: messagesByFolder[fid] || [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    if (u.includes("/content")) {
+      stats.zohoContentCalls++;
+      const m = u.match(/messages\/([^/]+)\/content/);
+      const mid = m ? m[1] : "";
+      return new Response(JSON.stringify({ data: { content: contentByMsgId[mid] || "<p>Sem conteudo</p>" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    if (u.includes("/attachmentinfo")) {
+      return new Response(JSON.stringify({ data: { attachments: [] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ data: {} }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+  return { fetchImpl, stats };
+}
+
+function createBaseZohoDb() {
+  return {
+    settings: {
+      geminiApiKey: "test-gemini-key-billing-guard-1234",
+      webmailSeededV1: true,
+      zohoOAuth: {
+        clientId: "cid",
+        clientSecret: "csec",
+        refreshToken: "rtok",
+        accountId: "acc123",
+        dc: "com"
+      }
+    },
+    reservations: [],
+    guests: [],
+    agencies: [],
+    companies: [],
+    flats: [{ id: 1, number: "113", isActive: true }],
+    zohoMessagesCache: [],
+    webmailInboundMessages: [],
+    processedB2bCancelEmailKeys: [],
+    processedB2bParsedEmailKeys: [],
+    processedB2bAiEmailKeys: []
+  };
+}
+
+test("Anti-Loop Zoho B2B: cache eviction (pruneDatabase) NÃO reprocessa nem rechama Gemini no e-mail já processado", async () => {
+  resetGeminiModuleRateLimits();
+  clearGeminiCooldowns();
+  const origFetch = globalThis.fetch;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+
+  const recentTs = Date.now() - 10 * 60 * 1000;
+  const { fetchImpl, stats } = createMockZohoAndGeminiFetch({
+    messagesByFolder: {
+      f_inbox: [
+        {
+          messageId: "1765000001001",
+          folderId: "f_inbox",
+          fromAddress: "naoresponda@b2breservas.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Confirmação de Reserva - 25291001",
+          summary: "Voucher B2B parcial sem telefone",
+          receivedTime: recentTs,
+          hasAttachment: "0"
+        }
+      ],
+      f_news: [
+        {
+          messageId: "1765000001099",
+          folderId: "f_news",
+          fromAddress: "ofertas@promo.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Promoção Voucher 25299999",
+          summary: "Oferta newsletter",
+          receivedTime: recentTs,
+          hasAttachment: "0"
+        }
+      ]
+    },
+    contentByMsgId: {
+      "1765000001001": "<p>Confirmação de Reserva 25291001 - Hóspede CARLOS MENDES - Check-in 10/12/2026</p>"
+    },
+    geminiResponseObj: {
+      b2bReservationNumber: "25291001",
+      guestName: "CARLOS MENDES",
+      checkinDate: "2026-12-10",
+      checkoutDate: "2026-12-12"
+    }
+  });
+  globalThis.fetch = fetchImpl;
+
+  try {
+    const db = createBaseZohoDb();
+    let saveCalls = 0;
+    const saveDatabase = () => { saveCalls++; };
+
+    // Ciclo 1: e-mail novo → chama Gemini 1 vez e grava nos ledgers persistentes
+    await syncZohoMessagesToCache(db, { folder: "inbox", limit: 25, incremental: true, saveDatabase });
+    assert.equal(stats.geminiCalls, 1, "Ciclo 1 deve chamar Gemini no máximo 1 vez");
+    assert.equal(stats.zohoFolderViews.includes("f_news"), false, "Sync inbox não deve puxar pasta Newsletter");
+    assert.equal(hasProcessedZohoB2bParsedKey(db, ["zoho_1765000001001"]), true);
+    assert.equal(hasProcessedZohoB2bAiKey(db, ["zoho_1765000001001"]), true);
+    assert.ok(saveCalls >= 1, "Deve persistir o ledger via saveDatabase");
+
+    // Simula evicção completa do cache (como pruneDatabase truncando zohoMessagesCache)
+    db.zohoMessagesCache = [];
+    const contentCallsBeforeEvictionSync = stats.zohoContentCalls;
+
+    // Ciclo 2: mesmo e-mail retorna do Zoho com existingMsg=null → 0 chamadas Gemini e 0 fetch /content!
+    await syncZohoMessagesToCache(db, { folder: "inbox", limit: 25, incremental: true, saveDatabase });
+    assert.equal(stats.geminiCalls, 1, "Após evicção do cache, NÃO pode rechamar Gemini!");
+    assert.equal(stats.zohoContentCalls, contentCallsBeforeEvictionSync, "Após evicção, NÃO deve rebaixar conteúdo do e-mail já processado!");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+  }
+});
+
+test("Anti-Loop Zoho B2B: bloqueia falsos positivos (Booking, Airbnb, CorpFlats, CEP 279xxxxx) e e-mails históricos > 7 dias", async () => {
+  resetGeminiModuleRateLimits();
+  clearGeminiCooldowns();
+  const origFetch = globalThis.fetch;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+
+  const recentTs = Date.now() - 5 * 60 * 1000;
+  const staleTs = Date.now() - 15 * 24 * 60 * 60 * 1000; // 15 dias atrás
+  const { fetchImpl, stats } = createMockZohoAndGeminiFetch({
+    messagesByFolder: {
+      f_inbox: [
+        {
+          messageId: "1765000002001",
+          folderId: "f_inbox",
+          fromAddress: "noreply@booking.com",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Nova reserva Booking 26123456",
+          summary: "Confirmação Booking.com",
+          receivedTime: recentTs
+        },
+        {
+          messageId: "1765000002002",
+          folderId: "f_inbox",
+          fromAddress: "automated@airbnb.com",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Reserva 27913000 confirmada",
+          summary: "Airbnb",
+          receivedTime: recentTs
+        },
+        {
+          messageId: "1765000002003",
+          folderId: "f_inbox",
+          fromAddress: "reservas@corpflats.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Confirmação de Reserva 25299988",
+          summary: "Cópia interna CorpFlats",
+          receivedTime: recentTs
+        },
+        {
+          messageId: "1765000002004",
+          folderId: "f_inbox",
+          fromAddress: "financeiro@fornecedor-local.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Boleto entrega CEP 27913000 Macaé",
+          summary: "Segue boleto de material de limpeza",
+          receivedTime: recentTs
+        },
+        {
+          messageId: "1765000002005",
+          folderId: "f_inbox",
+          fromAddress: "naoresponda@b2breservas.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Confirmação de Reserva - 25288005",
+          summary: "E-mail antigo de 15 dias atrás",
+          receivedTime: staleTs
+        }
+      ]
+    },
+    contentByMsgId: {
+      "1765000002005": "<p>Confirmação de Reserva 25288005 antiga</p>"
+    }
+  });
+  globalThis.fetch = fetchImpl;
+
+  try {
+    const db = createBaseZohoDb();
+    await syncZohoMessagesToCache(db, { folder: "inbox", limit: 25, incremental: true });
+    assert.equal(stats.geminiCalls, 0, "NENHUM falso positivo ou e-mail >7 dias deve acionar Gemini!");
+    assert.equal(hasProcessedZohoB2bAiKey(db, ["zoho_1765000002005"]), true, "E-mail histórico >7d deve ser carimbado no ledger AI");
+    assert.equal(hasProcessedZohoB2bParsedKey(db, ["zoho_1765000002005"]), true, "E-mail histórico >7d deve ser carimbado no ledger Parsed");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+  }
+});
+
+test("Anti-Loop Zoho Webhook + Sync: não duplica chamada Gemini para o mesmo messageId", async () => {
+  resetGeminiModuleRateLimits();
+  clearGeminiCooldowns();
+  const origFetch = globalThis.fetch;
+  const origNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+
+  const recentTs = Date.now() - 60 * 1000;
+  const { fetchImpl, stats } = createMockZohoAndGeminiFetch({
+    messagesByFolder: {
+      f_inbox: [
+        {
+          messageId: "1765000003001",
+          folderId: "f_inbox",
+          fromAddress: "naoresponda@b2breservas.com.br",
+          toAddress: "reservas@corpflats.com.br",
+          subject: "Confirmação de Reserva - 25293001",
+          summary: "Voucher B2B via webhook",
+          receivedTime: recentTs
+        }
+      ]
+    },
+    contentByMsgId: {
+      "1765000003001": "<p>Confirmação de Reserva 25293001 - Hóspede MARIANA COSTA - Check-in 14/12/2026</p>"
+    },
+    geminiResponseObj: {
+      b2bReservationNumber: "25293001",
+      guestName: "MARIANA COSTA",
+      checkinDate: "2026-12-14",
+      checkoutDate: "2026-12-16"
+    }
+  });
+  globalThis.fetch = fetchImpl;
+
+  try {
+    const db = createBaseZohoDb();
+    await handleZohoIncomingWebhook(db, () => {}, {
+      messageId: "1765000003001",
+      folderId: "f_inbox",
+      fromAddress: "naoresponda@b2breservas.com.br",
+      subject: "Confirmação de Reserva - 25293001",
+      summary: "Voucher B2B via webhook",
+      content: "<p>Confirmação de Reserva 25293001 - Hóspede MARIANA COSTA - Check-in 14/12/2026</p>"
+    });
+    assert.equal(stats.geminiCalls, 1, "Webhook + syncZohoMessagesToCache imediato deve chamar Gemini apenas 1 vez (nunca 2!)");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = origNodeEnv;
+  }
+});
+
+test("Anti-Loop Pass 1 PDF nativo + hasVoucherArtifactOrSignal + Rate Limiter por módulo", async () => {
+  // 1. Pass 1 com texto nativo rico (>=300 chars) sem companyCnpj NÃO dispara Pass 2 visual
+  const origFetch = globalThis.fetch;
+  let passCalls = 0;
+  globalThis.fetch = async () => {
+    passCalls++;
+    return new Response(
+      JSON.stringify({
+        id: `int_p1_${passCalls}`,
+        steps: [
+          {
+            type: "model_output",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  b2bReservationNumber: "25294001",
+                  guestName: "ROBERTO ALVES",
+                  checkinDate: "2026-12-18"
+                })
+              }
+            ]
+          }
+        ]
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  try {
+    const richPdf = "CONFIRMACAO DE RESERVA 25294001 HOSPEDE ROBERTO ALVES CHECKIN 18/12/2026 SEM CNPJ IMPRESSO NO VOUCHER ".repeat(4);
+    const out = await extractB2bVoucherWithGeminiAI({
+      pdfText: richPdf,
+      extractedPdfTextLen: richPdf.length,
+      pdfBuffers: [Buffer.from("%PDF-1.4 fake")],
+      apiKey: "test-key-p1-only"
+    });
+    assert.equal(out?.b2bReservationNumber, "25294001");
+    assert.equal(passCalls, 1, "Pass 1 com trio central válido não deve escalar para Pass 2 visual só por faltar CNPJ");
+
+    // 2. fetchAndParseB2bVoucher bloqueia texto genérico sem sinal de voucher/hotel
+    const origEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    passCalls = 0;
+    try {
+      await fetchAndParseB2bVoucher({
+        rawText: "Boa tarde, segue o relatório mensal de contabilidade do escritório.",
+        subject: "Relatório Contábil Novembro",
+        fromEmail: "contador@escritorio.com.br",
+        geminiApiKey: "test-key-generic-block"
+      });
+      assert.equal(passCalls, 0, "Texto genérico sem sinal de voucher/hotel não deve chamar Gemini");
+    } finally {
+      if (origEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = origEnv;
+    }
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Trava anti-loop por módulo (checkGeminiModuleRateLimit) limita b2b_vouchers ao teto horário
+  resetGeminiModuleRateLimits();
+  const limit = GEMINI_MODULE_RATE_LIMITS.b2b_vouchers.maxPerHour;
+  const baseNow = Date.now();
+  for (let i = 0; i < limit; i++) {
+    const r = checkGeminiModuleRateLimit("b2b_vouchers", { nowMs: baseNow + i, record: true, enforceInTest: true });
+    assert.equal(r.allowed, true, `Chamada ${i + 1}/${limit} deveria passar`);
+  }
+  const blocked = checkGeminiModuleRateLimit("b2b_vouchers", { nowMs: baseNow + limit + 1, record: true, enforceInTest: true });
+  assert.equal(blocked.allowed, false, "Chamada acima do teto horário deve ser bloqueada");
+  assert.equal(blocked.scope, "module_hour");
+  resetGeminiModuleRateLimits();
+  const afterReset = checkGeminiModuleRateLimit("b2b_vouchers", { nowMs: baseNow + limit + 2, record: false, enforceInTest: true });
+  assert.equal(afterReset.allowed, true);
 });

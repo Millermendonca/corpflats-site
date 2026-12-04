@@ -21864,9 +21864,11 @@ function pruneDatabase() {
     lostAndFound: 300,
     garageAuthorizations: 300,
     reservationCommunications: 150,
-    zohoMessagesCache: 120,
+    zohoMessagesCache: 250,
     processedB2bCancelEmailKeys: 2000,
     processedB2bCancelAlerts: 1000,
+    processedB2bParsedEmailKeys: 3000,
+    processedB2bAiEmailKeys: 3000,
     webmailInboundMessages: 80,
     emailQueue: 40,
     serviceOrders: 500,
@@ -40698,7 +40700,40 @@ export function getUnifiedReservationsForScope(scope, targetDb = db) {
       ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
     );
 
-    const hasRequesterAccess = Boolean(isCompanyOrAgencyMatch || isRequesterMatch);
+    const effectiveRequesterMatch = (() => {
+      if (!isRequesterMatch) return false;
+      if (!isExplicitPrivacyHidden || !isGuestMatch || isCompanyOrAgencyMatch) return true;
+      const guestEmailSet = new Set(
+        _fhParseEmails([r.guestEmail, ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.email) : [])])
+      );
+      const guestPhonesList = [
+        r.guestPhone,
+        ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.phone) : [])
+      ].filter(Boolean);
+      const guestDocSet = new Set(
+        [r.guestDocument, ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.cpf || rg?.document) : [])]
+          .map(normalizeDoc)
+          .filter(d => d && d.length >= 5)
+      );
+      const distinctEmail = (rawVal) => _fhParseEmails(rawVal).some(em => scope.emails.has(em) && !guestEmailSet.has(em));
+      const distinctPhone = (rawVal) => Boolean(rawVal && _fhPhoneMatchesSet(rawVal, scope.phones) && !guestPhonesList.some(gp => phonesMatch(rawVal, gp)));
+      const distinctDoc = (rawVal) => {
+        const d = normalizeDoc(rawVal);
+        return Boolean(d && d.length >= 5 && scope.documents.has(d) && !guestDocSet.has(d));
+      };
+      return Boolean(
+        distinctEmail([r.requesterEmail, r.requesterInfo?.email, r.agencyAgentEmail, r.financialResponsible?.email, r.nfDeliveryEmails]) ||
+        distinctPhone(r.requesterPhone) ||
+        distinctPhone(r.requesterInfo?.phone) ||
+        distinctPhone(r.requesterInfo?.whatsapp) ||
+        distinctPhone(r.agencyAgentPhone) ||
+        distinctPhone(r.financialResponsible?.phone) ||
+        distinctDoc(r.requesterInfo?.cpf || r.requesterInfo?.document) ||
+        distinctDoc(r.financialResponsible?.document)
+      );
+    })();
+
+    const hasRequesterAccess = Boolean(isCompanyOrAgencyMatch || effectiveRequesterMatch);
     const hideFinancialForGuest = Boolean(!hasRequesterAccess && (isB2b || isExplicitPrivacyHidden || isSeparateRequester));
     const accessRole = hasRequesterAccess
       ? (isGuestMatch ? "requester_and_guest" : "requester")
@@ -55887,12 +55922,8 @@ function ensureLocalRequesterPortalToken(dbInstance, targetResOrPkg) {
   return tok;
 }
 
-function isValidRequesterTokenOrStaff(r, req) {
+function isValidRequesterTokenOrStaff(r, req, options) {
   if (!r) return false;
-  const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
-  if (authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase())) {
-    return true;
-  }
   const reqTok = String(
     req?.query?.t ||
     req?.query?.token ||
@@ -55902,7 +55933,22 @@ function isValidRequesterTokenOrStaff(r, req) {
     ""
   ).trim();
   const storedTok = String(r.requesterPortalToken || "").trim();
-  return Boolean(storedTok && reqTok && reqTok === storedTok);
+  if (storedTok && reqTok && reqTok === storedTok) {
+    return true;
+  }
+  const allowImplicitStaff = !(options && options.allowImplicitStaff === false);
+  const explicitRequesterIntent =
+    String(req?.query?.requester || "").trim() === "1" ||
+    String(req?.query?.view || "").trim().toLowerCase() === "requester" ||
+    String(req?.headers?.["x-requester-view"] || "").trim() === "1";
+  if (!allowImplicitStaff && !explicitRequesterIntent) {
+    return false;
+  }
+  const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
+  if (authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase())) {
+    return true;
+  }
+  return false;
 }
 
 app.get("/api/pms/requester-portal/:code", async (req, res) => {
@@ -56535,7 +56581,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const guestQueryVal = String(req.query?.guest || req.query?.guestIndex || req.query?.hospede || "").trim();
   const isCompanionGuestParam = guestQueryVal === "2" || guestQueryVal === "3";
   const hasValidTokenOrStaff = typeof isValidRequesterTokenOrStaff === "function"
-    ? isValidRequesterTokenOrStaff(r, req)
+    ? isValidRequesterTokenOrStaff(r, req, { allowImplicitStaff: false })
     : (() => {
         const tok = String(req?.query?.t || req?.query?.token || req?.headers?.["x-requester-token"] || "").trim();
         return Boolean(r.requesterPortalToken && tok && tok === String(r.requesterPortalToken).trim());
@@ -56547,12 +56593,21 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       (hasPkgPortal && r.requesterIsGuest1 && !isExplicitPrivacyHidden)
     )
   );
-  // Hóspedes 1/2/3 não-solicitantes nunca visualizam valores financeiros, nem com ?requester=1 sem token válido
+  // Hóspedes 1/2/3 não-solicitantes (e staff abrindo /minha-reserva sem ?requester=1 ou token válido) respeitam integralmente o sigilo tarifário
   const hideFinancialForGuest = Boolean(
     isB2b ||
     isCompanionGuestParam ||
     ((isExplicitPrivacyHidden || isSeparateRequester) && !isRequesterView)
   );
+
+  const resolvedPortalRequesterLabel = (() => {
+    const cand = pkgPortalSummary?.requesterName || portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || "";
+    const guestNmNorm = String(r.guestName || "").trim().toLowerCase();
+    if (hideFinancialForGuest && cand && guestNmNorm && cand.trim().toLowerCase() === guestNmNorm) {
+      return r.companyName || r.agencyTradeName || r.agencyName || null;
+    }
+    return cand || null;
+  })();
 
   const showPackageFinancials = Boolean(pkgPortalSummary && isRequesterView && !hideFinancialForGuest);
   const portalEffectiveTotal = showPackageFinancials ? pkgPortalSummary.totalAmount : resolvedTotal;
@@ -56578,8 +56633,8 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     boletos: guestPortalFinDocs.boletos,
     preBoletos: guestPortalFinDocs.preBoletos,
     isExpiredPreReservation: showPackageFinancials ? Boolean(pkgPortalSummary.isAllExpired) : isExpiredPreRes,
-    requesterName: isSeparateRequester || showPackageFinancials
-      ? (pkgPortalSummary?.requesterName || portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || null)
+    requesterName: (isSeparateRequester || isExplicitPrivacyHidden || showPackageFinancials)
+      ? resolvedPortalRequesterLabel
       : null,
     reservation: {
       id: r.id,
@@ -56594,7 +56649,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       companyName: r.companyName || null,
       hideFinancialForGuest,
       isSeparateRequester,
-      requesterName: isSeparateRequester ? (portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || null) : null,
+      requesterName: (isSeparateRequester || isExplicitPrivacyHidden) ? resolvedPortalRequesterLabel : null,
       serproReservaId: r.serproReservaId || null,
       serproPrecheckinUrl: r.serproPrecheckinUrl || r.link_precheckin || null,
       link_precheckin: r.link_precheckin || r.serproPrecheckinUrl || null,
@@ -56609,7 +56664,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       expiredStayExtension: hideFinancialForGuest ? null : (r.expiredStayExtension || null),
       cancelledAt: r.cancelledAt || null,
       cancellationReason: r.cancellationReason || null,
-      refundStatus: r.refundStatus || null,
+      refundStatus: hideFinancialForGuest ? null : (r.refundStatus || null),
       refundAmount: hideFinancialForGuest ? 0 : (Number(r.refundAmount) || 0),
       refundedAmount: hideFinancialForGuest ? 0 : (Number(r.refundedAmount) || 0),
       refundGateway: hideFinancialForGuest ? null : (r.refundGateway || null),
@@ -56651,14 +56706,18 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       paidAmount: hideFinancialForGuest ? 0 : portalEffectivePaid,
       cardTotalAmount: hideFinancialForGuest ? 0 : portalEffectiveCardTotal,
       cardPendingAmount: hideFinancialForGuest ? 0 : portalEffectiveCardPending,
-      pixDiscountPercent: 5,
+      pixDiscountPercent: hideFinancialForGuest ? 0 : 5,
       isPaid: isB2b ? true : portalEffectiveIsPaid,
       isFaturadoBoleto: isFaturadoPortal,
-      paymentStatus: portalEffectiveIsPaid ? "pago_total" : (isFaturadoPortal ? "pendente" : (r.paymentStatus || "pendente")),
-      paymentMethod: isFaturadoPortal
-        ? (normalizePaymentMethodId(r.paymentMethod) || "boleto_faturado")
-        : ((r.mpPaymentId && !r.pixEndToEndId) ? (r.paymentMethod && r.paymentMethod !== "pix" ? r.paymentMethod : "cartao_credito") : (r.paymentMethod || (r.mpPaymentId ? "cartao_credito" : "pix"))),
-      paidAt: portalEffectiveIsPaid ? (r.paidAt || null) : null,
+      paymentStatus: hideFinancialForGuest
+        ? (portalEffectiveIsPaid || isFaturadoPortal ? "confirmada" : "pendente")
+        : (portalEffectiveIsPaid ? "pago_total" : (isFaturadoPortal ? "pendente" : (r.paymentStatus || "pendente"))),
+      paymentMethod: hideFinancialForGuest
+        ? null
+        : (isFaturadoPortal
+            ? (normalizePaymentMethodId(r.paymentMethod) || "boleto_faturado")
+            : ((r.mpPaymentId && !r.pixEndToEndId) ? (r.paymentMethod && r.paymentMethod !== "pix" ? r.paymentMethod : "cartao_credito") : (r.paymentMethod || (r.mpPaymentId ? "cartao_credito" : "pix")))),
+      paidAt: (portalEffectiveIsPaid && !hideFinancialForGuest) ? (r.paidAt || null) : null,
       pixTxId: (isSettledByCard || (isFaturadoPortal && !r.pixEndToEndId) || hideFinancialForGuest || isExpiredPreRes) ? null : (portalEffectivePixTxId || null),
       pixCopiaECola: ((isFaturadoPortal && !r.pixEndToEndId) || hideFinancialForGuest || isExpiredPreRes) ? null : (portalEffectivePixCopia || null),
       pixEndToEndId: hideFinancialForGuest ? null : (r.pixEndToEndId || null),
@@ -56719,7 +56778,9 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     brasilia: bNow,
     preCheckinBlocked: Boolean(!isPortalUnlocked || isPreReservationBlocked(r)),
     earlyCheckinMessage: (!isPortalUnlocked || isPreReservationBlocked(r))
-      ? "⏳ Pré-reserva aguardando confirmação do pagamento. Apenas após o pagamento a reserva é confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria."
+      ? (hideFinancialForGuest
+          ? "⏳ Pré-reserva aguardando confirmação pelo solicitante responsável. Assim que for confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria."
+          : "⏳ Pré-reserva aguardando confirmação do pagamento. Apenas após o pagamento a reserva é confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria.")
       : (isCheckinToday
           ? (isFlatClean
               ? (isMinibarPendingForEarlyCheckin
@@ -128288,11 +128349,11 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       }, 60000);
     }, 25000);
 
-    // Sincronização periódica de segurança da Caixa de Entrada Zoho (captura vouchers B2B e DSNs da Recepção)
+    // Sincronização periódica de segurança da Caixa de Entrada Zoho (captura vouchers B2B e DSNs da Recepção — webhooks entregam em tempo real)
     setTimeout(() => {
       setInterval(() => {
         if (pgPool && !pgHydratedSuccessfully) return;
-        syncZohoMessagesToCache(db, { folder: "inbox", limit: 30, saveDatabase })
+        syncZohoMessagesToCache(db, { folder: "inbox", limit: 25, incremental: true, saveDatabase })
           .then(() => {
             if (isReceptionEmailFallbackActive(db)) {
               return dispatchRetroactiveTodayReceptionEmailsToWhatsApp(db, saveDatabase, {
@@ -128307,7 +128368,7 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
             })
           )
           .catch(() => {});
-      }, 180000);
+      }, 300000);
     }, 90000);
     // Atualização periódica de rótulos [UH XXX] no Google Contatos após virada de check-in/check-out (30 min)
     setTimeout(() => {

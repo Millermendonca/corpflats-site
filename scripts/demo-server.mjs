@@ -21864,9 +21864,11 @@ function pruneDatabase() {
     lostAndFound: 300,
     garageAuthorizations: 300,
     reservationCommunications: 150,
-    zohoMessagesCache: 120,
+    zohoMessagesCache: 250,
     processedB2bCancelEmailKeys: 2000,
     processedB2bCancelAlerts: 1000,
+    processedB2bParsedEmailKeys: 3000,
+    processedB2bAiEmailKeys: 3000,
     webmailInboundMessages: 80,
     emailQueue: 40,
     serviceOrders: 500,
@@ -128288,11 +128290,11 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       }, 60000);
     }, 25000);
 
-    // Sincronização periódica de segurança da Caixa de Entrada Zoho (captura vouchers B2B e DSNs da Recepção)
+    // Sincronização periódica de segurança da Caixa de Entrada Zoho (captura vouchers B2B e DSNs da Recepção — webhooks entregam em tempo real)
     setTimeout(() => {
       setInterval(() => {
         if (pgPool && !pgHydratedSuccessfully) return;
-        syncZohoMessagesToCache(db, { folder: "inbox", limit: 30, saveDatabase })
+        syncZohoMessagesToCache(db, { folder: "inbox", limit: 25, incremental: true, saveDatabase })
           .then(() => {
             if (isReceptionEmailFallbackActive(db)) {
               return dispatchRetroactiveTodayReceptionEmailsToWhatsApp(db, saveDatabase, {
@@ -128307,7 +128309,7 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
             })
           )
           .catch(() => {});
-      }, 180000);
+      }, 300000);
     }, 90000);
     // Atualização periódica de rótulos [UH XXX] no Google Contatos após virada de check-in/check-out (30 min)
     setTimeout(() => {

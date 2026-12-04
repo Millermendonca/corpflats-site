@@ -119,6 +119,125 @@ export function clearGeminiCooldowns() {
   _geminiCooldownMap.clear();
 }
 
+// ── Trava Anti-Loop por Módulo (Rate Limiter Janela Móvel 1h / 24h) ──────────
+// Protege a conta contra qualquer bug/loop futuro em background sem impactar operação normal.
+export const GEMINI_MODULE_RATE_LIMITS = {
+  b2b_vouchers: { maxPerHour: 25, maxPerDay: 80 },
+  sofia_paused_vehicle_capture: { maxPerHour: 30, maxPerDay: 120 },
+  sentiment_ai: { maxPerHour: 25, maxPerDay: 80 },
+  maid_review_triage: { maxPerHour: 20, maxPerDay: 60 },
+  reviews_highlights: { maxPerHour: 20, maxPerDay: 60 },
+  nps_improvements: { maxPerHour: 20, maxPerDay: 60 },
+  shopping_list: { maxPerHour: 30, maxPerDay: 100 },
+  faq_suggestions: { maxPerHour: 30, maxPerDay: 100 },
+  fiscal_nlu: { maxPerHour: 30, maxPerDay: 120 },
+  precheckin_ocr: { maxPerHour: 60, maxPerDay: 250 },
+  sofia_whatsapp: { maxPerHour: 120, maxPerDay: 600 },
+  admin_copilot: { maxPerHour: 120, maxPerDay: 600 },
+  ai_status_probe: { maxPerHour: 20, maxPerDay: 60 },
+  __global__: { maxPerHour: 250, maxPerDay: 1000 }
+};
+
+const _geminiModuleCallTimestamps = new Map();
+const _geminiRateGuardLogCooldown = new Map();
+
+function pruneAndCountTimestamps(key, nowMs) {
+  const arr = _geminiModuleCallTimestamps.get(key) || [];
+  const dayCutoff = nowMs - 24 * 60 * 60 * 1000;
+  const hourCutoff = nowMs - 60 * 60 * 1000;
+  const pruned = arr.filter(ts => ts > dayCutoff);
+  if (pruned.length !== arr.length) {
+    _geminiModuleCallTimestamps.set(key, pruned);
+  }
+  let lastHour = 0;
+  for (let i = pruned.length - 1; i >= 0; i--) {
+    if (pruned[i] > hourCutoff) lastHour++;
+    else break;
+  }
+  return { pruned, lastHour, lastDay: pruned.length };
+}
+
+export function checkGeminiModuleRateLimit(moduleName, { nowMs = Date.now(), record = false, enforceInTest = false } = {}) {
+  if (process.env.NODE_ENV === "test" && !enforceInTest) {
+    return { allowed: true };
+  }
+  const modKey = String(moduleName || "gemini_untagged").trim() || "gemini_untagged";
+  const modRule = GEMINI_MODULE_RATE_LIMITS[modKey] || { maxPerHour: 60, maxPerDay: 250 };
+  const globalRule = GEMINI_MODULE_RATE_LIMITS.__global__;
+
+  const modStats = pruneAndCountTimestamps(modKey, nowMs);
+  if (modStats.lastHour >= modRule.maxPerHour) {
+    return {
+      allowed: false,
+      scope: "module_hour",
+      module: modKey,
+      count: modStats.lastHour,
+      limit: modRule.maxPerHour,
+      reason: `Trava anti-loop Gemini ativa para "${modKey}": ${modStats.lastHour}/${modRule.maxPerHour} chamadas na última hora.`
+    };
+  }
+  if (modStats.lastDay >= modRule.maxPerDay) {
+    return {
+      allowed: false,
+      scope: "module_day",
+      module: modKey,
+      count: modStats.lastDay,
+      limit: modRule.maxPerDay,
+      reason: `Trava anti-loop Gemini ativa para "${modKey}": ${modStats.lastDay}/${modRule.maxPerDay} chamadas nas últimas 24h.`
+    };
+  }
+
+  const globalStats = pruneAndCountTimestamps("__global__", nowMs);
+  if (globalStats.lastHour >= globalRule.maxPerHour) {
+    return {
+      allowed: false,
+      scope: "global_hour",
+      module: modKey,
+      count: globalStats.lastHour,
+      limit: globalRule.maxPerHour,
+      reason: `Trava global anti-loop Gemini ativa: ${globalStats.lastHour}/${globalRule.maxPerHour} chamadas na última hora.`
+    };
+  }
+  if (globalStats.lastDay >= globalRule.maxPerDay) {
+    return {
+      allowed: false,
+      scope: "global_day",
+      module: modKey,
+      count: globalStats.lastDay,
+      limit: globalRule.maxPerDay,
+      reason: `Trava global anti-loop Gemini ativa: ${globalStats.lastDay}/${globalRule.maxPerDay} chamadas nas últimas 24h.`
+    };
+  }
+
+  if (record) {
+    modStats.pruned.push(nowMs);
+    _geminiModuleCallTimestamps.set(modKey, modStats.pruned);
+    globalStats.pruned.push(nowMs);
+    _geminiModuleCallTimestamps.set("__global__", globalStats.pruned);
+  }
+  return { allowed: true };
+}
+
+export function resetGeminiModuleRateLimits() {
+  _geminiModuleCallTimestamps.clear();
+  _geminiRateGuardLogCooldown.clear();
+}
+
+export function getGeminiRateLimitStatus() {
+  const nowMs = Date.now();
+  const out = {};
+  for (const [k, rule] of Object.entries(GEMINI_MODULE_RATE_LIMITS)) {
+    const st = pruneAndCountTimestamps(k, nowMs);
+    out[k] = {
+      lastHour: st.lastHour,
+      maxPerHour: rule.maxPerHour,
+      lastDay: st.lastDay,
+      maxPerDay: rule.maxPerDay
+    };
+  }
+  return out;
+}
+
 function parseRetryAfterMs(headers, fallbackMs = 60000) {
   try {
     const raw = headers?.get?.("retry-after");
@@ -668,6 +787,44 @@ export async function createGeminiInteraction({
         protocol: GEMINI_INTERACTIONS_PROTOCOL
       };
     }
+  }
+
+  // Trava anti-loop por módulo (evita consumo descontrolado em background caso algum loop volte a ocorrer)
+  const rateGuard = checkGeminiModuleRateLimit(resolvedModule, { record: true });
+  if (!rateGuard.allowed) {
+    const lastLogMs = _geminiRateGuardLogCooldown.get(resolvedModule) || 0;
+    if (Date.now() - lastLogMs > 60000) {
+      _geminiRateGuardLogCooldown.set(resolvedModule, Date.now());
+      console.warn(`[Gemini Anti-Loop Guard] ${rateGuard.reason}`);
+    }
+    recordGeminiTelemetryCall({
+      module: resolvedModule,
+      model,
+      protocol: GEMINI_INTERACTIONS_PROTOCOL,
+      ok: false,
+      status: 429,
+      latencyMs: 0,
+      error: rateGuard.reason,
+      keySource: keySourceLabel,
+      skippedByCooldown: true
+    });
+    return {
+      ok: false,
+      status: 429,
+      skippedByCooldown: true,
+      skippedByRateGuard: true,
+      latencyMs: 0,
+      interactionId: null,
+      data: null,
+      rawText: "",
+      text: "",
+      functionCalls: [],
+      steps: [],
+      usage: null,
+      error: rateGuard.reason,
+      model,
+      protocol: GEMINI_INTERACTIONS_PROTOCOL
+    };
   }
 
   const normalizedTools = Array.isArray(tools) && tools.length > 0
