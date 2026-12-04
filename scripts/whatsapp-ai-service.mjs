@@ -113,17 +113,7 @@ export function isNonRequesterGuestForReservation(reservation, senderPhone = "",
   if (!reservation) return false;
   const cleanSender = cleanWhatsAppPhone(senderPhone);
   const recipients = getReservationRecipients(reservation, db);
-  const cleanReq = cleanWhatsAppPhone(
-    recipients.requester?.phone ||
-      reservation.requesterInfo?.whatsapp ||
-      reservation.requesterInfo?.phone ||
-      reservation.requesterPhone ||
-      ""
-  );
-  if (cleanSender && cleanReq && matchClientPhone(cleanSender, cleanReq)) {
-    return false;
-  }
-
+  const isExplicitPrivacyHidden = Boolean(reservation.hideFinancialForGuest || reservation.nfHideFromGuest);
   const mainGuestPhone = cleanWhatsAppPhone(
     reservation.guestPhone ||
       reservation.phone ||
@@ -132,7 +122,20 @@ export function isNonRequesterGuestForReservation(reservation, senderPhone = "",
       ""
   );
   const matchesMainGuest = Boolean(cleanSender && mainGuestPhone && matchClientPhone(cleanSender, mainGuestPhone));
-  if (reservation.requesterIsGuest1 && matchesMainGuest) {
+  const cleanReq = cleanWhatsAppPhone(
+    recipients.requester?.phone ||
+      reservation.requesterInfo?.whatsapp ||
+      reservation.requesterInfo?.phone ||
+      reservation.requesterPhone ||
+      ""
+  );
+  if (cleanSender && cleanReq && matchClientPhone(cleanSender, cleanReq)) {
+    if (!isExplicitPrivacyHidden || !matchesMainGuest) {
+      return false;
+    }
+  }
+
+  if (reservation.requesterIsGuest1 && !isExplicitPrivacyHidden && matchesMainGuest) {
     return false;
   }
 
@@ -154,7 +157,7 @@ export function isNonRequesterGuestForReservation(reservation, senderPhone = "",
   );
   const isB2bOrCorporateHidden =
     String(reservation.channel || "").toLowerCase().includes("b2b") ||
-    Boolean(reservation.hideFinancialForGuest) ||
+    isExplicitPrivacyHidden ||
     Boolean(reservation.agencyId) ||
     Boolean(reservation.b2bReservationNumber) ||
     hasExplicitNonGuestRequester;

@@ -1356,6 +1356,13 @@ export function registerTvRoutes(app, deps) {
     if (!activeRes) {
       return res.status(404).json({ success: false, error: "Nenhuma reserva ativa neste flat." });
     }
+    const isB2bPreview = typeof isB2bReservation === "function" ? Boolean(isB2bReservation(activeRes)) : false;
+    if (isSeparateCorporateRequester(activeRes, isB2bPreview)) {
+      return res.status(403).json({
+        success: false,
+        error: "Nesta reserva com sigilo tarifário ou solicitante corporativo, prorrogações de estadia são gerenciadas exclusivamente pelo solicitante responsável."
+      });
+    }
 
     const extraNights = Math.max(1, Math.min(15, Number(req.body?.extraNights) || 1));
     const baseCheckout =
@@ -1394,6 +1401,13 @@ export function registerTvRoutes(app, deps) {
     const activeRes = resolveActiveTvReservationForFlat(access.flatNumber, todayStr);
     if (!activeRes) {
       return res.status(404).json({ success: false, error: "Nenhuma reserva ativa neste flat." });
+    }
+    const isB2bConfirm = typeof isB2bReservation === "function" ? Boolean(isB2bReservation(activeRes)) : false;
+    if (isSeparateCorporateRequester(activeRes, isB2bConfirm)) {
+      return res.status(403).json({
+        success: false,
+        error: "Nesta reserva com sigilo tarifário ou solicitante corporativo, prorrogações de estadia são gerenciadas exclusivamente pelo solicitante responsável."
+      });
     }
 
     activeRes.tvLastInteractionAt = new Date().toISOString();
@@ -1455,6 +1469,13 @@ export function registerTvRoutes(app, deps) {
     const activeRes = resolveActiveTvReservationForFlat(access.flatNumber, todayStr);
     if (!activeRes) {
       return res.status(404).json({ success: false, error: "Nenhuma reserva ativa neste flat." });
+    }
+    const isB2bCancel = typeof isB2bReservation === "function" ? Boolean(isB2bReservation(activeRes)) : false;
+    if (isSeparateCorporateRequester(activeRes, isB2bCancel)) {
+      return res.status(403).json({
+        success: false,
+        error: "Nesta reserva com sigilo tarifário ou solicitante corporativo, prorrogações de estadia são gerenciadas exclusivamente pelo solicitante responsável."
+      });
     }
     const resCode = String(activeRes.code || activeRes.reservationCode || activeRes.id);
     const tokSuffix = activeRes.requesterPortalToken

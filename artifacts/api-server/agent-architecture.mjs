@@ -113,9 +113,14 @@ export function evaluateReservationFinancialPrivacy(sourceRes, senderPhone, gues
     ? (Number(compObj?.index) >= 2 ? Number(compObj.index) : Math.max(2, matchedCompanionIdx + 1))
     : 1;
 
+  const isExplicitPrivacyHidden = Boolean(sourceRes.hideFinancialForGuest || sourceRes.nfHideFromGuest);
+  const isDistinctRequesterPhone = Boolean(
+    matchesReqPhone &&
+      (!matchesMainGuestPhone || !isExplicitPrivacyHidden)
+  );
   const isSenderRequester = Boolean(
-    matchesReqPhone ||
-      (sourceRes.requesterIsGuest1 && !isCompanionSender && matchesMainGuestPhone)
+    isDistinctRequesterPhone ||
+      (sourceRes.requesterIsGuest1 && !isExplicitPrivacyHidden && !isCompanionSender && matchesMainGuestPhone)
   );
 
   const isB2bRes =
@@ -131,7 +136,7 @@ export function evaluateReservationFinancialPrivacy(sourceRes, senderPhone, gues
   );
 
   const ocultarFinanceiro = Boolean(
-    isCompanionSender || ((sourceRes.hideFinancialForGuest || isSeparateRequester) && !isSenderRequester)
+    isCompanionSender || ((isExplicitPrivacyHidden || isSeparateRequester) && !isSenderRequester)
   );
 
   return {

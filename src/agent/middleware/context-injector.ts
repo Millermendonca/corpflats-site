@@ -365,9 +365,14 @@ export function injectSessionContext(
         Number(compItem?.index) >= 2 ? Number(compItem.index) : Math.max(2, matchedCompanionIdx + 1);
     }
 
+    const isExplicitPrivacyHidden = Boolean(sourceRes.hideFinancialForGuest || sourceRes.nfHideFromGuest);
+    const isDistinctRequesterPhone = Boolean(
+      matchesReqPhone &&
+        (!matchesMainGuestPhone || !isExplicitPrivacyHidden)
+    );
     isSenderRequester = Boolean(
-      matchesReqPhone ||
-        (sourceRes.requesterIsGuest1 && !isCompanionSender && matchesMainGuestPhone)
+      isDistinctRequesterPhone ||
+        (sourceRes.requesterIsGuest1 && !isExplicitPrivacyHidden && !isCompanionSender && matchesMainGuestPhone)
     );
 
     const isB2bRes =
@@ -383,7 +388,7 @@ export function injectSessionContext(
     );
 
     ocultarFinanceiro = Boolean(
-      isCompanionSender || ((sourceRes.hideFinancialForGuest || isSeparateRequester) && !isSenderRequester)
+      isCompanionSender || ((isExplicitPrivacyHidden || isSeparateRequester) && !isSenderRequester)
     );
   }
 

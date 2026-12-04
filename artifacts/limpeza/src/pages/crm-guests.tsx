@@ -234,6 +234,72 @@ export default function CrmGuests() {
     }
   }
 
+  // Modal de Exclusão de Cadastro de Empresa (PJ)
+  const [deleteCompanyDialogOpen, setDeleteCompanyDialogOpen] = useState(false)
+  const [companyToDelete, setCompanyToDelete] = useState<any | null>(null)
+  const [isDeletingCompany, setIsDeletingCompany] = useState(false)
+
+  const promptDeleteCompany = (company: any) => {
+    setCompanyToDelete(company)
+    setDeleteCompanyDialogOpen(true)
+  }
+
+  const handleConfirmDeleteCompany = async () => {
+    if (!companyToDelete?.id) return
+    setIsDeletingCompany(true)
+    try {
+      const res = await fetch(`/api/companies/${companyToDelete.id}`, {
+        method: "DELETE",
+        credentials: "include"
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data.error || "Falha ao excluir empresa")
+      }
+
+      const deletedId = companyToDelete.id
+      const companyLabel = companyToDelete.tradeName || companyToDelete.corporateName || "Empresa"
+      setCompanies(prev => prev.filter(c => Number(c.id) !== Number(deletedId)))
+
+      if (activeCompanyDetail && Number(activeCompanyDetail.id) === Number(deletedId)) {
+        setCompanyDetailModalOpen(false)
+        setActiveCompanyDetail(null)
+      }
+      if (editingCompany && Number(editingCompany.id) === Number(deletedId)) {
+        setCompanyModalOpen(false)
+        setEditingCompany(null)
+      }
+
+      setDeleteCompanyDialogOpen(false)
+      setCompanyToDelete(null)
+
+      fetchCompanies()
+      fetchGuests()
+
+      const detailsParts: string[] = []
+      if (Number(data.unlinkedGuests || 0) > 0) {
+        detailsParts.push(`${data.unlinkedGuests} hóspede(s) desvinculado(s)`)
+      }
+      if (Number(data.unlinkedReservations || 0) > 0) {
+        detailsParts.push(`${data.unlinkedReservations} reserva(s) mantida(s) no histórico`)
+      }
+      toast({
+        title: `Empresa "${companyLabel}" excluída do CRM`,
+        description: detailsParts.length > 0
+          ? `${detailsParts.join(" • ")}. Boletos e notas fiscais emitidos foram preservados.`
+          : "Cadastro removido com sucesso. Histórico de reservas, boletos e notas fiscais preservado."
+      })
+    } catch (err: any) {
+      toast({
+        title: "Erro ao excluir empresa",
+        description: err?.message || "Não foi possível excluir o cadastro da empresa.",
+        variant: "destructive"
+      })
+    } finally {
+      setIsDeletingCompany(false)
+    }
+  }
+
   // Modal Create / Edit Company
   const [companyModalOpen, setCompanyModalOpen] = useState(false)
   const [editingCompany, setEditingCompany] = useState<any | null>(null)
@@ -2122,6 +2188,7 @@ export default function CrmGuests() {
     Boolean(lightboxMedia) ||
     Boolean(pdfViewer) ||
     deleteDialogOpen ||
+    deleteCompanyDialogOpen ||
     googleContactsModalOpen ||
     customerMatchModalOpen
 
@@ -2820,8 +2887,19 @@ export default function CrmGuests() {
                                 onClick={() => handleEditCompany(c)}
                                 className="h-8 px-2.5 text-[11px] font-bold rounded-xl gap-1 text-primary hover:bg-primary/10"
                               >
-                                <Edit2 className="w-3.5 h-3.5" />
+                                <Edit2 className="w-3.5 h-3.5" aria-hidden="true" />
                                 <span>Editar</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                onClick={() => promptDeleteCompany(c)}
+                                title="Excluir Cadastro da Empresa"
+                                aria-label={`Excluir cadastro da empresa ${c.tradeName || c.corporateName || `#${c.id}`}`}
+                                className="h-8 w-8 text-rose-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-xl transition-colors"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                               </Button>
                             </div>
                           </td>
@@ -5469,7 +5547,19 @@ export default function CrmGuests() {
                 <Textarea value={compNotes} onChange={e => setCompNotes(e.target.value)} rows={2} className="text-xs rounded-xl" placeholder="Anotações de faturamento..." />
               </div>
 
-              <DialogFooter className="gap-2 pt-2">
+              <DialogFooter className="gap-2 pt-2 flex-wrap sm:flex-nowrap">
+                {editingCompany && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => promptDeleteCompany(editingCompany)}
+                    disabled={savingCompany}
+                    className="rounded-xl h-9 text-xs font-bold text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 gap-1.5 sm:mr-auto"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Excluir Empresa</span>
+                  </Button>
+                )}
                 <Button type="button" variant="outline" onClick={() => setCompanyModalOpen(false)} className="rounded-xl h-9 text-xs font-bold">Cancelar</Button>
                 <Button type="submit" disabled={savingCompany} className="rounded-xl h-9 text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40">
                   {savingCompany ? "Salvando..." : "Salvar Empresa"}
@@ -6620,6 +6710,28 @@ export default function CrmGuests() {
                 </div>
               </div>
             )}
+
+            <DialogFooter className="gap-2 pt-4 border-t border-border flex-wrap sm:flex-nowrap">
+              {activeCompanyDetail && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => promptDeleteCompany(activeCompanyDetail)}
+                  className="rounded-xl h-10 text-xs font-bold text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 gap-1.5 sm:mr-auto"
+                >
+                  <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Excluir Cadastro da Empresa</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setCompanyDetailModalOpen(false)}
+                className="rounded-xl h-10 text-xs font-bold"
+              >
+                Fechar
+              </Button>
+            </DialogFooter>
           </DialogContent>
         </Dialog>
 
@@ -6762,6 +6874,135 @@ export default function CrmGuests() {
                   <>
                     <Trash2 className="w-3.5 h-3.5" />
                     <span>Sim, Excluir Todos os Dados</span>
+                  </>
+                )}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        {/* ── MODAL DE CONFIRMAÇÃO DE EXCLUSÃO DE EMPRESA (PJ) ── */}
+        <Dialog open={deleteCompanyDialogOpen} onOpenChange={(open) => {
+          if (!isDeletingCompany) {
+            setDeleteCompanyDialogOpen(open)
+            if (!open) setCompanyToDelete(null)
+          }
+        }}>
+          <DialogContent className="sm:max-w-lg bg-card border border-border rounded-3xl p-6 shadow-2xl">
+            <DialogHeader className="space-y-3">
+              <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                <AlertTriangle className="w-6 h-6" aria-hidden="true" />
+              </div>
+              <div>
+                <DialogTitle className="text-lg font-black text-foreground">
+                  Excluir Cadastro da Empresa?
+                </DialogTitle>
+                <DialogDescription className="text-xs text-muted-foreground leading-relaxed mt-1">
+                  O cadastro corporativo será removido permanentemente do CRM CorpFlats. O histórico de reservas, boletos e notas fiscais emitidos será preservado.
+                </DialogDescription>
+              </div>
+            </DialogHeader>
+
+            {companyToDelete && (() => {
+              const linkedGuestsCount = Number(
+                companyToDelete.guestsCount ?? (Array.isArray(companyToDelete.guests) ? companyToDelete.guests.length : 0)
+              )
+              const linkedResCount = Number(
+                companyToDelete.reservationsCount ?? companyToDelete.metrics?.totalReservations ?? (Array.isArray(companyToDelete.reservations) ? companyToDelete.reservations.length : 0)
+              )
+              const linkedBoletosCount = Number(
+                companyToDelete.boletosCount ?? companyToDelete.metrics?.boletosCount ?? (Array.isArray(companyToDelete.boletos) ? companyToDelete.boletos.length : 0)
+              )
+              const openBoletosCount = Number(
+                companyToDelete.openBoletosCount ?? companyToDelete.metrics?.openBoletosCount ?? companyToDelete.boletosSummary?.openCount ?? 0
+              )
+              const openBoletosAmount = Number(
+                companyToDelete.openBoletosAmount ?? companyToDelete.metrics?.openBoletosAmount ?? companyToDelete.boletosSummary?.openAmount ?? 0
+              )
+              const linkedInvoicesCount = Number(
+                companyToDelete.invoicesCount ?? companyToDelete.metrics?.invoicesCount ?? (Array.isArray(companyToDelete.invoices) ? companyToDelete.invoices.length : 0)
+              )
+              const requestersCount = Array.isArray(companyToDelete.requesters) ? companyToDelete.requesters.length : 0
+
+              return (
+                <div className="my-2 space-y-3">
+                  <div className="p-3.5 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/70 rounded-2xl border border-[#C5A059]/35">
+                    <div className="font-bold text-foreground text-sm">
+                      {companyToDelete.tradeName || companyToDelete.corporateName}
+                    </div>
+                    {companyToDelete.corporateName && companyToDelete.tradeName && companyToDelete.corporateName !== companyToDelete.tradeName && (
+                      <div className="text-[11px] text-muted-foreground mt-0.5">
+                        {companyToDelete.corporateName}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11px] text-muted-foreground">
+                      <span className="font-mono bg-background/80 px-1.5 py-0.5 rounded border border-border text-foreground">
+                        CNPJ: {companyToDelete.cnpj || "Não informado"}
+                      </span>
+                      {requestersCount > 0 && <span>• {requestersCount} solicitante(s)</span>}
+                      {linkedGuestsCount > 0 && <span>• {linkedGuestsCount} hóspede(s)</span>}
+                      {linkedResCount > 0 && <span>• {linkedResCount} reserva(s)</span>}
+                      {linkedBoletosCount > 0 && <span>• {linkedBoletosCount} boleto(s)</span>}
+                      {linkedInvoicesCount > 0 && <span>• {linkedInvoicesCount} NFS-e</span>}
+                    </div>
+                  </div>
+
+                  {openBoletosCount > 0 && (
+                    <div className="p-3 bg-amber-500/10 border border-amber-500/35 rounded-2xl text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                      <div>
+                        <strong>Atenção financeira:</strong> esta empresa possui{" "}
+                        <strong>{openBoletosCount} boleto(s) em aberto/vencido(s)</strong> (R${" "}
+                        {openBoletosAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}). Eles continuarão ativos no painel financeiro mesmo após excluir o cadastro no CRM.
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="space-y-1.5 text-xs p-3.5 bg-rose-500/5 border border-rose-500/20 rounded-2xl">
+                    <p className="font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5 text-xs">
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      O que acontece ao confirmar:
+                    </p>
+                    <ul className="list-disc list-inside space-y-1 text-[11px] text-muted-foreground pl-1">
+                      <li>A empresa, seus acordos tarifários e lista de solicitantes serão removidos do CRM</li>
+                      <li>Links anteriores da Central Financeira vinculados ao cadastro serão revogados</li>
+                      <li>Hóspedes vinculados terão apenas o vínculo de empresa removido</li>
+                      <li>Reservas, boletos e notas fiscais (NFS-e) já emitidos <strong>permanecem intactos</strong></li>
+                    </ul>
+                  </div>
+                </div>
+              )
+            })()}
+
+            <DialogFooter className="gap-2 pt-3 border-t border-border flex flex-col-reverse sm:flex-row sm:justify-end">
+              <Button
+                type="button"
+                variant="outline"
+                autoFocus
+                onClick={() => {
+                  setDeleteCompanyDialogOpen(false)
+                  setCompanyToDelete(null)
+                }}
+                disabled={isDeletingCompany}
+                className="rounded-xl min-h-[44px] sm:min-h-[40px] h-10 text-xs font-bold"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="button"
+                onClick={handleConfirmDeleteCompany}
+                disabled={isDeletingCompany}
+                className="rounded-xl min-h-[44px] sm:min-h-[40px] h-10 text-xs font-black bg-rose-600 hover:bg-rose-700 text-white gap-2 shadow-sm"
+              >
+                {isDeletingCompany ? (
+                  <>
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                    <span>Excluindo...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Sim, Excluir Empresa</span>
                   </>
                 )}
               </Button>

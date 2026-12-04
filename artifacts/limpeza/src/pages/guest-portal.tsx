@@ -569,8 +569,12 @@ export default function GuestPortal() {
     if (tParam) sp.set("t", tParam)
     if (typeof window !== "undefined") {
       const urlSp = new URLSearchParams(window.location.search)
-      if ((urlSp.get("requester") === "1" || urlSp.get("view") === "requester") && tParam) {
+      if (urlSp.get("requester") === "1" || urlSp.get("view") === "requester") {
         sp.set("requester", "1")
+      }
+      const gParam = urlSp.get("guest") || urlSp.get("guestIndex") || urlSp.get("hospede")
+      if (gParam) {
+        sp.set("guest", gParam)
       }
     }
     if (extra) {
@@ -2656,6 +2660,7 @@ export default function GuestPortal() {
   }
 
   const handleChangePaymentMethod = async (newMethod: "pix" | "card") => {
+    if (hideFinancialForGuest) return
     setPaymentMethodTab(newMethod)
     setChangingMethod(true)
     try {
@@ -2687,6 +2692,7 @@ export default function GuestPortal() {
   }
 
   const handleCheckPaymentStatus = async () => {
+    if (hideFinancialForGuest) return
     setCheckingPayment(true)
     setPaymentPendingFeedback(false)
     try {
@@ -2753,7 +2759,7 @@ export default function GuestPortal() {
   }
 
   const handleSendWhatsAppVoucher = async () => {
-    if (!reservation?.code) return
+    if (!reservation?.code || hideFinancialForGuest) return
     setSendingWaVoucher(true)
     try {
       const res = await fetch("/api/whatsapp/dispatch-reservation", {
@@ -2860,14 +2866,14 @@ export default function GuestPortal() {
                     <span className="sm:hidden">{hideFinancialForGuest ? "Confirmada" : "Pago"}</span>
                   </Badge>
                 ) : isFaturadoBoleto ? (
-                  <Badge variant="outline" className="bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap">
-                    ✓ <span className="hidden sm:inline">Confirmada • Faturada</span>
-                    <span className="sm:hidden">Faturada</span>
+                  <Badge variant="outline" className={hideFinancialForGuest ? "bg-emerald-50 text-emerald-800 border-emerald-200 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap" : "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full shrink-0 whitespace-nowrap"}>
+                    ✓ <span className="hidden sm:inline">{hideFinancialForGuest ? "Reserva Confirmada" : "Confirmada • Faturada"}</span>
+                    <span className="sm:hidden">{hideFinancialForGuest ? "Confirmada" : "Faturada"}</span>
                   </Badge>
                 ) : (
                   <Badge variant="outline" className="bg-amber-50 text-amber-900 border-amber-300 text-[9.5px] sm:text-[10px] font-bold py-0.5 px-2 rounded-full animate-pulse shrink-0 whitespace-nowrap">
-                    ⏳ <span className="hidden sm:inline">Aguardando Pagamento</span>
-                    <span className="sm:hidden">Pendente</span>
+                    ⏳ <span className="hidden sm:inline">{hideFinancialForGuest ? "Em Confirmação" : "Aguardando Pagamento"}</span>
+                    <span className="sm:hidden">{hideFinancialForGuest ? "Em Confirmação" : "Pendente"}</span>
                   </Badge>
                 )}
               </div>
@@ -3507,14 +3513,22 @@ export default function GuestPortal() {
                     O prazo desta pré-reserva expirou
                   </h2>
                   <p className="text-xs sm:text-sm text-amber-900/90 mt-0.5 leading-relaxed max-w-xl">
-                    Como o pagamento não foi confirmado dentro do tempo de validade estipulado, o <strong>Flat {reservation.flatNumber}</strong> foi liberado automaticamente no calendário.
+                    {hideFinancialForGuest ? (
+                      <>A validade desta pré-reserva encerrou e o <strong>Flat {reservation.flatNumber}</strong> foi liberado automaticamente no calendário. Entre em contato com o solicitante responsável ou fale conosco no WhatsApp.</>
+                    ) : (
+                      <>Como o pagamento não foi confirmado dentro do tempo de validade estipulado, o <strong>Flat {reservation.flatNumber}</strong> foi liberado automaticamente no calendário.</>
+                    )}
                   </p>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2 shrink-0 w-full sm:w-auto">
                 <a
-                  href={`https://wa.me/${finalWaNumber}?text=${encodeURIComponent(`Olá! Minha pré-reserva (${reservation.code}) para o Flat ${reservation.flatNumber} (${checkinFormatted} a ${checkoutFormatted}) expirou, mas ainda tenho interesse. Poderiam verificar a disponibilidade e valores novamente?`)}`}
+                  href={`https://wa.me/${finalWaNumber}?text=${encodeURIComponent(
+                    hideFinancialForGuest
+                      ? `Olá! Minha pré-reserva (${reservation.code}) para o Flat ${reservation.flatNumber} (${checkinFormatted} a ${checkoutFormatted}) expirou. Poderiam me ajudar?`
+                      : `Olá! Minha pré-reserva (${reservation.code}) para o Flat ${reservation.flatNumber} (${checkinFormatted} a ${checkoutFormatted}) expirou, mas ainda tenho interesse. Poderiam verificar a disponibilidade e valores novamente?`
+                  )}`}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-bold shadow-sm transition-colors w-full sm:w-auto"
@@ -5514,7 +5528,7 @@ export default function GuestPortal() {
         {/* ── ZONA 3: ACORDEÕES RECOLHÍVEIS (DETALHES FINANCEIROS, REGRAS & POLÍTICAS) ── */}
         <section className="space-y-2.5">
           <span className="block text-[10.5px] font-extrabold uppercase tracking-[0.14em] text-[#8C6D32] px-1">
-            Detalhes Financeiros, Regras & Políticas
+            {hideFinancialForGuest ? "Confirmação, Regras & Políticas" : "Detalhes Financeiros, Regras & Políticas"}
           </span>
 
           {/* Acordeão 1: Financeiro Quitado / Faturado (Apenas quando pago ou faturado; pendente fica aberto na Zona 1) */}
@@ -5875,7 +5889,7 @@ export default function GuestPortal() {
                       </div>
                       <span className="text-[11px] text-[#5B6673] block truncate mt-0.5">
                         {isCancelledRes
-                          ? "Toque para revisar detalhes do cancelamento e estorno"
+                          ? (hideFinancialForGuest ? "Toque para revisar detalhes do cancelamento" : "Toque para revisar detalhes do cancelamento e estorno")
                           : hideFinancialForGuest
                             ? "Alterações gerenciadas pelo solicitante / empresa responsável"
                             : "Toque para consultar prazos, modificar ou cancelar a reserva"}
@@ -6803,7 +6817,7 @@ export default function GuestPortal() {
       </Dialog>
 
       {/* ── Modal: Recibo Oficial de Pagamento & Quitação ─────────────── */}
-      <Dialog open={receiptModalOpen} onOpenChange={setReceiptModalOpen}>
+      <Dialog open={receiptModalOpen && !hideFinancialForGuest} onOpenChange={setReceiptModalOpen}>
         <DialogContent className="sm:max-w-xl max-h-[92vh] overflow-y-auto bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-7 shadow-2xl">
           <DialogHeader className="border-b border-[#EFEAE2] pb-3">
             <div className="flex flex-wrap items-center justify-between gap-3">

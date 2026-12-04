@@ -6344,10 +6344,11 @@ export function reconcileUniversalIntegrity(incomingState = null) {
       });
     }
 
-    // 1.8 Empresas Parceiras (PJ) (Não-Destrutivo)
+    // 1.8 Empresas Parceiras (PJ) (Não-Destrutivo, respeitando exclusões registradas)
     if (Array.isArray(incomingState.companies) && incomingState.companies.length > 0) {
       if (!db.companies) db.companies = [];
       incomingState.companies.forEach(incComp => {
+        if (isCompanyDeletedInDb(db, incComp)) return;
         const cleanIncCnpj = (incComp.cnpj || "").replace(/\D/g, "");
         const existing = db.companies.find(c =>
           (c.id && incComp.id && Number(c.id) === Number(incComp.id)) ||
@@ -10423,6 +10424,8 @@ export async function reconcileFromAuditLogs(db, pgPool) {
       const cd = cl.details || {};
       const cId = Number(cd.companyId || cd.id);
       if (cl.action === "COMPANY_CREATED") {
+        const candComp = cd.fullCompany || { id: cId, cnpj: cd.cnpj, corporateName: cd.corporateName, tradeName: cd.tradeName };
+        if (isCompanyDeletedInDb(db, candComp)) continue;
         const cleanCnpj = (cd.cnpj || "").replace(/\D/g, "");
         const existing = db.companies.find(c =>
           (cId && c.id === cId) ||
@@ -10453,7 +10456,8 @@ export async function reconcileFromAuditLogs(db, pgPool) {
           changed = true;
         }
       } else if (cl.action === "COMPANY_DELETED") {
-        const idx = db.companies.findIndex(c => c.id === cId);
+        recordDeletedCompanyTombstone(db, cd.removed || { id: cId, cnpj: cd.cnpj, corporateName: cd.corporateName });
+        const idx = db.companies.findIndex(c => Number(c.id) === cId);
         if (idx !== -1) {
           db.companies.splice(idx, 1);
           changed = true;
@@ -11117,6 +11121,89 @@ export async function reconcileFromAuditLogs(db, pgPool) {
   } catch (err) {
     console.warn("[AuditLog Recovery Error]", err.message);
     return false;
+  }
+}
+
+function _normalizeDeletedCompanyName(name) {
+  return String(name || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function isCompanyDeletedInDb(targetDb, candidate) {
+  if (!targetDb || !candidate) return false;
+  const delIds = Array.isArray(targetDb.deletedCompanyIds) ? targetDb.deletedCompanyIds : [];
+  const delCnpjs = Array.isArray(targetDb.deletedCompanyCnpjs) ? targetDb.deletedCompanyCnpjs : [];
+  const delNames = Array.isArray(targetDb.deletedCompanyNames) ? targetDb.deletedCompanyNames : [];
+  if (delIds.length === 0 && delCnpjs.length === 0 && delNames.length === 0) return false;
+
+  const candId = Number(candidate.id);
+  if (Number.isFinite(candId) && candId > 0 && delIds.some(x => Number(x) === candId)) {
+    return true;
+  }
+  const candCnpj = String(candidate.cnpj || "").replace(/\D/g, "");
+  if (candCnpj.length === 14 && delCnpjs.includes(candCnpj)) {
+    return true;
+  }
+  const namesToCheck = [
+    candidate.corporateName,
+    candidate.razaoSocial,
+    candidate.tradeName,
+    candidate.nomeFantasia,
+    ...(Array.isArray(candidate.aliases) ? candidate.aliases : [])
+  ]
+    .map(_normalizeDeletedCompanyName)
+    .filter(n => n.length >= 3);
+  if (namesToCheck.length > 0 && namesToCheck.some(n => delNames.includes(n))) {
+    return true;
+  }
+  return false;
+}
+
+function recordDeletedCompanyTombstone(targetDb, company) {
+  if (!targetDb || !company) return;
+  if (!Array.isArray(targetDb.deletedCompanyIds)) targetDb.deletedCompanyIds = [];
+  if (!Array.isArray(targetDb.deletedCompanyCnpjs)) targetDb.deletedCompanyCnpjs = [];
+  if (!Array.isArray(targetDb.deletedCompanyNames)) targetDb.deletedCompanyNames = [];
+
+  const cId = Number(company.id);
+  if (Number.isFinite(cId) && cId > 0 && !targetDb.deletedCompanyIds.some(x => Number(x) === cId)) {
+    targetDb.deletedCompanyIds.push(cId);
+  }
+  const cleanCnpj = String(company.cnpj || "").replace(/\D/g, "");
+  if (cleanCnpj.length === 14 && !targetDb.deletedCompanyCnpjs.includes(cleanCnpj)) {
+    targetDb.deletedCompanyCnpjs.push(cleanCnpj);
+  }
+  const names = [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
+    .map(_normalizeDeletedCompanyName)
+    .filter(n => n.length >= 3);
+  for (const n of names) {
+    if (!targetDb.deletedCompanyNames.includes(n)) {
+      targetDb.deletedCompanyNames.push(n);
+    }
+  }
+}
+
+function clearDeletedCompanyTombstone(targetDb, company) {
+  if (!targetDb || !company) return;
+  const cId = Number(company.id);
+  const cleanCnpj = String(company.cnpj || "").replace(/\D/g, "");
+  const names = new Set(
+    [company.corporateName, company.razaoSocial, company.tradeName, company.nomeFantasia]
+      .map(_normalizeDeletedCompanyName)
+      .filter(n => n.length >= 3)
+  );
+  if (Array.isArray(targetDb.deletedCompanyIds) && Number.isFinite(cId) && cId > 0) {
+    targetDb.deletedCompanyIds = targetDb.deletedCompanyIds.filter(x => Number(x) !== cId);
+  }
+  if (Array.isArray(targetDb.deletedCompanyCnpjs) && cleanCnpj.length === 14) {
+    targetDb.deletedCompanyCnpjs = targetDb.deletedCompanyCnpjs.filter(x => x !== cleanCnpj);
+  }
+  if (Array.isArray(targetDb.deletedCompanyNames) && names.size > 0) {
+    targetDb.deletedCompanyNames = targetDb.deletedCompanyNames.filter(x => !names.has(x));
   }
 }
 
@@ -11966,8 +12053,13 @@ export function ensureB2bSeedData(targetDb = db) {
       (c.tradeName && aliasList.includes(c.tradeName.trim().toLowerCase()))
     );
     if (!existing) {
+      if (isCompanyDeletedInDb(targetDb, sc)) continue;
       const { aliases: _omitAliases, ...companyData } = sc;
-      const nextId = targetDb.companies.length > 0 ? Math.max(...targetDb.companies.map(c => Number(c.id) || 0)) + 1 : 1;
+      const allKnownIds = [
+        ...targetDb.companies.map(c => Number(c.id) || 0),
+        ...(Array.isArray(targetDb.deletedCompanyIds) ? targetDb.deletedCompanyIds.map(x => Number(x) || 0) : [])
+      ];
+      const nextId = allKnownIds.length > 0 ? Math.max(...allKnownIds) + 1 : 1;
       existing = { id: nextId, ...companyData };
       targetDb.companies.push(existing);
       changed = true;
@@ -13233,11 +13325,18 @@ function ensureGoalPrimeAndCorporateBillingDefaults(targetDb = db) {
 
   const latestGoalRes = goalReservations[0] || null;
 
-  if (!goalComp) {
-    const nextCompId =
-      targetDb.companies.length > 0
-        ? Math.max(...targetDb.companies.map(c => Number(c?.id) || 0)) + 1
-        : 1;
+  const isGoalPrimeDeleted = isCompanyDeletedInDb(targetDb, {
+    corporateName: latestGoalRes?.companyName || "Goal Prime",
+    tradeName: "Goal Prime",
+    cnpj: latestGoalRes?.companyCnpj || ""
+  });
+
+  if (!goalComp && !isGoalPrimeDeleted) {
+    const allCompIds = [
+      ...targetDb.companies.map(c => Number(c?.id) || 0),
+      ...(Array.isArray(targetDb.deletedCompanyIds) ? targetDb.deletedCompanyIds.map(x => Number(x) || 0) : [])
+    ];
+    const nextCompId = allCompIds.length > 0 ? Math.max(...allCompIds) + 1 : 1;
     const inferredEmails = Array.isArray(latestGoalRes?.nfDeliveryEmails)
       ? latestGoalRes.nfDeliveryEmails.filter(Boolean).join("; ")
       : String(latestGoalRes?.companyEmail || latestGoalRes?.requesterEmail || "").trim();
@@ -21897,6 +21996,7 @@ function pruneDatabase() {
     auditLogs: 250,
     notifications: 150,
     nfseRetryQueue: 100,
+    boletoRetryQueue: 100,
     zapiRawWebhookLogs: 15,
     channexTaskLogs: 80,
     funnelEvents: 250,
@@ -71119,7 +71219,8 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
         // Em reservas de Boleto Faturado, a Nota Fiscal (NFS-e) SEMPRE deve ser emitida e enviada junto com o boleto
         const needNfseStill = !existingInv && reqBody.emitNfse !== false;
         if (!alreadyHasConsolidatedPkgBoleto || needNfseStill) {
-          const faturadoPkg = await emitCheckoutFaturadoPackage(reservation, {
+          const faturadoEmitter = _checkoutAutoNfseTestHooks?.emitCheckoutFaturadoPackage || emitCheckoutFaturadoPackage;
+          const faturadoPkg = await faturadoEmitter(reservation, {
             ...reqBody,
             ...(pkgKeyCheckout
               ? {
@@ -71133,6 +71234,10 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
           if (faturadoPkg) {
             for (const it of targetFaturadoItems) {
               it.autoBoletoStatus = "emitted";
+              delete it.autoBoletoLastError;
+            }
+            if (typeof removeBoletoRetryItemsForReservation === "function") {
+              removeBoletoRetryItemsForReservation(reservation, pkgKeyCheckout);
             }
             result.faturadoPackage = faturadoPkg;
             if (Array.isArray(faturadoPkg.boletos) && faturadoPkg.boletos.length > 0) {
@@ -71151,8 +71256,25 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
           }
         }
       } catch (bolErr) {
-        console.error("[Auto-Boleto Checkout Error]", bolErr);
-        result.error = bolErr.message;
+        const bolErrMsg = bolErr?.message || String(bolErr || "Falha ao emitir boleto faturado no Banco Inter");
+        console.error("[Auto-Boleto Checkout Error]", bolErrMsg);
+        const queuedBolRetry = typeof enqueueBoletoRetry === "function"
+          ? enqueueBoletoRetry(reservation, {
+              ...reqBody,
+              ...(reservation.packageCode || reservation.packageId
+                ? {
+                    consolidatePackage: reqBody.consolidatePackage !== false,
+                    packageId: reservation.packageCode || reservation.packageId
+                  }
+                : {}),
+              emitNfse: reqBody.emitNfse !== false
+            }, bolErrMsg)
+          : null;
+        reservation.autoBoletoStatus = queuedBolRetry ? "queued_retry" : "error";
+        reservation.autoBoletoLastError = bolErrMsg;
+        result.retryQueued = Boolean(queuedBolRetry);
+        result.boletoRetryId = queuedBolRetry?.id || null;
+        result.error = bolErrMsg;
       }
       saveDatabase("checkout_auto_faturado");
       return result;
@@ -71609,6 +71731,28 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       result.autoInvoiceNumber = nfseOut.numeroNfse;
       result.autoInvoicePdf = nfseOut.pdfUrl || nfseOut.danfseUrl;
       result.invoice = nfseOut.invoice;
+
+      // Se a NFS-e foi emitida, havia destinatário WhatsApp elegível, mas o envio Z-API falhou (ex.: canal pausado), alerta o gestor!
+      if (
+        !nfsePayload.skipAutoWhatsapp &&
+        autoDeliveryPlan.whatsappTargets.length > 0 &&
+        !nfseOut.whatsappSent &&
+        nfseOut.whatsappError &&
+        (process.env.NODE_ENV !== "test" || _checkoutAutoNfseTestHooks?.sendZapiMessage)
+      ) {
+        sendCheckoutAutoNfseManagerAlert(primaryRes, {
+          alertKey: `nfse_wa_failed_${nfseOut.numeroNfse}`,
+          title: `⚠️ NFS-e Nº ${nfseOut.numeroNfse} Emitida, mas WhatsApp NÃO Enviado`,
+          message: `${isMultiFlatPkg ? pkgCode : (primaryRes.code || primaryRes.id)} (${tomadorNome}): ${nfseOut.whatsappError}`,
+          whatsappText:
+            `⚠️ *Alerta Fiscal: NFS-e Emitida sem Entrega no WhatsApp*\n\n` +
+            `• *NFS-e:* Nº ${nfseOut.numeroNfse}\n` +
+            `• *Reserva:* ${isMultiFlatPkg ? `Pacote ${pkgCode}` : (primaryRes.code || primaryRes.id)} (Flat ${payloadFlatNumber})\n` +
+            `• *Tomador:* ${tomadorNome}\n` +
+            `• *Motivo WhatsApp:* ${nfseOut.whatsappError}\n\n` +
+            `Verifique o canal em /zapi ou reenvie pelo modal em /notas.`
+        }).catch(() => {});
+      }
 
       const emittedAtIso = new Date().toISOString();
       for (const item of targetResList) {
@@ -86791,14 +86935,36 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
       if (resIds.length > 0) existing.payload.reservationIds = resIds;
       if (resCodes.length > 0) existing.payload.reservationCodes = resCodes;
     }
-    if (existing.attempts >= 5) {
+    const maxNfseAttempts = existing.maxAttempts || 24;
+    if (existing.attempts >= maxNfseAttempts) {
       existing.status = "exhausted";
       existing.nextRetryAt = null;
     } else {
-      // Backoff exponencial: 2min, 5min, 15min, 30min
-      const delayMinutes = [2, 5, 15, 30][Math.min(existing.attempts - 1, 3)];
+      // Backoff progressivo contínuo: 2min, 5min, 10min, 15min e depois a cada 20min (tenta por ~7h até conseguir)
+      const delayMinutes = [2, 5, 10, 15, 20][Math.min(existing.attempts - 1, 4)];
       existing.status = "pending";
       existing.nextRetryAt = new Date(now + delayMinutes * 60 * 1000).toISOString();
+    }
+    const elapsedMin = existing.createdAt ? (now - new Date(existing.createdAt).getTime()) / 60000 : 0;
+    if (!existing.managerAlertSentAt && (existing.attempts >= 4 || elapsedMin >= 30 || existing.status === "exhausted")) {
+      existing.managerAlertSentAt = new Date(now).toISOString();
+      const refResAlert = matchedRes || {
+        id: resId || existing.id,
+        code: resCode || payload.tomadorNome || "NFS-e",
+        flatNumber: payload.flatNumber || ""
+      };
+      sendCheckoutAutoNfseManagerAlert(refResAlert, {
+        alertKey: `nfse_retry_delayed_${existing.id}`,
+        title: `⏳ NFS-e ainda não autorizada após ${existing.attempts} tentativas — ${resCode || payload.tomadorNome || "Tomador"}`,
+        message: `O sistema já tentou ${existing.attempts}x (${Math.max(1, Math.round(elapsedMin))} min) e ${existing.status === "exhausted" ? "encerrou as tentativas automáticas" : "segue tentando automaticamente"}. Último erro: ${existing.lastError}`,
+        whatsappText:
+          `⏳ *Alerta Fiscal: NFS-e Pendente há muito tempo*\n\n` +
+          `• *Reserva:* ${resCode || (resId ? `#${resId}` : "—")}${payload.flatNumber ? ` (Flat ${payload.flatNumber})` : ""}\n` +
+          `• *Tomador:* ${payload.tomadorNome || "—"}\n` +
+          `• *Tentativas:* ${existing.attempts}/${maxNfseAttempts}\n` +
+          `• *Último erro SEFIN:* ${existing.lastError}\n\n` +
+          `${existing.status === "exhausted" ? "Verifique e reemita manualmente em /notas." : "O sistema continuará tentando automaticamente até conseguir, mas vale conferir em /notas."}`
+      }).catch(() => {});
     }
     saveDatabase();
     return existing;
@@ -86809,7 +86975,8 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
     engine,
     status: "pending",
     attempts: 1,
-    maxAttempts: 5,
+    maxAttempts: 24,
+    managerAlertSentAt: null,
     lastError: String(errorMessage || "Erro de comunicação com webservice fiscal").slice(0, 500),
     nextRetryAt: new Date(now + 2 * 60 * 1000).toISOString(),
     createdAt: new Date(now).toISOString(),
@@ -87336,6 +87503,8 @@ async function processSingleNfseRetryItem(item) {
           r.consolidatedInvoiceId = newInvoice.id;
           r.numeroNfse = newInvoice.numeroNfse;
           r.isConsolidatedInvoice = true;
+          r.autoInvoiceStatus = "emitted";
+          delete r.autoInvoiceLastError;
         }
       } else if (p.reservationId || p.reservationCode) {
         const matchedRes = db.reservations.find(r =>
@@ -87345,7 +87514,27 @@ async function processSingleNfseRetryItem(item) {
         if (matchedRes) {
           matchedRes.invoiceId = newInvoice.id;
           matchedRes.numeroNfse = newInvoice.numeroNfse;
+          matchedRes.autoInvoiceStatus = "emitted";
+          delete matchedRes.autoInvoiceLastError;
         }
+      }
+    }
+    // Se existirem boletos faturados desta reserva aguardando a NFS-e, vincula automaticamente!
+    let linkedFaturadoBoletos = [];
+    if (Array.isArray(db.boletos) && (p.reservationId || p.reservationCode)) {
+      linkedFaturadoBoletos = db.boletos.filter(b =>
+        b &&
+        b.status !== "cancelado" &&
+        b.billingScope !== "consumption_only" &&
+        !b.invoiceId &&
+        (
+          (p.reservationId && (Number(b.reservationId) === Number(p.reservationId) || (Array.isArray(b.reservationIds) && b.reservationIds.includes(Number(p.reservationId))))) ||
+          (p.reservationCode && String(b.reservationCode) === String(p.reservationCode))
+        )
+      );
+      for (const fb of linkedFaturadoBoletos) {
+        fb.invoiceId = newInvoice.id;
+        fb.nfseNumber = newInvoice.numeroNfse;
       }
     }
     db.nfseRetryQueue = (db.nfseRetryQueue || []).filter(q =>
@@ -87354,7 +87543,8 @@ async function processSingleNfseRetryItem(item) {
       !(p.reservationId && Number(q.payload?.reservationId) === Number(p.reservationId)) &&
       !(onlyDigits(q.payload?.tomadorCpfCnpj) === onlyDigits(p.tomadorCpfCnpj) && Number(q.payload?.valorServico) === Number(p.valorServico))
     );
-    if (process.env.NODE_ENV !== "test" && !p.skipAutoWhatsapp && (!resolvedRetryHideFromGuest && !newInvoice.nfHideFromGuest && !p.nfHideFromGuest || Boolean(p.whatsappTargetPhone))) {
+    const shouldForceDeliverAfterFaturadoRetry = linkedFaturadoBoletos.length > 0;
+    if (process.env.NODE_ENV !== "test" && (!p.skipAutoWhatsapp || shouldForceDeliverAfterFaturadoRetry)) {
       try {
         await dispatchNfseInvoiceWhatsApp(newInvoice, {
           autoTriggered: true,
@@ -87364,7 +87554,7 @@ async function processSingleNfseRetryItem(item) {
         console.warn("[NFS-e Retry Auto WhatsApp Dispatch Error]:", waErr.message);
       }
     }
-    if (process.env.NODE_ENV !== "test" && !p.skipAutoEmail) {
+    if (process.env.NODE_ENV !== "test" && (!p.skipAutoEmail || shouldForceDeliverAfterFaturadoRetry)) {
       try {
         await dispatchNfseInvoiceEmail(newInvoice, {
           autoTriggered: true,
@@ -90826,17 +91016,34 @@ app.get("/api/companies", (req, res) => {
   const enrichedCompanies = (db.companies || []).map(c => {
     const compId = Number(c.id);
     const compCnpj = onlyDigits(c.cnpj || "");
+    const hasCnpj = compCnpj.length >= 11;
     const compBoletos = (db.boletos || []).filter(b =>
       b && (
         (b.companyId && Number(b.companyId) === compId) ||
-        (compCnpj && onlyDigits(b.payer?.cpfCnpj || b.payerDocument || "") === compCnpj)
+        (hasCnpj && onlyDigits(b.payer?.cpfCnpj || b.payerDocument || "") === compCnpj)
       )
     ).map(b => enrichBoletoDynamicStatus(b));
     const openBoletos = compBoletos.filter(b => b.status === "aberto" || b.status === "vencido");
     const paidBoletos = compBoletos.filter(b => b.status === "pago");
+    const guestsCount = (db.guests || []).filter(g => g && Number(g.companyId) === compId).length;
+    const reservationsCount = (db.reservations || []).filter(r =>
+      r && (
+        (r.companyId && Number(r.companyId) === compId) ||
+        (hasCnpj && onlyDigits(r.companyCnpj || "") === compCnpj)
+      )
+    ).length;
+    const invoicesCount = (db.invoices || []).filter(inv =>
+      inv && (
+        (inv.companyId && Number(inv.companyId) === compId) ||
+        (hasCnpj && onlyDigits(inv.tomadorCpfCnpj || "") === compCnpj)
+      )
+    ).length;
     return {
       ...c,
       requesters: Array.isArray(c.requesters) ? c.requesters : [],
+      guestsCount,
+      reservationsCount,
+      invoicesCount,
       boletosCount: compBoletos.length,
       openBoletosCount: openBoletos.length,
       openBoletosAmount: Number(openBoletos.reduce((s, b) => s + (Number(b.amount) || 0), 0).toFixed(2)),
@@ -91116,7 +91323,11 @@ app.post("/api/companies", (req, res) => {
     return res.status(200).json(existingCompByCnpj);
   }
 
-  const nextNewCompId = db.companies.length > 0 ? Math.max(...db.companies.map(c => Number(c.id) || 0)) + 1 : 1;
+  const allCompanyKnownIds = [
+    ...db.companies.map(c => Number(c.id) || 0),
+    ...(Array.isArray(db.deletedCompanyIds) ? db.deletedCompanyIds.map(x => Number(x) || 0) : [])
+  ];
+  const nextNewCompId = allCompanyKnownIds.length > 0 ? Math.max(...allCompanyKnownIds) + 1 : 1;
   const initialRequestersRaw = Array.isArray(req.body.requesters)
     ? req.body.requesters
     : (resolvedContact ? [{ name: resolvedContact, phone: resolvedPhone, email: "", role: "", isDefault: true }] : []);
@@ -91171,6 +91382,7 @@ app.post("/api/companies", (req, res) => {
 
   applyCrmBillingConfigFields(newCompany, req.body);
 
+  clearDeletedCompanyTombstone(db, newCompany);
   db.companies.push(newCompany);
   saveDatabase("company_created_" + newCompany.id);
   logAuditEvent({
@@ -91422,22 +91634,104 @@ const handleUpdateCompany = (req, res) => {
 app.patch("/api/companies/:id", handleUpdateCompany);
 app.put("/api/companies/:id", handleUpdateCompany);
 
-app.delete("/api/companies/:id", (req, res) => {
+app.delete(["/api/companies/:id", "/api/pms/companies/:id"], (req, res) => {
   const id = Number(req.params.id);
-  if (!db.companies) db.companies = [];
-  const company = db.companies.find(c => c.id === id);
-  const removed = company ? { ...company } : null;
-  db.companies = db.companies.filter(c => c.id !== id);
+  if (!Number.isFinite(id) || id <= 0) {
+    return res.status(400).json({ error: "ID de empresa inválido." });
+  }
+  if (!Array.isArray(db.companies)) db.companies = [];
+  const company = db.companies.find(c => c && Number(c.id) === id);
+  if (!company) {
+    return res.status(404).json({ error: "Empresa não encontrada." });
+  }
+
+  const removed = { ...company };
+  const compCnpj = onlyDigits(company.cnpj || "");
+  const hasCnpj = compCnpj.length >= 11;
+
+  // 1. Tombstone anti-ressurreição (impede seed/reconciliação de recriar a empresa excluída)
+  recordDeletedCompanyTombstone(db, removed);
+
+  // 2. Remove a empresa da lista ativa do CRM
+  db.companies = db.companies.filter(c => c && Number(c.id) !== id);
+
+  // 3. Desvincula referências de companyId em hóspedes, reservas e agências preservando o histórico
+  let unlinkedGuests = 0;
+  for (const g of (db.guests || [])) {
+    if (g && Number(g.companyId) === id) {
+      g.companyId = null;
+      unlinkedGuests++;
+    }
+  }
+
+  let unlinkedReservations = 0;
+  for (const r of (db.reservations || [])) {
+    if (r && Number(r.companyId) === id) {
+      r.companyId = null;
+      unlinkedReservations++;
+    }
+  }
+
+  for (const ag of (db.agencies || [])) {
+    if (ag && Array.isArray(ag.clientCompanyIds)) {
+      ag.clientCompanyIds = ag.clientCompanyIds.filter(cid => Number(cid) !== id);
+    }
+  }
+
+  // 4. Revoga tokens da Central Financeira vinculados diretamente a este companyId
+  const nowIso = new Date().toISOString();
+  let revokedHubTokens = 0;
+  for (const tok of (db.financialHubTokens || [])) {
+    if (tok && !tok.revokedAt && tok.kind === "company" && Number(tok.companyId) === id) {
+      tok.revokedAt = nowIso;
+      tok.updatedAt = nowIso;
+      revokedHubTokens++;
+    }
+  }
+
+  // Histórico financeiro/fiscal preservado (nunca apagado ao excluir cadastro do CRM)
+  const preservedBoletos = (db.boletos || []).filter(b =>
+    b && (
+      (b.companyId && Number(b.companyId) === id) ||
+      (hasCnpj && onlyDigits(b.payer?.cpfCnpj || b.payerDocument || "") === compCnpj)
+    )
+  ).length;
+  const preservedInvoices = (db.invoices || []).filter(inv =>
+    inv && (
+      (inv.companyId && Number(inv.companyId) === id) ||
+      (hasCnpj && onlyDigits(inv.tomadorCpfCnpj || "") === compCnpj)
+    )
+  ).length;
+
   saveDatabase("company_deleted_" + id);
   logAuditEvent({
     level: "warn",
     category: "company",
     action: "COMPANY_DELETED",
     actor: req.user || { name: "Usuário", role: "admin" },
-    details: { companyId: id, removed },
+    details: {
+      companyId: id,
+      corporateName: removed.corporateName || removed.tradeName || "",
+      cnpj: removed.cnpj || "",
+      unlinkedGuests,
+      unlinkedReservations,
+      revokedHubTokens,
+      preservedBoletos,
+      preservedInvoices,
+      removed
+    },
     source: "CRM Empresas"
   });
-  res.json({ success: true });
+  res.json({
+    success: true,
+    deletedCompanyId: id,
+    deletedCompanyName: removed.tradeName || removed.corporateName || "Empresa",
+    unlinkedGuests,
+    unlinkedReservations,
+    revokedHubTokens,
+    preservedBoletos,
+    preservedInvoices
+  });
 });
 
 // ── Funcionários Solicitantes da Empresa (Sub-recurso CRUD) ─────────────────
@@ -105814,6 +106108,17 @@ function computeReservationAccommodationAndConsumption(r, dbRef = db) {
   };
 }
 
+function isCompanyOrAgencyTariffPrivacyActive(company = null, agency = null) {
+  return Boolean(
+    company?.defaultHideFinancialForGuest ||
+    company?.hideFinancialForGuest ||
+    company?.nfHideFromGuest ||
+    agency?.defaultHideFinancialForGuest ||
+    agency?.hideFinancialForGuest ||
+    agency?.nfHideFromGuest
+  );
+}
+
 function resolveReservationCrmLinks(r, targetDb = db) {
   if (!r) return { guest: null, company: null, agency: null };
   const activeDb = targetDb || (typeof db !== "undefined" ? db : {});
@@ -105824,19 +106129,24 @@ function resolveReservationCrmLinks(r, targetDb = db) {
     )
   ) || null;
 
+  const normOrgNm = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
   const compId = r.companyId || guest?.companyId;
+  const rCompCnpj = onlyDigits(r.companyCnpj || guest?.companyCnpj || "");
+  const rCompNm = normOrgNm(r.companyName || guest?.companyName || "");
   const company = (activeDb.companies || []).find(c =>
     c && (
       (compId && Number(c.id) === Number(compId)) ||
-      (r.companyCnpj && onlyDigits(c.cnpj || "") === onlyDigits(r.companyCnpj))
+      (rCompCnpj.length === 14 && onlyDigits(c.cnpj || "") === rCompCnpj) ||
+      (rCompNm && (normOrgNm(c.corporateName || c.razaoSocial) === rCompNm || normOrgNm(c.tradeName || c.nomeFantasia) === rCompNm))
     )
   ) || null;
 
   const agId = r.agencyId || guest?.agencyId;
+  const rAgCnpj = onlyDigits(r.agencyCnpj || "");
   const agency = (activeDb.agencies || []).find(a =>
     a && (
       (agId && Number(a.id) === Number(agId)) ||
-      (r.agencyCnpj && onlyDigits(a.cnpj || "") === onlyDigits(r.agencyCnpj))
+      (rAgCnpj.length === 14 && onlyDigits(a.cnpj || "") === rAgCnpj)
     )
   ) || null;
 
@@ -105849,7 +106159,7 @@ function resolveReservationCrmLinks(r, targetDb = db) {
  */
 function resolveReservationBillingRecipientsList(r, overrideRecipients = null, overrideFinResp = null, extraReservations = null, targetDb = db) {
   const activeDb = targetDb || (typeof db !== "undefined" ? db : {});
-  const { guest, company, agency } = resolveReservationCrmLinks(r || {});
+  const { guest, company, agency } = resolveReservationCrmLinks(r || {}, activeDb);
   const crmEntity = company || agency || guest || {};
   const pkgSibs = Array.isArray(extraReservations) && extraReservations.length > 0
     ? extraReservations.filter(Boolean)
@@ -105859,7 +106169,10 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
   const resListForHide = pkgSibs.length > 0
     ? [r, ...pkgSibs.filter(x => x && Number(x.id) !== Number(r?.id))].filter(Boolean)
     : (r ? [r] : []);
-  const hideGuestNfse = resListForHide.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest));
+  const hideGuestNfse = Boolean(
+    resListForHide.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest)) ||
+    isCompanyOrAgencyTariffPrivacyActive(company, agency)
+  );
   const anyRequesterIsGuest1 = Boolean(r?.requesterIsGuest1 || resListForHide.some(x => Boolean(x?.requesterIsGuest1)));
   const guestPersonalSet = typeof collectReservationGuestPersonalEmails === "function"
     ? collectReservationGuestPersonalEmails(resListForHide, activeDb, [r?.guestEmail, guest?.email])
@@ -106119,11 +106432,45 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
 
   if (recFlags.requester && !(hideGuestNfse && anyRequesterIsGuest1)) {
     const reqInfo = r?.requesterInfo || {};
-    let reqEmails = parseEmailList([reqInfo.email || r?.requesterEmail || r?.agencyAgentEmail || ""]);
+    const compReqsList = Array.isArray(company?.requesters) ? company.requesters : [];
+    const explicitCompReqIdEarly = String(reqInfo.companyRequesterId || r?.companyRequesterId || "").trim();
+    const normReqEarly = (v) => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().toLowerCase().replace(/\s+/g, " ");
+    const matchedCompReqEarly =
+      (explicitCompReqIdEarly ? compReqsList.find(cr => cr && String(cr.id) === explicitCompReqIdEarly) : null) ||
+      (reqInfo.name ? compReqsList.find(cr => cr && normReqEarly(cr.name) === normReqEarly(reqInfo.name)) : null) ||
+      (compReqsList.find(cr => cr && cr.isDefault && (cr.whatsapp || cr.phone || cr.email)) || compReqsList.find(cr => cr && (cr.whatsapp || cr.phone || cr.email)) || null);
+    // Fallback inteligente: se a reserva antiga não tem telefone do solicitante, usa resolveNfseDeliveryPlan (company.requesters + outras reservas recentes da empresa + CRM)
+    const fallbackReqFromPlan = (!reqInfo.whatsapp && !reqInfo.phone && !r?.requesterPhone && !r?.agencyAgentPhone && typeof resolveNfseDeliveryPlan === "function")
+      ? (() => {
+          const pl = resolveNfseDeliveryPlan({
+            reservation: r,
+            reservations: resListForHide,
+            company,
+            agency,
+            guest,
+            targetDb: activeDb
+          });
+          return pl.whatsappCandidates.find(c => c.role === "requester" && !c.blockedByPrivacy) || null;
+        })()
+      : null;
+
+    let reqEmails = parseEmailList([
+      reqInfo.email || r?.requesterEmail || r?.agencyAgentEmail || "",
+      matchedCompReqEarly?.email || ""
+    ]);
     if (hideGuestNfse && guestPersonalSet.size > 0) {
       reqEmails = reqEmails.filter(e => !guestPersonalSet.has(e));
     }
-    const rawReqPhone = reqInfo.whatsapp || reqInfo.phone || r?.requesterPhone || r?.agencyAgentPhone || "";
+    const rawReqPhone =
+      r?.validatedRequesterWhatsapp ||
+      reqInfo.whatsapp ||
+      reqInfo.phone ||
+      r?.requesterPhone ||
+      r?.agencyAgentPhone ||
+      matchedCompReqEarly?.whatsapp ||
+      matchedCompReqEarly?.phone ||
+      fallbackReqFromPlan?.phone ||
+      "";
     const resolvedReqPhone = maskRecipientPhone(rawReqPhone);
     const reqPhoneDigits = cleanPhone(rawReqPhone || "");
 
@@ -106232,7 +106579,17 @@ function resolveReservationBillingRecipientsList(r, overrideRecipients = null, o
       }
     }
     if (!resolvedReqName) {
-      const fallbackCandidates = [reqInfo.name, r?.requesterName, company?.contactPerson, agency?.contactPerson, company?.tradeName, company?.corporateName, agency?.tradeName];
+      const fallbackCandidates = [
+        reqInfo.name,
+        r?.requesterName,
+        matchedCompReqEarly?.name,
+        fallbackReqFromPlan?.name,
+        company?.contactPerson,
+        agency?.contactPerson,
+        company?.tradeName,
+        company?.corporateName,
+        agency?.tradeName
+      ];
       resolvedReqName = fallbackCandidates.find(c => _isCleanPersonRequester(c)) || company?.tradeName || company?.corporateName || agency?.tradeName || "Solicitante";
     }
 
@@ -106335,7 +106692,11 @@ function resolveBoletoPayerData(r, payerType = "company", customPayer = null, ta
   const resListForHide = pkgSibs.length > 0
     ? [r, ...pkgSibs.filter(x => x && Number(x.id) !== Number(r?.id))].filter(Boolean)
     : (r ? [r] : []);
-  const hideFromGuest = resListForHide.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest));
+  const { company: payerCompPrivacy, agency: payerAgPrivacy } = resolveReservationCrmLinks(r || {}, activeDb);
+  const hideFromGuest = Boolean(
+    resListForHide.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest)) ||
+    isCompanyOrAgencyTariffPrivacyActive(payerCompPrivacy, payerAgPrivacy)
+  );
 
   let guestEmailSet = new Set();
   let guestPhoneSet = null;
@@ -107034,7 +107395,14 @@ async function dispatchFaturadoBillingPackage({
   const resListForDispatch = linkedRes
     ? (pkgSibsForDispatch.length > 0 ? [linkedRes, ...pkgSibsForDispatch.filter(x => x && Number(x.id) !== Number(linkedRes.id))].filter(Boolean) : [linkedRes])
     : [];
-  const hidePkgFromGuest = resListForDispatch.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest));
+  const { company: dispCompPrivacy, agency: dispAgPrivacy } = resolveReservationCrmLinks(
+    linkedRes || { companyId: firstBoleto.companyId, agencyId: firstBoleto.agencyId, companyCnpj: firstBoleto.payerDocument },
+    db
+  );
+  const hidePkgFromGuest = Boolean(
+    resListForDispatch.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest)) ||
+    isCompanyOrAgencyTariffPrivacyActive(dispCompPrivacy, dispAgPrivacy)
+  );
   const hideNfseFromGuest = Boolean(hidePkgFromGuest || linkedInvoice?.nfHideFromGuest);
   const effectiveResForRecipients = linkedRes || {
     guestName: firstBoleto.guestName,
@@ -107334,11 +107702,52 @@ async function dispatchFaturadoBillingPackage({
     }
   }
 
+  const sendFaturadoZapiDocWithRetry = async (docPayload) => {
+    let lastRes = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        lastRes = await sendZapiDocument(db.zapiConfig, docPayload);
+        if (lastRes?.success) return lastRes;
+        const isPermanent = Boolean(
+          lastRes?.blockedByChannelPause ||
+          lastRes?.blockedByBlacklist ||
+          lastRes?.blockedByWhitelist ||
+          lastRes?.noWhatsAppAccount
+        );
+        if (isPermanent) return lastRes;
+        if (attempt === 0 && process.env.NODE_ENV !== "test") {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+        }
+      } catch (err) {
+        lastRes = { success: false, error: err?.message || String(err) };
+        if (attempt === 0 && process.env.NODE_ENV !== "test") {
+          await new Promise(resolve => setTimeout(resolve, 1200));
+        }
+      }
+    }
+    return lastRes || { success: false, error: "Falha ao enviar documento via Z-API" };
+  };
+
+  let hadEligibleWaTargets = false;
+  let lastWaFailureReason = null;
+  let waTargetIdx = 0;
+
   for (const { rec, recResult, includeNfseForRec, headerTitle, recHubUrl } of preparedEntries) {
-    // 2. Disparo por WhatsApp (Mensagem com Botões de Copiar Boleto e PIX + PDFs via Z-API)
+    // 2. Disparo por WhatsApp (Mensagem com Botões de Copiar Boleto e PIX + PDFs via Z-API com verificação real e retry)
     const cleanRecPhone = cleanPhone(rec.phone || "");
     if (flags.sendWhatsapp !== false && cleanRecPhone && cleanRecPhone.length >= 10 && !isDispatchGuestPhone(cleanRecPhone) && !sentPhonesSet.has(cleanRecPhone)) {
       sentPhonesSet.add(cleanRecPhone);
+      hadEligibleWaTargets = true;
+      if (waTargetIdx > 0 && process.env.NODE_ENV !== "test") {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+      }
+      waTargetIdx++;
+
+      let anyWaSuccessForRec = false;
+      let anyPdfSuccessForRec = false;
+      let recWaError = null;
+      let recBlockedByPause = false;
+
       try {
         const nfLine = includeNfseForRec
           ? `🧾 *NFS-e Hospedagem:* Nº ${linkedInvoice.numeroNfse} — R$ ${formatBrl(linkedInvoice.valorServico)}\n\n`
@@ -107411,7 +107820,7 @@ async function dispatchFaturadoBillingPackage({
           const waMsg = introBlock + bolCardText + footerHint;
 
           if (typeof sendZapiMessage === "function") {
-            await sendZapiMessage(db.zapiConfig, {
+            const msgRes = await sendZapiMessage(db.zapiConfig, {
               phone: cleanRecPhone,
               message: waMsg,
               buttons: boletoButtons,
@@ -107423,14 +107832,23 @@ async function dispatchFaturadoBillingPackage({
               triggerEvent: isReminder ? "boleto_reminder_whatsapp" : "boleto_faturado_whatsapp",
               bypassTestMode: true,
               db
-            }).catch(() => {});
+            }).catch(err => ({ success: false, error: err?.message || String(err) }));
+            if (msgRes?.success) {
+              anyWaSuccessForRec = true;
+            } else if (msgRes) {
+              recWaError = msgRes.error || recWaError || "Falha ao enviar texto do boleto via Z-API";
+              if (msgRes.blockedByChannelPause) recBlockedByPause = true;
+            }
           }
 
-          if (typeof sendZapiDocument === "function") {
+          if (typeof sendZapiDocument === "function" && !recBlockedByPause) {
             const pdfBuf = boletoPdfBuffersMap.get(bol.id);
             if (pdfBuf) {
+              if (process.env.NODE_ENV !== "test") {
+                await new Promise(resolve => setTimeout(resolve, 800));
+              }
               const b64Doc = `data:application/pdf;base64,${pdfBuf.toString("base64")}`;
-              await sendZapiDocument(db.zapiConfig, {
+              const docRes = await sendFaturadoZapiDocWithRetry({
                 phone: cleanRecPhone,
                 document: b64Doc,
                 fileName: `Boleto-Inter-${bol.code}.pdf`,
@@ -107440,19 +107858,25 @@ async function dispatchFaturadoBillingPackage({
                 triggerEvent: isReminder ? "boleto_reminder_whatsapp" : "boleto_faturado_whatsapp",
                 bypassTestMode: true,
                 db
-              }).catch(docErr => {
-                console.warn(`[Faturado Dispatch WhatsApp Boleto PDF Error] (${cleanRecPhone}):`, docErr?.message || docErr);
               });
+              if (docRes?.success) {
+                anyWaSuccessForRec = true;
+                anyPdfSuccessForRec = true;
+              } else {
+                recWaError = docRes?.error || recWaError;
+                if (docRes?.blockedByChannelPause) recBlockedByPause = true;
+                console.warn(`[Faturado Dispatch WhatsApp Boleto PDF Error] (${cleanRecPhone}):`, docRes?.error);
+              }
             }
           }
         }
 
-        if (typeof sendZapiDocument === "function" && nfsePdfBuf && includeNfseForRec) {
+        if (typeof sendZapiDocument === "function" && nfsePdfBuf && includeNfseForRec && !recBlockedByPause) {
           if (process.env.NODE_ENV !== "test") {
-            await new Promise(resolve => setTimeout(resolve, 400));
+            await new Promise(resolve => setTimeout(resolve, 1000));
           }
           const b64Nf = `data:application/pdf;base64,${nfsePdfBuf.toString("base64")}`;
-          await sendZapiDocument(db.zapiConfig, {
+          const nfDocRes = await sendFaturadoZapiDocWithRetry({
             phone: cleanRecPhone,
             document: b64Nf,
             fileName: `NFSe-${linkedInvoice.numeroNfse}.pdf`,
@@ -107462,19 +107886,56 @@ async function dispatchFaturadoBillingPackage({
             triggerEvent: isReminder ? "boleto_reminder_whatsapp" : "boleto_faturado_whatsapp",
             bypassTestMode: true,
             db
-          }).catch(nfDocErr => {
-            console.warn(`[Faturado Dispatch WhatsApp NFSe PDF Error] (${cleanRecPhone}):`, nfDocErr?.message || nfDocErr);
           });
+          if (nfDocRes?.success) {
+            anyWaSuccessForRec = true;
+            anyPdfSuccessForRec = true;
+          } else {
+            recWaError = nfDocRes?.error || recWaError;
+            if (nfDocRes?.blockedByChannelPause) recBlockedByPause = true;
+            console.warn(`[Faturado Dispatch WhatsApp NFSe PDF Error] (${cleanRecPhone}):`, nfDocRes?.error);
+          }
         }
 
-        recResult.whatsappSent = true;
-        whatsappCount++;
+        recResult.whatsappSent = anyWaSuccessForRec;
+        recResult.whatsappPdfSent = anyPdfSuccessForRec;
+        if (!anyWaSuccessForRec) {
+          recResult.whatsappError = recWaError || "Falha no envio WhatsApp via Z-API";
+          recResult.blockedByChannelPause = recBlockedByPause;
+          lastWaFailureReason = recResult.whatsappError;
+        } else {
+          whatsappCount++;
+        }
       } catch (waErr) {
+        recResult.whatsappSent = false;
+        recResult.whatsappError = waErr?.message || String(waErr);
+        lastWaFailureReason = recResult.whatsappError;
         console.warn(`[Faturado Dispatch WhatsApp Error] (${cleanRecPhone}):`, waErr.message);
       }
     }
 
     dispatchedTo.push(recResult);
+  }
+
+  // Se havia telefones elegíveis para WhatsApp do Faturado e NENHUM foi entregue, alerta o gestor!
+  if (hadEligibleWaTargets && whatsappCount === 0 && (process.env.NODE_ENV !== "test" || _checkoutAutoNfseTestHooks?.sendZapiMessage)) {
+    const alertRef = linkedRes || {
+      id: firstBoleto.reservationId || firstBoleto.id,
+      code: firstBoleto.reservationCode || firstBoleto.code,
+      flatNumber: firstBoleto.flatNumber || ""
+    };
+    sendCheckoutAutoNfseManagerAlert(alertRef, {
+      alertKey: `faturado_wa_failed_${firstBoleto.code}`,
+      title: `⚠️ Faturado Emitido, mas WhatsApp NÃO Enviado — ${firstBoleto.reservationCode || firstBoleto.code}`,
+      message: `Boleto #${firstBoleto.code}${linkedInvoice ? ` + NFS-e #${linkedInvoice.numeroNfse}` : ""} emitido, porém falha no envio WhatsApp: ${lastWaFailureReason || "Verifique Z-API / canal pausado."}`,
+      whatsappText:
+        `⚠️ *Alerta Faturamento: Falha no Envio WhatsApp*\n\n` +
+        `• *Reserva / Boleto:* ${firstBoleto.reservationCode || firstBoleto.code} (Boleto #${firstBoleto.code})\n` +
+        `${linkedInvoice ? `• *NFS-e:* Nº ${linkedInvoice.numeroNfse}\n` : ""}` +
+        `• *E-mails enviados:* ${emailCount}\n` +
+        `• *Motivo WhatsApp:* ${lastWaFailureReason || "Canal Z-API pausado ou indisponível"}\n\n` +
+        `Confira em /pagamentos ou /zapi.`
+    }).catch(() => {});
   }
 
   const nowIso = new Date().toISOString();
@@ -107601,6 +108062,9 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
   // 2. Garantir emissão da NFS-e SEMPRE APENAS DE HOSPEDAGEM (consumo é emitido pela Anserve)
   const shouldEmitNfse = (options.emitNfse ?? options.emitNfseToo ?? options.emitNfseNow ?? true) !== false;
   let invoice = null;
+  let newlyEmittedNfse = false;
+  let nfseEmissionError = null;
+  let nfseRetryQueued = false;
   if (r) {
     invoice = findExistingInvoiceForReservation(db, {
       reservation: r,
@@ -107672,7 +108136,12 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
           });
         }
       }
-      const resolvedFatNfHide = isConsolidatedPkgNf ? consolidatedPackageItems.some(x => Boolean(x?.nfHideFromGuest)) : Boolean(r.nfHideFromGuest);
+      const resolvedFatNfHide = Boolean(
+        (isConsolidatedPkgNf
+          ? consolidatedPackageItems.some(x => Boolean(x?.nfHideFromGuest || x?.hideFinancialForGuest))
+          : Boolean(r.nfHideFromGuest || r.hideFinancialForGuest)) ||
+        isCompanyOrAgencyTariffPrivacyActive(company, agency)
+      );
       const fatGuestResList = isConsolidatedPkgNf
         ? consolidatedPackageItems
         : (isConsolidatedRmNf ? rmSummaryFat.segments : [r]);
@@ -107763,6 +108232,7 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
           });
           if (nfResult?.invoice) {
             invoice = nfResult.invoice;
+            newlyEmittedNfse = true;
             if (isConsolidatedPkgNf) {
               invoice.isConsolidated = true;
               invoice.packageId = pkgCodeForBoleto || r.packageId || null;
@@ -107773,6 +108243,8 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
                 sib.consolidatedInvoiceId = invoice.id;
                 sib.numeroNfse = invoice.numeroNfse;
                 sib.isConsolidatedInvoice = true;
+                sib.autoInvoiceStatus = "emitted";
+                delete sib.autoInvoiceLastError;
               }
             } else if (isConsolidatedRmNf) {
               invoice.isConsolidated = true;
@@ -107782,19 +108254,53 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
               for (const seg of rmSummaryFat.segments) {
                 seg.invoiceId = invoice.id;
                 seg.numeroNfse = invoice.numeroNfse;
+                seg.autoInvoiceStatus = "emitted";
+                delete seg.autoInvoiceLastError;
               }
             } else {
               r.invoiceId = invoice.id;
               r.numeroNfse = invoice.numeroNfse;
+              r.autoInvoiceStatus = "emitted";
+              delete r.autoInvoiceLastError;
             }
+          } else if (nfResult && !nfResult.success) {
+            nfseEmissionError = nfResult.error || "Falha na autorização da NFS-e pela SEFIN Nacional.";
+            nfseRetryQueued = Boolean(nfResult.retryQueued);
           }
         }
       } catch (nfErr) {
-        console.warn("[Faturado Package] Aviso ao emitir NFS-e automática:", nfErr.message);
+        nfseEmissionError = nfErr?.message || String(nfErr);
+        console.warn("[Faturado Package] Aviso ao emitir NFS-e automática:", nfseEmissionError);
       }
 
-      // Fallback local autorizado caso a validação estrita de documento tenha impedido executeNfseEmissionInternal
-      if (!invoice && nfValue > 0) {
+      // Em produção NUNCA gerar nota simulada falsa com status "autorizada"!
+      // Se a SEFIN falhou, a nota já fica na nfseRetryQueue para retentativa automática (e erro cadastral definitivo alerta o gestor).
+      if (!invoice && nfValue > 0 && process.env.NODE_ENV !== "test") {
+        const targetListNfErr = isConsolidatedPkgNf
+          ? consolidatedPackageItems
+          : (isConsolidatedRmNf ? rmSummaryFat.segments : [r]);
+        for (const tRes of targetListNfErr) {
+          if (!tRes) continue;
+          tRes.autoInvoiceStatus = nfseRetryQueued ? "queued_retry" : "error";
+          tRes.autoInvoiceLastError = nfseEmissionError || "NFS-e aguardando autorização na SEFIN Nacional.";
+        }
+        if (!nfseRetryQueued) {
+          sendCheckoutAutoNfseManagerAlert(r, {
+            alertKey: `faturado_nfse_failed_${r.id || r.code}`,
+            title: `⚠️ Faturado: NFS-e Não Emitida (Erro Cadastral) — Flat ${nfFlatNumbers}`,
+            message: `${r.code || r.id}: ${nfseEmissionError || "Verifique CPF/CNPJ ou endereço do tomador."}`,
+            whatsappText:
+              `⚠️ *Faturado: NFS-e Não Emitida*\n\n` +
+              `• *Reserva:* ${r.code || r.id} (Flat ${nfFlatNumbers})\n` +
+              `• *Tomador:* ${payerForNf.nome || "—"}\n` +
+              `• *Motivo:* ${nfseEmissionError || "Dados fiscais incompletos"}\n\n` +
+              `Regularize os dados e emita em /notas.`
+          }).catch(() => {});
+        }
+      }
+
+      // Fallback simulado permitido EXCLUSIVAMENTE em ambiente de testes automatizados (NODE_ENV === "test")
+      if (!invoice && nfValue > 0 && process.env.NODE_ENV === "test") {
         if (!Array.isArray(db.invoices)) db.invoices = [];
         const nextInvId = db.invoices.length > 0 ? Math.max(...db.invoices.map(i => Number(i.id) || 0)) + 1 : 1;
         const nextNum = String((db.nfseConfig?.proximoDps || 120) + nextInvId).padStart(6, "0");
@@ -107844,6 +108350,7 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
         };
         db.invoices.unshift(fallbackInvoice);
         invoice = fallbackInvoice;
+        newlyEmittedNfse = true;
         if (isConsolidatedPkgNf) {
           for (const sib of consolidatedPackageItems) {
             sib.invoiceId = fallbackInvoice.id;
@@ -107873,12 +108380,26 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
         }
       }
     }
+    let catchupDispatchResult = null;
+    if (newlyEmittedNfse && invoice && !options._fromBoletoDispatch && options.autoDispatch !== false) {
+      catchupDispatchResult = await dispatchFaturadoBillingPackage({
+        reservation: r,
+        boletos: existingActiveBoletosSkip,
+        invoice,
+        isReminder: false,
+        includeNfse: true,
+        _skipNfseCatchup: true
+      }).catch(err => {
+        console.warn("[Faturado Catchup Dispatch Error]:", err?.message || err);
+        return null;
+      });
+    }
     saveDatabase("checkout_faturado_nfse_catchup");
     return {
       alreadyEmitted: true,
       boletos: existingActiveBoletosSkip.map(b => enrichBoletoDynamicStatus(b)),
       invoice: invoice || null,
-      dispatchResult: null
+      dispatchResult: catchupDispatchResult
     };
   }
 
@@ -108232,6 +108753,246 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
     dispatchResult,
     breakdown
   };
+}
+
+// ── Fila Persistente de Retentativa Automática de Boleto Faturado (Banco Inter + NFS-e) ──
+// Continua tentando em backoff progressivo (5 → 10 → 15 → 20 min) até conseguir emitir;
+// após ~30 min (ou 4 tentativas) sem sucesso — ou em erro cadastral definitivo — alerta o gestor automaticamente.
+function isPermanentBoletoConfigError(errMessage = "") {
+  return /cpf|cnpj|pagador.*inv[áa]lid|documento.*inv[áa]lid|endere[çc]o.*obrigat[óo]rio|cep.*inv[áa]lid|valor.*inv[áa]lid|valor.*zero/i.test(String(errMessage || ""));
+}
+
+function removeBoletoRetryItemsForReservation(reservation = null, packageId = null) {
+  if (!Array.isArray(db.boletoRetryQueue) || db.boletoRetryQueue.length === 0) return;
+  const resId = reservation?.id != null ? Number(reservation.id) : null;
+  const resCode = reservation?.code ? String(reservation.code) : null;
+  const pkg = String(packageId || reservation?.packageCode || reservation?.packageId || "").trim().toUpperCase();
+  db.boletoRetryQueue = db.boletoRetryQueue.filter(q => {
+    if (!q) return false;
+    if (pkg && q.packageId && String(q.packageId).toUpperCase() === pkg) return false;
+    if (resId != null && q.reservationId != null && Number(q.reservationId) === resId) return false;
+    if (resCode && q.reservationCode && String(q.reservationCode) === resCode) return false;
+    return true;
+  });
+}
+
+function enqueueBoletoRetry(reservation, options = {}, errorMessage = "") {
+  if (!reservation) return null;
+  if (!Array.isArray(db.boletoRetryQueue)) db.boletoRetryQueue = [];
+  const resId = reservation.id != null ? Number(reservation.id) : null;
+  const resCode = reservation.code ? String(reservation.code) : null;
+  const pkg = String(options.packageId || reservation.packageCode || reservation.packageId || "").trim().toUpperCase() || null;
+  const cleanErr = String(errorMessage || "Falha na emissão automática do boleto Banco Inter").slice(0, 500);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const isPermanentErr = isPermanentBoletoConfigError(cleanErr);
+
+  let existing = db.boletoRetryQueue.find(q =>
+    q && (
+      (pkg && q.packageId && String(q.packageId).toUpperCase() === pkg) ||
+      (resId != null && q.reservationId != null && Number(q.reservationId) === resId) ||
+      (resCode && q.reservationCode && String(q.reservationCode) === resCode)
+    )
+  );
+
+  const safeOpts = {
+    consolidatePackage: options.consolidatePackage !== false,
+    ...(pkg ? { packageId: pkg } : {}),
+    emitNfse: options.emitNfse !== false,
+    skipMinibarInspectionWait: Boolean(options.skipMinibarInspectionWait)
+  };
+
+  if (existing) {
+    existing.attempts = (existing.attempts || 1) + 1;
+    existing.lastError = cleanErr;
+    existing.lastAttemptAt = nowIso;
+    existing.updatedAt = nowIso;
+    existing.options = { ...(existing.options || {}), ...safeOpts };
+    const maxAttempts = existing.maxAttempts || 24;
+    if (existing.attempts >= maxAttempts) {
+      existing.status = "exhausted";
+      existing.nextRetryAt = null;
+    } else {
+      const delayMinutes = [5, 10, 15, 20][Math.min(existing.attempts - 1, 3)];
+      existing.status = "pending";
+      existing.nextRetryAt = new Date(now + delayMinutes * 60 * 1000).toISOString();
+    }
+    const elapsedMin = existing.firstFailedAt ? (now - new Date(existing.firstFailedAt).getTime()) / 60000 : 0;
+    const shouldEscalateToManager = !existing.managerAlertSentAt && (
+      isPermanentErr ||
+      existing.attempts >= 4 ||
+      elapsedMin >= 30 ||
+      existing.status === "exhausted"
+    );
+    if (shouldEscalateToManager) {
+      existing.managerAlertSentAt = nowIso;
+      sendCheckoutAutoNfseManagerAlert(reservation, {
+        alertKey: `boleto_retry_delayed_${existing.id}`,
+        title: `🏦 Boleto Faturado ainda não emitido após ${existing.attempts} tentativas — ${pkg || resCode || `Flat ${reservation.flatNumber || ""}`}`,
+        message: `Tentativas: ${existing.attempts}/${maxAttempts} (${Math.max(1, Math.round(elapsedMin))} min). ${existing.status === "exhausted" ? "Tentativas automáticas encerradas." : "Sistema segue tentando automaticamente."} Erro: ${cleanErr}`,
+        whatsappText:
+          `🏦 *Alerta Faturamento: Boleto + NFS-e Pendente*\n\n` +
+          `• *Reserva / Pacote:* ${pkg || resCode || `#${resId}`} (Flat ${reservation.flatNumber || "—"})\n` +
+          `• *Hóspede / Empresa:* ${reservation.companyName || reservation.guestName || "—"}\n` +
+          `• *Tentativas:* ${existing.attempts}/${maxAttempts}${elapsedMin >= 1 ? ` (${Math.round(elapsedMin)} min)` : ""}\n` +
+          `• *Erro Banco Inter:* ${cleanErr}\n\n` +
+          `${existing.status === "exhausted" || isPermanentErr ? "Verifique os dados cadastrais e emita em /pagamentos." : "O sistema continuará tentando automaticamente até conseguir, mas vale conferir em /pagamentos."}`
+      }).catch(() => {});
+    }
+    saveDatabase("boleto_retry_updated");
+    return existing;
+  }
+
+  const newItem = {
+    id: `bol_retry_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    status: "pending",
+    attempts: 1,
+    maxAttempts: 24,
+    reservationId: resId,
+    reservationCode: resCode,
+    packageId: pkg,
+    flatNumber: String(reservation.flatNumber || ""),
+    guestName: reservation.guestName || "",
+    companyName: reservation.companyName || "",
+    options: safeOpts,
+    lastError: cleanErr,
+    firstFailedAt: nowIso,
+    lastAttemptAt: nowIso,
+    nextRetryAt: new Date(now + 5 * 60 * 1000).toISOString(),
+    managerAlertSentAt: null,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.boletoRetryQueue.unshift(newItem);
+
+  // Erro cadastral definitivo (ex.: CPF/CNPJ inválido do pagador) já avisa o gestor na 1ª falha, mantendo na fila caso seja corrigido
+  if (isPermanentErr) {
+    newItem.managerAlertSentAt = nowIso;
+    sendCheckoutAutoNfseManagerAlert(reservation, {
+      alertKey: `boleto_retry_config_${newItem.id}`,
+      title: `🏦 Boleto Faturado bloqueado por dado cadastral — ${pkg || resCode || `Flat ${reservation.flatNumber || ""}`}`,
+      message: `${cleanErr} Assim que corrigir o cadastro, a fila automática tentará emitir novamente.`,
+      whatsappText:
+        `🏦 *Alerta Faturamento: Dado Cadastral Pendente no Boleto*\n\n` +
+        `• *Reserva / Pacote:* ${pkg || resCode || `#${resId}`} (Flat ${reservation.flatNumber || "—"})\n` +
+        `• *Empresa / Hóspede:* ${reservation.companyName || reservation.guestName || "—"}\n` +
+        `• *Motivo:* ${cleanErr}\n\n` +
+        `Corrija o cadastro no CRM ou emita manualmente em /pagamentos.`
+    }).catch(() => {});
+  }
+
+  saveDatabase("boleto_retry_enqueued");
+  return newItem;
+}
+
+async function processSingleBoletoRetryItem(item) {
+  if (!item) return { ok: false, error: "Item inválido" };
+  const targetRes = (db.reservations || []).find(r =>
+    r && (
+      (item.reservationId != null && Number(r.id) === Number(item.reservationId)) ||
+      (item.reservationCode && String(r.code) === String(item.reservationCode)) ||
+      (item.packageId && (String(r.packageCode || "").toUpperCase() === String(item.packageId).toUpperCase() || String(r.packageId || "").toUpperCase() === String(item.packageId).toUpperCase()))
+    )
+  );
+  if (!targetRes) {
+    db.boletoRetryQueue = (db.boletoRetryQueue || []).filter(q => q && q.id !== item.id);
+    saveDatabase("boleto_retry_orphan_removed");
+    return { ok: false, removed: true, error: "Reserva não encontrada" };
+  }
+
+  const stLower = String(targetRes.status || "").trim().toLowerCase();
+  if (["cancelada", "cancelled", "cancelado", "expirada", "no_show"].includes(stLower)) {
+    removeBoletoRetryItemsForReservation(targetRes, item.packageId);
+    saveDatabase("boleto_retry_cancelled_removed");
+    return { ok: false, removed: true, error: "Reserva cancelada" };
+  }
+
+  try {
+    const faturadoEmitter = _checkoutAutoNfseTestHooks?.emitCheckoutFaturadoPackage || emitCheckoutFaturadoPackage;
+    const pkgOut = await faturadoEmitter(targetRes, {
+      ...(item.options || {}),
+      emitNfse: item.options?.emitNfse !== false,
+      triggerSource: "checkout_auto"
+    });
+    if (pkgOut && (pkgOut.alreadyEmitted || (Array.isArray(pkgOut.boletos) && pkgOut.boletos.length > 0))) {
+      targetRes.autoBoletoStatus = "emitted";
+      delete targetRes.autoBoletoLastError;
+      if (pkgOut.invoice) {
+        targetRes.autoInvoiceStatus = "emitted";
+        delete targetRes.autoInvoiceLastError;
+      }
+      const hadAlertedManager = Boolean(item.managerAlertSentAt);
+      removeBoletoRetryItemsForReservation(targetRes, item.packageId);
+      if (hadAlertedManager) {
+        sendCheckoutAutoNfseManagerAlert(targetRes, {
+          alertKey: `boleto_retry_recovered_${item.id}`,
+          title: `✅ Boleto Faturado regularizado automaticamente — ${item.packageId || item.reservationCode || targetRes.code}`,
+          message: `Após ${item.attempts} tentativas, o boleto${pkgOut.invoice ? ` + NFS-e Nº ${pkgOut.invoice.numeroNfse}` : ""} foi emitido e enviado com sucesso.`,
+          whatsappText: null
+        }).catch(() => {});
+      }
+      saveDatabase("boleto_retry_succeeded");
+      return { ok: true, success: true, result: pkgOut };
+    }
+    throw new Error("Emissor de boleto não retornou título ativo.");
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    targetRes.autoBoletoStatus = "queued_retry";
+    targetRes.autoBoletoLastError = errMsg;
+    enqueueBoletoRetry(targetRes, item.options || {}, errMsg);
+    return { ok: false, success: false, error: errMsg };
+  }
+}
+
+async function processBoletoRetryQueue({ forceAll = false } = {}) {
+  if (!Array.isArray(db.boletoRetryQueue) || db.boletoRetryQueue.length === 0) {
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  const dueItems = db.boletoRetryQueue.filter(i =>
+    i && i.status === "pending" && (forceAll || (i.nextRetryAt && i.nextRetryAt <= nowIso))
+  );
+  let succeeded = 0;
+  let failed = 0;
+  for (const item of dueItems.slice(0, 3)) {
+    const out = await processSingleBoletoRetryItem(item).catch(e => ({ ok: false, error: e?.message }));
+    if (out?.ok) succeeded++;
+    else failed++;
+  }
+  return { processed: Math.min(dueItems.length, 3), succeeded, failed };
+}
+
+app.get("/api/boletos/retry-queue", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  res.json({
+    items: db.boletoRetryQueue || [],
+    pendingCount: (db.boletoRetryQueue || []).filter(i => i && i.status === "pending").length
+  });
+});
+
+app.post("/api/boletos/retry-queue/:id/retry", async (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao")) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  const id = String(req.params.id || "");
+  const item = (db.boletoRetryQueue || []).find(i => i && i.id === id);
+  if (!item) return res.status(404).json({ error: "Item de retentativa de boleto não encontrado." });
+  const out = await processSingleBoletoRetryItem(item);
+  if (!out.ok) return res.status(502).json({ error: out.error, item });
+  res.json({ success: true, result: out.result });
+});
+
+if (process.env.NODE_ENV !== "test") {
+  setInterval(() => {
+    if (typeof pgPool !== "undefined" && pgPool && typeof pgHydratedSuccessfully !== "undefined" && !pgHydratedSuccessfully) return;
+    processBoletoRetryQueue({ forceAll: false }).catch(err => {
+      console.warn("[Boleto Retry Queue Scheduler] Erro:", err?.message || err);
+    });
+  }, 2 * 60 * 1000);
 }
 
 /**
@@ -115270,6 +116031,209 @@ function findLastDepartedReservationForFlat(flatNumber, todayStr, excludeCode = 
   return candidates[0];
 }
 
+function subtractDaysFromYmd(ymd, days) {
+  const base = String(ymd || "").slice(0, 10);
+  const m = base.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return base;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  dt.setUTCDate(dt.getUTCDate() - Math.max(0, Number(days) || 0));
+  return dt.toISOString().slice(0, 10);
+}
+
+function normalizeSearchTextForMinibar(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function getEffectiveCheckoutDateForMinibar(r) {
+  if (!r) return "";
+  return String(r.earlyCheckoutDate || getReservationActualCheckoutDateBr(r) || r.checkoutDate || "").slice(0, 10);
+}
+
+function isReservationDepartedForRetroactiveMinibar(r, flatStr, todayStr) {
+  if (!r || !isValidMinibarReservationStatus(r)) return false;
+  if (r.isRoomMoveHistoricalSegment) {
+    const activeDest = getActiveRoomMoveReservation(db, r);
+    if (
+      activeDest &&
+      activeDest !== r &&
+      !isReservationOrFlatCheckedOut(db, activeDest, activeDest.flatId, String(activeDest.flatNumber || "")) &&
+      !activeDest.checkoutDone &&
+      activeDest.status !== "completed" &&
+      activeDest.status !== "checked_out" &&
+      String(activeDest.checkoutDate || "").slice(0, 10) >= todayStr
+    ) {
+      return false;
+    }
+    return false;
+  }
+
+  const effectiveOutDate = getEffectiveCheckoutDateForMinibar(r);
+  if (effectiveOutDate && effectiveOutDate < todayStr) return true;
+
+  const checkedOutFlag = Boolean(
+    isReservationOrFlatCheckedOut(db, r, r.flatId, flatStr) ||
+      r.checkoutDone ||
+      r.actualCheckoutAt ||
+      r.earlyCheckoutReleasedAt ||
+      r.checkedOutAt ||
+      r.digitalCheckoutAt ||
+      r.status === "completed" ||
+      r.status === "checked_out"
+  );
+
+  if (checkedOutFlag && (!effectiveOutDate || effectiveOutDate <= todayStr)) {
+    return true;
+  }
+
+  return false;
+}
+
+function listDepartedReservationsForRetroactiveMinibar({
+  todayStr,
+  date = "",
+  q = "",
+  flatNumber = "",
+  isManager = false,
+  limit = 60
+} = {}) {
+  const canonicalFlats = typeof getCanonicalFlats === "function" ? getCanonicalFlats(db) : DEFAULT_FLATS;
+  const normalizedDate = /^\d{4}-\d{2}-\d{2}$/.test(String(date || "").trim())
+    ? String(date).trim()
+    : "";
+  const normalizedQuery = normalizeSearchTextForMinibar(q);
+  const normalizedFlat = String(flatNumber || "").trim();
+  const maxLookbackDays = isManager ? null : 7;
+  const defaultWindowDays = isManager ? 30 : 7;
+  const hardCutoffYmd = maxLookbackDays !== null ? subtractDaysFromYmd(todayStr, maxLookbackDays) : null;
+  const defaultWindowCutoffYmd = subtractDaysFromYmd(todayStr, defaultWindowDays);
+  const effectiveLimit = Math.max(1, Math.min(150, Number(limit) || 60));
+
+  const dateFilterOutOfWindow = Boolean(
+    normalizedDate && hardCutoffYmd && normalizedDate < hardCutoffYmd
+  );
+
+  const rawCandidates = (db.reservations || []).filter(r => {
+    const flatNum = resolveCanonicalReservationFlatNumber(r, canonicalFlats);
+    if (!flatNum) return false;
+    if (normalizedFlat && normalizedFlat !== "todos" && flatNum !== normalizedFlat) return false;
+    if (!isReservationDepartedForRetroactiveMinibar(r, flatNum, todayStr)) return false;
+
+    const effectiveOutDate = getEffectiveCheckoutDateForMinibar(r);
+    const effectiveInDate = String(r.checkinDate || effectiveOutDate || "").slice(0, 10);
+
+    if (hardCutoffYmd && effectiveOutDate && effectiveOutDate < hardCutoffYmd) {
+      return false;
+    }
+
+    if (normalizedDate) {
+      const startDate = effectiveInDate || effectiveOutDate;
+      const endDate = effectiveOutDate || effectiveInDate;
+      if (!(startDate <= normalizedDate && normalizedDate <= endDate)) {
+        return false;
+      }
+    } else if (!normalizedQuery && !normalizedFlat) {
+      if (effectiveOutDate && effectiveOutDate < defaultWindowCutoffYmd) {
+        return false;
+      }
+    }
+
+    if (normalizedQuery) {
+      const resCode = String(r.code || (r.id ? `RES-${r.id}` : ""));
+      const allGuests = getReservationAllGuests(r) || [];
+      const haystack = normalizeSearchTextForMinibar(
+        [
+          r.guestName,
+          resCode,
+          `flat ${flatNum}`,
+          flatNum,
+          r.guestPhone,
+          r.guestDocument,
+          ...allGuests.map(g => g?.name || "")
+        ].join(" ")
+      );
+      if (!haystack.includes(normalizedQuery)) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+
+  rawCandidates.sort((a, b) => {
+    const outA = getEffectiveCheckoutDateForMinibar(a);
+    const outB = getEffectiveCheckoutDateForMinibar(b);
+    if (normalizedDate) {
+      const exactA = outA === normalizedDate ? 1 : 0;
+      const exactB = outB === normalizedDate ? 1 : 0;
+      if (exactA !== exactB) return exactB - exactA;
+    }
+    if (outA !== outB) return outB.localeCompare(outA);
+    const tsA = String(a.actualCheckoutAt || a.checkedOutAt || "");
+    const tsB = String(b.actualCheckoutAt || b.checkedOutAt || "");
+    if (tsA !== tsB) return tsB.localeCompare(tsA);
+    return (Number(b.id) || 0) - (Number(a.id) || 0);
+  });
+
+  const sliced = rawCandidates.slice(0, effectiveLimit);
+  const reservations = sliced.map(r => {
+    const flatNum = resolveCanonicalReservationFlatNumber(r, canonicalFlats);
+    const resCode = r.code || (r.id ? `RES-${r.id}` : "");
+    const effectiveInDate = String(r.checkinDate || "").slice(0, 10);
+    const effectiveOutDate = getEffectiveCheckoutDateForMinibar(r);
+    const st = buildReservationMinibarStatement(r, flatNum);
+    const hasPriorPostCheckoutAction = Boolean(
+      st?.hasFinalCheckoutInspection ||
+        st?.hadPriorConsumptionWhatsapp ||
+        Number(st?.totalPaidAmount || 0) > 0.01 ||
+        Number(st?.totalLaunchedAmount || 0) > 0.01 ||
+        Boolean(r.minibarCourtesyOnlyWhatsappSentAt)
+    );
+
+    return {
+      id: r.id,
+      code: resCode,
+      flatNumber: flatNum,
+      guestName: r.guestName || "Hóspede",
+      guestPhone: r.guestPhone || "",
+      numGuests: Number(r.numGuests) || 1,
+      checkIn: effectiveInDate,
+      checkInBr: formatMinibarDateBr(effectiveInDate),
+      checkOut: effectiveOutDate,
+      checkOutBr: formatMinibarDateBr(effectiveOutDate),
+      checkoutTime: st?.checkoutTime || null,
+      isCheckoutOnSelectedDate: Boolean(normalizedDate && effectiveOutDate === normalizedDate),
+      isConsumptionFaturado: Boolean(isReservationConsumptionFaturado(r, db)),
+      hasPriorPostCheckoutAction,
+      totalLaunchedAmount: Number(st?.totalLaunchedAmount || 0),
+      totalPaidAmount: Number(st?.totalPaidAmount || 0),
+      pendingBalance: Number(st?.pendingBalance || 0),
+      hadPriorConsumptionWhatsapp: Boolean(st?.hadPriorConsumptionWhatsapp),
+      dailyLaunches: st?.dailyLaunches || [],
+      consumedCourtesyItems: st?.consumedCourtesyItems || [],
+      welcomeKitSummary: st?.welcomeKitSummary || {
+        waterCupsConsumed: 0,
+        peanutsConsumed: 0,
+        totalCourtesyValue: 0
+      }
+    };
+  });
+
+  return {
+    todayStr,
+    isManager,
+    maxLookbackDays,
+    defaultWindowDays,
+    cutoffDateYmd: hardCutoffYmd,
+    dateFilterOutOfWindow,
+    totalMatched: rawCandidates.length,
+    reservations
+  };
+}
+
 // Helper: busca reserva ativa/recente para um flat
 function findActiveOrRecentReservationForFlat(flatNumber, options = {}) {
   if (!Array.isArray(db.reservations)) return null;
@@ -119036,9 +120000,19 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
     const latestReopenedYmd = latestReopenedIso ? getExecutionDateStr(latestReopenedIso) : null;
     const daysSinceReopened = latestReopenedYmd ? calcDaysDiff(todayStr, latestReopenedYmd) : null;
 
+    const latestRetroactiveIso = resOrders
+      .filter(o => o.isRetroactivePostCheckout && o.paymentStatus === "pendente")
+      .map(o => o.createdAt)
+      .filter(Boolean)
+      .sort()
+      .pop() || null;
+    const latestRetroactiveYmd = latestRetroactiveIso ? getExecutionDateStr(latestRetroactiveIso) : null;
+    const daysSinceRetroactive = latestRetroactiveYmd ? calcDaysDiff(todayStr, latestRetroactiveYmd) : null;
+
     const withinReferenceWindow = rawDaysDiff <= effectiveLookback;
     const withinReopenWindow = daysSinceReopened !== null && daysSinceReopened <= effectiveLookback;
-    if (!withinReferenceWindow && !withinReopenWindow) continue;
+    const withinRetroactiveWindow = daysSinceRetroactive !== null && daysSinceRetroactive <= effectiveLookback;
+    if (!withinReferenceWindow && !withinReopenWindow && !withinRetroactiveWindow) continue;
 
     const splitMode = statement.splitBreakdown?.mode || "titular";
     const shares = (statement.splitBreakdown?.shares || []).filter(s => Number(s.amount || 0) > 0.01);
@@ -122063,6 +123037,12 @@ app.post("/api/minibar/inspections", async (req, res) => {
     const isValidAnsToken = Boolean(tokenHeader) && !isAnsTokenShiftExpired;
     const isStaff = isMinibarStaff(user) || isPinValid || isValidAnsToken || isTestAuthorized;
     const isTestBypass = (process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true");
+    const testRoleHeader = String(req.headers["x-test-role"] || "").trim().toLowerCase();
+    const callerIsManager =
+      isMinibarAdmin(user) ||
+      matchedPinUser?.role === "anserve_gestor" ||
+      decodedAnsToken?.role === "anserve_gestor" ||
+      ((isTestAuthorized || isTestBypass) && testRoleHeader !== "anserve_repositora");
 
     if (!isStaff && !isTestBypass) {
       if (isAnsTokenShiftExpired && !user) {
@@ -122084,6 +123064,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
       targetLastReservationCode,
       unoccupiedLaunchMode,
       noActiveGuestInFlat,
+      isRetroactivePostCheckout,
       inspectedBy,
       inspectorId: bodyInspectorId,
       status,
@@ -122102,8 +123083,9 @@ app.post("/api/minibar/inspections", async (req, res) => {
       consumedCourtesyItems
     } = req.body || {};
 
-    const flatStr = String(flatNumber || "").trim();
-    if (!flatStr) {
+    const isRetroactiveLaunch = Boolean(isRetroactivePostCheckout);
+    let flatStr = String(flatNumber || "").trim();
+    if (!flatStr && !isRetroactiveLaunch) {
       return res.status(400).json({ success: false, error: "Número do flat é obrigatório." });
     }
 
@@ -122118,14 +123100,56 @@ app.post("/api/minibar/inspections", async (req, res) => {
         ? "internal_adjustment"
         : null;
     let isInternalAdjustmentMode =
-      normalizedUnoccupiedMode === "internal_adjustment" ||
-      normalizedReqStatus === "ocorrencia_interna" ||
-      (Boolean(noActiveGuestInFlat) && normalizedUnoccupiedMode !== "link_last_reservation");
+      !isRetroactiveLaunch &&
+      (normalizedUnoccupiedMode === "internal_adjustment" ||
+        normalizedReqStatus === "ocorrencia_interna" ||
+        (Boolean(noActiveGuestInFlat) && normalizedUnoccupiedMode !== "link_last_reservation"));
     const isLinkLastReservationMode = normalizedUnoccupiedMode === "link_last_reservation";
-    let suppressAutoWhatsapp = Boolean(isInternalAdjustmentMode || isLinkLastReservationMode || noActiveGuestInFlat);
+    let suppressAutoWhatsapp = isRetroactiveLaunch
+      ? false
+      : Boolean(isInternalAdjustmentMode || isLinkLastReservationMode || noActiveGuestInFlat);
 
     let reservation = null;
-    if (isInternalAdjustmentMode) {
+    if (isRetroactiveLaunch) {
+      const targetCode = String(targetLastReservationCode || reservationCode || "").trim();
+      if (targetCode) {
+        reservation =
+          (db.reservations || []).find(r => r && (r.code === targetCode || String(r.id) === targetCode)) ||
+          findReservationByLocatorOrContact(targetCode, { preserveHistoricalSegment: true });
+      }
+      if (!reservation && flatStr) {
+        reservation = findLastDepartedReservationForFlat(flatStr, todayStr);
+      }
+      if (!reservation) {
+        return res.status(400).json({
+          success: false,
+          error: "Reserva finalizada não localizada para lançamento pós-check-out."
+        });
+      }
+      if (!flatStr) {
+        flatStr = resolveCanonicalReservationFlatNumber(reservation);
+      }
+      if (!flatStr) {
+        return res.status(400).json({ success: false, error: "Número do flat não identificado para esta reserva." });
+      }
+      if (!isReservationDepartedForRetroactiveMinibar(reservation, flatStr, todayStr)) {
+        return res.status(422).json({
+          success: false,
+          code: "RESERVATION_NOT_CHECKED_OUT",
+          error: "Esta reserva ainda não realizou check-out. Utilize o lançamento diário normal no card do flat."
+        });
+      }
+      const effOutRetro = getEffectiveCheckoutDateForMinibar(reservation);
+      const minAllowedRetroDate = subtractDaysFromYmd(todayStr, 7);
+      if (!callerIsManager && effOutRetro && effOutRetro < minAllowedRetroDate) {
+        return res.status(403).json({
+          success: false,
+          code: "RETROACTIVE_WINDOW_EXCEEDED",
+          error:
+            "Repositoras podem lançar retroativamente apenas em check-outs dos últimos 7 dias. Para reservas mais antigas, solicite ao Gestor ou Administração."
+        });
+      }
+    } else if (isInternalAdjustmentMode) {
       reservation = null;
     } else if (isLinkLastReservationMode) {
       const targetCode = String(targetLastReservationCode || reservationCode || "").trim();
@@ -122187,17 +123211,32 @@ app.post("/api/minibar/inspections", async (req, res) => {
       billingTargetRes.status !== "completed" &&
       billingTargetRes.status !== "checked_out"
     );
-    const launchDateStr = String(bodyLaunchDate || todayStr).slice(0, 10);
+    const defaultRetroLaunchDate = isRetroactiveLaunch && reservation
+      ? getEffectiveCheckoutDateForMinibar(reservation) || todayStr
+      : todayStr;
+    const launchDateStr = String(bodyLaunchDate || defaultRetroLaunchDate || todayStr).slice(0, 10);
     const launchDateBr = formatMinibarDateBr(launchDateStr);
 
     // Checagem antecipada se o flat/reserva já realizou check-out real no PMS
     const isExplicitInStayDailyLaunch =
+      !isRetroactiveLaunch &&
       Boolean(isDailyLaunch || normalizedReqStatus === "lancamento_diario") &&
       req.body?.isFinalCheckoutInspection !== true;
     const hasValidFinalMinibarInspAt = Boolean(
       reservation?.finalMinibarInspectionAt &&
         (!reservation?._checkoutUndoneAt ||
           String(reservation.finalMinibarInspectionAt) > String(reservation._checkoutUndoneAt))
+    );
+    const preLaunchStatementForRetro =
+      isRetroactiveLaunch && reservation ? buildReservationMinibarStatement(reservation, flatStr) : null;
+    const hadPriorPostCheckoutAction = Boolean(
+      reservation &&
+        (preLaunchStatementForRetro?.hasFinalCheckoutInspection ||
+          preLaunchStatementForRetro?.hadPriorConsumptionWhatsapp ||
+          Number(preLaunchStatementForRetro?.totalPaidAmount || 0) > 0.01 ||
+          Number(preLaunchStatementForRetro?.totalLaunchedAmount || 0) > 0.01 ||
+          Boolean(reservation.minibarCourtesyOnlyWhatsappSentAt) ||
+          hasValidFinalMinibarInspAt)
     );
     const earlyCheckActuallyCheckedOut = reservation
       ? isReservationOrFlatCheckedOut(db, reservation, reservation.flatId, flatStr) ||
@@ -122206,10 +123245,15 @@ app.post("/api/minibar/inspections", async (req, res) => {
           reservation.actualCheckoutAt ||
           reservation.earlyCheckoutReleasedAt ||
           reservation.checkedOutAt ||
-          reservation.digitalCheckoutAt
+          reservation.digitalCheckoutAt ||
+          reservation.status === "completed" ||
+          reservation.status === "checked_out" ||
+          (reservation.checkoutDate && String(reservation.checkoutDate).slice(0, 10) < todayStr) ||
+          (reservation.earlyCheckoutDate && String(reservation.earlyCheckoutDate).slice(0, 10) < todayStr)
         )
       : false;
     const earlyResCheckedOut =
+      isRetroactiveLaunch ||
       earlyCheckActuallyCheckedOut ||
       Boolean(req.body?.isFinalCheckoutInspection) ||
       (!isExplicitInStayDailyLaunch && hasValidFinalMinibarInspAt);
@@ -122535,7 +123579,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
           const countedTotalQty = Number(m.countedQuantity ?? m.quantity) || 0;
           const alreadyPaidQty = paidMap[m.productId] || 0;
           const launchQty =
-            isDailyLaunch || status === "lancamento_diario" || isLinkLastReservationMode
+            isDailyLaunch || status === "lancamento_diario" || isLinkLastReservationMode || isRetroactiveLaunch
               ? Math.max(0, Number(m.quantity ?? m.countedQuantity) || 0)
               : m.undeclaredQuantity !== undefined
               ? Math.max(0, Number(m.undeclaredQuantity) || 0)
@@ -122591,6 +123635,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
             paymentStatus: "pendente",
             source: isDailyLaunch || status === "lancamento_diario" ? "restocker_launch" : "anserve_discrepancy",
             unoccupiedCorrection: Boolean(isLinkLastReservationMode),
+            isRetroactivePostCheckout: Boolean(isRetroactiveLaunch),
             fiscalPreferences: {
               invoiceDescriptionType: "detailed",
               documentType: "cpf",
@@ -122602,7 +123647,9 @@ app.post("/api/minibar/inspections", async (req, res) => {
             invoice: { status: "pendente" },
             notes:
               notes ||
-              (isLinkLastReservationMode
+              (isRetroactiveLaunch
+                ? `Lançamento pós-check-out (retroativo) na reserva ${finalResCode} referente ao dia ${launchDateBr}`
+                : isLinkLastReservationMode
                 ? `Correção pós-saída vinculada à reserva ${finalResCode} em ${launchDateBr}`
                 : `Consumo lançado pela repositora em ${launchDateBr}`),
             createdAt: new Date().toISOString(),
@@ -122665,6 +123712,8 @@ app.post("/api/minibar/inspections", async (req, res) => {
         ? "Ocorrência / Ajuste interno registrado em flat sem hóspede"
         : isInternalAdjustmentMode
         ? "Conferência preventiva realizada em flat sem hóspede"
+        : isRetroactiveLaunch
+        ? `Lançamento pós-check-out (retroativo) na reserva ${finalResCode}`
         : isLinkLastReservationMode
         ? `Correção vinculada à última reserva que saiu (${finalResCode})`
         : welcomeKitCorrection
@@ -122708,6 +123757,8 @@ app.post("/api/minibar/inspections", async (req, res) => {
       guestPhone: reservation?.guestPhone || null,
       unoccupiedLaunchMode: isSkipMark ? null : normalizedUnoccupiedMode,
       noActiveGuestInFlat: isSkipMark ? false : Boolean(noActiveGuestInFlat || isInternalAdjustmentMode),
+      isRetroactivePostCheckout: isSkipMark ? false : Boolean(isRetroactiveLaunch),
+      isComplementaryPostCheckoutUpdate: isSkipMark ? false : Boolean(isRetroactiveLaunch && hadPriorPostCheckoutAction),
       inspectorId: resolvedInspectorUser?.id || bodyInspectorId || null,
       inspectorUsername: resolvedInspectorUser?.username || null,
       inspectorName: resolvedInspectorName,
@@ -122803,6 +123854,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
       db.minibarSettings?.autoNotifySofiaOnDiscrepancy !== false &&
       !isInStayDailyLaunchOnly &&
       (bodyNotifySofia === true || isEffectiveFinalCheckoutInspection) &&
+      (!isRetroactiveLaunch || (discrepancyItems.length > 0 && discrepancyTotalAmount > 0)) &&
       totalPendingNow > 0;
 
     const courtesyTargetRes = billingTargetRes || reservation;
@@ -122811,6 +123863,8 @@ app.post("/api/minibar/inspections", async (req, res) => {
       : [];
     const shouldNotifyCourtesyOnlyCheckoutNow =
       !suppressAutoWhatsapp &&
+      !isRetroactiveLaunch &&
+      !isLinkLastReservationMode &&
       !isSkipMark &&
       !isInternalAdjustmentMode &&
       !isGuestStillInHouseAfterTransfer &&
@@ -122924,9 +123978,18 @@ app.post("/api/minibar/inspections", async (req, res) => {
       const serverBaseUrl = (process.env.SERVER_BASE_URL || db.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
 
       const hasPriorPayment = totalPaidPreviously > 0;
+      const isComplementaryPostCheckoutUpdate = Boolean(isRetroactiveLaunch && hadPriorPostCheckoutAction);
+      const newlyAddedItemsStr = discrepancyItems
+        .map(it => `• ${it.quantity}x ${it.productName} (${launchDateBr}) — R$ ${Number(it.totalPrice).toFixed(2)}`)
+        .join("\n");
+
       postCheckoutNotificationType = isTargetConsumptionFaturado
-        ? "faturado_informational_summary"
-        : (hasPriorPayment ? "remaining_balance" : "full_total");
+        ? (isComplementaryPostCheckoutUpdate ? "retroactive_faturado_update" : "faturado_informational_summary")
+        : isComplementaryPostCheckoutUpdate
+        ? "retroactive_complement_update"
+        : hasPriorPayment
+        ? "remaining_balance"
+        : "full_total";
 
       if (isTargetConsumptionFaturado) {
         const guestsToNotify =
@@ -122978,13 +124041,19 @@ app.post("/api/minibar/inspections", async (req, res) => {
           sentCleanPhones.add(cleanPhone);
 
           const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(" ")[0];
-          const sofiaMsg =
-            `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
-            `Nossa equipe concluiu a conferência final do consumo de frigobar do seu apartamento (informativo de consumo):\n\n` +
-            `${fullStayListStr}\n\n` +
-            `💰 *Total apurado na conferência: R$ ${totalPendingNow.toFixed(2)}*\n` +
-            `🏢 *Modalidade de Cobrança:* Consumo Faturado — este valor será faturado conforme a condição configurada na sua reserva/empresa, não sendo necessário nenhum pagamento avulso via PIX ou Cartão.\n\n` +
-            `Caso tenha qualquer dúvida sobre os itens apontados, estamos à disposição! Tenha um excelente dia! ✨`;
+          const sofiaMsg = isComplementaryPostCheckoutUpdate
+            ? `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+              `Em revisão complementar da conferência do frigobar após o seu check-out, identificamos o seguinte item adicional de consumo:\n\n` +
+              `${newlyAddedItemsStr}\n\n` +
+              `💰 *Total atualizado apurado na conferência: R$ ${totalPendingNow.toFixed(2)}*\n` +
+              `🏢 *Modalidade de Cobrança:* Consumo Faturado — este valor será faturado conforme a condição configurada na sua reserva/empresa, não sendo necessário nenhum pagamento avulso via PIX ou Cartão.\n\n` +
+              `Caso tenha qualquer dúvida sobre os itens apontados, estamos à disposição! Tenha um excelente dia! ✨`
+            : `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+              `Nossa equipe concluiu a conferência final do consumo de frigobar do seu apartamento (informativo de consumo):\n\n` +
+              `${fullStayListStr}\n\n` +
+              `💰 *Total apurado na conferência: R$ ${totalPendingNow.toFixed(2)}*\n` +
+              `🏢 *Modalidade de Cobrança:* Consumo Faturado — este valor será faturado conforme a condição configurada na sua reserva/empresa, não sendo necessário nenhum pagamento avulso via PIX ou Cartão.\n\n` +
+              `Caso tenha qualquer dúvida sobre os itens apontados, estamos à disposição! Tenha um excelente dia! ✨`;
 
           try {
             if (typeof sendZapiMessage === "function") {
@@ -123016,7 +124085,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
               paymentUrl: null,
               link: null,
               message: sofiaMsg,
-              type: "faturado_informational_summary"
+              type: isComplementaryPostCheckoutUpdate ? "retroactive_faturado_update" : "faturado_informational_summary"
             });
           } catch (sErr) {
             console.warn("[Minibar Faturado Summary Alert] Erro ao disparar mensagem:", sErr.message);
@@ -123057,16 +124126,26 @@ app.post("/api/minibar/inspections", async (req, res) => {
             targetOrdId ? `&ord=${targetOrdId}` : ""
           }`;
 
-          const sofiaMsg =
-            `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
-            `Nossa equipe concluiu a conferência final do frigobar após o check-out. Conforme a *${modeTitle}* registrada na sua reserva, segue o resumo individual da sua parte:\n\n` +
-            `${shareItemsStr}\n` +
-            `${fallbackNote}\n` +
-            `💰 *Valor da sua parte (${share.guestName}): R$ ${Number(share.amount).toFixed(2)}* (Total do flat: R$ ${totalPendingNow.toFixed(2)})\n` +
-            `🧾 *Tomador da Nota Fiscal:* ${share.guestName}${share.document ? ` (Doc: ${share.document})` : ""}\n\n` +
-            `O pagamento já está liberado! Para pagar via PIX ou Cartão e receber sua Nota Fiscal individual, acesse o link abaixo:\n` +
-            `🔗 ${paymentUrl}\n\n` +
-            `Caso tenha alguma dúvida, estamos à disposição! Tenha um excelente dia! ✨`;
+          const sofiaMsg = isComplementaryPostCheckoutUpdate
+            ? `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+              `Em revisão complementar da conferência do frigobar após o seu check-out, identificamos um item adicional de consumo:\n${newlyAddedItemsStr}\n\n` +
+              `Conforme a *${modeTitle}* registrada na sua reserva, segue o saldo individual atualizado da sua parte:\n\n` +
+              `${shareItemsStr}\n` +
+              `${fallbackNote}\n` +
+              `💰 *Saldo pendente da sua parte (${share.guestName}): R$ ${Number(share.amount).toFixed(2)}* (Saldo total do flat: R$ ${totalPendingNow.toFixed(2)})\n` +
+              `🧾 *Tomador da Nota Fiscal:* ${share.guestName}${share.document ? ` (Doc: ${share.document})` : ""}\n\n` +
+              `Para quitar o saldo pendente via PIX ou Cartão e receber sua Nota Fiscal individual, acesse o link abaixo:\n` +
+              `🔗 ${paymentUrl}\n\n` +
+              `Pedimos desculpas pelo transtorno e ficamos à disposição! Tenha um excelente dia! ✨`
+            : `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+              `Nossa equipe concluiu a conferência final do frigobar após o check-out. Conforme a *${modeTitle}* registrada na sua reserva, segue o resumo individual da sua parte:\n\n` +
+              `${shareItemsStr}\n` +
+              `${fallbackNote}\n` +
+              `💰 *Valor da sua parte (${share.guestName}): R$ ${Number(share.amount).toFixed(2)}* (Total do flat: R$ ${totalPendingNow.toFixed(2)})\n` +
+              `🧾 *Tomador da Nota Fiscal:* ${share.guestName}${share.document ? ` (Doc: ${share.document})` : ""}\n\n` +
+              `O pagamento já está liberado! Para pagar via PIX ou Cartão e receber sua Nota Fiscal individual, acesse o link abaixo:\n` +
+              `🔗 ${paymentUrl}\n\n` +
+              `Caso tenha alguma dúvida, estamos à disposição! Tenha um excelente dia! ✨`;
 
           try {
             if (typeof sendZapiMessage === "function") {
@@ -123169,7 +124248,29 @@ app.post("/api/minibar/inspections", async (req, res) => {
           sentCleanPhones.add(cleanPhone);
 
           const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(" ")[0];
-          const sofiaMsg = hasPriorPayment
+          const sofiaMsg = isComplementaryPostCheckoutUpdate
+            ? hasPriorPayment
+              ? `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+                `Em revisão complementar da conferência do frigobar após o seu check-out, identificamos um item adicional que não havia sido lançado anteriormente:\n\n` +
+                `${newlyAddedItemsStr}\n\n` +
+                `✅ Já identificamos o pagamento anterior de *R$ ${totalPaidPreviously.toFixed(2)}*. Segue o saldo pendente atualizado:\n` +
+                `${remainingItemsListStr}\n\n` +
+                `💰 *Saldo pendente para pagamento: R$ ${totalPendingNow.toFixed(2)}*\n` +
+                `🧾 *Tomador da Nota Fiscal:* ${titularGuest.name}\n\n` +
+                `Para quitar o saldo restante via PIX ou Cartão (com emissão da respectiva Nota Fiscal), acesse o link abaixo:\n` +
+                `🔗 ${paymentUrl}\n\n` +
+                `Pedimos desculpas pelo transtorno e ficamos à disposição para qualquer dúvida! Tenha um excelente dia! ✨`
+              : `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
+                `Em revisão complementar da conferência do frigobar após o seu check-out, identificamos um item adicional que não havia sido lançado anteriormente:\n\n` +
+                `${newlyAddedItemsStr}\n\n` +
+                `📋 *Resumo pendente atualizado do frigobar:*\n` +
+                `${remainingItemsListStr}\n\n` +
+                `💰 *Valor pendente para pagamento: R$ ${totalPendingNow.toFixed(2)}*\n` +
+                `🧾 *Tomador da Nota Fiscal:* ${titularGuest.name}\n\n` +
+                `Para efetuar o pagamento via PIX ou Cartão e receber sua Nota Fiscal, acesse o link abaixo:\n` +
+                `🔗 ${paymentUrl}\n\n` +
+                `Pedimos desculpas pelo transtorno e ficamos à disposição para qualquer dúvida! Tenha um excelente dia! ✨`
+            : hasPriorPayment
             ? `Olá, ${firstName}! Tudo bem? Esperamos que tenha tido uma excelente estadia no Flat ${flatStr} da CorpFlats! 🌟\n\n` +
               `Nossa equipe concluiu a conferência final do frigobar após o seu check-out.\n` +
               `✅ Já identificamos o pagamento anterior de *R$ ${totalPaidPreviously.toFixed(2)}*, porém restou o seguinte saldo referente ao consumo do último dia / conferência final:\n\n` +
@@ -123284,7 +124385,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
     }
 
     // ── WhatsApp: Dispara ou agenda "Quarto Pronto" se o flat já está limpo e aguardava apenas a conferência de frigobar ──
-    if (!isSkipMark) {
+    if (!isSkipMark && !isRetroactiveLaunch) {
       const flatObjForRoomReady = (db.flats || []).find(f => String(f.number) === flatStr);
       // Limpa flags de prioridade de frigobar agora que a conferência real foi concluída (se o flat já estiver limpo)
       for (const cReq of (db.cleaningRequests || [])) {
@@ -125187,6 +126288,76 @@ app.post("/api/minibar/inspections/undo-skip", (req, res) => {
   }
 });
 
+app.get(["/api/minibar/inspections/departed-reservations", "/api/anserve/departed-reservations"], (req, res) => {
+  try {
+    const user = getAuthUser(req);
+    const pinHeader = req.headers["x-anserve-pin"];
+    const tokenHeader = req.headers["x-anserve-token"];
+    const pinStr = pinHeader ? String(pinHeader).trim() : "";
+    const matchedPinUser = pinStr
+      ? (db.users || []).find(
+          u =>
+            u.active !== false &&
+            (u.role === "anserve_repositora" || u.role === "anserve_gestor") &&
+            u.pin &&
+            String(u.pin).trim() === pinStr
+        )
+      : null;
+    const isPinValid = Boolean(matchedPinUser) || (pinStr && pinStr === String(db.minibarSettings?.anservePin || "1234"));
+    const testToken = req.headers["x-test-token"] || req.headers["authorization"];
+    const isTestAuthorized = testToken === "test-token" || testToken === "Bearer test-token";
+    const todayBrForShift = getBrasiliaNow().date;
+    const decodedAnsToken = tokenHeader ? verifyAuthToken(String(tokenHeader).trim()) : null;
+    const isAnsTokenShiftExpired = Boolean(
+      decodedAnsToken &&
+        decodedAnsToken.role === "anserve_repositora" &&
+        decodedAnsToken.shiftDate &&
+        String(decodedAnsToken.shiftDate) !== String(todayBrForShift)
+    );
+    const isValidAnsToken = Boolean(tokenHeader) && !isAnsTokenShiftExpired;
+    const isStaff = isMinibarStaff(user) || isPinValid || isValidAnsToken || isTestAuthorized;
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+
+    if (!isStaff && !isTestBypass) {
+      if (isAnsTokenShiftExpired && !user) {
+        return res.status(401).json({
+          success: false,
+          code: "SHIFT_EXPIRED",
+          error: "O turno anterior encerrou na virada do dia. Selecione a operadora e digite seu PIN para iniciar o turno de hoje."
+        });
+      }
+      if (!user && !pinHeader && !tokenHeader) {
+        return res.status(401).json({ success: false, error: "Autenticação obrigatória." });
+      }
+      return res.status(403).json({ success: false, error: "Acesso restrito à equipe de frigobar." });
+    }
+
+    const testRoleHeader = String(req.headers["x-test-role"] || "").trim().toLowerCase();
+    const isManager =
+      isMinibarAdmin(user) ||
+      matchedPinUser?.role === "anserve_gestor" ||
+      decodedAnsToken?.role === "anserve_gestor" ||
+      ((isTestAuthorized || isTestBypass) && testRoleHeader !== "anserve_repositora");
+
+    const { date = "", q = "", flatNumber = "", limit = "60" } = req.query || {};
+    const result = listDepartedReservationsForRetroactiveMinibar({
+      todayStr: todayBrForShift,
+      date: String(date || ""),
+      q: String(q || ""),
+      flatNumber: String(flatNumber || ""),
+      isManager,
+      limit: Number(limit) || 60
+    });
+
+    res.json({
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], (req, res) => {
   try {
     const nowBrl = getBrasiliaNow();
@@ -125404,7 +126575,7 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
         .filter(i => i && !i.isCourtesyCorrectionOnly && String(i.flatNumber) === flatNum)
         .sort((a, b) => String(b.inspectedAt || "").localeCompare(String(a.inspectedAt || "")));
 
-      const lastInsp = flatInspectionsSorted[0] || null;
+      const lastInsp = flatInspectionsSorted.find(i => !i.isRetroactivePostCheckout) || flatInspectionsSorted[0] || null;
 
       // Todas as inspeções reais registradas HOJE neste flat
       const allTodayFlatInspections = flatInspectionsSorted.filter(i => {
@@ -125413,7 +126584,9 @@ app.get(["/api/minibar/inspections/flats-status", "/api/anserve/flats-status"], 
       });
 
       // Inspeções registradas HOJE aplicáveis ao estado atual do flat
+      // Lançamentos retroativos pós-check-out (isRetroactivePostCheckout) NÃO alteram o status Conferido/Pendente do turno de hoje!
       const todayFlatInspections = allTodayFlatInspections.filter(i => {
+        if (i.isRetroactivePostCheckout) return false;
         if (status === "livre" || status === "entrada_hoje") {
           return true;
         }
@@ -129609,6 +130782,11 @@ export {
   resolveNfseDeliveryPlan,
   dispatchNfseInvoiceEmail,
   findCheckoutReservationForCleaningAction,
+  resolveReservationBillingRecipientsList,
+  emitCheckoutFaturadoPackage,
+  enqueueBoletoRetry,
+  processSingleBoletoRetryItem,
+  processBoletoRetryQueue,
   setCheckoutAutoNfseTestHooks,
   filterCanonicalVisibleMinibarOrders,
   formatAggregatedMinibarItemsSummary,

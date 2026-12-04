@@ -3662,6 +3662,7 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
     requesterType !== "guest" ||
     snap.isB2bChannel ||
     reservation.hideFinancialForGuest ||
+    reservation.nfHideFromGuest ||
     Boolean(pkgKey) ||
     reservation.requesterIsGuest1 === false ||
     packageSiblings.some(s => s.requesterIsGuest1 === false || String(s.requesterType || "guest") !== "guest") ||
@@ -3779,7 +3780,7 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
       const matchesOwnReq = kind === "phone"
         ? pSnap.explicitPhones.some(rp => matchClientPhone(candidateVal, rp))
         : pSnap.explicitEmails.includes(candidateVal);
-      if (matchesOwnReq && p.requesterIsGuest1 !== true && (pSnap.requesterType !== "guest" || pSnap.isB2bChannel || p.hideFinancialForGuest || getPackageGroupKeyForStayGuard(p))) {
+      if (matchesOwnReq && p.requesterIsGuest1 !== true && (pSnap.requesterType !== "guest" || pSnap.isB2bChannel || p.hideFinancialForGuest || p.nfHideFromGuest || getPackageGroupKeyForStayGuard(p))) {
         return false;
       }
       return true;
@@ -4009,23 +4010,49 @@ export function getReservationRecipients(reservation = {}, db = {}) {
           : null) ||
         null;
 
-      requesterPhone = (
-        reservation.validatedRequesterWhatsapp ||
-        reservation.requesterInfo?.whatsapp ||
-        reservation.requesterInfo?.phone ||
-        reservation.requesterPhone ||
-        matchedCompReq?.phone ||
-        reservation.companyData?.companyPhone ||
-        companyObj.whatsapp ||
-        companyObj.phone ||
-        companyObj.telefone ||
-        reservation.financialResponsible?.whatsapp ||
-        reservation.financialResponsible?.phone ||
-        companyObj.financialResponsible?.phone ||
-        companyObj.financialResponsiblePhone ||
-        ""
-      ).trim();
-      requesterEmail = normalizeEmailList(reservation.requesterInfo?.email || reservation.requesterEmail || matchedCompReq?.email || reservation.companyData?.companyEmail || companyObj.email || companyObj.financialEmail || companyObj.emailFinanceiro);
+      const isExplicitHideCompany = Boolean(reservation.hideFinancialForGuest || reservation.nfHideFromGuest);
+      const pickCompanyReqPhone = (...candidates) => {
+        for (const cand of candidates) {
+          const v = String(cand || "").trim();
+          if (!v) continue;
+          if (isExplicitHideCompany && rawGuestPhone && matchClientPhone(v, rawGuestPhone)) continue;
+          return v;
+        }
+        return "";
+      };
+      const pickCompanyReqEmail = (...candidates) => {
+        for (const cand of candidates) {
+          const norm = normalizeEmailList(cand);
+          if (!norm) continue;
+          if (isExplicitHideCompany && guestEmail && norm.toLowerCase() === guestEmail.toLowerCase()) continue;
+          return norm;
+        }
+        return "";
+      };
+      requesterPhone = pickCompanyReqPhone(
+        reservation.validatedRequesterWhatsapp,
+        reservation.requesterInfo?.whatsapp,
+        reservation.requesterInfo?.phone,
+        reservation.requesterPhone,
+        matchedCompReq?.phone,
+        reservation.companyData?.companyPhone,
+        companyObj.whatsapp,
+        companyObj.phone,
+        companyObj.telefone,
+        reservation.financialResponsible?.whatsapp,
+        reservation.financialResponsible?.phone,
+        companyObj.financialResponsible?.phone,
+        companyObj.financialResponsiblePhone
+      );
+      requesterEmail = pickCompanyReqEmail(
+        reservation.requesterInfo?.email,
+        reservation.requesterEmail,
+        matchedCompReq?.email,
+        reservation.companyData?.companyEmail,
+        companyObj.email,
+        companyObj.financialEmail,
+        companyObj.emailFinanceiro
+      );
       requesterCompany = companyObj.tradeName || companyObj.corporateName || requesterCompany;
       const _reqPhDigits = String(requesterPhone).replace(/\D/g, "");
       const _isPollutedStayGuestName = (cand) => {
@@ -4099,6 +4126,15 @@ export function getReservationRecipients(reservation = {}, db = {}) {
     }
   }
 
+  const isExplicitPrivacyHidden = Boolean(reservation.hideFinancialForGuest || reservation.nfHideFromGuest);
+  // Se o sigilo tarifário foi explicitamente ativado para o hóspede, nunca deixar o telefone/e-mail
+  // do próprio hóspede espelhado em requesterPhone/requesterEmail se passar por contato do solicitante
+  if (isExplicitPrivacyHidden && requesterPhone && rawGuestPhone && matchClientPhone(requesterPhone, rawGuestPhone)) {
+    requesterPhone = "";
+  }
+  if (isExplicitPrivacyHidden && requesterEmail && guestEmail && requesterEmail === guestEmail) {
+    requesterEmail = "";
+  }
   const requesterHasOwnPhone = Boolean(requesterPhone);
   const requesterHasOwnEmail = Boolean(requesterEmail);
   const requesterHasOwnContact = requesterHasOwnPhone || requesterHasOwnEmail;
@@ -4106,8 +4142,8 @@ export function getReservationRecipients(reservation = {}, db = {}) {
     requesterName = isB2bChannel ? (reservation.agencyName || reservation.companyName || "Agência B2B") : guestName;
   }
   // Fallback estrito: só usa telefone/e-mail do hóspede se o solicitante não possuir NENHUM contato próprio
-  // E NÃO for uma reserva B2B / Agência (para nunca enviar cobrança nem expor valores financeiros ao hóspede B2B)
-  if (!requesterHasOwnContact && !isB2bChannel && !reservation.hideFinancialForGuest && requesterType !== "agency") {
+  // E NÃO for uma reserva B2B / Agência nem tiver sigilo tarifário ativo (para nunca enviar cobrança nem expor valores financeiros ao hóspede)
+  if (!requesterHasOwnContact && !isB2bChannel && !isExplicitPrivacyHidden && requesterType !== "agency") {
     if (!requesterPhone) {
       requesterPhone = rawGuestPhone;
     }
@@ -4121,7 +4157,7 @@ export function getReservationRecipients(reservation = {}, db = {}) {
   const hasPackageGroup = Boolean(reservation.packageId || reservation.packageCode);
   const isDifferentFromGuest = Boolean(
     isB2bChannel ||
-    reservation.hideFinancialForGuest ||
+    isExplicitPrivacyHidden ||
     requesterType === "agency" ||
     reservation.requesterIsGuest1 === false ||
     (hasPackageGroup && reservation.requesterIsGuest1 !== true) ||
@@ -4142,7 +4178,8 @@ export function getReservationRecipients(reservation = {}, db = {}) {
     hasOwnPhone: requesterHasOwnPhone,
     hasOwnEmail: requesterHasOwnEmail,
     hasOwnContact: requesterHasOwnContact,
-    isDifferentFromGuest
+    isDifferentFromGuest,
+    explicitPrivacyHidden: isExplicitPrivacyHidden
   };
 
   const guestStayElig = evaluateStayContactEligibility(reservation, db, {
@@ -4633,7 +4670,12 @@ export function buildTemplateTargets(tpl, recipients, options = {}) {
     if (targetMode === "requester" || requester.isDifferentFromGuest) {
       if (requester.phone || requester.email) {
         raw.push({ type: "requester", guestIndex: null, name: requester.name, phone: requester.phone, email: requester.email });
-      } else if (targetMode === "requester" && (!requester.isDifferentFromGuest || !requesterHasOwnContact) && (guest.phone || guest.email)) {
+      } else if (
+        targetMode === "requester" &&
+        !requester.explicitPrivacyHidden &&
+        (!requester.isDifferentFromGuest || !requesterHasOwnContact) &&
+        (guest.phone || guest.email)
+      ) {
         raw.push({ type: "guest", guestIndex: 1, name: guest.name, phone: guest.phone, email: guest.email });
       }
     }
@@ -4684,7 +4726,8 @@ export function buildTemplateTargets(tpl, recipients, options = {}) {
     }
 
     if (!onlyCompanions && raw.length === 0 && !isGuestOnlyStayOrPost && (guest.phone || guest.email)) {
-      if (!(targetMode === "requester" && requester?.isDifferentFromGuest && requesterHasOwnContact) && !isGuestPhoneBlockedAsRequester && !isGuestEmailBlockedAsRequester) {
+      const blockedByExplicitPrivacyBilling = Boolean(requester?.explicitPrivacyHidden && (isPureBilling || targetMode === "requester"));
+      if (!blockedByExplicitPrivacyBilling && !(targetMode === "requester" && requester?.isDifferentFromGuest && requesterHasOwnContact) && !isGuestPhoneBlockedAsRequester && !isGuestEmailBlockedAsRequester) {
         raw.push(guestTarget());
       }
     }

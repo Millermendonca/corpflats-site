@@ -11,6 +11,10 @@ import {
   normalizeNfseChannelRules,
   resolveNfseDeliveryPlan,
   findCheckoutReservationForCleaningAction,
+  resolveReservationBillingRecipientsList,
+  enqueueBoletoRetry,
+  processSingleBoletoRetryItem,
+  processBoletoRetryQueue,
   setCheckoutAutoNfseTestHooks
 } from "../artifacts/api-server/demo-server.mjs";
 import { nextUniqueFallbackDpsNumber } from "../artifacts/api-server/national-nfse.mjs";
@@ -1077,4 +1081,144 @@ test("13. Nota PJ substituída (cenário Fas Engenharia/NFS-e 60) sem requesterI
   assert.equal(searchResp.status, 200);
   const searchData = await searchResp.json();
   assert.ok(searchData.contacts.some(c => String(c.phone).endsWith("999112233")));
+});
+
+test("14. Fluxo Faturado respeita Sigilo Tarifário da Empresa e localiza Solicitante via company.requesters/histórico da empresa", () => {
+  resetTestData();
+  const fasCnpj = "31308448000109";
+  db.companies.push({
+    id: 91,
+    corporateName: "Fas Engenharia LTDA",
+    tradeName: "Fas Engenharia",
+    cnpj: fasCnpj,
+    financialEmail: "financeiro@fas.com.br",
+    defaultHideFinancialForGuest: true,
+    defaultBillingRecipients: { guest: true, requester: true, company: true, financialResponsible: true },
+    requesters: [
+      { id: "req_fas_1", name: "Marcella Costa", phone: "21999112233", email: "marcella@fas.com.br", isDefault: true }
+    ]
+  });
+  const resFat = {
+    id: 9941,
+    code: "RES-FAT-SIGILO",
+    flatId: 116,
+    flatNumber: "116",
+    status: "completed",
+    checkoutDone: true,
+    isFaturadoBoleto: true,
+    guestName: "Viviane Miranda D Oliveira",
+    guestPhone: "21985067855",
+    guestEmail: "viviane@pessoal.com",
+    companyCnpj: fasCnpj,
+    nfHideFromGuest: false // Mesmo false na reserva, empresa impõe Sigilo Tarifário!
+  };
+  db.reservations.push(resFat);
+
+  const out = resolveReservationBillingRecipientsList(resFat, null, null, null, db);
+  assert.equal(out.flags.guest, false, "Sigilo da Empresa deve desativar flags.guest no faturado");
+  assert.ok(!out.recipients.some(rec => rec.role === "guest"), "Hóspede nunca pode entrar nos destinatários do faturado com sigilo da Empresa");
+  assert.ok(!out.recipients.some(rec => String(rec.phone || "").endsWith("985067855")), "Telefone da Viviane nunca pode aparecer");
+  const marcellaRec = out.recipients.find(rec => rec.role === "requester");
+  assert.ok(marcellaRec, "Solicitante Marcella deve ser resolvida via company.requesters");
+  assert.ok(String(marcellaRec.phone || "").endsWith("999112233"), "Telefone da Marcella deve vir preenchido");
+});
+
+test("15. Fila de retentativa de Boleto Faturado tenta até conseguir, escala alerta ao gestor após 4 tentativas (~30 min) e limpa fila ao recuperar", async () => {
+  resetTestData();
+  db.boletoRetryQueue = [];
+  const resFatRetry = {
+    id: 9951,
+    code: "RES-FAT-RETRY",
+    flatId: 101,
+    flatNumber: "113",
+    channel: "whatsapp",
+    status: "completed",
+    checkoutDone: true,
+    isFaturadoBoleto: true,
+    boletoConsumptionMode: "not_billed",
+    autoEmitBoletoOnCheckout: true,
+    companyName: "Empresa Teste Inter",
+    guestName: "Carlos Corporativo",
+    totalAmount: 800
+  };
+  db.reservations.push(resFatRetry);
+
+  let emitterCalls = 0;
+  let shouldFail = true;
+  setCheckoutAutoNfseTestHooks({
+    sendZapiMessage: async (_cfg, payload) => {
+      sentWhatsapps.push(payload);
+      return { success: true };
+    },
+    emitCheckoutFaturadoPackage: async () => {
+      emitterCalls++;
+      if (shouldFail) throw new Error("Timeout HTTP 504 na API Cobrança v3 Banco Inter");
+      return {
+        alreadyEmitted: false,
+        boletos: [{ id: 5501, code: "BOL-5501", status: "aberto", amount: 800 }],
+        invoice: { id: 5502, numeroNfse: "5502", status: "autorizada" },
+        dispatchResult: { success: true, emailCount: 1, whatsappCount: 1 }
+      };
+    }
+  });
+
+  // 1ª falha no check-out: entra na fila, NÃO incomoda o gestor ainda!
+  const firstOut = await runCheckoutAutoBillingAndNfse(resFatRetry, { triggerSource: "cleaning_completed" });
+  assert.equal(firstOut.retryQueued, true);
+  assert.equal(resFatRetry.autoBoletoStatus, "queued_retry");
+  assert.equal(db.boletoRetryQueue.length, 1);
+  assert.equal(db.boletoRetryQueue[0].attempts, 1);
+  assert.equal(db.boletoRetryQueue[0].managerAlertSentAt, null);
+  assert.equal(sentWhatsapps.length, 0);
+
+  // 2ª e 3ª tentativas ainda falham: continua tentando em silêncio
+  await processBoletoRetryQueue({ forceAll: true });
+  await processBoletoRetryQueue({ forceAll: true });
+  assert.equal(db.boletoRetryQueue[0].attempts, 3);
+  assert.equal(db.boletoRetryQueue[0].managerAlertSentAt, null);
+  assert.equal(sentWhatsapps.length, 0);
+
+  // 4ª tentativa ainda falha (~30 min): dispara alerta ao gestor mas MANTÉM na fila tentando!
+  await processBoletoRetryQueue({ forceAll: true });
+  assert.equal(db.boletoRetryQueue[0].attempts, 4);
+  assert.equal(db.boletoRetryQueue[0].status, "pending");
+  assert.ok(db.boletoRetryQueue[0].managerAlertSentAt, "Deve escalar alerta ao gestor após 4 tentativas");
+  assert.ok(sentWhatsapps.some(w => w.recipientRole === "developer" && /Boleto \+ NFS-e Pendente/i.test(w.message)));
+
+  // 5ª tentativa: Banco Inter voltou! Emite automaticamente, atualiza status e remove da fila!
+  shouldFail = false;
+  const recovered = await processBoletoRetryQueue({ forceAll: true });
+  assert.equal(recovered.succeeded, 1);
+  assert.equal(resFatRetry.autoBoletoStatus, "emitted");
+  assert.equal(resFatRetry.autoInvoiceStatus, "emitted");
+  assert.equal(db.boletoRetryQueue.length, 0);
+  assert.equal(emitterCalls, 5);
+});
+
+test("16. Erro cadastral definitivo no Boleto Faturado (ex.: CNPJ inválido) avisa gestor imediatamente na 1ª falha e mantém na fila", async () => {
+  resetTestData();
+  db.boletoRetryQueue = [];
+  const resBadDoc = {
+    id: 9961,
+    code: "RES-FAT-BADDOC",
+    flatId: 102,
+    flatNumber: "204",
+    status: "completed",
+    checkoutDone: true,
+    isFaturadoBoleto: true,
+    companyName: "Empresa Sem CNPJ",
+    guestName: "Visitante"
+  };
+  db.reservations.push(resBadDoc);
+  setCheckoutAutoNfseTestHooks({
+    sendZapiMessage: async (_cfg, payload) => {
+      sentWhatsapps.push(payload);
+      return { success: true };
+    }
+  });
+
+  const item = enqueueBoletoRetry(resBadDoc, {}, "CNPJ do pagador inválido ou ausente para emissão do boleto.");
+  assert.ok(item);
+  assert.ok(item.managerAlertSentAt, "Erro cadastral definitivo deve avisar gestor imediatamente");
+  assert.ok(sentWhatsapps.some(w => w.recipientRole === "developer" && /Dado Cadastral Pendente/i.test(w.message)));
 });

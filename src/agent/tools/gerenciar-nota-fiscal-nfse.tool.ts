@@ -55,8 +55,10 @@ function isNonRequesterForTargetRes(targetRes: any, senderPhone?: string | null)
       )
     : -1;
   const isCompanionSender = matchedCompanionIdx >= 0 && !matchesReqPhone && !matchesMainGuestPhone;
+  const isExplicitPrivacyHidden = Boolean(targetRes.hideFinancialForGuest || targetRes.nfHideFromGuest);
+  const isDistinctRequesterPhone = Boolean(matchesReqPhone && (!matchesMainGuestPhone || !isExplicitPrivacyHidden));
   const isSenderRequester = Boolean(
-    matchesReqPhone || (targetRes.requesterIsGuest1 && !isCompanionSender && matchesMainGuestPhone)
+    isDistinctRequesterPhone || (targetRes.requesterIsGuest1 && !isExplicitPrivacyHidden && !isCompanionSender && matchesMainGuestPhone)
   );
   const isB2bRes =
     String(targetRes.channel || '').toLowerCase().includes('b2b') ||
@@ -67,7 +69,7 @@ function isNonRequesterForTargetRes(targetRes: any, senderPhone?: string | null)
       (reqPhoneCandidate && !phonesMatch(reqPhoneCandidate, targetRes.guestPhone || targetRes.phone || '')) ||
       ((targetRes.packageId || targetRes.packageCode) && !targetRes.requesterIsGuest1)
   );
-  return Boolean(isCompanionSender || ((targetRes.hideFinancialForGuest || isSeparateRequester) && !isSenderRequester));
+  return Boolean(isCompanionSender || ((isExplicitPrivacyHidden || isSeparateRequester) && !isSenderRequester));
 }
 
 function diffDays(dateA: string, dateB: string): number {

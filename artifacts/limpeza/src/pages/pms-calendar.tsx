@@ -12755,14 +12755,17 @@ export default function PmsCalendar(props?: {
         }
         return fn
       })()
-      const resolvedRequesterNameForPkg = isGuestSelfRequester
-        ? g1TrimmedForGuard
-        : (
-            safeFormReqNameForSave ||
-            (resolvedReqType === "company" ? (safeCompContactForSave || resolvedCompName) : "") ||
-            (isB2b ? (formAgencyAgentName.trim() || resolvedAgName) : "") ||
-            (primaryPayloadFlat.requesterIsGuest1 ? g1TrimmedForGuard : "")
-          )
+      const isGuestSelfWithCorporatePrivacy = Boolean(isGuestSelfRequester && formNfHideFromGuest && hasCompanyLink)
+      const resolvedRequesterNameForPkg = isGuestSelfWithCorporatePrivacy
+        ? (safeCompContactForSave || resolvedCompName || g1TrimmedForGuard)
+        : isGuestSelfRequester
+          ? g1TrimmedForGuard
+          : (
+              safeFormReqNameForSave ||
+              (resolvedReqType === "company" ? (safeCompContactForSave || resolvedCompName) : "") ||
+              (isB2b ? (formAgencyAgentName.trim() || resolvedAgName) : "") ||
+              (primaryPayloadFlat.requesterIsGuest1 ? g1TrimmedForGuard : "")
+            )
       const resolvedCompPhoneFallback =
         (selectedComp as any)?.whatsapp ||
         selectedComp?.phone ||
@@ -12771,20 +12774,26 @@ export default function PmsCalendar(props?: {
         formFinRespPhone.trim() ||
         inlineCompanyPayload?.phone ||
         ""
-      const resolvedRequesterPhoneForPkg = isGuestSelfRequester
-        ? pFlat.guest1.phone.trim()
-        : (
-            formRequesterPhone.trim() ||
-            (resolvedReqType === "company" ? resolvedCompPhoneFallback : "") ||
-            (isB2b ? formAgencyAgentPhone.trim() : "") ||
-            (primaryPayloadFlat.requesterIsGuest1 ? pFlat.guest1.phone.trim() : "")
-          )
-      const resolvedRequesterEmailForPkg = isGuestSelfRequester
-        ? formatEmailList(pFlat.guest1.email)
-        : (formattedReqEmail || (isB2b ? formatEmailList(formAgencyAgentEmail) : "") || (primaryPayloadFlat.requesterIsGuest1 ? formatEmailList(pFlat.guest1.email) : ""))
-      const resolvedRequesterDocForPkg = isGuestSelfRequester
-        ? pFlat.guest1.cpf.trim()
-        : (formRequesterCpf.trim() || (primaryPayloadFlat.requesterIsGuest1 ? pFlat.guest1.cpf.trim() : ""))
+      const resolvedRequesterPhoneForPkg = isGuestSelfWithCorporatePrivacy
+        ? resolvedCompPhoneFallback
+        : isGuestSelfRequester
+          ? pFlat.guest1.phone.trim()
+          : (
+              formRequesterPhone.trim() ||
+              (resolvedReqType === "company" ? resolvedCompPhoneFallback : "") ||
+              (isB2b ? formAgencyAgentPhone.trim() : "") ||
+              (primaryPayloadFlat.requesterIsGuest1 ? pFlat.guest1.phone.trim() : "")
+            )
+      const resolvedRequesterEmailForPkg = isGuestSelfWithCorporatePrivacy
+        ? (unifiedCorpBillingEmailList.join("; ") || formatEmailList((selectedComp as any)?.email || inlineCompanyPayload?.financialEmail || ""))
+        : isGuestSelfRequester
+          ? formatEmailList(pFlat.guest1.email)
+          : (formattedReqEmail || (isB2b ? formatEmailList(formAgencyAgentEmail) : "") || (primaryPayloadFlat.requesterIsGuest1 ? formatEmailList(pFlat.guest1.email) : ""))
+      const resolvedRequesterDocForPkg = isGuestSelfWithCorporatePrivacy
+        ? (selectedComp?.cnpj || inlineCompanyPayload?.cnpj || "")
+        : isGuestSelfRequester
+          ? pFlat.guest1.cpf.trim()
+          : (formRequesterCpf.trim() || (primaryPayloadFlat.requesterIsGuest1 ? pFlat.guest1.cpf.trim() : ""))
 
       const anyFlatHasCleaningInPkg = isMultiFlatSubmit && formFlats.some(fl => (fl.charges || []).some(c => c.type === "cleaning"))
       const normalizedPkgExtraCharges = (anyFlatHasCleaningInPkg
@@ -21060,15 +21069,29 @@ export default function PmsCalendar(props?: {
                               const origin = typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br";
                               const pkgCodeLink = selectedRes.packageCode || selectedRes.packageId;
                               const reqTok = selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : "";
+                              const hasPrivacyReceipt = Boolean(
+                                selectedRes.hideFinancialForGuest ||
+                                selectedRes.nfHideFromGuest ||
+                                String(selectedRes.channel || "").toLowerCase().includes("b2b") ||
+                                (selectedRes.requesterType && selectedRes.requesterType !== "guest" && !selectedRes.requesterIsGuest1)
+                              );
                               const link = pkgCodeLink
                                 ? `${origin}/solicitante/${encodeURIComponent(String(pkgCodeLink))}${reqTok}`
-                                : `${origin}/minha-reserva/${selectedRes.code || selectedRes.id}`;
+                                : hasPrivacyReceipt
+                                  ? `${origin}/solicitante/${encodeURIComponent(String(selectedRes.code || selectedRes.id))}${reqTok}`
+                                  : `${origin}/minha-reserva/${selectedRes.code || selectedRes.id}`;
                               navigator.clipboard.writeText(link);
                               toast({
-                                title: pkgCodeLink ? "Link Financeiro do Pacote Copiado!" : "Link Copiado!",
+                                title: pkgCodeLink
+                                  ? "Link Financeiro do Pacote Copiado!"
+                                  : hasPrivacyReceipt
+                                    ? "Link Financeiro do Solicitante Copiado!"
+                                    : "Link Copiado!",
                                 description: pkgCodeLink
                                   ? `Recibo/Portal único do Solicitante (${pkgCodeLink}) copiado.`
-                                  : "Link do hóspede copiado para a área de transferência."
+                                  : hasPrivacyReceipt
+                                    ? "Link exclusivo do Solicitante (com valores e recibo) copiado — o link do hóspede segue protegido pelo sigilo."
+                                    : "Link do hóspede copiado para a área de transferência."
                               });
                             }}
                             className="h-7 px-2 text-[11px] bg-white dark:bg-slate-900 border-slate-300 cursor-pointer"
@@ -22662,13 +22685,22 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
 
               const checkinUrl = getCheckinUrl(selectedRes, 1, origin, settings)
 
+              const hasGuestRatePrivacy = Boolean(
+                selectedRes.hideFinancialForGuest ||
+                selectedRes.nfHideFromGuest ||
+                String(selectedRes.channel || "").toLowerCase().includes("b2b") ||
+                Boolean(selectedRes.agencyId || selectedRes.b2bReservationNumber) ||
+                (selectedRes.requesterType && selectedRes.requesterType !== "guest" && !selectedRes.requesterIsGuest1)
+              )
+              const reqTokForLinks = selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : ""
+
               const linksList = [
                 ...(pkgCode
                   ? [
                       {
                         id: "pagamento",
                         title: "Pagamento & Extrato Único do Pacote (Solicitante)",
-                        url: `${origin}/solicitante/${encodeURIComponent(pkgCode)}${selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : ""}`,
+                        url: `${origin}/solicitante/${encodeURIComponent(pkgCode)}${reqTokForLinks}`,
                         desc: `Portal financeiro consolidado do pacote ${pkgCode} para o solicitante/pagador quitar via PIX/Cartão e baixar 1 recibo único.`,
                         icon: CreditCard,
                         badge: `Pacote ${pkgCode}`,
@@ -22701,15 +22733,19 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                   id: "portal",
                   title: pkgCode
                     ? "Portal Individual deste Flat (s/ valores)"
-                    : "Minha Reserva (Portal do Hóspede)",
+                    : (hasGuestRatePrivacy
+                        ? "Minha Reserva — Portal do Hóspede (s/ valores)"
+                        : "Minha Reserva (Portal do Hóspede)"),
                   url: `${origin}/minha-reserva/${resCode}`,
-                  desc: pkgCode
-                    ? "Portal exclusivo do hóspede deste flat SEM valores financeiros do pacote: recepção 24h (cartão NFC), Wi-Fi, regras, café e serviços."
+                  desc: (pkgCode || hasGuestRatePrivacy)
+                    ? "Portal exclusivo do hóspede SEM valores financeiros (sigilo tarifário ativo): recepção 24h (cartão NFC), Wi-Fi, regras, café e serviços."
                     : "Acesso completo à reserva: instruções de recepção 24h (cartão NFC), Wi-Fi, regras, pedidos de café e serviços.",
                   icon: User,
-                  badge: pkgCode ? "Individual s/ Valores" : "Completo",
-                  badgeColor: "bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-300",
-                  iconColor: "text-sky-600 bg-sky-100 dark:bg-sky-950/60 dark:text-sky-400",
+                  badge: pkgCode ? "Individual s/ Valores" : (hasGuestRatePrivacy ? "Sigilo Ativo (s/ Valores)" : "Completo"),
+                  badgeColor: hasGuestRatePrivacy
+                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/50"
+                    : "bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/40",
+                  iconColor: "text-[#0F3D4C] bg-[#F8FAFC] dark:bg-[#091E26] dark:text-[#E5C98B]",
                 },
                 {
                   id: "precheckin",
@@ -22745,13 +22781,21 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                   ? [
                       {
                         id: "pagamento",
-                        title: "Pagamento & Extrato da Reserva",
-                        url: `${origin}/minha-reserva/${resCode}#pagamento`,
-                        desc: "Acesso direto à área de pagamento via Pix / Cartão e consulta de pendências financeiras.",
+                        title: hasGuestRatePrivacy
+                          ? "Portal do Solicitante — Pagamento & Extrato"
+                          : "Pagamento & Extrato da Reserva",
+                        url: hasGuestRatePrivacy
+                          ? `${origin}/solicitante/${encodeURIComponent(String(resCode))}${reqTokForLinks}`
+                          : `${origin}/minha-reserva/${resCode}#pagamento`,
+                        desc: hasGuestRatePrivacy
+                          ? "Link exclusivo e autenticado para o solicitante/pagador acessar valores, pagar via PIX/Cartão, boletos e NFS-e (não enviar ao hóspede)."
+                          : "Acesso direto à área de pagamento via Pix / Cartão e consulta de pendências financeiras.",
                         icon: CreditCard,
-                        badge: "Financeiro",
-                        badgeColor: "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-300",
-                        iconColor: "text-purple-600 bg-purple-100 dark:bg-purple-950/60 dark:text-purple-400",
+                        badge: hasGuestRatePrivacy ? "Exclusivo Solicitante" : "Financeiro",
+                        badgeColor: hasGuestRatePrivacy
+                          ? "bg-[#C5A059]/20 text-[#091E26] dark:text-[#E5C98B] border-[#C5A059]/50"
+                          : "bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-300",
+                        iconColor: "text-[#0F3D4C] bg-[#FAF7F2] dark:bg-[#091E26] dark:text-[#E5C98B]",
                       },
                     ]
                   : []),

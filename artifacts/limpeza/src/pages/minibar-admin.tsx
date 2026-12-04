@@ -9,6 +9,7 @@ import {
   MinibarConsumptionCorrectionDialog,
   type MinibarConsumptionCorrectionTarget
 } from "@/components/minibar/minibar-consumption-correction-dialog";
+import { MinibarRetroactiveLaunchDialog } from "@/components/minibar/minibar-retroactive-launch-dialog";
 import { FrigobarPicture } from "@/components/frigobar-picture";
 import { useGetMe } from "@workspace/api-client-react";
 import { useToast } from "@/hooks/use-toast";
@@ -48,7 +49,8 @@ import {
   Briefcase,
   RotateCcw,
   FileText,
-  ClipboardList
+  ClipboardList,
+  History
 } from "lucide-react";
 import { Card, CardHeader, CardTitle, CardContent, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -191,6 +193,7 @@ export default function MinibarAdminPage() {
   const [reopeningSalesOrder, setReopeningSalesOrder] = useState<boolean>(false);
   const reopenSalesReasonRef = useRef<HTMLTextAreaElement>(null);
   const [adjustOrderTarget, setAdjustOrderTarget] = useState<MinibarConsumptionCorrectionTarget | null>(null);
+  const [retroLaunchModalOpen, setRetroLaunchModalOpen] = useState<boolean>(false);
 
   // Catalog State
   const [products, setProducts] = useState<MinibarProduct[]>([]);
@@ -1519,6 +1522,18 @@ export default function MinibarAdminPage() {
                 className="bg-transparent text-[11px] sm:text-xs font-mono outline-none min-w-0 flex-1 sm:flex-initial"
               />
             </div>
+
+            {canAdjustConsumption && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setRetroLaunchModalOpen(true)}
+                className="rounded-xl text-xs font-bold h-9 w-full sm:w-auto bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40"
+              >
+                <History className="w-3.5 h-3.5 mr-1.5 text-[#E5C98B]" />
+                <span>Lançar Pós-Checkout</span>
+              </Button>
+            )}
 
             <Button
               type="button"
@@ -3825,6 +3840,15 @@ export default function MinibarAdminPage() {
           target={adjustOrderTarget}
           onClose={() => setAdjustOrderTarget(null)}
           onCorrected={loadAll}
+        />
+
+        <MinibarRetroactiveLaunchDialog
+          open={retroLaunchModalOpen}
+          onClose={() => setRetroLaunchModalOpen(false)}
+          onSuccess={loadAll}
+          products={products}
+          inspectorName={user?.name || user?.username}
+          inspectorId={user?.id}
         />
       </div>
     </Shell>

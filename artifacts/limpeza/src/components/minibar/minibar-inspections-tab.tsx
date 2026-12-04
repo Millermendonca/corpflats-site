@@ -85,6 +85,7 @@ export function MinibarInspectionsTab({ reportsData }: MinibarInspectionsTabProp
                   insp.status === "ocorrencia_interna" ||
                   insp.unoccupiedLaunchMode === "internal_adjustment";
                 const isLinkedLastRes = insp.unoccupiedLaunchMode === "link_last_reservation";
+                const isRetroactivePostCheckout = Boolean(insp.isRetroactivePostCheckout);
 
                 const itemSummaryParts: string[] = [];
                 for (const it of insp.restockedItems || []) {
@@ -105,7 +106,12 @@ export function MinibarInspectionsTab({ reportsData }: MinibarInspectionsTabProp
                 return (
                   <tr key={insp.id} className="hover:bg-muted/20">
                     <th scope="row" className="p-3.5 font-mono text-[11px] font-normal text-left bg-card sm:sticky sm:left-0 border-b border-border/60">
-                      {insp.inspectedAt ? new Date(insp.inspectedAt).toLocaleString("pt-BR") : "-"}
+                      <div>{insp.inspectedAt ? new Date(insp.inspectedAt).toLocaleString("pt-BR") : "-"}</div>
+                      {isRetroactivePostCheckout && insp.launchDateBr && (
+                        <div className="text-[10px] font-bold text-[#0F3D4C] dark:text-[#E5C98B]">
+                          Ref. Dia {insp.launchDateBr}
+                        </div>
+                      )}
                     </th>
                     <td className="p-3.5 border-b border-border/60">
                       <Badge variant="outline" className="font-bold">
@@ -128,6 +134,11 @@ export function MinibarInspectionsTab({ reportsData }: MinibarInspectionsTabProp
                         (isInternalAdj && itemSummaryParts.length > 0) ? (
                         <Badge className="bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30 text-[10px]">
                           🛠️ Ocorrência / Ajuste Interno
+                        </Badge>
+                      ) : isRetroactivePostCheckout ? (
+                        <Badge className="bg-[#091E26] text-[#E5C98B] border-[#C5A059]/40 text-[10px]">
+                          🔄 Pós-Checkout Retroativo {insp.reservationCode ? `(${insp.reservationCode})` : ""}{" "}
+                          {launchedVal > 0 ? `• R$ ${launchedVal.toFixed(2)}` : hasCourtesy ? "• Cortesia" : ""}
                         </Badge>
                       ) : isLinkedLastRes ? (
                         <Badge className="bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30 text-[10px]">

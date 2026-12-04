@@ -591,7 +591,7 @@ export function renderQuickMessage(
 
   const recipientIsRequester = targetRecipient === "requester"
   const isB2b = String(resItem.channel || "").toLowerCase() === "b2b" || Boolean(resItem.agencyId || resItem.b2bReservationNumber || resItem.b2bLocatorRloc)
-  const hideFinancialForGuest = Boolean((isB2b || requester.isDifferentFromGuest || resItem.nfHideFromGuest) && !recipientIsRequester)
+  const hideFinancialForGuest = Boolean((isB2b || requester.isDifferentFromGuest || resItem.nfHideFromGuest || resItem.hideFinancialForGuest) && !recipientIsRequester)
   const primaryRecipientName = companion ? companion.name : (recipientIsRequester ? requester.name : guest.name)
   const primaryRecipientFirstName = companion ? companion.firstName : (recipientIsRequester ? requester.firstName : guest.firstName)
   const primaryRecipientPhone = companion ? companion.phone : (recipientIsRequester ? requester.phone : guest.phone)

@@ -37,9 +37,11 @@ import {
   ArrowUpDown,
   Eye,
   Gift,
+  History,
   Wrench,
   Pencil
 } from "lucide-react";
+import { MinibarRetroactiveLaunchDialog } from "@/components/minibar/minibar-retroactive-launch-dialog";
 import {
   testVoiceAnnouncement,
   unlockSpeechAudio,
@@ -446,6 +448,9 @@ export default function AnserveRestockPage() {
   const [viewConsumptionModalFlat, setViewConsumptionModalFlat] = useState<FlatStatusItem | null>(null);
   const [semConsumoModalFlat, setSemConsumoModalFlat] = useState<FlatStatusItem | null>(null);
   const [launchModalFlat, setLaunchModalFlat] = useState<FlatStatusItem | null>(null);
+  const [retroModalOpen, setRetroModalOpen] = useState<boolean>(false);
+  const [retroInitialFlat, setRetroInitialFlat] = useState<string>("");
+  const [retroInitialCode, setRetroInitialCode] = useState<string>("");
   const [unoccupiedLaunchMode, setUnoccupiedLaunchMode] = useState<UnoccupiedLaunchMode>("internal_adjustment");
   const [confirmSkipTarget, setConfirmSkipTarget] = useState<{
     flat: FlatStatusItem;
@@ -1995,6 +2000,7 @@ export default function AnserveRestockPage() {
           : ""
         : launchModalFlat.currentReservation?.code || "";
 
+      const isUnoccupiedLinkLast = isUnoccupied && unoccupiedLaunchMode === "link_last_reservation";
       const res = await fetch("/api/minibar/inspections", {
         method: "POST",
         headers,
@@ -2002,14 +2008,15 @@ export default function AnserveRestockPage() {
         body: JSON.stringify({
           flatNumber: launchModalFlat.flatNumber,
           reservationCode: targetResCode,
-          targetLastReservationCode:
-            isUnoccupied && unoccupiedLaunchMode === "link_last_reservation"
-              ? launchModalFlat.lastDepartedReservation?.code || ""
-              : undefined,
+          targetLastReservationCode: isUnoccupiedLinkLast
+            ? launchModalFlat.lastDepartedReservation?.code || ""
+            : undefined,
           unoccupiedLaunchMode: isUnoccupied ? unoccupiedLaunchMode : undefined,
-          noActiveGuestInFlat: isUnoccupied ? true : undefined,
+          isRetroactivePostCheckout: isUnoccupiedLinkLast ? true : undefined,
+          noActiveGuestInFlat: isUnoccupied && !isUnoccupiedLinkLast ? true : undefined,
           notifySofia:
-            isUnoccupied || (launchCourtesyCorrectionMode && consumedItemsList.length === 0)
+            (isUnoccupied && !isUnoccupiedLinkLast) ||
+            (launchCourtesyCorrectionMode && consumedItemsList.length === 0)
               ? false
               : undefined,
           inspectedBy: inspectorName || user?.name || "Repositora Anserve",
@@ -2019,7 +2026,7 @@ export default function AnserveRestockPage() {
               ? "ocorrencia_interna"
               : "lancamento_diario",
           isDailyLaunch: true,
-          isFinalCheckoutInspection: isUnoccupied ? false : isPostCheckout,
+          isFinalCheckoutInspection: isUnoccupiedLinkLast ? true : isUnoccupied ? false : isPostCheckout,
           launchDate: launchDateYmd || getTodayYmdBr(),
           welcomeKitMode: launchCourtesyCorrectionMode ? "set_total" : undefined,
           welcomeKitConsumption: {
@@ -2041,14 +2048,20 @@ export default function AnserveRestockPage() {
             : isUnoccupied
             ? unoccupiedLaunchMode === "internal_adjustment"
               ? `Ocorrência / Ajuste interno registrado no Flat ${launchModalFlat.flatNumber}! 🛠️`
-              : `Consumo vinculado à reserva ${targetResCode}! 🔄`
+              : `Consumo pós-checkout vinculado à reserva ${targetResCode}! 🔄`
             : consumedItemsList.length === 0 && hasCourtesyCorrection
             ? `Cortesia corrigida na estadia! ✅`
             : consumedItemsList.length === 0 && hasCourtesyConsumed
             ? `Consumo de cortesia salvo (${formatYmdToBr(launchDateYmd)})! 🎁`
             : `Consumo do dia ${formatYmdToBr(launchDateYmd)} lançado! ✅`,
-          description: isUnoccupied
+          description: isUnoccupied && !isUnoccupiedLinkLast
             ? "Gravado no sistema e nos relatórios, sem disparar WhatsApp automático."
+            : isUnoccupiedLinkLast
+            ? data.whatsappSofiaAlertSent
+              ? `R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)} lançado em ${targetResCode} • Cobrança enviada automaticamente no WhatsApp do hóspede!`
+              : consumedItemsList.length === 0
+              ? `Cortesias atualizadas na reserva ${targetResCode} (R$ 0,00 • sem WhatsApp).`
+              : `R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)} vinculado à reserva ${targetResCode}.`
             : data.whatsappSofiaAlertSent
             ? data.postCheckoutNotificationType === "daily_summary"
               ? `Resumo diário (R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)}) e link de acompanhamento enviados ao WhatsApp do(s) hóspede(s)!`
@@ -2487,6 +2500,20 @@ export default function AnserveRestockPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => {
+              setRetroInitialFlat("");
+              setRetroInitialCode("");
+              setRetroModalOpen(true);
+            }}
+            className="rounded-xl text-xs font-bold h-9 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-xs"
+            title="Lançar consumo esquecido para uma reserva que já fez check-out buscando por data, hóspede ou flat"
+          >
+            <History className="w-3.5 h-3.5 mr-1.5 text-[#E5C98B]" />
+            Lançar Pós-Checkout
+          </Button>
           <Button
             variant="outline"
             size="sm"
@@ -4428,8 +4455,8 @@ export default function AnserveRestockPage() {
               <DialogDescription className="text-xs">
                 {launchModalFlat?.status === "livre" || launchModalFlat?.status === "entrada_hoje" ? (
                   <span>
-                    Escolha abaixo se deseja registrar como <strong>Ocorrência / Ajuste Interno</strong> ou{" "}
-                    <strong>Vincular à última reserva que saiu</strong>. Nenhum WhatsApp automático será disparado.
+                    Escolha abaixo se deseja registrar como <strong>Ocorrência / Ajuste Interno</strong> (sem cobrar hóspede) ou{" "}
+                    <strong>Vincular a uma reserva que já saiu</strong> (envia cobrança automática no WhatsApp quando houver itens pagos).
                   </span>
                 ) : (
                   <span>
@@ -4449,7 +4476,9 @@ export default function AnserveRestockPage() {
                       <span>Como registrar a falta encontrada neste flat?</span>
                     </span>
                     <Badge className="bg-slate-500/15 text-foreground border-border text-[9px] font-bold">
-                      Sem disparo de WhatsApp
+                      {unoccupiedLaunchMode === "link_last_reservation"
+                        ? "WhatsApp automático (itens pagos)"
+                        : "Sem disparo de WhatsApp"}
                     </Badge>
                   </div>
 
@@ -4460,6 +4489,7 @@ export default function AnserveRestockPage() {
                       onClick={() => {
                         const wasCorr = launchCourtesyCorrectionMode;
                         setUnoccupiedLaunchMode("internal_adjustment");
+                        setLaunchDateYmd(getTodayYmdBr());
                         setLaunchCourtesyCorrectionMode(false);
                         if (wasCorr) {
                           setWelcomeKitWaterConsumed(0);
@@ -4483,7 +4513,7 @@ export default function AnserveRestockPage() {
                           unoccupiedLaunchMode === "internal_adjustment" ? "text-purple-100" : "text-muted-foreground"
                         }`}
                       >
-                        Registra baixa, reposição e observação no sistema/relatório <strong>sem cobrar hóspede</strong>.
+                        Registra baixa, reposição e observação no sistema/relatório <strong>sem cobrar hóspede</strong> (sem WhatsApp).
                       </span>
                     </button>
 
@@ -4494,6 +4524,9 @@ export default function AnserveRestockPage() {
                       onClick={() => {
                         const wasCorr = launchCourtesyCorrectionMode;
                         setUnoccupiedLaunchMode("link_last_reservation");
+                        if (launchModalFlat?.lastDepartedReservation?.checkOut) {
+                          setLaunchDateYmd(launchModalFlat.lastDepartedReservation.checkOut);
+                        }
                         setLaunchCourtesyCorrectionMode(false);
                         const depW = Math.min(2, Number(launchModalFlat?.lastDepartedReservation?.welcomeKitSummary?.waterCupsConsumed) || 0);
                         const depP = Math.min(2, Number(launchModalFlat?.lastDepartedReservation?.welcomeKitSummary?.peanutsConsumed) || 0);
@@ -4502,47 +4535,82 @@ export default function AnserveRestockPage() {
                       }}
                       className={`p-3 rounded-2xl border text-left transition-all disabled:opacity-45 ${
                         unoccupiedLaunchMode === "link_last_reservation"
-                          ? "bg-indigo-600 text-white border-indigo-500 shadow-sm"
+                          ? "bg-[#0F3D4C] text-white border-[#C5A059] shadow-sm"
                           : "bg-card border-border text-foreground hover:bg-muted/60"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-black text-xs">2. 🔄 Vincular à última reserva que saiu do flat</span>
                         {unoccupiedLaunchMode === "link_last_reservation" && (
-                          <Badge className="bg-white/20 text-white border-none text-[9px] font-black">Selecionado</Badge>
+                          <Badge className="bg-[#C5A059]/25 text-[#E5C98B] border-none text-[9px] font-black">Selecionado</Badge>
                         )}
                       </div>
                       <span
                         className={`text-[11px] block mt-0.5 ${
-                          unoccupiedLaunchMode === "link_last_reservation" ? "text-indigo-100" : "text-muted-foreground"
+                          unoccupiedLaunchMode === "link_last_reservation" ? "text-slate-200" : "text-muted-foreground"
                         }`}
                       >
                         {launchModalFlat?.lastDepartedReservation ? (
                           <>
-                            Correção de consumo anterior de{" "}
+                            Lançamento pós-checkout em{" "}
                             <strong>{launchModalFlat.lastDepartedReservation.guestName}</strong> (
                             {launchModalFlat.lastDepartedReservation.code} • saída{" "}
-                            {launchModalFlat.lastDepartedReservation.checkOutBr || ""}). Apenas grava no sistema.
+                            {launchModalFlat.lastDepartedReservation.checkOutBr || ""}). Envia cobrança automática no WhatsApp quando houver itens pagos.
                           </>
                         ) : (
                           "Nenhuma reserva anterior que saiu deste flat foi encontrada."
                         )}
                       </span>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const flatNum = launchModalFlat?.flatNumber || "";
+                        setLaunchModalFlat(null);
+                        setRetroInitialFlat(flatNum);
+                        setRetroInitialCode("");
+                        setRetroModalOpen(true);
+                      }}
+                      className="p-2.5 rounded-xl border border-dashed border-[#0F3D4C]/40 dark:border-[#C5A059]/45 bg-card/80 hover:bg-[#0F3D4C]/[0.05] dark:hover:bg-[#091E26]/70 text-left flex items-center justify-between gap-2 transition-all"
+                    >
+                      <span className="text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                        <History className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
+                        <span>Escolher outra reserva que já saiu deste flat (por data ou hóspede)</span>
+                      </span>
+                      <span className="text-[11px] font-black text-[#0F3D4C] dark:text-[#E5C98B] shrink-0">Buscar →</span>
+                    </button>
                   </div>
                 </div>
               ) : (
                 launchModalFlat?.currentReservation && (
-                  <div className="p-3 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-xs flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <span className="font-bold text-foreground block">
-                        Hóspede: {launchModalFlat.currentReservation.guestName} ({launchModalFlat.currentReservation.code})
-                      </span>
-                      <span className="text-[11px] text-muted-foreground">
-                        {launchModalFlat.isCheckedOut
-                          ? "✅ Hóspede já fez check-out: ao salvar itens pagos, o fechamento final será enviado no WhatsApp liberando o pagamento!"
-                          : "📲 Hóspede no flat: ao salvar itens pagos, o resumo atualizado do quarto e o link do extrato serão enviados no WhatsApp."}
-                      </span>
+                  <div className="p-3 rounded-2xl bg-sky-500/10 border border-sky-500/20 text-xs space-y-2">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-bold text-foreground block">
+                          Hóspede atual: {launchModalFlat.currentReservation.guestName} ({launchModalFlat.currentReservation.code})
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {launchModalFlat.isCheckedOut
+                            ? "✅ Hóspede já fez check-out: ao salvar itens pagos, o fechamento final será enviado no WhatsApp liberando o pagamento!"
+                            : "📲 Hóspede no flat: ao salvar itens pagos, o resumo atualizado do quarto e o link do extrato serão enviados no WhatsApp."}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const flatNum = launchModalFlat.flatNumber;
+                          setLaunchModalFlat(null);
+                          setRetroInitialFlat(flatNum);
+                          setRetroInitialCode("");
+                          setRetroModalOpen(true);
+                        }}
+                        className="px-2.5 py-1.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 text-[10px] font-bold flex items-center gap-1.5 shrink-0 transition-colors"
+                        title="Lançar consumo esquecido para uma reserva anterior que já fez check-out neste flat"
+                      >
+                        <History className="w-3 h-3 text-[#E5C98B] shrink-0" />
+                        <span>Lançar p/ reserva que já saiu</span>
+                      </button>
                     </div>
                   </div>
                 )
@@ -5160,6 +5228,18 @@ export default function AnserveRestockPage() {
           </DialogContent>
         </Dialog>
       {kioskSetupDialogNode}
+      <MinibarRetroactiveLaunchDialog
+        open={retroModalOpen}
+        onClose={() => setRetroModalOpen(false)}
+        onSuccess={() => fetchData()}
+        products={products}
+        initialFlatNumber={retroInitialFlat}
+        initialReservationCode={retroInitialCode}
+        inspectorName={inspectorName || user?.name || "Repositora Anserve"}
+        inspectorId={selectedRestockerId || user?.id || undefined}
+        anserveToken={localToken}
+        onShiftExpired={() => handleSwitchRestocker({ expired: true })}
+      />
     </div>
   );
 
