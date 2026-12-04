@@ -165,6 +165,8 @@ export default function FiscalInvoicesPage() {
   const [companies, setCompanies] = useState<any[]>([])
   const [agencies, setAgencies] = useState<any[]>([])
   const [reservations, setReservations] = useState<any[]>([])
+  const [loadingReservations, setLoadingReservations] = useState(true)
+  const [reservationsLoadError, setReservationsLoadError] = useState<string | null>(null)
   const [guestSearchQuery, setGuestSearchQuery] = useState("")
   const [guestDropdownOpen, setGuestDropdownOpen] = useState(false)
   const [selectedEntity, setSelectedEntity] = useState<any | null>(null)
@@ -342,14 +344,70 @@ export default function FiscalInvoicesPage() {
   }
 
   const fetchReservations = async () => {
-    try {
-      const res = await fetch("/api/pms/calendar?startDate=2026-01-01&endDate=2027-12-31&lite=1", { credentials: "include" })
-      const data = await res.json()
-      if (data && Array.isArray(data.reservations)) {
-        setReservations(data.reservations)
+    setLoadingReservations(true)
+    setReservationsLoadError(null)
+    const maxEndYear = Math.max(2027, new Date().getFullYear() + 2)
+    const calendarUrl = () =>
+      `/api/pms/calendar?startDate=2025-01-01&endDate=${maxEndYear}-12-31&lite=1&_t=${Date.now()}`
+
+    const tryFetchCalendar = async () => {
+      const res = await fetch(calendarUrl(), { cache: "no-store", credentials: "include" })
+      let data: any = null
+      try {
+        data = await res.json()
+      } catch {
+        data = null
       }
-    } catch (e) {
-      console.error(e)
+      if (res.ok && data && Array.isArray(data.reservations)) {
+        return { ok: true as const, reservations: data.reservations }
+      }
+      const errMsg = data?.error || `HTTP ${res.status}`
+      return { ok: false as const, error: errMsg }
+    }
+
+    try {
+      let attempt = await tryFetchCalendar()
+      if (!attempt.ok) {
+        // Retry curto para absorver reinício/deploy momentâneo do servidor
+        await new Promise(resolve => setTimeout(resolve, 600))
+        attempt = await tryFetchCalendar()
+      }
+      if (attempt.ok) {
+        setReservations(attempt.reservations)
+        return
+      }
+
+      // Fallback para o endpoint dedicado de fila pendente de NFS-e
+      try {
+        const fbRes = await fetch(`/api/nfse/pending-reservations?_t=${Date.now()}`, {
+          cache: "no-store",
+          credentials: "include"
+        })
+        const fbData = await fbRes.json().catch(() => null)
+        const fbList = Array.isArray(fbData?.pendingReservations)
+          ? fbData.pendingReservations
+          : Array.isArray(fbData?.reservations)
+            ? fbData.reservations
+            : null
+        if (fbRes.ok && fbList) {
+          setReservations(fbList)
+          return
+        }
+      } catch (fbErr) {
+        console.error("[NFS-e] Fallback /api/nfse/pending-reservations falhou:", fbErr)
+      }
+
+      console.error("[NFS-e] Falha ao carregar reservas:", attempt.error)
+      setReservationsLoadError(
+        `Não foi possível carregar as reservas (${attempt.error}). Clique em Atualizar para tentar novamente.`
+      )
+    } catch (e: any) {
+      console.error("[NFS-e] Erro de rede ao carregar reservas:", e)
+      setReservationsLoadError(
+        `Erro de conexão ao carregar reservas (${e?.message || "falha de rede"}). Clique em Atualizar para tentar novamente.`
+      )
+    } finally {
+      setLoadingReservations(false)
     }
   }
 
@@ -2659,8 +2717,8 @@ export default function FiscalInvoicesPage() {
   // ── Reservas Pendentes de Emissão de Nota (R3) ─────────────────────────────
   const pendingReservationsList = useMemo(() => {
     return reservations.filter(r => {
-      // Ignora canceladas
-      if (r.status === "cancelada" || r.status === "cancelled" || r.status === "no_show") return false
+      // Ignora canceladas, no-show e pré-reservas expiradas
+      if (r.status === "cancelada" || r.status === "cancelled" || r.status === "no_show" || r.status === "expirada") return false
 
       // Verifica se já existe NFS-e autorizada para esta reserva
       const hasInvoice = invoices.some(inv => {
@@ -3924,6 +3982,8 @@ export default function FiscalInvoicesPage() {
             pendingReservationsList,
             filteredPendingReservations,
             pendingScopeCounts,
+            loadingReservations,
+            reservationsLoadError,
             selectedCompetencia,
             uniqueCompetencias,
             certStatus,
@@ -5191,10 +5251,11 @@ export default function FiscalInvoicesPage() {
                     variant="outline" 
                     size="sm"
                     onClick={fetchReservations}
+                    disabled={loadingReservations}
                     className="min-h-[44px] sm:min-h-0 sm:h-9 px-3 rounded-xl text-xs font-bold gap-1.5"
                   >
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Atualizar</span>
+                    <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loadingReservations ? "animate-spin" : ""}`} aria-hidden="true" />
+                    <span>{loadingReservations ? "Atualizando..." : "Atualizar"}</span>
                   </Button>
 
                   <Button 
@@ -5381,7 +5442,28 @@ export default function FiscalInvoicesPage() {
 
               {/* Lista Responsiva de Reservas Pendentes (Cards < 720px via @container | Tabela >= 720px) */}
               <CardContent className="p-0">
-                {filteredPendingReservations.length === 0 ? (
+                {loadingReservations && reservations.length === 0 ? (
+                  <div className="p-10 sm:p-12 text-center text-xs text-muted-foreground space-y-2">
+                    <RefreshCw className="w-7 h-7 text-[#0F3D4C] dark:text-[#E5C98B] mx-auto animate-spin" aria-hidden="true" />
+                    <p className="font-bold text-foreground">Carregando fila de reservas pendentes de NFS-e...</p>
+                    <p className="text-[11px] fiscal-text-pretty">Buscando estadias no servidor.</p>
+                  </div>
+                ) : reservationsLoadError && reservations.length === 0 ? (
+                  <div className="p-10 sm:p-12 text-center text-xs text-muted-foreground space-y-3">
+                    <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" aria-hidden="true" />
+                    <p className="font-bold text-foreground">Erro ao carregar a fila de reservas</p>
+                    <p className="text-[11px] fiscal-text-pretty max-w-md mx-auto">{reservationsLoadError}</p>
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={fetchReservations}
+                      className="min-h-[44px] sm:min-h-0 sm:h-9 px-4 rounded-xl text-xs font-bold gap-1.5 bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Tentar novamente</span>
+                    </Button>
+                  </div>
+                ) : filteredPendingReservations.length === 0 ? (
                   <div className="p-10 sm:p-12 text-center text-xs text-muted-foreground space-y-2">
                     <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto opacity-70" aria-hidden="true" />
                     <p className="font-bold">Nenhuma reserva pendente de NFS-e encontrada.</p>

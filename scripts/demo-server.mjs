@@ -40700,7 +40700,40 @@ export function getUnifiedReservationsForScope(scope, targetDb = db) {
       ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
     );
 
-    const hasRequesterAccess = Boolean(isCompanyOrAgencyMatch || isRequesterMatch);
+    const effectiveRequesterMatch = (() => {
+      if (!isRequesterMatch) return false;
+      if (!isExplicitPrivacyHidden || !isGuestMatch || isCompanyOrAgencyMatch) return true;
+      const guestEmailSet = new Set(
+        _fhParseEmails([r.guestEmail, ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.email) : [])])
+      );
+      const guestPhonesList = [
+        r.guestPhone,
+        ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.phone) : [])
+      ].filter(Boolean);
+      const guestDocSet = new Set(
+        [r.guestDocument, ...(Array.isArray(r.guests) ? r.guests.map(rg => rg?.cpf || rg?.document) : [])]
+          .map(normalizeDoc)
+          .filter(d => d && d.length >= 5)
+      );
+      const distinctEmail = (rawVal) => _fhParseEmails(rawVal).some(em => scope.emails.has(em) && !guestEmailSet.has(em));
+      const distinctPhone = (rawVal) => Boolean(rawVal && _fhPhoneMatchesSet(rawVal, scope.phones) && !guestPhonesList.some(gp => phonesMatch(rawVal, gp)));
+      const distinctDoc = (rawVal) => {
+        const d = normalizeDoc(rawVal);
+        return Boolean(d && d.length >= 5 && scope.documents.has(d) && !guestDocSet.has(d));
+      };
+      return Boolean(
+        distinctEmail([r.requesterEmail, r.requesterInfo?.email, r.agencyAgentEmail, r.financialResponsible?.email, r.nfDeliveryEmails]) ||
+        distinctPhone(r.requesterPhone) ||
+        distinctPhone(r.requesterInfo?.phone) ||
+        distinctPhone(r.requesterInfo?.whatsapp) ||
+        distinctPhone(r.agencyAgentPhone) ||
+        distinctPhone(r.financialResponsible?.phone) ||
+        distinctDoc(r.requesterInfo?.cpf || r.requesterInfo?.document) ||
+        distinctDoc(r.financialResponsible?.document)
+      );
+    })();
+
+    const hasRequesterAccess = Boolean(isCompanyOrAgencyMatch || effectiveRequesterMatch);
     const hideFinancialForGuest = Boolean(!hasRequesterAccess && (isB2b || isExplicitPrivacyHidden || isSeparateRequester));
     const accessRole = hasRequesterAccess
       ? (isGuestMatch ? "requester_and_guest" : "requester")
@@ -45525,11 +45558,13 @@ app.get("/api/pms/calendar", (req, res) => {
     return res.json({ unchanged: true, version: currentCalendarVersion });
   }
 
-  const activeDiaryItemsOutside = isModalOnlyMode
+  const activeDiaryItemsOutside = (isLiteMode || isModalOnlyMode)
     ? []
     : (db.flatDiaryEntries || []).filter(e => e && e.status === "in_progress_outside");
 
-  const flats = (db.flats || []).filter(f => f.isActive !== false).sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true })).map(f => {
+  const flats = isLiteMode
+    ? []
+    : (db.flats || []).filter(f => f.isActive !== false).sort((a, b) => String(a.number).localeCompare(String(b.number), undefined, { numeric: true })).map(f => {
     const fNum = String(f.number);
     const itemsOutside = activeDiaryItemsOutside.filter(
       e => Number(e.flatId) === Number(f.id) || String(e.flatNumber) === fNum
@@ -45602,6 +45637,7 @@ app.get("/api/pms/calendar", (req, res) => {
   const { guestsById, guestsByDoc, guestsByPhone, guestsByName } = getGuestIndexes();
 
   const reservations = rawReservations.map(r => {
+    try {
     let matchedGuest = null;
     if (r.guestId) {
       const cand = guestsById.get(r.guestId);
@@ -45667,9 +45703,14 @@ app.get("/api/pms/calendar", (req, res) => {
       )
     );
     const actualCheckoutBrlDate = r.actualCheckoutAt
-      ? new Date(new Date(r.actualCheckoutAt).getTime() - 3 * 3600 * 1000).toISOString().substring(0, 10)
+      ? (() => {
+          const ts = new Date(r.actualCheckoutAt).getTime();
+          return Number.isFinite(ts)
+            ? new Date(ts - 3 * 3600 * 1000).toISOString().substring(0, 10)
+            : null;
+        })()
       : null;
-    const isValidResCheckoutDate = !actualCheckoutBrlDate || actualCheckoutBrlDate >= r.checkoutDate;
+    const isValidResCheckoutDate = !actualCheckoutBrlDate || !r.checkoutDate || actualCheckoutBrlDate >= r.checkoutDate;
     const isResMarkedCheckedOut = Boolean(
       isValidResCheckoutDate && (
         r.checkoutDone ||
@@ -45694,9 +45735,12 @@ app.get("/api/pms/calendar", (req, res) => {
       (matchedGuest && (matchedGuest.isSmoker || matchedGuest.smokedInRoom || (Array.isArray(matchedGuest.tags) && matchedGuest.tags.includes("Fumante"))) && isStrictSamePersonForSmoking(r.guestName, matchedGuest.fullName || matchedGuest.name, true))
     );
 
+    const resGuestsArr = Array.isArray(r.guests) ? r.guests : [];
+    const safeCodeStr = r.code !== undefined && r.code !== null ? String(r.code) : "";
+
     const mappedRes = {
       ...r,
-      code: r.code || r.reservationCode || `RES-${r.flatNumber || "000"}-${String(r.id).padStart(4, "0")}`,
+      code: safeCodeStr || r.reservationCode || `RES-${r.flatNumber || "000"}-${String(r.id).padStart(4, "0")}`,
       paidAmount: sanitizedPaid,
       checkinTime: r.checkinTime || db.settings?.checkinTime || "14:00",
       checkoutTime: r.checkoutTime || db.settings?.checkoutTime || "12:00",
@@ -45706,14 +45750,14 @@ app.get("/api/pms/calendar", (req, res) => {
       includeBreakfast: hasReservationBreakfast(r),
       hasBreakfast: hasReservationBreakfast(r),
       breakfastIncluded: hasReservationBreakfast(r),
-      hasMinor: Boolean(r.hasMinor || matchedGuest?.isMinor || (r.guests || []).some(g => g.isMinor)),
+      hasMinor: Boolean(r.hasMinor || matchedGuest?.isMinor || resGuestsArr.some(g => g && g.isMinor)),
       isSmoker: isStrictSmokerMatch,
       smokerGuestAlert: isStrictSmokerMatch,
       guestSmoked: Boolean(r.smokedInRoom || r.guestSmoked),
       smokingAlert: isStrictSmokerMatch ? (r.smokingAlert || "Hóspede com histórico de fumo no quarto") : undefined,
-      riskAttentionAlert: Boolean(r.riskAttentionAlert || matchedGuest?.riskAttentionAlert || (r.guests || []).some(g => g.riskAttentionAlert)),
-      riskAttentionReason: r.riskAttentionReason || matchedGuest?.riskAttentionReason || (r.guests || []).find(g => g.riskAttentionAlert)?.riskAttentionReason || "",
-      breakfastToken: r.breakfastToken || (r.code ? `bfk_${r.code.toLowerCase().replace(/[^a-z0-9]/g, '')}` : `bfk_${r.id}`),
+      riskAttentionAlert: Boolean(r.riskAttentionAlert || matchedGuest?.riskAttentionAlert || resGuestsArr.some(g => g && g.riskAttentionAlert)),
+      riskAttentionReason: r.riskAttentionReason || matchedGuest?.riskAttentionReason || resGuestsArr.find(g => g && g.riskAttentionAlert)?.riskAttentionReason || "",
+      breakfastToken: r.breakfastToken || (safeCodeStr ? `bfk_${safeCodeStr.toLowerCase().replace(/[^a-z0-9]/g, '')}` : `bfk_${r.id}`),
       checkoutDone: isCheckoutDone || Boolean(r.earlyCheckout),
       isCheckedOutToday,
       checkoutSource: r.checkoutMethod || todayCleanReq?.vacantSource || (cleanStatus === "cleaning_now" ? "cleaning_started" : (cleanStatus === "clean" ? "cleaning_completed" : null)),
@@ -45724,49 +45768,75 @@ app.get("/api/pms/calendar", (req, res) => {
       earlyCheckoutReportedBy: r.earlyCheckoutReportedBy || r.checkoutReportedBy || null,
       earlyCheckoutNote: r.earlyCheckoutNote || null,
       checkoutReportedBy: r.checkoutReportedBy || r.earlyCheckoutReportedBy || null,
-      minibarOrders: getVisibleReservationMinibarOrders(r)
+      minibarOrders: isLiteMode ? [] : getVisibleReservationMinibarOrders(r)
     };
     delete mappedRes.auditLogs;
     delete mappedRes.fnrhAuditTrail;
+    if (isLiteMode) {
+      delete mappedRes.selfieBase64;
+      delete mappedRes.docPhotoBase64;
+      delete mappedRes.signatureBase64;
+      delete mappedRes.checkInSignature;
+      delete mappedRes.digitalSignature;
+      delete mappedRes.fnrhPdfBase64;
+      delete mappedRes.voucherPdfBase64;
+      delete mappedRes.rawEmailHtml;
+      delete mappedRes.emailHtml;
+    }
     return mappedRes;
+    } catch (mapErr) {
+      console.error("[/api/pms/calendar] Erro ao serializar reserva histórica:", r?.id, r?.code, mapErr?.message || mapErr);
+      const fallbackRes = {
+        ...r,
+        code: (r?.code !== undefined && r?.code !== null ? String(r.code) : "") || r?.reservationCode || `RES-${r?.flatNumber || "000"}-${String(r?.id || "0").padStart(4, "0")}`,
+        minibarOrders: []
+      };
+      delete fallbackRes.auditLogs;
+      delete fallbackRes.fnrhAuditTrail;
+      return fallbackRes;
+    }
   });
   const serviceOrderBlocks = [];
-  for (const order of (db.serviceOrders || []).filter(o => o.status === "active")) {
-    for (const oflat of (order.flats || [])) {
-      if (oflat.status === "in_progress") {
-        const range = getActiveServiceFlatBlockRange(oflat, todayStr);
-        if (!range) continue;
-        const { startDate, endDate, isExtendedPastEstimate } = range;
-        if (startDate <= end && endDate >= start) {
-          serviceOrderBlocks.push({
-            id: `service_block_${order.id}_${oflat.flatId}`,
-            flatId: oflat.flatId,
-            flatNumber: oflat.flatNumber,
-            startDate,
-            endDate,
-            startedAt: oflat.startedAt || null,
-            estimatedFinishAt: oflat.estimatedFinishAt || null,
-            isExtendedPastEstimate,
-            reason: "service_order",
-            isServiceBlock: true,
-            title: `🔧 ${order.title}`,
-            serviceTitle: order.title,
-            workerName: oflat.workerName || "Prestador",
-            serviceOrderId: order.id,
-            notes: isExtendedPastEstimate
-              ? `Serviço em andamento (ainda não finalizado desde ${startDate}): ${order.title} (${oflat.workerName || "Prestador"})`
-              : `Serviço em andamento: ${order.title} (${oflat.workerName || "Prestador"})`,
-            createdAt: oflat.startedAt || order.createdAt
-          });
+  if (!isLiteMode) {
+    for (const order of (db.serviceOrders || []).filter(o => o.status === "active")) {
+      for (const oflat of (order.flats || [])) {
+        if (oflat.status === "in_progress") {
+          const range = getActiveServiceFlatBlockRange(oflat, todayStr);
+          if (!range) continue;
+          const { startDate, endDate, isExtendedPastEstimate } = range;
+          if (startDate <= end && endDate >= start) {
+            serviceOrderBlocks.push({
+              id: `service_block_${order.id}_${oflat.flatId}`,
+              flatId: oflat.flatId,
+              flatNumber: oflat.flatNumber,
+              startDate,
+              endDate,
+              startedAt: oflat.startedAt || null,
+              estimatedFinishAt: oflat.estimatedFinishAt || null,
+              isExtendedPastEstimate,
+              reason: "service_order",
+              isServiceBlock: true,
+              title: `🔧 ${order.title}`,
+              serviceTitle: order.title,
+              workerName: oflat.workerName || "Prestador",
+              serviceOrderId: order.id,
+              notes: isExtendedPastEstimate
+                ? `Serviço em andamento (ainda não finalizado desde ${startDate}): ${order.title} (${oflat.workerName || "Prestador"})`
+                : `Serviço em andamento: ${order.title} (${oflat.workerName || "Prestador"})`,
+              createdAt: oflat.startedAt || order.createdAt
+            });
+          }
         }
       }
     }
   }
 
-  const blocks = [
-    ...(db.roomBlocks || []).filter(b => b.startDate <= end && b.endDate >= start),
-    ...serviceOrderBlocks
-  ];
+  const blocks = isLiteMode
+    ? []
+    : [
+        ...(db.roomBlocks || []).filter(b => b.startDate <= end && b.endDate >= start),
+        ...serviceOrderBlocks
+      ];
 
   const skipExpiredScan = isLiteMode || (isModalOnlyMode && !normFocusCode);
 
@@ -55889,12 +55959,8 @@ function ensureLocalRequesterPortalToken(dbInstance, targetResOrPkg) {
   return tok;
 }
 
-function isValidRequesterTokenOrStaff(r, req) {
+function isValidRequesterTokenOrStaff(r, req, options) {
   if (!r) return false;
-  const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
-  if (authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase())) {
-    return true;
-  }
   const reqTok = String(
     req?.query?.t ||
     req?.query?.token ||
@@ -55904,7 +55970,22 @@ function isValidRequesterTokenOrStaff(r, req) {
     ""
   ).trim();
   const storedTok = String(r.requesterPortalToken || "").trim();
-  return Boolean(storedTok && reqTok && reqTok === storedTok);
+  if (storedTok && reqTok && reqTok === storedTok) {
+    return true;
+  }
+  const allowImplicitStaff = !(options && options.allowImplicitStaff === false);
+  const explicitRequesterIntent =
+    String(req?.query?.requester || "").trim() === "1" ||
+    String(req?.query?.view || "").trim().toLowerCase() === "requester" ||
+    String(req?.headers?.["x-requester-view"] || "").trim() === "1";
+  if (!allowImplicitStaff && !explicitRequesterIntent) {
+    return false;
+  }
+  const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
+  if (authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase())) {
+    return true;
+  }
+  return false;
 }
 
 app.get("/api/pms/requester-portal/:code", async (req, res) => {
@@ -56537,7 +56618,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const guestQueryVal = String(req.query?.guest || req.query?.guestIndex || req.query?.hospede || "").trim();
   const isCompanionGuestParam = guestQueryVal === "2" || guestQueryVal === "3";
   const hasValidTokenOrStaff = typeof isValidRequesterTokenOrStaff === "function"
-    ? isValidRequesterTokenOrStaff(r, req)
+    ? isValidRequesterTokenOrStaff(r, req, { allowImplicitStaff: false })
     : (() => {
         const tok = String(req?.query?.t || req?.query?.token || req?.headers?.["x-requester-token"] || "").trim();
         return Boolean(r.requesterPortalToken && tok && tok === String(r.requesterPortalToken).trim());
@@ -56549,12 +56630,21 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       (hasPkgPortal && r.requesterIsGuest1 && !isExplicitPrivacyHidden)
     )
   );
-  // Hóspedes 1/2/3 não-solicitantes nunca visualizam valores financeiros, nem com ?requester=1 sem token válido
+  // Hóspedes 1/2/3 não-solicitantes (e staff abrindo /minha-reserva sem ?requester=1 ou token válido) respeitam integralmente o sigilo tarifário
   const hideFinancialForGuest = Boolean(
     isB2b ||
     isCompanionGuestParam ||
     ((isExplicitPrivacyHidden || isSeparateRequester) && !isRequesterView)
   );
+
+  const resolvedPortalRequesterLabel = (() => {
+    const cand = pkgPortalSummary?.requesterName || portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || "";
+    const guestNmNorm = String(r.guestName || "").trim().toLowerCase();
+    if (hideFinancialForGuest && cand && guestNmNorm && cand.trim().toLowerCase() === guestNmNorm) {
+      return r.companyName || r.agencyTradeName || r.agencyName || null;
+    }
+    return cand || null;
+  })();
 
   const showPackageFinancials = Boolean(pkgPortalSummary && isRequesterView && !hideFinancialForGuest);
   const portalEffectiveTotal = showPackageFinancials ? pkgPortalSummary.totalAmount : resolvedTotal;
@@ -56580,8 +56670,8 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     boletos: guestPortalFinDocs.boletos,
     preBoletos: guestPortalFinDocs.preBoletos,
     isExpiredPreReservation: showPackageFinancials ? Boolean(pkgPortalSummary.isAllExpired) : isExpiredPreRes,
-    requesterName: isSeparateRequester || showPackageFinancials
-      ? (pkgPortalSummary?.requesterName || portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || null)
+    requesterName: (isSeparateRequester || isExplicitPrivacyHidden || showPackageFinancials)
+      ? resolvedPortalRequesterLabel
       : null,
     reservation: {
       id: r.id,
@@ -56596,7 +56686,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       companyName: r.companyName || null,
       hideFinancialForGuest,
       isSeparateRequester,
-      requesterName: isSeparateRequester ? (portalRecips.requester?.name || r.agencyTradeName || r.agencyName || r.companyName || null) : null,
+      requesterName: (isSeparateRequester || isExplicitPrivacyHidden) ? resolvedPortalRequesterLabel : null,
       serproReservaId: r.serproReservaId || null,
       serproPrecheckinUrl: r.serproPrecheckinUrl || r.link_precheckin || null,
       link_precheckin: r.link_precheckin || r.serproPrecheckinUrl || null,
@@ -56611,7 +56701,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       expiredStayExtension: hideFinancialForGuest ? null : (r.expiredStayExtension || null),
       cancelledAt: r.cancelledAt || null,
       cancellationReason: r.cancellationReason || null,
-      refundStatus: r.refundStatus || null,
+      refundStatus: hideFinancialForGuest ? null : (r.refundStatus || null),
       refundAmount: hideFinancialForGuest ? 0 : (Number(r.refundAmount) || 0),
       refundedAmount: hideFinancialForGuest ? 0 : (Number(r.refundedAmount) || 0),
       refundGateway: hideFinancialForGuest ? null : (r.refundGateway || null),
@@ -56653,14 +56743,18 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       paidAmount: hideFinancialForGuest ? 0 : portalEffectivePaid,
       cardTotalAmount: hideFinancialForGuest ? 0 : portalEffectiveCardTotal,
       cardPendingAmount: hideFinancialForGuest ? 0 : portalEffectiveCardPending,
-      pixDiscountPercent: 5,
+      pixDiscountPercent: hideFinancialForGuest ? 0 : 5,
       isPaid: isB2b ? true : portalEffectiveIsPaid,
       isFaturadoBoleto: isFaturadoPortal,
-      paymentStatus: portalEffectiveIsPaid ? "pago_total" : (isFaturadoPortal ? "pendente" : (r.paymentStatus || "pendente")),
-      paymentMethod: isFaturadoPortal
-        ? (normalizePaymentMethodId(r.paymentMethod) || "boleto_faturado")
-        : ((r.mpPaymentId && !r.pixEndToEndId) ? (r.paymentMethod && r.paymentMethod !== "pix" ? r.paymentMethod : "cartao_credito") : (r.paymentMethod || (r.mpPaymentId ? "cartao_credito" : "pix"))),
-      paidAt: portalEffectiveIsPaid ? (r.paidAt || null) : null,
+      paymentStatus: hideFinancialForGuest
+        ? (portalEffectiveIsPaid || isFaturadoPortal ? "confirmada" : "pendente")
+        : (portalEffectiveIsPaid ? "pago_total" : (isFaturadoPortal ? "pendente" : (r.paymentStatus || "pendente"))),
+      paymentMethod: hideFinancialForGuest
+        ? null
+        : (isFaturadoPortal
+            ? (normalizePaymentMethodId(r.paymentMethod) || "boleto_faturado")
+            : ((r.mpPaymentId && !r.pixEndToEndId) ? (r.paymentMethod && r.paymentMethod !== "pix" ? r.paymentMethod : "cartao_credito") : (r.paymentMethod || (r.mpPaymentId ? "cartao_credito" : "pix")))),
+      paidAt: (portalEffectiveIsPaid && !hideFinancialForGuest) ? (r.paidAt || null) : null,
       pixTxId: (isSettledByCard || (isFaturadoPortal && !r.pixEndToEndId) || hideFinancialForGuest || isExpiredPreRes) ? null : (portalEffectivePixTxId || null),
       pixCopiaECola: ((isFaturadoPortal && !r.pixEndToEndId) || hideFinancialForGuest || isExpiredPreRes) ? null : (portalEffectivePixCopia || null),
       pixEndToEndId: hideFinancialForGuest ? null : (r.pixEndToEndId || null),
@@ -56721,7 +56815,9 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     brasilia: bNow,
     preCheckinBlocked: Boolean(!isPortalUnlocked || isPreReservationBlocked(r)),
     earlyCheckinMessage: (!isPortalUnlocked || isPreReservationBlocked(r))
-      ? "⏳ Pré-reserva aguardando confirmação do pagamento. Apenas após o pagamento a reserva é confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria."
+      ? (hideFinancialForGuest
+          ? "⏳ Pré-reserva aguardando confirmação pelo solicitante responsável. Assim que for confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria."
+          : "⏳ Pré-reserva aguardando confirmação do pagamento. Apenas após o pagamento a reserva é confirmada, o check-in digital é liberado e os dados são enviados para a recepção/portaria.")
       : (isCheckinToday
           ? (isFlatClean
               ? (isMinibarPendingForEarlyCheckin
@@ -57785,7 +57881,7 @@ app.get(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credential
   const isGuestSelfQuery = String(req.query?.mode || req.query?.sourceMode || "").toLowerCase() === "guest";
   return res.json({
     reservation: serializeReservationForAgencyCredential(r, {
-      includeRequesterPii: !isGuestSelfQuery && (Boolean(r.packageId || r.packageCode) || isValidRequesterTokenOrStaff(r, req) || !r.hideFinancialForGuest || (Boolean(r.requesterIsGuest1) && (!r.packageIndex || Number(r.packageIndex) === 1))),
+      includeRequesterPii: !isGuestSelfQuery && (Boolean(r.packageId || r.packageCode) || isValidRequesterTokenOrStaff(r, req) || !(r.hideFinancialForGuest || r.nfHideFromGuest) || (Boolean(r.requesterIsGuest1) && (!r.packageIndex || Number(r.packageIndex) === 1))),
       isGuestSelfMode: isGuestSelfQuery
     })
   });
@@ -59967,21 +60063,27 @@ function isGuestPortalRequesterAuthorized(r, code, req) {
   if (gParam === "2" || gParam === "3") return false;
   const isPkgLookup = isPackageCode(code);
   const hasValidTokenOrStaff = typeof isValidRequesterTokenOrStaff === "function"
-    ? isValidRequesterTokenOrStaff(r, req)
+    ? isValidRequesterTokenOrStaff(r, req, { allowImplicitStaff: false })
     : (() => {
         const tok = String(req?.query?.t || req?.query?.token || req?.body?.requesterPortalToken || req?.body?.t || "").trim();
         return Boolean(r.requesterPortalToken && tok && tok === String(r.requesterPortalToken).trim());
       })();
   if (isB2bReservation(r) && !isPkgLookup && !hasValidTokenOrStaff) return false;
+  const isExplicitHide = Boolean(r.hideFinancialForGuest || r.nfHideFromGuest);
+  const portalRecipsAuth = typeof getReservationRecipients === "function" ? getReservationRecipients(r, db) : null;
+  const isSeparateReqAuth = Boolean(
+    portalRecipsAuth?.requester?.isDifferentFromGuest ||
+    (r.requesterType && r.requesterType !== "guest" && !r.requesterIsGuest1) ||
+    ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
+  );
   if (r.packageId || r.packageCode) {
-    const isExplicitHide = Boolean(r.hideFinancialForGuest || r.nfHideFromGuest);
     const isReq = Boolean(
       isPkgLookup ||
       hasValidTokenOrStaff ||
       (r.requesterIsGuest1 && !isExplicitHide)
     );
     if (!isReq) return false;
-  } else if ((r.hideFinancialForGuest || r.nfHideFromGuest) && !hasValidTokenOrStaff) {
+  } else if ((isExplicitHide || isSeparateReqAuth) && !hasValidTokenOrStaff) {
     return false;
   }
   return true;
@@ -60225,6 +60327,13 @@ app.post("/api/pms/guest-portal/:code/cancel", async (req, res) => {
         refundReceiptId: targetForPkgCancel.refundReceiptId || null,
         refundMessage: pkgRefundMsg
       }
+    });
+  }
+
+  if (!isGuestPortalRequesterAuthorized(r, code, req)) {
+    return res.status(403).json({
+      error: "Alterações ou cancelamentos desta acomodação são gerenciados diretamente pelo solicitante responsável pela reserva.",
+      hideFinancialForGuest: true
     });
   }
 
@@ -101828,8 +101937,14 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
 
     const statusGuestParam = String(req.query?.guest || req.query?.guestIndex || req.query?.hospede || "").trim();
     const isStatusCompanion = statusGuestParam === "2" || statusGuestParam === "3";
+    const statusRecips = typeof getReservationRecipients === "function" ? getReservationRecipients(r, db) : null;
+    const isSeparateReqStatus = Boolean(
+      statusRecips?.requester?.isDifferentFromGuest ||
+      (r.requesterType && r.requesterType !== "guest" && !r.requesterIsGuest1) ||
+      ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
+    );
     const hasValidStatusTokenOrStaff = typeof isValidRequesterTokenOrStaff === "function"
-      ? isValidRequesterTokenOrStaff(r, req)
+      ? isValidRequesterTokenOrStaff(r, req, { allowImplicitStaff: false })
       : (() => {
           const tok = String(req?.query?.t || req?.query?.token || req?.headers?.["x-requester-token"] || "").trim();
           return Boolean(r.requesterPortalToken && tok && tok === String(r.requesterPortalToken).trim());
@@ -101844,7 +101959,7 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
     const hideFinancialStatus = Boolean(
       isB2bReservation(r) ||
       isStatusCompanion ||
-      ((r.hideFinancialForGuest || r.nfHideFromGuest || ((r.packageId || r.packageCode) && !r.requesterIsGuest1)) && !isRequesterStatusView)
+      ((r.hideFinancialForGuest || r.nfHideFromGuest || isSeparateReqStatus) && !isRequesterStatusView)
     );
     const sanitizePaymentStatusPayload = (payloadObj) => {
       if (!hideFinancialStatus) return payloadObj;
@@ -102282,6 +102397,13 @@ app.post("/api/pms/reservations/:code/change-payment-method", async (req, res) =
       ? getPrimaryPackageReservation(db, code)
       : (findReservationByLocatorOrContact(code) || (db.reservations || []).find(x => x.code === code || String(x.id) === code || x.packageCode === code));
     if (!r) return res.status(404).json({ error: "Reserva não encontrada." });
+
+    if (!isGuestPortalRequesterAuthorized(r, code, req)) {
+      return res.status(403).json({
+        error: "A forma de pagamento desta reserva é gerenciada exclusivamente pelo solicitante responsável.",
+        hideFinancialForGuest: true
+      });
+    }
 
     const targetMethod = (method || "").toLowerCase().includes("card") || (method || "").toLowerCase().includes("cartao") ? "cartao_credito" : "pix";
 
@@ -115282,6 +115404,7 @@ function formatAggregatedMinibarItemsSummary(items = []) {
 
 function filterCanonicalVisibleMinibarOrders(ordersInput = [], allOrdersContext = null, options = {}) {
   const list = Array.isArray(ordersInput) ? ordersInput : [];
+  if (list.length === 0) return [];
   const ctxOrders = Array.isArray(allOrdersContext)
     ? allOrdersContext
     : Array.isArray(db?.minibarOrders)
