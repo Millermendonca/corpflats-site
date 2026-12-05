@@ -215,18 +215,27 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
   const [activePhotoIdx, setActivePhotoIdx] = useState(0)
   const [showStickyBottom, setShowStickyBottom] = useState(false)
 
-  // Modo de Edição Visual Ao Vivo (On-Page Editor)
-  const [isVisualEditMode, setIsVisualEditMode] = useState(() => {
-    if (typeof window !== "undefined") {
-      return window.location.search.includes("edit=true") || window.location.hash.includes("edit=true")
-    }
-    return false
-  })
+  // Modo de Edição Visual Ao Vivo (On-Page Editor) — #INS-014: exige sessão autenticada admin/dev
+  const [isVisualEditMode, setIsVisualEditMode] = useState(false)
   const [isSavingSite, setIsSavingSite] = useState(false)
 
   useEffect(() => {
-    if (typeof window !== "undefined" && (window.location.search.includes("edit=true") || window.location.hash.includes("edit=true"))) {
-      setIsVisualEditMode(true)
+    if (typeof window === "undefined") return
+    const wantsEdit = window.location.search.includes("edit=true") || window.location.hash.includes("edit=true")
+    if (!wantsEdit) return
+    let cancelled = false
+    fetch("/api/auth/me", { credentials: "include" })
+      .then(r => (r.ok ? r.json() : null))
+      .then(data => {
+        if (cancelled) return
+        const role = String(data?.role || data?.user?.role || "").toLowerCase()
+        if (role === "admin" || role === "dev") {
+          setIsVisualEditMode(true)
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
     }
   }, [])
 
@@ -275,6 +284,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
     try {
       const res = await fetch("/api/site-content", {
         method: "PUT",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(siteConfig)
       })

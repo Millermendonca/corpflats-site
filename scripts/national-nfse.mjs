@@ -889,7 +889,10 @@ export async function processNationalInvoiceEmission({
   const tpInsc = "2"; // 2 = CNPJ do Prestador
   const idDPS = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${nDPSPad}`;
 
-  const tomaDoc = onlyDigits(dps.toma?.CNPJ || dps.toma?.CPF || "12585736792");
+  const tomaDoc = onlyDigits(dps.toma?.CNPJ || dps.toma?.CPF || "");
+  if (tomaDoc.length !== 11 && tomaDoc.length !== 14) {
+    throw new Error("Documento do tomador (CPF de 11 dígitos ou CNPJ de 14 dígitos) ausente ou inválido para emissão da NFS-e.");
+  }
   const isCnpj = tomaDoc.length === 14;
   const tomaTag = isCnpj ? `<CNPJ>${tomaDoc}</CNPJ>` : `<CPF>${tomaDoc}</CPF>`;
   const valorNum = Number(invoiceData.valorServico || dps.valores?.vServPrest?.vServ || 250).toFixed(2);
@@ -1741,7 +1744,7 @@ function tryFetchOfficialAdnDanfsePdf(chaveAcesso) {
       method: "GET",
       pfx,
       passphrase: CERT_PASS,
-      rejectUnauthorized: false,
+      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
       timeout: 3000,
       headers: { Accept: "application/pdf" }
     }, (res) => {
@@ -2133,7 +2136,7 @@ export async function transmitDpsToNationalAdn(dpsXml, environment = "producao")
       method: "POST",
       pfx,
       passphrase: CERT_PASS,
-      rejectUnauthorized: false,
+      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
       timeout: 15000,
       headers: {
         "Content-Type": "application/json",
@@ -2184,7 +2187,7 @@ function mtlsGetJson(hostname, reqPath) {
       method: "GET",
       pfx,
       passphrase: CERT_PASS,
-      rejectUnauthorized: false,
+      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
       timeout: 15000,
       headers: { Accept: "application/json" }
     }, (res) => {
@@ -2320,7 +2323,7 @@ export async function cancelNationalNfseByChave({
       method: "POST",
       pfx,
       passphrase: CERT_PASS,
-      rejectUnauthorized: false,
+      rejectUnauthorized: process.env.NFSE_ALLOW_INSECURE_TLS === "true" ? false : true,
       timeout: 15000,
       headers: {
         "Content-Type": "application/json",

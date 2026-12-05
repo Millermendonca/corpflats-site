@@ -237,7 +237,98 @@ function scopeEmailCss(cssContent: string): string {
   return scopedBase.replace(/__CF_MEDIA_(\d+)__/g, (_m, idx) => mediaPlaceholders[Number(idx)] || "")
 }
 
-// Sanitiza e isola o HTML do e-mail para não vazar CSS global (body / .badge / table / p / a) na SPA e adaptar em telas web e mobile
+const BLOCKED_EMAIL_TAGS = new Set([
+  "script", "iframe", "frame", "frameset", "object", "embed", "applet",
+  "form", "input", "button", "textarea", "select", "option", "base",
+  "meta", "link", "svg", "math", "noscript", "template", "audio", "video", "source"
+])
+
+const SAFE_URL_PROTOCOLS = /^(https?:|mailto:|tel:|cid:|#|\/)/i
+
+function sanitizeCssTextSafe(css: string): string {
+  return String(css || "")
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/javascript\s*:/gi, "")
+    .replace(/vbscript\s*:/gi, "")
+    .replace(/@import[^;]+;?/gi, "")
+    .replace(/behavior\s*:[^;]+;?/gi, "")
+    .replace(/-moz-binding\s*:[^;]+;?/gi, "")
+}
+
+// #INS-016: Sanitização estrita de DOM (anti-Stored XSS) para qualquer HTML de e-mail
+function sanitizeEmailHtmlStrict(rawHtml: string): string {
+  const input = String(rawHtml || "")
+  if (typeof window === "undefined" || typeof DOMParser === "undefined") {
+    return input
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<(?:iframe|object|embed|form|base|meta|link|svg|math)[\s\S]*?(?:<\/(?:iframe|object|embed|form|svg|math)>|>)/gi, "")
+      .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+      .replace(/(?:javascript|vbscript)\s*:/gi, "blocked:")
+  }
+  try {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(input, "text/html")
+
+    const walk = (node: Node) => {
+      const children = Array.from(node.childNodes)
+      for (const child of children) {
+        if (child.nodeType === Node.COMMENT_NODE) {
+          child.parentNode?.removeChild(child)
+          continue
+        }
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as HTMLElement
+          const tag = el.tagName.toLowerCase()
+          if (BLOCKED_EMAIL_TAGS.has(tag)) {
+            el.parentNode?.removeChild(el)
+            continue
+          }
+          if (tag === "style") {
+            el.textContent = scopeEmailCss(sanitizeCssTextSafe(el.textContent || ""))
+            continue
+          }
+          const attrs = Array.from(el.attributes)
+          for (const attr of attrs) {
+            const name = attr.name.toLowerCase()
+            const val = String(attr.value || "").trim()
+            if (name.startsWith("on") || name === "srcdoc" || name === "formaction" || name === "xlink:href") {
+              el.removeAttribute(attr.name)
+              continue
+            }
+            if (name === "style") {
+              el.setAttribute("style", sanitizeCssTextSafe(val))
+              continue
+            }
+            if (name === "href" || name === "src" || name === "action" || name === "poster") {
+              const normalized = val.replace(/[\u0000-\u0020]+/g, "")
+              const isSafeDataImg = name === "src" && /^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(normalized)
+              if (!isSafeDataImg && !SAFE_URL_PROTOCOLS.test(normalized)) {
+                el.removeAttribute(attr.name)
+                continue
+              }
+            }
+          }
+          if (tag === "a" && el.getAttribute("href")) {
+            el.setAttribute("target", "_blank")
+            el.setAttribute("rel", "noopener noreferrer nofollow")
+          }
+          walk(el)
+        }
+      }
+    }
+
+    walk(doc.body)
+    return doc.body.innerHTML
+  } catch {
+    return input
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br/>")
+  }
+}
+
+// Sanitiza e isola o HTML do e-mail para não vazar CSS global nem permitir Stored XSS na SPA
 function formatEmailHtmlForViewer(rawHtml?: string, fallbackText?: string): string {
   if (!rawHtml || !rawHtml.trim()) {
     const safeText = String(fallbackText || "Sem conteúdo de texto.")
@@ -251,9 +342,7 @@ function formatEmailHtmlForViewer(rawHtml?: string, fallbackText?: string): stri
   let html = String(rawHtml)
   html = html.replace(/<!DOCTYPE[^>]*>/gi, "")
   html = html.replace(/<\/?(?:html|head|meta|title|body)[^>]*>/gi, "")
-  html = html.replace(/<style[^>]*>([\s\S]*?)<\/style>/gi, (_match, cssContent) => {
-    return `<style>${scopeEmailCss(cssContent)}</style>`
-  })
+  html = sanitizeEmailHtmlStrict(html)
   html = html.replace(/padding:\s*32px\s+16px\s*;?/gi, "padding: 8px 4px;")
   html = html.replace(/padding:\s*36px\s+40px\s*;?/gi, "padding: 16px 14px;")
   const responsiveReset = `<style>
@@ -267,6 +356,11 @@ function formatEmailHtmlForViewer(rawHtml?: string, fallbackText?: string): stri
     }
   </style>`
   return `<div class="cf-email-viewer-scope">${responsiveReset}${html}</div>`
+}
+
+function buildSandboxedEmailSrcDoc(rawHtml?: string, fallbackText?: string): string {
+  const safeBody = formatEmailHtmlForViewer(rawHtml, fallbackText)
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https: http: data: cid:; style-src 'unsafe-inline'; font-src https: data:;"><style>html,body{margin:0;padding:8px;background:#F8FAFC;color:#1F2937;font-family:Inter,system-ui,-apple-system,sans-serif;font-size:13.5px;line-height:1.6;word-break:break-word;}img{max-width:100%;height:auto;}a{color:#0F3D4C;}</style></head><body>${safeBody}</body></html>`
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -4099,14 +4193,15 @@ export default function EmailHub() {
                                   <span>Carregando formatação completa do e-mail...</span>
                                 </div>
                               )}
-                              <div
-                                className="cf-email-html-viewer rounded-xl overflow-x-auto p-2.5 sm:p-3.5 bg-[#F8FAFC] text-[#1F2937] border border-[#E5E7EB] text-xs sm:text-sm leading-relaxed break-words"
-                                dangerouslySetInnerHTML={{
-                                  __html: formatEmailHtmlForViewer(
-                                    tm.bodyHtml,
-                                    tm.bodyText || tm.snippet || ""
-                                  )
-                                }}
+                              <iframe
+                                title={`Conteúdo do e-mail ${tm.subject || tm.id || ""}`}
+                                sandbox="allow-popups allow-popups-to-escape-sandbox"
+                                referrerPolicy="no-referrer"
+                                srcDoc={buildSandboxedEmailSrcDoc(
+                                  tm.bodyHtml,
+                                  tm.bodyText || tm.snippet || ""
+                                )}
+                                className="cf-email-html-viewer w-full min-h-[340px] max-h-[680px] rounded-xl bg-[#F8FAFC] border border-[#E5E7EB]"
                               />
 
                               {/* Cards de Anexos */}
@@ -4715,11 +4810,12 @@ export default function EmailHub() {
                 {composePreviewMode ? (
                   <div className="flex-1 min-h-[180px] sm:max-h-[300px] overflow-y-auto rounded-xl border border-[#E5E7EB] bg-[#F8FAFC] p-2.5 sm:p-3">
                     {composeRichHtml ? (
-                      <div
-                        className="cf-email-html-viewer"
-                        dangerouslySetInnerHTML={{
-                          __html: formatEmailHtmlForViewer(composeRichHtml)
-                        }}
+                      <iframe
+                        title="Pré-visualização do e-mail"
+                        sandbox="allow-popups allow-popups-to-escape-sandbox"
+                        referrerPolicy="no-referrer"
+                        srcDoc={buildSandboxedEmailSrcDoc(composeRichHtml)}
+                        className="cf-email-html-viewer w-full min-h-[240px] rounded-lg border-0 bg-[#F8FAFC]"
                       />
                     ) : (
                       <div className="bg-white border border-[#E5E7EB] rounded-lg p-4 sm:p-5 text-[#374151] text-xs space-y-3">

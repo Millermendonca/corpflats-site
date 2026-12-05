@@ -4010,6 +4010,7 @@ export default function CrmGuests() {
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <AdminFinancialHubLinkActions
+                        key={`hub-guest-${activeGuest.id}`}
                         kind="guest"
                         guestId={activeGuest.id}
                         label={activeGuest.fullName || activeGuest.name}
@@ -5982,6 +5983,7 @@ export default function CrmGuests() {
                         <span>Editar Agência</span>
                       </Button>
                       <AdminFinancialHubLinkActions
+                        key={`hub-agency-${activeAgencyDetail.id}`}
                         kind="agency"
                         agencyId={activeAgencyDetail.id}
                         label={activeAgencyDetail.tradeName || activeAgencyDetail.corporateName}
@@ -6318,6 +6320,7 @@ export default function CrmGuests() {
                   return (
                     <div className="flex items-center gap-2 flex-wrap">
                       <AdminFinancialHubLinkActions
+                        key={`hub-company-${activeCompanyDetail.id}`}
                         kind="company"
                         companyId={activeCompanyDetail.id}
                         label={activeCompanyDetail.tradeName || activeCompanyDetail.corporateName}

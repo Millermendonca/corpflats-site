@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { Check, Copy, ExternalLink, Link2, Loader2, Mail, MessageCircle, RefreshCw, Send } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -48,6 +48,9 @@ export function AdminFinancialHubLinkActions({
   quickRecipients,
 }: AdminFinancialHubLinkActionsProps) {
   const { toast } = useToast()
+  const entityKey = `${kind}|${companyId ?? ""}|${agencyId ?? ""}|${guestId ?? ""}|${document ?? ""}|${email ?? ""}|${phone ?? ""}|${label ?? ""}`
+  const activeEntityKeyRef = useRef(entityKey)
+  const hubUrlEntityKeyRef = useRef("")
   const [modalOpen, setModalOpen] = useState(false)
   const [loadingLink, setLoadingLink] = useState(false)
   const [regenerating, setRegenerating] = useState(false)
@@ -57,6 +60,17 @@ export function AdminFinancialHubLinkActions({
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [targetPhone, setTargetPhone] = useState(phone || "")
   const [targetEmail, setTargetEmail] = useState(email || "")
+
+  // #INS-061: Limpa imediatamente o hubUrl em cache e estado do modal sempre que a entidade selecionada mudar
+  useEffect(() => {
+    activeEntityKeyRef.current = entityKey
+    hubUrlEntityKeyRef.current = ""
+    setHubUrl("")
+    setCopied(false)
+    setConfirmRegenerate(false)
+    setTargetPhone(phone || quickRecipients?.[0]?.phone || "")
+    setTargetEmail(email || quickRecipients?.[0]?.email || "")
+  }, [entityKey])
 
   const buildPayload = (extra: Record<string, any> = {}) => ({
     kind,
@@ -71,6 +85,7 @@ export function AdminFinancialHubLinkActions({
   })
 
   const fetchOrGenerateLink = async (regenerate = false): Promise<string> => {
+    const requestedKey = entityKey
     const res = await fetch("/api/admin/financial-hub-link", {
       method: "POST",
       credentials: "include",
@@ -81,14 +96,18 @@ export function AdminFinancialHubLinkActions({
     if (!res.ok || !json.url) {
       throw new Error(json.error || "Não foi possível gerar o link do Painel Financeiro.")
     }
-    setHubUrl(json.url)
+    if (activeEntityKeyRef.current === requestedKey) {
+      hubUrlEntityKeyRef.current = requestedKey
+      setHubUrl(json.url)
+    }
     return json.url
   }
 
   const handleQuickCopy = async () => {
     setLoadingLink(true)
     try {
-      const url = hubUrl || (await fetchOrGenerateLink(false))
+      const hasMatchingCachedUrl = Boolean(hubUrl && hubUrlEntityKeyRef.current === entityKey)
+      const url = hasMatchingCachedUrl ? hubUrl : (await fetchOrGenerateLink(false))
       const ok = await copyTextReliably(url)
       if (ok) {
         setCopied(true)

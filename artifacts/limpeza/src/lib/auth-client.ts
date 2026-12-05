@@ -497,7 +497,25 @@ export async function registerPasskeyDevice(deviceName = "Dispositivo Biométric
 
     if (!credential) throw new Error("Registro de biometria cancelado.")
 
-    // 3. Envia para o servidor verificar e salvar
+    const toBase64Url = (buf: ArrayBuffer | null | undefined): string => {
+      if (!buf) return ""
+      const bytes = new Uint8Array(buf)
+      let bin = ""
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    }
+
+    const spkiBuf = typeof credential.response?.getPublicKey === "function"
+      ? credential.response.getPublicKey()
+      : null
+    const publicKeyAlgorithm = typeof credential.response?.getPublicKeyAlgorithm === "function"
+      ? credential.response.getPublicKeyAlgorithm()
+      : -7
+    if (!spkiBuf) {
+      throw new Error("Seu navegador não expôs a chave pública WebAuthn (SPKI). Atualize o navegador para cadastrar Passkey com segurança.")
+    }
+
+    // 3. Envia para o servidor verificar e salvar chave pública criptográfica
     const verifyRes = await fetch(`${API_BASE}/passkeys/register-verify`, {
       method: "POST",
       headers: getAuthHeaders({ "Content-Type": "application/json" }),
@@ -506,7 +524,11 @@ export async function registerPasskeyDevice(deviceName = "Dispositivo Biométric
         credentialId: credential.id,
         deviceName,
         rawId: credential.id,
-        challenge: options.challenge
+        challenge: options.challenge,
+        publicKeySpki: toBase64Url(spkiBuf),
+        publicKeyAlgorithm,
+        clientDataJSON: toBase64Url(credential.response?.clientDataJSON),
+        attestationObject: toBase64Url(credential.response?.attestationObject)
       })
     })
     const verifyData = await verifyRes.json()
@@ -544,6 +566,14 @@ export async function loginWithPasskey(email?: string): Promise<AuthResponse> {
 
     if (!assertion) throw new Error("Autenticação biométrica cancelada.")
 
+    const toBase64Url = (buf: ArrayBuffer | null | undefined): string => {
+      if (!buf) return ""
+      const bytes = new Uint8Array(buf)
+      let bin = ""
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    }
+
     const verifyRes = await fetch(`${API_BASE}/passkeys/auth-verify`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -551,7 +581,10 @@ export async function loginWithPasskey(email?: string): Promise<AuthResponse> {
       body: JSON.stringify({
         credentialId: assertion.id,
         email: email || options.email,
-        challenge: options.challenge
+        challenge: options.challenge,
+        clientDataJSON: toBase64Url(assertion.response?.clientDataJSON),
+        authenticatorData: toBase64Url(assertion.response?.authenticatorData),
+        signature: toBase64Url(assertion.response?.signature)
       })
     })
 

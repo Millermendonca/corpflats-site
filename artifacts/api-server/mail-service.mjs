@@ -494,7 +494,7 @@ export function createTransporter(db, overrides = {}) {
       pass: config.pass
     },
     tls: {
-      rejectUnauthorized: false
+      rejectUnauthorized: process.env.SMTP_ALLOW_INSECURE_TLS === "true" ? false : true
     }
   });
 }

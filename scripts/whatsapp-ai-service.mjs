@@ -4686,7 +4686,11 @@ export async function executeBotAction(db, actionName, args = {}) {
 
   // Ferramentas semânticas do registro oficial `src/agent/tools/` (Lei 3 e Lei 4)
   if (isRegisteredAgentTool(actionName)) {
-    if (!settings.apiActionsEnabled || settings.allowedActions?.[actionName] === false) {
+    const bypassGlobalApiActions = Boolean(
+      args?._allowBypassGlobalApiActions &&
+      actionName === "atualizar_dados_hospede"
+    );
+    if ((!settings.apiActionsEnabled && !bypassGlobalApiActions) || settings.allowedActions?.[actionName] === false) {
       const msgDisabled = settings.handoverMessage || "Esta ação do sistema está pausada ou requer atendimento humano.";
       return {
         status: "BLOQUEADO_PELA_REGRA",
@@ -9264,7 +9268,8 @@ export async function callGeminiAi({
   role = "reasoning",
   thinkingLevel = null,
   maxOutputTokensOverride = null,
-  telemetryModule = "sofia_whatsapp"
+  telemetryModule = "sofia_whatsapp",
+  allowBypassGlobalApiActionsForTools = []
 }) {
   if (!apiKey) return { ok: false, error: "Sem chave Gemini" };
 
@@ -9445,6 +9450,8 @@ export async function callGeminiAi({
           try {
             const authorizedRole = requesterRole || "guest";
             const effectivePhone = requesterPhone || fnArgs.requesterPhone || "";
+            const allowBypassGlobal = Array.isArray(allowBypassGlobalApiActionsForTools) &&
+              allowBypassGlobalApiActionsForTools.includes(fnName);
             actionResult = await executeBotAction(db, fnName, {
               ...fnArgs,
               requesterRole: authorizedRole,
@@ -9453,7 +9460,8 @@ export async function callGeminiAi({
               sendZapiMessage,
               createNotification,
               conversation,
-              guestContext
+              guestContext,
+              ...(allowBypassGlobal ? { _allowBypassGlobalApiActions: true } : {})
             });
           } catch (actErr) {
             actionResult = {
@@ -15803,7 +15811,9 @@ async function tryAutoRegisterVehicleInPausedConversation({
 }) {
   try {
     const botSettings = getBotActionsSettings(db);
-    if (!botSettings || botSettings.apiActionsEnabled === false || botSettings.allowedActions?.atualizar_dados_hospede === false) {
+    // Captura operacional de veículo/garagem permanece ativa mesmo quando a chave comercial global apiActionsEnabled=false;
+    // só é desligada se allowedActions.atualizar_dados_hospede === false explicitamente (#INS-087)
+    if (!botSettings || botSettings.allowedActions?.atualizar_dados_hospede === false) {
       return { handled: false, skippedReason: "vehicle_action_disabled" };
     }
 
@@ -15957,7 +15967,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
       guestContext,
       mediaContentBlocks,
       maxOutputTokensOverride: 768,
-      telemetryModule: "sofia_paused_vehicle_capture"
+      telemetryModule: "sofia_paused_vehicle_capture",
+      allowBypassGlobalApiActionsForTools: ["atualizar_dados_hospede"]
     };
 
     let geminiRes = await invokeGemini({
@@ -16000,7 +16011,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
         sendZapiMessage,
         createNotification,
         conversation: conv,
-        guestContext
+        guestContext,
+        _allowBypassGlobalApiActions: true
       });
     }
 
@@ -17091,6 +17103,26 @@ export async function processAiInboundMessage({
 
   // 5. Histórico da conversa
   const history = conv?.messages || [];
+
+  // 5.5. Se a chave comercial global apiActionsEnabled=false, garante captura operacional de veículo/garagem antes da resposta sem tools (#INS-087)
+  if (!isDev && !isPendingCorrectionReply && getBotActionsSettings(db)?.apiActionsEnabled === false) {
+    const vehicleOnlyRes = await tryAutoRegisterVehicleInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      allowAutonomousReply: true
+    });
+    if (vehicleOnlyRes?.handled) {
+      return vehicleOnlyRes;
+    }
+  }
 
   // 6. Gera a resposta do Agente de IA
   const aiResult = await generateAiWhatsAppResponse({

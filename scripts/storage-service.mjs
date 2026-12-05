@@ -79,14 +79,31 @@ function uploadToCloudflareR2Direct(buffer, mimeType, key, r2Config) {
       });
     });
 
-    req.setTimeout(4000, () => {
-      req.destroy(new Error("Timeout de conexão com Cloudflare R2 (4s)"));
+    req.setTimeout(12000, () => {
+      req.destroy(new Error("Timeout de conexão com Cloudflare R2 (12s)"));
     });
 
     req.on("error", (e) => reject(e));
     req.write(buffer);
     req.end();
   });
+}
+
+function parseDataUrlSafe(input) {
+  if (typeof input !== "string") return { mimeType: "image/webp", rawBase64: "" };
+  if (input.startsWith("data:")) {
+    const commaIdx = input.indexOf(",");
+    if (commaIdx !== -1 && commaIdx <= 128) {
+      const header = input.slice(5, commaIdx);
+      const semiIdx = header.indexOf(";");
+      const extractedMime = (semiIdx !== -1 ? header.slice(0, semiIdx) : header).trim();
+      return {
+        mimeType: extractedMime || "image/webp",
+        rawBase64: input.slice(commaIdx + 1)
+      };
+    }
+  }
+  return { mimeType: "image/webp", rawBase64: input };
 }
 
 /**
@@ -96,8 +113,11 @@ function uploadToCloudflareR2Direct(buffer, mimeType, key, r2Config) {
 export async function uploadImageToStorage(base64Data, filenamePrefix = "doc", db, folder = "guests") {
   if (!base64Data) return null;
 
-  // Se já for uma URL HTTP/HTTPS, retorna diretamente
-  if (typeof base64Data === "string" && (base64Data.startsWith("http://") || base64Data.startsWith("https://"))) {
+  // Se já for uma URL HTTP/HTTPS ou rota interna de storage, retorna diretamente
+  if (
+    typeof base64Data === "string" &&
+    (base64Data.startsWith("http://") || base64Data.startsWith("https://") || base64Data.startsWith("/api/storage/files/"))
+  ) {
     return base64Data;
   }
 
@@ -109,26 +129,30 @@ export async function uploadImageToStorage(base64Data, filenamePrefix = "doc", d
     buffer = base64Data;
     mimeType = folder === "fnrh_documents" ? "application/pdf" : "image/webp";
   } else if (typeof base64Data === "string") {
-    // Extract mime type and raw buffer
-    const matches = base64Data.match(/^data:([A-Za-z-+\/]+);base64,(.+)$/);
-    mimeType = matches ? matches[1] : "image/webp";
-    rawBase64 = matches ? matches[2] : base64Data;
+    // #INS-075: Parser linear O(1) sem backtracking RegExp para evitar RangeError: Maximum call stack size exceeded em PDFs/fotos grandes
+    const parsed = parseDataUrlSafe(base64Data);
+    mimeType = parsed.mimeType;
+    rawBase64 = parsed.rawBase64;
     buffer = Buffer.from(rawBase64, "base64");
   } else {
     return null;
   }
 
   const ext = mimeType.includes("pdf") ? "pdf" : mimeType.includes("png") ? "png" : mimeType.includes("jpeg") || mimeType.includes("jpg") ? "jpg" : "webp";
-  const uniqueName = `${filenamePrefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.${ext}`;
-  const key = `${folder}/${uniqueName}`;
+  const safeFolder = String(folder || "guests").replace(/[^a-zA-Z0-9_-]/g, "") || "guests";
+  const safePrefix = String(filenamePrefix || "doc").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48) || "doc";
+  const randomEntropy = crypto.randomBytes(12).toString("hex");
+  const uniqueName = `${safePrefix}_${Date.now()}_${randomEntropy}.${ext}`;
+  const key = `${safeFolder}/${uniqueName}`;
 
-  // 1. Check if Cloudflare R2 credentials are configured
-  const r2Config = db?.storageConfig?.r2 || {
-    accountId: process.env.R2_ACCOUNT_ID || "00752c8763b093da1493e435b7d239ac",
-    accessKeyId: process.env.R2_ACCESS_KEY_ID || "cfbbcb2bc82c33e4dfbc4c8761d64083",
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY || "3202f4293c1aa46b994c100f1121597813e8fa9992bddb1808734c93d69e29ba",
-    bucketName: process.env.R2_BUCKET_NAME || "corpflats-docs",
-    publicUrl: process.env.R2_PUBLIC_URL || "https://pub-b6324a98d1d943eda4e7285b5d23a963.r2.dev"
+  // #INS-015: Credenciais Cloudflare R2 EXCLUSIVAMENTE via variáveis de ambiente (prioridade) ou db.storageConfig.r2 (nunca hardcoded no código)
+  const dbR2 = db?.storageConfig?.r2 || {};
+  const r2Config = {
+    accountId: String(process.env.R2_ACCOUNT_ID || dbR2.accountId || "").trim(),
+    accessKeyId: String(process.env.R2_ACCESS_KEY_ID || dbR2.accessKeyId || "").trim(),
+    secretAccessKey: String(process.env.R2_SECRET_ACCESS_KEY || dbR2.secretAccessKey || "").trim(),
+    bucketName: String(process.env.R2_BUCKET_NAME || dbR2.bucketName || "corpflats-docs").trim(),
+    publicUrl: String(process.env.R2_PUBLIC_URL || dbR2.publicUrl || "").trim()
   };
 
   if (r2Config.accessKeyId && r2Config.secretAccessKey && r2Config.accountId) {
@@ -136,11 +160,24 @@ export async function uploadImageToStorage(base64Data, filenamePrefix = "doc", d
       const cloudUrl = await uploadToCloudflareR2Direct(buffer, mimeType, key, r2Config);
       return cloudUrl;
     } catch (err) {
-      console.warn("⚠️ Cloudflare R2 Upload falhou, usando armazenamento local:", err.message);
+      console.warn("⚠️ Cloudflare R2 Upload falhou, usando armazenamento local privado:", err.message);
     }
   }
 
-  // 2. Fallback Permanente: Salva em Base64 no PostgreSQL caso R2 não esteja ativo
+  // 2. Fallback em disco local privado (/api/storage/files/<folder>/<file>, protegido por autenticação para pastas privadas)
+  try {
+    const targetDir = path.join(UPLOADS_DIR, safeFolder);
+    if (!fs.existsSync(targetDir)) {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
+    const targetPath = path.join(targetDir, uniqueName);
+    await fs.promises.writeFile(targetPath, buffer);
+    return `/api/storage/files/${safeFolder}/${uniqueName}`;
+  } catch (diskErr) {
+    console.warn("⚠️ Fallback em disco local falhou, usando Data URL em memória:", diskErr.message);
+  }
+
+  // 3. Fallback de última instância caso o filesystem esteja indisponível
   if (Buffer.isBuffer(base64Data)) {
     return `data:${mimeType};base64,${buffer.toString("base64")}`;
   }

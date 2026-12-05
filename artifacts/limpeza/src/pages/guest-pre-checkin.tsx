@@ -394,6 +394,7 @@ export default function GuestPreCheckin() {
   const lastSavedHashRef = useRef<string>("")
   const needsImmediateServerSyncRef = useRef<boolean>(false)
   const inFlightAutosaveRef = useRef<Promise<any> | null>(null)
+  const submittingRef = useRef<boolean>(false)
   const prevDiscreteKeyRef = useRef<string>("")
   const docUploadGenRef = useRef<number>(0)
   const minorAuthUploadGenRef = useRef<number>(0)
@@ -2510,6 +2511,7 @@ export default function GuestPreCheckin() {
   }
 
   const handleSubmit = async () => {
+    if (submittingRef.current) return
     if (preCheckinDuplicateCheck.firstConflict) {
       alert(preCheckinDuplicateCheck.firstConflict.message)
       setStep(1)
@@ -2524,9 +2526,10 @@ export default function GuestPreCheckin() {
       alert("Por favor, clique em 'Enviar Código no WhatsApp' e informe o código de 6 dígitos recebido para confirmar a assinatura.")
       return
     }
+    submittingRef.current = true
     setLoading(true)
     const abortController = new AbortController()
-    const timeoutId = setTimeout(() => abortController.abort(), 25000)
+    const timeoutId = setTimeout(() => abortController.abort(), 45000)
 
     try {
       const cleanPlate = isCarTransport ? vehiclePlate.trim().toUpperCase() : ""
@@ -2637,8 +2640,17 @@ export default function GuestPreCheckin() {
         })
       })
 
-      // Se informou carro, garante registro na autorização de portaria e garagem
-      if (isCarTransport && cleanPlate) {
+      let resData: any = null
+      try {
+        resData = await res.json()
+      } catch (parseErr) {
+        if (!res.ok) {
+          throw new Error(`Falha no servidor (HTTP ${res.status}). Por favor, tente novamente.`)
+        }
+      }
+
+      // Fallback defensivo: somente aciona /vehicle se o POST /api/pms/pre-checkin não tiver persistido a placa na reserva (#INS-086)
+      if (res.ok && resData && isCarTransport && cleanPlate && !resData?.reservation?.vehicle?.plate) {
         const resCode = code || reservation?.code
         if (resCode) {
           fetch(`/api/pms/reservations/${resCode}/vehicle`, {
@@ -2651,15 +2663,6 @@ export default function GuestPreCheckin() {
               color: cleanColor
             })
           }).catch(() => {})
-        }
-      }
-
-      let resData: any = null
-      try {
-        resData = await res.json()
-      } catch (parseErr) {
-        if (!res.ok) {
-          throw new Error(`Falha no servidor (HTTP ${res.status}). Por favor, tente novamente.`)
         }
       }
 
@@ -2761,6 +2764,7 @@ export default function GuestPreCheckin() {
       }
     } finally {
       clearTimeout(timeoutId)
+      submittingRef.current = false
       setLoading(false)
     }
   }

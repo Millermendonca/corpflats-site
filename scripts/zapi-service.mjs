@@ -1910,6 +1910,292 @@ export function matchClientPhone(phoneA, phoneB) {
   return cleanA.endsWith(last8B) || cleanB.endsWith(last8A);
 }
 
+// ── Chave Canônica e Unificação de Conversas BR (8 vs 9 dígitos) (#INS-088) ───
+export function getCanonicalPhoneMergeKey(rawPhone) {
+  const str = String(rawPhone || "").trim();
+  if (!str) return "";
+  if (str.includes("@g.us")) return `group:${str}`;
+  const clean = cleanWhatsAppPhone(str);
+  if (!clean) return "";
+  // Celular BR com 13 dígitos: 55 + DDD + 9 + 8 dígitos -> br:DDD:tail8
+  if (clean.length === 13 && clean.startsWith("55") && clean[4] === "9") {
+    return `br:${clean.slice(2, 4)}:${clean.slice(5)}`;
+  }
+  // Celular BR com 12 dígitos (sem 9º dígito, 1º dígito do assinante 6-9): 55 + DDD + 8 dígitos -> br:DDD:tail8
+  if (clean.length === 12 && clean.startsWith("55") && /^[6-9]/.test(clean[4])) {
+    return `br:${clean.slice(2, 4)}:${clean.slice(4)}`;
+  }
+  return `raw:${clean}`;
+}
+
+function isCanonical13DigitBrPhone(rawPhone) {
+  const clean = cleanWhatsAppPhone(rawPhone);
+  return Boolean(clean && clean.length === 13 && clean.startsWith("55") && clean[4] === "9");
+}
+
+function isGenericConversationName(name, phone) {
+  const n = String(name || "").trim();
+  if (!n) return true;
+  if (n === "Hóspede" || n === "Hospede" || n === "Desconhecido") return true;
+  const digits = n.replace(/\D/g, "");
+  const phoneDigits = String(phone || "").replace(/\D/g, "");
+  if (digits && phoneDigits && (digits === phoneDigits || phoneDigits.endsWith(digits) || digits.endsWith(phoneDigits))) {
+    return true;
+  }
+  return false;
+}
+
+export function findConversationByPhone(db, rawPhone, isGroup = false) {
+  if (!db || !Array.isArray(db.whatsappConversations) || !rawPhone) return null;
+  const rawStr = String(rawPhone).trim();
+  const effectiveIsGroup = Boolean(isGroup || rawStr.includes("@g.us"));
+  if (effectiveIsGroup) {
+    return db.whatsappConversations.find(c =>
+      c && (c.groupId === rawStr || c.phone === rawStr || c.id === rawStr)
+    ) || null;
+  }
+
+  const cleanPhone = cleanWhatsAppPhone(rawStr) || rawStr;
+  const exact = db.whatsappConversations.find(c =>
+    c && !c.isGroup && (c.phone === cleanPhone || c.id === cleanPhone || c.phone === rawStr)
+  );
+  if (exact) return exact;
+
+  const targetKey = getCanonicalPhoneMergeKey(cleanPhone);
+  if (!targetKey) return null;
+
+  const candidates = db.whatsappConversations.filter(c => {
+    if (!c || c.isGroup) return false;
+    const cKey = getCanonicalPhoneMergeKey(c.phone || c.id);
+    return Boolean(cKey && cKey === targetKey);
+  });
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  candidates.sort((a, b) => {
+    const a13 = isCanonical13DigitBrPhone(a.phone) ? 1 : 0;
+    const b13 = isCanonical13DigitBrPhone(b.phone) ? 1 : 0;
+    if (b13 !== a13) return b13 - a13;
+    const aPaused = a.aiPaused ? 1 : 0;
+    const bPaused = b.aiPaused ? 1 : 0;
+    if (bPaused !== aPaused) return bPaused - aPaused;
+    const aMsgs = Array.isArray(a.messages) ? a.messages.length : 0;
+    const bMsgs = Array.isArray(b.messages) ? b.messages.length : 0;
+    if (bMsgs !== aMsgs) return bMsgs - aMsgs;
+    return new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
+  });
+  return candidates[0];
+}
+
+const WA_MSG_STATUS_RANK = { failed: 0, pending: 1, sent: 2, delivered: 3, read: 4 };
+
+function mergeConversationMessageLists(baseMessages = [], extraMessages = []) {
+  const combined = [...(Array.isArray(baseMessages) ? baseMessages : []), ...(Array.isArray(extraMessages) ? extraMessages : [])]
+    .filter(Boolean);
+  combined.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
+
+  const merged = [];
+  for (const msg of combined) {
+    const msgIds = [msg.zapiMessageId, msg.messageId, msg.id, msg.fallbackMessageId]
+      .filter(v => v && !String(v).startsWith("msg_") && !String(v).startsWith("svc_"));
+    const msgExactId = msg.id || msg.messageId || "";
+    const msgMs = new Date(msg.timestamp || 0).getTime();
+    const msgTxt = String(msg.text || "").trim();
+
+    const dup = merged.find(existing => {
+      if (!existing) return false;
+      const exIds = [existing.zapiMessageId, existing.messageId, existing.id, existing.fallbackMessageId]
+        .filter(v => v && !String(v).startsWith("msg_") && !String(v).startsWith("svc_"));
+      if (msgIds.length > 0 && exIds.some(id => msgIds.includes(id))) {
+        return true;
+      }
+      if (msgExactId && (existing.id === msgExactId || existing.messageId === msgExactId)) {
+        return true;
+      }
+      if (Boolean(existing.fromMe) !== Boolean(msg.fromMe)) return false;
+      const exMs = new Date(existing.timestamp || 0).getTime();
+      if (!Number.isNaN(msgMs) && !Number.isNaN(exMs) && Math.abs(msgMs - exMs) <= 60000) {
+        const exTxt = String(existing.text || "").trim();
+        if (exTxt && msgTxt) {
+          if (exTxt === msgTxt) return true;
+          if (exTxt.length >= 20 && msgTxt.length >= 20 && (exTxt.includes(msgTxt) || msgTxt.includes(exTxt))) {
+            return true;
+          }
+        }
+      }
+      return false;
+    });
+
+    if (dup) {
+      if (msg.whatsappSentConfirmed) dup.whatsappSentConfirmed = true;
+      if (msg.zapiMessageId && !dup.zapiMessageId) dup.zapiMessageId = msg.zapiMessageId;
+      if (msg.mediaUrl && !dup.mediaUrl) dup.mediaUrl = msg.mediaUrl;
+      if (msg.quotedText && !dup.quotedText) dup.quotedText = msg.quotedText;
+      if (msg.triggerEvent && !dup.triggerEvent) dup.triggerEvent = msg.triggerEvent;
+      if (msg.reservationCode && !dup.reservationCode) dup.reservationCode = msg.reservationCode;
+      const dupRank = WA_MSG_STATUS_RANK[String(dup.status || "").toLowerCase()] ?? 1;
+      const msgRank = WA_MSG_STATUS_RANK[String(msg.status || "").toLowerCase()] ?? 1;
+      if (msgRank > dupRank) dup.status = msg.status;
+    } else {
+      merged.push(msg);
+    }
+  }
+
+  return merged.length > 300 ? merged.slice(-300) : merged;
+}
+
+export function mergeDuplicateWhatsappConversations(db) {
+  if (!db || !Array.isArray(db.whatsappConversations) || db.whatsappConversations.length < 2) {
+    return { mergedGroups: 0, removedCount: 0 };
+  }
+
+  const buckets = new Map();
+  const preservedOrder = [];
+
+  for (const conv of db.whatsappConversations) {
+    if (!conv) continue;
+    if (conv.isGroup) {
+      const gKey = `group:${conv.groupId || conv.phone || conv.id || Math.random()}`;
+      if (!buckets.has(gKey)) {
+        buckets.set(gKey, [conv]);
+        preservedOrder.push(gKey);
+      } else {
+        buckets.get(gKey).push(conv);
+      }
+      continue;
+    }
+
+    const healed = cleanWhatsAppPhone(conv.phone || conv.id);
+    if (healed && healed !== conv.phone) {
+      conv.phone = healed;
+      conv.id = healed;
+      conv.formattedPhone = formatPhoneDisplay(healed);
+    }
+    const key = getCanonicalPhoneMergeKey(conv.phone || conv.id) || `anon:${preservedOrder.length}`;
+    if (!buckets.has(key)) {
+      buckets.set(key, [conv]);
+      preservedOrder.push(key);
+    } else {
+      buckets.get(key).push(conv);
+    }
+  }
+
+  let mergedGroups = 0;
+  let removedCount = 0;
+  const resultList = [];
+
+  for (const key of preservedOrder) {
+    const group = buckets.get(key);
+    if (!group || group.length === 0) continue;
+    if (group.length === 1) {
+      resultList.push(group[0]);
+      continue;
+    }
+
+    mergedGroups++;
+    removedCount += group.length - 1;
+
+    // Escolhe a conversa vencedora: prefere 13 dígitos BR (55+DDD+9...), depois maior nº de msgs, depois mais recente
+    const sorted = [...group].sort((a, b) => {
+      if (!a.isGroup && !b.isGroup) {
+        const a13 = isCanonical13DigitBrPhone(a.phone) ? 1 : 0;
+        const b13 = isCanonical13DigitBrPhone(b.phone) ? 1 : 0;
+        if (b13 !== a13) return b13 - a13;
+      }
+      const aMsgs = Array.isArray(a.messages) ? a.messages.length : 0;
+      const bMsgs = Array.isArray(b.messages) ? b.messages.length : 0;
+      if (bMsgs !== aMsgs) return bMsgs - aMsgs;
+      return new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime();
+    });
+
+    const winner = sorted[0];
+    const altPhones = new Set(Array.isArray(winner.alternatePhones) ? winner.alternatePhones : []);
+    const isDev = !winner.isGroup && isDeveloperPhone(winner.phone, db);
+
+    for (let i = 1; i < sorted.length; i++) {
+      const loser = sorted[i];
+      if (loser.phone && loser.phone !== winner.phone) {
+        altPhones.add(loser.phone);
+      }
+      if (Array.isArray(loser.alternatePhones)) {
+        for (const ap of loser.alternatePhones) {
+          if (ap && ap !== winner.phone) altPhones.add(ap);
+        }
+      }
+
+      // Preserva pausa da IA se QUALQUER conversa irmã estava pausada (evita Sofia atropelar operador)
+      if (!isDev && loser.aiPaused && !winner.aiPaused) {
+        winner.aiPaused = true;
+        winner.aiPausedAt = loser.aiPausedAt || winner.aiPausedAt || new Date().toISOString();
+        winner.aiPausedReason = loser.aiPausedReason || winner.aiPausedReason || "merged_paused_sibling";
+      } else if (!isDev && loser.aiPaused && winner.aiPaused) {
+        if (loser.aiPausedAt && (!winner.aiPausedAt || new Date(loser.aiPausedAt).getTime() > new Date(winner.aiPausedAt).getTime())) {
+          winner.aiPausedAt = loser.aiPausedAt;
+          if (loser.aiPausedReason) winner.aiPausedReason = loser.aiPausedReason;
+        }
+      }
+
+      winner.pinned = Boolean(winner.pinned || loser.pinned);
+      winner.unreadCount = Math.max(Number(winner.unreadCount) || 0, Number(loser.unreadCount) || 0);
+
+      if (isGenericConversationName(winner.name, winner.phone) && !isGenericConversationName(loser.name, loser.phone)) {
+        winner.name = loser.name;
+      }
+      if (!winner.avatarUrl && loser.avatarUrl) winner.avatarUrl = loser.avatarUrl;
+      if (!winner.chatLid && loser.chatLid) winner.chatLid = loser.chatLid;
+      if (!winner.reservationCode && loser.reservationCode) {
+        winner.reservationCode = loser.reservationCode;
+        winner.flatNumber = winner.flatNumber || loser.flatNumber || "";
+        winner.checkinDate = winner.checkinDate || loser.checkinDate || "";
+        winner.checkoutDate = winner.checkoutDate || loser.checkoutDate || "";
+        winner.status = winner.status || loser.status || "confirmada";
+        winner.paymentStatus = winner.paymentStatus || loser.paymentStatus || "";
+        winner.totalAmount = winner.totalAmount || loser.totalAmount || 0;
+      }
+      if (!winner.pendingVehicleDraft && loser.pendingVehicleDraft) winner.pendingVehicleDraft = loser.pendingVehicleDraft;
+      if (!winner.copilotSuggestion && loser.copilotSuggestion) winner.copilotSuggestion = loser.copilotSuggestion;
+      if (!winner.fiscalConferenceState && loser.fiscalConferenceState) winner.fiscalConferenceState = loser.fiscalConferenceState;
+      if (!winner.awaitingMissingDocForCheckoutNfse && loser.awaitingMissingDocForCheckoutNfse) {
+        winner.awaitingMissingDocForCheckoutNfse = loser.awaitingMissingDocForCheckoutNfse;
+      }
+
+      winner.messages = mergeConversationMessageLists(winner.messages, loser.messages);
+
+      if (loser.updatedAt && (!winner.updatedAt || new Date(loser.updatedAt).getTime() > new Date(winner.updatedAt).getTime())) {
+        winner.updatedAt = loser.updatedAt;
+      }
+    }
+
+    if (altPhones.size > 0) {
+      winner.alternatePhones = [...altPhones];
+    }
+    if (!winner.isGroup && winner.phone) {
+      winner.id = winner.phone;
+      winner.formattedPhone = formatPhoneDisplay(winner.phone);
+    }
+    if (Array.isArray(winner.messages) && winner.messages.length > 0) {
+      const last = winner.messages[winner.messages.length - 1];
+      winner.lastMessage = {
+        text: last.text || (last.type === "document" ? `📄 ${last.fileName || "Documento"}` : (last.type === "image" ? "📷 Foto" : (last.type === "audio" ? "🎵 Áudio" : "Mensagem"))),
+        timestamp: last.timestamp,
+        fromMe: last.fromMe,
+        status: last.status,
+        type: last.type
+      };
+      if (last.timestamp && (!winner.updatedAt || new Date(last.timestamp).getTime() > new Date(winner.updatedAt).getTime())) {
+        winner.updatedAt = last.timestamp;
+      }
+    }
+
+    resultList.push(winner);
+  }
+
+  if (removedCount > 0) {
+    db.whatsappConversations = resultList;
+  }
+  return { mergedGroups, removedCount };
+}
+
 // ── Identificação Persistente de Administrador / Desenvolvedor (Modo Treinador) ──
 export const DEVELOPER_PHONES = [
   "22998505276",
@@ -10560,13 +10846,86 @@ export function resolveWhatsAppTargetPhone(body, incomingInfo, db) {
   return cleanWhatsAppPhone(rawTarget);
 }
 
+const CONCIERGE_CONVERSATIONAL_DOUBT_RE = /\b(?:u[eé]|como\s+assim|engano|por\s+engano|falso\s+positivo|desfeito|desfazer|desfez|foi\s+erro|erro\s+no\s+check-?out|calma|pera[ií]|espera[ií]|tem\s+certeza|confirma\s+se|verificar\s+se|j[aá]\s+saiu\s+mesmo|saiu\s+mesmo|algu[eé]m\s+sabe)\b/i;
+const CONCIERGE_NEGATION_OR_STAYOVER_RE = /\b(?:n[aã]o\s+(?:saiu|sai|vai\s+sair|fez(?:\s+check-?out)?|desocupou|liberou|entregou|deixou|check-?out)|ainda\s+(?:est[aá]|no\s+|na\s+|hospedad\w*|fic\w*|aqui|n[aã]o)|s[oó]\s+sai|sai\s+(?:amanh[aã]|depois|segunda|ter[cç]a|quarta|quinta|sexta|s[aá]bado|domingo|\d{1,2}\/\d{1,2})|vai\s+ficar|continua\s+(?:no|na|hospedad\w*)|permanece\s+(?:no|na|hospedad\w*)|estendeu|estender|prorrog\w*|renovou|mais\s+(?:uma|1|\d+)\s+di[aá]ria|sem\s+check-?out|cancel\w*\s+(?:o\s+)?check-?out)\b/i;
+const CONCIERGE_AFFIRMATIVE_CHECKOUT_KEYWORD_RE = /check-?out|sa[ií]da|desocupad|liberad|chave|entreg|saiu|livre|vago/i;
+
 export function parseConciergeCheckoutMessage(text, registeredFlats = []) {
   if (!text || typeof text !== "string") {
-    return { matchedFlats: [], otherFlats: [], extractedNumbers: [] };
+    return { matchedFlats: [], otherFlats: [], extractedNumbers: [], effectiveText: "", ignoredReason: "empty_text" };
+  }
+
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return { matchedFlats: [], otherFlats: [], extractedNumbers: [], effectiveText: "", ignoredReason: "empty_text" };
+  }
+
+  // 1. Mensagens interrogativas ("712 já saiu?", "qual flat saiu?") nunca disparam check-out automático (#INS-085)
+  if (trimmed.includes("?")) {
+    return { matchedFlats: [], otherFlats: [], extractedNumbers: [], effectiveText: "", ignoredReason: "interrogative_message" };
+  }
+
+  const normFull = trimmed
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+
+  // 2. Mensagens de dúvida, correção ou questionamento ("ué, 712 não saiu", "foi engano", "desfeito")
+  if (CONCIERGE_CONVERSATIONAL_DOUBT_RE.test(normFull)) {
+    return { matchedFlats: [], otherFlats: [], extractedNumbers: [], effectiveText: "", ignoredReason: "conversational_correction_or_doubt" };
+  }
+
+  // 3. Filtra cláusulas/linhas com negação ou estadia mantida ("712 não saiu. Só sai amanhã")
+  const rawSegments = trimmed
+    .split(/[\r\n.;]+|\b(?:mas|por[eé]m|entretanto|contudo)\b/i)
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  const keptSegments = [];
+  let negatedSegmentsCount = 0;
+  for (const seg of rawSegments) {
+    const segNorm = seg
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+    if (CONCIERGE_NEGATION_OR_STAYOVER_RE.test(segNorm)) {
+      negatedSegmentsCount++;
+      continue;
+    }
+    keptSegments.push(seg);
+  }
+
+  if (keptSegments.length === 0) {
+    return {
+      matchedFlats: [],
+      otherFlats: [],
+      extractedNumbers: [],
+      effectiveText: "",
+      ignoredReason: negatedSegmentsCount > 0 ? "negated_or_stayover_message" : "empty_text"
+    };
+  }
+
+  const effectiveText = keptSegments.join(" \n ");
+
+  // 4. Rejeita relatos conversacionais longos sem nenhuma palavra-chave afirmativa de check-out
+  const nonNumericWords = effectiveText
+    .replace(/\b\d+\b/g, " ")
+    .replace(/[^\p{L}\s]/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(w => w.length >= 2);
+  if (nonNumericWords.length >= 16 && !CONCIERGE_AFFIRMATIVE_CHECKOUT_KEYWORD_RE.test(effectiveText)) {
+    return {
+      matchedFlats: [],
+      otherFlats: [],
+      extractedNumbers: [],
+      effectiveText,
+      ignoredReason: "conversational_without_checkout_intent"
+    };
   }
 
   // Sanitiza o texto mascarando datas (ex: 15/09/2026), horários (ex: 11:30) e telefones/CPFs (ex: 5522997124021)
-  let cleanText = text
+  let cleanText = effectiveText
     .replace(/\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b/g, " ") // Remove datas
     .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, " ")       // Remove horários
     .replace(/\b\d{7,}\b/g, " ");                       // Remove telefones/documentos longos
@@ -10602,7 +10961,9 @@ export function parseConciergeCheckoutMessage(text, registeredFlats = []) {
   return {
     matchedFlats,
     otherFlats,
-    extractedNumbers: uniqueCandidates
+    extractedNumbers: uniqueCandidates,
+    effectiveText,
+    ignoredReason: null
   };
 }
 
@@ -10656,17 +11017,27 @@ export async function handleConciergeGroupMessage({
         return { success: false, ignored: true, reason: "Grupo não configurado e nome não relacionado a check-out/portaria" };
       }
     }
-
-    // Se estiver ativado exigir palavras-chave
-    if (config.conciergeRequireKeywords) {
-      const hasKeywords = /check-?out|sa[ií]da|desocupad|liberad|chave|entreg|saiu|livre|vago|quarto|flat|apt|apto/i.test(incomingInfo.text);
-      if (!hasKeywords) {
-        return { success: false, ignored: true, reason: "Mensagem sem palavras-chave de check-out" };
-      }
-    }
   }
 
-  const { matchedFlats, otherFlats, extractedNumbers } = parseConciergeCheckoutMessage(incomingInfo.text, registeredFlats);
+  const { matchedFlats, otherFlats, extractedNumbers, effectiveText, ignoredReason } = parseConciergeCheckoutMessage(incomingInfo.text, registeredFlats);
+
+  if (ignoredReason) {
+    return {
+      success: false,
+      ignored: true,
+      ignoredReason,
+      reason: `Mensagem ignorada pelo filtro semântico (${ignoredReason})`,
+      text: incomingInfo.text
+    };
+  }
+
+  // Se estiver ativado exigir palavras-chave, avalia SOMENTE nos trechos afirmativos (evita "não saiu" casar "saiu")
+  if (!isTest && config.conciergeRequireKeywords) {
+    const hasKeywords = /check-?out|sa[ií]da|desocupad|liberad|chave|entreg|saiu|livre|vago|quarto|flat|apt|apto/i.test(effectiveText || "");
+    if (!hasKeywords) {
+      return { success: false, ignored: true, reason: "Mensagem sem palavras-chave de check-out" };
+    }
+  }
 
   if (matchedFlats.length === 0 && otherFlats.length === 0) {
     return { success: false, ignored: true, reason: "Nenhum número de apartamento identificado no texto", text: incomingInfo.text };
@@ -10681,6 +11052,7 @@ export async function handleConciergeGroupMessage({
   }
 
   const now = new Date().toISOString();
+  const nowMsCheck = Date.now();
   const nowBrl = getBrasiliaNow();
   const todayStr = nowBrl.date;
   const timeStr = nowBrl.timeStr;
@@ -10688,9 +11060,46 @@ export async function handleConciergeGroupMessage({
     ? `${incomingInfo.senderName}` 
     : (incomingInfo.fromMe ? "Você (CorpFlats)" : "Portaria");
 
+  const UNDO_CHECKOUT_COOLDOWN_MS = 2 * 60 * 60 * 1000; // 2 horas de blindagem pós-undo
   const updatedFlatsList = [];
+  const skippedByUndoCooldown = [];
 
   for (const flat of matchedFlats) {
+    const flatNumClean = String(flat.number || "").replace(/\D/g, "").trim();
+
+    // 0. Blindagem pós-undo_early_checkout (#INS-085): evita que o grupo re-dispare saída ou ressuscite card de limpeza
+    // logo após o gestor desfazer um check-out antecipado neste flat
+    const undoneProtectedRes = (db.reservations || []).find(r => {
+      if (!r) return false;
+      const st = String(r.status || "").toLowerCase();
+      if (["cancelada", "cancelado", "cancelled", "expirada", "no_show", "pre_reserva", "pendente"].includes(st)) return false;
+      const rNumClean = String(r.flatNumber || "").replace(/\D/g, "").trim();
+      const sameFlat = (flat.id !== undefined && flat.id !== null && Number(r.flatId) === Number(flat.id)) ||
+        Boolean(flatNumClean && rNumClean && flatNumClean === rNumClean);
+      if (!sameFlat) return false;
+      const undoneAtMs = r._checkoutUndoneAt ? new Date(r._checkoutUndoneAt).getTime() : NaN;
+      const withinCooldown = Number.isFinite(undoneAtMs) && (nowMsCheck - undoneAtMs) >= 0 && (nowMsCheck - undoneAtMs) < UNDO_CHECKOUT_COOLDOWN_MS;
+      const undoneTodayStayover = Boolean(r._checkoutUndoneDate === todayStr && r.checkoutDate > todayStr);
+      return withinCooldown || undoneTodayStayover;
+    });
+
+    if (undoneProtectedRes) {
+      skippedByUndoCooldown.push({
+        flatNumber: flat.number,
+        reservationCode: undoneProtectedRes.code || undoneProtectedRes.id,
+        checkoutUndoneAt: undoneProtectedRes._checkoutUndoneAt || null
+      });
+      console.log(`[Z-API Portaria] Flat ${flat.number} ignorado por cooldown pós-undo (${undoneProtectedRes.code || undoneProtectedRes.id}).`);
+      continue;
+    }
+
+    // Busca reservas elegíveis ANTES de mutar o flat ou ressuscitar cards de limpeza deletados
+    const matchingResList = findCheckoutTargetReservationsForFlat(db, flat.id, flat.number, todayStr, {
+      respectUndoCooldown: true,
+      nowMs: nowMsCheck,
+      undoCooldownMs: UNDO_CHECKOUT_COOLDOWN_MS
+    });
+
     // 1. Marca o flat como desocupado
     flat.isOccupied = false;
     flat.updatedAt = now;
@@ -10708,25 +11117,40 @@ export async function handleConciergeGroupMessage({
 
     if (cleanReq) {
       if (cleanReq.isDeleted || cleanReq.status === "deleted") {
-        cleanReq.isDeleted = false;
-        cleanReq.status = "dirty";
-        cleanReq.completedAt = null;
-        cleanReq.cleaningStartedAt = null;
-        cleanReq.willCleanAt = null;
-        delete cleanReq.deletedAt;
-        delete cleanReq.deletedBy;
-        delete cleanReq.deletedReservationId;
+        const deletedByUndo = cleanReq.deletedBy === "undo_early_checkout" || cleanReq.deletedBy === "admin_undo_checkout";
+        if (deletedByUndo && matchingResList.length === 0) {
+          console.log(`[Z-API Portaria] Card de limpeza deletado por undo no Flat ${flat.number} preservado (sem reserva elegível saindo).`);
+        } else {
+          cleanReq.isDeleted = false;
+          cleanReq.status = "dirty";
+          cleanReq.completedAt = null;
+          cleanReq.cleaningStartedAt = null;
+          cleanReq.willCleanAt = null;
+          delete cleanReq.deletedAt;
+          delete cleanReq.deletedBy;
+          delete cleanReq.deletedReservationId;
+          cleanReq.isVacant = true;
+          cleanReq.isVacantExplicitlySet = true;
+          cleanReq.vacantSource = "reception_checkout";
+          cleanReq.vacantSetAt = now;
+          cleanReq.leavingGuest = cleanReq.leavingGuest || senderLabel;
+          if (cleanReq.pendingObservation) {
+            cleanReq.pendingObservation = sanitizeCardNote(cleanReq.pendingObservation);
+          }
+          cleanReq.updatedAt = now;
+        }
+      } else {
+        cleanReq.isVacant = true; // Quarto desocupado informado pela portaria
+        cleanReq.isVacantExplicitlySet = true;
+        cleanReq.vacantSource = "reception_checkout";
+        cleanReq.vacantSetAt = now;
+        cleanReq.leavingGuest = cleanReq.leavingGuest || senderLabel;
+        // Notas do card são reservadas estritamente para itens sem indicador dedicado na interface
+        if (cleanReq.pendingObservation) {
+          cleanReq.pendingObservation = sanitizeCardNote(cleanReq.pendingObservation);
+        }
+        cleanReq.updatedAt = now;
       }
-      cleanReq.isVacant = true; // Quarto desocupado informado pela portaria
-      cleanReq.isVacantExplicitlySet = true;
-      cleanReq.vacantSource = "reception_checkout";
-      cleanReq.vacantSetAt = now;
-      cleanReq.leavingGuest = cleanReq.leavingGuest || senderLabel;
-      // Notas do card são reservadas estritamente para itens sem indicador dedicado na interface
-      if (cleanReq.pendingObservation) {
-        cleanReq.pendingObservation = sanitizeCardNote(cleanReq.pendingObservation);
-      }
-      cleanReq.updatedAt = now;
     } else {
       cleanReq = {
         id: db.cleaningRequests.length > 0 ? Math.max(...db.cleaningRequests.map(r => r.id)) + 1 : 1,
@@ -10754,7 +11178,6 @@ export async function handleConciergeGroupMessage({
     }
 
     // 3. Atualiza reservas com saída prevista para hoje OU reservas em andamento (Check-out Antecipado)
-    const matchingResList = findCheckoutTargetReservationsForFlat(db, flat.id, flat.number, todayStr);
     let anyEarlyCheckout = false;
     for (const r of matchingResList) {
       const earlyRes = await applyReservationCheckoutAndEarlyRelease(db, saveDatabase, r, {
@@ -10830,6 +11253,17 @@ export async function handleConciergeGroupMessage({
     updatedFlatsList.push(flat.number);
   }
 
+  if (updatedFlatsList.length === 0 && skippedByUndoCooldown.length > 0 && otherFlats.length === 0) {
+    return {
+      success: false,
+      ignored: true,
+      ignoredReason: "undo_early_checkout_cooldown",
+      reason: "Check-out ignorado pela proteção pós-desfazer (undo_early_checkout)",
+      skippedByUndoCooldown,
+      text: incomingInfo.text
+    };
+  }
+
   // 6. Registro no histórico de auditoria da portaria
   if (!db.conciergeWhatsappLogs) db.conciergeWhatsappLogs = [];
   const logEntry = {
@@ -10842,6 +11276,7 @@ export async function handleConciergeGroupMessage({
     senderPhone: incomingInfo.senderPhone || "",
     rawText: incomingInfo.text,
     matchedFlats: updatedFlatsList,
+    skippedByUndoCooldown,
     otherFlats: otherFlats,
     extractedNumbers,
     isTest
@@ -10859,6 +11294,7 @@ export async function handleConciergeGroupMessage({
     success: true,
     processedCount: updatedFlatsList.length,
     updatedFlats: updatedFlatsList,
+    skippedByUndoCooldown,
     otherFlatsIgnored: otherFlats,
     log: logEntry
   };
@@ -11174,7 +11610,15 @@ export function appendMessageToConversation(db, {
   const cleanPhone = isGroup ? rawPhone : (cleanWhatsAppPhone(rawPhone) || rawPhone);
   if (!cleanPhone) return null;
 
-  let conv = db.whatsappConversations.find(c => c.phone === cleanPhone || c.id === cleanPhone);
+  let conv = findConversationByPhone(db, cleanPhone, isGroup);
+  if (conv && !isGroup && isCanonical13DigitBrPhone(cleanPhone) && conv.phone && conv.phone !== cleanPhone) {
+    const altSet = new Set(Array.isArray(conv.alternatePhones) ? conv.alternatePhones : []);
+    altSet.add(conv.phone);
+    conv.alternatePhones = [...altSet];
+    conv.phone = cleanPhone;
+    conv.id = cleanPhone;
+    conv.formattedPhone = formatPhoneDisplay(cleanPhone);
+  }
   const isReceptionBuilding = !isGroup && isBuildingReceptionPhone(cleanPhone, db);
 
   const matchedResv = isReceptionBuilding
@@ -11434,6 +11878,7 @@ export function appendMessageToConversation(db, {
 // ── Sincronização & Migração Inicial do Repositório de Conversas ────────────────
 let _lastWaSyncTs = 0;
 let _lastWaSyncSig = "";
+let _waDupMergedOnce = false;
 
 export function syncWhatsappConversationsStore(db, force = false) {
   if (!db) return;
@@ -11441,11 +11886,15 @@ export function syncWhatsappConversationsStore(db, force = false) {
 
   const now = Date.now();
   const sig = `${(db.reservations || []).length}_${(db.whatsappHistory || []).length}_${db.whatsappConversations.length}`;
-  if (!force && sig === _lastWaSyncSig && (now - _lastWaSyncTs < 10000)) {
+  if (!force && _waDupMergedOnce && sig === _lastWaSyncSig && (now - _lastWaSyncTs < 10000)) {
     return;
   }
 
-  const convByPhone = new Map();
+  // Unifica conversas duplicadas por variação de 8 vs 9 dígitos BR preservando aiPaused e mensagens (#INS-088)
+  mergeDuplicateWhatsappConversations(db);
+  _waDupMergedOnce = true;
+
+  const convByKey = new Map();
   for (const conv of db.whatsappConversations) {
     if (conv && !conv.isGroup && conv.phone) {
       const healed = cleanWhatsAppPhone(conv.phone);
@@ -11455,8 +11904,11 @@ export function syncWhatsappConversationsStore(db, force = false) {
         conv.formattedPhone = formatPhoneDisplay(healed);
       }
     }
-    if (conv?.phone && !convByPhone.has(conv.phone)) {
-      convByPhone.set(conv.phone, conv);
+    const cKey = conv?.isGroup
+      ? `group:${conv.groupId || conv.phone || conv.id}`
+      : getCanonicalPhoneMergeKey(conv?.phone || conv?.id);
+    if (cKey && !convByKey.has(cKey)) {
+      convByKey.set(cKey, conv);
     }
   }
 
@@ -11466,12 +11918,13 @@ export function syncWhatsappConversationsStore(db, force = false) {
     for (const rawP of phones) {
       const cleanP = cleanWhatsAppPhone(rawP);
       if (!cleanP) continue;
+      const pKey = getCanonicalPhoneMergeKey(cleanP);
 
-      let conv = convByPhone.get(cleanP);
-      let bestRes = bestResByPhoneCache.get(cleanP);
+      let conv = convByKey.get(pKey);
+      let bestRes = bestResByPhoneCache.get(pKey);
       if (bestRes === undefined) {
         bestRes = findReservationByPhone(db, cleanP) || r;
-        bestResByPhoneCache.set(cleanP, bestRes);
+        bestResByPhoneCache.set(pKey, bestRes);
       }
 
       if (!conv) {
@@ -11496,8 +11949,16 @@ export function syncWhatsappConversationsStore(db, force = false) {
           messages: []
         };
         db.whatsappConversations.push(conv);
-        convByPhone.set(cleanP, conv);
+        convByKey.set(pKey, conv);
       } else {
+        if (!conv.isGroup && isCanonical13DigitBrPhone(cleanP) && conv.phone && conv.phone !== cleanP) {
+          const altSet = new Set(Array.isArray(conv.alternatePhones) ? conv.alternatePhones : []);
+          altSet.add(conv.phone);
+          conv.alternatePhones = [...altSet];
+          conv.phone = cleanP;
+          conv.id = cleanP;
+          conv.formattedPhone = formatPhoneDisplay(cleanP);
+        }
         if (bestRes) {
           conv.reservationCode = bestRes.code;
           conv.flatNumber = bestRes.flatNumber || "";
@@ -11518,8 +11979,9 @@ export function syncWhatsappConversationsStore(db, force = false) {
     if (!hist.guestPhone) continue;
     const cleanP = cleanWhatsAppPhone(hist.guestPhone);
     if (!cleanP) continue;
+    const pKey = getCanonicalPhoneMergeKey(cleanP);
 
-    let conv = convByPhone.get(cleanP);
+    let conv = convByKey.get(pKey);
     if (!conv) {
       conv = {
         id: cleanP,
@@ -11542,7 +12004,7 @@ export function syncWhatsappConversationsStore(db, force = false) {
         messages: []
       };
       db.whatsappConversations.push(conv);
-      convByPhone.set(cleanP, conv);
+      convByKey.set(pKey, conv);
     }
 
     const msgId = hist.id || `msg_hist_${hist.sentAt}`;
@@ -14861,11 +15323,15 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     res.json(result);
   });
 
-  // 24. Histórico de Check-outs Recebidos pela Portaria (/api/whatsapp/concierge-logs)
+  // 24. Histórico de Check-outs Recebidos pela Portaria (/api/whatsapp/concierge-logs) — #INS-039: paginação padrão
   app.get("/api/whatsapp/concierge-logs", (req, res) => {
     const db = getDb();
     ensureDbDefaults();
-    res.json(db?.conciergeWhatsappLogs || []);
+    const allLogs = Array.isArray(db?.conciergeWhatsappLogs) ? db.conciergeWhatsappLogs : [];
+    const reqLimit = Number(req.query?.limit);
+    const reqOffset = Math.max(0, Number(req.query?.offset) || 0);
+    const safeLimit = Number.isFinite(reqLimit) && reqLimit > 0 ? Math.min(reqLimit, 500) : 150;
+    res.json(allLogs.slice(reqOffset, reqOffset + safeLimit));
   });
 
   // 25. Limpar Histórico de Check-outs da Portaria (/api/whatsapp/concierge-logs)
@@ -14976,7 +15442,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
 
     const rawPhone = req.params.phone;
     const cleanPhone = cleanWhatsAppPhone(rawPhone) || rawPhone;
-    const conv = (db.whatsappConversations || []).find(c => c.phone === cleanPhone || c.id === cleanPhone || c.phone === rawPhone);
+    const conv = findConversationByPhone(db, rawPhone);
 
     if (!conv) {
       return res.status(404).json({ error: "Conversa não encontrada." });
@@ -15261,7 +15727,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     ensureDbDefaults();
     const rawPhone = req.params.phone;
     const cleanPhone = cleanWhatsAppPhone(rawPhone) || rawPhone;
-    const conv = (db.whatsappConversations || []).find(c => c.phone === cleanPhone || c.id === cleanPhone || c.phone === rawPhone);
+    const conv = findConversationByPhone(db, rawPhone);
 
     if (conv) {
       conv.unreadCount = 0;
@@ -15281,7 +15747,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     ensureDbDefaults();
     const rawPhone = req.params.phone;
     const cleanPhone = cleanWhatsAppPhone(rawPhone) || rawPhone;
-    const conv = (db.whatsappConversations || []).find(c => c.phone === cleanPhone || c.id === cleanPhone || c.phone === rawPhone);
+    const conv = findConversationByPhone(db, rawPhone);
 
     if (conv) {
       conv.pinned = !conv.pinned;
@@ -15303,7 +15769,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       return res.status(400).json({ error: "Número de telefone inválido." });
     }
 
-    let conv = (db.whatsappConversations || []).find(c => c.phone === cleanPhone);
+    let conv = findConversationByPhone(db, cleanPhone, false);
     const targetRes = reservationCode
       ? (db.reservations || []).find(r => r.code === reservationCode)
       : findReservationByPhone(db, cleanPhone);
@@ -15362,7 +15828,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               const cleanP = isGrp ? rawP : cleanWhatsAppPhone(rawP);
               if (!cleanP) continue;
 
-              let conv = db.whatsappConversations.find(c => c.phone === cleanP);
+              let conv = findConversationByPhone(db, cleanP, isGrp);
               if (!conv) {
                 const targetRes = findReservationByPhone(db, cleanP);
                 conv = {
@@ -15561,10 +16027,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     const rawPhone = String(req.params.phone || "");
     const cleanPhone = cleanWhatsAppPhone(rawPhone);
 
-    const conv = (db.whatsappConversations || []).find(c => {
-      const p = cleanWhatsAppPhone(c.phone);
-      return p && (p.endsWith(cleanPhone.slice(-8)) || cleanPhone.endsWith(p.slice(-8)));
-    });
+    const conv = findConversationByPhone(db, rawPhone);
 
     if (!conv) {
       return res.status(404).json({ error: "Conversa não encontrada." });
@@ -15609,10 +16072,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     const rawPhone = String(req.params.phone || "");
     const cleanPhone = cleanWhatsAppPhone(rawPhone);
 
-    const conv = (db.whatsappConversations || []).find(c => {
-      const p = cleanWhatsAppPhone(c.phone);
-      return p && (p.endsWith(cleanPhone.slice(-8)) || cleanPhone.endsWith(p.slice(-8)));
-    });
+    const conv = findConversationByPhone(db, rawPhone);
 
     const lastIncoming = (conv?.messages || []).slice().reverse().find(m => !m.fromMe);
     const messageText = req.body.message || lastIncoming?.text || "Olá, tudo bem?";
@@ -19674,9 +20134,12 @@ export function formatCheckoutReporterLabel(source = "manual", customActorName =
  * 2. Caso não haja saída prevista hoje pendente, localiza reserva em andamento (stayover: `checkinDate < todayStr && checkoutDate > todayStr`)
  *    ou hóspede que entrou hoje (`checkinDate === todayStr && checkoutDate > todayStr && status === "in_house"`) para registrar Check-out Antecipado.
  */
-export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, todayStr) {
+export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, todayStr, options = {}) {
   if (!db || !Array.isArray(db.reservations)) return [];
   const fNumClean = String(flatNumber || "").replace(/\D/g, "").trim();
+  const respectUndoCooldown = Boolean(options?.respectUndoCooldown);
+  const nowMs = Number.isFinite(options?.nowMs) ? options.nowMs : Date.now();
+  const undoCooldownMs = Number.isFinite(options?.undoCooldownMs) ? options.undoCooldownMs : 2 * 60 * 60 * 1000;
   const matchesFlat = (r) => {
     if (flatId !== undefined && flatId !== null && Number(r.flatId) === Number(flatId)) return true;
     const rNumClean = String(r.flatNumber || "").replace(/\D/g, "").trim();
@@ -19685,6 +20148,13 @@ export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, to
   const isActiveRes = (r) => {
     const st = String(r.status || "").toLowerCase();
     return st !== "cancelada" && st !== "cancelado" && st !== "cancelled" && st !== "expirada" && st !== "no_show" && st !== "pre_reserva" && st !== "pendente";
+  };
+  const isBlockedByUndoCooldown = (r) => {
+    if (!respectUndoCooldown || !r) return false;
+    const undoneAtMs = r._checkoutUndoneAt ? new Date(r._checkoutUndoneAt).getTime() : NaN;
+    const withinWindow = Number.isFinite(undoneAtMs) && (nowMs - undoneAtMs) >= 0 && (nowMs - undoneAtMs) < undoCooldownMs;
+    const undoneTodayStayover = Boolean(r._checkoutUndoneDate === todayStr && r.checkoutDate > todayStr);
+    return withinWindow || undoneTodayStayover;
   };
 
   const getEffectivePaidCheckout = (r) => {
@@ -19703,7 +20173,7 @@ export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, to
 
   // 1. Prioriza reservas com checkoutDate === todayStr (ou saída paga === todayStr quando há diária extra não paga)
   const regularToday = db.reservations.filter(r =>
-    matchesFlat(r) && isActiveRes(r) && (r.checkoutDate === todayStr || getEffectivePaidCheckout(r) === todayStr)
+    matchesFlat(r) && isActiveRes(r) && !isBlockedByUndoCooldown(r) && (r.checkoutDate === todayStr || getEffectivePaidCheckout(r) === todayStr)
   );
   if (regularToday.length > 0) {
     const uncompletedRegular = regularToday.filter(r => !r.checkoutDone && r.status !== "completed" && r.status !== "checked_out");
@@ -19714,6 +20184,7 @@ export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, to
   const stayoverEarly = db.reservations.filter(r =>
     matchesFlat(r) &&
     isActiveRes(r) &&
+    !isBlockedByUndoCooldown(r) &&
     !r.checkoutDone &&
     r.status !== "completed" &&
     r.status !== "checked_out" &&
@@ -19993,7 +20464,14 @@ export async function applyReservationCheckoutAndEarlyRelease(db, saveDatabase, 
     }
 
     if (!Array.isArray(reservation.auditLogs)) reservation.auditLogs = [];
-    const alreadyLogged = reservation.auditLogs.some(l => l.action === "early_checkout" && l.details?.earlyCheckoutDate === todayStr);
+    const latestEarlyOrUndo = reservation.auditLogs.find(l =>
+      l && (
+        (l.action === "early_checkout" && l.details?.earlyCheckoutDate === todayStr) ||
+        l.action === "undo_early_checkout" ||
+        l.action === "checkout_undone"
+      )
+    );
+    const alreadyLogged = Boolean(latestEarlyOrUndo && latestEarlyOrUndo.action === "early_checkout");
     if (!alreadyLogged) {
       reservation.auditLogs.unshift({
         id: `audit_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,

@@ -1145,14 +1145,17 @@ export function resolvePowerRecoveryRecipients(db, incident, options = {}) {
 
   // Fonte 1: campanha real de broadcast da queda (somente quem efetivamente recebeu status === "sent")
   let sourceList = [];
+  let hasRealCampaignRecord = false;
   if (incident.outageBroadcastCampaignId && Array.isArray(db?.broadcastCampaigns)) {
     const camp = db.broadcastCampaigns.find((c) => c && c.id === incident.outageBroadcastCampaignId);
     if (camp && Array.isArray(camp.recipients)) {
+      hasRealCampaignRecord = true;
       sourceList = camp.recipients.filter((r) => r && r.status === "sent");
     }
   }
-  // Fonte 2: snapshot de notificados salvo no próprio incidente (ex.: dryRun ou antes de finalizar)
-  if (sourceList.length === 0 && Array.isArray(incident.notifiedRecipients)) {
+  // #INS-083: Só utiliza snapshot de notificados quando NÃO existe campanha real vinculada (ex.: dryRun/manual).
+  // Se a campanha real existiu mas 0 destinatários receberam status === "sent", NÃO dispara aviso falso de restabelecimento.
+  if (!hasRealCampaignRecord && sourceList.length === 0 && Array.isArray(incident.notifiedRecipients)) {
     sourceList = incident.notifiedRecipients;
   }
 
@@ -1762,7 +1765,14 @@ export function createPowerOutageController({
         persist("power_outage_debounce_started");
         return { ok: true, action: "outage_debounce_started", state: state.status };
       }
-      persist("power_sensor_heartbeat");
+      // #INS-083: Evita forçar saveDatabase() de >8MB a cada 30s (2.880x/dia) quando o sensor permanece normal sem transição.
+      // Persiste o heartbeat no máximo 1 vez a cada 15 minutos ou em testes/mudança real de leitura.
+      const HEARTBEAT_PERSIST_MIN_INTERVAL_MS = 15 * 60 * 1000;
+      const lastPersistedMs = Number(state._lastHeartbeatPersistedMs || 0);
+      if (!lastPersistedMs || (nowMs - lastPersistedMs) >= HEARTBEAT_PERSIST_MIN_INTERVAL_MS) {
+        state._lastHeartbeatPersistedMs = nowMs;
+        persist("power_sensor_heartbeat");
+      }
       return { ok: true, action: "still_normal", state: state.status };
     }
 
