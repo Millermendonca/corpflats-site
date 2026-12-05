@@ -250,7 +250,10 @@ export function ensureGbpOAuthConfig(db) {
 
 export function resolveGbpOAuthCredentials(db = null) {
   const cfg = db?.settings?.gbpOAuth && typeof db.settings.gbpOAuth === "object" ? db.settings.gbpOAuth : {};
-  const gcCfg = db?.settings?.googleContacts && typeof db.settings.googleContacts === "object" ? db.settings.googleContacts : {};
+  const gcCfg =
+    db?.googleContactsConfig && typeof db.googleContactsConfig === "object"
+      ? db.googleContactsConfig
+      : (db?.settings?.googleContacts && typeof db.settings.googleContacts === "object" ? db.settings.googleContacts : {});
 
   const clientId = String(
     cfg.clientId ||

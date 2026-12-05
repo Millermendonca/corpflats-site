@@ -25,12 +25,11 @@ function jsonRes(body, status = 200) {
 test("GBP API: herda Client ID/Secret do Google Contatos, autentica OAuth2, pagina 100% das avaliações e persiste 5★ escritos", async () => {
   clearLiveGooglePlacesCacheForTests();
   const db = {
-    settings: {
-      googleContacts: {
-        clientId: "231444843725-test.apps.googleusercontent.com",
-        clientSecret: "GOCSPX-test-secret"
-      }
+    googleContactsConfig: {
+      clientId: "231444843725-test.apps.googleusercontent.com",
+      clientSecret: "GOCSPX-test-secret"
     },
+    settings: {},
     siteConfig: {
       gbpPlaceId: "ChIJV6u4FRTVvQARAKQO7n-p-BA",
       gbpRatingValue: 4.9,
