@@ -53,7 +53,10 @@ function NpsScoreBadge({ score }: { score: number | null }) {
 }
 
 const NPS_TEMPLATE_IDS = [
+  "tpl_nps_satisfaction_check",
+  "tpl_nps_satisfaction_check_returning",
   "tpl_post_checkout_review",
+  "tpl_nps_score_5_already_reviewed",
   "tpl_nps_score_4",
   "tpl_nps_score_3",
   "tpl_nps_score_2",
@@ -62,10 +65,25 @@ const NPS_TEMPLATE_IDS = [
 ]
 
 const NPS_TEMPLATE_META: Record<string, { badge: string; badgeClass: string; subtitle: string }> = {
+  tpl_nps_satisfaction_check: {
+    badge: "📩 1ª Estadia • Pesquisa (1 a 5)",
+    badgeClass: "bg-[#0F3D4C] text-[#E5C98B] border-[#C5A059]/40",
+    subtitle: "Enviada 24h após o check-out na primeira hospedagem (ou quando nunca recebeu pesquisa antes)"
+  },
+  tpl_nps_satisfaction_check_returning: {
+    badge: "🔄 2ª+ Reserva • Pesquisa Recorrente",
+    badgeClass: "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/50",
+    subtitle: "Enviada a partir da 2ª reserva (ou para quem já foi solicitado antes) com foco em monitoramento contínuo de qualidade"
+  },
   tpl_post_checkout_review: {
-    badge: "⭐⭐⭐⭐⭐ Nota 5",
+    badge: "⭐⭐⭐⭐⭐ Nota 5 (1ª vez no Google)",
     badgeClass: "bg-emerald-950 text-emerald-300 border-emerald-800",
-    subtitle: "Enviada automaticamente quando o hóspede responde 5 (com link de avaliação no Google)"
+    subtitle: "Enviada automaticamente quando o hóspede responde 5 e AINDA NÃO avaliou no Google (com link Google Reviews)"
+  },
+  tpl_nps_score_5_already_reviewed: {
+    badge: "🌟 Nota 5 (Já Avaliou no Google)",
+    badgeClass: "bg-[#0F3D4C] text-emerald-200 border-[#C5A059]/45",
+    subtitle: "Enviada quando o hóspede responde 5, mas já avaliou no Google anteriormente — agradece sem pedir nova avaliação no Google"
   },
   tpl_nps_score_4: {
     badge: "⭐⭐⭐⭐ Nota 4",
@@ -1079,20 +1097,20 @@ export default function ReviewInsights() {
 
           {/* ── TAB 4: FILTRO GOOGLE NPS & MENSAGENS POR NOTA (1 A 5) ── */}
           <TabsContent value="nps" className="space-y-5 mt-4">
-            <Card className="bg-sky-950/20 border-sky-800/40 rounded-2xl p-5">
+            <Card className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] border-[#C5A059]/40 rounded-2xl p-5">
               <div className="flex items-start gap-3">
-                <Shield className="w-6 h-6 text-sky-400 shrink-0 mt-0.5" />
+                <Shield className="w-6 h-6 text-[#C5A059] shrink-0 mt-0.5" />
                 <div>
                   <h2 className="text-sm font-black text-white mb-1">Como funciona o Filtro de Reputação Google & Respostas por Nota (1 a 5)</h2>
-                  <p className="text-xs text-sky-300/80 leading-relaxed">
-                    Após o check-out, o sistema envia uma pesquisa de satisfação de <strong>1 a 5 estrelas</strong> via WhatsApp.
-                    <strong> Nota 5</strong> recebe automaticamente o link do Google Reviews.
-                    <strong> Notas 1, 2, 3 e 4</strong> recebem uma mensagem empática personalizada para cada nota convidando o hóspede a digitar o que podemos melhorar. Assim que ele responde, o sistema envia uma mensagem de agradecimento, atualiza o <strong>Resumo de Melhorias a Fazer</strong> e dispara um alerta no WhatsApp da gerência.
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    Após o check-out, o sistema envia uma pesquisa de satisfação de <strong>1 a 5 estrelas</strong> via WhatsApp — com <strong>mensagem diferenciada de melhoria contínua a partir da 2ª hospedagem</strong>.
+                    <strong> Nota 5</strong> recebe o link do Google Reviews <strong>somente se o hóspede ainda não avaliou no Google</strong>; quem já avaliou recebe um agradecimento personalizado sem novo convite Google.
+                    <strong> Notas 1 a 4</strong> coletam sugestões internas, atualizam o <strong>Resumo de Melhorias</strong> e alertam a gerência.
                   </p>
                   <div className="flex flex-wrap gap-3 mt-3">
-                    <div className="flex items-center gap-1.5 text-xs text-emerald-400"><CheckCircle2 className="w-3.5 h-3.5" /><span>Nota 5 — Link Google enviado</span></div>
-                    <div className="flex items-center gap-1.5 text-xs text-sky-400"><Smile className="w-3.5 h-3.5" /><span>Nota 4 — Pergunta o que faltou p/ 5⭐</span></div>
-                    <div className="flex items-center gap-1.5 text-xs text-amber-400"><Meh className="w-3.5 h-3.5" /><span>Nota 3 — Convida sugestões de melhoria</span></div>
+                    <div className="flex items-center gap-1.5 text-xs text-[#E5C98B]"><CheckCircle2 className="w-3.5 h-3.5" /><span>2ª+ Estadia — Msg de Melhoria Contínua</span></div>
+                    <div className="flex items-center gap-1.5 text-xs text-emerald-400"><CheckCircle2 className="w-3.5 h-3.5" /><span>Nota 5 — Link Google só p/ quem não avaliou</span></div>
+                    <div className="flex items-center gap-1.5 text-xs text-amber-400"><Meh className="w-3.5 h-3.5" /><span>Nota 3-4 — Sugestões de melhoria</span></div>
                     <div className="flex items-center gap-1.5 text-xs text-rose-400"><AlertTriangle className="w-3.5 h-3.5" /><span>Nota 1-2 — Acolhimento + Ticket + Alerta Gerência</span></div>
                   </div>
                 </div>
@@ -1218,6 +1236,7 @@ export default function ReviewInsights() {
                         <span className="text-sm font-black text-white">{npsItem.guestName}</span>
                         {npsItem.flatNumber && <Badge className="bg-slate-800 text-slate-300 text-[10px]">Flat {npsItem.flatNumber}</Badge>}
                         {npsItem.channel && <Badge className="bg-slate-800 text-slate-400 text-[10px] uppercase">{npsItem.channel}</Badge>}
+                        {npsItem.isReturningSurvey && <Badge className="bg-[#091E26] text-[#E5C98B] border-[#C5A059]/45 text-[10px]">🔄 2ª+ Estadia</Badge>}
                         <NpsScoreBadge score={npsItem.score} />
                       </div>
                       {npsItem.comment && <p className="text-xs text-slate-300 leading-relaxed italic mb-1.5">"{npsItem.comment}"</p>}
@@ -1228,7 +1247,30 @@ export default function ReviewInsights() {
                       </div>
                     </div>
                     <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const nextVal = !Boolean(npsItem.googleReviewedEffective ?? npsItem.googleReviewed)
+                          const res = await fetch(`/api/ai/nps/${encodeURIComponent(npsItem.id)}/google-reviewed`, {
+                            method: "PATCH",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ reviewed: nextVal })
+                          })
+                          if (res.ok) fetchNps(npsFilter)
+                        }}
+                        title="Clique para alternar: hóspedes marcados como 'Já Avaliou no Google' não recebem mais pedido de avaliação no Google"
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${
+                          (npsItem.googleReviewedEffective ?? npsItem.googleReviewed)
+                            ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/60 hover:bg-[#0F3D4C]"
+                            : "bg-slate-900 text-slate-400 border-slate-700 hover:border-[#C5A059]/40 hover:text-slate-200"
+                        }`}
+                      >
+                        {(npsItem.googleReviewedEffective ?? npsItem.googleReviewed)
+                          ? "★ Já Avaliou no Google ✓"
+                          : "○ Marcar Avaliou Google"}
+                      </button>
                       {npsItem.googleLinkSent && <Badge className="bg-emerald-950 text-emerald-300 border-emerald-800 text-[10px]">✓ Link Google Enviado</Badge>}
+                      {npsItem.autoAction === "thanked_already_reviewed_google" && <Badge className="bg-[#0F3D4C] text-[#E5C98B] border-[#C5A059]/40 text-[10px]">🌟 Agradecido (sem link Google)</Badge>}
                       {npsItem.awaitingFeedbackComment && <Badge className="bg-amber-950 text-amber-300 border-amber-800 text-[10px]">✍️ Aguardando Sugestão</Badge>}
                       {npsItem.managerAlertSent && <Badge className="bg-purple-950 text-purple-300 border-purple-800 text-[10px]">📲 Gerência Alertada</Badge>}
                       {npsItem.autoAction === "recovery_ticket_created" && <Badge className="bg-rose-950 text-rose-300 border-rose-800 text-[10px]">⚠️ Ticket Criado</Badge>}

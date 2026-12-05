@@ -65,6 +65,7 @@ export interface ReservaAtivaSessao {
     status: 'AGUARDANDO_CORRECAO';
     email_invalido: string;
     email_sugerido?: string | null;
+    indice_hospede?: number;
     solicitado_em?: string | null;
   } | null;
   alertas_telefone_hospede_invalido?: AlertaTelefoneHospedeInvalidoSessao[];

@@ -93,17 +93,18 @@ export function evaluateReservationFinancialPrivacy(sourceRes, senderPhone, gues
   const matchesReqPhone = Boolean(cleanPhone && phonesMatch(reqPhoneCandidate, cleanPhone));
   const matchesMainGuestPhone = Boolean(
     cleanPhone &&
-      (phonesMatch(sourceRes.guestPhone || sourceRes.phone, cleanPhone) ||
+      (phonesMatch(sourceRes.whatsappPhone || sourceRes.guestPhone || sourceRes.phone, cleanPhone) ||
+        phonesMatch(sourceRes.guestPhone || sourceRes.phone, cleanPhone) ||
         (Array.isArray(sourceRes.guests) &&
           sourceRes.guests[0] &&
-          phonesMatch(sourceRes.guests[0]?.phone || sourceRes.guests[0]?.whatsapp, cleanPhone)))
+          phonesMatch(sourceRes.guests[0]?.whatsappPhone || sourceRes.guests[0]?.phone || sourceRes.guests[0]?.whatsapp, cleanPhone)))
   );
 
   const matchedCompanionIdx = Array.isArray(sourceRes.guests)
     ? sourceRes.guests.findIndex(
         (g, idx) =>
           (idx >= 1 || Number(g?.index) >= 2 || g?.isMain === false) &&
-          phonesMatch(g?.phone || g?.whatsapp, cleanPhone)
+          phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanPhone)
       )
     : -1;
 
@@ -212,9 +213,11 @@ export function injectSessionContext(params = {}) {
       }
       const matchesCompanion =
         Array.isArray(r.guests) &&
-        r.guests.some((g) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone));
+        r.guests.some((g) => phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanPhone));
       return (
         phonesMatch(r.guestPhone || r.phone, cleanPhone) ||
+        phonesMatch(r.whatsappPhone, cleanPhone) ||
+        phonesMatch(r.emailCorrectionRequest?.phone, cleanPhone) ||
         phonesMatch(r.requesterInfo?.phone || r.requesterInfo?.whatsapp || r.requesterPhone, cleanPhone) ||
         matchesCompanion
       );
@@ -222,8 +225,9 @@ export function injectSessionContext(params = {}) {
     .sort((a, b) => {
       const scoreMatch = (r) => {
         let s = 0;
-        if (phonesMatch(r.guestPhone || r.phone, cleanPhone)) s += 10;
-        if (Array.isArray(r.guests) && r.guests.some((g) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone))) s += 8;
+        if (phonesMatch(r.whatsappPhone || r.guestPhone || r.phone, cleanPhone) || phonesMatch(r.guestPhone || r.phone, cleanPhone)) s += 10;
+        if (Array.isArray(r.guests) && r.guests.some((g) => phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanPhone))) s += 8;
+        if (r.emailCorrectionRequest?.status === 'awaiting_reply' || r.guestEmailInvalid) s += 6;
         if (r.requesterIsGuest1) s += 4;
         if (r.isPackagePrimary) s += 2;
         return s;
@@ -541,18 +545,28 @@ export function injectSessionContext(params = {}) {
       email_cadastrado: isCompanionSender
         ? (companionObj?.email || null)
         : (sourceRes.guestEmail || matchedGuest?.email || null),
-      alerta_email_incorreto:
-        !isCompanionSender &&
-        (sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' || sourceRes.guestEmailInvalid)
-          ? {
-              status: 'AGUARDANDO_CORRECAO',
-              email_invalido: String(
-                sourceRes.emailCorrectionRequest?.invalidEmail || sourceRes.guestEmail || ''
-              ),
-              email_sugerido: sourceRes.emailCorrectionRequest?.suggestedEmail || null,
-              solicitado_em: sourceRes.emailCorrectionRequest?.notifiedAt || null,
-            }
-          : null,
+      alerta_email_incorreto: (() => {
+        const hasAlert = Boolean(
+          sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' || sourceRes.guestEmailInvalid
+        );
+        if (!hasAlert) return null;
+        const reqGuestIdx = Number(sourceRes.emailCorrectionRequest?.guestIndex) || 1;
+        const appliesToSender = isCompanionSender
+          ? (sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' && reqGuestIdx === matchedCompanionGuestNumber)
+          : (!sourceRes.emailCorrectionRequest?.guestIndex || reqGuestIdx === 1);
+        if (!appliesToSender) return null;
+        return {
+          status: 'AGUARDANDO_CORRECAO',
+          email_invalido: String(
+            sourceRes.emailCorrectionRequest?.invalidEmail ||
+              (isCompanionSender ? companionObj?.email : sourceRes.guestEmail) ||
+              ''
+          ),
+          email_sugerido: sourceRes.emailCorrectionRequest?.suggestedEmail || null,
+          indice_hospede: reqGuestIdx,
+          solicitado_em: sourceRes.emailCorrectionRequest?.notifiedAt || null,
+        };
+      })(),
       veiculo: sourceRes.vehicle || null,
       veiculo_rascunho:
         sourceRes.pendingVehicleDraft ||
@@ -3877,8 +3891,47 @@ export const atualizarDadosHospedeTool = {
         camposAtualizados.push(`Acompanhantes: ${args.nomes_acompanhantes.join(', ')}`);
       }
 
+      // Resolução determinística da reserva alvo para correção/atualização de e-mail
+      let emailTargetRes = null;
+      if (validatedEmail && Array.isArray(db?.reservations)) {
+        const cleanCodeArg = String(args.codigo_reserva_alvo || '').trim().toUpperCase();
+        if (cleanCodeArg) {
+          emailTargetRes =
+            db.reservations.find(
+              (r) =>
+                r &&
+                !['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired'].includes(String(r.status || '').toLowerCase()) &&
+                (String(r.code || r.reservationCode || '').trim().toUpperCase() === cleanCodeArg ||
+                  String(r.flatNumber || '').trim().toUpperCase() === cleanCodeArg.replace(/^FLAT\s*/i, ''))
+            ) || null;
+        }
+        if (!emailTargetRes && reserva) {
+          const sessRes = db.reservations.find((r) => matchesSessionReservation(r, reserva)) || null;
+          if (sessRes && (sessRes.emailCorrectionRequest?.status === 'awaiting_reply' || sessRes.guestEmailInvalid)) {
+            emailTargetRes = sessRes;
+          }
+        }
+        if (!emailTargetRes && senderDigitsForVeh) {
+          emailTargetRes =
+            db.reservations.find((r) => {
+              if (!r) return false;
+              const st = String(r.status || '').toLowerCase();
+              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired'].includes(st)) return false;
+              if (!(r.emailCorrectionRequest?.status === 'awaiting_reply' || r.guestEmailInvalid)) return false;
+              const cands = [
+                r.emailCorrectionRequest?.phone,
+                r.whatsappPhone,
+                r.guestPhone,
+                r.phone,
+                ...(Array.isArray(r.guests) ? r.guests.flatMap((g) => [g?.whatsappPhone, g?.phone, g?.whatsapp]) : []),
+              ];
+              return cands.some((p) => phonesMatch(p, senderDigitsForVeh));
+            }) || null;
+        }
+      }
+
       // CENÁRIO 1: Cliente enviou dados (ex: placa/carro/e-mail) ANTES de ter uma reserva criada para ele
-      if (!reserva && !vehicleTargetRes && !phoneUpdateResult) {
+      if (!reserva && !vehicleTargetRes && !emailTargetRes && !phoneUpdateResult) {
         if (camposAtualizados.length === 0) {
           const msg =
             'Explique educadamente que você não localizou uma reserva ativa vinculada a este número no momento e pergunte se ele deseja fazer uma reserva ou informar os dados do veículo/cadastro.';
@@ -4005,6 +4058,7 @@ export const atualizarDadosHospedeTool = {
 
       const targetRes =
         vehicleTargetRes ||
+        emailTargetRes ||
         (reserva && Array.isArray(db?.reservations)
           ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
           : null);
@@ -4167,7 +4221,11 @@ export const atualizarDadosHospedeTool = {
         }
 
         if (validatedEmail) {
-          const guestIdx = Number(targetRes.emailCorrectionRequest?.guestIndex) || 1;
+          const guestIdx =
+            (Number(args.indice_hospede_alvo) > 0 ? Number(args.indice_hospede_alvo) : 0) ||
+            Number(targetRes.emailCorrectionRequest?.guestIndex) ||
+            Number(reserva?.indice_hospede) ||
+            1;
           emailResendSummary = await updateGuestEmailAndResendRecentPending({
             db,
             saveDatabase: context.runtime?.saveDatabase,

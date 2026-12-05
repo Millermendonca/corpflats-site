@@ -41,7 +41,19 @@ import {
   ExternalLink,
   ChevronRight,
   LayoutGrid,
-  ChevronLeft
+  ChevronLeft,
+  MapPin,
+  QrCode,
+  Navigation,
+  Star,
+  Sun,
+  Cloud,
+  CloudRain,
+  Car,
+  Smartphone,
+  KeyRound,
+  CheckCircle2,
+  Footprints
 } from "lucide-react";
 
 const TV_DEVICE_TOKEN_KEY = "corpflats_tv_device_token_v1";
@@ -49,7 +61,8 @@ const TV_TEMP_DEVICE_ID_KEY = "corpflats_tv_temp_id_v1";
 const TV_AUDIO_CACHE_NAME = "corpflats-tv-audio-cache-v1";
 
 type TvNavTab = "home" | "apps" | "breakfast" | "minibar" | "stay" | "guide";
-type StaySubPanel = "dnd" | "nfse" | "extend" | "wifi" | "checkout";
+type StaySubPanel = "portal" | "dnd" | "nfse" | "extend" | "wifi" | "garage" | "checkout";
+type MapFilterTab = "soho" | "restaurants" | "health" | "essentials" | "routes";
 
 declare global {
   interface Window {
@@ -427,6 +440,106 @@ export default function GuestTvPage() {
   const [holdRemainingSec, setHoldRemainingSec] = useState<number | null>(null);
 
   const [launchedAppModal, setLaunchedAppModal] = useState<any | null>(null);
+  const [checkoutConfirmOpen, setCheckoutConfirmOpen] = useState(false);
+  const [portalQrModalOpen, setPortalQrModalOpen] = useState(false);
+  const [focusedBfItem, setFocusedBfItem] = useState<BreakfastVisualItem | null>(null);
+
+  // Integração Google Maps Platform (Clima Ao Vivo, Locais Próximos e Rotas c/ Trânsito)
+  const [weatherData, setWeatherData] = useState<any | null>(null);
+  const [mapsCfg, setMapsCfg] = useState<any | null>(null);
+  const [mapFilter, setMapFilter] = useState<MapFilterTab>("soho");
+  const [nearbyPlaces, setNearbyPlaces] = useState<any[]>([]);
+  const [loadingNearby, setLoadingNearby] = useState(false);
+  const [routePreset, setRoutePreset] = useState<string>("rodoviaria");
+  const [routeMode, setRouteMode] = useState<"DRIVE" | "WALK">("DRIVE");
+  const [routeData, setRouteData] = useState<any | null>(null);
+  const [focusedMapSpot, setFocusedMapSpot] = useState<{
+    eyebrow: string;
+    title: string;
+    subtitle: string;
+    photo: string;
+    qrUrl?: string | null;
+    qrLabel?: string;
+    rating?: number | null;
+    openNow?: boolean | null;
+  } | null>(null);
+
+  // Clima Ao Vivo + Config Google Maps Platform (atualiza clima a cada 30 min)
+  useEffect(() => {
+    let alive = true;
+    const loadWeather = () => {
+      fetch("/api/public/google-maps/weather")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (alive && d?.ok && d?.temperatureC !== null && d?.temperatureC !== undefined) {
+            setWeatherData(d);
+          }
+        })
+        .catch(() => {});
+    };
+    loadWeather();
+    fetch("/api/public/google-maps/config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d) setMapsCfg(d);
+      })
+      .catch(() => {});
+    const id = window.setInterval(loadWeather, 30 * 60 * 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  // Carrega Google Places Nearby quando o hóspede entra na aba Mapa & Soho
+  useEffect(() => {
+    if (activeTab !== "guide") return;
+    if (!["restaurants", "health", "essentials"].includes(mapFilter)) return;
+    let alive = true;
+    setLoadingNearby(true);
+    fetch(`/api/public/google-maps/nearby?category=${encodeURIComponent(mapFilter)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!alive) return;
+        const list = Array.isArray(d?.places) ? d.places : [];
+        setNearbyPlaces(list);
+        if (list[0]) {
+          const p = list[0];
+          setFocusedMapSpot({
+            eyebrow: `${p.typeLabel || "Google Places"} · ${p.walkMinutes ? `${p.walkMinutes} min a pé` : p.distanceText || "Próximo ao Soho"}`,
+            title: p.name,
+            subtitle: p.address || "Escaneie o QR Code ao lado para abrir direto no Google Maps do seu celular.",
+            photo: mapFilter === "restaurants" ? "/photos/soho/03-mesa-jantar-1600w.webp" : "/photos/soho/11-lobby-elevadores-1600w.webp",
+            qrUrl: p.googleMapsUri || mapsCfg?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2",
+            qrLabel: "Abrir no Google Maps",
+            rating: p.rating,
+            openNow: p.openNow
+          });
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setLoadingNearby(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, mapFilter, mapsCfg?.googleMapsUrl]);
+
+  // Carrega Google Routes (com trânsito em tempo real) quando o filtro é "routes"
+  useEffect(() => {
+    if (activeTab !== "guide" || mapFilter !== "routes") return;
+    let alive = true;
+    fetch(`/api/public/google-maps/route?preset=${encodeURIComponent(routePreset)}&mode=${encodeURIComponent(routeMode)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (alive && d) setRouteData(d);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, mapFilter, routePreset, routeMode]);
 
   useEffect(() => {
     const updateClock = () => {
@@ -858,6 +971,7 @@ export default function GuestTvPage() {
       const container = tvContainerRef.current;
       if (!container) return;
       const preferred =
+        container.querySelector<HTMLElement>('[data-tv-modal-autofocus="true"]:not([disabled])') ||
         container.querySelector<HTMLElement>('[data-tv-autofocus="true"]:not([disabled])') ||
         container.querySelector<HTMLElement>('[data-tv-focusable="true"]:not([disabled])');
       if (preferred) {
@@ -865,7 +979,19 @@ export default function GuestTvPage() {
       }
     }, 55);
     return () => window.clearTimeout(timer);
-  }, [activeTab, staySub, minibarTab, bfMode, bfActiveCatId, requiresPairing, loading, setRovingFocus]);
+  }, [
+    activeTab,
+    staySub,
+    minibarTab,
+    bfMode,
+    bfActiveCatId,
+    mapFilter,
+    checkoutConfirmOpen,
+    portalQrModalOpen,
+    requiresPairing,
+    loading,
+    setRovingFocus
+  ]);
 
   const handleSpatialKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -876,6 +1002,16 @@ export default function GuestTvPage() {
     );
 
     if (e.key === "Escape" || e.key === "BrowserBack" || (e.key === "Backspace" && !isEditableTarget)) {
+      if (checkoutConfirmOpen) {
+        e.preventDefault();
+        setCheckoutConfirmOpen(false);
+        return;
+      }
+      if (portalQrModalOpen) {
+        e.preventDefault();
+        setPortalQrModalOpen(false);
+        return;
+      }
       if (launchedAppModal) {
         e.preventDefault();
         setLaunchedAppModal(null);
@@ -1225,6 +1361,7 @@ export default function GuestTvPage() {
       });
       const json = await res.json();
       if (res.ok && json.success !== false) {
+        setCheckoutConfirmOpen(false);
         setIsPlaying(false);
         window.AndroidTVBridge?.clearStreamingSessions?.();
         toast({
@@ -1436,7 +1573,23 @@ export default function GuestTvPage() {
       ? spotlightTitle
         ? spotlightBackdrop
         : activeSlide.image
-      : spotlightBackdrop;
+      : activeTab === "breakfast"
+        ? bfMode === "custom" && focusedBfItem
+          ? `/images/breakfast/${focusedBfItem.slug}-640w.webp`
+          : "/photos/soho/cafe-mesa-quarto-1600w.webp"
+        : activeTab === "minibar"
+          ? "/photos/soho/04-cozinha-equipada-1600w.webp"
+          : activeTab === "guide"
+            ? focusedMapSpot?.photo || "/photos/soho/06-cobertura-jacuzzi-1600w.webp"
+            : activeTab === "stay"
+              ? staySub === "checkout"
+                ? "/photos/soho/11-lobby-elevadores-1600w.webp"
+                : staySub === "nfse"
+                  ? "/photos/soho/03-mesa-jantar-1600w.webp"
+                  : staySub === "garage"
+                    ? "/photos/soho/12-fachada-garagem-640w.webp"
+                    : "/photos/soho/01-quarto-bancada-1600w.webp"
+              : spotlightBackdrop;
   const resolvedHeroEyebrow = spotlightEyebrow || activeSlide.eyebrow;
   const resolvedHeroTitle = spotlightTitle || activeSlide.title;
   const resolvedHeroSub = spotlightNote || activeSlide.subtitle;
@@ -1447,7 +1600,7 @@ export default function GuestTvPage() {
     { id: "breakfast", label: "Café", show: Boolean(res) },
     { id: "minibar", label: "Frigobar", show: Boolean(res) },
     { id: "stay", label: "Estadia", show: Boolean(res) },
-    { id: "guide", label: "Soho", show: true }
+    { id: "guide", label: "Mapa & Soho", show: true }
   ].filter((x) => x.show);
 
   return (
@@ -1465,33 +1618,27 @@ export default function GuestTvPage() {
         className="hidden"
       />
 
-      {/* ── CAMADA 0: BACKDROP CINEMATOGRÁFICO FULL-BLEED ESTILO GOOGLE TV ─── */}
+      {/* ── CAMADA 0: BACKDROP FULL-BLEED IDÊNTICO EM TODAS AS ABAS GOOGLE TV ─ */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden bg-[#071318]">
         <img
           src={resolvedHeroBg}
           alt=""
-          className={`w-full h-full object-cover object-center transition-all duration-700 motion-reduce:transition-none ${
-            activeTab === "home" ? "h-[74%] opacity-90 scale-[1.01]" : "opacity-35 blur-[10px] scale-105"
-          }`}
+          className="w-full h-[74%] object-cover object-center transition-all duration-700 motion-reduce:transition-none opacity-90 scale-[1.01]"
         />
-        {/* Máscara Radial-Esquerda Google TV: deixa a fotografia respirar nítida na direita */}
+        {/* Máscara Radial-Esquerda Google TV: mantém a foto nítida na direita em TODOS os menus */}
         <div
           className="absolute inset-0"
           style={{
             background:
-              activeTab === "home"
-                ? "linear-gradient(90deg, #071318 0%, rgba(7,19,24,0.92) 32%, rgba(9,30,38,0.42) 60%, rgba(9,30,38,0.08) 100%)"
-                : "linear-gradient(135deg, rgba(7,19,24,0.94) 0%, rgba(9,30,38,0.86) 55%, rgba(7,19,24,0.94) 100%)"
+              "linear-gradient(90deg, #071318 0%, rgba(7,19,24,0.92) 34%, rgba(9,30,38,0.42) 62%, rgba(9,30,38,0.08) 100%)"
           }}
         />
-        {/* Máscara Vertical Inferior: dissolve a foto perfeitamente no palco dos trilhos */}
+        {/* Máscara Vertical Inferior: dissolve a foto suavemente no palco dos trilhos */}
         <div
           className="absolute inset-0"
           style={{
             background:
-              activeTab === "home"
-                ? "linear-gradient(180deg, rgba(7,19,24,0.72) 0%, rgba(7,19,24,0.06) 24%, rgba(7,19,24,0.68) 54%, #071318 72%, #071318 100%)"
-                : "linear-gradient(180deg, rgba(7,19,24,0.78) 0%, rgba(7,19,24,0.48) 50%, rgba(7,19,24,0.90) 100%)"
+              "linear-gradient(180deg, rgba(7,19,24,0.72) 0%, rgba(7,19,24,0.06) 24%, rgba(7,19,24,0.68) 54%, #071318 72%, #071318 100%)"
           }}
         />
       </div>
@@ -1530,16 +1677,17 @@ export default function GuestTvPage() {
       <header className="relative z-30 px-7 sm:px-11 pt-5 pb-1 flex items-center justify-between gap-4">
         {/* Esquerda: Avatar Circular do Hóspede + Abas Flutuantes Google TV */}
         <div className="flex items-center gap-5 sm:gap-7 min-w-0">
-          {/* Avatar Circular de Perfil (Marca Registrada do Google TV) */}
+          {/* Avatar Circular de Perfil (abre QR da Área do Hóspede / Estadia) */}
           <button
             type="button"
             data-tv-focusable="true"
-            title={res ? `${res.firstName} • Flat ${flatNum}` : `CorpFlats Flat ${flatNum}`}
+            title={res ? `${res.firstName} • Flat ${flatNum} (Área do Hóspede)` : `CorpFlats Flat ${flatNum}`}
             onClick={() => {
-              setSpotlightTitle("");
-              setSpotlightNote("");
-              setSpotlightEyebrow("");
-              setActiveTab(res ? "stay" : "home");
+              if (res?.portalFullUrl) {
+                setPortalQrModalOpen(true);
+              } else {
+                setActiveTab("home");
+              }
             }}
             className={`w-9 h-9 rounded-full bg-gradient-to-br from-[#0F3D4C] to-[#091E26] border border-[#C5A059]/75 flex items-center justify-center text-sm font-bold text-[#FAF7F2] shrink-0 shadow-lg ${tvCircleFocus}`}
           >
@@ -1577,8 +1725,8 @@ export default function GuestTvPage() {
           </nav>
         </div>
 
-        {/* Direita: Status Sutil (Música + DND se ativo + Assinatura CorpFlats + Relógio Clean) */}
-        <div className="flex items-center gap-3.5 shrink-0">
+        {/* Direita: Áudio Ambiente + Clima Ao Vivo Google Maps + Assinatura CorpFlats + Relógio */}
+        <div className="flex items-center gap-3 shrink-0">
           {/* Mini Pill de Áudio Ambiente (Translúcido Minimalista) */}
           <div className="hidden md:flex items-center gap-1 bg-white/8 backdrop-blur-xl border border-white/10 rounded-full pl-2.5 pr-1 py-1">
             <span
@@ -1586,7 +1734,7 @@ export default function GuestTvPage() {
                 isPlaying ? "bg-[#E5C98B] animate-pulse" : "bg-white/35"
               }`}
             />
-            <span className="text-[11px] font-medium text-white/80 max-w-[110px] truncate px-1">
+            <span className="text-[11px] font-medium text-white/80 max-w-[105px] truncate px-1">
               {isPlaying ? currentTrack.title : "Som ambiente"}
             </span>
             <button
@@ -1631,6 +1779,25 @@ export default function GuestTvPage() {
             </button>
           </div>
 
+          {/* Clima Ao Vivo Google Maps Platform */}
+          {weatherData?.temperatureC !== undefined && weatherData?.temperatureC !== null && (
+            <button
+              type="button"
+              data-tv-focusable="true"
+              onClick={() => setActiveTab("guide")}
+              className={`hidden lg:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/8 backdrop-blur-xl border border-white/10 text-xs text-white/90 ${tvPillFocus}`}
+            >
+              {String(weatherData.conditionType || "").toUpperCase().includes("RAIN") ? (
+                <CloudRain className="w-3.5 h-3.5 text-[#E5C98B]" />
+              ) : String(weatherData.conditionType || "").toUpperCase().includes("CLOUD") ? (
+                <Cloud className="w-3.5 h-3.5 text-[#E5C98B]" />
+              ) : (
+                <Sun className="w-3.5 h-3.5 text-[#E5C98B]" />
+              )}
+              <span className="font-semibold tabular-nums">{weatherData.temperatureC}°C</span>
+            </button>
+          )}
+
           {tvData?.dnd?.active && (
             <button
               type="button"
@@ -1657,7 +1824,7 @@ export default function GuestTvPage() {
       </header>
 
       {/* ══════════════════════════════════════════════════════════════════════ */}
-      {/* PALCO CENTRAL GOOGLE TV (FULL-BLEED HERO + SEUS APPS + TRILHO 16:9)   */}
+      {/* PALCO CENTRAL GOOGLE TV (MESMA ARQUITETURA ABERTA EM TODAS AS ABAS)    */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       <main className="relative z-20 flex-1 px-7 sm:px-11 pb-4 pt-1 flex flex-col justify-between overflow-y-auto lg:overflow-hidden">
         {/* ── ABA 1: PARA VOCÊ (HOME AUTÊNTICA GOOGLE TV) ─────────────────── */}
@@ -1675,12 +1842,18 @@ export default function GuestTvPage() {
                     <span className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[#E5C98B]">
                       {resolvedHeroEyebrow}
                     </span>
+                    {res?.isCheckoutToday && (
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#C5A059] text-[#091E26] text-[10.5px] font-bold">
+                        <Clock className="w-3 h-3" />
+                        <span>Hoje é seu check-out · até {res.checkoutTime || "12:00"}</span>
+                      </span>
+                    )}
                     {activeHold && (
                       <button
                         type="button"
                         data-tv-focusable="true"
                         onClick={() => openStayFeature("extend")}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#C5A059] text-[#091E26] text-[10.5px] font-bold ${tvPillFocus}`}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-[10.5px] font-bold ${tvPillFocus}`}
                       >
                         <Clock className="w-3 h-3" />
                         <span>PIX Diária Extra Pendente</span>
@@ -1696,23 +1869,64 @@ export default function GuestTvPage() {
                     {resolvedHeroSub}
                   </p>
 
-                  {/* Ações em Pílula Google TV (Marfim Boutique #FAF7F2 + Vidro Translúcido) */}
+                  {/* Ações em Pílula Google TV (incluindo Botão Prático de Check-out no Dia da Saída + QR Área do Hóspede) */}
                   <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
-                    <button
-                      type="button"
-                      data-tv-focusable="true"
-                      data-tv-autofocus="true"
-                      onFocus={() => {
-                        setSpotlightTitle("");
-                        setSpotlightNote("");
-                        setSpotlightEyebrow("");
-                      }}
-                      onClick={activeSlide.onCta}
-                      className={`px-5 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-[13px] inline-flex items-center gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.4)] ${tvPillFocus}`}
-                    >
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                      <span>{activeSlide.ctaLabel}</span>
-                    </button>
+                    {res?.isCheckoutToday ? (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus="true"
+                        onFocus={() => {
+                          setSpotlightBackdrop("/photos/soho/11-lobby-elevadores-1600w.webp");
+                          setSpotlightEyebrow(`Dia do Check-out · Até ${res.checkoutTime || "12:00"}`);
+                          setSpotlightTitle("Fazer check-out do flat");
+                          setSpotlightNote(
+                            "Já está saindo com as malas? Pressione OK para abrir a confirmação: avisamos recepção e governança na hora, desconectamos seus streamings desta TV e enviamos eventual frigobar no WhatsApp."
+                          );
+                        }}
+                        onClick={() => setCheckoutConfirmOpen(true)}
+                        className={`px-5 py-2.5 rounded-full bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-bold text-[13px] inline-flex items-center gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.45)] ${tvPillFocus}`}
+                      >
+                        <LogOut className="w-4 h-4" />
+                        <span>Fazer check-out</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus="true"
+                        onFocus={() => {
+                          setSpotlightTitle("");
+                          setSpotlightNote("");
+                          setSpotlightEyebrow("");
+                        }}
+                        onClick={activeSlide.onCta}
+                        className={`px-5 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-[13px] inline-flex items-center gap-2 shadow-[0_10px_28px_rgba(0,0,0,0.4)] ${tvPillFocus}`}
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                        <span>{activeSlide.ctaLabel}</span>
+                      </button>
+                    )}
+
+                    {res?.portalFullUrl && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onFocus={() => {
+                          setSpotlightBackdrop("/photos/soho/02-flat-integrado-1600w.webp");
+                          setSpotlightEyebrow("No seu celular · QR Code instantâneo");
+                          setSpotlightTitle("Área do hóspede");
+                          setSpotlightNote(
+                            "Aponte a câmera do celular para acessar sua reserva completa, comprovantes, garagem, café, mapa e WhatsApp direto."
+                          );
+                        }}
+                        onClick={() => setPortalQrModalOpen(true)}
+                        className={`px-4 py-2.5 rounded-full bg-white/12 hover:bg-white/20 backdrop-blur-xl border border-white/15 text-[#FAF7F2] text-[13px] font-semibold inline-flex items-center gap-2 ${tvPillFocus}`}
+                      >
+                        <QrCode className="w-3.5 h-3.5 text-[#E5C98B]" />
+                        <span>Área do hóspede</span>
+                      </button>
+                    )}
 
                     {res && (
                       <button
@@ -2055,19 +2269,57 @@ export default function GuestTvPage() {
                       </div>
                     </button>
 
-                    {/* Poster 6: Check-out Express */}
+                    {/* Poster 6: Área do Hóspede no Celular (QR Code) */}
+                    {res?.portalFullUrl && (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        onFocus={() => {
+                          setSpotlightBackdrop("/photos/soho/02-flat-integrado-1600w.webp");
+                          setSpotlightEyebrow("No seu celular · QR Code instantâneo");
+                          setSpotlightTitle("Área do hóspede");
+                          setSpotlightNote(
+                            "Escaneie o QR Code na TV para abrir sua reserva completa no celular (garagem, café, mapa, boletos e WhatsApp)."
+                          );
+                        }}
+                        onClick={() => setPortalQrModalOpen(true)}
+                        className={`group relative shrink-0 w-[212px] xl:w-[240px] aspect-[16/9] rounded-[16px] overflow-hidden bg-[#091E26] text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
+                      >
+                        <img
+                          src="/photos/soho/02-flat-integrado-640w.webp"
+                          alt=""
+                          className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/94 via-[#091E26]/42 to-transparent" />
+                        <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-[#FAF7F2]/92 text-[#091E26] text-[9.5px] font-bold">
+                          QR Celular
+                        </span>
+                        <div className="absolute inset-x-3 bottom-2.5">
+                          <p className="text-[13.5px] font-semibold text-[#FAF7F2] leading-tight truncate">
+                            Área do hóspede
+                          </p>
+                          <p className="text-[11px] text-white/70 truncate">
+                            Abrir no seu celular
+                          </p>
+                        </div>
+                      </button>
+                    )}
+
+                    {/* Poster 7: Check-out Express (abre confirmação anti-clique acidental) */}
                     <button
                       type="button"
                       data-tv-focusable="true"
                       onFocus={() => {
                         setSpotlightBackdrop("/photos/soho/11-lobby-elevadores-1600w.webp");
-                        setSpotlightEyebrow("Saída Sem Fila • Privacidade Total");
-                        setSpotlightTitle("Check-out express");
+                        setSpotlightEyebrow(
+                          res?.isCheckoutToday ? `Hoje é seu check-out · Até ${res.checkoutTime || "12:00"}` : "Saída Sem Fila · Privacidade Total"
+                        );
+                        setSpotlightTitle("Fazer check-out");
                         setSpotlightNote(
-                          "Avise a recepção em 1 clique e desconecte automaticamente suas contas de streaming desta TV."
+                          "Já está saindo com as malas? Pressione OK para confirmar — avisamos a recepção e governança na hora e desconectamos seus streamings desta TV."
                         );
                       }}
-                      onClick={() => openStayFeature("checkout")}
+                      onClick={() => setCheckoutConfirmOpen(true)}
                       className={`group relative shrink-0 w-[212px] xl:w-[240px] aspect-[16/9] rounded-[16px] overflow-hidden bg-[#091E26] text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
                     >
                       <img
@@ -2076,9 +2328,14 @@ export default function GuestTvPage() {
                         className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
                       />
                       <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/94 via-[#091E26]/42 to-transparent" />
+                      {res?.isCheckoutToday && (
+                        <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-[#C5A059] text-[#091E26] text-[9.5px] font-bold">
+                          Hoje até {res.checkoutTime || "12:00"}
+                        </span>
+                      )}
                       <div className="absolute inset-x-3 bottom-2.5">
                         <p className="text-[13.5px] font-semibold text-[#FAF7F2] leading-tight truncate">
-                          Check-out express
+                          Fazer check-out
                         </p>
                         <p className="text-[11px] text-white/70 truncate">
                           Confirmar saída do flat
@@ -2088,15 +2345,15 @@ export default function GuestTvPage() {
                   </>
                 )}
 
-                {/* Poster Lazer Soho (sempre visível) */}
+                {/* Poster Mapa & Soho (sempre visível) */}
                 <button
                   type="button"
                   data-tv-focusable="true"
                   onFocus={() => {
                     setSpotlightBackdrop("/photos/soho/06-cobertura-jacuzzi-1600w.webp");
-                    setSpotlightEyebrow("Edifício Soho • Lazer & Bem-Estar");
-                    setSpotlightTitle("Cobertura, Jacuzzi & Spa");
-                    setSpotlightNote("Conheça a jacuzzi panorâmica, saunas, academia e dicas selecionadas do entorno.");
+                    setSpotlightEyebrow("Google Maps · Cobertura Soho");
+                    setSpotlightTitle("Mapa, entorno & lazer");
+                    setSpotlightNote("Explore a jacuzzi, academia, restaurantes próximos e rotas com trânsito ao vivo via QR Code.");
                   }}
                   onClick={() => setActiveTab("guide")}
                   className={`group relative shrink-0 w-[212px] xl:w-[240px] aspect-[16/9] rounded-[16px] overflow-hidden bg-[#091E26] text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
@@ -2108,14 +2365,14 @@ export default function GuestTvPage() {
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/94 via-[#091E26]/32 to-transparent" />
                   <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-[#071318]/70 backdrop-blur-md text-[#E5C98B] text-[9.5px] font-semibold">
-                    Rooftop
+                    Google Maps
                   </span>
                   <div className="absolute inset-x-3 bottom-2.5">
                     <p className="text-[13.5px] font-semibold text-[#FAF7F2] leading-tight truncate">
-                      Lazer Soho & Guia
+                      Mapa &amp; Lazer Soho
                     </p>
                     <p className="text-[11px] text-white/70 truncate">
-                      Jacuzzi, spa e academia
+                      Rotas, gastronomia e rooftop
                     </p>
                   </div>
                 </button>
@@ -2124,163 +2381,238 @@ export default function GuestTvPage() {
           </div>
         )}
 
-        {/* ── ABA 2: TV AO VIVO & APPS (GOOGLE TV LIVE & APPS WALL) ───────── */}
+        {/* ── ABA 2: TV AO VIVO & APPS (MESMA ARQUITETURA ABERTA DA HOME) ─── */}
         {activeTab === "apps" && (
-          <div className="my-auto max-w-6xl w-full mx-auto space-y-6 py-2">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                  Xiaomi Google TV • 4K HDR &amp; Google Cast
+          <div className="flex flex-col justify-between h-full gap-3">
+            {/* Hero Aberto */}
+            <section className="flex-1 min-h-[195px] flex flex-col justify-end pb-2 pt-3">
+              <div className="max-w-xl space-y-2">
+                <span className="text-[11px] font-semibold tracking-[0.14em] uppercase text-[#E5C98B]">
+                  {spotlightEyebrow || "Xiaomi Google TV · 4K HDR & Google Cast"}
+                </span>
+                <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                  {spotlightTitle || tvData?.entertainment?.iptvProvider?.name || "TV ao vivo & streamings"}
+                </h1>
+                <p className="text-sm sm:text-[15px] text-white/78 max-w-lg line-clamp-2">
+                  {spotlightNote ||
+                    "Grade de canais ao vivo sem cabo e seus aplicativos em 4K. Privacidade total: desconectamos suas contas automaticamente no check-out."}
                 </p>
-                <h2 className="text-3xl sm:text-4xl font-semibold tracking-tight text-[#FAF7F2] mt-1">
-                  TV ao vivo &amp; seus apps
-                </h2>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1.5">
+                  {tvData?.entertainment?.iptvProvider?.enabled && (
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      data-tv-autofocus="true"
+                      onClick={() => handleLaunchStreamingApp(tvData.entertainment.iptvProvider)}
+                      className={`px-5 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-[13px] inline-flex items-center gap-2 shadow-xl ${tvPillFocus}`}
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                      <span>Assistir TV ao vivo agora</span>
+                    </button>
+                  )}
+                  <span className="px-4 py-2.5 rounded-full bg-white/10 backdrop-blur-xl border border-white/12 text-xs font-medium text-white/85">
+                    Logout automático no check-out
+                  </span>
+                </div>
               </div>
-              <span className="px-4 py-1.5 rounded-full bg-white/10 backdrop-blur-xl border border-white/15 text-[#FAF7F2] text-xs font-medium">
-                Privacidade automática: logins removidos no check-out
-              </span>
-            </div>
+            </section>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-              {tvData?.entertainment?.iptvProvider?.enabled && (
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  data-tv-autofocus="true"
-                  onClick={() => handleLaunchStreamingApp(tvData.entertainment.iptvProvider)}
-                  className={`sm:col-span-2 h-44 rounded-[22px] p-6 flex flex-col justify-between text-left border border-[#C5A059]/60 shadow-2xl relative overflow-hidden ${tvTileFocus}`}
-                  style={{ background: "linear-gradient(135deg, #0F3D4C 0%, #091E26 55%, #1E0A0D 100%)" }}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#FAF7F2] text-[#091E26] text-[11px] font-bold">
-                      <span className="w-2 h-2 rounded-full bg-red-600 animate-pulse" />
-                      Ao vivo via fibra
+            {/* Trilho 1: Círculos "Seus apps" */}
+            <section className="space-y-2">
+              <h2 className="text-[14px] font-medium text-white/88">Aplicativos instalados na Xiaomi Box</h2>
+              <div className="flex items-start gap-5 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {tvData?.entertainment?.iptvProvider?.enabled && (
+                  <button
+                    type="button"
+                    data-tv-focusable="true"
+                    onFocus={() => {
+                      setSpotlightEyebrow("TV ao vivo HD · Sem cabo");
+                      setSpotlightTitle(tvData.entertainment.iptvProvider.name);
+                      setSpotlightNote(tvData.entertainment.iptvProvider.subtitle);
+                    }}
+                    onClick={() => handleLaunchStreamingApp(tvData.entertainment.iptvProvider)}
+                    className="group shrink-0 w-[80px] flex flex-col items-center gap-1.5 outline-none [scroll-snap-align:start]"
+                  >
+                    <div
+                      className="relative w-[68px] h-[68px] rounded-full flex flex-col items-center justify-center border border-[#C5A059]/60 shadow-xl transition-transform duration-200 group-focus:scale-[1.14] group-focus:ring-[2.5px] group-focus:ring-[#FAF7F2] group-focus:ring-offset-[3px] group-focus:ring-offset-[#071318]"
+                      style={{ background: "linear-gradient(145deg, #D91E2A 0%, #7C0D16 100%)" }}
+                    >
+                      <span className="text-[15px] font-black text-white leading-none">tv+</span>
+                      <span className="text-[8px] font-bold uppercase text-white/90 mt-0.5">AO VIVO</span>
+                      <span className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 border-2 border-[#071318]" />
+                    </div>
+                    <span className="text-[11px] font-medium text-white/75 group-focus:text-[#FAF7F2] truncate w-full text-center">
+                      TV ao vivo
                     </span>
-                    <Tv className="w-6 h-6 text-[#E5C98B]" />
-                  </div>
-                  <div>
-                    <p className="text-2xl font-semibold text-[#FAF7F2]">
-                      {tvData.entertainment.iptvProvider.name}
-                    </p>
-                    <p className="text-xs text-white/75 mt-1">
-                      {tvData.entertainment.iptvProvider.subtitle}
-                    </p>
-                  </div>
-                </button>
-              )}
+                  </button>
+                )}
 
-              {(tvData?.entertainment?.streamingApps || []).map((appItem: any) => {
-                const theme = STREAMING_CARD_THEMES[appItem.id] || {
-                  bg: "linear-gradient(135deg, #091E26 0%, #0F3D4C 100%)",
-                  badge: appItem.accentHex || "#C5A059",
-                  wordmark: appItem.name
-                };
-                return (
+                {(tvData?.entertainment?.streamingApps || []).map((appItem: any) => (
                   <button
                     key={appItem.id}
                     type="button"
                     data-tv-focusable="true"
+                    onFocus={() => {
+                      setSpotlightEyebrow("App oficial 4K Ultra HD");
+                      setSpotlightTitle(appItem.name);
+                      setSpotlightNote(`${appItem.subtitle} · Pressione Home no controle para voltar ao CorpFlats.`);
+                    }}
                     onClick={() => handleLaunchStreamingApp(appItem)}
-                    style={{ background: theme.bg }}
-                    className={`h-44 rounded-[22px] border border-white/12 p-5 flex flex-col justify-between text-left shadow-2xl ${tvTileFocus}`}
+                    className="group shrink-0 w-[80px] flex flex-col items-center gap-1.5 outline-none [scroll-snap-align:start]"
                   >
-                    <div className="w-11 h-11 rounded-full overflow-hidden border border-white/15 shadow">
+                    <div className="w-[68px] h-[68px] rounded-full overflow-hidden border border-white/15 shadow-xl transition-transform duration-200 group-focus:scale-[1.14] group-focus:ring-[2.5px] group-focus:ring-[#FAF7F2] group-focus:ring-offset-[3px] group-focus:ring-offset-[#071318]">
                       {renderGoogleTvAppGlyph(appItem.id, appItem.name)}
                     </div>
-                    <div>
-                      <p className="text-xl font-semibold text-white tracking-tight">{theme.wordmark}</p>
-                      <p className="text-xs text-white/72 mt-0.5 truncate">{appItem.subtitle}</p>
-                    </div>
+                    <span className="text-[11px] font-medium text-white/75 group-focus:text-[#FAF7F2] truncate w-full text-center">
+                      {appItem.name}
+                    </span>
                   </button>
-                );
-              })}
-            </div>
+                ))}
+              </div>
+            </section>
+
+            {/* Trilho 2: Tiles 16:9 de Destaque Streaming */}
+            <section className="space-y-2 pb-1">
+              <h2 className="text-[14px] font-medium text-white/88">Abrir em tela cheia 4K</h2>
+              <div className="flex gap-4 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {(tvData?.entertainment?.streamingApps || []).map((appItem: any) => {
+                  const theme = STREAMING_CARD_THEMES[appItem.id] || {
+                    bg: "linear-gradient(135deg, #091E26 0%, #0F3D4C 100%)",
+                    badge: appItem.accentHex || "#C5A059",
+                    wordmark: appItem.name
+                  };
+                  return (
+                    <button
+                      key={`tile-${appItem.id}`}
+                      type="button"
+                      data-tv-focusable="true"
+                      onClick={() => handleLaunchStreamingApp(appItem)}
+                      style={{ background: theme.bg }}
+                      className={`shrink-0 w-[212px] aspect-[16/9] rounded-[16px] border border-white/12 p-4 flex flex-col justify-between text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
+                    >
+                      <span className="text-[9.5px] font-semibold uppercase tracking-widest text-white/70">4K App</span>
+                      <div>
+                        <p className="text-lg font-bold text-white leading-tight">{theme.wordmark}</p>
+                        <p className="text-[10.5px] text-white/75 truncate">{appItem.subtitle}</p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
           </div>
         )}
 
-        {/* ── ABA 3: CAFÉ NO QUARTO (GOOGLE TV DARK GLASS + FOTOS FULL-BLEED) ── */}
+        {/* ── ABA 3: CAFÉ NO QUARTO (MESMA ARQUITETURA ABERTA DA HOME) ─────── */}
         {activeTab === "breakfast" && (
-          <div className="my-auto max-w-[1380px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch py-1">
-            {/* Painel Esquerdo: Barra Lateral Translúcida Google TV */}
-            <div className="lg:col-span-4 rounded-[26px] bg-[#0B202A]/75 backdrop-blur-2xl border border-white/12 p-5 flex flex-col justify-between gap-4 shadow-2xl">
-              <div className="space-y-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                    Room Service · {tvData?.breakfast?.targetDateBr}
-                  </span>
-                  {tvData?.breakfast?.existingOrder && (
-                    <span className="px-2.5 py-0.5 rounded-full bg-[#C5A059]/20 border border-[#C5A059]/50 text-[#E5C98B] text-[10px] font-semibold">
-                      Agendado {tvData.breakfast.existingOrder.deliveryTime}
+          <div className="flex flex-col justify-between h-full gap-3">
+            {/* CAMADA A: HERO ABERTO DO CAFÉ (FOTO FULL-BLEED DO PRATO FOCADO + CONTROLES EM PÍLULA) */}
+            <section className="flex-1 min-h-[195px] flex flex-col justify-end pb-1 pt-2">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                <div className="max-w-2xl space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                      Room Service · Entrega {tvData?.breakfast?.targetDateBr}
                     </span>
-                  )}
-                </div>
-                <h2 className="text-2xl font-semibold tracking-tight text-[#FAF7F2] leading-tight">
-                  Café da manhã na suíte
-                </h2>
-
-                {/* Seletor Pílula Google TV: Cesta Padrão vs Personalizar */}
-                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full bg-white/[0.06] border border-white/10">
-                  <button
-                    type="button"
-                    data-tv-focusable="true"
-                    data-tv-autofocus="true"
-                    onClick={() => setBfMode("standard")}
-                    className={`py-2 px-3 rounded-full text-xs font-semibold transition-all ${
-                      bfMode === "standard"
-                        ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow"
-                        : "text-white/75 hover:text-white"
-                    } ${tvPillFocus}`}
-                  >
-                    Cesta padrão
-                  </button>
-                  <button
-                    type="button"
-                    data-tv-focusable="true"
-                    onClick={() => setBfMode("custom")}
-                    className={`py-2 px-3 rounded-full text-xs font-semibold transition-all ${
-                      bfMode === "custom"
-                        ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow"
-                        : "text-white/75 hover:text-white"
-                    } ${tvPillFocus}`}
-                  >
-                    Personalizar (23)
-                  </button>
-                </div>
-
-                {/* Horário de Entrega em Pílulas Translúcidas */}
-                <div className="space-y-2.5 pt-1">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-white/70">Horário de entrega</span>
-                    <strong className="font-mono text-[#E5C98B] text-sm">{bfTimeSlot}</strong>
+                    {tvData?.breakfast?.existingOrder && (
+                      <span className="px-2.5 py-0.5 rounded-full bg-[#C5A059] text-[#091E26] text-[10px] font-bold">
+                        Já agendado para {tvData.breakfast.existingOrder.deliveryTime}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex flex-wrap gap-1.5">
+
+                  <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                    {bfMode === "custom" && focusedBfItem ? focusedBfItem.value : "Café da manhã na suíte"}
+                  </h1>
+
+                  <p className="text-sm sm:text-[15px] text-white/78 max-w-xl line-clamp-2">
+                    {bfMode === "custom" && focusedBfItem
+                      ? `${focusedBfItem.subtitle} · ${Object.values(bfSelectedByCat).flat().length} itens marcados para entrega às ${bfTimeSlot}.`
+                      : "Servido na porta do flat com café e leite quentinhos, suco natural, pão francês e pão de queijo, frios, manteiga, bolo do dia e fruta fresca."}
+                  </p>
+
+                  {/* Pílulas Flutuantes de Modo + Horário + Confirmação direto no Hero Aberto */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                    {tvData?.breakfast?.included && tvData?.breakfast?.eligibleForTargetDate ? (
+                      <button
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus="true"
+                        disabled={busyAction}
+                        onClick={handleSubmitBreakfast}
+                        className={`px-5 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-[13px] inline-flex items-center gap-2 shadow-xl ${tvPillFocus}`}
+                      >
+                        <Check className="w-4 h-4 stroke-[2.8]" />
+                        <span>Confirmar pedido às {bfTimeSlot}</span>
+                      </button>
+                    ) : (
+                      <span className="px-4 py-2 rounded-full bg-white/10 text-xs text-white/80">
+                        {!tvData?.breakfast?.included ? "Sem café incluso na tarifa" : "Sem nova manhã elegível"}
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      onClick={() => {
+                        setBfMode("standard");
+                        setFocusedBfItem(null);
+                      }}
+                      className={`px-4 py-2.5 rounded-full backdrop-blur-xl border text-[12.5px] font-semibold ${
+                        bfMode === "standard"
+                          ? "bg-[#C5A059] border-[#E5C98B] text-[#091E26] font-bold"
+                          : "bg-white/10 border-white/15 text-[#FAF7F2]"
+                      } ${tvPillFocus}`}
+                    >
+                      Cesta padrão
+                    </button>
+
+                    <button
+                      type="button"
+                      data-tv-focusable="true"
+                      onClick={() => setBfMode("custom")}
+                      className={`px-4 py-2.5 rounded-full backdrop-blur-xl border text-[12.5px] font-semibold ${
+                        bfMode === "custom"
+                          ? "bg-[#C5A059] border-[#E5C98B] text-[#091E26] font-bold"
+                          : "bg-white/10 border-white/15 text-[#FAF7F2]"
+                      } ${tvPillFocus}`}
+                    >
+                      Personalizar (23 opções)
+                    </button>
+                  </div>
+                </div>
+
+                {/* Horário de Entrega Compacto Flutuante à Direita */}
+                <div className="flex flex-col items-start lg:items-end gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-white/65 mr-1">Horário:</span>
                     {bfHourGroups.map((hh) => (
                       <button
                         key={hh}
                         type="button"
                         data-tv-focusable="true"
                         onClick={() => setBfActiveHour(hh)}
-                        className={`px-3 py-1 rounded-full text-[11px] font-semibold border transition-all ${
+                        className={`px-3 py-1 rounded-full text-[11px] font-semibold ${
                           bfActiveHour === hh
-                            ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2] font-bold"
-                            : "bg-white/[0.07] text-white/80 border-white/10 hover:bg-white/12"
+                            ? "bg-[#FAF7F2] text-[#091E26] font-bold"
+                            : "bg-white/10 text-white/80 hover:bg-white/18"
                         } ${tvPillFocus}`}
                       >
                         {hh}h
                       </button>
                     ))}
                   </div>
-                  <div className="grid grid-cols-4 gap-1.5">
-                    {visibleBfSlots.slice(0, 8).map((slot) => (
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    {visibleBfSlots.slice(0, 6).map((slot) => (
                       <button
                         key={slot}
                         type="button"
                         data-tv-focusable="true"
                         onClick={() => setBfTimeSlot(slot)}
-                        className={`py-1.5 rounded-full text-xs font-mono font-semibold border transition-all ${
+                        className={`px-3 py-1 rounded-full text-xs font-mono font-semibold ${
                           bfTimeSlot === slot
-                            ? "bg-[#C5A059] text-[#091E26] border-[#E5C98B] font-bold"
-                            : "bg-white/[0.06] text-white/85 border-white/10 hover:bg-white/12"
+                            ? "bg-[#C5A059] text-[#091E26] font-bold"
+                            : "bg-white/10 text-white/85 hover:bg-white/18"
                         } ${tvPillFocus}`}
                       >
                         {slot}
@@ -2289,181 +2621,208 @@ export default function GuestTvPage() {
                   </div>
                 </div>
               </div>
+            </section>
 
-              {tvData?.breakfast?.included && tvData?.breakfast?.eligibleForTargetDate ? (
-                <button
-                  type="button"
-                  data-tv-focusable="true"
-                  disabled={busyAction}
-                  onClick={handleSubmitBreakfast}
-                  className={`w-full py-3 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-sm shadow-xl ${tvPillFocus}`}
-                >
-                  Confirmar pedido às {bfTimeSlot}
-                </button>
-              ) : (
-                <p className="text-xs text-white/75 bg-white/[0.06] p-3.5 rounded-2xl border border-white/10">
-                  {!tvData?.breakfast?.included
-                    ? "Reserva sem café incluso. Fale com a recepção no WhatsApp (22) 99712-4021 para incluir."
-                    : "Sem nova manhã elegível nesta reserva."}
-                </p>
-              )}
-            </div>
-
-            {/* Palco Direito: Vitrine Google TV Full-Bleed das Fotos Reais do Café */}
-            <div className="lg:col-span-8 rounded-[26px] bg-[#091E26]/60 backdrop-blur-2xl border border-white/10 p-5 flex flex-col justify-between gap-4 shadow-2xl">
-              {bfMode === "standard" ? (
-                <div className="relative flex-1 min-h-[320px] rounded-[20px] overflow-hidden border border-white/12 flex items-end p-6 shadow-2xl">
-                  <BreakfastStandardPicture className="absolute inset-0 w-full h-full object-cover" />
-                  <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/95 via-[#071318]/45 to-transparent" />
-                  <div className="relative z-10 max-w-xl space-y-2">
-                    <span className="inline-block px-3 py-1 rounded-full bg-[#071318]/75 backdrop-blur-md border border-[#C5A059]/50 text-[#E5C98B] text-[10.5px] font-semibold uppercase tracking-wider">
-                      Cesta Completa Soho
-                    </span>
-                    <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2] leading-tight">
-                      Café padrão CorpFlats
-                    </h3>
-                    <p className="text-xs sm:text-sm text-white/80 leading-relaxed">
-                      Servido no seu flat com bule de café e leite quentinhos, suco de laranja natural, pão francês e pão de queijo na cestinha, queijo mussarela, presunto, manteiga, bolo caseiro do dia e fruta fresca.
-                    </p>
-                    <p className="text-xs text-[#E5C98B] font-medium pt-0.5">
-                      Quer trocar itens? Selecione &ldquo;Personalizar (23)&rdquo; ao lado.
-                    </p>
-                  </div>
+            {/* CAMADA B: PÍLULAS DE CATEGORIA SOLTAS + TRILHO HORIZONTAL FULL-BLEED DOS PRATOS */}
+            <section className="space-y-2.5 pb-1">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 overflow-x-auto py-1 [overscroll-behavior-x:contain] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {BREAKFAST_TV_CATEGORIES.map((cat) => {
+                    const active = bfMode === "custom" && bfActiveCatId === cat.id;
+                    const count = (bfSelectedByCat[cat.id] || []).length;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => {
+                          setBfMode("custom");
+                          setBfActiveCatId(cat.id);
+                        }}
+                        className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold transition-all ${
+                          active
+                            ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow"
+                            : "bg-white/8 text-white/80 hover:bg-white/15"
+                        } ${tvPillFocus}`}
+                      >
+                        {cat.label} ({count}/{cat.maxPick})
+                      </button>
+                    );
+                  })}
                 </div>
-              ) : (
-                <div className="space-y-3.5 flex-1 flex flex-col justify-between">
-                  {/* Pílulas de Categoria Google TV */}
-                  <div className="flex items-center gap-1.5 overflow-x-auto pb-1 [overscroll-behavior-x:contain] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                    {BREAKFAST_TV_CATEGORIES.map((cat) => {
-                      const active = bfActiveCatId === cat.id;
-                      const count = (bfSelectedByCat[cat.id] || []).length;
-                      return (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          data-tv-focusable="true"
-                          onClick={() => setBfActiveCatId(cat.id)}
-                          className={`shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-all ${
-                            active
-                              ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2] font-bold shadow"
-                              : "bg-white/[0.07] text-white/80 border-white/10 hover:bg-white/12"
-                          } ${tvPillFocus}`}
-                        >
-                          {cat.label} ({count}/{cat.maxPick})
-                        </button>
-                      );
-                    })}
-                  </div>
+                <span className="hidden sm:inline text-[11px] text-[#E5C98B] shrink-0">
+                  {Object.values(bfSelectedByCat).flat().length} itens selecionados
+                </span>
+              </div>
 
-                  {/* Cards Fotográficos Full-Bleed Sem Bordas Brancas (idêntico à Home Google TV) */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-3.5 my-auto">
-                    {currentBfCat.items.map((item) => {
-                      const pickedList = bfSelectedByCat[currentBfCat.id] || [];
-                      const selected = pickedList.includes(item.value);
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          data-tv-focusable="true"
-                          onClick={() => toggleBfFoodItem(currentBfCat.id, currentBfCat.maxPick, item.value)}
-                          className={`group relative aspect-[16/10] rounded-[16px] overflow-hidden bg-[#0F3D4C] text-left shadow-xl ${
-                            selected ? "ring-2 ring-[#C5A059]" : "opacity-85 hover:opacity-100"
-                          } ${tvTileFocus}`}
-                        >
-                          <BreakfastItemPicture
-                            slug={item.slug}
-                            alt={item.value}
-                            className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
-                          />
-                          <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/92 via-[#071318]/25 to-transparent" />
-                          {selected && (
-                            <span className="absolute top-2.5 right-2.5 w-6 h-6 rounded-full bg-[#FAF7F2] text-[#091E26] flex items-center justify-center shadow-lg">
-                              <Check className="w-3.5 h-3.5 stroke-[3]" />
-                            </span>
-                          )}
-                          <div className="absolute inset-x-3 bottom-2.5">
-                            <p className="font-semibold text-[13px] text-[#FAF7F2] leading-tight truncate">
-                              {item.value}
-                            </p>
-                            <p className="text-[10.5px] text-white/70 truncate">{item.subtitle}</p>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex items-center justify-between text-xs text-white/70 pt-2 border-t border-white/10">
-                    <span>
-                      Categoria: <strong className="text-[#E5C98B]">{currentBfCat.label}</strong> ({currentBfCat.rule})
-                    </span>
-                    <span>Total selecionado: {Object.values(bfSelectedByCat).flat().length} itens</span>
-                  </div>
-                </div>
-              )}
-            </div>
+              {/* Trilho Horizontal Aberto de Cartões Fotográficos Full-Bleed (idêntico à Home) */}
+              <div className="flex gap-4 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {currentBfCat.items.map((item) => {
+                  const pickedList = bfSelectedByCat[currentBfCat.id] || [];
+                  const selected = pickedList.includes(item.value);
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      data-tv-focusable="true"
+                      onFocus={() => {
+                        setBfMode("custom");
+                        setFocusedBfItem(item);
+                      }}
+                      onClick={() => {
+                        setBfMode("custom");
+                        toggleBfFoodItem(currentBfCat.id, currentBfCat.maxPick, item.value);
+                      }}
+                      className={`group relative shrink-0 w-[212px] xl:w-[240px] aspect-[16/10] rounded-[16px] overflow-hidden bg-[#0F3D4C] text-left shadow-xl [scroll-snap-align:start] ${
+                        selected ? "ring-2 ring-[#C5A059]" : "opacity-85 hover:opacity-100"
+                      } ${tvTileFocus}`}
+                    >
+                      <BreakfastItemPicture
+                        slug={item.slug}
+                        alt={item.value}
+                        className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/92 via-[#071318]/25 to-transparent" />
+                      {selected && (
+                        <span className="absolute top-2.5 right-2.5 w-6 h-6 rounded-full bg-[#FAF7F2] text-[#091E26] flex items-center justify-center shadow-lg">
+                          <Check className="w-3.5 h-3.5 stroke-[3]" />
+                        </span>
+                      )}
+                      <div className="absolute inset-x-3 bottom-2.5">
+                        <p className="font-semibold text-[13px] text-[#FAF7F2] leading-tight truncate">
+                          {item.value}
+                        </p>
+                        <p className="text-[10.5px] text-white/70 truncate">
+                          {selected ? "Incluído no pedido" : item.subtitle}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
           </div>
         )}
 
-        {/* ── ABA 4: FRIGOBAR (GOOGLE TV DARK GLASS + STUDIO PEDESTALS) ────── */}
+        {/* ── ABA 4: FRIGOBAR (MESMA ARQUITETURA ABERTA DA HOME) ──────────── */}
         {activeTab === "minibar" && (
-          <div className="my-auto max-w-[1380px] w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch py-1">
-            {/* Painel Esquerdo Translúcido Google TV */}
-            <div className="lg:col-span-4 rounded-[26px] bg-[#0B202A]/75 backdrop-blur-2xl border border-white/12 p-5 flex flex-col justify-between gap-4 shadow-2xl">
-              <div className="space-y-3.5">
-                <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                  Conveniência na Suíte
-                </span>
-                <h2 className="text-2xl font-semibold tracking-tight text-[#FAF7F2]">Frigobar &amp; Nota</h2>
+          <div className="flex flex-col justify-between h-full gap-3">
+            {/* CAMADA A: HERO ABERTO DO FRIGOBAR (SALDO + AVISO PÓS-CHECKOUT + OPÇÕES DE NF EM PÍLULAS) */}
+            <section className="flex-1 min-h-[195px] flex flex-col justify-end pb-1 pt-2">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                <div className="max-w-2xl space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                      Frigobar do Flat {flatNum} · Pagamento pós-check-out
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full bg-white/12 text-[#FAF7F2] text-[10.5px] font-mono font-bold">
+                      Consumo atual: {formatBRL(tvData?.minibar?.pendingBalance || 0)}
+                    </span>
+                  </div>
 
-                {/* Aviso obrigatório em vidro Champagne suave */}
-                <div className="rounded-2xl bg-[#C5A059]/12 border border-[#C5A059]/35 p-3.5 text-xs text-white/85 leading-relaxed">
-                  <strong className="text-[#E5C98B] block mb-0.5">Como funciona o pagamento?</strong>
-                  O fechamento e o link PIX/Cartão são liberados <strong>somente após o check-out</strong> e conferência de saída, direto no seu WhatsApp.
+                  <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                    Frigobar &amp; Nota Fiscal
+                  </h1>
+
+                  <p className="text-sm sm:text-[15px] text-white/78 max-w-xl leading-relaxed">
+                    O pagamento (PIX ou Cartão) é liberado <strong>somente após o check-out</strong> e conferência de saída, com link enviado automaticamente no seu WhatsApp já com a opção de Nota Fiscal escolhida aqui.
+                  </p>
+
+                  {/* Pílulas de Modo (Cardápio / Extrato / Opções de Nota) + Salvar */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                    {[
+                      { id: "menu", label: `Cardápio (${(tvData?.minibar?.catalog || []).length})` },
+                      { id: "statement", label: `Meu extrato (${formatBRL(tvData?.minibar?.pendingBalance || 0)})` },
+                      { id: "invoice", label: "Opções de Nota Fiscal" }
+                    ].map((t, idx) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus={idx === 0 ? "true" : undefined}
+                        onClick={() => setMinibarTab(t.id as any)}
+                        className={`px-4 py-2 rounded-full text-[12.5px] font-semibold transition-all ${
+                          minibarTab === t.id
+                            ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow-xl"
+                            : "bg-white/10 border border-white/12 text-[#FAF7F2] hover:bg-white/18"
+                        } ${tvPillFocus}`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                <div className="space-y-1.5 pt-1">
-                  {[
-                    { id: "menu", label: `Cardápio & Preços (${(tvData?.minibar?.catalog || []).length})` },
-                    { id: "statement", label: `Meu Consumo (${formatBRL(tvData?.minibar?.pendingBalance || 0)})` },
-                    { id: "invoice", label: "Preferência de Nota Fiscal" }
-                  ].map((t, idx) => (
+                {/* Preferência Rápida de Nota Fiscal Flutuante à Direita */}
+                <div className="flex flex-col items-start lg:items-end gap-1.5">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-[#E5C98B]">
+                    Preferência de Nota Fiscal (pós-check-out)
+                  </span>
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    {[
+                      { want: true, pref: "detailed", label: "Detalhada" },
+                      { want: true, pref: "minibar_consumption", label: "Consumo Frigobar" },
+                      { want: true, pref: "water", label: "Água" },
+                      { want: false, pref: "detailed", label: "Dispensar NF" }
+                    ].map((opt) => {
+                      const active =
+                        opt.want === mbWantsInvoice && (!opt.want || mbInvoicePref === opt.pref);
+                      return (
+                        <button
+                          key={opt.label}
+                          type="button"
+                          data-tv-focusable="true"
+                          onClick={() => {
+                            setMbWantsInvoice(opt.want);
+                            if (opt.want) setMbInvoicePref(opt.pref as any);
+                          }}
+                          className={`px-3 py-1.5 rounded-full text-[11px] font-semibold ${
+                            active
+                              ? "bg-[#C5A059] text-[#091E26] font-bold"
+                              : "bg-white/10 text-white/80 hover:bg-white/18"
+                          } ${tvPillFocus}`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                     <button
-                      key={t.id}
                       type="button"
                       data-tv-focusable="true"
-                      data-tv-autofocus={idx === 0 ? "true" : undefined}
-                      onClick={() => setMinibarTab(t.id as any)}
-                      className={`w-full px-4 py-2.5 rounded-full text-xs font-semibold flex items-center justify-between transition-all ${
-                        minibarTab === t.id
-                          ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow-lg"
-                          : "bg-white/[0.06] text-white/80 hover:bg-white/12"
-                      } ${tvPillFocus}`}
+                      disabled={busyAction}
+                      onClick={handleSaveMinibarPrefs}
+                      className={`px-3.5 py-1.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-[11px] font-bold shadow ${tvPillFocus}`}
                     >
-                      <span>{t.label}</span>
-                      <ChevronRight className="w-4 h-4 opacity-70" />
+                      Salvar NF
                     </button>
-                  ))}
+                  </div>
                 </div>
               </div>
+            </section>
 
-              <div className="rounded-2xl bg-white/[0.06] border border-white/10 px-4 py-3 flex items-center justify-between text-xs">
-                <span className="text-white/70">Saldo lançado até hoje</span>
-                <strong className="font-mono text-base text-[#E5C98B]">
-                  {formatBRL(tvData?.minibar?.pendingBalance || 0)}
-                </strong>
+            {/* CAMADA B: TRILHO HORIZONTAL ABERTO DE PRODUTOS / EXTRATO / CONFIGURAÇÃO NF */}
+            <section className="space-y-2 pb-1">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[14px] font-medium text-white/88">
+                  {minibarTab === "menu"
+                    ? "Itens disponíveis no seu frigobar"
+                    : minibarTab === "statement"
+                      ? "Conferências lançadas nesta estadia"
+                      : "Configuração detalhada da Nota Fiscal e divisão"}
+                </h2>
+                <span className="text-[11px] text-white/50 hidden sm:inline">
+                  Deslize com ◀ ▶ no controle
+                </span>
               </div>
-            </div>
 
-            {/* Palco Direito Frigobar Google TV Dark Glass */}
-            <div className="lg:col-span-8 rounded-[26px] bg-[#091E26]/60 backdrop-blur-2xl border border-white/10 p-5 shadow-2xl flex flex-col justify-center">
               {minibarTab === "menu" && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 max-h-[400px] overflow-y-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div className="flex gap-3.5 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   {(tvData?.minibar?.catalog || []).map((prod: any) => (
                     <div
                       key={prod.id}
                       tabIndex={-1}
                       data-tv-focusable="true"
-                      className={`rounded-[18px] bg-white/[0.07] border border-white/10 overflow-hidden flex flex-col justify-between shadow-lg ${tvTileFocus}`}
+                      className={`shrink-0 w-[166px] rounded-[18px] bg-white/[0.07] backdrop-blur-xl border border-white/10 overflow-hidden flex flex-col justify-between shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
                     >
                       <div className="relative h-24 bg-[#FAF7F2]/95 m-1.5 rounded-[13px] p-2 flex items-center justify-center">
                         <FrigobarPicture
@@ -2492,25 +2851,30 @@ export default function GuestTvPage() {
               )}
 
               {minibarTab === "statement" && (
-                <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div className="flex gap-3.5 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   {(tvData?.minibar?.dailyLaunches || []).length === 0 ? (
-                    <div className="text-center py-12 text-white/70 text-sm">
+                    <div className="px-5 py-6 rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white/75">
                       Nenhum item pago lançado no extrato desta estadia até o momento.
                     </div>
                   ) : (
                     (tvData.minibar.dailyLaunches || []).map((group: any) => (
-                      <div key={group.dateYmd} className="rounded-2xl bg-white/[0.06] border border-white/10 p-4">
+                      <div
+                        key={group.dateYmd}
+                        tabIndex={-1}
+                        data-tv-focusable="true"
+                        className={`shrink-0 w-[280px] rounded-[18px] bg-white/[0.07] backdrop-blur-xl border border-white/12 p-4 shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
+                      >
                         <div className="flex justify-between text-xs font-semibold text-[#E5C98B] uppercase mb-2">
                           <span>Conferência {group.dateBr}</span>
                           <span className="font-mono">{formatBRL(group.totalDayAmount)}</span>
                         </div>
                         <div className="divide-y divide-white/10">
                           {(group.items || []).map((it: any, idx: number) => (
-                            <div key={idx} className="py-2 flex justify-between text-xs sm:text-sm text-[#FAF7F2]">
-                              <span>
+                            <div key={idx} className="py-1.5 flex justify-between text-xs text-[#FAF7F2]">
+                              <span className="truncate pr-2">
                                 {it.quantity}x {it.productName}
                               </span>
-                              <span className="font-mono font-semibold text-[#E5C98B]">{formatBRL(it.totalPrice)}</span>
+                              <span className="font-mono text-[#E5C98B] shrink-0">{formatBRL(it.totalPrice)}</span>
                             </div>
                           ))}
                         </div>
@@ -2521,518 +2885,797 @@ export default function GuestTvPage() {
               )}
 
               {minibarTab === "invoice" && (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-3">
-                    <button
-                      type="button"
-                      data-tv-focusable="true"
-                      onClick={() => setMbWantsInvoice(true)}
-                      className={`p-4 rounded-2xl text-left border transition-all ${
-                        mbWantsInvoice
-                          ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2] shadow-lg"
-                          : "bg-white/[0.06] text-[#FAF7F2] border-white/10 hover:bg-white/10"
-                      } ${tvPillFocus}`}
-                    >
-                      <p className="font-bold text-sm">Emitir Nota Fiscal do Frigobar</p>
-                      <p className="text-xs opacity-75 mt-0.5">Pré-configurada para o pós-check-out.</p>
-                    </button>
-                    <button
-                      type="button"
-                      data-tv-focusable="true"
-                      onClick={() => setMbWantsInvoice(false)}
-                      className={`p-4 rounded-2xl text-left border transition-all ${
-                        !mbWantsInvoice
-                          ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2] shadow-lg"
-                          : "bg-white/[0.06] text-[#FAF7F2] border-white/10 hover:bg-white/10"
-                      } ${tvPillFocus}`}
-                    >
-                      <p className="font-bold text-sm">Dispensar Nota Fiscal</p>
-                      <p className="text-xs opacity-75 mt-0.5">Apenas recibo digital simples.</p>
-                    </button>
-                  </div>
-
-                  {mbWantsInvoice && (
-                    <div className="grid grid-cols-3 gap-3">
-                      {[
-                        { id: "detailed", title: "Itens Detalhados" },
-                        { id: "minibar_consumption", title: "Consumo de Frigobar" },
-                        { id: "water", title: "Água Mineral" }
-                      ].map((opt) => (
+                <div className="flex flex-wrap items-center gap-3 py-2">
+                  {tvData?.minibar?.canSplitBill && (
+                    <div className="flex items-center gap-2 px-4 py-2.5 rounded-full bg-white/[0.07] border border-white/12 text-xs">
+                      <span className="text-white/80">Dividir conta 50/50?</span>
+                      {(["titular", "half_and_half"] as const).map((mode) => (
                         <button
-                          key={opt.id}
+                          key={mode}
                           type="button"
                           data-tv-focusable="true"
-                          onClick={() => setMbInvoicePref(opt.id as any)}
-                          className={`p-3.5 rounded-full text-xs font-bold border transition-all ${
-                            mbInvoicePref === opt.id
-                              ? "bg-[#C5A059] text-[#091E26] border-[#E5C98B]"
-                              : "bg-white/[0.07] text-white/85 border-white/12 hover:bg-white/12"
+                          onClick={() => setMbSplitMode(mode)}
+                          className={`px-3 py-1 rounded-full text-xs font-semibold ${
+                            mbSplitMode === mode ? "bg-[#FAF7F2] text-[#091E26] font-bold" : "bg-white/10 text-white/80"
                           } ${tvPillFocus}`}
                         >
-                          {opt.title}
+                          {mode === "titular" ? "Titular" : "Dividir 50/50"}
                         </button>
                       ))}
                     </div>
                   )}
-
-                  {tvData?.minibar?.canSplitBill && (
-                    <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/[0.06] border border-white/10 p-3.5">
-                      <span className="text-xs text-white/80">Dividir conta do frigobar (50/50)?</span>
-                      <div className="flex gap-2">
-                        {(["titular", "half_and_half"] as const).map((mode) => (
-                          <button
-                            key={mode}
-                            type="button"
-                            data-tv-focusable="true"
-                            onClick={() => setMbSplitMode(mode)}
-                            className={`px-3.5 py-1.5 rounded-full text-xs font-semibold ${
-                              mbSplitMode === mode
-                                ? "bg-[#FAF7F2] text-[#091E26] font-bold"
-                                : "bg-white/10 text-white/80"
-                            } ${tvPillFocus}`}
-                          >
-                            {mode === "titular" ? "Titular" : "Dividir 50/50"}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="flex justify-end pt-2">
-                    <button
-                      type="button"
-                      data-tv-focusable="true"
-                      disabled={busyAction}
-                      onClick={handleSaveMinibarPrefs}
-                      className={`px-6 py-3 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-sm shadow-xl ${tvPillFocus}`}
-                    >
-                      Salvar preferência na reserva
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    data-tv-focusable="true"
+                    disabled={busyAction}
+                    onClick={handleSaveMinibarPrefs}
+                    className={`px-6 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-xs shadow-xl ${tvPillFocus}`}
+                  >
+                    Salvar preferências fiscais na reserva
+                  </button>
                 </div>
               )}
-            </div>
+            </section>
           </div>
         )}
 
-        {/* ── ABA 5: MINHA ESTADIA (GOOGLE TV SETTINGS DRAWER TRANSLÚCIDO) ─── */}
+        {/* ── ABA 5: ESTADIA (MESMA ARQUITETURA ABERTA DA HOME + QR PORTAL) ── */}
         {activeTab === "stay" && (
-          <div className="my-auto max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch py-1">
-            {/* Menu Lateral Esquerdo Google TV */}
-            <div className="lg:col-span-4 rounded-[26px] bg-[#0B202A]/75 backdrop-blur-2xl border border-white/12 p-4 flex flex-col justify-center gap-1.5 shadow-2xl">
-              <p className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B] px-3 mb-1.5">
-                Serviços da suíte
-              </p>
-              {[
-                { id: "dnd", label: tvData?.dnd?.scope === "b2b_all" ? "Não perturbe" : "Não perturbe frigobar", icon: BellOff },
-                { id: "nfse", label: "Nota Fiscal (NFS-e)", icon: FileText },
-                { id: "extend", label: "Diária extra (estender)", icon: CalendarPlus },
-                { id: "wifi", label: "Wi-Fi QR Code", icon: Wifi },
-                { id: "checkout", label: "Check-out express", icon: LogOut }
-              ].map((item) => {
-                const Icon = item.icon;
-                const active = staySub === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    data-tv-focusable="true"
-                    onClick={() => setStaySub(item.id as StaySubPanel)}
-                    className={`w-full px-4 py-3 rounded-full flex items-center justify-between text-left text-sm transition-all ${
-                      active
-                        ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow-lg"
-                        : "text-white/80 font-medium hover:bg-white/10"
-                    } ${tvPillFocus}`}
-                  >
-                    <span className="flex items-center gap-3">
-                      <Icon className={`w-4 h-4 ${active ? "text-[#0F3D4C]" : "text-[#E5C98B]"}`} />
-                      <span>{item.label}</span>
-                    </span>
-                    <ChevronRight className="w-4 h-4 opacity-55" />
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Palco Direito em Vidro Translúcido Escuro Google TV */}
-            <div className="lg:col-span-8 rounded-[26px] bg-[#091E26]/65 backdrop-blur-2xl text-[#FAF7F2] border border-white/12 p-6 sm:p-8 shadow-2xl flex flex-col justify-center">
-              {staySub === "dnd" && (
-                <div className="space-y-5">
-                  <div>
-                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                      Privacidade do quarto
-                    </span>
-                    <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2] mt-1">{tvData?.dnd?.title}</h3>
-                    <p className="text-xs sm:text-sm text-white/75 mt-1.5">{tvData?.dnd?.subtitle}</p>
-                  </div>
-
-                  {!tvData?.dnd?.available ? (
-                    <div className="p-4 rounded-2xl bg-white/[0.06] border border-white/10 text-sm text-white/80">
-                      {tvData?.dnd?.reasonUnavailable}
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <button
-                        type="button"
-                        data-tv-focusable="true"
-                        data-tv-autofocus="true"
-                        disabled={busyAction}
-                        onClick={() => handleToggleDnd(true, "today")}
-                        className={`p-4 rounded-2xl border text-left transition-all ${
-                          tvData?.dnd?.active && tvData?.dnd?.mode === "today"
-                            ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2]"
-                            : "bg-white/[0.07] hover:bg-white/12 text-[#FAF7F2] border-white/12"
-                        } ${tvPillFocus}`}
-                      >
-                        <p className="font-bold text-sm">Ativar só hoje</p>
-                        <p className="text-xs opacity-75 mt-1">Suspende visitas na porta hoje.</p>
-                      </button>
-                      <button
-                        type="button"
-                        data-tv-focusable="true"
-                        disabled={busyAction}
-                        onClick={() => handleToggleDnd(true, "stay")}
-                        className={`p-4 rounded-2xl border text-left transition-all ${
-                          tvData?.dnd?.active && tvData?.dnd?.mode === "stay"
-                            ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2]"
-                            : "bg-white/[0.07] hover:bg-white/12 text-[#FAF7F2] border-white/12"
-                        } ${tvPillFocus}`}
-                      >
-                        <p className="font-bold text-sm">Toda a estadia</p>
-                        <p className="text-xs opacity-75 mt-1">Mantém ativo até desativar.</p>
-                      </button>
-                      <button
-                        type="button"
-                        data-tv-focusable="true"
-                        disabled={busyAction || !tvData?.dnd?.active}
-                        onClick={() => handleToggleDnd(false, dndModeChoice)}
-                        className={`p-4 rounded-2xl bg-red-600/80 hover:bg-red-600 text-white text-left disabled:opacity-35 ${tvPillFocus}`}
-                      >
-                        <p className="font-bold text-sm">Desativar agora</p>
-                        <p className="text-xs text-white/85 mt-1">Libera atendimento normal.</p>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {staySub === "nfse" && (
-                <div className="space-y-5">
-                  <div>
-                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                      Documento Fiscal · Padrão Nacional
-                    </span>
-                    <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2] mt-1">
-                      Nota Fiscal de hospedagem (NFS-e)
-                    </h3>
-                  </div>
-
-                  {tvData?.nfse?.restrictedToRequester ? (
-                    <div className="p-5 rounded-2xl bg-white/[0.06] border border-white/12 flex items-start gap-3 text-sm text-white/80">
-                      <ShieldCheck className="w-5 h-5 text-[#E5C98B] shrink-0 mt-0.5" />
-                      <span>{tvData.nfse.message}</span>
-                    </div>
-                  ) : tvData?.nfse?.emittedInvoice ? (
-                    <div className="p-5 rounded-2xl bg-white/[0.07] border border-emerald-400/40 flex items-center justify-between gap-4">
-                      <div>
-                        <span className="px-3 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-xs font-semibold">
-                          NFS-e #{tvData.nfse.emittedInvoice.numero}
-                        </span>
-                        <p className="font-semibold text-sm text-[#FAF7F2] mt-2">
-                          Nota Fiscal emitida! Escaneie o QR Code ao lado para abrir o PDF no celular.
-                        </p>
-                      </div>
-                      {res?.portalFullUrl && (
-                        <img src={buildQrImageUrl(res.portalFullUrl, 110)} alt="" className="w-24 h-24 rounded-2xl bg-[#FAF7F2] p-1.5" />
-                      )}
-                    </div>
-                  ) : (
+          <div className="flex flex-col justify-between h-full gap-3">
+            {/* CAMADA A: HERO ABERTO DO SERVIÇO SELECIONADO + AÇÕES EM PÍLULA + QR CODE FLUTUANTE */}
+            <section className="flex-1 min-h-[215px] flex flex-col justify-end pb-1 pt-2">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+                {/* Esquerda: Conteúdo e Ações do Serviço Ativo */}
+                <div className="max-w-2xl space-y-2.5">
+                  {staySub === "portal" && (
                     <>
-                      <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-4 space-y-2.5 text-xs sm:text-sm">
-                        <div className="flex justify-between gap-4">
-                          <span className="text-white/65">Tomador</span>
-                          <strong className="text-[#FAF7F2] text-right">{tvData?.nfse?.tomadorNome}</strong>
-                        </div>
-                        <div className="flex justify-between gap-4">
-                          <span className="text-white/65">CPF / CNPJ</span>
-                          <strong className="font-mono text-[#E5C98B]">{nfseDocInput || "Não informado"}</strong>
-                        </div>
-                        <div className="flex justify-between gap-4 border-t border-white/10 pt-2.5">
-                          <span className="text-white/65">Valor da hospedagem</span>
-                          <strong className="font-mono text-[#FAF7F2]">{formatBRL(tvData?.nfse?.valorTotal || 0)}</strong>
-                        </div>
-                      </div>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        No seu celular · Reserva {res?.code}
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        Área do hóspede no celular
+                      </h1>
+                      <p className="text-sm sm:text-[15px] text-white/78 max-w-xl">
+                        Aponte a câmera do celular para o QR Code ao lado para abrir sua reserva completa: ficha de check-in, garagem, café, frigobar, Google Maps, documentos e WhatsApp direto.
+                      </p>
+                    </>
+                  )}
 
-                      {editingNfseDoc && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <input
-                            type="text"
-                            value={nfseDocInput}
-                            onChange={(e) => setNfseDocInput(e.target.value)}
-                            placeholder="CPF ou CNPJ"
-                            className="rounded-full bg-white/10 border border-[#C5A059]/60 px-4 py-2 text-sm font-mono text-white placeholder:text-white/45"
-                          />
-                          <input
-                            type="email"
-                            value={nfseEmailInput}
-                            onChange={(e) => setNfseEmailInput(e.target.value)}
-                            placeholder="E-mail (opcional)"
-                            className="rounded-full bg-white/10 border border-[#C5A059]/60 px-4 py-2 text-sm text-white placeholder:text-white/45"
-                          />
+                  {staySub === "dnd" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        Privacidade sincronizada · Flat {flatNum}
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        {tvData?.dnd?.title || "Não perturbe"}
+                      </h1>
+                      <p className="text-sm sm:text-[15px] text-white/78 max-w-xl">
+                        {tvData?.dnd?.available ? tvData?.dnd?.subtitle : tvData?.dnd?.reasonUnavailable}
+                      </p>
+                      {tvData?.dnd?.available && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            data-tv-autofocus="true"
+                            disabled={busyAction}
+                            onClick={() => handleToggleDnd(true, "today")}
+                            className={`px-5 py-2.5 rounded-full text-xs font-bold ${
+                              tvData?.dnd?.active && tvData?.dnd?.mode === "today"
+                                ? "bg-[#FAF7F2] text-[#091E26]"
+                                : "bg-white/12 border border-white/15 text-[#FAF7F2]"
+                            } ${tvPillFocus}`}
+                          >
+                            Ativar só hoje
+                          </button>
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            disabled={busyAction}
+                            onClick={() => handleToggleDnd(true, "stay")}
+                            className={`px-5 py-2.5 rounded-full text-xs font-bold ${
+                              tvData?.dnd?.active && tvData?.dnd?.mode === "stay"
+                                ? "bg-[#FAF7F2] text-[#091E26]"
+                                : "bg-white/12 border border-white/15 text-[#FAF7F2]"
+                            } ${tvPillFocus}`}
+                          >
+                            Toda a estadia
+                          </button>
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            disabled={busyAction || !tvData?.dnd?.active}
+                            onClick={() => handleToggleDnd(false, dndModeChoice)}
+                            className={`px-5 py-2.5 rounded-full bg-red-600/85 text-white text-xs font-bold disabled:opacity-35 ${tvPillFocus}`}
+                          >
+                            Desativar agora
+                          </button>
                         </div>
                       )}
+                    </>
+                  )}
 
-                      <div className="flex flex-wrap justify-between gap-3">
-                        <button
-                          type="button"
-                          data-tv-focusable="true"
-                          onClick={() => setEditingNfseDoc((v) => !v)}
-                          className={`px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/16 border border-white/15 text-xs font-semibold text-[#FAF7F2] ${tvPillFocus}`}
-                        >
-                          {editingNfseDoc ? "Concluir edição" : "Alterar CPF/CNPJ"}
-                        </button>
+                  {staySub === "nfse" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        NFS-e Padrão Nacional
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        Nota Fiscal de hospedagem
+                      </h1>
+                      {tvData?.nfse?.restrictedToRequester ? (
+                        <p className="text-sm text-white/80 max-w-xl">{tvData.nfse.message}</p>
+                      ) : tvData?.nfse?.emittedInvoice ? (
+                        <p className="text-sm text-emerald-300 font-medium">
+                          NFS-e #{tvData.nfse.emittedInvoice.numero} já emitida! Escaneie o QR Code ao lado para baixar o PDF.
+                        </p>
+                      ) : (
+                        <>
+                          <p className="text-sm text-white/80">
+                            Tomador: <strong className="text-[#FAF7F2]">{tvData?.nfse?.tomadorNome}</strong> · Doc:{" "}
+                            <strong className="font-mono text-[#E5C98B]">{nfseDocInput || "Não informado"}</strong> · Valor:{" "}
+                            <strong className="font-mono text-[#FAF7F2]">{formatBRL(tvData?.nfse?.valorTotal || 0)}</strong>
+                          </p>
+                          {editingNfseDoc && (
+                            <div className="flex flex-wrap gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={nfseDocInput}
+                                onChange={(e) => setNfseDocInput(e.target.value)}
+                                placeholder="CPF ou CNPJ"
+                                className="rounded-full bg-white/12 border border-[#C5A059]/60 px-4 py-1.5 text-xs font-mono text-white"
+                              />
+                              <input
+                                type="email"
+                                value={nfseEmailInput}
+                                onChange={(e) => setNfseEmailInput(e.target.value)}
+                                placeholder="E-mail (opcional)"
+                                className="rounded-full bg-white/12 border border-[#C5A059]/60 px-4 py-1.5 text-xs text-white"
+                              />
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            <button
+                              type="button"
+                              data-tv-focusable="true"
+                              data-tv-autofocus="true"
+                              disabled={busyAction}
+                              onClick={handleScheduleNfse}
+                              className={`px-5 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-xs font-bold shadow-xl ${tvPillFocus}`}
+                            >
+                              {tvData?.nfse?.autoEmitScheduled ? "NFS-e agendada (atualizar)" : "Confirmar e solicitar NFS-e"}
+                            </button>
+                            <button
+                              type="button"
+                              data-tv-focusable="true"
+                              onClick={() => setEditingNfseDoc((v) => !v)}
+                              className={`px-4 py-2.5 rounded-full bg-white/12 border border-white/15 text-xs font-semibold text-[#FAF7F2] ${tvPillFocus}`}
+                            >
+                              {editingNfseDoc ? "Concluir edição" : "Alterar CPF/CNPJ"}
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+
+                  {staySub === "extend" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        Diária inteira · Pré-reserva com PIX (sem late check-out)
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        {activeHold ? `PIX +${activeHold.extraNights} diária(s)` : "Estender estadia"}
+                      </h1>
+                      {!tvData?.stayExtension?.eligible ? (
+                        <p className="text-sm text-white/80 max-w-xl">{tvData?.stayExtension?.ineligibleReason}</p>
+                      ) : activeHold ? (
+                        <div className="space-y-2">
+                          <p className="text-sm text-white/85">
+                            Nova saída: <strong>{activeHold.newCheckoutDateBr}</strong> · Total:{" "}
+                            <strong className="font-mono text-[#E5C98B]">{formatBRL(activeHold.amount)}</strong>
+                            {holdRemainingSec !== null &&
+                              ` · Expira em ${String(Math.floor(holdRemainingSec / 60)).padStart(2, "0")}:${String(
+                                holdRemainingSec % 60
+                              ).padStart(2, "0")}`}
+                          </p>
+                          <button
+                            type="button"
+                            data-tv-focusable="true"
+                            onClick={handleCancelExtendHold}
+                            className={`px-4 py-2 rounded-full bg-white/12 border border-white/15 text-xs font-semibold text-white ${tvPillFocus}`}
+                          >
+                            Cancelar pré-reserva extra
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="text-sm text-white/78 max-w-xl">
+                            {extendPreview?.available
+                              ? `Nova saída em ${String(extendPreview.newDates?.checkoutDate || "").split("-").reverse().join("/")} às ${res?.checkoutTime || "12:00"} · Adicional PIX: ${formatBRL(extendPreview.additionalAmountToPay || 0)}. Após pagar, enviamos o link de atualização do check-in no WhatsApp.`
+                              : extendPreview?.conflictMessage || "Selecione quantas diárias extras deseja simular:"}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            {[1, 2, 3, 4, 5].map((n) => (
+                              <button
+                                key={n}
+                                type="button"
+                                data-tv-focusable="true"
+                                onClick={() => setExtraNightsCount(n)}
+                                className={`px-3.5 py-2 rounded-full text-xs font-semibold ${
+                                  extraNightsCount === n
+                                    ? "bg-[#C5A059] text-[#091E26] font-bold"
+                                    : "bg-white/10 text-white/85"
+                                } ${tvPillFocus}`}
+                              >
+                                +{n} {n === 1 ? "noite" : "noites"}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              data-tv-focusable="true"
+                              disabled={busyAction || !extendPreview?.available}
+                              onClick={handleConfirmExtendHold}
+                              className={`px-5 py-2 rounded-full bg-[#FAF7F2] text-[#091E26] text-xs font-bold disabled:opacity-35 shadow-xl ${tvPillFocus}`}
+                            >
+                              Gerar pré-reserva PIX
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+
+                  {staySub === "wifi" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        Fibra dedicada · Flat {flatNum}
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        Wi-Fi pela câmera
+                      </h1>
+                      <p className="text-sm text-white/78 max-w-lg">
+                        Aponte a câmera do celular para o QR Code ao lado para conectar automaticamente.
+                      </p>
+                      <div className="flex flex-wrap gap-2 pt-1 text-xs">
+                        <span className="px-4 py-2 rounded-full bg-white/10 border border-white/12">
+                          Rede: <strong className="text-[#FAF7F2]">{tvData?.wifi?.ssid}</strong>
+                        </span>
+                        <span className="px-4 py-2 rounded-full bg-white/10 border border-white/12 font-mono">
+                          Senha: <strong className="text-[#E5C98B]">{tvData?.wifi?.password}</strong>
+                        </span>
+                      </div>
+                    </>
+                  )}
+
+                  {staySub === "garage" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        Edifício Soho Residence · Estacionamento
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        Garagem rotativa gratuita
+                      </h1>
+                      <p className="text-sm text-white/78 max-w-xl">
+                        {res?.vehicle?.plate
+                          ? `Veículo cadastrado: ${res.vehicle.model || "Carro"} · Placa ${res.vehicle.plate}. Acesso liberado pela portaria 24h.`
+                          : "1 vaga rotativa gratuita por apartamento (sujeita à disponibilidade no momento da chegada). Cadastre ou atualize sua placa pela Área do Hóspede no QR Code ao lado."}
+                      </p>
+                    </>
+                  )}
+
+                  {staySub === "checkout" && (
+                    <>
+                      <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                        {res?.isCheckoutToday ? `Hoje é seu check-out · Até ${res.checkoutTime || "12:00"}` : "Saída sem fila"}
+                      </span>
+                      <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                        Fazer check-out
+                      </h1>
+                      <p className="text-sm text-white/78 max-w-xl">
+                        Aciona o mesmo check-out oficial da recepção e governança, desconecta suas contas de streaming desta TV e envia eventual extrato de frigobar no WhatsApp. Pediremos confirmação antes de concluir.
+                      </p>
+                      <div className="pt-1">
                         <button
                           type="button"
                           data-tv-focusable="true"
                           data-tv-autofocus="true"
-                          disabled={busyAction}
-                          onClick={handleScheduleNfse}
-                          className={`px-6 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-xs font-bold shadow-xl ${tvPillFocus}`}
+                          onClick={() => setCheckoutConfirmOpen(true)}
+                          className={`px-6 py-2.5 rounded-full bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-bold text-xs inline-flex items-center gap-2 shadow-xl ${tvPillFocus}`}
                         >
-                          {tvData?.nfse?.autoEmitScheduled ? "NFS-e agendada (atualizar)" : "Confirmar e solicitar NFS-e"}
+                          <LogOut className="w-4 h-4" />
+                          <span>Iniciar check-out do Flat {flatNum}</span>
                         </button>
                       </div>
                     </>
                   )}
                 </div>
-              )}
 
-              {staySub === "extend" && (
-                <div className="space-y-4">
-                  <div>
-                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                      Prorrogação Oficial · Diária Inteira
-                    </span>
-                    <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2] mt-1">
-                      Adicionar diária(s) extra(s)
-                    </h3>
+                {/* Direita: Placa QR Code Flutuante Limpa quando aplicável */}
+                {((staySub === "portal" || staySub === "garage" || (staySub === "nfse" && tvData?.nfse?.emittedInvoice)) &&
+                  res?.portalFullUrl) && (
+                  <div className="flex flex-col items-center gap-2 p-3.5 rounded-[22px] bg-[#071318]/75 backdrop-blur-2xl border border-white/15 shrink-0 shadow-2xl">
+                    <img
+                      src={buildQrImageUrl(res.portalFullUrl, 160)}
+                      alt="QR Área do Hóspede"
+                      className="w-32 h-32 rounded-2xl bg-[#FAF7F2] p-1.5"
+                    />
+                    <span className="text-[10.5px] font-semibold text-[#E5C98B]">Escaneie p/ Área do Hóspede</span>
                   </div>
+                )}
 
-                  {!tvData?.stayExtension?.eligible ? (
-                    <div className="p-4 rounded-2xl bg-white/[0.06] border border-white/12 flex items-center justify-between gap-4 text-xs sm:text-sm text-white/80">
-                      <span>{tvData?.stayExtension?.ineligibleReason}</span>
-                      {tvData?.hotel?.whatsappUrl && (
-                        <img src={buildQrImageUrl(tvData.hotel.whatsappUrl, 100)} alt="" className="w-24 h-24 rounded-2xl bg-[#FAF7F2] p-1.5 shrink-0" />
-                      )}
-                    </div>
-                  ) : activeHold ? (
-                    <div className="p-5 rounded-2xl bg-white/[0.07] border border-[#C5A059]/60 flex flex-col sm:flex-row items-center justify-between gap-5">
-                      <div className="space-y-1.5">
-                        <span className="inline-block px-3 py-0.5 rounded-full bg-[#C5A059]/25 text-[#E5C98B] text-[10.5px] font-semibold">
-                          Pré-reserva garantida · Aguardando PIX
-                        </span>
-                        <p className="font-semibold text-base text-[#FAF7F2]">
-                          +{activeHold.extraNights} diária(s) · Nova saída: {activeHold.newCheckoutDateBr}
-                        </p>
-                        <p className="font-mono text-2xl font-bold text-[#E5C98B]">
-                          {formatBRL(activeHold.amount)}
-                        </p>
-                        {holdRemainingSec !== null && (
-                          <p className="text-xs text-white/75">
-                            Expira em{" "}
-                            <strong className="text-[#E5C98B]">
-                              {String(Math.floor(holdRemainingSec / 60)).padStart(2, "0")}:
-                              {String(holdRemainingSec % 60).padStart(2, "0")}
-                            </strong>{" "}
-                            (se não pagar, sua reserva original segue intacta)
-                          </p>
-                        )}
-                        <button
-                          type="button"
-                          data-tv-focusable="true"
-                          onClick={handleCancelExtendHold}
-                          className={`mt-2 px-4 py-1.5 rounded-full bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold text-white/85 ${tvPillFocus}`}
-                        >
-                          Cancelar pré-reserva extra
-                        </button>
-                      </div>
-                      {activeHold.pixCopiaECola && (
-                        <img
-                          src={activeHold.pixQrCodeUrl || buildQrImageUrl(activeHold.pixCopiaECola, 160)}
-                          alt="PIX"
-                          className="w-36 h-36 rounded-2xl bg-[#FAF7F2] p-2 shrink-0 shadow-xl"
-                        />
-                      )}
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex flex-wrap gap-2">
-                        {[1, 2, 3, 4, 5].map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            data-tv-focusable="true"
-                            data-tv-autofocus={n === 1 ? "true" : undefined}
-                            onClick={() => setExtraNightsCount(n)}
-                            className={`px-4 py-2 rounded-full text-xs font-semibold border transition-all ${
-                              extraNightsCount === n
-                                ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2] font-bold shadow"
-                                : "bg-white/[0.07] text-white/85 border-white/12 hover:bg-white/12"
-                            } ${tvPillFocus}`}
-                          >
-                            +{n} {n === 1 ? "diária" : "diárias"}
-                          </button>
-                        ))}
-                      </div>
-
-                      {extendPreview && (
-                        <div className="p-4 rounded-2xl bg-white/[0.06] border border-white/10 text-xs sm:text-sm space-y-1.5">
-                          {extendPreview.available ? (
-                            <>
-                              <div className="flex justify-between">
-                                <span className="text-white/65">Nova saída</span>
-                                <strong className="text-[#FAF7F2]">
-                                  {String(extendPreview.newDates?.checkoutDate || "").split("-").reverse().join("/")} às{" "}
-                                  {res?.checkoutTime || "12:00"}
-                                </strong>
-                              </div>
-                              <div className="flex justify-between">
-                                <span className="text-white/65">Total adicional (PIX)</span>
-                                <strong className="font-mono text-base text-[#E5C98B]">
-                                  {formatBRL(extendPreview.additionalAmountToPay || 0)}
-                                </strong>
-                              </div>
-                              <p className="text-[11px] text-white/65 pt-1">
-                                Após pagar o PIX da pré-reserva, você recebe no WhatsApp o link para atualizar o check-in e a recepção é avisada.
-                              </p>
-                            </>
-                          ) : (
-                            <p className="text-red-300 font-semibold">{extendPreview.conflictMessage || extendPreview.message}</p>
-                          )}
-                        </div>
-                      )}
-
-                      <div className="flex justify-end">
-                        <button
-                          type="button"
-                          data-tv-focusable="true"
-                          disabled={busyAction || !extendPreview?.available}
-                          onClick={handleConfirmExtendHold}
-                          className={`px-6 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-xs font-bold disabled:opacity-35 shadow-xl ${tvPillFocus}`}
-                        >
-                          Gerar pré-reserva PIX
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {staySub === "wifi" && (
-                <div className="flex flex-col sm:flex-row items-center justify-between gap-6">
-                  <div className="space-y-2.5">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                      Conexão instantânea
-                    </span>
-                    <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2]">
-                      Conectar ao Wi-Fi pela câmera
-                    </h3>
-                    <p className="text-xs sm:text-sm text-white/75 max-w-sm">
-                      Aponte a câmera do celular para o QR Code ao lado para entrar na rede sem digitar senha.
-                    </p>
-                    <div className="pt-2 flex flex-wrap gap-2 text-xs">
-                      <span className="px-3.5 py-1.5 rounded-full bg-white/[0.08] border border-white/12">
-                        Rede: <strong className="text-[#FAF7F2]">{tvData?.wifi?.ssid}</strong>
-                      </span>
-                      <span className="px-3.5 py-1.5 rounded-full bg-white/[0.08] border border-white/12">
-                        Senha: <strong className="font-mono text-[#E5C98B]">{tvData?.wifi?.password}</strong>
-                      </span>
-                    </div>
+                {staySub === "wifi" && (
+                  <div className="flex flex-col items-center gap-2 p-3.5 rounded-[22px] bg-[#071318]/75 backdrop-blur-2xl border border-white/15 shrink-0 shadow-2xl">
+                    <img
+                      src={buildQrImageUrl(tvData?.wifi?.qrPayload || "https://corpflats.com.br", 160)}
+                      alt="QR Wi-Fi"
+                      className="w-32 h-32 rounded-2xl bg-[#FAF7F2] p-1.5"
+                    />
+                    <span className="text-[10.5px] font-semibold text-[#E5C98B]">Conectar Wi-Fi na câmera</span>
                   </div>
-                  <img
-                    src={buildQrImageUrl(tvData?.wifi?.qrPayload || "https://corpflats.com.br", 190)}
-                    alt="Wi-Fi QR"
-                    className="w-44 h-44 rounded-2xl bg-[#FAF7F2] p-2 shrink-0 shadow-2xl"
-                  />
-                </div>
-              )}
+                )}
 
-              {staySub === "checkout" && (
-                <div className="space-y-4">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                    Saída expressa sem fila
-                  </span>
-                  <h3 className="text-2xl sm:text-3xl font-semibold text-[#FAF7F2]">
-                    Já está saindo do Flat {flatNum}?
-                  </h3>
-                  <p className="text-xs sm:text-sm text-white/75 leading-relaxed max-w-lg">
-                    Ao confirmar abaixo, avisamos nossa recepção e governança, desconectamos automaticamente seus aplicativos de streaming desta TV e, se houver consumo de frigobar, enviaremos o link no seu WhatsApp após a conferência.
-                  </p>
-                  <div className="pt-2">
+                {staySub === "extend" && activeHold?.pixCopiaECola && (
+                  <div className="flex flex-col items-center gap-2 p-3.5 rounded-[22px] bg-[#071318]/75 backdrop-blur-2xl border border-[#C5A059]/60 shrink-0 shadow-2xl">
+                    <img
+                      src={activeHold.pixQrCodeUrl || buildQrImageUrl(activeHold.pixCopiaECola, 160)}
+                      alt="QR PIX"
+                      className="w-32 h-32 rounded-2xl bg-[#FAF7F2] p-1.5"
+                    />
+                    <span className="text-[10.5px] font-semibold text-[#E5C98B]">Escaneie p/ pagar o PIX</span>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* CAMADA B: TRILHO HORIZONTAL FULL-BLEED DOS SERVIÇOS DA ESTADIA (IDÊNTICO À HOME) */}
+            <section className="space-y-2 pb-1">
+              <h2 className="text-[14px] font-medium text-white/88">Serviços da sua hospedagem</h2>
+              <div className="flex gap-3.5 sm:gap-4 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {[
+                  {
+                    id: "portal" as StaySubPanel,
+                    title: "Área do hóspede",
+                    sub: "QR Code p/ celular",
+                    badge: "QR Celular",
+                    photo: "/photos/soho/02-flat-integrado-640w.webp"
+                  },
+                  {
+                    id: "dnd" as StaySubPanel,
+                    title: tvData?.dnd?.scope === "b2b_all" ? "Não perturbe" : "Não perturbe frigobar",
+                    sub: tvData?.dnd?.active ? "Ativo agora" : "Controlar privacidade",
+                    badge: tvData?.dnd?.active ? "Ativo" : "Privacidade",
+                    photo: "/photos/soho/01-quarto-bancada-640w.webp"
+                  },
+                  {
+                    id: "nfse" as StaySubPanel,
+                    title: "Nota Fiscal (NFS-e)",
+                    sub: tvData?.nfse?.autoEmitScheduled ? "Agendada na saída" : "Conferir tomador",
+                    badge: "NFS-e",
+                    photo: "/photos/soho/03-mesa-jantar-640w.webp"
+                  },
+                  {
+                    id: "extend" as StaySubPanel,
+                    title: "Diária extra",
+                    sub: "Pré-reserva + PIX",
+                    badge: "+ Noites",
+                    photo: "/photos/soho/02-flat-integrado-640w.webp"
+                  },
+                  {
+                    id: "wifi" as StaySubPanel,
+                    title: "Wi-Fi QR Code",
+                    sub: tvData?.wifi?.ssid || "CorpFlats_Soho",
+                    badge: "Fibra",
+                    photo: "/photos/soho/01-quarto-bancada-640w.webp"
+                  },
+                  {
+                    id: "garage" as StaySubPanel,
+                    title: "Garagem gratuita",
+                    sub: res?.vehicle?.plate || "Vaga rotativa Soho",
+                    badge: "Estacionamento",
+                    photo: "/photos/soho/12-fachada-garagem-640w.webp"
+                  },
+                  {
+                    id: "checkout" as StaySubPanel,
+                    title: "Fazer check-out",
+                    sub: res?.isCheckoutToday ? `Hoje até ${res.checkoutTime || "12:00"}` : "Saída expressa",
+                    badge: res?.isCheckoutToday ? "Hoje" : "Check-out",
+                    photo: "/photos/soho/11-lobby-elevadores-640w.webp"
+                  }
+                ].map((card) => {
+                  const selected = staySub === card.id;
+                  return (
                     <button
+                      key={card.id}
                       type="button"
                       data-tv-focusable="true"
-                      data-tv-autofocus="true"
-                      disabled={busyAction}
-                      onClick={handleExpressCheckout}
-                      className={`px-6 py-3 rounded-full bg-[#FAF7F2] text-[#091E26] font-bold text-sm shadow-xl ${tvPillFocus}`}
+                      onFocus={() => setStaySub(card.id)}
+                      onClick={() => {
+                        setStaySub(card.id);
+                        if (card.id === "checkout") setCheckoutConfirmOpen(true);
+                      }}
+                      className={`group relative shrink-0 w-[204px] xl:w-[228px] aspect-[16/9] rounded-[16px] overflow-hidden bg-[#091E26] text-left shadow-xl [scroll-snap-align:start] ${
+                        selected ? "ring-2 ring-[#C5A059]" : "opacity-85 hover:opacity-100"
+                      } ${tvTileFocus}`}
                     >
-                      Confirmar minha saída agora (Check-out)
+                      <img
+                        src={card.photo}
+                        alt=""
+                        className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/94 via-[#091E26]/36 to-transparent" />
+                      <span
+                        className={`absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full text-[9.5px] font-semibold backdrop-blur-md ${
+                          selected ? "bg-[#FAF7F2] text-[#091E26] font-bold" : "bg-[#071318]/72 text-[#E5C98B]"
+                        }`}
+                      >
+                        {card.badge}
+                      </span>
+                      <div className="absolute inset-x-3 bottom-2.5">
+                        <p className="text-[13px] font-semibold text-[#FAF7F2] leading-tight truncate">{card.title}</p>
+                        <p className="text-[10.5px] text-white/70 truncate">{card.sub}</p>
+                      </div>
                     </button>
-                  </div>
-                </div>
-              )}
-            </div>
+                  );
+                })}
+              </div>
+            </section>
           </div>
         )}
 
-        {/* ── ABA 6: LAZER SOHO & GUIA LOCAL (CARDS FOTOGRÁFICOS FULL-BLEED GOOGLE TV) ── */}
+        {/* ── ABA 6: MAPA & SOHO (GOOGLE MAPS + ROTAS + CLIMA + LAZER NO MESMO VISUAL DA HOME) ── */}
         {activeTab === "guide" && (
-          <div className="my-auto max-w-6xl w-full mx-auto space-y-5 py-2">
-            <div>
-              <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
-                Edifício Soho • Lazer &amp; Entorno
-              </p>
-              <h2 className="text-3xl sm:text-4xl font-semibold tracking-tight text-[#FAF7F2] mt-1">
-                Cobertura, Spa &amp; Guia Local
-              </h2>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {(tvData?.entertainment?.localPartners || []).map((partner: any, idx: number) => {
-                const photo = SOHO_GUIDE_PHOTOS[partner.id] || "/photos/soho/07-terraco-panoramico-640w.webp";
-                return (
-                  <div
-                    key={partner.id || idx}
-                    tabIndex={-1}
-                    data-tv-focusable="true"
-                    data-tv-autofocus={idx === 0 ? "true" : undefined}
-                    className={`relative h-44 rounded-[20px] overflow-hidden bg-[#091E26] border border-white/12 shadow-2xl flex items-end p-5 ${tvTileFocus}`}
-                  >
-                    <img src={photo} alt={partner.name} className="absolute inset-0 w-full h-full object-cover" />
-                    <div className="absolute inset-0 bg-gradient-to-r from-[#071318]/92 via-[#071318]/65 to-[#071318]/30" />
-                    <div className="relative z-10 flex-1 flex items-end justify-between gap-4">
-                      <div className="space-y-1 max-w-sm">
-                        <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#071318]/75 border border-[#C5A059]/45 text-[#E5C98B] text-[10px] font-semibold">
-                          {partner.category}
-                        </span>
-                        <h3 className="text-lg font-semibold text-[#FAF7F2] leading-snug">
-                          {partner.name}
-                        </h3>
-                        <p className="text-xs text-white/78 leading-snug line-clamp-2">{partner.description}</p>
-                      </div>
-                      {partner.url && (
-                        <img
-                          src={buildQrImageUrl(partner.url, 90)}
-                          alt=""
-                          className="w-20 h-20 rounded-2xl bg-[#FAF7F2] p-1.5 shrink-0 shadow-lg"
-                        />
-                      )}
-                    </div>
+          <div className="flex flex-col justify-between h-full gap-3">
+            {/* CAMADA A: HERO ABERTO COM GOOGLE MAPS SPOTLIGHT + QR DE ROTA NO CELULAR */}
+            <section className="flex-1 min-h-[205px] flex flex-col justify-end pb-1 pt-2">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-5">
+                <div className="max-w-2xl space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#E5C98B]">
+                      {mapFilter === "routes"
+                        ? `Google Routes com trânsito · ${routeMode === "DRIVE" ? "De carro" : "A pé"}`
+                        : focusedMapSpot?.eyebrow || "Edifício Soho · Google Maps & Clima"}
+                    </span>
+                    {weatherData?.temperatureC !== undefined && (
+                      <span className="px-2.5 py-0.5 rounded-full bg-white/12 text-[#FAF7F2] text-[10.5px] font-semibold">
+                        Campos {weatherData.temperatureC}°C · {weatherData.conditionLabel}
+                      </span>
+                    )}
+                    {focusedMapSpot?.rating && (
+                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#C5A059] text-[#091E26] text-[10.5px] font-bold">
+                        <Star className="w-3 h-3 fill-current" />
+                        <span>{focusedMapSpot.rating}</span>
+                      </span>
+                    )}
+                    {focusedMapSpot?.openNow !== undefined && focusedMapSpot?.openNow !== null && (
+                      <span
+                        className={`px-2.5 py-0.5 rounded-full text-[10.5px] font-semibold ${
+                          focusedMapSpot.openNow ? "bg-emerald-500/25 text-emerald-200" : "bg-white/10 text-white/75"
+                        }`}
+                      >
+                        {focusedMapSpot.openNow ? "Aberto agora" : "Fechado agora"}
+                      </span>
+                    )}
                   </div>
-                );
-              })}
-            </div>
+
+                  <h1 className="text-3xl sm:text-5xl font-semibold tracking-[-0.03em] text-[#FAF7F2] leading-[1.06]">
+                    {mapFilter === "routes"
+                      ? routeData?.durationText
+                        ? `${routeData.durationText} · ${routeData.distanceText || ""}`
+                        : "Rotas com trânsito ao vivo"
+                      : focusedMapSpot?.title || "Cobertura Soho & Google Maps"}
+                  </h1>
+
+                  <p className="text-sm sm:text-[15px] text-white/78 max-w-xl line-clamp-2">
+                    {mapFilter === "routes"
+                      ? `Trajeto saindo da Rua Conselheiro Otaviano, 209 (Edifício Soho) até ${routeData?.originLabel || "destino selecionado"}. Escaneie o QR Code ao lado para abrir direto no Google Maps.`
+                      : focusedMapSpot?.subtitle ||
+                        "Explore a cobertura com jacuzzi, saunas e academia ou navegue pelos restaurantes, farmácias 24h e rotas ao vivo do Google Maps."}
+                  </p>
+
+                  {/* Filtros em Pílula Flutuante (Edifício Soho + Categorias Google Places + Rotas) */}
+                  <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                    {[
+                      { id: "soho" as MapFilterTab, label: "Edifício Soho" },
+                      { id: "restaurants" as MapFilterTab, label: "Gastronomia" },
+                      { id: "health" as MapFilterTab, label: "Farmácias & Hospitais" },
+                      { id: "essentials" as MapFilterTab, label: "Mercados & Bancos" },
+                      { id: "routes" as MapFilterTab, label: "Rotas c/ Trânsito" }
+                    ].map((f, idx) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        data-tv-focusable="true"
+                        data-tv-autofocus={idx === 0 ? "true" : undefined}
+                        onClick={() => {
+                          setMapFilter(f.id);
+                          if (f.id === "soho") setFocusedMapSpot(null);
+                        }}
+                        className={`px-4 py-2 rounded-full text-xs font-semibold transition-all ${
+                          mapFilter === f.id
+                            ? "bg-[#FAF7F2] text-[#091E26] font-bold shadow-xl"
+                            : "bg-white/10 border border-white/12 text-[#FAF7F2] hover:bg-white/18"
+                        } ${tvPillFocus}`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Direita: QR Code Google Maps Instantâneo */}
+                <div className="flex flex-col items-center gap-2 p-3.5 rounded-[22px] bg-[#071318]/75 backdrop-blur-2xl border border-white/15 shrink-0 shadow-2xl">
+                  <img
+                    src={buildQrImageUrl(
+                      (mapFilter === "routes"
+                        ? routeData?.googleMapsDirectionsUrl
+                        : focusedMapSpot?.qrUrl) ||
+                        mapsCfg?.googleMapsUrl ||
+                        "https://share.google/LHu3541d5lhkdvbL2",
+                      150
+                    )}
+                    alt="QR Google Maps"
+                    className="w-28 h-28 rounded-2xl bg-[#FAF7F2] p-1.5"
+                  />
+                  <span className="text-[10.5px] font-semibold text-[#E5C98B] inline-flex items-center gap-1">
+                    <MapPin className="w-3 h-3" />
+                    <span>{focusedMapSpot?.qrLabel || "Abrir no Google Maps"}</span>
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {/* CAMADA B: TRILHO HORIZONTAL FULL-BLEED (SOHO / GOOGLE PLACES / ROTAS) */}
+            <section className="space-y-2 pb-1">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[14px] font-medium text-white/88">
+                  {mapFilter === "soho"
+                    ? "Estrutura do Edifício Soho"
+                    : mapFilter === "routes"
+                      ? "Principais trajetos a partir do CorpFlats"
+                      : loadingNearby
+                        ? "Buscando locais próximos no Google Maps..."
+                        : "Locais mais bem avaliados no entorno (Google Maps)"}
+                </h2>
+                {mapFilter === "routes" && (
+                  <div className="flex items-center gap-1.5">
+                    {(["DRIVE", "WALK"] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        data-tv-focusable="true"
+                        onClick={() => setRouteMode(m)}
+                        className={`px-3 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 ${
+                          routeMode === m ? "bg-[#FAF7F2] text-[#091E26] font-bold" : "bg-white/10 text-white/80"
+                        } ${tvPillFocus}`}
+                      >
+                        {m === "DRIVE" ? <Car className="w-3 h-3" /> : <Footprints className="w-3 h-3" />}
+                        <span>{m === "DRIVE" ? "Carro" : "A pé"}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {mapFilter === "soho" && (
+                <div className="flex gap-3.5 sm:gap-4 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {[
+                    {
+                      title: "Jacuzzi Panorâmica",
+                      sub: "Cobertura · 06h às 22h",
+                      badge: "Rooftop",
+                      photo: "/photos/soho/06-cobertura-jacuzzi-640w.webp",
+                      hero: "/photos/soho/06-cobertura-jacuzzi-1600w.webp",
+                      desc: "Jacuzzi aquecida na cobertura do Edifício Soho com vista aberta da cidade, acesso livre aos hóspedes."
+                    },
+                    {
+                      title: "Spa & Saunas",
+                      sub: "Seca e a vapor",
+                      badge: "Bem-estar",
+                      photo: "/photos/soho/08-spa-saunas-640w.webp",
+                      hero: "/photos/soho/08-spa-saunas-1600w.webp",
+                      desc: "Área de relaxamento com saunas seca e a vapor para descansar após o dia de trabalho."
+                    },
+                    {
+                      title: "Academia Equipada",
+                      sub: "Climatizada · Livre",
+                      badge: "Fitness",
+                      photo: "/photos/soho/09-academia-640w.webp",
+                      hero: "/photos/soho/09-academia-1600w.webp",
+                      desc: "Estação completa de musculação e cardio climatizada no edifício."
+                    },
+                    {
+                      title: "Terraço Panorâmico",
+                      sub: "Área de convivência",
+                      badge: "Vista",
+                      photo: "/photos/soho/07-terraco-panoramico-640w.webp",
+                      hero: "/photos/soho/07-terraco-panoramico-1600w.webp",
+                      desc: "Terraço aberto ideal para café da tarde, leitura ou ligações ao ar livre."
+                    },
+                    {
+                      title: "Localização Soho",
+                      sub: "R. Conselheiro Otaviano, 209",
+                      badge: "Google Maps",
+                      photo: "/photos/soho/12-fachada-garagem-640w.webp",
+                      hero: "/photos/soho/12-fachada-garagem-640w.webp",
+                      desc: "No coração de Campos dos Goytacazes, próximo a restaurantes, hospitais, bancos e farmácias 24h."
+                    }
+                  ].map((item) => (
+                    <button
+                      key={item.title}
+                      type="button"
+                      data-tv-focusable="true"
+                      onFocus={() =>
+                        setFocusedMapSpot({
+                          eyebrow: `Edifício Soho · ${item.badge}`,
+                          title: item.title,
+                          subtitle: item.desc,
+                          photo: item.hero,
+                          qrUrl: mapsCfg?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2",
+                          qrLabel: "Localização no Google Maps"
+                        })
+                      }
+                      onClick={() =>
+                        setFocusedMapSpot({
+                          eyebrow: `Edifício Soho · ${item.badge}`,
+                          title: item.title,
+                          subtitle: item.desc,
+                          photo: item.hero,
+                          qrUrl: mapsCfg?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2",
+                          qrLabel: "Localização no Google Maps"
+                        })
+                      }
+                      className={`group relative shrink-0 w-[212px] xl:w-[240px] aspect-[16/9] rounded-[16px] overflow-hidden bg-[#091E26] text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
+                    >
+                      <img
+                        src={item.photo}
+                        alt=""
+                        className="w-full h-full object-cover transition-transform duration-500 group-focus:scale-105"
+                      />
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#071318]/94 via-[#091E26]/32 to-transparent" />
+                      <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-[#071318]/72 text-[#E5C98B] text-[9.5px] font-semibold">
+                        {item.badge}
+                      </span>
+                      <div className="absolute inset-x-3 bottom-2.5">
+                        <p className="text-[13px] font-semibold text-[#FAF7F2] leading-tight truncate">{item.title}</p>
+                        <p className="text-[10.5px] text-white/70 truncate">{item.sub}</p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {["restaurants", "health", "essentials"].includes(mapFilter) && (
+                <div className="flex gap-3.5 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {nearbyPlaces.length === 0 && !loadingNearby ? (
+                    (tvData?.entertainment?.localPartners || []).map((partner: any, idx: number) => (
+                      <button
+                        key={partner.id || idx}
+                        type="button"
+                        data-tv-focusable="true"
+                        onFocus={() =>
+                          setFocusedMapSpot({
+                            eyebrow: partner.category || "Entorno Soho",
+                            title: partner.name,
+                            subtitle: partner.description,
+                            photo: SOHO_GUIDE_PHOTOS[partner.id] || "/photos/soho/03-mesa-jantar-1600w.webp",
+                            qrUrl: partner.url || mapsCfg?.googleMapsUrl || "https://share.google/LHu3541d5lhkdvbL2",
+                            qrLabel: "Abrir no celular"
+                          })
+                        }
+                        className={`shrink-0 w-[236px] aspect-[16/9] rounded-[16px] bg-white/[0.07] border border-white/12 p-4 flex flex-col justify-between text-left [scroll-snap-align:start] ${tvTileFocus}`}
+                      >
+                        <span className="text-[10px] font-semibold text-[#E5C98B]">{partner.category}</span>
+                        <div>
+                          <p className="text-sm font-semibold text-[#FAF7F2] truncate">{partner.name}</p>
+                          <p className="text-[11px] text-white/70 truncate">{partner.highlight}</p>
+                        </div>
+                      </button>
+                    ))
+                  ) : (
+                    nearbyPlaces.map((p: any) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        data-tv-focusable="true"
+                        onFocus={() =>
+                          setFocusedMapSpot({
+                            eyebrow: `${p.typeLabel || "Google Maps"} · ${p.walkMinutes ? `${p.walkMinutes} min a pé` : p.distanceText || "Próximo"}`,
+                            title: p.name,
+                            subtitle: p.address || "Escaneie o QR Code ao lado para abrir a rota no Google Maps.",
+                            photo:
+                              mapFilter === "restaurants"
+                                ? "/photos/soho/03-mesa-jantar-1600w.webp"
+                                : "/photos/soho/11-lobby-elevadores-1600w.webp",
+                            qrUrl: p.googleMapsUri || mapsCfg?.googleMapsUrl,
+                            qrLabel: "Rota no Google Maps",
+                            rating: p.rating,
+                            openNow: p.openNow
+                          })
+                        }
+                        onClick={() =>
+                          setFocusedMapSpot({
+                            eyebrow: `${p.typeLabel || "Google Maps"} · ${p.walkMinutes ? `${p.walkMinutes} min a pé` : p.distanceText || "Próximo"}`,
+                            title: p.name,
+                            subtitle: p.address || "Escaneie o QR Code ao lado para abrir a rota no Google Maps.",
+                            photo:
+                              mapFilter === "restaurants"
+                                ? "/photos/soho/03-mesa-jantar-1600w.webp"
+                                : "/photos/soho/11-lobby-elevadores-1600w.webp",
+                            qrUrl: p.googleMapsUri || mapsCfg?.googleMapsUrl,
+                            qrLabel: "Rota no Google Maps",
+                            rating: p.rating,
+                            openNow: p.openNow
+                          })
+                        }
+                        className={`shrink-0 w-[236px] aspect-[16/9] rounded-[16px] bg-white/[0.07] backdrop-blur-xl border border-white/12 p-4 flex flex-col justify-between text-left shadow-xl [scroll-snap-align:start] ${tvTileFocus}`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold text-[#E5C98B] truncate">
+                            {p.walkMinutes ? `${p.walkMinutes} min a pé` : p.distanceText || p.typeLabel}
+                          </span>
+                          {p.rating && (
+                            <span className="inline-flex items-center gap-0.5 text-[10.5px] font-bold text-[#FAF7F2]">
+                              <Star className="w-3 h-3 text-[#C5A059] fill-current" />
+                              {p.rating}
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <p className="text-[13px] font-semibold text-[#FAF7F2] leading-tight truncate">{p.name}</p>
+                          <p className="text-[10.5px] text-white/65 truncate mt-0.5">
+                            {p.openNow === true ? "Aberto agora · " : p.openNow === false ? "Fechado · " : ""}
+                            {p.typeLabel}
+                          </p>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {mapFilter === "routes" && (
+                <div className="flex gap-3.5 overflow-x-auto py-2 px-1 -mx-1 [overscroll-behavior-x:contain] [scroll-snap-type:x_proximity] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {[
+                    { key: "hospital_beda", label: "Hospital Dr. Beda", sub: "Saúde · Centro", mode: "WALK" as const },
+                    { key: "rodoviaria", label: "Rodoviária", sub: "Terminal Roberto Silveira", mode: "DRIVE" as const },
+                    { key: "aeroporto", label: "Aeroporto (CAW)", sub: "Bartolomeu Lisandro", mode: "DRIVE" as const },
+                    { key: "shopping", label: "Boulevard / BR-101", sub: "Compras & Acesso", mode: "DRIVE" as const },
+                    { key: "porto_acu", label: "Porto do Açu", sub: "Distrito Industrial", mode: "DRIVE" as const }
+                  ].map((r) => {
+                    const active = routePreset === r.key;
+                    return (
+                      <button
+                        key={r.key}
+                        type="button"
+                        data-tv-focusable="true"
+                        onFocus={() => {
+                          setRoutePreset(r.key);
+                          setRouteMode(r.mode);
+                        }}
+                        onClick={() => {
+                          setRoutePreset(r.key);
+                          setRouteMode(r.mode);
+                        }}
+                        className={`shrink-0 w-[216px] aspect-[16/9] rounded-[16px] p-4 flex flex-col justify-between text-left border shadow-xl [scroll-snap-align:start] ${
+                          active
+                            ? "bg-[#FAF7F2] text-[#091E26] border-[#FAF7F2]"
+                            : "bg-white/[0.07] text-[#FAF7F2] border-white/12"
+                        } ${tvTileFocus}`}
+                      >
+                        <Navigation className={`w-5 h-5 ${active ? "text-[#0F3D4C]" : "text-[#E5C98B]"}`} />
+                        <div>
+                          <p className="text-[13px] font-bold leading-tight truncate">{r.label}</p>
+                          <p className={`text-[10.5px] truncate mt-0.5 ${active ? "text-[#5B6673]" : "text-white/70"}`}>
+                            {r.sub}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
           </div>
         )}
       </main>
@@ -3050,6 +3693,119 @@ export default function GuestTvPage() {
           </button>
           <span className="text-white/25">·</span>
           <span>Recepção 24h (22) 99712-4021</span>
+        </div>
+      )}
+
+      {/* ── MODAL DE CONFIRMAÇÃO DE CHECK-OUT (ANTI-CLIQUE ACIDENTAL) ─────── */}
+      {checkoutConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirmar check-out do apartamento"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xl flex items-center justify-center p-6"
+        >
+          <div className="max-w-lg w-full rounded-[28px] bg-[#0B202A]/95 backdrop-blur-2xl text-[#FAF7F2] border border-[#C5A059]/55 p-7 sm:p-8 space-y-5 shadow-2xl">
+            <div className="flex items-start gap-3.5">
+              <div className="w-12 h-12 rounded-2xl bg-[#C5A059]/20 border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center shrink-0">
+                <LogOut className="w-6 h-6" />
+              </div>
+              <div>
+                <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
+                  Confirmação de Saída · Flat {flatNum}
+                </span>
+                <h3 className="text-2xl font-semibold text-[#FAF7F2] mt-0.5">
+                  Confirmar seu check-out agora?
+                </h3>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white/[0.06] border border-white/10 p-4 space-y-2.5 text-xs sm:text-[13px] text-white/85 leading-relaxed">
+              <p className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-[#E5C98B] shrink-0 mt-0.5" />
+                <span>
+                  Aciona imediatamente o <strong>check-out oficial</strong>, avisando recepção e governança que o apartamento está liberado.
+                </span>
+              </p>
+              <p className="flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-[#E5C98B] shrink-0 mt-0.5" />
+                <span>
+                  Desconecta automaticamente todas as suas contas de streaming (Netflix, YouTube, Globoplay, Prime, Disney+ e Spotify) desta TV.
+                </span>
+              </p>
+              <p className="flex items-start gap-2">
+                <Refrigerator className="w-4 h-4 text-[#E5C98B] shrink-0 mt-0.5" />
+                <span>
+                  Se houver consumo de frigobar, enviaremos o link PIX/Cartão no seu WhatsApp após a conferência.
+                </span>
+              </p>
+              <p className="flex items-start gap-2">
+                <KeyRound className="w-4 h-4 text-[#E5C98B] shrink-0 mt-0.5" />
+                <span>Lembre-se de entregar a chave/cartão na portaria ao sair.</span>
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-3 pt-1">
+              <button
+                type="button"
+                data-tv-focusable="true"
+                data-tv-modal-autofocus="true"
+                onClick={() => setCheckoutConfirmOpen(false)}
+                className={`px-5 py-2.5 rounded-full bg-white/12 hover:bg-white/20 border border-white/15 text-xs sm:text-sm font-semibold text-[#FAF7F2] ${tvPillFocus}`}
+              >
+                Ainda não, continuar no flat
+              </button>
+              <button
+                type="button"
+                data-tv-focusable="true"
+                disabled={busyAction}
+                onClick={handleExpressCheckout}
+                className={`px-6 py-2.5 rounded-full bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] text-xs sm:text-sm font-bold shadow-xl disabled:opacity-50 ${tvPillFocus}`}
+              >
+                {busyAction ? "Registrando saída..." : "Sim, confirmar check-out"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── MODAL QR CODE DA ÁREA DO HÓSPEDE NO CELULAR ──────────────────── */}
+      {portalQrModalOpen && res?.portalFullUrl && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="QR Code da Área do Hóspede"
+          className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xl flex items-center justify-center p-6"
+        >
+          <div className="max-w-md w-full rounded-[28px] bg-[#0B202A]/95 backdrop-blur-2xl text-[#FAF7F2] border border-white/15 p-7 space-y-5 text-center shadow-2xl">
+            <div className="space-y-1">
+              <span className="text-[10.5px] font-semibold uppercase tracking-[0.16em] text-[#E5C98B]">
+                Reserva {res.code} · Flat {flatNum}
+              </span>
+              <h3 className="text-2xl font-semibold text-[#FAF7F2]">Área do Hóspede no Celular</h3>
+              <p className="text-xs text-white/75 leading-relaxed">
+                Aponte a câmera do seu celular para abrir sua área exclusiva com garagem, café da manhã, Google Maps, boletos, comprovantes e recepção 24h.
+              </p>
+            </div>
+            <div className="inline-flex p-3 rounded-[24px] bg-[#FAF7F2] shadow-2xl mx-auto">
+              <img
+                src={buildQrImageUrl(res.portalFullUrl, 220)}
+                alt="QR Code Área do Hóspede"
+                className="w-48 h-48 rounded-xl"
+              />
+            </div>
+            <p className="text-[11px] font-mono text-[#E5C98B] truncate px-2">
+              {res.portalFullUrl.replace(/^https?:\/\//, "")}
+            </p>
+            <button
+              type="button"
+              data-tv-focusable="true"
+              data-tv-modal-autofocus="true"
+              onClick={() => setPortalQrModalOpen(false)}
+              className={`px-6 py-2.5 rounded-full bg-[#FAF7F2] text-[#091E26] text-xs font-bold shadow-xl ${tvPillFocus}`}
+            >
+              Fechar
+            </button>
+          </div>
         </div>
       )}
 

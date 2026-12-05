@@ -153,6 +153,8 @@ import {
   getLatestNpsSurveySentInfo,
   sanitizeAndDispatchTodaySub5Nps,
   resolveBestNpsGuestName,
+  hasGuestAlreadyReviewedOnGoogle,
+  markGuestGoogleReviewed,
   getReservationRecipients,
   hasNonFinancialChanges,
   isEligibleNonAgencyRequester,
@@ -251,6 +253,13 @@ import {
 import {
   DEFAULT_CORPFLATS_PLACE_ID,
   syncGoogleReviewsFromPlacesApi,
+  syncGoogleReviewsFromBusinessProfileApi,
+  syncGoogleReviewsUnified,
+  ensureGbpOAuthConfig,
+  buildGbpOAuthUrl,
+  exchangeGbpOAuthCode,
+  discoverGbpAccountAndLocation,
+  disconnectGbpOAuth,
   applyLiveGoogleReviewsOverlay,
   buildEffectiveDbWithLiveGoogleReviews,
   getGoogleReviewsSyncStatus,
@@ -385,7 +394,8 @@ import {
   findExistingInvoiceForReservation,
   isUnpaidDirectReservationForEmission,
   getManagerWhatsAppPhone,
-  reprocessRetroactiveVehicleForReservation
+  reprocessRetroactiveVehicleForReservation,
+  reprocessPendingEmailCorrectionsFromWhatsAppHistory
 } from "./whatsapp-ai-service.mjs";
 import { createWbpCallbackRouter, WbpBackgroundWorker, verifyChannexHmacSignature } from "./wbp/callbacks.mjs";
 import { getIntegrationMode, isWbpEnabled, setIntegrationMode, getChannexConfig, updateChannexConfig, WBP_MODES } from "./wbp/config.mjs";
@@ -4777,10 +4787,10 @@ const DEFAULT_SITE_CONFIG = {
   ],
   gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 48,
+  gbpReviewCount: 51,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-12-02T17:29:19.927Z",
-  gbpSyncVersion: "2026-12-02-48-18",
+  gbpLastSyncedAt: "2026-12-05T15:13:00.160Z",
+  gbpSyncVersion: "2026-12-05-51-18",
   testimonials: [
     {
       id: 1,
@@ -15117,6 +15127,12 @@ async function _loadDatabaseImpl() {
             ? pgZohoOAuth
             : ((localZohoOAuth?.clientId && localZohoOAuth?.refreshToken) ? localZohoOAuth : (pgZohoOAuth || localZohoOAuth || null));
 
+          const localGbpOAuth = db.settings?.gbpOAuth;
+          const pgGbpOAuth = pgLoaded.settings?.gbpOAuth;
+          const preservedGbpOAuth = (pgGbpOAuth?.refreshToken || pgGbpOAuth?.connectedEmail)
+            ? pgGbpOAuth
+            : ((localGbpOAuth?.refreshToken || localGbpOAuth?.connectedEmail) ? localGbpOAuth : (pgGbpOAuth || localGbpOAuth || null));
+
           const memCampaignsBeforePg = Array.isArray(db.broadcastCampaigns) ? [...db.broadcastCampaigns] : [];
           Object.assign(db, pgLoaded);
           if (!pgLoaded.tariffSettings) {
@@ -15155,6 +15171,7 @@ async function _loadDatabaseImpl() {
           if (preservedCheckinProvider) db.settings.checkinProvider = preservedCheckinProvider;
           if (preservedSerproConfig) db.settings.serproConfig = preservedSerproConfig;
           if (preservedZohoOAuth) db.settings.zohoOAuth = preservedZohoOAuth;
+          if (preservedGbpOAuth) db.settings.gbpOAuth = preservedGbpOAuth;
 
           if (!Array.isArray(db.periodicTasks)) db.periodicTasks = [];
           if (!Array.isArray(db.periodicExecutions)) db.periodicExecutions = [];
@@ -15255,6 +15272,19 @@ async function _loadDatabaseImpl() {
                 }
               }).catch(err => {
                 console.warn("[Retroactive Vehicle Capture] Aviso RES-212-1084:", err?.message || err);
+              });
+              reprocessPendingEmailCorrectionsFromWhatsAppHistory({
+                db,
+                saveDatabase,
+                createNotification,
+                sendZapiMessage,
+                appendMessageFn: appendMessageToConversation
+              }).then(r => {
+                if (r?.processedCount > 0) {
+                  console.log("[Retroactive Email Correction] Correções concluídas:", JSON.stringify(r.results));
+                }
+              }).catch(err => {
+                console.warn("[Retroactive Email Correction] Aviso:", err?.message || err);
               });
               ensureZohoWebhookRegistered(db, saveDatabase, {
                 baseUrl: process.env.SERVER_BASE_URL || "https://corpflats.com.br"
@@ -39797,15 +39827,136 @@ app.post("/api/admin/google-reviews/sync", async (req, res) => {
       saveDatabase("site_config_gbp_place_id");
     }
   }
-  const result = await syncGoogleReviewsFromPlacesApi({
+  const preferredSource = String(req.body?.source || "auto").trim().toLowerCase();
+  const result = await syncGoogleReviewsUnified({
     db,
     trigger: "admin_manual",
     force: true,
+    preferredSource,
     createNotification,
     logAuditEvent,
     saveDatabase
   });
   return res.status(result.ok || result.skipped ? 200 : 502).json(result);
+});
+
+// ── Google Business Profile API (OAuth2 oficial do proprietário — 100% das avaliações) ──
+app.get("/api/admin/google-reviews/gbp/oauth-url", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  const protocol = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.headers["x-forwarded-host"] || req.get("host") || "corpflats.com.br").split(",")[0].trim();
+  const clientId = String(req.query?.clientId || "").trim();
+  const data = buildGbpOAuthUrl(db, { protocol, host, clientId });
+  if (!data.clientId) {
+    return res.status(400).json({
+      error: "Client ID OAuth2 Google não encontrado. Informe o Client ID em Configuração OAuth ou conecte Google Contatos primeiro.",
+      redirectUri: data.redirectUri
+    });
+  }
+  return res.json(data);
+});
+
+app.get("/api/admin/google-reviews/gbp/oauth-callback", async (req, res) => {
+  const { code, error } = req.query || {};
+  const safeMsg = (str) => String(str || "").replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&#39;" }[c]));
+
+  if (error) {
+    return res.send(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Google Business Profile — CorpFlats</title></head>
+    <body style="font-family:'Plus Jakarta Sans',system-ui,sans-serif;padding:32px;text-align:center;background:#091E26;color:#F8FAFC;">
+      <div style="max-width:440px;margin:40px auto;padding:28px;border-radius:16px;background:#0F3D4C;border:1px solid rgba(197,160,89,0.45);">
+        <div style="font-size:11px;letter-spacing:0.18em;color:#E5C98B;font-weight:700;text-transform:uppercase;margin-bottom:8px;">CORP FL&#923;TS</div>
+        <h2 style="margin:0 0 12px;font-size:18px;">Autorização cancelada</h2>
+        <p style="font-size:13px;color:#CBD5E1;">Motivo retornado pelo Google: ${safeMsg(error)}</p>
+      </div>
+      <script>if (window.opener) window.opener.postMessage({ type: "GOOGLE_GBP_ERROR", error: ${JSON.stringify(String(error))} }, "*"); setTimeout(() => window.close(), 2200);</script>
+    </body></html>`);
+  }
+
+  const protocol = String(req.headers["x-forwarded-proto"] || req.protocol || "https").split(",")[0].trim();
+  const host = String(req.headers["x-forwarded-host"] || req.get("host") || "corpflats.com.br").split(",")[0].trim();
+
+  const exchangeRes = await exchangeGbpOAuthCode(db, {
+    code: String(code || ""),
+    protocol,
+    host,
+    saveDatabase
+  });
+
+  // Se conta/ficha foram descobertas e há cota ativa, já dispara a primeira sincronização completa em background
+  if (exchangeRes.ok && exchangeRes.discovery?.ok) {
+    syncGoogleReviewsFromBusinessProfileApi({
+      db,
+      trigger: "oauth_connect",
+      force: true,
+      createNotification,
+      logAuditEvent,
+      saveDatabase
+    }).catch(() => {});
+  }
+
+  const headline = exchangeRes.ok
+    ? "Google Business Profile conectado!"
+    : "Não foi possível concluir a conexão";
+  const detailText = exchangeRes.ok
+    ? (exchangeRes.discovery?.ok
+        ? `Conta ${exchangeRes.connectedEmail || ""} vinculada à ficha ${exchangeRes.discovery.locationTitle || "CorpFlats"}. Sincronizando 100% das avaliações...`
+        : `Conta ${exchangeRes.connectedEmail || ""} conectada com sucesso. ${exchangeRes.discovery?.quotaPendingApproval ? "Aguardando aprovação de cota (>0 QPM) pelo Google no formulário oficial; enquanto isso, a Places API segue ativa 24/7." : (exchangeRes.discovery?.error || "")}`)
+    : (exchangeRes.error || "Erro desconhecido ao trocar o código OAuth2.");
+
+  return res.send(`<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Google Business Profile — CorpFlats</title></head>
+  <body style="font-family:'Plus Jakarta Sans',system-ui,sans-serif;padding:32px;text-align:center;background:#091E26;color:#F8FAFC;">
+    <div style="max-width:480px;margin:40px auto;padding:28px;border-radius:16px;background:linear-gradient(135deg,#091E26,#0F3D4C);border:1px solid rgba(197,160,89,0.45);">
+      <div style="font-size:11px;letter-spacing:0.18em;color:#E5C98B;font-weight:700;text-transform:uppercase;margin-bottom:8px;">CORP FL&#923;TS</div>
+      <h2 style="margin:0 0 10px;font-size:18px;color:#FFFFFF;">${safeMsg(headline)}</h2>
+      <p style="font-size:13px;line-height:1.5;color:#CBD5E1;margin:0 0 16px;">${safeMsg(detailText)}</p>
+      <p style="font-size:11px;color:#E5C98B;">Esta janela será fechada automaticamente...</p>
+    </div>
+    <script>
+      if (window.opener) {
+        window.opener.postMessage({ type: ${JSON.stringify(exchangeRes.ok ? "GOOGLE_GBP_CONNECTED" : "GOOGLE_GBP_ERROR")}, ok: ${JSON.stringify(Boolean(exchangeRes.ok))}, error: ${JSON.stringify(exchangeRes.error || null)} }, "*");
+      }
+      setTimeout(() => window.close(), ${exchangeRes.ok ? 1600 : 3200});
+    </script>
+  </body></html>`);
+});
+
+app.post("/api/admin/google-reviews/gbp/config", async (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  const cfg = ensureGbpOAuthConfig(db);
+  const { enabled, clientId, clientSecret, accountName, locationName, discover } = req.body || {};
+
+  if (enabled !== undefined) cfg.enabled = Boolean(enabled);
+  if (typeof clientId === "string" && clientId.trim()) cfg.clientId = clientId.trim();
+  if (typeof clientSecret === "string" && clientSecret.trim()) cfg.clientSecret = clientSecret.trim();
+  if (typeof accountName === "string") cfg.accountName = accountName.trim();
+  if (typeof locationName === "string") cfg.locationName = locationName.trim();
+  saveDatabase("gbp_oauth_config_update");
+
+  let discovery = null;
+  if (discover) {
+    discovery = await discoverGbpAccountAndLocation(db, { saveDatabase });
+  }
+
+  return res.json({
+    ok: true,
+    discovery,
+    status: getGoogleReviewsSyncStatus(db)
+  });
+});
+
+app.post("/api/admin/google-reviews/gbp/disconnect", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+    return res.status(403).json({ error: "Acesso restrito a administradores." });
+  }
+  disconnectGbpOAuth(db, { saveDatabase });
+  return res.json({ ok: true, status: getGoogleReviewsSyncStatus(db) });
 });
 
 // ── Google Maps Platform Public Suite (Maps Embed, Nearby, Routes, Weather, Static Map) ──
@@ -99984,8 +100135,17 @@ app.post("/api/ai/nps-response", async (req, res) => {
     if (!reservationId && !guestPhone) return res.status(400).json({ error: "reservationId ou guestPhone são obrigatórios." });
 
     const numScore = Number(score);
-    let googleLinkSent = numScore === 5;
-    let autoAction = numScore === 5 ? "google_link_sent" : numScore >= 3 ? "feedback_collected" : "recovery_ticket_created";
+    const revCheck =
+      numScore === 5
+        ? hasGuestAlreadyReviewedOnGoogle(db, { phone: guestPhone, guestName })
+        : { alreadyReviewed: false, reason: null, matchedAuthor: null };
+    let googleLinkSent = numScore === 5 && !revCheck.alreadyReviewed;
+    let autoAction =
+      numScore === 5
+        ? (revCheck.alreadyReviewed ? "thanked_already_reviewed_google" : "google_link_sent")
+        : numScore >= 3
+          ? "feedback_collected"
+          : "recovery_ticket_created";
 
     if (numScore <= 2) {
       if (!db.observations) db.observations = [];
@@ -100054,7 +100214,10 @@ app.get("/api/ai/improvements-summary", async (req, res) => {
   try {
     const improvements = await rebuildNpsImprovementsSummary(db);
     const npsTemplatesIds = [
+      "tpl_nps_satisfaction_check",
+      "tpl_nps_satisfaction_check_returning",
       "tpl_post_checkout_review",
+      "tpl_nps_score_5_already_reviewed",
       "tpl_nps_score_4",
       "tpl_nps_score_3",
       "tpl_nps_score_2",
@@ -100174,12 +100337,47 @@ app.post("/api/ai/nps-dispatch-today-sub5", async (req, res) => {
 app.get("/api/ai/nps-responses", (req, res) => {
   ensureSentimentDB();
   const { result } = req.query;
-  let list = db.npsResponses || [];
+  let list = (db.npsResponses || []).map(n => {
+    const revCheck = hasGuestAlreadyReviewedOnGoogle(db, {
+      phone: n.guestPhone,
+      guestName: n.guestName
+    });
+    return {
+      ...n,
+      googleReviewedEffective: Boolean(n.googleReviewed || revCheck.alreadyReviewed),
+      googleReviewedReason: n.googleReviewedReason || revCheck.reason || null,
+      googleReviewedMatchedAuthor: n.googleReviewedMatchedAuthor || revCheck.matchedAuthor || null
+    };
+  });
   if (result === "promoters") list = list.filter(n => n.score === 5);
   else if (result === "neutrals") list = list.filter(n => n.score >= 3 && n.score <= 4);
   else if (result === "detractors") list = list.filter(n => n.score != null && n.score <= 2);
   else if (result === "pending") list = list.filter(n => n.score == null);
   res.json({ npsResponses: list, total: list.length });
+});
+
+// 3B.6B — Marcar / desmarcar manualmente que um hóspede já avaliou no Google
+app.patch("/api/ai/nps/:id/google-reviewed", (req, res) => {
+  const authUser = getAuthUser(req);
+  if (!authUser || !["admin", "dev", "recepcao", "reception"].includes(authUser.role)) {
+    return res.status(403).json({ error: "Acesso restrito." });
+  }
+  ensureSentimentDB();
+  const target = (db.npsResponses || []).find(n => String(n.id) === String(req.params.id));
+  if (!target) {
+    return res.status(404).json({ error: "Registro NPS não encontrado." });
+  }
+  const reviewed = req.body?.reviewed !== undefined ? Boolean(req.body.reviewed) : !Boolean(target.googleReviewed);
+  const stats = markGuestGoogleReviewed(db, {
+    phone: target.guestPhone,
+    guestName: target.guestName,
+    npsId: target.id,
+    reviewed,
+    reason: "manual_admin_toggle",
+    matchedAuthor: target.guestName
+  });
+  saveDatabase("nps_google_reviewed_toggle");
+  return res.json({ success: true, reviewed, npsEntry: target, ...stats });
 });
 
 // 3B.7 — Analisar sentimento de uma avaliação com IA
@@ -100217,8 +100415,17 @@ app.post("/api/ai/process-inbound-message", async (req, res) => {
       if (scoreMatch) {
         const score = Number(scoreMatch[0]);
         const reservation = (db.reservations || []).find(r => String(r.id) === String(pendingNps.reservationId));
-        const googleLinkSent = score === 5;
-        const autoAction = score === 5 ? "google_link_sent" : score >= 3 ? "feedback_collected" : "recovery_ticket_created";
+        const revCheckInbound =
+          score === 5
+            ? hasGuestAlreadyReviewedOnGoogle(db, { phone, guestName: guestName || pendingNps.guestName, reservation })
+            : { alreadyReviewed: false, reason: null, matchedAuthor: null };
+        const googleLinkSent = score === 5 && !revCheckInbound.alreadyReviewed;
+        const autoAction =
+          score === 5
+            ? (revCheckInbound.alreadyReviewed ? "thanked_already_reviewed_google" : "google_link_sent")
+            : score >= 3
+              ? "feedback_collected"
+              : "recovery_ticket_created";
 
         if (score <= 2) {
           if (!db.observations) db.observations = [];

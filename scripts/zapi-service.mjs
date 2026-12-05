@@ -14,6 +14,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { getSmtpConfig, createTransporter, sendEmailAsync, renderWhatsAppMirrorEmail, parseEmailList, formatEmailList, getPrimaryEmail } from "./mail-service.mjs";
+import { getKnownGoogleReviewAuthors } from "./google-places-reviews-service.mjs";
 import {
   normalizeGeminiModel,
   isLegacyOrRestrictedGeminiModel,
@@ -25,6 +26,7 @@ import {
   generateAiWhatsAppResponse,
   processAiInboundMessage,
   reprocessRetroactiveVehicleForReservation,
+  reprocessPendingEmailCorrectionsFromWhatsAppHistory,
   DEFAULT_AI_CONFIG,
   autoCreatePendingFaq,
   isPotentialGuestQuestion,
@@ -1176,10 +1178,30 @@ Basta responder apenas com o número! 💙`,
     buttons: []
   },
   {
+    id: "tpl_nps_satisfaction_check_returning",
+    triggerEvent: "post_checkout_review_returning",
+    title: "Pós Check-out (24h) • Pesquisa Recorrente (2ª Reserva em diante) 🔄",
+    description: "Enviado automaticamente 24h após o check-out para hóspedes que já se hospedaram e já receberam pedido de avaliação anteriormente pelo WhatsApp, focando em monitoramento contínuo de qualidade e melhoria.",
+    enabled: true,
+    channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
+    recipientTarget: "guest",
+    triggerTiming: "after_event",
+    offsetValue: 24,
+    offsetUnit: "hours",
+    fixedTime: "",
+    message: `Olá, {{primeiro_nome}}! 😊 É sempre um prazer receber você novamente no CorpFlats!
+
+Como foi a sua experiência nesta última hospedagem? Estamos constantemente monitorando cada detalhe para garantir a máxima qualidade e melhoria contínua para você.
+
+De 1 a 5 (sendo 5 perfeito), que nota você daria para esta estadia? Basta responder apenas com o número! 💙`,
+    footer: "",
+    buttons: []
+  },
+  {
     id: "tpl_post_checkout_review",
     triggerEvent: "nps_approved",
     title: "Pós Check-out • Link Google Review (apenas nota 5) ⭐",
-    description: "Enviado automaticamente SOMENTE quando o hóspede responde com nota 5 na pesquisa de satisfação. Protege a reputação no Google evitando avaliações de experiências negativas.",
+    description: "Enviado automaticamente SOMENTE quando o hóspede responde com nota 5 na pesquisa de satisfação e ainda não avaliou a CorpFlats no Google. Protege a reputação no Google evitando avaliações de experiências negativas.",
     enabled: true,
     channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
     recipientTarget: "guest",
@@ -1192,6 +1214,26 @@ Basta responder apenas com o número! 💙`,
 Posso te pedir um favor de 5 segundos? É só tocar nas 5 estrelinhas neste link do Google e clicar em postar (não precisa nem escrever texto se estiver na correria!):
 
 https://search.google.com/local/writereview?placeid=ChIJV6u4FRTVvQARAKQO7n-p-BA`,
+    footer: "",
+    buttons: []
+  },
+  {
+    id: "tpl_nps_score_5_already_reviewed",
+    triggerEvent: "nps_approved_already_reviewed",
+    title: "Pós Check-out • Retorno Nota 5 (Já Avaliou no Google) 🌟",
+    description: "Enviado automaticamente quando o hóspede responde nota 5, mas já avaliou a CorpFlats no Google anteriormente. Agradece a fidelidade e a nota máxima sem pedir nova avaliação no Google.",
+    enabled: true,
+    channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
+    recipientTarget: "guest",
+    triggerTiming: "immediate",
+    offsetValue: 0,
+    offsetUnit: "minutes",
+    fixedTime: "",
+    message: `Que alegria receber mais uma nota 5 sua, {{primeiro_nome}}! 🌟💙
+
+Muito obrigado pela confiança de sempre e por escolher novamente o CorpFlats. Ficamos muito felizes em saber que mantivemos o padrão de qualidade nesta hospedagem!
+
+Sempre que voltar a Campos, será um prazer receber você por aqui novamente. Até a próxima! ✨`,
     footer: "",
     buttons: []
   },
@@ -2578,6 +2620,15 @@ export function isBotMessage(text) {
 
   // 7. Alertas internos automáticos de Gestão / B2B / Redirecionamento de Teste (impede eco na IA)
   if (/(?:cancelamento\s+autonomo\s+b2b\s+processado|e-mail\s+de\s+cancelamento\s+b2b\s+sem\s+correspondencia|alerta\s+urgente:\s*tentativa\s+de\s+cancelamento\s+bloqueada|alerta\s+sofia\s+ia\s*\[|\[modo\s+teste\s*•\s*canal:|alerta\s+de\s+check-out\s+antecipado|alerta\s+de\s+overbooking)/i.test(lower)) {
+    return true;
+  }
+
+  // 8. Solicitações automáticas de correção de e-mail / WhatsApp do hóspede (impede eco de pausar a IA)
+  if (
+    /(?:notamos\s+(?:apenas\s+)?que\s+o\s+e-mail\s+(?:preenchido\s+no\s+cadastro|informado\s+na\s+sua\s+reserva)|envie\s+aqui\s+mesmo\s+o\s+seu\s+\*?e-mail\s+correto\*?|responda\s+aqui\s+mesmo\s+com\s+o\s+seu\s+\*?e-mail\s+correto\*?|e-mail\s+ja\s+foi\s+alterado\s+(?:com\s+sucesso\s+)?no\s+sistema|nao\s+possui\s+whatsapp\s+ativo|informe\s+aqui\s+mesmo\s+o\s+\*?whatsapp\s+correto\*?)/i.test(
+      lower
+    )
+  ) {
     return true;
   }
 
@@ -4775,7 +4826,9 @@ export const GUEST_ONLY_STAY_AND_POST_EVENTS = new Set([
   "sunday_upsell_offer",
   "sunday_upsell_offer_pix",
   "post_checkout_review",
+  "post_checkout_review_returning",
   "nps_approved",
+  "nps_approved_already_reviewed",
   "nps_score_4",
   "nps_score_3",
   "nps_score_2",
@@ -4818,7 +4871,9 @@ export const GUEST_ONLY_TEMPLATE_IDS = new Set([
   "tpl_sunday_upsell",
   "tpl_package_guest_instructions",
   "tpl_nps_satisfaction_check",
+  "tpl_nps_satisfaction_check_returning",
   "tpl_post_checkout_review",
+  "tpl_nps_score_5_already_reviewed",
   "tpl_nps_score_4",
   "tpl_nps_score_3",
   "tpl_nps_score_2",
@@ -5096,7 +5151,9 @@ const EMAIL_SUBJECT_BY_EVENT = {
   checkout_completed: "Check-out realizado • Obrigado pela estadia",
   on_checkout: "Check-out realizado • Obrigado pela estadia",
   post_checkout_review: "Como foi sua estadia?",
-  nps_approved: "Como foi sua estadia?"
+  post_checkout_review_returning: "Como foi sua última hospedagem?",
+  nps_approved: "Como foi sua estadia?",
+  nps_approved_already_reviewed: "Obrigado pela sua avaliação 5 estrelas!"
 };
 
 /** Assunto do e-mail espelhado: usa o assunto customizado do template ou um assunto amigável por evento */
@@ -6495,9 +6552,11 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     templateId === "tpl_checkout_not_detected" ||
     templateId === "tpl_late_checkout_approved" ||
     templateId === "tpl_post_checkout_review" ||
+    templateId === "tpl_nps_score_5_already_reviewed" ||
     templateId === "qm_review_request" ||
     templateId === "qm_review" ||
     templateId === "tpl_nps_satisfaction_check" ||
+    templateId === "tpl_nps_satisfaction_check_returning" ||
     templateId === "tpl_nps_score_4" ||
     templateId === "tpl_nps_score_3" ||
     templateId === "tpl_nps_score_2" ||
@@ -6508,7 +6567,9 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     triggerEvent === "checkout_not_detected" ||
     triggerEvent === "late_checkout_approved" ||
     triggerEvent === "post_checkout_review" ||
+    triggerEvent === "post_checkout_review_returning" ||
     triggerEvent === "nps_approved" ||
+    triggerEvent === "nps_approved_already_reviewed" ||
     triggerEvent === "nps_score_4" ||
     triggerEvent === "nps_score_3" ||
     triggerEvent === "nps_score_2" ||
@@ -7934,6 +7995,8 @@ export function resolveZapiOutboundPreview({
   const ev = String(triggerEvent || "").trim().toLowerCase();
   if (
     ev === "nps_approved" ||
+    ev === "nps_approved_already_reviewed" ||
+    ev === "post_checkout_review_returning" ||
     ev === "reservation_cancelled" ||
     ev === "pre_reservation_expired" ||
     ev === "additional_daily_expired" ||
@@ -11413,8 +11476,10 @@ export function getReservationPhones(r, db) {
   if (r.guestPhone) phones.add(String(r.guestPhone));
   if (r.phone) phones.add(String(r.phone));
   if (r.whatsapp) phones.add(String(r.whatsapp));
+  if (r.whatsappPhone) phones.add(String(r.whatsappPhone));
   if (r.contactPhone) phones.add(String(r.contactPhone));
   if (r.guestWhatsapp) phones.add(String(r.guestWhatsapp));
+  if (r.emailCorrectionRequest?.phone) phones.add(String(r.emailCorrectionRequest.phone));
   if (r.requesterInfo?.phone) phones.add(String(r.requesterInfo.phone));
   if (r.requesterInfo?.whatsapp) phones.add(String(r.requesterInfo.whatsapp));
   if (r.requesterPhone) phones.add(String(r.requesterPhone));
@@ -11426,6 +11491,7 @@ export function getReservationPhones(r, db) {
       } else if (g && typeof g === "object") {
         if (g.phone) phones.add(String(g.phone));
         if (g.whatsapp) phones.add(String(g.whatsapp));
+        if (g.whatsappPhone) phones.add(String(g.whatsappPhone));
       }
     }
   }
@@ -11601,7 +11667,11 @@ export function appendMessageToConversation(db, {
   quotedText = null,
   isGroup = false,
   groupId = null,
-  groupName = null
+  groupName = null,
+  isBot = false,
+  isAi = false,
+  isAutoVehicleCapture = false,
+  isAutoEmailCorrection = false
 }) {
   if (!db) return null;
   if (!db.whatsappConversations) db.whatsappConversations = [];
@@ -11706,6 +11776,14 @@ export function appendMessageToConversation(db, {
   }
 
   const finalMsgId = messageId || `msg_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+  const inferredBotMsg = Boolean(
+    isBot ||
+    isAi ||
+    isAutoVehicleCapture ||
+    isAutoEmailCorrection ||
+    (fromMe && triggerEvent && triggerEvent !== "chat_direct" && triggerEvent !== "live_chat_manual_message" && !String(triggerEvent).startsWith("qm_")) ||
+    (fromMe && /^sofia\b/i.test(String(senderName || "").trim()))
+  );
   const isWebhookFromMeEcho = Boolean(fromMe && !triggerEvent && status === "delivered");
 
   if (isWebhookFromMeEcho) {
@@ -11777,6 +11855,16 @@ export function appendMessageToConversation(db, {
     });
     if (recentSameFromMe) {
       recentSameFromMe.whatsappSentConfirmed = true;
+      if (triggerEvent && !recentSameFromMe.triggerEvent) {
+        recentSameFromMe.triggerEvent = triggerEvent;
+      }
+      if (inferredBotMsg) recentSameFromMe.isBot = true;
+      if (isAi) recentSameFromMe.isAi = true;
+      if (isAutoVehicleCapture) recentSameFromMe.isAutoVehicleCapture = true;
+      if (isAutoEmailCorrection) recentSameFromMe.isAutoEmailCorrection = true;
+      if (reservationCode && !recentSameFromMe.reservationCode) {
+        recentSameFromMe.reservationCode = reservationCode;
+      }
       if (recentSameFromMe.status === "sent") {
         recentSameFromMe.status = "delivered";
         if (conv.lastMessage && conv.lastMessage.timestamp === recentSameFromMe.timestamp) {
@@ -11803,6 +11891,13 @@ export function appendMessageToConversation(db, {
   );
 
   if (existingMsg) {
+    if (triggerEvent && !existingMsg.triggerEvent) {
+      existingMsg.triggerEvent = triggerEvent;
+    }
+    if (inferredBotMsg) existingMsg.isBot = true;
+    if (isAi) existingMsg.isAi = true;
+    if (isAutoVehicleCapture) existingMsg.isAutoVehicleCapture = true;
+    if (isAutoEmailCorrection) existingMsg.isAutoEmailCorrection = true;
     if (isWebhookFromMeEcho && existingMsg.fromMe) {
       existingMsg.whatsappSentConfirmed = true;
       if (finalMsgId && !String(finalMsgId).startsWith("msg_")) {
@@ -11851,7 +11946,11 @@ export function appendMessageToConversation(db, {
     referenceMessageId: referenceMessageId || null,
     quotedText: resolvedQuotedText || null,
     timestamp: nowIso,
-    status: fromMe ? (status || "read") : "delivered"
+    status: fromMe ? (status || "read") : "delivered",
+    ...(inferredBotMsg ? { isBot: true } : {}),
+    ...(isAi ? { isAi: true } : {}),
+    ...(isAutoVehicleCapture ? { isAutoVehicleCapture: true } : {}),
+    ...(isAutoEmailCorrection ? { isAutoEmailCorrection: true } : {})
   };
 
   conv.messages.push(newMsg);
@@ -12109,6 +12208,25 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     }
     db.zapiConfig.preCheckinNoCallMigration20261202 = true;
     changed = true;
+  }
+
+  if (Array.isArray(db.whatsappTemplates) && db.whatsappTemplates.length > 0) {
+    for (const [seedId, afterId] of [
+      ["tpl_nps_satisfaction_check_returning", "tpl_nps_satisfaction_check"],
+      ["tpl_nps_score_5_already_reviewed", "tpl_post_checkout_review"]
+    ]) {
+      const defSeed = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === seedId);
+      if (defSeed && !db.whatsappTemplates.some(t => t && (t.id === seedId || t.triggerEvent === defSeed.triggerEvent))) {
+        const cloneSeed = JSON.parse(JSON.stringify(defSeed));
+        const anchorIdx = db.whatsappTemplates.findIndex(t => t && t.id === afterId);
+        if (anchorIdx >= 0) {
+          db.whatsappTemplates.splice(anchorIdx + 1, 0, cloneSeed);
+        } else {
+          db.whatsappTemplates.push(cloneSeed);
+        }
+        changed = true;
+      }
+    }
   }
 
   if (Array.isArray(db.whatsappTemplates)) {
@@ -14638,7 +14756,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         quotedText: incomingInfo.quotedText || null,
         isGroup: incomingInfo.isGroup,
         groupId: incomingInfo.groupId,
-        groupName: incomingInfo.groupName
+        groupName: incomingInfo.groupName,
+        isBot: Boolean(incomingInfo.fromMe && isBot)
       });
 
       if (updatedConv && incomingInfo.chatLid) {
@@ -15109,6 +15228,11 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       const incomingInfo = extractIncomingMessageInfo(req.body);
       if (incomingInfo && (incomingInfo.text || incomingInfo.mediaUrl || incomingInfo.type !== "text")) {
         const cleanTarget = resolveWhatsAppTargetPhone(req.body, incomingInfo, db);
+        const isFromApiEarly = Boolean(req.body?.fromApi === true || String(req.body?.status || "").toUpperCase() === "SENT");
+        const isBotEarly = isFromApiEarly ||
+          isBotMessage(incomingInfo.text) ||
+          /^(?:sofia\b|ai$|ia$|bot$|system$|sistema$)/i.test(String(incomingInfo.senderName || "").trim()) ||
+          isRecentBotSentMessage({ messageId: incomingInfo.messageId, phone: cleanTarget, text: incomingInfo.text });
 
         if (cleanTarget) {
           const updatedConv = appendMessageToConversation(db, {
@@ -15128,7 +15252,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             quotedText: incomingInfo.quotedText || "",
             isGroup: incomingInfo.isGroup,
             groupId: incomingInfo.groupId,
-            groupName: incomingInfo.groupName
+            groupName: incomingInfo.groupName,
+            isBot: Boolean(incomingInfo.fromMe && isBotEarly)
           });
           if (updatedConv && incomingInfo.chatLid) {
             updatedConv.chatLid = incomingInfo.chatLid;
@@ -16155,6 +16280,29 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     } catch (err) {
       console.error("[Retroactive Vehicle Capture Endpoint] Erro:", err?.message || err);
       res.status(500).json({ error: err?.message || "Erro ao reprocessar veículo retroativamente." });
+    }
+  });
+
+  // 5.0.7 Reprocessamento retroativo idempotente de correções de e-mail pendentes enviadas via WhatsApp
+  app.post("/api/whatsapp/reprocess-email-correction", async (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const { reservationCode = "", guestName = "", force = false } = req.body || {};
+    try {
+      const result = await reprocessPendingEmailCorrectionsFromWhatsAppHistory({
+        db,
+        reservationCode: reservationCode ? String(reservationCode).trim().toUpperCase() : null,
+        guestName: guestName ? String(guestName).trim() : null,
+        force: Boolean(force),
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn: appendMessageToConversation
+      });
+      res.json(result);
+    } catch (err) {
+      console.error("[Retroactive Email Correction Endpoint] Erro:", err?.message || err);
+      res.status(500).json({ error: err?.message || "Erro ao reprocessar correção de e-mail retroativamente." });
     }
   });
 
@@ -17818,7 +17966,9 @@ export const POST_CHECKOUT_ALLOWED_EVENTS = new Set([
   "checkout_completed",
   "on_checkout",
   "post_checkout_review",
+  "post_checkout_review_returning",
   "nps_approved",
+  "nps_approved_already_reviewed",
   "payment_confirmed",
   "reservation_cancelled"
 ]);
@@ -18565,7 +18715,10 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
 
     if (
       waResult.success &&
-      (item.triggerEvent === "post_checkout_review" || item.templateId === "tpl_nps_satisfaction_check")
+      (item.triggerEvent === "post_checkout_review" ||
+        item.triggerEvent === "post_checkout_review_returning" ||
+        item.templateId === "tpl_nps_satisfaction_check" ||
+        item.templateId === "tpl_nps_satisfaction_check_returning")
     ) {
       registerNpsSurveySent(db, {
         phone: item.guestPhone,
@@ -18574,7 +18727,8 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
         reservationCode: item.reservationCode || resv?.code || null,
         flatNumber: item.flatNumber || resv?.flatNumber || null,
         channel: item.channel || resv?.channel || "whatsapp",
-        sentAt: sentAtWa
+        sentAt: sentAtWa,
+        isReturningSurvey: Boolean(item.templateId === "tpl_nps_satisfaction_check_returning" || item.isReturningNpsSurvey)
       });
     }
   }
@@ -18791,7 +18945,10 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
 
         if (
           waResult.success &&
-          (eventName === "post_checkout_review" || tpl?.id === "tpl_nps_satisfaction_check")
+          (eventName === "post_checkout_review" ||
+            eventName === "post_checkout_review_returning" ||
+            tpl?.id === "tpl_nps_satisfaction_check" ||
+            tpl?.id === "tpl_nps_satisfaction_check_returning")
         ) {
           registerNpsSurveySent(db, {
             phone: target.phone,
@@ -18800,7 +18957,8 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
             reservationCode: resCode,
             flatNumber: reservation?.flatNumber || null,
             channel: reservation?.channel || "whatsapp",
-            sentAt: new Date().toISOString()
+            sentAt: new Date().toISOString(),
+            isReturningSurvey: Boolean(tpl?.id === "tpl_nps_satisfaction_check_returning" || tpl?._isReturningNpsSurvey)
           });
         }
       } finally {
@@ -19024,6 +19182,11 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
     }
 
     for (const tpl of activeTemplates) {
+      // tpl_nps_satisfaction_check_returning é selecionado dinamicamente no lugar de tpl_nps_satisfaction_check para hóspedes recorrentes (nunca agendado em duplicidade)
+      if (tpl.id === "tpl_nps_satisfaction_check_returning" || tpl.triggerEvent === "post_checkout_review_returning") {
+        continue;
+      }
+
       // Se a data de checkout já passou, APENAS processar post_checkout_review
       if (resv.checkoutDate < todayStr && tpl.triggerEvent !== "post_checkout_review") {
         continue;
@@ -19248,14 +19411,23 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
           // Apenas agenda se for no futuro (> now)
           if (scheduledDate > now) {
             if (!db.whatsappQueue) db.whatsappQueue = [];
-            db.whatsappQueue.push(buildQueueItemForTarget(db, {
-              tpl,
+            const effectiveTplForQueue =
+              tpl.triggerEvent === "post_checkout_review"
+                ? getEffectivePostCheckoutSurveyTemplate(db, tpl, resvForTpl, targetItem)
+                : tpl;
+            const queueItem = buildQueueItemForTarget(db, {
+              tpl: effectiveTplForQueue,
               resv: resvForTpl,
               target: targetItem,
               scheduledFor: scheduledTime,
               channel: resvChannel,
               recipientTarget: targetMode
-            }));
+            });
+            if (tpl.triggerEvent === "post_checkout_review") {
+              queueItem.triggerEvent = "post_checkout_review";
+              queueItem.isReturningNpsSurvey = Boolean(effectiveTplForQueue?.id === "tpl_nps_satisfaction_check_returning");
+            }
+            db.whatsappQueue.push(queueItem);
 
             hasChanges = true;
           }
@@ -19291,14 +19463,22 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
           }
 
           if (isFutureStage || allowActiveWindowBackfill) {
+            const effectiveTplForRebuild =
+              tpl.triggerEvent === "post_checkout_review"
+                ? getEffectivePostCheckoutSurveyTemplate(db, tpl, resvForTpl, targetItem)
+                : tpl;
             const rebuilt = buildQueueItemForTarget(db, {
-              tpl,
+              tpl: effectiveTplForRebuild,
               resv: resvForTpl,
               target: targetItem,
               scheduledFor: nextScheduledFor,
               channel: resvChannel,
               recipientTarget: targetMode
             });
+            if (tpl.triggerEvent === "post_checkout_review") {
+              rebuilt.triggerEvent = "post_checkout_review";
+              rebuilt.isReturningNpsSurvey = Boolean(effectiveTplForRebuild?.id === "tpl_nps_satisfaction_check_returning");
+            }
             const hasDiff =
               existingQueuedItem.scheduledFor !== rebuilt.scheduledFor ||
               existingQueuedItem.renderedMessage !== rebuilt.renderedMessage ||
@@ -19527,8 +19707,9 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
     }
 
     // REGRA ANTI-DUPLICAÇÃO: No pós checkout automático, tpl_post_checkout_review só deve rodar no evento nps_approved
+    // e tpl_nps_satisfaction_check_returning é escolhido dinamicamente por destinatário
     if (eventName === "post_checkout_review") {
-      templates = templates.filter(t => t.id !== "tpl_post_checkout_review");
+      templates = templates.filter(t => t.id !== "tpl_post_checkout_review" && t.id !== "tpl_nps_satisfaction_check_returning");
     }
 
     if (templates.length === 0 && eventName === "corpflats_intro") {
@@ -20017,7 +20198,11 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
           if (!target.phone && !target.email) continue;
         }
 
-        const dispatchRes = await dispatchTemplateToTarget(db, saveDatabase, { tpl, eventName, reservation, target, baseUrl });
+        const effectiveDispatchTpl =
+          eventName === "post_checkout_review"
+            ? getEffectivePostCheckoutSurveyTemplate(db, tpl, reservation, target)
+            : tpl;
+        const dispatchRes = await dispatchTemplateToTarget(db, saveDatabase, { tpl: effectiveDispatchTpl, eventName, reservation, target, baseUrl });
         if (target.phone) {
           attemptedWaCount++;
           if (dispatchRes?.waResult?.success) deliveredWaCount++;
@@ -23687,6 +23872,387 @@ export function getNpsThanksTemplate(db) {
   return DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_nps_feedback_thanks") || null;
 }
 
+export function getReturningNpsSurveyTemplate(db) {
+  const fromDb = (db?.whatsappTemplates || []).find(
+    t => t && (t.id === "tpl_nps_satisfaction_check_returning" || t.triggerEvent === "post_checkout_review_returning")
+  );
+  if (fromDb) {
+    return fromDb.enabled === false ? null : fromDb;
+  }
+  return DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_nps_satisfaction_check_returning") || null;
+}
+
+export function getNpsScore5AlreadyReviewedTemplate(db) {
+  const fromDb = (db?.whatsappTemplates || []).find(
+    t => t && (t.id === "tpl_nps_score_5_already_reviewed" || t.triggerEvent === "nps_approved_already_reviewed")
+  );
+  if (fromDb) {
+    return fromDb.enabled === false ? null : fromDb;
+  }
+  return DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_nps_score_5_already_reviewed") || null;
+}
+
+function normalizeNameTokensForGoogleMatch(rawName) {
+  const STOPWORDS = new Set(["de", "da", "do", "das", "dos", "e", "sr", "sra", "dr", "dra"]);
+  return String(rawName || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(w => w.length >= 2 && !STOPWORDS.has(w));
+}
+
+function isGoogleReviewConfirmationText(rawText) {
+  const txt = String(rawText || "").trim();
+  if (!txt || txt.length > 260) return false;
+  return (
+    /\b(j[aá]\s+(?:avaliei|fiz|deixei|postei|mandei|dei\s+(?:as\s+)?5\s*estrelas?)|avaliei(\s+l[aá]|\s+no\s+google|\s+agora|\s+sim|\s+aqui)?|deixei\s+(?:minha\s+|a\s+)?avalia[cç][aã]o|postei\s+(?:l[aá]|no\s+google)|avaliado|pronto[,.!\s]+(?:j[aá]\s+)?avaliei|feito[,.!\s]+(?:j[aá]\s+)?avaliei|5\s*estrelas?\s+l[aá])\b/i.test(
+      txt
+    ) ||
+    /^(feito|pronto|prontinho|avaliado|j[aá]\s*fiz)[!.\s🙏👍⭐🌟💙]*$/i.test(txt)
+  );
+}
+
+/**
+ * Verifica se o hóspede já avaliou a CorpFlats no Google (evita novas solicitações de avaliação no Google).
+ * Combina 4 fontes confiáveis:
+ *  1) Flag explícita no CRM (db.guests) ou histórico NPS (db.npsResponses)
+ *  2) Match de nome completo (2+ palavras) contra os avaliadores reais do Google (GBP API + Places API + vitrine + db.reviews)
+ *  3) Match correlacionado de 1º nome quando esse telefone já recebeu link Google em estadia anterior
+ *  4) Confirmação explícita do hóspede no WhatsApp após receber o link do Google ("já avaliei", "feito", etc.)
+ */
+export function hasGuestAlreadyReviewedOnGoogle(db, {
+  phone = "",
+  guestName = "",
+  reservation = null,
+  guestId = null,
+  email = ""
+} = {}) {
+  if (!db || typeof db !== "object") {
+    return { alreadyReviewed: false, reason: null, matchedAuthor: null };
+  }
+
+  const targetPhone = cleanWhatsAppPhone(phone || reservation?.guestPhone || reservation?.phone || "") ||
+    String(phone || reservation?.guestPhone || reservation?.phone || "").replace(/\D/g, "");
+  const hasPhone = targetPhone.length >= 8;
+  const matchPhone = (p) => {
+    if (!hasPhone || !p) return false;
+    const cP = cleanWhatsAppPhone(p) || String(p).replace(/\D/g, "");
+    return Boolean(cP && cP.length >= 8 && (cP.endsWith(targetPhone.slice(-8)) || targetPhone.endsWith(cP.slice(-8))));
+  };
+
+  const targetEmail = normalizeEmailAddress(email || reservation?.guestEmail || "");
+  const targetGuestId = String(guestId || reservation?.guestId || "").trim();
+
+  // 1. Flag explícita no CRM (db.guests)
+  let matchedCrmGuest = null;
+  if (Array.isArray(db.guests)) {
+    matchedCrmGuest = db.guests.find(g => {
+      if (!g) return false;
+      if (targetGuestId && String(g.id || "") === targetGuestId) return true;
+      if (hasPhone && matchPhone(g.phone || g.whatsapp)) return true;
+      if (targetEmail && normalizeEmailAddress(g.email) === targetEmail) return true;
+      return false;
+    }) || null;
+
+    if (matchedCrmGuest && (matchedCrmGuest.googleReviewed === true || Boolean(matchedCrmGuest.googleReviewedAt))) {
+      return {
+        alreadyReviewed: true,
+        reason: matchedCrmGuest.googleReviewedReason || "crm_flag",
+        matchedAuthor: matchedCrmGuest.googleReviewedMatchedAuthor || matchedCrmGuest.name || guestName || null
+      };
+    }
+  }
+
+  // 2. Flag explícita em db.npsResponses + rastreio de envio anterior de link Google
+  let priorGoogleLinkSentAtMs = 0;
+  if (Array.isArray(db.npsResponses)) {
+    for (const n of db.npsResponses) {
+      if (!n || !matchPhone(n.guestPhone)) continue;
+      if (n.googleReviewed === true || Boolean(n.googleReviewedAt)) {
+        return {
+          alreadyReviewed: true,
+          reason: n.googleReviewedReason || "nps_flag",
+          matchedAuthor: n.googleReviewedMatchedAuthor || n.guestName || guestName || null
+        };
+      }
+      if (n.googleLinkSent) {
+        const ts = new Date(n.scoreFollowupSentAt || n.respondedAt || n.sentAt || 0).getTime();
+        if (Number.isFinite(ts) && ts > priorGoogleLinkSentAtMs) {
+          priorGoogleLinkSentAtMs = ts;
+        }
+      }
+    }
+  }
+
+  // 3. Verifica histórico de conversas WhatsApp (confirmação após link Google + timestamp de convite anterior)
+  if (hasPhone && Array.isArray(db.whatsappConversations)) {
+    for (const conv of db.whatsappConversations) {
+      if (!conv || conv.isGroup || !matchPhone(conv.phone || conv.id)) continue;
+      const msgs = Array.isArray(conv.messages) ? conv.messages : [];
+      let lastGoogleInviteMs = 0;
+      for (const m of msgs) {
+        if (!m) continue;
+        const msgMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+        const txt = String(m.text || m.caption || "");
+        if (m.fromMe && m.status !== "failed") {
+          if (
+            m.triggerEvent === "nps_approved" ||
+            m.templateId === "tpl_post_checkout_review" ||
+            /writereview\?placeid=|g\.page\/r\//i.test(txt)
+          ) {
+            if (Number.isFinite(msgMs) && msgMs > lastGoogleInviteMs) {
+              lastGoogleInviteMs = msgMs;
+            }
+            if (Number.isFinite(msgMs) && msgMs > priorGoogleLinkSentAtMs) {
+              priorGoogleLinkSentAtMs = msgMs;
+            }
+          }
+        } else if (!m.fromMe && lastGoogleInviteMs > 0) {
+          const diffHours = msgMs > 0 ? (msgMs - lastGoogleInviteMs) / (3600 * 1000) : 1;
+          if (diffHours >= 0 && diffHours <= 72 && isGoogleReviewConfirmationText(txt)) {
+            return {
+              alreadyReviewed: true,
+              reason: "whatsapp_confirmed_reviewed",
+              matchedAuthor: guestName || matchedCrmGuest?.name || reservation?.guestName || null
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Match inteligente contra a lista real de autores que já avaliaram a CorpFlats no Google
+  const candidateNames = [
+    guestName,
+    reservation?.guestName,
+    Array.isArray(reservation?.guests) ? reservation.guests[0]?.name : "",
+    matchedCrmGuest?.name
+  ].filter(n => n && hasValidGuestLetters(n));
+
+  if (candidateNames.length > 0) {
+    const knownAuthors = getKnownGoogleReviewAuthors(db);
+    if (knownAuthors.length > 0) {
+      const candidateTokenLists = candidateNames
+        .map(normalizeNameTokensForGoogleMatch)
+        .filter(toks => toks.length > 0);
+
+      for (const author of knownAuthors) {
+        const authorTokens = normalizeNameTokensForGoogleMatch(author.name);
+        if (authorTokens.length === 0) continue;
+
+        for (const guestTokens of candidateTokenLists) {
+          // Match forte (seguro): autor no Google tem 2+ palavras (ex: "Patricia Bonfim", "Hugo Alves")
+          if (authorTokens.length >= 2 && guestTokens.length >= 2) {
+            const guestSet = new Set(guestTokens);
+            const allAuthorTokensInGuest = authorTokens.every(t => guestSet.has(t));
+            const allGuestTokensInAuthor = guestTokens.every(t => authorTokens.includes(t));
+            const sameFirstAndLast =
+              authorTokens[0] === guestTokens[0] &&
+              authorTokens[authorTokens.length - 1] === guestTokens[guestTokens.length - 1];
+            if (allAuthorTokensInGuest || allGuestTokensInAuthor || sameFirstAndLast) {
+              return {
+                alreadyReviewed: true,
+                reason: "google_reviews_author_match",
+                matchedAuthor: author.name
+              };
+            }
+          }
+
+          // Match correlacionado: se este telefone JÁ recebeu o link Google em estadia anterior e apareceu
+          // um avaliador de 1 palavra com o mesmo primeiro nome após o convite (ex.: "Aline")
+          if (
+            priorGoogleLinkSentAtMs > 0 &&
+            authorTokens.length === 1 &&
+            guestTokens.length >= 1 &&
+            authorTokens[0] === guestTokens[0]
+          ) {
+            const pubMs = author.publishTime ? new Date(author.publishTime).getTime() : 0;
+            if (!pubMs || pubMs >= priorGoogleLinkSentAtMs - 24 * 3600 * 1000) {
+              return {
+                alreadyReviewed: true,
+                reason: "google_reviews_post_invite_match",
+                matchedAuthor: author.name
+              };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return { alreadyReviewed: false, reason: null, matchedAuthor: null };
+}
+
+/**
+ * Marca (ou desmarca) explicitamente que um hóspede já avaliou a CorpFlats no Google,
+ * persistindo tanto no histórico NPS quanto no CRM (db.guests).
+ */
+export function markGuestGoogleReviewed(db, {
+  phone = "",
+  guestName = "",
+  npsId = null,
+  reviewed = true,
+  reason = "manual",
+  matchedAuthor = null
+} = {}) {
+  if (!db || typeof db !== "object") return { updatedNpsCount: 0, updatedGuestsCount: 0 };
+  const nowIso = new Date().toISOString();
+  const isReviewed = Boolean(reviewed);
+
+  let targetPhone = cleanWhatsAppPhone(phone || "") || String(phone || "").replace(/\D/g, "");
+  let updatedNpsCount = 0;
+  let updatedGuestsCount = 0;
+
+  if (Array.isArray(db.npsResponses)) {
+    if (npsId && !targetPhone) {
+      const ref = db.npsResponses.find(n => n && String(n.id) === String(npsId));
+      if (ref?.guestPhone) {
+        targetPhone = cleanWhatsAppPhone(ref.guestPhone) || String(ref.guestPhone).replace(/\D/g, "");
+      }
+    }
+    const hasPhone = targetPhone.length >= 8;
+    const matchPhone = (p) => {
+      if (!hasPhone || !p) return false;
+      const cP = cleanWhatsAppPhone(p) || String(p).replace(/\D/g, "");
+      return Boolean(cP && cP.length >= 8 && (cP.endsWith(targetPhone.slice(-8)) || targetPhone.endsWith(cP.slice(-8))));
+    };
+
+    for (const n of db.npsResponses) {
+      if (!n) continue;
+      if ((npsId && String(n.id) === String(npsId)) || (hasPhone && matchPhone(n.guestPhone))) {
+        n.googleReviewed = isReviewed;
+        n.googleReviewedAt = isReviewed ? (n.googleReviewedAt || nowIso) : null;
+        n.googleReviewedReason = isReviewed ? reason : null;
+        n.googleReviewedMatchedAuthor = isReviewed ? (matchedAuthor || n.guestName || guestName || null) : null;
+        updatedNpsCount += 1;
+      }
+    }
+  }
+
+  if (Array.isArray(db.guests) && targetPhone.length >= 8) {
+    const matchPhone = (p) => {
+      if (!p) return false;
+      const cP = cleanWhatsAppPhone(p) || String(p).replace(/\D/g, "");
+      return Boolean(cP && cP.length >= 8 && (cP.endsWith(targetPhone.slice(-8)) || targetPhone.endsWith(cP.slice(-8))));
+    };
+    for (const g of db.guests) {
+      if (!g || !matchPhone(g.phone || g.whatsapp)) continue;
+      g.googleReviewed = isReviewed;
+      g.googleReviewedAt = isReviewed ? (g.googleReviewedAt || nowIso) : null;
+      g.googleReviewedReason = isReviewed ? reason : null;
+      g.googleReviewedMatchedAuthor = isReviewed ? (matchedAuthor || g.name || guestName || null) : null;
+      updatedGuestsCount += 1;
+    }
+  }
+
+  return { updatedNpsCount, updatedGuestsCount };
+}
+
+/**
+ * Verifica se este hóspede/telefone JÁ recebeu anteriormente alguma solicitação de avaliação pós-checkout
+ * pelo WhatsApp em uma reserva anterior (diferente da reserva atual).
+ */
+export function hasPriorNpsSurveyForGuest(db, reservation = null, target = null) {
+  if (!db || typeof db !== "object") return false;
+  const rawPhone = target?.phone || reservation?.guestPhone || reservation?.phone || "";
+  const targetPhone = cleanWhatsAppPhone(rawPhone) || String(rawPhone).replace(/\D/g, "");
+  if (!targetPhone || targetPhone.length < 8) return false;
+
+  const curCode = String(reservation?.code || reservation?.reservationCode || "").trim().toUpperCase();
+  const curId = reservation?.id ? String(reservation.id) : "";
+  const curCheckinMs = reservation?.checkinDate ? new Date(`${reservation.checkinDate}T00:00:00-03:00`).getTime() : 0;
+
+  const matchPhone = (p) => {
+    if (!p) return false;
+    const cP = cleanWhatsAppPhone(p) || String(p).replace(/\D/g, "");
+    return Boolean(cP && cP.length >= 8 && (cP.endsWith(targetPhone.slice(-8)) || targetPhone.endsWith(cP.slice(-8))));
+  };
+
+  const isDifferentOrOlderReservation = (itemCode, itemId, itemDateStr) => {
+    const c = String(itemCode || "").trim().toUpperCase();
+    const id = itemId ? String(itemId) : "";
+    if (curCode && c && c === curCode) return false;
+    if (curId && id && id === curId) return false;
+    if ((curCode && c && c !== curCode) || (curId && id && id !== curId)) return true;
+    // Se não há código/id no histórico, só considera anterior se foi enviado antes do check-in da reserva atual
+    if (curCheckinMs > 0 && itemDateStr) {
+      const ms = new Date(itemDateStr).getTime();
+      if (Number.isFinite(ms) && ms < curCheckinMs) return true;
+    }
+    return false;
+  };
+
+  const isSurveyEventOrTemplate = (ev, tplId, msg) =>
+    ev === "post_checkout_review" ||
+    ev === "post_checkout_review_returning" ||
+    tplId === "tpl_nps_satisfaction_check" ||
+    tplId === "tpl_nps_satisfaction_check_returning" ||
+    /de\s*1\s*a\s*5.*que\s*nota\s*voc[eê]\s*daria|como\s+foi\s+a\s+sua\s+experi[eê]ncia\s+nesta\s+[uú]ltima\s+hospedagem/i.test(String(msg || ""));
+
+  for (const n of (db.npsResponses || [])) {
+    if (!n || !matchPhone(n.guestPhone)) continue;
+    if ((n.surveyVerifiedSent || n.score != null || n.sentAt) && isDifferentOrOlderReservation(n.reservationCode, n.reservationId, n.sentAt)) {
+      return true;
+    }
+  }
+  for (const h of (db.whatsappHistory || [])) {
+    if (!h || h.status === "failed" || !matchPhone(h.guestPhone || h.phone || h.recipientPhone)) continue;
+    if (isSurveyEventOrTemplate(h.triggerEvent, h.templateId, h.message) && isDifferentOrOlderReservation(h.reservationCode, h.reservationId, h.sentAt || h.createdAt)) {
+      return true;
+    }
+  }
+  for (const q of (db.whatsappQueue || [])) {
+    if (!q || q.status !== "sent" || !matchPhone(q.guestPhone || q.phone)) continue;
+    if (isSurveyEventOrTemplate(q.triggerEvent, q.templateId, q.renderedMessage || q.message) && isDifferentOrOlderReservation(q.reservationCode, q.reservationId, q.sentAt || q.scheduledFor)) {
+      return true;
+    }
+  }
+  for (const conv of (db.whatsappConversations || [])) {
+    if (!conv || conv.isGroup || !matchPhone(conv.phone || conv.id)) continue;
+    for (const m of (conv.messages || [])) {
+      if (!m || !m.fromMe || m.status === "failed") continue;
+      if (isSurveyEventOrTemplate(m.triggerEvent, m.templateId, m.text || m.caption) && isDifferentOrOlderReservation(m.reservationCode || conv.reservationCode, conv.reservationId, m.timestamp)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Define se a pesquisa pós-checkout deve usar a mensagem diferenciada de hóspede recorrente
+ * (2ª reserva em diante ou quem já recebeu solicitação de avaliação pelo WhatsApp anteriormente).
+ */
+export function shouldUseReturningNpsSurvey(db, reservation = null, target = null) {
+  if (!db || !reservation) return false;
+  if (hasPriorNpsSurveyForGuest(db, reservation, target)) return true;
+  if (isFrequentOrReturningGuestRecipient(db, reservation, target)) return true;
+  return false;
+}
+
+/**
+ * Seleciona dinamicamente o template de pesquisa pós-checkout adequado:
+ * - 1ª hospedagem -> baseTpl (tpl_nps_satisfaction_check)
+ * - 2ª reserva em diante / já solicitado anteriormente -> tpl_nps_satisfaction_check_returning
+ */
+export function getEffectivePostCheckoutSurveyTemplate(db, baseTpl, reservation = null, target = null) {
+  if (!baseTpl) return baseTpl;
+  if (!shouldUseReturningNpsSurvey(db, reservation, target)) {
+    return baseTpl;
+  }
+  const returningTpl = getReturningNpsSurveyTemplate(db);
+  if (!returningTpl) return baseTpl;
+  return {
+    ...returningTpl,
+    triggerEvent: "post_checkout_review",
+    _isReturningNpsSurvey: true
+  };
+}
+
 const IMPROVEMENT_CATEGORY_RULES = [
   {
     key: "conforto_enxoval",
@@ -24104,7 +24670,8 @@ export function registerNpsSurveySent(db, {
   reservationCode = null,
   flatNumber = null,
   channel = "whatsapp",
-  sentAt = null
+  sentAt = null,
+  isReturningSurvey = false
 } = {}) {
   if (!db || !phone) return null;
   if (!Array.isArray(db.npsResponses)) db.npsResponses = [];
@@ -24117,16 +24684,30 @@ export function registerNpsSurveySent(db, {
     return Boolean(cP && cP.length >= 8 && (cP.endsWith(targetPhone.slice(-8)) || targetPhone.endsWith(cP.slice(-8))));
   };
 
-  let existing = db.npsResponses.find(n =>
-    (reservationCode && n.reservationCode && String(n.reservationCode) === String(reservationCode)) ||
-    (reservationId && n.reservationId && String(n.reservationId) === String(reservationId)) ||
-    matchPhone(n.guestPhone)
-  );
+  // Multi-estadia: primeiro busca pela MESMA reserva (code/id). Só reaproveita por telefone se não houver conflito de reserva e ainda estiver pendente.
+  let existing = null;
+  if (reservationCode || reservationId) {
+    existing = db.npsResponses.find(n =>
+      (reservationCode && n.reservationCode && String(n.reservationCode) === String(reservationCode)) ||
+      (reservationId && n.reservationId && String(n.reservationId) === String(reservationId))
+    ) || null;
+  }
+  if (!existing) {
+    existing = db.npsResponses.find(n => {
+      if (!matchPhone(n.guestPhone)) return false;
+      const hasConflictingRes =
+        (reservationCode && n.reservationCode && String(n.reservationCode) !== String(reservationCode)) ||
+        (reservationId && n.reservationId && String(n.reservationId) !== String(reservationId));
+      if (hasConflictingRes) return false;
+      return n.pendingResponse === true && n.score == null;
+    }) || null;
+  }
 
   const sentIso = sentAt || new Date().toISOString();
   if (existing) {
     existing.surveyVerifiedSent = true;
     existing.sentAt = sentIso;
+    if (isReturningSurvey) existing.isReturningSurvey = true;
     if (existing.score == null) {
       existing.pendingResponse = true;
     }
@@ -24154,7 +24735,8 @@ export function registerNpsSurveySent(db, {
     googleLinkSent: false,
     autoAction: null,
     pendingResponse: true,
-    surveyVerifiedSent: true
+    surveyVerifiedSent: true,
+    isReturningSurvey: Boolean(isReturningSurvey)
   };
   db.npsResponses.unshift(entry);
   return entry;
@@ -24180,8 +24762,9 @@ export function getLatestNpsSurveySentInfo(db, phone, { ignoreNpsResponsesTable 
 
   const isNpsSurveyText = (txt) => {
     if (!txt || typeof txt !== "string") return false;
-    return /de\s*1\s*a\s*5,\s*que\s*nota\s*voc[eê]\s*daria/i.test(txt) ||
-           /responda\s*apenas\s*com\s*o\s*n[uú]mero\s*de\s*1\s*a\s*5/i.test(txt);
+    return /de\s*1\s*a\s*5(?:\s*\([^)]*\))?,\s*que\s*nota\s*voc[eê]\s*daria/i.test(txt) ||
+           /responda\s*apenas\s*com\s*o\s*n[uú]mero\s*de\s*1\s*a\s*5/i.test(txt) ||
+           /como\s+foi\s+a\s+sua\s+experi[eê]ncia\s+nesta\s+[uú]ltima\s+hospedagem/i.test(txt);
   };
 
   let latestSentAtMs = 0;
@@ -24209,7 +24792,9 @@ export function getLatestNpsSurveySentInfo(db, phone, { ignoreNpsResponsesTable 
     if (!matchPhone(h.guestPhone || h.phone || h.recipientPhone)) continue;
     if (
       h.triggerEvent === "post_checkout_review" ||
+      h.triggerEvent === "post_checkout_review_returning" ||
       h.templateId === "tpl_nps_satisfaction_check" ||
+      h.templateId === "tpl_nps_satisfaction_check_returning" ||
       isNpsSurveyText(h.message)
     ) {
       recordHit(h.sentAt || h.createdAt, h.reservationCode, h.reservationId);
@@ -24222,7 +24807,9 @@ export function getLatestNpsSurveySentInfo(db, phone, { ignoreNpsResponsesTable 
     if (!matchPhone(d.guestPhone || d.recipientPhone || d.phone)) continue;
     if (
       d.triggerEvent === "post_checkout_review" ||
+      d.triggerEvent === "post_checkout_review_returning" ||
       d.templateId === "tpl_nps_satisfaction_check" ||
+      d.templateId === "tpl_nps_satisfaction_check_returning" ||
       isNpsSurveyText(d.messageText || d.message)
     ) {
       recordHit(d.sentAt || d.scheduledAt, d.reservationCode, d.reservationId);
@@ -24235,7 +24822,9 @@ export function getLatestNpsSurveySentInfo(db, phone, { ignoreNpsResponsesTable 
     if (!matchPhone(q.guestPhone || q.phone)) continue;
     if (
       q.triggerEvent === "post_checkout_review" ||
+      q.triggerEvent === "post_checkout_review_returning" ||
       q.templateId === "tpl_nps_satisfaction_check" ||
+      q.templateId === "tpl_nps_satisfaction_check_returning" ||
       isNpsSurveyText(q.renderedMessage || q.message)
     ) {
       recordHit(q.sentAt || q.scheduledFor, q.reservationCode, q.reservationId);
@@ -24250,7 +24839,9 @@ export function getLatestNpsSurveySentInfo(db, phone, { ignoreNpsResponsesTable 
       if (!m || !m.fromMe || m.status === "failed") continue;
       if (
         m.triggerEvent === "post_checkout_review" ||
+        m.triggerEvent === "post_checkout_review_returning" ||
         m.templateId === "tpl_nps_satisfaction_check" ||
+        m.templateId === "tpl_nps_satisfaction_check_returning" ||
         isNpsSurveyText(m.text || m.caption)
       ) {
         recordHit(m.timestamp, conv.reservationCode || m.reservationCode, conv.reservationId);
@@ -24336,7 +24927,16 @@ export async function handleInboundNpsScoreOrComment({
 
   // Verifica estritamente se a pesquisa NPS foi enviada para este telefone
   const surveyInfo = getLatestNpsSurveySentInfo(db, targetPhone);
-  let existingNps = db.npsResponses.find(n => matchPhone(n.guestPhone));
+  let existingNps =
+    db.npsResponses.find(n =>
+      matchPhone(n.guestPhone) &&
+      (
+        (surveyInfo.reservationCode && n.reservationCode && String(n.reservationCode) === String(surveyInfo.reservationCode)) ||
+        (surveyInfo.reservationId && n.reservationId && String(n.reservationId) === String(surveyInfo.reservationId))
+      )
+    ) ||
+    db.npsResponses.find(n => matchPhone(n.guestPhone) && n.pendingResponse === true) ||
+    db.npsResponses.find(n => matchPhone(n.guestPhone));
 
   // Se não enviamos a pergunta de avaliação para essa pessoa, NUNCA interpreta números de 1 a 5 como nota NPS
   if (!surveyInfo.sent) {
@@ -24376,7 +24976,18 @@ export async function handleInboundNpsScoreOrComment({
     const resolvedGuestName = resolveBestNpsGuestName(senderName, existingNps?.guestName, matchedReservation?.guestName);
     const resolvedFlat = flatNumber || existingNps?.flatNumber || matchedReservation?.flatNumber || null;
 
-    if (!existingNps) {
+    // Se o registro encontrado pertence a uma reserva ANTERIOR já respondida, mas chegou uma pesquisa mais recente,
+    // cria um novo registro para a nova reserva sem sobrescrever o histórico da estadia anterior
+    const isPriorAnsweredDifferentSurvey = Boolean(
+      existingNps &&
+      existingNps.score != null &&
+      existingNps.pendingResponse !== true &&
+      surveyInfo.sentAtMs > 0 &&
+      existingNps.respondedAt &&
+      surveyInfo.sentAtMs > new Date(existingNps.respondedAt).getTime()
+    );
+
+    if (!existingNps || isPriorAnsweredDifferentSurvey) {
       existingNps = {
         id: `nps_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
         reservationId: matchedReservation?.id || surveyInfo.reservationId || matchedReservation?.code || null,
@@ -24384,7 +24995,8 @@ export async function handleInboundNpsScoreOrComment({
         guestPhone: rawPhone || targetPhone,
         guestName: resolvedGuestName,
         sentAt: surveyInfo.sentAt || new Date().toISOString(),
-        surveyVerifiedSent: true
+        surveyVerifiedSent: true,
+        isReturningSurvey: isPriorAnsweredDifferentSurvey
       };
       db.npsResponses.unshift(existingNps);
     }
@@ -24404,15 +25016,27 @@ export async function handleInboundNpsScoreOrComment({
       code: existingNps.reservationCode || existingNps.reservationId || ""
     };
 
-    const tpl = getNpsScoreTemplate(db, score);
+    const googleRevCheck =
+      score === 5
+        ? hasGuestAlreadyReviewedOnGoogle(db, {
+            phone: rawPhone || targetPhone,
+            guestName: resolvedGuestName,
+            reservation: matchedReservation
+          })
+        : { alreadyReviewed: false, reason: null, matchedAuthor: null };
+    const skipGoogleInvite = Boolean(score === 5 && googleRevCheck.alreadyReviewed);
+
+    const tpl = skipGoogleInvite
+      ? getNpsScore5AlreadyReviewedTemplate(db)
+      : getNpsScoreTemplate(db, score);
     let renderedReply = "";
     let renderedButtons = [];
 
     if (tpl) {
       renderedReply = resolveWhatsAppTags(tpl.message, reservationForTags, db, "", "guest", tpl);
       renderedButtons = renderTemplateButtons(tpl.buttons, reservationForTags, db, "", "guest", tpl);
-      // Para nota 5, garante que o link do Google conste isolado na última linha da mensagem
-      if (score === 5) {
+      // Para nota 5 (primeira avaliação no Google), garante que o link do Google conste isolado na última linha da mensagem
+      if (score === 5 && !skipGoogleInvite) {
         const googleLink = db.zapiConfig?.googleReviewUrl || "https://search.google.com/local/writereview?placeid=ChIJV6u4FRTVvQARAKQO7n-p-BA";
         if (!renderedReply.includes(googleLink) && !renderedReply.includes("http")) {
           renderedReply = `${renderedReply.trim()}\n\n${googleLink}`;
@@ -24421,8 +25045,24 @@ export async function handleInboundNpsScoreOrComment({
     }
 
     if (score === 5) {
-      existingNps.autoAction = "google_link_sent";
-      existingNps.googleLinkSent = true;
+      if (skipGoogleInvite) {
+        existingNps.autoAction = "thanked_already_reviewed_google";
+        existingNps.googleLinkSent = false;
+        existingNps.googleReviewed = true;
+        existingNps.googleReviewedReason = googleRevCheck.reason || "already_reviewed_google";
+        existingNps.googleReviewedMatchedAuthor = googleRevCheck.matchedAuthor || resolvedGuestName;
+        markGuestGoogleReviewed(db, {
+          phone: rawPhone || targetPhone,
+          guestName: resolvedGuestName,
+          npsId: existingNps.id,
+          reviewed: true,
+          reason: googleRevCheck.reason || "already_reviewed_google",
+          matchedAuthor: googleRevCheck.matchedAuthor || resolvedGuestName
+        });
+      } else {
+        existingNps.autoAction = "google_link_sent";
+        existingNps.googleLinkSent = true;
+      }
       existingNps.awaitingFeedbackComment = false;
 
       // [Feature F2 Hook Point 1: Avaliação Nota 5 (Elegível para Resumo Diário)]
@@ -24486,7 +25126,7 @@ export async function handleInboundNpsScoreOrComment({
 
     // Dispara a mensagem configurada para a respectiva nota (1 a 5)
     if (renderedReply) {
-      const triggerEv = tpl?.triggerEvent || (score === 5 ? "nps_approved" : `nps_score_${score}`);
+      const triggerEv = tpl?.triggerEvent || (score === 5 ? (skipGoogleInvite ? "nps_approved_already_reviewed" : "nps_approved") : `nps_score_${score}`);
       const SCORE_5_TOTAL_DELAY_MS = 2 * 60 * 1000; // 2 minutos (120.000 ms)
       const SCORE_5_TYPING_SECONDS = 5; // Simula "digitando..." nos últimos 5 segundos
 
@@ -24721,6 +25361,33 @@ export async function handleInboundNpsScoreOrComment({
         npsItem: existingNps,
         improvements
       };
+    }
+  }
+
+  // 3. Se o hóspede recebeu o link do Google recentemente (últimas 72h) e respondeu confirmando que já avaliou,
+  // registra automaticamente googleReviewed=true para nunca mais receber solicitação de avaliação no Google
+  if (
+    existingNps &&
+    Number(existingNps.score) === 5 &&
+    existingNps.googleLinkSent === true &&
+    !existingNps.googleReviewed &&
+    isGoogleReviewConfirmationText(cleanText)
+  ) {
+    const linkSentMs = existingNps.scoreFollowupSentAt
+      ? new Date(existingNps.scoreFollowupSentAt).getTime()
+      : (existingNps.respondedAt ? new Date(existingNps.respondedAt).getTime() : 0);
+    const ageHours = linkSentMs > 0 ? (Date.now() - linkSentMs) / (3600 * 1000) : 0;
+    if (ageHours >= 0 && ageHours <= 72) {
+      markGuestGoogleReviewed(db, {
+        phone: rawPhone || targetPhone,
+        guestName: existingNps.guestName,
+        npsId: existingNps.id,
+        reviewed: true,
+        reason: "whatsapp_confirmed_reviewed",
+        matchedAuthor: existingNps.guestName
+      });
+      if (typeof saveDatabase === "function") saveDatabase();
+      return { npsHandled: false, googleReviewConfirmed: true, npsItem: existingNps };
     }
   }
 

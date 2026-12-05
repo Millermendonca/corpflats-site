@@ -40,7 +40,7 @@ export const PUBLIC_SEO_SLUGS = [
 ];
 
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 48;
+export const DEFAULT_GBP_REVIEW_COUNT = 51;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 

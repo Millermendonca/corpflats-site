@@ -1489,7 +1489,7 @@ export function registerTvRoutes(app, deps) {
     return res.status(result.status).json(result.data);
   });
 
-  // Check-out Express com 1 Clique pela TV + Auto-Wipe de Privacidade nos Streamings
+  // Check-out Express pela TV — aciona exatamente o mesmo fluxo oficial de /api/public/checkout + Auto-Wipe de Streamings
   app.post("/api/tv/express-checkout", async (req, res) => {
     const tv = ensureTvSystemState(db);
     const access = resolveTvAccess(req);
@@ -1503,10 +1503,11 @@ export function registerTvRoutes(app, deps) {
     }
 
     const resCode = String(activeRes.code || activeRes.reservationCode || activeRes.id);
-    const result = await internalLoopbackJson("POST", "/api/public/minibar/confirm-checkout", {
-      flatNumber: access.flatNumber,
-      reservationCode: resCode,
-      guestName: activeRes.guestName || "Hóspede"
+    // Dispara exatamente o mesmo endpoint oficial do /checkout/:code e Área do Hóspede
+    // (libera quarto na governança, dispara WhatsApp de check-out, auto-emissão NFS-e e cancela lembretes pendentes)
+    const result = await internalLoopbackJson("POST", "/api/public/checkout", {
+      code: resCode,
+      flatNumber: access.flatNumber
     });
 
     // Enfileira comando automático de limpeza das sessões de streaming (Netflix, YouTube, Globoplay, etc.)
@@ -1524,6 +1525,7 @@ export function registerTvRoutes(app, deps) {
 
     return res.status(result.status).json({
       ...result.data,
+      success: result.ok,
       streamingSessionWipeQueued: true
     });
   });

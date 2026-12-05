@@ -14,7 +14,13 @@ import {
   injectSessionContext,
   executeRegisteredAgentTool
 } from "../artifacts/api-server/agent-architecture.mjs";
-import { appendMessageToConversation } from "../artifacts/api-server/zapi-service.mjs";
+import { appendMessageToConversation, isBotMessage } from "../artifacts/api-server/zapi-service.mjs";
+import {
+  processAiInboundMessage,
+  reprocessPendingEmailCorrectionsFromWhatsAppHistory,
+  buildGeminiTools,
+  resolveSofiaRoutingTier
+} from "../artifacts/api-server/whatsapp-ai-service.mjs";
 
 test("1. validateGuestEmailAddress detecta sintaxe inválida, erros de digitação de domínio e DNS inexistente", async () => {
   const typoGmail = await validateGuestEmailAddress("Hospede.Teste@gamil.com", { checkDns: false });
@@ -591,6 +597,454 @@ test("4. Anti-Falso-Positivo (Caso Junior Flat 1304): não acusa e-mail entregue
     assert.equal(db.reservations[0].guestEmailInvalid, false);
     assert.equal(db.reservations[0].emailCorrectionRequest.status, "resolved_confirmed_same");
     assert.equal(db.reservationCommunications[0].status, "sent");
+  } finally {
+    globalThis.__corpflatsSendZapiMessage = prevSendZapi;
+    globalThis.__corpflatsEvaluateZapiChannelPolicy = prevEvalPolicy;
+  }
+});
+
+test("5. Caso Noemia: correção automática via WhatsApp funciona com apiActionsEnabled=false, testMode=true, aiPaused=true e eco fromMe antecipado", async () => {
+  const now = new Date();
+  const tenMinAgoIso = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
+  const todayStr = now.toISOString().slice(0, 10);
+  const tomorrowDateStr = new Date(now.getTime() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+
+  const sentWhatsappReplies = [];
+  const db = {
+    settings: {
+      receptionEmail: "soho@promenade.com.br",
+      emailSettings: { enabled: false }
+    },
+    botActionsSettings: {
+      apiActionsEnabled: false,
+      allowedActions: {
+        atualizar_dados_hospede: true
+      }
+    },
+    zapiConfig: {
+      testModeOnly: true,
+      channels: {
+        ai_agent: { enabled: true, testMode: true, whitelist: ["22998505276"], blacklist: [] },
+        guest_schedule: { enabled: true, testMode: false, whitelist: ["22998505276"], blacklist: [] }
+      }
+    },
+    whatsappAiSettings: {
+      enabled: true,
+      mode: "copilot",
+      testModeOnly: true
+    },
+    reservations: [
+      {
+        id: 8801,
+        code: "RES-502-8801",
+        flatNumber: "502",
+        guestId: 502,
+        guestName: "Noemia Ribeiro Peixoto Bastos",
+        guestPhone: "5522998887766",
+        guestEmail: "noemia.bastos@gamil.com",
+        guestEmailInvalid: true,
+        emailCorrectionRequest: {
+          status: "awaiting_reply",
+          invalidEmail: "noemia.bastos@gamil.com",
+          suggestedEmail: "noemia.bastos@gmail.com",
+          guestIndex: 1,
+          source: "checkin",
+          notifiedAt: tenMinAgoIso,
+          phone: "5522998887766",
+          whatsappSent: true
+        },
+        checkinDate: todayStr,
+        checkoutDate: tomorrowDateStr,
+        status: "confirmada",
+        paymentStatus: "pago",
+        hasPreCheckin: true,
+        preCheckinCompleted: true,
+        auditLogs: [],
+        guests: [
+          {
+            index: 1,
+            name: "Noemia Ribeiro Peixoto Bastos",
+            phone: "5522998887766",
+            email: "noemia.bastos@gamil.com"
+          }
+        ]
+      }
+    ],
+    guests: [
+      {
+        id: 502,
+        name: "Noemia Ribeiro Peixoto Bastos",
+        phone: "5522998887766",
+        email: "noemia.bastos@gamil.com"
+      }
+    ],
+    guestAccounts: [],
+    reservationCommunications: [
+      {
+        id: "comm_noemia_1",
+        reservation_id: "RES-502-8801",
+        type: "email",
+        direction: "outbound",
+        recipient: "noemia.bastos@gamil.com",
+        subject: "Check-in online concluído - Flat 502",
+        body: "<p>Bem-vinda!</p>",
+        status: "failed",
+        metadata: { channel: "whatsapp_mirror", trigger: "pre_checkin_completed", recipientType: "guest", awaitingEmailCorrection: true },
+        created_at: tenMinAgoIso
+      }
+    ],
+    whatsappHistory: [],
+    whatsappConversations: []
+  };
+
+  // Simula o eco Z-API fromMe chegando ANTES do appendMessageToConversation com triggerEvent
+  const promptText =
+    "Olá, Noemia! Seu check-in digital do *Flat 502* já está confirmado! ✅\n\n" +
+    "Notamos apenas que o e-mail preenchido no cadastro (*noemia.bastos@gamil.com*) está incorreto ou não pôde receber nossas mensagens. Você quis dizer *noemia.bastos@gmail.com*?\n\n" +
+    "Por favor, envie aqui mesmo o seu *e-mail correto* para já alterarmos no sistema e reenviarmos seus e-mails pendentes!";
+
+  assert.equal(isBotMessage(promptText), true);
+
+  appendMessageToConversation(db, {
+    phone: "5522998887766",
+    fromMe: true,
+    text: promptText,
+    status: "delivered",
+    timestamp: new Date(now.getTime() - 9 * 60 * 1000).toISOString(),
+    messageId: "3EB0ECHO123"
+  });
+  // Em seguida chega o append oficial com triggerEvent -> deve enriquecer o eco em vez de perder o metadado
+  appendMessageToConversation(db, {
+    phone: "5522998887766",
+    senderName: "Sofia • CorpFlats",
+    fromMe: true,
+    isBot: true,
+    isAi: true,
+    text: promptText,
+    triggerEvent: "invalid_email_correction",
+    reservationCode: "RES-502-8801",
+    status: "delivered",
+    timestamp: tenMinAgoIso,
+    messageId: "3EB0ECHO123"
+  });
+
+  const conv = db.whatsappConversations[0];
+  assert.equal(conv.messages.length, 1);
+  assert.equal(conv.messages[0].triggerEvent, "invalid_email_correction");
+  assert.equal(conv.messages[0].isBot, true);
+
+  // Marca conversa pausada manualmente para garantir preservação de aiPaused
+  conv.aiPaused = true;
+  conv.aiPausedAt = new Date(now.getTime() - 5 * 60 * 1000).toISOString();
+  conv.aiPausedReason = "operator_manual_reply";
+
+  // Verifica também buildGeminiTools com bypass e resolveSofiaRoutingTier para alerta_email_incorreto
+  const bypassedTools = buildGeminiTools(db.botActionsSettings, "IN_STAY_CONCIERGE", {
+    allowBypassGlobalApiActionsForTools: ["atualizar_dados_hospede"]
+  });
+  assert.equal(bypassedTools.length, 1);
+  assert.equal(bypassedTools[0].functionDeclarations[0].name, "atualizar_dados_hospede");
+
+  const tier = resolveSofiaRoutingTier({
+    messageText: "ok",
+    guestContext: {
+      contextoSessao: {
+        reserva_atual: { alerta_email_incorreto: { status: "AGUARDANDO_CORRECAO", email_invalido: "noemia.bastos@gamil.com" } }
+      }
+    },
+    db
+  });
+  assert.equal(tier.role, "reasoning");
+
+  // Valida que formatação WhatsApp (*email*) e mailto: são limpos corretamente
+  const waFormattedCheck = await validateGuestEmailAddress("*noemia.bastos@gmail.com*.", {
+    checkDns: false,
+    stripTrailingPunctuation: true
+  });
+  assert.equal(waFormattedCheck.valid, true);
+  assert.equal(waFormattedCheck.normalizedEmail, "noemia.bastos@gmail.com");
+
+  let geminiCalls = 0;
+  const mockAiClient = {
+    callGeminiAi: async (params) => {
+      geminiCalls++;
+      assert.equal(params.role, "reasoning");
+      assert.ok(Array.isArray(params.allowBypassGlobalApiActionsForTools));
+      assert.ok(params.allowBypassGlobalApiActionsForTools.includes("atualizar_dados_hospede"));
+      assert.equal(params.tools?.[0]?.functionDeclarations?.[0]?.name, "atualizar_dados_hospede");
+      return {
+        ok: true,
+        text: "Perfeito, Noemia! Já atualizamos seu e-mail para *noemia.bastos@gmail.com* e reenviamos seus e-mails pendentes! ✅",
+        functionCall: {
+          name: "atualizar_dados_hospede",
+          args: {
+            email: "*noemia.bastos@gmail.com*",
+            codigo_reserva_alvo: "RES-502-8801",
+            indice_hospede_alvo: 1
+          }
+        }
+      };
+    }
+  };
+
+  const mockSendZapi = async (_cfg, opts) => {
+    sentWhatsappReplies.push(opts);
+    return { success: true, messageId: `wa_reply_${sentWhatsappReplies.length}` };
+  };
+
+  // Noemia envia o e-mail correto no WhatsApp
+  const aiOut = await processAiInboundMessage({
+    db,
+    cleanTarget: "5522998887766",
+    incomingInfo: {
+      fromMe: false,
+      isGroup: false,
+      senderName: "Noemia",
+      text: "Oi! Desculpe, o correto é *noemia.bastos@gmail.com*",
+      type: "text"
+    },
+    saveDatabase: () => {},
+    createNotification: () => {},
+    sendZapiMessage: mockSendZapi,
+    appendMessageFn: appendMessageToConversation,
+    aiClientMock: mockAiClient
+  });
+
+  assert.equal(geminiCalls, 1);
+  assert.equal(aiOut.handled, true);
+  assert.equal(aiOut.autoEmailCorrected, true);
+  assert.equal(aiOut.aiPausedPreserved, true);
+  assert.equal(conv.aiPaused, true);
+  assert.equal(db.reservations[0].guestEmail, "noemia.bastos@gmail.com");
+  assert.equal(db.reservations[0].guests[0].email, "noemia.bastos@gmail.com");
+  assert.equal(db.guests[0].email, "noemia.bastos@gmail.com");
+  assert.equal(db.reservations[0].guestEmailInvalid, false);
+  assert.equal(db.reservations[0].emailCorrectionRequest.status, "resolved");
+  assert.equal(db.reservations[0].emailCorrectionRequest.correctedEmail, "noemia.bastos@gmail.com");
+  assert.equal(sentWhatsappReplies.length, 1);
+  assert.equal(sentWhatsappReplies[0].channelId, "guest_schedule");
+  assert.equal(sentWhatsappReplies[0].triggerEvent, "invalid_email_correction_reply");
+});
+
+test("6. Bounce Zoho compactado (>4000 chars) não é cancelado, acompanhante (Hóspede 2) é suportado e recuperação retroativa reconcilia resposta já enviada", async () => {
+  const now = new Date();
+  const twoHoursAgoIso = new Date(now.getTime() - 2 * 3600 * 1000).toISOString();
+  const oneHourAgoIso = new Date(now.getTime() - 1 * 3600 * 1000).toISOString();
+  const todayStr = now.toISOString().slice(0, 10);
+  const tomorrowStr = new Date(now.getTime() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+
+  const sentReplies = [];
+  const notifications = [];
+
+  const db = {
+    settings: { emailSettings: { enabled: false } },
+    botActionsSettings: { apiActionsEnabled: false, allowedActions: { atualizar_dados_hospede: true } },
+    zapiConfig: {
+      channels: {
+        ai_agent: { enabled: true, testMode: true, whitelist: ["22998505276"], blacklist: [] },
+        guest_schedule: { enabled: true, testMode: false, whitelist: ["22998505276"], blacklist: [] }
+      }
+    },
+    reservations: [
+      // Reserva A: Bounce Zoho cujo bodyHtml foi compactado para "" no PostgreSQL
+      {
+        id: 9101,
+        code: "RES-301-9101",
+        flatNumber: "301",
+        guestName: "Noemia Ribeiro Peixoto Bastos",
+        guestPhone: "5522991112233",
+        guestEmail: "noemia.errado@gmail.com",
+        checkinDate: todayStr,
+        checkoutDate: tomorrowStr,
+        status: "confirmada",
+        auditLogs: [],
+        guests: [{ index: 1, name: "Noemia Ribeiro Peixoto Bastos", phone: "5522991112233", email: "noemia.errado@gmail.com" }]
+      },
+      // Reserva B: Acompanhante (Hóspede 2) com e-mail incorreto
+      {
+        id: 9102,
+        code: "RES-402-9102",
+        flatNumber: "402",
+        guestName: "Titular Reserva",
+        guestPhone: "5522992223344",
+        guestEmail: "titular@gmail.com",
+        guestEmailInvalid: true,
+        emailCorrectionRequest: {
+          status: "awaiting_reply",
+          invalidEmail: "acompanhante@gamil.com",
+          suggestedEmail: "acompanhante@gmail.com",
+          guestIndex: 2,
+          source: "checkin",
+          notifiedAt: twoHoursAgoIso,
+          phone: "5522993334455",
+          whatsappSent: true
+        },
+        checkinDate: todayStr,
+        checkoutDate: tomorrowStr,
+        status: "confirmada",
+        auditLogs: [],
+        guests: [
+          { index: 1, name: "Titular Reserva", phone: "5522992223344", email: "titular@gmail.com" },
+          { index: 2, name: "Acompanhante Dois", phone: "5522993334455", email: "acompanhante@gamil.com" }
+        ]
+      }
+    ],
+    guests: [
+      { id: 901, name: "Noemia Ribeiro Peixoto Bastos", phone: "5522991112233", email: "noemia.errado@gmail.com" },
+      { id: 902, name: "Titular Reserva", phone: "5522992223344", email: "titular@gmail.com" },
+      { id: 903, name: "Acompanhante Dois", phone: "5522993334455", email: "acompanhante@gamil.com" }
+    ],
+    reservationCommunications: [
+      {
+        id: "comm_noemia_zoho",
+        reservation_id: "RES-301-9101",
+        type: "email",
+        direction: "outbound",
+        recipient: "noemia.errado@gmail.com",
+        subject: "Confirmação de Check-in - Flat 301",
+        body: "<p>Olá</p>",
+        status: "sent",
+        metadata: { trigger: "pre_checkin_completed", recipientType: "guest" },
+        created_at: twoHoursAgoIso
+      }
+    ],
+    zohoMessagesCache: [
+      {
+        id: "zoho_bounce_compacted",
+        direction: "inbound",
+        fromEmail: "mailer-daemon@mail.zoho.com",
+        subject: "Undelivered Mail Returned to Sender",
+        snippet: "This message was created automatically by mail delivery software.",
+        bodyHtml: "", // Simula compactação > 4000 chars do PostgreSQL
+        created_at: twoHoursAgoIso
+      }
+    ],
+    whatsappHistory: [],
+    whatsappConversations: [
+      {
+        id: "conv_noemia_retro",
+        phone: "5522991112233",
+        name: "Noemia Ribeiro Peixoto Bastos",
+        aiPaused: true,
+        messages: [
+          {
+            id: "m_prompt_noemia",
+            fromMe: true,
+            isBot: true,
+            triggerEvent: "invalid_email_correction",
+            text: "Olá, Noemia! Notamos que o e-mail (noemia.errado@gmail.com) retornou erro.",
+            timestamp: twoHoursAgoIso
+          },
+          {
+            id: "m_reply_noemia",
+            fromMe: false,
+            text: "Meu e-mail correto é noemia.peixoto@gmail.com",
+            timestamp: oneHourAgoIso
+          }
+        ]
+      }
+    ]
+  };
+
+  const prevSendZapi = globalThis.__corpflatsSendZapiMessage;
+  const prevEvalPolicy = globalThis.__corpflatsEvaluateZapiChannelPolicy;
+  globalThis.__corpflatsSendZapiMessage = async () => ({ success: true, messageId: "wa_zoho_1" });
+  globalThis.__corpflatsEvaluateZapiChannelPolicy = () => ({ allowed: true });
+
+  try {
+    // 6.1 Bounce Zoho verificado persiste verifiedBounce=true e NÃO é cancelado por reconcileFalsePositiveEmailAlerts após compactação de bodyHtml
+    const bounceOut = await processInboundBounceForGuestEmail(db, () => {}, {
+      id: "zoho_bounce_compacted",
+      fromEmail: "mailer-daemon@mail.zoho.com",
+      subject: "Undelivered Mail Returned to Sender",
+      snippet: "This message was created automatically by mail delivery software.",
+      bodyHtml: "<p>550 5.1.1 User unknown: noemia.errado@gmail.com</p>",
+      direction: "inbound",
+      created_at: twoHoursAgoIso
+    });
+    assert.equal(bounceOut.notified, true);
+    assert.equal(db.reservations[0].emailCorrectionRequest.verifiedBounce, true);
+    // Ajusta notifiedAt para 2h atrás (antes da resposta da Noemia no histórico)
+    db.reservations[0].emailCorrectionRequest.notifiedAt = twoHoursAgoIso;
+
+    const recOut = reconcileFalsePositiveEmailAlerts(db, () => {});
+    assert.equal(recOut.reconciled, 0);
+    assert.equal(db.reservations[0].emailCorrectionRequest.status, "awaiting_reply");
+
+    // 6.2 Acompanhante (Hóspede 2) enxerga alerta_email_incorreto e atualiza apenas o seu próprio e-mail (sem alterar o Titular)
+    const compCtx = injectSessionContext({
+      db,
+      phone: "5522993334455",
+      runtime: { db, saveDatabase: () => {} }
+    });
+    assert.equal(compCtx.reserva_ativa.papel_remetente, "ACOMPANHANTE");
+    assert.equal(compCtx.reserva_ativa.alerta_email_incorreto?.status, "AGUARDANDO_CORRECAO");
+    assert.equal(compCtx.reserva_ativa.alerta_email_incorreto?.indice_hospede, 2);
+
+    const compToolRes = await executeRegisteredAgentTool(
+      "atualizar_dados_hospede",
+      { email: "acompanhante@gmail.com" },
+      compCtx
+    );
+    assert.equal(compToolRes.status, "SUCESSO_EXECUTADO");
+    assert.equal(db.reservations[1].guestEmail, "titular@gmail.com");
+    assert.equal(db.reservations[1].guests[1].email, "acompanhante@gmail.com");
+    assert.equal(db.guests[1].email, "titular@gmail.com");
+    assert.equal(db.guests[2].email, "acompanhante@gmail.com");
+
+    // 6.3 Recuperação retroativa processa a mensagem já enviada pela Noemia (inclusive se status tivesse sido falsely cancelled antes da correção)
+    db.reservations[0].emailCorrectionRequest.status = "cancelled_false_positive";
+    db.reservations[0].guestEmailInvalid = false;
+
+    const retroAiMock = {
+      callGeminiAi: async () => ({
+        ok: true,
+        text: "Perfeito, Noemia! Já atualizamos seu e-mail para *noemia.peixoto@gmail.com* e reenviamos seus e-mails pendentes! ✅",
+        functionCall: {
+          name: "atualizar_dados_hospede",
+          args: {
+            email: "noemia.peixoto@gmail.com",
+            codigo_reserva_alvo: "RES-301-9101",
+            indice_hospede_alvo: 1
+          }
+        }
+      })
+    };
+
+    const retro1 = await reprocessPendingEmailCorrectionsFromWhatsAppHistory({
+      db,
+      saveDatabase: () => {},
+      createNotification: (n) => notifications.push(n),
+      sendZapiMessage: async (_cfg, opts) => {
+        sentReplies.push(opts);
+        return { success: true, messageId: "wa_retro_1" };
+      },
+      appendMessageFn: appendMessageToConversation,
+      aiClientMock: retroAiMock
+    });
+
+    assert.equal(retro1.processedCount, 1);
+    assert.equal(db.reservations[0].guestEmail, "noemia.peixoto@gmail.com");
+    assert.equal(db.reservations[0].guests[0].email, "noemia.peixoto@gmail.com");
+    assert.equal(db.guests[0].email, "noemia.peixoto@gmail.com");
+    assert.equal(db.reservations[0].emailCorrectionRequest.status, "resolved");
+    assert.equal(sentReplies.length, 1);
+    assert.equal(notifications.length, 1);
+
+    // 6.4 Idempotência: 2ª execução não reprocessa nem reenvia WhatsApp
+    const retro2 = await reprocessPendingEmailCorrectionsFromWhatsAppHistory({
+      db,
+      saveDatabase: () => {},
+      createNotification: (n) => notifications.push(n),
+      sendZapiMessage: async (_cfg, opts) => {
+        sentReplies.push(opts);
+        return { success: true, messageId: "wa_retro_2" };
+      },
+      appendMessageFn: appendMessageToConversation,
+      aiClientMock: retroAiMock
+    });
+    assert.equal(retro2.processedCount, 0);
+    assert.equal(sentReplies.length, 1);
   } finally {
     globalThis.__corpflatsSendZapiMessage = prevSendZapi;
     globalThis.__corpflatsEvaluateZapiChannelPolicy = prevEvalPolicy;

@@ -931,8 +931,50 @@ export const atualizarDadosHospedeTool: AgentToolDefinition<AtualizarDadosHosped
         camposAtualizados.push(`Acompanhantes: ${args.nomes_acompanhantes.join(', ')}`);
       }
 
+      // Resolução determinística da reserva alvo para correção/atualização de e-mail
+      let emailTargetRes: any = null;
+      if (validatedEmail && Array.isArray(db?.reservations)) {
+        const cleanCodeArg = String(args.codigo_reserva_alvo || '').trim().toUpperCase();
+        if (cleanCodeArg) {
+          emailTargetRes =
+            db.reservations.find(
+              (r: any) =>
+                r &&
+                !['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired'].includes(String(r.status || '').toLowerCase()) &&
+                (String(r.code || r.reservationCode || '').trim().toUpperCase() === cleanCodeArg ||
+                  String(r.flatNumber || '').trim().toUpperCase() === cleanCodeArg.replace(/^FLAT\s*/i, ''))
+            ) || null;
+        }
+        if (!emailTargetRes && reserva) {
+          const sessRes =
+            db.reservations.find(
+              (r: any) => String(r?.code || r?.reservationCode || r?.id || '') === reserva.id
+            ) || null;
+          if (sessRes && (sessRes.emailCorrectionRequest?.status === 'awaiting_reply' || sessRes.guestEmailInvalid)) {
+            emailTargetRes = sessRes;
+          }
+        }
+        if (!emailTargetRes && senderDigitsForVeh) {
+          emailTargetRes =
+            db.reservations.find((r: any) => {
+              if (!r) return false;
+              const st = String(r.status || '').toLowerCase();
+              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired'].includes(st)) return false;
+              if (!(r.emailCorrectionRequest?.status === 'awaiting_reply' || r.guestEmailInvalid)) return false;
+              const cands = [
+                r.emailCorrectionRequest?.phone,
+                r.whatsappPhone,
+                r.guestPhone,
+                r.phone,
+                ...(Array.isArray(r.guests) ? r.guests.flatMap((g: any) => [g?.whatsappPhone, g?.phone, g?.whatsapp]) : []),
+              ];
+              return cands.some((p: any) => phonesEndMatch(p, senderDigitsForVeh));
+            }) || null;
+        }
+      }
+
       // CENÁRIO 1: Lead sem reserva criada ainda
-      if (!reserva && !vehicleTargetRes && !phoneUpdateResult) {
+      if (!reserva && !vehicleTargetRes && !emailTargetRes && !phoneUpdateResult) {
         if (camposAtualizados.length === 0) {
           const msg =
             'Explique educadamente que não localizamos uma reserva ativa vinculada a este número no momento e pergunte se ele deseja fazer uma reserva ou informar os dados do veículo/cadastro.';
@@ -1058,6 +1100,7 @@ export const atualizarDadosHospedeTool: AgentToolDefinition<AtualizarDadosHosped
 
       const targetRes: any =
         vehicleTargetRes ||
+        emailTargetRes ||
         (reserva && Array.isArray(db?.reservations)
           ? db.reservations.find(
               (r: any) => String(r?.code || r?.reservationCode || r?.id || '') === reserva.id
@@ -1179,7 +1222,11 @@ export const atualizarDadosHospedeTool: AgentToolDefinition<AtualizarDadosHosped
         }
 
         if (validatedEmail) {
-          const guestIdx = Number(targetRes.emailCorrectionRequest?.guestIndex) || 1;
+          const guestIdx =
+            (Number(args.indice_hospede_alvo) > 0 ? Number(args.indice_hospede_alvo) : 0) ||
+            Number(targetRes.emailCorrectionRequest?.guestIndex) ||
+            Number((reserva as any)?.indice_hospede) ||
+            1;
           emailResendSummary = await updateGuestEmailAndResendRecentPending({
             db,
             saveDatabase: context.runtime?.saveDatabase as any,

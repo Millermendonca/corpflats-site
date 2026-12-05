@@ -3391,9 +3391,10 @@ export async function validateGuestEmailAddress(rawEmail, options = {}) {
 
   let cleaned = String(rawEmail ?? "")
     .trim()
-    .replace(/^[\s"'<>]+|[\s"'<>]+$/g, "");
+    .replace(/^mailto:/i, "")
+    .replace(/^[\s"'<>()[\]*_`~]+|[\s"'<>()[\]*_`~]+$/g, "");
   if (stripTrailingPunctuation) {
-    cleaned = cleaned.replace(/[.,;:!?]+$/g, "").trim();
+    cleaned = cleaned.replace(/[.,;:!?*_`~)\]]+$/g, "").trim();
   }
   const normalizedEmail = cleaned.toLowerCase();
 
@@ -3774,6 +3775,8 @@ export async function notifyGuestInvalidEmailViaWhatsApp({
   reason = "",
   suggestedEmail = null,
   source = "checkin",
+  verifiedBounce = false,
+  bounceMessageId = null,
   overrides = {}
 } = {}) {
   if (!db || !reservation) {
@@ -3922,6 +3925,8 @@ export async function notifyGuestInvalidEmailViaWhatsApp({
     guestIndex: safeIdx,
     reason: reason || "E-mail inválido ou com falha de entrega",
     source,
+    verifiedBounce: Boolean(verifiedBounce),
+    bounceMessageId: bounceMessageId || null,
     notifiedAt: nowIso,
     phone: cleanPhone || null,
     whatsappSent: false
@@ -4036,13 +4041,15 @@ export async function notifyGuestInvalidEmailViaWhatsApp({
           phone: rawPhone,
           senderName: "Sofia • CorpFlats",
           fromMe: true,
+          isBot: true,
+          isAi: true,
           text: messageText,
           type: "text",
           triggerEvent: "invalid_email_correction",
           reservationCode: resCode,
           status: sentOk ? "delivered" : "failed",
           timestamp: nowIso,
-          messageId: waResult?.messageId || `msg_emailfix_${Date.now()}`
+          messageId: waResult?.messageId || waResult?.data?.messageId || waResult?.data?.zaapId || `msg_emailfix_${Date.now()}`
         });
       } catch (_) {}
     }
@@ -4212,8 +4219,18 @@ export async function updateGuestEmailAndResendRecentPending({
   }
 
   // Sincroniza CRM (db.guests) e Contas do Portal (db.guestAccounts)
-  const cleanDoc = String(reservation?.guestDocument || reservation?.guestCpf || "").replace(/\D+/g, "");
-  const cleanPhone = normalizePhoneSimple(reservation?.guestPhone || reservation?.whatsappPhone || "");
+  const targetGuestSlotForCrm =
+    reservation && Array.isArray(reservation.guests)
+      ? (reservation.guests.find(g => Number(g?.index) === safeIdx) || reservation.guests[safeIdx - 1] || null)
+      : null;
+  const cleanDoc = String(
+    (safeIdx === 1 ? (reservation?.guestDocument || reservation?.guestCpf) : (targetGuestSlotForCrm?.cpf || targetGuestSlotForCrm?.document)) || ""
+  ).replace(/\D+/g, "");
+  const cleanPhone = normalizePhoneSimple(
+    (safeIdx === 1
+      ? (reservation?.guestPhone || reservation?.whatsappPhone)
+      : (targetGuestSlotForCrm?.whatsappPhone || targetGuestSlotForCrm?.phone || targetGuestSlotForCrm?.whatsapp)) || ""
+  );
 
   if (Array.isArray(db.guests)) {
     for (const g of db.guests) {
@@ -4222,11 +4239,11 @@ export async function updateGuestEmailAndResendRecentPending({
       const gPhone = normalizePhoneSimple(g.phone || g.whatsapp || "");
       const gEmail = String(g.email || "").trim().toLowerCase();
       const isSameGuest =
-        (reservation?.guestId && Number(g.id) === Number(reservation.guestId)) ||
+        (safeIdx === 1 && reservation?.guestId && Number(g.id) === Number(reservation.guestId)) ||
         (cleanDoc && cleanDoc.length >= 11 && gDoc === cleanDoc) ||
         (cleanPhone && cleanPhone.length >= 8 && gPhone && (gPhone.endsWith(cleanPhone.slice(-8)) || cleanPhone.endsWith(gPhone.slice(-8)))) ||
         (gEmail && previousInvalidEmails.has(gEmail));
-      if (isSameGuest && safeIdx === 1) {
+      if (isSameGuest) {
         g.email = cleanNewEmail;
         g.updatedAt = nowIso;
       }
@@ -4625,15 +4642,24 @@ export function reconcileFalsePositiveEmailAlerts(db, saveDatabase = null) {
       }
     }
 
-    // 2. Verifica se foi um falso positivo de zoho_bounce (nenhum bounce no cache cita o e-mail do hóspede)
+    // 2. Verifica se foi um falso positivo legado de zoho_bounce (nenhum bounce com conteúdo preservado no cache cita o e-mail do hóspede)
+    // Nunca cancela alertas cujo bounce foi verificado explicitamente pelo processInboundBounceForGuestEmail
+    // nem quando os bounces em cache tiveram bodyHtml compactado (> 4000 chars) durante persistência no PostgreSQL
     let isFalseZohoBounce = false;
-    if (!guestConfirmedSameInWa && req?.source === "zoho_bounce" && zohoCache.length > 0) {
-      const anyBounceMentionsGuest = zohoCache.some(m => {
-        if (!m || m.direction !== "inbound") return false;
+    if (!guestConfirmedSameInWa && req?.source === "zoho_bounce" && !req?.verifiedBounce && zohoCache.length > 0) {
+      const inboundMessages = zohoCache.filter(m => m && m.direction === "inbound");
+      const anyBounceMentionsGuest = inboundMessages.some(m => {
         const blob = `${m.subject || ""}\n${m.snippet || ""}\n${m.bodyText || ""}\n${m.bodyHtml || ""}`.toLowerCase();
         return blob.includes(normFlagged);
       });
-      if (!anyBounceMentionsGuest) {
+      const hasCompactedBounceWithoutBody = inboundMessages.some(m => {
+        const envText = `${m.fromEmail || ""} ${m.subject || ""}`.toLowerCase();
+        const looksLikeBounce = /mailer-daemon|postmaster|mail delivery|undeliver|delivery\s+status|delivery\s+fail|returned\s+mail|falha\s+na\s+entrega/i.test(envText);
+        if (!looksLikeBounce) return false;
+        const hasBody = Boolean(String(m.bodyText || "").trim() || String(m.bodyHtml || "").trim());
+        return !hasBody;
+      });
+      if (!anyBounceMentionsGuest && !hasCompactedBounceWithoutBody) {
         isFalseZohoBounce = true;
       }
     }

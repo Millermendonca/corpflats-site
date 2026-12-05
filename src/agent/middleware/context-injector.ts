@@ -246,9 +246,11 @@ export function injectSessionContext(
       }
       const matchesCompanion =
         Array.isArray(r.guests) &&
-        r.guests.some((g: any) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone));
+        r.guests.some((g: any) => phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanPhone));
       return (
         phonesMatch(r.guestPhone || r.phone, cleanPhone) ||
+        phonesMatch(r.whatsappPhone, cleanPhone) ||
+        phonesMatch(r.emailCorrectionRequest?.phone, cleanPhone) ||
         phonesMatch(r.requesterInfo?.phone || r.requesterInfo?.whatsapp || r.requesterPhone, cleanPhone) ||
         matchesCompanion
       );
@@ -256,8 +258,9 @@ export function injectSessionContext(
     .sort((a, b) => {
       const scoreMatch = (r: any) => {
         let s = 0;
-        if (phonesMatch(r.guestPhone || r.phone, cleanPhone)) s += 10;
-        if (Array.isArray(r.guests) && r.guests.some((g: any) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone))) s += 8;
+        if (phonesMatch(r.whatsappPhone || r.guestPhone || r.phone, cleanPhone) || phonesMatch(r.guestPhone || r.phone, cleanPhone)) s += 10;
+        if (Array.isArray(r.guests) && r.guests.some((g: any) => phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanPhone))) s += 8;
+        if (r.emailCorrectionRequest?.status === 'awaiting_reply' || r.guestEmailInvalid) s += 6;
         if (r.requesterIsGuest1) s += 4;
         if (r.isPackagePrimary) s += 2;
         return s;
@@ -597,18 +600,28 @@ export function injectSessionContext(
       email_cadastrado: isCompanionSender
         ? (companionObj?.email || null)
         : (sourceRes.guestEmail || matchedGuest?.email || null),
-      alerta_email_incorreto:
-        !isCompanionSender &&
-        (sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' || sourceRes.guestEmailInvalid)
-          ? {
-              status: 'AGUARDANDO_CORRECAO',
-              email_invalido: String(
-                sourceRes.emailCorrectionRequest?.invalidEmail || sourceRes.guestEmail || ''
-              ),
-              email_sugerido: sourceRes.emailCorrectionRequest?.suggestedEmail || null,
-              solicitado_em: sourceRes.emailCorrectionRequest?.notifiedAt || null,
-            }
-          : null,
+      alerta_email_incorreto: (() => {
+        const hasAlert = Boolean(
+          sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' || sourceRes.guestEmailInvalid
+        );
+        if (!hasAlert) return null;
+        const reqGuestIdx = Number(sourceRes.emailCorrectionRequest?.guestIndex) || 1;
+        const appliesToSender = isCompanionSender
+          ? (sourceRes.emailCorrectionRequest?.status === 'awaiting_reply' && reqGuestIdx === matchedCompanionGuestNumber)
+          : (!sourceRes.emailCorrectionRequest?.guestIndex || reqGuestIdx === 1);
+        if (!appliesToSender) return null;
+        return {
+          status: 'AGUARDANDO_CORRECAO' as const,
+          email_invalido: String(
+            sourceRes.emailCorrectionRequest?.invalidEmail ||
+              (isCompanionSender ? companionObj?.email : sourceRes.guestEmail) ||
+              ''
+          ),
+          email_sugerido: sourceRes.emailCorrectionRequest?.suggestedEmail || null,
+          indice_hospede: reqGuestIdx,
+          solicitado_em: sourceRes.emailCorrectionRequest?.notifiedAt || null,
+        };
+      })(),
       veiculo: sourceRes.vehicle || null,
       veiculo_rascunho:
         sourceRes.pendingVehicleDraft ||

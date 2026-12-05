@@ -2201,7 +2201,9 @@ export async function processInboundBounceForGuestEmail(db, saveDatabase, msgIte
       guestIndex: matchedGuestIdx,
       invalidEmail: bouncedEmail,
       reason: `E-mail devolvido pelo servidor de destino (${msgItem.subject || "Bounce"})`,
-      source: "zoho_bounce"
+      source: "zoho_bounce",
+      verifiedBounce: true,
+      bounceMessageId: msgItem.id || msgItem.zohoMessageId || null
     });
 
     return { isBounce: true, notified: notifyResult?.notified || false, bouncedEmail, reservationCode: targetRes.code };

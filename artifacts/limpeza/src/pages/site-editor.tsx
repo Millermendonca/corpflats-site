@@ -14,7 +14,7 @@ import {
   MessageSquare, Coffee, Wifi, Wind, Car, Utensils, Tv, Dumbbell, Waves,
   MapPin, Phone, Mail, ShieldCheck, Award, Heart, ShieldAlert,
   BadgeDollarSign, Building2, Receipt, Coins, Search, TrendingUp, Copy, Check,
-  RefreshCw, Cloud
+  RefreshCw, Cloud, Link2, Unlink, KeyRound, ChevronDown, ChevronUp
 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import {
@@ -102,6 +102,14 @@ export default function SiteEditor() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [googleSyncStatus, setGoogleSyncStatus] = useState<any>(null)
   const [syncingGoogleReviews, setSyncingGoogleReviews] = useState(false)
+  const [connectingGbp, setConnectingGbp] = useState(false)
+  const [disconnectingGbp, setDisconnectingGbp] = useState(false)
+  const [savingGbpConfig, setSavingGbpConfig] = useState(false)
+  const [showGbpOAuthConfig, setShowGbpOAuthConfig] = useState(false)
+  const [gbpClientIdInput, setGbpClientIdInput] = useState("")
+  const [gbpClientSecretInput, setGbpClientSecretInput] = useState("")
+  const [gbpAccountNameInput, setGbpAccountNameInput] = useState("")
+  const [gbpLocationNameInput, setGbpLocationNameInput] = useState("")
 
   const handleCopySnippet = async (key: string, value: string, label: string) => {
     try {
@@ -152,15 +160,172 @@ export default function SiteEditor() {
     fetchGoogleReviewsSyncStatus()
   }, [])
 
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!event?.data || typeof event.data !== "object") return
+      if (event.data.type === "GOOGLE_GBP_CONNECTED") {
+        setConnectingGbp(false)
+        fetchGoogleReviewsSyncStatus()
+        fetchSiteContent()
+        toast({
+          title: "Google Business Profile conectado!",
+          description: "Conta vinculada com sucesso. Verificando ficha e sincronizando avaliações.",
+        })
+      } else if (event.data.type === "GOOGLE_GBP_ERROR") {
+        setConnectingGbp(false)
+        fetchGoogleReviewsSyncStatus()
+        toast({
+          title: "Falha na conexão Google Business Profile",
+          description: event.data.error || "Não foi possível concluir a autorização OAuth2.",
+          variant: "destructive",
+        })
+      }
+    }
+    window.addEventListener("message", onMessage)
+    return () => window.removeEventListener("message", onMessage)
+  }, [])
+
   const fetchGoogleReviewsSyncStatus = async () => {
     try {
       const res = await fetch("/api/admin/google-reviews/sync-status")
       if (res.ok) {
         const data = await res.json()
         setGoogleSyncStatus(data)
+        if (data?.gbp) {
+          setGbpClientIdInput((prev) => prev || data.gbp.clientId || "")
+          setGbpAccountNameInput((prev) => prev || data.gbp.accountName || "")
+          setGbpLocationNameInput((prev) => prev || data.gbp.locationName || "")
+        }
       }
     } catch (_) {
       // Silencioso caso sessão ainda esteja carregando
+    }
+  }
+
+  const handleConnectGbpOAuth = async () => {
+    try {
+      setConnectingGbp(true)
+      const qs = gbpClientIdInput.trim() ? `?clientId=${encodeURIComponent(gbpClientIdInput.trim())}` : ""
+      const res = await fetch(`/api/admin/google-reviews/gbp/oauth-url${qs}`)
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data?.authUrl) {
+        setShowGbpOAuthConfig(true)
+        toast({
+          title: "Configuração OAuth2 necessária",
+          description: data?.error || "Informe o Client ID e Client Secret do projeto CorpFlats no Google Cloud.",
+          variant: "destructive",
+        })
+        setConnectingGbp(false)
+        return
+      }
+      const w = 560
+      const h = 680
+      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2))
+      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2))
+      const popup = window.open(
+        data.authUrl,
+        "corpflats_gbp_oauth",
+        `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`
+      )
+      if (!popup) {
+        setConnectingGbp(false)
+        toast({
+          title: "Pop-up bloqueado pelo navegador",
+          description: "Permita pop-ups para corpflats.com.br e clique novamente em Conectar.",
+          variant: "destructive",
+        })
+        return
+      }
+      const timer = window.setInterval(() => {
+        if (popup.closed) {
+          window.clearInterval(timer)
+          setConnectingGbp(false)
+          fetchGoogleReviewsSyncStatus()
+        }
+      }, 900)
+    } catch {
+      setConnectingGbp(false)
+      toast({
+        title: "Erro de conexão",
+        description: "Não foi possível iniciar o fluxo OAuth2 do Google Business Profile.",
+        variant: "destructive",
+      })
+    }
+  }
+
+  const handleSaveGbpConfig = async (runDiscovery = false) => {
+    try {
+      setSavingGbpConfig(true)
+      const res = await fetch("/api/admin/google-reviews/gbp/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clientId: gbpClientIdInput.trim() || undefined,
+          clientSecret: gbpClientSecretInput.trim() || undefined,
+          accountName: gbpAccountNameInput.trim(),
+          locationName: gbpLocationNameInput.trim(),
+          discover: runDiscovery,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (data?.status) setGoogleSyncStatus(data.status)
+      if (res.ok && data?.ok) {
+        setGbpClientSecretInput("")
+        if (runDiscovery && data.discovery && !data.discovery.ok) {
+          toast({
+            title: data.discovery.quotaPendingApproval
+              ? "Aguardando liberação de cota pelo Google"
+              : "Credenciais salvas, mas ficha não localizada",
+            description: data.discovery.error || "Verifique a aprovação no formulário oficial da GBP API.",
+            variant: "destructive",
+          })
+        } else {
+          toast({
+            title: "Configuração Google Business Profile salva!",
+            description: runDiscovery && data.discovery?.locationTitle
+              ? `Ficha localizada: ${data.discovery.locationTitle} (${data.discovery.accountName}/${data.discovery.locationName}).`
+              : "Credenciais atualizadas com segurança.",
+          })
+        }
+      } else {
+        toast({
+          title: "Erro ao salvar configuração",
+          description: data?.error || "Verifique os dados informados.",
+          variant: "destructive",
+        })
+      }
+    } catch {
+      toast({
+        title: "Erro de conexão",
+        description: "Não foi possível salvar a configuração OAuth2.",
+        variant: "destructive",
+      })
+    } finally {
+      setSavingGbpConfig(false)
+    }
+  }
+
+  const handleDisconnectGbp = async () => {
+    if (!window.confirm("Desconectar a conta Google Business Profile? O site continuará usando a Places API (New) como fallback.")) {
+      return
+    }
+    try {
+      setDisconnectingGbp(true)
+      const res = await fetch("/api/admin/google-reviews/gbp/disconnect", { method: "POST" })
+      const data = await res.json().catch(() => ({}))
+      if (data?.status) setGoogleSyncStatus(data.status)
+      toast({
+        title: "Google Business Profile desconectado",
+        description: "O fallback via Places API (New) continua disponível.",
+      })
+    } catch {
+      toast({
+        title: "Erro ao desconectar",
+        description: "Tente novamente em instantes.",
+        variant: "destructive",
+      })
+    } finally {
+      setDisconnectingGbp(false)
     }
   }
 
@@ -1482,7 +1647,11 @@ export default function SiteEditor() {
                           <Cloud className="w-3.5 h-3.5 text-[#C5A059]" />
                           Automação 24/7 na Nuvem
                         </span>
-                        {googleSyncStatus?.configured && googleSyncStatus?.liveActive ? (
+                        {googleSyncStatus?.activeSource === "google_business_profile_api" ? (
+                          <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[10px] font-bold hover:bg-emerald-500/20">
+                            Ativo • Google Business Profile API (100%)
+                          </Badge>
+                        ) : googleSyncStatus?.configured && googleSyncStatus?.liveActive ? (
                           <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[10px] font-bold hover:bg-emerald-500/20">
                             Ativo • Google Places API (New)
                           </Badge>
@@ -1505,6 +1674,7 @@ export default function SiteEditor() {
                       </p>
                       <div className="flex flex-wrap items-center gap-1.5 pt-1">
                         {[
+                          { label: "Business Profile API (100% Avaliações)", active: Boolean(googleSyncStatus?.gbp?.active) },
                           { label: "Places API (Avaliações + Resumo IA + Entorno)", active: Boolean(googleSyncStatus?.configured) },
                           { label: "Routes API (Trânsito)", active: Boolean(googleSyncStatus?.configured) },
                           { label: "Weather API (Portal & TV)", active: Boolean(googleSyncStatus?.configured) },
@@ -1570,9 +1740,11 @@ export default function SiteEditor() {
                         Fonte em Exibição no Site
                       </span>
                       <p className="text-xs font-semibold text-white">
-                        {googleSyncStatus?.liveActive
-                          ? `Places API ao vivo (${googleSyncStatus.liveData?.rating?.toFixed?.(1)?.replace(".", ",") ?? "4,9"} ★ • ${googleSyncStatus.liveData?.userRatingCount ?? ratingSummary.reviewCount} avaliações)`
-                          : `Base curada do site (${ratingSummary.ratingValuePtBr} ★ • ${ratingSummary.reviewCount} avaliações)`}
+                        {googleSyncStatus?.activeSource === "google_business_profile_api"
+                          ? `Business Profile API (${googleSyncStatus.liveData?.rating?.toFixed?.(1)?.replace(".", ",") ?? "4,9"} ★ • ${googleSyncStatus.liveData?.userRatingCount ?? ratingSummary.reviewCount} avaliações • ${googleSyncStatus.liveData?.reviewsReturned ?? 0} textos)`
+                          : googleSyncStatus?.liveActive
+                            ? `Places API ao vivo (${googleSyncStatus.liveData?.rating?.toFixed?.(1)?.replace(".", ",") ?? "4,9"} ★ • ${googleSyncStatus.liveData?.userRatingCount ?? ratingSummary.reviewCount} avaliações)`
+                            : `Base curada do site (${ratingSummary.ratingValuePtBr} ★ • ${ratingSummary.reviewCount} avaliações)`}
                       </p>
                       {googleSyncStatus?.lastError && (
                         <span className="text-[10px] text-rose-300 block truncate" title={googleSyncStatus.lastError}>
@@ -1580,6 +1752,215 @@ export default function SiteEditor() {
                         </span>
                       )}
                     </div>
+                  </div>
+
+                  {/* Painel Google Business Profile API (OAuth2 oficial do proprietário — 100% das avaliações) */}
+                  <div className="p-3.5 rounded-xl bg-[#091E26]/85 border border-[#C5A059]/35 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] font-extrabold uppercase tracking-wider text-[#E5C98B] inline-flex items-center gap-1.5">
+                            <Building2 className="w-3.5 h-3.5 text-[#C5A059]" />
+                            Google Business Profile API (100% das Avaliações)
+                          </span>
+                          {googleSyncStatus?.gbp?.active ? (
+                            <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[10px] font-bold hover:bg-emerald-500/20">
+                              Ativo • {googleSyncStatus.gbp.lastReviewsFetchedCount || 0} avaliações lidas
+                            </Badge>
+                          ) : googleSyncStatus?.gbp?.connected && googleSyncStatus?.gbp?.quotaPendingApproval ? (
+                            <Badge className="bg-amber-500/20 text-amber-200 border border-amber-400/40 text-[10px] font-bold hover:bg-amber-500/20">
+                              Conectado • Aguardando cota Google (0 QPM)
+                            </Badge>
+                          ) : googleSyncStatus?.gbp?.connected ? (
+                            <Badge className="bg-emerald-500/15 text-emerald-200 border border-emerald-400/35 text-[10px] font-bold hover:bg-emerald-500/15">
+                              OAuth2 Conectado ({googleSyncStatus.gbp.connectedEmail || "Conta Google"})
+                            </Badge>
+                          ) : (
+                            <Badge className="bg-white/10 text-slate-200 border border-white/20 text-[10px] font-bold hover:bg-white/10">
+                              Não conectado • Fallback Places API ativo
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-300 leading-relaxed">
+                          Puxa <strong className="text-white">todas</strong> as avaliações paginadas (textos completos 5★ para a vitrine + alertas de notas abaixo de 5★) direto da ficha verificada da CorpFlats no servidor 24/7, sem navegador.
+                          {googleSyncStatus?.gbp?.connectedEmail && (
+                            <span className="block text-[10px] text-[#E5C98B] mt-0.5">
+                              Conta vinculada: <strong>{googleSyncStatus.gbp.connectedEmail}</strong>
+                              {googleSyncStatus.gbp.locationTitle ? ` • Ficha: ${googleSyncStatus.gbp.locationTitle}` : ""}
+                            </span>
+                          )}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Button
+                          size="sm"
+                          disabled={connectingGbp}
+                          onClick={handleConnectGbpOAuth}
+                          className="bg-[#0F3D4C] hover:bg-[#144E61] text-white border border-[#C5A059]/60 font-bold text-xs h-8 px-3 rounded-xl gap-1.5"
+                        >
+                          <Link2 className="w-3.5 h-3.5 text-[#E5C98B]" />
+                          {connectingGbp
+                            ? "Conectando..."
+                            : googleSyncStatus?.gbp?.connected
+                              ? "Reconectar Google"
+                              : "Conectar Google Business Profile"}
+                        </Button>
+                        {googleSyncStatus?.gbp?.connected && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={disconnectingGbp}
+                            onClick={handleDisconnectGbp}
+                            className="text-rose-200 hover:text-white hover:bg-rose-500/20 border border-rose-400/30 text-xs h-8 px-2.5 rounded-xl gap-1"
+                          >
+                            <Unlink className="w-3.5 h-3.5" />
+                            Desconectar
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setShowGbpOAuthConfig((v) => !v)}
+                          className="text-slate-200 hover:text-white hover:bg-white/10 text-[11px] h-8 px-2.5 rounded-xl gap-1"
+                        >
+                          <KeyRound className="w-3.5 h-3.5 text-[#C5A059]" />
+                          OAuth
+                          {showGbpOAuthConfig ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {googleSyncStatus?.gbp?.lastError && (
+                      <div className="p-2.5 rounded-lg bg-amber-950/45 border border-amber-400/35 text-[11px] text-amber-100 leading-relaxed space-y-1.5">
+                        <p>{googleSyncStatus.gbp.lastError}</p>
+                        {googleSyncStatus.gbp.quotaPendingApproval && (
+                          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                            <a
+                              href={googleSyncStatus.gbp.accessRequestUrl || "https://support.google.com/business/workflow/16726127"}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#C5A059] text-[#091E26] font-extrabold text-[10px] hover:bg-[#E5C98B]"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              Solicitar Liberação Oficial no Google
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => handleCopySnippet("gbp_proj_num", googleSyncStatus.gbp.projectNumberHint || "231444843725", "Número do Projeto Google Cloud")}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[#E5C98B] font-mono text-[10px]"
+                            >
+                              {copiedKey === "gbp_proj_num" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                              Projeto: {googleSyncStatus.gbp.projectNumberHint || "231444843725"}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {showGbpOAuthConfig && (
+                      <div className="pt-2.5 border-t border-white/10 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300">
+                          <span>
+                            Callback autorizado no Google Cloud:{" "}
+                            <code className="px-1.5 py-0.5 rounded bg-white/10 text-[#E5C98B] font-mono">
+                              {`${typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br"}/api/admin/google-reviews/gbp/oauth-callback`}
+                            </code>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleCopySnippet(
+                                "gbp_callback",
+                                `${typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br"}/api/admin/google-reviews/gbp/oauth-callback`,
+                                "URI de Callback OAuth2 GBP"
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/15 text-[#E5C98B] font-semibold"
+                          >
+                            {copiedKey === "gbp_callback" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            Copiar URI
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <Label className="text-[10px] font-bold uppercase tracking-wider text-[#E5C98B]">
+                              OAuth Client ID {googleSyncStatus?.gbp?.inheritedFromGoogleContacts ? "(herdado do Google Contatos)" : ""}
+                            </Label>
+                            <Input
+                              value={gbpClientIdInput}
+                              onChange={(e) => setGbpClientIdInput(e.target.value)}
+                              placeholder="231444843725-....apps.googleusercontent.com"
+                              className="h-8 text-xs font-mono bg-[#091E26] border-[#C5A059]/35 text-white"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] font-bold uppercase tracking-wider text-[#E5C98B]">
+                              OAuth Client Secret {googleSyncStatus?.gbp?.hasClientSecret ? "(já salvo ✓)" : ""}
+                            </Label>
+                            <Input
+                              type="password"
+                              value={gbpClientSecretInput}
+                              onChange={(e) => setGbpClientSecretInput(e.target.value)}
+                              placeholder={googleSyncStatus?.gbp?.hasClientSecret ? "•••••••• (deixe em branco para manter)" : "GOCSPX-..."}
+                              className="h-8 text-xs font-mono bg-[#091E26] border-[#C5A059]/35 text-white"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                              Account Name (opcional — autodescoberto)
+                            </Label>
+                            <Input
+                              value={gbpAccountNameInput}
+                              onChange={(e) => setGbpAccountNameInput(e.target.value)}
+                              placeholder="accounts/123456789012345678901"
+                              className="h-8 text-xs font-mono bg-[#091E26] border-white/20 text-white"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <Label className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                              Location Name (opcional — autodescoberto)
+                            </Label>
+                            <Input
+                              value={gbpLocationNameInput}
+                              onChange={(e) => setGbpLocationNameInput(e.target.value)}
+                              placeholder="locations/9876543210987654321"
+                              className="h-8 text-xs font-mono bg-[#091E26] border-white/20 text-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <a
+                            href={googleSyncStatus?.gbp?.accessRequestUrl || "https://support.google.com/business/workflow/16726127"}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[11px] text-[#E5C98B] hover:underline font-semibold"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            Formulário de Aprovação GBP API (Projeto 231444843725)
+                          </a>
+                          <div className="flex items-center gap-2">
+                            <Button
+                              size="sm"
+                              disabled={savingGbpConfig}
+                              onClick={() => handleSaveGbpConfig(false)}
+                              className="bg-white/10 hover:bg-white/15 text-white text-xs h-8 px-3 rounded-xl"
+                            >
+                              Salvar Credenciais
+                            </Button>
+                            <Button
+                              size="sm"
+                              disabled={savingGbpConfig || !googleSyncStatus?.gbp?.connected}
+                              onClick={() => handleSaveGbpConfig(true)}
+                              className="bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-extrabold text-xs h-8 px-3 rounded-xl"
+                            >
+                              {savingGbpConfig ? "Descobrindo..." : "Descobrir Ficha Agora"}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {googleSyncStatus && (!googleSyncStatus.configured || !googleSyncStatus.browserEmbedConfigured) && (

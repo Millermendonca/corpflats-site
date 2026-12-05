@@ -11,7 +11,7 @@
  * - Base de conhecimento rica sobre o CorpFlats (Wi-Fi, garagem, café, horários, localização, comodidades)
  */
 
-import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness } from "./zapi-service.mjs";
+import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
 import { buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation } from "./chat-service.mjs";
 import {
   getRoomMoveGroupReservations,
@@ -1919,15 +1919,26 @@ export async function handleQuerySystemData(db, args = {}) {
  * Constrói as declarações de ferramentas (Function Calling) do Gemini adaptativamente
  * de acordo com a chave mestra e as permissões granulares ativas.
  */
-export function buildGeminiTools(actionsSettings = {}, estadoSessao = null) {
+export function buildGeminiTools(actionsSettings = {}, estadoSessao = null, opts = {}) {
+  const bypassTools = Array.isArray(opts?.allowBypassGlobalApiActionsForTools)
+    ? opts.allowBypassGlobalApiActionsForTools.filter(Boolean)
+    : [];
+  const allowed = actionsSettings?.allowedActions || {};
+  const resolvedState = estadoSessao || actionsSettings?.estadoSessao || "IN_STAY_CONCIERGE";
+
   if (!actionsSettings || actionsSettings.apiActionsEnabled === false) {
+    if (bypassTools.length > 0) {
+      const stateDeclsBypass = getGeminiFunctionDeclarationsForState(resolvedState)
+        .filter(decl => bypassTools.includes(decl.name) && allowed[decl.name] !== false);
+      if (stateDeclsBypass.length > 0) {
+        return [{ functionDeclarations: stateDeclsBypass }];
+      }
+    }
     return [];
   }
 
-  const allowed = actionsSettings.allowedActions || {};
   const declarations = [];
   const hasExplicitState = Boolean(estadoSessao || actionsSettings.estadoSessao);
-  const resolvedState = estadoSessao || actionsSettings.estadoSessao || "IN_STAY_CONCIERGE";
 
   // Em produção (com estadoSessao definido), evita enviar as 10 tools legadas duplicadas que já existem em ALL_AGENT_TOOLS
   // (economiza ~3.500-4.000 tokens de entrada por turno e elimina ambiguidade de tool calling).
@@ -9209,13 +9220,21 @@ export function resolveSofiaRoutingTier({
     return { role: "reasoning", thinkingLevel: "low", reason: "multimodal_media" };
   }
 
+  const resCtx = guestContext?.contextoSessao?.reserva_atual || guestContext?.contextoSessao?.reserva_ativa || null;
+  if (
+    resCtx?.alerta_email_incorreto ||
+    (Array.isArray(guestContext?.contextoSessao?.alertas_telefone_hospede_invalido) &&
+      guestContext.contextoSessao.alertas_telefone_hospede_invalido.length > 0)
+  ) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "active_contact_correction_alert" };
+  }
+
   // Saudações sociais puras ou agradecimentos curtos -> lite + minimal thinking
   if (isPureSocialGreeting(cleanText) || /^(?:obrigad[oa]|muito\s+obrigad[oa]|valeu|ok|okay|perfeito|show|beleza|blz|certo|entendi|👍|🙏|✅)[.!?\s]*$/i.test(cleanText)) {
     return { role: "lite", thinkingLevel: "minimal", reason: "simple_greeting_or_ack" };
   }
 
-  const resCtx = guestContext?.contextoSessao?.reserva_atual || guestContext?.contextoSessao?.reserva_ativa || null;
-  if (resCtx?.pacote_multi_flat || (Array.isArray(guestContext?.contextoSessao?.alertas_telefone_hospede_invalido) && guestContext.contextoSessao.alertas_telefone_hospede_invalido.length > 0)) {
+  if (resCtx?.pacote_multi_flat) {
     return { role: "reasoning", thinkingLevel: "low", reason: "multi_flat_package_or_alert" };
   }
 
@@ -9616,7 +9635,7 @@ export async function callGeminiAi({
 /**
  * Gera a resposta completa do Agente de IA para WhatsApp
  */
-export async function generateAiWhatsAppResponse({ db, phone, messageText, quotedText = "", referenceMessageId = "", history = [], isCopilot = false, saveDatabase = null, sendZapiMessage = null, createNotification = null, conv: passedConv = null, mediaInfo = null, aiClientMock = null, telemetryModule = "sofia_whatsapp" }) {
+export async function generateAiWhatsAppResponse({ db, phone, messageText, quotedText = "", referenceMessageId = "", history = [], isCopilot = false, saveDatabase = null, sendZapiMessage = null, createNotification = null, conv: passedConv = null, mediaInfo = null, aiClientMock = null, telemetryModule = "sofia_whatsapp", isPendingCorrectionReply = false }) {
   const aiConfig = getWhatsAppAiConfig(db);
 
   const conv = passedConv || (db?.whatsappConversations || []).find(c => {
@@ -9690,12 +9709,27 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
 
   const convState = preAnalysis.convState;
   const botSettings = getBotActionsSettings(db);
-  const tools = buildGeminiTools(botSettings, guestContext.estadoAtual);
+  const resCtxForBypass = guestContext?.contextoSessao?.reserva_atual || guestContext?.contextoSessao?.reserva_ativa || null;
+  const hasActiveContactCorrectionBypass = Boolean(
+    isPendingCorrectionReply ||
+    resCtxForBypass?.alerta_email_incorreto ||
+    (Array.isArray(guestContext?.contextoSessao?.alertas_telefone_hospede_invalido) &&
+      guestContext.contextoSessao.alertas_telefone_hospede_invalido.length > 0)
+  );
+  const allowBypassToolsForTurn =
+    hasActiveContactCorrectionBypass && botSettings.allowedActions?.atualizar_dados_hospede !== false
+      ? ["atualizar_dados_hospede"]
+      : [];
+  const tools = buildGeminiTools(botSettings, guestContext.estadoAtual, {
+    allowBypassGlobalApiActionsForTools: allowBypassToolsForTurn
+  });
   const staticToolGuidelinesBlock = buildStaticToolGuidelinesBlock();
   const dynamicSessionStateBlock = buildDynamicSessionStateBlock(guestContext.contextoSessao);
 
   let systemActionsNotice = "";
-  if (!botSettings.apiActionsEnabled) {
+  if (!botSettings.apiActionsEnabled && allowBypassToolsForTurn.length > 0) {
+    systemActionsNotice = `[SISTEMA: OPERAÇÕES COMERCIAIS PAUSADAS | ATUALIZAÇÃO CADASTRAL ATIVA] Para correção de e-mail ou telefone WhatsApp pendente, chame imediatamente a ferramenta \`atualizar_dados_hospede\` com os dados informados pelo cliente.`;
+  } else if (!botSettings.apiActionsEnabled) {
     systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS PAUSADAS] Responda dúvidas institucionais pela Base de Conhecimento; para reservas/cotações/pagamentos, transfira cordialmente para a recepção.`;
   } else {
     systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS ATIVAS] Use as ferramentas (Function Calling) autorizadas para disponibilidade, cotações, pré-reservas/PIX, alterações, garagem, manutenção e NFS-e.`;
@@ -9842,7 +9876,8 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
         mediaContentBlocks,
         role: routingTier.role,
         thinkingLevel: routingTier.thinkingLevel,
-        telemetryModule
+        telemetryModule,
+        allowBypassGlobalApiActionsForTools: allowBypassToolsForTurn
       });
       if (geminiRes?.ok && geminiRes.functionCall && !geminiRes.functionResult) {
         geminiRes.functionResult = await executeBotAction(db, geminiRes.functionCall.name, {
@@ -9853,7 +9888,10 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
           sendZapiMessage,
           createNotification,
           conversation: conv,
-          guestContext
+          guestContext,
+          ...(allowBypassToolsForTurn.includes(geminiRes.functionCall.name)
+            ? { _allowBypassGlobalApiActions: true }
+            : {})
         });
       }
       lastGeminiDiagnostics = geminiRes?.geminiDiagnostics || null;
@@ -16084,6 +16122,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
         phone: cleanTarget,
         senderName: aiConfig?.agentName || "Sofia",
         fromMe: true,
+        isBot: true,
+        isAi: true,
         text: replyText,
         type: "text",
         status: "delivered",
@@ -16433,6 +16473,690 @@ export async function reprocessRetroactiveVehicleForReservation({
   };
 }
 
+const COMPACT_EMAIL_CORRECTION_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: "atualizar_dados_hospede",
+        description:
+          "Atualiza ou confirma o endereço de e-mail do hóspede na reserva quando há alerta de e-mail incorreto/devolvido, validando o novo endereço e reenviando automaticamente os e-mails pendentes recentes.",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            email: {
+              type: "STRING",
+              description: "Novo endereço de e-mail informado pelo hóspede (ou o email_sugerido se o hóspede confirmou a sugestão)."
+            },
+            confirmar_email_atual: {
+              type: "BOOLEAN",
+              description: "Passe true se o hóspede confirmar que o e-mail já cadastrado na reserva está correto ('esse mesmo', 'está certo', 'já recebi')."
+            },
+            codigo_reserva_alvo: {
+              type: "STRING",
+              description: "Código da reserva alvo (ex: RES-605-6051)."
+            },
+            indice_hospede_alvo: {
+              type: "INTEGER",
+              description: "Índice do hóspede na reserva (1 para titular, 2 ou 3 para acompanhante)."
+            }
+          }
+        }
+      }
+    ]
+  }
+];
+
+function isEmailCorrectionPromptText(rawText = "") {
+  const lower = String(rawText || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+  return /(?:notamos\s+(?:apenas\s+)?que\s+o\s+e-mail|envie\s+aqui\s+mesmo\s+o\s+seu\s+\*?e-mail\s+correto\*?|responda\s+aqui\s+mesmo\s+com\s+o\s+seu\s+\*?e-mail\s+correto\*?)/.test(lower);
+}
+
+function shouldEvaluatePendingEmailCorrection({ text = "", incomingInfo = null, history = [], pendingMatch = null } = {}) {
+  const cleanText = String(text || "").trim();
+  const hasMedia = Boolean(
+    incomingInfo?.mediaUrl ||
+    incomingInfo?.mediaBase64 ||
+    (Array.isArray(incomingInfo?.mediaAttachments) && incomingInfo.mediaAttachments.length > 0)
+  );
+  if (hasMedia) return { shouldCall: true, reason: "media_attachment" };
+  if (!cleanText) return { shouldCall: false, reason: "empty" };
+
+  // Sinal explícito de endereço de e-mail ou menção a e-mail/domínio/correção
+  if (/[a-z0-9._%+-]+\s*@\s*[a-z0-9.-]+/i.test(cleanText)) {
+    return { shouldCall: true, reason: "contains_email_at" };
+  }
+  const lower = cleanText.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  if (/\b(?:e-?mail|gmail|hotmail|outlook|yahoo|icloud|uol|bol|terra|globo|live\.com|correto|certo|errado|trocar|alterar|corrigir|atualizar|mesmo|sim|confirmo|confirmado|isso|exato|exatamente|ok|okay|pode|certeza|recebi)\b/i.test(lower) || /\.(?:com|net|org|gov|edu|br)\b/i.test(lower)) {
+    return { shouldCall: true, reason: "email_or_confirmation_cue" };
+  }
+
+  // Se a última mensagem enviada na conversa (nas últimas 24h) foi o pedido de correção de e-mail, avalia a resposta pela LLM
+  const hist = Array.isArray(history) ? history : [];
+  const lastFromMe = [...hist].reverse().find(m => m && m.fromMe);
+  if (lastFromMe) {
+    const isPrompt =
+      lastFromMe.triggerEvent === "invalid_email_correction" ||
+      isEmailCorrectionPromptText(lastFromMe.text || lastFromMe.message || "");
+    const lastMs = new Date(lastFromMe.timestamp || lastFromMe.createdAt || 0).getTime();
+    if (isPrompt && (!lastMs || Date.now() - lastMs <= 24 * 3600 * 1000)) {
+      return { shouldCall: true, reason: "direct_reply_to_email_prompt" };
+    }
+  }
+
+  // Se o alerta foi disparado recentemente (< 6h), dá margem para respostas curtas via LLM
+  const notifiedMs = Number(pendingMatch?.notifiedMs || 0);
+  if (notifiedMs > 0 && Date.now() - notifiedMs <= 6 * 3600 * 1000 && cleanText.length <= 140) {
+    return { shouldCall: true, reason: "recent_email_prompt_window" };
+  }
+
+  return { shouldCall: false, reason: "no_email_correction_signal" };
+}
+
+function buildFallbackEmailConfirmationFromToolResult(fnResult) {
+  if (!fnResult || typeof fnResult !== "object") return "";
+  const dados = fnResult.dados || {};
+  if (fnResult.status === "BLOQUEADO_PELA_REGRA" && fnResult.codigo_regra_bloqueio === "EMAIL_INVALIDO") {
+    const informed = dados.email_informado ? ` (*${dados.email_informado}*)` : "";
+    const sug = dados.email_sugerido
+      ? ` Você quis dizer *${dados.email_sugerido}*?`
+      : " Por favor, confira a digitação e nos envie o endereço de e-mail correto novamente.";
+    return `Verificamos o endereço informado${informed} e ele ainda apresentou um erro de formato/domínio, por isso ainda não alteramos no sistema.${sug}`;
+  }
+  if (fnResult.status === "SUCESSO_EXECUTADO" && dados.email_atualizado) {
+    if (dados.email_confirmado_sem_alteracao) {
+      return Number(dados.emails_pendentes_reenviados || 0) > 0
+        ? `Pedimos desculpas pelo alarme falso! Confirmamos o seu e-mail *${dados.email_atualizado}* como válido no sistema e já liberamos ${dados.emails_pendentes_reenviados} mensagem(ns) pendente(s) para ele. ✅`
+        : `Pedimos desculpas pelo alarme falso! Obrigado por confirmar — mantivemos o seu e-mail *${dados.email_atualizado}* ativo no sistema e removemos o alerta de erro da sua reserva. ✅`;
+    }
+    if (Number(dados.emails_pendentes_reenviados || 0) > 0) {
+      return `Perfeito! Já atualizamos o seu e-mail no sistema para *${dados.email_atualizado}* e reenviamos agora mesmo ${dados.emails_pendentes_reenviados} e-mail(s) pendente(s) recente(s) para você! ✅`;
+    }
+    return `Perfeito! Já atualizamos o seu e-mail no sistema para *${dados.email_atualizado}* para os próximos envios da sua estadia! ✅`;
+  }
+  return "";
+}
+
+/**
+ * Handler operacional dedicado para correção automática de e-mail via WhatsApp (LLM + Tool Calling `atualizar_dados_hospede`).
+ * Opera de forma resiliente mesmo quando a Sofia geral está em testMode, desativada, pausada, copiloto, fora de expediente
+ * ou com a chave comercial global `apiActionsEnabled=false` (#INS-087), respeitando exclusivamente `allowedActions.atualizar_dados_hospede === false`.
+ */
+async function tryAutoCorrectEmailInPendingConversation({
+  db,
+  conv,
+  cleanTarget,
+  incomingInfo,
+  aiConfig,
+  saveDatabase,
+  createNotification,
+  sendZapiMessage,
+  appendMessageFn,
+  aiClientMock = null,
+  pendingMatch = null,
+  forceTargetReservation = null,
+  forceGuestIndex = null,
+  isRetroactive = false
+}) {
+  try {
+    const botSettings = getBotActionsSettings(db);
+    if (!botSettings || botSettings.allowedActions?.atualizar_dados_hospede === false) {
+      return { handled: false, skippedReason: "email_action_disabled" };
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
+    if (!apiKey && typeof aiClientMock?.callGeminiAi !== "function") {
+      return { handled: false, skippedReason: "missing_gemini_key" };
+    }
+
+    const resolvedPending = forceTargetReservation
+      ? {
+          reservation: forceTargetReservation,
+          req: forceTargetReservation.emailCorrectionRequest || null,
+          guestIndex: Number(forceGuestIndex) || Number(forceTargetReservation.emailCorrectionRequest?.guestIndex) || 1,
+          notifiedMs: forceTargetReservation.emailCorrectionRequest?.notifiedAt
+            ? new Date(forceTargetReservation.emailCorrectionRequest.notifiedAt).getTime()
+            : 0
+        }
+      : (pendingMatch || findPendingEmailCorrectionReservation(db, cleanTarget, conv, { allowFalsePositiveZohoRecovery: true }));
+
+    if (!resolvedPending?.reservation) {
+      return { handled: false, skippedReason: "no_pending_email_correction" };
+    }
+
+    const targetRes = resolvedPending.reservation;
+    const targetGuestIdx = Number(resolvedPending.guestIndex) || 1;
+    const targetCode = String(targetRes.code || targetRes.reservationCode || `RES-${targetRes.flatNumber || "00"}-${targetRes.id || ""}`).trim();
+    const targetGuestSlot = Array.isArray(targetRes.guests)
+      ? (targetRes.guests.find(g => Number(g?.index) === targetGuestIdx) || targetRes.guests[targetGuestIdx - 1] || null)
+      : null;
+    const flaggedEmail = String(
+      resolvedPending.req?.invalidEmail ||
+      (targetGuestIdx === 1 ? targetRes.guestEmail : targetGuestSlot?.email) ||
+      targetRes.guestEmail ||
+      ""
+    ).trim().toLowerCase();
+    const suggestedEmail = resolvedPending.req?.suggestedEmail || null;
+
+    const effectiveMsgText = String(
+      incomingInfo?.text ||
+      incomingInfo?.caption ||
+      (incomingInfo?.type && incomingInfo.type !== "text" ? `[${incomingInfo.type}]` : "")
+    ).trim();
+
+    const gateHistory = Array.isArray(conv?.messages) ? conv.messages.slice(-12) : [];
+    const llmHistory = gateHistory.slice(-6);
+
+    const gate = shouldEvaluatePendingEmailCorrection({
+      text: effectiveMsgText,
+      incomingInfo,
+      history: gateHistory,
+      pendingMatch: resolvedPending
+    });
+    if (!gate.shouldCall) {
+      return { handled: false, skippedReason: `pending_email_pre_gate:${gate.reason}` };
+    }
+
+    const prevPaused = conv ? conv.aiPaused : undefined;
+    const prevPausedAt = conv ? conv.aiPausedAt : undefined;
+    const prevPausedReason = conv ? conv.aiPausedReason : undefined;
+
+    const guestContext = buildGuestContext({ db, phone: cleanTarget, history: llmHistory });
+    guestContext.history = llmHistory;
+
+    if (guestContext?.contextoSessao) {
+      const alertObj = {
+        status: "AGUARDANDO_CORRECAO",
+        email_invalido: flaggedEmail,
+        email_sugerido: suggestedEmail,
+        indice_hospede: targetGuestIdx,
+        solicitado_em: resolvedPending.req?.notifiedAt || null
+      };
+      const curResSess = guestContext.contextoSessao.reserva_atual || guestContext.contextoSessao.reserva_ativa || null;
+      const sameTarget = Boolean(
+        curResSess &&
+        (String(curResSess.id || curResSess.reserva_id || "").trim().toUpperCase() === targetCode.toUpperCase() ||
+          (targetRes.id != null && Number(curResSess.raw_id) === Number(targetRes.id)))
+      );
+      if (sameTarget && curResSess) {
+        curResSess.alerta_email_incorreto = alertObj;
+        curResSess.indice_hospede = targetGuestIdx;
+      } else {
+        const forcedSessRes = {
+          id: targetCode,
+          reserva_id: targetCode,
+          raw_id: targetRes.id ?? null,
+          imovel_id: String(targetRes.flatId || `flat_${targetRes.flatNumber || ""}`),
+          nome_imovel: `Flat ${targetRes.flatNumber || "S/N"}`,
+          data_checkin: String(targetRes.checkinDate || "").slice(0, 10),
+          data_checkout: String(targetRes.checkoutDate || "").slice(0, 10),
+          papel_remetente: targetGuestIdx >= 2 ? "ACOMPANHANTE" : "HOSPEDE_TITULAR",
+          indice_hospede: targetGuestIdx,
+          email_cadastrado: flaggedEmail || null,
+          alerta_email_incorreto: alertObj
+        };
+        guestContext.contextoSessao.reserva_ativa = forcedSessRes;
+        guestContext.contextoSessao.reserva_atual = forcedSessRes;
+      }
+      if (guestContext.estadoAtual === "COMERCIAL_VENDAS") {
+        guestContext.estadoAtual = "PRE_CHECKIN";
+        guestContext.contextoSessao.estado_atual = "PRE_CHECKIN";
+      }
+
+      const mergedRuntime = {
+        ...(guestContext.contextoSessao.runtime || {}),
+        db,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        selectFairShareFlat,
+        triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification
+      };
+      Object.defineProperty(guestContext.contextoSessao, "runtime", {
+        value: mergedRuntime,
+        enumerable: false,
+        writable: true,
+        configurable: true
+      });
+    }
+
+    const mediaContentBlocks = await resolveInboundMediaForGemini(incomingInfo, {
+      imageResolution: "medium",
+      documentResolution: "low"
+    });
+    if (!effectiveMsgText && mediaContentBlocks.length === 0) {
+      return { handled: false, skippedReason: "empty_content" };
+    }
+
+    const guestNameLabel = String(targetGuestSlot?.name || targetRes.guestName || conv?.name || "Hóspede").trim();
+    const compactEmailContext = JSON.stringify({
+      reserva_codigo: targetCode,
+      flat: String(targetRes.flatNumber || "S/N"),
+      hospede: guestNameLabel,
+      indice_hospede: targetGuestIdx,
+      email_invalido_atual: flaggedEmail,
+      email_sugerido: suggestedEmail
+    });
+
+    const emailSystemInstruction = [
+      `# ASSISTENTE DEDICADO DE CORREÇÃO DE E-MAIL — CORPFLATS`,
+      `Sua ÚNICA tarefa é identificar se a mensagem/mídia atual do hóspede está:`,
+      `1) Informando o endereço de e-mail correto (novo ou corrigido),`,
+      `2) Confirmando o \`email_sugerido\` (ex.: "sim", "isso mesmo", "pode corrigir", "esse mesmo" quando houver sugestão), ou`,
+      `3) Confirmando que o e-mail já cadastrado (\`email_invalido_atual\`) está correto e ativo ("está certo", "é esse mesmo", "já recebi").`,
+      `- Se SIM em qualquer um dos 3 casos: chame IMEDIATAMENTE \`atualizar_dados_hospede\` passando \`codigo_reserva_alvo="${targetCode}"\`, \`indice_hospede_alvo=${targetGuestIdx}\` e \`email\` (ou \`confirmar_email_atual: true\` no caso 3). Após o retorno da ferramenta, responda em 1 parágrafo curto, acolhedor e pronto para WhatsApp seguindo estritamente \`instrucao_para_ia\` (sem abrir outros assuntos).`,
+      `- Se NÃO for resposta sobre e-mail (ex.: saudação pura sem e-mail, dúvida sobre café/wi-fi/horário, placa de carro): NÃO chame nenhuma ferramenta e responda exatamente \`NO_EMAIL_CORRECTION_ACTION\`.`,
+      `# CONTEXTO DA CORREÇÃO PENDENTE: ${compactEmailContext}`
+    ].join("\n");
+
+    const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
+      ? aiClientMock.callGeminiAi
+      : callGeminiAi;
+
+    const geminiRes = await invokeGemini({
+      apiKey,
+      systemInstruction: emailSystemInstruction,
+      prompt: effectiveMsgText,
+      quotedText: String(incomingInfo?.quotedText || "").trim(),
+      history: llmHistory,
+      db,
+      tools: COMPACT_EMAIL_CORRECTION_TOOLS,
+      requesterRole: "guest",
+      requesterPhone: cleanTarget,
+      saveDatabase,
+      sendZapiMessage,
+      createNotification,
+      conversation: conv,
+      guestContext,
+      mediaContentBlocks,
+      role: "reasoning",
+      thinkingLevel: "low",
+      maxOutputTokensOverride: 768,
+      telemetryModule: isRetroactive ? "sofia_email_correction_retroactive" : "sofia_email_correction",
+      allowBypassGlobalApiActionsForTools: ["atualizar_dados_hospede"]
+    });
+
+    const calledTool = geminiRes?.functionCall?.name === "atualizar_dados_hospede";
+    if (!calledTool || (!geminiRes?.ok && !geminiRes?.functionResult)) {
+      return { handled: false, skippedReason: "llm_no_email_action" };
+    }
+
+    let fnResult = geminiRes.functionResult;
+    if (!fnResult) {
+      fnResult = await executeBotAction(db, "atualizar_dados_hospede", {
+        ...(geminiRes.functionCall.args || {}),
+        codigo_reserva_alvo: geminiRes.functionCall.args?.codigo_reserva_alvo || targetCode,
+        indice_hospede_alvo: geminiRes.functionCall.args?.indice_hospede_alvo || targetGuestIdx,
+        requesterRole: "guest",
+        requesterPhone: cleanTarget,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext,
+        _allowBypassGlobalApiActions: true
+      });
+    }
+
+    if (fnResult?.codigo_regra_bloqueio === "NENHUM_CAMPO_INFORMADO") {
+      return { handled: false, skippedReason: "no_field_updated" };
+    }
+
+    // Em modo retroativo (varredura pós-boot), só envia confirmação no WhatsApp se o e-mail foi efetivamente corrigido/confirmado
+    if (isRetroactive && fnResult?.status !== "SUCESSO_EXECUTADO") {
+      return {
+        handled: false,
+        skippedReason: `retroactive_non_success:${fnResult?.codigo_regra_bloqueio || fnResult?.status || "unknown"}`,
+        functionCall: geminiRes.functionCall,
+        functionResult: fnResult
+      };
+    }
+
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    const rawCandidate = String(geminiRes.text || "").trim();
+    let replyText = (rawCandidate && !/^NO_EMAIL_CORRECTION_ACTION$/i.test(rawCandidate))
+      ? stripRedundantGreetingForOngoingConversation(rawCandidate, llmHistory, effectiveMsgText, guestContext)
+      : buildFallbackEmailConfirmationFromToolResult(fnResult);
+
+    if (!replyText) {
+      replyText =
+        buildFallbackEmailConfirmationFromToolResult(fnResult) ||
+        "Recebemos o seu e-mail e já atualizamos o cadastro da sua reserva no sistema! ✅";
+    }
+
+    let sentId = "";
+    if (typeof sendZapiMessage === "function") {
+      const zapiSendRes = await sendZapiMessage(db.zapiConfig, {
+        phone: cleanTarget,
+        message: replyText,
+        channelId: "guest_schedule",
+        recipientRole: "guest",
+        triggerEvent: "invalid_email_correction_reply",
+        db
+      });
+      sentId = String(zapiSendRes?.data?.messageId || zapiSendRes?.data?.zaapId || zapiSendRes?.messageId || "");
+    }
+
+    if (typeof appendMessageFn === "function") {
+      appendMessageFn(db, {
+        phone: cleanTarget,
+        senderName: aiConfig?.agentName || "Sofia",
+        fromMe: true,
+        isBot: true,
+        isAi: true,
+        isAutoEmailCorrection: true,
+        triggerEvent: "invalid_email_correction_reply",
+        reservationCode: targetCode,
+        text: replyText,
+        type: "text",
+        status: "delivered",
+        timestamp: new Date().toISOString(),
+        ...(sentId ? { messageId: sentId, zapiMessageId: sentId } : {})
+      });
+    }
+
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    if (typeof saveDatabase === "function") {
+      await saveDatabase(isRetroactive ? "retroactive_email_correction" : "whatsapp_email_correction");
+    }
+
+    return {
+      handled: true,
+      autoEmailCorrected: fnResult?.status === "SUCESSO_EXECUTADO",
+      aiPausedPreserved: Boolean(conv?.aiPaused),
+      reservationCode: targetCode,
+      updatedEmail: fnResult?.dados?.email_atualizado || null,
+      replyText,
+      functionCall: geminiRes.functionCall,
+      functionResult: fnResult
+    };
+  } catch (err) {
+    console.warn("[WhatsApp AI Pending Email Correction] Aviso:", err?.message || err);
+    return { handled: false, error: err?.message || String(err) };
+  }
+}
+
+/**
+ * Reprocessamento retroativo idempotente de correções de e-mail pendentes que o hóspede já enviou no WhatsApp
+ * (ex.: enquanto apiActionsEnabled=false, testMode, eco fromMe ou compactação de cache Zoho impediram o processamento).
+ */
+export async function reprocessPendingEmailCorrectionsFromWhatsAppHistory({
+  db,
+  reservationCode = null,
+  guestName = null,
+  force = false,
+  saveDatabase = null,
+  createNotification = null,
+  sendZapiMessage = null,
+  appendMessageFn = null,
+  aiClientMock = null
+} = {}) {
+  if (!db || !Array.isArray(db.reservations) || !Array.isArray(db.whatsappConversations)) {
+    return { executed: false, reason: "invalid_db", processedCount: 0, results: [] };
+  }
+
+  const nowMs = Date.now();
+  const filterCode = reservationCode ? String(reservationCode).trim().toUpperCase() : "";
+  const filterGuestNorm = guestName
+    ? String(guestName).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    : "";
+
+  const candidates = db.reservations.filter(r => {
+    if (!r) return false;
+    const rawStatus = String(r.status || "").toLowerCase();
+    if (["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"].includes(rawStatus)) {
+      return false;
+    }
+    if (filterCode) {
+      const rCode = String(r.code || r.reservationCode || "").trim().toUpperCase();
+      if (rCode !== filterCode) return false;
+    }
+    if (filterGuestNorm) {
+      const names = [
+        r.guestName,
+        ...(Array.isArray(r.guests) ? r.guests.map(g => g?.name) : [])
+      ]
+        .filter(Boolean)
+        .map(n => String(n).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
+      if (!names.some(n => n.includes(filterGuestNorm))) return false;
+    }
+
+    // Não reprocessa estadias encerradas há mais de 7 dias (exceto se filtrado explicitamente por código/nome + force)
+    const isCheckedOut = Boolean(
+      r.checkoutDone ||
+      r.checkoutCompleted ||
+      rawStatus === "concluida" ||
+      rawStatus === "checked_out" ||
+      rawStatus === "completed"
+    );
+    if (isCheckedOut && !force) {
+      const coMs = new Date(
+        r.actualCheckoutAt ||
+        r.checkoutCompletedAt ||
+        (r.checkoutDate ? `${String(r.checkoutDate).slice(0, 10)}T15:00:00-03:00` : 0)
+      ).getTime();
+      if (coMs > 0 && nowMs - coMs > 7 * 24 * 3600 * 1000) return false;
+    }
+
+    const req = r.emailCorrectionRequest;
+    const isAwaiting = req?.status === "awaiting_reply";
+    const isInvalidFlag = Boolean(r.guestEmailInvalid) && req?.status !== "resolved" && req?.status !== "resolved_confirmed_same";
+    const isRecoverableFalseCancelledBounce = Boolean(
+      req?.status === "cancelled_false_positive" &&
+      req?.source === "zoho_bounce" &&
+      req?.whatsappSent === true &&
+      req?.notifiedAt &&
+      nowMs - new Date(req.notifiedAt).getTime() <= 14 * 24 * 3600 * 1000 &&
+      req?.invalidEmail &&
+      String(r.guestEmail || "").trim().toLowerCase() === String(req.invalidEmail || "").trim().toLowerCase()
+    );
+    if (!isAwaiting && !isInvalidFlag && !isRecoverableFalseCancelledBounce) {
+      return false;
+    }
+
+    // Se o e-mail já foi alterado manualmente no PMS para outro endereço diferente do inválido e não está mais marcado inválido, ignora
+    const targetIdx = Number(req?.guestIndex) || 1;
+    const targetSlot = Array.isArray(r.guests)
+      ? (r.guests.find(g => Number(g?.index) === targetIdx) || r.guests[targetIdx - 1] || null)
+      : null;
+    const curEmail = String(
+      (targetIdx === 1 ? r.guestEmail : targetSlot?.email) || targetResEmailFallback(r)
+    ).trim().toLowerCase();
+    const invalidEmail = String(req?.invalidEmail || "").trim().toLowerCase();
+    if (!r.guestEmailInvalid && !isAwaiting && curEmail && invalidEmail && curEmail !== invalidEmail) {
+      return false;
+    }
+
+    return true;
+  });
+
+  function targetResEmailFallback(resObj) {
+    return String(resObj?.guestEmail || "").trim().toLowerCase();
+  }
+
+  const results = [];
+  let processedCount = 0;
+
+  for (const targetRes of candidates) {
+    const req = targetRes.emailCorrectionRequest || null;
+    const targetIdx = Number(req?.guestIndex) || 1;
+    const targetSlot = Array.isArray(targetRes.guests)
+      ? (targetRes.guests.find(g => Number(g?.index) === targetIdx) || targetRes.guests[targetIdx - 1] || null)
+      : null;
+
+    const candidatePhones = [
+      req?.phone,
+      targetIdx >= 2 ? targetSlot?.whatsappPhone : null,
+      targetIdx >= 2 ? targetSlot?.phone : null,
+      targetIdx >= 2 ? targetSlot?.whatsapp : null,
+      targetIdx === 1 ? targetRes.whatsappPhone : null,
+      targetIdx === 1 ? targetRes.guestPhone : null,
+      targetIdx === 1 ? targetRes.phone : null,
+      ...(Array.isArray(targetRes.guests) ? targetRes.guests.flatMap(g => [g?.whatsappPhone, g?.phone, g?.whatsapp]) : [])
+    ]
+      .map(p => cleanWhatsAppPhone(p))
+      .filter(p => p && p.length >= 8);
+
+    if (candidatePhones.length === 0) continue;
+
+    const matchingConvs = db.whatsappConversations.filter(c => {
+      if (!c || c.isGroup || !Array.isArray(c.messages)) return false;
+      const cp = cleanWhatsAppPhone(c.phone);
+      if (!cp || cp.length < 8) return false;
+      return candidatePhones.some(p => cp.endsWith(p.slice(-8)) || p.endsWith(cp.slice(-8)));
+    });
+    if (matchingConvs.length === 0) continue;
+
+    let promptRefMs = req?.notifiedAt ? new Date(req.notifiedAt).getTime() : 0;
+    if (Number.isNaN(promptRefMs)) promptRefMs = 0;
+
+    // Fallback: se não há notifiedAt, procura a mensagem do pedido de e-mail na conversa
+    if (!promptRefMs) {
+      for (const c of matchingConvs) {
+        for (const m of c.messages || []) {
+          if (!m || !m.fromMe) continue;
+          if (m.triggerEvent === "invalid_email_correction" || isEmailCorrectionPromptText(m.text || m.message || "")) {
+            const ms = new Date(m.timestamp || m.createdAt || 0).getTime();
+            if (ms > promptRefMs) promptRefMs = ms;
+          }
+        }
+      }
+    }
+
+    const fallbackWindowStartMs = nowMs - 7 * 24 * 3600 * 1000;
+    const minReplyMs = promptRefMs > 0 ? (promptRefMs - 5000) : fallbackWindowStartMs;
+
+    let bestConv = null;
+    let inboundAfterPrompt = [];
+    for (const c of matchingConvs) {
+      const msgs = (c.messages || []).filter(m => {
+        if (!m || m.fromMe) return false;
+        const mMs = new Date(m.timestamp || m.createdAt || 0).getTime();
+        if (mMs > 0 && mMs < minReplyMs) return false;
+        const txt = String(m.text || m.caption || "").trim();
+        const hasMedia = Boolean(m.mediaUrl || m.mediaBase64);
+        if (!txt && !hasMedia) return false;
+        // Se não havia promptRefMs explícito, exige sinal explícito de '@' ou palavra e-mail para evitar falso disparo
+        if (!promptRefMs && !/[a-z0-9._%+-]+\s*@\s*[a-z0-9.-]+/i.test(txt) && !/\be-?mail\b/i.test(txt)) {
+          return false;
+        }
+        return true;
+      });
+      if (msgs.length > inboundAfterPrompt.length) {
+        inboundAfterPrompt = msgs;
+        bestConv = c;
+      }
+    }
+
+    if (!bestConv || inboundAfterPrompt.length === 0) continue;
+
+    const latestInbound = inboundAfterPrompt[inboundAfterPrompt.length - 1];
+    const latestKey = String(latestInbound.messageId || latestInbound.id || latestInbound.timestamp || latestInbound.text || "").slice(0, 120);
+    if (!force && req?.lastRetroactiveProcessedMsgKey && req.lastRetroactiveProcessedMsgKey === latestKey) {
+      continue;
+    }
+
+    // Prioriza mensagens contendo '@' (mais recente primeiro); senão agrupa as últimas mensagens pós-alerta
+    const emailSignalMsgs = inboundAfterPrompt.filter(m => /[a-z0-9._%+-]+\s*@\s*[a-z0-9.-]+/i.test(String(m.text || m.caption || "")));
+    const selectedMsgs = emailSignalMsgs.length > 0
+      ? emailSignalMsgs.slice(-2)
+      : inboundAfterPrompt.slice(-3);
+
+    const combinedText = selectedMsgs
+      .map(m => String(m.text || m.caption || "").trim())
+      .filter(Boolean)
+      .join("\n");
+    const primaryMedia = selectedMsgs.find(m => Boolean(m.mediaUrl || m.mediaBase64)) || null;
+    const cleanTarget = cleanWhatsAppPhone(bestConv.phone) || candidatePhones[0];
+
+    const reconstructedIncoming = {
+      fromMe: false,
+      isGroup: false,
+      senderName: targetSlot?.name || targetRes.guestName || bestConv.name || "Hóspede",
+      text: combinedText || (primaryMedia ? `[${primaryMedia.type || "image"}]` : ""),
+      caption: primaryMedia?.caption || "",
+      type: primaryMedia?.type || "text",
+      mediaUrl: primaryMedia?.mediaUrl || "",
+      mediaBase64: primaryMedia?.mediaBase64 || "",
+      mimeType: primaryMedia?.mimeType || "",
+      fileName: primaryMedia?.fileName || "",
+      quotedText: selectedMsgs.map(m => String(m.quotedText || "").trim()).find(Boolean) || ""
+    };
+
+    const corrRes = await tryAutoCorrectEmailInPendingConversation({
+      db,
+      conv: bestConv,
+      cleanTarget,
+      incomingInfo: reconstructedIncoming,
+      aiConfig: getWhatsAppAiConfig(db),
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      forceTargetReservation: targetRes,
+      forceGuestIndex: targetIdx,
+      isRetroactive: true
+    });
+
+    if (targetRes.emailCorrectionRequest && typeof targetRes.emailCorrectionRequest === "object") {
+      targetRes.emailCorrectionRequest.lastRetroactiveProcessedMsgKey = latestKey;
+      targetRes.emailCorrectionRequest.lastRetroactiveAttemptAt = new Date().toISOString();
+    }
+
+    if (corrRes?.handled && corrRes?.autoEmailCorrected) {
+      processedCount++;
+      if (typeof createNotification === "function") {
+        try {
+          createNotification({
+            category: "pre_checkin",
+            title: `📧 E-mail corrigido automaticamente (${targetRes.code || `Flat ${targetRes.flatNumber || ""}`})`,
+            message: `${targetSlot?.name || targetRes.guestName || "Hóspede"} enviou o e-mail correto (${corrRes.updatedEmail}) no WhatsApp — cadastro atualizado e e-mails pendentes reenviados.`,
+            severity: "info",
+            targetUrl: `/whatsapp-chat?phone=${cleanTarget}`,
+            link: `/whatsapp-chat?phone=${cleanTarget}`
+          });
+        } catch (_) {}
+      }
+      if (typeof saveDatabase === "function") {
+        try { await saveDatabase("retroactive_email_correction_completed"); } catch (_) {}
+      }
+    } else if (typeof saveDatabase === "function") {
+      try { await saveDatabase("retroactive_email_correction_checked"); } catch (_) {}
+    }
+
+    results.push({
+      reservationCode: targetRes.code || String(targetRes.id || ""),
+      guestName: targetSlot?.name || targetRes.guestName || "",
+      phone: cleanTarget,
+      handled: Boolean(corrRes?.handled),
+      autoEmailCorrected: Boolean(corrRes?.autoEmailCorrected),
+      updatedEmail: corrRes?.updatedEmail || null,
+      skippedReason: corrRes?.skippedReason || null
+    });
+  }
+
+  return {
+    executed: true,
+    checkedCount: candidates.length,
+    processedCount,
+    results
+  };
+}
+
 export async function processAiInboundMessage({
   db,
   incomingInfo,
@@ -16503,9 +17227,51 @@ export async function processAiInboundMessage({
   });
 
   const isDev = isDeveloperPhone(cleanTarget, db);
+  const pendingEmailCorrectionMatch = !isDev
+    ? findPendingEmailCorrectionReservation(db, cleanTarget, conv, { allowFalsePositiveZohoRecovery: true })
+    : null;
   const isPendingEmailCorrectionReply = !isDev && hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv);
   const isPendingGuestPhoneCorrectionReply = !isDev && hasActivePendingGuestPhoneCorrectionForRequester(db, cleanTarget, conv);
-  const isPendingCorrectionReply = isPendingEmailCorrectionReply || isPendingGuestPhoneCorrectionReply;
+
+  // 2.0. Correção automática de e-mail pendente (LLM + Tool Calling `atualizar_dados_hospede`):
+  // Quando a Sofia geral está restrita (desativada, testMode, pausada, operador conduzindo, copiloto, fora de expediente ou apiActionsEnabled=false),
+  // o handler dedicado processa imediatamente a resposta de e-mail do hóspede sem abrir assuntos comerciais nem depender de apiActionsEnabled=true.
+  const isAiTestModeEarly = aiChannel
+    ? Boolean(aiChannel.testMode)
+    : (db?.zapiConfig?.aiAgent?.testMode !== undefined ? Boolean(db.zapiConfig.aiAgent.testMode) : Boolean(db?.zapiConfig?.testModeOnly));
+  const isSofiaRestrictedForContact = Boolean(
+    aiConfig.enabled === false ||
+    aiChannel?.enabled === false ||
+    isAiTestModeEarly ||
+    conv?.aiPaused === true ||
+    (conv && conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db)) ||
+    aiConfig.mode === "copilot" ||
+    aiConfig.mode === "off_hours" ||
+    getBotActionsSettings(db)?.apiActionsEnabled === false
+  );
+
+  if (pendingEmailCorrectionMatch && isSofiaRestrictedForContact) {
+    const dedicatedEmailRes = await tryAutoCorrectEmailInPendingConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      pendingMatch: pendingEmailCorrectionMatch
+    });
+    if (dedicatedEmailRes?.handled) {
+      return dedicatedEmailRes;
+    }
+  }
+
+  // Quando a Sofia está restrita, o handler dedicado acima já tratou eventuais respostas de e-mail;
+  // evita abrir a Sofia completa em testMode/pausada para mensagens que NÃO são correção de e-mail.
+  const isPendingCorrectionReply = isPendingGuestPhoneCorrectionReply || (!isSofiaRestrictedForContact && isPendingEmailCorrectionReply);
 
   // 2.1. Quando a Sofia está DESATIVADA globalmente ou no canal ai_agent:
   // NÃO processa mensagens comuns com IA (0 tokens Gemini), mas mantém ativas as ações operacionais
@@ -17138,8 +17904,35 @@ export async function processAiInboundMessage({
     createNotification,
     conv,
     mediaInfo: incomingInfo,
-    aiClientMock
+    aiClientMock,
+    isPendingCorrectionReply: Boolean(isPendingCorrectionReply || pendingEmailCorrectionMatch)
   });
+
+  // 6.1. Safety-Net: se havia correção de e-mail pendente e a Sofia ativa respondeu sem acionar `atualizar_dados_hospede`,
+  // aciona o handler dedicado focado para garantir que o e-mail correto seja salvo e os pendentes reenviados.
+  if (
+    pendingEmailCorrectionMatch &&
+    aiResult.functionCall?.name !== "atualizar_dados_hospede" &&
+    (pendingEmailCorrectionMatch.reservation?.emailCorrectionRequest?.status === "awaiting_reply" ||
+      pendingEmailCorrectionMatch.reservation?.guestEmailInvalid === true)
+  ) {
+    const safetyEmailRes = await tryAutoCorrectEmailInPendingConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      pendingMatch: pendingEmailCorrectionMatch
+    });
+    if (safetyEmailRes?.handled) {
+      return safetyEmailRes;
+    }
+  }
 
   // 6.5. Auto-Aprendizado: Detecção e Registro de Perguntas Não Mapeadas (R2)
   const isQuestion = isPotentialGuestQuestion(incomingInfo.text);
@@ -17423,6 +18216,8 @@ export async function processAiInboundMessage({
       phone: cleanTarget,
       senderName: aiConfig.agentName || "Sofia",
       fromMe: true,
+      isBot: true,
+      isAi: true,
       text: aiResult.replyText,
       type: "text",
       status: "delivered",
@@ -18050,18 +18845,39 @@ export async function generateSofiaRealtimeAssistance({
         messageText: nfseMsg
       };
     })(),
-    {
-      id: "qb_review",
-      label: "Avaliação 5★ Google",
-      icon: "review",
-      emoji: "⭐",
-      topics: [],
-      stages: ["checkout_concluido", "checkout_hoje"],
-      priorityScore: stayStage === "checkout_concluido" ? 92 : 38,
-      highlighted: stayStage === "checkout_concluido",
-      messageText: `Olá, *${firstName}*! ⭐ Foi um prazer recebê-lo no *CorpFlats*!\n\nSua opinião é muito importante para nós. Poderia nos avaliar com 5 estrelas no Google? Leva menos de 30 segundos. Muito obrigado e até a próxima estadia! 🙏🏨\n\n${googleReviewUrl}`,
-      buttons: []
-    }
+    (() => {
+      const alreadyGoogleReviewed = hasGuestAlreadyReviewedOnGoogle(db, {
+        phone: cleanPhone,
+        guestName: res?.guestName || guestName,
+        reservation: res
+      }).alreadyReviewed;
+      if (alreadyGoogleReviewed) {
+        return {
+          id: "qb_review",
+          label: "Pesquisa Pós-Estadia (Já avaliou Google)",
+          icon: "review",
+          emoji: "🔄",
+          topics: [],
+          stages: ["checkout_concluido", "checkout_hoje"],
+          priorityScore: stayStage === "checkout_concluido" ? 86 : 34,
+          highlighted: stayStage === "checkout_concluido",
+          messageText: `Olá, *${firstName}*! 😊 É sempre um prazer receber você novamente no *CorpFlats*!\n\nComo foi a sua experiência nesta última hospedagem? Estamos constantemente monitorando cada detalhe para garantir a máxima qualidade e melhoria contínua para você.\n\nDe 1 a 5 (sendo 5 perfeito), que nota você daria para esta estadia? Basta responder apenas com o número! 💙`,
+          buttons: []
+        };
+      }
+      return {
+        id: "qb_review",
+        label: "Avaliação 5★ Google",
+        icon: "review",
+        emoji: "⭐",
+        topics: [],
+        stages: ["checkout_concluido", "checkout_hoje"],
+        priorityScore: stayStage === "checkout_concluido" ? 92 : 38,
+        highlighted: stayStage === "checkout_concluido",
+        messageText: `Olá, *${firstName}*! ⭐ Foi um prazer recebê-lo no *CorpFlats*!\n\nSua opinião é muito importante para nós. Poderia nos avaliar com 5 estrelas no Google? Leva menos de 30 segundos. Muito obrigado e até a próxima estadia! 🙏🏨\n\n${googleReviewUrl}`,
+        buttons: []
+      };
+    })()
   ];
 
   const filteredQuickButtons = allQuickButtons
@@ -18495,18 +19311,26 @@ export function selectFairShareFlat(db, checkinDate, checkoutDate, excludeResId 
  * Verifica se uma mensagem fromMe foi enviada pela Sofia / robô / régua automática
  * (e não por um operador humano).
  */
-function isAutomatedOrSofiaMessage(msg) {
+function isAutomatedOrSofiaMessage(msg, db = null) {
   if (!msg) return false;
   if (msg.isOperator === true || msg.senderRole === "operator") return false;
-  if (msg.isAi === true || msg.isBot === true || msg.role === "assistant") return true;
+  if (
+    msg.isAi === true ||
+    msg.isBot === true ||
+    msg.isAutoVehicleCapture === true ||
+    msg.isAutoEmailCorrection === true ||
+    msg.role === "assistant"
+  ) {
+    return true;
+  }
 
   const sender = String(msg.senderName || msg.sender || "").trim().toLowerCase();
-  if (/^(?:sofia|ia|ai|bot|sistema|system|assistente|concierge\s+virtual)$/.test(sender)) {
+  if (/^(?:sofia(?:\s|$|[•\-|])|ia$|ai$|bot$|sistema$|system$|assistente$|concierge\s+virtual$)/.test(sender)) {
     return true;
   }
 
   const msgId = String(msg.messageId || msg.id || "");
-  if (/^(?:dev_|fiscal_|sofia_|bot_|msg_disp_|auto_)/.test(msgId)) {
+  if (/^(?:dev_|fiscal_|sofia_|bot_|msg_disp_|auto_|msg_emailfix_)/.test(msgId)) {
     return true;
   }
 
@@ -18519,12 +19343,32 @@ function isAutomatedOrSofiaMessage(msg) {
 
   const text = String(msg.text || msg.message || "").trim();
   if (!text) return false;
+  if (isBotMessage(text)) return true;
+
   const lower = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   if (/\b(?:sou\s+a\s+sofia|concierge\s+virtual|assistente\s+ativa\s+de\s+pre-reservas|resumo\s+atualizado\s+da\s+pre-reserva|pre-reserva\s+criada\s+com\s+sucesso\s+no\s+sistema|proposta\s+de\s+pre-reserva\s+cancelada|possui\s+conflito\s+de\s+ocupacao\/bloqueio|nao\s+encontrei\s+o\s+\*?flat|nao\s+foi\s+possivel\s+criar\s+a\s+pre-reserva|pre-reserva\s+garantida|pix\s+copia\s+e\s+cola.*expira\s+em)\b/.test(lower)) {
     return true;
   }
-  if (/(?:cancelamento\s+autonomo\s+b2b\s+processado|e-mail\s+de\s+cancelamento\s+b2b\s+sem\s+correspondencia|alerta\s+urgente:\s*tentativa\s+de\s+cancelamento\s+bloqueada|alerta\s+sofia\s+ia\s*\[|\[modo\s+teste\s*•\s*canal:)/i.test(lower)) {
+  if (/(?:cancelamento\s+autonomo\s+b2b\s+processado|e-mail\s+de\s+cancelamento\s+b2b\s+sem\s+correspondencia|alerta\s+urgente:\s*tentativa\s+de\s+cancelamento\s+bloqueada|alerta\s+sofia\s+ia\s*\[|\[modo\s+teste\s*•\s*canal:|notamos\s+(?:apenas\s+)?que\s+o\s+e-mail\s+(?:preenchido\s+no\s+cadastro|informado\s+na\s+sua\s+reserva)|envie\s+aqui\s+mesmo\s+o\s+seu\s+\*?e-mail\s+correto\*?|responda\s+aqui\s+mesmo\s+com\s+o\s+seu\s+\*?e-mail\s+correto\*?)/i.test(lower)) {
     return true;
+  }
+
+  // Confere histórico de envios automáticos (db.whatsappHistory) para nunca confundir eco Z-API com mensagem humana
+  if (msg.fromMe && db && Array.isArray(db.whatsappHistory) && db.whatsappHistory.length > 0) {
+    const mMs = new Date(msg.timestamp || msg.createdAt || 0).getTime();
+    const normTxtPrefix = text.slice(0, 80);
+    const matchedHistory = db.whatsappHistory.some(h => {
+      if (!h || !h.triggerEvent) return false;
+      if (msg.messageId && h.messageId && String(h.messageId) === String(msg.messageId)) return true;
+      if (msg.zapiMessageId && h.messageId && String(h.messageId) === String(msg.zapiMessageId)) return true;
+      const hTxt = String(h.message || "").trim();
+      if (!hTxt || (hTxt !== text && !hTxt.startsWith(normTxtPrefix) && !text.startsWith(hTxt.slice(0, 80)))) {
+        return false;
+      }
+      const hMs = new Date(h.sentAt || h.createdAt || 0).getTime();
+      return !mMs || !hMs || Math.abs(mMs - hMs) <= 120000;
+    });
+    if (matchedHistory) return true;
   }
 
   return false;
@@ -18538,32 +19382,63 @@ export function hasHumanOperatorMessagesInConversation(conv, db = null) {
   if (messages.length === 0) return false;
   return messages.some(m => {
     if (!m || !m.fromMe) return false;
-    return !isAutomatedOrSofiaMessage(m);
+    return !isAutomatedOrSofiaMessage(m, db);
   });
 }
 
 /**
- * Verifica se o número possui uma solicitação ativa e recente (< 48h) de correção de e-mail
- * disparada automaticamente pelo sistema (guest_schedule) aguardando resposta do hóspede,
- * sem que um operador humano tenha assumido a conversa após o envio dessa pergunta.
+ * Localiza a reserva (e o índice do hóspede) com solicitação ativa de correção de e-mail para este WhatsApp.
  */
-function hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv = null) {
+function findPendingEmailCorrectionReservation(db, cleanTarget, conv = null, { allowFalsePositiveZohoRecovery = false } = {}) {
   const targetDigits = cleanWhatsAppPhone(cleanTarget);
   if (!targetDigits || targetDigits.length < 8 || !Array.isArray(db?.reservations)) {
-    return false;
+    return null;
   }
   const nowMs = Date.now();
-  const matchedReq = db.reservations.find(r => {
-    if (!r) return false;
+  const maxPromptAgeMs = 14 * 24 * 3600 * 1000; // até 14 dias (cobre pré-check-ins antecipados)
+  const phoneTail8 = targetDigits.slice(-8);
+
+  const candidates = [];
+  for (const r of db.reservations) {
+    if (!r) continue;
     const rawStatus = String(r.status || "").toLowerCase();
-    if (rawStatus === "cancelada" || rawStatus === "cancelled" || rawStatus === "expirada") return false;
-    const req = r.emailCorrectionRequest;
-    if (!req || req.status !== "awaiting_reply" || !req.whatsappSent) return false;
-    const notifiedMs = req.notifiedAt ? new Date(req.notifiedAt).getTime() : 0;
-    if (!notifiedMs || Number.isNaN(notifiedMs) || nowMs - notifiedMs > 48 * 3600 * 1000) return false;
+    if (["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"].includes(rawStatus)) continue;
+
+    // Ignora estadias encerradas há mais de 72h
+    const isCheckedOut = Boolean(
+      r.checkoutDone ||
+      r.checkoutCompleted ||
+      rawStatus === "concluida" ||
+      rawStatus === "checked_out" ||
+      rawStatus === "completed"
+    );
+    if (isCheckedOut) {
+      const coMs = new Date(
+        r.actualCheckoutAt ||
+        r.checkoutCompletedAt ||
+        (r.checkoutDate ? `${String(r.checkoutDate).slice(0, 10)}T15:00:00-03:00` : 0)
+      ).getTime();
+      if (coMs > 0 && nowMs - coMs > 72 * 3600 * 1000) continue;
+    }
+
+    const req = r.emailCorrectionRequest || null;
+    const isAwaiting = req?.status === "awaiting_reply";
+    const isInvalidFlag = Boolean(r.guestEmailInvalid) && req?.status !== "resolved" && req?.status !== "resolved_confirmed_same";
+    const isRecoverableZoho = Boolean(
+      allowFalsePositiveZohoRecovery &&
+      req?.status === "cancelled_false_positive" &&
+      req?.source === "zoho_bounce" &&
+      req?.whatsappSent === true &&
+      req?.invalidEmail &&
+      String(r.guestEmail || "").trim().toLowerCase() === String(req.invalidEmail || "").trim().toLowerCase()
+    );
+    if (!isAwaiting && !isInvalidFlag && !isRecoverableZoho) continue;
+
+    const notifiedMs = req?.notifiedAt ? new Date(req.notifiedAt).getTime() : 0;
+    if (notifiedMs > 0 && !Number.isNaN(notifiedMs) && nowMs - notifiedMs > maxPromptAgeMs) continue;
 
     const candidatePhones = [
-      req.phone,
+      req?.phone,
       r.whatsappPhone,
       r.guestPhone,
       r.phone,
@@ -18572,12 +19447,53 @@ function hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv = null) {
       .map(p => cleanWhatsAppPhone(p))
       .filter(p => p && p.length >= 8);
 
-    return candidatePhones.some(p => p.endsWith(targetDigits.slice(-8)) || targetDigits.endsWith(p.slice(-8)));
-  });
+    const matchedPhone = candidatePhones.some(p => p.endsWith(phoneTail8) || targetDigits.endsWith(p.slice(-8)));
+    if (!matchedPhone) continue;
 
-  if (!matchedReq) return false;
+    let guestIndex = Number(req?.guestIndex) || 1;
+    if (!req?.guestIndex && Array.isArray(r.guests)) {
+      const compIdx = r.guests.findIndex((g, idx) => {
+        if (idx === 0 || !g) return false;
+        const gp = cleanWhatsAppPhone(g.whatsappPhone || g.phone || g.whatsapp || "");
+        return gp.length >= 8 && (gp.endsWith(phoneTail8) || targetDigits.endsWith(gp.slice(-8)));
+      });
+      const mainPhone = cleanWhatsAppPhone(r.whatsappPhone || r.guestPhone || r.phone || "");
+      const matchesMain = mainPhone.length >= 8 && (mainPhone.endsWith(phoneTail8) || targetDigits.endsWith(mainPhone.slice(-8)));
+      if (compIdx >= 1 && !matchesMain) {
+        guestIndex = Number(r.guests[compIdx]?.index) || compIdx + 1;
+      }
+    }
 
-  const notifiedMs = new Date(matchedReq.emailCorrectionRequest.notifiedAt).getTime();
+    const priority = (isAwaiting && req?.whatsappSent ? 3 : isAwaiting ? 2 : isInvalidFlag ? 1 : 0);
+    candidates.push({
+      reservation: r,
+      req,
+      guestIndex,
+      notifiedMs: Number.isNaN(notifiedMs) ? 0 : notifiedMs,
+      priority
+    });
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => (b.priority - a.priority) || (b.notifiedMs - a.notifiedMs));
+  return candidates[0];
+}
+
+/**
+ * Verifica se o número possui uma solicitação ativa e recente (<= 7 dias) de correção de e-mail
+ * disparada automaticamente pelo sistema (guest_schedule) aguardando resposta do hóspede,
+ * sem que um operador humano tenha assumido a conversa após o envio dessa pergunta.
+ */
+function hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv = null) {
+  const matched = findPendingEmailCorrectionReservation(db, cleanTarget, conv, { allowFalsePositiveZohoRecovery: false });
+  if (!matched || !matched.req || matched.req.status !== "awaiting_reply" || !matched.req.whatsappSent) {
+    return false;
+  }
+
+  const nowMs = Date.now();
+  const notifiedMs = matched.notifiedMs;
+  if (!notifiedMs || nowMs - notifiedMs > 7 * 24 * 3600 * 1000) return false;
+
   if (conv?.aiPaused === true && conv?.aiPausedAt) {
     const pausedMs = new Date(conv.aiPausedAt).getTime();
     if (pausedMs > notifiedMs) return false;
@@ -18585,7 +19501,7 @@ function hasActivePendingEmailCorrectionForGuest(db, cleanTarget, conv = null) {
 
   const messages = Array.isArray(conv?.messages) ? conv.messages : [];
   const hasOperatorMessageAfterPrompt = messages.some(m => {
-    if (!m || !m.fromMe || isAutomatedOrSofiaMessage(m)) return false;
+    if (!m || !m.fromMe || isAutomatedOrSofiaMessage(m, db)) return false;
     const mMs = new Date(m.timestamp || m.createdAt || 0).getTime();
     return mMs > notifiedMs;
   });
@@ -18644,7 +19560,7 @@ function hasActivePendingGuestPhoneCorrectionForRequester(db, cleanTarget, conv 
 
   const messages = Array.isArray(conv?.messages) ? conv.messages : [];
   const hasOperatorMessageAfterPrompt = messages.some(m => {
-    if (!m || !m.fromMe || isAutomatedOrSofiaMessage(m)) return false;
+    if (!m || !m.fromMe || isAutomatedOrSofiaMessage(m, db)) return false;
     const mMs = new Date(m.timestamp || m.createdAt || 0).getTime();
     return mMs > latestNotifiedMs;
   });
