@@ -862,11 +862,10 @@ export const gerarLinkReservaTool: AgentToolDefinition<GerarLinkReservaArgs> = {
         ? ' Avise também que, assim que o pagamento for confirmado, enviaremos automaticamente o link seguro de credenciamento para preencher os dados do hóspede antes do check-in.'
         : '';
       const msg =
-        `Confirme com entusiasmo que a pré-reserva *${codigoPreReserva}* foi bloqueada por 30 minutos ${destinatarioResumo} ` +
-        `(${checkin} a ${checkout}, *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, Canal da Reserva: *WhatsApp*) ` +
-        `no valor de *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão de Crédito). ` +
-        `Inclua no resumo da confirmação a quantidade de hóspedes (*${hospedes}*) e o canal da reserva (*WhatsApp*). ` +
-        `A mensagem oficial da reserva com botões interativos, código PIX Copia e Cola (\`${chavePix}\`) e link de pagamento por Cartão (${linkPagamento}) já foi enviada.${notaCredenciamento}`;
+        `Confirme de forma enxuta que a pré-reserva *${codigoPreReserva}* foi bloqueada por 30 minutos ${destinatarioResumo} ` +
+        `(${checkin} a ${checkout}, *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, Canal: *WhatsApp*) ` +
+        `no valor de *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ` +
+        `A mensagem oficial com os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}`;
 
       return {
         status: 'SUCESSO_EXECUTADO',

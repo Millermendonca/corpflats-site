@@ -1054,6 +1054,11 @@ export function createDefaultFlatReservationItem(
   const guestCount = overrides.guestCount ?? "1";
   return {
     uid,
+    existingReservationId: overrides.existingReservationId ?? null,
+    existingReservationCode: overrides.existingReservationCode ?? null,
+    existingStatus: overrides.existingStatus ?? null,
+    existingCheckoutDone: overrides.existingCheckoutDone ?? false,
+    existingBreakfastToken: overrides.existingBreakfastToken ?? null,
     flatId: overrides.flatId ?? "auto",
     sameDatesAsPrimary: overrides.sameDatesAsPrimary ?? false,
     checkinDate: cin,
@@ -8406,6 +8411,11 @@ export default function PmsCalendar(props?: {
           ? {
               ...fl,
               uid: "flat_primary",
+              existingReservationId: null,
+              existingReservationCode: null,
+              existingStatus: null,
+              existingCheckoutDone: false,
+              existingBreakfastToken: null,
               flatId: resolvedFlatId || fl.flatId,
               checkinDate: cin,
               checkoutDate: cout,
@@ -8419,7 +8429,14 @@ export default function PmsCalendar(props?: {
               charges: rebuiltCharges,
               rateioTargetInput: String(computedTotal),
             }
-          : fl
+          : {
+              ...fl,
+              existingReservationId: null,
+              existingReservationCode: null,
+              existingStatus: null,
+              existingCheckoutDone: false,
+              existingBreakfastToken: null,
+            }
       )
     )
 
@@ -13465,7 +13482,12 @@ export default function PmsCalendar(props?: {
         }
 
         return {
-          ...(fl.existingReservationId ? { id: fl.existingReservationId } : {}),
+          ...(fl.existingReservationId
+            ? {
+                id: fl.existingReservationId,
+                ...(fl.existingReservationCode ? { reservationCode: fl.existingReservationCode } : {}),
+              }
+            : { isNewFlat: true }),
           flatId: fl.flatId && fl.flatId !== "auto" ? Number(fl.flatId) : "auto",
           checkinDate: flCin,
           checkoutDate: flCout,
@@ -13947,12 +13969,12 @@ export default function PmsCalendar(props?: {
         const pkgCodeCreated = String(savedRes.packageCode || pkgSum.packageCode || "")
         const originBase = typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br"
         const reqToken = String(pkgSum.requesterPortalToken || createdReservationsList[0]?.requesterPortalToken || "").trim()
-        const portalUrl = pkgSum.requesterPortalUrl ||
+        const portalUrl = pkgSum.packagePortalUrl || pkgSum.requesterPortalUrl ||
           (createdReservationsList[0]?.requesterPortalPath
             ? `${originBase}${createdReservationsList[0].requesterPortalPath}`
             : `${originBase}/solicitante/${encodeURIComponent(pkgCodeCreated)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}`)
         const credUrl = pkgSum.batchCredentialUrl || `${originBase}/credenciamento/${encodeURIComponent(pkgCodeCreated)}`
-        const copyPixUrl = `${originBase}/copiar-pix/${encodeURIComponent(pkgCodeCreated)}`
+        const copyPixUrl = pkgSum.packageCopyPixUrl || `${originBase}/copiar-pix/${encodeURIComponent(pkgCodeCreated)}`
         const balanceLabel = formIsFaturadoBoleto
           ? "Faturado (Boleto)"
           : (pendingVal > 0.01 ? `Restante PIX/Link: R$ ${pendingVal.toFixed(2)}` : "Quitado")
@@ -13969,8 +13991,8 @@ export default function PmsCalendar(props?: {
           isFaturadoBoleto: Boolean(formIsFaturadoBoleto),
           isPaid: !formIsFaturadoBoleto && pendingVal <= 0.01 && (paidVal >= totVal - 0.01 || resolvedPaymentStatus === "pago_total"),
           status: String(pkgSum.status || payload.status || "pre_reserva"),
-          pixCopiaECola: pkgSum.packagePixCopiaECola || createdReservationsList[0]?.pixCopiaECola || null,
-          pixTxId: pkgSum.packagePixTxId || createdReservationsList[0]?.pixTxId || null,
+          pixCopiaECola: pkgSum.pixCopiaECola || pkgSum.packagePixCopiaECola || createdReservationsList[0]?.packagePixCopiaECola || createdReservationsList[0]?.pixCopiaECola || null,
+          pixTxId: pkgSum.pixTxId || pkgSum.packagePixTxId || createdReservationsList[0]?.packagePixTxId || createdReservationsList[0]?.pixTxId || null,
           packagePortalUrl: portalUrl,
           batchCredentialUrl: credUrl,
           packageCopyPixUrl: copyPixUrl,

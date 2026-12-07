@@ -353,7 +353,7 @@ export function isFlatGuestCredentialIncomplete(r) {
   const g1Phone = String(r.guestPhone || guestsArr[0]?.phone || "").replace(/\D/g, "");
   const isPlaceholder = (nm) =>
     !nm ||
-    /a definir|informar depois|pendente|h[oó]spede\s*\d*$/i.test(nm);
+    /a definir|informar depois|pendente|^h[oó]spede\s*\d*$/i.test(nm);
   if (r.guestPending || r.informGuestsLater || isPlaceholder(g1Name) || g1Phone.length < 10) {
     return true;
   }
@@ -1779,11 +1779,11 @@ function formatPackagePreReservationValidity(expiresAtIso, holdLabelRaw = "", no
         cleanHold && !cleanHold.toLowerCase().includes("23:59") && !cleanHold.toLowerCase().includes(expTime)
           ? ` (${cleanHold})`
           : "";
-      return `\n\n⏰ *Validade da Pré-Reserva:* Esta pré-reserva é válida até *${datePart}${holdSuffix}*. Após esse horário sem confirmação de pagamento, a pré-reserva expira e as acomodações são liberadas automaticamente no calendário.`;
+      return `\n⏰ *Validade:* até *${datePart}${holdSuffix}* (após esse prazo, os flats voltam a ficar disponíveis).`;
     }
   }
   if (cleanHold) {
-    return `\n\n⏰ *Validade da Pré-Reserva:* Válida por *${cleanHold}*. Após esse prazo sem confirmação de pagamento, a pré-reserva expira e as acomodações são liberadas automaticamente no calendário.`;
+    return `\n⏰ *Validade:* *${cleanHold}* (após esse prazo, os flats voltam a ficar disponíveis).`;
   }
   return "";
 }
@@ -1900,84 +1900,76 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     const avisoValidade = formatPackagePreReservationValidity(summary.expiresAt, holdLabel, db?._nowOverride || null);
     const detailedFlatsLines = activeSummaryItems
       .map((it) => {
-        const occLabel = `${it.guestCount} hóspede${it.guestCount > 1 ? "s" : ""}`;
-        const bfLabel = it.includeBreakfast ? "Incluso ☕" : "Não incluso";
-        const bedLabel = it.twinBeds ? "2 Camas de Solteiro" : "Cama de Casal";
+        const occLabel = `${it.guestCount} hósp.`;
+        const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
+        const bedLabel = it.twinBeds ? "2 solteiro" : "Casal";
         const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
-        const itCardTotal = computeCardItemFn(it.totalAmount);
         return (
-          `• *Flat ${it.flatNumber}* (${it.code})\n` +
-          `  Entrada: *${formatDateBrShort(it.checkinDate)} a partir das ${it.checkinTime || "14:00"}*\n` +
-          `  Saída: *${formatDateBrShort(it.checkoutDate)} até às ${it.checkoutTime || "12:00"}* (${it.nights} noite${it.nights > 1 ? "s" : ""})\n` +
-          `  ${occLabel} • ${bedLabel} • Café: ${bfLabel}\n` +
-          `  Hóspede: *${gLabel}* — PIX: *R$ ${formatMoneyBr(it.totalAmount)}* (Cartão: R$ ${formatMoneyBr(itCardTotal)})`
+          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bedLabel} • ${bfLabel})\n` +
+          `  ${gLabel} — *R$ ${formatMoneyBr(it.totalAmount)}*`
         );
       })
-      .join("\n\n");
+      .join("\n");
 
     const finBlock = hasPartialPayment
-      ? `• Valor Total do Pacote: *R$ ${formatMoneyBr(summary.totalAmount)}*\n` +
-        `• Valor Já Pago: *R$ ${formatMoneyBr(paidAmt)}*\n` +
-        `• Saldo no Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*\n` +
-        `• Saldo com Desconto no PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*`
-      : `• Valor no Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*\n` +
-        `• Valor com Desconto no PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*`;
+      ? `• Total: *R$ ${formatMoneyBr(summary.totalAmount)}* • Pago: *R$ ${formatMoneyBr(paidAmt)}*\n` +
+        `• Saldo PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+        `• Saldo Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
+      : `• PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+        `• Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
 
     const credNote = summary.needsGuestCredentials
-      ? `\n\n👥 _Pelo mesmo link acima você também pode cadastrar ou revisar os dados dos hóspedes de cada flat._`
+      ? `\n_Pelo portal você também informa os hóspedes de cada flat._`
       : "";
 
     msgText =
       `Olá, *${reqNameFirst}*! ⏳\n` +
-      `Recebemos o pedido de *Pré-Reserva* do seu pacote com *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}*!\n\n` +
-      `⚠️ *Importante:* Esta reserva está *Aguardando Pagamento* para confirmação definitiva das suas acomodações.${avisoValidade}\n\n` +
-      `📋 *Resumo da Estadia (${summary.packageCode}):*\n` +
+      `Sua *Pré-Reserva* de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está *Aguardando Pagamento*.${avisoValidade}\n\n` +
+      `📋 *Flats:*\n` +
       `${detailedFlatsLines}\n\n` +
-      `• Total de Hóspedes no Pacote: *${totalGuestsPkg}*\n` +
-      `• Canal da Reserva: *${channelLabel}*\n\n` +
-      `💰 *Situação Financeira:*\n` +
+      `💰 *Total do Pacote:*\n` +
       `${finBlock}\n\n` +
-      `Para garantir e confirmar definitivamente os *${summary.activeFlatsCount} flats*, efetue o pagamento único via PIX com 5% de desconto (*R$ ${formatMoneyBr(pendingAmt)}*) ou no Cartão de Crédito (*R$ ${formatMoneyBr(summary.cardPendingAmount)}*) pelo Portal do Pacote:\n` +
-      `👉 ${summary.packagePortalUrl}${credNote}`;
+      `Toque nos botões abaixo para pagar ou copiar o PIX:${credNote}`;
   } else {
     const flatsLines = activeSummaryItems
       .map((it) => {
-        const occLabel = `${it.guestCount} hóspede${it.guestCount > 1 ? "s" : ""}`;
+        const occLabel = `${it.guestCount} hósp.`;
         const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
-        const bedLabel = it.twinBeds ? "2 camas solteiro" : "Cama casal";
+        const bedLabel = it.twinBeds ? "2 solteiro" : "Casal";
         const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
         return (
-          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights} diária${it.nights > 1 ? "s" : ""})\n` +
-          `  ${occLabel} • ${bfLabel} • ${bedLabel}\n` +
-          `  Hóspede: ${gLabel} — R$ ${formatMoneyBr(it.totalAmount)}`
+          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bfLabel} • ${bedLabel})\n` +
+          `  ${gLabel} — *R$ ${formatMoneyBr(it.totalAmount)}*`
         );
       })
-      .join("\n\n");
+      .join("\n");
 
     const headerLine = isPaid
-      ? `Olá, *${reqNameFirst}*! Seu pacote com *${summary.activeFlatsCount} flats* no *${hotelName}* (*${summary.packageCode}*) está confirmado!`
-      : `Olá, *${reqNameFirst}*! Sua reserva com *${summary.activeFlatsCount} flats* no *${hotelName}* (*${summary.packageCode}*) está registrada.`;
+      ? `Olá, *${reqNameFirst}*! Seu pacote de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está confirmado!`
+      : `Olá, *${reqNameFirst}*! Sua reserva de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está registrada.`;
 
     const financialLines = isPaid
-      ? `💰 *Total do pacote:* R$ ${formatMoneyBr(summary.totalAmount)}\n💳 *Forma de pagamento:* ${pkgPaymentMethodLabel}${pkgBillingExtraLines}`
+      ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
       : isFaturado
-        ? `💰 *Total faturado:* R$ ${formatMoneyBr(summary.totalAmount)}\n💳 *Forma de pagamento:* ${pkgPaymentMethodLabel}${pkgBillingExtraLines}`
+        ? `💰 *Total faturado:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
         : hasPartialPayment
-          ? `💰 *Total do pacote:* R$ ${formatMoneyBr(summary.totalAmount)}\n` +
-            `💎 *Saldo no PIX:* R$ ${formatMoneyBr(pendingAmt)} • *Cartão:* R$ ${formatMoneyBr(summary.cardPendingAmount)}${pkgBillingExtraLines}`
-          : `💎 *Total no PIX:* R$ ${formatMoneyBr(pendingAmt)} • *Cartão:* R$ ${formatMoneyBr(summary.cardPendingAmount)}${pkgBillingExtraLines}`;
+          ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} • *Pago:* R$ ${formatMoneyBr(paidAmt)}\n` +
+            `• Saldo PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}* • Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
+          : `💰 *PIX (-5%):* *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+            `• *Cartão de Crédito:* *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
 
-    const footerGuidance = sendSecondCredentialMessageForPkg
-      ? `🏨 Acompanhe todas as acomodações, comprovantes e notas no seu Portal do Solicitante:\n👉 ${summary.packagePortalUrl}`
-      : summary.needsGuestCredentials
-        ? `👥 Use os botões abaixo para gerenciar o pacote e cadastrar os hóspedes de cada flat:\n👉 ${summary.packagePortalUrl}`
-        : `✨ Os hóspedes identificados recebem apenas as instruções do seu flat (sem valores financeiros).\n👉 ${summary.packagePortalUrl}`;
+    const footerGuidance = !isPaid && !isFaturado
+      ? `Toque nos botões abaixo para pagar ou copiar o PIX:`
+      : sendSecondCredentialMessageForPkg
+        ? `Acompanhe o pacote e notas pelo botão abaixo:`
+        : summary.needsGuestCredentials
+          ? `Use os botões abaixo para abrir o pacote e cadastrar os hóspedes:`
+          : `Os hóspedes identificados recebem apenas as instruções do seu flat (sem valores).`;
 
     msgText =
       `${headerLine}\n\n` +
-      `🏢 *Flats do Pacote:*\n${flatsLines}\n\n` +
-      `📌 *Status:* ${statusLabel}\n` +
-      `💳 *Status do pagamento:* ${paymentStatusLabel}\n` +
+      `🏢 *Flats:*\n${flatsLines}\n\n` +
+      `📌 *Status:* ${statusLabel} • *Pagamento:* ${paymentStatusLabel}\n` +
       `${financialLines}\n\n` +
       `${footerGuidance}`;
   }
@@ -2010,12 +2002,6 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
             label: "📋 Copiar Código PIX"
           });
         }
-        buttons.push({
-          id: "btn_admin",
-          type: "CALL",
-          phone: hotelPhone,
-          label: "📞 Falar com Atendimento"
-        });
       } else {
         buttons.push({
           id: `pkg_portal_${summary.packageCode}`,
@@ -2031,12 +2017,6 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
             label: "👥 Cadastrar Hóspedes"
           });
         }
-        buttons.push({
-          id: "btn_admin",
-          type: "CALL",
-          phone: hotelPhone,
-          label: "📞 Falar com Atendimento"
-        });
       }
 
       const zRes = await deps.sendZapiMessage(db?.zapiConfig, {
@@ -2097,21 +2077,15 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
           .join("\n");
         const credMsgText =
           `🔐 *Cadastro dos Hóspedes — Pacote ${summary.packageCode}*\n\n` +
-          `Olá, *${reqNameFirst}*! Para liberarmos a entrada na portaria 24h e enviarmos as instruções individuais de estadia (sem valores financeiros) a cada hóspede, preencha o *Nome Completo, CPF e WhatsApp* das acomodações pendentes:\n\n` +
+          `Olá, *${reqNameFirst}*! Para liberarmos a portaria 24h e enviarmos as instruções individuais (sem valores) a cada hóspede, informe os dados das acomodações pendentes:\n\n` +
           `${pendingFlatsLabels ? `${pendingFlatsLabels}\n\n` : ""}` +
-          `👉 ${summary.packagePortalUrl}#hospedes`;
+          `Toque no botão abaixo para preencher:`;
         const credButtons = [
           {
             id: `pkg_guests_${summary.packageCode}`,
             type: "URL",
             url: `${summary.packagePortalUrl}#hospedes`,
             label: "👥 Cadastrar Hóspedes"
-          },
-          {
-            id: "btn_admin",
-            type: "CALL",
-            phone: hotelPhone,
-            label: "📞 Falar com Atendimento"
           }
         ];
         const zCredRes = await deps.sendZapiMessage(db?.zapiConfig, {
@@ -3167,8 +3141,109 @@ export async function cancelSinglePackageFlat(db, targetRes, options = {}, deps 
     r.cancelledAt = nowIso;
     r.cancellationReason = reason;
     r.updatedAt = nowIso;
+    r.calendarSequence = (r.calendarSequence || 0) + 1;
     delete r.expiresAt;
     delete r.reminderAt;
+
+    // Cancela agendamentos pendentes de WhatsApp, e-mail, café da manhã e cards automáticos de governança vinculados a este flat
+    if (Array.isArray(db.whatsappQueue)) {
+      for (const q of db.whatsappQueue) {
+        if (
+          q &&
+          (q.status === "scheduled" || q.status === "pending" || q.status === "pending_approval") &&
+          (String(q.reservationId) === String(r.id) || (r.code && String(q.reservationCode) === String(r.code)))
+        ) {
+          q.status = "cancelled";
+          q.cancelledAt = nowIso;
+          q.error = "Reserva de pacote cancelada";
+        }
+      }
+    }
+    if (Array.isArray(db.emailQueue)) {
+      for (const q of db.emailQueue) {
+        if (
+          q &&
+          (q.status === "pending" || q.status === "scheduled") &&
+          (String(q.reservationId) === String(r.id) ||
+            (r.code && (String(q.reservationId) === String(r.code) || String(q.reservationCode) === String(r.code))))
+        ) {
+          q.status = "cancelled";
+          q.error = "Reserva de pacote cancelada";
+        }
+      }
+    }
+    if (Array.isArray(db.breakfastOrders)) {
+      for (const o of db.breakfastOrders) {
+        if (
+          o &&
+          ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) ||
+            String(o.reservationId) === String(r.id))
+        ) {
+          o.status = "cancelled";
+          o.cancelReason = "Reserva de pacote cancelada";
+        }
+      }
+    }
+    const flatNumCancel = String(r.flatNumber || (db.flats || []).find((f) => f && Number(f.id) === Number(r.flatId))?.number || "");
+    if (Array.isArray(db.cleaningRequests) && flatNumCancel) {
+      for (const c of db.cleaningRequests) {
+        if (!c) continue;
+        if (
+          (String(c.flatNumber) === flatNumCancel || (r.flatId && Number(c.flatId) === Number(r.flatId))) &&
+          c.requestDate === r.checkinDate &&
+          !c.isInstructionOnly &&
+          c.source !== "manual_instruction" &&
+          c.source !== "manual" &&
+          (String(c.autoReservationId) === String(r.id) || String(c.autoReservationCode) === String(r.code) || !c.autoReservationId)
+        ) {
+          if (!c.manualTwinBeds) c.twinBeds = false;
+          if (!c.manualExtraMattress) c.extraMattress = false;
+          if (!c.manualAdminNote) {
+            c.adminNote = null;
+            c.pendingObservation = null;
+          }
+          c.arrivingGuest = null;
+          c.autoReservationCode = null;
+          c.autoReservationId = null;
+          c.updatedAt = nowIso;
+        }
+      }
+      const chkDatesCancel = Array.from(new Set([r.checkoutDate, r.earlyCheckoutDate].filter(Boolean)));
+      for (const chkDate of chkDatesCancel) {
+        const hasOtherActiveOut = (db.reservations || []).some(
+          (other) =>
+            other &&
+            String(other.id) !== String(r.id) &&
+            !["cancelada", "cancelado", "cancelled", "no_show", "expirada"].includes(String(other.status || "").toLowerCase()) &&
+            String(other.flatNumber || (db.flats || []).find((f) => f && Number(f.id) === Number(other.flatId))?.number || "") === flatNumCancel &&
+            (other.checkoutDate === chkDate || other.earlyCheckoutDate === chkDate)
+        );
+        if (!hasOtherActiveOut) {
+          for (const c of db.cleaningRequests) {
+            if (!c) continue;
+            const isInst = Boolean(c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly);
+            if (isInst) continue;
+            if (
+              (String(c.flatNumber) === flatNumCancel || (r.flatId && Number(c.flatId) === Number(r.flatId))) &&
+              c.requestDate === chkDate &&
+              c.source === "checkout" &&
+              c.status !== "clean" &&
+              c.status !== "deleted" &&
+              !c.isDeleted &&
+              !c.isVacantExplicitlySet &&
+              !c.markedByAdmin
+            ) {
+              c.isDeleted = true;
+              c.status = "deleted";
+              c.deletedAt = nowIso;
+              c.deletedBy = "package_reservation_cancelled";
+              c.deletedReservationId = r.id;
+              c.updatedAt = nowIso;
+            }
+          }
+        }
+      }
+    }
 
     if (!wasPaid) {
       r.refundResolution = "unpaid_recalculated";
@@ -3262,6 +3337,33 @@ export async function cancelSinglePackageFlat(db, targetRes, options = {}, deps 
 
   // Garante que sempre exista um item primário ativo caso o Flat 1 tenha sido cancelado
   const remainingActive = all.filter((x) => isPackageItemActive(x));
+  if (remainingActive.length === 0 && pkgCode) {
+    if (Array.isArray(db.whatsappQueue)) {
+      for (const q of db.whatsappQueue) {
+        if (
+          q &&
+          (q.status === "scheduled" || q.status === "pending" || q.status === "pending_approval") &&
+          String(q.packageCode || "").toUpperCase() === pkgCode
+        ) {
+          q.status = "cancelled";
+          q.cancelledAt = nowIso;
+          q.error = "Pacote multi-flat cancelado integralmente";
+        }
+      }
+    }
+    if (Array.isArray(db.emailQueue)) {
+      for (const q of db.emailQueue) {
+        if (
+          q &&
+          (q.status === "pending" || q.status === "scheduled") &&
+          String(q.packageCode || "").toUpperCase() === pkgCode
+        ) {
+          q.status = "cancelled";
+          q.error = "Pacote multi-flat cancelado integralmente";
+        }
+      }
+    }
+  }
   if (remainingActive.length > 0 && !remainingActive.some((x) => x.isPackagePrimary)) {
     for (const x of all) x.isPackagePrimary = false;
     remainingActive[0].isPackagePrimary = true;

@@ -2797,10 +2797,9 @@ export const gerarLinkReservaTool = {
         ? ' Avise também que, assim que o pagamento for confirmado, enviaremos automaticamente o link seguro de credenciamento para preencher os dados do hóspede antes do check-in.'
         : '';
       const msg =
-        `Confirme com entusiasmo que a pré-reserva *${codigoPreReserva}* (Flat ${selectedFlat.number || selectedFlat.id}) foi bloqueada por 30 minutos ${destinatarioResumo} (${checkin} a ${checkout}), ` +
-        `incluindo obrigatoriamente no resumo o *Total de Hóspedes: ${hospedes}* e o *Canal da Reserva: WhatsApp*, ` +
-        `no valor de *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão de Crédito). ` +
-        `A mensagem oficial da reserva com botões interativos, código PIX Copia e Cola (\`${chavePix}\`) e link de pagamento por Cartão (${linkPagamento}) já foi enviada.${notaCredenciamento}${infoVeiculo}`;
+        `Confirme de forma enxuta que a pré-reserva *${codigoPreReserva}* (Flat ${selectedFlat.number || selectedFlat.id}) foi bloqueada por 30 minutos ${destinatarioResumo} (${checkin} a ${checkout}), ` +
+        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, canal *WhatsApp*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ` +
+        `A mensagem oficial com os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}${infoVeiculo}`;
 
       return {
         status: 'SUCESSO_EXECUTADO',

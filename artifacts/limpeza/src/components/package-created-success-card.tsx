@@ -102,32 +102,54 @@ export function PackageCreatedSuccessCard({
     })
     .join("\n");
 
+  const hasPendingPix = !data.isPaid && !data.isFaturadoBoleto && data.pendingAmount > 0.01;
+  const reqFirstName = String(data.requesterName || "Cliente").trim().split(/\s+/)[0] || "Cliente";
+
   const whatsappSummaryMessage = [
-    `Olá ${data.requesterName || ""}! Aqui é da equipe *CorpFlats*.`,
-    `Seu pacote multi-flat *${data.packageCode}* (${activeFlats.length} flats) foi registrado com sucesso:`,
+    `Olá, *${reqFirstName}*! ${hasPendingPix ? "⏳" : "✅"}`,
+    hasPendingPix
+      ? `Sua *Pré-Reserva* de *${activeFlats.length} flats* (*${data.packageCode}*) na *CorpFlats* está *Aguardando Pagamento*.`
+      : `Seu pacote de *${activeFlats.length} flats* (*${data.packageCode}*) na *CorpFlats* foi registrado:`,
     "",
+    `📋 *Flats:*`,
     flatsSummaryLines,
     "",
-    `*Total do Pacote:* R$ ${fmtMoney(data.totalAmount)}`,
+    `💰 *Total do Pacote:* *R$ ${fmtMoney(data.totalAmount)}*`,
     data.isFaturadoBoleto
-      ? `*Condição:* Faturamento via Boleto a Prazo`
+      ? `*Condição:* Faturado (Boleto a Prazo)`
       : data.isPaid
         ? `*Status:* Confirmado e Quitado`
-        : `*Saldo Pendente (PIX Único):* R$ ${fmtMoney(data.pendingAmount)}`,
+        : `*Saldo PIX (-5%):* *R$ ${fmtMoney(data.pendingAmount)}*`,
     "",
-    !data.isPaid && !data.isFaturadoBoleto && data.pendingAmount > 0.01
-      ? `💳 *Copiar PIX / Pagar:* ${data.packageCopyPixUrl}`
-      : null,
+    hasPendingPix
+      ? `Toque nos botões abaixo para pagar ou copiar o PIX:`
+      : `Use os botões abaixo para acessar o pacote:`,
+  ].join("\n");
+
+  const whatsappWebMessage = [
+    whatsappSummaryMessage.replace(/Toque nos botões abaixo.*|Use os botões abaixo.*/, "").trim(),
+    "",
+    hasPendingPix ? `💳 *Copiar PIX / Pagar:* ${data.packageCopyPixUrl}` : null,
     `📋 *Portal do Solicitante:* ${data.packagePortalUrl}`,
     `👥 *Credenciamento dos Hóspedes:* ${data.batchCredentialUrl}`,
   ]
     .filter((line) => line !== null)
     .join("\n");
 
+  const whatsappButtons = hasPendingPix
+    ? [
+        { id: "btn_portal", type: "URL" as const, label: "💳 Ver Pacote & Pagar", url: data.packagePortalUrl },
+        { id: "btn_pix", type: "COPY" as const, label: "📋 Copiar Código PIX", url: data.packageCopyPixUrl, copyCode: data.pixCopiaECola || undefined },
+      ]
+    : [
+        { id: "btn_portal", type: "URL" as const, label: "🏨 Portal do Solicitante", url: data.packagePortalUrl },
+        { id: "btn_guests", type: "URL" as const, label: "👥 Cadastrar Hóspedes", url: `${data.packagePortalUrl}#hospedes` },
+      ];
+
   const handleSendWhatsApp = async () => {
     const cleanPhone = cleanWhatsAppPhone(data.requesterPhone || "");
     if (!cleanPhone) {
-      await copyWithFeedback("wa_msg", whatsappSummaryMessage, "Mensagem do Pacote");
+      await copyWithFeedback("wa_msg", whatsappWebMessage, "Mensagem do Pacote");
       toast({
         title: "Sem WhatsApp do solicitante cadastrado",
         description: "A mensagem completa com todos os links foi copiada para você colar no WhatsApp.",
@@ -139,6 +161,8 @@ export function PackageCreatedSuccessCard({
       await sendDirectZapiWithFallback({
         phone: cleanPhone,
         message: whatsappSummaryMessage,
+        footer: "CorpFlats • Hospedagem Contemporânea",
+        buttons: whatsappButtons,
         recipientName: data.requesterName || "Solicitante",
         reservationCode: data.packageCode,
         flatNumber: activeFlats.map((r) => r.flatNumber).filter(Boolean).join(", "),
@@ -150,8 +174,6 @@ export function PackageCreatedSuccessCard({
       setSendingWa(false);
     }
   };
-
-  const hasPendingPix = !data.isPaid && !data.isFaturadoBoleto && data.pendingAmount > 0.01;
 
   return (
     <div className="space-y-4 py-1" role="status" aria-live="polite">
@@ -368,7 +390,7 @@ export function PackageCreatedSuccessCard({
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => window.open(buildDirectWaWebUrl(data.requesterPhone, whatsappSummaryMessage), "_blank", "noopener,noreferrer")}
+              onClick={() => window.open(buildDirectWaWebUrl(data.requesterPhone, whatsappWebMessage), "_blank", "noopener,noreferrer")}
               className="h-9 px-3 text-xs font-bold text-muted-foreground hover:text-foreground gap-1 cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />

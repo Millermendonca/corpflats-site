@@ -345,21 +345,17 @@ export const DEFAULT_QUICK_MESSAGES: WhatsAppQuickMessage[] = [
     recipientTarget: "requester",
     enabled: true,
     message: `Olá, *{{primeiro_nome}}*! ⏳
-Sua pré-reserva no *{{nome_hotel}}* (*Flat {{quarto}}*) está aguardando pagamento para confirmação definitiva.
+Sua reserva *{{numero_reserva}}* (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) está *Aguardando Pagamento*.
 
-📋 *Resumo:*
-• Código: *{{numero_reserva}}*
-• Período: *{{data_checkin}} a {{data_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
-• Canal da Reserva: *{{canal_reserva}}*
-• Valor no PIX (à vista): *{{valor_pix}}*
-• Valor no Cartão de Crédito (+5%): *{{valor_cartao}}*
+💰 *Valores:*
+• PIX (-5%): *{{valor_pix}}*
+• Cartão de Crédito: *{{valor_cartao}}*
 
-Para garantir sua acomodação via PIX ou Cartão de Crédito, acesse o link seguro:
-{{link_portal_hospede}}`,
+Use os botões abaixo para pagar ou copiar o PIX:`,
     footer: "CorpFlats • Pagamento Seguro",
     buttons: [
-      { id: "btn_pagar", type: "URL", label: "💳 Pagar e Confirmar", url: "{{link_portal_hospede}}" }
+      { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", url: "{{link_copiar_pix}}" }
     ]
   },
   {
@@ -710,8 +706,8 @@ export function renderQuickMessage(
     "{{status_pagamento}}": hideFinancialForGuest ? "" : paymentStatus,
     "{{chave_pix}}": hideFinancialForGuest ? "" : "47.964.813/0001-65",
     "{{titular_pix}}": hideFinancialForGuest ? "" : "CorpFlats Hospedagem",
-    "{{instrucao_saldo}}": hideFinancialForGuest ? "" : (pendingAmount > 0 ? `Saldo restante de ${formattedPending} a acertar no check-in.` : "Reserva quitada."),
-    "{{instrucao_pagamento}}": hideFinancialForGuest ? "" : (pendingAmount > 0 ? `Para garantir e confirmar sua acomodação, efetue o pagamento via PIX ou Cartão de Crédito pelo portal do hóspede:\n👉 ${linkPortal}` : "Reserva 100% quitada! Nenhuma pendência financeira."),
+    "{{instrucao_saldo}}": hideFinancialForGuest ? "" : (pendingAmount > 0 ? `ℹ️ *Saldo pendente:* *${formattedPending}* — pague pelos botões abaixo.` : "Reserva quitada."),
+    "{{instrucao_pagamento}}": hideFinancialForGuest ? "" : (pendingAmount > 0 ? `Toque nos botões abaixo para pagar pelo portal ou copiar o PIX:` : "Reserva 100% quitada! Nenhuma pendência financeira."),
     "{{canal_reserva}}": formatReservationChannelLabel(resItem),
     "{{nome_hotel}}": "CorpFlats",
     "{{endereco_hotel}}": "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ",
@@ -722,6 +718,7 @@ export function renderQuickMessage(
     "{{link_checkin_digital}}": linkCheckin,
     "{{link_portal_hospede}}": linkPortal,
     "{{link_pagamento}}": hideFinancialForGuest ? "" : linkPortal,
+    "{{link_copiar_pix}}": hideFinancialForGuest ? "" : `${origin}/copiar-pix/${encodeURIComponent(resCode)}`,
     "{{link_cafe_manha}}": linkCafe,
     "{{link_checkout}}": linkCheckout,
     "{{link_avaliacao_google}}": linkAvaliacao,
@@ -767,30 +764,24 @@ export function renderQuickMessage(
         ? `\n\n🧾 *Composição da Extensão:*\n${extLines.join("\n")}`
         : ""
       text = `Olá, *{{primeiro_nome}}*! ⏳
-Registramos a *Pré-Reserva de Extensão de Estadia* da reserva *{{numero_reserva}}* no *{{nome_hotel}}* (*Flat {{quarto}}*), aguardando pagamento para confirmação automática.${origStayNote}${breakdownSection}
+Registramos a *Pré-Reserva de Extensão* (*{{numero_reserva}} • Flat {{quarto}}*), aguardando pagamento para confirmação automática.${origStayNote}${breakdownSection}
 
-📋 *Resumo Atualizado:*
-• Período Total com Extensão: *{{data_checkin}} a {{data_checkout}}* (*{{num_diarias}} diárias*)
-• Valor Total Atualizado: *{{valor_total}}*
-• Valor Já Pago: *{{valor_pago}}*
-• Saldo da Extensão no PIX (à vista): *{{valor_pix}}*
-• Saldo da Extensão no Cartão (+5%): *{{valor_cartao}}*
+📋 *Período atualizado:* *{{data_checkin}} a {{data_checkout}}* ({{num_diarias}} diária(s))
+• Total: *{{valor_total}}* • Pago: *{{valor_pago}}*
 
-Para confirmar a extensão via PIX ou Cartão de Crédito, acesse o link seguro:
-{{link_portal_hospede}}`
+💰 *Saldo da extensão:*
+• PIX (-5%): *{{valor_pix}}*
+• Cartão (+5%): *{{valor_cartao}}*
+
+Use os botões abaixo para pagar ou copiar o PIX:`
     } else {
       text = `Olá, *{{primeiro_nome}}*! ⏳
-Sua reserva (*{{numero_reserva}}*) no *{{nome_hotel}}* (*Flat {{quarto}}*) possui saldo complementar aguardando pagamento para confirmação da extensão/adicional.
+Sua reserva *{{numero_reserva}}* (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) possui saldo complementar pendente.
 
-📋 *Resumo Atualizado:*
-• Período: *{{data_checkin}} a {{data_checkout}}* (*{{num_diarias}} diárias*)
-• Valor Total Atualizado: *{{valor_total}}*
-• Valor Já Pago: *{{valor_pago}}*
-• Saldo Pendente no PIX (à vista): *{{valor_pix}}*
-• Saldo Pendente no Cartão (+5%): *{{valor_cartao}}*
+• Total: *{{valor_total}}* • Pago: *{{valor_pago}}*
+• PIX (-5%): *{{valor_pix}}* • Cartão (+5%): *{{valor_cartao}}*
 
-Para efetuar o pagamento via PIX ou Cartão de Crédito, acesse o link seguro:
-{{link_portal_hospede}}`
+Use os botões abaixo para pagar ou copiar o PIX:`
     }
   }
   if (hideFinancialForGuest) {

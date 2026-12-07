@@ -537,34 +537,28 @@ Preencha antecipadamente pelo menos o *Nome Completo e o WhatsApp* do hóspede p
     fixedTime: "",
     hasAttachment: false,
     sendEmail: true,
-    message: `Olá, *{{primeiro_nome_solicitante}}*! Tudo bem? 👋
-Confirmamos a reserva *{{numero_reserva}}* no *{{nome_hotel}}* (*Flat {{quarto}}*)!
+    message: `Olá, *{{primeiro_nome_solicitante}}*! 👋
+Reserva *{{numero_reserva}}* confirmada no *{{nome_hotel}}* (*Flat {{quarto}}*).
 
-📋 *Resumo da Reserva:*
-• Código: *{{numero_reserva}}*
-• Acomodação: *Flat {{quarto}}*
-• Entrada (Check-in): *{{data_checkin}} a partir das {{horario_checkin}}*
-• Saída (Check-out): *{{data_checkout}} até às {{horario_checkout}}*
-• Hóspede(s): *{{nomes_hospedes_solicitante}}* ({{num_hospedes}} pessoa(s))
-• Café da Manhã: *{{status_cafe}}*
-• Canal da Reserva: *{{canal_reserva}}*
+📋 *Resumo:*
+• Entrada: *{{data_checkin}}* ({{horario_checkin}}) • Saída: *{{data_checkout}}* ({{horario_checkout}})
+• Hóspede(s): *{{nomes_hospedes_solicitante}}* ({{num_hospedes}} pax) • Café: *{{status_cafe}}*
 
-💰 *Pagamento, Faturamento & Nota Fiscal:*
+💰 *Financeiro:*
 {{bloco_financeiro_solicitante}}
 
-Acompanhe reservas, comprovantes e notas pelo seu *Portal do Solicitante*:`,
+Use os botões abaixo para acessar seu *Portal do Solicitante*:`,
     footer: "CorpFlats • Portal do Solicitante",
     buttons: [
       { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
     id: "tpl_pre_reserva",
     triggerEvent: "pre_reservation_created",
     title: "Pré-Reserva • Confirmação & Aguardando Pagamento",
-    description: "Enviado automaticamente para o solicitante quando uma pré-reserva é registrada ou atualizada, informando os dados da estadia, prazo de validade, valores (Cartão e PIX com desconto) e botão de copiar o código PIX.",
+    description: "Enviado automaticamente para o solicitante quando uma pré-reserva é registrada ou atualizada, com mensagem enxuta e apenas botões interativos (Portal e Copiar PIX).",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "requester",
@@ -572,38 +566,30 @@ Acompanhe reservas, comprovantes e notas pelo seu *Portal do Solicitante*:`,
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{nome_destinatario}}*! ⏳
-Recebemos o pedido de *Pré-Reserva* no *{{nome_hotel}}*!
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ⏳
+Sua *Pré-Reserva* no *{{nome_hotel}}* está *Aguardando Pagamento*.{{aviso_validade_pre_reserva}}
 
-⚠️ *Importante:* Esta reserva está *Aguardando Pagamento* para confirmação definitiva da sua acomodação.{{aviso_validade_pre_reserva}}
+📋 *Flat {{quarto}}* • *{{numero_reserva}}*
+• Entrada: *{{data_checkin}}* ({{horario_checkin}})
+• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_diarias}} diária(s)
+• {{num_hospedes}} hóspede(s) • Café: *{{status_cafe}}*
 
-📋 *Resumo da Estadia:*
-• Código da Reserva: *{{numero_reserva}}*
-• Acomodação: *Flat {{quarto}}*
-• Entrada (Check-in): *{{data_checkin}} a partir das {{horario_checkin}}*
-• Saída (Check-out): *{{data_checkout}} até às {{horario_checkout}}*
-• Total de Noites: *{{num_diarias}}*
-• Total de Hóspedes: *{{num_hospedes}}*
-• Café da Manhã: *{{status_cafe}}*
-• Canal da Reserva: *{{canal_reserva}}*
-
-💰 *Situação Financeira:*
-• Valor no Cartão de Crédito: *{{quanto_falta_cartao}}*
-• Valor com Desconto no PIX (-5%): *{{quanto_falta}}*
+💰 *Pagamento:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão de Crédito: *{{quanto_falta_cartao}}*
 
 {{instrucao_pagamento}}`,
     footer: "CorpFlats • Hospedagem Contemporânea",
     buttons: [
       { id: "btn_portal", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
     id: "tpl_pre_reserva_lembrete",
     triggerEvent: "pre_reservation_expiring_soon",
     title: "Lembrete • Sua Pré-Reserva Expira em Breve",
-    description: "Enviado automaticamente antes da pré-reserva expirar (faltando 10 min na de 30m, 30 min na de 2h, ou 2h na de Até 23:59), com link rápido da reserva e PIX Copia e Cola para facilitar o pagamento.",
+    description: "Enviado automaticamente antes da pré-reserva expirar (faltando 10 min na de 30m, 30 min na de 2h, ou 2h na de Até 23:59), de forma enxuta com botões interativos.",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "requester",
@@ -611,23 +597,18 @@ Recebemos o pedido de *Pré-Reserva* no *{{nome_hotel}}*!
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{nome_destinatario}}*! ⏰
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ⏰
+Sua *Pré-Reserva ({{numero_reserva}} • Flat {{quarto}})* de *{{data_checkin}} a {{data_checkout}}* expira em *{{tempo_restante_pre_reserva}}* (limite: *{{validade_pre_reserva}}*).
 
-Passando para lembrar que a sua *Pré-Reserva ({{numero_reserva}})* no *{{nome_hotel}}* (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}* • *{{num_hospedes}} hóspede(s)* • Canal: *{{canal_reserva}}*) *expira em {{tempo_restante_pre_reserva}}* (limite: *{{validade_pre_reserva}}*).
+💰 *Para garantir agora:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão: *{{quanto_falta_cartao}}*
 
-💰 *Para garantir sua reserva agora:*
-• Com desconto no PIX (-5%): *{{quanto_falta}}*
-• No Cartão de Crédito: *{{quanto_falta_cartao}}*
-
-👉 *Acesse os detalhes e conclua o pagamento em 1 clique:*
-{{link_portal_hospede}}
-
-⚠️ _Caso o pagamento não seja confirmado até o horário limite, o sistema liberará a acomodação automaticamente em nosso calendário._`,
+Conclua pelos botões abaixo antes que o flat volte a ficar disponível:`,
     footer: "CorpFlats • Hospedagem Contemporânea",
     buttons: [
       { id: "btn_portal", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
@@ -665,29 +646,21 @@ Basta responder a esta mensagem aqui no WhatsApp para *consultarmos a disponibil
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{nome_hospede}}*! 🌟
+    message: `Olá, *{{primeiro_nome}}*! 🌟
 Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 
-📋 *Resumo da sua Estadia:*
-• Código da Reserva: *{{numero_reserva}}*
-• Acomodação: *Flat {{quarto}}*
-• Entrada (Check-in): *{{data_checkin}} a partir das {{horario_checkin}}*
-• Saída (Check-out): *{{data_checkout}} até às {{horario_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
+📋 *Flat {{quarto}}* • *{{numero_reserva}}*
+• Entrada: *{{data_checkin}}* ({{horario_checkin}})
+• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_hospedes}} hóspede(s)
 • Café da Manhã: *{{status_cafe}}*
-• Canal da Reserva: *{{canal_reserva}}*
 
-💰 *Situação Financeira:*
-• Valor Total: *{{valor_total}}*
-• Quanto foi Pago: *{{valor_pago}}*
-• Saldo a Quitar: *{{quanto_falta}}*
-
+💰 *Financeiro:*
+• Total: *{{valor_total}}* • Pago: *{{valor_pago}}* • Saldo: *{{quanto_falta}}*
 {{instrucao_saldo}}
 
-📍 *Endereço:*
-{{endereco_hotel}}
+📍 *Endereço:* {{endereco_hotel}}
 
-Para agilizar sua entrada na portaria, realize com antecedência o seu *Pré-Check-in Digital* pelo botão abaixo:`,
+Use os botões abaixo para gerenciar sua reserva:`,
     footer: "CorpFlats • Hospedagem Contemporânea",
     buttons: [
       { id: "btn_chk", type: "URL", label: "📝 Fazer Check-in Online", url: "{{link_checkin_digital}}" },
@@ -710,31 +683,23 @@ Para agilizar sua entrada na portaria, realize com antecedência o seu *Pré-Che
     documentUrl: "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf",
     documentName: "Manual_do_Hospede_CorpFlats.pdf",
     documentCaption: "Segue em anexo o Manual do Hóspede em PDF com todas as orientações da sua acomodação! 📖",
-    message: `Olá, *{{nome_hospede}}*! 🌟✨
+    message: `Olá, *{{primeiro_nome}}*! 🌟✨
 Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 
-📋 *Resumo da sua Estadia:*
-• Código da Reserva: *{{numero_reserva}}*
-• Acomodação: *Flat {{quarto}}*
-• Entrada (Check-in): *{{data_checkin}} a partir das {{horario_checkin}}*
-• Saída (Check-out): *{{data_checkout}} até às {{horario_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
+📋 *Flat {{quarto}}* • *{{numero_reserva}}*
+• Entrada: *{{data_checkin}}* ({{horario_checkin}})
+• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_hospedes}} hóspede(s)
 • Café da Manhã: *{{status_cafe}}*
-• Canal da Reserva: *{{canal_reserva}}*
 
-💰 *Situação Financeira:*
-• Valor Total: *{{valor_total}}*
-• Quanto foi Pago: *{{valor_pago}}*
-• Saldo a Quitar: *{{quanto_falta}}*
-
+💰 *Financeiro:*
+• Total: *{{valor_total}}* • Pago: *{{valor_pago}}* • Saldo: *{{quanto_falta}}*
 {{instrucao_saldo}}
 
-🎁 *Benefício Exclusivo — Early Check-in a partir das 10:00:*
-Check-in oficial *a partir das {{horario_checkin}}*. Reservas diretas contam com entrada antecipada às 10:00 como *cortesia ESTRITAMENTE MEDIANTE DISPONIBILIDADE* (após saída anterior e limpeza; avisaremos por aqui!).
+🎁 *Early Check-in (10:00):* Cortesia para reservas diretas mediante disponibilidade de limpeza (avisaremos por aqui).
 
 📍 *Endereço:* {{endereco_hotel}}
 
-Adiante seu *Pré-Check-in Digital* pelo botão abaixo para agilizar a portaria:`,
+Use os botões abaixo para gerenciar sua reserva:`,
     footer: "CorpFlats • Hospedagem Contemporânea",
     buttons: [
       { id: "btn_chk", type: "URL", label: "📝 Fazer Check-in Online", url: "{{link_checkin_digital}}" },
@@ -1403,24 +1368,18 @@ O valor já foi devolvido na origem conforme confirmação bancária/financeira.
     offsetValue: 1,
     offsetUnit: "hours",
     fixedTime: "",
-    message: `Olá, *{{nome_destinatario}}*! ⏳
-Sua pré-reserva no *{{nome_hotel}}* (*Flat {{quarto}}*) foi gerada há 1 hora e permanece *Aguardando Pagamento* para confirmação definitiva.
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ⏳
+Sua *Pré-Reserva ({{numero_reserva}} • Flat {{quarto}})* de *{{data_checkin}} a {{data_checkout}}* segue *Aguardando Pagamento*.
 
-📋 *Detalhes da Estadia:*
-• Código: *{{numero_reserva}}*
-• Período: *{{data_checkin}} a {{data_checkout}}* ({{num_diarias}} diária(s))
-• Total de Hóspedes: *{{num_hospedes}}*
-• Canal da Reserva: *{{canal_reserva}}*
-• Valor no Cartão de Crédito: *{{quanto_falta_cartao}}*
-• Valor com Desconto no PIX (-5%): *{{quanto_falta}}*
+💰 *Valores:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão de Crédito: *{{quanto_falta_cartao}}*
 
-Para garantir sua acomodação antes que as datas sejam liberadas, efetue o pagamento via PIX (com desconto) ou Cartão de Crédito pelo portal seguro:
-👉 {{link_portal_hospede}}`,
+Garanta sua acomodação pelos botões abaixo:`,
     footer: "CorpFlats • Pagamento Seguro",
     buttons: [
       { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
@@ -1435,43 +1394,29 @@ Para garantir sua acomodação antes que as datas sejam liberadas, efetue o paga
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{nome_destinatario}}*! {{icone_cabecalho_extensao}}
+    message: `Olá, *{{primeiro_nome_destinatario}}*! {{icone_cabecalho_extensao}}
 {{introducao_extensao}}
 
-{{bloco_detalhamento_extensao}}📋 *Alterações Realizadas:*
-{{resumo_alteracoes}}
+{{bloco_detalhamento_extensao}}📋 *Flat {{quarto}}* • *{{numero_reserva}}*
+• Novo período: *{{data_checkin}} a {{data_checkout}}* ({{num_diarias}} diária(s))
+• Total: *{{valor_total}}* • Pago: *{{valor_pago}}*
 
-📋 *Resumo Atualizado da Hospedagem:*
-• Código da Reserva: *{{numero_reserva}}*
-• Período: *{{data_checkin}} até {{data_checkout}}*
-• Total de Noites: *{{num_diarias}}*
-• Total de Hóspedes: *{{num_hospedes}}*
-• Canal da Reserva: *{{canal_reserva}}*
-• Valor Total Atualizado: *{{valor_total}}*
-• Valor Já Pago: *{{valor_pago}}*
-• Situação do Pagamento: *{{status_pagamento}}*
+💰 *Saldo pendente:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão (+5%): *{{quanto_falta_cartao}}*{{aviso_validade_pre_reserva}}
 
-💰 *Saldo Pendente da Diária Adicional / Extensão:*
-• Valor no PIX (à vista): *{{quanto_falta}}*
-• Valor no Cartão de Crédito (+5%): *{{quanto_falta_cartao}}*
-
-📋 *PIX Copia e Cola (confirmação automática ao pagar):*
-{{pix_copia_e_cola}}
-
-Você também pode consultar o extrato detalhado e efetuar o pagamento via PIX ou Cartão de Crédito em seu portal seguro para confirmar o acréscimo:
-👉 {{link_portal_hospede}}{{aviso_validade_pre_reserva}}`,
+Use os botões abaixo para pagar ou copiar o PIX:`,
     footer: "CorpFlats • Pagamento Seguro",
     buttons: [
       { id: "btn_pagar", type: "URL", label: "💳 Ver Detalhes & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
     id: "tpl_additional_daily_expiring_soon",
     triggerEvent: "additional_daily_expiring_soon",
     title: "Lembrete • Pré-Reserva de Diária Extra Expira em Breve",
-    description: "Enviado automaticamente antes do prazo da diária extra pendente expirar, lembrando o hóspede/solicitante de concluir o pagamento para garantir a prorrogação.",
+    description: "Enviado automaticamente antes do prazo da diária extra pendente expirar, de forma enxuta com botões interativos.",
     enabled: true,
     channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
     recipientTarget: "requester",
@@ -1479,26 +1424,18 @@ Você também pode consultar o extrato detalhado e efetuar o pagamento via PIX o
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{nome_destinatario}}*! ⏰
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ⏰
+A *Diária Extra ({{diarias_extras_expiradas}})* da reserva *{{numero_reserva}}* (*Flat {{quarto}}*) expira em *{{tempo_restante_pre_reserva}}* (limite: *{{validade_pre_reserva}}*).
 
-Passando para lembrar que a *Pré-Reserva de Diária Extra ({{diarias_extras_expiradas}})* da sua reserva *{{numero_reserva}}* no *{{nome_hotel}}* (*Flat {{quarto}}* • saída solicitada em *{{data_checkout_solicitado}}*) *expira em {{tempo_restante_pre_reserva}}* (limite: *{{validade_pre_reserva}}*).
+💰 *Saldo da extensão:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão: *{{quanto_falta_cartao}}*
 
-💰 *Saldo pendente para confirmar a prorrogação:*
-• Com desconto no PIX (-5%): *{{quanto_falta}}*
-• No Cartão de Crédito: *{{quanto_falta_cartao}}*
-
-📋 *PIX Copia e Cola (5% de desconto):*
-{{pix_copia_e_cola}}
-
-👉 *Ou conclua pelo portal seguro da reserva:*
-{{link_portal_hospede}}
-
-⚠️ _Caso o pagamento da diária extra não seja confirmado até o horário limite, apenas o período adicional expira e sua reserva original ({{data_checkin_original}} a {{data_checkout_original}}) permanece 100% confirmada._`,
+Conclua pelos botões abaixo (se expirar, sua reserva original *{{data_checkin_original}} a {{data_checkout_original}}* segue confirmada):`,
     footer: "CorpFlats • Lembrete de Diária Extra",
     buttons: [
       { id: "btn_pagar", type: "URL", label: "💳 Ver Detalhes & Pagar", url: "{{link_portal_hospede}}" },
-      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" },
-      { id: "btn_admin", type: "CALL", label: "📞 Falar com Atendimento", phone: "{{telefone_hotel}}" }
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
@@ -1692,21 +1629,17 @@ export const DEFAULT_WHATSAPP_QUICK_MESSAGES = [
     recipientTarget: "requester",
     enabled: true,
     message: `Olá, *{{primeiro_nome}}*! ⏳
-Sua pré-reserva no *{{nome_hotel}}* (*Flat {{quarto}}*) está aguardando pagamento para confirmação definitiva.
+Sua reserva *{{numero_reserva}}* (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) está *Aguardando Pagamento*.
 
-📋 *Resumo:*
-• Código: *{{numero_reserva}}*
-• Período: *{{data_checkin}} a {{data_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
-• Canal da Reserva: *{{canal_reserva}}*
-• Valor no Cartão de Crédito: *{{quanto_falta_cartao}}*
-• Valor com Desconto no PIX (-5%): *{{quanto_falta}}*
+💰 *Valores:*
+• PIX (-5%): *{{quanto_falta}}*
+• Cartão de Crédito: *{{quanto_falta_cartao}}*
 
-Para garantir sua acomodação via PIX (com 5% de desconto) ou Cartão de Crédito, acesse o link seguro:
-{{link_portal_hospede}}`,
+Use os botões abaixo para pagar ou copiar o PIX:`,
     footer: "CorpFlats • Pagamento Seguro",
     buttons: [
-      { id: "btn_pagar", type: "URL", label: "💳 Pagar e Confirmar", url: "{{link_portal_hospede}}" }
+      { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
+      { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: "{{pix_copia_e_cola}}", url: "{{link_copiar_pix}}" }
     ]
   },
   {
@@ -5624,9 +5557,9 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         : "";
       validadePreReserva = `${datePart}${holdSuffix}`;
       if (activeExtHold && resStatus !== "pre_reserva" && resStatus !== "pendente") {
-        avisoValidadePreReserva = `\n\n⏰ *Validade da Pré-Reserva da Diária Extra:* Este período adicional aguarda pagamento até *${validadePreReserva}*. Caso não seja quitado até esse horário, apenas a(s) diária(s) extra(s) expira(m) e sua reserva original permanece 100% confirmada.`;
+        avisoValidadePreReserva = `\n⏰ *Validade da diária extra:* até *${validadePreReserva}* (se expirar, a reserva original permanece confirmada).`;
       } else {
-        avisoValidadePreReserva = `\n\n⏰ *Validade da Pré-Reserva:* Esta pré-reserva é válida até *${validadePreReserva}*. Após esse horário sem confirmação de pagamento, a pré-reserva expira e o apartamento é liberado automaticamente no calendário.`;
+        avisoValidadePreReserva = `\n⏰ *Validade:* até *${validadePreReserva}* (após esse prazo, o flat volta a ficar disponível).`;
       }
     }
   }
@@ -5749,18 +5682,18 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   if (isPaidStatusOnly) {
     instrucaoPagamento = "Reserva 100% quitada! Nenhuma pendência financeira.";
   } else if (isFaturadoBoletoRes) {
-    instrucaoPagamento = "Modalidade Faturado (Boleto Corporativo) — cobrança programada conforme prazo combinado com o financeiro.";
+    instrucaoPagamento = "Modalidade Faturado (Boleto Corporativo) — cobrança programada conforme prazo combinado.";
   } else if (paidAmount === 0) {
-    instrucaoPagamento = `Para garantir e confirmar definitivamente sua acomodação, efetue o pagamento via PIX com 5% de desconto (*${formatCurrency(pendingAmount)}*) ou no Cartão de Crédito (*${formatCurrency(cardPendingAmount)}*) pelo portal do hóspede:\n👉 ${linkPortalHospede}${inlineValidityFallback}`;
+    instrucaoPagamento = `Toque nos botões abaixo para pagar pelo portal ou copiar o PIX:${inlineValidityFallback}`;
   } else if (paidAmount > 0 && pendingAmount > 0) {
-    instrucaoPagamento = `Identificamos o pagamento parcial de *${formatCurrency(paidAmount)}*. O saldo restante é de *${formatCurrency(cardPendingAmount)}* no Cartão de Crédito ou *${formatCurrency(pendingAmount)}* com Desconto no PIX (-5%), e poderá ser quitado pelo portal:\n👉 ${linkPortalHospede}${inlineValidityFallback}`;
+    instrucaoPagamento = `Pagamento parcial de *${formatCurrency(paidAmount)}* recebido. Quite o saldo pelos botões abaixo:${inlineValidityFallback}`;
   } else {
     instrucaoPagamento = "Reserva 100% quitada! Nenhuma pendência financeira.";
   }
 
   let instrucaoSaldo = "";
   if (!isFaturadoBoletoRes && !isPaidStatusOnly && !isPaid && pendingAmount > 0) {
-    instrucaoSaldo = `ℹ️ *Saldo a Quitar:* *${formatCurrency(cardPendingAmount)}* no Cartão ou *${formatCurrency(pendingAmount)}* no PIX (-5%):\n👉 ${linkPortalHospede}`;
+    instrucaoSaldo = `ℹ️ *Saldo pendente:* *${formatCurrency(pendingAmount)}* no PIX (-5%) ou *${formatCurrency(cardPendingAmount)}* no Cartão — pague pelos botões abaixo.`;
   } else {
     instrucaoSaldo = "";
   }
@@ -7088,6 +7021,46 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       }
       return b;
     });
+  } else if (
+    !hideFinancialForGuest &&
+    !isOtaBtn &&
+    !isCancellationTrigger &&
+    !isCheckoutOrReviewContext &&
+    pendingAmountVal > 0.01 &&
+    (
+      templateId === "tpl_new_reservation" ||
+      templateId === "tpl_new_reservation_direct" ||
+      templateId === "tpl_requester_reservation_confirmed" ||
+      templateId === "tpl_pre_reserva" ||
+      templateId === "tpl_pre_reserva_lembrete" ||
+      templateId === "tpl_payment_pending" ||
+      templateId === "tpl_additional_daily_pending" ||
+      templateId === "tpl_additional_daily_expiring_soon" ||
+      templateId === "qm_payment_pending" ||
+      triggerEvent === "reservation_created" ||
+      triggerEvent === "requester_reservation_confirmed" ||
+      triggerEvent === "pre_reservation_created" ||
+      triggerEvent === "pre_reservation_expiring_soon" ||
+      triggerEvent === "payment_pending" ||
+      triggerEvent === "additional_daily_pending" ||
+      triggerEvent === "additional_daily_expiring_soon"
+    )
+  ) {
+    // Reserva a ser paga (pré-reserva ou confirmada com saldo pendente):
+    // Exatamente 2 botões CTA (Ver Reserva & Pagar + Copiar Código PIX), sem link/PIX no corpo nem 3º botão rebaixado!
+    const payButtonsOnly = [
+      { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: linkPortalHospede }
+    ];
+    if (!isExplicitNonPixMethod) {
+      payButtonsOnly.push({
+        id: "btn_pix",
+        type: "COPY",
+        label: "📋 Copiar Código PIX",
+        copyCode: "{{pix_copia_e_cola}}",
+        url: "{{link_copiar_pix}}"
+      });
+    }
+    list = payButtonsOnly;
   }
 
   if (isReservationUpdatedTpl) {
@@ -12193,6 +12166,7 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
   const needsButtonBodyMigration = !db.zapiConfig.whatsappButtonBodyLimit20261126;
   const needsRequesterConfirmMigration = !db.zapiConfig.requesterConfirmationMigration20261128;
   const needsPreCheckinNoCallMigration = !db.zapiConfig.preCheckinNoCallMigration20261202;
+  const needsConcisePaymentButtonsOnlyMigration = !db.zapiConfig.concisePaymentButtonsOnlyMigration20261207;
 
   if (needsPreCheckinNoCallMigration && Array.isArray(db.whatsappTemplates)) {
     const defPreComp = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_pre_checkin_completed");
@@ -12290,7 +12264,39 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     }
   }
 
-  if (needsIntroMigration || needsButtonBodyMigration || needsRequesterConfirmMigration) {
+  if (needsConcisePaymentButtonsOnlyMigration && Array.isArray(db.whatsappTemplates)) {
+    const PAYMENT_CONCISE_SYNC_IDS = [
+      "tpl_requester_reservation_confirmed",
+      "tpl_pre_reserva",
+      "tpl_pre_reserva_lembrete",
+      "tpl_new_reservation",
+      "tpl_new_reservation_direct",
+      "tpl_payment_pending",
+      "tpl_additional_daily_pending",
+      "tpl_additional_daily_expiring_soon"
+    ];
+    for (const syncId of PAYMENT_CONCISE_SYNC_IDS) {
+      const defSync = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === syncId);
+      const dbSync = db.whatsappTemplates.find(t => t && (t.id === syncId || t.triggerEvent === defSync?.triggerEvent));
+      if (defSync && dbSync) {
+        dbSync.message = defSync.message;
+        dbSync.buttons = JSON.parse(JSON.stringify(defSync.buttons || []));
+        dbSync.description = defSync.description;
+        changed = true;
+      }
+    }
+    if (Array.isArray(db.whatsappQuickMessages)) {
+      const defQmPay = DEFAULT_WHATSAPP_QUICK_MESSAGES.find(q => q.id === "qm_payment_pending");
+      const dbQmPay = db.whatsappQuickMessages.find(q => q && q.id === "qm_payment_pending");
+      if (defQmPay && dbQmPay) {
+        dbQmPay.message = defQmPay.message;
+        dbQmPay.buttons = JSON.parse(JSON.stringify(defQmPay.buttons || []));
+        changed = true;
+      }
+    }
+  }
+
+  if (needsIntroMigration || needsButtonBodyMigration || needsRequesterConfirmMigration || needsConcisePaymentButtonsOnlyMigration) {
     if (Array.isArray(db.whatsappQueue) && Array.isArray(db.reservations)) {
       const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
       const nowIso = new Date().toISOString();
@@ -12316,11 +12322,12 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     db.zapiConfig.corpflatsIntroReactivated20261126 = true;
     db.zapiConfig.whatsappButtonBodyLimit20261126 = true;
     db.zapiConfig.requesterConfirmationMigration20261128 = true;
+    db.zapiConfig.concisePaymentButtonsOnlyMigration20261207 = true;
     changed = true;
     if (typeof saveDatabase === "function") {
       saveDatabase();
     }
-    console.log("[Z-API Migration] Templates sincronizados (incluindo 'tpl_requester_reservation_confirmed' e contexto do solicitante) e fila re-renderizada.");
+    console.log("[Z-API Migration] Templates enxutos de pré-reserva/pagamento (somente botões, sem link/PIX no corpo) sincronizados e fila re-renderizada.");
   } else if (changed) {
     if (typeof saveDatabase === "function") {
       saveDatabase();

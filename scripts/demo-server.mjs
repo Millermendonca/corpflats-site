@@ -22368,7 +22368,7 @@ function pruneDatabase() {
         } else if (key === "whatsappQueue") {
           isPriority = Boolean(item?.status === "scheduled" || item?.status === "pending" || item?.status === "pending_approval");
         } else if (key === "broadcastCampaigns") {
-          isPriority = Boolean(item?.status === "running" || item?.status === "paused");
+          isPriority = Boolean(item?.status === "running" || item?.status === "paused" || item?.status === "scheduled");
         }
         const dateKey = toComparableIso(
           item?.updatedAt ||
@@ -48578,19 +48578,33 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     const rId = nextResId++;
     const rCode = `RES-${flat.number}-${String(rId).padStart(4, "0")}`;
 
-    const reqIsGuest1 = Boolean(
-      idx === 0 &&
-      (item.requesterIsGuest1 === true ||
-        (requesterType === "guest" && item.requesterIsGuest1 !== false && !item.informGuestsLater))
-    );
-
     const rawGuests = Array.isArray(item.guests) ? item.guests : [];
     const g1Raw = item.guest1 || rawGuests[0] || {};
     const g2Raw = item.guest2 || rawGuests[1] || {};
 
+    const rawExplicitG1Name = String(item.guestName || g1Raw.name || "").trim();
+    const rawExplicitG1Phone = String(item.guestPhone || g1Raw.phone || g1Raw.whatsapp || "").trim();
+    const matchesRequesterIdentityOnFlat1 = Boolean(
+      idx === 0 &&
+      !isB2b &&
+      !item.informGuestsLater &&
+      rawExplicitG1Name &&
+      !isPendingGuestName(rawExplicitG1Name) &&
+      solName &&
+      safeAreNamesCompat(rawExplicitG1Name, solName) &&
+      (!rawExplicitG1Phone || !solPhone || safePhonesMatch(rawExplicitG1Phone, solPhone))
+    );
+
+    const reqIsGuest1 = Boolean(
+      idx === 0 &&
+      (item.requesterIsGuest1 === true ||
+        (requesterType === "guest" && item.requesterIsGuest1 !== false && !item.informGuestsLater) ||
+        matchesRequesterIdentityOnFlat1)
+    );
+
     const g1ExplicitName = reqIsGuest1
       ? solName
-      : String(item.guestName || g1Raw.name || "").trim();
+      : rawExplicitG1Name;
     const g1InformLater = Boolean(
       !reqIsGuest1 &&
       (item.informGuestsLater || g1Raw.informLater || !g1ExplicitName || isPendingGuestName(g1ExplicitName))
@@ -49746,14 +49760,49 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
   const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
   const twinAllowed = (siteCfg.bedConfig?.twinAllowedFlats || []).map(String);
 
+  const existingByCode = new Map(
+    allPkg
+      .filter((r) => r && r.code)
+      .map((r) => [String(r.code).toUpperCase().trim(), r])
+  );
+  const explicitMatchByIdx = new Map();
+  const matchedExistingIds = new Set();
+  for (let idx = 0; idx < packageFlats.length; idx++) {
+    const item = packageFlats[idx] || {};
+    let ex = null;
+    if (item.id !== undefined && item.id !== null && String(item.id).trim() !== "") {
+      ex = existingById.get(String(item.id)) || null;
+    } else if (item.reservationId !== undefined && item.reservationId !== null && String(item.reservationId).trim() !== "") {
+      ex = existingById.get(String(item.reservationId)) || null;
+    } else if (item.isNewFlat !== true && (item.reservationCode || item.code)) {
+      const codeKey = String(item.reservationCode || item.code).toUpperCase().trim();
+      ex = existingByCode.get(codeKey) || null;
+    }
+    if (ex && !matchedExistingIds.has(String(ex.id))) {
+      explicitMatchByIdx.set(idx, ex);
+      matchedExistingIds.add(String(ex.id));
+    }
+  }
+
   const preparedDrafts = [];
   for (let idx = 0; idx < packageFlats.length; idx++) {
     const item = packageFlats[idx] || {};
-    const existingRes = item.id !== undefined && item.id !== null
-      ? (existingById.get(String(item.id)) || null)
-      : (item.reservationId !== undefined && item.reservationId !== null
-          ? (existingById.get(String(item.reservationId)) || null)
-          : null);
+    let existingRes = explicitMatchByIdx.get(idx) || null;
+    // Blindagem anti-duplicação: se um cliente não enviou id/reservationId e não sinalizou explicitamente isNewFlat: true,
+    // reconcilia posicionalmente com os flats ativos ainda não pareados em vez de criar reservas duplicadas.
+    if (!existingRes && item.isNewFlat !== true) {
+      const positionalCandidate = existingActive[idx];
+      if (positionalCandidate && !matchedExistingIds.has(String(positionalCandidate.id))) {
+        existingRes = positionalCandidate;
+        matchedExistingIds.add(String(positionalCandidate.id));
+      } else {
+        const nextUnmatched = existingActive.find((cand) => cand && !matchedExistingIds.has(String(cand.id))) || null;
+        if (nextUnmatched) {
+          existingRes = nextUnmatched;
+          matchedExistingIds.add(String(nextUnmatched.id));
+        }
+      }
+    }
 
     const fCheckin = String(item.checkinDate || existingRes?.checkinDate || payload.checkinDate || "").trim();
     const fCheckout = String(item.checkoutDate || existingRes?.checkoutDate || payload.checkoutDate || "").trim();
@@ -50575,6 +50624,10 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     };
 
     if (existingRes) {
+      const oldFlatId = existingRes.flatId;
+      const oldFlatNumber = String(existingRes.flatNumber || "");
+      const oldCheckinDate = existingRes.checkinDate;
+      const oldCheckoutDate = existingRes.checkoutDate;
       if (shouldClearGateway) {
         appendRejectedPixRefs(existingRes, collectReservationGatewayRefs(existingRes));
         existingRes.pixEndToEndId = null;
@@ -50593,14 +50646,51 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
         delete existingRes.reminderAt;
       }
       Object.assign(existingRes, commonFields);
+      existingRes.calendarSequence = (existingRes.calendarSequence || 0) + 1;
+      const flatMoved = oldFlatNumber && oldFlatNumber !== String(flat.number);
+      if (flatMoved && Array.isArray(db.cleaningRequests)) {
+        for (const c of db.cleaningRequests) {
+          if (
+            c &&
+            (String(c.flatNumber) === oldFlatNumber || (oldFlatId && Number(c.flatId) === Number(oldFlatId))) &&
+            c.requestDate === oldCheckinDate &&
+            (String(c.autoReservationId) === String(existingRes.id) || String(c.autoReservationCode) === String(existingRes.code)) &&
+            !c.isInstructionOnly &&
+            c.source !== "manual_instruction" &&
+            c.source !== "manual"
+          ) {
+            if (!c.manualTwinBeds) c.twinBeds = false;
+            if (!c.manualExtraMattress) c.extraMattress = false;
+            if (!c.manualAdminNote) {
+              c.adminNote = null;
+              c.pendingObservation = null;
+            }
+            c.arrivingGuest = null;
+            c.autoReservationCode = null;
+            c.autoReservationId = null;
+            c.updatedAt = nowIso;
+          }
+        }
+      }
       addReservationAuditLog(existingRes, {
         action: "updated",
         actor: { id: authUser?.id || null, name: editorName, role: editorRole, type: "user" },
         source: ctx.sourceLabel || "PMS Edição Consolidada do Pacote",
-        description: `Pacote ${pkgCode} atualizado em conjunto (Flat ${idx + 1} de ${rateioResult.items.length} • Flat ${flat.number})`
+        description: flatMoved
+          ? `Pacote ${pkgCode} atualizado em conjunto (Flat ${oldFlatNumber} → Flat ${flat.number})`
+          : `Pacote ${pkgCode} atualizado em conjunto (Flat ${idx + 1} de ${rateioResult.items.length} • Flat ${flat.number})`
       });
       if (typeof syncCleaningCardsForConfirmedReservation === "function") {
         syncCleaningCardsForConfirmedReservation(db, existingRes);
+      }
+      if (typeof notifyPmsMutation === "function" && (flatMoved || oldCheckinDate !== draft.checkinDate || oldCheckoutDate !== draft.checkoutDate)) {
+        try {
+          notifyPmsMutation(db, {
+            type: "reservation_updated",
+            checkinDate: oldCheckinDate && oldCheckinDate < draft.checkinDate ? oldCheckinDate : draft.checkinDate,
+            checkoutDate: oldCheckoutDate && oldCheckoutDate > draft.checkoutDate ? oldCheckoutDate : draft.checkoutDate
+          });
+        } catch (_) {}
       }
       touchedReservations.push(existingRes);
     } else {
@@ -50727,6 +50817,81 @@ app.put("/api/pms/packages/:packageId", async (req, res) => {
       error: err.message,
       conflicts: err.conflicts || undefined
     });
+  }
+});
+
+app.delete("/api/pms/packages/:packageId", async (req, res) => {
+  try {
+    const authUser = getAuthUser(req);
+    if (!authUser || (authUser.role !== "admin" && authUser.role !== "dev")) {
+      return res.status(403).json({ error: "Acesso negado. Apenas administradores podem excluir um pacote inteiro." });
+    }
+    const allPkg = getPackageReservations(db, req.params.packageId);
+    if (allPkg.length === 0) {
+      return res.status(404).json({ error: "Pacote não encontrado." });
+    }
+    const pkgCode = String(allPkg[0].packageCode || allPkg[0].packageId || req.params.packageId).toUpperCase().trim();
+    const silent = req.body?.silent !== false && req.query?.silent !== "0";
+    const hardDelete = Boolean(req.body?.hardDelete === true || req.query?.hardDelete === "1");
+    const actor = {
+      id: authUser.id,
+      name: authUser.username || authUser.name || "Administrador",
+      role: authUser.role || "admin",
+      type: "user"
+    };
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const earliestIn = allPkg.map((r) => r.checkinDate).filter(Boolean).sort()[0];
+    const latestOut = allPkg.map((r) => r.checkoutDate).filter(Boolean).sort().pop();
+
+    const cancelOut = await cancelSinglePackageFlat(
+      db,
+      allPkg[0],
+      {
+        cancelWholePackage: true,
+        refundResolution: silent ? "no_refund" : (req.body?.refundResolution || "no_refund"),
+        reason: String(req.body?.reason || "Exclusão silenciosa de pacote pelo administrador"),
+        actor,
+        source: "PMS Exclusão Silenciosa de Pacote"
+      },
+      {
+        baseUrl,
+        addReservationAuditLog,
+        createInterPixCob,
+        generateStaticPixPayload,
+        computeCardAmountFromPix,
+        defaultPixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
+        saveDatabase: hardDelete ? undefined : saveDatabase
+      }
+    );
+
+    const removedIds = allPkg.map((r) => r.id);
+    const removedCodes = allPkg.map((r) => r.code);
+    if (hardDelete) {
+      const idSet = new Set(removedIds.map(String));
+      db.reservations = (db.reservations || []).filter((r) => !r || !idSet.has(String(r.id)));
+      saveDatabase("package_hard_deleted_silent");
+    }
+
+    try {
+      notifyPmsMutation(db, {
+        type: "reservation_cancelled",
+        checkinDate: earliestIn,
+        checkoutDate: latestOut
+      });
+    } catch (_) {}
+
+    return res.json({
+      success: true,
+      packageCode: pkgCode,
+      silent,
+      hardDelete,
+      removedCount: removedIds.length,
+      removedIds,
+      removedCodes,
+      cancelledItems: cancelOut.cancelledItems
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: err.message });
   }
 });
 
@@ -95769,6 +95934,244 @@ function parseBrasiliaDateTimeMs(dateStr, timeStr = "14:00") {
   return Number.isNaN(ms) ? null : ms;
 }
 
+const DEFAULT_BROADCAST_TIMEZONE = "America/Sao_Paulo";
+
+function isValidIanaTimeZone(tz) {
+  if (!tz || typeof tz !== "string") return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz.trim() });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getZonedDateTimeParts(epochMs, timeZone = DEFAULT_BROADCAST_TIMEZONE) {
+  const tz = isValidIanaTimeZone(timeZone) ? timeZone.trim() : DEFAULT_BROADCAST_TIMEZONE;
+  const dtf = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  const parts = dtf.formatToParts(new Date(epochMs));
+  const getPart = (type) => Number(parts.find(p => p.type === type)?.value || 0);
+  const year = getPart("year");
+  const month = getPart("month");
+  const day = getPart("day");
+  const rawHour = getPart("hour");
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = getPart("minute");
+  const second = getPart("second");
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateStr: `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+    timeStr: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
+    timeZone: tz
+  };
+}
+
+function resolveBroadcastScheduleInput({
+  scheduleMode = "now",
+  scheduledAt = null,
+  scheduledDate = null,
+  scheduledTime = null,
+  scheduledTimeZone = DEFAULT_BROADCAST_TIMEZONE,
+  nowMs = getEffectiveDate().getTime()
+} = {}) {
+  const rawMode = String(scheduleMode || "").trim().toLowerCase();
+  const hasSchedulePayload = Boolean(
+    rawMode === "scheduled" ||
+    (rawMode !== "now" && (scheduledAt || scheduledDate || scheduledTime))
+  );
+  if (!hasSchedulePayload) {
+    return {
+      ok: true,
+      isScheduled: false,
+      scheduleMode: "now",
+      scheduledAt: null,
+      scheduledDate: null,
+      scheduledTime: null,
+      scheduledTimeZone: DEFAULT_BROADCAST_TIMEZONE
+    };
+  }
+
+  const tz = isValidIanaTimeZone(scheduledTimeZone)
+    ? String(scheduledTimeZone).trim()
+    : DEFAULT_BROADCAST_TIMEZONE;
+
+  let targetMs = null;
+
+  if (scheduledDate || scheduledTime) {
+    const cleanDate = String(scheduledDate || "").trim();
+    const cleanTime = String(scheduledTime || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+      return { ok: false, error: "Informe uma data válida no formato AAAA-MM-DD para o agendamento." };
+    }
+    if (!/^\d{2}:\d{2}(:\d{2})?$/.test(cleanTime)) {
+      return { ok: false, error: "Informe um horário válido no formato HH:MM para o agendamento." };
+    }
+    const [y, m, d] = cleanDate.split("-").map(Number);
+    const [hh, mm, ss = 0] = cleanTime.split(":").map(Number);
+    const checkCalendar = new Date(Date.UTC(y, m - 1, d));
+    if (
+      checkCalendar.getUTCFullYear() !== y ||
+      checkCalendar.getUTCMonth() + 1 !== m ||
+      checkCalendar.getUTCDate() !== d ||
+      hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59
+    ) {
+      return { ok: false, error: "A data ou o horário informado para o agendamento é inválido." };
+    }
+
+    if (typeof globalThis.Temporal !== "undefined" && globalThis.Temporal?.ZonedDateTime) {
+      const zdt = globalThis.Temporal.ZonedDateTime.from(
+        `${cleanDate}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}[${tz}]`,
+        { disambiguation: "compatible" }
+      );
+      targetMs = zdt.epochMilliseconds;
+    } else {
+      const desiredUtcGuess = Date.UTC(y, m - 1, d, hh, mm, ss);
+      let candidate = desiredUtcGuess;
+      for (let iter = 0; iter < 3; iter++) {
+        const zoned = getZonedDateTimeParts(candidate, tz);
+        const zonedAsUtc = Date.UTC(zoned.year, zoned.month - 1, zoned.day, zoned.hour, zoned.minute, zoned.second);
+        const diffMs = desiredUtcGuess - zonedAsUtc;
+        if (diffMs === 0) break;
+        candidate += diffMs;
+      }
+      targetMs = candidate;
+    }
+  } else if (scheduledAt) {
+    const parsed = Date.parse(String(scheduledAt).trim());
+    if (Number.isNaN(parsed)) {
+      return { ok: false, error: "Data/hora de agendamento inválida." };
+    }
+    targetMs = parsed;
+  } else {
+    return { ok: false, error: "Informe a data e o horário para programar o disparo." };
+  }
+
+  if (!Number.isFinite(targetMs)) {
+    return { ok: false, error: "Não foi possível interpretar a data e hora do agendamento." };
+  }
+
+  if (targetMs < nowMs + 30 * 1000) {
+    return {
+      ok: false,
+      error: "A data e a hora do agendamento devem estar no futuro (pelo menos 1 minuto à frente do horário atual)."
+    };
+  }
+
+  if (targetMs > nowMs + 366 * 24 * 60 * 60 * 1000) {
+    return {
+      ok: false,
+      error: "O agendamento pode ser programado com até 365 dias de antecedência."
+    };
+  }
+
+  const resolvedParts = getZonedDateTimeParts(targetMs, tz);
+  return {
+    ok: true,
+    isScheduled: true,
+    scheduleMode: "scheduled",
+    scheduledAt: new Date(targetMs).toISOString(),
+    scheduledDate: resolvedParts.dateStr,
+    scheduledTime: resolvedParts.timeStr,
+    scheduledTimeZone: tz
+  };
+}
+
+function serializeBroadcastCampaignSummary(c) {
+  return {
+    id: c.id,
+    name: c.name,
+    messageTemplate: c.messageTemplate,
+    minDelaySeconds: c.minDelaySeconds,
+    maxDelaySeconds: c.maxDelaySeconds,
+    status: c.status,
+    scheduleMode: c.scheduleMode || (c.scheduledAt ? "scheduled" : "now"),
+    scheduledAt: c.scheduledAt || null,
+    scheduledDate: c.scheduledDate || null,
+    scheduledTime: c.scheduledTime || null,
+    scheduledTimeZone: c.scheduledTimeZone || DEFAULT_BROADCAST_TIMEZONE,
+    startedAt: c.startedAt || null,
+    triggeredByScheduler: Boolean(c.triggeredByScheduler),
+    startedManuallyEarly: Boolean(c.startedManuallyEarly),
+    createdBy: c.createdBy,
+    createdAt: c.createdAt,
+    updatedAt: c.updatedAt,
+    completedAt: c.completedAt || null,
+    totalCount: c.totalCount,
+    sentCount: c.sentCount,
+    failedCount: c.failedCount,
+    pendingCount: c.pendingCount,
+    filtersSnapshot: c.filtersSnapshot || {}
+  };
+}
+
+function getScheduledBroadcastCampaignsSorted() {
+  return (db.broadcastCampaigns || [])
+    .filter(c => c && c.status === "scheduled" && c.scheduledAt)
+    .sort((a, b) => String(a.scheduledAt || "").localeCompare(String(b.scheduledAt || "")));
+}
+
+function processDueScheduledBroadcastCampaigns({ nowMs = getEffectiveDate().getTime(), autoStartWorker = true } = {}) {
+  if (!Array.isArray(db.broadcastCampaigns) || db.broadcastCampaigns.length === 0) {
+    return { started: null, reason: "no_campaigns" };
+  }
+  if (reconcileOrphanedBroadcastCampaigns()) {
+    saveDatabase();
+  }
+  const runningCampaign = db.broadcastCampaigns.find(c => c && c.status === "running");
+  if (runningCampaign) {
+    return { started: null, reason: "another_running", runningCampaignId: runningCampaign.id };
+  }
+  const dueCampaign = getScheduledBroadcastCampaignsSorted().find(c => {
+    const schedMs = Date.parse(c.scheduledAt);
+    return Number.isFinite(schedMs) && schedMs <= nowMs;
+  });
+  if (!dueCampaign) {
+    return { started: null, reason: "none_due" };
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  if (Array.isArray(dueCampaign.recipients)) {
+    for (const r of dueCampaign.recipients) {
+      if (r && r.status === "sending") r.status = "pending";
+    }
+    dueCampaign.sentCount = dueCampaign.recipients.filter(r => r && r.status === "sent").length;
+    dueCampaign.failedCount = dueCampaign.recipients.filter(r => r && r.status === "failed").length;
+    dueCampaign.pendingCount = dueCampaign.recipients.filter(r => r && r.status === "pending").length;
+  }
+
+  dueCampaign.status = "running";
+  dueCampaign.startedAt = nowIso;
+  dueCampaign.triggeredByScheduler = true;
+  dueCampaign.interruptedByRestart = false;
+  dueCampaign.updatedAt = nowIso;
+  saveDatabase();
+
+  console.log(
+    `[Broadcast Scheduler] Iniciando campanha agendada "${dueCampaign.name}" (${dueCampaign.id}) programada para ${dueCampaign.scheduledDate || ""} ${dueCampaign.scheduledTime || ""} (${dueCampaign.scheduledTimeZone || DEFAULT_BROADCAST_TIMEZONE}).`
+  );
+
+  if (autoStartWorker) {
+    runBroadcastCampaignWorker(dueCampaign.id).catch(err => {
+      console.error("[Broadcast Scheduled Worker Error]:", err);
+    });
+  }
+  return { started: dueCampaign, reason: "started" };
+}
+
 function addDaysToIsoDateStr(baseDateStr, offsetDays) {
   const d = new Date(`${baseDateStr}T12:00:00-03:00`);
   if (Number.isNaN(d.getTime())) return baseDateStr;
@@ -96677,6 +97080,16 @@ async function runBroadcastCampaignWorker(campaignId) {
     }
   } finally {
     activeBroadcastWorkers.delete(campaignId);
+    // Caso exista outra campanha agendada cujo horário já chegou aguardando o término desta fila, inicia em seguida
+    if (process.env.NODE_ENV !== "test") {
+      setTimeout(() => {
+        try {
+          processDueScheduledBroadcastCampaigns();
+        } catch (err) {
+          console.error("[Broadcast Scheduler Chain Error]:", err);
+        }
+      }, 1000);
+    }
   }
 }
 
@@ -96686,6 +97099,9 @@ app.get("/api/whatsapp/broadcast/metadata", (req, res) => {
   try {
     if (reconcileOrphanedBroadcastCampaigns()) {
       saveDatabase();
+    }
+    if (process.env.NODE_ENV !== "test") {
+      processDueScheduledBroadcastCampaigns();
     }
     const { records, todayStr, nowMs } = buildBroadcastDataset();
     const deduplicatedGuests = deduplicateBroadcastRecords(records, nowMs);
@@ -96786,10 +97202,13 @@ app.get("/api/whatsapp/broadcast/metadata", (req, res) => {
     const activeCampaign = (db.broadcastCampaigns || []).find(
       c => c && (c.status === "running" || c.status === "paused")
     ) || null;
+    const scheduledCampaigns = getScheduledBroadcastCampaignsSorted().map(serializeBroadcastCampaignSummary);
 
     res.json({
       success: true,
       todayStr,
+      serverNowIso: getEffectiveDate().toISOString(),
+      serverTimeZone: DEFAULT_BROADCAST_TIMEZONE,
       localities,
       states,
       channels: Array.from(channelMap.values()),
@@ -96797,7 +97216,8 @@ app.get("/api/whatsapp/broadcast/metadata", (req, res) => {
       momentCounts,
       zapiConfigured: Boolean(db.zapiConfig?.instanceId && db.zapiConfig?.token),
       testModeOnly: Boolean(db.zapiConfig?.testModeOnly !== false),
-      activeCampaign
+      activeCampaign,
+      scheduledCampaigns
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -97042,19 +97462,13 @@ app.post("/api/whatsapp/broadcast/test-send", async (req, res) => {
   }
 });
 
-// 6. POST /api/whatsapp/broadcast/send — Inicia campanha em lote com fila assíncrona e delay configurável
+// 6. POST /api/whatsapp/broadcast/send — Inicia ou agenda campanha em lote com fila assíncrona e delay configurável
 app.post("/api/whatsapp/broadcast/send", (req, res) => {
   const userAuth = requireBroadcastAccess(req, res);
   if (!userAuth) return;
   try {
     if (reconcileOrphanedBroadcastCampaigns()) {
       saveDatabase();
-    }
-    const runningCampaign = (db.broadcastCampaigns || []).find(c => c && c.status === "running");
-    if (runningCampaign) {
-      return res.status(409).json({
-        error: `Já existe uma campanha de disparo em execução ("${runningCampaign.name}"). Pause, cancele ou aguarde sua conclusão antes de iniciar outra.`
-      });
     }
 
     const {
@@ -97063,8 +97477,33 @@ app.post("/api/whatsapp/broadcast/send", (req, res) => {
       recipients = [],
       minDelaySeconds = 3,
       maxDelaySeconds = 8,
-      filtersSnapshot = {}
+      filtersSnapshot = {},
+      scheduleMode = "now",
+      scheduledAt = null,
+      scheduledDate = null,
+      scheduledTime = null,
+      scheduledTimeZone = DEFAULT_BROADCAST_TIMEZONE
     } = req.body || {};
+
+    const scheduleInfo = resolveBroadcastScheduleInput({
+      scheduleMode,
+      scheduledAt,
+      scheduledDate,
+      scheduledTime,
+      scheduledTimeZone
+    });
+    if (!scheduleInfo.ok) {
+      return res.status(400).json({ error: scheduleInfo.error });
+    }
+
+    if (!scheduleInfo.isScheduled) {
+      const runningCampaign = (db.broadcastCampaigns || []).find(c => c && c.status === "running");
+      if (runningCampaign) {
+        return res.status(409).json({
+          error: `Já existe uma campanha de disparo em execução ("${runningCampaign.name}"). Pause, cancele, aguarde sua conclusão ou agende este envio para mais tarde.`
+        });
+      }
+    }
 
     if (!messageTemplate || !String(messageTemplate).trim()) {
       return res.status(400).json({ error: "A mensagem do disparo não pode estar vazia." });
@@ -97120,9 +97559,12 @@ app.post("/api/whatsapp/broadcast/send", (req, res) => {
     const rawMaxDelay = Math.max(1, Math.min(3600, Number(maxDelaySeconds) || Math.max(rawMinDelay, 8)));
     const safeMinDelay = Math.min(rawMinDelay, rawMaxDelay);
     const safeMaxDelay = Math.max(rawMinDelay, rawMaxDelay);
-    const nowIso = new Date().toISOString();
+    const nowDate = getEffectiveDate();
+    const nowIso = nowDate.toISOString();
     const campaignId = `bcast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const defaultTitle = `Campanha WhatsApp • ${new Date().toLocaleDateString("pt-BR")} ${new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`;
+    const defaultTitle = scheduleInfo.isScheduled
+      ? `Campanha Agendada • ${scheduleInfo.scheduledDate.split("-").reverse().join("/")} ${scheduleInfo.scheduledTime}`
+      : `Campanha WhatsApp • ${nowDate.toLocaleDateString("pt-BR", { timeZone: DEFAULT_BROADCAST_TIMEZONE })} ${nowDate.toLocaleTimeString("pt-BR", { timeZone: DEFAULT_BROADCAST_TIMEZONE, hour: "2-digit", minute: "2-digit" })}`;
 
     const campaign = {
       id: campaignId,
@@ -97130,7 +97572,15 @@ app.post("/api/whatsapp/broadcast/send", (req, res) => {
       messageTemplate: String(messageTemplate),
       minDelaySeconds: safeMinDelay,
       maxDelaySeconds: safeMaxDelay,
-      status: "running",
+      status: scheduleInfo.isScheduled ? "scheduled" : "running",
+      scheduleMode: scheduleInfo.scheduleMode,
+      scheduledAt: scheduleInfo.scheduledAt,
+      scheduledDate: scheduleInfo.scheduledDate,
+      scheduledTime: scheduleInfo.scheduledTime,
+      scheduledTimeZone: scheduleInfo.scheduledTimeZone,
+      startedAt: scheduleInfo.isScheduled ? null : nowIso,
+      triggeredByScheduler: false,
+      startedManuallyEarly: false,
       createdBy: userAuth.name || userAuth.username || "Administrador",
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -97152,13 +97602,16 @@ app.post("/api/whatsapp/broadcast/send", (req, res) => {
     db.broadcastCampaigns.unshift(campaign);
     saveDatabase();
 
-    // Registra o worker imediatamente em activeBroadcastWorkers e executa em background sem bloquear a resposta HTTP
-    runBroadcastCampaignWorker(campaign.id).catch(err => {
-      console.error("[Broadcast Worker Error]:", err);
-    });
+    if (!scheduleInfo.isScheduled) {
+      // Registra o worker imediatamente em activeBroadcastWorkers e executa em background sem bloquear a resposta HTTP
+      runBroadcastCampaignWorker(campaign.id).catch(err => {
+        console.error("[Broadcast Worker Error]:", err);
+      });
+    }
 
     res.status(201).json({
       success: true,
+      scheduled: scheduleInfo.isScheduled,
       campaign
     });
   } catch (err) {
@@ -97166,29 +97619,16 @@ app.post("/api/whatsapp/broadcast/send", (req, res) => {
   }
 });
 
-// 7. GET /api/whatsapp/broadcast/campaigns — Lista histórico de campanhas de disparo
+// 7. GET /api/whatsapp/broadcast/campaigns — Lista histórico e campanhas agendadas de disparo
 app.get("/api/whatsapp/broadcast/campaigns", (req, res) => {
   if (!requireBroadcastAccess(req, res)) return;
   if (reconcileOrphanedBroadcastCampaigns()) {
     saveDatabase();
   }
-  const campaigns = (db.broadcastCampaigns || []).slice(0, 30).map(c => ({
-    id: c.id,
-    name: c.name,
-    messageTemplate: c.messageTemplate,
-    minDelaySeconds: c.minDelaySeconds,
-    maxDelaySeconds: c.maxDelaySeconds,
-    status: c.status,
-    createdBy: c.createdBy,
-    createdAt: c.createdAt,
-    updatedAt: c.updatedAt,
-    completedAt: c.completedAt,
-    totalCount: c.totalCount,
-    sentCount: c.sentCount,
-    failedCount: c.failedCount,
-    pendingCount: c.pendingCount,
-    filtersSnapshot: c.filtersSnapshot || {}
-  }));
+  if (process.env.NODE_ENV !== "test") {
+    processDueScheduledBroadcastCampaigns();
+  }
+  const campaigns = (db.broadcastCampaigns || []).slice(0, 40).map(serializeBroadcastCampaignSummary);
   res.json({
     success: true,
     campaigns
@@ -97208,7 +97648,7 @@ app.get("/api/whatsapp/broadcast/campaigns/:id", (req, res) => {
   });
 });
 
-// 9. POST /api/whatsapp/broadcast/campaigns/:id/control — Pausar, Retomar ou Cancelar campanha em andamento
+// 9. POST /api/whatsapp/broadcast/campaigns/:id/control — Pausar, Retomar, Disparar Agora, Reagendar ou Cancelar campanha
 app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
   if (!requireBroadcastAccess(req, res)) return;
   if (reconcileOrphanedBroadcastCampaigns()) {
@@ -97219,7 +97659,7 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
     return res.status(404).json({ error: "Campanha de disparo não encontrada." });
   }
   const action = String(req.body?.action || "").toLowerCase();
-  const nowIso = new Date().toISOString();
+  const nowIso = getEffectiveDate().toISOString();
   const workerCtrl = activeBroadcastWorkers.get(campaign.id);
 
   if (action === "pause") {
@@ -97252,6 +97692,7 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
         campaign.pendingCount = campaign.recipients.filter(r => r.status === "pending").length;
       }
       campaign.status = "running";
+      if (!campaign.startedAt) campaign.startedAt = nowIso;
       campaign.interruptedByRestart = false;
       campaign.updatedAt = nowIso;
       saveDatabase();
@@ -97259,8 +97700,74 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
         console.error("[Broadcast Worker Resume Error]:", err);
       });
     }
+  } else if (action === "start_now") {
+    if (campaign.status !== "scheduled") {
+      return res.status(409).json({
+        error: "Somente campanhas agendadas podem ser disparadas antecipadamente."
+      });
+    }
+    const otherRunning = (db.broadcastCampaigns || []).find(
+      c => c && c.id !== campaign.id && c.status === "running"
+    );
+    if (otherRunning) {
+      return res.status(409).json({
+        error: `Já existe outra campanha em execução ("${otherRunning.name}"). Pause ou aguarde a conclusão antes de disparar esta campanha agora.`
+      });
+    }
+    if (Array.isArray(campaign.recipients)) {
+      for (const r of campaign.recipients) {
+        if (r && r.status === "sending") {
+          r.status = "pending";
+        }
+      }
+      campaign.sentCount = campaign.recipients.filter(r => r.status === "sent").length;
+      campaign.failedCount = campaign.recipients.filter(r => r.status === "failed").length;
+      campaign.pendingCount = campaign.recipients.filter(r => r.status === "pending").length;
+    }
+    campaign.status = "running";
+    campaign.startedAt = nowIso;
+    campaign.startedManuallyEarly = true;
+    campaign.interruptedByRestart = false;
+    campaign.updatedAt = nowIso;
+    saveDatabase();
+    runBroadcastCampaignWorker(campaign.id).catch(err => {
+      console.error("[Broadcast Worker StartNow Error]:", err);
+    });
+  } else if (action === "reschedule") {
+    if (campaign.status !== "scheduled" && campaign.status !== "paused") {
+      return res.status(409).json({
+        error: "Somente campanhas agendadas ou pausadas podem ser reagendadas."
+      });
+    }
+    const pendingTotal = Array.isArray(campaign.recipients)
+      ? campaign.recipients.filter(r => r && (r.status === "pending" || r.status === "sending")).length
+      : Number(campaign.pendingCount || 0);
+    if (pendingTotal === 0) {
+      return res.status(400).json({
+        error: "Esta campanha não possui mais destinatários pendentes para reagendar."
+      });
+    }
+    const scheduleInfo = resolveBroadcastScheduleInput({
+      scheduleMode: "scheduled",
+      scheduledAt: req.body?.scheduledAt,
+      scheduledDate: req.body?.scheduledDate,
+      scheduledTime: req.body?.scheduledTime,
+      scheduledTimeZone: req.body?.scheduledTimeZone || campaign.scheduledTimeZone || DEFAULT_BROADCAST_TIMEZONE
+    });
+    if (!scheduleInfo.ok) {
+      return res.status(400).json({ error: scheduleInfo.error });
+    }
+    campaign.status = "scheduled";
+    campaign.scheduleMode = "scheduled";
+    campaign.scheduledAt = scheduleInfo.scheduledAt;
+    campaign.scheduledDate = scheduleInfo.scheduledDate;
+    campaign.scheduledTime = scheduleInfo.scheduledTime;
+    campaign.scheduledTimeZone = scheduleInfo.scheduledTimeZone;
+    campaign.interruptedByRestart = false;
+    campaign.updatedAt = nowIso;
+    saveDatabase();
   } else if (action === "cancel") {
-    if (campaign.status === "running" || campaign.status === "paused") {
+    if (campaign.status === "running" || campaign.status === "paused" || campaign.status === "scheduled") {
       campaign.status = "cancelled";
       campaign.completedAt = nowIso;
       campaign.updatedAt = nowIso;
@@ -97280,9 +97787,50 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
       saveDatabase();
     }
   } else {
-    return res.status(400).json({ error: "Ação inválida. Use pause, resume ou cancel." });
+    return res.status(400).json({ error: "Ação inválida. Use pause, resume, start_now, reschedule ou cancel." });
   }
 
+  res.json({
+    success: true,
+    campaign
+  });
+});
+
+// 9.1 PATCH /api/whatsapp/broadcast/campaigns/:id/schedule — Atualiza data e hora de uma campanha agendada ou pausada
+app.patch("/api/whatsapp/broadcast/campaigns/:id/schedule", (req, res) => {
+  if (!requireBroadcastAccess(req, res)) return;
+  if (reconcileOrphanedBroadcastCampaigns()) {
+    saveDatabase();
+  }
+  const campaign = (db.broadcastCampaigns || []).find(c => c && c.id === req.params.id);
+  if (!campaign) {
+    return res.status(404).json({ error: "Campanha de disparo não encontrada." });
+  }
+  if (campaign.status !== "scheduled" && campaign.status !== "paused") {
+    return res.status(409).json({
+      error: "Somente campanhas agendadas ou pausadas podem ter data e hora alteradas."
+    });
+  }
+  const scheduleInfo = resolveBroadcastScheduleInput({
+    scheduleMode: "scheduled",
+    scheduledAt: req.body?.scheduledAt,
+    scheduledDate: req.body?.scheduledDate,
+    scheduledTime: req.body?.scheduledTime,
+    scheduledTimeZone: req.body?.scheduledTimeZone || campaign.scheduledTimeZone || DEFAULT_BROADCAST_TIMEZONE
+  });
+  if (!scheduleInfo.ok) {
+    return res.status(400).json({ error: scheduleInfo.error });
+  }
+  const nowIso = getEffectiveDate().toISOString();
+  campaign.status = "scheduled";
+  campaign.scheduleMode = "scheduled";
+  campaign.scheduledAt = scheduleInfo.scheduledAt;
+  campaign.scheduledDate = scheduleInfo.scheduledDate;
+  campaign.scheduledTime = scheduleInfo.scheduledTime;
+  campaign.scheduledTimeZone = scheduleInfo.scheduledTimeZone;
+  campaign.interruptedByRestart = false;
+  campaign.updatedAt = nowIso;
+  saveDatabase();
   res.json({
     success: true,
     campaign
@@ -133796,6 +134344,25 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
 
     // Monitoramento automático 24/7 de Falta de Energia (Tomada Tuya / Smart Life / Positivo)
     powerOutageController.startPolling();
+
+    // Motor periódico de disparos programados de Broadcast WhatsApp (verifica a cada 15s)
+    setTimeout(() => {
+      try {
+        if (!pgPool || pgHydratedSuccessfully) {
+          processDueScheduledBroadcastCampaigns();
+        }
+      } catch (err) {
+        console.warn("[Broadcast Scheduler Boot] Aviso:", err?.message || err);
+      }
+      setInterval(() => {
+        if (pgPool && !pgHydratedSuccessfully) return;
+        try {
+          processDueScheduledBroadcastCampaigns();
+        } catch (err) {
+          console.warn("[Broadcast Scheduler] Aviso:", err?.message || err);
+        }
+      }, 15000);
+    }, 5000);
   }
 });
 httpServer.on("error", (err) => {
@@ -133894,5 +134461,7 @@ export {
   isInterCobUnclaimedForReservation,
   appendRejectedPixRefs,
   collectReservationGatewayRefs,
-  updateMultiFlatPackageFromPayload
+  updateMultiFlatPackageFromPayload,
+  resolveBroadcastScheduleInput,
+  processDueScheduledBroadcastCampaigns
 };
