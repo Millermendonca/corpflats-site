@@ -4134,7 +4134,16 @@ export async function notifyManagerB2bMissingDataAlert(db, reservation, missingF
     try {
       const managerPhone = resolveB2bManagerWhatsApp(db);
       if (managerPhone) {
-        await sendZapiMessage(db, managerPhone, summaryMsg);
+        await sendZapiMessage(db.zapiConfig || {}, {
+          phone: managerPhone,
+          message: summaryMsg,
+          channelId: "ai_agent",
+          recipientRole: "developer",
+          isAdminAlert: true,
+          bypassTestMode: true,
+          triggerEvent: "b2b_missing_data_manager_alert",
+          db
+        });
         alertRecord.whatsappSent = true;
       }
     } catch (err) {

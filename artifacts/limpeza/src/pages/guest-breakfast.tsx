@@ -1066,7 +1066,7 @@ export default function GuestBreakfast() {
                 ? orderSuccess.deliveryDates
                 : (orderSuccess.deliveryDate ? [orderSuccess.deliveryDate] : [])
               const allOrderedHaveDnd = orderedDates.length > 0 && orderedDates.every((d) => {
-                const matchDay = breakfastDates.find((bd: any) => bd.date === d)
+                const matchDay = breakfastDays.find((bd: any) => bd.date === d)
                 if (matchDay && typeof matchDay.isDndActiveForDate === "boolean") {
                   return matchDay.isDndActiveForDate
                 }

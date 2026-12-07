@@ -1902,7 +1902,8 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       .map((it) => {
         const occLabel = `${it.guestCount} hósp.`;
         const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
-        const bedLabel = it.twinBeds ? "2 solteiro" : "Casal";
+        const hasExtraMattress = Boolean(it.extraMattress || Number(it.guestCount) >= 3);
+        const bedLabel = (it.twinBeds ? "2 solteiro" : "Casal") + (hasExtraMattress ? " + Colchão Extra" : "");
         const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
         return (
           `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bedLabel} • ${bfLabel})\n` +
@@ -1935,7 +1936,8 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       .map((it) => {
         const occLabel = `${it.guestCount} hósp.`;
         const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
-        const bedLabel = it.twinBeds ? "2 solteiro" : "Casal";
+        const hasExtraMattress = Boolean(it.extraMattress || Number(it.guestCount) >= 3);
+        const bedLabel = (it.twinBeds ? "2 solteiro" : "Casal") + (hasExtraMattress ? " + Colchão Extra" : "");
         const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
         return (
           `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bfLabel} • ${bedLabel})\n` +
@@ -1985,6 +1987,23 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
   if (cleanPhone && cleanPhone.length >= 10 && typeof deps.sendZapiMessage === "function" && !deps.suppressExternalSend) {
     try {
       const triggerEvt = isPaid ? "payment_confirmed" : (allConfirmed ? "requester_reservation_confirmed" : "pre_reservation_created");
+      const requesterSelfFlat = activeItems.find((r) => r.requesterIsGuest1 === true && (!r.packageIndex || Number(r.packageIndex) === 1))
+        || activeItems.find((r) => r.requesterIsGuest1 === true);
+      const isRequesterSelfConfirmed = Boolean(allConfirmed && requesterSelfFlat);
+      const cleanBasePkg = String(baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+      const requesterSelfPreCheckinUrl = isRequesterSelfConfirmed
+        ? `${cleanBasePkg}/pre-checkin/${encodeURIComponent(requesterSelfFlat.code)}`
+        : "";
+      const defaultPkgPdfUrl = db?.zapiConfig?.guestGuidePdfUrl || "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf";
+      const defaultPkgPdfName = db?.zapiConfig?.guestGuidePdfName || "Manual_do_Hospede_CorpFlats.pdf";
+      const alreadyHasPkgPdf = Boolean(
+        requesterSelfFlat &&
+        (
+          (typeof deps.hasPdfAlreadyBeenSentOrInFlight === "function" && deps.hasPdfAlreadyBeenSentOrInFlight(db, requesterSelfFlat.code, requesterSelfFlat.id, cleanPhone)) ||
+          (Array.isArray(requesterSelfFlat.manualPdfSentPhones) && requesterSelfFlat.manualPdfSentPhones.some((p) => phonesEndMatch(p, cleanPhone)))
+        )
+      );
+
       const buttons = [];
       if (!isPaid && !isFaturado) {
         buttons.push({
@@ -2003,19 +2022,41 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
           });
         }
       } else {
-        buttons.push({
-          id: `pkg_portal_${summary.packageCode}`,
-          type: "URL",
-          url: summary.packagePortalUrl,
-          label: "🏨 Portal do Solicitante"
-        });
-        if (summary.needsGuestCredentials && !sendSecondCredentialMessageForPkg) {
+        if (isRequesterSelfConfirmed && !sendSecondCredentialMessageForPkg && !summary.needsGuestCredentials) {
           buttons.push({
-            id: `pkg_guests_${summary.packageCode}`,
+            id: `pkg_chk_${requesterSelfFlat.code}`,
             type: "URL",
-            url: `${summary.packagePortalUrl}#hospedes`,
-            label: "👥 Cadastrar Hóspedes"
+            url: requesterSelfPreCheckinUrl,
+            label: "📝 Fazer Check-in Online"
           });
+          buttons.push({
+            id: `pkg_portal_${summary.packageCode}`,
+            type: "URL",
+            url: summary.packagePortalUrl,
+            label: "🏨 Portal do Pacote"
+          });
+        } else {
+          buttons.push({
+            id: `pkg_portal_${summary.packageCode}`,
+            type: "URL",
+            url: summary.packagePortalUrl,
+            label: "🏨 Portal do Solicitante"
+          });
+          if (summary.needsGuestCredentials && !sendSecondCredentialMessageForPkg) {
+            buttons.push({
+              id: `pkg_guests_${summary.packageCode}`,
+              type: "URL",
+              url: `${summary.packagePortalUrl}#hospedes`,
+              label: "👥 Cadastrar Hóspedes"
+            });
+          } else if (isRequesterSelfConfirmed) {
+            buttons.push({
+              id: `pkg_chk_${requesterSelfFlat.code}`,
+              type: "URL",
+              url: requesterSelfPreCheckinUrl,
+              label: "📝 Fazer Check-in Online"
+            });
+          }
         }
       }
 
@@ -2023,12 +2064,24 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
         phone: cleanPhone,
         message: msgText,
         footer: "CorpFlats • Hospedagem Contemporânea",
-        buttons: buttons.slice(0, 3),
+        buttons: buttons.slice(0, 2),
+        ...(isRequesterSelfConfirmed && !alreadyHasPkgPdf && defaultPkgPdfUrl
+          ? {
+              documentUrl: defaultPkgPdfUrl,
+              documentName: defaultPkgPdfName,
+              documentCaption: "Segue em anexo o Manual do Hóspede em PDF com todas as orientações da sua acomodação! 📖"
+            }
+          : {}),
         channelId: "guest_schedule",
         recipientRole: "solicitante",
         triggerEvent: triggerEvt,
         db
       });
+      if (isRequesterSelfConfirmed && !alreadyHasPkgPdf && defaultPkgPdfUrl && Boolean(zRes?.success || zRes?.ok || zRes?.sent || zRes?.messageId || zRes?.zaapId)) {
+        if (!Array.isArray(requesterSelfFlat.manualPdfSentPhones)) requesterSelfFlat.manualPdfSentPhones = [];
+        requesterSelfFlat.manualPdfSentPhones.push(cleanPhone);
+        requesterSelfFlat.manualPdfSentAt = nowIso;
+      }
       sentWhatsapp = Boolean(zRes?.success || zRes?.ok || zRes?.sent || zRes?.messageId || zRes?.zaapId);
       if (!Array.isArray(db.whatsappHistory)) db.whatsappHistory = [];
       for (const r of activeItems) {
@@ -2266,8 +2319,9 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     }
   }
 
-  // Dispara instruções individuais imediatamente na criação para todos os flats ativos com status === "confirmada" (independente de paidAmount === 0 ou faturado),
-  // incluindo o próprio Solicitante quando ele também vai se hospedar no Flat 1 (apresentação + Check-in Online + Manual PDF).
+  // Dispara instruções individuais imediatamente na criação para todos os flats ativos com status === "confirmada".
+  // Quando o Solicitante também é o Hóspede 1 e já recebeu a confirmação consolidada do pacote + Manual PDF acima,
+  // NÃO envia um segundo pacote de instruções redundante para o mesmo telefone (evita rajada de 4–5 balões).
   const confirmedActiveItems = activeItems.filter((r) => String(r.status || "").toLowerCase().trim() === "confirmada");
   if (confirmedActiveItems.length > 0) {
     if (sentWhatsapp && Boolean(db?.zapiConfig?.instanceId?.trim() && db?.zapiConfig?.token?.trim()) && !deps.fastDelay) {
@@ -2275,7 +2329,7 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     }
     await dispatchIndividualFlatGuestInstructions(db, confirmedActiveItems, baseUrl, {
       ...deps,
-      forceSendToRequesterGuest: deps.forceSendToRequesterGuest !== false,
+      forceSendToRequesterGuest: Boolean(deps.forceSendToRequesterGuest === true),
       triggerEvent: isPaid ? "payment_confirmed" : "reservation_created"
     });
   }
@@ -2487,7 +2541,8 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
 
       const firstName = target.name.split(/\s+/)[0] || "Hóspede";
       const bfText = r.includeBreakfast ? "Incluso ☕" : "Não incluso";
-      const bedText = r.twinBeds ? "2 Camas de Solteiro" : "Cama de Casal";
+      const hasExtraMattressGuest = Boolean(r.extraMattress || Number(r.guestCount || r.adults) >= 3);
+      const bedText = (r.twinBeds ? "2 Camas de Solteiro" : "Cama de Casal") + (hasExtraMattressGuest ? " + Colchão Extra" : "");
       const hotelAddress = db?.settings?.hotelAddress || "Edifício Soho Residence Service, Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes/RJ";
 
       const guestMsg =
@@ -2527,7 +2582,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
         url: portalUrl,
         label: "🏨 Área do Hóspede"
       });
-      if (r.includeBreakfast === true && guestButtons.length < 3) {
+      if (r.includeBreakfast === true && guestButtons.length < 2) {
         guestButtons.push({
           id: "btn_cafe",
           type: "URL",
@@ -2536,7 +2591,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
         });
       }
 
-      const finalButtons = guestButtons.slice(0, 3);
+      const finalButtons = guestButtons.slice(0, 2);
       let gSent = false;
       let sentIntro = false;
 
@@ -2958,21 +3013,50 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
 
     if (cleanReqPhone && cleanReqPhone.length >= 10 && typeof deps.sendZapiMessage === "function" && !suppressSend) {
       try {
+        const reqSelfFlatSettle = activeItems.find((r) => r.requesterIsGuest1 === true && (!r.packageIndex || Number(r.packageIndex) === 1))
+          || activeItems.find((r) => r.requesterIsGuest1 === true);
+        const cleanBaseSettle = String(baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+        const defaultSettlePdfUrl = db?.zapiConfig?.guestGuidePdfUrl || "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf";
+        const defaultSettlePdfName = db?.zapiConfig?.guestGuidePdfName || "Manual_do_Hospede_CorpFlats.pdf";
+        const alreadyHasSettlePdf = Boolean(
+          reqSelfFlatSettle &&
+          (
+            (typeof deps.hasPdfAlreadyBeenSentOrInFlight === "function" && deps.hasPdfAlreadyBeenSentOrInFlight(db, reqSelfFlatSettle.code, reqSelfFlatSettle.id, cleanReqPhone)) ||
+            (Array.isArray(reqSelfFlatSettle.manualPdfSentPhones) && reqSelfFlatSettle.manualPdfSentPhones.some((p) => phonesEndMatch(p, cleanReqPhone)))
+          )
+        );
         const buttons = summary.needsGuestCredentials
           ? [
               { id: `cred_${pkgCode}`, type: "URL", url: `${summary.packagePortalUrl}#hospedes`, label: "👥 Cadastrar Hóspedes" },
               { id: `rec_${pkgCode}`, type: "URL", url: summary.packagePortalUrl, label: "🧾 Abrir Pacote" }
             ]
-          : [{ id: `rec_${pkgCode}`, type: "URL", url: summary.packagePortalUrl, label: "🧾 Abrir Pacote" }];
+          : reqSelfFlatSettle
+            ? [
+                { id: `chk_${reqSelfFlatSettle.code}`, type: "URL", url: `${cleanBaseSettle}/pre-checkin/${encodeURIComponent(reqSelfFlatSettle.code)}`, label: "📝 Fazer Check-in Online" },
+                { id: `rec_${pkgCode}`, type: "URL", url: summary.packagePortalUrl, label: "🧾 Abrir Pacote" }
+              ]
+            : [{ id: `rec_${pkgCode}`, type: "URL", url: summary.packagePortalUrl, label: "🧾 Abrir Pacote" }];
         const zRes = await deps.sendZapiMessage(db?.zapiConfig, {
           phone: cleanReqPhone,
           message: receiptMsg,
-          buttons,
+          buttons: buttons.slice(0, 2),
+          ...(reqSelfFlatSettle && !alreadyHasSettlePdf && defaultSettlePdfUrl
+            ? {
+                documentUrl: defaultSettlePdfUrl,
+                documentName: defaultSettlePdfName,
+                documentCaption: "Segue em anexo o Manual do Hóspede em PDF com todas as orientações da sua acomodação! 📖"
+              }
+            : {}),
           channelId: "guest_schedule",
           recipientRole: "solicitante",
           triggerEvent: "payment_confirmed",
           db
         });
+        if (reqSelfFlatSettle && !alreadyHasSettlePdf && defaultSettlePdfUrl && Boolean(zRes?.success || zRes?.ok || zRes?.sent || zRes?.messageId || zRes?.zaapId)) {
+          if (!Array.isArray(reqSelfFlatSettle.manualPdfSentPhones)) reqSelfFlatSettle.manualPdfSentPhones = [];
+          reqSelfFlatSettle.manualPdfSentPhones.push(cleanReqPhone);
+          reqSelfFlatSettle.manualPdfSentAt = nowIso;
+        }
         sentReceiptWhatsapp = Boolean(zRes?.success || zRes?.ok || zRes?.sent || zRes?.messageId || zRes?.zaapId);
         if (!Array.isArray(db.whatsappHistory)) db.whatsappHistory = [];
         for (const r of activeItems) {
@@ -3087,13 +3171,14 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
     }
   }
 
-  // Envia instruções individuais sem valores para Hóspedes 1, 2 e 3 já preenchidos (incluindo o Solicitante quando também for Hóspede 1 do Flat 1, com apresentação + Check-in Online + Manual PDF)
+  // Envia instruções individuais sem valores para Hóspedes 1, 2 e 3 com telefone distinto do Solicitante
+  // (quando o Solicitante é o Hóspede 1, já recebeu o recibo consolidado + Check-in Online + Manual PDF acima, evitando rajada de 4–5 balões)
   if (sentReceiptWhatsapp && Boolean(db?.zapiConfig?.instanceId?.trim() && db?.zapiConfig?.token?.trim()) && !deps.fastDelay) {
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
   const guestDispatches = await dispatchIndividualFlatGuestInstructions(db, activeItems, baseUrl, {
     ...deps,
-    forceSendToRequesterGuest: deps.forceSendToRequesterGuest !== false,
+    forceSendToRequesterGuest: Boolean(deps.forceSendToRequesterGuest === true),
     suppressExternalSend: suppressSend
   });
 

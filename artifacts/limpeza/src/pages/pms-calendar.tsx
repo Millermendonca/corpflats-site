@@ -8787,6 +8787,7 @@ export default function PmsCalendar(props?: {
 
   const tariffQuoteAbortRef = useRef<AbortController | null>(null)
   const syncTotalsAndPaymentsRef = useRef<any>(null)
+  const lastKnownExtraBedFeeRef = useRef<number>(60)
 
   const activeFixedTariff = useMemo<ResolvedFixedTariff | null>(() => {
     if (formChannel === "booking" || formChannel === "airbnb" || formChannel === "b2b") {
@@ -8795,6 +8796,8 @@ export default function PmsCalendar(props?: {
     const tariffOpts = {
       guestCount: primaryFlat.guestCount || "1",
       includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
+      defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
       checkinDate: primaryFlat.checkinDate,
       checkoutDate: primaryFlat.checkoutDate,
     }
@@ -8818,6 +8821,7 @@ export default function PmsCalendar(props?: {
     crmGuests,
     primaryFlat.guestCount,
     primaryFlat.includeBreakfast,
+    primaryFlat.extraMattress,
     primaryFlat.checkinDate,
     primaryFlat.checkoutDate,
     primaryFlat.guest1.guestId,
@@ -8858,6 +8862,8 @@ export default function PmsCalendar(props?: {
           ? resolveEntityFixedTariff(opts.entity, opts.source, {
               guestCount: fl.guestCount || "1",
               includeBreakfast: Boolean(fl.includeBreakfast),
+              extraMattress: Boolean(fl.extraMattress || fl.guestCount === "3"),
+              defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
               checkinDate: effCin,
               checkoutDate: effCout,
             }) || tariff
@@ -9016,6 +9022,8 @@ export default function PmsCalendar(props?: {
       const guestTariff = resolveEntityFixedTariff(g1, "guest", {
         guestCount: primaryFlat.guestCount || "1",
         includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+        extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
+        defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
         checkinDate: primaryFlat.checkinDate,
         checkoutDate: primaryFlat.checkoutDate,
       })
@@ -9157,6 +9165,8 @@ export default function PmsCalendar(props?: {
           const compTariff = resolveEntityFixedTariff(explicitComp, "company", {
             guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
             includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+            extraMattress: Boolean(nextFlatsWithGuest[0]?.extraMattress || nextFlatsWithGuest[0]?.guestCount === "3"),
+            defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
             checkinDate: nextFlatsWithGuest[0]?.checkinDate,
             checkoutDate: nextFlatsWithGuest[0]?.checkoutDate,
           })
@@ -9314,6 +9324,8 @@ export default function PmsCalendar(props?: {
           const guestTariff = resolveEntityFixedTariff(g, "guest", {
             guestCount: nextFlatsWithGuest[0]?.guestCount || "1",
             includeBreakfast: Boolean(nextFlatsWithGuest[0]?.includeBreakfast),
+            extraMattress: Boolean(nextFlatsWithGuest[0]?.extraMattress || nextFlatsWithGuest[0]?.guestCount === "3"),
+            defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
             checkinDate: nextFlatsWithGuest[0]?.checkinDate,
             checkoutDate: nextFlatsWithGuest[0]?.checkoutDate,
           })
@@ -9769,6 +9781,8 @@ export default function PmsCalendar(props?: {
       const compTariff = resolveEntityFixedTariff(c, "company", {
         guestCount: refFlat?.guestCount || "1",
         includeBreakfast: Boolean(refFlat?.includeBreakfast),
+        extraMattress: Boolean(refFlat?.extraMattress || refFlat?.guestCount === "3"),
+        defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
         checkinDate: refFlat?.checkinDate,
         checkoutDate: refFlat?.checkoutDate,
       })
@@ -10919,7 +10933,13 @@ export default function PmsCalendar(props?: {
       setIsFlatManualSelection(true);
     }
     let ratesOrChargesChanged = Boolean(patch.dailyRates || patch.charges || opts?.syncPrimaryDates);
-    const nextFlats = formFlats.map(fl => {
+    let manualExtraBedDeltaFeedback: {
+      added: boolean;
+      feeVal: number;
+      flatOrdinal: number;
+      nights: number;
+    } | null = null;
+    const nextFlats = formFlats.map((fl, flIdx) => {
       if (fl.uid !== uid) return fl;
       let merged = { ...fl, ...patch };
       if (patch.guestCount === "3" && patch.extraMattress === undefined) {
@@ -10937,11 +10957,71 @@ export default function PmsCalendar(props?: {
           dailyRates: buildReservationDailyRates(pCin, pCout, rNum, formChannel || "whatsapp", merged.dailyRates),
         };
       }
+      const wasExtraBed = Boolean(fl.extraMattress || fl.guestCount === "3");
+      const willExtraBed = Boolean(merged.extraMattress || merged.guestCount === "3");
+      const shouldApplyManualExtraBedDelta = Boolean(
+        !selectedRes &&
+        (patch.guestCount !== undefined || patch.extraMattress !== undefined) &&
+        wasExtraBed !== willExtraBed &&
+        (
+          simplePriceManuallyEditedRef.current ||
+          resCreateMode !== "simple" ||
+          (!activeFixedTariff && formChannel !== "booking" && formChannel !== "airbnb" && formChannel !== "whatsapp")
+        )
+      );
+      if (shouldApplyManualExtraBedDelta && merged.dailyRates.length > 0) {
+        const feeVal = Math.max(0, Number(tariffQuote?.extraBedFee ?? lastKnownExtraBedFeeRef.current) || 60);
+        if (feeVal > 0) {
+          const delta = willExtraBed ? feeVal : -feeVal;
+          const adj = applyAllNightsDelta(merged.dailyRates, merged.charges, delta);
+          merged = {
+            ...merged,
+            dailyRates: adj.dailyRates.map((d) => {
+              const { baseRate: _b, ...clean } = d;
+              return clean;
+            }),
+            dailyRate: String(adj.avgDailyRate),
+            rateioTargetInput: String(adj.totalAmount),
+          };
+          ratesOrChargesChanged = true;
+          manualExtraBedDeltaFeedback = {
+            added: willExtraBed,
+            feeVal,
+            flatOrdinal: flIdx + 1,
+            nights: adj.dailyRates.length,
+          };
+        }
+      }
       return merged;
     });
-    setFormFlats(nextFlats);
-    if (ratesOrChargesChanged) {
-      syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel);
+    if (manualExtraBedDeltaFeedback && packagePricingMode !== "sum" && nextFlats.length > 1) {
+      let nextPkgInput = packagePricingInput;
+      if (packagePricingMode === "fixed_total") {
+        const currFixed = Number(String(packagePricingInput || "").replace(",", "."));
+        if (Number.isFinite(currFixed) && currFixed > 0) {
+          const totalDelta = (manualExtraBedDeltaFeedback.added ? 1 : -1) * manualExtraBedDeltaFeedback.feeVal * manualExtraBedDeltaFeedback.nights;
+          nextPkgInput = String(Math.max(0, round2(currFixed + totalDelta)));
+          setPackagePricingInput(nextPkgInput);
+        }
+      }
+      const resRateio = applyPackageRateioToFlats(nextFlats, pkgExtraCharges, packagePricingMode, nextPkgInput);
+      setFormFlats(resRateio.flats);
+      setPkgExtraCharges(resRateio.pkgExtraCharges);
+      setSimpleTotalDraft(null);
+      syncTotalsAndPayments(resRateio.flats, resRateio.pkgExtraCharges, formChannel);
+    } else {
+      setFormFlats(nextFlats);
+      if (ratesOrChargesChanged) {
+        if (manualExtraBedDeltaFeedback) setSimpleTotalDraft(null);
+        syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel);
+      }
+    }
+    if (manualExtraBedDeltaFeedback) {
+      const { added, feeVal, flatOrdinal } = manualExtraBedDeltaFeedback;
+      toast({
+        title: added ? "Adicional de Colchão Extra aplicado" : "Adicional de Colchão Extra removido",
+        description: `${added ? "+" : "-"}R$ ${feeVal.toFixed(2).replace(".", ",")}/noite no Flat ${flatOrdinal}. Você pode ajustar o valor manualmente se conceder cortesia.`,
+      });
     }
   };
 
@@ -11377,6 +11457,7 @@ export default function PmsCalendar(props?: {
     channel,
     guests,
     includeBreakfast,
+    extraMattress = false,
     flatId,
     forceApply = false,
     signal,
@@ -11386,6 +11467,7 @@ export default function PmsCalendar(props?: {
     channel: string;
     guests: string | number;
     includeBreakfast: boolean;
+    extraMattress?: boolean;
     flatId: string | null;
     forceApply?: boolean;
     signal?: AbortSignal;
@@ -11407,12 +11489,14 @@ export default function PmsCalendar(props?: {
     const reqId = ++tariffQuoteReqIdRef.current;
     setLoadingTariffQuote(true);
     try {
+      const effectiveExtraMattress = Boolean(extraMattress || Number(guests) >= 3);
       const params = new URLSearchParams({
         checkin,
         checkout,
         channel,
         guests: String(guests || 1),
         includeBreakfast: includeBreakfast ? "true" : "false",
+        extraMattress: effectiveExtraMattress ? "true" : "false",
       });
       if (flatId && flatId !== "auto") {
         params.set("flatId", String(flatId));
@@ -11435,25 +11519,42 @@ export default function PmsCalendar(props?: {
       }
       if (!quote || !quote.success) return;
 
+      if (Number(quote.extraBedFee) > 0) {
+        lastKnownExtraBedFeeRef.current = Number(quote.extraBedFee);
+      }
       setTariffQuote(quote);
       if (forceApply || !simplePriceManuallyEditedRef.current) {
         const latestFlats = formFlatsRef.current;
         const firstFlat = latestFlats[0];
         if (!firstFlat) return;
+        const firstFlatExtraMattress = Boolean(firstFlat.extraMattress || firstFlat.guestCount === "3");
         if (
           firstFlat.checkinDate !== checkin ||
           firstFlat.checkoutDate !== checkout ||
           String(firstFlat.guestCount || "1") !== String(guests || 1) ||
-          Boolean(firstFlat.includeBreakfast) !== Boolean(includeBreakfast)
+          Boolean(firstFlat.includeBreakfast) !== Boolean(includeBreakfast) ||
+          firstFlatExtraMattress !== effectiveExtraMattress
         ) {
           return;
         }
-        const { nextFlat } = applyTariffQuoteToFlatState(firstFlat, quote);
+        const firstFlatQuote = deriveFlatTariffQuoteForOccupancy(
+          quote,
+          firstFlat.guestCount,
+          firstFlat.includeBreakfast,
+          firstFlatExtraMattress
+        );
+        const { nextFlat } = applyTariffQuoteToFlatState(firstFlat, firstFlatQuote);
         const applyToAllSimpleFlats = simpleMultiFlatModeRef.current || latestFlats.length > 1;
         const nextFlats = latestFlats.map((fl, idx) => {
           if (idx === 0) return nextFlat;
           if (!applyToAllSimpleFlats) return fl;
-          const flQuote = deriveFlatTariffQuoteForOccupancy(quote, fl.guestCount, fl.includeBreakfast);
+          const flExtraMattress = Boolean(fl.extraMattress || fl.guestCount === "3");
+          const flQuote = deriveFlatTariffQuoteForOccupancy(
+            quote,
+            fl.guestCount,
+            fl.includeBreakfast,
+            flExtraMattress
+          );
           const flCin = fl.sameDatesAsPrimary ? firstFlat.checkinDate : fl.checkinDate;
           const flCout = fl.sameDatesAsPrimary ? firstFlat.checkoutDate : fl.checkoutDate;
           if (flCin === firstFlat.checkinDate && flCout === firstFlat.checkoutDate) {
@@ -11538,7 +11639,7 @@ export default function PmsCalendar(props?: {
   };
 
   const multiFlatOccupancySig = simpleMultiFlatMode
-    ? formFlats.map((fl) => `${fl.guestCount || "1"}:${fl.includeBreakfast ? 1 : 0}`).join(",")
+    ? formFlats.map((fl) => `${fl.guestCount || "1"}:${fl.includeBreakfast ? 1 : 0}:${fl.extraMattress || fl.guestCount === "3" ? 1 : 0}`).join(",")
     : "";
 
   useEffect(() => {
@@ -11582,6 +11683,8 @@ export default function PmsCalendar(props?: {
             ? resolveEntityFixedTariff(entityObj, activeFixedTariff.sourceKind, {
                 guestCount: fl.guestCount || "1",
                 includeBreakfast: Boolean(fl.includeBreakfast),
+                extraMattress: Boolean(fl.extraMattress || fl.guestCount === "3"),
+                defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
                 checkinDate: effCin,
                 checkoutDate: effCout,
               }) || activeFixedTariff
@@ -11636,6 +11739,7 @@ export default function PmsCalendar(props?: {
       channel: formChannel,
       guests: primaryFlat.guestCount || "1",
       includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
       flatId: primaryFlat.flatId && primaryFlat.flatId !== "auto" ? primaryFlat.flatId : null,
       forceApply: false,
       signal: controller.signal,
@@ -11650,6 +11754,7 @@ export default function PmsCalendar(props?: {
     formCheckout,
     primaryFlat.guestCount,
     primaryFlat.includeBreakfast,
+    primaryFlat.extraMattress,
     primaryFlat.flatId,
     multiFlatOccupancySig,
     activeFixedTariff,
@@ -11686,6 +11791,7 @@ export default function PmsCalendar(props?: {
       channel: formChannel,
       guests: primaryFlat.guestCount || "1",
       includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+      extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
       flatId: primaryFlat.flatId && primaryFlat.flatId !== "auto" ? primaryFlat.flatId : null,
       forceApply: true,
     });
@@ -11813,6 +11919,8 @@ export default function PmsCalendar(props?: {
       const gTariff = resolveEntityFixedTariff(linkedGuest, "guest", {
         guestCount: primaryFlat.guestCount || "1",
         includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+        extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
+        defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
         checkinDate: primaryFlat.checkinDate,
         checkoutDate: primaryFlat.checkoutDate,
       });
@@ -19387,6 +19495,8 @@ export default function PmsCalendar(props?: {
                         const compFixed = resolveEntityFixedTariff(selCompObj, "company", {
                           guestCount: primaryFlat.guestCount || "1",
                           includeBreakfast: Boolean(primaryFlat.includeBreakfast),
+                          extraMattress: Boolean(primaryFlat.extraMattress || primaryFlat.guestCount === "3"),
+                          defaultExtraBedFee: lastKnownExtraBedFeeRef.current,
                           checkinDate: primaryFlat.checkinDate,
                           checkoutDate: primaryFlat.checkoutDate,
                         })

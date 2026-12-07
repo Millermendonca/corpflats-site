@@ -2297,9 +2297,15 @@ export async function handleMaidReviewHook(db, payload, { saveDatabase, sendZapi
         });
 
         if (sendRes?.success) {
+          const sentRealtimeIso = new Date().toISOString();
           realtimeAlertDispatched = true;
-          if (npsItem) npsItem.realtimeMaidAlertDispatched = true;
-          reviewRecord.dispatchedRealtimeAt = new Date().toISOString();
+          if (npsItem) {
+            npsItem.realtimeMaidAlertDispatched = true;
+            // Marca como já entregue à camareira para não reenviar a mesma avaliação às 18:00 no resumo diário
+            npsItem.dispatchedToMaidAt = npsItem.dispatchedToMaidAt || sentRealtimeIso;
+          }
+          reviewRecord.dispatchedRealtimeAt = sentRealtimeIso;
+          reviewRecord.dispatchedToDailySummary = true;
         }
       }
     }

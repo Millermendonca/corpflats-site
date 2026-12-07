@@ -485,7 +485,16 @@ export function injectSessionContext(
     );
 
     const guestIdxQuery = isCompanionSender ? `?guest=${matchedCompanionGuestNumber}` : '';
-    const linkPreCheckinResolved = isUnconfirmedPreRes
+    const isPastOrCompletedSourceRes = Boolean(
+      estado_atual === 'POS_CHECKOUT' ||
+      (!activeRes && !futureRes && Boolean(guestContext?.isCheckoutCompleted)) ||
+      sourceRes.checkoutCompleted ||
+      sourceRes.checkoutDone ||
+      sourceRes.checkedOut ||
+      ['completed', 'checked_out', 'checkout_concluido', 'finalizada', 'concluida', 'concluída', 'encerrada'].includes(rawStatus) ||
+      (checkoutDate && checkoutDate < todayStr)
+    );
+    const linkPreCheckinResolved = (isUnconfirmedPreRes || isPastOrCompletedSourceRes)
       ? null
       : `${baseUrl}/pre-checkin/${resCode}${guestIdxQuery}`;
     const linkPortalHospedeIndividual = `${baseUrl}/minha-reserva/${resCode}${guestIdxQuery}`;
@@ -583,7 +592,10 @@ export function injectSessionContext(
       check_in: `${checkinDate}T${sourceRes.checkinTime || '14:00'}:00`,
       check_out: `${checkoutDate}T${sourceRes.lateCheckoutTime || sourceRes.checkoutTime || '12:00'}:00`,
       status_pagamento: effectiveIsPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE',
-      status_reserva: isUnconfirmedPreRes ? 'PRE_RESERVA' : 'CONFIRMADA',
+      status_reserva: isPastOrCompletedSourceRes
+        ? 'ENCERRADA_CHECKOUT_CONCLUIDO'
+        : (isUnconfirmedPreRes ? 'PRE_RESERVA' : 'CONFIRMADA'),
+      estadia_encerrada: isPastOrCompletedSourceRes,
       quantidade_hospedes: qtdHospedes,
       canal_reserva: rawChan,
       canal_reserva_nome: canalReservaNome,
@@ -760,6 +772,11 @@ export function buildContextoSessaoJson(context: ContextoSessaoInjetado): string
   const isoNow = context.data_hora_atual || new Date().toISOString();
   const todayIso = String(isoNow).slice(0, 10);
   const rawRes: any = context.reserva_atual || context.reserva_ativa || null;
+  const isEndedStay = Boolean(
+    context.estado_atual === 'POS_CHECKOUT' ||
+    rawRes?.estadia_encerrada === true ||
+    (context as any).possui_reserva_ativa_ou_futura === false
+  );
   const sanitizedRes =
     rawRes && rawRes.ocultar_financeiro
       ? (() => {
@@ -782,10 +799,12 @@ export function buildContextoSessaoJson(context: ContextoSessaoInjetado): string
       data_hoje_iso: todayIso,
       data_amanha_iso: addDaysIso(todayIso, 1),
       data_depois_de_amanha_iso: addDaysIso(todayIso, 2),
-      perfil_remetente: context.perfil_remetente || (context.reserva_ativa ? 'HOSPEDE_ATIVO' : 'LEAD_DESCONHECIDO'),
+      perfil_remetente: context.perfil_remetente || (context.reserva_ativa && !isEndedStay ? 'HOSPEDE_ATIVO' : 'LEAD_DESCONHECIDO'),
       estado_atual: context.estado_atual,
+      possui_reserva_ativa_ou_futura: Boolean(!isEndedStay && sanitizedRes),
       dados_hospede: context.dados_hospede || context.hospede || null,
-      reserva_atual: sanitizedRes,
+      reserva_atual: isEndedStay ? null : sanitizedRes,
+      ...(isEndedStay && sanitizedRes ? { ultima_reserva_encerrada: sanitizedRes } : {}),
       ...(Array.isArray(context.alertas_telefone_hospede_invalido) && context.alertas_telefone_hospede_invalido.length > 0
         ? { alertas_telefone_hospede_invalido: context.alertas_telefone_hospede_invalido }
         : {}),

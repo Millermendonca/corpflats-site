@@ -416,6 +416,95 @@ describe("Broadcast WhatsApp — Agendamento de Data e Hora", () => {
       assert.equal(reschedPausedData.campaign.scheduledTime, "20:00");
       assert.equal(reschedPausedData.campaign.pendingCount, 1);
 
+      // 5.2 Rejeita PATCH /schedule quando não há mais destinatários pendentes (#INS-102)
+      const exhaustedPausedCamp = {
+        id: "bcast_paused_exhausted_test",
+        name: "Campanha Pausada Esgotada",
+        messageTemplate: "Olá {{primeiro_nome}}",
+        minDelaySeconds: 3,
+        maxDelaySeconds: 8,
+        status: "paused",
+        createdBy: "Administrador Teste",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        totalCount: 2,
+        sentCount: 2,
+        failedCount: 0,
+        pendingCount: 0,
+        recipients: [
+          { guestKey: "g_e1", name: "Enviado 1", phone: "5522999880011", status: "sent" },
+          { guestKey: "g_e2", name: "Enviado 2", phone: "5522999880012", status: "sent" }
+        ]
+      };
+      db.broadcastCampaigns.push(exhaustedPausedCamp);
+      const reschedExhausted = await fetch(`${BASE_URL}/api/whatsapp/broadcast/campaigns/${exhaustedPausedCamp.id}/schedule`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          scheduledDate: futureDate,
+          scheduledTime: "20:15",
+          scheduledTimeZone: "America/Sao_Paulo"
+        })
+      });
+      assert.equal(reschedExhausted.status, 400);
+      assert.equal(exhaustedPausedCamp.status, "paused");
+
+      // 5.3 Reverte destinatários travados em "sending" para "pending" ao reagendar via PATCH /schedule e POST /control (#INS-102)
+      const stuckSendingCamp = {
+        id: "bcast_paused_stuck_sending_test",
+        name: "Campanha Pausada Com Sending Travado",
+        messageTemplate: "Olá {{primeiro_nome}}",
+        minDelaySeconds: 3,
+        maxDelaySeconds: 8,
+        status: "paused",
+        createdBy: "Administrador Teste",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        totalCount: 2,
+        sentCount: 1,
+        failedCount: 0,
+        pendingCount: 0,
+        recipients: [
+          { guestKey: "g_s1", name: "Enviado 1", phone: "5522999880021", status: "sent" },
+          { guestKey: "g_s2", name: "Travado Sending", phone: "5522999880022", status: "sending" }
+        ]
+      };
+      db.broadcastCampaigns.push(stuckSendingCamp);
+      const reschedStuck = await fetch(`${BASE_URL}/api/whatsapp/broadcast/campaigns/${stuckSendingCamp.id}/schedule`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({
+          scheduledDate: futureDate,
+          scheduledTime: "20:30",
+          scheduledTimeZone: "America/Sao_Paulo"
+        })
+      });
+      const reschedStuckData = await reschedStuck.json();
+      assert.equal(reschedStuck.status, 200);
+      assert.equal(reschedStuckData.campaign.status, "scheduled");
+      assert.equal(reschedStuckData.campaign.pendingCount, 1);
+      assert.equal(reschedStuckData.campaign.recipients[1].status, "pending");
+
+      // Também valida normalização de "sending" -> "pending" via POST /control action="reschedule"
+      stuckSendingCamp.status = "paused";
+      stuckSendingCamp.recipients[1].status = "sending";
+      stuckSendingCamp.pendingCount = 0;
+      const reschedControlStuck = await fetch(`${BASE_URL}/api/whatsapp/broadcast/campaigns/${stuckSendingCamp.id}/control`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          action: "reschedule",
+          scheduledDate: futureDate,
+          scheduledTime: "20:45",
+          scheduledTimeZone: "America/Sao_Paulo"
+        })
+      });
+      const reschedControlStuckData = await reschedControlStuck.json();
+      assert.equal(reschedControlStuck.status, 200);
+      assert.equal(reschedControlStuckData.campaign.status, "scheduled");
+      assert.equal(reschedControlStuckData.campaign.pendingCount, 1);
+      assert.equal(reschedControlStuckData.campaign.recipients[1].status, "pending");
+
       // 6. Cancela campanha agendada
       const cancelRes = await fetch(`${BASE_URL}/api/whatsapp/broadcast/campaigns/${campaignId}/control`, {
         method: "POST",

@@ -22,6 +22,7 @@ import {
 import {
   deriveFlatTariffQuoteForOccupancy,
   applyTariffQuoteToFlatState,
+  resolveEntityFixedTariff,
 } from "../artifacts/limpeza/src/lib/simplified-reservation-pricing.ts";
 import {
   cancelSinglePackageFlat,
@@ -34,6 +35,7 @@ import {
   renderTemplateButtons,
   sanitizeButtonsForHydratedTemplate,
   ensureCorpFlatsBootMigrations,
+  scheduleUpcomingReservationTriggers,
 } from "../artifacts/api-server/zapi-service.mjs";
 
 const serverMod = await import("../artifacts/api-server/demo-server.mjs");
@@ -44,6 +46,8 @@ const {
   isInterCobUnclaimedForReservation,
   appendRejectedPixRefs,
   updateMultiFlatPackageFromPayload,
+  calculatePmsTariffQuote,
+  sweepExpiredPreReservations,
 } = serverMod;
 
 after(() => {
@@ -1152,4 +1156,329 @@ test("SimplifiedMultiFlatSection: expõe opção 1/2/3 hóspedes e marca extraMa
   assert.match(src, /extraMattress\?\s*:\s*boolean/, "Interface SimpleMultiFlatItemLike deve declarar extraMattress");
   assert.match(src, /cnt === "3"\s*\?\s*true/, "Selecionar 3 hóspedes deve marcar extraMattress: true automaticamente");
   assert.match(src, /Colchão Extra/, "Deve exibir o botão/indicador de Colchão Extra por flat");
+});
+
+// ============================================================================
+// 9. #INS-099 — Colchão Extra (1-2 hósp. / Tarifa Fixa / WhatsApp)
+// ============================================================================
+
+test("#INS-099: extraMattress soma extraBedFee em deriveFlatTariffQuoteForOccupancy, calculatePmsTariffQuote e resolveEntityFixedTariff", () => {
+  const baseQuoteFor1Guest = {
+    success: true,
+    checkin: "2027-06-10",
+    checkout: "2027-06-12",
+    nights: 2,
+    channel: "whatsapp",
+    normalizedChannel: "direct",
+    flatId: null,
+    guests: 1,
+    includeBreakfast: false,
+    extraMattress: false,
+    channelMarkupPct: 0,
+    stayDiscountPct: 0,
+    breakfastSurchargePerGuest: 20,
+    breakfastSurchargeBase: 20,
+    extraBedFee: 60,
+    cleaningFee: 50,
+    cleaningFeeEnabled: true,
+    cleaningFeeBaseAmount: 50,
+    cleaningFeeType: "per_stay",
+    defaultCleaningFeeForChannel: 50,
+    nightsSubtotal: 500,
+    avgDailyRate: 250,
+    totalAmount: 550,
+    hasMixedNightRates: false,
+    dailyRates: [
+      { date: "2027-06-10", rate: 250, channel: "whatsapp", baseRoomRate: 250, breakfastAddon: 0, extraBedAddon: 0 },
+      { date: "2027-06-11", rate: 250, channel: "whatsapp", baseRoomRate: 250, breakfastAddon: 0, extraBedAddon: 0 },
+    ],
+  };
+
+  // 2 hóspedes COM Colchão Extra explícito deve cobrar +R$ 60/noite
+  const q2Extra = deriveFlatTariffQuoteForOccupancy(baseQuoteFor1Guest, "2", false, true);
+  assert.equal(q2Extra.extraMattress, true);
+  assert.equal(q2Extra.avgDailyRate, 310);
+  assert.equal(q2Extra.totalAmount, 670);
+
+  // Ao desmarcar Colchão Extra para 2 hóspedes, remove os +R$ 60/noite
+  const q2NoExtra = deriveFlatTariffQuoteForOccupancy(q2Extra, "2", false, false);
+  assert.equal(q2NoExtra.extraMattress, false);
+  assert.equal(q2NoExtra.avgDailyRate, 250);
+  assert.equal(q2NoExtra.totalAmount, 550);
+
+  // Backend calculatePmsTariffQuote respeita extraMattress=true mesmo com guests=2
+  const apiQ2No = calculatePmsTariffQuote({ checkin: "2027-06-10", checkout: "2027-06-11", channel: "whatsapp", guests: 2, includeBreakfast: false, extraMattress: false });
+  const apiQ2Yes = calculatePmsTariffQuote({ checkin: "2027-06-10", checkout: "2027-06-11", channel: "whatsapp", guests: 2, includeBreakfast: false, extraMattress: true });
+  assert.equal(apiQ2No.extraMattress, false);
+  assert.equal(apiQ2Yes.extraMattress, true);
+  assert.equal(Math.round((apiQ2Yes.nightsSubtotal - apiQ2No.nightsSubtotal) * 100) / 100, apiQ2Yes.extraBedFee);
+
+  // Tarifa Fixa aplica extraBedFee para 3 hóspedes ou extraMattress=true
+  const compEntity = {
+    id: 77,
+    corporateName: "Empresa Fixa Ltda",
+    hasFixedRate: true,
+    fixedDailyRate: 200,
+    fixedDailyRateDouble: 230,
+    fixedCleaningFee: 0,
+  };
+  const fixed2 = resolveEntityFixedTariff(compEntity, "company", { guestCount: 2, extraMattress: false });
+  const fixed3 = resolveEntityFixedTariff(compEntity, "company", { guestCount: 3, extraMattress: true });
+  const fixed2Mattress = resolveEntityFixedTariff(compEntity, "company", { guestCount: 2, extraMattress: true, defaultExtraBedFee: 60 });
+  assert.equal(fixed2?.dailyRate, 230);
+  assert.equal(fixed3?.dailyRate, 290);
+  assert.equal(fixed3?.usedExtraBedFee, true);
+  assert.equal(fixed2Mattress?.dailyRate, 290);
+});
+
+test("#INS-099: dispatchPackagePreReservationCreated inclui '+ Colchão Extra' no resumo WhatsApp", async () => {
+  const sentMsgs = [];
+  const pkgDb = {
+    settings: { hotelName: "CorpFlats", adminWhatsApp: "5522997124021" },
+    zapiConfig: {},
+    reservations: [
+      {
+        id: 99301,
+        code: "RES-116-99301",
+        packageId: "PKG-MATT01",
+        packageCode: "PKG-MATT01",
+        isPackagePrimary: true,
+        requesterPortalToken: "TOK_MATT01",
+        requesterType: "other_person",
+        requesterName: "Carlos Gestor",
+        requesterPhone: "22999112233",
+        flatId: 1,
+        flatNumber: "116",
+        checkinDate: "2027-07-10",
+        checkoutDate: "2027-07-11",
+        guestName: "Equipe A",
+        guestCount: 2,
+        includeBreakfast: false,
+        extraMattress: false,
+        status: "pre_reserva",
+        paymentStatus: "pendente",
+        totalAmount: 230,
+        paidAmount: 0,
+        expiresAt: new Date(Date.now() + 2 * 3600000).toISOString(),
+      },
+      {
+        id: 99302,
+        code: "RES-113-99302",
+        packageId: "PKG-MATT01",
+        packageCode: "PKG-MATT01",
+        isPackagePrimary: false,
+        requesterPortalToken: "TOK_MATT01",
+        requesterType: "other_person",
+        requesterName: "Carlos Gestor",
+        requesterPhone: "22999112233",
+        flatId: 2,
+        flatNumber: "113",
+        checkinDate: "2027-07-10",
+        checkoutDate: "2027-07-11",
+        guestName: "Equipe B",
+        guestCount: 3,
+        includeBreakfast: false,
+        extraMattress: true,
+        status: "pre_reserva",
+        paymentStatus: "pendente",
+        totalAmount: 290,
+        paidAmount: 0,
+        expiresAt: new Date(Date.now() + 2 * 3600000).toISOString(),
+      },
+    ],
+    whatsappHistory: [],
+  };
+  await dispatchPackagePreReservationCreated(
+    pkgDb,
+    "PKG-MATT01",
+    "https://corpflats.com.br",
+    {
+      fastDelay: true,
+      skipWhatsAppPreCheck: true,
+      sendZapiMessage: async (_cfg, opts) => {
+        sentMsgs.push(opts?.message || "");
+        return { success: true, messageId: "m1" };
+      },
+      sendEmailAsync: async () => ({ ok: true }),
+      saveDatabase: () => {},
+    }
+  );
+  assert.equal(sentMsgs.length, 1);
+  assert.match(sentMsgs[0], /Flat 113.*3 hósp\..*Casal \+ Colchão Extra/, "Flat com colchão extra deve exibir '+ Colchão Extra'");
+  assert.doesNotMatch(sentMsgs[0], /Flat 116.*Colchão Extra/, "Flat sem colchão extra não deve exibir '+ Colchão Extra'");
+});
+
+// ============================================================================
+// 10. #INS-100 — Pacotes Mistos (Confirmados + Pré-Reservas) na Fila & Expiração
+// ============================================================================
+
+test("#INS-100: pacote misto não gera loop de cancelamento na fila Z-API e expiração agrega apenas flats vencidos", () => {
+  const pkgCode = "PKG-MIX315";
+  const nowMs = Date.parse("2027-08-01T15:00:00.000Z");
+  const pastIso = new Date(nowMs - 10 * 60 * 1000).toISOString();
+  const createdIso = new Date(nowMs - 30 * 60 * 1000).toISOString();
+
+  const makeRes = (id, flat, status, total, paid, expiresAt = null) => ({
+    id,
+    code: `RES-${flat}-${id}`,
+    packageId: pkgCode,
+    packageCode: pkgCode,
+    requesterPortalToken: "TOK_MIX315",
+    requesterType: "other_person",
+    requesterName: "Cornelio Teste",
+    requesterPhone: "22999570125",
+    flatId: id,
+    flatNumber: String(flat),
+    checkinDate: "2027-08-10",
+    checkoutDate: "2027-08-11",
+    checkinTime: "14:00",
+    checkoutTime: "12:00",
+    guestName: `Hospede ${flat}`,
+    guestPhone: "22999570125",
+    guestCount: 2,
+    adults: 2,
+    channel: "whatsapp",
+    status,
+    paymentStatus: paid >= total ? "pago_total" : "pendente",
+    totalAmount: total,
+    paidAmount: paid,
+    createdAt: createdIso,
+    expiresAt,
+  });
+
+  const futureExpIso = new Date(nowMs + 90 * 60 * 1000).toISOString();
+  const mixedDbQueue = {
+    settings: { hotelName: "CorpFlats", adminWhatsApp: "5522997124021" },
+    zapiConfig: { testModeOnly: false },
+    whatsappTemplates: DEFAULT_WHATSAPP_TEMPLATES.map((t) => ({ ...t })),
+    whatsappQueue: [],
+    whatsappHistory: [],
+    reservations: [
+      makeRes(99401, "116", "confirmada", 230, 230, null),
+      makeRes(99402, "211", "confirmada", 230, 230, null),
+      makeRes(99403, "114", "pre_reserva", 230, 0, futureExpIso),
+      makeRes(99404, "113", "pre_reserva", 230, 0, futureExpIso),
+    ],
+  };
+
+  // Duas passadas consecutivas de scheduleUpcomingReservationTriggers NÃO podem cancelar/recriar em loop
+  scheduleUpcomingReservationTriggers(mixedDbQueue, () => {}, { nowOverride: new Date(nowMs) });
+  const firstRunPaymentPending = mixedDbQueue.whatsappQueue.filter((q) => q.triggerEvent === "payment_pending");
+  assert.equal(firstRunPaymentPending.length, 1, "Deve haver exatamente 1 item payment_pending para o lote pendente");
+  assert.equal(firstRunPaymentPending[0].status, "scheduled", "Irmão confirmado não pode cancelar item do irmão pre_reserva");
+  assert.match(firstRunPaymentPending[0].renderedMessage, /114 e 113/, "Mensagem deve citar apenas os flats em pré-reserva");
+
+  scheduleUpcomingReservationTriggers(mixedDbQueue, () => {}, { nowOverride: new Date(nowMs + 60000) });
+  const secondRunCancelled = mixedDbQueue.whatsappQueue.filter((q) => q.triggerEvent === "payment_pending" && q.status === "cancelled");
+  assert.equal(secondRunCancelled.length, 0, "Segunda passada não pode cancelar o item scheduled");
+
+  // Agora testa expiração parcial em sweepExpiredPreReservations (confirmados + pré-reservas vencidas)
+  const mixedDbSweep = {
+    settings: { hotelName: "CorpFlats", adminWhatsApp: "5522997124021" },
+    zapiConfig: {},
+    whatsappQueue: [
+      { id: "q_mix_1", status: "scheduled", triggerEvent: "payment_pending", reservationCode: pkgCode, reservationId: 99503 }
+    ],
+    reservations: [
+      makeRes(99501, "116", "confirmada", 230, 230, null),
+      makeRes(99502, "211", "confirmada", 230, 230, null),
+      makeRes(99503, "116", "pre_reserva", 230, 0, pastIso),
+      makeRes(99504, "114", "pre_reserva", 230, 0, pastIso),
+      makeRes(99505, "113", "pre_reserva", 230, 0, pastIso),
+    ],
+  };
+  const expiredCount = sweepExpiredPreReservations(mixedDbSweep, () => {}, { nowOverride: new Date(nowMs) });
+  assert.equal(expiredCount, 3, "Deve expirar somente as 3 pré-reservas vencidas");
+  assert.equal(mixedDbSweep.reservations[0].status, "confirmada");
+  assert.equal(mixedDbSweep.reservations[0].expiredWhatsappSentAt, undefined, "Reserva confirmada nunca deve receber carimbo expiredWhatsappSentAt");
+  assert.equal(mixedDbSweep.whatsappQueue[0].status, "cancelled");
+
+  // Valida texto renderizado de expiração parcial com nota tranquilizadora dos flats confirmados
+  const tplExp = DEFAULT_WHATSAPP_TEMPLATES.find((t) => t.id === "tpl_pre_reserva_expirada");
+  const partialExpMsg = resolveWhatsAppTags(
+    tplExp.message,
+    {
+      ...mixedDbSweep.reservations[2],
+      code: pkgCode,
+      packageCode: pkgCode,
+      flatNumber: "116 e 114 e 113",
+      totalAmount: 690,
+      guestCount: 6,
+      _packagePartialExpirationConfirmedFlats: "116 e 211",
+    },
+    mixedDbSweep,
+    "https://corpflats.com.br",
+    "requester",
+    tplExp
+  );
+  assert.match(partialExpMsg, /Valor Expirado: \*R\$ 690,00\*/, "Deve informar apenas o valor expirado");
+  assert.match(partialExpMsg, /seguem ativos e garantidos normalmente/, "Deve tranquilizar sobre os flats confirmados");
+  assert.match(partialExpMsg, /Flat 116 e 211/, "Deve listar os flats que permanecem confirmados");
+});
+
+// ============================================================================
+// 11. #INS-101 — Botões WhatsApp em Saldo Pendente (Check-in / Não-PIX / Solicitante)
+// ============================================================================
+
+test("#INS-101: renderTemplateButtons preserva Check-in Online em collectAtCheckin e cartão presencial, e usa rótulo de Solicitante", () => {
+  const baseUrl = "https://corpflats.com.br";
+  const mockDb = {
+    settings: { hotelName: "CorpFlats", adminWhatsApp: "5522997124021" },
+    zapiConfig: {},
+    reservations: [],
+  };
+  const tplDirect = DEFAULT_WHATSAPP_TEMPLATES.find((t) => t.id === "tpl_new_reservation_direct");
+  const tplRequester = DEFAULT_WHATSAPP_TEMPLATES.find((t) => t.id === "tpl_requester_reservation_confirmed");
+
+  // 1) Reserva direta confirmada com pagamento no check-in (collectAtCheckin=true): preserva Check-in Online e NÃO injeta PIX
+  const resCheckinPay = {
+    id: 99601,
+    code: "RES-509-99601",
+    flatNumber: "509",
+    checkinDate: "2027-09-10",
+    checkoutDate: "2027-09-12",
+    guestName: "Joao Direto",
+    guestPhone: "22999110011",
+    channel: "whatsapp",
+    status: "confirmada",
+    paymentStatus: "pendente",
+    paymentMethod: "pix",
+    collectAtCheckin: true,
+    totalAmount: 500,
+    paidAmount: 0,
+  };
+  const btnsCheckinPay = renderTemplateButtons(tplDirect, resCheckinPay, mockDb, baseUrl, "guest");
+  assert.ok(btnsCheckinPay.some((b) => String(b.url || "").includes("/pre-checkin/")), "collectAtCheckin deve preservar botão Check-in Online");
+  assert.equal(btnsCheckinPay.some((b) => String(b.url || "").includes("/copiar-pix")), false, "collectAtCheckin não deve forçar botão PIX");
+
+  // 2) Reserva direta confirmada com método não-PIX (cartao_presencial) e saldo pendente: 2 CTAs nativos (Check-in Online + Pagar)
+  const resCardPending = {
+    ...resCheckinPay,
+    id: 99602,
+    code: "RES-511-99602",
+    collectAtCheckin: false,
+    paymentMethod: "cartao_presencial",
+  };
+  const btnsCard = renderTemplateButtons(tplDirect, resCardPending, mockDb, baseUrl, "guest");
+  assert.equal(btnsCard.length, 2, "Método não-PIX em reserva confirmada deve manter 2 botões CTA nativos");
+  assert.ok(btnsCard.some((b) => String(b.url || "").includes("/pre-checkin/")), "Deve preservar Check-in Online no 1º slot");
+  assert.ok(btnsCard.some((b) => String(b.url || "").includes("/minha-reserva/")), "Deve manter botão Ver Reserva & Pagar");
+
+  // 3) Solicitante distinto com saldo pendente em tpl_requester_reservation_confirmed usa rótulo "Portal do Solicitante"
+  const resSepReq = {
+    ...resCheckinPay,
+    id: 99603,
+    code: "RES-512-99603",
+    collectAtCheckin: false,
+    paymentMethod: "pix",
+    requesterType: "other_person",
+    requesterName: "Maria RH",
+    requesterPhone: "22999887766",
+    requesterPortalToken: "TOK_REQ_99603",
+    pixCopiaECola: "00020126360014br.gov.bcb.pix0114479648130001655204000053039865406500.005802BR5913CORPFLATS6006CAMPOS62070503***63041234",
+  };
+  const btnsReq = renderTemplateButtons(tplRequester, resSepReq, mockDb, baseUrl, "requester");
+  assert.equal(btnsReq.length, 2);
+  assert.equal(btnsReq[0].label, "💳 Portal do Solicitante");
+  assert.match(btnsReq[0].url, /\?requester=1/);
 });

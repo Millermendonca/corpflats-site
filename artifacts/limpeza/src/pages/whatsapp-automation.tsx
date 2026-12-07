@@ -783,7 +783,7 @@ export default function WhatsappAutomation() {
 
   // State: Oferta de Domingo Sem Pressa (Desconto em % estritamente sobre a diária pura)
   const [sundayUpsellEnabled, setSundayUpsellEnabled] = useState<boolean>(true)
-  const [sundayUpsellDiscountPercent, setSundayUpsellDiscountPercent] = useState<number>(50)
+  const [sundayUpsellDiscountPercent, setSundayUpsellDiscountPercent] = useState<number>(35)
   const [loadingSundayUpsell, setLoadingSundayUpsell] = useState<boolean>(false)
   const [savingSundayUpsell, setSavingSundayUpsell] = useState<boolean>(false)
   const [triggeringSundayUpsell, setTriggeringSundayUpsell] = useState<boolean>(false)
@@ -848,7 +848,7 @@ export default function WhatsappAutomation() {
   const [sundayUpsellTargetDate, setSundayUpsellTargetDate] = useState<string>("")
   const [loadingSundayUpsellOffers, setLoadingSundayUpsellOffers] = useState<boolean>(false)
   const [reactivatingSundayUpsellKey, setReactivatingSundayUpsellKey] = useState<string | null>(null)
-  const [sundayUpsellDurationOption, setSundayUpsellDurationOption] = useState<"30" | "60" | "120" | "until_sunday_11h">("30")
+  const [sundayUpsellDurationOption, setSundayUpsellDurationOption] = useState<"until_checkout" | "30" | "60" | "120" | "until_sunday_11h">("until_checkout")
   const [showSundayUpsellOffersList, setShowSundayUpsellOffersList] = useState<boolean>(true)
 
   // Mensagens Rápidas (Manuais) State
@@ -1798,7 +1798,7 @@ export default function WhatsappAutomation() {
         const data = await res.json()
         if (data.config) {
           setSundayUpsellEnabled(Boolean(data.config.enabled))
-          setSundayUpsellDiscountPercent(Number(data.config.sundayUpsellDiscountPercent ?? 50) || 50)
+          setSundayUpsellDiscountPercent(Number(data.config.sundayUpsellDiscountPercent ?? 35) || 35)
         }
         if (data.lastRun) {
           setSundayUpsellLastRun({
@@ -2581,7 +2581,7 @@ export default function WhatsappAutomation() {
       return pureTotal > 0 ? Number((pureTotal / nights).toFixed(2)) : 200
     }
     const normalDailyRate = extractPureDailyForPreview(targetRes)
-    const discountPct = Number(sundayUpsellDiscountPercent) || 50
+    const discountPct = Number(sundayUpsellDiscountPercent) || 35
     const promoPrice = Number((normalDailyRate * (1 - (discountPct / 100))).toFixed(2))
     const savings = Math.max(0, Number((normalDailyRate - promoPrice).toFixed(2)))
 
@@ -2598,8 +2598,10 @@ export default function WhatsappAutomation() {
       "{{valor_normal}}": fmtNormal,
       "{{valor_promocional}}": fmtPromo,
       "{{percentual_desconto}}": String(discountPct),
+      "{{horario_checkout_domingo}}": "12h",
+      "{{validade_oferta}}": "até amanhã às 12h",
       "{{economia}}": fmtSavings,
-      "{{tempo_validade_pix}}": "30 minutos",
+      "{{tempo_validade_pix}}": "até domingo às 12h",
       "{{codigo_pix_copia_e_cola}}": `00020126580014br.gov.bcb.pix013647964813000165520400005303986540${promoPrice.toFixed(2)}5802BR5919CORPFLATS HOSPEDAGEM6014CAMPOS GOYTACAZ62070503***6304ABCD`,
       "{{nome_solicitante}}": targetRes.requesterInfo?.name || targetRes.companyName || targetRes.guestName || "Maria (Solicitante)",
       "{{primeiro_nome_solicitante}}": (targetRes.requesterInfo?.name || targetRes.guestName || "Maria").split(" ")[0],
@@ -2718,7 +2720,14 @@ export default function WhatsappAutomation() {
   )
 
   const regularTemplates = useMemo(
-    () => templates.filter(tpl => tpl.id !== "tpl_sunday_upsell" && tpl.triggerEvent !== "sunday_upsell_offer"),
+    () =>
+      templates.filter(
+        tpl =>
+          tpl.id !== "tpl_sunday_upsell" &&
+          tpl.triggerEvent !== "sunday_upsell_offer" &&
+          tpl.id !== "tpl_sunday_upsell_reminder" &&
+          tpl.triggerEvent !== "sunday_upsell_reminder"
+      ),
     [templates]
   )
 
@@ -4887,7 +4896,9 @@ export default function WhatsappAutomation() {
                 ? Number((previewRes as any).cleaningFee ?? 70)
                 : 70
 
-              const activeDiscountPct = Number(sundayUpsellDiscountPercent) || 50
+              const activeDiscountPct = Number(sundayUpsellDiscountPercent) || 35
+              const sundayOfferTpl = templates.find(t => t.id === "tpl_sunday_upsell" || t.triggerEvent === "sunday_upsell_offer")
+              const sundayReminderTpl = templates.find(t => t.id === "tpl_sunday_upsell_reminder" || t.triggerEvent === "sunday_upsell_reminder")
               const samplePromoPrice = Number((sampleDailyRate * (1 - (activeDiscountPct / 100))).toFixed(2))
               const sampleSavings = Math.max(0, Number((sampleDailyRate - samplePromoPrice).toFixed(2)))
 
@@ -5146,25 +5157,25 @@ export default function WhatsappAutomation() {
                             className="h-8 text-xs font-bold gap-1 text-muted-foreground hover:text-foreground"
                           >
                             <Eye className="w-3 h-3" />
-                            {showSundayUpsellPreview ? "Ocultar" : "Ver 3 Balões"}
+                            {showSundayUpsellPreview ? "Ocultar Prévia" : "Ver Mensagem + Lembrete 10:30"}
                           </Button>
                         </div>
                       </div>
                     </div>
 
-                    {/* Prévia ao Vivo dos 3 Balões de WhatsApp (Colapsável) */}
+                    {/* Prévia ao Vivo (1 Balão Único Sáb 19:00 + Lembrete Dom 10:30 • Editáveis) */}
                     {showSundayUpsellPreview && (
-                      <div className="p-4 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/20 dark:bg-emerald-950/10 space-y-3 animate-in fade-in-50">
+                      <div className="p-4 rounded-xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60 space-y-3 animate-in fade-in-50">
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
-                            <MessageSquare className="w-4 h-4 text-emerald-600" />
+                            <MessageSquare className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
                             <span className="text-xs font-bold text-foreground">
-                              Simulação de Envio no WhatsApp do Hóspede (3 Balões Consecutivos • Sem Asteriscos)
+                              Simulação Oficial — 1 Balão Sábado 19:00 + Lembrete Domingo 10:30 (Válido até Check-out 12h)
                             </span>
                           </div>
-                          <div className="flex items-center gap-2">
-                            <Badge variant="outline" className="text-[10px] text-emerald-700 border-emerald-300 font-bold">
-                              Delay de digitação entre balões: ~2s
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <Badge variant="outline" className="text-[10px] border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B] font-bold">
+                              Validade PIX: Até Check-out (12h)
                             </Badge>
                             <Badge variant="secondary" className="text-[10px] font-bold">
                               Reserva Base: {selectedPreviewResCode === "sample" ? "Exemplo (Carlos Silva - Flat 113)" : selectedPreviewResCode}
@@ -5172,67 +5183,37 @@ export default function WhatsappAutomation() {
                           </div>
                         </div>
 
-                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                          {/* Mockup Balão 1 */}
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl rounded-tl-xs shadow-xs border border-emerald-100 dark:border-emerald-900/40 space-y-2 flex flex-col justify-between">
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          {/* Card 1: Oferta Sábado 19:00 (1 Balão Único) */}
+                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl rounded-tl-xs shadow-xs border border-[#0F3D4C]/20 dark:border-[#C5A059]/30 space-y-3 flex flex-col justify-between">
                             <div className="space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 uppercase tracking-wider">
-                                  Balão 1 • Abordagem Leve
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-[10px] font-black text-[#0F3D4C] dark:text-[#E5C98B] uppercase tracking-wider">
+                                  Oferta Principal • Sábado 19:00 (1 Balão)
                                 </span>
-                                <span className="text-[10px] text-muted-foreground">Sábado 19:00</span>
-                              </div>
-                              <p className="text-xs text-foreground whitespace-pre-wrap font-sans leading-relaxed">
-                                {renderPreviewText(
-                                  "Olá, {{primeiro_nome}}! Tudo bem? 😊\n" +
-                                  "Vi aqui que o seu check-out no Flat {{quarto}} está programado para amanhã (domingo) às 12h.\n\n" +
-                                  "Quer aproveitar o domingo inteiro descansando, sem precisar acordar cedo ou correr para arrumar as malas pela manhã? 🛌✨"
+                                {sundayOfferTpl && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                      selectTemplateForEditing(sundayOfferTpl)
+                                      setActiveTab("editor")
+                                    }}
+                                    className="h-6 px-2 text-[10px] font-bold gap-1 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                    Editar Oferta
+                                  </Button>
                                 )}
-                              </p>
-                            </div>
-                            <div className="text-right text-[10px] text-muted-foreground flex items-center justify-end gap-1 pt-1">
-                              <span>19:00</span>
-                              <CheckCheck className="w-3 h-3 text-sky-500 inline" />
-                            </div>
-                          </div>
-
-                          {/* Mockup Balão 2 */}
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl rounded-tl-xs shadow-xs border border-emerald-100 dark:border-emerald-900/40 space-y-2 flex flex-col justify-between">
-                            <div className="space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[10px] font-black text-blue-700 dark:text-blue-400 uppercase tracking-wider">
-                                  Balão 2 • Oferta & Bônus Segunda
-                                </span>
-                                <span className="text-[10px] text-muted-foreground">Sábado 19:00</span>
                               </div>
                               <p className="text-xs text-foreground whitespace-pre-wrap font-sans leading-relaxed">
                                 {renderPreviewText(
-                                  "Liberei uma condição especial para você ter check-out livre amanhã (pode sair a hora que quiser no domingo!) com {{percentual_desconto}}% de desconto: de {{valor_normal}} por apenas {{valor_promocional}}.\n\n" +
-                                  "🎁 E de bônus, já deixamos o seu flat liberado no sistema até segunda-feira às 12h sem custo extra — assim você pode sair no domingo mais tarde sem pressa, ou até dormir de domingo para segunda se resolver esticar!"
-                                )}
-                              </p>
-                            </div>
-                            <div className="text-right text-[10px] text-muted-foreground flex items-center justify-end gap-1 pt-1">
-                              <span>19:00</span>
-                              <CheckCheck className="w-3 h-3 text-sky-500 inline" />
-                            </div>
-                          </div>
-
-                          {/* Mockup Balão 3 */}
-                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl rounded-tl-xs shadow-xs border border-emerald-100 dark:border-emerald-900/40 space-y-2.5 flex flex-col justify-between">
-                            <div className="space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-[10px] font-black text-purple-700 dark:text-purple-400 uppercase tracking-wider">
-                                  Balão 3 • Botão Interativo PIX (Banco Inter)
-                                </span>
-                                <Badge variant="outline" className="text-[10px] font-mono text-purple-600 border-purple-200">
-                                  Só PIX (Sem Cartão)
-                                </Badge>
-                              </div>
-                              <p className="text-xs text-foreground whitespace-pre-wrap font-sans leading-relaxed">
-                                {renderPreviewText(
-                                  "⏳ Já deixei essa extensão pré-reservada para o seu flat por 30 minutos.\n\n" +
-                                  "Para garantir, basta tocar no botão abaixo para copiar o código PIX. Assim que você pagar, o nosso sistema já dá baixa e confirma sua estadia automaticamente! 👇"
+                                  sundayOfferTpl?.message ||
+                                    "Olá, {{primeiro_nome}}! 😊\n" +
+                                    "Seu check-out no Flat {{quarto}} é amanhã (domingo) às {{horario_checkout_domingo}}. Que tal aproveitar o domingo sem pressa? 🛌✨\n\n" +
+                                    "Liberei check-out livre no domingo com {{percentual_desconto}}% OFF: de {{valor_normal}} por apenas {{valor_promocional}} — e de bônus seu flat já fica liberado até segunda às 12h sem custo extra!\n\n" +
+                                    "⏳ Oferta e PIX válidos até amanhã às {{horario_checkout_domingo}} (sujeito à disponibilidade). Toque abaixo para copiar o PIX — a confirmação é automática:"
                                 )}
                               </p>
                             </div>
@@ -5241,8 +5222,54 @@ export default function WhatsappAutomation() {
                                 <span>📋 Copiar Código PIX</span>
                               </div>
                               <div className="text-right text-[10px] text-muted-foreground flex items-center justify-end gap-1">
-                                <span>19:00</span>
-                                <CheckCheck className="w-3 h-3 text-sky-500 inline" />
+                                <span>Sábado • 19:00</span>
+                                <CheckCheck className="w-3 h-3 text-emerald-500 inline" />
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Card 2: Lembrete Domingo 10:30 */}
+                          <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl rounded-tl-xs shadow-xs border border-[#C5A059]/40 space-y-3 flex flex-col justify-between">
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-[10px] font-black text-amber-700 dark:text-[#E5C98B] uppercase tracking-wider">
+                                  Lembrete Automático • Domingo 10:30
+                                </span>
+                                {sundayReminderTpl && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                      selectTemplateForEditing(sundayReminderTpl)
+                                      setActiveTab("editor")
+                                    }}
+                                    className="h-6 px-2 text-[10px] font-bold gap-1 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                    Editar Lembrete
+                                  </Button>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-muted-foreground">
+                                Enviado só se o hóspede ainda não pagou, não fez check-out e houver vaga real até segunda.
+                              </p>
+                              <p className="text-xs text-foreground whitespace-pre-wrap font-sans leading-relaxed">
+                                {renderPreviewText(
+                                  sundayReminderTpl?.message ||
+                                    "Bom dia, {{primeiro_nome}}! ☀️\n" +
+                                    "Passando rápido para lembrar que sua oferta de Domingo Sem Pressa no Flat {{quarto}} ({{percentual_desconto}}% OFF — {{valor_promocional}}, com bônus até segunda às 12h) continua ativa até às {{horario_checkout_domingo}}!\n\n" +
+                                    "Se ainda quiser ficar sem pressa hoje, basta tocar abaixo para copiar o PIX e confirmar na hora:"
+                                )}
+                              </p>
+                            </div>
+                            <div className="space-y-2 pt-1">
+                              <div className="w-full py-2 px-3 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50/70 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center justify-center gap-1.5 shadow-2xs">
+                                <span>📋 Copiar Código PIX</span>
+                              </div>
+                              <div className="text-right text-[10px] text-muted-foreground flex items-center justify-end gap-1">
+                                <span>Domingo • 10:30</span>
+                                <CheckCheck className="w-3 h-3 text-emerald-500 inline" />
                               </div>
                             </div>
                           </div>
@@ -5262,14 +5289,14 @@ export default function WhatsappAutomation() {
                             <Badge variant="outline" className="text-[10px] font-bold border-amber-300 text-amber-700 bg-amber-50/60 dark:bg-amber-950/30 dark:text-amber-300">
                               ⏳ {sundayUpsellSummary.expiredCount} Expiradas
                             </Badge>
-                            <Badge variant="outline" className="text-[10px] font-bold border-sky-300 text-sky-700 bg-sky-50/60 dark:bg-sky-950/30 dark:text-sky-300">
+                            <Badge variant="outline" className="text-[10px] font-bold border-emerald-300 text-emerald-700 bg-emerald-50/60 dark:bg-emerald-950/30 dark:text-emerald-300">
                               🟢 {sundayUpsellSummary.activeCount} Ativas
                             </Badge>
-                            <Badge variant="outline" className="text-[10px] font-bold border-emerald-300 text-emerald-700 bg-emerald-50/60 dark:bg-emerald-950/30 dark:text-emerald-300">
+                            <Badge variant="outline" className="text-[10px] font-bold border-emerald-400 text-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 dark:text-emerald-300">
                               ✅ {sundayUpsellSummary.paidCount} Pagas
                             </Badge>
                             {sundayUpsellSummary.eligibleNotSentCount > 0 && (
-                              <Badge variant="outline" className="text-[10px] font-bold border-purple-300 text-purple-700 bg-purple-50/60 dark:bg-purple-950/30 dark:text-purple-300">
+                              <Badge variant="outline" className="text-[10px] font-bold border-[#C5A059]/60 text-[#0F3D4C] bg-[#C5A059]/10 dark:text-[#E5C98B]">
                                 🆕 {sundayUpsellSummary.eligibleNotSentCount} Não enviadas
                               </Badge>
                             )}
@@ -5281,10 +5308,11 @@ export default function WhatsappAutomation() {
 
                         <div className="flex flex-wrap items-center gap-2">
                           {/* Seletor Rápido de Prazo de Validade */}
-                          <div className="flex items-center bg-muted/70 p-1 rounded-lg border text-[11px]">
+                          <div className="flex items-center bg-muted/70 p-1 rounded-lg border text-[11px] flex-wrap">
                             <span className="px-2 font-semibold text-muted-foreground hidden sm:inline">Validade:</span>
                             {(
                               [
+                                { id: "until_checkout", label: "Até Check-out (12h)" },
                                 { id: "30", label: "30 min" },
                                 { id: "60", label: "1h" },
                                 { id: "120", label: "2h" },
@@ -5297,7 +5325,7 @@ export default function WhatsappAutomation() {
                                 onClick={() => setSundayUpsellDurationOption(opt.id)}
                                 className={`px-2 py-1 rounded-md font-bold transition-colors ${
                                   sundayUpsellDurationOption === opt.id
-                                    ? "bg-emerald-600 text-white shadow-2xs"
+                                    ? "bg-[#0F3D4C] text-white shadow-2xs"
                                     : "text-muted-foreground hover:text-foreground"
                                 }`}
                               >

@@ -121,6 +121,7 @@ import {
   cleanWhatsAppPhone,
   sendZapiMessage,
   sendZapiDocument,
+  sendZapiImage,
   sendZapiOtpButton,
   evaluateZapiChannelPolicy,
   scheduleUpcomingReservationTriggers,
@@ -154,6 +155,7 @@ import {
   sanitizeAndDispatchTodaySub5Nps,
   resolveBestNpsGuestName,
   hasGuestAlreadyReviewedOnGoogle,
+  buildGoogleReviewedLookupIndex,
   markGuestGoogleReviewed,
   getReservationRecipients,
   hasNonFinancialChanges,
@@ -4787,10 +4789,10 @@ const DEFAULT_SITE_CONFIG = {
   ],
   gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 51,
+  gbpReviewCount: 53,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-12-05T15:13:00.160Z",
-  gbpSyncVersion: "2026-12-05-51-18",
+  gbpLastSyncedAt: "2026-12-07T13:36:53.826Z",
+  gbpSyncVersion: "2026-12-07-53-18",
   testimonials: [
     {
       id: 1,
@@ -7499,9 +7501,7 @@ export function reconcileUniversalIntegrity(incomingState = null) {
             const isManualAdminDeleteForSameCheckout =
               cDate === checkoutDate &&
               (c.status === "deleted" || c.isDeleted) &&
-              c.deletedBy !== "pre_reservation_expired" &&
-              c.deletedBy !== "reservation_cancelled" &&
-              c.deletedBy !== "auto_orphan_checkout_cleanup" &&
+              !isAutoSystemDeletedCleaning(c) &&
               (!c.deletedReservationId || Number(c.deletedReservationId) === Number(r.id)) &&
               (!r.createdAt || !c.deletedAt || c.deletedAt >= r.createdAt);
             const isResolvedCleanOrDeleted = c.status === "clean" || isManualAdminDeleteForSameCheckout;
@@ -8905,7 +8905,7 @@ function sanitizeContaminatedSmokingFlags(targetDb = db) {
   }
 
   if (cleaned) {
-    if (typeof invalidateGuestIndexCache === "function") invalidateGuestIndexCache();
+    if (typeof invalidateGuestCache === "function") invalidateGuestCache();
     if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   }
   return cleaned;
@@ -21713,9 +21713,7 @@ function reconcileCleaningRequests() {
       const cleanItem = items.find(i => i.status === "clean");
       const deletedItem = items.find(i =>
         (i.status === "deleted" || i.isDeleted) &&
-        i.deletedBy !== "pre_reservation_expired" &&
-        i.deletedBy !== "reservation_cancelled" &&
-        i.deletedBy !== "auto_orphan_checkout_cleanup"
+        !isAutoSystemDeletedCleaning(i)
       );
       const newerActiveAfterDelete = deletedItem ? items.find(i =>
         i !== deletedItem &&
@@ -21771,6 +21769,7 @@ function reconcileCleaningRequests() {
   }
 
   db.cleaningRequests = reconciled;
+  settleSupersededCleaningRequests(db);
   ensureUniqueRequestIds();
 }
 
@@ -24623,18 +24622,50 @@ export function vehicleDetailsDiffer(a, b) {
   return getVehicleSignature(a) !== getVehicleSignature(b);
 }
 
-// Recupera e consome veículo pré-informado via WhatsApp antes da criação da reserva (identificável pelo telefone)
-export function consumePendingVehicleForPhone(dbInstance, rawPhone) {
+// Recupera e consome veículo pré-informado via WhatsApp antes da criação da reserva (identificável pelo telefone ou cadastro CRM)
+export function consumePendingVehicleForPhone(dbInstance, rawPhone, extraMatch = null) {
   try {
     const activeDb = dbInstance || (typeof db !== "undefined" ? db : null);
-    if (!activeDb || !rawPhone) return null;
-    const digits = String(rawPhone).replace(/\D/g, "");
-    if (digits.length < 8) return null;
-    const suffix = digits.slice(-8);
+    if (!activeDb) return null;
+    const digits = String(rawPhone || "").replace(/\D/g, "");
+    const suffix = digits.length >= 8 ? digits.slice(-8) : "";
+    const targetGuestId = extraMatch?.guestId != null ? String(extraMatch.guestId) : "";
+    const normNameKey = (s) => {
+      const conn = new Set(["de", "da", "do", "dos", "das", "e"]);
+      const toks = String(s || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter((t) => Boolean(t) && !conn.has(t));
+      return toks.length >= 2 ? toks.join(" ") : "";
+    };
+    const targetNameNorm = normNameKey(extraMatch?.guestName || "");
+    if (!suffix && !targetGuestId && !targetNameNorm) return null;
+
+    const guestMatchesContact = (g) => {
+      if (!g) return false;
+      if (suffix) {
+        const phoneFields = [g.phone, g.whatsapp, g.phoneNumber, g.whatsappPhone];
+        for (const rawP of phoneFields) {
+          const gDigits = String(rawP || "").replace(/\D/g, "");
+          if (gDigits.length >= 8 && gDigits.slice(-8) === suffix) return true;
+        }
+      }
+      if (targetGuestId && g.id != null && String(g.id) === targetGuestId) return true;
+      if (targetNameNorm) {
+        const gNorm = normNameKey(g.fullName || g.name || "");
+        if (gNorm && gNorm === targetNameNorm) return true;
+      }
+      return false;
+    };
 
     let foundVehicle = null;
+    let matchedPhoneSuffix = suffix;
 
-    if (Array.isArray(activeDb.whatsappConversations)) {
+    if (suffix && Array.isArray(activeDb.whatsappConversations)) {
       for (const conv of activeDb.whatsappConversations) {
         const cDigits = String(conv?.phone || "").replace(/\D/g, "");
         if (cDigits.length >= 8 && cDigits.slice(-8) === suffix && conv.pendingVehicle?.plate) {
@@ -24652,10 +24683,10 @@ export function consumePendingVehicleForPhone(dbInstance, rawPhone) {
       }
     }
 
-    if (!foundVehicle && Array.isArray(activeDb.guests)) {
+    if (Array.isArray(activeDb.guests)) {
       for (const g of activeDb.guests) {
-        const gDigits = String(g?.phone || "").replace(/\D/g, "");
-        if (gDigits.length >= 8 && gDigits.slice(-8) === suffix && g.pendingVehicle?.plate) {
+        if (!guestMatchesContact(g)) continue;
+        if (!foundVehicle && g.pendingVehicle?.plate) {
           foundVehicle = {
             plate: String(g.pendingVehicle.plate).toUpperCase().trim(),
             brand: String(g.pendingVehicle.brand || "").trim(),
@@ -24663,9 +24694,27 @@ export function consumePendingVehicleForPhone(dbInstance, rawPhone) {
             color: String(g.pendingVehicle.color || "").trim(),
             updatedAt: g.pendingVehicle.updatedAt || new Date().toISOString()
           };
+          const gDigits = String(g.phone || g.whatsapp || g.phoneNumber || g.whatsappPhone || "").replace(/\D/g, "");
+          if (!matchedPhoneSuffix && gDigits.length >= 8) matchedPhoneSuffix = gDigits.slice(-8);
+        }
+        if (foundVehicle && g.pendingVehicle?.plate) {
           g.vehicle = { ...foundVehicle };
+          g.vehiclePlate = foundVehicle.plate;
+          g.vehicleBrand = foundVehicle.brand;
+          g.vehicleModel = foundVehicle.model;
+          g.vehicleColor = foundVehicle.color;
           delete g.pendingVehicle;
-          break;
+        }
+      }
+    }
+
+    // Limpa eventual espelho em whatsappConversations caso tenha sido consumido via cadastro CRM
+    if (foundVehicle && matchedPhoneSuffix && Array.isArray(activeDb.whatsappConversations)) {
+      for (const conv of activeDb.whatsappConversations) {
+        const cDigits = String(conv?.phone || "").replace(/\D/g, "");
+        if (cDigits.length >= 8 && cDigits.slice(-8) === matchedPhoneSuffix && conv.pendingVehicle?.plate) {
+          conv.lastConsumedVehicle = { ...foundVehicle };
+          delete conv.pendingVehicle;
         }
       }
     }
@@ -24690,6 +24739,31 @@ export function triggerGarageEmailNotification(db, saveDatabase, reservation, ve
 
     const cleanPlate = String(vehicle.plate).toUpperCase().trim();
     if (!cleanPlate) return null;
+
+    // Regra de Ciclo de Vida: jamais enviar autorização de garagem para reserva já encerrada, cancelada ou no passado
+    const resStatusLower = String(reservation.status || "").toLowerCase().trim();
+    const todayBrStr = new Date().toLocaleDateString("en-CA", { timeZone: "America/Sao_Paulo" });
+    const resCheckoutStr = String(reservation.checkoutDate || "").slice(0, 10);
+    const isEndedOrInactiveRes = Boolean(
+      ["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show", "concluida", "concluída", "checked_out", "checkout", "checkout_concluido", "completed", "finalizada", "encerrada"].includes(resStatusLower) ||
+      reservation.checkoutCompleted ||
+      reservation.checkoutDone ||
+      reservation.checkedOut ||
+      reservation.earlyCheckout ||
+      reservation.actualCheckoutAt ||
+      (resCheckoutStr && resCheckoutStr < todayBrStr)
+    );
+    if (isEndedOrInactiveRes && !options.force) {
+      console.log(`[GarageService ⛔] Liberação de garagem bloqueada para placa ${cleanPlate}: reserva ${reservation.code || reservation.id} já está encerrada/inativa (status=${resStatusLower}, checkout=${resCheckoutStr}).`);
+      return {
+        success: false,
+        skipped: true,
+        reason: "reservation_ended_or_inactive",
+        plate: cleanPlate,
+        checkinDate: reservation.checkinDate,
+        checkoutDate: reservation.checkoutDate
+      };
+    }
 
     // Normaliza os dados do veículo (sem apagar marca/modelo/cor já salvos para a mesma placa)
     const merged = mergeVehicleData(reservation.vehicle, vehicle);
@@ -25061,6 +25135,8 @@ function parseSpreadsheetBuffer(buf) {
     const processedKeys = new Set();
     const newRequests = [];
     const newCheckins = [];
+    const stayoverFlatsByDate = new Map();
+    const inHouseFlatsByDate = new Map();
 
     function getCellValue(col, row) {
       if (row === undefined) return "";
@@ -26311,9 +26387,7 @@ function getFlatRealtimeStatus(flatId, flatNumber, dateStr = getTodayStr(), prec
           !hasActiveDirtyYesterday &&
           cReqDate === yesterdayStr &&
           (c.status === "deleted" || Boolean(c.isDeleted)) &&
-          c.deletedBy !== "pre_reservation_expired" &&
-          c.deletedBy !== "reservation_cancelled" &&
-          c.deletedBy !== "auto_orphan_checkout_cleanup"
+          !isAutoSystemDeletedCleaning(c)
         ) {
           return true;
         }
@@ -26907,35 +26981,20 @@ async function dispatchServiceNotifications(action, order, flat, worker, extraDa
     // 2b. Enviar fotos via WhatsApp (somente na finalização)
     if (action === "finish" && Array.isArray(flat.photos) && flat.photos.length > 0) {
       const zapiCfg = db.zapiConfig;
-      const instanceId = zapiCfg?.instanceId?.trim();
-      const token = zapiCfg?.token?.trim();
-      const clientToken = zapiCfg?.clientToken?.trim();
-      const baseUrl = (zapiCfg?.baseUrl || "https://api.z-api.io").replace(/\/+$/, "");
       const sendImageToPhone = async (phone, photoUrl, caption) => {
-        if (!phone) return;
-        const policy = evaluateZapiChannelPolicy(zapiCfg, {
-          channelId: "reception",
-          phone,
-          message: caption || "",
-          db
-        });
-        if (!policy.allowed) return;
-        if (!instanceId || !token) return;
-        const url = `${baseUrl}/instances/${instanceId}/token/${token}/send-image`;
-        const headers = { "Content-Type": "application/json" };
-        if (clientToken) headers["Client-Token"] = clientToken;
+        if (!phone || !photoUrl || typeof sendZapiImage !== "function") return;
         try {
-          await fetch(url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-              phone: policy.targetPhone || phone,
-              image: photoUrl,
-              caption: policy.finalMessage || caption || ""
-            })
+          await sendZapiImage(zapiCfg, {
+            phone,
+            image: photoUrl,
+            caption: caption || "",
+            channelId: "reception",
+            recipientRole: "reception",
+            triggerEvent: "service_order_finish_photo",
+            db
           });
         } catch (imgErr) {
-          console.warn(`[ServiceOrder] Falha ao enviar foto ${photoUrl} via WhatsApp para ${policy.targetPhone || phone}:`, imgErr.message);
+          console.warn(`[ServiceOrder] Falha ao enviar foto ${photoUrl} via WhatsApp para ${phone}:`, imgErr.message);
         }
       };
 
@@ -29066,6 +29125,19 @@ function isReservationAnserveDndActiveForDate(r, dateStr) {
   return true;
 }
 
+const AUTO_CLEANING_DELETE_REASONS = new Set([
+  "pre_reservation_expired",
+  "reservation_cancelled",
+  "auto_orphan_checkout_cleanup",
+  "auto_superseded_breakfast_dishes",
+  "auto_superseded_by_cleaning",
+  "auto_superseded_by_later_clean"
+]);
+
+function isAutoSystemDeletedCleaning(c) {
+  return Boolean(c && AUTO_CLEANING_DELETE_REASONS.has(String(c.deletedBy || "")));
+}
+
 function isBreakfastDishesRequest(r) {
   if (!r) return false;
   return Boolean(
@@ -29078,6 +29150,135 @@ function isBreakfastDishesRequest(r) {
     r.cleaningRequest?.cleaningType === "breakfast_dishes" ||
     r.cleaningRequest?.type === "breakfast_dishes"
   );
+}
+
+/**
+ * #INS-096: Auto-liquida cards órfãos de `breakfast_dishes` (dias anteriores ou reserva encerrada/saída hoje)
+ * e cards históricos em `status: "dirty"` superados por uma faxina completa posterior (`status: "clean"`) no mesmo flat.
+ * Nunca toca em cards do dia corrente sem superação nem em cards `clean`, `cleaning_now`, `will_clean` ou `markedByAdmin`.
+ */
+export function settleSupersededCleaningRequests(
+  dbRef = db,
+  { todayStr = null, flatNumber = null, flatId = null, cleanedUpToDate = null, reason = null } = {}
+) {
+  if (!dbRef || !Array.isArray(dbRef.cleaningRequests) || dbRef.cleaningRequests.length === 0) {
+    return { settledBreakfastDishes: 0, settledHistoricalDirty: 0 };
+  }
+
+  const refToday = String(todayStr || getTodayStr()).substring(0, 10);
+  const nowIso = new Date().toISOString();
+  const normFlatKey = (num, id) => {
+    const cleanNum = String(num || "").replace(/\D/g, "");
+    if (cleanNum) return cleanNum;
+    if (id !== undefined && id !== null && String(id).trim() !== "") return `id_${id}`;
+    return "";
+  };
+  const targetFlatKey = (flatNumber || flatId != null) ? normFlatKey(flatNumber, flatId) : "";
+
+  let settledBreakfastDishes = 0;
+  let settledHistoricalDirty = 0;
+
+  // Caso 1: Uma limpeza completa acabou de ser concluída em um flat específico — liquida `breakfast_dishes` pendentes até a data
+  if (targetFlatKey && cleanedUpToDate) {
+    const cutoffDate = String(cleanedUpToDate).substring(0, 10);
+    for (const c of dbRef.cleaningRequests) {
+      if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+      if (!isBreakfastDishesRequest(c)) continue;
+      const cFlatKey = normFlatKey(c.flatNumber, c.flatId);
+      if (cFlatKey !== targetFlatKey) continue;
+      const cDate = String(c.requestDate || c.effectiveDate || "").substring(0, 10);
+      if (cDate && cDate <= cutoffDate) {
+        c.isDeleted = true;
+        c.status = "deleted";
+        c.deletedAt = nowIso;
+        c.deletedBy = reason || "auto_superseded_by_cleaning";
+        c.updatedAt = nowIso;
+        settledBreakfastDishes++;
+      }
+    }
+    return { settledBreakfastDishes, settledHistoricalDirty };
+  }
+
+  // Caso 2: Reconciliação global segura — mapeia a data mais recente de limpeza completa ("clean") por flat
+  const latestFullCleanDateByFlat = new Map();
+  for (const c of dbRef.cleaningRequests) {
+    if (!c || c.isDeleted || c.status === "deleted") continue;
+    if (c.status !== "clean") continue;
+    const isInst = Boolean(c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly);
+    if (isInst || isBreakfastDishesRequest(c)) continue;
+    const fKey = normFlatKey(c.flatNumber, c.flatId);
+    if (!fKey) continue;
+    const cDate = String(c.effectiveDate || c.requestDate || (c.completedAt ? getExecutionDateStr(c.completedAt) : "")).substring(0, 10);
+    if (!cDate) continue;
+    const prev = latestFullCleanDateByFlat.get(fKey);
+    if (!prev || cDate > prev) {
+      latestFullCleanDateByFlat.set(fKey, cDate);
+    }
+  }
+
+  const reservations = Array.isArray(dbRef.reservations) ? dbRef.reservations : [];
+
+  for (const c of dbRef.cleaningRequests) {
+    if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+    const cDate = String(c.requestDate || "").substring(0, 10);
+    if (!cDate) continue;
+    const fKey = normFlatKey(c.flatNumber, c.flatId);
+
+    // 2a. Cards de recolhimento de louça (`breakfast_dishes`) não concluídos:
+    //     são estritamente diários (nunca transferidos para outro dia) e inválidos se a estadia já encerrou/sai hoje.
+    if (isBreakfastDishesRequest(c)) {
+      let shouldSettleDishes = cDate < refToday;
+      if (!shouldSettleDishes && cDate === refToday) {
+        const linkedRes = reservations.find(r =>
+          (c.reservationId != null && r.id === c.reservationId) ||
+          (c.autoReservationId != null && r.id === c.autoReservationId) ||
+          (c.autoReservationCode && r.code === c.autoReservationCode)
+        );
+        if (linkedRes) {
+          const st = String(linkedRes.status || "").toLowerCase().trim();
+          const isEnded =
+            st === "cancelada" || st === "cancelado" || st === "cancelled" ||
+            st === "expirada" || st === "no_show" || st === "noshow" ||
+            st === "completed" || st === "checked_out" ||
+            Boolean(linkedRes.checkoutDone || linkedRes.earlyCheckout) ||
+            (linkedRes.checkoutDate && String(linkedRes.checkoutDate).substring(0, 10) <= refToday);
+          if (isEnded) shouldSettleDishes = true;
+        }
+      }
+      if (!shouldSettleDishes && fKey) {
+        const latestClean = latestFullCleanDateByFlat.get(fKey);
+        if (latestClean && latestClean >= cDate) {
+          shouldSettleDishes = true;
+        }
+      }
+      if (shouldSettleDishes) {
+        c.isDeleted = true;
+        c.status = "deleted";
+        c.deletedAt = nowIso;
+        c.deletedBy = "auto_superseded_breakfast_dishes";
+        c.updatedAt = nowIso;
+        settledBreakfastDishes++;
+      }
+      continue;
+    }
+
+    // 2b. Cards históricos em `status: "dirty"` superados por uma faxina completa posterior (`clean`) no mesmo flat
+    const isInst = Boolean(c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly);
+    if (isInst || c.status !== "dirty" || c.markedByAdmin || c.revertedToDirtyAt) continue;
+    if (cDate < refToday && fKey) {
+      const latestClean = latestFullCleanDateByFlat.get(fKey);
+      if (latestClean && latestClean > cDate) {
+        c.isDeleted = true;
+        c.status = "deleted";
+        c.deletedAt = nowIso;
+        c.deletedBy = "auto_superseded_by_later_clean";
+        c.updatedAt = nowIso;
+        settledHistoricalDirty++;
+      }
+    }
+  }
+
+  return { settledBreakfastDishes, settledHistoricalDirty };
 }
 
 function findActiveBreakfastOrderForReservationOnDate(reservation, dateStr) {
@@ -29519,6 +29720,13 @@ function getRequestsForDate(dateStr, isNested = false) {
     existingFlatNumbersForDate.add(fNumber);
   }
 
+  // 1.25. #INS-096: Saneia cards órfãos de recolhimento de louça (dias anteriores ou reserva encerrada/check-out)
+  // e cards históricos "dirty" já superados por limpeza completa posterior no mesmo flat.
+  const settledAudit = settleSupersededCleaningRequests(db, { todayStr: getTodayStr() });
+  if (settledAudit.settledBreakfastDishes > 0 || settledAudit.settledHistoricalDirty > 0) {
+    shouldSaveDb = true;
+  }
+
   // 1.3. Identifica e gera cards de Recolhimento de Louça de Café da Manhã (NÃO remunerados)
   // Exclusivo para reservas NÃO-B2B em dias intermediários (checkinDate < dateStr < checkoutDate)
   // com café incluso e pedido de café ativo (não cancelado) para a data consultada.
@@ -29555,7 +29763,8 @@ function getRequestsForDate(dateStr, isNested = false) {
       (String(c.flatNumber) === fNumber || Number(c.flatId) === Number(flat.id)) &&
       c.requestDate === dateStr &&
       isBreakfastDishesRequest(c) &&
-      (c.isDeleted || c.status === "deleted")
+      (c.isDeleted || c.status === "deleted") &&
+      !isAutoSystemDeletedCleaning(c)
     );
 
     const existingDishes = (db.cleaningRequests || []).find(c =>
@@ -29809,9 +30018,7 @@ function getRequestsForDate(dateStr, isNested = false) {
     const deletedExactCleaning = exactDateCleanings.find(c => c.isDeleted || c.status === "deleted");
     if (deletedExactCleaning && activeExactCleanings.length === 0) {
       const isAutoDeletedOtherRes = Boolean(
-        deletedExactCleaning.deletedBy === "pre_reservation_expired" ||
-        deletedExactCleaning.deletedBy === "reservation_cancelled" ||
-        deletedExactCleaning.deletedBy === "auto_orphan_checkout_cleanup" ||
+        isAutoSystemDeletedCleaning(deletedExactCleaning) ||
         (deletedExactCleaning.deletedReservationId && Number(pmsRes.id) !== Number(deletedExactCleaning.deletedReservationId))
       );
       const isNewResAfterDelete = Boolean(
@@ -32600,6 +32807,14 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
         const isAdmin = Boolean((userAuth && (userAuth.role === "admin" || userAuth.role === "dev")) || bodyMarkedByAdmin);
         if (isAdmin) {
           item.markedByAdmin = true;
+        }
+        if (!isBreakfastDishes) {
+          settleSupersededCleaningRequests(db, {
+            flatNumber: item.flatNumber,
+            flatId: item.flatId,
+            cleanedUpToDate: targetDate,
+            reason: "auto_superseded_by_cleaning"
+          });
         }
         if (!item.completedAt) {
           item.completedAt = customCompletedAt || now;
@@ -35390,18 +35605,23 @@ app.get("/api/flats/xray", (req, res) => {
     // 1d. Ocorrências / Avarias deste Flat
     const flatObs = allObservations.filter(o => Number(o.flatId) === flatId || String(o.flatNumber) === flatNumber);
     for (const obs of flatObs) {
+      const obsText = obs.text || obs.description || "";
+      const isAiSuggestion = obs.status === "sugestao_ia";
       timeline.push({
         id: `obs_${obs.id}`,
         source: "observation",
         obsId: obs.id,
         category: obs.category,
-        title: `Avaria / ${obs.category === "defeito" ? "Defeito" : "Manutenção"}`,
+        observationStatus: obs.status,
+        title: isAiSuggestion
+          ? "🤖 Sugestão da IA (Triagem)"
+          : `Avaria / ${obs.category === "defeito" ? "Defeito" : "Manutenção"}`,
         status: obs.status === "resolvida" ? "done" : "open_issue",
         date: obs.resolvedAt || obs.createdAt,
         createdAt: obs.createdAt,
         resolvedAt: obs.resolvedAt,
-        actor: obs.status === "resolvida" ? (obs.resolvedByUsername || "Admin") : (obs.authorUsername || "Camareira"),
-        description: obs.text + (obs.resolvedNote ? ` — Solução: ${obs.resolvedNote}` : ""),
+        actor: obs.status === "resolvida" ? (obs.resolvedByUsername || "Admin") : (obs.authorUsername || (isAiSuggestion ? "IA CorpFlats" : "Camareira")),
+        description: obsText + (obs.resolvedNote ? ` — Solução: ${obs.resolvedNote}` : ""),
         photos: []
       });
     }
@@ -35501,8 +35721,9 @@ app.get("/api/flats/xray", (req, res) => {
     // 4. Itens Atualmente Fora do Flat / Em Lavanderia ou Manutenção Externa
     const itemsOutside = flatDiary.filter(e => e.status === "in_progress_outside");
 
-    // 5. Ocorrências Abertas
-    const openIssues = flatObs.filter(o => o.status === "aberta");
+    // 5. Ocorrências Abertas (confirmadas/pendentes) e Sugestões da IA aguardando triagem (#INS-098)
+    const openIssues = flatObs.filter(o => o.status === "aberta" || o.status === "pendente");
+    const aiSuggestionIssues = flatObs.filter(o => o.status === "sugestao_ia");
 
     return {
       ...flat,
@@ -35519,6 +35740,8 @@ app.get("/api/flats/xray", (req, res) => {
       serviceInProgress,
       itemsOutside,
       openIssues,
+      aiSuggestionIssues,
+      totalPendingIssuesCount: openIssues.length + aiSuggestionIssues.length,
       preventiveStatuses,
       surveyResponses: flatSurveyResponses,
       serviceCoverage,
@@ -42897,7 +43120,8 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
       plate: room.vehiclePlate,
       model: room.vehicleModel || "",
       color: room.vehicleColor || ""
-    } : (i === 0 ? body.vehicle : null));
+    } : (i === 0 ? body.vehicle : null)) ||
+    consumePendingVehicleForPhone(db, g1Phone || (i === 0 ? solPhoneRaw : ""), { guestName: g1Name });
     const normalizedVehicle = rVehicleRaw && rVehicleRaw.plate
       ? {
           plate: String(rVehicleRaw.plate).toUpperCase().trim(),
@@ -44149,6 +44373,7 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
       }
     }
 
+    const directInitialConfirmEvent = isReservationForToday(reservation) ? "sameday_reservation" : "reservation_created";
     if (reservation.status === "pre_reserva") {
       triggerImmediateWhatsApp(db, saveDatabase, "pre_reservation_created", reservation, directBaseUrl);
     } else if (isSeparateRequester && isMissingGuestDataForCredential(reservation)) {
@@ -44162,10 +44387,10 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
         console.warn("[Direct Booking Credential Email] Aviso:", err.message);
       });
       if (cleanPhone.length >= 10) {
-        triggerImmediateWhatsApp(db, saveDatabase, "reservation_created", reservation, directBaseUrl);
+        triggerImmediateWhatsApp(db, saveDatabase, directInitialConfirmEvent, reservation, directBaseUrl);
       }
     } else {
-      triggerImmediateWhatsApp(db, saveDatabase, "reservation_created", reservation, directBaseUrl);
+      triggerImmediateWhatsApp(db, saveDatabase, directInitialConfirmEvent, reservation, directBaseUrl);
     }
 
     // Gatilho E-mail Recepção: Apenas se a reserva estiver confirmada (paga), para hoje E com hóspede já identificado.
@@ -45967,19 +46192,31 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
           // Dispara o lembrete quando atingir reminderAt e ainda faltar pelo menos 1 minuto para expirar
           if (!isNaN(remMs) && nowMs >= remMs && (expMs - nowMs) >= 60 * 1000) {
             const rPkgRem = r.packageId || r.packageCode;
+            const isPendingPreResSib = (s) => {
+              const sSt = String(s?.status || "").toLowerCase().trim();
+              return sSt === "pre_reserva" || sSt === "pendente" || sSt === "pending_payment";
+            };
             r.preReservationReminderSentAt = nowIso;
             r.updatedAt = nowIso;
             if (rPkgRem) {
               for (const sib of getPackageReservations(targetDb, rPkgRem)) {
-                sib.preReservationReminderSentAt = nowIso;
-                sib.updatedAt = nowIso;
+                if (sib.id === r.id || isPendingPreResSib(sib)) {
+                  sib.preReservationReminderSentAt = nowIso;
+                  sib.updatedAt = nowIso;
+                }
               }
             }
             remindedCount++;
 
             if (Array.isArray(targetDb.whatsappQueue)) {
+              const pkgPendingCodes = rPkgRem
+                ? getPackageReservations(targetDb, rPkgRem)
+                    .filter((s) => s.id === r.id || isPendingPreResSib(s))
+                    .map((s) => s.code)
+                    .filter(Boolean)
+                : [];
               const siblingCodes = rPkgRem
-                ? new Set([String(rPkgRem).toUpperCase(), ...getPackageReservations(targetDb, rPkgRem).map((s) => s.code).filter(Boolean)])
+                ? new Set([String(rPkgRem).toUpperCase(), ...pkgPendingCodes])
                 : null;
               for (const qItem of targetDb.whatsappQueue) {
                 if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
@@ -46007,9 +46244,14 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
             if (typeof triggerImmediateWhatsApp === "function") {
               const pkgRemSummary = rPkgRem ? computePackageSummary(targetDb, rPkgRem) : null;
               const activeRemItems = pkgRemSummary ? pkgRemSummary.items.filter(x => x.isActive) : [];
-              const pkgRemGuests = activeRemItems.reduce((acc, x) => acc + Math.max(1, Number(x.guestCount) || 1), 0);
-              const minRemIn = activeRemItems.map(x => x.checkinDate).filter(Boolean).sort()[0] || r.checkinDate;
-              const maxRemOut = activeRemItems.map(x => x.checkoutDate).filter(Boolean).sort().slice(-1)[0] || r.checkoutDate;
+              const pendingRemItemsRaw = activeRemItems.filter((x) => isPendingPreResSib(x));
+              const remItemsForPayload = pendingRemItemsRaw.length > 0 ? pendingRemItemsRaw : activeRemItems;
+              const pkgRemGuests = remItemsForPayload.reduce((acc, x) => acc + Math.max(1, Number(x.guestCount) || 1), 0);
+              const pkgRemTotal = Math.round(remItemsForPayload.reduce((acc, x) => acc + (Number(x.totalAmount) || 0), 0) * 100) / 100;
+              const pkgRemPaid = Math.round(remItemsForPayload.reduce((acc, x) => acc + (Number(x.paidAmount) || 0), 0) * 100) / 100;
+              const pkgRemFlats = Array.from(new Set(remItemsForPayload.map(x => x.flatNumber).filter(Boolean))).join(" e ");
+              const minRemIn = remItemsForPayload.map(x => x.checkinDate).filter(Boolean).sort()[0] || r.checkinDate;
+              const maxRemOut = remItemsForPayload.map(x => x.checkoutDate).filter(Boolean).sort().slice(-1)[0] || r.checkoutDate;
               triggerImmediateWhatsApp(
                 targetDb,
                 saveFn,
@@ -46021,11 +46263,11 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
                         code: pkgRemSummary.packageCode,
                         packageCode: pkgRemSummary.packageCode,
                         requesterPortalToken: pkgRemSummary.requesterPortalToken,
-                        totalAmount: pkgRemSummary.totalAmount,
-                        paidAmount: pkgRemSummary.paidAmount,
+                        totalAmount: pkgRemTotal || pkgRemSummary.totalAmount,
+                        paidAmount: pendingRemItemsRaw.length > 0 ? pkgRemPaid : pkgRemSummary.paidAmount,
                         pixCopiaECola: pkgRemSummary.pixCopiaECola || r.packagePixCopiaECola || r.pixCopiaECola || "",
                         packagePixCopiaECola: pkgRemSummary.pixCopiaECola || r.packagePixCopiaECola || r.pixCopiaECola || "",
-                        flatNumber: activeRemItems.map(x => x.flatNumber).join(" e "),
+                        flatNumber: pkgRemFlats || r.flatNumber,
                         guestCount: pkgRemGuests || r.guestCount,
                         adults: pkgRemGuests || r.adults,
                         checkinDate: minRemIn,
@@ -46069,11 +46311,28 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
 
     if (Array.isArray(targetDb.whatsappQueue)) {
       const rPkgExpUpper = String(r.packageCode || r.packageId || "").trim().toUpperCase();
+      const hasOtherActivePreResSibs = Boolean(
+        rPkgExpUpper &&
+        getPackageReservations(targetDb, rPkgExpUpper).some((s) => {
+          if (!s || s.id === r.id) return false;
+          const sSt = String(s.status || "").toLowerCase().trim();
+          if (sSt !== "pre_reserva" && sSt !== "pendente" && sSt !== "pending_payment") return false;
+          const sExpMs = s.expiresAt ? new Date(s.expiresAt).getTime() : NaN;
+          // Se o irmão ainda tem prazo futuro, o item de nível de pacote continua válido para ele
+          return isNaN(sExpMs) || sExpMs > nowMs;
+        })
+      );
       for (const qItem of targetDb.whatsappQueue) {
         if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
+        const matchesPkgQueue = Boolean(
+          !hasOtherActivePreResSibs &&
+          rPkgExpUpper &&
+          qItem.reservationCode &&
+          String(qItem.reservationCode).trim().toUpperCase() === rPkgExpUpper
+        );
         const sameRes =
           (qItem.reservationCode && r.code && qItem.reservationCode === r.code) ||
-          (rPkgExpUpper && qItem.reservationCode && String(qItem.reservationCode).trim().toUpperCase() === rPkgExpUpper) ||
+          matchesPkgQueue ||
           (qItem.reservationId && r.id && qItem.reservationId === r.id);
         if (sameRes) {
           qItem.status = "cancelled";
@@ -46104,26 +46363,56 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       const rPkgExp = r.packageId || r.packageCode;
       if (rPkgExp) {
         const allPkgSibs = getPackageReservations(targetDb, rPkgExp);
-        for (const sib of allPkgSibs) {
+        const isPendingStatus = (st) => {
+          const low = String(st || "").toLowerCase().trim();
+          return low === "pre_reserva" || low === "pendente" || low === "pending_payment";
+        };
+        const expiredBatchSibs = allPkgSibs.filter((s) => {
+          if (!s) return false;
+          if (s.id === r.id) return true;
+          if (s.status === "expirada" && s.expiredAt === nowIso) return true;
+          if (isPendingStatus(s.status) && s.expiresAt) {
+            const sExpMs = new Date(s.expiresAt).getTime();
+            const sTot = Number(s.totalAmount) || 0;
+            const sPaid = Number(s.paidAmount) || 0;
+            if (!isNaN(sExpMs) && sExpMs <= nowMs && (sTot <= 0 || sPaid < sTot - 0.01)) {
+              return true;
+            }
+          }
+          return false;
+        });
+        const targetExpiredSibs = expiredBatchSibs.length > 0 ? expiredBatchSibs : [r];
+        const expiredBatchIds = new Set(targetExpiredSibs.map((s) => s.id));
+        for (const sib of targetExpiredSibs) {
           sib.expiredWhatsappSentAt = nowIso;
         }
-        const nonCancelledSibs = allPkgSibs.filter((s) => s.status !== "cancelada" && s.status !== "cancelled");
-        const pkgFlatsJoined = nonCancelledSibs.map((s) => s.flatNumber).filter(Boolean).join(" e ");
-        const pkgTotalAmt = Math.round(nonCancelledSibs.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0) * 100) / 100;
-        const pkgGuestSum = nonCancelledSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
-        const minCheckin = nonCancelledSibs.map((s) => s.checkinDate).filter(Boolean).sort()[0] || r.checkinDate;
-        const maxCheckout = nonCancelledSibs.map((s) => s.checkoutDate).filter(Boolean).sort().slice(-1)[0] || r.checkoutDate;
+        const confirmedRemainingSibs = allPkgSibs.filter((s) => {
+          if (!s || expiredBatchIds.has(s.id)) return false;
+          const sSt = String(s.status || "").toLowerCase().trim();
+          return sSt !== "cancelada" && sSt !== "cancelled" && sSt !== "expirada";
+        });
+        const pkgFlatsJoined = Array.from(
+          new Set(targetExpiredSibs.map((s) => s.flatNumber).filter(Boolean))
+        ).join(" e ");
+        const pkgTotalAmt = Math.round(targetExpiredSibs.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0) * 100) / 100;
+        const pkgGuestSum = targetExpiredSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
+        const minCheckin = targetExpiredSibs.map((s) => s.checkinDate).filter(Boolean).sort()[0] || r.checkinDate;
+        const maxCheckout = targetExpiredSibs.map((s) => s.checkoutDate).filter(Boolean).sort().slice(-1)[0] || r.checkoutDate;
+        const confirmedFlatsJoined = Array.from(
+          new Set(confirmedRemainingSibs.map((s) => s.flatNumber).filter(Boolean))
+        ).join(" e ");
         expiredPayload = {
           ...expiredPayload,
           code: r.packageCode || r.packageId,
           packageCode: r.packageCode || r.packageId,
-          requesterPortalToken: r.requesterPortalToken || nonCancelledSibs.find((s) => s.requesterPortalToken)?.requesterPortalToken || "",
+          requesterPortalToken: r.requesterPortalToken || targetExpiredSibs.find((s) => s.requesterPortalToken)?.requesterPortalToken || "",
           flatNumber: pkgFlatsJoined || r.flatNumber,
           totalAmount: pkgTotalAmt || r.totalAmount,
           guestCount: pkgGuestSum || r.guestCount,
           adults: pkgGuestSum || r.adults,
           checkinDate: minCheckin,
-          checkoutDate: maxCheckout
+          checkoutDate: maxCheckout,
+          ...(confirmedFlatsJoined ? { _packagePartialExpirationConfirmedFlats: confirmedFlatsJoined } : {})
         };
       }
       triggerImmediateWhatsApp(
@@ -52627,16 +52916,27 @@ app.post("/api/pms/reservations", async (req, res) => {
     brand: req.body.vehicleBrand || "",
     model: req.body.vehicleModel || "",
     color: req.body.vehicleColor || ""
-  } : null) || consumePendingVehicleForPhone(db, primaryPhone || newReservation.guestPhone);
+  } : null) || consumePendingVehicleForPhone(db, primaryPhone || newReservation.guestPhone, {
+    guestId: guest?.id || null,
+    guestName: primaryName
+  });
 
   if (vehicleInput && vehicleInput.plate) {
+    const normVehPlate = String(vehicleInput.plate).toUpperCase().trim();
+    const normVehBrand = (vehicleInput.brand || "").trim();
+    const normVehModel = (vehicleInput.model || "").trim();
+    const normVehColor = (vehicleInput.color || "").trim();
     newReservation.vehicle = {
-      plate: String(vehicleInput.plate).toUpperCase().trim(),
-      brand: (vehicleInput.brand || "").trim(),
-      model: (vehicleInput.model || "").trim(),
-      color: (vehicleInput.color || "").trim(),
+      plate: normVehPlate,
+      brand: normVehBrand,
+      model: normVehModel,
+      color: normVehColor,
       updatedAt: new Date().toISOString()
     };
+    newReservation.vehiclePlate = normVehPlate;
+    newReservation.vehicleBrand = normVehBrand;
+    newReservation.vehicleModel = normVehModel;
+    newReservation.vehicleColor = normVehColor;
   }
 
   const duplicatedFromCodeClean = req.body.duplicatedFromCode ? String(req.body.duplicatedFromCode).trim() : "";
@@ -59738,6 +60038,22 @@ app.post(["/api/pms/reservations/:id/resend-checkin-link", "/api/reception/reser
   const normalizedWaPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
   const waWebUrl = `https://wa.me/${normalizedWaPhone}?text=${encodeURIComponent(waWebText)}`;
 
+  // Cooldown anti-duplo-clique (60s por reserva + guestIndex + telefone)
+  if (process.env.NODE_ENV !== "test" && !req.body?.force) {
+    if (!globalThis.__resendCheckinLinkCooldown) globalThis.__resendCheckinLinkCooldown = new Map();
+    const rcKey = `${reservation.code || reservation.id}:${safeGuestIndex}:${cleanPhone.slice(-8)}`;
+    const lastSentMs = globalThis.__resendCheckinLinkCooldown.get(rcKey) || 0;
+    if (Date.now() - lastSentMs < 60 * 1000) {
+      const waitSec = Math.ceil((60 * 1000 - (Date.now() - lastSentMs)) / 1000);
+      return res.status(429).json({
+        error: `Link de check-in já reenviado há instantes. Aguarde ${waitSec}s para reenviar novamente.`,
+        cooldownRemaining: waitSec,
+        waWebUrl
+      });
+    }
+    globalThis.__resendCheckinLinkCooldown.set(rcKey, Date.now());
+  }
+
   try {
     let sendResult = { success: false };
     if (typeof sendZapiMessage === "function") {
@@ -61735,6 +62051,18 @@ app.post(["/api/pms/guest-lobby-phone/:code", "/api/public/guest-lobby-phone/:co
     // em segundo plano para redirecionar o hóspede sem atraso para o formulário padrão de Check-in
     setImmediate(async () => {
       try {
+        // Só força reenvio no QR Code /chegada se este telefone ainda NÃO recebeu a confirmação inicial (evita rajada antes de /pre-checkin)
+        const alreadyReceivedInitialConfirm = (db.whatsappHistory || []).some(h => {
+          if (!h || h.status !== "sent") return false;
+          const isInitEv = ["reservation_created", "payment_confirmed", "sameday_reservation", "package_guest_instructions"].includes(String(h.triggerEvent || ""));
+          if (!isInitEv) return false;
+          const sameRes = (r.code && String(h.reservationCode || "").toUpperCase() === String(r.code).toUpperCase()) || (r.id && String(h.reservationId || "") === String(r.id));
+          if (!sameRes) return false;
+          const hDigits = String(h.guestPhone || h.phone || "").replace(/\D/g, "");
+          return Boolean(hDigits && cleanPhoneDigits && hDigits.slice(-8) === cleanPhoneDigits.slice(-8));
+        });
+        const shouldForceLobbyResend = !alreadyReceivedInitialConfirm;
+
         if (safeGuestIndex === 1 && r.status !== "pre_reserva" && r.status !== "cancelada") {
           dispatchConfirmedReservationToReceptionAndGarage(r, "guest_lobby_whatsapp_captured").catch(() => {});
         }
@@ -61752,7 +62080,7 @@ app.post(["/api/pms/guest-lobby-phone/:code", "/api/public/guest-lobby-phone/:co
               appendMessageToConversation,
               saveDatabase,
               onlyGuestIndices: [safeGuestIndex],
-              forceResend: true,
+              forceResend: shouldForceLobbyResend,
               skipWhatsAppPreCheck: true
             });
             try {
@@ -61764,7 +62092,7 @@ app.post(["/api/pms/guest-lobby-phone/:code", "/api/public/guest-lobby-phone/:co
           await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, {
             baseUrl,
             onlyGuestIndices: [safeGuestIndex],
-            forceResendInstructions: true
+            forceResendInstructions: shouldForceLobbyResend
           });
         }
       } catch (errWa) {
@@ -65355,6 +65683,26 @@ async function notifyLostItemGuest({ item, photoBase64 = "", db, saveDatabase, b
   }
 
   const footerText = customTpl?.footer !== undefined ? customTpl.footer : "CorpFlats • Governança & Hospitalidade";
+  // Conecta o texto editável de tpl_lost_item_registered (/whatsapp-automation) ao disparo real
+  if (customTpl?.message && typeof customTpl.message === "string" && customTpl.message.trim() && typeof resolveWhatsAppTags === "function") {
+    const resolvedContactLink = buttons[0]?.url || "";
+    const lostResCtx = {
+      guestName: item.lastGuestName || guestFirstName,
+      guestPhone: cleanGuestPhone,
+      flatNumber: String(item.flatNumber || ""),
+      description: item.description || "",
+      itemDescription: item.description || "",
+      locationInRoom: item.locationInRoom || "",
+      maidName: maidName || "Camareira",
+      foundBy: maidName || "Camareira",
+      maidPhone: cleanMaidPhone || "",
+      maidWhatsAppUrl: resolvedContactLink
+    };
+    const renderedTplMsg = resolveWhatsAppTags(customTpl.message, lostResCtx, db, "", "guest", customTpl);
+    if (renderedTplMsg && renderedTplMsg.trim()) {
+      msg = renderedTplMsg.trim();
+    }
+  }
   const itemImage = item.photoUrl || "";
   const itemImageBase64 = (photoBase64 && typeof photoBase64 === "string" && photoBase64.startsWith("data:image/"))
     ? photoBase64
@@ -66225,6 +66573,28 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
         item.refundStatus = refOut?.status || item.refundStatus;
         item.refundedAmount = refOut?.refundedAmount || 0;
         item.refundReceiptId = refOut?.refund?.receiptId || null;
+      }
+    }
+    // Garante disparo do template oficial reservation_cancelled também no cancelamento de item/pacote via DELETE
+    if (typeof triggerImmediateWhatsApp === "function") {
+      const cancelNotifyItems = (pkgCancelOut.cancelledItems || []).length > 0
+        ? pkgCancelOut.cancelledItems
+        : [{ id: r.id, refundStatus: r.refundStatus, refundedAmount: r.refundAmount }];
+      for (const cIt of cancelNotifyItems) {
+        const cRes = (db.reservations || []).find((x) => x && String(x.id) === String(cIt.id));
+        if (!cRes) continue;
+        const matchedRef = pkgDeleteRefunds.find((rf) => rf && String(rf.reservationId) === String(cRes.id));
+        try {
+          await triggerImmediateWhatsApp(
+            db,
+            saveDatabase,
+            "reservation_cancelled",
+            matchedRef ? { ...cRes, _refundRecord: matchedRef } : cRes,
+            baseUrlPkg
+          );
+        } catch (cancWaErr) {
+          console.warn(`[DELETE Package Item] Aviso ao disparar reservation_cancelled (${cRes.code || cRes.id}):`, cancWaErr?.message || cancWaErr);
+        }
       }
     }
     try {
@@ -72702,7 +73072,8 @@ app.post("/api/reception/reservations/:id/request-early-checkin-analysis", async
         message: adminMsg,
         title: "Análise de Early Check-in • Portaria",
         footer: "CorpFlats • Terminal da Portaria",
-        channelId: "admin_alerts",
+        channelId: "ai_agent",
+        isAdminAlert: true,
         recipientRole: "admin",
         triggerEvent: "reception_early_checkin_request",
         db
@@ -73768,6 +74139,12 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
           `Porém, não localizamos um *CPF* válido no seu cadastro. Por favor, responda esta mensagem com o seu *CPF* (ou *CNPJ*, caso prefira emitir em nome de empresa) que eu já incluo no cadastro, emito a nota e envio o PDF oficial por aqui na hora! ✨`;
 
       let promptSent = false;
+      const shouldDeferCheckoutWa = Boolean(
+        process.env.NODE_ENV !== "test" &&
+        !_checkoutAutoNfseTestHooks &&
+        !options.skipCheckoutDelay &&
+        ["link_digital", "flat_vacancy_card", "housekeeping_sync", "cleaning_card_vacant", "cleaning_started", "cleaning_completed", "pms_edit", "reception_pms", "minibar_portal"].includes(String(options.triggerSource || ""))
+      );
       if (safeWhatsappTargetPhone && safeWhatsappTargetPhone.length >= 10 && !primaryRes.missingDocPromptSentAt) {
         try {
           let zRes = null;
@@ -73775,7 +74152,7 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
             zRes = await _checkoutAutoNfseTestHooks.sendZapiMessage(db.zapiConfig || {}, {
               phone: safeWhatsappTargetPhone,
               message: docPromptText,
-              channelId: "reservations",
+              channelId: "guest_schedule",
               recipientRole: "guest",
               triggerEvent: "checkout_auto_nfse_request_doc",
               bypassTestMode: true,
@@ -73783,16 +74160,27 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
             });
             promptSent = Boolean(zRes?.success !== false);
           } else if (process.env.NODE_ENV !== "test" && typeof sendZapiMessage === "function") {
-            zRes = await sendZapiMessage(db.zapiConfig || {}, {
+            const dispatchDocPromptNow = () => sendZapiMessage(db.zapiConfig || {}, {
               phone: safeWhatsappTargetPhone,
               message: docPromptText,
-              channelId: "reservations",
+              channelId: "guest_schedule",
               recipientRole: "guest",
               triggerEvent: "checkout_auto_nfse_request_doc",
               bypassTestMode: true,
               db
             });
-            promptSent = Boolean(zRes?.success);
+            if (shouldDeferCheckoutWa) {
+              // Espaça em 2 minutos após o checkout_completed para não sufocar o cliente no mesmo segundo
+              const tmrDoc = setTimeout(() => {
+                if (primaryRes.invoiceId || primaryRes.autoInvoiceStatus === "emitted") return;
+                dispatchDocPromptNow().catch(err => console.warn("[Checkout Auto-NFS-e Deferred Doc Prompt]", err?.message));
+              }, 120 * 1000);
+              if (tmrDoc && typeof tmrDoc.unref === "function") tmrDoc.unref();
+              promptSent = true;
+            } else {
+              zRes = await dispatchDocPromptNow();
+              promptSent = Boolean(zRes?.success);
+            }
           }
 
           if (promptSent) {
@@ -73977,12 +74365,35 @@ async function runCheckoutAutoBillingAndNfse(reservation, options = {}) {
       skipAutoWhatsapp: Boolean((resolvedHideFromGuest || !autoDeliveryPlan.flags.guest) && !safeWhatsappTargetPhone && autoDeliveryPlan.whatsappTargets.length === 0)
     };
 
+    const shouldDeferNfseWaAfterCheckout = Boolean(
+      !nfsePayload.skipAutoWhatsapp &&
+      process.env.NODE_ENV !== "test" &&
+      !_checkoutAutoNfseTestHooks &&
+      !options.skipCheckoutDelay &&
+      ["link_digital", "flat_vacancy_card", "housekeeping_sync", "cleaning_card_vacant", "cleaning_started", "cleaning_completed", "pms_edit", "reception_pms", "minibar_portal"].includes(String(options.triggerSource || ""))
+    );
+    if (shouldDeferNfseWaAfterCheckout) {
+      nfsePayload.skipAutoWhatsapp = true;
+    }
+
     const nfseOut = await executeNfseEmissionInternal(nfsePayload);
     if (nfseOut && nfseOut.success && nfseOut.invoice) {
       result.autoInvoiceEmitted = true;
       result.autoInvoiceNumber = nfseOut.numeroNfse;
       result.autoInvoicePdf = nfseOut.pdfUrl || nfseOut.danfseUrl;
       result.invoice = nfseOut.invoice;
+
+      if (shouldDeferNfseWaAfterCheckout && typeof dispatchNfseInvoiceWhatsApp === "function") {
+        const invToDispatchLater = nfseOut.invoice;
+        const tmrNfse = setTimeout(() => {
+          dispatchNfseInvoiceWhatsApp(invToDispatchLater, {
+            sendZapi: true,
+            channelId: "guest_schedule",
+            bypassTestMode: true
+          }).catch(err => console.warn("[Checkout Auto-NFS-e Deferred WhatsApp]", err?.message));
+        }, 120 * 1000);
+        if (tmrNfse && typeof tmrNfse.unref === "function") tmrNfse.unref();
+      }
 
       // Se a NFS-e foi emitida, havia destinatário WhatsApp elegível, mas o envio Z-API falhou (ex.: canal pausado), alerta o gestor!
       if (
@@ -81310,6 +81721,7 @@ export function calculatePmsTariffQuote({
   channel = "direct",
   guests = 1,
   includeBreakfast = false,
+  extraMattress = false,
   flatId = null
 } = {}) {
   const cinStr = String(checkin || "").trim().slice(0, 10);
@@ -81349,6 +81761,11 @@ export function calculatePmsTariffQuote({
     includeBreakfast === true ||
     includeBreakfast === 1 ||
     ["true", "1", "yes", "sim"].includes(String(includeBreakfast || "").toLowerCase().trim());
+  const withExtraMattress =
+    guestCount >= 3 ||
+    extraMattress === true ||
+    extraMattress === 1 ||
+    ["true", "1", "yes", "sim"].includes(String(extraMattress || "").toLowerCase().trim());
 
   const cleanFlatId =
     flatId === null ||
@@ -81392,7 +81809,7 @@ export function calculatePmsTariffQuote({
       ? roundMoney(baseChannelRate * (1 - stayDiscountPct))
       : baseChannelRate;
     const breakfastAddon = withBreakfast ? roundMoney(bfForChannel * guestCount) : 0;
-    const extraBedAddon = guestCount >= 3 ? extraBedForChannel : 0;
+    const extraBedAddon = withExtraMattress ? extraBedForChannel : 0;
     const rate = roundMoney(roomRate + breakfastAddon + extraBedAddon);
     return {
       date: dayStr,
@@ -81446,6 +81863,7 @@ export function calculatePmsTariffQuote({
     flatId: cleanFlatId,
     guests: guestCount,
     includeBreakfast: withBreakfast,
+    extraMattress: withExtraMattress,
     channelMarkupPct: chanMarkupPct,
     stayDiscountPct,
     breakfastSurchargePerGuest: bfForChannel,
@@ -81466,13 +81884,14 @@ export function calculatePmsTariffQuote({
 
 app.get("/api/pms/tariff-quote", (req, res) => {
   res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-  const { checkin, checkout, channel = "booking", guests = "1", includeBreakfast = "false", flatId = null } = req.query;
+  const { checkin, checkout, channel = "booking", guests = "1", includeBreakfast = "false", extraMattress = "false", flatId = null } = req.query;
   const quote = calculatePmsTariffQuote({
     checkin,
     checkout,
     channel,
     guests,
     includeBreakfast,
+    extraMattress,
     flatId
   });
   if (quote.error) {
@@ -84821,15 +85240,13 @@ app.delete("/api/nfse/invoices/:id", (req, res) => {
 
 // ─── Chat / Assistente Fiscal Inteligente (Extração Rápida de Dados) ─────────
 app.post("/api/nfse/chat-parse", (req, res) => {
-  const { message = "" } = req.body;
-  if (!message || !message.trim()) {
+  const { message = "" } = req.body || {};
+  if (!message || !String(message).trim()) {
     return res.status(400).json({ error: "Mensagem vazia." });
   }
-  const parsed = parseInvoiceChatPrompt(message);
-  res.json({
-    success: true,
-    data: parsed,
-    message: "Dados extraídos com sucesso para preenchimento da NFS-e!"
+  return res.status(501).json({
+    success: false,
+    error: "Extração automática via chat fiscal indisponível nesta versão."
   });
 });
 
@@ -92838,6 +93255,79 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
   });
 });
 
+/**
+ * #INS-097: Regra unificada de elegibilidade de uma reserva para café da manhã em uma data específica.
+ * IMPORTANTE: No-show é considerado SOMENTE quando explicitamente marcado pela equipe/OTA (`status: "no_show"` / `noShow: true`).
+ * NUNCA inferir no-show pela ausência de clique no link de check-in (muitos hóspedes entram no flat sem clicar no link).
+ */
+export function isReservationEligibleForBreakfastOnDate(
+  r,
+  targetDate,
+  { todayStr = null, deliveryTime = null } = {}
+) {
+  if (!r || !targetDate) return { eligible: false, reason: "invalid_reservation" };
+  const st = String(r.status || "").toLowerCase().trim();
+
+  if (st === "cancelada" || st === "cancelado" || st === "cancelled") {
+    return { eligible: false, reason: "cancelled" };
+  }
+  if (st === "no_show" || st === "noshow" || r.noShow === true || r.isNoShow === true) {
+    return { eligible: false, reason: "no_show" };
+  }
+  if (st === "expirada" || isPreReservationBlocked(r)) {
+    return { eligible: false, reason: "pre_reservation" };
+  }
+  if (r.isRoomMoveHistoricalSegment === true) {
+    return { eligible: false, reason: "room_move_historical" };
+  }
+  if (!hasReservationBreakfast(r)) {
+    return { eligible: false, reason: "no_breakfast" };
+  }
+
+  const cin = String(r.checkinDate || "").substring(0, 10);
+  const cout = String(r.checkoutDate || "").substring(0, 10);
+  const tDate = String(targetDate).substring(0, 10);
+  if (!cin || !cout) return { eligible: false, reason: "missing_dates" };
+
+  const inDateRange = cin === cout ? (tDate === cin) : (tDate > cin && tDate <= cout);
+  if (!inDateRange) {
+    return { eligible: false, reason: tDate < cin ? "before_checkin" : "after_checkout" };
+  }
+
+  const refToday = String(todayStr || getBrasiliaNow().date).substring(0, 10);
+  const isCompletedOrCheckedOut = Boolean(
+    r.earlyCheckout ||
+    r.checkoutDone ||
+    st === "completed" ||
+    st === "checked_out" ||
+    r.actualCheckoutAt
+  );
+
+  if (isCompletedOrCheckedOut) {
+    const actualCheckoutBrlDate = r.actualCheckoutAt
+      ? new Date(new Date(r.actualCheckoutAt).getTime() - 3 * 3600 * 1000).toISOString().substring(0, 10)
+      : (r.earlyCheckoutDate ? String(r.earlyCheckoutDate).substring(0, 10) : null);
+    const checkoutTimeCandidate = r.earlyCheckoutTime || r.actualCheckoutTime || "";
+
+    if (actualCheckoutBrlDate && actualCheckoutBrlDate < tDate) {
+      return { eligible: false, reason: "checked_out" };
+    }
+    if (actualCheckoutBrlDate === tDate) {
+      if (deliveryTime && checkoutTimeCandidate && isTimeBefore(checkoutTimeCandidate, deliveryTime)) {
+        return { eligible: false, reason: "checked_out" };
+      }
+      if (tDate >= refToday) {
+        return { eligible: false, reason: "checked_out" };
+      }
+    }
+    if (!actualCheckoutBrlDate && (tDate >= refToday || r.earlyCheckout)) {
+      return { eligible: false, reason: "checked_out" };
+    }
+  }
+
+  return { eligible: true, reason: null };
+}
+
 // GET /api/breakfast/orders?date=YYYY-MM-DD
 app.get("/api/breakfast/orders", (req, res) => {
   initBreakfastData();
@@ -92881,7 +93371,9 @@ app.get("/api/breakfast/orders", (req, res) => {
     }
 
     if (matchingRes) {
-      const isResCancelled = matchingRes.status === "cancelada" || matchingRes.status === "cancelado" || matchingRes.status === "cancelled";
+      const matchSt = String(matchingRes.status || "").toLowerCase().trim();
+      const isResCancelled = matchSt === "cancelada" || matchSt === "cancelado" || matchSt === "cancelled";
+      const isResNoShow = Boolean(matchSt === "no_show" || matchSt === "noshow" || matchingRes.noShow === true || matchingRes.isNoShow === true);
       const isResPreReservation = isPreReservationBlocked(matchingRes);
       const isBeforeCheckin = order.date < matchingRes.checkinDate;
       const isAfterCheckout = order.date > matchingRes.checkoutDate;
@@ -92962,9 +93454,11 @@ app.get("/api/breakfast/orders", (req, res) => {
         };
       }
 
-      if (isResCancelled || isResPreReservation || isBeforeCheckin || isAfterCheckout || !hasBf || isCheckoutTriggeredCancel) {
+      if (isResCancelled || isResNoShow || isResPreReservation || isBeforeCheckin || isAfterCheckout || !hasBf || isCheckoutTriggeredCancel) {
         order.status = "cancelled";
-        order.cancelReason = computeBreakfastCancellationReason(order, matchingRes, todayStr, nowBrl, db);
+        order.cancelReason = isResNoShow
+          ? "Reserva marcada como No-Show no calendário do hotel"
+          : computeBreakfastCancellationReason(order, matchingRes, todayStr, nowBrl, db);
       } else if (order.status === "cancelled" && !order.cancelledManually && (
         order.cancelledByCheckout ||
         order.checkoutWarningInfo ||
@@ -93051,18 +93545,12 @@ app.get("/api/breakfast/orders", (req, res) => {
     }))
     .sort((a, b) => a.time.localeCompare(b.time));
 
-  // Identificação de todos os quartos elegíveis com café contratado para esta data (apenas reservas confirmadas, nunca pré-reservas)
-  const eligibleReservations = (db.reservations || []).filter(r => {
-    if (r.status === "cancelada" || r.status === "cancelado" || r.status === "cancelled") return false;
-    if (isPreReservationBlocked(r)) return false;
-    const hasBf = hasReservationBreakfast(r);
-    if (!hasBf) return false;
-
-    if (r.checkinDate === r.checkoutDate) {
-      return date === r.checkinDate;
-    }
-    return date > r.checkinDate && date <= r.checkoutDate;
-  });
+  // Identificação de todos os quartos elegíveis com café contratado para esta data
+  // (#INS-097: exclui canceladas, pré-reservas, no_show explícito, check-out já concluído/antecipado e segmentos históricos -T1;
+  // nunca infere no_show pela ausência de clique no link de check-in)
+  const eligibleReservations = (db.reservations || []).filter(r =>
+    isReservationEligibleForBreakfastOnDate(r, date, { todayStr }).eligible
+  );
 
   const pendingRooms = [];
   eligibleReservations.forEach(r => {
@@ -95009,12 +95497,16 @@ app.post("/api/breakfast/orders", (req, res) => {
   // Se não foi encontrada por código de reserva, busca pelo apartamento e período de entrega
   if (!activeRes && roomNumber) {
     const rawDeliveryDate = req.body.deliveryDate || (Array.isArray(req.body.deliveryDates) ? req.body.deliveryDates[0] : null) || getTodayStr();
-    // Prioriza reservas confirmadas para a data, senão qualquer reserva ativa/pré-reserva para validar e bloquear caso seja pré-reserva
+    // Prioriza reservas confirmadas e ativas (sem -T1 histórico nem no_show) para a data; fallback inclui pré-reserva para bloqueio explícito
     activeRes = (db.reservations || []).find(r =>
       String(r.flatNumber) === String(roomNumber) &&
       r.status !== "cancelada" &&
       r.status !== "cancelado" &&
       r.status !== "cancelled" &&
+      r.status !== "no_show" &&
+      r.status !== "noshow" &&
+      !r.noShow &&
+      !r.isRoomMoveHistoricalSegment &&
       !isPreReservationBlocked(r) &&
       (!rawDeliveryDate || (rawDeliveryDate >= r.checkinDate && rawDeliveryDate <= r.checkoutDate))
     ) || (db.reservations || []).find(r =>
@@ -95022,6 +95514,7 @@ app.post("/api/breakfast/orders", (req, res) => {
       r.status !== "cancelada" &&
       r.status !== "cancelado" &&
       r.status !== "cancelled" &&
+      !r.isRoomMoveHistoricalSegment &&
       (!rawDeliveryDate || (rawDeliveryDate >= r.checkinDate && rawDeliveryDate <= r.checkoutDate))
     );
 
@@ -95031,25 +95524,41 @@ app.post("/api/breakfast/orders", (req, res) => {
         r.status !== "cancelada" &&
         r.status !== "cancelado" &&
         r.status !== "cancelled" &&
+        r.status !== "no_show" &&
+        !r.isRoomMoveHistoricalSegment &&
         !isPreReservationBlocked(r)
       ) || (db.reservations || []).find(r =>
         String(r.flatNumber) === String(roomNumber) &&
         r.status !== "cancelada" &&
         r.status !== "cancelado" &&
-        r.status !== "cancelled"
+        r.status !== "cancelled" &&
+        !r.isRoomMoveHistoricalSegment
       );
     }
   }
 
   if (activeRes) {
-    if (activeRes.status === "cancelada" || activeRes.status === "cancelado" || activeRes.status === "cancelled") {
+    const activeSt = String(activeRes.status || "").toLowerCase().trim();
+    if (activeSt === "cancelada" || activeSt === "cancelado" || activeSt === "cancelled") {
       return res.status(400).json({
         error: "Esta reserva foi cancelada no calendário do hotel. Não é possível realizar pedidos de café."
       });
     }
 
+    if (activeSt === "no_show" || activeSt === "noshow" || activeRes.noShow === true || activeRes.isNoShow === true) {
+      return res.status(400).json({
+        error: "Esta reserva está marcada como No-Show no calendário do hotel. Não é possível realizar pedidos de café."
+      });
+    }
+
+    if (activeRes.isRoomMoveHistoricalSegment === true) {
+      return res.status(400).json({
+        error: "Este segmento corresponde a um flat anterior após troca de apartamento. Utilize o código da reserva ativa."
+      });
+    }
+
     if (isPreReservationBlocked(activeRes)) {
-      const isExp = String(activeRes.status || "").toLowerCase() === "expirada";
+      const isExp = activeSt === "expirada";
       return res.status(403).json({
         error: isExp
           ? "Esta pré-reserva expirou por falta de confirmação de pagamento. Não é possível realizar pedidos de café da manhã."
@@ -95094,6 +95603,17 @@ app.post("/api/breakfast/orders", (req, res) => {
       return res.status(400).json({
         error: `A data ${tDate} é posterior ao check-out da reserva (${activeRes.checkoutDate}).`
       });
+    }
+    if (activeRes) {
+      const eligCheck = isReservationEligibleForBreakfastOnDate(activeRes, tDate, {
+        todayStr,
+        deliveryTime: deliveryTime || guestOrders?.[0]?.deliveryTime || null
+      });
+      if (!eligCheck.eligible && eligCheck.reason === "checked_out") {
+        return res.status(400).json({
+          error: `Esta reserva já possui check-out concluído/antecipado e não aceita novos pedidos de café para ${tDate}.`
+        });
+      }
     }
   }
 
@@ -95467,14 +95987,31 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
   if (!repeatRes && original.reservationId) {
     repeatRes = (db.reservations || []).find(r => r.id === original.reservationId);
   }
+  const nowBrl = getBrasiliaNow();
+  const todayStr = nowBrl.date;
+  const dateToUse = targetDate || getTodayStr();
+  const timeToUse = deliveryTime || original.deliveryTime || "08:00";
+
   if (repeatRes) {
-    if (repeatRes.status === "cancelada" || repeatRes.status === "cancelado" || repeatRes.status === "cancelled") {
+    const repeatSt = String(repeatRes.status || "").toLowerCase().trim();
+    if (repeatSt === "cancelada" || repeatSt === "cancelado" || repeatSt === "cancelled") {
       return res.status(400).json({ error: "Esta reserva foi cancelada. Não é possível repetir pedidos de café." });
+    }
+    if (repeatSt === "no_show" || repeatSt === "noshow" || repeatRes.noShow === true || repeatRes.isNoShow === true) {
+      return res.status(400).json({ error: "Esta reserva está marcada como No-Show. Não é possível repetir pedidos de café." });
+    }
+    if (repeatRes.isRoomMoveHistoricalSegment === true) {
+      return res.status(400).json({ error: "Este pedido pertence a um flat anterior após troca de apartamento. Refaça o pedido na reserva ativa." });
     }
     if (isPreReservationBlocked(repeatRes)) {
       return res.status(403).json({
         error: "Esta reserva ainda está como pré-reserva aguardando confirmação do pagamento. O pedido de café da manhã só é liberado após a confirmação da reserva.",
         preReservationBlocked: true
+      });
+    }
+    if (!hasReservationBreakfast(repeatRes)) {
+      return res.status(403).json({
+        error: "Esta reserva não possui café da manhã incluso. Não é possível repetir pedidos de café."
       });
     }
     const maxGuestsRepeat = Math.min(3, Math.max(1, Number(repeatRes.guestCount || repeatRes.adults) || 1));
@@ -95490,11 +96027,6 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
     }
   }
 
-  const nowBrl = getBrasiliaNow();
-  const todayStr = nowBrl.date;
-  const dateToUse = targetDate || getTodayStr();
-  const timeToUse = deliveryTime || original.deliveryTime || "08:00";
-
   if (dateToUse < todayStr) {
     return res.status(400).json({ error: `A data ${dateToUse} já passou. Não é possível repetir pedidos para datas retroativas.` });
   }
@@ -95507,6 +96039,17 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
     return res.status(400).json({
       error: `A data ${dateToUse} é posterior ao check-out da reserva (${repeatRes.checkoutDate}).`
     });
+  }
+  if (repeatRes) {
+    const repeatElig = isReservationEligibleForBreakfastOnDate(repeatRes, dateToUse, {
+      todayStr,
+      deliveryTime: timeToUse
+    });
+    if (!repeatElig.eligible && repeatElig.reason === "checked_out") {
+      return res.status(400).json({
+        error: `Esta reserva já possui check-out concluído/antecipado. Não é possível repetir pedidos de café para ${dateToUse}.`
+      });
+    }
   }
 
   const cleanRoomStr = String(repeatRes?.flatNumber || original.roomNumber || "").trim();
@@ -95712,6 +96255,18 @@ app.post("/api/breakfast/orders/:id/whatsapp", async (req, res) => {
 
   const type = req.body?.type === "in_production" ? "in_production" : "on_the_way";
   const firstName = (order.clientName || "Hóspede").split(" ")[0];
+
+  // Cooldown anti-clique-duplo (60s por pedido + tipo de aviso)
+  if (process.env.NODE_ENV !== "test" && !req.body?.force) {
+    const lastNotifIso = type === "in_production" ? order.inProductionNotifiedAt : order.onTheWayNotifiedAt;
+    if (lastNotifIso && (Date.now() - new Date(lastNotifIso).getTime()) < 60 * 1000) {
+      const waitSec = Math.ceil((60 * 1000 - (Date.now() - new Date(lastNotifIso).getTime())) / 1000);
+      return res.status(429).json({
+        error: `Este aviso do café já foi enviado há instantes. Aguarde ${waitSec}s para reenviar.`,
+        cooldownRemaining: waitSec
+      });
+    }
+  }
 
   let msgText = "";
   if (type === "in_production") {
@@ -97757,6 +98312,16 @@ app.post("/api/whatsapp/broadcast/campaigns/:id/control", (req, res) => {
     if (!scheduleInfo.ok) {
       return res.status(400).json({ error: scheduleInfo.error });
     }
+    if (Array.isArray(campaign.recipients)) {
+      for (const r of campaign.recipients) {
+        if (r && r.status === "sending") {
+          r.status = "pending";
+        }
+      }
+      campaign.sentCount = campaign.recipients.filter(r => r.status === "sent").length;
+      campaign.failedCount = campaign.recipients.filter(r => r.status === "failed").length;
+      campaign.pendingCount = campaign.recipients.filter(r => r.status === "pending").length;
+    }
     campaign.status = "scheduled";
     campaign.scheduleMode = "scheduled";
     campaign.scheduledAt = scheduleInfo.scheduledAt;
@@ -97811,6 +98376,14 @@ app.patch("/api/whatsapp/broadcast/campaigns/:id/schedule", (req, res) => {
       error: "Somente campanhas agendadas ou pausadas podem ter data e hora alteradas."
     });
   }
+  const pendingTotal = Array.isArray(campaign.recipients)
+    ? campaign.recipients.filter(r => r && (r.status === "pending" || r.status === "sending")).length
+    : Number(campaign.pendingCount || 0);
+  if (pendingTotal === 0) {
+    return res.status(400).json({
+      error: "Esta campanha não possui mais destinatários pendentes para reagendar."
+    });
+  }
   const scheduleInfo = resolveBroadcastScheduleInput({
     scheduleMode: "scheduled",
     scheduledAt: req.body?.scheduledAt,
@@ -97822,6 +98395,16 @@ app.patch("/api/whatsapp/broadcast/campaigns/:id/schedule", (req, res) => {
     return res.status(400).json({ error: scheduleInfo.error });
   }
   const nowIso = getEffectiveDate().toISOString();
+  if (Array.isArray(campaign.recipients)) {
+    for (const r of campaign.recipients) {
+      if (r && r.status === "sending") {
+        r.status = "pending";
+      }
+    }
+    campaign.sentCount = campaign.recipients.filter(r => r.status === "sent").length;
+    campaign.failedCount = campaign.recipients.filter(r => r.status === "failed").length;
+    campaign.pendingCount = campaign.recipients.filter(r => r.status === "pending").length;
+  }
   campaign.status = "scheduled";
   campaign.scheduleMode = "scheduled";
   campaign.scheduledAt = scheduleInfo.scheduledAt;
@@ -99684,7 +100267,7 @@ app.post("/api/admin/financial-hub-link/send", async (req, res) => {
             buttons: [{ id: `btn_fhub_${Date.now()}`, type: "URL", label: "📊 Abrir Painel Financeiro", url: hubUrl }],
             sendMode: "buttons",
             fallbackToText: true,
-            channelId: "reservations",
+            channelId: "guest_schedule",
             recipientRole: spec.kind === "guest" ? "guest" : "company",
             triggerEvent: "financial_hub_link_dispatch",
             bypassTestMode: true,
@@ -99986,8 +100569,13 @@ app.post("/api/v2/auth/forgot-password", (req, res) => {
         try {
           const cleanTarget = typeof cleanWhatsAppPhone === "function" ? cleanWhatsAppPhone(account.phone) : String(account.phone).replace(/\D/g, "");
           if (cleanTarget && cleanTarget.length >= 10) {
-            sendZapiMessage(db?.whatsappConfig || {}, cleanTarget, {
-              message: `Olá, ${guestFirstName}! Recebemos sua solicitação de recuperação de senha na CorpFlats.\n\nAcesse para redefinir (válido por 30 min):\n${resetLink}\n\nCódigo: ${token}\n\nSe não foi você, ignore esta mensagem.`
+            sendZapiMessage(db.zapiConfig || {}, {
+              phone: cleanTarget,
+              message: `Olá, ${guestFirstName}! Recebemos sua solicitação de recuperação de senha na CorpFlats.\n\nAcesse para redefinir (válido por 30 min):\n${resetLink}\n\nCódigo: ${token}\n\nSe não foi você, ignore esta mensagem.`,
+              channelId: "transactional_chat",
+              recipientRole: "guest",
+              triggerEvent: "forgot_password",
+              db
             }).catch(wErr => console.warn("[ForgotPassword] Falha ao enviar WhatsApp de recuperação:", wErr?.message));
           }
         } catch (wErr) {
@@ -102112,24 +102700,62 @@ app.post("/api/ai/nps-response", async (req, res) => {
     let sentimentAnalysis = null;
     if (comment && comment.trim().length > 5) sentimentAnalysis = await analyzeTextSentimentWithAI(comment, "feedback NPS pós-checkout");
 
+    const nowNpsIso = new Date().toISOString();
     const npsEntry = {
       id: "nps_" + Date.now() + "_" + Math.random().toString(36).substring(2, 5),
       reservationId: reservationId || null, guestPhone: guestPhone || null, guestName: guestName || "Hóspede",
       flatNumber: flatNumber || null, channel: channel || null, score: numScore, comment: comment || null,
-      sentAt: new Date().toISOString(), respondedAt: new Date().toISOString(),
+      sentAt: nowNpsIso, respondedAt: nowNpsIso,
       googleLinkSent, autoAction, pendingResponse: false,
       manualEntry: true, surveyVerifiedSent: true,
+      ...(numScore === 5 && revCheck.alreadyReviewed ? {
+        googleReviewed: true,
+        googleReviewedAt: nowNpsIso,
+        googleReviewedReason: revCheck.reason || "already_reviewed_google",
+        googleReviewedMatchedAuthor: revCheck.matchedAuthor || guestName || null
+      } : {}),
       sentimentScore: sentimentAnalysis?.score || null, sentimentTone: sentimentAnalysis?.tone || null,
       sentimentSummary: sentimentAnalysis?.summary || null
     };
 
-    const idx = (db.npsResponses || []).findIndex(n => String(n.reservationId) === String(reservationId) || n.guestPhone === guestPhone);
+    const reqPhoneDigits = String(guestPhone || "").replace(/\D/g, "");
+    const matchEntryPhone = (p) => {
+      if (reqPhoneDigits.length < 8 || !p) return false;
+      const pDigits = String(p).replace(/\D/g, "");
+      return pDigits.length >= 8 && (pDigits.endsWith(reqPhoneDigits.slice(-8)) || reqPhoneDigits.endsWith(pDigits.slice(-8)));
+    };
+    let idx = -1;
+    if (reservationId) {
+      idx = (db.npsResponses || []).findIndex(n =>
+        n && n.reservationId != null && String(n.reservationId) === String(reservationId) &&
+        (!reqPhoneDigits || !n.guestPhone || matchEntryPhone(n.guestPhone))
+      );
+    }
+    if (idx < 0 && reqPhoneDigits.length >= 8) {
+      idx = (db.npsResponses || []).findIndex(n => {
+        if (!n || !matchEntryPhone(n.guestPhone)) return false;
+        const hasConflictingRes = reservationId && n.reservationId != null && String(n.reservationId) !== String(reservationId);
+        if (hasConflictingRes) return false;
+        return n.pendingResponse === true && n.score == null;
+      });
+    }
     let targetNpsEntry = npsEntry;
     if (idx >= 0) {
       db.npsResponses[idx] = { ...db.npsResponses[idx], ...npsEntry, id: db.npsResponses[idx].id };
       targetNpsEntry = db.npsResponses[idx];
     } else {
       db.npsResponses.unshift(npsEntry);
+    }
+
+    if (numScore === 5 && revCheck.alreadyReviewed) {
+      markGuestGoogleReviewed(db, {
+        phone: targetNpsEntry.guestPhone || guestPhone || "",
+        guestName: targetNpsEntry.guestName || guestName || "",
+        npsId: targetNpsEntry.id,
+        reviewed: true,
+        reason: revCheck.reason || "already_reviewed_google",
+        matchedAuthor: revCheck.matchedAuthor || targetNpsEntry.guestName || guestName || null
+      });
     }
 
     let improvements = null;
@@ -102293,10 +102919,12 @@ app.post("/api/ai/nps-dispatch-today-sub5", async (req, res) => {
 app.get("/api/ai/nps-responses", (req, res) => {
   ensureSentimentDB();
   const { result } = req.query;
+  const googleRevIndex = buildGoogleReviewedLookupIndex(db);
   let list = (db.npsResponses || []).map(n => {
     const revCheck = hasGuestAlreadyReviewedOnGoogle(db, {
       phone: n.guestPhone,
-      guestName: n.guestName
+      guestName: n.guestName,
+      precomputedIndex: googleRevIndex
     });
     return {
       ...n,
@@ -102363,7 +102991,18 @@ app.post("/api/ai/process-inbound-message", async (req, res) => {
     if (!db.whatsappInboundMessages) db.whatsappInboundMessages = [];
     db.whatsappInboundMessages.unshift({ from: phone, senderName: guestName, reservationId: reservationId || null, text: text.trim(), receivedAt: new Date().toISOString() });
 
-    const pendingNps = (db.npsResponses || []).find(n => n.pendingResponse && (n.guestPhone === phone || String(n.reservationId) === String(reservationId)));
+    const inboundPhoneDigits = String(phone || "").replace(/\D/g, "");
+    const matchInboundPhone = (p) => {
+      if (inboundPhoneDigits.length < 8 || !p) return false;
+      const pDigits = String(p).replace(/\D/g, "");
+      return pDigits.length >= 8 && (pDigits.endsWith(inboundPhoneDigits.slice(-8)) || inboundPhoneDigits.endsWith(pDigits.slice(-8)));
+    };
+    const pendingNps = (db.npsResponses || []).find(n =>
+      n && n.pendingResponse && (
+        matchInboundPhone(n.guestPhone) ||
+        (reservationId && n.reservationId != null && String(n.reservationId) === String(reservationId))
+      )
+    );
     let npsDetected = null;
 
     if (pendingNps) {
@@ -102390,7 +103029,33 @@ app.post("/api/ai/process-inbound-message", async (req, res) => {
         }
 
         const npsIdx = (db.npsResponses || []).findIndex(n => n.id === pendingNps.id);
-        if (npsIdx >= 0) db.npsResponses[npsIdx] = { ...db.npsResponses[npsIdx], score, respondedAt: new Date().toISOString(), googleLinkSent, autoAction, pendingResponse: false };
+        const respondedIso = new Date().toISOString();
+        if (npsIdx >= 0) {
+          db.npsResponses[npsIdx] = {
+            ...db.npsResponses[npsIdx],
+            score,
+            respondedAt: respondedIso,
+            googleLinkSent,
+            autoAction,
+            pendingResponse: false,
+            ...(score === 5 && revCheckInbound.alreadyReviewed ? {
+              googleReviewed: true,
+              googleReviewedAt: respondedIso,
+              googleReviewedReason: revCheckInbound.reason || "already_reviewed_google",
+              googleReviewedMatchedAuthor: revCheckInbound.matchedAuthor || guestName || pendingNps.guestName || null
+            } : {})
+          };
+        }
+        if (score === 5 && revCheckInbound.alreadyReviewed) {
+          markGuestGoogleReviewed(db, {
+            phone,
+            guestName: guestName || pendingNps.guestName || "",
+            npsId: pendingNps.id,
+            reviewed: true,
+            reason: revCheckInbound.reason || "already_reviewed_google",
+            matchedAuthor: revCheckInbound.matchedAuthor || guestName || pendingNps.guestName || null
+          });
+        }
         npsDetected = { score, googleLinkSent, autoAction };
         saveDatabase();
       }
@@ -103676,11 +104341,14 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               });
 
               if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(
-                  resServiceOrder.guestPhone,
-                  `✅ *Pagamento Confirmado!* Recebemos o seu PIX de R$ ${cleanAmt.toFixed(2).replace(".", ",")} referente à limpeza durante a estadia do *Flat ${cleanFlatNum}*.\n\nA programação da limpeza completa com troca de roupa de cama e banho já foi enviada automaticamente para a nossa governança!`,
-                  { isAutomated: true, skipQueue: true }
-                ).catch(() => {});
+                sendZapiMessage(db.zapiConfig || {}, {
+                  phone: resServiceOrder.guestPhone,
+                  message: `✅ *Pagamento Confirmado!* Recebemos o seu PIX de R$ ${cleanAmt.toFixed(2).replace(".", ",")} referente à limpeza durante a estadia do *Flat ${cleanFlatNum}*.\n\nA programação da limpeza completa com troca de roupa de cama e banho já foi enviada automaticamente para a nossa governança!`,
+                  channelId: "stay_operations",
+                  recipientRole: "guest",
+                  triggerEvent: "stayover_cleaning_paid",
+                  db
+                }).catch(() => {});
               }
               continue;
             }
@@ -103727,11 +104395,14 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               });
 
               if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(
-                  resServiceOrder.guestPhone,
-                  `✅ *Early Check-in Confirmado!* Recebemos o seu PIX de R$ ${earlyAmt.toFixed(2).replace(".", ",")}. Sua entrada antecipada para as *${earlyMeta.requestedTime}* no *Flat ${resServiceOrder.flatNumber}* já está liberada no sistema!`,
-                  { isAutomated: true, skipQueue: true }
-                ).catch(() => {});
+                sendZapiMessage(db.zapiConfig || {}, {
+                  phone: resServiceOrder.guestPhone,
+                  message: `✅ *Early Check-in Confirmado!* Recebemos o seu PIX de R$ ${earlyAmt.toFixed(2).replace(".", ",")}. Sua entrada antecipada para as *${earlyMeta.requestedTime}* no *Flat ${resServiceOrder.flatNumber}* já está liberada no sistema!`,
+                  channelId: "stay_operations",
+                  recipientRole: "guest",
+                  triggerEvent: "early_checkin_paid",
+                  db
+                }).catch(() => {});
               }
               continue;
             }
@@ -103777,11 +104448,14 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               });
 
               if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(
-                  resServiceOrder.guestPhone,
-                  `✅ *Late Check-out Confirmado!* Recebemos o seu PIX de R$ ${lateAmt.toFixed(2).replace(".", ",")}. Sua saída estendida até as *${lateMeta.requestedTime}* no *Flat ${resServiceOrder.flatNumber}* já está liberada no sistema!`,
-                  { isAutomated: true, skipQueue: true }
-                ).catch(() => {});
+                sendZapiMessage(db.zapiConfig || {}, {
+                  phone: resServiceOrder.guestPhone,
+                  message: `✅ *Late Check-out Confirmado!* Recebemos o seu PIX de R$ ${lateAmt.toFixed(2).replace(".", ",")}. Sua saída estendida até as *${lateMeta.requestedTime}* no *Flat ${resServiceOrder.flatNumber}* já está liberada no sistema!`,
+                  channelId: "stay_operations",
+                  recipientRole: "guest",
+                  triggerEvent: "late_checkout_paid",
+                  db
+                }).catch(() => {});
               }
               continue;
             }
@@ -103844,11 +104518,14 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               });
 
               if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(
-                  resServiceOrder.guestPhone,
-                  `✅ *Pagamento de R$ ${nfcAmt.toFixed(2).replace(".", ",")} Confirmado!* Já enviamos o e-mail de autorização para a recepção do Soho Residence (*soho@promenade.com.br*).\n\nVocê já pode retirar a sua nova via do cartão de acesso NFC do *Flat ${flatNum}* diretamente na portaria 24h!`,
-                  { isAutomated: true, skipQueue: true }
-                ).catch(() => {});
+                sendZapiMessage(db.zapiConfig || {}, {
+                  phone: resServiceOrder.guestPhone,
+                  message: `✅ *Pagamento de R$ ${nfcAmt.toFixed(2).replace(".", ",")} Confirmado!* Já enviamos o e-mail de autorização para a recepção do Soho Residence (*soho@promenade.com.br*).\n\nVocê já pode retirar a sua nova via do cartão de acesso NFC do *Flat ${flatNum}* diretamente na portaria 24h!`,
+                  channelId: "stay_operations",
+                  recipientRole: "guest",
+                  triggerEvent: "nfc_card_replacement_paid",
+                  db
+                }).catch(() => {});
               }
               continue;
             }
@@ -104070,11 +104747,14 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
 
               // 7. Envio da mensagem de confirmação via WhatsApp
               if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(
-                  resServiceOrder.guestPhone,
-                  `Pagamento confirmado! 🎉 Seu check-out livre de domingo (com direito a ficar até segunda às 12h se desejar) já está garantido no sistema. Aproveite seu descanso!`,
-                  { isAutomated: true, skipQueue: true }
-                ).catch(() => {});
+                sendZapiMessage(db.zapiConfig || {}, {
+                  phone: resServiceOrder.guestPhone,
+                  message: `Pagamento confirmado! 🎉 Seu check-out livre de domingo (com direito a ficar até segunda às 12h se desejar) já está garantido no sistema. Aproveite seu descanso!`,
+                  channelId: "stay_operations",
+                  recipientRole: "guest",
+                  triggerEvent: "sunday_upsell_paid",
+                  db
+                }).catch(() => {});
               }
               continue;
             }
@@ -114455,7 +115135,7 @@ app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) =
     ? (Number(r?.pendingSundayUpsell?.normalDailyRate || req.query.normal || 200) || 200)
     : 0;
   const upsellDiscountPct = isSundayUpsell
-    ? (Number(r?.pendingSundayUpsell?.discountPercent || req.query.discount || 50) || 50)
+    ? (Number(r?.pendingSundayUpsell?.discountPercent || req.query.discount || 35) || 35)
     : 0;
   let pixCode = isSundayUpsell
     ? ((isSundayUpsellPaid || isSundayUpsellExpired) ? "" : String(r?.pendingSundayUpsell?.pixCopiaECola || req.query.pix || "").trim())
@@ -122523,7 +123203,7 @@ async function dispatchMinibarPaymentConfirmationWhatsApp(
     const waRes = await _callMinibarSendZapiMessage(db.zapiConfig || {}, {
       phone: cleanPhone,
       message: whatsappText,
-      channelId: "guest",
+      channelId: "stay_operations",
       recipientRole: "guest",
       triggerEvent: "minibar_payment_confirmed",
       db
@@ -122651,7 +123331,7 @@ async function dispatchMinibarCourtesyOnlyCheckoutWhatsApp(
     const waRes = await _callMinibarSendZapiMessage(zapiConfig, {
       phone: cleanPhone,
       message: whatsappText,
-      channelId: "guest",
+      channelId: "stay_operations",
       recipientRole: "guest",
       triggerEvent: "minibar_courtesy_only_checkout",
       db
@@ -123376,7 +124056,8 @@ async function auditAndReopenFalsePaidMinibarOrders({ lookbackDays = 15, trigger
         _callMinibarSendZapiMessage(zapiConfig, {
           phone: managerPhone,
           message: `${title}\n\n${summaryMsg}\n\n${reopenedLines}\n\n🔗 Acesse o painel de Cobranças & Inadimplência em /frigobar?tab=cobrancas.`,
-          channelId: "internal_ops",
+          channelId: "ai_agent",
+      isAdminAlert: true,
           triggerEvent: "minibar_audit_reopen_summary",
           db
         }).catch(() => {});
@@ -123977,7 +124658,7 @@ async function processDailyMinibarPaymentReminders({
           const waRes = await _callMinibarSendZapiMessage(zapiConfig, {
             phone: target.guestPhone,
             message: whatsappText,
-            channelId: "guest",
+            channelId: "stay_operations",
             recipientRole: "guest",
             triggerEvent,
             db
@@ -124098,7 +124779,8 @@ async function processDailyMinibarPaymentReminders({
               const mgrRes = await _callMinibarSendZapiMessage(zapiConfig, {
                 phone: managerPhone,
                 message: `${notifTitle}\n\n${notifBody}\n\n📦 Itens: ${target.itemsSummary}\n🔗 Link do hóspede: ${target.paymentUrl}`,
-                channelId: "internal_ops",
+                channelId: "ai_agent",
+      isAdminAlert: true,
                 triggerEvent: "minibar_payment_day7_manager_alert",
                 db
               });
@@ -124201,7 +124883,8 @@ async function notifyAdminMinibarInvoiceFailure(order, channelLabel, errorReason
       await sendZapiMessage(zapiConfig, {
         phone: adminPhone,
         message: `${msgTitle}\n\n${msgBody}\n\n🔗 Acesse https://corpflats.com.br/frigobar para verificar ou corrigir o contato do hóspede.`,
-        channelId: "internal_ops",
+        channelId: "ai_agent",
+      isAdminAlert: true,
         triggerEvent: "minibar_invoice_failure_alert",
         db
       });
@@ -127501,6 +128184,15 @@ app.post("/api/minibar/inspections", async (req, res) => {
         if (!rawPhone || cleanPhone.length < 8 || sentCleanPhones.has(cleanPhone)) {
           continue;
         }
+        if (typeof evaluateStayContactEligibility === "function") {
+          const stayEligMb = evaluateStayContactEligibility(billingTargetRes || reservation, db, {
+            targetType: guestSlot.index > 1 ? `guest_${guestSlot.index}` : "guest",
+            candidatePhone: cleanPhone
+          });
+          if (!stayEligMb?.phoneAllowedForStay) {
+            continue;
+          }
+        }
         sentCleanPhones.add(cleanPhone);
 
         const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(" ")[0];
@@ -127523,10 +128215,11 @@ app.post("/api/minibar/inspections", async (req, res) => {
         try {
           if (typeof sendZapiMessage === "function") {
             const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-            sendZapiMessage(zapiConfig, {
+            await sendZapiMessage(zapiConfig, {
               phone: rawPhone,
               message: dailyMsg,
-              channelId: "guest",
+              channelId: "stay_operations",
+              recipientRole: "guest",
               triggerEvent: "minibar_daily_summary",
               db
             });
@@ -127625,6 +128318,15 @@ app.post("/api/minibar/inspections", async (req, res) => {
           if (!targetPhone || cleanPhone.length < 8 || sentCleanPhones.has(cleanPhone)) {
             continue;
           }
+          if (typeof evaluateStayContactEligibility === "function") {
+            const stayEligFat = evaluateStayContactEligibility(billingTargetRes || reservation, db, {
+              targetType: guestSlot.index > 1 ? `guest_${guestSlot.index}` : "guest",
+              candidatePhone: cleanPhone
+            });
+            if (!stayEligFat?.phoneAllowedForStay) {
+              continue;
+            }
+          }
           sentCleanPhones.add(cleanPhone);
 
           const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(" ")[0];
@@ -127645,10 +128347,11 @@ app.post("/api/minibar/inspections", async (req, res) => {
           try {
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              sendZapiMessage(zapiConfig, {
+              await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
-                channelId: "guest",
+                channelId: "stay_operations",
+                recipientRole: "guest",
                 triggerEvent: "minibar_faturado_summary",
                 db
               });
@@ -127690,6 +128393,15 @@ app.post("/api/minibar/inspections", async (req, res) => {
           const targetOrdId = splitOrd?.id || linkedOrderId;
           const targetPhone = String(share.phone || reservation.guestPhone || "").trim();
           if (!targetPhone) continue;
+          if (typeof evaluateStayContactEligibility === "function") {
+            const stayEligSplit = evaluateStayContactEligibility(billingTargetRes || reservation, db, {
+              targetType: Number(share.guestIndex) > 1 ? `guest_${share.guestIndex}` : "guest",
+              candidatePhone: cleanWhatsAppPhone(targetPhone)
+            });
+            if (!stayEligSplit?.phoneAllowedForStay) {
+              continue;
+            }
+          }
 
           const firstName = share.firstName || (share.guestName || "Hóspede").trim().split(" ")[0];
           const shareItemsStr = (share.items || [])
@@ -127737,10 +128449,11 @@ app.post("/api/minibar/inspections", async (req, res) => {
           try {
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              sendZapiMessage(zapiConfig, {
+              await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
-                channelId: "guest",
+                channelId: "stay_operations",
+                recipientRole: "guest",
                 triggerEvent: "minibar_discrepancy",
                 db
               });
@@ -127832,6 +128545,15 @@ app.post("/api/minibar/inspections", async (req, res) => {
           if (!targetPhone || cleanPhone.length < 8 || sentCleanPhones.has(cleanPhone)) {
             continue;
           }
+          if (typeof evaluateStayContactEligibility === "function") {
+            const stayEligFat = evaluateStayContactEligibility(billingTargetRes || reservation, db, {
+              targetType: guestSlot.index > 1 ? `guest_${guestSlot.index}` : "guest",
+              candidatePhone: cleanPhone
+            });
+            if (!stayEligFat?.phoneAllowedForStay) {
+              continue;
+            }
+          }
           sentCleanPhones.add(cleanPhone);
 
           const firstName = guestSlot.firstName || (guestSlot.name || "Hóspede").trim().split(" ")[0];
@@ -127879,10 +128601,11 @@ app.post("/api/minibar/inspections", async (req, res) => {
           try {
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              sendZapiMessage(zapiConfig, {
+              await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
-                channelId: "guest",
+                channelId: "stay_operations",
+                recipientRole: "guest",
                 triggerEvent: "minibar_discrepancy",
                 db
               });
@@ -128357,7 +129080,7 @@ async function dispatchMinibarConsumptionCorrectionWhatsApp({
       const waRes = await _callMinibarSendZapiMessage(zapiConfig, {
         phone: trimmedPhone,
         message,
-        channelId: "guest",
+        channelId: "stay_operations",
         recipientRole: "guest",
         triggerEvent: "minibar_consumption_correction",
         db

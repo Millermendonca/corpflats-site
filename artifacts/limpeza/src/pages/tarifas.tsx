@@ -1113,7 +1113,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               </Badge>
             </div>
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              Mapa de diárias multi-canal, engenharia de custos SEBRAE (Tarifa Mínima R$ {calculation.tarifaMinima.toFixed(2)} • Piso Break-Even R$ {calculation.breakEvenFloor.toFixed(2)}), sazonalidade e publicação em lote.
+              Mapa de diárias multi-canal, engenharia de custos SEBRAE (Tarifa Mínima R$ {Number(calculation.tarifaMinima ?? 0).toFixed(2)} • Piso Break-Even R$ {Number(calculation.breakEvenFloor ?? 0).toFixed(2)}), sazonalidade e publicação em lote.
             </p>
           </div>
 
@@ -1204,7 +1204,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <div>
                   <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 block">Piso Break-Even (Lucro 0%)</span>
                   <span className="text-lg font-black text-amber-700 dark:text-amber-400 font-mono">
-                    R$ {(calendarData?.sebraeBreakEvenFloor ?? calculation.breakEvenFloor).toFixed(2)}
+                    R$ {Number(calendarData?.sebraeBreakEvenFloor ?? calculation.breakEvenFloor ?? 0).toFixed(2)}
                   </span>
                 </div>
                 <ShieldCheck className="w-5 h-5 text-amber-600" />

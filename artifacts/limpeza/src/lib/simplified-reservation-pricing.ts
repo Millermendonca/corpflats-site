@@ -26,6 +26,7 @@ export interface PmsTariffQuoteResponse {
   flatId: string | null;
   guests: number;
   includeBreakfast: boolean;
+  extraMattress?: boolean;
   channelMarkupPct: number;
   stayDiscountPct: number;
   breakfastSurchargePerGuest: number;
@@ -250,12 +251,28 @@ export function applySimpleCleaningFeeRemove(
 export function deriveFlatTariffQuoteForOccupancy(
   quote: PmsTariffQuoteResponse,
   guestCount?: number | string,
-  includeBreakfast?: boolean
+  includeBreakfast?: boolean,
+  extraMattress?: boolean
 ): PmsTariffQuoteResponse {
   const targetGuests = Math.min(3, Math.max(1, Math.round(Number(guestCount) || 1)));
   const targetBreakfast =
     includeBreakfast === undefined ? Boolean(quote.includeBreakfast) : Boolean(includeBreakfast);
-  if (targetGuests === quote.guests && targetBreakfast === Boolean(quote.includeBreakfast)) {
+  const targetExtraMattress =
+    targetGuests >= 3
+      ? true
+      : extraMattress === undefined
+        ? false
+        : Boolean(extraMattress);
+  const quoteHasExtraMattress =
+    quote.extraMattress !== undefined
+      ? Boolean(quote.extraMattress)
+      : quote.guests >= 3 || (quote.dailyRates || []).some((d) => Number(d.extraBedAddon || 0) > 0);
+
+  if (
+    targetGuests === quote.guests &&
+    targetBreakfast === Boolean(quote.includeBreakfast) &&
+    targetExtraMattress === quoteHasExtraMattress
+  ) {
     return quote;
   }
   const bfPerGuest = Number(quote.breakfastSurchargePerGuest) || 0;
@@ -273,7 +290,7 @@ export function deriveFlatTariffQuoteForOccupancy(
             )
           );
     const breakfastAddon = targetBreakfast ? round2Money(bfPerGuest * targetGuests) : 0;
-    const extraBedAddon = targetGuests >= 3 ? extraBedFee : 0;
+    const extraBedAddon = targetExtraMattress ? extraBedFee : 0;
     const rate = round2Money(baseRoom + breakfastAddon + extraBedAddon);
     return {
       ...item,
@@ -293,6 +310,7 @@ export function deriveFlatTariffQuoteForOccupancy(
     ...quote,
     guests: targetGuests,
     includeBreakfast: targetBreakfast,
+    extraMattress: targetExtraMattress,
     dailyRates: adjustedDailyRates,
     nightsSubtotal,
     avgDailyRate,
@@ -380,6 +398,7 @@ export interface FixedTariffEntityLike {
   fixedCleaningFee?: number | string | null;
   fixedDailyRateDouble?: number | string | null;
   fixedBreakfastAddon?: number | string | null;
+  fixedExtraBedFee?: number | string | null;
 }
 
 export interface ResolvedFixedTariff {
@@ -397,6 +416,8 @@ export interface ResolvedFixedTariff {
   summaryLabel: string;
   usedDoubleRate: boolean;
   usedBreakfastAddon: boolean;
+  usedExtraBedFee?: boolean;
+  extraBedAddon?: number;
 }
 
 function parseOptionalNonNeg(val: unknown): number | null {
@@ -483,6 +504,8 @@ export function resolveEntityFixedTariff(
   opts: {
     guestCount?: number | string;
     includeBreakfast?: boolean;
+    extraMattress?: boolean;
+    defaultExtraBedFee?: number;
     nights?: number;
     checkinDate?: string;
     checkoutDate?: string;
@@ -507,6 +530,13 @@ export function resolveEntityFixedTariff(
   const usedBreakfastAddon = Boolean(opts.includeBreakfast && bfAddon !== null && bfAddon > 0);
   const bfExtra = usedBreakfastAddon && bfAddon !== null ? bfAddon : 0;
 
+  const needsExtraBed = occ >= 3 || Boolean(opts.extraMattress);
+  const configuredExtraBedFee =
+    parseOptionalNonNeg(entity.fixedExtraBedFee) ??
+    (opts.defaultExtraBedFee !== undefined ? parseOptionalNonNeg(opts.defaultExtraBedFee) : 60);
+  const usedExtraBedFee = Boolean(needsExtraBed && configuredExtraBedFee !== null && configuredExtraBedFee > 0);
+  const extraBedExtra = usedExtraBedFee && configuredExtraBedFee !== null ? configuredExtraBedFee : 0;
+
   let nightRates: number[] = [];
   let appliedTierMinNights: number | null = null;
   let additionalDailyRate: number | null = parseOptionalNonNeg(entity.fixedAdditionalDailyRate);
@@ -524,7 +554,7 @@ export function resolveEntityFixedTariff(
     }
     appliedTierMinNights = matchedTier.minNights;
     const chosenRate = usedDoubleRate && doubleRate !== null ? doubleRate : matchedTier.rate;
-    const perNight = round2Money(chosenRate + bfExtra);
+    const perNight = round2Money(chosenRate + bfExtra + extraBedExtra);
     nightRates = Array.from({ length: nights }, () => perNight);
     summaryLabel = effTiers
       .map((t) => (t.minNights === 1 ? `1d R$ ${fmtCompactMoney(t.rate)}` : `${t.minNights}+d R$ ${fmtCompactMoney(t.rate)}`))
@@ -535,7 +565,7 @@ export function resolveEntityFixedTariff(
     const firstBase = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
     const restBase = usedDoubleRate && doubleRate !== null ? doubleRate : extraRate;
     nightRates = Array.from({ length: nights }, (_, idx) =>
-      round2Money((idx === 0 ? firstBase : restBase) + bfExtra)
+      round2Money((idx === 0 ? firstBase : restBase) + bfExtra + extraBedExtra)
     );
     summaryLabel =
       extraRate !== baseDaily
@@ -543,15 +573,19 @@ export function resolveEntityFixedTariff(
         : `R$ ${fmtCompactMoney(baseDaily)}/d`;
   } else {
     const chosenRate = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
-    const perNight = round2Money(chosenRate + bfExtra);
+    const perNight = round2Money(chosenRate + bfExtra + extraBedExtra);
     nightRates = Array.from({ length: nights }, () => perNight);
     summaryLabel = `R$ ${fmtCompactMoney(chosenRate)}/d`;
+  }
+
+  if (usedExtraBedFee) {
+    summaryLabel = `${summaryLabel} + R$ ${fmtCompactMoney(extraBedExtra)} colchão`;
   }
 
   const dailyRate =
     nightRates.length > 0
       ? round2Money(nightRates.reduce((acc, r) => acc + r, 0) / nightRates.length)
-      : round2Money(baseDaily + bfExtra);
+      : round2Money(baseDaily + bfExtra + extraBedExtra);
 
   const cleaningFee = parseOptionalNonNeg(entity.fixedCleaningFee) ?? 0;
   const sourceLabel =
@@ -575,6 +609,8 @@ export function resolveEntityFixedTariff(
     summaryLabel,
     usedDoubleRate,
     usedBreakfastAddon,
+    usedExtraBedFee,
+    extraBedAddon: extraBedExtra,
   };
 }
 

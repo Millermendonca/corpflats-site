@@ -4,11 +4,15 @@ import {
   resolveInboundMediaForGemini,
   shouldEvaluatePausedVehicleCapture,
   hasExplicitVehiclePlate,
+  extractExplicitVehiclePlateFromText,
+  enforceVehicleAndReservationTruthfulnessGuard,
   reprocessRetroactiveVehicleForReservation
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 import {
   injectSessionContext,
+  buildContextoSessaoJson,
   atualizarDadosHospedeTool,
+  consultarDetalhesReservaTool,
   normalizeAndValidateVehiclePlate,
   addDaysIso
 } from "../artifacts/api-server/agent-architecture.mjs";
@@ -1055,6 +1059,267 @@ async function runTests() {
     assert.equal(retroCalls, 1);
     assert.equal(sentWhatsApp.length, 1);
     console.log("[PASS] 11. Reprocessamento retroativo exclusivo RES-212-1084: prioriza placa, salva, dispara garagem, confirma no WhatsApp, isola outras reservas e garante idempotência");
+  }
+
+  // 12. Regressão Diogo Rebel (POS_CHECKOUT / ex-hóspede recorrente SEM reserva nova criada ainda):
+  //     - NÃO vincula placa à reserva passada/encerrada nem envia e-mail de garagem antigo
+  //     - SALVA a placa no cadastro CRM existente (db.guests) + conv.pendingVehicle
+  //     - NUNCA confirma reserva ativa/futura (buildContextoSessaoJson expõe reserva_atual: null)
+  //     - consultar_detalhes_reserva informa claramente que não há reserva ativa/futura
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const mockTrigger = createMockGarageTrigger(sentEmails);
+    globalThis.triggerGarageEmailNotification = mockTrigger;
+
+    const pastIn = addDaysIso(todayIso, -12);
+    const pastOut = addDaysIso(todayIso, -10);
+
+    db.guests.push({
+      id: 42,
+      name: "Diogo Rebel",
+      fullName: "Diogo Rebel",
+      phoneNumber: "5521998887766",
+      email: "diogo.rebel@example.com"
+    });
+    db.reservations.push({
+      id: 420,
+      code: "RES-212-0420",
+      flatId: 1,
+      flatNumber: "212",
+      guestName: "Diogo Rebel",
+      guestPhone: "5521998887766",
+      checkinDate: pastIn,
+      checkoutDate: pastOut,
+      status: "concluida",
+      checkoutCompleted: true,
+      paymentStatus: "pago_total"
+    });
+    const convDiogo = {
+      id: "conv_diogo_rebel",
+      phone: "5521998887766",
+      name: "Diogo Rebel",
+      messages: []
+    };
+    db.whatsappConversations.push(convDiogo);
+
+    const ctxDiogo = injectSessionContext({
+      db,
+      phone: "5521998887766",
+      runtime: { db, conversation: convDiogo, triggerGarageEmailNotification: mockTrigger }
+    });
+    assert.equal(ctxDiogo.estado_atual, "POS_CHECKOUT");
+    assert.equal(ctxDiogo.possui_reserva_ativa_ou_futura, false);
+    assert.equal(ctxDiogo.cadastro_hospede_existente, true);
+    assert.equal(ctxDiogo.reserva_atual.status_reserva, "ENCERRADA_CHECKOUT_CONCLUIDO");
+    assert.equal(ctxDiogo.reserva_atual.estadia_encerrada, true);
+    assert.equal(ctxDiogo.reserva_atual.link_pre_checkin, null);
+
+    const parsedJsonCtx = JSON.parse(buildContextoSessaoJson(ctxDiogo));
+    assert.equal(parsedJsonCtx.contexto_sessao.possui_reserva_ativa_ou_futura, false);
+    assert.equal(parsedJsonCtx.contexto_sessao.reserva_atual, null, "LLM jamais deve ver reserva encerrada como reserva_atual");
+    assert.equal(parsedJsonCtx.contexto_sessao.ultima_reserva_encerrada?.id, "RES-212-0420");
+
+    // consultar_detalhes_reserva não deve confirmar reserva antiga como vigente
+    const detRes = await consultarDetalhesReservaTool.execute({}, ctxDiogo);
+    assert.equal(detRes.dados.possui_reserva_ativa_ou_futura, false);
+    assert.equal(detRes.dados.estadia_encerrada, true);
+    assert.match(detRes.instrucao_para_ia, /NÃO há nenhuma reserva ativa ou futura/i);
+
+    // atualizar_dados_hospede salva no cadastro CRM + conv.pendingVehicle, SEM tocar na reserva passada
+    const vehRes = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "RJA-4B12", marca_veiculo: "Toyota", modelo_veiculo: "Corolla", cor_veiculo: "Prata" },
+      ctxDiogo
+    );
+    assert.equal(vehRes.status, "SUCESSO_EXECUTADO");
+    assert.equal(vehRes.dados.reserva_id, null);
+    assert.equal(vehRes.dados.possui_reserva_ativa_ou_futura, false);
+    assert.equal(vehRes.dados.pre_captura_whatsapp, true);
+    assert.equal(vehRes.dados.cadastro_crm_atualizado, true);
+    assert.equal(db.reservations[0].vehicle, undefined, "Jamais deve gravar placa nova na reserva passada/encerrada");
+    assert.equal(sentEmails.length, 0, "Jamais deve disparar e-mail de garagem para reserva encerrada");
+    assert.equal(db.guests[0].vehiclePlate, "RJA4B12");
+    assert.equal(db.guests[0].pendingVehicle?.plate, "RJA4B12");
+    assert.equal(convDiogo.pendingVehicle?.plate, "RJA4B12");
+    assert.match(vehRes.instrucao_para_ia, /NÃO localizou nenhuma reserva ativa ou futura/i);
+    console.log("[PASS] 12. Regressão Diogo Rebel (POS_CHECKOUT): salva no cadastro CRM + pendingVehicle sem poluir reserva antiga nem confirmar estadia inexistente");
+  }
+
+  // 13. Regressão Anti-Alucinação & Safety-Net:
+  //     13a: LLM esquece de chamar tool e alucina "cadastrei placa e reserva confirmada" -> safety-net executa tool real + bloqueia falsa confirmação
+  //     13b: LLM alucina cadastro sem placa nem tool -> guarda de veracidade intercepta e corrige
+  //     13c: Modo pausado/desativado em POS_CHECKOUT com LLM alucinando confirmação de reserva após pré-captura -> guarda corrige
+  {
+    const db = createBaseDb();
+    const sentEmails = [];
+    const sentWhatsApp = [];
+    globalThis.triggerGarageEmailNotification = createMockGarageTrigger(sentEmails);
+
+    const pastIn = addDaysIso(todayIso, -15);
+    const pastOut = addDaysIso(todayIso, -13);
+
+    db.guests.push({
+      id: 43,
+      name: "Diogo Rebel",
+      fullName: "Diogo Rebel",
+      phone: "5521997776655"
+    });
+    db.reservations.push({
+      id: 430,
+      code: "RES-212-0430",
+      flatId: 1,
+      flatNumber: "212",
+      guestName: "Diogo Rebel",
+      guestPhone: "5521997776655",
+      checkinDate: pastIn,
+      checkoutDate: pastOut,
+      status: "concluida",
+      checkoutCompleted: true,
+      paymentStatus: "pago_total"
+    });
+    const conv = { id: "conv_diogo_halluc", phone: "5521997776655", name: "Diogo Rebel", messages: [] };
+    db.whatsappConversations.push(conv);
+
+    // 13a: Sofia ativa — LLM alucina texto sem chamar nenhuma tool apesar da placa explícita KXY9C11
+    const resHalluc = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Diogo Rebel",
+        text: "Boa tarde! Vou chegar hoje, a placa do meu carro é KXY9C11",
+        type: "text"
+      },
+      cleanTarget: "5521997776655",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_13a" };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        conv.messages.push(msg);
+        return conv;
+      },
+      aiClientMock: {
+        callGeminiAi: async () => ({
+          ok: true,
+          model: "gemini-3.5-flash-lite",
+          // NENHUMA functionCall! Alucinação pura!
+          text: "Prontinho, Diogo! Já cadastrei a placa KXY9C11 na sua reserva do Flat 212 e sua reserva está confirmada! 🚗✅"
+        })
+      }
+    });
+
+    assert.equal(resHalluc.handled, true);
+    assert.equal(extractExplicitVehiclePlateFromText("a placa do meu carro é KXY9C11"), "KXY9C11");
+    assert.equal(db.guests[0].vehiclePlate, "KXY9C11", "Safety-net deve salvar de verdade no CRM");
+    assert.equal(db.guests[0].pendingVehicle?.plate, "KXY9C11");
+    assert.equal(conv.pendingVehicle?.plate, "KXY9C11");
+    assert.equal(db.reservations[0].vehicle, undefined, "Jamais deve alterar a reserva passada");
+    assert.equal(sentEmails.length, 0);
+    assert.ok(sentWhatsApp.length >= 1, "Deve enviar confirmação honesta no WhatsApp (pode ser dividida em balões)");
+    const full13aReply = sentWhatsApp.map(x => x.message).join("\n\n");
+    assert.match(full13aReply, /KXY9C11/);
+    assert.match(full13aReply, /n[aã]o localizei nenhuma reserva ativa ou futura/i);
+    assert.doesNotMatch(full13aReply, /sua reserva est[aá] confirmada/i);
+
+    // 13b: Guarda unitária bloqueia alucinação pura de cadastro sem tool e falsa confirmação sem reserva ativa
+    const g1 = enforceVehicleAndReservationTruthfulnessGuard({
+      replyText: "Perfeito! Já cadastrei a placa do seu carro no sistema!",
+      guestContext: { estadoAtual: "COMERCIAL_VENDAS", contextoSessao: { estado_atual: "COMERCIAL_VENDAS", possui_reserva_ativa_ou_futura: false } },
+      functionCall: null,
+      functionResult: null
+    });
+    assert.equal(g1.corrected, true);
+    assert.equal(g1.reason, "hallucinated_vehicle_registration_without_tool");
+    assert.match(g1.replyText, /Ainda n[aã]o consegui concluir o cadastro/i);
+
+    const g2 = enforceVehicleAndReservationTruthfulnessGuard({
+      replyText: "Tudo certo, Diogo! Sua reserva está confirmada para hoje no Flat 212!",
+      guestContext: {
+        estadoAtual: "POS_CHECKOUT",
+        guestName: "Diogo Rebel",
+        contextoSessao: {
+          estado_atual: "POS_CHECKOUT",
+          possui_reserva_ativa_ou_futura: false,
+          ultima_reserva_encerrada: { nome_imovel: "Flat 212", data_checkin: pastIn, data_checkout: pastOut }
+        }
+      },
+      functionCall: null,
+      functionResult: null
+    });
+    assert.equal(g2.corrected, true);
+    assert.equal(g2.reason, "hallucinated_reservation_confirmation_without_active_stay");
+    assert.match(g2.replyText, /n[aã]o localizei nenhuma reserva ativa ou futura/i);
+
+    // 13c: Modo pausado em POS_CHECKOUT — tool executa pré-captura, mas LLM escreve resposta falsa confirmando reserva -> guarda corrige
+    conv.aiPaused = true;
+    const countBefore13c = sentWhatsApp.length;
+    const resPausedHalluc = await processAiInboundMessage({
+      db,
+      incomingInfo: {
+        fromMe: false,
+        isGroup: false,
+        senderName: "Diogo Rebel",
+        text: "Troquei para placa LSN8J44 Corolla branco",
+        type: "text"
+      },
+      cleanTarget: "5521997776655",
+      saveDatabase: () => {},
+      createNotification: () => {},
+      sendZapiMessage: async (_cfg, payload) => {
+        sentWhatsApp.push(payload);
+        return { success: true, messageId: "wamid_13c" };
+      },
+      appendMessageFn: (_targetDb, msg) => {
+        conv.messages.push(msg);
+        return conv;
+      },
+      aiClientMock: {
+        callGeminiAi: async (params) => {
+          const fnRes = await atualizarDadosHospedeTool.execute(
+            { placa_veiculo: "LSN8J44", modelo_veiculo: "Corolla", cor_veiculo: "Branco" },
+            params.guestContext.contextoSessao
+          );
+          return {
+            ok: true,
+            model: "gemini-3.5-flash-lite",
+            functionCall: { name: "atualizar_dados_hospede", args: { placa_veiculo: "LSN8J44" } },
+            functionResult: fnRes,
+            // LLM teimou em confirmar reserva e garagem mesmo após pré-captura!
+            text: "Prontinho! Cadastrei a placa LSN8J44 na sua reserva do Flat 212 e sua reserva está confirmada, autorização já foi enviada para a garagem!"
+          };
+        }
+      }
+    });
+    assert.equal(resPausedHalluc.handled, true);
+    assert.equal(db.guests[0].vehiclePlate, "LSN8J44");
+    assert.equal(db.reservations[0].vehicle, undefined);
+    assert.equal(sentWhatsApp.length, countBefore13c + 1);
+    const reply13c = sentWhatsApp[sentWhatsApp.length - 1].message;
+    assert.match(reply13c, /LSN8J44/);
+    assert.match(reply13c, /n[aã]o localizei nenhuma reserva ativa ou futura/i);
+    assert.doesNotMatch(reply13c, /Flat 212/i);
+
+    // 13d: Hóspede já cadastrado no CRM enviando mensagem de outro telefone mas com nome completo -> localiza cadastro existente sem duplicar!
+    const convAltPhone = { id: "conv_diogo_alt", phone: "5522988001122", name: "Diogo Rebel", messages: [] };
+    const ctxAlt = injectSessionContext({
+      db,
+      phone: "5522988001122",
+      runtime: { db, conversation: convAltPhone }
+    });
+    assert.equal(ctxAlt.cadastro_hospede_existente, true);
+    const resAltName = await atualizarDadosHospedeTool.execute(
+      { placa_veiculo: "BRA2E19", nome_hospede_alvo: "Diogo Rebel" },
+      ctxAlt
+    );
+    assert.equal(resAltName.status, "SUCESSO_EXECUTADO");
+    assert.equal(resAltName.dados.cadastro_crm_atualizado, true);
+    assert.equal(db.guests.length, 1, "Deve atualizar o cadastro existente de Diogo Rebel sem duplicar no CRM");
+    assert.equal(db.guests[0].vehiclePlate, "BRA2E19");
+    assert.equal(db.guests[0].pendingVehicle?.plate, "BRA2E19");
+    console.log("[PASS] 13. Anti-Alucinação, Safety-Net & CRM Lookup: impede falsa confirmação de placa/reserva (ativo + pausado) e atualiza CRM existente sem duplicar");
   }
 
   console.log("\n✅ TODOS OS CENÁRIOS DO TESTE PONTUAL PASSARAM COM SUCESSO!");

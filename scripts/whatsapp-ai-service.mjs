@@ -941,12 +941,16 @@ export function buildGuestContext(dbOrOptions, phoneArg, nowArg) {
     }
   }
 
-  // 2. Busca cadastro de hóspede
+  // 2. Busca cadastro de hóspede (verifica todos os campos de telefone do CRM)
   let guestRecord = null;
   if (Array.isArray(db?.guests) && cleanPhone) {
     guestRecord = db.guests.find(g => {
-      const gPhone = normalizePhone(g.phone || g.whatsapp || "");
-      return gPhone && (cleanPhone.endsWith(gPhone.slice(-8)) || gPhone.endsWith(cleanPhone.slice(-8)));
+      if (!g) return false;
+      const phoneFields = [g.phone, g.whatsapp, g.phoneNumber, g.whatsappPhone];
+      return phoneFields.some(rawP => {
+        const gPhone = normalizePhone(rawP || "");
+        return Boolean(gPhone && gPhone.length >= 8 && (cleanPhone.endsWith(gPhone.slice(-8)) || gPhone.endsWith(cleanPhone.slice(-8))));
+      });
     });
   }
 
@@ -7706,8 +7710,15 @@ export function validateAndRefineResponse({
     const isVehicleToolEnabled = botActionsSettings?.apiActionsEnabled !== false && botActionsSettings?.allowedActions?.atualizar_dados_hospede !== false;
 
     if (cat === "garagem_veiculo" && isVehicleToolEnabled) {
-      missingDataOrCapability = false;
-      unmetDemand = null;
+      // Atenção: validateAndRefineResponse só roda quando NENHUMA tool foi executada (!finalFnCall).
+      // Se o texto candidato afirmou falsamente ter cadastrado/liberado veículo sem executar a tool, bloqueia a alucinação!
+      if (claimsVehicleRegistrationWithoutTool(replyText)) {
+        missingDataOrCapability = true;
+        replyText = ret(`Olá${name}! Ainda não consegui concluir o cadastro do veículo automaticamente no sistema agora. 🚗 Pode me confirmar a *placa completa* (7 caracteres, ex: ABC1D23), modelo e cor do carro para eu registrar corretamente — ou nossa equipe da recepção já finaliza para você!`);
+      } else {
+        missingDataOrCapability = false;
+        unmetDemand = null;
+      }
     } else {
       missingDataOrCapability = true;
 
@@ -9248,6 +9259,17 @@ export function resolveSofiaRoutingTier({
     return { role: "reasoning", thinkingLevel: "low", reason: "complex_operational_or_booking_intent" };
   }
 
+  // Registro/alteração de placa ou dados de veículo exige Function Calling confiável (`atualizar_dados_hospede`) -> reasoning (3.8-flash)
+  if (
+    hasExplicitVehiclePlate(combinedText) ||
+    guestContext?.contextoSessao?.veiculo_rascunho ||
+    resCtx?.veiculo_rascunho ||
+    (PAUSED_VEHICLE_SIGNAL_RE.test(combinedText) &&
+      /\b(?:placa|meu\s+carro|ve[ií]culo|cadastr\w*|trocar|atualiz\w*|substitu\w*|autoriz\w*|liberar|crlv|locadora)\b/i.test(combinedText))
+  ) {
+    return { role: "reasoning", thinkingLevel: "low", reason: "vehicle_registration_tool_turn" };
+  }
+
   // Se o último turno do bot estava pedindo confirmação de reserva/alteração/extensão/cancelamento/NFS-e, mantém reasoning na resposta do cliente
   const lastBot = getLastBotMessage(history);
   if (lastBot?.text && /\b(?:confirmar\s+(?:a\s+)?(?:pr[eé]-?reserva|altera[cç][aã]o|extens[aã]o|prorroga[cç][aã]o|cancelamento|emiss[aã]o)|gerar\s+(?:o\s+)?(?:pix|link)|deseja\s+(?:confirmar|efetivar|prosseguir)|at[eé]\s+que\s+data)\b/i.test(lastBot.text)) {
@@ -9716,8 +9738,17 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
     (Array.isArray(guestContext?.contextoSessao?.alertas_telefone_hospede_invalido) &&
       guestContext.contextoSessao.alertas_telefone_hospede_invalido.length > 0)
   );
+  const vehicleGateForBypass = shouldEvaluatePausedVehicleCapture({
+    text: messageText,
+    incomingInfo: mediaInfo || { quotedText: effectiveQuotedText },
+    history: effectiveHistory,
+    guestContext,
+    conv
+  });
+  const hasVehicleRegistrationBypass = Boolean(vehicleGateForBypass?.shouldCall);
   const allowBypassToolsForTurn =
-    hasActiveContactCorrectionBypass && botSettings.allowedActions?.atualizar_dados_hospede !== false
+    (hasActiveContactCorrectionBypass || hasVehicleRegistrationBypass) &&
+    botSettings.allowedActions?.atualizar_dados_hospede !== false
       ? ["atualizar_dados_hospede"]
       : [];
   const tools = buildGeminiTools(botSettings, guestContext.estadoAtual, {
@@ -9728,7 +9759,7 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
 
   let systemActionsNotice = "";
   if (!botSettings.apiActionsEnabled && allowBypassToolsForTurn.length > 0) {
-    systemActionsNotice = `[SISTEMA: OPERAÇÕES COMERCIAIS PAUSADAS | ATUALIZAÇÃO CADASTRAL ATIVA] Para correção de e-mail ou telefone WhatsApp pendente, chame imediatamente a ferramenta \`atualizar_dados_hospede\` com os dados informados pelo cliente.`;
+    systemActionsNotice = `[SISTEMA: OPERAÇÕES COMERCIAIS PAUSADAS | ATUALIZAÇÃO CADASTRAL/VEÍCULO ATIVA] Para dados de veículo/placa/garagem ou correção de e-mail/telefone pendente, chame imediatamente a ferramenta \`atualizar_dados_hospede\` com os dados informados pelo cliente.`;
   } else if (!botSettings.apiActionsEnabled) {
     systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS PAUSADAS] Responda dúvidas institucionais pela Base de Conhecimento; para reservas/cotações/pagamentos, transfira cordialmente para a recepção.`;
   } else {
@@ -9901,6 +9932,36 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
         let finalFnCall = geminiRes.functionCall || null;
         let finalFnResult = geminiRes.functionResult || null;
 
+        // Safety-Net determinístico de veículo: se o modelo respondeu em texto puro sem chamar `atualizar_dados_hospede`
+        // apesar de haver placa explícita na mensagem do cliente, executa a ferramenta de verdade antes de responder!
+        if (!finalFnCall && botSettings.allowedActions?.atualizar_dados_hospede !== false) {
+          const safetyPlate = extractExplicitVehiclePlateFromText(messageText);
+          if (safetyPlate) {
+            const safetyArgs = {
+              placa_veiculo: safetyPlate
+            };
+            const safetyResult = await executeBotAction(db, "atualizar_dados_hospede", {
+              ...safetyArgs,
+              requesterRole: "guest",
+              requesterPhone: phone,
+              saveDatabase,
+              sendZapiMessage,
+              createNotification,
+              conversation: conv,
+              guestContext,
+              _allowBypassGlobalApiActions: true
+            });
+            if (safetyResult && safetyResult.codigo_regra_bloqueio !== "NENHUM_CAMPO_INFORMADO") {
+              finalFnCall = { name: "atualizar_dados_hospede", args: safetyArgs };
+              finalFnResult = safetyResult;
+              const truthfulText = buildFallbackVehicleConfirmationFromToolResult(safetyResult);
+              if (truthfulText) {
+                candidateText = truthfulText;
+              }
+            }
+          }
+        }
+
         // Se o modelo respondeu em texto puro para uma continuação multi-turn de prorrogação ("até amanhã só" / "conseguiu verificar?") sem acionar a tool, garante a execução da Tool!
         if (!finalFnCall) {
           const multiTurnCheck = await executeMultiTurnAgenticToolFallback({
@@ -9936,8 +9997,15 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
               preRecordedPendingFaq: preAnalysis.pendingFaq
             });
 
-        const rawFinalReply = geminiRes.requiresHandover ? candidateText : (validation.replyText || candidateText);
-        const finalReply = stripRedundantGreetingForOngoingConversation(rawFinalReply, effectiveHistory, messageText, guestContext);
+        const rawFinalReplyBeforeTruth = geminiRes.requiresHandover ? candidateText : (validation.replyText || candidateText);
+        const truthGuard = enforceVehicleAndReservationTruthfulnessGuard({
+          replyText: rawFinalReplyBeforeTruth,
+          guestContext,
+          functionCall: finalFnCall,
+          functionResult: finalFnResult,
+          messageText
+        });
+        const finalReply = stripRedundantGreetingForOngoingConversation(truthGuard.replyText, effectiveHistory, messageText, guestContext);
 
         return {
           shouldHandover: Boolean(geminiRes.requiresHandover || validation.shouldHandover || preAnalysis.shouldHandover),
@@ -9949,6 +10017,8 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
           source: "gemini",
           functionCall: finalFnCall,
           functionResult: finalFnResult,
+          truthGuardApplied: truthGuard.corrected,
+          truthGuardReason: truthGuard.reason || undefined,
           geminiDiagnostics: lastGeminiDiagnostics,
           unmetDemand: validation.unmetDemand || preAnalysis.unmetDemand || null,
           missingDataOrCapability: Boolean(validation.missingDataOrCapability || preAnalysis.missingDataOrCapability)
@@ -15601,7 +15671,7 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
   const flatStr = dados.flat ? ` no *Flat ${dados.flat}*` : "";
   if (fnResult?.status === "BLOQUEADO_PELA_REGRA") {
     if (fnResult.codigo_regra_bloqueio === "PLACA_INVALIDA") {
-      return `Perfeito! Anotei os dados iniciais do veículo, mas a placa informada (${dados.placa_informada || ""}) parece incompleta. Poderia confirmar os 7 caracteres da placa (ex: *ABC1D23*) para eu já liberar na garagem? 🚗`;
+      return `Perfeito! Anotei os dados iniciais do veículo, mas a placa informada (${dados.placa_informada || ""}) parece incompleta. Poderia confirmar os 7 caracteres da placa (ex: *ABC1D23*) para eu registrar corretamente? 🚗`;
     }
     if (fnResult.codigo_regra_bloqueio === "LIMITE_UMA_VAGA_POR_FLAT") {
       const curPlate = dados.veiculo_atual?.plate || "";
@@ -15618,6 +15688,10 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
     const desc = [dados.rascunho_veiculo_salvo.brand, dados.rascunho_veiculo_salvo.model, dados.rascunho_veiculo_salvo.color]
       .filter(Boolean)
       .join(" ");
+    if (dados.pre_captura_whatsapp || dados.possui_reserva_ativa_ou_futura === false) {
+      const whereTxt = dados.cadastro_crm_atualizado ? "no seu cadastro aqui conosco" : "vinculado ao seu WhatsApp";
+      return `Já anotei o veículo (*${desc}*) ${whereTxt}! 🚗 No momento ainda não localizei uma reserva ativa ou futura para este número — pode me informar também a *placa* completa (7 caracteres) para já deixar tudo salvo no cadastro para quando sua reserva for criada?`;
+    }
     return `Já anotei o seu veículo (*${desc}*)${flatStr}! Poderia me informar também a *placa* completa para eu concluir a liberação na garagem? 🚗`;
   }
   if (veh?.plate) {
@@ -15627,9 +15701,13 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
       ? "Assim que o pagamento da reserva for confirmado, a liberação da garagem será disparada automaticamente!"
       : gs?.deferred && gs.reason === "future_reservation"
         ? "O e-mail de liberação para a garagem será disparado automaticamente na manhã do seu check-in!"
-        : dados.garagem_reenviada
-          ? "Já reenviamos a autorização atualizada para a garagem e portaria 24h!"
-          : "A autorização de estacionamento já foi enviada para a garagem!";
+        : gs?.skipped && gs.reason === "reservation_ended_or_inactive"
+          ? "O veículo foi salvo no cadastro, sem envio à garagem pois não há estadia vigente no momento."
+          : gs?.success === true
+            ? (dados.garagem_reenviada
+                ? "Já reenviamos a autorização atualizada para a garagem e portaria 24h!"
+                : "A autorização de estacionamento já foi enviada para a garagem!")
+            : "O veículo já foi salvo no cadastro da sua reserva no sistema!";
     const missing = Array.isArray(dados.campos_opcionais_faltantes_veiculo) && dados.campos_opcionais_faltantes_veiculo.length > 0
       ? ` Se puder, me informe também ${dados.campos_opcionais_faltantes_veiculo.join(" e ")} apenas para deixarmos o cadastro completo na portaria.`
       : "";
@@ -15638,9 +15716,123 @@ function buildFallbackVehicleConfirmationFromToolResult(fnResult = {}) {
   if (dados.pre_captura_whatsapp && dados.veiculo_pendente?.plate) {
     const vp = dados.veiculo_pendente;
     const desc = [vp.brand, vp.model, vp.color].filter(Boolean).join(" ");
-    return `Perfeito! Já salvei o veículo placa *${vp.plate}*${desc ? ` (${desc})` : ""} no seu WhatsApp — assim que sua reserva for concluída, ele será vinculado automaticamente! 🚗✅`;
+    const whereTxt = dados.cadastro_crm_atualizado
+      ? "no seu cadastro aqui conosco"
+      : "vinculado ao seu WhatsApp";
+    const missingLead = [];
+    if (!vp.model && !vp.brand) missingLead.push("modelo");
+    if (!vp.color) missingLead.push("cor");
+    const missingSuffix = missingLead.length > 0
+      ? ` Se puder, me informe também ${missingLead.join(" e ")} do veículo para deixar o cadastro completo.`
+      : "";
+    return `Prontinho! Já salvei o veículo placa *${vp.plate}*${desc ? ` (${desc})` : ""} ${whereTxt}. 🚗✅\n\nNo momento ainda não localizei nenhuma reserva ativa ou futura cadastrada para este número no sistema — assim que a reserva for criada e confirmada, o veículo será vinculado e liberado automaticamente na garagem! Se a reserva estiver em outro nome/plataforma ou quiser consultar/fazer uma nova reserva, é só me avisar.${missingSuffix}`;
   }
   return "";
+}
+
+const VEHICLE_REGISTRATION_CLAIM_RE =
+  /(?:\b(?:j[aá]\s+)?(?:cadastrei|cadastramos|registrei|registramos|salvei|salvamos|atualizei|atualizamos|vinculei|vinculamos|anotei|anotamos|inclu[ií]|inclu[ií]mos|autorizei|autorizamos|liberei|liberamos)\b[^\n.!?]{0,75}\b(?:placa|ve[ií]culo|carro|garagem|estacionamento)\b|\b(?:placa|ve[ií]culo|carro)\b[^\n.!?]{0,60}\b(?:j[aá]\s+)?(?:foi\s+|est[aá]\s+)?(?:cadastrad[oa]|registrad[oa]|salv[oa]|atualizad[oa]|vinculad[oa]|autorizad[oa]|liberad[oa])\b|\b(?:autoriza[cç][aã]o|libera[cç][aã]o)\b[^\n.!?]{0,45}\b(?:garagem|estacionamento|ve[ií]culo|placa)\b[^\n.!?]{0,45}\b(?:j[aá]\s+foi\s+enviada|enviada\s+para\s+a\s+garagem)\b)/i;
+
+const VEHICLE_POLICY_OR_NEGATION_EXCLUSION_RE =
+  /\b(?:basta\s+enviar|pode\s+enviar|me\s+(?:envi[ae]|inform[ae]|pass[ae])|assim\s+que|quando\s+(?:voc[eê]|nos)\s+enviar|n[aã]o\s+(?:cadastrei|registrei|salvei|consegui|foi\s+cadastrad|enviamos)|ainda\s+n[aã]o)\b/i;
+
+const FALSE_RESERVATION_CONFIRMATION_RE =
+  /(?:\b(?:sua|a)\s+reserva\b[^\n.!?]{0,45}\b(?:est[aá]\s+)?confirmad[ao]\b|\breserva\s+est[aá]\s+confirmad[ao]\b|\bconfirmo\s+(?:a\s+)?(?:sua\s+)?reserva\b|\best[aá]\s+tudo\s+(?:certo|confirmado)\s+(?:com\s+a\s+sua|para\s+a\s+sua)\s+(?:reserva|hospedagem|chegada)\b|\bj[aá]\s+(?:cadastrei|registrei|atualizei|salvei|vinculei)[^\n.!?]{0,65}\bna\s+sua\s+reserva\b)/i;
+
+const FALSE_GARAGE_DISPATCH_WHEN_NO_RES_RE =
+  /(?:\b(?:autoriza[cç][aã]o|libera[cç][aã]o)\b[^\n.!?]{0,55}\b(?:j[aá]\s+(?:foi\s+)?enviad[ao]|enviada\s+para\s+a\s+garagem|liberada\s+na\s+portaria|garantida)\b|\b(?:na\s+sua\s+reserva|para\s+a\s+sua\s+reserva|no\s+flat\s+\d{2,4})\b)/i;
+
+const RESERVATION_NEGATION_OR_CONDITIONAL_RE =
+  /\b(?:n[aã]o\s+(?:localizei|encontrei|consta|h[aá]|tem|possui|est[aá]|foi)|nenhuma\s+reserva|sem\s+reserva|ainda\s+n[aã]o|assim\s+que|quando\s+(?:a\s+)?(?:sua\s+)?reserva|se\s+a\s+reserva|check-?out\s+(?:j[aá]\s+)?conclu[ií]d[oa]|j[aá]\s+(?:foi\s+)?encerrad[ao])\b/i;
+
+export function claimsVehicleRegistrationWithoutTool(text = "") {
+  const clauses = String(text || "").split(/[\n.!?]+/).map(s => s.trim()).filter(Boolean);
+  return clauses.some(c => VEHICLE_REGISTRATION_CLAIM_RE.test(c) && !VEHICLE_POLICY_OR_NEGATION_EXCLUSION_RE.test(c));
+}
+
+export function claimsActiveReservationConfirmation(text = "") {
+  const clauses = String(text || "").split(/[\n.!?]+/).map(s => s.trim()).filter(Boolean);
+  return clauses.some(c => FALSE_RESERVATION_CONFIRMATION_RE.test(c) && !RESERVATION_NEGATION_OR_CONDITIONAL_RE.test(c));
+}
+
+export function enforceVehicleAndReservationTruthfulnessGuard({
+  replyText = "",
+  guestContext = null,
+  functionCall = null,
+  functionResult = null
+} = {}) {
+  const txt = String(replyText || "").trim();
+  if (!txt) return { replyText: txt, corrected: false };
+
+  const sess = guestContext?.contextoSessao || null;
+  const estado = sess?.estado_atual || guestContext?.estadoAtual || "COMERCIAL_VENDAS";
+  const hasActiveOrFutureRes = Boolean(
+    sess?.possui_reserva_ativa_ou_futura === true ||
+    (sess?.possui_reserva_ativa_ou_futura !== false &&
+      estado !== "COMERCIAL_VENDAS" &&
+      estado !== "POS_CHECKOUT" &&
+      (sess?.reserva_atual || sess?.reserva_ativa) &&
+      sess?.reserva_atual?.estadia_encerrada !== true)
+  );
+
+  const calledVehicleToolSuccessfully = Boolean(
+    functionCall?.name === "atualizar_dados_hospede" &&
+    functionResult?.status === "SUCESSO_EXECUTADO"
+  );
+  const calledBookingToolSuccessfully = Boolean(
+    ["gerar_link_reserva", "commitReservation", "createPreReservation"].includes(functionCall?.name) &&
+    (functionResult?.status === "SUCESSO_EXECUTADO" || functionResult?.success === true)
+  );
+
+  // Guarda 1: Pré-captura de veículo sem reserva ativa/futura — bloqueia se o LLM alucinou confirmação de reserva, flat ou envio à garagem
+  if (calledVehicleToolSuccessfully && functionResult?.dados?.pre_captura_whatsapp === true && !hasActiveOrFutureRes) {
+    const clauses = txt.split(/[\n.!?]+/).map(s => s.trim()).filter(Boolean);
+    const hasFalseResOrGarageClaim =
+      claimsActiveReservationConfirmation(txt) ||
+      clauses.some(c => FALSE_GARAGE_DISPATCH_WHEN_NO_RES_RE.test(c) && !RESERVATION_NEGATION_OR_CONDITIONAL_RE.test(c));
+    const missesNoReservationTransparency = !/\b(?:n[aã]o\s+(?:localizei|encontrei|consta|h[aá])|ainda\s+n[aã]o\s+(?:tem|h[aá]|localizei|encontrei)|assim\s+que\s+(?:a|sua)\s+reserva\s+for\s+(?:criada|conclu[ií]da|confirmada)|sem\s+reserva)\b/i.test(txt);
+    if (hasFalseResOrGarageClaim || missesNoReservationTransparency) {
+      const honestFallback = buildFallbackVehicleConfirmationFromToolResult(functionResult);
+      if (honestFallback) {
+        return { replyText: honestFallback, corrected: true, reason: "pre_capture_false_reservation_or_garage_claim" };
+      }
+    }
+  }
+
+  // Guarda 2: LLM afirmou que cadastrou/salvou/liberou placa ou veículo SEM ter executado `atualizar_dados_hospede` com sucesso!
+  if (!calledVehicleToolSuccessfully && claimsVehicleRegistrationWithoutTool(txt)) {
+    const guestFirstName = guestContext?.guestName ? `, ${String(guestContext.guestName).split(" ")[0].trim()}` : "";
+    if (functionCall?.name === "atualizar_dados_hospede" && functionResult?.status === "BLOQUEADO_PELA_REGRA") {
+      const blockedFallback = buildFallbackVehicleConfirmationFromToolResult(functionResult);
+      if (blockedFallback) {
+        return { replyText: blockedFallback, corrected: true, reason: "vehicle_tool_blocked_claim_override" };
+      }
+    }
+    const noResNote = !hasActiveOrFutureRes
+      ? " Além disso, ainda não localizei uma reserva ativa ou futura vinculada a este número no sistema."
+      : "";
+    return {
+      replyText: `Olá${guestFirstName}! Ainda não consegui concluir o cadastro do veículo no sistema automaticamente.${noResNote} 🚗 Pode me confirmar a *placa completa* (7 caracteres, ex: ABC1D23), modelo e cor do carro para eu registrar corretamente agora? Se preferir, nossa equipe da recepção também pode finalizar por aqui!`,
+      corrected: true,
+      reason: "hallucinated_vehicle_registration_without_tool"
+    };
+  }
+
+  // Guarda 3: Sem reserva ativa/futura e sem criação de reserva no turno, mas o LLM afirmou "sua reserva está confirmada"!
+  if (!hasActiveOrFutureRes && !calledBookingToolSuccessfully && claimsActiveReservationConfirmation(txt)) {
+    const guestFirstName = guestContext?.guestName ? `, ${String(guestContext.guestName).split(" ")[0].trim()}` : "";
+    const pastStay = sess?.ultima_reserva_encerrada || null;
+    const pastNote = pastStay?.nome_imovel
+      ? ` Consta apenas uma hospedagem anterior já encerrada (${pastStay.nome_imovel}, de ${pastStay.data_checkin} a ${pastStay.data_checkout}).`
+      : "";
+    return {
+      replyText: `Olá${guestFirstName}! No momento não localizei nenhuma reserva ativa ou futura cadastrada para este número no sistema.${pastNote} 🏨 Se a reserva foi feita em outro nome ou plataforma, pode me informar o *nome completo do titular* ou o *código da reserva* que eu verifico para você — ou se desejar fazer uma nova reserva, basta me enviar as datas!`,
+      corrected: true,
+      reason: "hallucinated_reservation_confirmation_without_active_stay"
+    };
+  }
+
+  return { replyText: txt, corrected: false };
 }
 
 const NON_PLATE_3LETTER_PREFIXES = new Set([
@@ -15654,9 +15846,9 @@ const NON_PLATE_3LETTER_PREFIXES = new Set([
   "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ"
 ]);
 
-export function hasExplicitVehiclePlate(text = "") {
+export function extractExplicitVehiclePlateFromText(text = "") {
   const raw = String(text || "");
-  if (!raw) return false;
+  if (!raw) return "";
   const matches = raw.matchAll(/(?:^|[^a-zA-Z0-9])([a-zA-Z]{3})([\s./-]*)(\d)[\s-]*([a-zA-Z0-9])[\s-]*(\d{2})(?=$|[^a-zA-Z0-9])/g);
   for (const m of matches) {
     const letters = String(m[1] || "").toUpperCase();
@@ -15672,9 +15864,13 @@ export function hasExplicitVehiclePlate(text = "") {
     if (!isMercosul && /\s/.test(sep) && /^20[23]\d$/.test(`${d1}${c5}${d67}`)) {
       continue;
     }
-    return true;
+    return `${letters}${d1}${c5}${d67}`;
   }
-  return false;
+  return "";
+}
+
+export function hasExplicitVehiclePlate(text = "") {
+  return Boolean(extractExplicitVehiclePlateFromText(text));
 }
 
 const PAUSED_VEHICLE_SIGNAL_RE =
@@ -15780,7 +15976,13 @@ export function shouldEvaluatePausedVehicleCapture({
 }
 
 function buildCompactVehicleContextJson(contextoSessao = {}) {
-  const res = contextoSessao?.reserva_atual || contextoSessao?.reserva_ativa || null;
+  const rawRes = contextoSessao?.reserva_atual || contextoSessao?.reserva_ativa || null;
+  const isEndedStay = Boolean(
+    contextoSessao?.estado_atual === "POS_CHECKOUT" ||
+    rawRes?.estadia_encerrada === true ||
+    contextoSessao?.possui_reserva_ativa_ou_futura === false
+  );
+  const res = isEndedStay ? null : rawRes;
   const compactPkg = res?.pacote_multi_flat
     ? {
         codigo_pacote: res.pacote_multi_flat.codigo_pacote,
@@ -15795,11 +15997,16 @@ function buildCompactVehicleContextJson(contextoSessao = {}) {
   return JSON.stringify({
     data_hoje: String(contextoSessao?.data_hora_atual || "").slice(0, 10),
     estado_atual: contextoSessao?.estado_atual || null,
+    possui_reserva_ativa_ou_futura: Boolean(res),
+    cadastro_hospede_existente: Boolean(contextoSessao?.cadastro_hospede_existente || contextoSessao?.dados_hospede),
     hospede: contextoSessao?.dados_hospede?.nome || null,
     reserva_atual: res
       ? {
           reserva_id: res.reserva_id || res.id,
           nome_imovel: res.nome_imovel,
+          data_checkin: res.data_checkin || null,
+          data_checkout: res.data_checkout || null,
+          status_reserva: res.status_reserva || null,
           papel_remetente: res.papel_remetente || null,
           veiculo: res.veiculo || null,
           veiculo_rascunho: res.veiculo_rascunho || null,
@@ -15888,11 +16095,13 @@ async function tryAutoRegisterVehicleInPausedConversation({
           data_checkin: String(forcedResObj.checkinDate || "").slice(0, 10),
           data_checkout: String(forcedResObj.checkoutDate || "").slice(0, 10),
           papel_remetente: "HOSPEDE_TITULAR",
+          estadia_encerrada: false,
           veiculo: forcedResObj.vehicle || null,
           veiculo_rascunho: forcedResObj.pendingVehicleDraft || null
         };
         guestContext.contextoSessao.reserva_ativa = forcedSessRes;
         guestContext.contextoSessao.reserva_atual = forcedSessRes;
+        guestContext.contextoSessao.possui_reserva_ativa_ou_futura = true;
         if (guestContext.estadoAtual === "COMERCIAL_VENDAS" || guestContext.estadoAtual === "POS_CHECKOUT") {
           guestContext.estadoAtual = "PRE_CHECKIN";
           guestContext.contextoSessao.estado_atual = "PRE_CHECKIN";
@@ -15901,7 +16110,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
     }
 
     const matchedDbGuest = Array.isArray(db?.guests)
-      ? db.guests.find(g => g && matchClientPhone(g.phone || g.whatsapp, cleanTarget))
+      ? db.guests.find(g => g && [g.phone, g.whatsapp, g.phoneNumber, g.whatsappPhone].some(p => p && matchClientPhone(p, cleanTarget)))
       : null;
     const hasPendingPreResProposal = Array.isArray(db?.pendingPreReservationProposals) && db.pendingPreReservationProposals.some(
       p => p && p.status === "pending_manager" && matchClientPhone(p.guestPhone, cleanTarget)
@@ -15909,7 +16118,8 @@ async function tryAutoRegisterVehicleInPausedConversation({
 
     const hasActiveOrFutureStay = Boolean(
       forcedResObj ||
-      (guestContext?.estadoAtual !== "POS_CHECKOUT" && (
+      (guestContext?.estadoAtual !== "POS_CHECKOUT" &&
+        guestContext?.contextoSessao?.possui_reserva_ativa_ou_futura !== false && (
         guestContext?.contextoSessao?.reserva_ativa ||
         guestContext?.contextoSessao?.reserva_atual
       )) ||
@@ -15937,10 +16147,12 @@ async function tryAutoRegisterVehicleInPausedConversation({
       return { handled: false, skippedReason: `paused_vehicle_pre_gate:${gate.reason}` };
     }
 
-    // Sem reserva ativa/futura, só permite pré-captura se houver placa explícita ou declaração clara de veículo/garagem
+    // Sem reserva ativa/futura, só permite pré-captura se houver placa explícita, resposta direta a pergunta de veículo ou declaração clara de veículo/garagem
     const hasStrongStandaloneVehicleSignal = Boolean(
       gate.reason === "explicit_vehicle_plate" ||
       gate.reason === "pending_vehicle_draft" ||
+      gate.reason === "quoted_vehicle_prompt" ||
+      gate.reason === "recent_outbound_vehicle_prompt" ||
       (gate.reason === "vehicle_keyword_or_plate" && /\b(?:placa|garagem|estaciona\w*|meu\s+carro|ve[ií]culo|locadora|crlv)\b/i.test(effectiveMsgText))
     );
     if (!hasActiveOrFutureStay && !hasStrongStandaloneVehicleSignal) {
@@ -15979,6 +16191,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
       `Sua ÚNICA tarefa é detectar se a mensagem/mídia atual informa, complementa ou troca dados de VEÍCULO (placa, marca, modelo, cor, 2º carro ou flat alvo do veículo no pacote).`,
       `- Se SIM (mesmo só placa, só modelo/cor, foto de carro/placa/CRLV, áudio com dados do veículo ou resposta indicando o flat do pacote): chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto e cordial seguindo \`instrucao_para_ia\` (sem abrir outros assuntos).`,
       `- Se já existir um veículo na reserva, ainda assim chame \`atualizar_dados_hospede\` se o cliente estiver atualizando, complementando ou trocando os dados.`,
+      `- VERACIDADE OBRIGATÓRIA: Se \`possui_reserva_ativa_ou_futura\` for \`false\` ou \`reserva_atual\` for \`null\`, NUNCA confirme existência de reserva nem diga que a autorização já foi enviada à garagem — informe exatamente o que \`instrucao_para_ia\` retornar (pré-captura no cadastro/WhatsApp).`,
       `- Se NÃO for veículo (saudação, pagamento, RG/CNH sem carro, dúvida geral): NÃO chame ferramentas e responda exatamente \`NO_VEHICLE_ACTION\`.`,
       ...(forcedResObj ? [`# RESERVA ALVO EXATA: ${cleanForceCode} (Flat ${forcedResObj.flatNumber || ""}) — sempre passe codigo_reserva_alvo="${cleanForceCode}".`] : []),
       `# CONTEXTO ATUAL: ${buildCompactVehicleContextJson(guestContext.contextoSessao)}`
@@ -16034,15 +16247,40 @@ async function tryAutoRegisterVehicleInPausedConversation({
       }
     }
 
-    const calledVehicleTool = geminiRes?.functionCall?.name === "atualizar_dados_hospede";
-    if (!calledVehicleTool || (!geminiRes?.ok && !geminiRes?.functionResult)) {
+    let calledVehicleTool = geminiRes?.functionCall?.name === "atualizar_dados_hospede";
+    let fnCallObj = geminiRes?.functionCall || null;
+    let fnResult = geminiRes?.functionResult || null;
+
+    // Safety-net determinístico: se há placa explícita e o modelo falhou em acionar a tool (ou alucinou texto sem tool), executa diretamente!
+    const fallbackExplicitPlate = extractExplicitVehiclePlateFromText(effectiveMsgText);
+    const llmHallucinatedWithoutTool = !calledVehicleTool && !/^NO_VEHICLE_ACTION$/i.test(String(geminiRes?.text || "").trim()) && claimsVehicleRegistrationWithoutTool(geminiRes?.text || "");
+    if (!calledVehicleTool && fallbackExplicitPlate && (!aiClientMock || llmHallucinatedWithoutTool)) {
+      const fallbackArgs = {
+        placa_veiculo: fallbackExplicitPlate,
+        ...(forcedResObj ? { codigo_reserva_alvo: cleanForceCode } : {})
+      };
+      fnCallObj = { name: "atualizar_dados_hospede", args: fallbackArgs };
+      fnResult = await executeBotAction(db, "atualizar_dados_hospede", {
+        ...fallbackArgs,
+        requesterRole: "guest",
+        requesterPhone: cleanTarget,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext,
+        _allowBypassGlobalApiActions: true
+      });
+      calledVehicleTool = true;
+    }
+
+    if (!calledVehicleTool || (!geminiRes?.ok && !fnResult)) {
       return { handled: false };
     }
 
-    let fnResult = geminiRes.functionResult;
     if (!fnResult) {
       fnResult = await executeBotAction(db, "atualizar_dados_hospede", {
-        ...(geminiRes.functionCall.args || {}),
+        ...(fnCallObj?.args || {}),
         requesterRole: "guest",
         requesterPhone: cleanTarget,
         saveDatabase,
@@ -16065,15 +16303,26 @@ async function tryAutoRegisterVehicleInPausedConversation({
       conv.aiPausedReason = prevPausedReason;
     }
 
-    const rawCandidate = String(geminiRes.text || "").trim();
-    let replyText = (rawCandidate && !/^NO_VEHICLE_ACTION$/i.test(rawCandidate))
+    const rawCandidate = String(geminiRes?.text || "").trim();
+    const usedFallbackDirectTool = !(geminiRes?.functionCall?.name === "atualizar_dados_hospede");
+    let replyText = (!usedFallbackDirectTool && rawCandidate && !/^NO_VEHICLE_ACTION$/i.test(rawCandidate))
       ? stripRedundantGreetingForOngoingConversation(rawCandidate, llmHistory, effectiveMsgText, guestContext)
       : buildFallbackVehicleConfirmationFromToolResult(fnResult);
 
     if (!replyText) {
       replyText = buildFallbackVehicleConfirmationFromToolResult(fnResult) ||
-        "Recebemos os dados do seu veículo e já atualizamos o cadastro na sua reserva! 🚗✅";
+        (fnResult?.dados?.reserva_id
+          ? "Recebemos os dados do seu veículo e já atualizamos o cadastro na sua reserva! 🚗✅"
+          : "Recebemos os dados do seu veículo e já salvamos no seu cadastro! Assim que sua reserva estiver criada no sistema, ele será vinculado automaticamente. 🚗✅");
     }
+
+    const truthGuardPaused = enforceVehicleAndReservationTruthfulnessGuard({
+      replyText,
+      guestContext,
+      functionCall: fnCallObj,
+      functionResult: fnResult
+    });
+    replyText = truthGuardPaused.replyText;
 
     if (!allowAutonomousReply) {
       if (conv) {
@@ -16100,7 +16349,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
         silentVehicleCaptured: true,
         aiPausedPreserved: Boolean(conv?.aiPaused),
         suggestedReplyText: replyText,
-        functionCall: geminiRes.functionCall,
+        functionCall: fnCallObj,
         functionResult: fnResult
       };
     }
@@ -16149,7 +16398,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
       autoVehicleCapturedInPausedChat: true,
       aiPausedPreserved: Boolean(conv?.aiPaused),
       replyText,
-      functionCall: geminiRes.functionCall,
+      functionCall: fnCallObj,
       functionResult: fnResult
     };
   } catch (err) {
@@ -18127,26 +18376,38 @@ export async function processAiInboundMessage({
   }
 
   const rulerDispatchedLive = Boolean(
-    targetPreRes &&
     (
-      (targetPreRes.packagePreResDispatchedAt && (Date.now() - new Date(targetPreRes.packagePreResDispatchedAt).getTime()) < 30000 &&
+      targetPreRes &&
+      (
+        (targetPreRes.packagePreResDispatchedAt && (Date.now() - new Date(targetPreRes.packagePreResDispatchedAt).getTime()) < 30000 &&
+          (db?.whatsappHistory || []).some(h =>
+            h.triggerEvent === "pre_reservation_created" &&
+            h.status === "sent" &&
+            (
+              String(h.reservationCode || "").toUpperCase() === String(targetPreRes.code || "").toUpperCase() ||
+              (targetPreRes.packageCode && String(h.packageCode || "").toUpperCase() === String(targetPreRes.packageCode).toUpperCase())
+            ) &&
+            h.sentAt &&
+            (Date.now() - new Date(h.sentAt).getTime()) < 30000
+          )) ||
         (db?.whatsappHistory || []).some(h =>
           h.triggerEvent === "pre_reservation_created" &&
           h.status === "sent" &&
-          (
-            String(h.reservationCode || "").toUpperCase() === String(targetPreRes.code || "").toUpperCase() ||
-            (targetPreRes.packageCode && String(h.packageCode || "").toUpperCase() === String(targetPreRes.packageCode).toUpperCase())
-          ) &&
+          String(h.reservationCode || "").toUpperCase() === String(targetPreRes.code || "").toUpperCase() &&
           h.sentAt &&
           (Date.now() - new Date(h.sentAt).getTime()) < 30000
-        )) ||
-      (db?.whatsappHistory || []).some(h =>
-        h.triggerEvent === "pre_reservation_created" &&
-        h.status === "sent" &&
-        String(h.reservationCode || "").toUpperCase() === String(targetPreRes.code || "").toUpperCase() &&
-        h.sentAt &&
-        (Date.now() - new Date(h.sentAt).getTime()) < 30000
+        )
       )
+    ) ||
+    (
+      // Suprime balões duplicados da Sofia quando alterar_datas_reserva / estender_estadia já disparou additional_daily_pending nos últimos 30s
+      (db?.whatsappHistory || []).some(h => {
+        if (!h || h.triggerEvent !== "additional_daily_pending" || h.status !== "sent" || !h.sentAt) return false;
+        if ((Date.now() - new Date(h.sentAt).getTime()) >= 30000) return false;
+        const hDigits = String(h.guestPhone || h.phone || "").replace(/\D/g, "");
+        const sDigits = String(cleanTarget || incomingInfo?.senderPhone || "").replace(/\D/g, "");
+        return Boolean(hDigits && sDigits && hDigits.slice(-8) === sDigits.slice(-8));
+      })
     )
   );
 
@@ -18156,7 +18417,7 @@ export async function processAiInboundMessage({
       handled: true,
       handover: false,
       preReservationRulerDispatched: true,
-      reservationCode: targetPreRes.packageCode || targetPreRes.code,
+      reservationCode: targetPreRes?.packageCode || targetPreRes?.code || aiResult?.functionResult?.code || null,
       replyText: aiResult.replyText,
       modelUsed: aiResult.modelUsed,
       source: aiResult.source,
@@ -22240,16 +22501,24 @@ export async function handleManagerExtensionReply({
     if (typeof saveDatabase === "function") saveDatabase("extension_option_1");
 
     const triggerFn = globalThis.triggerImmediateWhatsApp;
+    let rulerExtensionSent = false;
     if (currentRes && typeof triggerFn === "function") {
       try {
+        const histBeforeExt = Array.isArray(db.whatsappHistory) ? db.whatsappHistory.length : 0;
         await triggerFn(db, saveDatabase, "additional_daily_pending", currentRes);
+        rulerExtensionSent = (db.whatsappHistory || []).slice(histBeforeExt).some(
+          h => h && h.triggerEvent === "additional_daily_pending" && h.status === "sent"
+        );
       } catch (trigErr) {
         console.warn("[handleManagerExtensionReply] Erro ao disparar additional_daily_pending:", trigErr?.message || trigErr);
       }
     }
 
-    const guestMsg = `Ótima notícia, *${String(targetProposal.guestName || "Hóspede").split(" ")[0]}*! Nossa gerência aprovou a prorrogação da sua estadia no mesmo *Flat ${targetProposal.flatNumber}* até *${String(reqCheckout).split("-").reverse().join("/")}* (+${targetProposal.extraNights} diária(s)).\n\n⏳ Deixamos o período adicional reservado em *Pré-Reserva por 30 minutos*${holdMeta.expiraEmHoraBr ? ` (até as *${holdMeta.expiraEmHoraBr}*)` : ""} aguardando o pagamento adicional de *R$ ${extraAmt.toFixed(2).replace(".", ",")}*.\n\n📋 *PIX Copia e Cola (reconhecimento e baixa automática):*\n\`${chargeInfo.pixCopiaECola}\`\n\n💳 *Ou pague com Cartão de Crédito / PIX pelo Portal da Reserva:*\n👉 ${chargeInfo.paymentUrl}`;
-    await sendMsg(cleanWhatsAppPhone(targetProposal.guestPhone), guestMsg, "guest", "sofia_ext_guest_opt1");
+    // Evita duplicidade: só envia o texto raw como fallback se o template oficial additional_daily_pending não tiver sido entregue
+    if (!rulerExtensionSent) {
+      const guestMsg = `Ótima notícia, *${String(targetProposal.guestName || "Hóspede").split(" ")[0]}*! Nossa gerência aprovou a prorrogação da sua estadia no mesmo *Flat ${targetProposal.flatNumber}* até *${String(reqCheckout).split("-").reverse().join("/")}* (+${targetProposal.extraNights} diária(s)).\n\n⏳ Deixamos o período adicional reservado em *Pré-Reserva por 30 minutos*${holdMeta.expiraEmHoraBr ? ` (até as *${holdMeta.expiraEmHoraBr}*)` : ""} aguardando o pagamento adicional de *R$ ${extraAmt.toFixed(2).replace(".", ",")}*.\n\n📋 *PIX Copia e Cola (reconhecimento e baixa automática):*\n\`${chargeInfo.pixCopiaECola}\`\n\n💳 *Ou pague com Cartão de Crédito / PIX pelo Portal da Reserva:*\n👉 ${chargeInfo.paymentUrl}`;
+      await sendMsg(cleanWhatsAppPhone(targetProposal.guestPhone), guestMsg, "guest", "sofia_ext_guest_opt1");
+    }
 
     const mgrMsg = `✅ *Opção 1 Executada (#${targetProposal.id})*\n• Reserva futura (${incGuestName}) remanejada para o *Flat ${swapFlatNum || "da Vez"}*.\n• Hóspede atual (*${targetProposal.guestName}*) mantido no *Flat ${targetProposal.flatNumber}* em Pré-Reserva de Diária Extra (30m) e cobrança integrada (PIX Copia e Cola + Link Cartão) de R$ ${extraAmt.toFixed(2)} enviada!`;
     await sendMsg(managerPhone, mgrMsg, "developer", "sofia_ext_mgr_opt1");

@@ -28,7 +28,7 @@ export const DEFAULT_ALERT_SETTINGS = {
     systemNotification: true
   },
   recipients: {
-    adminWhatsApp: "5522997124021",
+    adminWhatsApp: "5522998505276",
     receptionEmail: "soho@promenade.com.br",
     managerEmail: "millerpessanha@gmail.com"
   },

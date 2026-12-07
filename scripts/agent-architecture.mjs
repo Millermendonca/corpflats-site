@@ -73,6 +73,94 @@ function isPlaceholderGuestName(nm) {
   return !s || /a definir|informar depois|pendente|^h[oó]spede\s*\d*$/i.test(s);
 }
 
+const ENDED_RESERVATION_STATUSES = new Set([
+  'cancelada',
+  'cancelado',
+  'cancelled',
+  'expirada',
+  'expired',
+  'no_show',
+  'concluida',
+  'concluída',
+  'checked_out',
+  'checkout',
+  'checkout_concluido',
+  'completed',
+  'finalizada',
+  'encerrada',
+]);
+
+export function isReservationActiveOrFuture(r, todayIso = '', nowMs = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0)) {
+  if (!r || typeof r !== 'object') return false;
+  const refToday = String(todayIso || getBrasiliaIsoAndDate(new Date(nowMs)).todayStr).slice(0, 10);
+  if (r.isRoomMoveHistoricalSegment && String(r.checkoutDate || '').slice(0, 10) <= refToday) return false;
+  const st = String(r.status || '').toLowerCase().trim();
+  if (ENDED_RESERVATION_STATUSES.has(st)) return false;
+  if (
+    r.checkoutCompleted ||
+    r.checkoutDone ||
+    r.checkedOut ||
+    r.checkoutConfirmed ||
+    r.earlyCheckout ||
+    r.actualCheckoutAt ||
+    r.checkedOutAt
+  ) {
+    return false;
+  }
+  const co = String(r.checkoutDate || '').slice(0, 10);
+  if (co && refToday && co < refToday) return false;
+  const paySt = String(r.paymentStatus || '').toLowerCase().trim();
+  const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
+  const holdExp = r.expiresAt || r.holdExpiresAt;
+  if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && !isPaidIt && holdExp) {
+    const expMs = new Date(holdExp).getTime();
+    if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+  }
+  return true;
+}
+
+function normalizeGuestFullNameForLookup(raw) {
+  const CONN = new Set(['de', 'da', 'do', 'dos', 'das', 'e']);
+  const toks = String(raw || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((t) => Boolean(t) && !CONN.has(t));
+  if (toks.length < 2) return '';
+  const joined = toks.join(' ');
+  return joined.length >= 5 ? joined : '';
+}
+
+function findGuestRecordInDb(db, rawPhone = '', candidateNames = []) {
+  const guests = Array.isArray(db?.guests) ? db.guests : [];
+  if (guests.length === 0) return null;
+  const cleanDigits = normalizePhoneDigits(rawPhone);
+  if (cleanDigits && cleanDigits.length >= 8) {
+    const byPhone = guests.find((g) => {
+      if (!g) return false;
+      const cands = [g.phone, g.whatsapp, g.phoneNumber, g.whatsappPhone];
+      return cands.some((p) => phonesMatch(p, cleanDigits));
+    });
+    if (byPhone) return byPhone;
+  }
+  const namesArr = Array.isArray(candidateNames) ? candidateNames : [candidateNames];
+  for (const rawName of namesArr) {
+    if (!rawName || isPlaceholderGuestName(rawName)) continue;
+    const normTarget = normalizeGuestFullNameForLookup(rawName);
+    if (!normTarget) continue;
+    const matches = guests.filter((g) => {
+      if (!g) return false;
+      const gNorm = normalizeGuestFullNameForLookup(g.fullName || g.name || '');
+      return Boolean(gNorm && gNorm === normTarget);
+    });
+    if (matches.length === 1) return matches[0];
+  }
+  return null;
+}
+
 export function evaluateReservationFinancialPrivacy(sourceRes, senderPhone, guestContext = null) {
   if (!sourceRes) {
     return {
@@ -243,12 +331,16 @@ export function injectSessionContext(params = {}) {
   const activeRes = matchingReservations.find((r) => {
     const ci = String(r.checkinDate || '').slice(0, 10);
     const co = String(r.checkoutDate || '').slice(0, 10);
+    const st = String(r.status || '').toLowerCase().trim();
     const completed = Boolean(
       r.checkoutCompleted ||
         r.checkoutDone ||
-        r.status === 'completed' ||
-        r.status === 'concluida' ||
-        r.status === 'checked_out' ||
+        r.checkedOut ||
+        r.checkoutConfirmed ||
+        r.earlyCheckout ||
+        r.actualCheckoutAt ||
+        r.checkedOutAt ||
+        ENDED_RESERVATION_STATUSES.has(st) ||
         guestContext?.isCheckoutCompleted
     );
     return !completed && ci <= todayStr && co >= todayStr;
@@ -257,7 +349,7 @@ export function injectSessionContext(params = {}) {
   let futureRes = null;
   if (!activeRes) {
     const futureCandidates = matchingReservations
-      .filter((r) => String(r.checkinDate || '').slice(0, 10) > todayStr)
+      .filter((r) => String(r.checkinDate || '').slice(0, 10) > todayStr && isReservationActiveOrFuture(r, todayStr, nowMs))
       .sort((a, b) => {
         const cmp = String(a.checkinDate || '').localeCompare(String(b.checkinDate || ''));
         if (cmp !== 0) return cmp;
@@ -275,11 +367,14 @@ export function injectSessionContext(params = {}) {
     const pastCandidates = matchingReservations
       .filter((r) => {
         const co = String(r.checkoutDate || '').slice(0, 10);
+        const st = String(r.status || '').toLowerCase().trim();
         return (
           co < todayStr ||
           r.checkoutCompleted ||
-          r.status === 'concluida' ||
-          r.status === 'checked_out'
+          r.checkoutDone ||
+          r.checkedOut ||
+          r.checkoutConfirmed ||
+          ENDED_RESERVATION_STATUSES.has(st)
         );
       })
       .sort((a, b) => String(b.checkoutDate || '').localeCompare(String(a.checkoutDate || '')));
@@ -322,8 +417,17 @@ export function injectSessionContext(params = {}) {
     }
   }
 
-  const matchedGuest = guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone));
+  const matchedGuest = findGuestRecordInDb(db, cleanPhone, [
+    guestContext?.guestName,
+    runtime?.conversation?.name,
+    chosenRes?.guestName,
+  ]);
   const sourceRes = chosenRes || (guestContext?.hasReservation ? guestContext.reservation : null);
+  const isPastOrCompletedSourceRes = Boolean(
+    estado_atual === 'POS_CHECKOUT' ||
+    (!activeRes && !futureRes && (pastRes || guestContext?.isCheckoutCompleted)) ||
+    (sourceRes && !isReservationActiveOrFuture(sourceRes, todayStr, nowMs))
+  );
 
   const privacyEval = evaluateReservationFinancialPrivacy(sourceRes, cleanPhone, guestContext);
   const {
@@ -414,7 +518,7 @@ export function injectSessionContext(params = {}) {
     ).replace(/\/+$/, '');
 
     const guestIdxQuery = isCompanionSender ? `?guest=${matchedCompanionGuestNumber}` : '';
-    const linkPreCheckinResolved = isUnconfirmedPreRes
+    const linkPreCheckinResolved = (isUnconfirmedPreRes || isPastOrCompletedSourceRes)
       ? null
       : `${baseUrl}/pre-checkin/${resCode}${guestIdxQuery}`;
     const linkPortalHospedeIndividual = `${baseUrl}/minha-reserva/${resCode}${guestIdxQuery}`;
@@ -507,7 +611,10 @@ export function injectSessionContext(params = {}) {
       check_in: `${checkinDate}T${sourceRes.checkinTime || '14:00'}:00`,
       check_out: `${checkoutDate}T${sourceRes.lateCheckoutTime || sourceRes.checkoutTime || '12:00'}:00`,
       ...(ocultarFinanceiro ? {} : { status_pagamento: effectiveIsPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE' }),
-      status_reserva: isUnconfirmedPreRes ? 'PRE_RESERVA' : 'CONFIRMADA',
+      status_reserva: isPastOrCompletedSourceRes
+        ? 'ENCERRADA_CHECKOUT_CONCLUIDO'
+        : (isUnconfirmedPreRes ? 'PRE_RESERVA' : 'CONFIRMADA'),
+      estadia_encerrada: isPastOrCompletedSourceRes,
       plano_tarifa: includeBreakfast ? 'COM_CAFE_DA_MANHA' : 'SOMENTE_HOSPEDAGEM',
       cafe_incluso: includeBreakfast,
       status_pre_checkin_fnrh: preCheckinDone ? 'CONCLUIDO' : 'PENDENTE',
@@ -582,7 +689,7 @@ export function injectSessionContext(params = {}) {
               ? pkgSummaryCtx.packagePortalUrl
               : `${baseUrl}/minha-reserva/${resCode}`,
           }),
-      link_agendamento_cafe: (!isUnconfirmedPreRes && includeBreakfast) ? `${baseUrl}/minha-reserva/${resCode}/cafe` : null,
+      link_agendamento_cafe: (!isUnconfirmedPreRes && !isPastOrCompletedSourceRes && includeBreakfast) ? `${baseUrl}/minha-reserva/${resCode}/cafe` : null,
       ...(pkgSummaryCtx
         ? {
             pacote_multi_flat: {
@@ -726,6 +833,17 @@ export function injectSessionContext(params = {}) {
     null;
 
   const alertaOperacionalEnergia = buildSofiaPowerOutageContext(db);
+  const possuiReservaAtivaOuFutura = Boolean(reservaSessao && !isPastOrCompletedSourceRes);
+  const veiculoCadastroCrm = matchedGuest?.vehicle?.plate
+    ? matchedGuest.vehicle
+    : matchedGuest?.vehiclePlate
+      ? {
+          plate: String(matchedGuest.vehiclePlate).toUpperCase().trim(),
+          brand: String(matchedGuest.vehicleBrand || '').trim(),
+          model: String(matchedGuest.vehicleModel || '').trim(),
+          color: String(matchedGuest.vehicleColor || '').trim(),
+        }
+      : null;
 
   const sessionCtx = {
     data_hora_atual: isoNow,
@@ -733,10 +851,14 @@ export function injectSessionContext(params = {}) {
     perfil_remetente,
     estado_atual,
     modo_roteamento,
+    possui_reserva_ativa_ou_futura: possuiReservaAtivaOuFutura,
+    cadastro_hospede_existente: Boolean(matchedGuest),
     hospede: dadosHospede,
     dados_hospede: dadosHospede,
     reserva_ativa: reservaSessao,
     reserva_atual: reservaSessao,
+    ...(isPastOrCompletedSourceRes && reservaSessao ? { ultima_reserva_encerrada: reservaSessao } : {}),
+    ...(veiculoCadastroCrm ? { veiculo_cadastro_crm: veiculoCadastroCrm } : {}),
     ...(alertaOperacionalEnergia ? { alerta_operacional_energia: alertaOperacionalEnergia } : {}),
     ...(alertasTelefoneHospedeInvalido.length > 0 ? { alertas_telefone_hospede_invalido: alertasTelefoneHospedeInvalido } : {}),
     veiculo_pendente: veiculoPendente,
@@ -762,6 +884,11 @@ export function buildContextoSessaoJson(context) {
   const tomorrowIso = addDaysIso(todayIso, 1);
   const dayAfterTomorrowIso = addDaysIso(todayIso, 2);
   const rawRes = context?.reserva_atual || context?.reserva_ativa || null;
+  const isEndedStay = Boolean(
+    context?.estado_atual === 'POS_CHECKOUT' ||
+    rawRes?.estadia_encerrada === true ||
+    context?.possui_reserva_ativa_ou_futura === false
+  );
   const sanitizedRes =
     rawRes && rawRes.ocultar_financeiro
       ? (() => {
@@ -785,10 +912,14 @@ export function buildContextoSessaoJson(context) {
       data_depois_de_amanha_iso: dayAfterTomorrowIso,
       perfil_remetente:
         context?.perfil_remetente ||
-        (context?.reserva_ativa ? 'HOSPEDE_ATIVO' : 'LEAD_DESCONHECIDO'),
+        (context?.reserva_ativa && !isEndedStay ? 'HOSPEDE_ATIVO' : 'LEAD_DESCONHECIDO'),
       estado_atual: context?.estado_atual || 'COMERCIAL_VENDAS',
+      possui_reserva_ativa_ou_futura: Boolean(!isEndedStay && sanitizedRes),
+      cadastro_hospede_existente: Boolean(context?.cadastro_hospede_existente || context?.dados_hospede || context?.hospede),
       dados_hospede: context?.dados_hospede || context?.hospede || null,
-      reserva_atual: sanitizedRes,
+      reserva_atual: isEndedStay ? null : sanitizedRes,
+      ...(isEndedStay && sanitizedRes ? { ultima_reserva_encerrada: sanitizedRes } : {}),
+      ...(context?.veiculo_cadastro_crm ? { veiculo_cadastro_crm: context.veiculo_cadastro_crm } : {}),
       ...(context?.alerta_operacional_energia
         ? { alerta_operacional_energia: context.alerta_operacional_energia }
         : {}),
@@ -2193,7 +2324,7 @@ export const gerarLinkReservaTool = {
             status: 'pre_reserva',
             holdDurationMinutes: 30,
             baseUrl: baseUrlPkg,
-            sendWhatsapp: false,
+            sendWhatsapp: true,
             suppressExternalSend: Boolean(context.runtime?.suppressExternalSend),
           });
           const stampIso = new Date().toISOString();
@@ -2884,6 +3015,38 @@ export const consultarDetalhesReservaTool = {
       const targetRes = Array.isArray(db?.reservations)
         ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
         : null;
+      const todayIsoDetails = String(context.data_hora_atual || getBrasiliaIsoAndDate().isoNow).slice(0, 10);
+      const isEndedOrPastStay = Boolean(
+        context.estado_atual === 'POS_CHECKOUT' ||
+        reserva.estadia_encerrada === true ||
+        context.possui_reserva_ativa_ou_futura === false ||
+        (targetRes && !isReservationActiveOrFuture(targetRes, todayIsoDetails))
+      );
+
+      if (isEndedOrPastStay) {
+        const msgEnded =
+          `Informe com total transparência que no momento NÃO há nenhuma reserva ativa ou futura cadastrada para este número no sistema. ` +
+          `A última hospedagem registrada no histórico foi *${reserva.id}* no *${reserva.nome_imovel}* (${reserva.data_checkin} a ${reserva.data_checkout}), que já está *encerrada (check-out concluído)*. ` +
+          `NUNCA confirme reserva atual/futura nem envie link de pré-check-in! ` +
+          `Pergunte gentilmente se ele gostaria de fazer uma nova reserva, informar o nome completo/código de uma reserva feita em outro canal, ou se precisa de Nota Fiscal/recibo da estadia anterior.`;
+        return {
+          status: 'SUCESSO_EXECUTADO',
+          dados: {
+            possui_reserva_ativa_ou_futura: false,
+            estadia_encerrada: true,
+            ultima_reserva_encerrada: {
+              reserva_id: reserva.id,
+              nome_imovel: reserva.nome_imovel,
+              data_checkin: reserva.data_checkin,
+              data_checkout: reserva.data_checkout,
+              status_reserva: 'ENCERRADA_CHECKOUT_CONCLUIDO',
+            },
+          },
+          instrucao_para_ia: msgEnded,
+          instrucao_resposta_ia: msgEnded,
+        };
+      }
+
       const privacyEval = targetRes
         ? evaluateReservationFinancialPrivacy(targetRes, context.telefone_remetente)
         : null;
@@ -3455,10 +3618,12 @@ export const atualizarDadosHospedeTool = {
       const wantsSecondCar = args.segundo_veiculo_adicional === true;
 
       const senderDigitsForVeh = normalizePhoneDigits(context.telefone_remetente);
-      const matchedGuestForVeh = Array.isArray(db?.guests) && senderDigitsForVeh
-        ? db.guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, senderDigitsForVeh))
-        : null;
       const convObj = context.runtime?.conversation || null;
+      const matchedGuestForVeh = findGuestRecordInDb(db, senderDigitsForVeh, [
+        args.nome_hospede_alvo,
+        context.hospede?.nome,
+        convObj?.name,
+      ]);
       const existingConvDraft =
         convObj?.pendingVehicleDraft ||
         matchedGuestForVeh?.pendingVehicleDraft ||
@@ -3478,28 +3643,28 @@ export const atualizarDadosHospedeTool = {
       );
 
       // Resolução determinística da reserva alvo para veículo (suporta Titular, Acompanhante e Solicitante Multi-Flat)
+      // IMPORTANTE: Jamais vincula novo veículo a uma reserva passada/já encerrada (POS_CHECKOUT)!
+      const nowMsVeh = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+      const todayIsoVeh = String(context.data_hora_atual || nowIso).slice(0, 10);
+      const sessionResRecord = reserva && Array.isArray(db?.reservations)
+        ? db.reservations.find((r) => matchesSessionReservation(r, reserva)) || null
+        : null;
+      const isSessionResActiveOrFuture = Boolean(
+        reserva &&
+        context.estado_atual !== 'POS_CHECKOUT' &&
+        reserva.estadia_encerrada !== true &&
+        context.possui_reserva_ativa_ou_futura !== false &&
+        (sessionResRecord ? isReservationActiveOrFuture(sessionResRecord, todayIsoVeh, nowMsVeh) : true)
+      );
+
       let vehicleTargetRes = null;
       let vehicleGuestSlotNumber = Number(args.indice_hospede_alvo) > 0
         ? Number(args.indice_hospede_alvo)
         : (Number(reserva?.indice_hospede) > 0 ? Number(reserva.indice_hospede) : 1);
 
       if (Array.isArray(db?.reservations) && (reserva || senderDigitsForVeh)) {
-        const nowMsVeh = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
-        const todayIsoVeh = String(context.data_hora_atual || nowIso).slice(0, 10);
         const activeReqFlats = db.reservations.filter((r) => {
-          if (!r) return false;
-          if (r.isRoomMoveHistoricalSegment && String(r.checkoutDate || '').slice(0, 10) <= todayIsoVeh) return false;
-          const st = String(r.status || '').toLowerCase().trim();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) return false;
-          if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
-          if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoVeh) return false;
-          const paySt = String(r.paymentStatus || '').toLowerCase().trim();
-          const isPaidIt = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(paySt);
-          const holdExp = r.expiresAt || r.holdExpiresAt;
-          if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && !isPaidIt && holdExp) {
-            const expMs = new Date(holdExp).getTime();
-            if (Number.isFinite(expMs) && expMs <= nowMsVeh) return false;
-          }
+          if (!isReservationActiveOrFuture(r, todayIsoVeh, nowMsVeh)) return false;
           const reqCand = r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || '';
           return Boolean(
             senderDigitsForVeh &&
@@ -3594,14 +3759,10 @@ export const atualizarDadosHospedeTool = {
           vehicleTargetRes = activeReqFlats[0];
         }
 
-        if (!vehicleTargetRes && reserva) {
+        if (!vehicleTargetRes && (reserva || hasExplicitTargetArg)) {
           if (hasVehicleInputs && targetCodeVeh) {
             const explicitRes = db.reservations.find((r) => {
-              if (!r) return false;
-              const st = String(r.status || '').toLowerCase().trim();
-              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show', 'concluida', 'checked_out', 'checkout', 'completed'].includes(st)) return false;
-              if (r.checkoutCompleted || r.checkoutDone || r.earlyCheckout || r.actualCheckoutAt) return false;
-              if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < todayIsoVeh) return false;
+              if (!isReservationActiveOrFuture(r, todayIsoVeh, nowMsVeh)) return false;
               const rc = normTextSimple(r.code || r.reservationCode || '');
               const rf = normTextSimple(r.flatNumber || '');
               const matchesSender =
@@ -3612,8 +3773,8 @@ export const atualizarDadosHospedeTool = {
             });
             if (explicitRes) vehicleTargetRes = explicitRes;
           }
-          if (!vehicleTargetRes) {
-            vehicleTargetRes = db.reservations.find((r) => matchesSessionReservation(r, reserva)) || null;
+          if (!vehicleTargetRes && isSessionResActiveOrFuture) {
+            vehicleTargetRes = sessionResRecord;
           }
         }
 
@@ -3929,14 +4090,24 @@ export const atualizarDadosHospedeTool = {
         }
       }
 
-      // CENÁRIO 1: Cliente enviou dados (ex: placa/carro/e-mail) ANTES de ter uma reserva criada para ele
-      if (!reserva && !vehicleTargetRes && !emailTargetRes && !phoneUpdateResult) {
+      // CENÁRIO 1: Cliente enviou dados (ex: placa/carro/e-mail) SEM reserva ativa ou futura no sistema
+      // (inclui tanto Leads novos em COMERCIAL_VENDAS quanto Ex-Hóspedes recorrentes em POS_CHECKOUT cuja nova reserva ainda não foi criada!)
+      const hasActiveOrMatchedReservationTarget = Boolean(
+        vehicleTargetRes ||
+        emailTargetRes ||
+        phoneUpdateResult ||
+        isSessionResActiveOrFuture
+      );
+      if (!hasActiveOrMatchedReservationTarget) {
         if (camposAtualizados.length === 0) {
           const msg =
-            'Explique educadamente que você não localizou uma reserva ativa vinculada a este número no momento e pergunte se ele deseja fazer uma reserva ou informar os dados do veículo/cadastro.';
+            'Explique educadamente que você não localizou uma reserva ativa ou futura vinculada a este número no momento (NÃO confirme nenhuma reserva!) e pergunte se ele deseja fazer uma reserva ou informar os dados do veículo/cadastro.';
           return {
             status: 'BLOQUEADO_PELA_REGRA',
             codigo_regra_bloqueio: 'SEM_RESERVA_ATIVA',
+            dados: {
+              possui_reserva_ativa_ou_futura: false,
+            },
             instrucao_para_ia: msg,
             instrucao_resposta_ia: msg,
           };
@@ -3958,14 +4129,24 @@ export const atualizarDadosHospedeTool = {
           delete convObj.pendingVehicleDraft;
         }
 
+        let foundExistingCrmGuest = false;
+        let guestRec = null;
+
         if (db) {
           if (!Array.isArray(db.guests)) db.guests = [];
-          let guestRec = db.guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, cleanPhone));
+          guestRec = findGuestRecordInDb(db, cleanPhone, [
+            args.nome_hospede_alvo,
+            context.hospede?.nome,
+            convObj?.name,
+          ]);
+          foundExistingCrmGuest = Boolean(guestRec);
+
           if (!guestRec && cleanPhone) {
+            const fallbackName = String(args.nome_hospede_alvo || context.hospede?.nome || convObj?.name || 'Cliente WhatsApp').trim();
             guestRec = {
               id: db.guests.length > 0 ? Math.max(...db.guests.map((g) => Number(g.id) || 0)) + 1 : 1,
-              name: context.hospede?.nome || 'Cliente WhatsApp',
-              fullName: context.hospede?.nome || 'Cliente WhatsApp',
+              name: fallbackName,
+              fullName: fallbackName,
               phone: cleanPhone,
               email: validatedEmail || '',
               document: args.cpf_cnpj ? String(args.cpf_cnpj).replace(/\D+/g, '') : '',
@@ -3981,10 +4162,24 @@ export const atualizarDadosHospedeTool = {
               guestRec.vehicleBrand = vehiclePayload.brand;
               guestRec.vehicleModel = vehiclePayload.model;
               guestRec.vehicleColor = vehiclePayload.color;
+              guestRec.updatedAt = nowIso;
               delete guestRec.pendingVehicleDraft;
             }
             if (args.cpf_cnpj) guestRec.document = String(args.cpf_cnpj).replace(/\D+/g, '');
             if (validatedEmail) guestRec.email = validatedEmail;
+          }
+
+          if (vehiclePayload && Array.isArray(db.guestAccounts)) {
+            const guestEmailLower = String(validatedEmail || guestRec?.email || '').trim().toLowerCase();
+            const acc = db.guestAccounts.find((a) => {
+              if (!a) return false;
+              const matchEm = guestEmailLower && String(a.email || '').trim().toLowerCase() === guestEmailLower;
+              const matchPh = cleanPhone && phonesMatch(a.phone || a.whatsapp, cleanPhone);
+              return Boolean(matchEm || matchPh);
+            });
+            if (acc) {
+              acc.vehicle = { ...vehiclePayload };
+            }
           }
 
           if (vehiclePayload && Array.isArray(db.pendingPreReservationProposals)) {
@@ -4000,15 +4195,25 @@ export const atualizarDadosHospedeTool = {
           }
         }
 
+        const guestDisplayName = String(guestRec?.fullName || guestRec?.name || context.hospede?.nome || '').trim();
+        const cadastroRef = foundExistingCrmGuest
+          ? `no seu cadastro conosco${guestDisplayName && !isPlaceholderGuestName(guestDisplayName) ? ` (*${guestDisplayName}*)` : ''}`
+          : 'vinculado ao seu WhatsApp';
+
         if (savedPartialDraft && !vehiclePayload) {
           const descDraft = [savedPartialDraft.brand, savedPartialDraft.model, savedPartialDraft.color].filter(Boolean).join(' ');
           const msgDraftLead =
-            `Confirme com simpatia que você já anotou o veículo (*${descDraft}*) vinculado ao WhatsApp dele e peça apenas a *placa* completa para deixar o cadastro pronto para quando a reserva for concluída.`;
+            `Confirme com simpatia que você já anotou o veículo (*${descDraft}*) ${cadastroRef}, ` +
+            `mas informe com clareza que no momento ainda NÃO localizou nenhuma reserva ativa ou futura vinculada a este número (NUNCA confirme reserva!). ` +
+            `Peça apenas a *placa* completa para deixar o cadastro pronto — assim que a reserva for criada no sistema, o veículo será vinculado automaticamente.`;
           return {
             status: 'SUCESSO_EXECUTADO',
             dados: {
               reserva_id: null,
+              possui_reserva_ativa_ou_futura: false,
               pre_captura_whatsapp: true,
+              cadastro_crm_atualizado: foundExistingCrmGuest,
+              hospede_crm_nome: guestDisplayName || null,
               aguardando_placa: true,
               rascunho_veiculo_salvo: savedPartialDraft,
               campos_atualizados: camposAtualizados,
@@ -4028,14 +4233,19 @@ export const atualizarDadosHospedeTool = {
           : '';
 
         const msg =
-          `Confirme com cordialidade que os dados informados (${camposAtualizados.join(' | ')}) já foram salvos e vinculados ao seu número de WhatsApp. ` +
-          `Explique que, assim que a reserva dele for criada no sistema, o veículo será anexado e autorizado automaticamente!${optLeadHint}`;
+          `Confirme com cordialidade que os dados informados (${camposAtualizados.join(' | ')}) já foram salvos ${cadastroRef}. ` +
+          `IMPORTANTE — TRANSPARÊNCIA OBRIGATÓRIA: Informe claramente que, no momento, você NÃO localizou nenhuma reserva ativa ou futura cadastrada para este número no sistema ` +
+          `(NUNCA confirme existência de reserva, NÃO cite estadias antigas como vigentes e NÃO diga que a autorização já foi enviada para a garagem!). ` +
+          `Explique que, assim que a reserva for criada e confirmada no sistema, o veículo salvo no cadastro será vinculado e autorizado automaticamente na garagem — e pergunte se a reserva está em outro nome/plataforma ou se ele gostaria de consultar/fazer uma nova reserva.${optLeadHint}`;
 
         return {
           status: 'SUCESSO_EXECUTADO',
           dados: {
             reserva_id: null,
+            possui_reserva_ativa_ou_futura: false,
             pre_captura_whatsapp: true,
+            cadastro_crm_atualizado: foundExistingCrmGuest,
+            hospede_crm_nome: guestDisplayName || null,
             campos_atualizados: camposAtualizados,
             veiculo_pendente: vehiclePayload,
           },
@@ -4058,9 +4268,7 @@ export const atualizarDadosHospedeTool = {
       const targetRes =
         vehicleTargetRes ||
         emailTargetRes ||
-        (reserva && Array.isArray(db?.reservations)
-          ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
-          : null);
+        (isSessionResActiveOrFuture ? sessionResRecord : null);
 
       const baseUrl =
         db?.settings?.baseUrl ||
@@ -4082,6 +4290,8 @@ export const atualizarDadosHospedeTool = {
       let wasReplacedPlate = false;
       let previousPlateRegistered = '';
       let emailResendSummary = null;
+      let vehicleSavedAsPendingOnly = false;
+      let vehicleBoundToActiveRes = false;
 
       if (targetRes) {
         jaTinhaDisparadoGatilhos = Boolean(
@@ -4101,7 +4311,41 @@ export const atualizarDadosHospedeTool = {
           targetRes.companions = args.nomes_acompanhantes;
         }
 
-        if (cleanPlate) {
+        const canBindVehicleToTargetRes = Boolean(
+          vehicleTargetRes || isReservationActiveOrFuture(targetRes, todayIsoVeh, nowMsVeh)
+        );
+
+        if (cleanPlate && !canBindVehicleToTargetRes) {
+          // Reserva alvo era histórica (ex.: correção de e-mail pós-checkout) — salva o veículo como pré-captura no CRM/WhatsApp
+          const pendingVehObj = {
+            plate: cleanPlate,
+            brand: resolvedBrand,
+            model: resolvedModel,
+            color: resolvedColor,
+            updatedAt: nowIso,
+          };
+          vehicleSavedAsPendingOnly = true;
+          if (convObj) {
+            convObj.pendingVehicle = pendingVehObj;
+            delete convObj.pendingVehicleDraft;
+          }
+          const gMatchPending = findGuestRecordInDb(db, targetRes.guestPhone || senderDigitsForVeh, [
+            targetRes.guestName,
+            context.hospede?.nome,
+            convObj?.name,
+          ]);
+          if (gMatchPending) {
+            gMatchPending.pendingVehicle = pendingVehObj;
+            gMatchPending.vehicle = pendingVehObj;
+            gMatchPending.vehiclePlate = cleanPlate;
+            gMatchPending.vehicleBrand = resolvedBrand;
+            gMatchPending.vehicleModel = resolvedModel;
+            gMatchPending.vehicleColor = resolvedColor;
+            gMatchPending.updatedAt = nowIso;
+            delete gMatchPending.pendingVehicleDraft;
+          }
+        } else if (cleanPlate) {
+          vehicleBoundToActiveRes = true;
           previousPlateRegistered = String(targetRes.vehicle?.plate || targetRes.vehiclePlate || '').toUpperCase().trim();
           const samePlate = Boolean(previousPlateRegistered && previousPlateRegistered === cleanPlate);
           wasReplacedPlate = Boolean(previousPlateRegistered && !samePlate);
@@ -4170,7 +4414,7 @@ export const atualizarDadosHospedeTool = {
 
           if (Array.isArray(db?.guests)) {
             const targetGuestPhone = targetRes.guestPhone || senderDigitsForVeh;
-            const gMatch = db.guests.find((g) => phonesMatch(g?.phone || g?.whatsapp, targetGuestPhone));
+            const gMatch = findGuestRecordInDb(db, targetGuestPhone, [targetRes.guestName, context.hospede?.nome]);
             if (gMatch) {
               gMatch.vehiclePlate = cleanPlate;
               gMatch.vehicleBrand = resolvedBrand;
@@ -4251,19 +4495,31 @@ export const atualizarDadosHospedeTool = {
         const notaSubstituicao = wasReplacedPlate
           ? ` (substituindo a placa anterior *${previousPlateRegistered}*)`
           : '';
-        if (garageDispatchResult?.deferred && garageDispatchResult.reason === 'pre_reservation_unpaid') {
+        if (vehicleSavedAsPendingOnly) {
+          detalheGaragem =
+            ` Informe também que o veículo placa *${cleanPlate}* foi salvo no cadastro/WhatsApp do cliente, mas como não há reserva ativa ou futura no momento, ele será vinculado e autorizado automaticamente na garagem assim que uma nova reserva for criada (NÃO confirme reserva ativa!).`;
+        } else if (garageDispatchResult?.deferred && garageDispatchResult.reason === 'pre_reservation_unpaid') {
           detalheGaragem =
             ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já está salvo na reserva e a liberação da garagem será disparada automaticamente assim que o pagamento da reserva for confirmado.`;
         } else if (garageDispatchResult?.deferred && garageDispatchResult.reason === 'future_reservation') {
           detalheGaragem =
             ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já está cadastrado no sistema e o e-mail de liberação para a garagem será disparado automaticamente na manhã do dia do check-in.`;
-        } else {
+        } else if (garageDispatchResult?.skipped && garageDispatchResult.reason === 'reservation_ended_or_inactive') {
+          detalheGaragem =
+            ` Informe que o veículo placa *${cleanPlate}* foi salvo no cadastro, mas a autorização da garagem não foi disparada pois não há estadia ativa/futura vigente.`;
+        } else if (garageDispatchResult?.success === true) {
           detalheGaragem = jaTinhaDisparadoGatilhos
             ? ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} já foi atualizado e o sistema reenviou agora mesmo a autorização atualizada para a garagem e portaria!`
             : ` Informe que o veículo placa *${cleanPlate}* já foi cadastrado e a autorização de estacionamento já foi enviada para a garagem!`;
+        } else if (vehicleBoundToActiveRes && targetRes?.vehicle?.garageNotifiedAt && !wasReplacedPlate) {
+          detalheGaragem =
+            ` Informe que o veículo placa *${cleanPlate}* já constava cadastrado e autorizado para a garagem nesta reserva.`;
+        } else {
+          detalheGaragem =
+            ` Informe que o veículo placa *${cleanPlate}*${notaSubstituicao} foi salvo no cadastro da reserva no sistema.`;
         }
 
-        if (missingVehicleFields.length > 0) {
+        if (missingVehicleFields.length > 0 && !vehicleSavedAsPendingOnly) {
           detalheGaragem +=
             ` Reforce que a liberação da placa já está garantida e pergunte gentilmente apenas ${missingVehicleFields.join(' e ')} do veículo para complementar o cadastro da portaria.`;
         }
@@ -5474,11 +5730,19 @@ export const alterarDatasReservaTool = {
             await context.runtime.saveDatabase();
           }
 
+          let additionalDailyRulerSentAlt = false;
           if (diferencaValor > 0) {
             const triggerFn = context.runtime?.triggerImmediateWhatsApp || globalThis.triggerImmediateWhatsApp;
             if (typeof triggerFn === 'function') {
               try {
+                const histBeforeAlt = Array.isArray(db?.whatsappHistory) ? db.whatsappHistory.length : 0;
                 await triggerFn(db, context.runtime?.saveDatabase, 'additional_daily_pending', targetRes);
+                additionalDailyRulerSentAlt = (db?.whatsappHistory || []).slice(histBeforeAlt).some(
+                  h => h && h.triggerEvent === 'additional_daily_pending' && h.status === 'sent'
+                );
+                if (additionalDailyRulerSentAlt) {
+                  targetRes._additionalDailyRulerSentAt = new Date().toISOString();
+                }
               } catch (trigErr) {
                 console.warn('[alterar_datas_reserva] Erro ao disparar additional_daily_pending:', trigErr?.message || trigErr);
               }
@@ -5489,11 +5753,14 @@ export const alterarDatasReservaTool = {
 
       const qtdHospedesAlt = Number(reserva.quantidade_hospedes || 1);
       const canalLabelAlt = reserva.canal_reserva_nome || formatReservationChannelLabel(reserva.canal_reserva || 'whatsapp');
+      const rulerAlreadySentAlt = Boolean(targetRes?._additionalDailyRulerSentAt && (Date.now() - new Date(targetRes._additionalDailyRulerSentAt).getTime()) < 30000);
       const msg =
         diferencaValor > 0
-          ? `Confirme com cordialidade que as diárias extras da reserva ${reserva.id} no ${reserva.nome_imovel} (${novaEntrada} a ${novaSaida}, ${novasDiarias} diária(s)) já foram bloqueadas no mapa como *Pré-Reserva da Diária Extra* por *30 minutos*${expiraEmHoraAlt ? ` (até as *${expiraEmHoraAlt}*)` : ''}! ` +
-            (pixChargeAlt ? `Envie o código PIX Copia e Cola (${pixChargeAlt.pixCopiaECola}) no valor de *R$ ${diferencaValor.toFixed(2)}* e o link do portal seguro (${pixChargeAlt.paymentUrl}). ` : '') +
-            `Tranquilize o hóspede explicando que, caso não pague dentro do prazo, apenas a(s) diária(s) extra(s) expira(m) e sua reserva original segue 100% confirmada (Total de Hóspedes: *${qtdHospedesAlt}* • Canal: *${canalLabelAlt}*).`
+          ? (rulerAlreadySentAlt
+              ? `A mensagem oficial da régua com os botões interativos de pagamento e o código PIX Copia e Cola já foi entregue automaticamente ao cliente. NÃO reenvie o código PIX nem o link novamente; responda apenas de forma breve caso necessário.`
+              : `Confirme com cordialidade que as diárias extras da reserva ${reserva.id} no ${reserva.nome_imovel} (${novaEntrada} a ${novaSaida}, ${novasDiarias} diária(s)) já foram bloqueadas no mapa como *Pré-Reserva da Diária Extra* por *30 minutos*${expiraEmHoraAlt ? ` (até as *${expiraEmHoraAlt}*)` : ''}! ` +
+                (pixChargeAlt ? `Envie o código PIX Copia e Cola (${pixChargeAlt.pixCopiaECola}) no valor de *R$ ${diferencaValor.toFixed(2)}* e o link do portal seguro (${pixChargeAlt.paymentUrl}). ` : '') +
+                `Tranquilize o hóspede explicando que, caso não pague dentro do prazo, apenas a(s) diária(s) extra(s) expira(m) e sua reserva original segue 100% confirmada (Total de Hóspedes: *${qtdHospedesAlt}* • Canal: *${canalLabelAlt}*).`)
           : `Confirme com cordialidade que a reserva ${reserva.id} no ${reserva.nome_imovel} já foi atualizada no sistema para o novo período de ${novaEntrada} a ${novaSaida} (${novasDiarias} diária(s)), ` +
             `mantendo no resumo o Total de Hóspedes (*${qtdHospedesAlt}*) e o Canal da Reserva (*${canalLabelAlt}*).`;
 
@@ -5960,19 +6227,29 @@ export const estenderEstadiaTool = {
         }
 
         const triggerFn = context.runtime?.triggerImmediateWhatsApp || globalThis.triggerImmediateWhatsApp;
+        let additionalDailyRulerSentExt = false;
         if (typeof triggerFn === 'function') {
           try {
+            const histBeforeExt = Array.isArray(db?.whatsappHistory) ? db.whatsappHistory.length : 0;
             await triggerFn(db, context.runtime?.saveDatabase, 'additional_daily_pending', targetRes);
+            additionalDailyRulerSentExt = (db?.whatsappHistory || []).slice(histBeforeExt).some(
+              h => h && h.triggerEvent === 'additional_daily_pending' && h.status === 'sent'
+            );
+            if (additionalDailyRulerSentExt) {
+              targetRes._additionalDailyRulerSentAt = new Date().toISOString();
+            }
           } catch (trigErr) {
             console.warn('[estender_estadia] Erro ao disparar additional_daily_pending:', trigErr?.message || trigErr);
           }
         }
       }
 
-      const msgExec =
-        `Confirme com entusiasmo que a prorrogação da estadia no *${reserva.nome_imovel}* até *${novaSaida}* (+${diariasExtras} diária(s)) já entrou como *Pré-Reserva da Diária Extra* garantida no mapa por *30 minutos* (até as *${expiraEmHoraExt}*)! ` +
-        `Envie o código PIX Copia e Cola (${pixCharge.pixCopiaECola}) no valor de *R$ ${valorAdicional.toFixed(2)}* e o link do portal seguro (${pixCharge.paymentUrl}) onde o hóspede pode pagar via PIX ou Cartão de Crédito com baixa automática no sistema. ` +
-        `Tranquilize-o informando que, caso não seja quitado dentro do prazo, apenas o período adicional expira e sua reserva original permanece 100% confirmada.`;
+      const rulerAlreadySentExt = Boolean(targetRes?._additionalDailyRulerSentAt && (Date.now() - new Date(targetRes._additionalDailyRulerSentAt).getTime()) < 30000);
+      const msgExec = rulerAlreadySentExt
+        ? `A mensagem oficial da régua com os botões interativos de pagamento e o código PIX Copia e Cola já foi enviada automaticamente ao cliente. NÃO repita o código PIX nem o link novamente.`
+        : `Confirme com entusiasmo que a prorrogação da estadia no *${reserva.nome_imovel}* até *${novaSaida}* (+${diariasExtras} diária(s)) já entrou como *Pré-Reserva da Diária Extra* garantida no mapa por *30 minutos* (até as *${expiraEmHoraExt}*)! ` +
+          `Envie o código PIX Copia e Cola (${pixCharge.pixCopiaECola}) no valor de *R$ ${valorAdicional.toFixed(2)}* e o link do portal seguro (${pixCharge.paymentUrl}) onde o hóspede pode pagar via PIX ou Cartão de Crédito com baixa automática no sistema. ` +
+          `Tranquilize-o informando que, caso não seja quitado dentro do prazo, apenas o período adicional expira e sua reserva original permanece 100% confirmada.`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -8334,6 +8611,7 @@ export const ofertarDomingoSemPressaTool = {
         hospede_nome: context.hospede?.nome || 'Desconhecido',
         telefone: context.telefone_remetente,
         resumo: `Falha técnica ao executar ofertar_domingo_sem_pressa: ${error?.message || error}`,
+        context,
       });
 
       const msgErro =
@@ -8507,6 +8785,7 @@ export function buildStaticToolGuidelinesBlock() {
     `6. Retorno Instrucional: Siga estritamente \`instrucao_para_ia\` e nunca contorne \`BLOQUEADO_PELA_REGRA\`.`,
     `7. Escalonamento: Em insistência após bloqueio, defeito físico ou frustração, chame \`notificar_administrador\`.`,
     `8. Privacidade Financeira & Pacotes: Com \`ocultar_financeiro: true\`, nunca informe valores, recibos, PIX ou NFS-e. Com \`pacote_multi_flat\`, use a visão consolidada do pacote (\`PKG-...\`).`,
+    `9. Veracidade Absoluta (Anti-Alucinação): NUNCA afirme que cadastrou/atualizou placa, veículo, e-mail ou telefone sem antes executar \`atualizar_dados_hospede\` com sucesso neste turno. NUNCA confirme reserva nem diga que a garagem foi liberada se \`possui_reserva_ativa_ou_futura\` for \`false\` ou \`reserva_atual\` for \`null\` (estadias em \`ultima_reserva_encerrada\` são passadas e encerradas!).`,
   ].join('\n');
 }
 
@@ -8520,18 +8799,35 @@ export function buildDynamicSessionStateBlock(context, manualImovel = '') {
   const todayIso = String(isoNow).slice(0, 10);
   const tomorrowIso = addDaysIso(todayIso, 1);
   const estado = context?.estado_atual || 'COMERCIAL_VENDAS';
+  const hasActiveOrFuture = Boolean(
+    context?.possui_reserva_ativa_ou_futura !== false &&
+    estado !== 'COMERCIAL_VENDAS' &&
+    estado !== 'POS_CHECKOUT' &&
+    (context?.reserva_atual || context?.reserva_ativa) &&
+    context?.reserva_atual?.estadia_encerrada !== true
+  );
   const modoLabel =
     estado === 'IN_STAY_CONCIERGE'
       ? 'IN_STAY_CONCIERGE (Em Estadia)'
       : estado === 'PRE_CHECKIN'
       ? 'PRE_CHECKIN (Reserva Futura)'
       : estado === 'POS_CHECKOUT'
-      ? 'POS_CHECKOUT (Pós-Check-out)'
-      : 'COMERCIAL_VENDAS (Lead/Cotação)';
+      ? 'POS_CHECKOUT (Pós-Check-out — SEM RESERVA ATIVA/FUTURA)'
+      : 'COMERCIAL_VENDAS (Lead/Cotação — SEM RESERVA ATIVA/FUTURA)';
+
+  const noActiveReservationGuard = !hasActiveOrFuture
+    ? [
+        `# TRAVA DE VERACIDADE (SEM RESERVA ATIVA OU FUTURA NO SISTEMA):`,
+        `- \`possui_reserva_ativa_ou_futura: false\` e \`reserva_atual: null\`.`,
+        `- PROIBIDO confirmar reserva atual/futura ou tratar \`ultima_reserva_encerrada\` como reserva vigente!`,
+        `- Se o cliente enviar placa/veículo, chame \`atualizar_dados_hospede\` para salvar no cadastro dele (pré-captura) e informe claramente que ainda não há reserva ativa/futura cadastrada no sistema para este número.`,
+      ].join('\n')
+    : '';
 
   return [
     manualImovel ? `# MANUAL DO IMÓVEL\n${manualImovel}` : '',
     `# SESSÃO [${modoLabel}] | AGORA: ${minuteIso} | HOJE: ${todayIso} | AMANHÃ: ${tomorrowIso} | D+2: ${addDaysIso(todayIso, 2)}`,
+    noActiveReservationGuard,
     `# CONTEXTO DO HÓSPEDE (ZERO-ASK — não pergunte o que já consta abaixo):`,
     jsonContext,
   ]

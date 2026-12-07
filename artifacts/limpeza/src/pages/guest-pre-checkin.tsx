@@ -1250,7 +1250,7 @@ export default function GuestPreCheckin() {
     const isGuestPendingReSign = !isStayClosedPre && !isBareB2bCredPre && (
       currentG?.needsReSignature !== undefined
         ? Boolean(currentG.needsReSignature)
-        : (!hasPerGuestReSigInfoPre && Number(targetIndex) === 1 && Boolean(res.needsReSignature) && !currentG?.hasCompletedCheckin)
+        : (!hasPerGuestReSigInfoPre && Number(gIdx) === 1 && Boolean(res.needsReSignature) && !currentG?.hasCompletedCheckin)
     )
 
     const isReSignatureNeeded = isGuestPendingReSign

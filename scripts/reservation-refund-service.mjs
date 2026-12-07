@@ -1030,7 +1030,10 @@ export async function notifyAdminRefundEvent(db, refundRec, deps = {}) {
       await deps.sendZapiMessage(zapiConfig, {
         phone: adminPhone,
         message,
-        channelId: "internal_ops",
+        channelId: "ai_agent",
+        recipientRole: "developer",
+        isAdminAlert: true,
+        bypassTestMode: true,
         triggerEvent: isUrgent ? "admin_refund_action_required" : "admin_refund_notification",
         db
       });

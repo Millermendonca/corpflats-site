@@ -144,6 +144,8 @@ export interface FlatXrayItem {
   serviceCoverage: Record<string, ServiceCoverageItem>;
   itemsOutside: any[];
   openIssues: any[];
+  aiSuggestionIssues?: any[];
+  totalPendingIssuesCount?: number;
   preventiveStatuses: any[];
   overduePreventivesCount: number;
   surveyResponses: any[];
@@ -548,6 +550,25 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
     [flats]
   );
 
+  const totalAiSuggestions = useMemo(
+    () => flats.reduce((acc, f) => acc + (f.aiSuggestionIssues?.length || 0), 0),
+    [flats]
+  );
+
+  const totalAllPendingIssues = totalOpenIssues + totalAiSuggestions;
+
+  const attentionFlatsCount = useMemo(
+    () =>
+      flats.filter(
+        (f) =>
+          (f.itemsOutside?.length || 0) > 0 ||
+          (f.openIssues?.length || 0) > 0 ||
+          (f.aiSuggestionIssues?.length || 0) > 0 ||
+          (f.overduePreventivesCount || 0) > 0
+      ).length,
+    [flats]
+  );
+
   const totalOverduePreventives = useMemo(
     () => flats.reduce((acc, f) => acc + (f.overduePreventivesCount || 0), 0),
     [flats]
@@ -606,6 +627,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
         const hasAttention =
           (f.itemsOutside?.length || 0) > 0 ||
           (f.openIssues?.length || 0) > 0 ||
+          (f.aiSuggestionIssues?.length || 0) > 0 ||
           (f.overduePreventivesCount || 0) > 0;
         if (!hasAttention) return false;
       } else if (quickFilter === "outside") {
@@ -783,12 +805,23 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
             <TabsTrigger
               value="issues"
               className="col-span-2 sm:col-span-1 min-w-0 py-2 px-1.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold gap-1 sm:gap-1.5 data-[state=active]:bg-background data-[state=active]:shadow-xs"
+              title={
+                totalAllPendingIssues > 0
+                  ? `${totalOpenIssues} avaria(s) aberta(s) e ${totalAiSuggestions} sugestão(ões) da IA aguardando triagem`
+                  : "Ocorrências & Avarias"
+              }
             >
               <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 hidden sm:inline-block" />
               <span className="truncate">⚠️ Ocorrências</span>
-              {totalOpenIssues > 0 && (
-                <Badge className="bg-amber-500 text-white text-[9px] px-1 py-0 ml-0.5 shrink-0">
-                  {totalOpenIssues}
+              {totalAllPendingIssues > 0 && (
+                <Badge
+                  className={`${
+                    totalOpenIssues > 0
+                      ? "bg-rose-600 text-white"
+                      : "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40"
+                  } text-[9px] px-1 py-0 ml-0.5 shrink-0`}
+                >
+                  {totalAllPendingIssues}
                 </Badge>
               )}
             </TabsTrigger>
@@ -1145,7 +1178,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                   onClick={() => setQuickFilter("attention")}
                   className="h-8 text-xs font-bold rounded-xl gap-1"
                 >
-                  <span>⚠️ Com Alertas</span>
+                  <span>⚠️ Com Alertas ({attentionFlatsCount})</span>
                 </Button>
                 <Button
                   variant={quickFilter === "outside" ? "default" : "outline"}
@@ -1193,6 +1226,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                   const hasAlerts =
                     (flat.itemsOutside?.length || 0) > 0 ||
                     (flat.openIssues?.length || 0) > 0 ||
+                    (flat.aiSuggestionIssues?.length || 0) > 0 ||
                     (flat.overduePreventivesCount || 0) > 0;
 
                   return (
@@ -1271,6 +1305,11 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                             {(flat.openIssues?.length || 0) > 0 && (
                               <Badge className="bg-rose-600 text-white text-[10px] font-bold px-2 py-0.5 rounded-lg">
                                 ⚠️ {flat.openIssues.length} avaria(s) aberta(s)
+                              </Badge>
+                            )}
+                            {(flat.aiSuggestionIssues?.length || 0) > 0 && (
+                              <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold px-2 py-0.5 rounded-lg">
+                                🤖 {flat.aiSuggestionIssues!.length} sugestão(ões) IA
                               </Badge>
                             )}
                             {flat.overduePreventivesCount > 0 && (

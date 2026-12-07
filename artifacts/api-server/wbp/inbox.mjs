@@ -1957,6 +1957,28 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       }
     }
 
+    if (i === 0 && typeof globalThis.consumePendingVehicleForPhone === "function") {
+      try {
+        const pendingVeh = globalThis.consumePendingVehicleForPhone(db, newReservation.guestPhone || normalized.guestPhone, {
+          guestId: matchedCrmGuest?.id || null,
+          guestName: normalized.guestName
+        });
+        if (pendingVeh?.plate) {
+          newReservation.vehicle = { ...pendingVeh, updatedAt: new Date().toISOString() };
+          newReservation.vehiclePlate = pendingVeh.plate;
+          newReservation.vehicleBrand = pendingVeh.brand || "";
+          newReservation.vehicleModel = pendingVeh.model || "";
+          newReservation.vehicleColor = pendingVeh.color || "";
+          if (typeof globalThis.triggerGarageEmailNotification === "function") {
+            globalThis.triggerGarageEmailNotification(db, null, newReservation, newReservation.vehicle, {
+              trigger: "ota_booking_pending_vehicle",
+              source: "OTA/Channex (Veículo Pré-Capturado WhatsApp)"
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
     db.reservations.push(newReservation);
     createdReservations.push(newReservation);
   }
@@ -2014,10 +2036,13 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       alertsManager.sendEmail(receptionEmail, emailSubject, emailBody);
     }
 
-    if (normalized.guestPhone && alertsManager && typeof alertsManager.sendWhatsApp === "function") {
-      const flatsStr = createdReservations.map((r) => r.flatNumber).join(", ");
-      const welcomeMsg = `Olá, ${normalized.guestName}! Confirmamos sua reserva no Flat ${flatsStr} (Soho Residence) para o período de ${normalized.checkinDate} a ${normalized.checkoutDate}. Caso precise de alguma informação adicional, estamos à disposição!`;
-      alertsManager.sendWhatsApp(normalized.guestPhone, welcomeMsg);
+    // Delega boas-vindas OTA à régua oficial (zapi-service.mjs) — sem envio hardcoded que burla canais/whitelist e duplica confirmação
+    if (normalized.guestPhone && typeof globalThis.triggerImmediateWhatsApp === "function" && createdReservations.length > 0) {
+      for (const createdRes of createdReservations) {
+        globalThis.triggerImmediateWhatsApp(db, null, "reservation_created", createdRes).catch((err) => {
+          console.warn(`[WBP Inbox] Aviso ao acionar régua reservation_created (${createdRes?.code || createdRes?.id}):`, err?.message || err);
+        });
+      }
     }
 
     if (!Array.isArray(db.serproQueue)) db.serproQueue = [];

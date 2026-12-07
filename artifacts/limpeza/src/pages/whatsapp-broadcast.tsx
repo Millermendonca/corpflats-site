@@ -799,12 +799,17 @@ export default function WhatsappBroadcastPage() {
     if (scheduleMode !== "scheduled" && scheduledCampaigns.length === 0 && !rescheduleTarget) {
       return
     }
+    const earliestMs = scheduledCampaigns.reduce((min, c) => {
+      const t = c.scheduledAt ? Date.parse(c.scheduledAt) : Infinity
+      return Number.isFinite(t) && t < min ? t : min
+    }, Infinity)
+    const tickMs = Number.isFinite(earliestMs) && earliestMs - Date.now() <= 60000 ? 1000 : 5000
     setClockNowMs(Date.now())
     const timer = setInterval(() => {
       setClockNowMs(Date.now())
-    }, 15000)
+    }, tickMs)
     return () => clearInterval(timer)
-  }, [scheduleMode, scheduledCampaigns.length, rescheduleTarget])
+  }, [scheduleMode, scheduledCampaigns, rescheduleTarget])
 
   // Polling periódico das campanhas agendadas (a cada 10s; acelera para 2s quando alguma estiver a <= 25s de iniciar)
   useEffect(() => {
@@ -1704,6 +1709,7 @@ export default function WhatsappBroadcastPage() {
         setInspectedCampaign(prev => (prev && prev.id === updated.id ? updated : prev))
         setCampaignsHistory(prev => prev.map(c => (c.id === updated.id ? { ...c, ...updated } : c)))
         setRescheduleTarget(null)
+        fetchMetadata({ silentAutoStartToast: true })
         toast({
           title: "Agendamento atualizado!",
           description: `Nova data/hora: ${formatScheduledDateTimePtBr(updated.scheduledAt, updated.scheduledTimeZone || BROADCAST_TIMEZONE)} (Brasília).`

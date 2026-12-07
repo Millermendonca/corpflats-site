@@ -440,11 +440,13 @@ export async function discoverGbpAccountAndLocation(
       } catch (_) {}
 
       const quotaPending = isGbpQuotaPendingError(accRes.status, apiMsg);
-      cfg.quotaPendingApproval = quotaPending;
-      cfg.lastError = quotaPending
+      const nextErr = quotaPending
         ? `Cota da Google Business Profile API ainda em 0 QPM (aguardando aprovação do formulário oficial pelo Google). Detalhe: ${apiMsg}`
         : `Erro ao listar contas GBP (HTTP ${accRes.status}): ${apiMsg}`;
-      if (typeof saveDatabase === "function") {
+      const statusChanged = cfg.quotaPendingApproval !== quotaPending || cfg.lastError !== nextErr;
+      cfg.quotaPendingApproval = quotaPending;
+      cfg.lastError = nextErr;
+      if (statusChanged && typeof saveDatabase === "function") {
         try { saveDatabase("gbp_discovery_status"); } catch (_) {}
       }
       return {
@@ -491,10 +493,15 @@ export async function discoverGbpAccountAndLocation(
           locMsg = parsedLoc?.error?.message || locMsg;
         } catch (_) {}
         if (isGbpQuotaPendingError(locRes.status, locMsg)) {
+          const nextLocErr = `Conta GBP detectada (${accountName}), mas Business Information API ainda aguarda liberação de cota (>0 QPM). Detalhe: ${locMsg}`;
+          const locStatusChanged =
+            cfg.quotaPendingApproval !== true ||
+            cfg.accountName !== accountName ||
+            cfg.lastError !== nextLocErr;
           cfg.quotaPendingApproval = true;
           cfg.accountName = accountName;
-          cfg.lastError = `Conta GBP detectada (${accountName}), mas Business Information API ainda aguarda liberação de cota (>0 QPM). Detalhe: ${locMsg}`;
-          if (typeof saveDatabase === "function") {
+          cfg.lastError = nextLocErr;
+          if (locStatusChanged && typeof saveDatabase === "function") {
             try { saveDatabase("gbp_discovery_quota_pending"); } catch (_) {}
           }
           return {
