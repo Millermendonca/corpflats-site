@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from "react"
+import { useState, useEffect, useRef, useMemo, useCallback, useId } from "react"
 import { Shell } from "@/components/layout"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
@@ -27,6 +27,7 @@ import {
   X,
   Clock,
   Calendar,
+  CalendarClock,
   MapPin,
   Building2,
   Sparkles,
@@ -127,7 +128,15 @@ interface BroadcastCampaign {
   messageTemplate: string
   minDelaySeconds: number
   maxDelaySeconds: number
-  status: "running" | "paused" | "completed" | "cancelled"
+  status: "scheduled" | "running" | "paused" | "completed" | "cancelled"
+  scheduleMode?: "now" | "scheduled"
+  scheduledAt?: string | null
+  scheduledDate?: string | null
+  scheduledTime?: string | null
+  scheduledTimeZone?: string | null
+  startedAt?: string | null
+  triggeredByScheduler?: boolean
+  startedManuallyEarly?: boolean
   createdBy: string
   createdAt: string
   updatedAt: string
@@ -233,10 +242,135 @@ const QUICK_BROADCAST_TEMPLATES = [
   }
 ]
 
+const BROADCAST_TIMEZONE = "America/Sao_Paulo"
+
 function formatDateBrShort(isoDate: string): string {
   if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) return isoDate || ""
   const [y, m, d] = isoDate.split("-")
   return `${d}/${m}/${y}`
+}
+
+function getZonedDateTimeParts(epochMs: number, timeZone: string = BROADCAST_TIMEZONE) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  }).formatToParts(new Date(epochMs))
+  const readPart = (type: string) => Number(parts.find(p => p.type === type)?.value || 0)
+  const year = readPart("year")
+  const month = readPart("month")
+  const day = readPart("day")
+  const rawHour = readPart("hour")
+  const hour = rawHour === 24 ? 0 : rawHour
+  const minute = readPart("minute")
+  const second = readPart("second")
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    dateStr: `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`,
+    timeStr: `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`
+  }
+}
+
+function resolveScheduleInTimeZone(
+  dateStr: string,
+  timeStr: string,
+  timeZone: string = BROADCAST_TIMEZONE
+): { epochMs: number; iso: string; dstAdjusted: boolean } | null {
+  const cleanDate = dateStr.trim()
+  const cleanTime = timeStr.trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate) || !/^\d{2}:\d{2}(:\d{2})?$/.test(cleanTime)) {
+    return null
+  }
+  const [y, m, d] = cleanDate.split("-").map(Number)
+  const [hh, mm, ss = 0] = cleanTime.split(":").map(Number)
+  const calendarCheck = new Date(Date.UTC(y, m - 1, d))
+  if (
+    calendarCheck.getUTCFullYear() !== y ||
+    calendarCheck.getUTCMonth() + 1 !== m ||
+    calendarCheck.getUTCDate() !== d ||
+    hh < 0 || hh > 23 || mm < 0 || mm > 59
+  ) {
+    return null
+  }
+
+  const temporalApi = (globalThis as any).Temporal
+  if (temporalApi?.ZonedDateTime) {
+    const inputStr = `${cleanDate}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}[${timeZone}]`
+    let dstAdjusted = false
+    try {
+      temporalApi.ZonedDateTime.from(inputStr, { disambiguation: "reject" })
+    } catch (err) {
+      if (err instanceof RangeError) dstAdjusted = true
+    }
+    const resolved = temporalApi.ZonedDateTime.from(inputStr, { disambiguation: "compatible" })
+    const epochMs = Number(resolved.epochMilliseconds)
+    return { epochMs, iso: new Date(epochMs).toISOString(), dstAdjusted }
+  }
+
+  const desiredUtcGuess = Date.UTC(y, m - 1, d, hh, mm, ss)
+  let candidate = desiredUtcGuess
+  for (let iter = 0; iter < 3; iter++) {
+    const zoned = getZonedDateTimeParts(candidate, timeZone)
+    const zonedAsUtc = Date.UTC(zoned.year, zoned.month - 1, zoned.day, zoned.hour, zoned.minute, zoned.second)
+    const diffMs = desiredUtcGuess - zonedAsUtc
+    if (diffMs === 0) break
+    candidate += diffMs
+  }
+  return { epochMs: candidate, iso: new Date(candidate).toISOString(), dstAdjusted: false }
+}
+
+function getDefaultScheduleSlot(offsetMinutes: number = 60, timeZone: string = BROADCAST_TIMEZONE) {
+  const futureMs = Date.now() + offsetMinutes * 60 * 1000
+  const roundedMs = Math.ceil(futureMs / (5 * 60 * 1000)) * (5 * 60 * 1000)
+  const parts = getZonedDateTimeParts(roundedMs, timeZone)
+  return { date: parts.dateStr, time: parts.timeStr }
+}
+
+function getTomorrowScheduleSlot(timeStr: string, timeZone: string = BROADCAST_TIMEZONE) {
+  const nowParts = getZonedDateTimeParts(Date.now(), timeZone)
+  const tomorrowNoon = Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + 1, 15, 0, 0)
+  const tomorrowParts = getZonedDateTimeParts(tomorrowNoon, timeZone)
+  return { date: tomorrowParts.dateStr, time: timeStr }
+}
+
+function formatScheduledDateTimePtBr(isoStr?: string | null, timeZone: string = BROADCAST_TIMEZONE): string {
+  if (!isoStr) return ""
+  const parsed = new Date(isoStr)
+  if (Number.isNaN(parsed.getTime())) return ""
+  return parsed.toLocaleString("pt-BR", {
+    timeZone,
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit"
+  })
+}
+
+function formatRelativeCountdown(targetMs: number, nowMs: number): string {
+  const diffMs = targetMs - nowMs
+  if (diffMs <= 0) return "Pronto para iniciar"
+  const totalMinutes = Math.ceil(diffMs / 60000)
+  if (totalMinutes < 2) return "Em ~1 min"
+  if (totalMinutes < 60) return `Em ${totalMinutes} min`
+  const hours = Math.floor(totalMinutes / 60)
+  const mins = totalMinutes % 60
+  if (hours < 24) {
+    return mins > 0 ? `Em ${hours}h ${mins}min` : `Em ${hours}h`
+  }
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return remHours > 0 ? `Em ${days}d ${remHours}h` : `Em ${days} dia${days === 1 ? "" : "s"}`
 }
 
 function renderClientPreview(templateText: string, guest: BroadcastGuest | null): string {
@@ -572,7 +706,18 @@ export default function WhatsappBroadcastPage() {
   const [manualDropdownOpen, setManualDropdownOpen] = useState<boolean>(false)
   const manualSearchContainerRef = useRef<HTMLDivElement | null>(null)
 
-  // Compositor, Preview e Fila de Disparo
+  // Compositor, Preview, Agendamento e Fila de Disparo
+  const scheduleModeNowId = useId()
+  const scheduleModeLaterId = useId()
+  const scheduleDateInputId = useId()
+  const scheduleTimeInputId = useId()
+  const scheduleHintId = useId()
+  const rescheduleDateInputId = useId()
+  const rescheduleTimeInputId = useId()
+  const rescheduleErrorId = useId()
+  const scheduleDateInputRef = useRef<HTMLInputElement | null>(null)
+  const rescheduleDateInputRef = useRef<HTMLInputElement | null>(null)
+
   const [campaignName, setCampaignName] = useState<string>("")
   const [messageTemplate, setMessageTemplate] = useState<string>(QUICK_BROADCAST_TEMPLATES[0].text)
   const [selectedPreviewGuestKey, setSelectedPreviewGuestKey] = useState<string | null>(null)
@@ -582,6 +727,10 @@ export default function WhatsappBroadcastPage() {
   const [minDelayInput, setMinDelayInput] = useState<string>("3")
   const [maxDelayInput, setMaxDelayInput] = useState<string>("8")
   const [filterDrafts, setFilterDrafts] = useState<Record<string, string>>({})
+  const [scheduleMode, setScheduleMode] = useState<"now" | "scheduled">("now")
+  const [scheduledDate, setScheduledDate] = useState<string>(() => getDefaultScheduleSlot(60).date)
+  const [scheduledTime, setScheduledTime] = useState<string>(() => getDefaultScheduleSlot(60).time)
+  const [scheduleTouched, setScheduleTouched] = useState<boolean>(false)
   const [confirmSendOpen, setConfirmSendOpen] = useState<boolean>(false)
   const [isStartingCampaign, setIsStartingCampaign] = useState<boolean>(false)
 
@@ -590,15 +739,25 @@ export default function WhatsappBroadcastPage() {
   const [testPhoneInput, setTestPhoneInput] = useState<string>("")
   const [isSendingTest, setIsSendingTest] = useState<boolean>(false)
 
-  // Campanha em Execução, Histórico e Log Detalhado por Destinatário
+  // Campanha em Execução, Campanhas Agendadas, Histórico e Log Detalhado por Destinatário
   const [activeCampaign, setActiveCampaign] = useState<BroadcastCampaign | null>(null)
+  const [scheduledCampaigns, setScheduledCampaigns] = useState<BroadcastCampaign[]>([])
+  const [controllingCampaignId, setControllingCampaignId] = useState<string | null>(null)
+  const [rescheduleTarget, setRescheduleTarget] = useState<BroadcastCampaign | null>(null)
+  const [rescheduleDate, setRescheduleDate] = useState<string>("")
+  const [rescheduleTime, setRescheduleTime] = useState<string>("")
+  const [rescheduleTouched, setRescheduleTouched] = useState<boolean>(false)
+  const [isRescheduling, setIsRescheduling] = useState<boolean>(false)
+  const [cancelScheduledTarget, setCancelScheduledTarget] = useState<BroadcastCampaign | null>(null)
+  const [clockNowMs, setClockNowMs] = useState<number>(() => Date.now())
   const [campaignsHistory, setCampaignsHistory] = useState<BroadcastCampaign[]>([])
   const [historyModalOpen, setHistoryModalOpen] = useState<boolean>(false)
   const [inspectedCampaign, setInspectedCampaign] = useState<BroadcastCampaign | null>(null)
   const [campaignDetailModalOpen, setCampaignDetailModalOpen] = useState<boolean>(false)
+  const prevScheduledIdsRef = useRef<Set<string>>(new Set())
 
-  // Carrega metadados iniciais
-  const fetchMetadata = useCallback(async () => {
+  // Carrega metadados iniciais (incluindo campanha ativa e lista de agendamentos)
+  const fetchMetadata = useCallback(async (opts?: { silentAutoStartToast?: boolean }) => {
     try {
       const res = await fetch("/api/whatsapp/broadcast/metadata")
       if (!res.ok) return
@@ -609,17 +768,58 @@ export default function WhatsappBroadcastPage() {
       if (Array.isArray(data.flats)) setFlatsMeta(data.flats)
       setZapiConfigured(Boolean(data.zapiConfigured))
       setTestModeOnly(Boolean(data.testModeOnly))
+
+      const incomingScheduled: BroadcastCampaign[] = Array.isArray(data.scheduledCampaigns)
+        ? data.scheduledCampaigns
+        : []
+      setScheduledCampaigns(incomingScheduled)
+
       if (data.activeCampaign) {
+        const wasScheduledBefore = prevScheduledIdsRef.current.has(data.activeCampaign.id)
         setActiveCampaign(data.activeCampaign)
+        if (wasScheduledBefore && data.activeCampaign.status === "running" && !opts?.silentAutoStartToast) {
+          toast({
+            title: "Disparo agendado iniciado!",
+            description: `A campanha "${data.activeCampaign.name}" entrou em execução automática (${data.activeCampaign.totalCount} destinatários).`
+          })
+        }
       }
+      prevScheduledIdsRef.current = new Set(incomingScheduled.map(c => c.id))
     } catch (err) {
       console.error("Erro ao carregar metadados de broadcast:", err)
     }
-  }, [])
+  }, [toast])
 
   useEffect(() => {
-    fetchMetadata()
+    fetchMetadata({ silentAutoStartToast: true })
   }, [fetchMetadata])
+
+  // Atualiza relógio de contagem regressiva enquanto houver agendamentos ou seletor de agendamento aberto
+  useEffect(() => {
+    if (scheduleMode !== "scheduled" && scheduledCampaigns.length === 0 && !rescheduleTarget) {
+      return
+    }
+    setClockNowMs(Date.now())
+    const timer = setInterval(() => {
+      setClockNowMs(Date.now())
+    }, 15000)
+    return () => clearInterval(timer)
+  }, [scheduleMode, scheduledCampaigns.length, rescheduleTarget])
+
+  // Polling periódico das campanhas agendadas (a cada 10s; acelera para 2s quando alguma estiver a <= 25s de iniciar)
+  useEffect(() => {
+    if (scheduledCampaigns.length === 0) return
+    const earliestMs = scheduledCampaigns.reduce((min, c) => {
+      const t = c.scheduledAt ? Date.parse(c.scheduledAt) : Infinity
+      return Number.isFinite(t) && t < min ? t : min
+    }, Infinity)
+    const isImminent = Number.isFinite(earliestMs) && earliestMs - Date.now() <= 25000
+    const intervalMs = isImminent ? 2000 : 10000
+    const timer = setInterval(() => {
+      fetchMetadata()
+    }, intervalMs)
+    return () => clearInterval(timer)
+  }, [scheduledCampaigns, fetchMetadata])
 
   // Reação em tempo real aos filtros (com debounce de 250ms)
   useEffect(() => {
@@ -1180,7 +1380,126 @@ export default function WhatsappBroadcastPage() {
     return { safeMin, safeMax }
   }
 
-  // Iniciar Disparo em Fila Background
+  const todayBrasiliaStr = useMemo(
+    () => getZonedDateTimeParts(clockNowMs, BROADCAST_TIMEZONE).dateStr,
+    [clockNowMs]
+  )
+
+  const resolvedSchedulePreview = useMemo(() => {
+    if (scheduleMode !== "scheduled") {
+      return { valid: true, error: null as string | null, epochMs: null as number | null, iso: null as string | null, formatted: "", countdown: "", dstAdjusted: false }
+    }
+    if (!scheduledDate || !scheduledTime) {
+      return { valid: false, error: "Informe a data e o horário para programar o envio.", epochMs: null, iso: null, formatted: "", countdown: "", dstAdjusted: false }
+    }
+    const resolved = resolveScheduleInTimeZone(scheduledDate, scheduledTime, BROADCAST_TIMEZONE)
+    if (!resolved) {
+      return { valid: false, error: "Data ou horário inválido.", epochMs: null, iso: null, formatted: "", countdown: "", dstAdjusted: false }
+    }
+    if (resolved.epochMs < clockNowMs + 30 * 1000) {
+      return {
+        valid: false,
+        error: "Escolha uma data e hora no futuro (pelo menos 1 minuto à frente do horário atual de Brasília).",
+        epochMs: resolved.epochMs,
+        iso: resolved.iso,
+        formatted: formatScheduledDateTimePtBr(resolved.iso, BROADCAST_TIMEZONE),
+        countdown: "",
+        dstAdjusted: resolved.dstAdjusted
+      }
+    }
+    return {
+      valid: true,
+      error: null,
+      epochMs: resolved.epochMs,
+      iso: resolved.iso,
+      formatted: formatScheduledDateTimePtBr(resolved.iso, BROADCAST_TIMEZONE),
+      countdown: formatRelativeCountdown(resolved.epochMs, clockNowMs),
+      dstAdjusted: resolved.dstAdjusted
+    }
+  }, [scheduleMode, scheduledDate, scheduledTime, clockNowMs])
+
+  const resolvedReschedulePreview = useMemo(() => {
+    if (!rescheduleTarget) {
+      return { valid: false, error: null as string | null, epochMs: null as number | null, iso: null as string | null, formatted: "", countdown: "" }
+    }
+    if (!rescheduleDate || !rescheduleTime) {
+      return { valid: false, error: "Informe a nova data e horário do disparo.", epochMs: null, iso: null, formatted: "", countdown: "" }
+    }
+    const resolved = resolveScheduleInTimeZone(rescheduleDate, rescheduleTime, BROADCAST_TIMEZONE)
+    if (!resolved) {
+      return { valid: false, error: "Data ou horário inválido.", epochMs: null, iso: null, formatted: "", countdown: "" }
+    }
+    if (resolved.epochMs < clockNowMs + 30 * 1000) {
+      return {
+        valid: false,
+        error: "Escolha um horário no futuro (ao menos 1 minuto à frente de agora).",
+        epochMs: resolved.epochMs,
+        iso: resolved.iso,
+        formatted: formatScheduledDateTimePtBr(resolved.iso, BROADCAST_TIMEZONE),
+        countdown: ""
+      }
+    }
+    return {
+      valid: true,
+      error: null,
+      epochMs: resolved.epochMs,
+      iso: resolved.iso,
+      formatted: formatScheduledDateTimePtBr(resolved.iso, BROADCAST_TIMEZONE),
+      countdown: formatRelativeCountdown(resolved.epochMs, clockNowMs)
+    }
+  }, [rescheduleTarget, rescheduleDate, rescheduleTime, clockNowMs])
+
+  const applySchedulePreset = (preset: "plus_30m" | "plus_1h" | "today_18" | "tomorrow_09" | "tomorrow_14") => {
+    let slot: { date: string; time: string }
+    if (preset === "plus_30m") {
+      slot = getDefaultScheduleSlot(30)
+    } else if (preset === "plus_1h") {
+      slot = getDefaultScheduleSlot(60)
+    } else if (preset === "today_18") {
+      slot = { date: todayBrasiliaStr, time: "18:00" }
+    } else if (preset === "tomorrow_09") {
+      slot = getTomorrowScheduleSlot("09:00")
+    } else {
+      slot = getTomorrowScheduleSlot("14:00")
+    }
+    setScheduledDate(slot.date)
+    setScheduledTime(slot.time)
+    setScheduleTouched(true)
+    setClockNowMs(Date.now())
+  }
+
+  const isToday18Future = useMemo(() => {
+    const resolved = resolveScheduleInTimeZone(todayBrasiliaStr, "18:00", BROADCAST_TIMEZONE)
+    return Boolean(resolved && resolved.epochMs > clockNowMs + 5 * 60 * 1000)
+  }, [todayBrasiliaStr, clockNowMs])
+
+  const handleOpenConfirmSend = () => {
+    if (finalRecipients.length === 0) {
+      toast({ title: "Sem destinatários", description: "Selecione ao menos 1 hóspede para enviar.", variant: "destructive" })
+      return
+    }
+    if (!messageTemplate.trim()) {
+      toast({ title: "Mensagem vazia", description: "Digite a mensagem a ser enviada.", variant: "destructive" })
+      return
+    }
+    if (scheduleMode === "scheduled") {
+      setScheduleTouched(true)
+      setClockNowMs(Date.now())
+      if (!resolvedSchedulePreview.valid) {
+        toast({
+          title: "Data/hora do agendamento inválida",
+          description: resolvedSchedulePreview.error || "Revise a data e a hora escolhidas.",
+          variant: "destructive"
+        })
+        scheduleDateInputRef.current?.focus()
+        return
+      }
+    }
+    normalizeDelayInputs()
+    setConfirmSendOpen(true)
+  }
+
+  // Iniciar Disparo Imediato ou Agendar Campanha em Fila Background
   const handleStartBroadcast = async () => {
     if (finalRecipients.length === 0) {
       toast({ title: "Sem destinatários", description: "Selecione ao menos 1 hóspede para enviar.", variant: "destructive" })
@@ -1190,38 +1509,74 @@ export default function WhatsappBroadcastPage() {
       toast({ title: "Mensagem vazia", description: "Digite a mensagem a ser enviada.", variant: "destructive" })
       return
     }
+    if (scheduleMode === "scheduled") {
+      setScheduleTouched(true)
+      if (!resolvedSchedulePreview.valid) {
+        toast({
+          title: "Data/hora do agendamento inválida",
+          description: resolvedSchedulePreview.error || "Informe uma data e horário futuros.",
+          variant: "destructive"
+        })
+        return
+      }
+    }
 
     const { safeMin, safeMax } = normalizeDelayInputs()
     setIsStartingCampaign(true)
     try {
+      const payload: Record<string, any> = {
+        name: campaignName.trim() || undefined,
+        messageTemplate,
+        minDelaySeconds: safeMin,
+        maxDelaySeconds: safeMax,
+        recipients: finalRecipients,
+        scheduleMode,
+        filtersSnapshot: {
+          filteredCount: totalFilteredCount,
+          excludedCount: activeExcludedCount,
+          manualCount: effectiveManualGuests.length,
+          finalCount: finalRecipients.length
+        }
+      }
+      if (scheduleMode === "scheduled") {
+        payload.scheduledDate = scheduledDate
+        payload.scheduledTime = scheduledTime
+        payload.scheduledTimeZone = BROADCAST_TIMEZONE
+        if (resolvedSchedulePreview.iso) {
+          payload.scheduledAt = resolvedSchedulePreview.iso
+        }
+      }
+
       const res = await fetch("/api/whatsapp/broadcast/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: campaignName.trim() || undefined,
-          messageTemplate,
-          minDelaySeconds: safeMin,
-          maxDelaySeconds: safeMax,
-          recipients: finalRecipients,
-          filtersSnapshot: {
-            filteredCount: totalFilteredCount,
-            excludedCount: activeExcludedCount,
-            manualCount: effectiveManualGuests.length,
-            finalCount: finalRecipients.length
-          }
-        })
+        body: JSON.stringify(payload)
       })
       const data = await res.json()
       if (res.ok && data.campaign) {
-        setActiveCampaign(data.campaign)
         setConfirmSendOpen(false)
-        toast({
-          title: "Fila de disparo iniciada!",
-          description: `Processando ${data.campaign.totalCount} envios em background com delay de ${safeMin}s a ${safeMax}s.`
-        })
+        if (data.campaign.status === "scheduled") {
+          setScheduledCampaigns(prev => {
+            const next = [...prev.filter(c => c.id !== data.campaign.id), data.campaign]
+            next.sort((a, b) => String(a.scheduledAt || "").localeCompare(String(b.scheduledAt || "")))
+            prevScheduledIdsRef.current = new Set(next.map(c => c.id))
+            return next
+          })
+          setCampaignName("")
+          toast({
+            title: "Disparo agendado com sucesso!",
+            description: `Programado para ${formatScheduledDateTimePtBr(data.campaign.scheduledAt, data.campaign.scheduledTimeZone || BROADCAST_TIMEZONE)} (${data.campaign.totalCount} destinatários).`
+          })
+        } else {
+          setActiveCampaign(data.campaign)
+          toast({
+            title: "Fila de disparo iniciada!",
+            description: `Processando ${data.campaign.totalCount} envios em background com delay de ${safeMin}s a ${safeMax}s.`
+          })
+        }
       } else {
         toast({
-          title: "Erro ao iniciar disparo",
+          title: scheduleMode === "scheduled" ? "Erro ao agendar disparo" : "Erro ao iniciar disparo",
           description: data.error || "Falha ao criar campanha.",
           variant: "destructive"
         })
@@ -1233,26 +1588,138 @@ export default function WhatsappBroadcastPage() {
     }
   }
 
-  // Controles de Pausa / Retomada / Cancelamento da Campanha
-  const handleControlCampaign = async (action: "pause" | "resume" | "cancel") => {
-    if (!activeCampaign) return
+  // Controles de Pausa / Retomada / Disparo Antecipado / Cancelamento para qualquer campanha
+  const handleControlSpecificCampaign = async (
+    campaignId: string,
+    action: "pause" | "resume" | "cancel" | "start_now"
+  ) => {
+    setControllingCampaignId(campaignId)
     try {
-      const res = await fetch(`/api/whatsapp/broadcast/campaigns/${activeCampaign.id}/control`, {
+      const res = await fetch(`/api/whatsapp/broadcast/campaigns/${campaignId}/control`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action })
       })
       const data = await res.json()
       if (res.ok && data.campaign) {
-        setActiveCampaign(data.campaign)
-        const labels = {
+        const updated: BroadcastCampaign = data.campaign
+        if (updated.status === "running" || updated.status === "paused") {
+          setActiveCampaign(updated)
+          setScheduledCampaigns(prev => {
+            const next = prev.filter(c => c.id !== updated.id)
+            prevScheduledIdsRef.current = new Set(next.map(c => c.id))
+            return next
+          })
+        } else if (updated.status === "cancelled" || updated.status === "completed") {
+          setActiveCampaign(prev => (prev && prev.id === updated.id ? updated : prev))
+          setScheduledCampaigns(prev => {
+            const next = prev.filter(c => c.id !== updated.id)
+            prevScheduledIdsRef.current = new Set(next.map(c => c.id))
+            return next
+          })
+        }
+        setInspectedCampaign(prev => (prev && prev.id === updated.id ? updated : prev))
+        setCampaignsHistory(prev => prev.map(c => (c.id === updated.id ? { ...c, ...updated } : c)))
+        const labels: Record<typeof action, string> = {
           pause: "Disparo pausado.",
           resume: "Disparo retomado!",
-          cancel: "Disparo cancelado."
+          start_now: "Disparo agendado iniciado agora!",
+          cancel: "Campanha cancelada."
         }
         toast({ title: labels[action] })
+      } else {
+        toast({
+          title: "Não foi possível atualizar a campanha",
+          description: data.error || "Tente novamente.",
+          variant: "destructive"
+        })
       }
-    } catch {}
+    } catch (err: any) {
+      toast({ title: "Erro de rede", description: err.message, variant: "destructive" })
+    } finally {
+      setControllingCampaignId(null)
+    }
+  }
+
+  const handleControlCampaign = async (action: "pause" | "resume" | "cancel") => {
+    if (!activeCampaign) return
+    await handleControlSpecificCampaign(activeCampaign.id, action)
+  }
+
+  const openRescheduleDialog = (camp: BroadcastCampaign) => {
+    const fallbackSlot = getDefaultScheduleSlot(60)
+    const tz = camp.scheduledTimeZone || BROADCAST_TIMEZONE
+    let initialDate = camp.scheduledDate || fallbackSlot.date
+    let initialTime = camp.scheduledTime || fallbackSlot.time
+    if (camp.scheduledAt) {
+      const parsed = Date.parse(camp.scheduledAt)
+      if (Number.isFinite(parsed) && parsed > Date.now() + 60_000) {
+        const parts = getZonedDateTimeParts(parsed, tz)
+        initialDate = parts.dateStr
+        initialTime = parts.timeStr
+      } else {
+        initialDate = fallbackSlot.date
+        initialTime = fallbackSlot.time
+      }
+    }
+    setRescheduleTarget(camp)
+    setRescheduleDate(initialDate)
+    setRescheduleTime(initialTime)
+    setRescheduleTouched(false)
+    setClockNowMs(Date.now())
+  }
+
+  const handleConfirmReschedule = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!rescheduleTarget) return
+    setRescheduleTouched(true)
+    setClockNowMs(Date.now())
+    if (!resolvedReschedulePreview.valid) {
+      rescheduleDateInputRef.current?.focus()
+      return
+    }
+    setIsRescheduling(true)
+    try {
+      const res = await fetch(`/api/whatsapp/broadcast/campaigns/${rescheduleTarget.id}/control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reschedule",
+          scheduledDate: rescheduleDate,
+          scheduledTime: rescheduleTime,
+          scheduledAt: resolvedReschedulePreview.iso,
+          scheduledTimeZone: BROADCAST_TIMEZONE
+        })
+      })
+      const data = await res.json()
+      if (res.ok && data.campaign) {
+        const updated: BroadcastCampaign = data.campaign
+        setScheduledCampaigns(prev => {
+          const next = [...prev.filter(c => c.id !== updated.id), updated]
+          next.sort((a, b) => String(a.scheduledAt || "").localeCompare(String(b.scheduledAt || "")))
+          prevScheduledIdsRef.current = new Set(next.map(c => c.id))
+          return next
+        })
+        setActiveCampaign(prev => (prev && prev.id === updated.id ? null : prev))
+        setInspectedCampaign(prev => (prev && prev.id === updated.id ? updated : prev))
+        setCampaignsHistory(prev => prev.map(c => (c.id === updated.id ? { ...c, ...updated } : c)))
+        setRescheduleTarget(null)
+        toast({
+          title: "Agendamento atualizado!",
+          description: `Nova data/hora: ${formatScheduledDateTimePtBr(updated.scheduledAt, updated.scheduledTimeZone || BROADCAST_TIMEZONE)} (Brasília).`
+        })
+      } else {
+        toast({
+          title: "Erro ao reagendar",
+          description: data.error || "Não foi possível salvar a nova data e hora.",
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({ title: "Erro de rede", description: err.message, variant: "destructive" })
+    } finally {
+      setIsRescheduling(false)
+    }
   }
 
   const openCampaignsHistory = async () => {
@@ -1331,6 +1798,12 @@ export default function WhatsappBroadcastPage() {
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
+            {scheduledCampaigns.length > 0 && (
+              <Badge className="h-9 px-3 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-xs font-extrabold gap-1.5 flex items-center">
+                <CalendarClock className="w-3.5 h-3.5 text-[#C5A059]" />
+                {scheduledCampaigns.length} agendado{scheduledCampaigns.length === 1 ? "" : "s"}
+              </Badge>
+            )}
             <Button
               variant="outline"
               size="sm"
@@ -1344,7 +1817,7 @@ export default function WhatsappBroadcastPage() {
               variant="outline"
               size="sm"
               onClick={() => setTestModalOpen(true)}
-              className="h-9 gap-1.5 text-xs font-bold rounded-xl border-indigo-500/30 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10"
+              className="h-9 gap-1.5 text-xs font-bold rounded-xl border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B] dark:border-[#C5A059]/40 hover:bg-[#0F3D4C]/10"
             >
               <Phone className="w-3.5 h-3.5" />
               Testar Mensagem
@@ -1429,19 +1902,34 @@ export default function WhatsappBroadcastPage() {
                     </Button>
                   )}
                   {activeCampaign.status === "paused" && (
-                    <Button
-                      size="sm"
-                      onClick={() => handleControlCampaign("resume")}
-                      className="h-8 gap-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
-                    >
-                      <Play className="w-3.5 h-3.5" />
-                      Retomar Fila
-                    </Button>
+                    <>
+                      <Button
+                        size="sm"
+                        onClick={() => handleControlCampaign("resume")}
+                        disabled={controllingCampaignId === activeCampaign.id}
+                        className="h-8 gap-1.5 text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                        Retomar Fila
+                      </Button>
+                      {activeCampaign.pendingCount > 0 && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => openRescheduleDialog(activeCampaign)}
+                          className="h-8 gap-1.5 text-xs font-bold border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                        >
+                          <CalendarClock className="w-3.5 h-3.5 text-[#C5A059]" />
+                          Reagendar Restante
+                        </Button>
+                      )}
+                    </>
                   )}
                   {(activeCampaign.status === "running" || activeCampaign.status === "paused") && (
                     <Button
                       size="sm"
                       variant="destructive"
+                      disabled={controllingCampaignId === activeCampaign.id}
                       onClick={() => handleControlCampaign("cancel")}
                       className="h-8 gap-1.5 text-xs font-bold"
                     >
@@ -1460,6 +1948,141 @@ export default function WhatsappBroadcastPage() {
                     </Button>
                   )}
                 </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {/* Painel de Disparos Programados (Agendados) */}
+        {scheduledCampaigns.length > 0 && (
+          <Card className="border-[#C5A059]/45 bg-gradient-to-r from-[#0F3D4C]/[0.04] via-card to-[#C5A059]/[0.05] dark:from-[#091E26] dark:via-[#0D2B36] dark:to-[#091E26] rounded-2xl shadow-sm">
+            <CardContent className="p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="w-8 h-8 rounded-xl bg-[#091E26] border border-[#C5A059]/45 flex items-center justify-center text-[#E5C98B] shrink-0">
+                    <CalendarClock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <h2 className="text-xs font-black uppercase tracking-wider text-foreground">
+                      Disparos Programados na Fila ({scheduledCampaigns.length})
+                    </h2>
+                    <p className="text-[11px] text-muted-foreground">
+                      Envio automático pelo servidor no horário marcado — funciona mesmo com esta página fechada.
+                    </p>
+                  </div>
+                </div>
+                <Badge variant="outline" className="text-[10px] font-bold border-[#C5A059]/40 text-[#0F3D4C] dark:text-[#E5C98B]">
+                  Fuso: Horário de Brasília (America/Sao_Paulo)
+                </Badge>
+              </div>
+
+              <div className="space-y-2">
+                {scheduledCampaigns.map(camp => {
+                  const schedMs = camp.scheduledAt ? Date.parse(camp.scheduledAt) : NaN
+                  const isDueWaitingQueue =
+                    Number.isFinite(schedMs) && schedMs <= clockNowMs && activeCampaign?.status === "running"
+                  const formattedSched = formatScheduledDateTimePtBr(
+                    camp.scheduledAt,
+                    camp.scheduledTimeZone || BROADCAST_TIMEZONE
+                  )
+                  const countdownText = Number.isFinite(schedMs)
+                    ? isDueWaitingQueue
+                      ? "Aguardando término da fila em andamento"
+                      : formatRelativeCountdown(schedMs, clockNowMs)
+                    : ""
+                  const isBusy = controllingCampaignId === camp.id
+
+                  return (
+                    <div
+                      key={camp.id}
+                      className="p-3 rounded-xl border border-[#C5A059]/30 bg-background/85 dark:bg-[#091E26]/70 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-extrabold gap-1 px-2 py-0.5">
+                            <Clock className="w-3 h-3 text-[#C5A059]" />
+                            {formattedSched}
+                          </Badge>
+                          {countdownText && (
+                            <Badge
+                              variant="outline"
+                              className={`text-[10px] font-bold ${
+                                isDueWaitingQueue
+                                  ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                                  : "border-[#0F3D4C]/30 bg-[#0F3D4C]/5 text-[#0F3D4C] dark:text-[#E5C98B] dark:border-[#C5A059]/30"
+                              }`}
+                            >
+                              {countdownText}
+                            </Badge>
+                          )}
+                          <span className="text-xs font-black text-foreground truncate">{camp.name}</span>
+                        </div>
+
+                        <div className="flex items-center gap-3 flex-wrap text-[11px] text-muted-foreground">
+                          <span className="font-bold text-foreground">
+                            {camp.pendingCount ?? camp.totalCount} destinatário{(camp.pendingCount ?? camp.totalCount) === 1 ? "" : "s"}
+                          </span>
+                          <span>• Delay: {camp.minDelaySeconds}s a {camp.maxDelaySeconds}s</span>
+                          <span>• Por {camp.createdBy}</span>
+                        </div>
+
+                        <p className="text-[11px] text-muted-foreground line-clamp-1 italic">
+                          “{camp.messageTemplate.replace(/\s+/g, " ").trim()}”
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => openCampaignDetails(camp.id)}
+                          className="h-8 gap-1 text-[11px] font-bold rounded-lg"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Ver Fila
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isBusy}
+                          onClick={() => openRescheduleDialog(camp)}
+                          className="h-8 gap-1 text-[11px] font-bold rounded-lg border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                        >
+                          <CalendarClock className="w-3.5 h-3.5 text-[#C5A059]" />
+                          Reagendar
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={isBusy || activeCampaign?.status === "running"}
+                          title={
+                            activeCampaign?.status === "running"
+                              ? "Aguarde ou pause a campanha em execução para disparar agora"
+                              : "Iniciar esta campanha imediatamente"
+                          }
+                          onClick={() => handleControlSpecificCampaign(camp.id, "start_now")}
+                          className="h-8 gap-1 text-[11px] font-bold rounded-lg bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/30"
+                        >
+                          {isBusy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                          Disparar Agora
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={isBusy}
+                          onClick={() => setCancelScheduledTarget(camp)}
+                          className="h-8 gap-1 text-[11px] font-bold rounded-lg border-rose-500/35 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Cancelar
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             </CardContent>
           </Card>
@@ -2859,20 +3482,230 @@ export default function WhatsappBroadcastPage() {
                 </div>
               </div>
 
-              {/* Botão Principal de Disparo */}
+              {/* Programação de Envio (Imediato vs Agendado com Data e Hora) */}
+              <fieldset className="p-3 rounded-xl border border-[#C5A059]/35 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/65 space-y-2.5">
+                <legend className="px-1.5 text-[11px] font-black text-foreground flex items-center gap-1.5">
+                  <CalendarClock className="w-3.5 h-3.5 text-[#C5A059]" />
+                  Quando Disparar a Campanha
+                </legend>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <label
+                    htmlFor={scheduleModeNowId}
+                    className={`flex items-start gap-2 p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
+                      scheduleMode === "now"
+                        ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.07] dark:border-[#C5A059]/60 dark:bg-[#0F3D4C]/35 ring-1 ring-[#C5A059]/30"
+                        : "border-border bg-background/70 hover:bg-muted/40"
+                    }`}
+                  >
+                    <input
+                      id={scheduleModeNowId}
+                      type="radio"
+                      name="broadcast_schedule_mode"
+                      value="now"
+                      checked={scheduleMode === "now"}
+                      onChange={() => {
+                        setScheduleMode("now")
+                        setScheduleTouched(false)
+                      }}
+                      className="mt-0.5 w-3.5 h-3.5 accent-[#0F3D4C] dark:accent-[#C5A059] shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-extrabold text-foreground block leading-tight">
+                        Disparar agora
+                      </span>
+                      <span className="text-[10px] text-muted-foreground block mt-0.5 leading-tight">
+                        Inicia imediatamente na fila
+                      </span>
+                    </div>
+                  </label>
+
+                  <label
+                    htmlFor={scheduleModeLaterId}
+                    className={`flex items-start gap-2 p-2.5 rounded-xl border text-left cursor-pointer transition-all ${
+                      scheduleMode === "scheduled"
+                        ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.07] dark:border-[#C5A059]/60 dark:bg-[#0F3D4C]/35 ring-1 ring-[#C5A059]/30"
+                        : "border-border bg-background/70 hover:bg-muted/40"
+                    }`}
+                  >
+                    <input
+                      id={scheduleModeLaterId}
+                      type="radio"
+                      name="broadcast_schedule_mode"
+                      value="scheduled"
+                      checked={scheduleMode === "scheduled"}
+                      onChange={() => {
+                        setScheduleMode("scheduled")
+                        setClockNowMs(Date.now())
+                        const cur = resolveScheduleInTimeZone(scheduledDate, scheduledTime, BROADCAST_TIMEZONE)
+                        if (!cur || cur.epochMs < Date.now() + 60_000) {
+                          const fresh = getDefaultScheduleSlot(60)
+                          setScheduledDate(fresh.date)
+                          setScheduledTime(fresh.time)
+                        }
+                      }}
+                      className="mt-0.5 w-3.5 h-3.5 accent-[#0F3D4C] dark:accent-[#C5A059] shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <span className="text-[11px] font-extrabold text-foreground block leading-tight">
+                        Agendar data e hora
+                      </span>
+                      <span className="text-[10px] text-muted-foreground block mt-0.5 leading-tight">
+                        Programar envio automático
+                      </span>
+                    </div>
+                  </label>
+                </div>
+
+                {scheduleMode === "scheduled" && (
+                  <div className="space-y-2.5 pt-1 border-t border-border/60">
+                    {/* Atalhos rápidos de agendamento */}
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span className="text-[10px] font-bold text-muted-foreground mr-0.5">Atalhos:</span>
+                      <button
+                        type="button"
+                        onClick={() => applySchedulePreset("plus_30m")}
+                        className="px-2 py-0.5 rounded-md border border-border bg-background hover:bg-[#0F3D4C]/10 hover:border-[#0F3D4C]/40 text-[10px] font-bold text-foreground transition-colors"
+                      >
+                        +30 min
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applySchedulePreset("plus_1h")}
+                        className="px-2 py-0.5 rounded-md border border-border bg-background hover:bg-[#0F3D4C]/10 hover:border-[#0F3D4C]/40 text-[10px] font-bold text-foreground transition-colors"
+                      >
+                        +1 hora
+                      </button>
+                      {isToday18Future && (
+                        <button
+                          type="button"
+                          onClick={() => applySchedulePreset("today_18")}
+                          className="px-2 py-0.5 rounded-md border border-border bg-background hover:bg-[#0F3D4C]/10 hover:border-[#0F3D4C]/40 text-[10px] font-bold text-foreground transition-colors"
+                        >
+                          Hoje 18:00
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => applySchedulePreset("tomorrow_09")}
+                        className="px-2 py-0.5 rounded-md border border-border bg-background hover:bg-[#0F3D4C]/10 hover:border-[#0F3D4C]/40 text-[10px] font-bold text-foreground transition-colors"
+                      >
+                        Amanhã 09:00
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => applySchedulePreset("tomorrow_14")}
+                        className="px-2 py-0.5 rounded-md border border-border bg-background hover:bg-[#0F3D4C]/10 hover:border-[#0F3D4C]/40 text-[10px] font-bold text-foreground transition-colors"
+                      >
+                        Amanhã 14:00
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <Label htmlFor={scheduleDateInputId} className="text-[10px] font-bold text-foreground block mb-1">
+                          Data do envio <span aria-hidden="true" className="text-rose-500">*</span>
+                        </Label>
+                        <Input
+                          ref={scheduleDateInputRef}
+                          id={scheduleDateInputId}
+                          name="scheduled_date"
+                          type="date"
+                          required
+                          min={todayBrasiliaStr}
+                          value={scheduledDate}
+                          aria-invalid={scheduleTouched && !resolvedSchedulePreview.valid}
+                          aria-describedby={scheduleHintId}
+                          onChange={e => {
+                            setScheduledDate(e.target.value)
+                            setClockNowMs(Date.now())
+                          }}
+                          onBlur={() => setScheduleTouched(true)}
+                          className="h-8 text-xs rounded-lg"
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor={scheduleTimeInputId} className="text-[10px] font-bold text-foreground block mb-1">
+                          Hora (Brasília) <span aria-hidden="true" className="text-rose-500">*</span>
+                        </Label>
+                        <Input
+                          id={scheduleTimeInputId}
+                          name="scheduled_time"
+                          type="time"
+                          required
+                          value={scheduledTime}
+                          aria-invalid={scheduleTouched && !resolvedSchedulePreview.valid}
+                          aria-describedby={scheduleHintId}
+                          onChange={e => {
+                            setScheduledTime(e.target.value)
+                            setClockNowMs(Date.now())
+                          }}
+                          onBlur={() => setScheduleTouched(true)}
+                          className="h-8 text-xs rounded-lg"
+                        />
+                      </div>
+                    </div>
+
+                    <div id={scheduleHintId} aria-live="polite">
+                      {scheduleTouched && !resolvedSchedulePreview.valid ? (
+                        <div
+                          role="alert"
+                          className="flex items-start gap-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                          <span>{resolvedSchedulePreview.error}</span>
+                        </div>
+                      ) : resolvedSchedulePreview.valid && resolvedSchedulePreview.formatted ? (
+                        <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] rounded-lg px-2.5 py-1.5 bg-[#091E26] text-[#F8FAFC] border border-[#C5A059]/40">
+                          <span className="flex items-center gap-1.5 font-semibold">
+                            <Clock className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
+                            <span>
+                              Previsto: <strong className="text-[#E5C98B]">{resolvedSchedulePreview.formatted}</strong> (BRT)
+                            </span>
+                          </span>
+                          <span className="text-[10px] font-bold text-[#E5C98B]">
+                            {resolvedSchedulePreview.countdown}
+                          </span>
+                        </div>
+                      ) : (
+                        <p className="text-[10px] text-muted-foreground">
+                          Horário de referência: Brasília (America/Sao_Paulo). Você poderá editar ou cancelar antes do disparo.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </fieldset>
+
+              {/* Botão Principal de Disparo ou Agendamento */}
               <Button
+                type="button"
                 size="lg"
-                disabled={finalRecipients.length === 0 || !messageTemplate.trim() || activeCampaign?.status === "running"}
-                onClick={() => {
-                  normalizeDelayInputs()
-                  setConfirmSendOpen(true)
-                }}
-                className="w-full h-11 rounded-xl font-black text-xs uppercase tracking-wider bg-emerald-600 hover:bg-emerald-700 text-white shadow-md gap-2"
+                disabled={
+                  finalRecipients.length === 0 ||
+                  !messageTemplate.trim() ||
+                  (scheduleMode === "now" && activeCampaign?.status === "running")
+                }
+                onClick={handleOpenConfirmSend}
+                className={`w-full h-11 rounded-xl font-black text-xs uppercase tracking-wider text-white shadow-md gap-2 ${
+                  scheduleMode === "scheduled"
+                    ? "bg-[#0F3D4C] hover:bg-[#091E26] border border-[#C5A059]/50"
+                    : "bg-emerald-600 hover:bg-emerald-700"
+                }`}
               >
-                <Send className="w-4 h-4" />
-                {activeCampaign?.status === "running"
-                  ? "Disparo em Andamento..."
-                  : `Disparar para ${finalRecipients.length} Hóspede${finalRecipients.length === 1 ? "" : "s"}`}
+                {scheduleMode === "scheduled" ? (
+                  <>
+                    <CalendarClock className="w-4 h-4 text-[#E5C98B]" />
+                    {`Agendar para ${finalRecipients.length} Hóspede${finalRecipients.length === 1 ? "" : "s"}`}
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-4 h-4" />
+                    {activeCampaign?.status === "running"
+                      ? "Disparo em Andamento..."
+                      : `Disparar para ${finalRecipients.length} Hóspede${finalRecipients.length === 1 ? "" : "s"}`}
+                  </>
+                )}
               </Button>
             </div>
           </div>
@@ -2880,20 +3713,52 @@ export default function WhatsappBroadcastPage() {
         )}
       </div>
 
-      {/* Modal de Confirmação de Disparo em Lote */}
+      {/* Modal de Confirmação de Disparo ou Agendamento em Lote */}
       <Dialog open={confirmSendOpen} onOpenChange={setConfirmSendOpen}>
         <DialogContent className="max-w-lg rounded-2xl">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base font-black">
-              <Send className="w-5 h-5 text-emerald-600" />
-              Confirmar Disparo Inteligente via WhatsApp
+              {scheduleMode === "scheduled" ? (
+                <>
+                  <CalendarClock className="w-5 h-5 text-[#C5A059]" />
+                  Confirmar Agendamento de Disparo via WhatsApp
+                </>
+              ) : (
+                <>
+                  <Send className="w-5 h-5 text-emerald-600" />
+                  Confirmar Disparo Inteligente via WhatsApp
+                </>
+              )}
             </DialogTitle>
             <DialogDescription className="text-xs">
-              Revise o resumo matemático da segmentação e o preview antes de iniciar a fila de envio.
+              {scheduleMode === "scheduled"
+                ? "Revise o horário programado, a segmentação e o preview antes de salvar a campanha na fila agendada."
+                : "Revise o resumo matemático da segmentação e o preview antes de iniciar a fila de envio."}
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-3 py-2 text-xs">
+            {scheduleMode === "scheduled" && resolvedSchedulePreview.formatted && (
+              <div className="p-3 rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] border border-[#C5A059]/50 text-white flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-9 h-9 rounded-xl bg-[#C5A059]/15 border border-[#C5A059]/40 flex items-center justify-center text-[#E5C98B] shrink-0">
+                    <CalendarClock className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-widest text-[#E5C98B] block">
+                      Envio Programado (Horário de Brasília)
+                    </span>
+                    <strong className="text-sm font-black text-white">
+                      {resolvedSchedulePreview.formatted}
+                    </strong>
+                  </div>
+                </div>
+                <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/45 text-[11px] font-bold">
+                  {resolvedSchedulePreview.countdown}
+                </Badge>
+              </div>
+            )}
+
             <div className="grid grid-cols-4 gap-2 p-2.5 rounded-xl bg-muted/50 border border-border text-center">
               <div>
                 <span className="text-[10px] text-muted-foreground block">Filtrados</span>
@@ -2904,8 +3769,8 @@ export default function WhatsappBroadcastPage() {
                 <strong className="text-sm text-rose-600">-{activeExcludedCount}</strong>
               </div>
               <div>
-                <span className="text-[10px] text-indigo-600 block">Manuais</span>
-                <strong className="text-sm text-indigo-600">+{effectiveManualGuests.length}</strong>
+                <span className="text-[10px] text-[#0F3D4C] dark:text-[#E5C98B] block">Manuais</span>
+                <strong className="text-sm text-[#0F3D4C] dark:text-[#E5C98B]">+{effectiveManualGuests.length}</strong>
               </div>
               <div className="bg-emerald-500/10 rounded-lg py-0.5">
                 <span className="text-[10px] text-emerald-700 dark:text-emerald-300 font-bold block">Total Final</span>
@@ -2925,23 +3790,44 @@ export default function WhatsappBroadcastPage() {
             <div className="flex items-center gap-2 text-[11px] text-muted-foreground bg-emerald-500/5 border border-emerald-500/20 p-2.5 rounded-xl">
               <Info className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
-                O envio será processado em background com intervalo aleatório de <strong>{minDelaySeconds}s a {maxDelaySeconds}s</strong> entre cada mensagem ({estimatedDurationLabel}) e ficará registrado no histórico e no chat.
+                {scheduleMode === "scheduled" ? (
+                  <>
+                    A campanha ficará salva no servidor e iniciará automaticamente em <strong>{resolvedSchedulePreview.formatted}</strong> com intervalo aleatório de <strong>{minDelaySeconds}s a {maxDelaySeconds}s</strong> ({estimatedDurationLabel}). Você poderá reagendar, disparar antes ou cancelar a qualquer momento.
+                  </>
+                ) : (
+                  <>
+                    O envio será processado em background com intervalo aleatório de <strong>{minDelaySeconds}s a {maxDelaySeconds}s</strong> entre cada mensagem ({estimatedDurationLabel}) e ficará registrado no histórico e no chat.
+                  </>
+                )}
               </span>
             </div>
           </div>
 
           <DialogFooter className="gap-2">
-            <Button variant="outline" size="sm" onClick={() => setConfirmSendOpen(false)}>
+            <Button type="button" variant="outline" size="sm" onClick={() => setConfirmSendOpen(false)}>
               Voltar e Revisar
             </Button>
             <Button
+              type="button"
               size="sm"
               disabled={isStartingCampaign}
               onClick={handleStartBroadcast}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1.5"
+              className={
+                scheduleMode === "scheduled"
+                  ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-bold gap-1.5"
+                  : "bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1.5"
+              }
             >
-              {isStartingCampaign ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-              Confirmar e Iniciar Fila ({finalRecipients.length})
+              {isStartingCampaign ? (
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+              ) : scheduleMode === "scheduled" ? (
+                <CalendarClock className="w-3.5 h-3.5 text-[#E5C98B]" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              {scheduleMode === "scheduled"
+                ? `Confirmar Agendamento (${finalRecipients.length})`
+                : `Confirmar e Iniciar Fila (${finalRecipients.length})`}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -3025,13 +3911,25 @@ export default function WhatsappBroadcastPage() {
                       <span className="text-[10px] text-muted-foreground block">
                         Criado por {camp.createdBy} em {new Date(camp.createdAt).toLocaleString("pt-BR")}
                       </span>
+                      {camp.scheduledAt && (
+                        <span className="text-[10px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1 mt-0.5">
+                          <CalendarClock className="w-3 h-3 text-[#C5A059]" />
+                          Programado para {formatScheduledDateTimePtBr(camp.scheduledAt, camp.scheduledTimeZone || BROADCAST_TIMEZONE)} (Brasília)
+                        </span>
+                      )}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       <Badge
                         variant={camp.status === "completed" ? "default" : camp.status === "running" ? "secondary" : "outline"}
-                        className="text-[10px] font-bold"
+                        className={`text-[10px] font-bold ${
+                          camp.status === "scheduled"
+                            ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/50"
+                            : ""
+                        }`}
                       >
-                        {camp.status === "completed"
+                        {camp.status === "scheduled"
+                          ? "Agendado"
+                          : camp.status === "completed"
                           ? "Concluído"
                           : camp.status === "running"
                           ? "Em andamento"
@@ -3039,7 +3937,45 @@ export default function WhatsappBroadcastPage() {
                           ? "Pausado"
                           : "Cancelado"}
                       </Badge>
+                      {(camp.status === "scheduled" || (camp.status === "paused" && camp.pendingCount > 0)) && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[10px] font-bold gap-1 border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B]"
+                          onClick={() => openRescheduleDialog(camp)}
+                        >
+                          <CalendarClock className="w-3 h-3 text-[#C5A059]" />
+                          Reagendar
+                        </Button>
+                      )}
+                      {camp.status === "scheduled" && (
+                        <>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={controllingCampaignId === camp.id || activeCampaign?.status === "running"}
+                            className="h-7 px-2 text-[10px] font-bold gap-1 bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                            onClick={() => handleControlSpecificCampaign(camp.id, "start_now")}
+                          >
+                            <Play className="w-3 h-3" />
+                            Disparar Agora
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={controllingCampaignId === camp.id}
+                            className="h-7 px-2 text-[10px] font-bold gap-1 border-rose-500/35 text-rose-600 dark:text-rose-400"
+                            onClick={() => setCancelScheduledTarget(camp)}
+                          >
+                            <X className="w-3 h-3" />
+                            Cancelar
+                          </Button>
+                        </>
+                      )}
                       <Button
+                        type="button"
                         size="sm"
                         variant="outline"
                         className="h-7 px-2 text-[10px] font-bold gap-1"
@@ -3083,6 +4019,46 @@ export default function WhatsappBroadcastPage() {
 
           {inspectedCampaign && (
             <div className="space-y-3 py-1 text-xs">
+              {inspectedCampaign.scheduledAt && (
+                <div className="px-3 py-2 rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <CalendarClock className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                    <span>
+                      Disparo programado para{" "}
+                      <strong className="text-[#E5C98B]">
+                        {formatScheduledDateTimePtBr(
+                          inspectedCampaign.scheduledAt,
+                          inspectedCampaign.scheduledTimeZone || BROADCAST_TIMEZONE
+                        )}
+                      </strong>{" "}
+                      (Brasília)
+                    </span>
+                  </div>
+                  {inspectedCampaign.status === "scheduled" && (
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openRescheduleDialog(inspectedCampaign)}
+                        className="h-7 px-2 text-[10px] font-bold bg-transparent border-[#C5A059]/50 text-[#E5C98B] hover:bg-[#C5A059]/15"
+                      >
+                        Reagendar
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={controllingCampaignId === inspectedCampaign.id || activeCampaign?.status === "running"}
+                        onClick={() => handleControlSpecificCampaign(inspectedCampaign.id, "start_now")}
+                        className="h-7 px-2 text-[10px] font-bold bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26]"
+                      >
+                        Disparar Agora
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-xl bg-muted/40 border border-border text-center">
                 <div>
                   <span className="text-[10px] text-muted-foreground block">Total na Fila</span>
@@ -3197,6 +4173,172 @@ export default function WhatsappBroadcastPage() {
           <DialogFooter>
             <Button variant="outline" size="sm" onClick={() => setCampaignDetailModalOpen(false)}>
               Fechar
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal de Reagendamento de Campanha */}
+      <Dialog open={Boolean(rescheduleTarget)} onOpenChange={open => { if (!open) setRescheduleTarget(null) }}>
+        <DialogContent className="max-w-md rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-black flex items-center gap-2">
+              <CalendarClock className="w-5 h-5 text-[#C5A059]" />
+              Reagendar Disparo
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Defina a nova data e horário de Brasília para iniciar{" "}
+              <strong className="text-foreground">{rescheduleTarget?.name}</strong> (
+              {rescheduleTarget?.pendingCount ?? rescheduleTarget?.totalCount ?? 0} pendentes).
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleConfirmReschedule} noValidate className="space-y-3 py-1 text-xs">
+            <div className="flex items-center gap-1 flex-wrap">
+              <span className="text-[10px] font-bold text-muted-foreground mr-0.5">Atalhos:</span>
+              {[
+                { label: "+30 min", getSlot: () => getDefaultScheduleSlot(30) },
+                { label: "+1 hora", getSlot: () => getDefaultScheduleSlot(60) },
+                { label: "Amanhã 09:00", getSlot: () => getTomorrowScheduleSlot("09:00") },
+                { label: "Amanhã 14:00", getSlot: () => getTomorrowScheduleSlot("14:00") }
+              ].map(preset => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => {
+                    const slot = preset.getSlot()
+                    setRescheduleDate(slot.date)
+                    setRescheduleTime(slot.time)
+                    setRescheduleTouched(true)
+                    setClockNowMs(Date.now())
+                  }}
+                  className="px-2 py-1 rounded-lg border border-border bg-background hover:bg-[#0F3D4C]/10 text-[10px] font-bold text-foreground transition-colors"
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <Label htmlFor={rescheduleDateInputId} className="text-[11px] font-bold text-foreground block mb-1">
+                  Nova Data <span aria-hidden="true" className="text-rose-500">*</span>
+                </Label>
+                <Input
+                  ref={rescheduleDateInputRef}
+                  id={rescheduleDateInputId}
+                  name="reschedule_date"
+                  type="date"
+                  required
+                  min={todayBrasiliaStr}
+                  value={rescheduleDate}
+                  aria-invalid={rescheduleTouched && !resolvedReschedulePreview.valid}
+                  aria-describedby={rescheduleErrorId}
+                  onChange={e => {
+                    setRescheduleDate(e.target.value)
+                    setClockNowMs(Date.now())
+                  }}
+                  onBlur={() => setRescheduleTouched(true)}
+                  className="h-9 text-xs rounded-xl"
+                />
+              </div>
+              <div>
+                <Label htmlFor={rescheduleTimeInputId} className="text-[11px] font-bold text-foreground block mb-1">
+                  Nova Hora (Brasília) <span aria-hidden="true" className="text-rose-500">*</span>
+                </Label>
+                <Input
+                  id={rescheduleTimeInputId}
+                  name="reschedule_time"
+                  type="time"
+                  required
+                  value={rescheduleTime}
+                  aria-invalid={rescheduleTouched && !resolvedReschedulePreview.valid}
+                  aria-describedby={rescheduleErrorId}
+                  onChange={e => {
+                    setRescheduleTime(e.target.value)
+                    setClockNowMs(Date.now())
+                  }}
+                  onBlur={() => setRescheduleTouched(true)}
+                  className="h-9 text-xs rounded-xl"
+                />
+              </div>
+            </div>
+
+            <div id={rescheduleErrorId} aria-live="polite">
+              {rescheduleTouched && !resolvedReschedulePreview.valid ? (
+                <div
+                  role="alert"
+                  className="flex items-start gap-1.5 text-[11px] font-semibold text-rose-600 dark:text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl px-2.5 py-2"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{resolvedReschedulePreview.error}</span>
+                </div>
+              ) : resolvedReschedulePreview.valid && resolvedReschedulePreview.formatted ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl px-3 py-2 bg-[#091E26] text-white border border-[#C5A059]/45">
+                  <span className="font-semibold">
+                    Novo envio: <strong className="text-[#E5C98B]">{resolvedReschedulePreview.formatted}</strong>
+                  </span>
+                  <span className="text-[10px] font-bold text-[#E5C98B]">{resolvedReschedulePreview.countdown}</span>
+                </div>
+              ) : null}
+            </div>
+
+            <DialogFooter className="gap-2 pt-2">
+              <Button type="button" variant="outline" size="sm" onClick={() => setRescheduleTarget(null)}>
+                Cancelar
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={isRescheduling}
+                className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-bold gap-1.5"
+              >
+                {isRescheduling ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CalendarClock className="w-3.5 h-3.5 text-[#E5C98B]" />}
+                Salvar Novo Horário
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Modal de Confirmação de Cancelamento de Disparo Agendado */}
+      <Dialog open={Boolean(cancelScheduledTarget)} onOpenChange={open => { if (!open) setCancelScheduledTarget(null) }}>
+        <DialogContent className="max-w-md rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="text-base font-black flex items-center gap-2 text-rose-600 dark:text-rose-400">
+              <AlertTriangle className="w-5 h-5" />
+              Cancelar Disparo Programado?
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              A campanha <strong className="text-foreground">{cancelScheduledTarget?.name}</strong> programada para{" "}
+              <strong className="text-foreground">
+                {formatScheduledDateTimePtBr(
+                  cancelScheduledTarget?.scheduledAt,
+                  cancelScheduledTarget?.scheduledTimeZone || BROADCAST_TIMEZONE
+                )}
+              </strong>{" "}
+              não será enviada e ficará marcada como cancelada no histórico.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => setCancelScheduledTarget(null)}>
+              Manter Agendamento
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              disabled={!cancelScheduledTarget || controllingCampaignId === cancelScheduledTarget.id}
+              onClick={async () => {
+                if (!cancelScheduledTarget) return
+                const id = cancelScheduledTarget.id
+                setCancelScheduledTarget(null)
+                await handleControlSpecificCampaign(id, "cancel")
+              }}
+              className="font-bold gap-1.5"
+            >
+              <X className="w-3.5 h-3.5" />
+              Confirmar Cancelamento
             </Button>
           </DialogFooter>
         </DialogContent>
