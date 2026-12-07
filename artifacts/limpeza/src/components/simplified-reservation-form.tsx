@@ -21,6 +21,7 @@ import {
   SlidersHorizontal,
   Building2,
   DollarSign,
+  Package,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -58,11 +59,42 @@ import {
 } from "@/components/company-requester-selector";
 import type { CompanyRequester } from "@/lib/company-requesters";
 import { validateCompanyRequesterSelection } from "@/lib/company-requesters";
+import {
+  SimplifiedMultiFlatSection,
+  type SimpleMultiFlatItemLike,
+} from "@/components/simplified-multi-flat-section";
 
 export interface SimplifiedReservationFormProps {
   channel: string;
   onSelectChannel: (channel: "booking" | "airbnb" | "whatsapp", mode?: "direct" | "company") => void;
   onSwitchToAdvanced: () => void;
+
+  // Pacote Multi-Flat no Modo Simplificado
+  isMultiFlatMode?: boolean;
+  onSelectMultiFlatMode?: () => void;
+  onSelectMultiFlatOrigin?: (origin: "whatsapp" | "company" | "booking" | "airbnb") => void;
+  multiFlatItems?: SimpleMultiFlatItemLike[];
+  onMultiFlatSetCount?: (count: number) => void;
+  onMultiFlatRemoveFlat?: (uid: string) => void;
+  multiFlatDifferentDates?: boolean;
+  onMultiFlatToggleDifferentDates?: (enabled: boolean) => void;
+  onMultiFlatFlatDatesChange?: (uid: string, checkin: string, checkout: string) => void;
+  onMultiFlatPatchFlat?: (uid: string, patch: Partial<SimpleMultiFlatItemLike>) => void;
+  onMultiFlatToggleRequesterIsGuest1?: (checked: boolean) => void;
+  onSelectCrmRequester?: (guest: any) => void;
+  multiFlatPackageTotal?: number;
+  multiFlatBaseDailyRate?: number;
+  multiFlatCleaningFeePerFlat?: number;
+  multiFlatHasCleaningFee?: boolean;
+  onMultiFlatChangeBaseDailyRateAll?: (rate: number) => void;
+  onMultiFlatAdjustAllFlatsNightsDelta?: (delta: number) => void;
+  onMultiFlatChangePackageFixedTotal?: (total: number) => void;
+  onMultiFlatChangeCleaningFeeAll?: (amount: number) => void;
+  onMultiFlatRemoveCleaningFeeAll?: () => void;
+  onMultiFlatAddCleaningFeeAll?: () => void;
+  onMultiFlatChangeBreakfastAll?: (include: boolean) => void;
+  multiFlatSendWhatsappOnCreate?: boolean;
+  onMultiFlatChangeSendWhatsappOnCreate?: (val: boolean) => void;
 
   requesterType?: "guest" | "other_person" | "company" | "agency_b2b";
   companies?: any[];
@@ -237,6 +269,31 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   channel,
   onSelectChannel,
   onSwitchToAdvanced,
+  isMultiFlatMode = false,
+  onSelectMultiFlatMode,
+  onSelectMultiFlatOrigin,
+  multiFlatItems = [],
+  onMultiFlatSetCount,
+  onMultiFlatRemoveFlat,
+  multiFlatDifferentDates = false,
+  onMultiFlatToggleDifferentDates,
+  onMultiFlatFlatDatesChange,
+  onMultiFlatPatchFlat,
+  onMultiFlatToggleRequesterIsGuest1,
+  onSelectCrmRequester,
+  multiFlatPackageTotal = 0,
+  multiFlatBaseDailyRate = 0,
+  multiFlatCleaningFeePerFlat = 0,
+  multiFlatHasCleaningFee = false,
+  onMultiFlatChangeBaseDailyRateAll,
+  onMultiFlatAdjustAllFlatsNightsDelta,
+  onMultiFlatChangePackageFixedTotal,
+  onMultiFlatChangeCleaningFeeAll,
+  onMultiFlatRemoveCleaningFeeAll,
+  onMultiFlatAddCleaningFeeAll,
+  onMultiFlatChangeBreakfastAll,
+  multiFlatSendWhatsappOnCreate = true,
+  onMultiFlatChangeSendWhatsappOnCreate,
   requesterType = "guest",
   companies = [],
   companyId = "",
@@ -329,6 +386,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   const channelAirbnbId = `${uid}-channel-airbnb`;
   const channelWhatsappId = `${uid}-channel-whatsapp`;
   const channelCompanyId = `${uid}-channel-company`;
+  const channelMultiFlatId = `${uid}-channel-multiflat`;
   const checkinId = `${uid}-checkin`;
   const checkoutId = `${uid}-checkout`;
   const datesErrorId = `${uid}-dates-error`;
@@ -512,6 +570,196 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
     [companies, companyId]
   );
 
+  const companySelectorPanel =
+    (isCompanyMode || (isDirectWhatsappMode && Boolean(companyId))) && onSelectCompany ? (
+      <div className="p-2.5 rounded-xl bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/80 border border-[#0F3D4C]/25 dark:border-[#C5A059]/35 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-[11px] font-extrabold text-[#091E26] dark:text-[#E5C98B] flex items-center gap-1.5">
+            <Building2 className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#C5A059]" />
+            <span>Empresa Parceira</span>
+          </span>
+          <div className="flex items-center gap-2">
+            {companyId && onUnlinkCompany && (
+              <button
+                type="button"
+                onClick={onUnlinkCompany}
+                className="text-[10.5px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+              >
+                Estadia particular (desvincular empresa)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onSelectCompany("__NEW_COMPANY__")}
+              className="text-[10.5px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline flex items-center gap-0.5 cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              <span>Nova Empresa</span>
+            </button>
+          </div>
+        </div>
+
+        <Select value={companyId || ""} onValueChange={onSelectCompany}>
+          <SelectTrigger className="h-9 text-xs font-bold bg-background">
+            <SelectValue placeholder="Selecione a Empresa (ex: Goal Prime)..." />
+          </SelectTrigger>
+          <SelectContent className="max-h-64">
+            <SelectItem value="__NEW_COMPANY__" className="text-[#0F3D4C] dark:text-[#E5C98B] font-bold">
+              ➕ Cadastrar Nova Empresa...
+            </SelectItem>
+            {sortedBookingCompanies.map((c: any) => {
+              const hasBill = c.billingEnabled === true || c.defaultPaymentMode === "faturado_boleto";
+              const daysLbl = c.defaultBoletoTermDays || 30;
+              const tariffBadgeText = formatEntityTariffBadge(c);
+              const rateLbl = tariffBadgeText ? ` • 💎 ${tariffBadgeText}` : "";
+              return (
+                <SelectItem key={c.id} value={String(c.id)}>
+                  <span className="font-bold">{c.tradeName || c.corporateName}</span>
+                  <span className="text-[10px] opacity-80">
+                    {hasBill ? ` • 🏦 Faturado (${daysLbl}d)` : " • À Vista"}
+                    {rateLbl}
+                  </span>
+                </SelectItem>
+              );
+            })}
+          </SelectContent>
+        </Select>
+
+        {/* Resumo instantâneo de Faturamento + Prazo da Empresa selecionada */}
+        {(selectedCompanyObj || companyName) && (
+          <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-[#0F3D4C]/15 dark:border-[#C5A059]/25 text-[11px]">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {isFaturadoBoleto ? (
+                <Badge className="bg-amber-600 text-white text-[10px] font-bold">
+                  🏦 Faturado • {boletoTermDays} dias pós check-out
+                </Badge>
+              ) : collectAtCheckin ? (
+                <Badge variant="outline" className="text-[10px] font-bold border-amber-500 text-amber-800 dark:text-amber-300">
+                  🏨 Cobrar no Check-in
+                </Badge>
+              ) : (
+                <Badge variant="secondary" className="text-[10px] font-semibold">
+                  ⚡ Pagamento À Vista (PIX)
+                </Badge>
+              )}
+              {activeFixedTariff && activeFixedTariff.sourceKind === "company" && (
+                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
+                  💎 {activeFixedTariff.summaryLabel}
+                  {activeFixedTariff.cleaningFee > 0 ? ` + R$ ${formatBrl(activeFixedTariff.cleaningFee)} limp.` : ""}
+                </Badge>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1">
+              {onToggleFaturadoBoleto && (
+                <button
+                  type="button"
+                  onClick={() => onToggleFaturadoBoleto(!isFaturadoBoleto)}
+                  className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-border bg-background hover:border-amber-500 cursor-pointer"
+                >
+                  {isFaturadoBoleto ? "Usar À Vista" : "Ativar Boleto"}
+                </button>
+              )}
+              {isFaturadoBoleto &&
+                onChangeBoletoTermDays &&
+                [7, 15, 28, 30].map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => onChangeBoletoTermDays(d)}
+                    className={cn(
+                      "px-1.5 py-0.5 rounded text-[10px] font-black border cursor-pointer",
+                      Number(boletoTermDays) === d
+                        ? "bg-amber-600 text-white border-amber-600"
+                        : "bg-background text-muted-foreground border-border hover:border-amber-500"
+                    )}
+                  >
+                    {d}d
+                  </button>
+                ))}
+            </div>
+          </div>
+        )}
+
+        {/* Contatos Corporativos (Seletor de Funcionário Solicitante + E-mails Financeiro p/ Notas e Boletos) */}
+        {(selectedCompanyObj || companyName) && (onChangeRequesterPhone || onChangeFinancialEmails) && (
+          <div className="space-y-2">
+            {onSelectCompanyRequesterId && onChangeRequesterName && onChangeRequesterPhone ? (
+              <CompanyRequesterSelector
+                company={selectedCompanyObj}
+                selectedRequesterId={companyRequesterId}
+                onSelectRequesterId={onSelectCompanyRequesterId}
+                requesterName={requesterName}
+                requesterPhone={requesterPhone}
+                requesterEmail={requesterEmail}
+                requesterRole={requesterRole}
+                onChangeRequesterName={onChangeRequesterName}
+                onChangeRequesterPhone={onChangeRequesterPhone}
+                onChangeRequesterEmail={onChangeRequesterEmail}
+                onChangeRequesterRole={onChangeRequesterRole}
+                saveToCrm={saveCompanyRequesterToCrm}
+                onChangeSaveToCrm={(val) => onChangeSaveCompanyRequesterToCrm?.(val)}
+                updateInCrm={updateCompanyRequesterInCrm}
+                onChangeUpdateInCrm={(val) => onChangeUpdateCompanyRequesterInCrm?.(val)}
+                onQuickSaveRequesterNow={onQuickSaveCompanyRequesterNow}
+                savingQuickRequester={savingQuickCompanyRequester}
+                onVerifyPhone={onVerifyPhone}
+                phoneVerification={
+                  requesterPhone && phoneVerificationMap
+                    ? phoneVerificationMap[getPhoneVerifyKeyLocal(requesterPhone)]
+                    : undefined
+                }
+                showValidationError={Boolean(
+                  companyRequesterError ||
+                    (submitAttempted &&
+                      !validateCompanyRequesterSelection({
+                        requesterType,
+                        company: selectedCompanyObj,
+                        selectedRequesterId: companyRequesterId,
+                        requesterName,
+                      }).valid)
+                )}
+                validationErrorMessage={
+                  companyRequesterError ||
+                  validateCompanyRequesterSelection({
+                    requesterType,
+                    company: selectedCompanyObj,
+                    selectedRequesterId: companyRequesterId,
+                    requesterName,
+                  }).message
+                }
+                compact
+                containerRef={companyRequesterRef}
+              />
+            ) : null}
+
+            {onChangeFinancialEmails && (
+              <div className="space-y-1 pt-1 border-t border-[#0F3D4C]/15 dark:border-[#C5A059]/20">
+                <Label
+                  htmlFor={`${channelCompanyId}-fin-emails`}
+                  className="text-[10.5px] font-bold text-[#091E26] dark:text-[#E5C98B]"
+                >
+                  E-mails Financeiro p/ Notas e Boletos (separe por ;)
+                </Label>
+                <Input
+                  id={`${channelCompanyId}-fin-emails`}
+                  name="company_financial_emails"
+                  type="text"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={financialEmails}
+                  onChange={(e) => onChangeFinancialEmails(e.target.value)}
+                  placeholder="financeiro@empresa.com; contas@empresa.com; fiscal@empresa.com"
+                  className="h-8 text-xs bg-background"
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    ) : null;
+
   return (
     <div className="space-y-3.5 py-1">
       {/* Polite screen-reader live region for availability & completed Tarifário updates */}
@@ -564,7 +812,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             htmlFor={channelBookingId}
             className={cn(
               "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
-              channel === "booking"
+              !isMultiFlatMode && channel === "booking"
                 ? "border-sky-600 bg-sky-50 dark:bg-sky-950/50 text-sky-950 dark:text-sky-100 shadow-xs ring-2 ring-sky-500/25"
                 : "border-border bg-background hover:border-sky-400/70 text-foreground"
             )}
@@ -575,7 +823,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               type="radio"
               name="simplified_channel"
               value="booking"
-              checked={channel === "booking"}
+              checked={!isMultiFlatMode && channel === "booking"}
               onChange={() => onSelectChannel("booking")}
               className="sr-only peer"
               aria-invalid={showChannelError ? "true" : "false"}
@@ -585,7 +833,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               <span className="w-2.5 h-2.5 rounded-full bg-sky-600 shrink-0" aria-hidden="true" />
               <span>Booking.com</span>
             </span>
-            {channel === "booking" && (
+            {!isMultiFlatMode && channel === "booking" && (
               <span className="w-4.5 h-4.5 rounded-full bg-sky-600 text-white flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
@@ -597,7 +845,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             htmlFor={channelAirbnbId}
             className={cn(
               "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
-              channel === "airbnb"
+              !isMultiFlatMode && channel === "airbnb"
                 ? "border-rose-600 bg-rose-50 dark:bg-rose-950/50 text-rose-950 dark:text-rose-100 shadow-xs ring-2 ring-rose-500/25"
                 : "border-border bg-background hover:border-rose-400/70 text-foreground"
             )}
@@ -607,7 +855,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               type="radio"
               name="simplified_channel"
               value="airbnb"
-              checked={channel === "airbnb"}
+              checked={!isMultiFlatMode && channel === "airbnb"}
               onChange={() => onSelectChannel("airbnb")}
               className="sr-only peer"
               aria-invalid={showChannelError ? "true" : "false"}
@@ -617,7 +865,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               <span className="w-2.5 h-2.5 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />
               <span>Airbnb</span>
             </span>
-            {channel === "airbnb" && (
+            {!isMultiFlatMode && channel === "airbnb" && (
               <span className="w-4.5 h-4.5 rounded-full bg-rose-600 text-white flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
@@ -629,7 +877,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             htmlFor={channelWhatsappId}
             className={cn(
               "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
-              isDirectWhatsappMode
+              !isMultiFlatMode && isDirectWhatsappMode
                 ? "border-emerald-600 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-950 dark:text-emerald-100 shadow-xs ring-2 ring-emerald-500/25"
                 : "border-border bg-background hover:border-emerald-400/70 text-foreground"
             )}
@@ -639,7 +887,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               type="radio"
               name="simplified_channel"
               value="whatsapp_direct"
-              checked={isDirectWhatsappMode}
+              checked={!isMultiFlatMode && isDirectWhatsappMode}
               onChange={() => onSelectChannel("whatsapp", "direct")}
               className="sr-only peer"
             />
@@ -647,7 +895,7 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true" />
               <span>WhatsApp / Direto</span>
             </span>
-            {isDirectWhatsappMode && (
+            {!isMultiFlatMode && isDirectWhatsappMode && (
               <span className="w-4.5 h-4.5 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
@@ -659,9 +907,9 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             htmlFor={channelCompanyId}
             className={cn(
               "relative flex items-center justify-between gap-2 px-3 py-2.5 min-h-[46px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-primary focus-within:ring-offset-1",
-              isCompanyMode
-                ? "border-indigo-600 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-950 dark:text-indigo-100 shadow-xs ring-2 ring-indigo-500/25"
-                : "border-border bg-background hover:border-indigo-400/70 text-foreground"
+              !isMultiFlatMode && isCompanyMode
+                ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.08] dark:bg-[#091E26] text-[#091E26] dark:text-[#E5C98B] shadow-xs ring-2 ring-[#C5A059]/30"
+                : "border-border bg-background hover:border-[#0F3D4C]/60 text-foreground"
             )}
           >
             <input
@@ -669,211 +917,87 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
               type="radio"
               name="simplified_channel"
               value="whatsapp_company"
-              checked={isCompanyMode}
+              checked={!isMultiFlatMode && isCompanyMode}
               onChange={() => onSelectChannel("whatsapp", "company")}
               className="sr-only peer"
             />
             <span className="flex items-center gap-2 font-extrabold text-xs">
-              <Building2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" aria-hidden="true" />
+              <Building2 className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#C5A059] shrink-0" aria-hidden="true" />
               <span>Empresa (PJ)</span>
             </span>
-            {isCompanyMode && (
-              <span className="w-4.5 h-4.5 rounded-full bg-indigo-600 text-white flex items-center justify-center shrink-0">
+            {!isMultiFlatMode && isCompanyMode && (
+              <span className="w-4.5 h-4.5 rounded-full bg-[#0F3D4C] text-[#E5C98B] flex items-center justify-center shrink-0">
                 <Check className="w-3 h-3 stroke-[3]" aria-hidden="true" />
               </span>
             )}
           </label>
+
+          {/* 5º Card: Pacote Multi-Flat (Em Lote • 2+ Flats) — Identidade Visual CorpFlats */}
+          {onSelectMultiFlatMode && (
+            <label
+              htmlFor={channelMultiFlatId}
+              className={cn(
+                "col-span-2 relative flex items-center justify-between gap-2.5 px-3.5 py-2.5 min-h-[52px] rounded-xl border-2 cursor-pointer transition-all select-none focus-within:ring-2 focus-within:ring-[#C5A059] focus-within:ring-offset-1",
+                isMultiFlatMode
+                  ? "border-[#C5A059] bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white shadow-md ring-2 ring-[#C5A059]/30"
+                  : "border-[#0F3D4C]/35 dark:border-[#C5A059]/35 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/60 hover:border-[#C5A059] text-foreground"
+              )}
+            >
+              <input
+                id={channelMultiFlatId}
+                type="radio"
+                name="simplified_channel"
+                value="multiflat_package"
+                checked={isMultiFlatMode}
+                onChange={onSelectMultiFlatMode}
+                className="sr-only peer"
+              />
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div
+                  className={cn(
+                    "w-8 h-8 rounded-lg flex items-center justify-center shrink-0 border",
+                    isMultiFlatMode
+                      ? "bg-[#C5A059]/20 border-[#C5A059]/60 text-[#E5C98B]"
+                      : "bg-[#091E26] border-[#C5A059]/40 text-[#E5C98B]"
+                  )}
+                >
+                  <Package className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-extrabold text-xs">Pacote Multi-Flat (Em Lote)</span>
+                    <span
+                      className={cn(
+                        "text-[9.5px] font-black px-1.5 py-0.5 rounded-full uppercase tracking-wide",
+                        isMultiFlatMode
+                          ? "bg-[#C5A059] text-[#091E26]"
+                          : "bg-[#0F3D4C]/15 dark:bg-[#C5A059]/20 text-[#0F3D4C] dark:text-[#E5C98B]"
+                      )}
+                    >
+                      2+ Flats
+                    </span>
+                  </div>
+                  <span
+                    className={cn(
+                      "text-[10.5px] block truncate",
+                      isMultiFlatMode ? "text-slate-200" : "text-muted-foreground"
+                    )}
+                  >
+                    1 localizador único • 1 PIX ou Boleto consolidado • link único de credenciamento
+                  </span>
+                </div>
+              </div>
+              {isMultiFlatMode && (
+                <span className="w-5 h-5 rounded-full bg-[#C5A059] text-[#091E26] flex items-center justify-center shrink-0">
+                  <Check className="w-3.5 h-3.5 stroke-[3]" aria-hidden="true" />
+                </span>
+              )}
+            </label>
+          )}
         </div>
 
-        {/* Seletor Rápido de Empresa Parceira (ex: Goal Prime) */}
-        {(isCompanyMode || (isDirectWhatsappMode && Boolean(companyId))) && onSelectCompany && (
-          <div className="p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/70 space-y-2">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-[11px] font-extrabold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
-                <Building2 className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-                <span>Empresa Parceira</span>
-              </span>
-              <div className="flex items-center gap-2">
-                {companyId && onUnlinkCompany && (
-                  <button
-                    type="button"
-                    onClick={onUnlinkCompany}
-                    className="text-[10.5px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
-                  >
-                    Estadia particular (desvincular empresa)
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => onSelectCompany("__NEW_COMPANY__")}
-                  className="text-[10.5px] font-bold text-indigo-600 dark:text-indigo-300 hover:underline flex items-center gap-0.5 cursor-pointer"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Nova Empresa</span>
-                </button>
-              </div>
-            </div>
-
-            <Select value={companyId || ""} onValueChange={onSelectCompany}>
-              <SelectTrigger className="h-9 text-xs font-bold bg-background">
-                <SelectValue placeholder="Selecione a Empresa (ex: Goal Prime)..." />
-              </SelectTrigger>
-              <SelectContent className="max-h-64">
-                <SelectItem value="__NEW_COMPANY__" className="text-indigo-600 font-bold">
-                  ➕ Cadastrar Nova Empresa...
-                </SelectItem>
-                {sortedBookingCompanies.map((c: any) => {
-                  const hasBill = c.billingEnabled === true || c.defaultPaymentMode === "faturado_boleto";
-                  const daysLbl = c.defaultBoletoTermDays || 30;
-                  const tariffBadgeText = formatEntityTariffBadge(c);
-                  const rateLbl = tariffBadgeText ? ` • 💎 ${tariffBadgeText}` : "";
-                  return (
-                    <SelectItem key={c.id} value={String(c.id)}>
-                      <span className="font-bold">{c.tradeName || c.corporateName}</span>
-                      <span className="text-[10px] opacity-80">
-                        {hasBill ? ` • 🏦 Faturado (${daysLbl}d)` : " • À Vista"}
-                        {rateLbl}
-                      </span>
-                    </SelectItem>
-                  );
-                })}
-              </SelectContent>
-            </Select>
-
-            {/* Resumo instantâneo de Faturamento + Prazo da Empresa selecionada */}
-            {(selectedCompanyObj || companyName) && (
-              <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-indigo-200/60 dark:border-indigo-800/50 text-[11px]">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  {isFaturadoBoleto ? (
-                    <Badge className="bg-amber-600 text-white text-[10px] font-bold">
-                      🏦 Faturado • {boletoTermDays} dias pós check-out
-                    </Badge>
-                  ) : collectAtCheckin ? (
-                    <Badge variant="outline" className="text-[10px] font-bold border-amber-500 text-amber-800 dark:text-amber-300">
-                      🏨 Cobrar no Check-in
-                    </Badge>
-                  ) : (
-                    <Badge variant="secondary" className="text-[10px] font-semibold">
-                      ⚡ Pagamento À Vista (PIX)
-                    </Badge>
-                  )}
-                  {activeFixedTariff && activeFixedTariff.sourceKind === "company" && (
-                    <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
-                      💎 {activeFixedTariff.summaryLabel}
-                      {activeFixedTariff.cleaningFee > 0 ? ` + R$ ${formatBrl(activeFixedTariff.cleaningFee)} limp.` : ""}
-                    </Badge>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-1">
-                  {onToggleFaturadoBoleto && (
-                    <button
-                      type="button"
-                      onClick={() => onToggleFaturadoBoleto(!isFaturadoBoleto)}
-                      className="text-[10px] font-bold px-2 py-0.5 rounded-md border border-border bg-background hover:border-amber-500 cursor-pointer"
-                    >
-                      {isFaturadoBoleto ? "Usar À Vista" : "Ativar Boleto"}
-                    </button>
-                  )}
-                  {isFaturadoBoleto &&
-                    onChangeBoletoTermDays &&
-                    [7, 15, 28, 30].map((d) => (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => onChangeBoletoTermDays(d)}
-                        className={cn(
-                          "px-1.5 py-0.5 rounded text-[10px] font-black border cursor-pointer",
-                          Number(boletoTermDays) === d
-                            ? "bg-amber-600 text-white border-amber-600"
-                            : "bg-background text-muted-foreground border-border hover:border-amber-500"
-                        )}
-                      >
-                        {d}d
-                      </button>
-                    ))}
-                </div>
-              </div>
-            )}
-
-            {/* Contatos Corporativos (Seletor de Funcionário Solicitante + E-mails Financeiro p/ Notas e Boletos) */}
-            {(selectedCompanyObj || companyName) && (onChangeRequesterPhone || onChangeFinancialEmails) && (
-              <div className="space-y-2">
-                {onSelectCompanyRequesterId && onChangeRequesterName && onChangeRequesterPhone ? (
-                  <CompanyRequesterSelector
-                    company={selectedCompanyObj}
-                    selectedRequesterId={companyRequesterId}
-                    onSelectRequesterId={onSelectCompanyRequesterId}
-                    requesterName={requesterName}
-                    requesterPhone={requesterPhone}
-                    requesterEmail={requesterEmail}
-                    requesterRole={requesterRole}
-                    onChangeRequesterName={onChangeRequesterName}
-                    onChangeRequesterPhone={onChangeRequesterPhone}
-                    onChangeRequesterEmail={onChangeRequesterEmail}
-                    onChangeRequesterRole={onChangeRequesterRole}
-                    saveToCrm={saveCompanyRequesterToCrm}
-                    onChangeSaveToCrm={(val) => onChangeSaveCompanyRequesterToCrm?.(val)}
-                    updateInCrm={updateCompanyRequesterInCrm}
-                    onChangeUpdateInCrm={(val) => onChangeUpdateCompanyRequesterInCrm?.(val)}
-                    onQuickSaveRequesterNow={onQuickSaveCompanyRequesterNow}
-                    savingQuickRequester={savingQuickCompanyRequester}
-                    onVerifyPhone={onVerifyPhone}
-                    phoneVerification={
-                      requesterPhone && phoneVerificationMap
-                        ? phoneVerificationMap[getPhoneVerifyKeyLocal(requesterPhone)]
-                        : undefined
-                    }
-                    showValidationError={Boolean(
-                      companyRequesterError ||
-                        (submitAttempted &&
-                          !validateCompanyRequesterSelection({
-                            requesterType,
-                            company: selectedCompanyObj,
-                            selectedRequesterId: companyRequesterId,
-                            requesterName,
-                          }).valid)
-                    )}
-                    validationErrorMessage={
-                      companyRequesterError ||
-                      validateCompanyRequesterSelection({
-                        requesterType,
-                        company: selectedCompanyObj,
-                        selectedRequesterId: companyRequesterId,
-                        requesterName,
-                      }).message
-                    }
-                    compact
-                    containerRef={companyRequesterRef}
-                  />
-                ) : null}
-
-                {onChangeFinancialEmails && (
-                  <div className="space-y-1 pt-1 border-t border-[#0F3D4C]/15 dark:border-[#C5A059]/20">
-                    <Label
-                      htmlFor={`${channelCompanyId}-fin-emails`}
-                      className="text-[10.5px] font-bold text-[#091E26] dark:text-[#E5C98B]"
-                    >
-                      E-mails Financeiro p/ Notas e Boletos (separe por ;)
-                    </Label>
-                    <Input
-                      id={`${channelCompanyId}-fin-emails`}
-                      name="company_financial_emails"
-                      type="text"
-                      autoCorrect="off"
-                      autoCapitalize="none"
-                      spellCheck={false}
-                      value={financialEmails}
-                      onChange={(e) => onChangeFinancialEmails(e.target.value)}
-                      placeholder="financeiro@empresa.com; contas@empresa.com; fiscal@empresa.com"
-                      className="h-8 text-xs bg-background"
-                    />
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        )}
+        {/* Seletor Rápido de Empresa Parceira (somente no modo 1 Flat; no Multi-Flat aparece dentro do bloco de Origem) */}
+        {!isMultiFlatMode && companySelectorPanel}
 
         {showChannelError && (
           <div
@@ -884,12 +1008,77 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             <span>
               {missingCompanySelection
                 ? "Selecione a Empresa Parceira (ex: Goal Prime) ou clique em + Nova Empresa."
-                : "Selecione Booking.com, Airbnb, WhatsApp / Direto ou Empresa (PJ)."}
+                : "Selecione Booking.com, Airbnb, WhatsApp / Direto, Empresa (PJ) ou Pacote Multi-Flat."}
             </span>
           </div>
         )}
       </fieldset>
 
+      {isMultiFlatMode && onSelectMultiFlatOrigin && onMultiFlatSetCount && onMultiFlatToggleDifferentDates && onMultiFlatFlatDatesChange && onMultiFlatPatchFlat && onMultiFlatToggleRequesterIsGuest1 && onMultiFlatChangeBreakfastAll && onMultiFlatChangeBaseDailyRateAll && onMultiFlatAdjustAllFlatsNightsDelta && onMultiFlatChangePackageFixedTotal && onMultiFlatChangeCleaningFeeAll && onMultiFlatRemoveCleaningFeeAll && onMultiFlatAddCleaningFeeAll && onChangeWhatsappPaymentMode && onMultiFlatChangeSendWhatsappOnCreate && onChangeRequesterName && onChangeRequesterPhone ? (
+        <SimplifiedMultiFlatSection
+          channel={channel}
+          requesterType={requesterType}
+          onSelectMultiFlatOrigin={onSelectMultiFlatOrigin}
+          onSwitchToAdvanced={onSwitchToAdvanced}
+          companySelectorSlot={companySelectorPanel}
+          requesterName={requesterName}
+          requesterPhone={requesterPhone}
+          onChangeRequesterName={onChangeRequesterName}
+          onChangeRequesterPhone={onChangeRequesterPhone}
+          onSelectCrmRequester={onSelectCrmRequester}
+          searchIndexedCrm={searchIndexedCrm}
+          onVerifyPhone={onVerifyPhone}
+          flats={multiFlatItems}
+          onSetFlatCount={onMultiFlatSetCount}
+          onRemoveFlat={onMultiFlatRemoveFlat}
+          differentDatesMode={multiFlatDifferentDates}
+          onToggleDifferentDatesMode={onMultiFlatToggleDifferentDates}
+          onPrimaryDatesChange={onDatesChange}
+          onFlatDatesChange={onMultiFlatFlatDatesChange}
+          onPatchFlat={onMultiFlatPatchFlat}
+          onToggleRequesterIsGuest1={onMultiFlatToggleRequesterIsGuest1}
+          flatsList={flatsList}
+          reservationsList={reservationsList}
+          blocksList={blocksList}
+          fairShareResult={fairShareResult}
+          loadingFairShare={loadingFairShare}
+          isRangePickerOpen={isRangePickerOpen}
+          rangePickerContent={rangePickerContent}
+          onOpenRangePicker={onOpenRangePicker}
+          onCloseRangePicker={onCloseRangePicker}
+          includeBreakfast={includeBreakfast}
+          onChangeBreakfastAll={onMultiFlatChangeBreakfastAll}
+          packageTotalAmount={multiFlatPackageTotal}
+          baseDailyRate={multiFlatBaseDailyRate}
+          cleaningFeePerFlat={multiFlatCleaningFeePerFlat}
+          hasCleaningFee={multiFlatHasCleaningFee}
+          isManualPrice={isManualPrice}
+          loadingTariffQuote={loadingTariffQuote}
+          tariffQuote={tariffQuote}
+          activeFixedTariff={activeFixedTariff}
+          onReapplyFixedTariff={onReapplyFixedTariff}
+          onRecalculateTariff={onRecalculateTariff}
+          onChangeBaseDailyRateAll={onMultiFlatChangeBaseDailyRateAll}
+          onAdjustAllFlatsNightsDelta={onMultiFlatAdjustAllFlatsNightsDelta}
+          onChangePackageFixedTotal={onMultiFlatChangePackageFixedTotal}
+          onChangeCleaningFeeAll={onMultiFlatChangeCleaningFeeAll}
+          onRemoveCleaningFeeAll={onMultiFlatRemoveCleaningFeeAll}
+          onAddCleaningFeeAll={onMultiFlatAddCleaningFeeAll}
+          isFaturadoBoleto={isFaturadoBoleto}
+          boletoTermDays={boletoTermDays}
+          collectAtCheckin={collectAtCheckin}
+          whatsappPaymentMode={whatsappPaymentMode}
+          onChangeWhatsappPaymentMode={onChangeWhatsappPaymentMode}
+          sendWhatsappOnCreate={multiFlatSendWhatsappOnCreate}
+          onChangeSendWhatsappOnCreate={onMultiFlatChangeSendWhatsappOnCreate}
+          saveBillingToCrm={saveBillingToCrm}
+          onChangeSaveBillingToCrm={onChangeSaveBillingToCrm}
+          saveFixedRateToCrm={saveFixedRateToCrm}
+          onChangeSaveFixedRateToCrm={onChangeSaveFixedRateToCrm}
+          submitAttempted={submitAttempted}
+        />
+      ) : (
+      <>
       {/* ========================================================= */}
       {/* 2. PERÍODO (Check-in e Check-out) + Flat automático       */}
       {/* ========================================================= */}
@@ -2158,6 +2347,8 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             </div>
           )}
         </fieldset>
+      )}
+      </>
       )}
     </div>
   );

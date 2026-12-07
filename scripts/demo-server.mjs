@@ -49093,6 +49093,7 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       channel: isB2b ? "b2b" : channel,
       paymentMethod: effectivePayMethod,
       isFaturadoBoleto: isFaturadoPkg,
+      collectAtCheckin: Boolean(!isFaturadoPkg && payload.collectAtCheckin),
       isConsumptionFaturado: Boolean(isFaturadoPkg && resolvedBoletoConsMode !== "not_billed"),
       boletoTermDays: resolvedBoletoTermDays,
       boletoCustomDueDate: boletoCustomDueDate || null,
@@ -49413,6 +49414,1405 @@ app.get("/api/pms/packages/:packageId", (req, res) => {
     packageSummary: summary,
     reservations: getPackageReservations(db, summary.packageCode)
   });
+});
+
+function appendRejectedPixRefs(targetRes, refs = []) {
+  if (!targetRes || !Array.isArray(refs) || refs.length === 0) return;
+  const existing = Array.isArray(targetRes.rejectedPixEndToEndIds) ? targetRes.rejectedPixEndToEndIds : [];
+  const merged = new Set(existing.map((v) => String(v || "").trim()).filter(Boolean));
+  for (const ref of refs) {
+    const clean = String(ref || "").trim();
+    if (clean) merged.add(clean);
+  }
+  if (merged.size > 0) {
+    targetRes.rejectedPixEndToEndIds = Array.from(merged);
+  }
+}
+
+function collectReservationGatewayRefs(targetRes) {
+  const refs = [];
+  if (!targetRes) return refs;
+  if (targetRes.pixEndToEndId) refs.push(String(targetRes.pixEndToEndId).trim());
+  if (Array.isArray(targetRes.payments)) {
+    for (const p of targetRes.payments) {
+      if (p?.endToEndId) refs.push(String(p.endToEndId).trim());
+    }
+  }
+  return Array.from(new Set(refs.filter(Boolean)));
+}
+
+async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, ctx = {}) {
+  const allPkg = getPackageReservations(db, packageIdOrCode);
+  if (allPkg.length === 0) {
+    const err = new Error("Pacote multi-flat não encontrado.");
+    err.statusCode = 404;
+    throw err;
+  }
+
+  const pkgCode = String(allPkg[0].packageCode || allPkg[0].packageId || packageIdOrCode).toUpperCase().trim();
+  const existingActive = allPkg.filter((r) => isPackageItemActive(r));
+  const primaryExisting = existingActive[0] || allPkg[0];
+  const existingById = new Map(allPkg.map((r) => [String(r.id), r]));
+  const packageIdSet = new Set(allPkg.map((r) => String(r.id)));
+
+  const {
+    packageFlats = [],
+    requesterType = primaryExisting?.requesterType || "other_person",
+    requesterInfo = null,
+    requesterName = "",
+    requesterPhone = "",
+    requesterEmail = "",
+    requesterDocument = "",
+    companyId = null,
+    companyName = "",
+    companyCnpj = "",
+    companyData = null,
+    companyEmail = "",
+    costCenter = "",
+    agencyId = null,
+    agencyName = "",
+    agencyTradeName = "",
+    agencyCnpj = "",
+    agencyPosUnit = "",
+    agencyAgentName = "",
+    agencyAgentEmail = "",
+    agencyAgentPhone = "",
+    b2bReservationNumber = "",
+    b2bLocatorRloc = "",
+    b2bOriginType = "BOOKING_WS",
+    b2bRatePolicy = "NET",
+    b2bCommissionPct = null,
+    b2bPaymentType = null,
+    b2bCardBrand = "",
+    b2bCardMasked = "",
+    b2bVcnToken = "",
+    b2bConciliationUrl = "",
+    b2bAuthorizedExpenses = "",
+    voucherUrl = "",
+    channel = primaryExisting?.channel || "whatsapp",
+    paymentMethod = primaryExisting?.paymentMethod || "pix",
+    paymentStatus = "pendente",
+    payments = [],
+    charges = [],
+    taxasExtras = [],
+    cleaningFee = 0,
+    status = null,
+    holdDurationMinutes = 30,
+    holdPreset = null,
+    packagePricingMode = "sum",
+    packageDiscountAmount = 0,
+    packageDiscountPct = 0,
+    packageFixedTotal = null,
+    isFaturadoBoleto = false,
+    collectAtCheckin = false,
+    boletoTermDays = null,
+    boletoCustomDueDate = null,
+    boletoConsumptionMode = null,
+    boletoPayerType = null,
+    consumptionSamePayerAndDue = undefined,
+    consumptionPayerType = null,
+    consumptionTermDays = null,
+    consumptionCustomDueDate = null,
+    consumptionCustomPayer = null,
+    boletoFinePct = null,
+    boletoInterestPct = null,
+    boletoAutoWriteOffDays = null,
+    autoEmitBoletoOnCheckout = undefined,
+    autoReminderEnabled = undefined,
+    financialResponsible = null,
+    billingRecipients = null,
+    billingDeliveryRecipients = null,
+    invoiceRecipientType = null,
+    nfDeliveryEmails = null,
+    nfHideFromGuest = null,
+    invoicingInstructions = "",
+    nfseBodyInstructions = "",
+    autoEmitInvoice = false,
+    forceOverbooking = false,
+    clearGatewayEvidence = false,
+    unmarkPaid = false,
+    notes = "",
+    receptionNotes = ""
+  } = payload;
+
+  if (!Array.isArray(packageFlats) || packageFlats.length < 1) {
+    const err = new Error("Informe ao menos 1 flat ativo em 'packageFlats' para atualizar o pacote.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const authUser = ctx.authUser || null;
+  const wantsAnyEarlyAuth = packageFlats.some((it) => {
+    const ex = it?.id ? existingById.get(String(it.id)) : null;
+    return Boolean(it?.earlyCheckinAuthorized) && !Boolean(ex?.earlyCheckinAuthorized);
+  });
+  if (wantsAnyEarlyAuth) {
+    if (!authUser) {
+      const err = new Error("Não autenticado. Somente a Administração pode autorizar Early Check-in manualmente.");
+      err.statusCode = 401;
+      throw err;
+    }
+    if (authUser.role !== "admin" && authUser.role !== "dev") {
+      const err = new Error("Acesso negado. Somente a Administração pode autorizar Early Check-in manualmente.");
+      err.statusCode = 403;
+      throw err;
+    }
+  }
+
+  const safeParseEmails = (raw) => {
+    if (typeof parseEmailList === "function") return parseEmailList(raw);
+    return [];
+  };
+  const safeFormatEmails = (raw) => safeParseEmails(raw).join("; ");
+  const safePrimaryEmail = (raw) => safeParseEmails(raw)[0] || "";
+  const safeIsPlaceholderGuest = (n) => {
+    if (typeof isPlaceholderOrEmptyGuestName === "function") return isPlaceholderOrEmptyGuestName(n);
+    const s = String(n || "").trim();
+    return !s || isPendingGuestName(s) || /^h[óo]spede\s*\d+$/i.test(s);
+  };
+  const safeNormConsumptionMode = (m) => {
+    if (typeof normalizeBoletoConsumptionMode === "function") return normalizeBoletoConsumptionMode(m);
+    const s = String(m || "single").toLowerCase().trim();
+    return s === "separate" || s === "separado" ? "separate" : "single";
+  };
+
+  const chanLower = String(channel || "").toLowerCase();
+  const isB2b = chanLower.includes("b2b") || Boolean(agencyId || agencyName || b2bReservationNumber);
+  const isOta = chanLower.includes("booking") || chanLower.includes("airbnb");
+  const isExplicitlyDisabledFaturadoPkg = payload?.isFaturadoBoleto === false;
+  let normPayMethod = normalizePaymentMethodId(paymentMethod) || "pix";
+  const isFaturadoPkg = isExplicitlyDisabledFaturadoPkg
+    ? false
+    : Boolean(
+        isFaturadoBoleto ||
+        isFaturadoBoletoMethod(normPayMethod) ||
+        String(b2bPaymentType || "").toUpperCase() === "FATURADO"
+      );
+  if (isExplicitlyDisabledFaturadoPkg && isFaturadoBoletoMethod(normPayMethod)) {
+    normPayMethod = isB2b ? "vcn_b2b" : (isOta ? channel : "pix");
+  }
+  const effectivePayMethod = isFaturadoPkg && (!normPayMethod || normPayMethod === "pix")
+    ? (isB2b ? "faturado_b2b" : "boleto_faturado")
+    : normPayMethod;
+  if (typeof ensurePaymentMethodExists === "function") {
+    ensurePaymentMethodExists(effectivePayMethod);
+  }
+
+  let resolvedCompany = null;
+  let resolvedAgency = null;
+  if (typeof resolveOrUpsertReservationCompanyAndAgency === "function") {
+    const entRes = resolveOrUpsertReservationCompanyAndAgency(db, {
+      companyId,
+      companyName,
+      companyCnpj,
+      companyData,
+      companyEmail,
+      costCenter,
+      agencyId,
+      agencyName,
+      agencyTradeName,
+      agencyCnpj,
+      agencyPosUnit,
+      agencyAgentName,
+      agencyAgentEmail,
+      agencyAgentPhone,
+      b2bRatePolicy,
+      b2bCommissionPct,
+      invoiceRecipientType,
+      nfDeliveryEmails,
+      contactPerson: (() => {
+        const explicitCorpContact = String(companyData?.contactPerson || "").trim();
+        if (explicitCorpContact) return explicitCorpContact;
+        if (requesterType !== "company" || payload.requesterIsGuest1 || packageFlats[0]?.requesterIsGuest1) return "";
+        const cand = String(requesterInfo?.name || requesterName || "").trim();
+        const g1Nm = String(payload.guestName || packageFlats[0]?.guestName || packageFlats[0]?.guests?.[0]?.name || "").trim();
+        if (!cand || (g1Nm && cand.toLowerCase() === g1Nm.toLowerCase())) return "";
+        return cand;
+      })(),
+      isB2b,
+      isFaturado: isFaturadoPkg,
+      boletoTermDays
+    });
+    resolvedCompany = entRes.resolvedCompany;
+    resolvedAgency = entRes.resolvedAgency;
+  }
+
+  const solName = String(
+    requesterName ||
+    requesterInfo?.name ||
+    resolvedCompany?.contactPerson ||
+    resolvedCompany?.tradeName ||
+    resolvedCompany?.corporateName ||
+    companyName ||
+    resolvedAgency?.tradeName ||
+    agencyName ||
+    payload.guestName ||
+    packageFlats[0]?.guestName ||
+    packageFlats[0]?.guests?.[0]?.name ||
+    primaryExisting?.requesterName ||
+    ""
+  ).trim();
+  const solPhone = String(
+    requesterPhone ||
+    requesterInfo?.whatsapp ||
+    requesterInfo?.phone ||
+    resolvedCompany?.whatsapp ||
+    resolvedCompany?.phone ||
+    resolvedAgency?.whatsapp ||
+    resolvedAgency?.phone ||
+    payload.guestPhone ||
+    packageFlats[0]?.guestPhone ||
+    packageFlats[0]?.guests?.[0]?.phone ||
+    ""
+  ).trim();
+  const rawSolEmailInput = String(
+    requesterEmail ||
+    requesterInfo?.email ||
+    resolvedCompany?.financialEmail ||
+    resolvedCompany?.email ||
+    resolvedAgency?.email ||
+    payload.guestEmail ||
+    packageFlats[0]?.guestEmail ||
+    packageFlats[0]?.guests?.[0]?.email ||
+    ""
+  ).trim();
+  const solEmail = safeFormatEmails(rawSolEmailInput) || rawSolEmailInput.toLowerCase();
+  const solDoc = String(
+    requesterDocument ||
+    requesterInfo?.cpf ||
+    requesterInfo?.document ||
+    resolvedCompany?.cnpj ||
+    companyCnpj ||
+    resolvedAgency?.cnpj ||
+    agencyCnpj ||
+    payload.guestDocument ||
+    packageFlats[0]?.guestDocument ||
+    packageFlats[0]?.guests?.[0]?.cpf ||
+    ""
+  ).trim();
+
+  if (!solName) {
+    const err = new Error("O nome do Solicitante / Responsável pelo pacote é obrigatório.");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  let normalizedPkgPayments = Array.isArray(payments)
+    ? payments
+        .map((p, pIdx) => ({
+          id: String(p?.id || `pay_pkg_ed_${pIdx}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+          amount: Math.round(Math.max(0, Number(p?.amount) || 0) * 100) / 100,
+          method: String(normalizePaymentMethodId(p?.method) || effectivePayMethod || "pix"),
+          date: String(p?.date || new Date().toISOString()),
+          category: p?.category ? String(p.category) : undefined,
+          notes: p?.notes ? String(p.notes) : undefined,
+          ...(p?.endToEndId ? { endToEndId: String(p.endToEndId) } : {}),
+          ...(p?.txId ? { txId: String(p.txId) } : {}),
+          ...(p?.mpPaymentId ? { mpPaymentId: String(p.mpPaymentId) } : {})
+        }))
+        .filter(
+          (p) =>
+            (p.amount > 0 || p.method) &&
+            !(isFaturadoPkg && typeof isSyntheticAutoQuitacaoEntry === "function" && isSyntheticAutoQuitacaoEntry(p))
+        )
+    : [];
+
+  const explicitPaidFromPayments = normalizedPkgPayments.length > 0
+    ? Math.round(normalizedPkgPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100
+    : (Array.isArray(payments) ? 0 : null);
+  const rawScalarPaid =
+    payload.paidAmount !== undefined && payload.paidAmount !== null && payload.paidAmount !== ""
+      ? Math.round(Math.max(0, Number(payload.paidAmount) || 0) * 100) / 100
+      : null;
+  let explicitPaidInput = explicitPaidFromPayments !== null ? explicitPaidFromPayments : rawScalarPaid;
+
+  const shouldClearGateway = Boolean(
+    clearGatewayEvidence ||
+    unmarkPaid ||
+    (status === "pre_reserva" && !isB2b && !isFaturadoPkg && !isOta) ||
+    (!isOta && !isFaturadoPkg && !isB2b && explicitPaidInput !== null && explicitPaidInput <= 0.01 && paymentStatus === "pendente")
+  );
+
+  let resolvedStatus = status ? String(status).trim() : (primaryExisting?.status || "confirmada");
+  if ((isB2b || isFaturadoPkg || isOta) && resolvedStatus === "pre_reserva") {
+    resolvedStatus = "confirmada";
+  }
+  if (resolvedStatus === "pre_reserva" && !isB2b && !isFaturadoPkg && !isOta) {
+    normalizedPkgPayments = [];
+    explicitPaidInput = 0;
+  }
+
+  const canonicalFlats = typeof getCanonicalFlats === "function" ? getCanonicalFlats(db) : (db.flats || []);
+  const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
+  const twinAllowed = (siteCfg.bedConfig?.twinAllowedFlats || []).map(String);
+
+  const preparedDrafts = [];
+  for (let idx = 0; idx < packageFlats.length; idx++) {
+    const item = packageFlats[idx] || {};
+    const existingRes = item.id !== undefined && item.id !== null
+      ? (existingById.get(String(item.id)) || null)
+      : (item.reservationId !== undefined && item.reservationId !== null
+          ? (existingById.get(String(item.reservationId)) || null)
+          : null);
+
+    const fCheckin = String(item.checkinDate || existingRes?.checkinDate || payload.checkinDate || "").trim();
+    const fCheckout = String(item.checkoutDate || existingRes?.checkoutDate || payload.checkoutDate || "").trim();
+    if (!fCheckin || !fCheckout || fCheckout <= fCheckin) {
+      const err = new Error(`Datas de check-in e check-out inválidas no Flat ${idx + 1}.`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const wantTwin = Boolean(item.twinBeds || item.bedType === "twin" || item.bedType === "2 Solteiro");
+    let chosenFlat = null;
+    if (item.flatId && item.flatId !== "auto") {
+      chosenFlat = canonicalFlats.find((f) => Number(f.id) === Number(item.flatId)) || null;
+    } else if (item.flatNumber && item.flatNumber !== "auto") {
+      chosenFlat = canonicalFlats.find((f) => String(f.number) === String(item.flatNumber)) || null;
+    }
+
+    if (!chosenFlat) {
+      const candidates = canonicalFlats.filter((fl) => {
+        if (fl.status === "manutencao_bloqueada") return false;
+        if (wantTwin && twinAllowed.length > 0 && !twinAllowed.includes(String(fl.number))) return false;
+        const usedInBatch = preparedDrafts.some(
+          (prev) =>
+            Number(prev.flat.id) === Number(fl.id) &&
+            fCheckin < prev.checkoutDate &&
+            fCheckout > prev.checkinDate
+        );
+        if (usedInBatch) return false;
+        const conflicts = findActiveOverbookingConflicts(db, {
+          flatId: fl.id,
+          flatNumber: fl.number,
+          checkinDate: fCheckin,
+          checkoutDate: fCheckout,
+          excludeResId: null
+        }).filter((c) => !packageIdSet.has(String(c.id)));
+        return conflicts.length === 0;
+      });
+      if (candidates.length === 0) {
+        const err = new Error(`Não há flat disponível para o período ${fCheckin} a ${fCheckout} (Flat ${idx + 1} do pacote).`);
+        err.statusCode = 409;
+        throw err;
+      }
+      chosenFlat = candidates[0];
+    } else {
+      const dupInBatch = preparedDrafts.find(
+        (prev) =>
+          Number(prev.flat.id) === Number(chosenFlat.id) &&
+          fCheckin < prev.checkoutDate &&
+          fCheckout > prev.checkinDate
+      );
+      if (dupInBatch) {
+        const err = new Error(
+          `O Flat ${chosenFlat.number} foi selecionado mais de uma vez no pacote com datas sobrepostas (${fCheckin} a ${fCheckout}).`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      const conflicts = findActiveOverbookingConflicts(db, {
+        flatId: chosenFlat.id,
+        flatNumber: chosenFlat.number,
+        checkinDate: fCheckin,
+        checkoutDate: fCheckout,
+        excludeResId: null
+      }).filter((c) => !packageIdSet.has(String(c.id)));
+      if (conflicts.length > 0 && !forceOverbooking && !item.forceOverbooking) {
+        const err = new Error(
+          `Conflito de reserva no Flat ${chosenFlat.number} (${fCheckin} a ${fCheckout}). Escolha outro flat.`
+        );
+        err.statusCode = 409;
+        err.conflicts = conflicts;
+        throw err;
+      }
+    }
+
+    const nightsCount = Math.max(
+      1,
+      Math.round((new Date(`${fCheckout}T12:00:00Z`).getTime() - new Date(`${fCheckin}T12:00:00Z`).getTime()) / 86400000)
+    );
+
+    const rawItemCharges = Array.isArray(item.charges)
+      ? item.charges
+      : (Array.isArray(item.taxasExtras) ? item.taxasExtras : []);
+    // Remove taxas de pacote antigas para evitar duplicação ao reaplicar pkgLevelCharges
+    const itemCharges = rawItemCharges
+      .filter((c) => c && !c.isPackageCharge)
+      .map((c) => ({
+        id: String(c.id || `charge_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
+        type: String(c.type || "other"),
+        title: String(c.title || "Taxa / Adicional"),
+        amount: Number(c.amount) || 0,
+        ...(c.notes ? { notes: String(c.notes) } : {})
+      }));
+    const chargesSum = itemCharges.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+
+    let itemDailyRates = [];
+    if (Array.isArray(item.dailyRates) && item.dailyRates.length > 0) {
+      itemDailyRates = item.dailyRates.map((d) => ({
+        date: String(d.date || ""),
+        rate: Number(d.rate ?? d.amount) || 0,
+        channel: String(d.channel || channel || "whatsapp").toLowerCase()
+      })).filter((d) => d.date);
+    } else {
+      const unitRate = Math.max(0, Number(item.dailyRate) || 0);
+      const dStart = new Date(`${fCheckin}T12:00:00Z`).getTime();
+      for (let n = 0; n < nightsCount; n++) {
+        itemDailyRates.push({
+          date: new Date(dStart + n * 86400000).toISOString().slice(0, 10),
+          rate: unitRate,
+          channel: String(channel || "whatsapp").toLowerCase()
+        });
+      }
+    }
+
+    const ratesSum = itemDailyRates.reduce((s, d) => s + (Number(d.rate) || 0), 0);
+    const baseTotalAmount = Math.max(0, Math.round((ratesSum + chargesSum) * 100) / 100);
+    const includeBf = item.includeBreakfast !== undefined ? Boolean(item.includeBreakfast) : Boolean(payload.includeBreakfast);
+    const occ = Math.max(1, Math.min(3, Number(item.guestCount ?? item.adults) || 1));
+    const rawExtraMattress = item.extraMattress ?? item.extraBed ?? item.hasExtraBed;
+
+    preparedDrafts.push({
+      existingRes,
+      rawItem: item,
+      flat: chosenFlat,
+      checkinDate: fCheckin,
+      checkoutDate: fCheckout,
+      nightsCount,
+      guestCount: occ,
+      includeBreakfast: includeBf,
+      twinBeds: wantTwin,
+      extraMattress: Boolean(rawExtraMattress || occ >= 3),
+      charges: itemCharges,
+      dailyRates: itemDailyRates,
+      dailyRate: nightsCount > 0 ? Math.round((ratesSum / nightsCount) * 100) / 100 : ratesSum,
+      baseTotalAmount,
+      channel
+    });
+  }
+
+  const rawPkgCharges = Array.isArray(charges) && charges.length > 0
+    ? charges
+    : (Array.isArray(taxasExtras) ? taxasExtras : []);
+  const existingDraftChargeIds = new Set(
+    preparedDrafts.flatMap((d) => (d.charges || []).map((c) => String(c.id || "")))
+  );
+  const anyDraftHasCleaning = preparedDrafts.some((d) => (d.charges || []).some((c) => c.type === "cleaning"));
+  const pkgLevelCharges = rawPkgCharges
+    .map((c, cIdx) => ({
+      id: String(c?.id || `pkg_charge_${cIdx}_${Date.now()}`),
+      type: String(c?.type || "other"),
+      title: String(c?.title || "Taxa do Pacote"),
+      amount: Number(c?.amount) || 0,
+      isPackageCharge: true,
+      ...(c?.notes ? { notes: String(c.notes) } : {})
+    }))
+    .filter((c) => {
+      if (existingDraftChargeIds.has(c.id)) return false;
+      if (c.type === "cleaning" && anyDraftHasCleaning) return false;
+      return true;
+    });
+  if (Number(cleaningFee) > 0 && !anyDraftHasCleaning && !pkgLevelCharges.some((c) => c.type === "cleaning")) {
+    pkgLevelCharges.push({
+      id: `pkg_charge_cleaning_${Date.now()}`,
+      type: "cleaning",
+      title: "Taxa de Limpeza",
+      amount: Number(cleaningFee),
+      isPackageCharge: true
+    });
+  }
+  if (pkgLevelCharges.length > 0 && preparedDrafts.length > 0) {
+    const pkgExtraSum = pkgLevelCharges.reduce((s, c) => s + (Number(c.amount) || 0), 0);
+    preparedDrafts[0].charges = [...preparedDrafts[0].charges, ...pkgLevelCharges];
+    preparedDrafts[0].baseTotalAmount = Math.max(0, Math.round((preparedDrafts[0].baseTotalAmount + pkgExtraSum) * 100) / 100);
+  }
+
+  const rateioResult = applyPackageRateioToDraftFlats(preparedDrafts, {
+    mode: packagePricingMode,
+    discountAmount: packageDiscountAmount,
+    discountPct: packageDiscountPct,
+    fixedTotal: packageFixedTotal,
+    ratesAlreadyProrated: Boolean(payload.ratesAlreadyProrated)
+  });
+
+  // Validação anti-duplicidade de hóspedes entre flats com datas sobrepostas
+  {
+    const priorAdminPkgSlots = [];
+    for (let idx = 0; idx < rateioResult.items.length; idx++) {
+      const draft = rateioResult.items[idx];
+      const item = draft.rawItem || {};
+      const flatLabel = draft.flat?.number ? `Flat ${draft.flat.number}` : `Flat #${idx + 1}`;
+      const rIn = draft.checkinDate || "";
+      const rOut = draft.checkoutDate || "";
+      const reqIsGuest1 = Boolean(
+        idx === 0 &&
+        (item.requesterIsGuest1 === true ||
+          (requesterType === "guest" && item.requesterIsGuest1 !== false && !item.informGuestsLater))
+      );
+      const rawGuests = Array.isArray(item.guests) ? item.guests : [];
+      const g1Raw = item.guest1 || rawGuests[0] || {};
+      const g2Raw = item.guest2 || rawGuests[1] || {};
+      const g3Raw = item.guest3 || rawGuests[2] || {};
+      const g1ExplicitName = reqIsGuest1 ? solName : String(item.guestName || g1Raw.name || "").trim();
+      const g1InformLater = Boolean(
+        !reqIsGuest1 &&
+        (item.informGuestsLater || g1Raw.informLater || !g1ExplicitName || isPendingGuestName(g1ExplicitName))
+      );
+      if (!g1InformLater) {
+        const g1Slot = {
+          flatIndex: idx,
+          flatLabel,
+          guestIndex: 1,
+          name: g1ExplicitName,
+          phone: reqIsGuest1 ? solPhone : String(item.guestPhone || g1Raw.phone || g1Raw.whatsapp || "").trim(),
+          document: reqIsGuest1 ? solDoc : String(item.guestDocument || g1Raw.cpf || g1Raw.document || "").trim(),
+          checkinDate: rIn,
+          checkoutDate: rOut
+        };
+        if (idx >= 1) {
+          const g1Dup = findDuplicateGuestSlotConflict(g1Slot, priorAdminPkgSlots);
+          if (g1Dup) {
+            const err = new Error(g1Dup.message);
+            err.statusCode = 400;
+            throw err;
+          }
+        }
+        priorAdminPkgSlots.push(g1Slot);
+      }
+      if (draft.guestCount >= 2) {
+        const g2Name = String(item.guest2Name || g2Raw.name || "").trim();
+        const g2Later = Boolean(g1InformLater || item.guest2InformLater || g2Raw.informLater || !g2Name || safeIsPlaceholderGuest(g2Name));
+        if (!g2Later) {
+          const g2Slot = {
+            flatIndex: idx,
+            flatLabel,
+            guestIndex: 2,
+            name: g2Name,
+            phone: String(item.guest2Phone || g2Raw.phone || g2Raw.whatsapp || "").trim(),
+            document: String(item.guest2Document || g2Raw.cpf || g2Raw.document || "").trim(),
+            isMinor: Boolean(item.hasMinor),
+            checkinDate: rIn,
+            checkoutDate: rOut
+          };
+          const g2Dup = findDuplicateGuestSlotConflict(g2Slot, priorAdminPkgSlots);
+          if (g2Dup) {
+            const err = new Error(g2Dup.message);
+            err.statusCode = 400;
+            throw err;
+          }
+          priorAdminPkgSlots.push(g2Slot);
+        }
+      }
+      if (draft.guestCount >= 3) {
+        const g3Name = String(item.guest3Name || g3Raw.name || "").trim();
+        const g3Later = Boolean(g1InformLater || item.guest3InformLater || g3Raw.informLater || !g3Name || safeIsPlaceholderGuest(g3Name));
+        if (!g3Later) {
+          const g3Slot = {
+            flatIndex: idx,
+            flatLabel,
+            guestIndex: 3,
+            name: g3Name,
+            phone: String(item.guest3Phone || g3Raw.phone || g3Raw.whatsapp || "").trim(),
+            document: String(item.guest3Document || g3Raw.cpf || g3Raw.document || "").trim(),
+            isMinor: Boolean(item.hasMinor),
+            checkinDate: rIn,
+            checkoutDate: rOut
+          };
+          const g3Dup = findDuplicateGuestSlotConflict(g3Slot, priorAdminPkgSlots);
+          if (g3Dup) {
+            const err = new Error(g3Dup.message);
+            err.statusCode = 400;
+            throw err;
+          }
+          priorAdminPkgSlots.push(g3Slot);
+        }
+      }
+    }
+  }
+
+  const wantsFullPaid =
+    !shouldClearGateway &&
+    (paymentStatus === "pago_total" || paymentStatus === "pago" || payload.markAsPaid === true);
+  const effectiveFullySettledNow =
+    !shouldClearGateway &&
+    !isFaturadoPkg &&
+    resolvedStatus !== "pre_reserva" &&
+    (wantsFullPaid || (explicitPaidInput !== null && explicitPaidInput + 0.50 >= rateioResult.targetTotal && rateioResult.targetTotal > 0));
+  const partialPaidPool =
+    !shouldClearGateway &&
+    !effectiveFullySettledNow &&
+    explicitPaidInput !== null &&
+    explicitPaidInput > 0
+      ? explicitPaidInput
+      : 0;
+  let allocatedPartialPaid = 0;
+  const hasExplicitSplitPayments =
+    !shouldClearGateway &&
+    normalizedPkgPayments.length > 0 &&
+    (effectiveFullySettledNow || partialPaidPool > 0);
+  const splitRemainingByPayment = normalizedPkgPayments.map((p) => Math.round((Number(p.amount) || 0) * 100) / 100);
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const holdInfoPkg = resolvedStatus === "pre_reserva" && typeof resolvePreReservationHold === "function"
+    ? resolvePreReservationHold(payload, preparedDrafts[0]?.checkinDate)
+    : null;
+  const resolvedHoldMins = holdInfoPkg?.holdDurationMinutes || Math.max(5, Number(holdDurationMinutes) || 30);
+  const expiresAtIso = resolvedStatus === "pre_reserva"
+    ? (holdInfoPkg?.expiresAt || primaryExisting?.expiresAt || new Date(nowMs + resolvedHoldMins * 60000).toISOString())
+    : null;
+
+  let resolvedRequesterGuestId = requesterInfo?.guestId ? Number(requesterInfo.guestId) : (primaryExisting?.requesterInfo?.guestId || null);
+  if (requesterType === "other_person" && !isB2b && !resolvedCompany && solName && !safeIsPlaceholderGuest(solName) && typeof upsertCrmGuestProfile === "function") {
+    const reqUpserted = upsertCrmGuestProfile(db, {
+      guestId: resolvedRequesterGuestId,
+      name: solName,
+      phone: solPhone,
+      email: safePrimaryEmail(solEmail) || solEmail,
+      document: solDoc,
+      companyId: resolvedCompany?.id || null,
+      companyName: resolvedCompany?.corporateName || companyName || "",
+      companyCnpj: resolvedCompany?.cnpj || companyCnpj || ""
+    }, { isB2b });
+    if (reqUpserted?.guest?.id) resolvedRequesterGuestId = reqUpserted.guest.id;
+  }
+
+  let resolvedPkgCompanyRequesterId = String(payload.companyRequesterId || requesterInfo?.companyRequesterId || primaryExisting?.companyRequesterId || "").trim() || null;
+  let resolvedPkgCompanyRequesterRole = String(requesterInfo?.role || payload.companyRequesterRole || primaryExisting?.requesterInfo?.role || "").trim();
+  if (requesterType === "company" && resolvedCompany && !payload.requesterIsGuest1 && !packageFlats[0]?.requesterIsGuest1 && typeof syncReservationCompanyRequesterToCrm === "function") {
+    const compReqSync = syncReservationCompanyRequesterToCrm(
+      resolvedCompany,
+      {
+        companyRequesterId: resolvedPkgCompanyRequesterId,
+        saveCompanyRequesterToCrm: payload.saveCompanyRequesterToCrm,
+        updateCompanyRequesterInCrm: payload.updateCompanyRequesterInCrm,
+        companyRequesterRole: resolvedPkgCompanyRequesterRole,
+        requesterName: solName,
+        requesterPhone: solPhone,
+        requesterEmail: solEmail,
+        requesterInfo: {
+          ...(requesterInfo || {}),
+          name: solName,
+          phone: solPhone,
+          email: solEmail,
+          role: resolvedPkgCompanyRequesterRole
+        }
+      },
+      { guestName: payload.guestName || packageFlats[0]?.guestName || packageFlats[0]?.guests?.[0]?.name || "", requesterIsGuest1: false }
+    );
+    if (compReqSync.companyRequesterId) resolvedPkgCompanyRequesterId = compReqSync.companyRequesterId;
+    if (compReqSync.requester?.role && !resolvedPkgCompanyRequesterRole) resolvedPkgCompanyRequesterRole = compReqSync.requester.role;
+  }
+
+  const editorName = authUser ? (authUser.username || authUser.name || "Operador PMS") : (ctx.sourceLabel || "Sistema");
+  const editorRole = authUser?.role || "admin";
+  const pkgPortalToken = String(primaryExisting?.requesterPortalToken || payload.requesterPortalToken || `REQ_${crypto.randomBytes(12).toString("hex")}`).trim();
+  const prevPkgSummary = computePackageSummary(db, pkgCode, { computeCardAmountFromPix });
+  const prevTotalAmt = Number(prevPkgSummary?.totalAmount || 0);
+  const prevPendingAmt = Number(prevPkgSummary?.pendingAmount || 0);
+
+  let nextResId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
+  const touchedReservations = [];
+
+  for (let idx = 0; idx < rateioResult.items.length; idx++) {
+    const draft = rateioResult.items[idx];
+    const item = draft.rawItem || {};
+    const flat = draft.flat;
+    const existingRes = draft.existingRes || null;
+
+    const reqIsGuest1 = Boolean(
+      idx === 0 &&
+      (item.requesterIsGuest1 === true ||
+        (requesterType === "guest" && item.requesterIsGuest1 !== false && !item.informGuestsLater))
+    );
+    const rawGuests = Array.isArray(item.guests) ? item.guests : [];
+    const g1Raw = item.guest1 || rawGuests[0] || {};
+    const g2Raw = item.guest2 || rawGuests[1] || {};
+    const g3Raw = item.guest3 || rawGuests[2] || {};
+
+    const g1ExplicitName = reqIsGuest1 ? solName : String(item.guestName || g1Raw.name || "").trim();
+    const g1InformLater = Boolean(
+      !reqIsGuest1 &&
+      (item.informGuestsLater || g1Raw.informLater || !g1ExplicitName || isPendingGuestName(g1ExplicitName))
+    );
+    const g1FinalName = g1InformLater ? "A Definir (Aguardando Solicitante)" : g1ExplicitName;
+    let g1Phone = reqIsGuest1 ? solPhone : (g1InformLater ? "" : String(item.guestPhone || g1Raw.phone || g1Raw.whatsapp || "").trim());
+    let g1Email = reqIsGuest1 ? (safePrimaryEmail(solEmail) || solEmail) : (g1InformLater ? "" : String(item.guestEmail || g1Raw.email || "").trim().toLowerCase());
+    let g1Doc = reqIsGuest1 ? solDoc : (g1InformLater ? "" : String(item.guestDocument || g1Raw.cpf || g1Raw.document || "").trim());
+
+    let g1CrmGuest = null;
+    if (!g1InformLater && typeof upsertCrmGuestProfile === "function") {
+      const g1InputId = item.guestId || g1Raw.guestId || (reqIsGuest1 ? resolvedRequesterGuestId : null);
+      const up1 = upsertCrmGuestProfile(db, {
+        guestId: g1InputId,
+        name: g1FinalName,
+        phone: g1Phone,
+        email: g1Email,
+        document: g1Doc,
+        companyId: resolvedCompany?.id || (companyId ? Number(companyId) : null),
+        companyName: resolvedCompany?.corporateName || companyName || "",
+        companyCnpj: resolvedCompany?.cnpj || companyCnpj || "",
+        agencyId: resolvedAgency?.id || (agencyId ? Number(agencyId) : null),
+        agencyName: resolvedAgency?.tradeName || agencyName || "",
+        costCenter: String(costCenter || "").trim(),
+        autoEmitInvoice: Boolean(autoEmitInvoice)
+      }, { isB2b });
+      if (up1?.guest) {
+        g1CrmGuest = up1.guest;
+        if (!g1Phone && up1.phone) g1Phone = up1.phone;
+        if (!g1Email && up1.email) g1Email = up1.email;
+        if (!g1Doc && up1.document) g1Doc = up1.document;
+      }
+    }
+
+    const prevGuestsArr = Array.isArray(existingRes?.guests) ? existingRes.guests : [];
+    const normalizedGuests = [
+      {
+        ...(prevGuestsArr[0] || {}),
+        index: 1,
+        isMain: true,
+        guestId: g1CrmGuest?.id || null,
+        guestCode: g1CrmGuest?.guestCode || null,
+        name: g1InformLater ? "" : g1FinalName,
+        phone: g1Phone,
+        email: g1Email,
+        cpf: g1Doc,
+        document: g1Doc,
+        informLater: g1InformLater
+      }
+    ];
+
+    let g2InformLater = false;
+    if (draft.guestCount >= 2) {
+      const g2Name = String(item.guest2Name || g2Raw.name || "").trim();
+      g2InformLater = Boolean(item.informGuestsLater || item.guest2InformLater || g2Raw.informLater || !g2Name || safeIsPlaceholderGuest(g2Name));
+      let g2Phone = g2InformLater ? "" : String(item.guest2Phone || g2Raw.phone || g2Raw.whatsapp || "").trim();
+      let g2Email = g2InformLater ? "" : String(item.guest2Email || g2Raw.email || "").trim().toLowerCase();
+      let g2Doc = g2InformLater ? "" : String(item.guest2Document || g2Raw.cpf || g2Raw.document || "").trim();
+      let g2CrmGuest = null;
+      if (!g2InformLater && typeof upsertCrmGuestProfile === "function") {
+        const up2 = upsertCrmGuestProfile(db, {
+          guestId: item.guest2Id || g2Raw.guestId || null,
+          name: g2Name,
+          phone: g2Phone,
+          email: g2Email,
+          document: g2Doc,
+          companyId: resolvedCompany?.id || null,
+          companyName: resolvedCompany?.corporateName || companyName || ""
+        }, { isB2b });
+        if (up2?.guest) g2CrmGuest = up2.guest;
+      }
+      normalizedGuests.push({
+        ...(prevGuestsArr[1] || {}),
+        index: 2,
+        isMain: false,
+        guestId: g2CrmGuest?.id || null,
+        guestCode: g2CrmGuest?.guestCode || null,
+        name: g2InformLater ? "" : g2Name,
+        phone: g2Phone,
+        email: g2Email,
+        cpf: g2Doc,
+        document: g2Doc,
+        informLater: g2InformLater
+      });
+    }
+    let g3InformLater = false;
+    if (draft.guestCount >= 3) {
+      const g3Name = String(item.guest3Name || g3Raw.name || "").trim();
+      g3InformLater = Boolean(item.informGuestsLater || item.guest3InformLater || g3Raw.informLater || !g3Name || safeIsPlaceholderGuest(g3Name));
+      let g3Phone = g3InformLater ? "" : String(item.guest3Phone || g3Raw.phone || g3Raw.whatsapp || "").trim();
+      let g3Email = g3InformLater ? "" : String(item.guest3Email || g3Raw.email || "").trim().toLowerCase();
+      let g3Doc = g3InformLater ? "" : String(item.guest3Document || g3Raw.cpf || g3Raw.document || "").trim();
+      let g3CrmGuest = null;
+      if (!g3InformLater && typeof upsertCrmGuestProfile === "function") {
+        const up3 = upsertCrmGuestProfile(db, {
+          guestId: item.guest3Id || g3Raw.guestId || null,
+          name: g3Name,
+          phone: g3Phone,
+          email: g3Email,
+          document: g3Doc,
+          companyId: resolvedCompany?.id || null,
+          companyName: resolvedCompany?.corporateName || companyName || ""
+        }, { isB2b });
+        if (up3?.guest) g3CrmGuest = up3.guest;
+      }
+      normalizedGuests.push({
+        ...(prevGuestsArr[2] || {}),
+        index: 3,
+        isMain: false,
+        guestId: g3CrmGuest?.id || null,
+        guestCode: g3CrmGuest?.guestCode || null,
+        name: g3InformLater ? "" : g3Name,
+        phone: g3Phone,
+        email: g3Email,
+        cpf: g3Doc,
+        document: g3Doc,
+        informLater: g3InformLater
+      });
+    }
+
+    const vInput = item.vehicle || (item.vehiclePlate ? {
+      plate: item.vehiclePlate,
+      brand: item.vehicleBrand || "",
+      model: item.vehicleModel || "",
+      color: item.vehicleColor || ""
+    } : null);
+    const finalVehicle = vInput && vInput.plate
+      ? {
+          plate: String(vInput.plate).toUpperCase().trim(),
+          brand: String(vInput.brand || "").trim(),
+          model: String(vInput.model || "").trim(),
+          color: String(vInput.color || "").trim(),
+          updatedAt: nowIso
+        }
+      : null;
+
+    const childReqType = isB2b
+      ? "agency_b2b"
+      : resolvedCompany || companyName
+      ? "company"
+      : reqIsGuest1
+      ? "guest"
+      : "other_person";
+
+    const unitTotal = draft.totalAmount;
+    const isLastFlat = idx === rateioResult.items.length - 1;
+    let unitPaid = 0;
+    let flatPayments = [];
+
+    if (hasExplicitSplitPayments) {
+      for (let pIdx = 0; pIdx < normalizedPkgPayments.length; pIdx++) {
+        const pEntry = normalizedPkgPayments[pIdx];
+        const shareAmt = isLastFlat
+          ? Math.max(0, Math.round(splitRemainingByPayment[pIdx] * 100) / 100)
+          : (rateioResult.targetTotal > 0
+              ? Math.round((unitTotal / rateioResult.targetTotal) * pEntry.amount * 100) / 100
+              : 0);
+        splitRemainingByPayment[pIdx] = Math.max(0, Math.round((splitRemainingByPayment[pIdx] - shareAmt) * 100) / 100);
+        if (shareAmt > 0) {
+          flatPayments.push({
+            id: `${pEntry.id}_f${idx + 1}`,
+            amount: shareAmt,
+            method: pEntry.method || effectivePayMethod,
+            date: pEntry.date || nowIso,
+            ...(pEntry.category ? { category: pEntry.category } : {}),
+            ...(pEntry.endToEndId ? { endToEndId: pEntry.endToEndId } : {}),
+            ...(pEntry.txId ? { txId: pEntry.txId } : {}),
+            ...(pEntry.mpPaymentId ? { mpPaymentId: pEntry.mpPaymentId } : {}),
+            packageCode: pkgCode,
+            packageBatchPaid: effectiveFullySettledNow,
+            notes: pEntry.notes || `Pagamento rateado do pacote ${pkgCode}`
+          });
+          unitPaid = Math.round((unitPaid + shareAmt) * 100) / 100;
+        }
+      }
+    } else if (effectiveFullySettledNow) {
+      unitPaid = unitTotal;
+      if (unitPaid > 0) {
+        flatPayments = [{
+          id: `pay_pkg_ed_${existingRes?.id || idx}_${Date.now()}`,
+          amount: unitPaid,
+          method: effectivePayMethod,
+          date: existingRes?.paidAt || nowIso,
+          packageCode: pkgCode,
+          packageBatchPaid: true,
+          notes: `Pagamento confirmado do pacote ${pkgCode}`
+        }];
+      }
+    } else if (partialPaidPool > 0 && rateioResult.targetTotal > 0) {
+      unitPaid = isLastFlat
+        ? Math.max(0, Math.round((partialPaidPool - allocatedPartialPaid) * 100) / 100)
+        : Math.round((unitTotal / rateioResult.targetTotal) * partialPaidPool * 100) / 100;
+      allocatedPartialPaid = Math.round((allocatedPartialPaid + unitPaid) * 100) / 100;
+      if (unitPaid > 0) {
+        flatPayments = [{
+          id: `pay_pkg_ed_${existingRes?.id || idx}_${Date.now()}`,
+          amount: unitPaid,
+          method: effectivePayMethod,
+          date: nowIso,
+          packageCode: pkgCode,
+          packageBatchPaid: false,
+          notes: `Sinal parcial rateado do pacote ${pkgCode}`
+        }];
+      }
+    }
+
+    const unitPayStatus = !shouldClearGateway && !isFaturadoPkg && (effectiveFullySettledNow || (unitPaid + 0.01 >= unitTotal && unitTotal > 0))
+      ? "pago_total"
+      : (!shouldClearGateway && unitPaid > 0 ? "sinal_pago" : "pendente");
+
+    const resolvedInvRecipient =
+      invoiceRecipientType ||
+      resolvedAgency?.defaultInvoiceRecipient ||
+      g1CrmGuest?.preferredInvoiceRecipient ||
+      (resolvedCompany ? "company" : (resolvedAgency ? "agency" : (reqIsGuest1 ? "guest" : "requester")));
+    const explicitHideVal = payload.hideFinancialForGuest !== undefined
+      ? payload.hideFinancialForGuest
+      : (nfHideFromGuest !== undefined && nfHideFromGuest !== null ? nfHideFromGuest : null);
+    const resolvedNfHideFromGuest = !reqIsGuest1
+      ? true
+      : (explicitHideVal !== null ? Boolean(explicitHideVal) : (isB2b && resolvedInvRecipient !== "guest"));
+
+    const isCorpBillingPkg = !isB2b && Boolean(resolvedCompany || resolvedInvRecipient === "company" || childReqType === "company" || isFaturadoPkg);
+    const rawExplicitPkgBillingEmails = isCorpBillingPkg
+      ? safeParseEmails([nfDeliveryEmails, payload.financialResponsibleEmail, financialResponsible?.email])
+      : safeParseEmails(nfDeliveryEmails);
+    let resolvedNfDeliveryEmails = rawExplicitPkgBillingEmails.length > 0
+      ? rawExplicitPkgBillingEmails
+      : safeParseEmails([
+          isB2b ? agencyAgentEmail : "",
+          resolvedCompany?.financialEmail,
+          resolvedCompany?.emailFinanceiro,
+          resolvedCompany?.financialResponsible?.email,
+          resolvedAgency?.financialEmail,
+          !resolvedNfHideFromGuest ? g1Email : ""
+        ]);
+
+    const resolvedFinResp = (() => {
+      const src = financialResponsible || resolvedCompany?.financialResponsible || resolvedAgency?.financialResponsible || {};
+      const name = String(payload.financialResponsibleName ?? src.name ?? "").trim();
+      const rawFrEmail = String(payload.financialResponsibleEmail ?? src.email ?? (isCorpBillingPkg && resolvedNfDeliveryEmails.length > 0 ? resolvedNfDeliveryEmails.join("; ") : "")).trim();
+      const mergedFrList = isCorpBillingPkg && resolvedNfDeliveryEmails.length > 0 ? safeParseEmails([rawFrEmail, resolvedNfDeliveryEmails]) : safeParseEmails(rawFrEmail);
+      return {
+        name,
+        email: mergedFrList.length > 0 ? mergedFrList.join("; ") : (safeFormatEmails(rawFrEmail) || rawFrEmail),
+        phone: String(payload.financialResponsiblePhone ?? src.phone ?? src.whatsapp ?? "").trim(),
+        document: String(payload.financialResponsibleDocument ?? src.document ?? "").trim()
+      };
+    })();
+
+    const resolvedBillingRecipients = (() => {
+      const src = billingRecipients || billingDeliveryRecipients || primaryExisting?.billingRecipients || null;
+      if (src && typeof src === "object") {
+        const waFlag = src.sendWhatsapp !== undefined ? src.sendWhatsapp : src.sendWhatsApp;
+        return {
+          guest: Boolean(src.guest),
+          requester: Boolean(src.requester),
+          company: Boolean(src.company ?? (resolvedCompany || resolvedAgency)),
+          financialResponsible: Boolean(src.financialResponsible),
+          sendEmail: src.sendEmail !== false,
+          sendWhatsapp: waFlag !== false,
+          sendWhatsApp: waFlag !== false
+        };
+      }
+      return {
+        guest: !resolvedCompany && !resolvedAgency,
+        requester: Boolean(solEmail || solPhone),
+        company: Boolean(resolvedCompany || resolvedAgency),
+        financialResponsible: Boolean(resolvedFinResp.email || resolvedFinResp.phone),
+        sendEmail: true,
+        sendWhatsapp: true,
+        sendWhatsApp: true
+      };
+    })();
+
+    const resolvedBoletoTermDays = Number(boletoTermDays ?? resolvedCompany?.defaultBoletoTermDays ?? resolvedAgency?.defaultBoletoTermDays ?? 15);
+    const resolvedBoletoConsMode = payload?.isConsumptionFaturado === false
+      ? "not_billed"
+      : safeNormConsumptionMode(boletoConsumptionMode || "not_billed");
+    const resolvedBoletoPayerType = String(boletoPayerType || resolvedInvRecipient || (resolvedCompany ? "company" : (resolvedAgency ? "agency" : "guest")));
+
+    // Preserva status operacional de flats que já fizeram check-in ou check-out
+    const prevStLower = String(existingRes?.status || "").toLowerCase();
+    let finalFlatStatus = resolvedStatus;
+    if (existingRes && resolvedStatus === "confirmada") {
+      if (["in_house", "hospedado", "checkin"].includes(prevStLower)) {
+        finalFlatStatus = existingRes.status;
+      } else if (["completed", "checked_out", "concluida"].includes(prevStLower) && Boolean(existingRes.checkoutDone || existingRes.earlyCheckout)) {
+        finalFlatStatus = existingRes.status;
+      }
+    }
+
+    const commonFields = {
+      packageId: pkgCode,
+      packageCode: pkgCode,
+      isPackageReservation: true,
+      packageIndex: idx + 1,
+      packageTotalFlats: rateioResult.items.length,
+      isPackagePrimary: idx === 0,
+      packagePricingMode: rateioResult.mode,
+      packageDiscountAmount: rateioResult.discountApplied,
+      packageFixedTotal: rateioResult.mode === "fixed_total" ? rateioResult.targetTotal : null,
+      proratedDiscountAmount: draft.proratedDiscountAmount || 0,
+      requesterIsGuest1: reqIsGuest1,
+      requesterPortalToken: pkgPortalToken,
+      informGuestsLater: g1InformLater,
+      guest2InformLater: g2InformLater,
+      guest3InformLater: g3InformLater,
+      hideFinancialForGuest: resolvedNfHideFromGuest,
+      nfHideFromGuest: resolvedNfHideFromGuest,
+      flatId: flat.id,
+      flatNumber: String(flat.number),
+      guestId: g1CrmGuest?.id || null,
+      guestCode: g1CrmGuest?.guestCode || null,
+      guestName: g1FinalName,
+      guestPending: g1InformLater,
+      guestPhone: g1Phone,
+      guestEmail: g1Email,
+      guestDocument: g1Doc,
+      guestCount: draft.guestCount,
+      adults: draft.guestCount,
+      children: Number(item.children) || 0,
+      guests: normalizedGuests,
+      requesterType: childReqType,
+      requesterName: solName,
+      requesterPhone: solPhone,
+      requesterEmail: solEmail,
+      companyRequesterId: childReqType === "company" ? (resolvedPkgCompanyRequesterId || null) : null,
+      requesterInfo: {
+        type: childReqType === "guest" ? "other_person" : childReqType,
+        guestId: resolvedRequesterGuestId || null,
+        ...(childReqType === "company" && resolvedPkgCompanyRequesterId ? { companyRequesterId: resolvedPkgCompanyRequesterId } : {}),
+        ...(childReqType === "company" && resolvedPkgCompanyRequesterRole ? { role: resolvedPkgCompanyRequesterRole } : {}),
+        name: solName,
+        phone: solPhone,
+        whatsapp: solPhone,
+        email: solEmail,
+        cpf: solDoc
+      },
+      companyId: resolvedCompany?.id || (companyId ? Number(companyId) : null),
+      companyName: resolvedCompany?.corporateName || resolvedCompany?.tradeName || companyName || "",
+      companyCnpj: resolvedCompany?.cnpj || companyCnpj || "",
+      costCenter: String(costCenter || resolvedCompany?.defaultCostCenter || "").trim(),
+      agencyId: resolvedAgency?.id || (agencyId ? Number(agencyId) : null),
+      agencyName: resolvedAgency?.corporateName || agencyName || "",
+      agencyTradeName: resolvedAgency?.tradeName || agencyTradeName || agencyName || "",
+      agencyCnpj: resolvedAgency?.cnpj || agencyCnpj || "",
+      agencyPosUnit: String(agencyPosUnit || "").trim(),
+      agencyAgentName: String(agencyAgentName || "").trim(),
+      agencyAgentEmail: String(agencyAgentEmail || "").trim(),
+      agencyAgentPhone: String(agencyAgentPhone || "").trim(),
+      b2bReservationNumber: String(b2bReservationNumber || "").trim() || undefined,
+      b2bLocatorRloc: String(b2bLocatorRloc || b2bReservationNumber || "").trim() || undefined,
+      b2bOriginType: isB2b ? String(b2bOriginType || "BOOKING_WS") : undefined,
+      b2bRatePolicy: isB2b ? String(b2bRatePolicy || "NET").toUpperCase() : undefined,
+      b2bCommissionPct: isB2b && b2bCommissionPct !== null ? Number(b2bCommissionPct) : undefined,
+      b2bPaymentType: isB2b && b2bPaymentType ? String(b2bPaymentType) : undefined,
+      b2bCardBrand: isB2b ? String(b2bCardBrand || "").trim() : undefined,
+      b2bCardMasked: isB2b ? String(b2bCardMasked || "").trim() : undefined,
+      b2bVcnToken: isB2b ? String(b2bVcnToken || "").trim() : undefined,
+      b2bConciliationUrl: isB2b ? String(b2bConciliationUrl || "").trim() : undefined,
+      b2bAuthorizedExpenses: isB2b ? String(b2bAuthorizedExpenses || "").trim() : undefined,
+      voucherUrl: isB2b ? String(voucherUrl || "").trim() : undefined,
+      invoiceRecipientType: resolvedInvRecipient,
+      nfRecipientType: resolvedInvRecipient,
+      invoicingInstructions: invoicingInstructions ? String(invoicingInstructions).trim() : "",
+      nfseBodyInstructions: nfseBodyInstructions ? String(nfseBodyInstructions).trim() : "",
+      nfDeliveryEmails: resolvedNfDeliveryEmails,
+      autoEmitInvoice: Boolean(autoEmitInvoice),
+      checkinDate: draft.checkinDate,
+      checkoutDate: draft.checkoutDate,
+      checkinTime: item.checkinTime || payload.checkinTime || existingRes?.checkinTime || db.settings?.checkinTime || "14:00",
+      checkoutTime: item.checkoutTime || payload.checkoutTime || existingRes?.checkoutTime || db.settings?.checkoutTime || "12:00",
+      status: finalFlatStatus,
+      expiresAt: finalFlatStatus === "pre_reserva" ? expiresAtIso : undefined,
+      holdPreset: finalFlatStatus === "pre_reserva" ? (holdInfoPkg?.holdPreset || holdPreset || `${resolvedHoldMins}m`) : undefined,
+      holdDurationMinutes: finalFlatStatus === "pre_reserva" ? resolvedHoldMins : undefined,
+      holdDurationLabel: finalFlatStatus === "pre_reserva" ? (holdInfoPkg?.holdDurationLabel || (resolvedHoldMins >= 60 ? `${Math.round(resolvedHoldMins / 60)}h` : `${resolvedHoldMins} minutos`)) : undefined,
+      sendExpirationReminder: finalFlatStatus === "pre_reserva" ? (holdInfoPkg?.sendExpirationReminder ?? (payload.sendExpirationReminder !== false)) : undefined,
+      channel: isB2b ? "b2b" : channel,
+      paymentMethod: effectivePayMethod,
+      isFaturadoBoleto: isFaturadoPkg,
+      collectAtCheckin: Boolean(!isFaturadoPkg && collectAtCheckin),
+      isConsumptionFaturado: Boolean(isFaturadoPkg && resolvedBoletoConsMode !== "not_billed"),
+      boletoTermDays: resolvedBoletoTermDays,
+      boletoCustomDueDate: boletoCustomDueDate || null,
+      boletoConsumptionMode: resolvedBoletoConsMode,
+      boletoPayerType: resolvedBoletoPayerType,
+      consumptionSamePayerAndDue: consumptionSamePayerAndDue !== undefined ? Boolean(consumptionSamePayerAndDue) : true,
+      consumptionPayerType: String(consumptionPayerType || resolvedBoletoPayerType || "guest"),
+      consumptionTermDays: Number(consumptionTermDays ?? resolvedBoletoTermDays),
+      consumptionCustomDueDate: consumptionCustomDueDate || null,
+      consumptionCustomPayer: consumptionCustomPayer || null,
+      boletoFinePct: Number(boletoFinePct ?? 2),
+      boletoInterestPct: Number(boletoInterestPct ?? 1),
+      boletoAutoWriteOffDays: Number(boletoAutoWriteOffDays ?? 60),
+      autoEmitBoletoOnCheckout: autoEmitBoletoOnCheckout !== undefined ? Boolean(autoEmitBoletoOnCheckout) : true,
+      autoReminderEnabled: autoReminderEnabled !== undefined ? Boolean(autoReminderEnabled) : true,
+      financialResponsible: resolvedFinResp,
+      billingRecipients: resolvedBillingRecipients,
+      billingDeliveryRecipients: resolvedBillingRecipients,
+      dailyRate: draft.dailyRate,
+      dailyRates: draft.dailyRates,
+      charges: draft.charges,
+      cleaningFee: draft.charges.filter((c) => c.type === "cleaning").reduce((s, c) => s + (Number(c.amount) || 0), 0),
+      totalAmount: unitTotal,
+      totalPrice: unitTotal,
+      cardTotalAmount: computeCardAmountFromPix(unitTotal),
+      paidAmount: unitPaid,
+      amountPaid: unitPaid,
+      paymentStatus: unitPayStatus,
+      payments: flatPayments,
+      includeBreakfast: Boolean(draft.includeBreakfast),
+      hasBreakfast: Boolean(draft.includeBreakfast),
+      breakfastIncluded: Boolean(draft.includeBreakfast),
+      twinBeds: draft.twinBeds,
+      bedType: draft.twinBeds ? "twin" : "queen",
+      extraMattress: draft.extraMattress,
+      prefersHighFloor: Boolean(item.prefersHighFloor ?? existingRes?.prefersHighFloor),
+      earlyCheckinAuthorized: Boolean(
+        item.earlyCheckinAuthorized &&
+        (existingRes?.earlyCheckinAuthorized || (authUser && (authUser.role === "admin" || authUser.role === "dev")))
+      ),
+      isFlatLocked: Boolean(item.isFlatLocked ?? item.flatLocked),
+      flatLocked: Boolean(item.isFlatLocked ?? item.flatLocked),
+      flatLockReason: String(item.flatLockReason ?? "").trim() || (Boolean(item.isFlatLocked ?? item.flatLocked) ? "Quarto preferencial bloqueado" : ""),
+      docPhotoUrl: item.docPhotoUrl ?? existingRes?.docPhotoUrl ?? g1CrmGuest?.docPhotoUrl ?? null,
+      hasMinor: Boolean(item.hasMinor ?? existingRes?.hasMinor),
+      isCamposResident: Boolean(item.isCamposResident ?? existingRes?.isCamposResident),
+      isMonthlyGuest: Boolean(payload.isMonthlyGuest ?? existingRes?.isMonthlyGuest),
+      clientType: payload.isMonthlyGuest ? "mensalista" : (isB2b || resolvedCompany || isFaturadoPkg ? "corporativo" : "avulso"),
+      vehicle: finalVehicle,
+      vehiclePlate: finalVehicle?.plate || "",
+      vehicleBrand: finalVehicle?.brand || "",
+      vehicleModel: finalVehicle?.model || "",
+      vehicleColor: finalVehicle?.color || "",
+      notes: String(item.notes ?? "").trim() || String(notes ?? "").trim(),
+      receptionNotes: String(item.receptionNotes ?? "").trim() || String(receptionNotes ?? "").trim(),
+      specialRequests: String(item.specialRequests ?? "").trim() || String(payload.specialRequests ?? "").trim(),
+      updatedAt: nowIso
+    };
+
+    if (existingRes) {
+      if (shouldClearGateway) {
+        appendRejectedPixRefs(existingRes, collectReservationGatewayRefs(existingRes));
+        existingRes.pixEndToEndId = null;
+        existingRes.mpPaymentId = null;
+        existingRes.paidAt = null;
+        existingRes.packagePaymentReceiptSentAt = null;
+        existingRes.paymentConfirmationDispatchedAt = null;
+        existingRes.paymentReceiptSentAt = null;
+      } else if (unitPayStatus === "pago_total") {
+        existingRes.paidAt = existingRes.paidAt || nowIso;
+      } else if (unitPayStatus === "pendente") {
+        existingRes.paidAt = null;
+      }
+      if (finalFlatStatus !== "pre_reserva") {
+        delete existingRes.expiresAt;
+        delete existingRes.reminderAt;
+      }
+      Object.assign(existingRes, commonFields);
+      addReservationAuditLog(existingRes, {
+        action: "updated",
+        actor: { id: authUser?.id || null, name: editorName, role: editorRole, type: "user" },
+        source: ctx.sourceLabel || "PMS Edição Consolidada do Pacote",
+        description: `Pacote ${pkgCode} atualizado em conjunto (Flat ${idx + 1} de ${rateioResult.items.length} • Flat ${flat.number})`
+      });
+      if (typeof syncCleaningCardsForConfirmedReservation === "function") {
+        syncCleaningCardsForConfirmedReservation(db, existingRes);
+      }
+      touchedReservations.push(existingRes);
+    } else {
+      const rId = nextResId++;
+      const rCode = `RES-${flat.number}-${String(rId).padStart(4, "0")}`;
+      const newSibling = {
+        id: rId,
+        code: rCode,
+        reservationCode: rCode,
+        ...commonFields,
+        paidAt: unitPayStatus === "pago_total" ? nowIso : undefined,
+        breakfastToken: `bfk_${rId}_${crypto.randomBytes(4).toString("hex")}`,
+        createdBy: {
+          userId: authUser?.id || null,
+          userName: editorName,
+          role: editorRole,
+          source: ctx.sourceLabel || `PMS Pacote (${pkgCode})`,
+          createdAt: nowIso
+        },
+        auditLogs: [],
+        createdAt: nowIso
+      };
+      addReservationAuditLog(newSibling, {
+        action: "created",
+        actor: { id: authUser?.id || null, name: editorName, role: editorRole, type: "user" },
+        source: ctx.sourceLabel || "PMS Edição Consolidada do Pacote",
+        description: `Novo flat (Flat ${flat.number}) adicionado ao pacote ${pkgCode}`
+      });
+      db.reservations.unshift(newSibling);
+      if (typeof syncCleaningCardsForConfirmedReservation === "function") {
+        syncCleaningCardsForConfirmedReservation(db, newSibling);
+      }
+      touchedReservations.push(newSibling);
+    }
+  }
+
+  let pkgCrmSyncResult = null;
+  if (touchedReservations.length > 0 && typeof syncReservationBillingAndTariffToCrm === "function") {
+    try {
+      pkgCrmSyncResult = syncReservationBillingAndTariffToCrm(db, touchedReservations[0], payload, { company: resolvedCompany });
+    } catch (_) {}
+  }
+
+  const baseUrl = String(ctx.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  const updatedSummaryPre = computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix });
+  const financialChanged =
+    shouldClearGateway ||
+    Math.abs((Number(updatedSummaryPre?.totalAmount) || 0) - prevTotalAmt) > 0.01 ||
+    Math.abs((Number(updatedSummaryPre?.pendingAmount) || 0) - prevPendingAmt) > 0.01;
+
+  if (shouldClearGateway) {
+    for (const r of getPackageReservations(db, pkgCode)) {
+      if (isPackageItemActive(r)) {
+        r.pixTxId = null;
+        r.packagePixTxId = null;
+        r.pixCopiaECola = "";
+        r.packagePixCopiaECola = "";
+        r.pixChargedAmount = 0;
+        r.packagePixChargedAmount = 0;
+      }
+    }
+  }
+
+  const finalSummary = await syncPackagePixAndPaymentLinks(db, pkgCode, {
+    baseUrl,
+    createInterPixCob,
+    generateStaticPixPayload,
+    computeCardAmountFromPix,
+    defaultPixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
+    saveDatabase,
+    forceRegeneratePix: financialChanged
+  });
+
+  if (finalSummary && (finalSummary.isPaid || isFaturadoPkg || isB2b)) {
+    for (const r of getPackageReservations(db, pkgCode)) {
+      if (isPackageItemActive(r)) {
+        if ((isFaturadoPkg || isB2b) && !r.pixEndToEndId) {
+          r.pixTxId = null;
+          r.packagePixTxId = null;
+        }
+        r.pixCopiaECola = "";
+        r.packagePixCopiaECola = "";
+        r.pixChargedAmount = 0;
+        r.packagePixChargedAmount = 0;
+      }
+    }
+  }
+
+  try {
+    scheduleUpcomingReservationTriggers(db, saveDatabase);
+  } catch (_) {}
+  saveDatabase("package_updated");
+
+  const finalList = getPackageReservations(db, pkgCode);
+  return {
+    packageCode: pkgCode,
+    reservations: finalList,
+    summary: computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix }),
+    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null
+  };
+}
+
+app.put("/api/pms/packages/:packageId", async (req, res) => {
+  try {
+    const authUser = requirePmsPackageStaffAuth(req, res);
+    if (!authUser) return;
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const result = await updateMultiFlatPackageFromPayload(req.params.packageId, req.body || {}, {
+      authUser,
+      baseUrl,
+      sourceLabel: "PMS Calendário (Edição de Pacote)"
+    });
+    return res.json({
+      success: true,
+      isPackage: true,
+      packageCode: result.packageCode,
+      packageSummary: result.summary,
+      reservations: result.reservations,
+      reservation: result.reservations.find((r) => isPackageItemActive(r)) || result.reservations[0],
+      syncedCompany: result.syncedCompany || null
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({
+      error: err.message,
+      conflicts: err.conflicts || undefined
+    });
+  }
+});
+
+app.post("/api/pms/packages/:packageId/unmark-paid", async (req, res) => {
+  try {
+    const authUser = requirePmsPackageStaffAuth(req, res);
+    if (!authUser) return;
+    const allPkg = getPackageReservations(db, req.params.packageId);
+    if (allPkg.length === 0) {
+      return res.status(404).json({ error: "Pacote não encontrado." });
+    }
+    const pkgCode = String(allPkg[0].packageCode || allPkg[0].packageId || req.params.packageId).toUpperCase().trim();
+    const activeItems = allPkg.filter((r) => isPackageItemActive(r));
+    if (activeItems.length === 0) {
+      return res.status(400).json({ error: "Nenhum flat ativo neste pacote para desmarcar pagamento." });
+    }
+
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const nowIso = new Date().toISOString();
+    const wantPreReserva = req.body?.status === "pre_reserva" || req.body?.revertToPreReserva === true;
+    const holdMins = Math.max(15, Number(req.body?.holdDurationMinutes) || 120);
+    const expiresAtIso = wantPreReserva ? new Date(Date.now() + holdMins * 60000).toISOString() : undefined;
+    const actorName = authUser.username || authUser.name || "Operador PMS";
+
+    const collectedRefs = Array.from(new Set(activeItems.flatMap((r) => collectReservationGatewayRefs(r))));
+    for (const r of activeItems) {
+      appendRejectedPixRefs(r, collectedRefs);
+      r.pixEndToEndId = null;
+      r.mpPaymentId = null;
+      r.paidAt = null;
+      r.paidAmount = 0;
+      r.amountPaid = 0;
+      r.payments = [];
+      r.paymentStatus = "pendente";
+      r.packagePaymentReceiptSentAt = null;
+      r.paymentConfirmationDispatchedAt = null;
+      r.paymentReceiptSentAt = null;
+      r.pixTxId = null;
+      r.packagePixTxId = null;
+      r.pixCopiaECola = "";
+      r.packagePixCopiaECola = "";
+      r.pixChargedAmount = 0;
+      r.packagePixChargedAmount = 0;
+      r.mpInitPoint = null;
+      r.mpPreferenceId = null;
+      r.mpChargedAmount = null;
+      r.packageMpInitPoint = null;
+      r.packageMpPreferenceId = null;
+      r.packageMpChargedAmount = null;
+      if (wantPreReserva && !r.isFaturadoBoleto && !String(r.channel || "").toLowerCase().includes("b2b")) {
+        const stLow = String(r.status || "").toLowerCase();
+        if (!["in_house", "hospedado", "checkin", "completed", "checked_out", "concluida"].includes(stLow)) {
+          r.status = "pre_reserva";
+          r.expiresAt = expiresAtIso;
+          r.holdDurationMinutes = holdMins;
+        }
+      }
+      r.updatedAt = nowIso;
+      addReservationAuditLog(r, {
+        action: "payment_unmarked",
+        actor: { id: authUser.id || null, name: actorName, role: authUser.role || "admin", type: "user" },
+        source: "PMS Desmarcar Pago (Pacote)",
+        description: `Pagamento desmarcado em todo o pacote ${pkgCode}${collectedRefs.length > 0 ? ` (E2E bloqueado contra re-vinculação: ${collectedRefs.join(", ")})` : ""}`
+      });
+    }
+
+    const summary = await syncPackagePixAndPaymentLinks(db, pkgCode, {
+      baseUrl,
+      createInterPixCob,
+      generateStaticPixPayload,
+      computeCardAmountFromPix,
+      defaultPixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
+      saveDatabase,
+      forceRegeneratePix: true
+    });
+    saveDatabase("package_payment_unmarked");
+
+    return res.json({
+      success: true,
+      packageCode: pkgCode,
+      packageSummary: summary,
+      reservations: getPackageReservations(db, pkgCode)
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: err.message });
+  }
 });
 
 app.post("/api/pms/packages/:packageId/reactivate", async (req, res) => {
@@ -53830,7 +55230,15 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       }
     } else {
       r.paymentStatus = "pendente";
-      if (isFaturadoPut && !hasRealBoletoOrGatewayOnPut) {
+      if (req.body.unmarkPaid === true || req.body.clearGatewayEvidence === true) {
+        appendRejectedPixRefs(r, collectReservationGatewayRefs(r));
+        r.pixEndToEndId = null;
+        r.mpPaymentId = null;
+        r.paidAt = null;
+        r.amountPaid = 0;
+        r.paymentConfirmationDispatchedAt = null;
+        r.paymentReceiptSentAt = null;
+      } else if (isFaturadoPut && !hasRealBoletoOrGatewayOnPut) {
         r.paidAt = null;
         r.amountPaid = 0;
       }
@@ -102787,6 +104195,261 @@ async function checkInterBankingExtratoForBoleto(bol, extratoDataOverride = null
   }
 }
 
+const EXTRATO_GENERIC_TXID_BLOCKLIST = new Set([
+  "NAOINFORMADO",
+  "SEMIDENTIFICADOR",
+  "SEMTXID",
+  "000000",
+  "0000000",
+  "00000000",
+  "CORPFLATS"
+]);
+
+const EXTRATO_NAME_STOPWORDS = new Set([
+  "de", "da", "do", "das", "dos", "e", "em", "para", "com", "por", "a", "o", "os", "as",
+  "ltda", "eireli", "me", "epp", "sa", "s/a", "ss", "cia", "empresa", "servicos", "servico",
+  "comercio", "industria", "engenharia", "solucoes", "consultoria", "tecnologia", "transportes",
+  "hotel", "hospedagem", "flats", "flat", "hospede", "definir", "aguardando", "solicitante", "cliente"
+]);
+
+function normalizeExtratoNameTokens(str) {
+  return String(str || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 3 && !EXTRATO_NAME_STOPWORDS.has(tok));
+}
+
+export function matchInterExtratoPixForReservation(r, transacoes = [], targetDb = db) {
+  if (!r || !Array.isArray(transacoes) || transacoes.length === 0) {
+    return null;
+  }
+
+  const isPkgExtrato = Boolean((r.packageId || r.packageCode) && !r.pendingStayExtension);
+  const pkgSumExtrato = isPkgExtrato ? computePackageSummary(targetDb, r.packageId || r.packageCode, { computeCardAmountFromPix }) : null;
+  const rmSumExtrato = (!pkgSumExtrato && r.roomMoveGroupId) ? computeRoomMoveConsolidatedSummary(targetDb, r) : null;
+  const hasRmExtrato = Boolean(rmSumExtrato && rmSumExtrato.segments.length > 1);
+
+  const pkgSiblings = isPkgExtrato ? getPackageReservations(targetDb, r.packageId || r.packageCode) : [];
+  const rejectedE2eSet = new Set([
+    ...(Array.isArray(r.rejectedPixEndToEndIds) ? r.rejectedPixEndToEndIds : []),
+    ...pkgSiblings.flatMap((sib) => (Array.isArray(sib?.rejectedPixEndToEndIds) ? sib.rejectedPixEndToEndIds : []))
+  ].map((v) => String(v || "").trim()).filter(Boolean));
+
+  const cleanResCode = String(r.code || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  const cleanRmCodes = hasRmExtrato
+    ? rmSumExtrato.allReservationCodes.map(c => String(c || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase()).filter(c => c.length >= 6)
+    : [];
+  const cleanPkgCode = String(r.packageCode || r.packageId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  const cleanPixTxId = String(r.pixTxId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  const cleanExtTxId = String(r.pendingStayExtension?.txid || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  const cleanPkgPixTxId = String(r.packagePixTxId || pkgSumExtrato?.pixTxId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+
+  const expectedAmount = pkgSumExtrato
+    ? Number(pkgSumExtrato.totalAmount || 0)
+    : (hasRmExtrato ? Number(rmSumExtrato.totalAmount || 0) : Number(r.totalAmount || 0));
+  const basePendingAmt = pkgSumExtrato
+    ? Math.max(0, Number(pkgSumExtrato.pendingAmount || 0))
+    : (hasRmExtrato ? Math.max(0, Number(rmSumExtrato.pendingAmount || 0)) : Math.max(0, expectedAmount - (Number(r.paidAmount) || 0)));
+  const pendingAmount = basePendingAmt > 0 ? basePendingAmt : (Number(r.pendingStayExtension?.amount) || 0);
+  const hasPriorPaidExtrato = pkgSumExtrato
+    ? Number(pkgSumExtrato.paidAmount || 0) > 0.01
+    : (hasRmExtrato ? Number(rmSumExtrato.paidAmount || 0) > 0.01 : Number(r.paidAmount || 0) > 0.01);
+
+  // Piso temporal obrigatório: uma transação PIX só pode quitar uma reserva/pacote/extensão
+  // se ocorreu APÓS a criação dessa reserva/pacote/extensão (tolerância de 2 minutos para clock skew).
+  const refStartIsoExtrato = (r.pendingStayExtension && r.pendingStayExtension.status === "pending_payment")
+    ? String(r.pendingStayExtension.requestedAt || r.pendingStayExtension.createdAt || "")
+    : (() => {
+        if (pkgSiblings.length > 0) {
+          const validTimes = pkgSiblings
+            .map((sib) => String(sib?.createdAt || "").trim())
+            .filter(Boolean)
+            .sort();
+          if (validTimes.length > 0) return validTimes[0];
+        }
+        return String(r.createdAt || "").trim();
+      })();
+  const refStartMsExtrato = refStartIsoExtrato ? new Date(refStartIsoExtrato).getTime() : NaN;
+  const refStartDateBrExtrato = Number.isFinite(refStartMsExtrato)
+    ? new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(refStartMsExtrato))
+    : "";
+
+  const isStrictTxIdMatch = (txVal, target) => {
+    if (!txVal || txVal.length < 6 || EXTRATO_GENERIC_TXID_BLOCKLIST.has(txVal)) return false;
+    if (!target || target.length < 6) return false;
+    return txVal === target || txVal.includes(target) || target.includes(txVal);
+  };
+
+  for (const t of transacoes) {
+    if (!t || t.tipoTransacao !== "PIX" || t.tipoOperacao !== "C") continue;
+
+    const txValor = Number(t.valor || 0);
+    if (txValor <= 0) continue;
+    const txIdFromDetails = String(t.detalhes?.txId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    const endToEndId = String(t.detalhes?.endToEndId || t.idTransacao || "").trim();
+
+    if (endToEndId && rejectedE2eSet.has(endToEndId)) {
+      continue;
+    }
+
+    // Bloqueio temporal: descarta transações PIX anteriores à criação da reserva/pacote/extensão
+    if (refStartDateBrExtrato) {
+      const rawTxTimeStr = String(t.dataInclusao || t.dataEntrada || t.dataTransacao || "").trim();
+      const txDateIsoOnly = rawTxTimeStr.slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(txDateIsoOnly) && txDateIsoOnly < refStartDateBrExtrato) {
+        continue;
+      }
+      if (rawTxTimeStr.includes("T") && Number.isFinite(refStartMsExtrato)) {
+        const parsedTxMs = new Date(rawTxTimeStr).getTime();
+        if (Number.isFinite(parsedTxMs) && parsedTxMs < refStartMsExtrato - 120000) {
+          continue;
+        }
+      }
+    }
+
+    // Impede re-vincular uma transação já contabilizada na própria reserva (ex: sinal antigo vs diária extra)
+    const alreadyClaimedBySelf = Boolean(
+      (endToEndId && r.pixEndToEndId === endToEndId) ||
+      (Array.isArray(r.payments) && r.payments.some(p =>
+        p && (
+          (endToEndId && p.endToEndId === endToEndId) ||
+          (txIdFromDetails.length >= 6 && p.txId && String(p.txId).replace(/[^a-zA-Z0-9]/g, "").toUpperCase() === txIdFromDetails)
+        )
+      ))
+    );
+    if (alreadyClaimedBySelf) continue;
+
+    // Verifica se essa transação já foi vinculada a OUTRA reserva (quitada ou sinal), boleto ou pedido de frigobar
+    const alreadyClaimedByOtherRes = (targetDb.reservations || []).some(other =>
+      other &&
+      other.id !== r.id &&
+      !(r.packageId && other.packageId === r.packageId) &&
+      !(r.packageCode && other.packageCode === r.packageCode) &&
+      !(r.roomMoveGroupId && other.roomMoveGroupId === r.roomMoveGroupId) &&
+      endToEndId &&
+      (
+        other.pixEndToEndId === endToEndId ||
+        (Array.isArray(other.payments) && other.payments.some(p => p && p.endToEndId === endToEndId))
+      ) &&
+      (other.paymentStatus === "pago_total" || other.paymentStatus === "pago" || other.paymentStatus === "sinal_pago" || Number(other.paidAmount || 0) > 0)
+    );
+    if (alreadyClaimedByOtherRes) continue;
+
+    const alreadyClaimedByBoletoOrMinibar = Boolean(
+      endToEndId && (
+        (targetDb.boletos || []).some(b => b && b.pixEndToEndId === endToEndId) ||
+        (targetDb.minibarOrders || []).some(o => o && o.pixEndToEndId === endToEndId) ||
+        (targetDb.frigobarOrders || []).some(o => o && o.pixEndToEndId === endToEndId)
+      )
+    );
+    if (alreadyClaimedByBoletoOrMinibar) continue;
+
+    // Critério 1: txId estrito (>= 6 chars, sem substring curta e sem placeholders genéricos)
+    const txIdMatched = Boolean(
+      txIdFromDetails.length >= 6 &&
+      !EXTRATO_GENERIC_TXID_BLOCKLIST.has(txIdFromDetails) && (
+        isStrictTxIdMatch(txIdFromDetails, cleanResCode) ||
+        cleanRmCodes.some(rc => isStrictTxIdMatch(txIdFromDetails, rc)) ||
+        isStrictTxIdMatch(txIdFromDetails, cleanPkgCode) ||
+        isStrictTxIdMatch(txIdFromDetails, cleanPixTxId) ||
+        isStrictTxIdMatch(txIdFromDetails, cleanExtTxId) ||
+        isStrictTxIdMatch(txIdFromDetails, cleanPkgPixTxId)
+      )
+    );
+
+    // Critério 2: Valor correspondente exato (quando já há valor pago anteriormente, SÓ aceita o saldo pendente complementar)
+    const amountMatched = hasPriorPaidExtrato
+      ? (pendingAmount > 0 && Math.abs(txValor - pendingAmount) < 0.50)
+      : (
+          (expectedAmount > 0 && Math.abs(txValor - expectedAmount) < 0.05) ||
+          (pendingAmount > 0 && Math.abs(txValor - pendingAmount) < 0.05)
+        );
+
+    // Mesmo quando o txId casa, exige valor compatível quando já houve pagamento prévio OU se o valor divergir muito
+    if (hasPriorPaidExtrato && !amountMatched) {
+      continue;
+    }
+
+    // Se a transação possui um txId explícito de outra reserva ou pacote, não vincula à reserva errada
+    if ((txIdFromDetails.startsWith("RES") || txIdFromDetails.startsWith("PKG")) && !txIdMatched) {
+      continue;
+    }
+
+    // Critério 3: CPF/CNPJ exato, código explícito na descrição PIX ou nome completo/sobrenome compatível (nunca 1º nome solto)
+    const rawCandidateNames = [
+      r.guestPending || r.informGuestsLater ? "" : (r.guestName || ""),
+      r.requesterInfo?.name || "",
+      r.requesterName || "",
+      r.companyName || "",
+      r.agencyName || "",
+      r.agencyTradeName || "",
+      ...((r.guests || []).map(g => (g?.informLater ? "" : (g?.name || "")))),
+      ...pkgSiblings.flatMap(sib => [
+        sib?.guestPending || sib?.informGuestsLater ? "" : (sib?.guestName || ""),
+        sib?.requesterName || "",
+        sib?.companyName || ""
+      ])
+    ].filter(Boolean);
+
+    const pagadorRaw = `${t.detalhes?.nomePagador || ""} ${t.descricao || ""}`.trim();
+    const pagadorTokens = new Set(normalizeExtratoNameTokens(pagadorRaw));
+    const pagadorNormalized = pagadorRaw
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
+
+    const nameMatched = pagadorTokens.size > 0 && rawCandidateNames.some((candName) => {
+      const candTokens = normalizeExtratoNameTokens(candName);
+      if (candTokens.length >= 2) {
+        const hitCount = candTokens.filter((tok) => pagadorTokens.has(tok)).length;
+        return hitCount >= 2;
+      }
+      if (candTokens.length === 1 && candTokens[0].length >= 6) {
+        return pagadorTokens.has(candTokens[0]) && pagadorNormalized.includes(candTokens[0]);
+      }
+      return false;
+    });
+
+    const cpfPagador = String(t.detalhes?.cpfCnpjPagador || "").replace(/\D/g, "");
+    const allGuestDocs = [
+      r.guestDocument || r.document || "",
+      r.requesterInfo?.cpf || "",
+      r.requesterInfo?.document || "",
+      r.companyCnpj || "",
+      r.agencyCnpj || "",
+      ...((r.guests || []).map(g => g?.cpf || g?.document || "")),
+      ...pkgSiblings.flatMap(sib => [
+        sib?.guestDocument || "",
+        sib?.requesterInfo?.cpf || "",
+        sib?.companyCnpj || ""
+      ])
+    ].map(d => String(d).replace(/\D/g, "")).filter(d => d.length >= 11);
+    const cpfMatched = Boolean(cpfPagador.length >= 11 && allGuestDocs.includes(cpfPagador));
+
+    const descPixUpper = String(t.detalhes?.descricaoPix || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    const descMatched = Boolean(
+      (cleanResCode.length >= 6 && descPixUpper.includes(cleanResCode)) ||
+      cleanRmCodes.some(rc => rc.length >= 6 && descPixUpper.includes(rc)) ||
+      (cleanPkgCode.length >= 6 && descPixUpper.includes(cleanPkgCode))
+    );
+
+    if (txIdMatched || (amountMatched && (cpfMatched || descMatched || nameMatched))) {
+      console.log(`[Banco Inter Extrato] MATCH de pagamento confirmado para ${r.packageCode || r.code}! TxID: ${t.detalhes?.txId || t.idTransacao}, Valor: ${txValor}, Pagador: ${t.detalhes?.nomePagador || t.descricao}`);
+      return {
+        found: true,
+        amount: txValor,
+        paidAt: t.dataInclusao || t.dataTransacao || new Date().toISOString(),
+        endToEndId,
+        txId: t.detalhes?.txId || r.packagePixTxId || r.pixTxId,
+        pagador: t.detalhes?.nomePagador || t.descricao
+      };
+    }
+  }
+
+  return null;
+}
+
 async function checkInterBankingExtratoPix(r) {
   try {
     if (!r) return null;
@@ -102794,170 +104457,7 @@ async function checkInterBankingExtratoPix(r) {
     if (!data || !Array.isArray(data.transacoes) || data.transacoes.length === 0) {
       return null;
     }
-
-    const isPkgExtrato = Boolean((r.packageId || r.packageCode) && !r.pendingStayExtension);
-    const pkgSumExtrato = isPkgExtrato ? computePackageSummary(db, r.packageId || r.packageCode, { computeCardAmountFromPix }) : null;
-    const rmSumExtrato = (!pkgSumExtrato && r.roomMoveGroupId) ? computeRoomMoveConsolidatedSummary(db, r) : null;
-    const hasRmExtrato = Boolean(rmSumExtrato && rmSumExtrato.segments.length > 1);
-
-    const cleanResCode = String(r.code || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    const cleanRmCodes = hasRmExtrato
-      ? rmSumExtrato.allReservationCodes.map(c => String(c || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase()).filter(c => c.length >= 5)
-      : [];
-    const cleanPkgCode = String(r.packageCode || r.packageId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    const cleanPixTxId = String(r.pixTxId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    const cleanExtTxId = String(r.pendingStayExtension?.txid || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    const cleanPkgPixTxId = String(r.packagePixTxId || pkgSumExtrato?.pixTxId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-    const expectedAmount = pkgSumExtrato
-      ? Number(pkgSumExtrato.totalAmount || 0)
-      : (hasRmExtrato ? Number(rmSumExtrato.totalAmount || 0) : Number(r.totalAmount || 0));
-    const basePendingAmt = pkgSumExtrato
-      ? Math.max(0, Number(pkgSumExtrato.pendingAmount || 0))
-      : (hasRmExtrato ? Math.max(0, Number(rmSumExtrato.pendingAmount || 0)) : Math.max(0, expectedAmount - (Number(r.paidAmount) || 0)));
-    const pendingAmount = basePendingAmt > 0 ? basePendingAmt : (Number(r.pendingStayExtension?.amount) || 0);
-    const hasPriorPaidExtrato = pkgSumExtrato
-      ? Number(pkgSumExtrato.paidAmount || 0) > 0.01
-      : (hasRmExtrato ? Number(rmSumExtrato.paidAmount || 0) > 0.01 : Number(r.paidAmount || 0) > 0.01);
-    const extStartIsoExtrato = (r.pendingStayExtension && r.pendingStayExtension.status === "pending_payment")
-      ? String(r.pendingStayExtension.requestedAt || r.pendingStayExtension.createdAt || "")
-      : "";
-    const extStartMsExtrato = extStartIsoExtrato ? new Date(extStartIsoExtrato).getTime() : NaN;
-    const extStartDateBrExtrato = Number.isFinite(extStartMsExtrato)
-      ? new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(extStartMsExtrato))
-      : "";
-
-    for (const t of data.transacoes) {
-      if (t.tipoTransacao !== "PIX" || t.tipoOperacao !== "C") continue;
-
-      const txValor = Number(t.valor || 0);
-      const txIdFromDetails = String(t.detalhes?.txId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-      const endToEndId = t.detalhes?.endToEndId || t.idTransacao;
-
-      if (extStartDateBrExtrato) {
-        const rawTxTimeStr = String(t.dataInclusao || t.dataEntrada || t.dataTransacao || "").trim();
-        const txDateIsoOnly = rawTxTimeStr.slice(0, 10);
-        if (/^\d{4}-\d{2}-\d{2}$/.test(txDateIsoOnly) && txDateIsoOnly < extStartDateBrExtrato) {
-          continue;
-        }
-        if (rawTxTimeStr.includes("T") && Number.isFinite(extStartMsExtrato)) {
-          const parsedTxMs = new Date(rawTxTimeStr).getTime();
-          if (Number.isFinite(parsedTxMs) && parsedTxMs < extStartMsExtrato - 120000) {
-            continue;
-          }
-        }
-      }
-
-      // Impede re-vincular uma transação já contabilizada na própria reserva (ex: sinal antigo vs diária extra)
-      const alreadyClaimedBySelf = Boolean(
-        (endToEndId && r.pixEndToEndId === endToEndId) ||
-        (Array.isArray(r.payments) && r.payments.some(p =>
-          p && (
-            (endToEndId && p.endToEndId === endToEndId) ||
-            (txIdFromDetails && p.txId && String(p.txId).replace(/[^a-zA-Z0-9]/g, "").toUpperCase() === txIdFromDetails)
-          )
-        ))
-      );
-      if (alreadyClaimedBySelf) continue;
-
-      // Verifica se essa transação já foi vinculada a OUTRA reserva (ignorando irmãs do mesmo pacote ou grupo de troca de flat)
-      const alreadyClaimedByOther = (db.reservations || []).some(other =>
-        other.id !== r.id &&
-        !(r.packageId && other.packageId === r.packageId) &&
-        !(r.packageCode && other.packageCode === r.packageCode) &&
-        !(r.roomMoveGroupId && other.roomMoveGroupId === r.roomMoveGroupId) &&
-        (
-          other.pixEndToEndId === endToEndId ||
-          (other.payments || []).some(p => p && p.endToEndId === endToEndId)
-        ) &&
-        other.paymentStatus === "pago_total"
-      );
-      if (alreadyClaimedByOther) continue;
-
-      // Critério 1: txId idêntico ao código da reserva, pacote ou pixTxId
-      const txIdMatched = Boolean(
-        txIdFromDetails && (
-          txIdFromDetails === cleanResCode ||
-          cleanRmCodes.some(rc => txIdFromDetails === rc || txIdFromDetails.includes(rc) || rc.includes(txIdFromDetails)) ||
-          (cleanPkgCode && txIdFromDetails === cleanPkgCode) ||
-          txIdFromDetails === cleanPixTxId ||
-          (cleanExtTxId && txIdFromDetails === cleanExtTxId) ||
-          (cleanPkgPixTxId && txIdFromDetails === cleanPkgPixTxId) ||
-          (cleanResCode.length >= 5 && txIdFromDetails.includes(cleanResCode)) ||
-          (cleanPkgCode.length >= 5 && txIdFromDetails.includes(cleanPkgCode)) ||
-          (cleanPixTxId.length >= 5 && txIdFromDetails.includes(cleanPixTxId)) ||
-          (cleanExtTxId.length >= 5 && (txIdFromDetails.includes(cleanExtTxId) || cleanExtTxId.includes(txIdFromDetails))) ||
-          (cleanPkgPixTxId.length >= 5 && txIdFromDetails.includes(cleanPkgPixTxId)) ||
-          (cleanResCode.length >= 5 && cleanResCode.includes(txIdFromDetails)) ||
-          (cleanPkgCode.length >= 5 && cleanPkgCode.includes(txIdFromDetails))
-        )
-      );
-
-      // Critério 2: Valor correspondente exato (quando já há valor pago anteriormente, SÓ aceita o saldo pendente complementar, nunca o total antigo nem o sinal antigo!)
-      const amountMatched = hasPriorPaidExtrato
-        ? (pendingAmount > 0 && Math.abs(txValor - pendingAmount) < 0.50)
-        : (Math.abs(txValor - expectedAmount) < 0.05 || (pendingAmount > 0 && Math.abs(txValor - pendingAmount) < 0.05));
-
-      // Quando já há pagamento prévio na reserva (sinal/estadia inicial), mesmo se o txId bater com o código da reserva, o valor PRECISA bater com o saldo pendente atual!
-      if (hasPriorPaidExtrato && !amountMatched) {
-        continue;
-      }
-
-      // Se a transação possui um txId explícito de outra reserva ou pacote, não vincula à reserva errada
-      if ((txIdFromDetails.startsWith("RES") || txIdFromDetails.startsWith("PKG")) && !txIdMatched) {
-        continue;
-      }
-
-      // Critério 3: Nome do pagador (titular, acompanhantes ou solicitante/empresa do pacote) ou CPF/CNPJ ou descrição PIX
-      const allGuestNames = [
-        r.guestName || "",
-        r.requesterInfo?.name || "",
-        r.requesterName || "",
-        r.companyName || "",
-        r.agencyName || "",
-        r.agencyTradeName || "",
-        ...((r.guests || []).map(g => g?.name || ""))
-      ].map(n => n.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim()).filter(Boolean);
-
-      const pagadorNormalized = (t.detalhes?.nomePagador || t.descricao || "")
-        .normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
-
-      const nameMatched = allGuestNames.some(gn => {
-        const first = gn.split(" ")[0] || "";
-        return first.length >= 3 && pagadorNormalized.includes(first);
-      });
-
-      const cpfPagador = String(t.detalhes?.cpfCnpjPagador || "").replace(/\D/g, "");
-      const allGuestDocs = [
-        r.guestDocument || r.document || "",
-        r.requesterInfo?.cpf || "",
-        r.requesterInfo?.document || "",
-        r.companyCnpj || "",
-        r.agencyCnpj || "",
-        ...((r.guests || []).map(g => g?.cpf || g?.document || ""))
-      ].map(d => String(d).replace(/\D/g, "")).filter(d => d.length >= 11);
-      const cpfMatched = Boolean(cpfPagador.length >= 11 && allGuestDocs.includes(cpfPagador));
-
-      const descPixUpper = String(t.detalhes?.descricaoPix || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
-      const descMatched = Boolean(
-        (cleanResCode.length >= 5 && descPixUpper.includes(cleanResCode)) ||
-        cleanRmCodes.some(rc => descPixUpper.includes(rc)) ||
-        (cleanPkgCode.length >= 5 && descPixUpper.includes(cleanPkgCode))
-      );
-
-      if (txIdMatched || (amountMatched && (nameMatched || cpfMatched || descMatched))) {
-        console.log(`[Banco Inter Extrato] MATCH de pagamento confirmado para ${r.packageCode || r.code}! TxID: ${t.detalhes?.txId || t.idTransacao}, Valor: ${txValor}, Pagador: ${t.detalhes?.nomePagador || t.descricao}`);
-        return {
-          found: true,
-          amount: txValor,
-          paidAt: t.dataInclusao || t.dataTransacao || new Date().toISOString(),
-          endToEndId,
-          txId: t.detalhes?.txId || r.packagePixTxId || r.pixTxId,
-          pagador: t.detalhes?.nomePagador || t.descricao
-        };
-      }
-    }
-
-    return null;
+    return matchInterExtratoPixForReservation(r, data.transacoes, db);
   } catch (err) {
     console.error("[Banco Inter Extrato] Falha geral:", err);
     return null;
@@ -103180,6 +104680,9 @@ function isInterCobUnclaimedForReservation(r, cobData, txId, expectedPixAmount =
   const normA = (v) => String(v || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
   const e2e = cobData.pix?.[0]?.endToEndId || "";
   if (e2e) {
+    if (Array.isArray(r.rejectedPixEndToEndIds) && r.rejectedPixEndToEndIds.includes(String(e2e))) {
+      return false;
+    }
     if (r.pixEndToEndId && String(r.pixEndToEndId) === String(e2e)) return false;
     if (Array.isArray(r.payments) && r.payments.some(p => p && p.endToEndId && String(p.endToEndId) === String(e2e))) {
       return false;
@@ -103190,12 +104693,17 @@ function isInterCobUnclaimedForReservation(r, cobData, txId, expectedPixAmount =
       return false;
     }
   }
+  const cobHorario = cobData.pix?.[0]?.horario || "";
+  const cobPaidMs = cobHorario ? new Date(cobHorario).getTime() : NaN;
   if (r.pendingStayExtension && r.pendingStayExtension.status === "pending_payment") {
     const extStartRaw = r.pendingStayExtension.requestedAt || r.pendingStayExtension.createdAt || "";
     const extStartMs = extStartRaw ? new Date(extStartRaw).getTime() : NaN;
-    const cobHorario = cobData.pix?.[0]?.horario || "";
-    const cobPaidMs = cobHorario ? new Date(cobHorario).getTime() : NaN;
     if (Number.isFinite(extStartMs) && Number.isFinite(cobPaidMs) && cobPaidMs < extStartMs - 120000) {
+      return false;
+    }
+  } else if (r.createdAt && Number.isFinite(cobPaidMs)) {
+    const resCreatedMs = new Date(r.createdAt).getTime();
+    if (Number.isFinite(resCreatedMs) && cobPaidMs < resCreatedMs - 120000) {
       return false;
     }
   }
@@ -104775,7 +106283,11 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
       if (pkgSum && !pkgSum.isFaturadoBoleto && pkgSum.pendingAmount > 0) {
         if (pkgSum.pixTxId) {
           const cobData = await checkInterPixCobStatus(pkgSum.pixTxId);
-          if (cobData && (cobData.status === "CONCLUIDA" || (Array.isArray(cobData.pix) && cobData.pix.length > 0))) {
+          if (
+            cobData &&
+            (cobData.status === "CONCLUIDA" || (Array.isArray(cobData.pix) && cobData.pix.length > 0)) &&
+            isInterCobUnclaimedForReservation(r, cobData, pkgSum.pixTxId, pkgSum.pendingAmount)
+          ) {
             const valorPago = Number(cobData.pix?.[0]?.valor || cobData.valor?.original || pkgSum.pendingAmount);
             await confirmReservationPayment(r, {
               amount: valorPago,
@@ -132378,5 +133890,9 @@ export {
   isCartWarmOrAbandonedLead,
   sweepAbandonedCartsAutoRecovery,
   confirmReservationPayment,
-  applyExpiredReservationReactivationGuard
+  applyExpiredReservationReactivationGuard,
+  isInterCobUnclaimedForReservation,
+  appendRejectedPixRefs,
+  collectReservationGatewayRefs,
+  updateMultiFlatPackageFromPayload
 };

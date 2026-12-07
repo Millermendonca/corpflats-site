@@ -1046,9 +1046,8 @@ export function canSwitchToSimplifiedMode({
     hasNonCleaningFlatCharges;
 
   const allowed = !(
-    flatsCount > 1 ||
     guestCount === "3" ||
-    (requesterType !== "guest" && requesterType !== "company") ||
+    (requesterType !== "guest" && requesterType !== "company" && !(flatsCount > 1 && requesterType === "other_person")) ||
     hasUnsupportedPreReserva ||
     channel === "b2b" ||
     channel === "site" ||
