@@ -247,6 +247,59 @@ export function applySimpleCleaningFeeRemove(
   };
 }
 
+export function deriveFlatTariffQuoteForOccupancy(
+  quote: PmsTariffQuoteResponse,
+  guestCount?: number | string,
+  includeBreakfast?: boolean
+): PmsTariffQuoteResponse {
+  const targetGuests = Math.min(3, Math.max(1, Math.round(Number(guestCount) || 1)));
+  const targetBreakfast =
+    includeBreakfast === undefined ? Boolean(quote.includeBreakfast) : Boolean(includeBreakfast);
+  if (targetGuests === quote.guests && targetBreakfast === Boolean(quote.includeBreakfast)) {
+    return quote;
+  }
+  const bfPerGuest = Number(quote.breakfastSurchargePerGuest) || 0;
+  const extraBedFee = Number(quote.extraBedFee) || 0;
+  const adjustedDailyRates = (quote.dailyRates || []).map((item) => {
+    const baseRoom =
+      item.baseRoomRate !== undefined && item.baseRoomRate !== null
+        ? Number(item.baseRoomRate)
+        : Math.max(
+            0,
+            round2Money(
+              Number(item.rate || 0) -
+                Number(item.breakfastAddon || 0) -
+                Number(item.extraBedAddon || 0)
+            )
+          );
+    const breakfastAddon = targetBreakfast ? round2Money(bfPerGuest * targetGuests) : 0;
+    const extraBedAddon = targetGuests >= 3 ? extraBedFee : 0;
+    const rate = round2Money(baseRoom + breakfastAddon + extraBedAddon);
+    return {
+      ...item,
+      baseRoomRate: baseRoom,
+      breakfastAddon,
+      extraBedAddon,
+      rate,
+    };
+  });
+  const nightsSubtotal = round2Money(
+    adjustedDailyRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0)
+  );
+  const avgDailyRate =
+    adjustedDailyRates.length > 0 ? round2Money(nightsSubtotal / adjustedDailyRates.length) : 0;
+  const totalAmount = round2Money(nightsSubtotal + (Number(quote.cleaningFee) || 0));
+  return {
+    ...quote,
+    guests: targetGuests,
+    includeBreakfast: targetBreakfast,
+    dailyRates: adjustedDailyRates,
+    nightsSubtotal,
+    avgDailyRate,
+    totalAmount,
+  };
+}
+
 export function applyTariffQuoteToFlatState<
   TFlat extends {
     dailyRate: string;

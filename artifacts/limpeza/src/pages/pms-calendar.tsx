@@ -117,6 +117,7 @@ import {
   applySimpleCleaningFeeRemove,
   applyPerNightRateEdit,
   applyAllNightsDelta,
+  deriveFlatTariffQuoteForOccupancy,
   applyTariffQuoteToFlatState,
   applyFixedTariffToFlatState,
   resolveEntityFixedTariff,
@@ -10737,6 +10738,7 @@ export default function PmsCalendar(props?: {
       informGuestsLater: true,
       includeBreakfast: pFlat.includeBreakfast,
       twinBeds: Boolean(pFlat.twinBeds),
+      extraMattress: pFlat.guestCount === "3" ? true : Boolean(pFlat.extraMattress),
       dailyRate: String(baseRate),
       dailyRates: builtRates,
       charges: initCharges,
@@ -10920,6 +10922,9 @@ export default function PmsCalendar(props?: {
     const nextFlats = formFlats.map(fl => {
       if (fl.uid !== uid) return fl;
       let merged = { ...fl, ...patch };
+      if (patch.guestCount === "3" && patch.extraMattress === undefined) {
+        merged = { ...merged, extraMattress: true };
+      }
       if (opts?.syncPrimaryDates) {
         const pCin = primaryFlat.checkinDate;
         const pCout = primaryFlat.checkoutDate;
@@ -11448,12 +11453,13 @@ export default function PmsCalendar(props?: {
         const nextFlats = latestFlats.map((fl, idx) => {
           if (idx === 0) return nextFlat;
           if (!applyToAllSimpleFlats) return fl;
+          const flQuote = deriveFlatTariffQuoteForOccupancy(quote, fl.guestCount, fl.includeBreakfast);
           const flCin = fl.sameDatesAsPrimary ? firstFlat.checkinDate : fl.checkinDate;
           const flCout = fl.sameDatesAsPrimary ? firstFlat.checkoutDate : fl.checkoutDate;
           if (flCin === firstFlat.checkinDate && flCout === firstFlat.checkoutDate) {
-            return applyTariffQuoteToFlatState(fl, quote).nextFlat;
+            return applyTariffQuoteToFlatState(fl, flQuote).nextFlat;
           }
-          const avgRateQuote = quote.avgDailyRate || Number(nextFlat.dailyRate) || 0;
+          const avgRateQuote = flQuote.avgDailyRate || Number(nextFlat.dailyRate) || 0;
           const rebuilt = buildReservationDailyRates(flCin, flCout, avgRateQuote, channel);
           const cleanCopy = (nextFlat.charges || []).find((c) => c.type === "cleaning");
           const nonClean = (fl.charges || []).filter((c) => c.type !== "cleaning");
@@ -11530,6 +11536,10 @@ export default function PmsCalendar(props?: {
       }
     }
   };
+
+  const multiFlatOccupancySig = simpleMultiFlatMode
+    ? formFlats.map((fl) => `${fl.guestCount || "1"}:${fl.includeBreakfast ? 1 : 0}`).join(",")
+    : "";
 
   useEffect(() => {
     if (
@@ -11641,6 +11651,7 @@ export default function PmsCalendar(props?: {
     primaryFlat.guestCount,
     primaryFlat.includeBreakfast,
     primaryFlat.flatId,
+    multiFlatOccupancySig,
     activeFixedTariff,
   ]);
 

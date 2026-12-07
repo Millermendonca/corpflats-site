@@ -61,6 +61,7 @@ export interface SimpleMultiFlatItemLike {
   };
   includeBreakfast: boolean;
   twinBeds: boolean;
+  extraMattress?: boolean;
   dailyRate: string;
   dailyRates: SimpleDailyRateItem[];
   charges: SimpleChargeItem[];
@@ -732,7 +733,7 @@ export function SimplifiedMultiFlatSection({
                     : "border-border"
                 )}
               >
-                {/* Linha superior: Flat # + Seletor Apt + 1/2 Hósp + Casal/Twin + Subtotal */}
+                {/* Linha superior: Flat # + Seletor Apt + 1/2/3 Hósp + Casal/Twin + Colchão Extra + Subtotal */}
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5 flex-wrap flex-1 min-w-0">
                     <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-black px-2 py-0.5 hover:bg-[#091E26] shrink-0">
@@ -778,20 +779,35 @@ export function SimplifiedMultiFlatSection({
                       </Select>
                     </div>
 
-                    {/* 1 ou 2 Hóspedes */}
+                    {/* 1, 2 ou 3 Hóspedes */}
                     <div className="inline-flex rounded-lg border border-border p-0.5 bg-muted/40 shrink-0">
-                      {(["1", "2"] as const).map((cnt) => (
+                      {(["1", "2", "3"] as const).map((cnt) => (
                         <button
                           key={cnt}
                           type="button"
-                          onClick={() => onPatchFlat(fl.uid, { guestCount: cnt })}
+                          aria-pressed={fl.guestCount === cnt}
+                          onClick={() =>
+                            onPatchFlat(fl.uid, {
+                              guestCount: cnt,
+                              extraMattress:
+                                cnt === "3"
+                                  ? true
+                                  : fl.guestCount === "3"
+                                    ? false
+                                    : Boolean(fl.extraMattress),
+                            })
+                          }
                           className={cn(
                             "h-6 px-2 rounded-md text-[10.5px] font-extrabold transition-colors cursor-pointer flex items-center gap-0.5",
                             fl.guestCount === cnt
                               ? "bg-[#0F3D4C] text-white"
                               : "text-muted-foreground hover:text-foreground"
                           )}
-                          title={`${cnt} ${cnt === "1" ? "hóspede" : "hóspedes"}`}
+                          title={
+                            cnt === "3"
+                              ? "3 hóspedes (marca Colchão Extra automaticamente)"
+                              : `${cnt} ${cnt === "1" ? "hóspede" : "hóspedes"}`
+                          }
                         >
                           {cnt === "1" ? <User className="w-3 h-3" /> : <Users className="w-3 h-3" />}
                           <span>{cnt}</span>
@@ -815,6 +831,44 @@ export function SimplifiedMultiFlatSection({
                       <BedDouble className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                       <span>{fl.twinBeds ? "2 Solteiro" : "Casal"}</span>
                     </button>
+
+                    {/* Colchão Extra (marcado automaticamente com 3 hóspedes; opcional para 1-2) */}
+                    {(() => {
+                      const isThreeGuests = fl.guestCount === "3";
+                      const extraMattressActive = Boolean(fl.extraMattress || isThreeGuests);
+                      return (
+                        <button
+                          type="button"
+                          aria-pressed={extraMattressActive}
+                          onClick={() => {
+                            if (isThreeGuests) {
+                              if (!fl.extraMattress) onPatchFlat(fl.uid, { extraMattress: true });
+                              return;
+                            }
+                            onPatchFlat(fl.uid, { extraMattress: !fl.extraMattress });
+                          }}
+                          className={cn(
+                            "h-7 px-2 rounded-lg border text-[10.5px] font-bold transition-colors flex items-center gap-1 shrink-0",
+                            extraMattressActive
+                              ? "bg-[#091E26] border-[#C5A059]/70 text-[#E5C98B] shadow-xs"
+                              : "bg-background border-border text-muted-foreground hover:text-foreground hover:border-[#0F3D4C]/40",
+                            isThreeGuests ? "cursor-default" : "cursor-pointer"
+                          )}
+                          title={
+                            isThreeGuests
+                              ? "Colchão Extra marcado automaticamente para 3 hóspedes"
+                              : "Marcar ou desmarcar Colchão Extra neste flat"
+                          }
+                        >
+                          {extraMattressActive ? (
+                            <Check className="w-3 h-3 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Plus className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>Colchão Extra</span>
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">

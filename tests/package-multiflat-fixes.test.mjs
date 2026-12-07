@@ -20,6 +20,10 @@ import {
   validateSimplifiedMultiFlatSubmit,
 } from "../artifacts/limpeza/src/lib/package-reservation-helpers.ts";
 import {
+  deriveFlatTariffQuoteForOccupancy,
+  applyTariffQuoteToFlatState,
+} from "../artifacts/limpeza/src/lib/simplified-reservation-pricing.ts";
+import {
   cancelSinglePackageFlat,
   dispatchPackagePreReservationCreated,
   computePackageSummary,
@@ -1067,4 +1071,85 @@ test("templates de pré-reserva e reserva confirmada pendente (1 flat): texto en
   assert.doesNotMatch(legacyDb.whatsappQueue[0].renderedMessage, /https?:\/\//i);
   assert.doesNotMatch(legacyDb.whatsappQueue[0].renderedMessage, /000201/);
   assert.equal(legacyDb.whatsappQueue[0].renderedButtons.length, 2);
+});
+
+// ============================================================================
+// 8. RESERVA RÁPIDA MULTI-FLAT — 3 Hóspedes + Colchão Extra + Tarifário por Flat
+// ============================================================================
+
+test("deriveFlatTariffQuoteForOccupancy: aplica adicional de 3º hóspede/colchão e café por ocupação de cada flat", () => {
+  const baseQuoteFor1Guest = {
+    success: true,
+    checkin: "2027-05-10",
+    checkout: "2027-05-12",
+    nights: 2,
+    channel: "whatsapp",
+    normalizedChannel: "direct",
+    flatId: null,
+    guests: 1,
+    includeBreakfast: false,
+    channelMarkupPct: 0,
+    stayDiscountPct: 0,
+    breakfastSurchargePerGuest: 20,
+    breakfastSurchargeBase: 20,
+    extraBedFee: 60,
+    cleaningFee: 50,
+    cleaningFeeEnabled: true,
+    cleaningFeeBaseAmount: 50,
+    cleaningFeeType: "per_stay",
+    defaultCleaningFeeForChannel: 50,
+    nightsSubtotal: 500,
+    avgDailyRate: 250,
+    totalAmount: 550,
+    hasMixedNightRates: false,
+    dailyRates: [
+      { date: "2027-05-10", rate: 250, channel: "whatsapp", baseRoomRate: 250, breakfastAddon: 0, extraBedAddon: 0 },
+      { date: "2027-05-11", rate: 250, channel: "whatsapp", baseRoomRate: 250, breakfastAddon: 0, extraBedAddon: 0 },
+    ],
+  };
+
+  // Flat 1 (1 hóspede) mantém exatamente a cotação base
+  const q1 = deriveFlatTariffQuoteForOccupancy(baseQuoteFor1Guest, "1", false);
+  assert.equal(q1.avgDailyRate, 250);
+  assert.equal(q1.totalAmount, 550);
+
+  // Flat 2 (3 hóspedes, sem café) recebe +R$ 60/noite do 3º hóspede/colchão extra
+  const q3NoBf = deriveFlatTariffQuoteForOccupancy(baseQuoteFor1Guest, "3", false);
+  assert.equal(q3NoBf.guests, 3);
+  assert.equal(q3NoBf.avgDailyRate, 310);
+  assert.equal(q3NoBf.nightsSubtotal, 620);
+  assert.equal(q3NoBf.totalAmount, 670);
+
+  // Flat 3 (3 hóspedes, com café) recebe 3 x R$ 20 + R$ 60 = +R$ 120/noite
+  const q3WithBf = deriveFlatTariffQuoteForOccupancy(baseQuoteFor1Guest, "3", true);
+  assert.equal(q3WithBf.avgDailyRate, 370);
+  assert.equal(q3WithBf.nightsSubtotal, 740);
+  assert.equal(q3WithBf.totalAmount, 790);
+
+  // A partir de uma cotação para 3 hóspedes, Flat irmão com 1 hóspede NÃO herda extraBedFee
+  const qBackTo1 = deriveFlatTariffQuoteForOccupancy(q3WithBf, "1", true);
+  assert.equal(qBackTo1.avgDailyRate, 270);
+  assert.equal(qBackTo1.nightsSubtotal, 540);
+  assert.equal(qBackTo1.totalAmount, 590);
+
+  const flatMock = {
+    dailyRate: "250",
+    dailyRates: [],
+    charges: [],
+    rateioTargetInput: "",
+  };
+  const applied = applyTariffQuoteToFlatState(flatMock, q3NoBf);
+  assert.equal(applied.totalAmount, 670);
+  assert.equal(applied.nextFlat.dailyRate, "310");
+});
+
+test("SimplifiedMultiFlatSection: expõe opção 1/2/3 hóspedes e marca extraMattress automaticamente em 3 hóspedes", () => {
+  const src = fs.readFileSync(
+    path.resolve("artifacts/limpeza/src/components/simplified-multi-flat-section.tsx"),
+    "utf8"
+  );
+  assert.match(src, /\(\["1",\s*"2",\s*"3"\]\s*as\s*const\)/, "Seletor de hóspedes deve incluir 1, 2 e 3");
+  assert.match(src, /extraMattress\?\s*:\s*boolean/, "Interface SimpleMultiFlatItemLike deve declarar extraMattress");
+  assert.match(src, /cnt === "3"\s*\?\s*true/, "Selecionar 3 hóspedes deve marcar extraMattress: true automaticamente");
+  assert.match(src, /Colchão Extra/, "Deve exibir o botão/indicador de Colchão Extra por flat");
 });
