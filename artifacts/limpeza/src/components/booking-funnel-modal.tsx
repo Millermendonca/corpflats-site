@@ -1141,15 +1141,30 @@ export function BookingFunnelModal({
   const [showExitIntent, setShowExitIntent] = useState(false)
   const exitIntentTriggeredRef = useRef(false)
 
+  const resolveConfirmedPortalPath = (resObj: any): string => {
+    if (!resObj) return "";
+    const pkgPath = String(resObj?.packageSummary?.packagePortalPath || "").trim();
+    if (pkgPath) return pkgPath;
+    const resCode = String(resObj?.code || resObj?.reservationCode || resObj?.id || "").trim();
+    if (!resCode) return "";
+    if (resCode.toUpperCase().startsWith("PKG-")) {
+      const reqTok = String(
+        resObj?.packageSummary?.requesterPortalToken || resObj?.requesterPortalToken || ""
+      ).trim();
+      return `/solicitante/${encodeURIComponent(resCode)}${reqTok ? `?t=${encodeURIComponent(reqTok)}` : ""}`;
+    }
+    return `/minha-reserva/${encodeURIComponent(resCode)}`;
+  };
+
   const handleForceCloseModal = () => {
-    const resCode = confirmedReservation?.code || confirmedReservation?.id;
+    const targetPath = resolveConfirmedPortalPath(confirmedReservation);
     setShowExitIntent(false);
     onOpenChange(false);
     if (currentStep === 4) {
       setTimeout(() => {
         handleResetAndNewBooking();
-        if (resCode) {
-          setLocation(`/minha-reserva/${resCode}`);
+        if (targetPath) {
+          setLocation(targetPath);
         }
       }, 150);
     }
@@ -4015,16 +4030,20 @@ export function BookingFunnelModal({
             <div className="pt-1">
               <Button
                 onClick={() => {
-                  const resCode = confirmedReservation?.code || confirmedReservation?.id;
+                  const targetPath = resolveConfirmedPortalPath(confirmedReservation);
                   onOpenChange(false);
-                  if (resCode) {
-                    setLocation(`/minha-reserva/${resCode}`);
+                  if (targetPath) {
+                    setLocation(targetPath);
                   }
                 }}
-                className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 text-xs font-bold rounded-xl h-11 gap-2 shadow-md"
+                className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 text-xs font-bold rounded-xl min-h-[44px] h-11 gap-2 shadow-md"
               >
-                <span>Concluir e Acessar Minha Reserva</span>
-                <ArrowRight className="w-4 h-4 text-[#E5C98B]" />
+                <span>
+                  {String(confirmedReservation?.code || "").toUpperCase().startsWith("PKG-")
+                    ? "Concluir e Abrir Portal do Solicitante"
+                    : "Concluir e Acessar Minha Reserva"}
+                </span>
+                <ArrowRight className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
               </Button>
             </div>
           </div>

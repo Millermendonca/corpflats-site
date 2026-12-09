@@ -18953,7 +18953,19 @@ export async function generateSofiaRealtimeAssistance({
   const hostBase = "https://corpflats.com.br";
   const checkinLink = res ? getCheckinUrlSync(res, 1, hostBase, db) : `${hostBase}/pre-checkin`;
   const cafeLink = resCode ? `${hostBase}/minha-reserva/${resCode}/cafe` : `${hostBase}/cafe`;
-  const portalLink = resCode ? `${hostBase}/minha-reserva/${resCode}` : `${hostBase}/minha-reserva`;
+  const isPkgQuickCode = /^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim());
+  const quickReqTok = String(
+    res?.requesterPortalToken ||
+    (isPkgQuickCode && Array.isArray(db?.reservations)
+      ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === String(resCode).trim().toUpperCase() && x.requesterPortalToken)?.requesterPortalToken
+      : "") ||
+    ""
+  ).trim();
+  const portalLink = resCode
+    ? (isPkgQuickCode
+        ? `${hostBase}/solicitante/${encodeURIComponent(String(resCode).trim().toUpperCase())}${quickReqTok ? `?t=${encodeURIComponent(quickReqTok)}` : ""}`
+        : `${hostBase}/minha-reserva/${resCode}`)
+    : `${hostBase}/minha-reserva`;
   const checkoutLink = resCode ? `${hostBase}/checkout/${resCode}` : `${hostBase}/checkout`;
   const pixLink = resCode ? `${hostBase}/copiar-pix/${resCode}` : `${hostBase}/copiar-pix`;
   const wifiNet = flatNumber ? `apto ${flatNumber}` : "apto {número do flat}";
@@ -22310,9 +22322,21 @@ export async function handleManagerExtensionReply({
   const buildIntegratedExtensionCharge = async (resObj, txPrefix = "EXT") => {
     const codeStr = String(resObj?.code || curResCode || resObj?.id || "EXT").replace(/[^a-zA-Z0-9]/g, "").slice(0, 12);
     const cleanTxId = `${txPrefix}${codeStr}${Date.now().toString(36).toUpperCase()}`.replace(/[^a-zA-Z0-9]/g, "").slice(0, 25);
-    const baseUrl = String(db?.settings?.baseUrl || (typeof process !== "undefined" && process.env?.SERVER_BASE_URL) || "https://reservas.corpflats.com.br").replace(/\/$/, "");
+    const baseUrl = String(db?.settings?.baseUrl || (typeof process !== "undefined" && process.env?.SERVER_BASE_URL) || "https://corpflats.com.br").replace(/\/$/, "");
     const portalCode = resObj?.code || curResCode || resObj?.id || "";
-    const paymentUrl = portalCode ? `${baseUrl}/minha-reserva/${encodeURIComponent(portalCode)}` : `${baseUrl}/reservar`;
+    const isPkgExtPortal = /^PKG-[A-Z0-9]{4,12}$/i.test(String(portalCode || "").trim());
+    const extPkgTok = String(
+      resObj?.requesterPortalToken ||
+      (isPkgExtPortal && Array.isArray(db?.reservations)
+        ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === String(portalCode).trim().toUpperCase() && x.requesterPortalToken)?.requesterPortalToken
+        : "") ||
+      ""
+    ).trim();
+    const paymentUrl = portalCode
+      ? (isPkgExtPortal
+          ? `${baseUrl}/solicitante/${encodeURIComponent(String(portalCode).trim().toUpperCase())}${extPkgTok ? `?t=${encodeURIComponent(extPkgTok)}` : ""}`
+          : `${baseUrl}/minha-reserva/${encodeURIComponent(portalCode)}`)
+      : `${baseUrl}/reservar`;
 
     let pixCopiaECola = generateStaticPixPayload({
       pixKey: db?.settings?.interConfig?.pixKey || "47964813000165",

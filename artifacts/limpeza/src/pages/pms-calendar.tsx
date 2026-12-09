@@ -17961,7 +17961,11 @@ export default function PmsCalendar(props?: {
                             variant="outline"
                             size="sm"
                             onClick={() => {
-                              const reqToken = String(selectedRes.requesterPortalToken || "").trim()
+                              const reqToken = String(
+                                selectedRes.requesterPortalToken ||
+                                activeSiblings.find((s: any) => s?.requesterPortalToken)?.requesterPortalToken ||
+                                ""
+                              ).trim()
                               const url = selectedRes.requesterPortalPath
                                 ? `${window.location.origin}${selectedRes.requesterPortalPath}`
                                 : `${window.location.origin}/solicitante/${encodeURIComponent(pkgCode)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}`
@@ -22403,7 +22407,14 @@ export default function PmsCalendar(props?: {
                               onClick={() => {
                                 const origin = typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br";
                                 const pkgCodeLink = editingPackageCode || selectedRes.packageCode || selectedRes.packageId;
-                                const reqTok = selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : "";
+                                const resolvedPkgTok = String(
+                                  selectedRes.requesterPortalToken ||
+                                  (pkgCodeLink
+                                    ? (data.reservations || []).find((r: any) => r && String(r.packageCode || r.packageId || "").toUpperCase() === String(pkgCodeLink).toUpperCase() && r.requesterPortalToken)?.requesterPortalToken
+                                    : "") ||
+                                  ""
+                                ).trim();
+                                const reqTok = resolvedPkgTok ? `?t=${encodeURIComponent(resolvedPkgTok)}` : "";
                                 const hasPrivacyReceipt = Boolean(
                                   selectedRes.hideFinancialForGuest ||
                                   selectedRes.nfHideFromGuest ||
@@ -24108,7 +24119,14 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                 Boolean(selectedRes.agencyId || selectedRes.b2bReservationNumber) ||
                 (selectedRes.requesterType && selectedRes.requesterType !== "guest" && !selectedRes.requesterIsGuest1)
               )
-              const reqTokForLinks = selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : ""
+              const resolvedLinkTok = String(
+                selectedRes.requesterPortalToken ||
+                (pkgCode
+                  ? (data.reservations || []).find((r: any) => r && String(r.packageCode || r.packageId || "").toUpperCase() === String(pkgCode).toUpperCase() && r.requesterPortalToken)?.requesterPortalToken
+                  : "") ||
+                ""
+              ).trim()
+              const reqTokForLinks = resolvedLinkTok ? `?t=${encodeURIComponent(resolvedLinkTok)}` : ""
 
               const linksList = [
                 ...(pkgCode

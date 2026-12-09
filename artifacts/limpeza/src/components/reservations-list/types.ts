@@ -149,6 +149,7 @@ export interface UnifiedReservationRow {
   packageCode?: string | null;
   packageIndex?: number | null;
   packageTotalFlats?: number | null;
+  requesterPortalToken?: string | null;
   roomMoveGroupId?: string | null;
   transferredToFlatNumber?: string | null;
   transferredFromFlatNumber?: string | null;

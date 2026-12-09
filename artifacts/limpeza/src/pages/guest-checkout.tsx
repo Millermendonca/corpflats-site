@@ -12,6 +12,7 @@ import {
 } from "lucide-react"
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo"
 import { DirectBookingPerkCard } from "@/components/direct-booking-perk-card"
+import { CheckoutNfseRequestCard } from "@/components/checkout-nfse-request-card"
 
 interface ReservationContext {
   id: string | number
@@ -242,6 +243,11 @@ export default function GuestCheckout() {
                   </p>
                 </div>
               </div>
+
+              {/* Autoatendimento de Nota Fiscal (NFS-e) — CPF ou CNPJ com CRM + WhatsApp + Visualização na Tela */}
+              {(resContext?.code || code) && (
+                <CheckoutNfseRequestCard code={resContext?.code || code} />
+              )}
 
               {/* Mensagem de Gratidão */}
               <div className="py-2 space-y-2">

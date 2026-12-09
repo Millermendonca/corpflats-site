@@ -320,8 +320,9 @@ export function ReservationHoverCard({
     : (STATUS_MAP[resItem.status] || STATUS_MAP.confirmada)
   const originUrl = typeof window !== "undefined" ? window.location.origin : "https://corpflats.com.br"
   const portalUrl = `${originUrl}/minha-reserva/${resItem.code || resItem.id}`
+  const pkgReqTok = String(resItem.requesterPortalToken || "").trim()
   const pkgPaymentUrl = resItem.packageCode
-    ? `${originUrl}/minha-reserva/${encodeURIComponent(resItem.packageCode)}?requester=1`
+    ? `${originUrl}/solicitante/${encodeURIComponent(resItem.packageCode)}${pkgReqTok ? `?t=${encodeURIComponent(pkgReqTok)}` : ""}`
     : null
   const pkgCredentialUrl = resItem.packageCode
     ? `${originUrl}/credenciamento/${encodeURIComponent(resItem.packageCode)}`

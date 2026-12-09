@@ -821,6 +821,111 @@ export function injectSessionContext(params = {}) {
     reservaSessao.alertas_telefone_hospede_invalido = alertasTelefoneHospedeInvalido;
   }
 
+  // Expõe pacotes multi-flat e outras reservas ativas/futuras simultâneas do mesmo telefone
+  // (ex.: reserva individual de hoje como reserva_atual + pacote PKG-* simultâneo como solicitante).
+  const baseUrlGlobal = String(
+    db?.settings?.baseUrl ||
+    (typeof process !== 'undefined' && (process.env?.APP_BASE_URL || process.env?.SERVER_BASE_URL)) ||
+    'https://corpflats.com.br'
+  ).replace(/\/+$/, '');
+  const pacotesVinculadosSolicitante = [];
+  const outrasReservasAtivasOuFuturas = [];
+  const seenPkgCodesConcurrent = new Set();
+  if (reservaSessao?.pacote_multi_flat?.packageCode) {
+    seenPkgCodesConcurrent.add(String(reservaSessao.pacote_multi_flat.packageCode).trim().toUpperCase());
+  }
+  const sourceResIdNum = sourceRes?.id != null ? Number(sourceRes.id) : null;
+  const sourceResCodeUpper = String(sourceRes?.code || sourceRes?.reservationCode || reservaSessao?.id || '')
+    .trim()
+    .toUpperCase();
+
+  for (const cand of matchingReservations) {
+    if (!cand || cand.isRoomMoveHistoricalSegment) continue;
+    if (!isReservationActiveOrFuture(cand, todayStr, nowMs)) continue;
+
+    const candPkgCode = String(cand.packageCode || cand.packageId || '').trim();
+    const candPriv = evaluateReservationFinancialPrivacy(cand, cleanPhone, guestContext);
+
+    if (candPkgCode && candPriv.isSenderRequester && !candPriv.ocultarFinanceiro && db) {
+      const pkgKeyUpper = candPkgCode.toUpperCase();
+      if (!seenPkgCodesConcurrent.has(pkgKeyUpper)) {
+        seenPkgCodesConcurrent.add(pkgKeyUpper);
+        const s = computePackageSummary(db, candPkgCode, {
+          baseUrl: baseUrlGlobal,
+          computeCardAmountFromPix,
+        });
+        if (s && s.activeFlatsCount > 0) {
+          pacotesVinculadosSolicitante.push({
+            packageCode: s.packageCode,
+            codigo_pacote: s.packageCode,
+            quantidade_flats_ativos: s.activeFlatsCount,
+            status_pagamento_pacote: s.isPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE',
+            valor_total_pacote: s.totalAmount,
+            valor_pago_pacote: s.paidAmount,
+            valor_pendente_pacote: s.pendingAmount,
+            precisa_cadastrar_hospedes: s.needsGuestCredentials,
+            packagePortalUrl: s.packagePortalUrl,
+            batchCredentialUrl: s.batchCredentialUrl,
+            link_pacote: s.packagePortalUrl,
+            link_credenciamento: s.batchCredentialUrl,
+            flats: s.items
+              .filter((it) => it.isActive)
+              .map((it) => ({
+                codigo_reserva: it.code,
+                flat: it.flatNumber,
+                data_checkin: it.checkinDate,
+                data_checkout: it.checkoutDate,
+                quantidade_hospedes: it.guestCount,
+                hospede_titular: it.informGuestsLater ? 'A informar após pagamento' : it.guestName,
+                valor_flat: it.totalAmount,
+              })),
+          });
+        }
+      }
+      continue;
+    }
+
+    const candFlat = String(cand.flatNumber || 'S/N');
+    const candCode = String(
+      cand.code ||
+      cand.reservationCode ||
+      (cand.id != null ? `RES-${candFlat}-${String(cand.id).padStart(4, '0')}` : `RES-${candFlat}`)
+    ).trim();
+    const isSameAsSource =
+      (sourceResIdNum != null && cand.id != null && Number(cand.id) === sourceResIdNum) ||
+      (sourceResCodeUpper && candCode.toUpperCase() === sourceResCodeUpper);
+    if (isSameAsSource) continue;
+    if (candPkgCode && seenPkgCodesConcurrent.has(candPkgCode.toUpperCase())) continue;
+
+    const candGuestQ = candPriv.isCompanionSender ? `?guest=${candPriv.matchedCompanionGuestNumber}` : '';
+    const candStL = String(cand.status || '').toLowerCase().trim();
+    const candPayL = String(cand.paymentStatus || '').toLowerCase().trim();
+    const candUnpaidPre = ['pre_reserva', 'pendente', 'pending_payment'].includes(candStL);
+    const candIsPaid = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(candPayL);
+
+    outrasReservasAtivasOuFuturas.push({
+      reserva_id: candCode,
+      nome_imovel: `Flat ${candFlat}`,
+      data_checkin: String(cand.checkinDate || '').slice(0, 10),
+      data_checkout: String(cand.checkoutDate || '').slice(0, 10),
+      status_reserva: candUnpaidPre ? 'PRE_RESERVA' : 'CONFIRMADA',
+      papel_remetente: candPriv.isSenderRequester
+        ? 'SOLICITANTE'
+        : candPriv.isCompanionSender
+          ? 'ACOMPANHANTE'
+          : 'HOSPEDE_TITULAR',
+      ocultar_financeiro: candPriv.ocultarFinanceiro,
+      ...(candPriv.ocultarFinanceiro
+        ? {}
+        : {
+            status_pagamento: candIsPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE',
+            valor_total: round2Local(Number(cand.totalAmount || 0)),
+          }),
+      link_portal_hospede: `${baseUrlGlobal}/minha-reserva/${candCode}${candGuestQ}`,
+      link_pre_checkin: candUnpaidPre ? null : `${baseUrlGlobal}/pre-checkin/${candCode}${candGuestQ}`,
+    });
+  }
+
   const veiculoPendente =
     runtime?.conversation?.pendingVehicle ||
     matchedGuest?.pendingVehicle ||
@@ -857,6 +962,12 @@ export function injectSessionContext(params = {}) {
     dados_hospede: dadosHospede,
     reserva_ativa: reservaSessao,
     reserva_atual: reservaSessao,
+    ...(pacotesVinculadosSolicitante.length > 0
+      ? { pacotes_vinculados_solicitante: pacotesVinculadosSolicitante }
+      : {}),
+    ...(outrasReservasAtivasOuFuturas.length > 0
+      ? { outras_reservas_ativas_ou_futuras: outrasReservasAtivasOuFuturas.slice(0, 6) }
+      : {}),
     ...(isPastOrCompletedSourceRes && reservaSessao ? { ultima_reserva_encerrada: reservaSessao } : {}),
     ...(veiculoCadastroCrm ? { veiculo_cadastro_crm: veiculoCadastroCrm } : {}),
     ...(alertaOperacionalEnergia ? { alerta_operacional_energia: alertaOperacionalEnergia } : {}),
@@ -918,6 +1029,12 @@ export function buildContextoSessaoJson(context) {
       cadastro_hospede_existente: Boolean(context?.cadastro_hospede_existente || context?.dados_hospede || context?.hospede),
       dados_hospede: context?.dados_hospede || context?.hospede || null,
       reserva_atual: isEndedStay ? null : sanitizedRes,
+      ...(Array.isArray(context?.pacotes_vinculados_solicitante) && context.pacotes_vinculados_solicitante.length > 0
+        ? { pacotes_vinculados_solicitante: context.pacotes_vinculados_solicitante }
+        : {}),
+      ...(Array.isArray(context?.outras_reservas_ativas_ou_futuras) && context.outras_reservas_ativas_ou_futuras.length > 0
+        ? { outras_reservas_ativas_ou_futuras: context.outras_reservas_ativas_ou_futuras }
+        : {}),
       ...(isEndedStay && sanitizedRes ? { ultima_reserva_encerrada: sanitizedRes } : {}),
       ...(context?.veiculo_cadastro_crm ? { veiculo_cadastro_crm: context.veiculo_cadastro_crm } : {}),
       ...(context?.alerta_operacional_energia
@@ -1171,8 +1288,14 @@ async function generatePixChargeForService({ amount, description, debtorName, de
   const db = context?.runtime?.db || null;
   const cleanCode = String(reservationCode || 'EXT').replace(/[^a-zA-Z0-9]/g, '').slice(0, 14);
   const defaultTxId = `${cleanCode}${Date.now().toString(36).toUpperCase()}`.replace(/[^a-zA-Z0-9]/g, '').slice(0, 25);
-  const baseUrl = String(db?.settings?.baseUrl || (typeof process !== 'undefined' && process.env?.SERVER_BASE_URL) || 'https://reservas.corpflats.com.br').replace(/\/$/, '');
-  const paymentUrl = reservationCode ? `${baseUrl}/minha-reserva/${encodeURIComponent(reservationCode)}` : `${baseUrl}/reservar`;
+  const baseUrl = String(db?.settings?.baseUrl || (typeof process !== 'undefined' && process.env?.SERVER_BASE_URL) || 'https://corpflats.com.br').replace(/\/$/, '');
+  const isPkgPayCode = /^PKG-[A-Z0-9]{4,12}$/i.test(String(reservationCode || '').trim());
+  const pkgPayTok = isPkgPayCode && db ? ensureRequesterPortalToken(db, String(reservationCode).trim()) : '';
+  const paymentUrl = reservationCode
+    ? (isPkgPayCode
+        ? `${baseUrl}/solicitante/${encodeURIComponent(String(reservationCode).trim().toUpperCase())}${pkgPayTok ? `?t=${encodeURIComponent(pkgPayTok)}` : ''}`
+        : `${baseUrl}/minha-reserva/${encodeURIComponent(reservationCode)}`)
+    : `${baseUrl}/reservar`;
 
   const createCobFn = context?.runtime?.createInterPixCob || globalThis.createInterPixCob;
   if (typeof createCobFn === 'function') {
@@ -2991,9 +3114,146 @@ export const consultarDetalhesReservaTool = {
     },
     required: [],
   },
-  async execute(_args, context) {
+  async execute(args, context) {
     try {
-      const reserva = context.reserva_ativa || context.reserva_atual;
+      const db = context.runtime?.db;
+      const baseUrl = String(
+        db?.settings?.baseUrl ||
+        (typeof process !== 'undefined' && (process.env?.APP_BASE_URL || process.env?.SERVER_BASE_URL)) ||
+        'https://corpflats.com.br'
+      ).replace(/\/+$/, '');
+      const cleanSenderPhone = normalizePhoneDigits(context.telefone_remetente || '');
+      const requestedCodeRaw = String(args?.codigo_reserva || '').trim();
+      const requestedCodeUpper = requestedCodeRaw.toUpperCase();
+      const concurrentPkgs = Array.isArray(context.pacotes_vinculados_solicitante)
+        ? context.pacotes_vinculados_solicitante
+        : [];
+      const otherStays = Array.isArray(context.outras_reservas_ativas_ou_futuras)
+        ? context.outras_reservas_ativas_ou_futuras
+        : [];
+
+      // Se o cliente pediu detalhes de um pacote PKG-* específico vinculado a este telefone
+      if (requestedCodeUpper && /^PKG-/i.test(requestedCodeUpper) && db) {
+        const matchedLinkedPkg = concurrentPkgs.find(
+          (p) => String(p?.packageCode || p?.codigo_pacote || '').trim().toUpperCase() === requestedCodeUpper
+        );
+        const authorizedPkgRes = Array.isArray(db.reservations)
+          ? db.reservations.find((r) => {
+              if (!r) return false;
+              const pCode = String(r.packageCode || r.packageId || '').trim().toUpperCase();
+              if (pCode !== requestedCodeUpper) return false;
+              const priv = evaluateReservationFinancialPrivacy(r, cleanSenderPhone);
+              return Boolean(priv.isSenderRequester && !priv.ocultarFinanceiro);
+            })
+          : null;
+
+        if (matchedLinkedPkg || authorizedPkgRes) {
+          const s = computePackageSummary(db, requestedCodeUpper, {
+            baseUrl,
+            computeCardAmountFromPix,
+          });
+          if (s && s.activeFlatsCount > 0) {
+            const pkgFlats = s.items
+              .filter((it) => it.isActive)
+              .map((it) => ({
+                codigo_reserva: it.code,
+                flat: it.flatNumber,
+                data_checkin: it.checkinDate,
+                data_checkout: it.checkoutDate,
+                quantidade_hospedes: it.guestCount,
+                hospede_titular: it.informGuestsLater ? 'A informar após pagamento' : it.guestName,
+                valor_flat: it.totalAmount,
+              }));
+            const flatsTxt = pkgFlats
+              .map((f) => `Flat ${f.flat} (${f.data_checkin} a ${f.data_checkout}, ${f.hospede_titular}, R$ ${Number(f.valor_flat || 0).toFixed(2)})`)
+              .join('; ');
+            const isPkgPaid = Number(s.pendingAmount || 0) <= 0.01;
+            const msgPkg = !isPkgPaid
+              ? `Apresente ao solicitante o resumo consolidado do pacote *${s.packageCode}* (${s.activeFlatsCount} flats: ${flatsTxt}), ` +
+                `com valor pendente unificado de *R$ ${Number(s.pendingAmount || 0).toFixed(2)}* no PIX, ` +
+                `painel do Gestor de Viagem (${s.packagePortalUrl}) e link único de cadastro dos hóspedes (${s.batchCredentialUrl}).`
+              : `Apresente ao solicitante o resumo consolidado do pacote confirmado *${s.packageCode}* (${s.activeFlatsCount} flats: ${flatsTxt}), ` +
+                `valor total pago de *R$ ${Number(s.totalAmount || 0).toFixed(2)}*, ` +
+                `painel do Gestor de Viagem / recibo único e 1 NFS-e consolidada (${s.packagePortalUrl}) e link de cadastro/revisão dos hóspedes (${s.batchCredentialUrl}).`;
+
+            return {
+              status: 'SUCESSO_EXECUTADO',
+              dados: {
+                codigo_pacote: s.packageCode,
+                status_pagamento: isPkgPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE',
+                valor_total: Number(s.totalAmount || 0),
+                valor_pago: Number(s.paidAmount || 0),
+                valor_pendente: Number(s.pendingAmount || 0),
+                link_comprovante_pagamento: s.packagePortalUrl,
+                link_credenciamento_hospedes: s.batchCredentialUrl,
+                pacote_multi_flat: {
+                  packageCode: s.packageCode,
+                  quantidade_flats_ativos: s.activeFlatsCount,
+                  totalAmount: s.totalAmount,
+                  paidAmount: s.paidAmount,
+                  pendingAmount: s.pendingAmount,
+                  packagePortalUrl: s.packagePortalUrl,
+                  batchCredentialUrl: s.batchCredentialUrl,
+                  flats: pkgFlats,
+                },
+              },
+              instrucao_para_ia: msgPkg,
+              instrucao_resposta_ia: msgPkg,
+            };
+          }
+        }
+      }
+
+      // Se o cliente informou o código de outra reserva individual vinculada a este telefone
+      let reserva = context.reserva_ativa || context.reserva_atual;
+      let explicitTargetRes = null;
+      if (requestedCodeUpper && !/^PKG-/i.test(requestedCodeUpper) && Array.isArray(db?.reservations)) {
+        const matchesOwnPhone = (r) =>
+          Boolean(
+            r &&
+              (phonesMatch(r.guestPhone || r.phone, cleanSenderPhone) ||
+                phonesMatch(r.whatsappPhone, cleanSenderPhone) ||
+                phonesMatch(r.requesterInfo?.phone || r.requesterInfo?.whatsapp || r.requesterPhone, cleanSenderPhone) ||
+                (Array.isArray(r.guests) &&
+                  r.guests.some((g) => phonesMatch(g?.whatsappPhone || g?.phone || g?.whatsapp, cleanSenderPhone))))
+          );
+        const foundAlt = db.reservations.find((r) => {
+          if (!r || !matchesOwnPhone(r)) return false;
+          const rCode = String(r.code || r.reservationCode || '').trim().toUpperCase();
+          return rCode === requestedCodeUpper;
+        });
+        if (foundAlt && (!reserva || String(reserva.id || '').trim().toUpperCase() !== requestedCodeUpper)) {
+          explicitTargetRes = foundAlt;
+          const altFlat = String(foundAlt.flatNumber || 'S/N');
+          const altCode = String(foundAlt.code || foundAlt.reservationCode || requestedCodeUpper).trim();
+          const altPriv = evaluateReservationFinancialPrivacy(foundAlt, cleanSenderPhone);
+          const altStL = String(foundAlt.status || '').toLowerCase().trim();
+          const altPayL = String(foundAlt.paymentStatus || '').toLowerCase().trim();
+          const altIsPaid = ['paid', 'pago', 'pago_total', 'pago_integralmente', 'confirmado'].includes(altPayL);
+          const altPreRes = ['pre_reserva', 'pendente', 'pending_payment'].includes(altStL);
+          reserva = {
+            id: altCode,
+            reserva_id: altCode,
+            raw_id: foundAlt.id ?? null,
+            nome_imovel: `Flat ${altFlat}`,
+            data_checkin: String(foundAlt.checkinDate || '').slice(0, 10),
+            data_checkout: String(foundAlt.checkoutDate || '').slice(0, 10),
+            status_reserva: altPreRes ? 'PRE_RESERVA' : 'CONFIRMADA',
+            status_pagamento: altIsPaid ? 'PAGO_INTEGRALMENTE' : 'PENDENTE',
+            ocultar_financeiro: altPriv.ocultarFinanceiro,
+            indice_hospede: altPriv.isCompanionSender ? altPriv.matchedCompanionGuestNumber : 1,
+            quantidade_hospedes: resolveReservationGuestCount(foundAlt),
+            canal_reserva: String(foundAlt.channel || 'whatsapp').toLowerCase(),
+            canal_reserva_nome: formatReservationChannelLabel(foundAlt),
+            wifi_rede: `apto ${altFlat}`,
+            wifi_senha: db?.whatsappAiSettings?.knowledgeBase?.wifiPassword || '1234567890123',
+            cafe_incluso: Boolean(foundAlt.includeBreakfast ?? foundAlt.hasBreakfast ?? false),
+            valor_diaria: Number(foundAlt.dailyRate || 237),
+            valor_total: round2Local(Number(foundAlt.totalAmount || 0)),
+          };
+        }
+      }
+
       if (!reserva) {
         const msg =
           'Explique educadamente que você não localizou uma reserva ativa vinculada a este telefone e peça o código da reserva ou CPF do titular.';
@@ -3005,23 +3265,35 @@ export const consultarDetalhesReservaTool = {
         };
       }
 
-      const db = context.runtime?.db;
-      const baseUrl = String(
-        db?.settings?.baseUrl ||
-        (typeof process !== 'undefined' && (process.env?.APP_BASE_URL || process.env?.SERVER_BASE_URL)) ||
-        'https://corpflats.com.br'
-      ).replace(/\/+$/, '');
-
-      const targetRes = Array.isArray(db?.reservations)
+      const targetRes = explicitTargetRes || (Array.isArray(db?.reservations)
         ? db.reservations.find((r) => matchesSessionReservation(r, reserva))
-        : null;
+        : null);
       const todayIsoDetails = String(context.data_hora_atual || getBrasiliaIsoAndDate().isoNow).slice(0, 10);
-      const isEndedOrPastStay = Boolean(
-        context.estado_atual === 'POS_CHECKOUT' ||
-        reserva.estadia_encerrada === true ||
-        context.possui_reserva_ativa_ou_futura === false ||
-        (targetRes && !isReservationActiveOrFuture(targetRes, todayIsoDetails))
-      );
+      const isEndedOrPastStay = explicitTargetRes
+        ? !isReservationActiveOrFuture(explicitTargetRes, todayIsoDetails)
+        : Boolean(
+            context.estado_atual === 'POS_CHECKOUT' ||
+            reserva.estadia_encerrada === true ||
+            context.possui_reserva_ativa_ou_futura === false ||
+            (targetRes && !isReservationActiveOrFuture(targetRes, todayIsoDetails))
+          );
+
+      const concurrentNotes = [];
+      if (concurrentPkgs.length > 0) {
+        const pkgListTxt = concurrentPkgs
+          .map((p) => `*${p.packageCode}* (${p.quantidade_flats_ativos} flats, Gestor de Viagem: ${p.link_pacote})`)
+          .join('; ');
+        concurrentNotes.push(
+          `Além desta reserva, este contato também é Solicitante de pacote(s) multi-flat ativo(s)/futuro(s): ${pkgListTxt}.`
+        );
+      }
+      if (otherStays.length > 0) {
+        const otherListTxt = otherStays
+          .map((o) => `*${o.reserva_id}* (${o.nome_imovel}, ${o.data_checkin} a ${o.data_checkout}, portal: ${o.link_portal_hospede})`)
+          .join('; ');
+        concurrentNotes.push(`Também possui outra(s) reserva(s) vinculada(s): ${otherListTxt}.`);
+      }
+      const concurrentSuffix = concurrentNotes.length > 0 ? ` ${concurrentNotes.join(' ')}` : '';
 
       if (isEndedOrPastStay) {
         const msgEnded =
@@ -3174,9 +3446,11 @@ export const consultarDetalhesReservaTool = {
             link_comprovante_pagamento: pkgCtx.link_pacote,
             link_credenciamento_hospedes: pkgCtx.link_credenciamento,
             pacote_multi_flat: pkgCtx,
+            ...(concurrentPkgs.length > 0 ? { pacotes_vinculados_solicitante: concurrentPkgs } : {}),
+            ...(otherStays.length > 0 ? { outras_reservas_ativas_ou_futuras: otherStays } : {}),
           },
-          instrucao_para_ia: msgPkg,
-          instrucao_resposta_ia: msgPkg,
+          instrucao_para_ia: `${msgPkg}${concurrentSuffix}`,
+          instrucao_resposta_ia: `${msgPkg}${concurrentSuffix}`,
         };
       }
 
@@ -3212,9 +3486,11 @@ export const consultarDetalhesReservaTool = {
           link_pre_checkin: linkPreCheckin,
           link_comprovante_pagamento: linkPortalReserva,
           link_agendamento_cafe: linkCafe,
+          ...(concurrentPkgs.length > 0 ? { pacotes_vinculados_solicitante: concurrentPkgs } : {}),
+          ...(otherStays.length > 0 ? { outras_reservas_ativas_ou_futuras: otherStays } : {}),
         },
-        instrucao_para_ia: msg,
-        instrucao_resposta_ia: msg,
+        instrucao_para_ia: `${msg}${concurrentSuffix}`,
+        instrucao_resposta_ia: `${msg}${concurrentSuffix}`,
       };
     } catch (error) {
       await notifyAdminWhatsApp({
@@ -6857,8 +7133,9 @@ export const gerenciarNotaFiscalNfseTool = {
       const isPackageConsolidated = Boolean(pkgSummary && pkgSummary.activeFlatsCount > 0);
 
       if (args.acao === 'SOLICITAR_RECIBO_COMPROVANTE') {
+        const fallbackPkgTok = isPackageConsolidated && db ? ensureRequesterPortalToken(db, pkgCode) : '';
         const linkComprovante = isPackageConsolidated
-          ? (pkgSummary.packagePortalUrl || `${baseUrl}/solicitante/${encodeURIComponent(pkgCode)}`)
+          ? (pkgSummary.packagePortalUrl || `${baseUrl}/solicitante/${encodeURIComponent(pkgCode)}${fallbackPkgTok ? `?t=${encodeURIComponent(fallbackPkgTok)}` : ''}`)
           : `${baseUrl}/minha-reserva/${reserva.id}`;
         const labelAlvo = isPackageConsolidated
           ? `do pacote *${pkgCode}* (${pkgSummary.activeFlatsCount} flat(s))`
@@ -8784,7 +9061,7 @@ export function buildStaticToolGuidelinesBlock() {
     `5. Duas etapas: Para custos ou mudanças de data, simule primeiro (\`confirmacao_hospede: false\` / \`efetivar_alteracao: false\`) e só efetive após "sim" explícito.`,
     `6. Retorno Instrucional: Siga estritamente \`instrucao_para_ia\` e nunca contorne \`BLOQUEADO_PELA_REGRA\`.`,
     `7. Escalonamento: Em insistência após bloqueio, defeito físico ou frustração, chame \`notificar_administrador\`.`,
-    `8. Privacidade Financeira & Pacotes: Com \`ocultar_financeiro: true\`, nunca informe valores, recibos, PIX ou NFS-e. Com \`pacote_multi_flat\`, use a visão consolidada do pacote (\`PKG-...\`).`,
+    `8. Privacidade Financeira & Pacotes: Com \`ocultar_financeiro: true\`, nunca informe valores, recibos, PIX ou NFS-e. Com \`pacote_multi_flat\`, use a visão consolidada do pacote (\`PKG-...\`). Se houver \`pacotes_vinculados_solicitante\` ou \`outras_reservas_ativas_ou_futuras\`, diferencie claramente a hospedagem pessoal do pacote e use \`consultar_detalhes_reserva\` com \`codigo_reserva\` quando o cliente perguntar sobre outro localizador.`,
     `9. Veracidade Absoluta (Anti-Alucinação): NUNCA afirme que cadastrou/atualizou placa, veículo, e-mail ou telefone sem antes executar \`atualizar_dados_hospede\` com sucesso neste turno. NUNCA confirme reserva nem diga que a garagem foi liberada se \`possui_reserva_ativa_ou_futura\` for \`false\` ou \`reserva_atual\` for \`null\` (estadias em \`ultima_reserva_encerrada\` são passadas e encerradas!).`,
   ].join('\n');
 }

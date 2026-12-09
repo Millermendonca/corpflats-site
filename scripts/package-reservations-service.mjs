@@ -597,7 +597,13 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
   const cancelledItems = all.filter((r) => isPackageItemCancelled(r));
 
   const primary = getPrimaryPackageReservation(db, pkgCode) || all[0];
+  const hadTokBeforeSummary = all.every((x) => x && typeof x.requesterPortalToken === "string" && x.requesterPortalToken.trim().length >= 8);
   const requesterPortalToken = ensureRequesterPortalToken(db, pkgCode || primary);
+  if (!hadTokBeforeSummary && requesterPortalToken && typeof opts.saveDatabase === "function") {
+    try {
+      opts.saveDatabase("package_summary_requester_token_backfill");
+    } catch (_) {}
+  }
   const packagePortalPath = requesterPortalToken
     ? `/solicitante/${encodeURIComponent(pkgCode)}?t=${encodeURIComponent(requesterPortalToken)}`
     : `/solicitante/${encodeURIComponent(pkgCode)}`;

@@ -10,6 +10,7 @@
  * - Fila de disparos com agendamento por offset de tempo e antecipação manual ("Enviar Agora")
  */
 
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -2974,10 +2975,11 @@ export function evaluateZapiChannelPolicy(configOrOptions, maybeOptions = {}) {
     }
   }
 
-  // 5. Regra 3: Modo de Teste (exceção: envios de NFS-e e disparos manuais em lote liberados da whitelist de teste)
+  // 5. Regra 3: Modo de Teste (exceção: envios de NFS-e, boletos faturados e disparos manuais em lote liberados da whitelist de teste)
   const isNfseInvoiceBypass = Boolean(
     bypassTestMode ||
     /^nfse_(?:pdf_dispatch|dispatch|auto_dispatch|checkout_dispatch|whatsapp)$/i.test(String(triggerEvent || "").trim()) ||
+    /^boleto_(?:faturado|reminder)_whatsapp$/i.test(String(triggerEvent || "").trim()) ||
     /^manual_broadcast(?:_test)?$/i.test(String(triggerEvent || "").trim())
   );
   if (channel.testMode === true && !isNfseInvoiceBypass) {
@@ -5210,6 +5212,130 @@ export function resolveApprovedReservationCheckoutTime(reservation = {}, db = {}
   return defaultCheckoutTime;
 }
 
+// ── Garantia & Propagação do Token Exclusivo do Portal do Solicitante ─────────
+export function resolveOrEnsureRequesterPortalToken(reservation = {}, db = {}, explicitPkgCode = "") {
+  const isPkgLocator = (val) => /^PKG-[A-Z0-9]{4,12}$/i.test(String(val || "").trim());
+  const rawPkg = String(
+    explicitPkgCode ||
+    reservation?.packageCode ||
+    reservation?.packageId ||
+    (isPkgLocator(reservation?.code) ? reservation.code : "") ||
+    (isPkgLocator(reservation?.reservationCode) ? reservation.reservationCode : "")
+  ).trim().toUpperCase();
+
+  const resIdStr = reservation?.id !== undefined && reservation?.id !== null ? String(reservation.id) : "";
+  const resCodeUpper = String(reservation?.code || reservation?.reservationCode || "").trim().toUpperCase();
+
+  const dbTargets = [];
+  if (Array.isArray(db?.reservations)) {
+    for (const item of db.reservations) {
+      if (!item || typeof item !== "object") continue;
+      const itemPkg = String(item.packageCode || item.packageId || "").trim().toUpperCase();
+      const itemCode = String(item.code || item.reservationCode || "").trim().toUpperCase();
+      const matchesPkg = Boolean(rawPkg && itemPkg && itemPkg === rawPkg);
+      const matchesSelf = Boolean(
+        (resIdStr && item.id !== undefined && item.id !== null && String(item.id) === resIdStr) ||
+        (resCodeUpper && !isPkgLocator(resCodeUpper) && itemCode === resCodeUpper)
+      );
+      if (matchesPkg || matchesSelf) {
+        dbTargets.push(item);
+      }
+    }
+  }
+
+  const directTok = String(reservation?.requesterPortalToken || "").trim();
+  const inheritedTok = dbTargets
+    .map((x) => (typeof x?.requesterPortalToken === "string" ? x.requesterPortalToken.trim() : ""))
+    .find((t) => t.length >= 8) || "";
+
+  let token = directTok.length >= 8 ? directTok : inheritedTok;
+  if (!token) {
+    token = `REQ_${crypto.randomBytes(12).toString("hex")}`;
+  }
+
+  let dbMutated = false;
+  if (reservation && typeof reservation === "object" && String(reservation.requesterPortalToken || "").trim() !== token) {
+    reservation.requesterPortalToken = token;
+  }
+  for (const target of dbTargets) {
+    if (target && typeof target === "object" && String(target.requesterPortalToken || "").trim() !== token) {
+      target.requesterPortalToken = token;
+      dbMutated = true;
+    }
+  }
+  if (dbMutated && typeof globalSaveDatabaseFn === "function") {
+    try {
+      globalSaveDatabaseFn("requester_portal_token_ensure");
+    } catch (_) {}
+  }
+  return token;
+}
+
+export function healRequesterPortalUrlWithDb(rawUrl, db = null) {
+  if (!rawUrl || typeof rawUrl !== "string" || !Array.isArray(db?.reservations) || db.reservations.length === 0) {
+    return rawUrl;
+  }
+  if (!/^https?:\/\//i.test(rawUrl.trim())) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = String(parsed.hostname || "").toLowerCase();
+    if (!/(^|\.)corpflats\.com\.br$/i.test(host) && host !== "localhost" && host !== "127.0.0.1") {
+      return rawUrl;
+    }
+    const pathname = parsed.pathname || "";
+    const pkgInMinMatch = pathname.match(/^\/(?:minha-reserva|portal-hospede|guest-portal)\/(PKG-[A-Z0-9]{4,12})$/i);
+    const solMatch = pathname.match(/^\/solicitante\/([^/]+)$/i);
+    if (!pkgInMinMatch && !solMatch) return rawUrl;
+
+    const locator = decodeURIComponent((pkgInMinMatch ? pkgInMinMatch[1] : solMatch[1]) || "").trim();
+    if (!locator) return rawUrl;
+    const locatorUpper = locator.toUpperCase();
+    const isPkgLoc = /^PKG-[A-Z0-9]{4,12}$/i.test(locatorUpper);
+
+    const matchedRes = db.reservations.find((r) => {
+      if (!r || typeof r !== "object") return false;
+      if (isPkgLoc) {
+        return String(r.packageCode || r.packageId || "").trim().toUpperCase() === locatorUpper;
+      }
+      return (
+        String(r.code || "").trim().toUpperCase() === locatorUpper ||
+        String(r.reservationCode || "").trim().toUpperCase() === locatorUpper ||
+        String(r.id || "") === locator
+      );
+    });
+    if (!matchedRes) return rawUrl;
+
+    const ensuredTok = resolveOrEnsureRequesterPortalToken(matchedRes, db, isPkgLoc ? locatorUpper : "");
+    if (!ensuredTok) return rawUrl;
+
+    if (pkgInMinMatch) {
+      parsed.pathname = `/solicitante/${encodeURIComponent(locatorUpper)}`;
+      parsed.searchParams.delete("requester");
+    }
+    if (!parsed.searchParams.get("t") && !parsed.searchParams.get("token")) {
+      parsed.searchParams.set("t", ensuredTok);
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function healRequesterPortalUrlsInText(text, db = null) {
+  if (!text || typeof text !== "string" || !Array.isArray(db?.reservations) || db.reservations.length === 0) {
+    return text;
+  }
+  return text.replace(
+    /https?:\/\/(?:[a-z0-9.-]+\.)?(?:corpflats\.com\.br|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?)\/(?:solicitante\/[^\s*_<>")]+|(?:minha-reserva|portal-hospede|guest-portal)\/PKG-[A-Z0-9]{4,12}[^\s*_<>")]*)/gi,
+    (match) => {
+      const trailMatch = match.match(/([),.;!?>\]*_]+)$/);
+      const trailing = trailMatch ? trailMatch[1] : "";
+      const core = trailing ? match.slice(0, -trailing.length) : match;
+      return `${healRequesterPortalUrlWithDb(core, db)}${trailing}`;
+    }
+  );
+}
+
 // ── Motor de Resolução de Tags Dinâmicas ───────────────────────────────────────
 export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "", targetRecipient = "guest", templateOrEvent = null) {
   if (!text) return "";
@@ -5389,26 +5515,16 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     (!hasIndividualPendingStayExtension || reservation?._isFlatOnlyNotice) &&
     (recipientIsRequester || isUnpaidPreReservaTag || /^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim()))
   );
-  const singleRequesterTokParam = String(reservation.requesterPortalToken || "").trim();
-  const singleRequesterQuery = singleRequesterTokParam
-    ? `?requester=1&t=${encodeURIComponent(singleRequesterTokParam)}`
+  const needsRequesterAuthToken = Boolean(
+    usePackageSolicitantePortal || (recipientIsRequester && requester.isDifferentFromGuest)
+  );
+  const resolvedReqTokForTags = needsRequesterAuthToken
+    ? resolveOrEnsureRequesterPortalToken(reservation, db, pkgCodeForLinks)
+    : String(reservation.requesterPortalToken || "").trim();
+  const singleRequesterQuery = resolvedReqTokForTags
+    ? `?requester=1&t=${encodeURIComponent(resolvedReqTokForTags)}`
     : `?requester=1`;
-  const pkgPortalTokenForLinks = usePackageSolicitantePortal
-    ? (
-        String(reservation.requesterPortalToken || "").trim() ||
-        (Array.isArray(db?.reservations)
-          ? String(
-              db.reservations.find(
-                (x) =>
-                  x &&
-                  String(x.packageCode || x.packageId || "").trim().toUpperCase() === pkgCodeForLinks &&
-                  typeof x.requesterPortalToken === "string" &&
-                  x.requesterPortalToken.trim()
-              )?.requesterPortalToken || ""
-            ).trim()
-          : "")
-      )
-    : "";
+  const pkgPortalTokenForLinks = usePackageSolicitantePortal ? resolvedReqTokForTags : "";
   const pkgSolicitantePortalUrl = usePackageSolicitantePortal
     ? `${appOrigin}/solicitante/${encodeURIComponent(pkgCodeForLinks)}${pkgPortalTokenForLinks ? `?t=${encodeURIComponent(pkgPortalTokenForLinks)}` : ""}`
     : "";
@@ -6548,13 +6664,58 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
   const hasSeparateRequester = Boolean(recipientsForBtn.requester?.isDifferentFromGuest);
   const stripStayBtnsForRequester = Boolean(isRequesterBtnTarget && (hasSeparateRequester || reservation?.requesterIsGuest1 === false));
   const targetGuestIdx = companionTarget ? companionTarget.index : (targetRecipient?.guestIndex || targetRecipient?.index);
-  const btnRequesterTok = String(reservation?.requesterPortalToken || "").trim();
+
+  // ── Lógica Dinâmica de Botões de Check-in e Chegada ────────────────────────
+  const isUnpaidPreReserva = Boolean(
+    reservation && (
+      resStatus === "pre_reserva" ||
+      resStatus === "pendente" ||
+      resStatus === "pending_payment" ||
+      resStatus === "expirada" ||
+      isUnpaidAdditionalDailyBtn ||
+      templateId === "tpl_pre_reserva" ||
+      templateId === "tpl_pre_reserva_lembrete" ||
+      templateId === "tpl_pre_reserva_expirada" ||
+      templateId === "tpl_additional_daily_expiring_soon" ||
+      templateId === "tpl_additional_daily_expired" ||
+      templateId === "tpl_payment_pending" ||
+      triggerEvent === "pre_reservation_created" ||
+      triggerEvent === "pre_reservation_expiring_soon" ||
+      triggerEvent === "pre_reservation_expired" ||
+      triggerEvent === "additional_daily_expiring_soon" ||
+      triggerEvent === "additional_daily_expired" ||
+      triggerEvent === "payment_pending"
+    )
+  );
+
+  const isPkgResCodeBtn = /^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim());
+  const pkgCodeForBtn = String(
+    reservation?.packageCode ||
+    reservation?.packageId ||
+    (isPkgResCodeBtn ? resCode : "")
+  ).trim().toUpperCase();
+  const hasIndividualPendingExtBtn = Boolean(
+    reservation?.pendingStayExtension && reservation.pendingStayExtension.status === "pending_payment"
+  );
+  const usePackagePortalForBtn = Boolean(
+    pkgCodeForBtn &&
+    (!hasIndividualPendingExtBtn || reservation?._isFlatOnlyNotice) &&
+    (isRequesterBtnTarget || isUnpaidPreReserva || isPkgResCodeBtn)
+  );
+  const needsBtnRequesterToken = Boolean(
+    usePackagePortalForBtn || (isRequesterBtnTarget && hasSeparateRequester)
+  );
+  const btnRequesterTok = needsBtnRequesterToken
+    ? resolveOrEnsureRequesterPortalToken(reservation, db, pkgCodeForBtn)
+    : String(reservation?.requesterPortalToken || "").trim();
   const btnRequesterQuery = btnRequesterTok ? `?requester=1&t=${encodeURIComponent(btnRequesterTok)}` : `?requester=1`;
-  const linkPortalHospede = (isRequesterBtnTarget && hasSeparateRequester)
-    ? `${appOrigin}/minha-reserva/${resCode}${btnRequesterQuery}`
-    : (targetGuestIdx && Number(targetGuestIdx) > 1 
-        ? `${appOrigin}/minha-reserva/${resCode}?guest=${targetGuestIdx}` 
-        : `${appOrigin}/minha-reserva/${resCode}`);
+  const linkPortalHospede = usePackagePortalForBtn
+    ? `${appOrigin}/solicitante/${encodeURIComponent(pkgCodeForBtn)}${btnRequesterTok ? `?t=${encodeURIComponent(btnRequesterTok)}` : ""}`
+    : ((isRequesterBtnTarget && hasSeparateRequester)
+        ? `${appOrigin}/minha-reserva/${resCode}${btnRequesterQuery}`
+        : (targetGuestIdx && Number(targetGuestIdx) > 1
+            ? `${appOrigin}/minha-reserva/${resCode}?guest=${targetGuestIdx}`
+            : `${appOrigin}/minha-reserva/${resCode}`));
   const safeGuestIdxForBtn = Number(companionTarget ? companionTarget.index : 1) || 1;
   const linkCheckinDigital = needsReSign
     ? `${String(appOrigin).replace(/\/$/, "")}/pre-checkin/${resCode}${safeGuestIdxForBtn > 1 ? `?guest=${safeGuestIdxForBtn}&resign=1` : "?resign=1"}`
@@ -6582,29 +6743,6 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       /j[aá]\s*cheguei/i.test(String(b.label || "")) ||
       (b.url && String(b.url).includes("/self-checkin"))
     );
-
-  // ── Lógica Dinâmica de Botões de Check-in e Chegada ────────────────────────
-  const isUnpaidPreReserva = Boolean(
-    reservation && (
-      resStatus === "pre_reserva" ||
-      resStatus === "pendente" ||
-      resStatus === "pending_payment" ||
-      resStatus === "expirada" ||
-      isUnpaidAdditionalDailyBtn ||
-      templateId === "tpl_pre_reserva" ||
-      templateId === "tpl_pre_reserva_lembrete" ||
-      templateId === "tpl_pre_reserva_expirada" ||
-      templateId === "tpl_additional_daily_expiring_soon" ||
-      templateId === "tpl_additional_daily_expired" ||
-      templateId === "tpl_payment_pending" ||
-      triggerEvent === "pre_reservation_created" ||
-      triggerEvent === "pre_reservation_expiring_soon" ||
-      triggerEvent === "pre_reservation_expired" ||
-      triggerEvent === "additional_daily_expiring_soon" ||
-      triggerEvent === "additional_daily_expired" ||
-      triggerEvent === "payment_pending"
-    )
-  );
 
   if (isUnpaidPreReserva) {
     // Pré-reserva NÃO permite check-in digital nem autodeclaração de chegada antes do pagamento!
@@ -6640,7 +6778,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       list = list.filter(b => !isCheckinBtn(b));
     }
     // Garante que o Portal do Hóspede está presente
-    if (!list.some(b => b.id === "btn_portal" || (b.url && String(b.url).includes("/minha-reserva")))) {
+    if (!list.some(b => b.id === "btn_portal" || (b.url && (String(b.url).includes("/minha-reserva") || String(b.url).includes("/solicitante"))))) {
       list.push({
         id: "btn_portal",
         type: "URL",
@@ -6714,7 +6852,7 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       list = list.filter(b => !isChegueiBtn(b));
       // Se removeu o botão "Já Cheguei" porque o flat ainda está em limpeza/antes do horário (ex.: mensagem das 07:00),
       // garante que o Portal da Reserva permaneça acessível
-      if (hadCheckinOrChegueiInTemplate && !list.some(b => b.id === "btn_portal" || (b.url && String(b.url).includes("/minha-reserva")))) {
+      if (hadCheckinOrChegueiInTemplate && !list.some(b => b.id === "btn_portal" || (b.url && (String(b.url).includes("/minha-reserva") || String(b.url).includes("/solicitante"))))) {
         list.push({
           id: "btn_portal",
           type: "URL",
@@ -7102,6 +7240,38 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
         : `${appOrigin}/copiar-boleto`;
     } else if (!isPixBtn && !isBoletoBtn && !finalUrl && (b.type === "COPY" || resolvedCopyCode) && String(resolvedCopyCode || "").trim().length <= 20) {
       finalUrl = `https://www.whatsapp.com/otp/code/?otp_type=COPY_CODE&code=${encodeURIComponent(String(resolvedCopyCode || "").trim())}`;
+    }
+    // Rede de segurança final (#INS-044): jamais enviar botão /solicitante/:code ou /minha-reserva/PKG-:code sem token ?t=
+    if (finalUrl && /^https?:\/\//i.test(finalUrl)) {
+      try {
+        const parsedBtnUrl = new URL(finalUrl);
+        const pathNorm = parsedBtnUrl.pathname || "";
+        const pkgInMinMatch = pathNorm.match(/^\/(?:minha-reserva|portal-hospede|guest-portal)\/(PKG-[A-Z0-9]{4,12})$/i);
+        const solMatch = pathNorm.match(/^\/solicitante\/([^/]+)$/i);
+        if (pkgInMinMatch) {
+          const matchedPkg = pkgInMinMatch[1].toUpperCase();
+          const ensuredTok = resolveOrEnsureRequesterPortalToken(reservation, db, matchedPkg);
+          parsedBtnUrl.pathname = `/solicitante/${encodeURIComponent(matchedPkg)}`;
+          parsedBtnUrl.searchParams.delete("requester");
+          if (ensuredTok && !parsedBtnUrl.searchParams.get("t") && !parsedBtnUrl.searchParams.get("token")) {
+            parsedBtnUrl.searchParams.set("t", ensuredTok);
+          }
+          finalUrl = parsedBtnUrl.toString();
+        } else if (solMatch) {
+          if (!parsedBtnUrl.searchParams.get("t") && !parsedBtnUrl.searchParams.get("token")) {
+            const matchedLoc = decodeURIComponent(solMatch[1]);
+            const ensuredTok = resolveOrEnsureRequesterPortalToken(
+              reservation,
+              db,
+              /^PKG-[A-Z0-9]{4,12}$/i.test(matchedLoc) ? matchedLoc : pkgCodeForBtn
+            );
+            if (ensuredTok) {
+              parsedBtnUrl.searchParams.set("t", ensuredTok);
+              finalUrl = parsedBtnUrl.toString();
+            }
+          }
+        }
+      } catch (_) {}
     }
     return {
       ...b,
@@ -7875,6 +8045,7 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
   }
 
   if (/^\/(minha-reserva|portal-hospede|guest-portal|portal|minha-conta|solicitante)(\/|$)/i.test(pathname)) {
+    const isSolicitanteRoute = /^\/solicitante(\/|$)/i.test(pathname);
     if (isPreReserva || isPaymentPendingParam) {
       return {
         slot: "preReserva",
@@ -7882,6 +8053,15 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
         ...resolveSlotPreviewImageUrls("preReserva", config),
         title: `⏳ Pagamento Pré-Reserva${flatSuffix} • CorpFlats`,
         linkDescription: capDesc(`${guestPrefix}garanta sua acomodação via PIX (com desconto) ou Cartão de Crédito com confirmação imediata.`)
+      };
+    }
+    if (isSolicitanteRoute) {
+      return {
+        slot: "portal",
+        linkUrl: cleaned,
+        ...resolveSlotPreviewImageUrls("portal", config),
+        title: `🏢 Portal do Solicitante${flatSuffix} • CorpFlats`,
+        linkDescription: capDesc(`${guestPrefix}gerencie pagamentos, cadastro de hóspedes, veículos, recibos e nota fiscal (NFS-e) desta reserva.`)
       };
     }
     return {
@@ -8387,9 +8567,12 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
   }
 
   let targetPhone = cleanPhone;
-  let finalMessage = upgradePublicHttpLinksInText(message);
-  let finalDocumentCaption = upgradePublicHttpLinksInText(documentCaption);
+  let finalMessage = healRequesterPortalUrlsInText(upgradePublicHttpLinksInText(message), activeDb);
+  let finalDocumentCaption = healRequesterPortalUrlsInText(upgradePublicHttpLinksInText(documentCaption), activeDb);
   let finalTitle = title;
+  const healedButtons = Array.isArray(buttons)
+    ? buttons.map((b) => (b && b.url ? { ...b, url: healRequesterPortalUrlWithDb(String(b.url), activeDb) } : b))
+    : [];
 
   if (policy.redirected) {
     targetPhone = policy.targetPhone;
@@ -8513,7 +8696,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
     ? await resolveZapiImageInput(image || imageUrl, imageBase64, config)
     : "";
 
-  const validButtons = (buttons || []).filter(b => b && b.label && (b.url || b.phone || b.copyCode || b.code || b.type === "COPY" || b.type === "REPLY"));
+  const validButtons = (healedButtons || []).filter(b => b && b.label && (b.url || b.phone || b.copyCode || b.code || b.type === "COPY" || b.type === "REPLY"));
 
   const hydratedSanitized = sanitizeButtonsForHydratedTemplate(validButtons, { config });
   const { filteredButtons, formattedActions, demotedUrlButtons } = hydratedSanitized;
@@ -14382,7 +14565,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         const pkgPaid = Math.round(pkgSibs.reduce((acc, s) => acc + (Number(s.paidAmount) || 0), 0) * 100) / 100;
         const pkgFlats = pkgSibs.map((s) => s.flatNumber).filter(Boolean).join(" e ");
         const pkgGuestsSum = pkgSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
-        const pkgTok = pkgSibs.find((s) => s.requesterPortalToken)?.requesterPortalToken || reservation.requesterPortalToken || "";
+        const pkgTok = resolveOrEnsureRequesterPortalToken(pkgSibs[0] || reservation, db, pkgKeyForDispatch);
         reservation = {
           ...reservation,
           code: pkgKeyForDispatch.toUpperCase(),
@@ -19349,7 +19532,7 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
             const pkgTotal = Math.round(pendingPkgSibs.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0) * 100) / 100;
             const pkgPaid = Math.round(pendingPkgSibs.reduce((acc, s) => acc + (Number(s.paidAmount) || 0), 0) * 100) / 100;
             const pkgGuests = pendingPkgSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
-            const pkgTok = pendingPkgSibs.find((s) => s.requesterPortalToken)?.requesterPortalToken || resv.requesterPortalToken || "";
+            const pkgTok = resolveOrEnsureRequesterPortalToken(pendingPkgSibs[0] || resv, db, pkgKeyPre);
             const minIn = pendingPkgSibs.map((s) => s.checkinDate).filter(Boolean).sort()[0] || resv.checkinDate;
             const maxOut = pendingPkgSibs.map((s) => s.checkoutDate).filter(Boolean).sort().slice(-1)[0] || resv.checkoutDate;
             const uniquePendingFlats = Array.from(new Set(pendingPkgSibs.map((s) => s.flatNumber).filter(Boolean)));

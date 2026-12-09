@@ -557,7 +557,7 @@ export default function MyAccount() {
     [reservations]
   )
   const guestOwnReservationsCount = useMemo(
-    () => reservations.filter((r) => Boolean(r?.isGuestRole && !r?.isRequesterRole)).length,
+    () => reservations.filter((r) => Boolean(r?.isGuestRole)).length,
     [reservations]
   )
   const hasBothRoles = requesterReservationsCount > 0 && guestOwnReservationsCount > 0
@@ -566,7 +566,7 @@ export default function MyAccount() {
     const q = reservationSearch.trim().toLowerCase()
     return reservations.filter((r) => {
       if (reservationRoleFilter === "requester" && !r?.isRequesterRole) return false
-      if (reservationRoleFilter === "guest" && !(r?.isGuestRole && !r?.isRequesterRole)) return false
+      if (reservationRoleFilter === "guest" && !r?.isGuestRole) return false
       if (!q) return true
       const hay = [
         r.code,
@@ -1334,7 +1334,11 @@ export default function MyAccount() {
                       const resBoletos: PublicBoletoItem[] = Array.isArray(r.boletos) ? r.boletos : []
                       const resPreBoletos: PublicPreBoletoItem[] = Array.isArray(r.preBoletos) ? r.preBoletos : []
                       const resInvoices: PublicNfseItem[] = Array.isArray(r.nfseInvoices) ? r.nfseInvoices : []
-                      const detailUrl = r.portalUrl || `/minha-reserva/${encodeURIComponent(r.code || r.reservationCode || r.id || "")}`
+                      const resCodeDisplay = String(r.code || r.reservationCode || r.id || "").trim()
+                      const guestPortalPath =
+                        r.guestPortalUrl || `/minha-reserva/${encodeURIComponent(resCodeDisplay)}`
+                      const requesterPortalPath = r.portalUrl || guestPortalPath
+                      const isDualRole = Boolean(r.isRequesterRole && r.isGuestRole)
 
                       return (
                         <div
@@ -1344,7 +1348,7 @@ export default function MyAccount() {
                           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                             <div className="space-y-1 min-w-0">
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <Badge className="bg-sky-600 text-white font-bold text-xs shrink-0">
+                                <Badge className="bg-[#0F3D4C] text-white font-bold text-xs shrink-0">
                                   Flat {r.flatNumber || r.roomNumber}
                                 </Badge>
                                 {(r.code || r.reservationCode) && (
@@ -1352,9 +1356,19 @@ export default function MyAccount() {
                                     {r.code || r.reservationCode}
                                   </Badge>
                                 )}
+                                {r.packageCode && (
+                                  <Badge variant="outline" className="font-mono text-[10px] font-bold bg-[#091E26] text-[#E5C98B] border-[#C5A059]/50">
+                                    Pacote {r.packageCode}
+                                  </Badge>
+                                )}
                                 {r.isRequesterRole && (
-                                  <Badge className="bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200 text-[10px] font-bold">
+                                  <Badge className="bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#0F3D4C]/30 dark:text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
                                     🏢 Solicitada
+                                  </Badge>
+                                )}
+                                {isDualRole && (
+                                  <Badge className="bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200 text-[10px] font-bold">
+                                    ✓ Minha Hospedagem
                                   </Badge>
                                 )}
                                 <span className="font-bold text-xs text-slate-800 dark:text-slate-200">
@@ -1393,16 +1407,55 @@ export default function MyAccount() {
                                   accessCode: r.accessCode
                                 }}
                               />
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="outline"
-                                onClick={() => window.open(detailUrl, "_blank")}
-                                className="text-xs font-bold gap-1 rounded-xl h-auto min-h-8 py-1.5"
-                              >
-                                <span>{r.isRequesterRole ? "Portal Solicitante" : "Ver Detalhes"}</span>
-                                <ExternalLink className="w-3 h-3 shrink-0" />
-                              </Button>
+                              {isDualRole ? (
+                                <>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    onClick={() => window.open(guestPortalPath, "_blank", "noopener,noreferrer")}
+                                    aria-label={`Área do Hóspede — Flat ${r.flatNumber || r.roomNumber} (${resCodeDisplay})`}
+                                    className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 text-xs font-bold gap-1.5 rounded-xl min-h-9 py-1.5 px-3"
+                                  >
+                                    <span>Área do Hóspede</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => window.open(requesterPortalPath, "_blank", "noopener,noreferrer")}
+                                    aria-label={`Gestor de Viagem — ${r.packageCode || resCodeDisplay}`}
+                                    className="border-[#0F3D4C]/30 text-[#0F3D4C] hover:bg-[#0F3D4C]/5 dark:text-[#E5C98B] dark:border-[#C5A059]/40 text-xs font-bold gap-1.5 rounded-xl min-h-9 py-1.5 px-3"
+                                  >
+                                    <span>Gestor de Viagem</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                  </Button>
+                                </>
+                              ) : r.isRequesterRole ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => window.open(requesterPortalPath, "_blank", "noopener,noreferrer")}
+                                  aria-label={`Gestor de Viagem — ${r.packageCode || resCodeDisplay}`}
+                                  className="border-[#0F3D4C]/30 text-[#0F3D4C] hover:bg-[#0F3D4C]/5 dark:text-[#E5C98B] dark:border-[#C5A059]/40 text-xs font-bold gap-1.5 rounded-xl min-h-9 py-1.5 px-3"
+                                >
+                                  <span>Gestor de Viagem</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => window.open(guestPortalPath, "_blank", "noopener,noreferrer")}
+                                  aria-label={`Área do Hóspede — Flat ${r.flatNumber || r.roomNumber} (${resCodeDisplay})`}
+                                  className="border-[#0F3D4C]/30 text-[#0F3D4C] hover:bg-[#0F3D4C]/5 dark:text-[#E5C98B] dark:border-[#C5A059]/40 text-xs font-bold gap-1.5 rounded-xl min-h-9 py-1.5 px-3"
+                                >
+                                  <span>Área do Hóspede</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                </Button>
+                              )}
                             </div>
                           </div>
 

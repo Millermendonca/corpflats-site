@@ -333,7 +333,7 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
                   size="sm"
                   onClick={() => (onCopyPaymentLink || onCopyPortalLink)(row)}
                   className="h-7 text-xs font-semibold gap-1 rounded-lg border-indigo-300 text-indigo-700 dark:border-indigo-800 dark:text-indigo-300"
-                  title={`/minha-reserva/${row.packageCode}?requester=1`}
+                  title={`/solicitante/${row.packageCode}`}
                 >
                   <CreditCard className="w-3 h-3" />
                   💳 Link Pagamento / Recibo do Pacote (Solicitante)

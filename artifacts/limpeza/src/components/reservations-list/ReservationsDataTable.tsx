@@ -312,7 +312,7 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
           className="h-7 px-2 text-[11px] font-bold border-amber-400/90 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-300 hover:bg-amber-100/80 rounded-lg gap-1"
           title={
             row.packageCode
-              ? `Copiar link único de pagamento/recibo do Pacote ${row.packageCode} (/minha-reserva/${row.packageCode}?requester=1)`
+              ? `Copiar link exclusivo do Portal do Solicitante do Pacote ${row.packageCode} (/solicitante/${row.packageCode})`
               : "Copiar link de pagamento PIX/Cartão do Portal Minha Reserva"
           }
         >

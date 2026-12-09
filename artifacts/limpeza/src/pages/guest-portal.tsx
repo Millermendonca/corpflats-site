@@ -25,6 +25,7 @@ import { PortalHeroPicture } from "@/components/portal-hero-picture"
 import { CorpFlatsLocationExplorer, CorpFlatsWeatherWidget } from "@/components/corpflats-maps-suite"
 import { DirectBookingPerkCard } from "@/components/direct-booking-perk-card"
 import { FinancialDocumentsSection } from "@/components/financial-documents-section"
+import { CheckoutNfseRequestCard } from "@/components/checkout-nfse-request-card"
 import { generateLodgingJsonLd } from "@/lib/calendar-helper"
 import { calculateCancellationPolicy } from "@/lib/cancellation-helper"
 import { FrozenSlot, useStableCallback } from "@/lib/render-freeze"
@@ -762,7 +763,15 @@ export default function GuestPortal() {
         }
       }
       const qsSuffix = qsParams.toString() ? `?${qsParams.toString()}` : ""
-      const res = await fetch(`/api/pms/guest-portal/${encodeURIComponent(q)}${qsSuffix}`)
+      const reqHeaders: Record<string, string> = {}
+      try {
+        const guestTok = localStorage.getItem("corpflats_guest_token")
+        if (guestTok) reqHeaders.Authorization = `Bearer ${guestTok}`
+      } catch {}
+      const res = await fetch(`/api/pms/guest-portal/${encodeURIComponent(q)}${qsSuffix}`, {
+        credentials: "include",
+        headers: reqHeaders,
+      })
       if (!res.ok) {
         const err = await res.json()
         setError(err.error || "Reserva não encontrada.")
@@ -854,14 +863,83 @@ export default function GuestPortal() {
         }
       }
     } else {
-      const savedCode = localStorage.getItem("corpflats_guest_session")
-      if (savedCode) {
-        setLocation(`/minha-reserva/${savedCode}`)
-      } else {
+      const spEmpty = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null
+      const forceSwitch = spEmpty?.get("trocar") === "1" || spEmpty?.get("buscar") === "1"
+      if (forceSwitch) {
+        try {
+          localStorage.removeItem("corpflats_guest_session")
+        } catch {}
+        setData(null)
+        setCode("")
+        setSearchQuery("")
+        setError(null)
         setLoading(false)
+      } else {
+        const savedCode = localStorage.getItem("corpflats_guest_session")
+        if (savedCode) {
+          setLocation(`/minha-reserva/${savedCode}`)
+        } else {
+          setLoading(false)
+        }
       }
     }
   }, [rawCode])
+
+  const handleSwitchReservation = () => {
+    try {
+      localStorage.removeItem("corpflats_guest_session")
+    } catch {}
+    setData(null)
+    setCode("")
+    setSearchQuery("")
+    setError(null)
+    setLoading(false)
+    setLocation("/minha-reserva?trocar=1")
+  }
+
+  const combinedRequesterPortals = useMemo(() => {
+    const map = new Map<string, any>()
+    const serverList = Array.isArray(data?.linkedRequesterPortals) ? data.linkedRequesterPortals : []
+    for (const p of serverList) {
+      if (!p?.locatorCode || !p?.portalUrl) continue
+      map.set(String(p.locatorCode).trim().toUpperCase(), p)
+    }
+    if (typeof window !== "undefined") {
+      try {
+        const rawRet = sessionStorage.getItem("cf_requester_portal_return")
+        if (rawRet) {
+          const parsed = JSON.parse(rawRet)
+          const isFresh = Number(parsed?.savedAt || 0) > Date.now() - 12 * 3600 * 1000
+          const loc = String(parsed?.locatorCode || "").trim()
+          const pUrl = String(parsed?.portalUrl || "").trim()
+          if (isFresh && loc && pUrl.startsWith("/solicitante/") && !map.has(loc.toUpperCase())) {
+            map.set(loc.toUpperCase(), {
+              locatorCode: loc,
+              isPackage: Boolean(parsed?.isPackage),
+              flatsCount: Number(parsed?.flatsCount || 1),
+              portalUrl: pUrl,
+              fromReturnHandle: true,
+            })
+          }
+        }
+      } catch {}
+    }
+    return Array.from(map.values())
+  }, [data?.linkedRequesterPortals])
+
+  const otherOwnStays = useMemo(
+    () => (Array.isArray(data?.otherOwnStays) ? data.otherOwnStays : []),
+    [data?.otherOwnStays]
+  )
+
+  const hasSavedGuestAccount = useMemo(() => {
+    if (typeof window === "undefined") return false
+    try {
+      return Boolean(localStorage.getItem("corpflats_guest_token") || localStorage.getItem("corpflats_guest_profile"))
+    } catch {
+      return false
+    }
+  }, [data])
 
   const handleConfirmSelfCheckin = async (targetCode?: string) => {
     const resolvedCode =
@@ -1873,6 +1951,18 @@ export default function GuestPortal() {
                 <span>Localizar Minha Reserva</span>
               </Button>
             </form>
+
+            <div className="pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setLocation("/minha-conta")}
+                className="w-full min-h-11 rounded-xl border-[#C5A059]/60 bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] font-bold text-xs gap-2"
+              >
+                <User className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+                <span>Tem mais de uma reserva ou pacote? Acessar Minha Conta</span>
+              </Button>
+            </div>
 
             <div className="pt-4 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
               <Button
@@ -2949,11 +3039,34 @@ export default function GuestPortal() {
               variant="outline"
               size="sm"
               onClick={() => setLocation(`/checkout/${encodeURIComponent(individualStayCode)}`)}
-              className="hidden md:inline-flex h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-2 shadow-2xs"
+              className="hidden md:inline-flex min-h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-2 shadow-2xs"
             >
-              <DoorOpen className="w-4 h-4 text-[#C5A059] shrink-0" />
+              <DoorOpen className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
               <span>Check-out</span>
             </Button>
+            {(hasSavedGuestAccount || combinedRequesterPortals.length > 0 || otherOwnStays.length > 0) ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setLocation("/minha-conta")}
+                className="hidden lg:inline-flex min-h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-1.5 shadow-2xs"
+              >
+                <User className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                <span>Minha Conta</span>
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleSwitchReservation}
+                className="hidden lg:inline-flex min-h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-1.5 shadow-2xs"
+              >
+                <Search className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                <span>Trocar Reserva</span>
+              </Button>
+            )}
 
             {/* Ação Direta WhatsApp (Sempre visível e acessível em qualquer tela) */}
             <a
@@ -3059,8 +3172,31 @@ export default function GuestPortal() {
                     }}
                     className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2]"
                   >
-                    <ShieldCheck className="w-4 h-4 text-[#0F3D4C] shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
                     <span>Regras & Contrato</span>
+                  </DropdownMenuItem>
+                  {combinedRequesterPortals.length > 0 && (
+                    <DropdownMenuItem
+                      onClick={() => setLocation(combinedRequesterPortals[0].portalUrl)}
+                      className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-extrabold rounded-xl cursor-pointer bg-[#091E26]/5 hover:bg-[#091E26]/10 text-[#091E26]"
+                    >
+                      <Building2 className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                      <span>Gestor de Viagem ({combinedRequesterPortals[0].locatorCode})</span>
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem
+                    onClick={() => setLocation("/minha-conta")}
+                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-bold rounded-xl cursor-pointer hover:bg-[#FAF7F2] text-[#0F3D4C]"
+                  >
+                    <User className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                    <span>Minha Conta (Todas as Reservas)</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onClick={handleSwitchReservation}
+                    className="flex items-center gap-2.5 px-3 py-2.5 text-xs font-medium rounded-xl cursor-pointer hover:bg-[#FAF7F2] text-[#5B6673]"
+                  >
+                    <Search className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
+                    <span>Trocar / Buscar Outra Reserva</span>
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -3110,6 +3246,72 @@ export default function GuestPortal() {
 
       {/* ── Main Container ──────────────────────────────────────────────── */}
       <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-16">
+        {/* ── Barra Executiva de Navegação Cruzada (Gestor de Viagem / Outras Estadias) ── */}
+        {(combinedRequesterPortals.length > 0 || otherOwnStays.length > 0) && (
+          <section
+            aria-label="Acesso rápido ao Gestor de Viagem e outras reservas"
+            className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/45 rounded-[22px] p-3.5 sm:p-4 shadow-md space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#E5C98B] block">
+                  {combinedRequesterPortals.length > 0 ? "Acesso Simultâneo • Gestor de Viagem" : "Suas Outras Hospedagens"}
+                </span>
+                <p className="text-xs text-slate-200/90 leading-snug">
+                  {combinedRequesterPortals.length > 0
+                    ? "Você também gerencia pacotes ou reservas corporativas vinculadas à sua conta."
+                    : "Alterne rapidamente entre suas hospedagens ativas ou futuras."}
+                </p>
+              </div>
+              {hasSavedGuestAccount && (
+                <button
+                  type="button"
+                  onClick={() => setLocation("/minha-conta")}
+                  className="text-[11px] font-bold text-[#E5C98B] hover:text-white underline underline-offset-4 shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5C98B] rounded"
+                >
+                  Ver todas na Minha Conta
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              {combinedRequesterPortals.map((portal: any) => {
+                const label = `Gestor de Viagem (${portal.locatorCode}${portal.isPackage && Number(portal.flatsCount) > 1 ? ` • ${portal.flatsCount} flats` : ""})`
+                return (
+                  <button
+                    key={portal.locatorCode}
+                    type="button"
+                    onClick={() => setLocation(portal.portalUrl)}
+                    aria-label={`${label} — abrir painel do solicitante`}
+                    className="inline-flex items-center gap-1.5 min-h-10 px-3.5 py-2 rounded-xl bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs shadow-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5C98B]"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    <span>{label}</span>
+                    <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  </button>
+                )
+              })}
+
+              {otherOwnStays.map((stay: any) => {
+                const label = `Flat ${stay.flatNumber}${stay.isToday ? " • Hoje" : ""}`
+                return (
+                  <button
+                    key={stay.code || stay.id}
+                    type="button"
+                    onClick={() => setLocation(stay.guestPortalUrl || `/minha-reserva/${encodeURIComponent(stay.code)}`)}
+                    aria-label={`${label} — abrir reserva ${stay.code}`}
+                    className="inline-flex items-center gap-1.5 min-h-10 px-3.5 py-2 rounded-xl bg-white/12 hover:bg-white/20 text-white border border-white/25 font-bold text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5C98B]"
+                  >
+                    <Building2 className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                    <span>{label}</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                  </button>
+                )
+              })}
+            </div>
+          </section>
+        )}
+
         {/* ── Barra de Acesso Rápido 1-Toque ("Atalhos da Estadia") ── */}
         <section
           aria-label="Atalhos rápidos da estadia"
@@ -3870,6 +4072,14 @@ export default function GuestPortal() {
               </Button>
             </div>
           </div>
+
+          {/* Autoatendimento de Nota Fiscal (NFS-e) após Check-out direto no Portal do Hóspede */}
+          {isStayAlreadyClosed && !isCancelled && !hideFinancialForGuest && individualStayCode && (
+            <CheckoutNfseRequestCard
+              code={individualStayCode}
+              onInvoiceEmitted={() => fetchPortalData(code, true)}
+            />
+          )}
 
           {/* Ações da Reserva (Modificação de Datas e Hóspedes) */}
           {(() => {

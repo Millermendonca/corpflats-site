@@ -667,11 +667,22 @@ export function renderQuickMessage(
     : (extHold?.isPreReservationHold ? "Pré-Reserva de Extensão" : "Confirmada")
 
   const reqToken = String(resItem.requesterPortalToken || "").trim()
-  const linkPortal = (recipientIsRequester && requester.isDifferentFromGuest)
-    ? `${origin}/minha-reserva/${resCode}?requester=1${reqToken ? `&t=${encodeURIComponent(reqToken)}` : ""}`
-    : (recipientGuestIndex > 1
-        ? `${origin}/minha-reserva/${resCode}?guest=${recipientGuestIndex}`
-        : `${origin}/minha-reserva/${resCode}`)
+  const pkgCodeForQuick = String(
+    resItem.packageCode ||
+    resItem.packageId ||
+    (/^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim()) ? resCode : "")
+  ).trim().toUpperCase()
+  const usePkgPortalQuick = Boolean(
+    pkgCodeForQuick &&
+    (recipientIsRequester || resItem.status === "pre_reserva" || /^PKG-[A-Z0-9]{4,12}$/i.test(String(resCode || "").trim()))
+  )
+  const linkPortal = usePkgPortalQuick
+    ? `${origin}/solicitante/${encodeURIComponent(pkgCodeForQuick)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}`
+    : ((recipientIsRequester && requester.isDifferentFromGuest)
+        ? `${origin}/minha-reserva/${resCode}?requester=1${reqToken ? `&t=${encodeURIComponent(reqToken)}` : ""}`
+        : (recipientGuestIndex > 1
+            ? `${origin}/minha-reserva/${resCode}?guest=${recipientGuestIndex}`
+            : `${origin}/minha-reserva/${resCode}`))
   const linkCheckin = getCheckinUrl(resItem, recipientGuestIndex, origin)
   const linkCafe = `${origin}/minha-reserva/${resCode}/cafe`
   const linkCheckout = `${origin}/checkout/${resCode}`

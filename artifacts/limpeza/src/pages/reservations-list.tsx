@@ -671,8 +671,15 @@ export default function ReservationsListPage() {
   };
 
   const getPaymentPortalUrl = (row: UnifiedReservationRow) => {
+    const reqTok = String(
+      row.requesterPortalToken || row.rawReservation?.requesterPortalToken || ""
+    ).trim();
+    const tokQs = reqTok ? `?t=${encodeURIComponent(reqTok)}` : "";
     if (row.packageCode) {
-      return `${getOriginUrl()}/minha-reserva/${encodeURIComponent(row.packageCode)}?requester=1`;
+      return `${getOriginUrl()}/solicitante/${encodeURIComponent(row.packageCode)}${tokQs}`;
+    }
+    if (row.hideFinancialForGuest || row.isCorporateOrB2b) {
+      return `${getOriginUrl()}/solicitante/${encodeURIComponent(row.code)}${tokQs}`;
     }
     return getPortalUrl(row);
   };

@@ -373,15 +373,62 @@ export default function RequesterPortal() {
     return (sp.get("t") || sp.get("token") || "").trim()
   }
 
+  const parseLocatorAndToken = (input: string, fallbackToken = "") => {
+    const trimmed = String(input || "").trim()
+    if (!trimmed) return { locator: "", token: fallbackToken }
+    if (/^https?:\/\//i.test(trimmed) || trimmed.includes("/solicitante/") || trimmed.includes("/minha-reserva/") || trimmed.includes("?t=") || trimmed.includes("&t=")) {
+      try {
+        const normalized = /^https?:\/\//i.test(trimmed)
+          ? trimmed
+          : `https://corpflats.com.br${trimmed.startsWith("/") ? "" : "/"}${trimmed}`
+        const parsed = new URL(normalized)
+        const pathMatch = parsed.pathname.match(/\/(?:solicitante|minha-reserva|portal-hospede|guest-portal|copiar-pix|pix)\/([^/?#]+)/i)
+        const extractedLoc = pathMatch?.[1]
+          ? decodeURIComponent(pathMatch[1]).trim().toUpperCase()
+          : (parsed.searchParams.get("code") || parsed.searchParams.get("reserva") || "").trim().toUpperCase()
+        const extractedTok = (parsed.searchParams.get("t") || parsed.searchParams.get("token") || "").trim()
+        if (extractedLoc) {
+          return { locator: extractedLoc, token: extractedTok || fallbackToken }
+        }
+      } catch {}
+    }
+    return { locator: trimmed.toUpperCase(), token: fallbackToken }
+  }
+
+  const formatRequesterPortalError = (json: any, status?: number) => {
+    const rawCode = String(json?.error || "").trim()
+    const rawMsg = String(json?.message || "").trim()
+    if (rawCode === "REQUESTER_TOKEN_REQUIRED") {
+      return (
+        rawMsg ||
+        "Este link não contém o código de segurança exclusivo do solicitante. Para proteger valores e dados financeiros, solicite abaixo o reenvio do link autenticado."
+      )
+    }
+    if (rawMsg && (/^[A-Z0-9_]{3,}$/.test(rawCode) || status === 401 || status === 403)) {
+      return rawMsg
+    }
+    if (rawCode && !/^[A-Z0-9_]{3,}$/.test(rawCode)) {
+      return rawCode
+    }
+    if (status === 401 || status === 403) {
+      return "Link exclusivo do solicitante necessário para acessar os dados financeiros e operacionais desta reserva ou pacote."
+    }
+    return rawMsg || "Não foi possível localizar o pacote ou reserva."
+  }
+
   const rawCode = getInitialCode()
   const [code, setCode] = useState(rawCode)
   const [searchQuery, setSearchQuery] = useState(rawCode)
-  const [urlToken] = useState<string>(getUrlToken)
+  const [urlToken, setUrlToken] = useState<string>(getUrlToken)
 
   const [data, setData] = useState<any | null>(null)
   const [loading, setLoading] = useState<boolean>(Boolean(rawCode))
   const [error, setError] = useState<string | null>(null)
   const [accessRestricted, setAccessRestricted] = useState<boolean>(false)
+  const [sendingAccessLink, setSendingAccessLink] = useState<boolean>(false)
+  const [accessLinkFeedback, setAccessLinkFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null)
+  const [accessLinkCooldown, setAccessLinkCooldown] = useState<number>(0)
+  const [showManualLocatorForm, setShowManualLocatorForm] = useState<boolean>(false)
 
   // Copy states
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -464,7 +511,7 @@ export default function RequesterPortal() {
     return str ? `?${str}` : ""
   }
 
-  const fetchPortalData = async (targetCode = code, silent = false) => {
+  const fetchPortalData = async (targetCode = code, silent = false, tokenOverride?: string) => {
     const q = String(targetCode || "").trim()
     if (!q) {
       setLoading(false)
@@ -474,21 +521,29 @@ export default function RequesterPortal() {
       if (!silent) setLoading(true)
       setError(null)
       setAccessRestricted(false)
-      const tok = urlToken || data?.requesterPortalToken || ""
+      const freshUrlTok = getUrlToken()
+      const tok = String(tokenOverride !== undefined ? tokenOverride : (freshUrlTok || urlToken || data?.requesterPortalToken || "")).trim()
+      if (tok && tok !== urlToken) {
+        setUrlToken(tok)
+      }
       const qs = tok ? `?t=${encodeURIComponent(tok)}` : ""
-      const res = await fetch(`/api/pms/requester-portal/${encodeURIComponent(q)}${qs}`)
+      const res = await fetch(`/api/pms/requester-portal/${encodeURIComponent(q)}${qs}`, {
+        credentials: "include",
+      })
       const json = await res.json().catch(() => ({}))
       if (res.status === 401 || res.status === 403) {
         setAccessRestricted(true)
-        setError(json.error || "Link exclusivo do solicitante sem token válido de autorização.")
+        setError(formatRequesterPortalError(json, res.status))
         setData(null)
         return
       }
       if (!res.ok || json.success === false) {
-        setError(json.error || "Não foi possível localizar o pacote ou reserva.")
+        setError(formatRequesterPortalError(json, res.status))
         return
       }
       setData(json)
+      setAccessLinkFeedback(null)
+      setShowManualLocatorForm(false)
       const resolvedMethod = String(json?.packageSummary?.paymentMethod || "").toLowerCase()
       if (resolvedMethod.includes("card") || resolvedMethod.includes("cartao")) {
         setPaymentMethodTab("card")
@@ -503,15 +558,75 @@ export default function RequesterPortal() {
   }
 
   useEffect(() => {
+    if (accessLinkCooldown <= 0) return
+    const timer = setInterval(() => {
+      setAccessLinkCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [accessLinkCooldown])
+
+  useEffect(() => {
+    const freshTok = getUrlToken()
+    if (freshTok !== urlToken) {
+      setUrlToken(freshTok)
+    }
     if (rawCode) {
       setCode(rawCode)
       setSearchQuery(rawCode)
-      fetchPortalData(rawCode)
+      fetchPortalData(rawCode, false, freshTok)
     } else {
       setLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rawCode])
+
+  const handleRequestAccessLink = async () => {
+    const targetLocator = String(code || searchQuery || "").trim().toUpperCase()
+    if (!targetLocator || sendingAccessLink || accessLinkCooldown > 0) return
+    setSendingAccessLink(true)
+    setAccessLinkFeedback(null)
+    try {
+      const res = await fetch(
+        `/api/pms/requester-portal/${encodeURIComponent(targetLocator)}/request-access-link`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ code: targetLocator }),
+        }
+      )
+      const json = await res.json().catch(() => ({}))
+      if (res.status === 429) {
+        setAccessLinkFeedback({
+          type: "error",
+          message: json.message || "Aguarde alguns segundos antes de solicitar um novo envio.",
+        })
+        setAccessLinkCooldown(Number(json.retryAfterSeconds) || 60)
+        return
+      }
+      if (!res.ok || json.success === false) {
+        setAccessLinkFeedback({
+          type: "error",
+          message: json.message || "Não foi possível reenviar agora. Fale com nosso atendimento no WhatsApp.",
+        })
+        return
+      }
+      setAccessLinkFeedback({
+        type: "success",
+        message:
+          json.message ||
+          "Se o localizador estiver cadastrado com um solicitante válido, enviamos agora o link exclusivo para o WhatsApp e/ou e-mail registrado na reserva.",
+      })
+      setAccessLinkCooldown(60)
+    } catch {
+      setAccessLinkFeedback({
+        type: "error",
+        message: "Erro de conexão ao solicitar o reenvio. Verifique sua internet ou fale conosco no WhatsApp.",
+      })
+    } finally {
+      setSendingAccessLink(false)
+    }
+  }
 
   const requester = data?.requester || {}
   const summary = useMemo(() => {
@@ -577,6 +692,36 @@ export default function RequesterPortal() {
   )
   const holdExpiresAt = summary?.expiresAt || activeItems.find((it) => it.expiresAt)?.expiresAt || null
   const myGuestFlats = useMemo(() => activeItems.filter((it) => Boolean(it?.requesterIsGuest1)), [activeItems])
+  const separateOwnStays: any[] = useMemo(
+    () => (Array.isArray(data?.requesterOwnStays) ? data.requesterOwnStays : []),
+    [data?.requesterOwnStays]
+  )
+  const hasSavedGuestAccount = useMemo(() => {
+    if (typeof window === "undefined") return false
+    try {
+      return Boolean(localStorage.getItem("corpflats_guest_token") || localStorage.getItem("corpflats_guest_profile"))
+    } catch {
+      return false
+    }
+  }, [data])
+
+  const openGuestStayWithReturn = (targetUrl: string) => {
+    try {
+      const effectiveTok = String(data?.requesterPortalToken || urlToken || "").trim()
+      const currentReturnPath = `/solicitante/${encodeURIComponent(locatorCode)}${effectiveTok ? `?t=${encodeURIComponent(effectiveTok)}` : ""}`
+      sessionStorage.setItem(
+        "cf_requester_portal_return",
+        JSON.stringify({
+          locatorCode,
+          portalUrl: currentReturnPath,
+          isPackage,
+          flatsCount: activeItems.length || items.length || 1,
+          savedAt: Date.now(),
+        })
+      )
+    } catch {}
+    setLocation(targetUrl)
+  }
 
   const adminWhatsApp = String(data?.adminWhatsApp || "5522997124021")
   const rawAdminDigits = adminWhatsApp.replace(/\D/g, "")
@@ -585,6 +730,20 @@ export default function RequesterPortal() {
   const whatsappUrl = `https://wa.me/${finalWaNumber}?text=${encodeURIComponent(
     `Olá! Sou ${requesterName} (Solicitante) e preciso de apoio com o localizador ${locatorCode}.`
   )}`
+
+  useEffect(() => {
+    if (typeof document === "undefined") return
+    const activeLoc = String(locatorCode || code || "").trim().toUpperCase()
+    if (accessRestricted) {
+      document.title = activeLoc
+        ? `Acesso Exclusivo (${activeLoc}) — Portal do Solicitante | CorpFlats`
+        : "Acesso Exclusivo — Portal do Solicitante | CorpFlats"
+    } else if (data && activeLoc) {
+      document.title = `Portal do Solicitante (${activeLoc}) | CorpFlats`
+    } else {
+      document.title = "Portal do Solicitante | CorpFlats"
+    }
+  }, [accessRestricted, data, locatorCode, code])
 
   // Auto polling for pending payment
   useEffect(() => {
@@ -1514,84 +1673,209 @@ export default function RequesterPortal() {
   }
 
   if (!data || error) {
+    const activeLocatorLabel = String(code || searchQuery || "").trim().toUpperCase()
+    const isRestrictedWithCode = Boolean(accessRestricted && activeLocatorLabel)
+    const supportWaHref = `https://wa.me/${finalWaNumber}?text=${encodeURIComponent(
+      activeLocatorLabel
+        ? `Olá! Preciso do link autenticado do Portal do Solicitante para o localizador ${activeLocatorLabel}.`
+        : "Olá! Preciso de ajuda para acessar o Portal do Solicitante da CorpFlats."
+    )}`
+
+    const handleSubmitLocatorForm = (e: React.FormEvent) => {
+      e.preventDefault()
+      const { locator, token } = parseLocatorAndToken(searchQuery, "")
+      if (!locator) return
+      setCode(locator)
+      setSearchQuery(locator)
+      setUrlToken(token)
+      const targetUrl = `/solicitante/${encodeURIComponent(locator)}${token ? `?t=${encodeURIComponent(token)}` : ""}`
+      if (typeof window !== "undefined") {
+        window.history.replaceState(null, "", targetUrl)
+      }
+      setLocation(targetUrl)
+      fetchPortalData(locator, false, token)
+    }
+
     return (
-      <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans pb-16">
-        <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-3 shadow-2xs">
-          <div className="max-w-4xl mx-auto flex items-center justify-between gap-3">
-            <div onClick={() => setLocation("/reservar")} className="flex items-center gap-2.5 cursor-pointer">
+      <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] flex flex-col font-sans pb-16">
+        <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-3 shadow-2xs">
+          <nav aria-label="Navegação principal" className="max-w-4xl mx-auto flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setLocation("/reservar")}
+              className="flex items-center gap-2.5 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
+              aria-label="Ir para o site oficial da CorpFlats"
+            >
               <CorpFlatsIcon className="w-8 h-8" />
-              <CorpFlatsWordmark className="text-base text-[#0F3D4C]" />
-            </div>
+              <span translate="no">
+                <CorpFlatsWordmark className="text-base text-[#0F3D4C]" />
+              </span>
+            </button>
             <a
-              href={whatsappUrl}
+              href={supportWaHref}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors text-xs font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
             >
               <WhatsAppIcon className="w-3.5 h-3.5" />
               <span>WhatsApp</span>
             </a>
-          </div>
-        </nav>
+          </nav>
+        </header>
 
         <main className="flex-1 flex items-center justify-center p-4">
           <Card className="w-full max-w-lg bg-white border border-slate-200 rounded-3xl p-6 sm:p-8 shadow-xl space-y-5">
-            <div className="text-center space-y-2">
-              <div className="w-14 h-14 rounded-2xl bg-[#0F3D4C]/10 text-[#0F3D4C] border border-[#C5A059]/40 flex items-center justify-center mx-auto">
-                {accessRestricted ? <ShieldAlert className="w-7 h-7 text-amber-600" /> : <KeyRound className="w-7 h-7" />}
+            <div className="text-center space-y-2.5">
+              <div className="w-14 h-14 rounded-2xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 flex items-center justify-center mx-auto shadow-md">
+                {accessRestricted ? <ShieldAlert className="w-7 h-7 text-[#C5A059]" aria-hidden="true" /> : <KeyRound className="w-7 h-7 text-[#E5C98B]" aria-hidden="true" />}
               </div>
-              <span className="text-[11px] font-bold uppercase tracking-widest text-[#0F3D4C] block">
+              <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-[#0F3D4C] block">
                 Portal do Solicitante • Gestor de Viagem
               </span>
-              <h1 className="text-xl font-black text-slate-900">
-                {accessRestricted ? "Acesso Restrito ao Solicitante" : "Localizar Pacote ou Reserva"}
+              <h1 className="text-xl font-extrabold tracking-tight text-[#091E26]">
+                {accessRestricted ? "Acesso Exclusivo do Solicitante" : "Localizar Pacote ou Reserva"}
               </h1>
-              <p className="text-xs text-slate-500 leading-relaxed">
+              <p className="text-sm text-slate-600 leading-relaxed">
                 {accessRestricted
-                  ? "Este painel financeiro e gerencial é exclusivo do solicitante da reserva mediante link autenticado."
-                  : "Informe o código localizador do pacote (ex: PKG-...) para gerenciar pagamentos, hóspedes e veículos."}
+                  ? "Este painel financeiro e gerencial exibe tarifas, pagamentos, hóspedes e notas fiscais, sendo protegido por link autenticado enviado ao solicitante."
+                  : "Informe o código localizador ou cole o link autenticado do pacote (ex.: PKG-...) para gerenciar pagamentos, hóspedes e veículos."}
               </p>
+              {isRestrictedWithCode && (
+                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-xs font-mono font-bold">
+                  <span>Localizador:</span>
+                  <span>{activeLocatorLabel}</span>
+                </div>
+              )}
             </div>
 
             {error && (
-              <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+              <div
+                role="alert"
+                className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs sm:text-sm text-amber-950 flex items-start gap-2.5 leading-relaxed"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
                 <span>{error}</span>
               </div>
             )}
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                const q = searchQuery.trim()
-                if (!q) return
-                setLocation(`/solicitante/${encodeURIComponent(q)}${urlToken ? `?t=${encodeURIComponent(urlToken)}` : ""}`)
-                fetchPortalData(q)
-              }}
-              className="space-y-3"
-            >
-              <Input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value.toUpperCase())}
-                placeholder="Ex: PKG-1234 ou RES-512-0001"
-                className="h-11 rounded-xl font-mono text-sm uppercase"
-              />
-              <Button
-                type="submit"
-                disabled={!searchQuery.trim()}
-                className="w-full h-11 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs gap-2"
+            {isRestrictedWithCode && (
+              <div className="space-y-3">
+                <Button
+                  type="button"
+                  onClick={handleRequestAccessLink}
+                  disabled={sendingAccessLink || accessLinkCooldown > 0}
+                  className="w-full min-h-[48px] rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-sm gap-2 shadow-sm cursor-pointer"
+                >
+                  {sendingAccessLink ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>Enviando link autenticado...</span>
+                    </>
+                  ) : accessLinkCooldown > 0 ? (
+                    <>
+                      <CheckCircle2 className="w-4 h-4 text-emerald-300" aria-hidden="true" />
+                      <span>Link enviado • Aguarde {accessLinkCooldown}s para reenviar</span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+                      <span>Receber link de acesso no meu WhatsApp / E-mail</span>
+                    </>
+                  )}
+                </Button>
+
+                {accessLinkFeedback && (
+                  <div
+                    role={accessLinkFeedback.type === "error" ? "alert" : "status"}
+                    aria-live="polite"
+                    className={
+                      accessLinkFeedback.type === "success"
+                        ? "p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-900 flex items-start gap-2.5 leading-relaxed"
+                        : "p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-900 flex items-start gap-2.5 leading-relaxed"
+                    }
+                  >
+                    {accessLinkFeedback.type === "success" ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    )}
+                    <span>{accessLinkFeedback.message}</span>
+                  </div>
+                )}
+
+                <a
+                  href={supportWaHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
+                >
+                  <WhatsAppIcon className="w-4 h-4 text-[#008069]" />
+                  <span>Pedir ajuda no WhatsApp da CorpFlats</span>
+                </a>
+
+                <div className="pt-1 text-center">
+                  <button
+                    type="button"
+                    aria-expanded={showManualLocatorForm}
+                    aria-controls="requester-manual-locator-form"
+                    onClick={() => setShowManualLocatorForm((prev) => !prev)}
+                    className="text-xs font-semibold text-[#0F3D4C] hover:text-[#091E26] underline underline-offset-4 py-2 px-3 rounded-lg cursor-pointer"
+                  >
+                    {showManualLocatorForm
+                      ? "Ocultar campo de link ou outro localizador"
+                      : "Possui o link completo com token ou outro localizador?"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(!isRestrictedWithCode || showManualLocatorForm) && (
+              <form
+                id="requester-manual-locator-form"
+                onSubmit={handleSubmitLocatorForm}
+                className="space-y-3 pt-1"
               >
-                <Search className="w-4 h-4" />
-                <span>Abrir Portal do Solicitante</span>
-              </Button>
-            </form>
+                <div className="space-y-1.5 text-left">
+                  <Label htmlFor="requester-locator-input" className="text-xs font-bold text-[#091E26]">
+                    {isRestrictedWithCode ? "Link completo autenticado ou localizador" : "Código localizador ou link autenticado"}
+                  </Label>
+                  <p id="requester-locator-hint" className="text-xs text-slate-500">
+                    {isRestrictedWithCode
+                      ? "Cole o link completo recebido no WhatsApp/e-mail (com ?t=...) ou informe outro código."
+                      : "Exemplo: PKG-965508 ou o link completo enviado no WhatsApp."}
+                  </p>
+                  <Input
+                    id="requester-locator-input"
+                    name="locator"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Ex: PKG-965508 ou cole o link completo"
+                    aria-describedby="requester-locator-hint"
+                    aria-invalid={Boolean(error) && !accessRestricted}
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    enterKeyHint="go"
+                    required
+                    className="min-h-[48px] rounded-xl font-mono text-base border-slate-300 focus-visible:ring-[#0F3D4C]"
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  className="w-full min-h-[48px] rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-sm gap-2 cursor-pointer"
+                >
+                  <Search className="w-4 h-4" aria-hidden="true" />
+                  <span>Abrir Portal do Solicitante</span>
+                </Button>
+              </form>
+            )}
 
             {code && !code.toUpperCase().startsWith("PKG-") && (
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(code)}`)}
-                className="w-full rounded-xl text-xs font-bold"
+                className="w-full min-h-[44px] rounded-xl text-xs font-bold border-slate-300 text-[#0F3D4C] hover:bg-slate-50 cursor-pointer"
               >
                 Ir para Área do Hóspede ({code})
               </Button>
@@ -1633,15 +1917,29 @@ export default function RequesterPortal() {
             </div>
           </div>
 
-          <a
-            href={whatsappUrl}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-1.5 py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs shrink-0"
-          >
-            <WhatsAppIcon className="w-4 h-4 shrink-0" />
-            <span>WhatsApp</span>
-          </a>
+          <div className="flex items-center gap-2 shrink-0">
+            {hasSavedGuestAccount && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setLocation("/minha-conta")}
+                className="hidden sm:inline-flex min-h-9 px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs items-center gap-1.5"
+              >
+                <User className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+                <span>Minha Conta</span>
+              </Button>
+            )}
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1.5 min-h-9 py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs shrink-0"
+            >
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
+              <span>WhatsApp</span>
+            </a>
+          </div>
         </div>
       </nav>
 
@@ -1750,26 +2048,69 @@ export default function RequesterPortal() {
             </div>
           )}
 
-          {/* Atalho direto caso o próprio solicitante seja Hóspede 1 em algum flat */}
-          {myGuestFlats.length > 0 && (
-            <div className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-xs text-[#E5C98B] font-medium">
-                Você também está hospedado como titular nesta viagem:
-              </span>
-              <div className="flex flex-wrap gap-2">
-                {myGuestFlats.map((it) => (
-                  <Button
-                    key={it.code}
-                    type="button"
-                    onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(it.code)}`)}
-                    className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-black text-xs rounded-xl h-9 px-4 gap-1.5 shadow-md"
-                  >
-                    <User className="w-3.5 h-3.5" />
-                    <span>Acessar minha hospedagem (Flat {it.flatNumber})</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </Button>
-                ))}
-              </div>
+          {/* Atalho direto caso o próprio solicitante seja Hóspede 1 em algum flat do pacote ou tenha reserva pessoal separada */}
+          {(myGuestFlats.length > 0 || separateOwnStays.length > 0) && (
+            <div className="pt-2 border-t border-white/15 space-y-3">
+              {myGuestFlats.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs text-[#E5C98B] font-medium">
+                    Você também está hospedado como titular nesta viagem:
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {myGuestFlats.map((it) => {
+                      const btnLabel = `Acessar minha hospedagem (Flat ${it.flatNumber})`
+                      return (
+                        <Button
+                          key={it.code}
+                          type="button"
+                          onClick={() => openGuestStayWithReturn(`/minha-reserva/${encodeURIComponent(it.code)}`)}
+                          aria-label={`${btnLabel} — reserva ${it.code}`}
+                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-black text-xs rounded-xl min-h-10 px-4 py-2 gap-1.5 shadow-md"
+                        >
+                          <User className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{btnLabel}</span>
+                          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        </Button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {separateOwnStays.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs text-[#E5C98B] font-medium">
+                    Você também possui {separateOwnStays.length === 1 ? "outra hospedagem pessoal ativa ou futura" : "outras hospedagens pessoais ativas ou futuras"}:
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    {separateOwnStays.map((stay) => {
+                      const periodTag = stay.isToday || stay.isInHouse
+                        ? "Hoje"
+                        : stay.checkinDate
+                          ? formatDateBr(stay.checkinDate)
+                          : ""
+                      const btnLabel = `Acessar minha hospedagem (Flat ${stay.flatNumber}${periodTag ? ` • ${periodTag}` : ""})`
+                      return (
+                        <Button
+                          key={stay.code || stay.id}
+                          type="button"
+                          onClick={() =>
+                            openGuestStayWithReturn(
+                              stay.guestPortalUrl || `/minha-reserva/${encodeURIComponent(stay.code)}`
+                            )
+                          }
+                          aria-label={`${btnLabel} — reserva ${stay.code}`}
+                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-black text-xs rounded-xl min-h-10 px-4 py-2 gap-1.5 shadow-md"
+                        >
+                          <User className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>{btnLabel}</span>
+                          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                        </Button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </Card>
