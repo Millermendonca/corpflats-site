@@ -3297,6 +3297,24 @@ export async function cancelSinglePackageFlat(db, targetRes, options = {}, deps 
           c.autoReservationCode = null;
           c.autoReservationId = null;
           c.updatedAt = nowIso;
+        } else if (
+          !c.isDeleted &&
+          c.status !== "deleted" &&
+          c.status !== "clean" &&
+          (c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly) &&
+          !c.isManualInstruction &&
+          !c.manualAdminNote &&
+          !c.manualTwinBeds &&
+          !c.manualExtraMattress &&
+          ((c.autoReservationId != null && String(c.autoReservationId) === String(r.id)) ||
+            (c.autoReservationCode && String(c.autoReservationCode) === String(r.code)))
+        ) {
+          c.isDeleted = true;
+          c.status = "deleted";
+          c.deletedAt = nowIso;
+          c.deletedBy = "package_reservation_cancelled";
+          if (c.autoReservationId != null) c.deletedReservationId = c.autoReservationId;
+          c.updatedAt = nowIso;
         }
       }
       const chkDatesCancel = Array.from(new Set([r.checkoutDate, r.earlyCheckoutDate].filter(Boolean)));

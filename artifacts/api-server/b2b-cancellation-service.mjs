@@ -1184,6 +1184,30 @@ export async function executeAutonomousB2bCancellation(db, emailData = {}, optio
       cleanReq.updatedAt = nowIso;
     }
 
+    // Descarta também cards de instrução gerados automaticamente para esta reserva cancelada
+    for (const c of (db.cleaningRequests || [])) {
+      if (
+        c &&
+        !c.isDeleted &&
+        c.status !== "deleted" &&
+        c.status !== "clean" &&
+        (c.isInstructionOnly || c.source === "manual_instruction" || c.type === "instruction" || c.type === "bed_adjustment_only" || c.isBedAdjustmentOnly) &&
+        !c.isManualInstruction &&
+        !c.manualAdminNote &&
+        !c.manualTwinBeds &&
+        !c.manualExtraMattress &&
+        ((c.autoReservationId != null && String(c.autoReservationId) === String(targetRes.id)) ||
+          (c.autoReservationCode && String(c.autoReservationCode) === String(targetRes.code)))
+      ) {
+        c.isDeleted = true;
+        c.status = "deleted";
+        c.deletedAt = nowIso;
+        c.deletedBy = "b2b_reservation_cancelled";
+        if (c.autoReservationId != null) c.deletedReservationId = c.autoReservationId;
+        c.updatedAt = nowIso;
+      }
+    }
+
     // Descarte automático de cards de limpeza de check-out não realizados na data de saída
     const checkoutDatesToClear = Array.from(new Set([targetRes.checkoutDate, targetRes.earlyCheckoutDate].filter(Boolean)));
     for (const chkDate of checkoutDatesToClear) {
