@@ -387,9 +387,15 @@ export function createWbpCallbackRouter(options = {}) {
         }
       }
 
-      // Filter non-booking events (21 operational/channel/review/message/ari events)
-      // Do NOT send them to processIncomingOTA to avoid false MALFORMED_PAYLOAD quarantine entries
+      // Filter non-booking events (21 operational/channel/review/message/ari/test events)
+      // Mark idempotencyKey as processed so 15-min crash-recovery polling never feeds them to processIncomingOTA
       if (!CHANNEX_BOOKING_EVENTS.has(eventType)) {
+        try {
+          const skipClaim = await storage.claimForProcessing(idempotencyKey, payloadId, bookingId);
+          if (skipClaim.shouldProcess) {
+            await skipClaim.release({ status: "ignored_non_booking", event: eventType, payloadId });
+          }
+        } catch (_) {}
         return res.status(200).json({
           status: "acknowledged",
           event: eventType,
@@ -954,6 +960,18 @@ export class WbpBackgroundWorker {
       for (const item of unprocessed) {
         const claim = await this.storage.claimForProcessing(item.idempotencyKey, item.id, item.orderId);
         if (claim.shouldProcess) {
+          const ep = String(item.endpoint || "").toLowerCase();
+          const chxEvt = ep.startsWith("channex_")
+            ? ep.slice("channex_".length)
+            : String(item.payload?.event || "").toLowerCase().trim();
+          const isNonBookingChannex =
+            (ep.startsWith("channex_") || String(item.idempotencyKey || "").startsWith("chx_evt_")) &&
+            chxEvt &&
+            !CHANNEX_BOOKING_EVENTS.has(chxEvt);
+          if (isNonBookingChannex) {
+            await claim.release({ recovered: true, ignoredNonBooking: true, event: chxEvt });
+            continue;
+          }
           if (mode === WBP_MODES.AUTO) {
             try {
               const result = await processIncomingOTA(item.payload, {

@@ -1048,6 +1048,24 @@ describe("Channex.io REST API v1 Integration & 14 Certification Tests", () => {
     delete rState.overrides["2027-11-22_sem_cafe"];
     delete rState.overrides["2027-11-29_com_cafe"];
   });
+
+  test("16. Regression: Non-booking Channex webhooks (ari, test) must never produce MALFORMED_PAYLOAD quarantine on 15-min recovery poll", async () => {
+    setIntegrationMode(WBP_MODES.AUTO, db);
+    const beforeQuarantine = db.wbpQuarantine.length;
+    await storage.recordRawPayload({
+      source: "webhook",
+      endpoint: "channex_ari",
+      payload: { event: "ari", property_id: channexClient.propertyId, payload: [] },
+      idempotencyKey: `chx_evt_ari_regression_${Date.now()}`,
+      orderId: "ari-test"
+    });
+    await worker.poll();
+    assert.equal(
+      db.wbpQuarantine.length,
+      beforeQuarantine,
+      "Background recovery poll must ignore non-booking channex_ari payloads instead of routing them to quarantine"
+    );
+  });
 });
 
 
