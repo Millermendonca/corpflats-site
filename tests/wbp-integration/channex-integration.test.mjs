@@ -1136,6 +1136,55 @@ describe("Channex.io REST API v1 Integration & 14 Certification Tests", () => {
     delete rState.overrides["2027-11-23_sem_cafe"];
     delete rState.overrides["2027-11-14_sem_cafe"];
   });
+
+  test("18. Moving a 1-Night Booking 1 Week Later Sends Disjoint Availability Ranges Only (Zero Untouched Middle Days)", async () => {
+    setIntegrationMode(WBP_MODES.AUTO, db);
+    ariSync.availabilityCallTimestamps = [];
+    simulator.rateLimitBuckets.availability.clear();
+    simulator.requestLog = [];
+
+    // Booking moved from 2027-06-10..2027-06-11 to 2027-06-17..2027-06-18 (flat 113 now occupies 2027-06-17)
+    db.reservations.push({
+      id: "res-move-18",
+      code: "RES-MOVE-18",
+      flatNumber: "113",
+      checkinDate: "2027-06-17",
+      checkoutDate: "2027-06-18",
+      status: "confirmada"
+    });
+
+    ariSync.triggerIncrementalSync(
+      { minDate: "2027-06-10", maxDate: "2027-06-17" },
+      {
+        type: "reservation_updated",
+        availabilityRanges: [
+          { checkinDate: "2027-06-10", checkoutDate: "2027-06-11" },
+          { checkinDate: "2027-06-17", checkoutDate: "2027-06-18" }
+        ]
+      }
+    );
+    const flushRes = await ariSync.flushIncrementalSync();
+    assert.equal(flushRes.flushed, true);
+    assert.equal(flushRes.includeAvailability, true);
+    assert.equal(flushRes.includeRestrictions, false);
+
+    const availCalls = simulator.requestLog.filter((c) => c.method === "POST" && c.path === "/api/v1/availability");
+    const restCalls = simulator.requestLog.filter((c) => c.method === "POST" && c.path === "/api/v1/restrictions");
+    assert.equal(availCalls.length, 1, "Moving a booking must emit strictly 1 POST /availability call");
+    assert.equal(restCalls.length, 0, "Moving a booking must NOT emit POST /restrictions");
+
+    const vals = availCalls[0].body.values;
+    assert.equal(vals.length, 2, "Must emit strictly 2 entries: original night and new night (zero untouched middle days)");
+    assert.equal(vals[0].date_from, "2027-06-10");
+    assert.equal(vals[0].date_to, "2027-06-10");
+    assert.equal(vals[0].availability, 19, "Original night restored to 19");
+    assert.equal(vals[1].date_from, "2027-06-17");
+    assert.equal(vals[1].date_to, "2027-06-17");
+    assert.equal(vals[1].availability, 18, "New night decremented to 18");
+
+    // Clean up
+    db.reservations = db.reservations.filter((r) => r.id !== "res-move-18");
+  });
 });
 
 

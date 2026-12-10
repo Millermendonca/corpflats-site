@@ -1598,7 +1598,11 @@ export class WbpAriSynchronizer {
       this.pendingNeedsAvailability = true;
       if (Array.isArray(metaObj?.availabilityRanges) && metaObj.availabilityRanges.length > 0) {
         for (const r of metaObj.availabilityRanges) {
-          if (r?.startDate && r?.endDate) {
+          if (r?.checkinDate && r?.checkoutDate) {
+            const s = String(r.checkinDate).substring(0, 10);
+            const lastStay = addDays(String(r.checkoutDate).substring(0, 10), -1);
+            this.pendingAvailabilityRanges.push({ startDate: s, endDate: lastStay < s ? s : lastStay });
+          } else if (r?.startDate && r?.endDate) {
             this.pendingAvailabilityRanges.push({ startDate: r.startDate, endDate: r.endDate });
           }
         }
@@ -1926,6 +1930,23 @@ export function notifyPmsMutation(db, mutationInfo = {}) {
     minDate = mutationInfo.checkinDate;
     const lastStay = addDays(mutationInfo.checkoutDate, -1);
     maxDate = lastStay < minDate ? minDate : lastStay;
+  }
+
+  if ((!minDate || !maxDate) && Array.isArray(mutationInfo.availabilityRanges) && mutationInfo.availabilityRanges.length > 0) {
+    for (const r of mutationInfo.availabilityRanges) {
+      let s = null;
+      let e = null;
+      if (r?.checkinDate && r?.checkoutDate) {
+        s = String(r.checkinDate).substring(0, 10);
+        const lastStay = addDays(String(r.checkoutDate).substring(0, 10), -1);
+        e = lastStay < s ? s : lastStay;
+      } else if (r?.startDate && r?.endDate) {
+        s = String(r.startDate).substring(0, 10);
+        e = String(r.endDate).substring(0, 10);
+      }
+      if (s && (!minDate || s < minDate)) minDate = s;
+      if (e && (!maxDate || e > maxDate)) maxDate = e;
+    }
   }
 
   if ((!minDate || !maxDate) && Array.isArray(mutationInfo.restrictionSegments) && mutationInfo.restrictionSegments.length > 0) {

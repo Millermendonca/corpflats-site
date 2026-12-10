@@ -26414,13 +26414,75 @@ app.delete("/api/admin/users/:id", (req, res) => {
 
 // ── Public Guest Checkout Endpoint ─────────────────────────────────────────
 // ── Public Guest Checkout Context & Endpoints ──────────────────────────────
+function maskGuestNameForPublicCheckout(rawName) {
+  const parts = String(rawName || "").trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "Hóspede";
+  if (parts.length === 1) return parts[0];
+  return `${parts[0]} ${parts[parts.length - 1][0].toUpperCase()}.`;
+}
+
 app.get("/api/public/checkout/context", (req, res) => {
-  const code = (req.query.code || req.query.res || req.query.r || "").trim();
-  if (!code) {
-    return res.status(400).json({ error: "Código da reserva não informado." });
+  const code = String(req.query.code || req.query.res || req.query.r || "").trim();
+  const rawFlatParam = String(req.query.flatNumber || req.query.flat || "").replace(/\D/g, "").trim();
+
+  if (!code && !rawFlatParam) {
+    return res.status(400).json({ error: "Código da reserva ou número do apartamento não informado." });
   }
 
   if (!db.reservations) db.reservations = [];
+  const nowBrl = getBrasiliaNow();
+  const todayStr = nowBrl.date;
+
+  // Modo de conferência rápida da Recepção (/recepcao) por número do flat — sem expor dados sensíveis (PII)
+  if (!code && rawFlatParam) {
+    const flat = (db.flats || []).find(f =>
+      f.number === rawFlatParam || String(f.number || "").replace(/\D/g, "") === rawFlatParam
+    );
+    if (!flat) {
+      return res.status(404).json({
+        error: `Apartamento ${rawFlatParam} não encontrado. Confira o número digitado.`,
+        code: "FLAT_NOT_FOUND",
+        flatNumber: rawFlatParam
+      });
+    }
+
+    const matchingResList = findCheckoutTargetReservationsForFlat(db, flat.id, flat.number, todayStr);
+    if (matchingResList.length === 0) {
+      return res.status(404).json({
+        error: `Não há hospedagem ativa ou saída prevista hoje para o Flat ${flat.number}.`,
+        code: "NO_ACTIVE_STAY_FOR_FLAT",
+        flatNumber: String(flat.number)
+      });
+    }
+
+    const targetRes = matchingResList.find(x => !x.checkoutDone && x.status !== "completed" && x.status !== "checked_out") || matchingResList[0];
+    const allAlreadyCheckedOut = matchingResList.every(x =>
+      Boolean(x.actualCheckoutAt || x.checkoutDone || x.status === "completed" || x.status === "checked_out")
+    );
+    const fullName = String(targetRes.guestName || targetRes.guests?.[0]?.name || "Hóspede").trim();
+    const firstName = fullName.split(/\s+/)[0] || "Hóspede";
+    const isEarlyCheckout = Boolean(targetRes.checkoutDate && String(targetRes.checkoutDate).slice(0, 10) > todayStr);
+
+    return res.json({
+      success: true,
+      lookupMode: "flat",
+      reservation: {
+        flatNumber: String(flat.number),
+        firstName,
+        maskedGuestName: maskGuestNameForPublicCheckout(fullName),
+        checkinDate: targetRes.checkinDate || null,
+        checkoutDate: targetRes.checkoutDate || null,
+        checkoutTime: targetRes.checkoutTime || db.settings?.checkoutTime || "12:00",
+        isEarlyCheckout,
+        isAlreadyCheckedOut: allAlreadyCheckedOut
+      },
+      flat: {
+        number: String(flat.number),
+        isOccupied: Boolean(flat.isOccupied)
+      }
+    });
+  }
+
   const r = findReservationByLocatorOrContact(code);
   if (!r) {
     return res.status(404).json({ error: "Reserva não encontrada no sistema. Verifique o link ou procure a administração." });
@@ -26429,9 +26491,6 @@ app.get("/api/public/checkout/context", (req, res) => {
   const rawFlatNum = r.flatNumber ? String(r.flatNumber) : "";
   const flat = (db.flats || []).find(f => (rawFlatNum && (f.number === rawFlatNum || f.number.replace(/\D/g, "") === rawFlatNum.replace(/\D/g, ""))) || f.id === r.flatId);
   const resolvedFlatNum = flat ? flat.number : (rawFlatNum || "Flat");
-
-  const nowBrl = getBrasiliaNow();
-  const todayStr = nowBrl.date;
 
   const isAlreadyCheckedOut = Boolean(
     r.actualCheckoutAt ||
@@ -26501,6 +26560,52 @@ app.post("/api/public/checkout", async (req, res) => {
   }
 
   const todayStr = getTodayStr();
+
+  // #INS-110: Resolve as reservas elegíveis ANTES de mutar governança, ocupação do flat, café ou notificações
+  const matchingResList = foundRes
+    ? [foundRes]
+    : findCheckoutTargetReservationsForFlat(db, flat.id, flat.number, todayStr);
+
+  if (matchingResList.length === 0) {
+    return res.status(404).json({
+      error: `Não há hospedagem ativa ou saída prevista hoje para o Flat ${flat.number}. Confira o número digitado.`,
+      code: "NO_ACTIVE_STAY_FOR_FLAT",
+      flatNumber: flat.number
+    });
+  }
+
+  const isResAlreadyCheckedOut = (resItem) => Boolean(
+    resItem && (
+      resItem.actualCheckoutAt ||
+      resItem.checkoutDone ||
+      resItem.status === "completed" ||
+      resItem.status === "checked_out"
+    )
+  );
+  const allTargetsAlreadyCheckedOut = matchingResList.every(isResAlreadyCheckedOut);
+
+  if (allTargetsAlreadyCheckedOut) {
+    const resolvedGuestName = foundRes?.guestName || matchingResList[0]?.guestName || "Hóspede";
+    if (foundRes) {
+      // Link personalizado do hóspede (/checkout/:code) permanece idempotente sem ressuscitar card sujo
+      return res.json({
+        success: true,
+        alreadyCheckedOut: true,
+        flatNumber: flat.number,
+        guestName: resolvedGuestName,
+        message: "Check-out já confirmado anteriormente!"
+      });
+    }
+    // Baixa manual por número do flat (/recepcao) bloqueia reabertura de card fantasma
+    return res.status(409).json({
+      error: `O check-out do Flat ${flat.number} (${maskGuestNameForPublicCheckout(resolvedGuestName)}) já foi registrado hoje.`,
+      code: "ALREADY_CHECKED_OUT",
+      alreadyCheckedOut: true,
+      flatNumber: flat.number,
+      guestName: maskGuestNameForPublicCheckout(resolvedGuestName)
+    });
+  }
+
   let existing = db.cleaningRequests.find(r =>
     (r.flatId === flat.id || String(r.flatNumber) === String(flat.number)) &&
     r.requestDate === todayStr &&
@@ -26510,7 +26615,7 @@ app.post("/api/public/checkout", async (req, res) => {
     r.type !== "instruction"
   );
 
-  const guestDisplayName = foundRes?.guestName || "Hóspede";
+  const guestDisplayName = foundRes?.guestName || matchingResList[0]?.guestName || "Hóspede";
   const now = new Date().toISOString();
   if (existing) {
     if (existing.isDeleted || existing.status === "deleted") {
@@ -26564,10 +26669,6 @@ app.post("/api/public/checkout", async (req, res) => {
   const nowBrl = getBrasiliaNow();
   const timeStr = nowBrl.timeStr;
 
-  // Atualizar a reserva identificada por código ou a reserva ativa/em andamento neste flat (incluindo Check-out Antecipado)
-  const matchingResList = foundRes
-    ? [foundRes]
-    : findCheckoutTargetReservationsForFlat(db, flat.id, flat.number, todayStr);
   let anyEarlyCheckout = false;
   for (const r of matchingResList) {
     if (r?.isRoomMoveHistoricalSegment) {
@@ -52359,10 +52460,16 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       }
       if (typeof notifyPmsMutation === "function" && (flatMoved || oldCheckinDate !== draft.checkinDate || oldCheckoutDate !== draft.checkoutDate)) {
         try {
+          const pkgAvailRanges = [];
+          if (oldCheckinDate && oldCheckoutDate) {
+            pkgAvailRanges.push({ checkinDate: oldCheckinDate, checkoutDate: oldCheckoutDate });
+          }
+          if (draft.checkinDate && draft.checkoutDate) {
+            pkgAvailRanges.push({ checkinDate: draft.checkinDate, checkoutDate: draft.checkoutDate });
+          }
           notifyPmsMutation(db, {
             type: "reservation_updated",
-            checkinDate: oldCheckinDate && oldCheckinDate < draft.checkinDate ? oldCheckinDate : draft.checkinDate,
-            checkoutDate: oldCheckoutDate && oldCheckoutDate > draft.checkoutDate ? oldCheckoutDate : draft.checkoutDate
+            availabilityRanges: pkgAvailRanges
           });
         } catch (_) {}
       }
@@ -59531,13 +59638,17 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
   // ── WBP Incremental ARI Sync Trigger ─────────────────────────────────────────
   try {
-    const minD = [oldCheckin, r.checkinDate].filter(Boolean).sort()[0];
-    const maxD = [oldCheckout, r.checkoutDate].filter(Boolean).sort().reverse()[0];
-    if (minD && maxD) {
+    const availabilityRanges = [];
+    if (oldCheckin && oldCheckout) {
+      availabilityRanges.push({ checkinDate: oldCheckin, checkoutDate: oldCheckout });
+    }
+    if (r.checkinDate && r.checkoutDate) {
+      availabilityRanges.push({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate });
+    }
+    if (availabilityRanges.length > 0) {
       notifyPmsMutation(db, {
         type: "reservation_updated",
-        minDate: minD,
-        maxDate: maxD
+        availabilityRanges
       });
     }
   } catch (_) {}
@@ -64392,9 +64503,10 @@ app.all(["/api/pms/guest-portal/:code/self-checkin", "/api/pms/reservations/by-c
   }
 
   const now = new Date();
+  const nowIso = now.toISOString();
   const guestParam = req.query.guest || req.query.guestIndex || "";
   const guestQuery = guestParam ? `&guest=${encodeURIComponent(guestParam)}` : "";
-  const alreadyPhysicallyEntered = Boolean(r.guestSelfCheckin || r.actualCheckinAt || r.status === "in_house");
+  const alreadyPhysicallyEntered = Boolean(r.guestSelfCheckin || r.actualCheckinAt || isReservationInHouseStatus(r));
   const eligibility = evaluateSelfCheckinEligibility(db, r, now);
 
   if (!alreadyPhysicallyEntered && !eligibility.allowed) {
@@ -64599,13 +64711,60 @@ app.all(["/api/pms/guest-portal/:code/self-checkin", "/api/pms/reservations/by-c
     });
   }
 
+  // #INS-108: Idempotência estrita — se o hóspede já entrou (in_house/checkin/actualCheckinAt),
+  // normaliza legado "checkin" → "in_house" sem rebaixar status, duplicar notificação ou re-disparar WhatsApp
+  const statusLowerSelf = String(r.status || "").toLowerCase().trim();
+  const isTerminalCheckoutStatus = ["completed", "checked_out", "checkout", "cancelada", "cancelado", "cancelled", "expirada"].includes(statusLowerSelf);
+  if (alreadyPhysicallyEntered) {
+    let normalizedLegacy = false;
+    if (!isTerminalCheckoutStatus && statusLowerSelf === "checkin") {
+      r.status = "in_house";
+      r.actualCheckinAt = r.actualCheckinAt || r.guestSelfCheckinAt || nowIso;
+      r.updatedAt = nowIso;
+      normalizedLegacy = true;
+    }
+    if (normalizedLegacy) {
+      saveDatabase();
+    }
+    if (req.method === "GET") {
+      return res.redirect(`/minha-reserva/${r.code}?self_checkin=success${guestQuery}`);
+    }
+    return res.json({
+      success: true,
+      alreadyCheckedIn: true,
+      message: "🎉 Sua entrada já está confirmada! Desejamos uma excelente estadia no seu flat.",
+      flatNumber: r.flatNumber,
+      status: r.status
+    });
+  }
+
   r.guestSelfCheckin = true;
-  r.guestSelfCheckinAt = now.toISOString();
-  if (r.status !== "checkin" && r.status !== "checkout") {
-    r.status = "checkin";
+  r.guestSelfCheckinAt = nowIso;
+  r.actualCheckinAt = r.actualCheckinAt || nowIso;
+  if (!isTerminalCheckoutStatus) {
+    r.status = "in_house";
+  }
+  if (Array.isArray(r.guests) && r.guests.length > 0) {
+    const requestedGuestIdx = Number(guestParam) || 0;
+    let markedAny = false;
+    for (const g of r.guests) {
+      if (!g) continue;
+      const gIdx = Number(g.index) || 0;
+      const matchesRequested = requestedGuestIdx > 0 && gIdx === requestedGuestIdx;
+      const isDoneGuest = Boolean(g.hasCompletedCheckin || g.status === "CHECKED_IN" || g.fnrhDocumentUuid || g.fnrhSignedAt);
+      if (matchesRequested || (requestedGuestIdx === 0 && isDoneGuest)) {
+        g.entryAuthorized = true;
+        g.entryAuthorizedAt = g.entryAuthorizedAt || nowIso;
+        markedAny = true;
+      }
+    }
+    if (!markedAny && r.guests[0]) {
+      r.guests[0].entryAuthorized = true;
+      r.guests[0].entryAuthorizedAt = r.guests[0].entryAuthorizedAt || nowIso;
+    }
   }
   r.notes = `${r.notes || ''} • [Entrada Autodeclarada pelo Hóspede via Link/Portal às ${now.toLocaleTimeString('pt-BR', { timeZone: 'America/Sao_Paulo' })}]`.trim();
-  r.updatedAt = now.toISOString();
+  r.updatedAt = nowIso;
 
   createNotification({
     category: "checkin",
@@ -74475,11 +74634,27 @@ export function evaluateReceptionEarlyCheckin(r, {
   };
 }
 
+// Helper canônico (#INS-108): reconhece qualquer variante de hóspede já em casa (in_house / checkin legado)
+export function isReservationInHouseStatus(rOrStatus) {
+  const st = String(typeof rOrStatus === "string" ? rOrStatus : (rOrStatus?.status || "")).toLowerCase().trim();
+  return st === "in_house" || st === "checkin" || st === "checked_in" || st === "hospedado";
+}
+
+// Helper canônico (#INS-109): valida placa brasileira completa (antiga ABC1234 ou Mercosul ABC1D23)
+export function normalizeValidVehiclePlate(rawPlate) {
+  const alnum = String(rawPlate || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (/^[A-Z]{3}\d{4}$/.test(alnum) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(alnum)) {
+    return alnum;
+  }
+  return "";
+}
+
 export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayCleaningRequests = null } = {}) {
   const activeNow = now || getEffectiveDate();
   const activeBNow = bNow || getBrasiliaNow();
   const today = activeBNow.date;
   const activeCleanReqs = todayCleaningRequests || (typeof getRequestsForDate === "function" ? getRequestsForDate(today) : (db.cleaningRequests || []));
+  const resIsInHouse = isReservationInHouseStatus(r);
 
   const flat = (db.flats || []).find(f => f.id === r.flatId || String(f.number) === String(r.flatNumber)) || {
     id: r.flatId,
@@ -74526,7 +74701,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
   let cleaningLabel = "✨ Limpo";
   let cleaningMinutes = 0;
 
-  if (r.status === "in_house") {
+  if (resIsInHouse) {
     cleaningStatus = "clean";
     cleaningLabel = "✨ Ocupado";
   } else if (cleanReq) {
@@ -74549,7 +74724,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
   }
 
   const isFlatClean = cleaningStatus === "clean";
-  const isMinibarInspected = r.status === "in_house"
+  const isMinibarInspected = resIsInHouse
     ? true
     : isFlatMinibarInspectedTodayOnCheckinDay(db, r, today);
   const minibarLabel = isMinibarInspected ? "🧊 Conferido" : "⏳ Frigobar pendente";
@@ -74561,7 +74736,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
 
   if (rawGuests.length === 0) {
     const titularDone = Boolean(
-      !isReSignatureNeeded && (r.fnhrCompleted || r.preCheckinCompleted || r.fnrhDocumentUuid || r.fnrhSignedAt || r.status === "in_house")
+      !isReSignatureNeeded && (r.fnhrCompleted || r.preCheckinCompleted || r.fnrhDocumentUuid || r.fnrhSignedAt || resIsInHouse)
     );
     guestList.push({
       index: 1,
@@ -74573,7 +74748,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
       hasCompletedCheckin: titularDone,
       needsReSignature: isReSignatureNeeded,
       checkinCompletedAt: titularDone ? (r.fnrhSignedAt || r.updatedAt || null) : null,
-      entryAuthorized: Boolean(r.status === "in_house")
+      entryAuthorized: Boolean(resIsInHouse)
     });
     for (let i = 2; i <= count; i++) {
       guestList.push({
@@ -74668,6 +74843,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
   };
 
   // Sanitização estrita por allowlist de cada hóspede (sem valores financeiros nem senhas)
+  const hasAnyExplicitEntryAuth = guestList.some(g => Boolean(g.entryAuthorized));
   const sanitizedGuests = guestList.map((g, idx) => {
     let gPdfUrl = g.fnrhPdfUrl || null;
     let gDownloadUrl = g.fnrhDownloadUrl || null;
@@ -74676,6 +74852,11 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
       gPdfUrl = `/api/pms/fnrh/${g.fnrhDocumentUuid}/view?token=${tkn}`;
       gDownloadUrl = `/api/pms/fnrh/${g.fnrhDocumentUuid}/download?token=${tkn}`;
     }
+    const inferredSelfEntryAuth = Boolean(
+      resIsInHouse &&
+      !hasAnyExplicitEntryAuth &&
+      (g.hasCompletedCheckin || idx === 0)
+    );
     return {
       index: Number(g.index) || idx + 1,
       name: g.name || "",
@@ -74692,8 +74873,8 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
       hasCompletedCheckin: Boolean(g.hasCompletedCheckin),
       checkinCompletedAt: g.checkinCompletedAt || g.fnrhSignedAt || null,
       needsReSignature: Boolean(g.needsReSignature),
-      entryAuthorized: Boolean(g.entryAuthorized),
-      entryAuthorizedAt: g.entryAuthorizedAt || null,
+      entryAuthorized: Boolean(g.entryAuthorized || inferredSelfEntryAuth),
+      entryAuthorizedAt: g.entryAuthorizedAt || (inferredSelfEntryAuth ? (r.actualCheckinAt || r.guestSelfCheckinAt || null) : null),
       selfieUrl: g.selfieUrl || null,
       docPhotoUrl: annotateMediaBlobMimeHint(g.docPhotoUrl),
       signatureUrl: g.signatureUrl || null,
@@ -74723,7 +74904,7 @@ export function buildSanitizedReceptionItem(r, { now = null, bNow = null, todayC
     buildingName: flat.buildingName || flat.building || db.settings?.buildingName || "Edifício Soho Residence Service",
     channel: r.channel || "site",
     channelLabel: earlyEval.channelLabel,
-    status: r.status || "confirmada",
+    status: resIsInHouse ? "in_house" : (r.status || "confirmada"),
     guestName: r.guestName || "",
     guestPhone: r.guestPhone || guest.phone || "",
     guestEmail: r.guestEmail || guest.email || "",
@@ -74851,7 +75032,7 @@ app.get("/api/reception/today", (req, res) => {
         if (isPreReservationBlocked(r)) {
           return false;
         }
-        if (resDate === today && r.status !== "in_house") {
+        if (resDate === today && !isReservationInHouseStatus(r)) {
           return true;
         }
         if (r.isPartialCheckin && Array.isArray(r.guests) && r.guests.some(g => !g.entryAuthorized)) {
@@ -74871,7 +75052,7 @@ app.get("/api/reception/today", (req, res) => {
         if (isPreReservationBlocked(r)) {
           return false;
         }
-        if (r.status === "in_house") {
+        if (isReservationInHouseStatus(r)) {
           return true;
         }
         if (r.roomMoveCutDate === today && !r.checkoutDone) {
@@ -74924,7 +75105,7 @@ app.get("/api/reception/today", (req, res) => {
             const cIn = String(targetRes.checkinDate || "").slice(0, 10);
             const cOut = String(targetRes.checkoutDate || "").slice(0, 10);
             withinOperationalWindow = Boolean(
-              targetRes.status === "in_house" ||
+              isReservationInHouseStatus(targetRes) ||
               (cIn && cIn >= minDate && cIn <= maxDate) ||
               (cIn && cOut && cIn <= today && cOut >= minDate)
             );
@@ -80495,7 +80676,8 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       draft.legalDeclarationAccepted = body.legalDeclarationAccepted;
     }
 
-    // 2. Veículo (salva no draft + slot do hóspede e, com placa >= 3 chars, no cadastro CRM/reserva sem disparar e-mail de garagem)
+    // 2. Veículo (#INS-109: valida placa brasileira completa de 7 caracteres antes de promover para reserva/CRM,
+    // limpa veículo ao apagar placa ou trocar meio de transporte, e dispara autorização de garagem same-day/ativa)
     const hasVehicleField =
       hasOwn(body, "vehiclePlate") ||
       hasOwn(body, "vehicleBrand") ||
@@ -80507,29 +80689,52 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
     if (hasOwn(body, "vehicleModel")) draft.vehicleModel = String(body.vehicleModel ?? "");
     if (hasOwn(body, "vehicleColor")) draft.vehicleColor = String(body.vehicleColor ?? "");
 
-    if (hasVehicleField) {
-      const effectiveTransport = hasOwn(body, "transportMethod")
-        ? String(body.transportMethod ?? "")
-        : (draft.transportMethod ?? targetGuest.transportMethod ?? "");
-      const isVehicleTransport =
-        !effectiveTransport ||
-        ["carro", "Carro próprio", "Carro alugado", "moto", "Moto", "Moto própria", "Moto alugada"].includes(effectiveTransport);
+    let vehiclePromoted = false;
+    let garageNotified = false;
+    let garageNotifyDeferred = false;
 
+    const effectiveTransportRaw = hasOwn(body, "transportMethod")
+      ? String(body.transportMethod ?? "").trim()
+      : String(draft.transportMethod ?? targetGuest.transportMethod ?? "").trim();
+    const effectiveTransportLower = effectiveTransportRaw.toLowerCase();
+    const isVehicleTransport =
+      !effectiveTransportRaw ||
+      ["carro", "carro próprio", "carro proprio", "carro alugado", "moto", "moto própria", "moto propria", "moto alugada", "automóvel", "automovel", "veículo", "veiculo"].includes(effectiveTransportLower);
+
+    if (hasOwn(body, "transportMethod") && effectiveTransportRaw && !isVehicleTransport) {
+      // Hóspede trocou para transporte sem veículo (Avião, Ônibus, Uber, Transfer etc.): limpa rascunho e vínculo da reserva
+      draft.vehiclePlate = "";
+      draft.vehicleBrand = "";
+      draft.vehicleModel = "";
+      draft.vehicleColor = "";
+      targetGuest.vehicle = null;
+      if (isTitular) {
+        r.vehiclePlate = "";
+        r.vehicle = null;
+      }
+    } else if (hasVehicleField || (isVehicleTransport && (Number(body.step) >= 2 || body.step1Completed === true))) {
       if (isVehicleTransport) {
-        const vPlate = String(hasOwn(body, "vehiclePlate") ? body.vehiclePlate : (draft.vehiclePlate ?? targetGuest.vehicle?.plate ?? "")).toUpperCase().trim();
+        const vPlateRaw = String(hasOwn(body, "vehiclePlate") ? body.vehiclePlate : (draft.vehiclePlate ?? targetGuest.vehicle?.plate ?? "")).toUpperCase().trim();
         const vBrand = String(hasOwn(body, "vehicleBrand") ? body.vehicleBrand : (draft.vehicleBrand ?? targetGuest.vehicle?.brand ?? "")).trim();
         const vModel = String(hasOwn(body, "vehicleModel") ? body.vehicleModel : (draft.vehicleModel ?? targetGuest.vehicle?.model ?? "")).trim();
         const vColor = String(hasOwn(body, "vehicleColor") ? body.vehicleColor : (draft.vehicleColor ?? targetGuest.vehicle?.color ?? "")).trim();
+        const validPlate = normalizeValidVehiclePlate(vPlateRaw);
 
-        if (vPlate || vBrand || vModel || vColor) {
-          targetGuest.vehicle = { plate: vPlate, brand: vBrand, model: vModel, color: vColor };
-        }
-        if (vPlate.length >= 3) {
+        if (hasOwn(body, "vehiclePlate") && !vPlateRaw) {
+          // Hóspede apagou a placa explicitamente: remove vínculo de veículo desta reserva/slot
+          targetGuest.vehicle = null;
+          if (isTitular) {
+            r.vehiclePlate = "";
+            r.vehicle = null;
+          }
+        } else if (validPlate) {
+          vehiclePromoted = true;
           const mergedVeh = mergeVehicleData(
             guest ? { plate: guest.vehiclePlate, brand: guest.vehicleBrand, model: guest.vehicleModel, color: guest.vehicleColor } : null,
-            { plate: vPlate, brand: vBrand, model: vModel, color: vColor }
-          ) || { plate: vPlate, brand: vBrand, model: vModel, color: vColor };
+            { plate: validPlate, brand: vBrand, model: vModel, color: vColor }
+          ) || { plate: validPlate, brand: vBrand, model: vModel, color: vColor };
 
+          targetGuest.vehicle = { ...mergedVeh };
           if (guest) {
             guest.vehiclePlate = mergedVeh.plate;
             guest.vehicleBrand = mergedVeh.brand;
@@ -80541,6 +80746,23 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           if (isTitular) {
             r.vehiclePlate = mergedVeh.plate;
             r.vehicle = { ...(r.vehicle || {}), ...mergedVeh, updatedAt: now };
+
+            // Para check-in hoje / estadia ativa (não futura, não pré-reserva bloqueada),
+            // dispara autorização à PFB Estacionamentos assim que houver detalhes do veículo ou avanço de passo,
+            // mantendo desduplicação nativa por assinatura em triggerGarageEmailNotification.
+            const readyForAutosaveGarageDispatch = Boolean(
+              vBrand || vModel || Number(body.step) >= 2 || body.step1Completed === true
+            );
+            if (readyForAutosaveGarageDispatch && !isPreReservationBlocked(r) && typeof triggerGarageEmailNotification === "function") {
+              const garageRes = triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
+                trigger: "pre_checkin_autosave"
+              });
+              if (garageRes?.deferred) {
+                garageNotifyDeferred = true;
+              } else if (garageRes && !garageRes.skipped) {
+                garageNotified = true;
+              }
+            }
           }
         }
       }
@@ -80649,7 +80871,10 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       guestCode: guest?.guestCode || targetGuest.guestCode || (isTitular ? r.guestCode : "") || "",
       docPhotoUrl: draft.docPhotoCleared ? null : (draft.docPhotoUrl || targetGuest.docPhotoUrl || null),
       minorAuthDocUrl: draft.minorAuthDocCleared ? null : (draft.minorAuthDocUrl || targetGuest.minorAuthDocUrl || null),
-      selfieUrl: draft.selfieUrl || targetGuest.selfieUrl || null
+      selfieUrl: draft.selfieUrl || targetGuest.selfieUrl || null,
+      vehiclePromoted,
+      garageNotified,
+      garageNotifyDeferred
     });
   } catch (err) {
     console.error("[POST /api/pms/pre-checkin/:code/autosave] Erro:", err);
@@ -116492,6 +116717,17 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
     rawPath === "/mapa-status" ||
     rawPath.startsWith("/mapa-status/");
 
+  const isPrivacyPolicy =
+    rawPath === "/privacidade" ||
+    rawPath === "/politica-de-privacidade" ||
+    rawPath === "/privacy";
+
+  const isTermsOfService =
+    rawPath === "/termos" ||
+    rawPath === "/termos-de-uso" ||
+    rawPath === "/termos-de-servico" ||
+    rawPath === "/terms";
+
   const isMaintenanceAdmin =
     rawPath.startsWith("/servicos") ||
     rawPath.startsWith("/service-orders") ||
@@ -116723,6 +116959,16 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
     desc = "Consulte em tempo real quais flats estão vazios para entrar, em limpeza, ocupados ou com alerta de hóspede chegando hoje.";
     image = resolvePreviewImageUrl("", "status-flats-preview.jpg");
     imageAlt = "Status dos Flats ao Vivo • CorpFlats";
+  } else if (isPrivacyPolicy) {
+    title = "Política de Privacidade (LGPD) | CorpFlats";
+    desc = "Saiba como a CorpFlats (CORP FLATS HOSPEDAGEM LTDA) coleta, utiliza e protege dados pessoais de hóspedes, clientes e integrações Google em conformidade com a LGPD.";
+    image = resolvePreviewImageUrl("", "privacidade-preview.jpg");
+    imageAlt = "Política de Privacidade & LGPD • CorpFlats";
+  } else if (isTermsOfService) {
+    title = "Termos de Serviço e Condições de Hospedagem | CorpFlats";
+    desc = "Consulte as condições gerais de reserva, check-in digital, cancelamento gratuito 24h, regras da casa e uso do site oficial corpflats.com.br.";
+    image = resolvePreviewImageUrl("", "termos-preview.jpg");
+    imageAlt = "Termos de Serviço & Hospedagem • CorpFlats";
   } else if (isMaintenanceAdmin) {
     title = "🔧 Central de Manutenção & Raio-X dos Flats • CorpFlats";
     desc = "Gestão de ordens de serviço, manutenções preventivas e histórico técnico das unidades CorpFlats.";
@@ -121088,7 +121334,7 @@ export function createDefaultSmartFlatState(flatNumber, reservation = null) {
   const isEntered = Boolean(
     reservation?.guestSelfCheckin ||
     reservation?.actualCheckinAt ||
-    reservation?.status === "checkin"
+    isReservationInHouseStatus(reservation)
   );
 
   return {
@@ -121187,7 +121433,7 @@ export function resolveSmartFlatContext(targetParam, query = {}) {
     const todayStr = getTodayStr();
     reservation = db.reservations.find(r =>
       String(r.flatNumber) === flatNumber &&
-      (r.status === "checkin" || r.checkinDate === todayStr) &&
+      (isReservationInHouseStatus(r) || r.checkinDate === todayStr) &&
       r.status !== "cancelada" && r.status !== "cancelled"
     ) || db.reservations.find(r =>
       String(r.flatNumber) === flatNumber &&
@@ -121214,7 +121460,7 @@ export function getOrCreateSmartFlat(flatNumber, reservation = null) {
     if (!sf.presence.eta && reservation.estimatedArrivalTime) {
       sf.presence.eta = reservation.estimatedArrivalTime;
     }
-    const isEntered = Boolean(reservation.guestSelfCheckin || reservation.actualCheckinAt || reservation.status === "checkin");
+    const isEntered = Boolean(reservation.guestSelfCheckin || reservation.actualCheckinAt || isReservationInHouseStatus(reservation));
     if (isEntered && !sf.presence.isEntranceConfirmed) {
       sf.presence.isEntranceConfirmed = true;
       sf.presence.enteredAt = sf.presence.enteredAt || reservation.guestSelfCheckinAt || reservation.actualCheckinAt || new Date().toISOString();
@@ -121252,7 +121498,7 @@ export function evaluateSmartFlatState(smartFlat, reservation = null, bNow = nul
     smartFlat.presence.isEntranceConfirmed ||
     reservation?.guestSelfCheckin ||
     reservation?.actualCheckinAt ||
-    reservation?.status === "checkin"
+    isReservationInHouseStatus(reservation)
   );
   if (isEntered && !smartFlat.presence.isEntranceConfirmed) {
     smartFlat.presence.isEntranceConfirmed = true;
@@ -121497,9 +121743,12 @@ app.post("/api/smart-flat/:target/confirm-entrance", (req, res) => {
 
     if (reservation) {
       reservation.guestSelfCheckin = true;
-      reservation.guestSelfCheckinAt = nowIso;
-      if (reservation.status !== "checkin" && reservation.status !== "checkout") {
-        reservation.status = "checkin";
+      reservation.guestSelfCheckinAt = reservation.guestSelfCheckinAt || nowIso;
+      reservation.actualCheckinAt = reservation.actualCheckinAt || nowIso;
+      const resSt = String(reservation.status || "").toLowerCase().trim();
+      const isTerminal = ["completed", "checked_out", "checkout", "cancelada", "cancelado", "cancelled", "expirada"].includes(resSt);
+      if (!isTerminal) {
+        reservation.status = "in_house";
       }
       reservation.updatedAt = nowIso;
     }
