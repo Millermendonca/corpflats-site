@@ -112,10 +112,14 @@ export interface RestrictionConfig {
   dateEnd: string;
   planId: "all" | "sem_cafe" | "com_cafe";
   minStay: number;
+  minStayArrival?: number;
+  minStayThrough?: number;
   maxStay: number;
   stopSell: boolean;
   closedToArrival: boolean;
   closedToDeparture: boolean;
   minAdvanceDays: number;
   maxAdvanceDays: number;
+  rate?: string;
+  applyAsDefault?: boolean;
 }

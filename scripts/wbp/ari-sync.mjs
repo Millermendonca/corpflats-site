@@ -232,6 +232,8 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
 
   const resolved = {
     min_los: defaultMinLos,
+    min_stay_arrival: null,
+    min_stay_through: null,
     max_los: defaults.max_los,
     close: Boolean(defaults.close),
     closearr: Boolean(defaults.closearr),
@@ -254,10 +256,18 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
   }
 
   resolved.min_los = Math.max(1, Number(resolved.min_los) || 1);
-  resolved.max_los = Math.max(0, Number(resolved.max_los) || 0);
-  resolved.close = Boolean(resolved.close);
-  resolved.closearr = Boolean(resolved.closearr);
-  resolved.closedep = Boolean(resolved.closedep);
+  resolved.min_stay_arrival = Math.max(
+    1,
+    Number(resolved.min_stay_arrival ?? resolved.minStayArrival ?? resolved.min_los) || resolved.min_los
+  );
+  resolved.min_stay_through = Math.max(
+    1,
+    Number(resolved.min_stay_through ?? resolved.minStayThrough ?? resolved.min_los) || resolved.min_los
+  );
+  resolved.max_los = Math.max(0, Number(resolved.max_los ?? resolved.maxStay ?? 0) || 0);
+  resolved.close = Boolean(resolved.close ?? resolved.stopSell);
+  resolved.closearr = Boolean(resolved.closearr ?? resolved.closedToArrival);
+  resolved.closedep = Boolean(resolved.closedep ?? resolved.closedToDeparture);
   resolved.min_advanced_offset = Math.max(0, Number(resolved.min_advanced_offset) || 0);
   resolved.max_advanced_offset = Math.max(0, Number(resolved.max_advanced_offset) || 0);
 
@@ -266,13 +276,14 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
 
 /**
  * Builds Channex POST /api/v1/availability `values` array with contiguous date-range compression.
+ * Supports either a single [startDate..endDate] span or multiple disjoint `options.availabilityRanges`.
  * Never includes null fields.
  *
  * @param {string} startDate - YYYY-MM-DD
  * @param {string} endDate - YYYY-MM-DD
  * @param {object} db
  * @param {object} [options]
- * @returns {Array<{ property_id: string, room_type_id: string, date_from: string, date_to: string, availability: number }>}
+ * @returns {Array<{ property_id: string, room_type_id: string, date_from?: string, date_to?: string, date?: string, availability: number }>}
  */
 export function buildChannexAvailabilityValues(startDate, endDate, db, options = {}) {
   const ids = resolveChannexEntityIds(db);
@@ -280,9 +291,28 @@ export function buildChannexAvailabilityValues(startDate, endDate, db, options =
   const roomTypeId = options.roomTypeId || ids.roomTypeId;
   const contiguous = options.contiguous !== false;
 
-  const availMap = calculateCanonicalAvailability(startDate, addDays(endDate, 1), { db });
-  const nights = getNightsList(startDate, endDate);
+  const ranges =
+    Array.isArray(options.availabilityRanges) && options.availabilityRanges.length > 0
+      ? options.availabilityRanges
+      : startDate && endDate
+        ? [{ startDate, endDate }]
+        : [];
+
+  const uniqueNightsSet = new Set();
+  for (const r of ranges) {
+    if (!r?.startDate || !r?.endDate) continue;
+    const s = r.startDate <= r.endDate ? r.startDate : r.endDate;
+    const e = r.startDate <= r.endDate ? r.endDate : r.startDate;
+    for (const n of getNightsList(s, e)) {
+      uniqueNightsSet.add(n);
+    }
+  }
+  const nights = Array.from(uniqueNightsSet).sort();
   if (nights.length === 0) return [];
+
+  const minNight = nights[0];
+  const maxNight = nights[nights.length - 1];
+  const availMap = calculateCanonicalAvailability(minNight, addDays(maxNight, 1), { db });
 
   const daily = nights.map((night) => {
     const rawFree = availMap.get(night) ?? 19;
@@ -401,12 +431,42 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         : 0;
   const otaMult = 1 + otaMarkupPct;
 
-  const nights = getNightsList(startDate, endDate);
-  if (nights.length === 0) return [];
+  const planDatesMap = new Map();
+  const segments =
+    Array.isArray(options.restrictionSegments) && options.restrictionSegments.length > 0
+      ? options.restrictionSegments
+      : startDate && endDate
+        ? [{ startDate, endDate, planIds }]
+        : [];
+
+  for (const seg of segments) {
+    const sRaw = seg?.startDate || seg?.date || startDate;
+    const eRaw = seg?.endDate || seg?.date || sRaw;
+    if (!sRaw || !eRaw) continue;
+    const s = sRaw <= eRaw ? sRaw : eRaw;
+    const e = sRaw <= eRaw ? eRaw : sRaw;
+    const segPlans =
+      Array.isArray(seg?.planIds) && seg.planIds.length > 0
+        ? seg.planIds
+        : seg?.planId && seg.planId !== "all"
+          ? [seg.planId]
+          : planIds;
+    const segNights = getNightsList(s, e);
+    for (const pid of segPlans) {
+      if (pid !== "sem_cafe" && pid !== "com_cafe") continue;
+      if (!planDatesMap.has(pid)) planDatesMap.set(pid, new Set());
+      const dateSet = planDatesMap.get(pid);
+      for (const n of segNights) dateSet.add(n);
+    }
+  }
+
+  if (planDatesMap.size === 0) return [];
 
   const result = [];
 
-  for (const planId of planIds) {
+  for (const [planId, nightsSet] of planDatesMap.entries()) {
+    const nights = Array.from(nightsSet).sort();
+    if (nights.length === 0) continue;
     const channexRatePlanId = options.ratePlanIds?.[planId] || ids.ratePlanIds[planId] || planId;
     const planDaily = [];
 
@@ -425,16 +485,28 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
       const weekendMultiplier = isWeekend ? (1 + weekendPct) : 1.0;
       let candidateBaseRate = round2(baseDailyFromMode * weekendMultiplier);
 
-      // Respect global calendar override if present in db.tariffOverrides
+      // Respect plan-specific override first, then global calendar override in db.tariffOverrides
+      // Supports channel === targetChannel, "all", or "direct" (base PMS calendar override)
+      let directPlanOverride = null;
+      let globalOverride = null;
       if (Array.isArray(db?.tariffOverrides) && db.tariffOverrides.length > 0) {
-        const globalOverride = db.tariffOverrides.find(
-          (o) =>
-            o &&
-            o.date === night &&
-            (!o.flatId || String(o.flatId).toLowerCase() === "all") &&
-            (!o.channel || String(o.channel).toLowerCase() === "all") &&
-            Number(o.rate) > 0
-        );
+        const targetChan = String(options.targetChannel || "booking").toLowerCase();
+        const matchesGlobalFlat = (o) => !o.flatId || String(o.flatId).toLowerCase() === "all";
+        const channelRank = (o) => {
+          const ch = String(o.channel || "all").toLowerCase();
+          if (ch === targetChan) return 1;
+          if (ch === "all") return 2;
+          if (ch === "direct") return 3;
+          return 99;
+        };
+        const dayCandidates = db.tariffOverrides
+          .filter((o) => o && o.date === night && matchesGlobalFlat(o) && Number(o.rate) > 0 && channelRank(o) < 99)
+          .sort((a, b) => channelRank(a) - channelRank(b));
+
+        directPlanOverride = dayCandidates.find((o) => o.planId === planId) || null;
+        if (!directPlanOverride) {
+          globalOverride = dayCandidates.find((o) => !o.planId || String(o.planId).toLowerCase() === "all") || null;
+        }
         if (globalOverride) {
           candidateBaseRate = round2(Number(globalOverride.rate));
         }
@@ -453,7 +525,11 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
 
       const key = `${night}_${planId}`;
       let effectiveRate = calculated.rate;
-      if (pricingState.lastPublishedRates?.[key] != null) {
+      if (directPlanOverride) {
+        effectiveRate = round2(Number(directPlanOverride.rate) * (otaMarkupPct !== 0 ? otaMult : 1));
+      } else if (globalOverride) {
+        effectiveRate = calculated.rate;
+      } else if (pricingState.lastPublishedRates?.[key] != null) {
         effectiveRate = round2(Number(pricingState.lastPublishedRates[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
       } else if (pricingState.stagedModifications?.[key] != null) {
         effectiveRate = round2(Number(pricingState.stagedModifications[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
@@ -462,14 +538,8 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
       // Enforce SEBRAE minimum floor safety (unless explicit manual mode or calendar override)
       const hasManualOverride =
         db?.tariffSettings?.mode === "manual" ||
-        (Array.isArray(db?.tariffOverrides) &&
-          db.tariffOverrides.some(
-            (o) =>
-              o &&
-              o.date === night &&
-              (!o.flatId || String(o.flatId).toLowerCase() === "all") &&
-              (!o.channel || String(o.channel).toLowerCase() === "all")
-          ));
+        Boolean(directPlanOverride) ||
+        Boolean(globalOverride);
       if (!hasManualOverride) {
         const minAllowed = planId === "com_cafe"
           ? round2((sebraeBase.tarifaMinima + 2 * rawBSurcharge) * otaMult)
@@ -486,7 +556,7 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
           rdefSingle = effectiveRate;
           adult3 = round2(effectiveRate + extraBed);
         } else {
-          rdefSingle = round2(effectiveRate - bSurcharge);
+          rdefSingle = round2(Math.max(0, effectiveRate - bSurcharge));
           adult3 = round2(effectiveRate + bSurcharge + extraBed);
         }
       }
@@ -498,8 +568,8 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         property_id: propertyId,
         rate_plan_id: channexRatePlanId,
         date: night,
-        min_stay_arrival: Math.max(1, Number(restrictions.min_los) || 1),
-        min_stay_through: Math.max(1, Number(restrictions.min_los) || 1),
+        min_stay_arrival: Math.max(1, Number(restrictions.min_stay_arrival ?? restrictions.min_los) || 1),
+        min_stay_through: Math.max(1, Number(restrictions.min_stay_through ?? restrictions.min_los) || 1),
         max_stay: Math.max(0, Number(restrictions.max_los) || 0),
         closed_to_arrival: Boolean(restrictions.closearr),
         closed_to_departure: Boolean(restrictions.closedep),
@@ -567,9 +637,15 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
       for (const planId of ["sem_cafe", "com_cafe"]) {
         const chRatePlanId = rpMap[planId];
         if (!chRatePlanId) continue;
+        const filteredSegments = Array.isArray(options.restrictionSegments)
+          ? options.restrictionSegments
+              .filter((seg) => !seg?.planIds || seg.planIds.includes(planId))
+              .map((seg) => ({ ...seg, planIds: [planId] }))
+          : undefined;
         const baseEntries = buildChannexRestrictionsValues(startDate, endDate, db, {
           ...options,
           planIds: [planId],
+          restrictionSegments: filteredSegments,
           ratePlanIds: { [planId]: chRatePlanId },
           otaChannelMarkupPct: chMarkupPct,
           channelRatePlans: null
@@ -677,6 +753,7 @@ export class WbpAriSynchronizer {
     this.alertThresholdMs = Number(options.alertThresholdMs || 15 * 60 * 1000);
 
     this.onAlert = typeof options.onAlert === "function" ? options.onAlert : null;
+    this.onTaskLogged = typeof options.onTaskLogged === "function" ? options.onTaskLogged : null;
 
     // Incremental debouncing state
     this.debounceTimer = null;
@@ -686,6 +763,8 @@ export class WbpAriSynchronizer {
     this.pendingMaxDate = null;
     this.pendingNeedsAvailability = false;
     this.pendingNeedsRestrictions = false;
+    this.pendingRestrictionSegments = [];
+    this.pendingAvailabilityRanges = [];
     this.pendingDirtyIntervals = [];
 
     // Channex per-property sliding-window rate limiter state (max 10 req/min per endpoint)
@@ -749,9 +828,23 @@ export class WbpAriSynchronizer {
     }
     if (options.includeAvailability !== false) {
       this.pendingNeedsAvailability = true;
+      if (Array.isArray(options.availabilityRanges) && options.availabilityRanges.length > 0) {
+        this.pendingAvailabilityRanges.push(...options.availabilityRanges);
+      } else if (startDate && endDate) {
+        this.pendingAvailabilityRanges.push({ startDate, endDate });
+      }
     }
     if (options.includeRestrictions !== false) {
       this.pendingNeedsRestrictions = true;
+      if (Array.isArray(options.restrictionSegments) && options.restrictionSegments.length > 0) {
+        this.pendingRestrictionSegments.push(...options.restrictionSegments);
+      } else if (startDate && endDate) {
+        this.pendingRestrictionSegments.push({
+          startDate,
+          endDate,
+          planIds: Array.isArray(options.planIds) && options.planIds.length > 0 ? options.planIds : ["sem_cafe", "com_cafe"]
+        });
+      }
     }
     if (this.rateLimitRetryTimer) {
       clearTimeout(this.rateLimitRetryTimer);
@@ -799,6 +892,12 @@ export class WbpAriSynchronizer {
       if (this.db.channexTaskLogs.length > 200) {
         this.db.channexTaskLogs.length = 200;
       }
+    }
+
+    if (typeof this.onTaskLogged === "function") {
+      try {
+        this.onTaskLogged(logItem);
+      } catch (_) {}
     }
 
     return logItem;
@@ -1363,12 +1462,15 @@ export class WbpAriSynchronizer {
       metaObj?.type || metaObj?.reason || dateRange?.type || dateRange?.reason || ""
     ).toLowerCase().trim();
 
+    let wantsAvail = false;
+    let wantsRest = false;
+
     if (
       typeof metaObj?.includeAvailability === "boolean" ||
       typeof metaObj?.includeRestrictions === "boolean"
     ) {
-      if (metaObj.includeAvailability) this.pendingNeedsAvailability = true;
-      if (metaObj.includeRestrictions) this.pendingNeedsRestrictions = true;
+      if (metaObj.includeAvailability) wantsAvail = true;
+      if (metaObj.includeRestrictions) wantsRest = true;
     } else if (
       rawType.startsWith("reservation") ||
       rawType.startsWith("block") ||
@@ -1377,17 +1479,60 @@ export class WbpAriSynchronizer {
       rawType.includes("ota_") ||
       rawType.includes("quarantine")
     ) {
-      this.pendingNeedsAvailability = true;
+      wantsAvail = true;
     } else if (
       rawType.startsWith("pricing") ||
       rawType.startsWith("restriction") ||
       rawType.startsWith("rate") ||
       rawType.startsWith("tariff")
     ) {
-      this.pendingNeedsRestrictions = true;
+      wantsRest = true;
     } else {
+      wantsAvail = true;
+      wantsRest = true;
+    }
+
+    if (wantsAvail) {
       this.pendingNeedsAvailability = true;
+      if (Array.isArray(metaObj?.availabilityRanges) && metaObj.availabilityRanges.length > 0) {
+        for (const r of metaObj.availabilityRanges) {
+          if (r?.startDate && r?.endDate) {
+            this.pendingAvailabilityRanges.push({ startDate: r.startDate, endDate: r.endDate });
+          }
+        }
+      } else {
+        this.pendingAvailabilityRanges.push({ startDate: minDate, endDate: maxDate });
+      }
+    }
+
+    if (wantsRest) {
       this.pendingNeedsRestrictions = true;
+      if (Array.isArray(metaObj?.restrictionSegments) && metaObj.restrictionSegments.length > 0) {
+        for (const seg of metaObj.restrictionSegments) {
+          const s = seg?.startDate || seg?.date || minDate;
+          const e = seg?.endDate || seg?.date || maxDate;
+          if (!s || !e) continue;
+          const segPlans =
+            Array.isArray(seg?.planIds) && seg.planIds.length > 0
+              ? seg.planIds
+              : seg?.planId && seg.planId !== "all"
+                ? [seg.planId]
+                : ["sem_cafe", "com_cafe"];
+          this.pendingRestrictionSegments.push({ startDate: s, endDate: e, planIds: segPlans });
+        }
+      } else {
+        const resolvedPlanIds =
+          Array.isArray(metaObj?.planIds) && metaObj.planIds.length > 0
+            ? metaObj.planIds.filter((p) => p === "sem_cafe" || p === "com_cafe")
+            : metaObj?.planId && (metaObj.planId === "sem_cafe" || metaObj.planId === "com_cafe")
+              ? [metaObj.planId]
+              : ["sem_cafe", "com_cafe"];
+        this.pendingRestrictionSegments.push({
+          startDate: minDate,
+          endDate: maxDate,
+          planIds: resolvedPlanIds.length > 0 ? resolvedPlanIds : ["sem_cafe", "com_cafe"]
+        });
+      }
     }
 
     this.pendingMinDate = this.pendingMinDate
@@ -1453,11 +1598,15 @@ export class WbpAriSynchronizer {
     const hasSpecificTarget = this.pendingNeedsAvailability || this.pendingNeedsRestrictions;
     const includeAvailability = hasSpecificTarget ? Boolean(this.pendingNeedsAvailability) : true;
     const includeRestrictions = hasSpecificTarget ? Boolean(this.pendingNeedsRestrictions) : true;
+    const availabilityRanges = this.pendingAvailabilityRanges.slice();
+    const restrictionSegments = this.pendingRestrictionSegments.slice();
 
     this.pendingMinDate = null;
     this.pendingMaxDate = null;
     this.pendingNeedsAvailability = false;
     this.pendingNeedsRestrictions = false;
+    this.pendingAvailabilityRanges = [];
+    this.pendingRestrictionSegments = [];
 
     const mode = getIntegrationMode(this.db);
     if (mode === WBP_MODES.OFF) {
@@ -1497,7 +1646,9 @@ export class WbpAriSynchronizer {
           channexResult = await this.performChannexDeltaSync(minDate, maxDate, {
             trigger: "debounced_incremental",
             includeAvailability,
-            includeRestrictions
+            includeRestrictions,
+            availabilityRanges: availabilityRanges.length > 0 ? availabilityRanges : undefined,
+            restrictionSegments: restrictionSegments.length > 0 ? restrictionSegments : undefined
           });
         } catch (chxErr) {
           if (isChannexOnly) throw chxErr;
@@ -1662,6 +1813,15 @@ export function notifyPmsMutation(db, mutationInfo = {}) {
     minDate = mutationInfo.checkinDate;
     const lastStay = addDays(mutationInfo.checkoutDate, -1);
     maxDate = lastStay < minDate ? minDate : lastStay;
+  }
+
+  if ((!minDate || !maxDate) && Array.isArray(mutationInfo.restrictionSegments) && mutationInfo.restrictionSegments.length > 0) {
+    for (const seg of mutationInfo.restrictionSegments) {
+      const s = seg?.startDate || seg?.date;
+      const e = seg?.endDate || seg?.date || s;
+      if (s && (!minDate || s < minDate)) minDate = s;
+      if (e && (!maxDate || e > maxDate)) maxDate = e;
+    }
   }
 
   if (!minDate || !maxDate) return null;

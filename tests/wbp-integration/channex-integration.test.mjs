@@ -966,6 +966,88 @@ describe("Channex.io REST API v1 Integration & 14 Certification Tests", () => {
       process.env.CHANNEX_API_KEY = prevEnvKey;
     }
   });
+
+  test("15. Granular Certification ARI Batching: single-plan rate, multi-segment 1-call restrictions, separate min_stay_arrival/through & direct channel overrides", async () => {
+    setIntegrationMode(WBP_MODES.AUTO, db);
+    const cfg = getChannexConfig(db);
+    db.tariffOverrides = [
+      { id: "ov-1", date: "2027-11-22", flatId: null, channel: "direct", planId: "sem_cafe", rate: 333 },
+      { id: "ov-2", date: "2027-11-29", flatId: null, channel: "all", planId: "com_cafe", rate: 456.23 }
+    ];
+    const rState = getWbpRestrictionsState(db);
+    rState.overrides["2027-11-22_sem_cafe"] = {
+      min_los: 2,
+      min_stay_arrival: 3,
+      min_stay_through: 1,
+      max_los: 10,
+      close: false,
+      closearr: true,
+      closedep: false
+    };
+    rState.overrides["2027-11-29_com_cafe"] = {
+      min_los: 5,
+      min_stay_arrival: 5,
+      min_stay_through: 5,
+      max_los: 30,
+      close: true,
+      closearr: false,
+      closedep: true
+    };
+
+    // 1. Single-date single-plan push (Test #2) must send ONLY sem_cafe on 2027-11-22
+    const singlePlanValues = buildChannexRestrictionsValues("2027-11-22", "2027-11-22", db, {
+      restrictionSegments: [{ startDate: "2027-11-22", endDate: "2027-11-22", planIds: ["sem_cafe"] }]
+    });
+    assert.equal(singlePlanValues.length, 1, "Single plan single date must emit exactly 1 block");
+    assert.equal(singlePlanValues[0].rate_plan_id, cfg.ratePlanSemCafeId);
+    assert.equal(singlePlanValues[0].date_from, "2027-11-22");
+    assert.equal(singlePlanValues[0].date_to, "2027-11-22");
+    assert.equal(singlePlanValues[0].min_stay_arrival, 3);
+    assert.equal(singlePlanValues[0].min_stay_through, 1);
+    assert.equal(singlePlanValues[0].closed_to_arrival, true);
+    assert.equal(singlePlanValues[0].rates.find((r) => r.occupancy === 2)?.rate, "333.00");
+
+    // 2. Multi-date multi-plan batched debounce (Tests #3-#8) must fire 1 single POST /restrictions
+    let loggedCount = 0;
+    const prevOnTaskLogged = ariSync.onTaskLogged;
+    ariSync.onTaskLogged = () => {
+      loggedCount++;
+    };
+    simulator.requestLog = [];
+    ariSync.triggerIncrementalSync(
+      { minDate: "2027-11-22", maxDate: "2027-11-22" },
+      { type: "restrictions_updated", planId: "sem_cafe", includeRestrictions: true, includeAvailability: false }
+    );
+    ariSync.triggerIncrementalSync(
+      { minDate: "2027-11-29", maxDate: "2027-11-29" },
+      { type: "restrictions_updated", planId: "com_cafe", includeRestrictions: true, includeAvailability: false }
+    );
+    const flushRes = await ariSync.flushIncrementalSync();
+    ariSync.onTaskLogged = prevOnTaskLogged;
+
+    assert.equal(flushRes.flushed, true);
+    assert.equal(flushRes.includeAvailability, false);
+    assert.equal(flushRes.includeRestrictions, true);
+    assert.equal(loggedCount, 1, "onTaskLogged must fire for persisted task logging");
+
+    const restCalls = simulator.requestLog.filter((c) => c.method === "POST" && c.path === "/api/v1/restrictions");
+    const availCalls = simulator.requestLog.filter((c) => c.method === "POST" && c.path === "/api/v1/availability");
+    assert.equal(restCalls.length, 1, "Multiple plan/date edits in batch window must emit 1 single POST /restrictions call");
+    assert.equal(availCalls.length, 0, "Restrictions update must NEVER touch /availability");
+    assert.equal(restCalls[0].body.values.length, 2, "Only the 2 mutated (plan, date) blocks must be sent");
+
+    const comCafeItem = restCalls[0].body.values.find((v) => v.rate_plan_id === cfg.ratePlanComCafeId);
+    assert.ok(comCafeItem);
+    assert.equal(comCafeItem.date_from, "2027-11-29");
+    assert.equal(comCafeItem.stop_sell, true);
+    assert.equal(comCafeItem.closed_to_departure, true);
+    assert.equal(comCafeItem.rates.find((r) => r.occupancy === 2)?.rate, "456.23");
+
+    // Clean up test overrides
+    db.tariffOverrides = [];
+    delete rState.overrides["2027-11-22_sem_cafe"];
+    delete rState.overrides["2027-11-29_com_cafe"];
+  });
 });
 
 

@@ -26,152 +26,6 @@ import {
   QuarantineRejectPayload
 } from "./types";
 
-const INITIAL_MOCK_ITEMS: OtaReservationItem[] = [
-  {
-    id: "wbp-101",
-    orderId: "4829173651",
-    receivedAt: "13/10 18:02",
-    channel: "booking",
-    channelReservationId: "4829173651",
-    guestName: "Carlos Eduardo Siqueira",
-    guestCount: 2,
-    checkIn: "20/10/2026",
-    checkOut: "23/10/2026",
-    nightsCount: 3,
-    planId: "com_cafe",
-    planName: "Com café",
-    paymentCollect: "Channel",
-    totalGrossAmount: 979.89,
-    totalNetAmount: 832.90,
-    currency: "BRL",
-    status: "imported",
-    allocatedFlat: "605",
-    cardLast4: "4242",
-    cardBrand: "Visa",
-    cardExpMonth: "12",
-    cardExpYear: "2028",
-  },
-  {
-    id: "wbp-102",
-    orderId: "HMQ8X2K9P1",
-    receivedAt: "13/10 17:45",
-    channel: "airbnb",
-    channelReservationId: "HMQ8X2K9P1",
-    guestName: "Mariana Alcantara",
-    guestCount: 1,
-    checkIn: "24/10/2026",
-    checkOut: "27/10/2026",
-    nightsCount: 3,
-    planId: "sem_cafe",
-    planName: "Sem café",
-    paymentCollect: "Channel",
-    totalGrossAmount: 829.89,
-    totalNetAmount: 680.51,
-    currency: "BRL",
-    status: "imported",
-    allocatedFlat: "502",
-    cardLast4: "8890",
-    cardBrand: "Mastercard",
-    cardExpMonth: "08",
-    cardExpYear: "2027",
-  },
-  {
-    id: "wbp-103",
-    orderId: "4829173890",
-    receivedAt: "13/10 16:30",
-    channel: "booking",
-    channelReservationId: "4829173890",
-    guestName: "Roberto Vianna",
-    guestCount: 2,
-    checkIn: "15/11/2026",
-    checkOut: "18/11/2026",
-    nightsCount: 3,
-    planId: "com_cafe",
-    planName: "Com café",
-    paymentCollect: "Property",
-    totalGrossAmount: 1120.00,
-    totalNetAmount: 952.00,
-    currency: "BRL",
-    status: "quarantine",
-    quarantineReason: "Flat 605 bloqueado por manutenção",
-    quarantineDiagnostic: "O flat pré-alocado (605) possui ordem de manutenção aberta. Selecione outra unidade livre.",
-    cardLast4: "1122",
-    cardBrand: "Elo",
-    cardExpMonth: "05",
-    cardExpYear: "2029",
-  },
-  {
-    id: "wbp-104",
-    orderId: "4829173995",
-    receivedAt: "13/10 15:10",
-    channel: "booking",
-    channelReservationId: "4829173995",
-    guestName: "Fernanda Guimaraes",
-    guestCount: 2,
-    checkIn: "28/10/2026",
-    checkOut: "31/10/2026",
-    nightsCount: 3,
-    planId: "sem_cafe",
-    planName: "Sem café",
-    paymentCollect: "Channel",
-    totalGrossAmount: 829.89,
-    totalNetAmount: 705.40,
-    currency: "BRL",
-    status: "linked",
-    linkedReservationCode: "RES-589",
-    allocatedFlat: "304",
-    cardLast4: "3344",
-    cardBrand: "Visa",
-    cardExpMonth: "10",
-    cardExpYear: "2026",
-  },
-  {
-    id: "wbp-105",
-    orderId: "HMQ8X2K9Z9",
-    receivedAt: "13/10 14:00",
-    channel: "airbnb",
-    channelReservationId: "HMQ8X2K9Z9",
-    guestName: "Lucas Mendes",
-    guestCount: 2,
-    checkIn: "01/11/2026",
-    checkOut: "03/11/2026",
-    nightsCount: 2,
-    planId: "sem_cafe",
-    planName: "Sem café",
-    paymentCollect: "Channel",
-    totalGrossAmount: 553.26,
-    totalNetAmount: 453.67,
-    currency: "BRL",
-    status: "cancelled",
-    allocatedFlat: null,
-  },
-  {
-    id: "wbp-106",
-    orderId: "4829174001",
-    receivedAt: "13/10 12:45",
-    channel: "booking",
-    channelReservationId: "4829174001",
-    guestName: "Patricia de Souza",
-    guestCount: 3,
-    checkIn: "15/11/2026",
-    checkOut: "17/11/2026",
-    nightsCount: 2,
-    planId: "com_cafe",
-    planName: "Com café",
-    paymentCollect: "Property",
-    totalGrossAmount: 750.00,
-    totalNetAmount: 637.50,
-    currency: "BRL",
-    status: "quarantine",
-    quarantineReason: "Overbooking: 0 flats livres",
-    quarantineDiagnostic: "Não há flats da categoria Standard livres nas datas solicitadas (ocupação 100%). Avalie remanejamento ou recusa.",
-    cardLast4: "5566",
-    cardBrand: "Mastercard",
-    cardExpMonth: "01",
-    cardExpYear: "2030",
-  }
-];
-
 interface ChannexTaskLog {
   id: string;
   timestamp: string;
@@ -185,7 +39,7 @@ interface ChannexTaskLog {
 }
 
 export const OtaInboxContainer: React.FC = () => {
-  const [items, setItems] = useState<OtaReservationItem[]>(INITIAL_MOCK_ITEMS);
+  const [items, setItems] = useState<OtaReservationItem[]>([]);
   const [selectedItem, setSelectedItem] = useState<OtaReservationItem | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -200,10 +54,10 @@ export const OtaInboxContainer: React.FC = () => {
   const [isIframeModalOpen, setIsIframeModalOpen] = useState(false);
 
   const [telemetry, setTelemetry] = useState<WbpTelemetryHealth>({
-    mode: "observe",
-    lastPollingMinutesAgo: 4,
-    lastAriSyncSecondsAgo: 12,
-    pendingQuarantineCount: 2,
+    mode: "off",
+    lastPollingMinutesAgo: 0,
+    lastAriSyncSecondsAgo: 0,
+    pendingQuarantineCount: 0,
     isPollingActive: false,
     isAriSyncing: false,
   });
@@ -237,12 +91,10 @@ export const OtaInboxContainer: React.FC = () => {
           ? inboxData
           : Array.isArray(inboxData?.items)
             ? inboxData.items
-            : null;
-        if (loadedItems && loadedItems.length > 0) {
-          setItems(loadedItems);
-          const qCount = loadedItems.filter((i: OtaReservationItem) => i.status === "quarantine").length;
-          setTelemetry(prev => ({ ...prev, pendingQuarantineCount: qCount }));
-        }
+            : [];
+        setItems(loadedItems);
+        const qCount = loadedItems.filter((i: OtaReservationItem) => i.status === "quarantine").length;
+        setTelemetry(prev => ({ ...prev, pendingQuarantineCount: qCount }));
       }
     } catch {
       // Keep resilient fallback
@@ -493,11 +345,11 @@ export const OtaInboxContainer: React.FC = () => {
       <div className="rounded-xl border border-border bg-card p-4 shadow-2xs space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-indigo-600" />
+            <ShieldCheck className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
             <h2 className="text-xs font-bold uppercase tracking-wider text-foreground">
               Mapeamento & Certificação Channex.io API v1 (500 Dias • 2 Chamadas)
             </h2>
-            <Badge variant="outline" className="text-[10px]">
+            <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px]">
               Ambiente: {channexConfig?.environment || "staging"}
             </Badge>
           </div>
@@ -515,8 +367,17 @@ export const OtaInboxContainer: React.FC = () => {
               className="h-6 px-2.5 text-[11px] font-sans gap-1"
               onClick={() => handleOpenChannexIframe("/inventory")}
             >
-              <ExternalLink className="w-3 h-3 text-indigo-600" />
+              <ExternalLink className="w-3 h-3 text-[#0F3D4C] dark:text-[#E5C98B]" />
               Ver Inventário 19 Flats (IFrame)
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-6 px-2.5 text-[11px] font-sans gap-1"
+              onClick={() => handleOpenChannexIframe("/bookings")}
+            >
+              <ExternalLink className="w-3 h-3 text-[#C5A059]" />
+              Reservas & PCI (IFrame)
             </Button>
           </div>
         </div>
@@ -538,7 +399,7 @@ export const OtaInboxContainer: React.FC = () => {
                   className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-muted/40 border border-border/60 text-[11px]"
                 >
                   <div className="truncate">
-                    <span className="font-bold uppercase text-indigo-600 dark:text-indigo-400 mr-1.5">
+                    <span className="font-bold uppercase text-[#0F3D4C] dark:text-[#E5C98B] mr-1.5">
                       /{log.endpoint}
                     </span>
                     <span className="font-mono text-foreground">{log.taskIds?.[0] || "sem-task-id"}</span>
@@ -592,8 +453,8 @@ export const OtaInboxContainer: React.FC = () => {
             <div className="flex flex-wrap items-center justify-between gap-2 pr-6">
               <div>
                 <DialogTitle className="text-base font-bold flex items-center gap-2">
-                  <ExternalLink className="w-4 h-4 text-sky-600" />
-                  Painel Channex.io White-Label (Canais OTA & Inventário 19 Flats)
+                  <ExternalLink className="w-4 h-4 text-[#C5A059]" />
+                  Painel Channex.io White-Label (Canais OTA, Inventário 19 Flats & PCI)
                 </DialogTitle>
                 <DialogDescription className="text-xs">
                   Sessão segura One-Time Token em Português para CorpFlats Soho Residence (Room Type: Flat • 19 unidades).
@@ -615,6 +476,14 @@ export const OtaInboxContainer: React.FC = () => {
                   onClick={() => handleOpenChannexIframe("/inventory")}
                 >
                   Inventário 19 Flats (/inventory)
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => handleOpenChannexIframe("/bookings")}
+                >
+                  Reservas & PCI (/bookings)
                 </Button>
               </div>
             </div>

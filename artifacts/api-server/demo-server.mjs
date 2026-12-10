@@ -2713,7 +2713,7 @@ const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbp
 const wbpVault = getCardVault();
 const wbpProvisional = getProvisionalAdapter(wbpClient, db);
 
-// Wire persistent failure alerts from ARI Synchronizer to Alerts Manager
+// Wire persistent failure alerts & task log persistence from ARI Synchronizer
 const wbpAriSync = getAriSynchronizer(db, { client: wbpClient, channexClient, storage: wbpStorage });
 wbpAriSync.onAlert = (payload) => {
   if (payload.type === "persistent_failure") {
@@ -2721,6 +2721,11 @@ wbpAriSync.onAlert = (payload) => {
   } else if (payload.type === "recovery") {
     wbpAlertsManager.sendSyncRecoveryAlert(payload, db);
   }
+};
+wbpAriSync.onTaskLogged = () => {
+  try {
+    saveDatabase("channex_task_logged");
+  } catch (_) {}
 };
 
 const wbpCallbackRouter = createWbpCallbackRouter({ db, storage: wbpStorage, client: wbpClient, channexClient, worker: wbpWorker, alertsManager: wbpAlertsManager, saveDatabase });
@@ -3214,7 +3219,12 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
   };
 }
 
-export function triggerAutomaticPricingAriSync(reason = "pricing_settings_updated", minDate = null, maxDate = null) {
+export function triggerAutomaticPricingAriSync(
+  reason = "pricing_settings_updated",
+  minDate = null,
+  maxDate = null,
+  extraOpts = {}
+) {
   try {
     const start = minDate || getTodayStr();
     let end = maxDate;
@@ -3223,8 +3233,27 @@ export function triggerAutomaticPricingAriSync(reason = "pricing_settings_update
       d.setUTCDate(d.getUTCDate() + 499);
       end = d.toISOString().substring(0, 10);
     }
+    const planIds =
+      Array.isArray(extraOpts?.planIds) && extraOpts.planIds.length > 0
+        ? extraOpts.planIds.filter((p) => p === "sem_cafe" || p === "com_cafe")
+        : extraOpts?.planId && (extraOpts.planId === "sem_cafe" || extraOpts.planId === "com_cafe")
+          ? [extraOpts.planId]
+          : null;
     if (db.wbpPricing) {
-      db.wbpPricing.lastPublishedRates = {};
+      if (!minDate && !maxDate) {
+        db.wbpPricing.lastPublishedRates = {};
+      } else if (db.wbpPricing.lastPublishedRates) {
+        const targetPlans = planIds || ["sem_cafe", "com_cafe"];
+        const cur = new Date(start + "T12:00:00Z");
+        const endDt = new Date(end + "T12:00:00Z");
+        while (!isNaN(cur.getTime()) && !isNaN(endDt.getTime()) && cur <= endDt) {
+          const dStr = cur.toISOString().substring(0, 10);
+          for (const pid of targetPlans) {
+            delete db.wbpPricing.lastPublishedRates[`${dStr}_${pid}`];
+          }
+          cur.setUTCDate(cur.getUTCDate() + 1);
+        }
+      }
       db.wbpPricing.status = "published";
       db.wbpPricing.lastPublishedAt = new Date().toISOString();
     }
@@ -3232,6 +3261,8 @@ export function triggerAutomaticPricingAriSync(reason = "pricing_settings_update
       type: reason,
       minDate: start,
       maxDate: end,
+      ...(planIds ? { planIds } : {}),
+      ...(Array.isArray(extraOpts?.restrictionSegments) ? { restrictionSegments: extraOpts.restrictionSegments } : {}),
       includeRestrictions: true,
       includeAvailability: false
     });
@@ -3395,7 +3426,7 @@ app.get("/api/wbp/restrictions", (req, res) => {
 app.post("/api/wbp/restrictions", (req, res) => {
   try {
     const body = req.body || {};
-    const { defaults, planDefaults, overrides } = body;
+    const { defaults, planDefaults, overrides, rules } = body;
     const state = getWbpRestrictionsState(db);
     if (defaults && typeof defaults === "object") {
       state.defaults = { ...state.defaults, ...defaults };
@@ -3406,22 +3437,39 @@ app.post("/api/wbp/restrictions", (req, res) => {
     if (overrides && typeof overrides === "object") {
       state.overrides = { ...state.overrides, ...overrides };
     }
-    if (!defaults && !planDefaults && !overrides && (body.minStay !== undefined || body.maxStay !== undefined || body.stopSell !== undefined)) {
-      const minStayVal = Number(body.minStay ?? state.defaults?.minStay ?? state.defaults?.min_los_weekday ?? 1);
-      const maxStayVal = Number(body.maxStay ?? state.defaults?.maxStay ?? state.defaults?.max_los ?? 30);
-      const stopSellVal = Boolean(body.stopSell);
-      const ctaVal = Boolean(body.closedToArrival);
-      const ctdVal = Boolean(body.closedToDeparture);
-      const minAdvVal = Number(body.minAdvanceDays ?? 0);
-      const maxAdvVal = Number(body.maxAdvanceDays ?? 365);
+
+    const restrictionSegments = [];
+    let overallMinDate = null;
+    let overallMaxDate = null;
+
+    const applyRuleItem = (rule) => {
+      if (!rule || typeof rule !== "object") return;
+      const minStayBase = Number(
+        rule.minStay ?? rule.minStayArrival ?? rule.min_los ?? state.defaults?.minStay ?? state.defaults?.min_los_weekday ?? 1
+      );
+      const minStayArrivalVal = Math.max(1, Number(rule.minStayArrival ?? rule.min_stay_arrival ?? minStayBase) || 1);
+      const minStayThroughVal = Math.max(1, Number(rule.minStayThrough ?? rule.min_stay_through ?? minStayBase) || 1);
+      const maxStayVal = Math.max(0, Number(rule.maxStay ?? rule.max_los ?? state.defaults?.maxStay ?? state.defaults?.max_los ?? 30) || 0);
+      const stopSellVal = Boolean(rule.stopSell ?? rule.close);
+      const ctaVal = Boolean(rule.closedToArrival ?? rule.closearr);
+      const ctdVal = Boolean(rule.closedToDeparture ?? rule.closedep);
+      const minAdvVal = Math.max(0, Number(rule.minAdvanceDays ?? rule.min_advanced_offset ?? 0) || 0);
+      const maxAdvVal = Math.max(0, Number(rule.maxAdvanceDays ?? rule.max_advanced_offset ?? 365) || 0);
+      const hasOptionalRate = rule.rate !== undefined && rule.rate !== null && String(rule.rate).trim() !== "" && Number(rule.rate) > 0;
+      const optionalRateNum = hasOptionalRate ? Number(rule.rate) : null;
+
       const rulePayload = {
-        minStay: minStayVal,
+        minStay: minStayBase,
+        minStayArrival: minStayArrivalVal,
+        minStayThrough: minStayThroughVal,
+        min_stay_arrival: minStayArrivalVal,
+        min_stay_through: minStayThroughVal,
         maxStay: maxStayVal,
-        minNights: minStayVal,
+        minNights: minStayBase,
         maxNights: maxStayVal,
-        min_los: minStayVal,
-        min_los_weekday: minStayVal,
-        min_los_weekend: Math.max(minStayVal, Number(state.defaults?.min_los_weekend ?? 2)),
+        min_los: minStayBase,
+        min_los_weekday: minStayBase,
+        min_los_weekend: Math.max(minStayBase, Number(state.defaults?.min_los_weekend ?? 2)),
         max_los: maxStayVal,
         stopSell: stopSellVal,
         close: stopSellVal ? 1 : 0,
@@ -3434,12 +3482,23 @@ app.post("/api/wbp/restrictions", (req, res) => {
         maxAdvanceDays: maxAdvVal,
         max_advanced_offset: maxAdvVal
       };
-      state.defaults = { ...state.defaults, ...rulePayload };
-      if (body.dateStart && body.dateEnd) {
+
+      const hasDateRange = Boolean(rule.dateStart && rule.dateEnd);
+      // CRITICAL: Only overwrite global defaults when explicitly requested or when no date range is specified.
+      if (!hasDateRange || rule.applyAsDefault === true) {
+        state.defaults = { ...state.defaults, ...rulePayload };
+      }
+
+      if (hasDateRange) {
         if (!state.overrides) state.overrides = {};
-        const cur = new Date(body.dateStart + "T12:00:00Z");
-        const end = new Date(body.dateEnd + "T12:00:00Z");
-        const pId = body.planId || "all";
+        const startStr = String(rule.dateStart).substring(0, 10);
+        const endStr = String(rule.dateEnd).substring(0, 10);
+        const cur = new Date(startStr + "T12:00:00Z");
+        const end = new Date(endStr + "T12:00:00Z");
+        const pId = rule.planId === "sem_cafe" || rule.planId === "com_cafe" ? rule.planId : "all";
+        const targetPlans = pId === "all" ? ["sem_cafe", "com_cafe"] : [pId];
+        const targetOverrides = hasOptionalRate ? getTariffOverrides() : null;
+
         while (!isNaN(cur.getTime()) && !isNaN(end.getTime()) && cur <= end) {
           const dStr = cur.toISOString().substring(0, 10);
           const entry = {
@@ -3447,25 +3506,98 @@ app.post("/api/wbp/restrictions", (req, res) => {
             date: dStr,
             planId: pId
           };
-          state.overrides[`${dStr}_${pId}`] = entry;
           if (pId === "all") {
             state.overrides[dStr] = entry;
+            state.overrides[`${dStr}_sem_cafe`] = { ...entry, planId: "sem_cafe" };
+            state.overrides[`${dStr}_com_cafe`] = { ...entry, planId: "com_cafe" };
+          } else {
+            state.overrides[`${dStr}_${pId}`] = entry;
+          }
+
+          if (hasOptionalRate && targetOverrides) {
+            for (const pid of targetPlans) {
+              const existingOv = targetOverrides.find(
+                (o) =>
+                  o &&
+                  o.date === dStr &&
+                  o.planId === pid &&
+                  (!o.flatId || String(o.flatId) === "all") &&
+                  (!o.channel || String(o.channel).toLowerCase() === "all")
+              );
+              if (existingOv) {
+                existingOv.rate = optionalRateNum;
+                existingOv.reason = rule.reason || "Regra ARI por período";
+                existingOv.updatedAt = new Date().toISOString();
+              } else {
+                targetOverrides.push({
+                  id: `tov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+                  flatId: null,
+                  flatNumber: null,
+                  date: dStr,
+                  channel: "all",
+                  planId: pid,
+                  rate: optionalRateNum,
+                  reason: rule.reason || "Regra ARI por período",
+                  updatedAt: new Date().toISOString()
+                });
+              }
+              if (db.wbpPricing?.lastPublishedRates) {
+                delete db.wbpPricing.lastPublishedRates[`${dStr}_${pid}`];
+              }
+            }
           }
           cur.setUTCDate(cur.getUTCDate() + 1);
         }
+
+        if (hasOptionalRate && targetOverrides) {
+          db.tariffOverrides = targetOverrides;
+        }
+
+        restrictionSegments.push({
+          startDate: startStr,
+          endDate: endStr,
+          planIds: targetPlans
+        });
+        if (!overallMinDate || startStr < overallMinDate) overallMinDate = startStr;
+        if (!overallMaxDate || endStr > overallMaxDate) overallMaxDate = endStr;
       }
+    };
+
+    if (Array.isArray(rules) && rules.length > 0) {
+      for (const rule of rules) {
+        applyRuleItem(rule);
+      }
+    } else if (
+      !defaults &&
+      !planDefaults &&
+      !overrides &&
+      (body.minStay !== undefined ||
+        body.minStayArrival !== undefined ||
+        body.minStayThrough !== undefined ||
+        body.maxStay !== undefined ||
+        body.stopSell !== undefined ||
+        body.closedToArrival !== undefined ||
+        body.closedToDeparture !== undefined ||
+        body.rate !== undefined)
+    ) {
+      applyRuleItem(body);
     }
+
     saveDatabase("wbp_restrictions_update");
+    let syncScheduled = null;
     try {
-      const minD = body.dateStart || getTodayStr();
-      const maxD = body.dateEnd || minD;
-      notifyPmsMutation(db, {
+      const minD = overallMinDate || body.dateStart || getTodayStr();
+      const maxD = overallMaxDate || body.dateEnd || minD;
+      syncScheduled = notifyPmsMutation(db, {
         type: "restrictions_updated",
         minDate: minD,
-        maxDate: maxD
+        maxDate: maxD,
+        includeRestrictions: true,
+        includeAvailability: false,
+        ...(restrictionSegments.length > 0 ? { restrictionSegments } : {})
       });
     } catch (_) {}
-    res.json({ success: true, restrictions: state });
+    res.json({ success: true, restrictions: state, syncScheduled });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -4348,6 +4480,7 @@ app.get("/api/wbp/channex/config", (req, res) => {
     const cfg = getChannexConfig(db);
     const sync = getAriSynchronizer(db);
     const status = sync.getStatus();
+    const publicBase = normalizePublicHttpsUrl(process.env.SERVER_BASE_URL || "https://corpflats.com.br");
     res.json({
       success: true,
       config: {
@@ -4359,6 +4492,10 @@ app.get("/api/wbp/channex/config", (req, res) => {
         hasApiKey: Boolean(cfg.apiKey),
         apiKeyMasked: cfg.apiKey ? `${cfg.apiKey.slice(0, 4)}••••${cfg.apiKey.slice(-4)}` : "",
         hasWebhookSecret: Boolean(cfg.webhookSecret),
+        webhookId: cfg.webhookId || "",
+        signingKeyId: cfg.signingKeyId || "",
+        billingAccountId: cfg.billingAccountId || "",
+        webhookCallbackUrl: `${publicBase}/api/callback/channex`,
         propertyId: cfg.propertyId,
         groupId: cfg.groupId,
         roomTypeId: cfg.roomTypeId,
@@ -4527,6 +4664,167 @@ app.post("/api/wbp/channex/poll-feed", async (req, res) => {
     });
     saveDatabase("channex_poll_feed");
     res.json({ success: true, ...result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/wbp/channex/diagnostics", async (req, res) => {
+  try {
+    const cfg = getChannexConfig(db);
+    const reqOpts = { bypassSwitch: true, apiKey: cfg.apiKey || channexClient.apiKey };
+    const propId = cfg.propertyId || channexClient.propertyId;
+    const [propRes, webhooksRes, appsRes, channelsRes, feedRes] = await Promise.allSettled([
+      propId ? channexClient.getProperty(propId, reqOpts) : Promise.resolve(null),
+      propId ? channexClient.listWebhooks(propId, reqOpts) : Promise.resolve({ data: [] }),
+      propId ? channexClient.listInstalledApplications(propId, reqOpts) : Promise.resolve({ data: [] }),
+      propId ? channexClient.listChannels(propId, reqOpts) : Promise.resolve({ data: [] }),
+      channexClient.getBookingRevisionsFeed({ propertyId: propId, limit: 10 }, reqOpts)
+    ]);
+
+    const propAttrs = propRes.status === "fulfilled" ? propRes.value?.data?.attributes || null : null;
+    const webhooks = webhooksRes.status === "fulfilled" ? (webhooksRes.value?.data || []) : [];
+    const installedApps = appsRes.status === "fulfilled" ? (appsRes.value?.data || []) : [];
+    const channels = channelsRes.status === "fulfilled" ? (channelsRes.value?.data || []) : [];
+    const unackedFeedCount = feedRes.status === "fulfilled" ? (feedRes.value?.data?.length || 0) : 0;
+
+    res.json({
+      success: true,
+      environment: cfg.environment,
+      property: propAttrs
+        ? {
+            id: propId,
+            title: propAttrs.title,
+            currency: propAttrs.currency,
+            timezone: propAttrs.timezone,
+            propertyType: propAttrs.property_type,
+            stateLength: propAttrs.settings?.state_length,
+            propertySetupValid: Boolean(propAttrs.property_type && propAttrs.timezone)
+          }
+        : null,
+      webhooks: webhooks.map((w) => ({
+        id: w.id,
+        callbackUrl: w.attributes?.callback_url,
+        eventMask: w.attributes?.event_mask,
+        isActive: w.attributes?.is_active,
+        isSigned: w.attributes?.is_signed,
+        sendData: w.attributes?.send_data
+      })),
+      installedApps: installedApps.map((a) => ({
+        id: a.id,
+        code: a.attributes?.application_code,
+        isActive: a.attributes?.is_active !== false
+      })),
+      channels: channels.map((c) => ({
+        id: c.id,
+        title: c.attributes?.title,
+        channel: c.attributes?.channel,
+        isActive: c.attributes?.is_active
+      })),
+      unackedFeedCount
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/wbp/channex/install-app", async (req, res) => {
+  try {
+    const { applicationCode, propertyId, bypassSwitch = true } = req.body || {};
+    if (!applicationCode) {
+      return res.status(400).json({ success: false, error: "applicationCode é obrigatório (ex: booking_crs, channex_pci)." });
+    }
+    const cfg = getChannexConfig(db);
+    const reqOpts = { bypassSwitch: Boolean(bypassSwitch), apiKey: cfg.apiKey || channexClient.apiKey };
+    const targetPropId = propertyId || cfg.propertyId || channexClient.propertyId;
+    const result = await channexClient.installApplication(
+      { propertyId: targetPropId, applicationCode },
+      reqOpts
+    );
+    res.json({ success: true, installation: result?.data || result });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/wbp/channex/setup-webhook", async (req, res) => {
+  try {
+    const {
+      callbackUrl,
+      eventMask = "*",
+      isSigned = true,
+      sendData = true,
+      bypassSwitch = true
+    } = req.body || {};
+    const cfg = getChannexConfig(db);
+    const reqOpts = { bypassSwitch: Boolean(bypassSwitch), apiKey: cfg.apiKey || channexClient.apiKey };
+    const propId = cfg.propertyId || channexClient.propertyId;
+    const publicBase = normalizePublicHttpsUrl(process.env.SERVER_BASE_URL || "https://corpflats.com.br");
+    const targetUrl = String(callbackUrl || `${publicBase}/api/callback/channex`).trim();
+
+    let billingAccountId = cfg.billingAccountId || "";
+    if (!billingAccountId) {
+      const baRes = await channexClient.listBillingAccounts(reqOpts);
+      billingAccountId = baRes?.data?.id || baRes?.data?.[0]?.id || "";
+    }
+
+    let signingKeyId = cfg.signingKeyId || "";
+    let webhookSecret = cfg.webhookSecret || "";
+    let createdNewSecret = false;
+
+    if (isSigned && (!signingKeyId || !webhookSecret)) {
+      const skRes = await channexClient.createSigningKey(
+        {
+          title: `CorpFlats PMS (${cfg.environment})`,
+          billing_account_id: billingAccountId
+        },
+        reqOpts
+      );
+      signingKeyId = skRes?.data?.id || "";
+      webhookSecret = skRes?.data?.attributes?.secret || webhookSecret;
+      createdNewSecret = Boolean(skRes?.data?.attributes?.secret);
+    }
+
+    const existingWhRes = await channexClient.listWebhooks(propId, reqOpts);
+    const existingWh = (existingWhRes?.data || []).find(
+      (w) => String(w.attributes?.callback_url || "").trim() === targetUrl
+    );
+
+    const whPayload = {
+      property_id: propId,
+      callback_url: targetUrl,
+      event_mask: eventMask,
+      is_active: true,
+      send_data: Boolean(sendData),
+      is_signed: Boolean(isSigned && signingKeyId),
+      ...(isSigned && signingKeyId ? { signing_key_id: signingKeyId } : {})
+    };
+
+    const whRes = existingWh
+      ? await channexClient.updateWebhook(existingWh.id, whPayload, reqOpts)
+      : await channexClient.createWebhook(whPayload, reqOpts);
+
+    const webhookId = whRes?.data?.id || existingWh?.id || "";
+    updateChannexConfig(
+      {
+        billingAccountId,
+        signingKeyId,
+        webhookId,
+        ...(webhookSecret ? { webhookSecret } : {})
+      },
+      db
+    );
+    saveDatabase("channex_webhook_setup");
+
+    res.json({
+      success: true,
+      webhookId,
+      signingKeyId,
+      billingAccountId,
+      callbackUrl: targetUrl,
+      isSigned: Boolean(isSigned && signingKeyId),
+      createdNewSecret
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -80797,7 +81095,8 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     minorKinship,
     minorAuthDocBase64,
     whatsappOtp,
-    otp
+    otp,
+    optInMarketing
   } = req.body;
 
   const r = (db.reservations || []).find(x => x.id === Number(reservationId) || x.code === code);
@@ -81323,9 +81622,30 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       color: req.body.vehicleColor || ""
     };
   }
+  // Preserva opt-in de marketing e impede sobrescrever URL R2/disco da assinatura por Base64 cru (#INS-105)
+  const resolvedOptInMarketing =
+    typeof optInMarketing === "boolean"
+      ? optInMarketing
+      : typeof req.body.optInMarketing === "string"
+        ? req.body.optInMarketing.toLowerCase() === "true"
+        : Boolean(targetGuest.optInMarketing ?? guest?.optInMarketing ?? false);
+  const isSignatureDataUri = (v) => typeof v === "string" && /^data:image\//i.test(v.trim());
+  const cleanUploadedSignatureUrl =
+    signatureUrl && !isSignatureDataUri(signatureUrl)
+      ? signatureUrl
+      : (targetGuest.signatureUrl && !isSignatureDataUri(targetGuest.signatureUrl)
+          ? targetGuest.signatureUrl
+          : (guest?.signatureUrl && !isSignatureDataUri(guest.signatureUrl)
+              ? guest.signatureUrl
+              : (signatureUrl || targetGuest.signatureUrl || null)));
+  targetGuest.optInMarketing = resolvedOptInMarketing;
+  if (guest) {
+    guest.optInMarketing = resolvedOptInMarketing;
+    if (cleanUploadedSignatureUrl) guest.signatureUrl = cleanUploadedSignatureUrl;
+  }
   targetGuest.selfieUrl = selfieUrl;
   targetGuest.docPhotoUrl = docPhotoUrl;
-  targetGuest.signatureUrl = signatureUrl;
+  targetGuest.signatureUrl = cleanUploadedSignatureUrl;
   targetGuest.minorAuthDocUrl = minorAuthDocUrl;
   targetGuest.isMinor = effectiveIsMinor;
   targetGuest.minorAge = effectiveAge;
@@ -81520,7 +81840,13 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
 
   // ── Geração do PDF da Ficha com Trilha Forense, Hash SHA-256 e QR Code ──────
   let fnrhDocument = null;
-  const effectiveSignature = signatureBase64 || signatureUrl || r.signatureUrl || guest?.signatureUrl || targetGuest.signatureUrl || null;
+  const pdfSignatureInput = signatureBase64 || signatureUrl || r.signatureUrl || guest?.signatureUrl || targetGuest.signatureUrl || null;
+  const persistedSignatureUrl =
+    cleanUploadedSignatureUrl && !isSignatureDataUri(cleanUploadedSignatureUrl)
+      ? cleanUploadedSignatureUrl
+      : (r.signatureUrl && !isSignatureDataUri(r.signatureUrl)
+          ? r.signatureUrl
+          : (cleanUploadedSignatureUrl || pdfSignatureInput));
   const originHeader = req.headers["origin"] || (req.headers["host"] ? `${req.protocol || "https"}://${req.headers["host"]}` : "https://corpflats.com.br");
   try {
     const signerIp = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.ip || req.connection?.remoteAddress || "127.0.0.1";
@@ -81545,9 +81871,11 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
         originCity: req.body.originCity || targetGuest.originCity || "",
         originState: req.body.originState || targetGuest.originState || "",
         destinationCity: req.body.destinationCity || targetGuest.destinationCity || "",
-        destinationState: req.body.destinationState || targetGuest.destinationState || ""
+        destinationState: req.body.destinationState || targetGuest.destinationState || "",
+        optInMarketing: resolvedOptInMarketing
       },
-      signatureBase64: effectiveSignature,
+      signatureBase64: pdfSignatureInput,
+      optInMarketing: resolvedOptInMarketing,
       signerIp,
       signerUserAgent,
       appOrigin: originHeader,
@@ -81584,8 +81912,14 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
         r.status = "confirmada";
       }
       r.checkedInAt = fnrhDocument.signedAt;
-      r.signatureUrl = effectiveSignature;
+      if (persistedSignatureUrl) {
+        targetGuest.signatureUrl = persistedSignatureUrl;
+        if (Number(guestIndex) === 1 || !r.signatureUrl) {
+          r.signatureUrl = persistedSignatureUrl;
+        }
+      }
       if (Number(guestIndex) === 1) {
+        r.optInMarketing = resolvedOptInMarketing;
         r.fnrhPdfUrl = fnrhDocument.fileUrl;
         r.fnrhDownloadUrl = fnrhDocument.downloadUrl;
         r.r2Url = fnrhDocument.r2Url;
@@ -83448,7 +83782,7 @@ app.get("/api/pms/tariff-quote", (req, res) => {
 });
 
 app.post("/api/tariffs/bulk-update", (req, res) => {
-  const { startDate, endDate, flatIds, channels, daysOfWeek, rate, reason } = req.body || {};
+  const { startDate, endDate, flatIds, channels, daysOfWeek, rate, reason, planId } = req.body || {};
 
   if (!startDate || !endDate || rate === undefined || rate === null) {
     return res.status(400).json({
@@ -83469,6 +83803,7 @@ app.post("/api/tariffs/bulk-update", (req, res) => {
   const targetDaysOfWeek = Array.isArray(daysOfWeek) && daysOfWeek.length > 0 ? daysOfWeek.map(Number) : [0, 1, 2, 3, 4, 5, 6];
   const targetFlatIds = Array.isArray(flatIds) && flatIds.length > 0 ? flatIds : ["all"];
   const targetChannels = Array.isArray(channels) && channels.length > 0 ? channels : ["all"];
+  const normPlanId = planId === "sem_cafe" || planId === "com_cafe" ? planId : "all";
 
   const start = new Date(startDate + "T12:00:00Z");
   const end = new Date(endDate + "T12:00:00Z");
@@ -83497,11 +83832,12 @@ app.post("/api/tariffs/bulk-update", (req, res) => {
             fObj = db.flats.find(f => String(f.id) === normFId || String(f.number) === normFId);
           }
 
-          // Busca override existente para atualizar
+          // Busca override existente para atualizar (respeitando planId quando especificado)
           let existing = overrides.find(o =>
             o.date === curDateStr &&
             (normFId === null ? (!o.flatId || String(o.flatId) === "all") : (String(o.flatId) === normFId || (fObj && String(o.flatNumber) === String(fObj.number)))) &&
-            (normChan === "all" ? (!o.channel || String(o.channel).toLowerCase() === "all") : String(o.channel).toLowerCase() === normChan)
+            (normChan === "all" ? (!o.channel || String(o.channel).toLowerCase() === "all") : String(o.channel).toLowerCase() === normChan) &&
+            (normPlanId === "all" ? (!o.planId || o.planId === "all") : o.planId === normPlanId)
           );
 
           if (existing) {
@@ -83515,6 +83851,7 @@ app.post("/api/tariffs/bulk-update", (req, res) => {
               flatNumber: fObj ? String(fObj.number) : null,
               date: curDateStr,
               channel: normChan,
+              planId: normPlanId === "all" ? undefined : normPlanId,
               rate: numRate,
               reason: reason || null,
               updatedAt: new Date().toISOString()
@@ -83528,7 +83865,9 @@ app.post("/api/tariffs/bulk-update", (req, res) => {
   }
 
   db.tariffOverrides = overrides;
-  triggerAutomaticPricingAriSync("tariff_bulk_update", startDate, endDate);
+  triggerAutomaticPricingAriSync("tariff_bulk_update", startDate, endDate, {
+    ...(normPlanId !== "all" ? { planIds: [normPlanId] } : {})
+  });
   saveDatabase("tariff_bulk_update");
 
   res.json({
@@ -102547,7 +102886,18 @@ app.get("/api/live-ops/metrics", (req, res) => {
       .sort((a, b) => Number(a.number) - Number(b.number));
     const totalFlats = activeFlatsList.length || 19;
 
-    // Helpers de verificação de reserva
+    // Helpers de verificação de reserva (#INS-103: coerção defensiva para strings ISO, Date ou timestamp numérico)
+    const toIsoPrefixStr = (val) => {
+      if (!val) return "";
+      if (typeof val === "string") return val;
+      if (val instanceof Date) return Number.isNaN(val.getTime()) ? "" : val.toISOString();
+      if (typeof val === "number" && Number.isFinite(val)) {
+        const d = new Date(val);
+        return Number.isNaN(d.getTime()) ? "" : d.toISOString();
+      }
+      return String(val);
+    };
+
     const isResPaidHelper = (r) => {
       if (!r) return false;
       const ch = String(r.channel || "").toLowerCase();
@@ -102866,7 +103216,7 @@ app.get("/api/live-ops/metrics", (req, res) => {
     // 6. Financeiro Hoje, Mês & Canais
     const todayRevenue = occupiedReservationsToday.reduce((acc, r) => acc + (Number(r.dailyRate) || 250), 0);
     const currentMonth = todayStr.substring(0, 7);
-    const monthReservations = allValidReservations.filter(r => r.checkinDate && r.checkinDate.startsWith(currentMonth) && r.status !== "pre_reserva");
+    const monthReservations = allValidReservations.filter(r => toIsoPrefixStr(r.checkinDate).startsWith(currentMonth) && r.status !== "pre_reserva");
     const monthRevenue = monthReservations.reduce((acc, r) => acc + (Number(r.totalAmount) || 0), 0);
     const adr = occupiedCount > 0 ? Math.round(todayRevenue / occupiedCount) : 250;
     const revpar = totalFlats > 0 ? Math.round(todayRevenue / totalFlats) : 0;
@@ -102886,9 +103236,9 @@ app.get("/api/live-ops/metrics", (req, res) => {
     const benchmarkSavingsPercent = Math.round(((benchmarkSohoPrice - corpFlatsPrice) / benchmarkSohoPrice) * 100);
 
     // 7. Funil de Conversões / Anúncios
-    const cartSessions = (db.cartSessions || []).filter(s => s && s.updatedAt && s.updatedAt.startsWith(todayStr));
+    const cartSessions = (db.cartSessions || []).filter(s => s && toIsoPrefixStr(s.updatedAt).startsWith(todayStr));
     const siteVisitorsToday = Math.max(cartSessions.length + 12, 18);
-    const convertedBookingsToday = allValidReservations.filter(r => r.createdAt && r.createdAt.startsWith(todayStr)).length;
+    const convertedBookingsToday = allValidReservations.filter(r => toIsoPrefixStr(r.createdAt).startsWith(todayStr)).length;
     const conversionRate = siteVisitorsToday > 0 ? ((convertedBookingsToday / siteVisitorsToday) * 100).toFixed(1) : "0.0";
 
     // 8. Clima no WhatsApp, Sentimento IA, Demandas & Pré-Reservas da Sofia (Zona C Inferior)
@@ -103006,7 +103356,7 @@ app.get("/api/live-ops/metrics", (req, res) => {
     });
 
     const minibarOrdersToday = filterCanonicalVisibleMinibarOrders(db.minibarOrders || [], db.minibarOrders || []).filter(
-      o => o && String(o.paidAt || o.createdAt || "").startsWith(todayStr)
+      o => o && toIsoPrefixStr(o.paidAt || o.createdAt).startsWith(todayStr)
     );
     const minibarPaidToday = minibarOrdersToday.filter(o => o.paymentStatus === "pago");
     const minibarRevenueToday = minibarPaidToday.reduce((sum, o) => sum + Number(o.totalAmount || o.total || 0), 0);
@@ -115469,52 +115819,96 @@ app.post("/api/boletos/process-reminders", async (req, res) => {
 app.get("/api/audit-logs", requireDevAuth, async (req, res) => {
   try {
     const { category, level, search, startDate, endDate, limit = 100, offset = 0 } = req.query;
+    const numericLimit = Math.max(1, Math.min(Number(limit) || 100, 500));
+    const numericOffset = Math.max(0, Number(offset) || 0);
 
     let logs = db.auditLogs || [];
+    let usedPg = false;
+    let pgTotalFiltered = null;
+    let pgStats = null;
 
-    // Se houver PostgreSQL conectado, consulta a tabela com índices
+    // Se houver PostgreSQL conectado, consulta logs e estatísticas na mesma fonte (system_audit_logs) (#INS-106)
     if (pgPool) {
       try {
-        let query = "SELECT * FROM system_audit_logs WHERE 1=1";
-        const params = [];
+        let whereClause = "WHERE 1=1";
+        const filterParams = [];
         let idx = 1;
 
         if (category && category !== "all") {
-          query += ` AND category = $${idx++}`;
-          params.push(category);
+          whereClause += ` AND category = $${idx++}`;
+          filterParams.push(category);
         }
         if (level && level !== "all") {
-          query += ` AND level = $${idx++}`;
-          params.push(level);
+          whereClause += ` AND level = $${idx++}`;
+          filterParams.push(level);
         }
         if (search) {
-          query += ` AND (action ILIKE $${idx} OR details::text ILIKE $${idx} OR actor::text ILIKE $${idx})`;
-          params.push(`%${search}%`);
+          whereClause += ` AND (action ILIKE $${idx} OR details::text ILIKE $${idx} OR actor::text ILIKE $${idx})`;
+          filterParams.push(`%${search}%`);
           idx++;
         }
         if (startDate) {
-          query += ` AND timestamp >= $${idx++}`;
-          params.push(startDate);
+          whereClause += ` AND timestamp >= $${idx++}`;
+          filterParams.push(startDate);
         }
         if (endDate) {
-          query += ` AND timestamp <= $${idx++}`;
-          params.push(endDate);
+          whereClause += ` AND timestamp <= $${idx++}`;
+          filterParams.push(endDate);
         }
 
-        query += ` ORDER BY timestamp DESC LIMIT $${idx++} OFFSET $${idx++}`;
-        params.push(Number(limit) || 100, Number(offset) || 0);
+        const listQuery = `SELECT * FROM system_audit_logs ${whereClause} ORDER BY timestamp DESC LIMIT $${idx++} OFFSET $${idx++}`;
+        const listParams = [...filterParams, numericLimit, numericOffset];
+        const countQuery = `SELECT COUNT(*)::int AS filtered_total FROM system_audit_logs ${whereClause}`;
+        const statsQuery = `
+          SELECT
+            COUNT(*)::int AS total,
+            COUNT(*) FILTER (WHERE timestamp >= NOW() - INTERVAL '24 hours')::int AS last_24h_count,
+            COUNT(*) FILTER (WHERE level IN ('error', 'critical'))::int AS errors_count,
+            COUNT(*) FILTER (WHERE category = 'reservation')::int AS reservations_count,
+            COUNT(*) FILTER (WHERE category = 'payment')::int AS payments_count,
+            COUNT(*) FILTER (WHERE category = 'cleaning')::int AS cleanings_count,
+            COUNT(*) FILTER (WHERE category = 'auth')::int AS security_count
+          FROM system_audit_logs
+        `;
 
-        const pgRes = await pgPool.query(query, params);
-        if (pgRes && pgRes.rows && pgRes.rows.length > 0) {
+        const [pgRes, pgCountRes, pgStatsRes] = await Promise.all([
+          pgPool.query(listQuery, listParams),
+          pgPool.query(countQuery, filterParams),
+          pgPool.query(statsQuery)
+        ]);
+
+        const totalInPg = Number(pgStatsRes?.rows?.[0]?.total || 0);
+        const hasFilters = Boolean(
+          (category && category !== "all") ||
+          (level && level !== "all") ||
+          search ||
+          startDate ||
+          endDate
+        );
+
+        if (pgRes && Array.isArray(pgRes.rows) && (totalInPg > 0 || hasFilters)) {
           logs = pgRes.rows;
+          usedPg = true;
+          pgTotalFiltered = Number(pgCountRes?.rows?.[0]?.filtered_total ?? logs.length);
+          const sRow = pgStatsRes?.rows?.[0] || {};
+          pgStats = {
+            total: totalInPg,
+            last24hCount: Number(sRow.last_24h_count || 0),
+            errorsCount: Number(sRow.errors_count || 0),
+            reservationsCount: Number(sRow.reservations_count || 0),
+            paymentsCount: Number(sRow.payments_count || 0),
+            cleaningsCount: Number(sRow.cleanings_count || 0),
+            securityCount: Number(sRow.security_count || 0),
+            source: "postgresql"
+          };
         }
       } catch (err) {
         console.warn("[PostgreSQL Logs Fallback]", err.message);
       }
     }
 
-    // Filtros em memória (caso esteja usando fallback ou banco local)
-    if (!pgPool || logs === db.auditLogs) {
+    // Filtros em memória (caso esteja usando fallback ou banco local sem PostgreSQL)
+    if (!usedPg) {
       if (category && category !== "all") {
         logs = logs.filter(l => l.category === category);
       }
@@ -115522,7 +115916,7 @@ app.get("/api/audit-logs", requireDevAuth, async (req, res) => {
         logs = logs.filter(l => l.level === level);
       }
       if (search) {
-        const q = search.toLowerCase();
+        const q = String(search).toLowerCase();
         logs = logs.filter(l => {
           if (l.action && l.action.toLowerCase().includes(q)) return true;
           if (l.actor?.name && String(l.actor.name).toLowerCase().includes(q)) return true;
@@ -115545,33 +115939,52 @@ app.get("/api/audit-logs", requireDevAuth, async (req, res) => {
       }
     }
 
-    // Estatísticas Consolidadas em Tempo Real (#INS-039: passagem única O(N) em vez de 6 filtros repetidos)
-    const allLogs = db.auditLogs || [];
-    const last24hMs = Date.now() - 24 * 60 * 60 * 1000;
-    const stats = {
-      total: allLogs.length,
-      last24hCount: 0,
-      errorsCount: 0,
-      reservationsCount: 0,
-      paymentsCount: 0,
-      cleaningsCount: 0,
-      securityCount: 0
-    };
-    for (let i = 0; i < allLogs.length; i++) {
-      const l = allLogs[i];
-      if (!l) continue;
-      if (l.timestamp && Date.parse(l.timestamp) >= last24hMs) stats.last24hCount++;
-      if (l.level === "error" || l.level === "critical") stats.errorsCount++;
-      if (l.category === "reservation") stats.reservationsCount++;
-      else if (l.category === "payment") stats.paymentsCount++;
-      else if (l.category === "cleaning") stats.cleaningsCount++;
-      else if (l.category === "auth") stats.securityCount++;
+    // Estatísticas Consolidadas coerentes com a fonte exibida (#INS-039 / #INS-106)
+    const allMemLogs = db.auditLogs || [];
+    let monitorAlertsCount = 0;
+    for (let i = 0; i < allMemLogs.length; i++) {
+      const ml = allMemLogs[i];
+      if (ml && String(ml.action || "").startsWith("SERVER_MONITOR_") && (ml.level === "error" || ml.level === "critical")) {
+        monitorAlertsCount++;
+      }
     }
 
+    let stats;
+    if (pgStats) {
+      stats = { ...pgStats, monitorAlertsCount };
+    } else {
+      const last24hMs = Date.now() - 24 * 60 * 60 * 1000;
+      stats = {
+        total: 0,
+        last24hCount: 0,
+        errorsCount: 0,
+        monitorAlertsCount,
+        reservationsCount: 0,
+        paymentsCount: 0,
+        cleaningsCount: 0,
+        securityCount: 0,
+        source: "memory"
+      };
+      for (let i = 0; i < allMemLogs.length; i++) {
+        const l = allMemLogs[i];
+        if (!l) continue;
+        const isServerMonitor = String(l.action || "").startsWith("SERVER_MONITOR_");
+        if (isServerMonitor) continue;
+        stats.total++;
+        if (l.timestamp && Date.parse(l.timestamp) >= last24hMs) stats.last24hCount++;
+        if (l.level === "error" || l.level === "critical") stats.errorsCount++;
+        if (l.category === "reservation") stats.reservationsCount++;
+        else if (l.category === "payment") stats.paymentsCount++;
+        else if (l.category === "cleaning") stats.cleaningsCount++;
+        else if (l.category === "auth") stats.securityCount++;
+      }
+    }
+
+    const responseLogs = usedPg ? logs : logs.slice(numericOffset, numericOffset + numericLimit);
     res.json({
       success: true,
-      logs: logs.slice(0, Number(limit) || 100),
-      total: logs.length,
+      logs: responseLogs,
+      total: usedPg ? (pgTotalFiltered ?? logs.length) : logs.length,
       stats
     });
   } catch (err) {
@@ -124149,11 +124562,21 @@ function _callMinibarSendEmailAsync(payload) {
 }
 
 function _callMinibarAppendConversation(dbRef, payload) {
+  const normalizedPayload =
+    payload && typeof payload === "object"
+      ? {
+          ...payload,
+          fromMe: payload.fromMe !== undefined ? payload.fromMe : true,
+          isBot: payload.isBot !== undefined ? payload.isBot : true,
+          senderName: payload.senderName || payload.sender || "CorpFlats",
+          status: payload.status || "sent"
+        }
+      : payload;
   if (typeof _minibarTestHooks.appendMessageToConversation === "function") {
-    return _minibarTestHooks.appendMessageToConversation(dbRef, payload);
+    return _minibarTestHooks.appendMessageToConversation(dbRef, normalizedPayload);
   }
   if (typeof appendMessageToConversation === "function") {
-    return appendMessageToConversation(dbRef, payload);
+    return appendMessageToConversation(dbRef, normalizedPayload);
   }
   return null;
 }
@@ -124815,7 +125238,13 @@ async function dispatchMinibarPaymentConfirmationWhatsApp(
         phone: cleanPhone,
         text: whatsappText,
         type: "text",
-        sender: "Sofia (IA)"
+        fromMe: true,
+        isBot: true,
+        senderName: "Sofia (IA)",
+        triggerEvent: "minibar_payment_confirmed",
+        reservationCode: order.reservationCode || resolvedRes?.code || null,
+        status: "sent",
+        messageId: waRes?.messageId || waRes?.zaapId || waRes?.id || null
       });
 
       saveDatabase("minibar_payment_confirmation_wa_sent");
@@ -124941,7 +125370,13 @@ async function dispatchMinibarCourtesyOnlyCheckoutWhatsApp(
         phone: cleanPhone,
         text: whatsappText,
         type: "text",
-        sender: "Sofia (IA)"
+        fromMe: true,
+        isBot: true,
+        senderName: "Sofia (IA)",
+        triggerEvent: "minibar_courtesy_only_checkout",
+        reservationCode: reservation.code || null,
+        status: "sent",
+        messageId: waRes?.messageId || waRes?.zaapId || waRes?.id || null
       });
 
       return {
@@ -126641,7 +127076,13 @@ async function dispatchMinibarInvoiceWithMonitoring(order, { channels = ["whatsa
               type: "document",
               mediaUrl: invoiceFileUrl,
               fileName: safeFileName,
-              sender: "CorpFlats (Financeiro)"
+              fromMe: true,
+              isBot: true,
+              senderName: "CorpFlats (Financeiro)",
+              triggerEvent: zapiRes?.fallbackToTextLink ? "minibar_invoice_fallback" : "minibar_invoice_sent",
+              reservationCode: order.reservationCode || null,
+              status: "sent",
+              messageId: zapiRes?.messageId || zapiRes?.zaapId || zapiRes?.id || null
             });
           }
         } else {
@@ -129807,9 +130248,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
             : `_O pagamento será liberado somente no final da estadia, após a conferência pós-check-out._`);
 
         try {
+          let waDailyRes = null;
           if (typeof sendZapiMessage === "function") {
             const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-            await sendZapiMessage(zapiConfig, {
+            waDailyRes = await sendZapiMessage(zapiConfig, {
               phone: rawPhone,
               message: dailyMsg,
               channelId: "stay_operations",
@@ -129817,15 +130259,23 @@ app.post("/api/minibar/inspections", async (req, res) => {
               triggerEvent: "minibar_daily_summary",
               db
             });
-            whatsappSofiaAlertSent = true;
-            notifiedPhones.push(rawPhone);
+            if (!waDailyRes || waDailyRes.success !== false) {
+              whatsappSofiaAlertSent = true;
+              notifiedPhones.push(rawPhone);
+            }
           }
-          if (typeof appendMessageToConversation === "function") {
+          if ((!waDailyRes || waDailyRes.success !== false) && typeof appendMessageToConversation === "function") {
             appendMessageToConversation(db, {
               phone: rawPhone,
               text: dailyMsg,
               type: "text",
-              sender: "Sofia (IA)"
+              fromMe: true,
+              isBot: true,
+              senderName: "Sofia (IA)",
+              triggerEvent: "minibar_daily_summary",
+              reservationCode: billingResCode || finalResCode || null,
+              status: "sent",
+              messageId: waDailyRes?.messageId || waDailyRes?.zaapId || waDailyRes?.id || null
             });
           }
           whatsappMessagesSent.push({
@@ -129939,9 +130389,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
               `Caso tenha qualquer dúvida sobre os itens apontados, estamos à disposição! Tenha um excelente dia! ✨`;
 
           try {
+            let waFatRes = null;
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              await sendZapiMessage(zapiConfig, {
+              waFatRes = await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
                 channelId: "stay_operations",
@@ -129949,15 +130400,23 @@ app.post("/api/minibar/inspections", async (req, res) => {
                 triggerEvent: "minibar_faturado_summary",
                 db
               });
-              whatsappSofiaAlertSent = true;
-              notifiedPhones.push(targetPhone);
+              if (!waFatRes || waFatRes.success !== false) {
+                whatsappSofiaAlertSent = true;
+                notifiedPhones.push(targetPhone);
+              }
             }
-            if (typeof appendMessageToConversation === "function") {
+            if ((!waFatRes || waFatRes.success !== false) && typeof appendMessageToConversation === "function") {
               appendMessageToConversation(db, {
                 phone: targetPhone,
                 text: sofiaMsg,
                 type: "text",
-                sender: "Sofia (IA)"
+                fromMe: true,
+                isBot: true,
+                senderName: "Sofia (IA)",
+                triggerEvent: "minibar_faturado_summary",
+                reservationCode: billingResCode || finalResCode || null,
+                status: "sent",
+                messageId: waFatRes?.messageId || waFatRes?.zaapId || waFatRes?.id || null
               });
             }
             whatsappMessagesSent.push({
@@ -130041,9 +130500,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
               `Caso tenha alguma dúvida, estamos à disposição! Tenha um excelente dia! ✨`;
 
           try {
+            let waSplitRes = null;
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              await sendZapiMessage(zapiConfig, {
+              waSplitRes = await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
                 channelId: "stay_operations",
@@ -130051,15 +130511,23 @@ app.post("/api/minibar/inspections", async (req, res) => {
                 triggerEvent: "minibar_discrepancy",
                 db
               });
-              whatsappSofiaAlertSent = true;
-              notifiedPhones.push(targetPhone);
+              if (!waSplitRes || waSplitRes.success !== false) {
+                whatsappSofiaAlertSent = true;
+                notifiedPhones.push(targetPhone);
+              }
             }
-            if (typeof appendMessageToConversation === "function") {
+            if ((!waSplitRes || waSplitRes.success !== false) && typeof appendMessageToConversation === "function") {
               appendMessageToConversation(db, {
                 phone: targetPhone,
                 text: sofiaMsg,
                 type: "text",
-                sender: "Sofia (IA)"
+                fromMe: true,
+                isBot: true,
+                senderName: "Sofia (IA)",
+                triggerEvent: "minibar_discrepancy",
+                reservationCode: billingResCode || finalResCode || null,
+                status: "sent",
+                messageId: waSplitRes?.messageId || waSplitRes?.zaapId || waSplitRes?.id || null
               });
             }
             whatsappMessagesSent.push({
@@ -130193,9 +130661,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
               `Caso tenha alguma dúvida, estamos à disposição! Tenha um excelente dia! ✨`;
 
           try {
+            let waDiscRes = null;
             if (typeof sendZapiMessage === "function") {
               const zapiConfig = db.settings?.zapiConfig || db.zapiConfig || {};
-              await sendZapiMessage(zapiConfig, {
+              waDiscRes = await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
                 channelId: "stay_operations",
@@ -130203,15 +130672,23 @@ app.post("/api/minibar/inspections", async (req, res) => {
                 triggerEvent: "minibar_discrepancy",
                 db
               });
-              whatsappSofiaAlertSent = true;
-              notifiedPhones.push(targetPhone);
+              if (!waDiscRes || waDiscRes.success !== false) {
+                whatsappSofiaAlertSent = true;
+                notifiedPhones.push(targetPhone);
+              }
             }
-            if (typeof appendMessageToConversation === "function") {
+            if ((!waDiscRes || waDiscRes.success !== false) && typeof appendMessageToConversation === "function") {
               appendMessageToConversation(db, {
                 phone: targetPhone,
                 text: sofiaMsg,
                 type: "text",
-                sender: "Sofia (IA)"
+                fromMe: true,
+                isBot: true,
+                senderName: "Sofia (IA)",
+                triggerEvent: "minibar_discrepancy",
+                reservationCode: billingResCode || finalResCode || null,
+                status: "sent",
+                messageId: waDiscRes?.messageId || waDiscRes?.zaapId || waDiscRes?.id || null
               });
             }
             whatsappMessagesSent.push({
@@ -130685,7 +131162,13 @@ async function dispatchMinibarConsumptionCorrectionWhatsApp({
           phone: trimmedPhone,
           text: message,
           type: "text",
-          sender: "Sofia (IA)"
+          fromMe: true,
+          isBot: true,
+          senderName: "Sofia (IA)",
+          triggerEvent: "minibar_consumption_correction",
+          reservationCode: resCode || null,
+          status: "sent",
+          messageId: waRes?.messageId || waRes?.zaapId || waRes?.id || null
         });
         messagesSent.push({
           guestIndex,

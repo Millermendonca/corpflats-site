@@ -1,5 +1,73 @@
 import crypto from "node:crypto";
+import https from "node:https";
 import { getWbpConfig, getChannexConfig, updateChannexConfig, getIntegrationMode, WBP_MODES } from "./config.mjs";
+
+const channexHttpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 10,
+  autoSelectFamily: true,
+  autoSelectFamilyAttemptTimeout: 400
+});
+
+/**
+ * Fast Happy-Eyeballs Keep-Alive HTTPS transport for external Channex.io endpoints.
+ * Avoids Node/Undici 10s IPv6/Cloudflare connect stalls on Windows/mixed stacks.
+ */
+function channexHttpsRequest(urlStr, { method = "GET", headers = {}, body = undefined, timeoutMs = 15000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const reqHeaders = { ...headers };
+    const bodyBuf = body !== undefined && body !== null ? Buffer.from(body, "utf8") : null;
+    if (bodyBuf && !reqHeaders["Content-Length"]) {
+      reqHeaders["Content-Length"] = String(bodyBuf.length);
+    }
+
+    const req = https.request(
+      {
+        agent: channexHttpsAgent,
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || 443,
+        path: `${parsed.pathname}${parsed.search}`,
+        method,
+        headers: reqHeaders
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const status = res.statusCode || 0;
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusMessage || "",
+            text: async () => text
+          });
+        });
+      }
+    );
+
+    const timer = setTimeout(() => {
+      const abortErr = new Error(`Channex HTTPS request timed out after ${timeoutMs}ms`);
+      abortErr.name = "AbortError";
+      req.destroy(abortErr);
+    }, timeoutMs);
+
+    req.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    req.on("close", () => {
+      clearTimeout(timer);
+    });
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
+}
 
 /**
  * Custom Error class for Channex.io REST API v1 errors.
@@ -161,12 +229,22 @@ export class ChannexClient {
           headers["Content-Type"] = "application/json; charset=utf-8";
         }
 
-        const response = await fetch(url, {
-          method,
-          headers,
-          body: body !== null && method !== "GET" ? JSON.stringify(body) : undefined,
-          signal: controller.signal
-        });
+        const serializedBody = body !== null && method !== "GET" ? JSON.stringify(body) : undefined;
+        const effectiveTimeoutMs = options.timeoutMs ?? this.timeoutMs;
+        const useFastHttps = url.startsWith("https://") && typeof options.fetch !== "function";
+        const response = useFastHttps
+          ? await channexHttpsRequest(url, {
+              method,
+              headers,
+              body: serializedBody,
+              timeoutMs: effectiveTimeoutMs
+            })
+          : await (options.fetch || fetch)(url, {
+              method,
+              headers,
+              body: serializedBody,
+              signal: controller.signal
+            });
 
         clearTimeout(timeoutId);
 
@@ -1011,6 +1089,45 @@ export class ChannexClient {
   async deleteAvailabilityRule(ruleId, options = {}) {
     if (!ruleId) throw new Error("ruleId é obrigatório para deleteAvailabilityRule.");
     return this.request("DELETE", `/availability_rules/${ruleId}`, null, options);
+  }
+
+  // ── Billing Accounts & Applications API (Booking CRS / Channex PCI) ──────
+
+  async listBillingAccounts(options = {}) {
+    return this.request("GET", "/billing_accounts", null, options);
+  }
+
+  async listApplications(options = {}) {
+    return this.request("GET", "/applications", null, options);
+  }
+
+  async listInstalledApplications(propertyId = this._resolveConfig().propertyId, options = {}) {
+    const query = propertyId ? `?filter[property_id]=${encodeURIComponent(propertyId)}` : "";
+    return this.request("GET", `/applications/installed${query}`, null, options);
+  }
+
+  async installApplication(
+    { propertyId = this._resolveConfig().propertyId, applicationCode } = {},
+    options = {}
+  ) {
+    if (!propertyId) throw new Error("propertyId é obrigatório para installApplication.");
+    if (!applicationCode) throw new Error("applicationCode é obrigatório para installApplication.");
+    return this.request(
+      "POST",
+      "/applications/install",
+      {
+        application_installation: {
+          property_id: propertyId,
+          application_code: applicationCode
+        }
+      },
+      options
+    );
+  }
+
+  async uninstallApplication(installationId, options = {}) {
+    if (!installationId) throw new Error("installationId é obrigatório para uninstallApplication.");
+    return this.request("DELETE", `/applications/${installationId}/uninstall`, null, options);
   }
 }
 

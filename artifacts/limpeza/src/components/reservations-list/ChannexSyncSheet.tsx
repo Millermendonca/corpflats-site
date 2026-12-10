@@ -10,6 +10,11 @@ import {
   HelpCircle,
   Eye,
   PowerOff,
+  Copy,
+  Check,
+  CreditCard,
+  Webhook,
+  Activity
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { navigateFromOverlay } from "@/lib/back-navigation";
@@ -46,6 +51,23 @@ interface ChannexTaskLog {
   status: string;
 }
 
+interface ChannexDiagnostics {
+  environment?: string;
+  property?: {
+    id: string;
+    title: string;
+    currency: string;
+    timezone: string;
+    propertyType: string;
+    stateLength: number;
+    propertySetupValid: boolean;
+  } | null;
+  webhooks?: Array<{ id: string; callbackUrl: string; isActive: boolean; isSigned: boolean }>;
+  installedApps?: Array<{ id: string; code: string; isActive: boolean }>;
+  channels?: Array<{ id: string; title: string; channel: string; isActive: boolean }>;
+  unackedFeedCount?: number;
+}
+
 interface ChannexSyncSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -68,10 +90,14 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const [isPolling, setIsPolling] = useState(false);
   const [isSyncingAri, setIsSyncingAri] = useState(false);
   const [isSettingUp, setIsSettingUp] = useState(false);
+  const [isLoadingDiag, setIsLoadingDiag] = useState(false);
   const [channexConfig, setChannexConfig] = useState<any>(null);
+  const [diagnostics, setDiagnostics] = useState<ChannexDiagnostics | null>(null);
   const [taskLogs, setTaskLogs] = useState<ChannexTaskLog[]>([]);
   const [iframeUrl, setIframeUrl] = useState("");
+  const [iframeTarget, setIframeTarget] = useState<string>("/channels");
   const [iframeOpen, setIframeOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const loadChannexTelemetry = useCallback(async () => {
     try {
@@ -93,11 +119,27 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
     }
   }, []);
 
+  const loadDiagnostics = useCallback(async () => {
+    setIsLoadingDiag(true);
+    try {
+      const res = await fetch("/api/wbp/channex/diagnostics");
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.success) setDiagnostics(data);
+      }
+    } catch {
+      // silent
+    } finally {
+      setIsLoadingDiag(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (open) {
       loadChannexTelemetry();
+      loadDiagnostics();
     }
-  }, [open, loadChannexTelemetry]);
+  }, [open, loadChannexTelemetry, loadDiagnostics]);
 
   const handleSaveMode = async (nextMode: WbpIntegrationMode) => {
     setMode(nextMode);
@@ -164,8 +206,8 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
         toast({ title: "Aviso no Full Sync", description: data.error, variant: "destructive" });
       } else {
         toast({
-          title: "Full Sync 500 dias concluído!",
-          description: "Disponibilidade e tarifas das 19 unidades enviadas para Booking & Airbnb.",
+          title: "Full Sync 500 dias concluído em 2 chamadas!",
+          description: `Avail: ${data?.availabilityTaskIds?.[0] || "OK"} • Rest: ${data?.restrictionsTaskIds?.[0] || "OK"}`,
         });
       }
       await loadChannexTelemetry();
@@ -191,6 +233,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
           description: "19 Flats + Tarifas Com Café e Sem Café sincronizados na Channex.",
         });
         await loadChannexTelemetry();
+        await loadDiagnostics();
       } else {
         toast({
           title: "Verifique a chave Channex",
@@ -203,12 +246,13 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
     }
   };
 
-  const handleOpenIframe = async () => {
+  const handleOpenIframe = async (redirectTo: string = "/channels") => {
+    setIframeTarget(redirectTo);
     try {
       const res = await fetch("/api/wbp/channex/iframe-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bypassSwitch: true, redirectTo: "/channels" }),
+        body: JSON.stringify({ bypassSwitch: true, redirectTo }),
       });
       const data = await res.json().catch(() => ({}));
       if (data?.iframeUrl) {
@@ -226,6 +270,17 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
     }
   };
 
+  const handleCopy = (value: string) => {
+    if (!value) return;
+    navigator.clipboard?.writeText(value);
+    setCopiedId(value);
+    setTimeout(() => setCopiedId(null), 2000);
+  };
+
+  const activeWebhook = diagnostics?.webhooks?.find((w) => w.isActive);
+  const hasBookingCrs = Boolean(diagnostics?.installedApps?.some((a) => a.code === "booking_crs"));
+  const hasPciApp = Boolean(diagnostics?.installedApps?.some((a) => a.code === "channex_pci"));
+
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
@@ -233,17 +288,22 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
           <SheetHeader className="pb-4 border-b">
             <div className="flex items-center justify-between gap-2 pr-6">
               <SheetTitle className="text-lg font-black flex items-center gap-2">
-                <Settings className="w-5 h-5 text-primary" />
+                <Settings className="w-5 h-5 text-[#0F3D4C] dark:text-[#E5C98B]" />
                 Sincronização OTAs & Channex.io
               </SheetTitle>
-              {pendingQuarantineCount > 0 && (
-                <Badge className="bg-rose-600 text-white text-[10px] font-bold">
-                  {pendingQuarantineCount} em Quarentena
+              <div className="flex items-center gap-1.5">
+                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold uppercase">
+                  {channexConfig?.environment || "staging"}
                 </Badge>
-              )}
+                {pendingQuarantineCount > 0 && (
+                  <Badge className="bg-rose-600 text-white text-[10px] font-bold">
+                    {pendingQuarantineCount} Quarentena
+                  </Badge>
+                )}
+              </div>
             </div>
             <SheetDescription className="text-xs">
-              Controles técnicos de ingestão Booking.com / Airbnb, modo operacional, mapeamento de canais e auditoria ARI.
+              Controles de ingestão Booking.com / Airbnb, modo operacional, cofre Channex PCI e auditoria ARI de 500 dias.
             </SheetDescription>
           </SheetHeader>
 
@@ -259,7 +319,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   size="sm"
                   onClick={handlePollFeed}
                   disabled={isPolling}
-                  className="justify-start gap-2 h-9 text-xs font-bold"
+                  className="justify-start gap-2 h-9 text-xs font-bold rounded-xl"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isPolling ? "animate-spin" : ""}`} />
                   {isPolling ? "Consultando Feed..." : "Consultar Feed Agora"}
@@ -269,10 +329,10 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   size="sm"
                   onClick={handleFullSyncAri}
                   disabled={isSyncingAri}
-                  className="justify-start gap-2 h-9 text-xs font-bold"
+                  className="justify-start gap-2 h-9 text-xs font-bold rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40"
                 >
-                  <Zap className={`w-3.5 h-3.5 ${isSyncingAri ? "animate-spin" : ""}`} />
-                  {isSyncingAri ? "Sincronizando..." : "Full Sync 500d (ARI)"}
+                  <Zap className={`w-3.5 h-3.5 text-[#E5C98B] ${isSyncingAri ? "animate-spin" : ""}`} />
+                  {isSyncingAri ? "Sincronizando..." : "Full Sync 500d (2 Calls)"}
                 </Button>
 
                 <Button
@@ -280,20 +340,40 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   size="sm"
                   onClick={handleAutoSetup}
                   disabled={isSettingUp}
-                  className="justify-start gap-2 h-9 text-xs font-semibold"
+                  className="justify-start gap-2 h-9 text-xs font-semibold rounded-xl"
                 >
-                  <Sparkles className={`w-3.5 h-3.5 text-indigo-600 ${isSettingUp ? "animate-spin" : ""}`} />
+                  <Sparkles className={`w-3.5 h-3.5 text-[#C5A059] ${isSettingUp ? "animate-spin" : ""}`} />
                   {isSettingUp ? "Configurando..." : "Auto-Setup 19 Flats"}
                 </Button>
 
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={handleOpenIframe}
-                  className="justify-start gap-2 h-9 text-xs font-semibold"
+                  onClick={() => handleOpenIframe("/channels")}
+                  className="justify-start gap-2 h-9 text-xs font-semibold rounded-xl"
                 >
-                  <ExternalLink className="w-3.5 h-3.5 text-sky-600" />
-                  Conectar Canais (IFrame)
+                  <ExternalLink className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B]" />
+                  Canais OTA (IFrame)
+                </Button>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleOpenIframe("/inventory")}
+                  className="justify-start gap-2 h-9 text-xs font-semibold rounded-xl"
+                >
+                  <Activity className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B]" />
+                  Inventário 19 Flats (IFrame)
+                </Button>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => handleOpenIframe("/bookings")}
+                  className="justify-start gap-2 h-9 text-xs font-semibold rounded-xl"
+                >
+                  <CreditCard className="w-3.5 h-3.5 text-[#C5A059]" />
+                  Reservas & Cartões PCI
                 </Button>
               </div>
             </div>
@@ -317,10 +397,10 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   <Label htmlFor="chx-mode-auto" className="cursor-pointer space-y-0.5">
                     <div className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
                       <ShieldCheck className="w-3.5 h-3.5" />
-                      Automático (Produção)
+                      Automático (Produção / Certificação)
                     </div>
                     <p className="text-[11px] text-muted-foreground font-normal">
-                      Importa reservas OTA direto no Mapa/Lista, envia ARI automaticamente e isola conflitos na aba Quarentena.
+                      Importa reservas OTA direto no Mapa/Lista, envia deltas ARI automaticamente e isola conflitos na aba Quarentena.
                     </p>
                   </Label>
                 </div>
@@ -353,50 +433,118 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
               </RadioGroup>
             </div>
 
-            {/* Config IDs & Documentação */}
+            {/* Saúde & Diagnóstico Ao Vivo na Channex */}
             <div className="space-y-2 pt-2 border-t">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-muted-foreground">Status do Mapeamento</span>
+                <span className="text-xs font-black uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                  <Webhook className="w-3.5 h-3.5 text-[#C5A059]" />
+                  Diagnóstico & Mapeamento Channex
+                </span>
                 <Button
                   variant="link"
                   size="sm"
-                  className="h-auto p-0 text-xs gap-1"
+                  className="h-auto p-0 text-xs gap-1 text-[#0F3D4C] dark:text-[#E5C98B]"
                   onClick={() => {
                     navigateFromOverlay(setLocation, "/ajuda-wbp", () => onOpenChange(false));
                   }}
                 >
                   <HelpCircle className="w-3.5 h-3.5" />
-                  Manual Passo a Passo Channex
+                  Manual Channex
                 </Button>
               </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <Badge variant="outline" className={`text-[10px] ${diagnostics?.property?.propertySetupValid ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "border-amber-500/40 text-amber-700"}`}>
+                  {isLoadingDiag ? "Verificando..." : diagnostics?.property?.propertySetupValid ? "Property Setup OK (apart_hotel / SP)" : "Property Setup"}
+                </Badge>
+                <Badge variant="outline" className={`text-[10px] ${activeWebhook ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "border-amber-500/40 text-amber-700"}`}>
+                  Webhook: {activeWebhook ? (activeWebhook.isSigned ? "Ativo + HMAC" : "Ativo") : "Não registrado"}
+                </Badge>
+                <Badge variant="outline" className={`text-[10px] ${hasBookingCrs ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`}>
+                  Booking CRS: {hasBookingCrs ? "Ativo" : "Inativo"}
+                </Badge>
+                <Badge variant="outline" className={`text-[10px] ${hasPciApp ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`}>
+                  Channex PCI: {hasPciApp ? "Ativo" : "Inativo"}
+                </Badge>
+              </div>
+
               <div className="rounded-xl bg-muted/40 border p-3 text-[11px] space-y-1 font-mono">
-                <div>Property ID: {channexConfig?.propertyId || "Não configurado"}</div>
-                <div>Room Type (19 Flats): {channexConfig?.roomTypeId || "Não configurado"}</div>
+                <div className="truncate">Property: {channexConfig?.propertyId || "Não configurado"}</div>
+                <div className="truncate">Flat (19 un.): {channexConfig?.roomTypeId || "Não configurado"}</div>
+                <div className="truncate">Sem Café: {channexConfig?.ratePlanSemCafeId || "Não configurado"}</div>
+                <div className="truncate">Com Café: {channexConfig?.ratePlanComCafeId || "Não configurado"}</div>
+                {channexConfig?.webhookCallbackUrl && (
+                  <div className="truncate text-muted-foreground pt-0.5">
+                    Callback: {channexConfig.webhookCallbackUrl}
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* Últimos Task Logs Channex */}
+            {/* Últimos Task Logs Channex com botão Copiar Task ID */}
             {taskLogs.length > 0 && (
               <div className="space-y-2 pt-2 border-t">
-                <h4 className="text-xs font-black uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                  <Terminal className="w-3.5 h-3.5" />
-                  Últimas Sincronizações ARI ({taskLogs.length})
-                </h4>
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                  {taskLogs.slice(0, 8).map((log) => (
-                    <div
-                      key={log.id}
-                      className="rounded-lg border bg-muted/20 px-2.5 py-1.5 text-[11px] flex items-center justify-between gap-2"
-                    >
-                      <div className="truncate">
-                        <span className="font-bold text-foreground">{log.endpoint}</span>
-                        <span className="text-muted-foreground ml-1.5">({log.valuesCount} itens)</span>
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-black uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                    <Terminal className="w-3.5 h-3.5 text-[#C5A059]" />
+                    Task IDs Channex ({taskLogs.length})
+                  </h4>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 text-[11px] px-2"
+                    onClick={loadChannexTelemetry}
+                  >
+                    Atualizar
+                  </Button>
+                </div>
+                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                  {taskLogs.slice(0, 15).map((log) => {
+                    const tid = log.taskIds?.[0] || "";
+                    return (
+                      <div
+                        key={log.id}
+                        className="rounded-lg border bg-muted/20 px-2.5 py-1.5 text-[11px] space-y-0.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="truncate">
+                            <span className="font-bold uppercase text-[#0F3D4C] dark:text-[#E5C98B]">
+                              /{log.endpoint}
+                            </span>
+                            <span className="text-muted-foreground ml-1.5">
+                              {log.dateFrom} → {log.dateTo} ({log.valuesCount} itens)
+                            </span>
+                          </div>
+                          <Badge variant="outline" className="text-[10px] shrink-0">
+                            {log.trigger || log.status}
+                          </Badge>
+                        </div>
+                        {tid && (
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="font-mono text-[10px] text-foreground truncate">{tid}</span>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => handleCopy(tid)}
+                              className="h-5 px-1.5 text-[10px] shrink-0"
+                            >
+                              {copiedId === tid ? (
+                                <>
+                                  <Check className="w-3 h-3 mr-1 text-emerald-600" />
+                                  Copiado
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3 h-3 mr-1" />
+                                  Copiar ID
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        )}
                       </div>
-                      <Badge variant="outline" className="text-[10px] shrink-0">
-                        {log.status}
-                      </Badge>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -406,19 +554,44 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
 
       <Dialog open={iframeOpen} onOpenChange={setIframeOpen}>
         <DialogContent className="max-w-5xl h-[85vh] flex flex-col p-0 overflow-hidden">
-          <DialogHeader className="px-5 py-3.5 border-b shrink-0">
-            <DialogTitle className="text-sm font-bold">
-              Conexão Segura de Canais Booking.com & Airbnb (Channex.io)
-            </DialogTitle>
-            <DialogDescription className="text-xs">
-              Autentique suas contas OTA diretamente no cofre certificado PCI-DSS da Channex.
-            </DialogDescription>
+          <DialogHeader className="px-5 py-3.5 border-b shrink-0 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white">
+            <div className="flex flex-wrap items-center justify-between gap-2 pr-8">
+              <div>
+                <DialogTitle className="text-sm font-bold text-white">
+                  Painel White-Label Channex.io • CorpFlats Soho Residence
+                </DialogTitle>
+                <DialogDescription className="text-xs text-[#CBD5E1]">
+                  Sessão segura One-Time Token (Canais OTA, Inventário 19 Flats e Cofre PCI-DSS).
+                </DialogDescription>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {([
+                  { path: "/channels", label: "Canais OTA" },
+                  { path: "/inventory", label: "Inventário" },
+                  { path: "/bookings", label: "Reservas & PCI" }
+                ] as const).map((tab) => (
+                  <Button
+                    key={tab.path}
+                    size="sm"
+                    variant="outline"
+                    onClick={() => handleOpenIframe(tab.path)}
+                    className={`h-7 text-[11px] font-bold border-[#C5A059]/40 ${
+                      iframeTarget === tab.path
+                        ? "bg-[#C5A059] text-[#091E26] hover:bg-[#E5C98B]"
+                        : "bg-white/10 text-white hover:bg-white/20"
+                    }`}
+                  >
+                    {tab.label}
+                  </Button>
+                ))}
+              </div>
+            </div>
           </DialogHeader>
           <div className="flex-1 w-full bg-background">
             {iframeUrl && (
               <iframe
                 src={iframeUrl}
-                title="Channex Channel Mapping"
+                title="Channex White-Label Panel"
                 className="w-full h-full border-0"
               />
             )}

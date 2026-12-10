@@ -209,6 +209,9 @@ export function getChannexConfig(db = null) {
       process.env.CHANNEX_WEBHOOK_SECRET ||
       process.env.WBP_SHARED_SECRET ||
       "",
+    webhookId: saved.webhookId || process.env.CHANNEX_WEBHOOK_ID || "",
+    signingKeyId: saved.signingKeyId || process.env.CHANNEX_SIGNING_KEY_ID || "",
+    billingAccountId: saved.billingAccountId || process.env.CHANNEX_BILLING_ACCOUNT_ID || "",
     propertyId: saved.propertyId || process.env.CHANNEX_PROPERTY_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.propertyId),
     groupId: saved.groupId || process.env.CHANNEX_GROUP_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.groupId),
     roomTypeId: saved.roomTypeId || process.env.CHANNEX_ROOM_TYPE_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.roomTypeId),
@@ -264,6 +267,9 @@ export function updateChannexConfig(partial = {}, db = null) {
       "appOrigin",
       "apiKey",
       "webhookSecret",
+      "webhookId",
+      "signingKeyId",
+      "billingAccountId",
       "propertyId",
       "groupId",
       "roomTypeId",

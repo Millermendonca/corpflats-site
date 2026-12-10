@@ -181,6 +181,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   } | null>(null)
   const [singleRateInput, setSingleRateInput] = useState<number>(0)
   const [singleReasonInput, setSingleReasonInput] = useState<string>("")
+  const [singlePlanId, setSinglePlanId] = useState<"all" | "sem_cafe" | "com_cafe">("all")
+  const [singleApplyAllChannels, setSingleApplyAllChannels] = useState<boolean>(true)
 
   // Modal de Edição em Lote - Bulk Update (Modal 6)
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false)
@@ -190,6 +192,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const [bulkSelectedFlats, setBulkSelectedFlats] = useState<string[]>([])
   const [bulkChannelMode, setBulkChannelMode] = useState<"all" | "selected">("all")
   const [bulkSelectedChannels, setBulkSelectedChannels] = useState<string[]>(["direct"])
+  const [bulkPlanId, setBulkPlanId] = useState<"all" | "sem_cafe" | "com_cafe">("all")
   const [bulkDaysOfWeek, setBulkDaysOfWeek] = useState<number[]>([0, 1, 2, 3, 4, 5, 6])
   const [bulkAdjustmentType, setBulkAdjustmentType] = useState<"fixed" | "percent">("fixed")
   const [bulkValue, setBulkValue] = useState<number>(250)
@@ -658,6 +661,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     })
     setSingleRateInput(Math.round(day.rate))
     setSingleReasonInput(day.override?.reason || "")
+    setSinglePlanId("all")
+    setSingleApplyAllChannels(!flat)
   }
 
   // Salvamento de Override Individual
@@ -672,15 +677,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           startDate: editingCell.date,
           endDate: editingCell.date,
           flatIds: editingCell.flatId ? [editingCell.flatId] : ["all"],
-          channels: [editingCell.channel],
+          channels: singleApplyAllChannels ? ["all"] : [editingCell.channel],
+          planId: singlePlanId,
           rate: Number(singleRateInput),
           reason: singleReasonInput || "Ajuste manual individual"
         })
       })
       if (res.ok) {
+        const planLabel = singlePlanId === "sem_cafe" ? "Sem Café" : singlePlanId === "com_cafe" ? "Com Café" : "Todos os planos"
         toast({
           title: "Tarifa Atualizada! 💰",
-          description: `Diária ajustada para R$ ${singleRateInput} no dia ${editingCell.date}.`
+          description: `Diária ajustada para R$ ${singleRateInput} (${planLabel}) em ${editingCell.date} e enfileirada na Channex.`
         })
         setEditingCell(null)
         loadCalendarData()
@@ -752,6 +759,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         endDate: bulkEndDate,
         flatIds: bulkFlatMode === "all" ? ["all"] : bulkSelectedFlats,
         channels: bulkChannelMode === "all" ? ["all"] : bulkSelectedChannels,
+        planId: bulkPlanId,
         daysOfWeek: bulkDaysOfWeek,
         rate: finalRate,
         reason: bulkReason || `Ajuste em lote (${bulkAdjustmentType === "percent" ? `${bulkValue}%` : `R$ ${finalRate}`})`
@@ -2981,9 +2989,43 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   <Label className="text-xs font-bold">Valor da Diária (R$)</Label>
                   <Input
                     type="number"
+                    step="0.01"
                     value={singleRateInput}
                     onChange={e => setSingleRateInput(Number(e.target.value))}
                     className="font-black text-base h-11"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-bold">Plano Tarifário Alvo (Channex ARI)</Label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: "all", label: "Todos (Base)" },
+                      { id: "sem_cafe", label: "Sem Café" },
+                      { id: "com_cafe", label: "Com Café" }
+                    ] as const).map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSinglePlanId(opt.id)}
+                        className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-colors ${
+                          singlePlanId === opt.id
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                            : "bg-muted/30 border-border text-foreground hover:bg-muted/60"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-muted/30 border border-border/60">
+                  <div className="text-[11px]">
+                    <span className="font-bold block text-foreground">Sincronizar em Todos os Canais (incl. OTAs)</span>
+                    <span className="text-muted-foreground">Desative para restringir apenas ao canal "{editingCell.channel}"</span>
+                  </div>
+                  <Switch
+                    checked={singleApplyAllChannels}
+                    onCheckedChange={setSingleApplyAllChannels}
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -3030,7 +3072,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             <DialogContent className="sm:max-w-lg">
               <DialogHeader>
                 <DialogTitle className="text-base font-black flex items-center gap-2">
-                  <Sliders className="w-4 h-4 text-indigo-600" />
+                  <Sliders className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
                   <span>Edição de Tarifas em Lote (Bulk Update)</span>
                 </DialogTitle>
                 <DialogDescription className="text-xs">
@@ -3199,6 +3241,31 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   )}
                 </div>
 
+                {/* 4B. Plano Tarifário Alvo */}
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-bold">Plano Tarifário (Channex ARI)</Label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      { id: "all", label: "Todos os Planos" },
+                      { id: "sem_cafe", label: "Apenas Sem Café" },
+                      { id: "com_cafe", label: "Apenas Com Café" }
+                    ] as const).map(opt => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setBulkPlanId(opt.id)}
+                        className={`py-1.5 px-2 rounded-lg text-[11px] font-bold border transition-colors ${
+                          bulkPlanId === opt.id
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                            : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
                 {/* 5. Tipo de Ajuste e Valor com Preview */}
                 <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-2 border border-slate-200 dark:border-slate-700">
                   <div className="flex items-center justify-between">
@@ -3266,9 +3333,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   size="sm"
                   onClick={handleExecuteBulkUpdate}
                   disabled={bulkLoading}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs gap-1.5 px-4"
+                  className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-black text-xs gap-1.5 px-4 rounded-xl border border-[#C5A059]/40"
                 >
-                  <Sliders className="w-3.5 h-3.5" />
+                  <Sliders className="w-3.5 h-3.5 text-[#E5C98B]" />
                   <span>{bulkLoading ? "Aplicando..." : "Aplicar Atualização em Massa"}</span>
                 </Button>
               </DialogFooter>
