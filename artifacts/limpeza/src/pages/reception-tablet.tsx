@@ -868,7 +868,7 @@ export default function ReceptionTablet() {
             </Button>
 
             {/* Botão Principal de Liberação de Entrada (respeitando Check-in Digital + Regra Sofia + Limpeza) */}
-            {item.status === "in_house" && pendingGuests.length === 0 ? (
+            {["in_house", "checkin", "checked_in", "hospedado"].includes(String(item.status || "").toLowerCase()) && pendingGuests.length === 0 ? (
               <Button
                 size="sm"
                 disabled
@@ -1872,7 +1872,7 @@ export default function ReceptionTablet() {
             </Button>
 
             <div className="flex items-center gap-2">
-              {liveEarlyItem?.canAuthorizeEntry && liveEarlyItem?.status !== "in_house" && (
+              {liveEarlyItem?.canAuthorizeEntry && !["in_house", "checkin", "checked_in", "hospedado"].includes(String(liveEarlyItem?.status || "").toLowerCase()) && (
                 <Button
                   type="button"
                   size="sm"

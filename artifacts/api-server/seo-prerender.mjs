@@ -39,8 +39,43 @@ export const PUBLIC_SEO_SLUGS = [
   "estadia-longa-campos",
 ];
 
+export const PUBLIC_LEGAL_PAGES_CATALOG = {
+  privacidade: {
+    slug: "privacidade",
+    isLegalPage: true,
+    path: "/privacidade",
+    aliases: ["/politica-de-privacidade", "/privacy"],
+    canonicalUrl: `${OFFICIAL_ORIGIN}/privacidade`,
+    title: "Política de Privacidade | CorpFlats",
+    metaDescription:
+      "Política de Privacidade e LGPD da CorpFlats (CORP FLATS HOSPEDAGEM LTDA, CNPJ 47.964.813/0001-65): coleta, uso, proteção de dados de hóspedes e conformidade com a Google API Services User Data Policy.",
+    breadcrumbLabel: "Política de Privacidade",
+    h1: "Política de Privacidade da CorpFlats",
+    ogImageUrl: `${OFFICIAL_ORIGIN}/previews/v3/privacidade-preview.jpg`,
+    imageAlt: "Política de Privacidade & LGPD • CorpFlats",
+    lastUpdatedIso: "2026-12-10",
+    lastUpdatedLabel: "10 de dezembro de 2026",
+  },
+  termos: {
+    slug: "termos",
+    isLegalPage: true,
+    path: "/termos",
+    aliases: ["/termos-de-uso", "/termos-de-servico", "/terms"],
+    canonicalUrl: `${OFFICIAL_ORIGIN}/termos`,
+    title: "Termos de Serviço | CorpFlats",
+    metaDescription:
+      "Termos de Serviço e Condições de Hospedagem da CorpFlats no Edifício Soho Residence Service (Campos dos Goytacazes/RJ): reservas, check-in digital, cancelamento gratuito 24h e regras da casa.",
+    breadcrumbLabel: "Termos de Serviço",
+    h1: "Termos de Serviço e Condições de Hospedagem",
+    ogImageUrl: `${OFFICIAL_ORIGIN}/previews/v3/termos-preview.jpg`,
+    imageAlt: "Termos de Serviço & Hospedagem • CorpFlats",
+    lastUpdatedIso: "2026-12-10",
+    lastUpdatedLabel: "10 de dezembro de 2026",
+  },
+};
+
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 53;
+export const DEFAULT_GBP_REVIEW_COUNT = 58;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 
@@ -178,6 +213,13 @@ const DEFAULT_FALLBACK_TESTIMONIALS = [
     city: "Avaliação 5★ no Google",
     rating: 5,
     comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro.",
+  },
+  {
+    id: 19,
+    name: "Paloma Macedo",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Finalizei minha estadia! Uma experiência verdadeiramente incrível. Flat super aconchegante, muito agradável, sem contar a praticidade da reserva e de todo processo. Com certeza, voltarei outras muitas vezes! (Translated by Google) I've finished my stay! A truly incredible experience. The apartment was super cozy and very pleasant, not to mention the ease of booking and the whole process. I will definitely be back many more times!",
   },
 ];
 
@@ -661,6 +703,19 @@ export function isPublicIndexablePath(rawPath) {
   return slug !== "home" && PUBLIC_SEO_SLUGS.includes(slug);
 }
 
+export function resolvePublicLegalPage(rawPath) {
+  const clean = normalizePathname(rawPath).toLowerCase();
+  for (const spec of Object.values(PUBLIC_LEGAL_PAGES_CATALOG)) {
+    if (clean === spec.path) {
+      return { spec, isAlias: false };
+    }
+    if (Array.isArray(spec.aliases) && spec.aliases.includes(clean)) {
+      return { spec, isAlias: true };
+    }
+  }
+  return null;
+}
+
 export function getServerSeoPageSpec(slugOrPath, siteConfig = null) {
   const raw = String(slugOrPath || "home").trim().toLowerCase();
   let slug = "home";
@@ -1124,6 +1179,36 @@ export function resolveSpaSeoPolicy(req, db = {}, options = {}) {
     };
   }
 
+  // 4B. Categoria A_LEGAL: Páginas Institucionais Oficiais (/privacidade e /termos)
+  const legalMatch = resolvePublicLegalPage(cleanLowerPath);
+  if (legalMatch) {
+    const { spec, isAlias } = legalMatch;
+    if (isAlias || rawPathname !== spec.path) {
+      return {
+        category: "REDIRECT_CANONICAL_PATH",
+        httpStatus: 301,
+        httpRedirectUrl: `${spec.path}${rawSearch}`,
+        isIndexable: false,
+      };
+    }
+    return {
+      category: "A_LEGAL",
+      httpStatus: 200,
+      httpRedirectUrl: null,
+      isIndexable: true,
+      robotsDirective: "index, follow, max-image-preview:large",
+      canonicalUrl: spec.canonicalUrl,
+      allowClientTranslation: true,
+      isPublicMarketingRoute: false,
+      routeSpec: spec,
+      title: spec.title,
+      desc: spec.metaDescription,
+      image: spec.ogImageUrl,
+      imageAlt: spec.imageAlt,
+      pageUrl: spec.canonicalUrl,
+    };
+  }
+
   // 5. Categoria C: Rotas Operacionais, Portais de Token do Hóspede e Painéis Internos (200 + noindex)
   if (isKnownOperationalSpaRoute(cleanLowerPath)) {
     const foundRes = options?.foundReservation || null;
@@ -1401,7 +1486,41 @@ export function buildPublicSeoJsonLdGraph(routeSpec, db = {}, explicitPricing = 
   };
 }
 
+function buildLegalSsrSemanticSnapshotHtml(spec) {
+  const isPrivacy = spec.slug === "privacidade";
+  const bodyHtml = isPrivacy
+    ? `<section><h2>1. Identificação do Controlador</h2><p>Esta Política de Privacidade rege o tratamento de dados pessoais em corpflats.com.br e nos canais oficiais da CORP FLATS HOSPEDAGEM LTDA (CorpFlats — Edifício Soho Residence Service), CNPJ 47.964.813/0001-65, Cadastur 19.034.812/0001-90, Rua Conselheiro Otaviano, 209 — Centro, Campos dos Goytacazes/RJ, CEP 28010-140, em conformidade com a LGPD (Lei nº 13.709/2018).</p></section>` +
+      `<section><h2>2. Dados Pessoais Coletados</h2><p>Coletamos dados cadastrais e de reserva (nome, CPF/passaporte, contato), dados obrigatórios de Check-in Digital e FNRH (documento oficial com foto, selfie de validação e placa de veículo para garagem), dados fiscais (CNPJ/CPF para NFS-e Nacional) e registros de atendimento e preferências de estadia.</p></section>` +
+      `<section><h2>3. Finalidades e Bases Legais (LGPD)</h2><p>Os dados são tratados para execução do contrato de hospedagem, cumprimento de obrigações legais e regulatórias (FNRH — Ministério do Turismo/Serpro e emissão de NFS-e), segurança condominial no Edifício Soho Residence Service e legítimo interesse em pesquisa de satisfação.</p></section>` +
+      `<section><h2>4. Uso de APIs e Serviços do Google (OAuth 2.0)</h2><p>Utilizamos o Login Google para autenticar clientes em /minha-conta (recebendo apenas nome, e-mail e foto de perfil) e a Google Business Profile API exclusivamente em conta administrativa autorizada da CorpFlats para sincronizar e exibir avaliações públicas oficiais da ficha da CorpFlats no Google. Não vendemos nem compartilhamos dados de APIs do Google para publicidade. O uso e a transferência pela CorpFlats de informações recebidas das APIs do Google aderem à Google API Services User Data Policy, incluindo os requisitos de Limited Use.</p></section>` +
+      `<section><h2>5. Compartilhamento, Retenção e Direitos do Titular</h2><p>Compartilhamos dados apenas com a portaria 24h do Edifício Soho Residence Service, órgãos públicos (FNRH/NFS-e), instituições financeiras (PIX/cartões) e provedores de nuvem/mensageria sob confidencialidade. Documentos fiscais são mantidos pelo prazo legal de 5 anos. Para exercer direitos previstos no Art. 18 da LGPD, contate reservas@corpflats.com.br ou WhatsApp (22) 99712-4021.</p></section>`
+    : `<section><h2>1. Objeto e Natureza da Locação</h2><p>Estes Termos regulam o uso de corpflats.com.br e a hospedagem por temporada nos flats administrados pela CORP FLATS HOSPEDAGEM LTDA (CNPJ 47.964.813/0001-65) no Edifício Soho Residence Service, Rua Conselheiro Otaviano, 209 — Centro, Campos dos Goytacazes/RJ.</p></section>` +
+      `<section><h2>2. Reservas, Pagamentos e NFS-e</h2><p>Reservas diretas contam com 5% de desconto no PIX, pagamento por cartão ou faturamento corporativo B2B aprovado, além de emissão automática de Nota Fiscal de Serviços Eletrônica (NFS-e Nacional).</p></section>` +
+      `<section><h2>3. Check-in Digital (14h), Check-out (12h) e Acesso</h2><p>Check-in a partir das 14:00 e check-out até as 12:00. O acesso ao flat e a retirada do cartão NFC na recepção 24h dependem da conclusão prévia do check-in digital com documento oficial e selfie do titular.</p></section>` +
+      `<section><h2>4. Cancelamento e No-Show</h2><p>Cancelamento gratuito com reembolso integral até 24 horas antes do check-in (até as 14:00 do dia anterior à entrada). Cancelamentos após esse prazo, No-Show ou saída antecipada não geram reembolso.</p></section>` +
+      `<section><h2>5. Regras da Casa, Política Pet e Responsabilidade</h2><p>Limite de até 3 ocupantes conforme reserva; visitantes não podem pernoitar; política Pet permite até 2 cães de pequeno porte (até 10 kg, taxa R$ 40,00 por cão/estadia); proibido fumar nos flats e dependências; áreas comuns (jacuzzi aquecida, saunas, academia e salão de jogos, sem piscina) funcionam das 06:00 às 22:00; 1 vaga coberta rotativa inclusa; extravio de cartão NFC sujeito à taxa de R$ 15,00 e limpeza extra opcional de R$ 70,00.</p></section>`;
+
+  return (
+    `<main id="ssr-seo-snapshot" data-seo-route="${escapeHtml(spec.slug)}" style="min-height:100vh;background:#F8FAFC;color:#1E293B;font-family:Inter,system-ui,-apple-system,sans-serif;">` +
+    `<div style="max-width:860px;margin:0 auto;padding:32px 20px 56px 20px;line-height:1.65;">` +
+    `<nav aria-label="Breadcrumb" style="font-size:0.85rem;margin-bottom:14px;"><a href="/" style="color:#0F3D4C;">CorpFlats Campos</a> › <span>${escapeHtml(spec.breadcrumbLabel)}</span></nav>` +
+    `<header style="margin-bottom:24px;border-bottom:2px solid #C5A059;padding-bottom:16px;">` +
+    `<h1 style="font-size:2rem;color:#091E26;margin:0 0 8px 0;">${escapeHtml(spec.h1)}</h1>` +
+    `<p style="color:#475569;margin:0;">Última atualização: ${escapeHtml(spec.lastUpdatedLabel)} • CORP FLATS HOSPEDAGEM LTDA • CNPJ ${escapeHtml(HOTEL_OFFICIAL_IDENTITY.cnpj)}</p>` +
+    `</header>` +
+    bodyHtml +
+    `<footer style="margin-top:32px;padding-top:16px;border-top:1px solid #CBD5E1;font-size:0.85rem;color:#475569;">` +
+    `<p><a href="/" style="color:#0F3D4C;margin-right:16px;">Site Oficial</a><a href="/privacidade" style="color:#0F3D4C;margin-right:16px;">Política de Privacidade</a><a href="/termos" style="color:#0F3D4C;">Termos de Serviço</a></p>` +
+    `<p>${escapeHtml(HOTEL_OFFICIAL_IDENTITY.fullName)} • ${escapeHtml(HOTEL_OFFICIAL_IDENTITY.fullAddressDisplay)} • ${escapeHtml(HOTEL_OFFICIAL_IDENTITY.email)} • ${escapeHtml(HOTEL_OFFICIAL_IDENTITY.telephoneDisplay)}</p>` +
+    `</footer>` +
+    `</div></main>`
+  );
+}
+
 export function buildSsrSemanticSnapshotHtml(routeSpec, db = {}, explicitPricing = null) {
+  if (routeSpec?.isLegalPage) {
+    return buildLegalSsrSemanticSnapshotHtml(routeSpec);
+  }
   const spec = routeSpec || PUBLIC_SEO_PAGES_CATALOG.home;
   const reviewStats = computeCoherentReviewStats(db?.siteConfig);
   const pricing = resolveSeoPricingSummary(db, explicitPricing);
@@ -1452,10 +1571,14 @@ export function buildSsrSemanticSnapshotHtml(routeSpec, db = {}, explicitPricing
     )
     .join("");
 
-  const internalNavLinksHtml = PUBLIC_SEO_SLUGS.map((slug) => {
-    const item = PUBLIC_SEO_PAGES_CATALOG[slug];
-    return `<li style="display:inline-block;margin:0 12px 6px 0;"><a href="${escapeHtml(item.path)}" style="color:#E2C275;text-decoration:underline;">${escapeHtml(item.breadcrumbLabel)}</a></li>`;
-  }).join("");
+  const internalNavLinksHtml = [
+    ...PUBLIC_SEO_SLUGS.map((slug) => {
+      const item = PUBLIC_SEO_PAGES_CATALOG[slug];
+      return `<li style="display:inline-block;margin:0 12px 6px 0;"><a href="${escapeHtml(item.path)}" style="color:#E2C275;text-decoration:underline;">${escapeHtml(item.breadcrumbLabel)}</a></li>`;
+    }),
+    `<li style="display:inline-block;margin:0 12px 6px 0;"><a href="/privacidade" style="color:#E2C275;text-decoration:underline;">Política de Privacidade</a></li>`,
+    `<li style="display:inline-block;margin:0 12px 6px 0;"><a href="/termos" style="color:#E2C275;text-decoration:underline;">Termos de Serviço</a></li>`,
+  ].join("");
 
   const breadcrumbHtml =
     spec.path !== "/"
@@ -1518,18 +1641,47 @@ export function buildSeoHeadExtraHtml(seoPolicy, db = {}, options = {}) {
   const chunks = [];
 
   if (seoPolicy?.isIndexable && seoPolicy.routeSpec) {
-    const heroBase = escapeHtml(seoPolicy.routeSpec.heroImageBase);
-    chunks.push(
-      `<link rel="preload" as="image" type="image/avif" imagesrcset="/photos/soho/${heroBase}-640w.avif 640w, /photos/soho/${heroBase}-1024w.avif 1024w, /photos/soho/${heroBase}-1600w.avif 1600w" imagesizes="(max-width: 1023px) 100vw, 66vw" fetchpriority="high" />`
-    );
+    if (seoPolicy.routeSpec.isLegalPage) {
+      const legalSpec = seoPolicy.routeSpec;
+      const legalJsonLd = {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebPage",
+            "@id": `${legalSpec.canonicalUrl}#webpage`,
+            url: legalSpec.canonicalUrl,
+            name: legalSpec.title,
+            description: legalSpec.metaDescription,
+            inLanguage: "pt-BR",
+            dateModified: legalSpec.lastUpdatedIso,
+            isPartOf: { "@id": `${OFFICIAL_ORIGIN}/#website` },
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": `${legalSpec.canonicalUrl}#breadcrumb`,
+            itemListElement: [
+              { "@type": "ListItem", position: 1, name: "CorpFlats Campos", item: `${OFFICIAL_ORIGIN}/` },
+              { "@type": "ListItem", position: 2, name: legalSpec.breadcrumbLabel, item: legalSpec.canonicalUrl },
+            ],
+          },
+        ],
+      };
+      const safeLegalJsonLd = JSON.stringify(legalJsonLd).replace(/</g, "\\u003c");
+      chunks.push(`<script type="application/ld+json">${safeLegalJsonLd}</script>`);
+    } else {
+      const heroBase = escapeHtml(seoPolicy.routeSpec.heroImageBase);
+      chunks.push(
+        `<link rel="preload" as="image" type="image/avif" imagesrcset="/photos/soho/${heroBase}-640w.avif 640w, /photos/soho/${heroBase}-1024w.avif 1024w, /photos/soho/${heroBase}-1600w.avif 1600w" imagesizes="(max-width: 1023px) 100vw, 66vw" fetchpriority="high" />`
+      );
 
-    const jsonLdGraph = buildPublicSeoJsonLdGraph(
-      seoPolicy.routeSpec,
-      db,
-      options?.pricingSummary || null
-    );
-    const safeJsonLd = JSON.stringify(jsonLdGraph).replace(/</g, "\\u003c");
-    chunks.push(`<script type="application/ld+json">${safeJsonLd}</script>`);
+      const jsonLdGraph = buildPublicSeoJsonLdGraph(
+        seoPolicy.routeSpec,
+        db,
+        options?.pricingSummary || null
+      );
+      const safeJsonLd = JSON.stringify(jsonLdGraph).replace(/</g, "\\u003c");
+      chunks.push(`<script type="application/ld+json">${safeJsonLd}</script>`);
+    }
   }
 
   if (options?.trackingHeadStubHtml) {
@@ -1627,11 +1779,24 @@ export function buildDynamicSitemapXml(db = {}) {
     );
   }).join("\n");
 
+  const legalUrlBlocks = Object.values(PUBLIC_LEGAL_PAGES_CATALOG)
+    .map(
+      (spec) =>
+        `  <url>\n` +
+        `    <loc>${escapeHtml(spec.canonicalUrl)}</loc>\n` +
+        `    <lastmod>${escapeHtml(spec.lastUpdatedIso || lastModDate)}</lastmod>\n` +
+        `    <changefreq>monthly</changefreq>\n` +
+        `    <priority>0.4</priority>\n` +
+        `  </url>`
+    )
+    .join("\n");
+
   return (
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n` +
     `        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">\n` +
     `${urlBlocks}\n` +
+    `${legalUrlBlocks}\n` +
     `</urlset>\n`
   );
 }
@@ -1643,6 +1808,8 @@ Allow: /hospedagem-corporativa-campos$
 Allow: /fim-de-semana-campos$
 Allow: /flat-centro-campos-rj$
 Allow: /estadia-longa-campos$
+Allow: /privacidade$
+Allow: /termos$
 Allow: /assets/
 Allow: /photos/
 Allow: /previews/

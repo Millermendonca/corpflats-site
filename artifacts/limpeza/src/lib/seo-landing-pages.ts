@@ -96,7 +96,7 @@ export const CHANNEX_GOOGLE_HOTELS_CUSTOM_URL =
   "https://corpflats.com.br/?checkin=(CHECKIN_DATE)&checkout=(CHECKOUT_DATE)&adults=(ADULTS)&utm_source=google_hotels&utm_medium=free_booking_links&utm_campaign=official_site";
 
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 53;
+export const DEFAULT_GBP_REVIEW_COUNT = 58;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 

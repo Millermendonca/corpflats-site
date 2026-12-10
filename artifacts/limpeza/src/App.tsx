@@ -80,6 +80,8 @@ const ServiceOrders = lazyWithRetry(() => import('@/pages/service-orders'));
 const ServiceWorkerPortal = lazyWithRetry(() => import('@/pages/service-worker-portal'));
 const HandymanPortal = lazyWithRetry(() => import('@/pages/handyman-portal'));
 const PublicFlatsStatus = lazyWithRetry(() => import('@/pages/public-flats-status'));
+const PrivacyPolicyPage = lazyWithRetry(() => import('@/pages/legal-pages').then(m => ({ default: m.PrivacyPolicyPage })));
+const TermsOfServicePage = lazyWithRetry(() => import('@/pages/legal-pages').then(m => ({ default: m.TermsOfServicePage })));
 
 // Páginas Administrativas e Backoffice Secundárias (Code-Splitting com Retry Automático)
 const History = lazyWithRetry(() => import('@/pages/history'));
@@ -455,6 +457,13 @@ function Router() {
         <Route path="/estadia-longa-campos">
           {() => <BookingEngine landingSlug="estadia-longa-campos" />}
         </Route>
+        <Route path="/privacidade" component={PrivacyPolicyPage} />
+        <Route path="/politica-de-privacidade" component={PrivacyPolicyPage} />
+        <Route path="/privacy" component={PrivacyPolicyPage} />
+        <Route path="/termos" component={TermsOfServicePage} />
+        <Route path="/termos-de-uso" component={TermsOfServicePage} />
+        <Route path="/termos-de-servico" component={TermsOfServicePage} />
+        <Route path="/terms" component={TermsOfServicePage} />
         <Route path="/minha-conta" component={MyAccount} />
         <Route path="/minhaconta" component={MyAccount} />
         <Route path="/perfil" component={MyAccount} />

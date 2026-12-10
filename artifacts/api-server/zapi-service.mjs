@@ -2284,6 +2284,53 @@ export function isZapiDeliveryConfirmed({ messageId = "", phone = "", text = "",
   return false;
 }
 
+// Índice leve em memória para lookup O(1) de mensagens enviadas por messageId/zapiMessageId (#INS-106)
+const OUTBOUND_MSG_INDEX_MAX_ENTRIES = 6000;
+const outboundMsgIndexById = new Map();
+let zapiStatusSaveTimer = null;
+let zapiStatusPendingSaveFn = null;
+const ZAPI_STATUS_SAVE_DEBOUNCE_MS = 60000;
+
+function indexOutboundWhatsappMessage(dbRef, conv, msg) {
+  if (!dbRef || !conv || !msg || !msg.fromMe) return;
+  const candidateIds = [
+    msg.messageId,
+    msg.zapiMessageId,
+    msg.fallbackMessageId,
+    msg.watchdogFallbackMessageId
+  ];
+  for (const rawId of candidateIds) {
+    const id = String(rawId || "").trim();
+    if (!id || id.startsWith("msg_") || id.startsWith("mock_") || id === "ok") continue;
+    if (outboundMsgIndexById.has(id)) {
+      outboundMsgIndexById.delete(id);
+    }
+    outboundMsgIndexById.set(id, { dbRef, conv, msg });
+    if (outboundMsgIndexById.size > OUTBOUND_MSG_INDEX_MAX_ENTRIES) {
+      const oldestKey = outboundMsgIndexById.keys().next().value;
+      if (oldestKey !== undefined) outboundMsgIndexById.delete(oldestKey);
+    }
+  }
+}
+
+function scheduleCoalescedZapiStatusSave(saveDatabase) {
+  if (typeof saveDatabase !== "function") return;
+  zapiStatusPendingSaveFn = saveDatabase;
+  if (zapiStatusSaveTimer) return;
+  const delayMs = process.env.NODE_ENV === "test" ? 50 : ZAPI_STATUS_SAVE_DEBOUNCE_MS;
+  zapiStatusSaveTimer = setTimeout(() => {
+    const fn = zapiStatusPendingSaveFn;
+    zapiStatusSaveTimer = null;
+    zapiStatusPendingSaveFn = null;
+    if (typeof fn === "function") {
+      try { fn("zapi_message_status_batch"); } catch (_) {}
+    }
+  }, delayMs);
+  if (typeof zapiStatusSaveTimer.unref === "function") {
+    zapiStatusSaveTimer.unref();
+  }
+}
+
 export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase = null) {
   if (!body || typeof body !== "object") return { confirmed: false, updatedCount: 0 };
   const now = Date.now();
@@ -2363,32 +2410,98 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
     const idSet = new Set(ids.filter(id => !id.startsWith("msg_") && !id.startsWith("mock_") && id !== "ok"));
     if (idSet.size > 0) {
       const statusRank = { failed: 0, sent: 1, delivered: 2, read: 3 };
-      for (const conv of db.whatsappConversations) {
-        if (!conv || !Array.isArray(conv.messages)) continue;
-        for (let i = conv.messages.length - 1; i >= 0; i--) {
-          const m = conv.messages[i];
-          if (!m || !m.fromMe) continue;
-          if (
-            idSet.has(String(m.messageId || "")) ||
-            idSet.has(String(m.zapiMessageId || "")) ||
-            idSet.has(String(m.fallbackMessageId || "")) ||
-            idSet.has(String(m.watchdogFallbackMessageId || ""))
-          ) {
-            m.whatsappSentConfirmed = true;
-            const curRank = statusRank[String(m.status || "sent").toLowerCase()] ?? 1;
-            const nextRank = statusRank[targetStatus] ?? 2;
-            if (nextRank > curRank) {
-              m.status = targetStatus;
-              if (conv.lastMessage && conv.lastMessage.timestamp === m.timestamp) {
-                conv.lastMessage.status = targetStatus;
+      const nextRank = statusRank[targetStatus] ?? 2;
+      const visitedMessages = new Set();
+      const remainingIds = new Set(idSet);
+
+      const applyStatusToMessage = (conv, m) => {
+        if (!conv || !m || !m.fromMe || visitedMessages.has(m)) return false;
+        visitedMessages.add(m);
+        indexOutboundWhatsappMessage(db, conv, m);
+        const wasConfirmed = Boolean(m.whatsappSentConfirmed);
+        const curRank = statusRank[String(m.status || "sent").toLowerCase()] ?? 1;
+        let changed = false;
+        if (!wasConfirmed) {
+          m.whatsappSentConfirmed = true;
+          changed = true;
+        }
+        if (nextRank > curRank) {
+          m.status = targetStatus;
+          if (conv.lastMessage && conv.lastMessage.timestamp === m.timestamp) {
+            conv.lastMessage.status = targetStatus;
+          }
+          changed = true;
+        }
+        if (changed) {
+          updatedCount++;
+        }
+        return true;
+      };
+
+      // 1) Fast-path O(1): consulta índice em memória para evitar varredura completa das conversas
+      for (const lookupId of [...remainingIds]) {
+        const indexed = outboundMsgIndexById.get(lookupId);
+        if (indexed && indexed.dbRef === db && indexed.conv && indexed.msg) {
+          applyStatusToMessage(indexed.conv, indexed.msg);
+          remainingIds.delete(lookupId);
+        }
+      }
+
+      // 2) Fallback direcionado por telefone (tail8) e, somente se necessário, varredura completa
+      if (remainingIds.size > 0) {
+        const phoneTail8 = phone.length >= 8 ? phone.slice(-8) : "";
+        const scanConversation = (conv) => {
+          if (!conv || !Array.isArray(conv.messages)) return;
+          for (let i = conv.messages.length - 1; i >= 0; i--) {
+            const m = conv.messages[i];
+            if (!m || !m.fromMe) continue;
+            const mIds = [
+              String(m.messageId || ""),
+              String(m.zapiMessageId || ""),
+              String(m.fallbackMessageId || ""),
+              String(m.watchdogFallbackMessageId || "")
+            ];
+            let matchedAny = false;
+            for (const mid of mIds) {
+              if (mid && remainingIds.has(mid)) {
+                remainingIds.delete(mid);
+                matchedAny = true;
               }
             }
-            updatedCount++;
+            if (matchedAny) {
+              applyStatusToMessage(conv, m);
+              if (remainingIds.size === 0) return;
+            }
+          }
+        };
+
+        if (phoneTail8.length === 8) {
+          for (const conv of db.whatsappConversations) {
+            if (!conv) continue;
+            const convDigits = String(conv.phone || "").replace(/\D/g, "");
+            if (convDigits.slice(-8) === phoneTail8) {
+              scanConversation(conv);
+              if (remainingIds.size === 0) break;
+            }
+          }
+        }
+
+        if (remainingIds.size > 0) {
+          for (const conv of db.whatsappConversations) {
+            if (!conv) continue;
+            if (phoneTail8.length === 8) {
+              const convDigits = String(conv.phone || "").replace(/\D/g, "");
+              if (convDigits.slice(-8) === phoneTail8) continue;
+            }
+            scanConversation(conv);
+            if (remainingIds.size === 0) break;
           }
         }
       }
+
+      // Coalesce/debounce de persistência (#INS-106): nunca dispara saveDatabase() síncrono por ACK individual
       if (updatedCount > 0 && typeof saveDatabase === "function") {
-        try { saveDatabase(); } catch (_) {}
+        scheduleCoalescedZapiStatusSave(saveDatabase);
       }
     }
   }
@@ -2399,6 +2512,12 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
 export function clearZapiDeliveryWatchdogStateForTest() {
   confirmedZapiDeliveryByMsgId.clear();
   confirmedZapiDeliveryByPhoneTail.clear();
+  outboundMsgIndexById.clear();
+  if (zapiStatusSaveTimer) {
+    clearTimeout(zapiStatusSaveTimer);
+    zapiStatusSaveTimer = null;
+  }
+  zapiStatusPendingSaveFn = null;
   lastZapiWebhookActivityAt = 0;
 }
 
@@ -7731,6 +7850,8 @@ export const OUTBOUND_PREVIEW_IMAGES = {
   fnrh: "https://corpflats.com.br/previews/v3/fnrh-preview.jpg",
   manutencao: "https://corpflats.com.br/previews/v3/manutencao-preview.jpg",
   statusFlats: "https://corpflats.com.br/previews/v3/status-flats-preview.jpg",
+  privacidade: "https://corpflats.com.br/previews/v3/privacidade-preview.jpg",
+  termos: "https://corpflats.com.br/previews/v3/termos-preview.jpg",
   equipe: "https://corpflats.com.br/previews/v3/equipe-preview.jpg",
   sistema: "https://corpflats.com.br/previews/v3/sistema-preview.jpg"
 };
@@ -8031,6 +8152,26 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
       ...resolveSlotPreviewImageUrls("statusFlats", config),
       title: "🏢 Status dos Flats ao Vivo (Somente Leitura) • CorpFlats",
       linkDescription: "Consulte em tempo real quais flats estão vazios para entrar, em limpeza, ocupados ou com alerta de chegada hoje."
+    };
+  }
+
+  if (/^\/(privacidade|politica-de-privacidade|privacy)(\/|$)/i.test(pathname)) {
+    return {
+      slot: "privacidade",
+      linkUrl: cleaned,
+      ...resolveSlotPreviewImageUrls("privacidade", config),
+      title: "Política de Privacidade (LGPD) • CorpFlats",
+      linkDescription: "Saiba como a CorpFlats protege dados pessoais de hóspedes, clientes e integrações oficiais conforme a LGPD."
+    };
+  }
+
+  if (/^\/(termos|termos-de-uso|termos-de-servico|terms)(\/|$)/i.test(pathname)) {
+    return {
+      slot: "termos",
+      linkUrl: cleaned,
+      ...resolveSlotPreviewImageUrls("termos", config),
+      title: "Termos de Serviço & Hospedagem • CorpFlats",
+      linkDescription: "Consulte as condições de reserva, check-in digital, cancelamento gratuito 24h e regras da casa."
     };
   }
 
@@ -10773,9 +10914,9 @@ export function extractIncomingMessageInfo(body) {
     body.phone || body.chatId || body.recipientPhone || body.recipient || body.to || ""
   ).replace(/\D/g, "");
 
-  let senderName = String(
+  let senderName = sanitizeWhatsAppSenderName(
     body.senderName || body.pushName || body.notifyName || body.data?.senderName || ""
-  ).trim();
+  );
   if (!senderName && fromMe) {
     senderName = "Você (CorpFlats)";
   }
@@ -11756,6 +11897,15 @@ export function findReservationByPhone(db, phone) {
   return matched[0];
 }
 
+// ── Sanitização de pushName / senderName do WhatsApp (#INS-111) ───────────────
+// Descarta nomes compostos apenas por pontuação, aspas, símbolos ou emojis sem caracteres alfanuméricos (ex: "\"", "...", "✨")
+export function sanitizeWhatsAppSenderName(rawName) {
+  const cleaned = String(rawName || "").replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+  if (!cleaned) return "";
+  if (!/[\p{L}\p{N}]/u.test(cleaned)) return "";
+  return cleaned;
+}
+
 // ── Inclusão de Mensagem na Conversa do WhatsApp ───────────────────────────────
 export function isBuildingReceptionPhone(phone, db = null) {
   const clean = cleanWhatsAppPhone(phone);
@@ -11835,19 +11985,22 @@ export function appendMessageToConversation(db, {
     }
   }
   const isDev = isDeveloperPhone(cleanPhone, db);
+  const safeSenderName = sanitizeWhatsAppSenderName(senderName);
+  const safeMatchedGuestName = sanitizeWhatsAppSenderName(matchedResv?.guestName);
+  const formattedFallback = formatPhoneDisplay(cleanPhone);
 
   if (!conv) {
     conv = {
       id: cleanPhone,
       phone: cleanPhone,
-      formattedPhone: isGroup ? groupName || cleanPhone : formatPhoneDisplay(cleanPhone),
+      formattedPhone: isGroup ? groupName || cleanPhone : formattedFallback,
       name: isGroup
         ? groupName || "Grupo WhatsApp"
         : isReceptionBuilding
           ? "Recepção Promenade Soho"
           : isDev
             ? "Miller Mendonça (Desenvolvedor)"
-            : (matchedResv?.guestName || senderName || formatPhoneDisplay(cleanPhone)),
+            : (safeMatchedGuestName || safeSenderName || formattedFallback),
       avatarUrl: "",
       isGroup: Boolean(isGroup),
       groupId: groupId || null,
@@ -11895,8 +12048,13 @@ export function appendMessageToConversation(db, {
       conv.paymentStatus = matchedResv.paymentStatus;
       conv.totalAmount = matchedResv.totalAmount;
     }
-    if (!isReceptionBuilding && senderName && !fromMe && (!conv.name || conv.name === conv.phone)) {
-      conv.name = senderName;
+    const existingConvNameClean = sanitizeWhatsAppSenderName(conv.name);
+    const isExistingNamePlaceholder = !existingConvNameClean || conv.name === conv.phone || conv.name === formattedFallback;
+    if (!isReceptionBuilding && !isDev && isExistingNamePlaceholder) {
+      const promotedName = safeMatchedGuestName || (!fromMe ? safeSenderName : "") || formattedFallback;
+      if (promotedName) conv.name = promotedName;
+    } else if (!isReceptionBuilding && !isDev && safeMatchedGuestName && !existingConvNameClean) {
+      conv.name = safeMatchedGuestName;
     }
   }
 
@@ -12002,6 +12160,7 @@ export function appendMessageToConversation(db, {
           recentSameFromMe.internalId = recentSameFromMe.id;
           recentSameFromMe.messageId = messageId;
         }
+        indexOutboundWhatsappMessage(db, conv, recentSameFromMe);
       }
       return conv;
     }
@@ -12034,6 +12193,9 @@ export function appendMessageToConversation(db, {
           conv.lastMessage.status = "delivered";
         }
       }
+    }
+    if (existingMsg.fromMe) {
+      indexOutboundWhatsappMessage(db, conv, existingMsg);
     }
     return conv;
   }
@@ -12079,6 +12241,9 @@ export function appendMessageToConversation(db, {
   };
 
   conv.messages.push(newMsg);
+  if (newMsg.fromMe) {
+    indexOutboundWhatsappMessage(db, conv, newMsg);
+  }
   if (conv.messages.length > 300) {
     conv.messages = conv.messages.slice(-300);
   }
@@ -14105,6 +14270,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     fnrh: "previews/fnrh-preview.jpg",
     manutencao: "previews/manutencao-preview.jpg",
     statusFlats: "previews/status-flats-preview.jpg",
+    privacidade: "previews/privacidade-preview.jpg",
+    termos: "previews/termos-preview.jpg",
     equipe: "previews/equipe-preview.jpg",
     sistema: "previews/sistema-preview.jpg"
   };
@@ -14124,6 +14291,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     if (s.startsWith("fnrh") || s.startsWith("verificar-ficha")) return "fnrh";
     if (s.startsWith("manutencao") || s.startsWith("servico")) return "manutencao";
     if (s === "statusflats" || s.startsWith("status-flats") || s.startsWith("ocupacao-flats") || s.startsWith("mapa-status")) return "statusFlats";
+    if (s.startsWith("privacidade") || s.startsWith("politica-de-privacidade") || s.startsWith("privacy")) return "privacidade";
+    if (s.startsWith("termos") || s.startsWith("terms")) return "termos";
     if (s.startsWith("equipe")) return "equipe";
     if (s.startsWith("sistema")) return "sistema";
     return "review";
@@ -14991,16 +15160,22 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       // Se for mensagem recebida de cliente (!fromMe), cria notificação visual e sonora + Web Push Real
       if (!incomingInfo.fromMe && typeof createNotification === "function") {
         const preview = incomingInfo.text || (incomingInfo.type === "audio" ? "🎵 Áudio recebido" : (incomingInfo.type === "image" ? "📷 Foto recebida" : (incomingInfo.type === "document" ? "📄 Documento recebido" : "Nova mensagem")));
+        const formattedTarget = formatPhoneDisplay(cleanTarget);
+        const safeConvName = sanitizeWhatsAppSenderName(updatedConv?.name);
+        const safePushName = sanitizeWhatsAppSenderName(incomingInfo.senderName);
+        const notifSender = (safeConvName && safeConvName !== cleanTarget && safeConvName !== formattedTarget)
+          ? safeConvName
+          : (safePushName || safeConvName || formattedTarget || cleanTarget);
         createNotification({
           category: "whatsapp",
-          title: `WhatsApp: ${incomingInfo.senderName || updatedConv?.name || cleanTarget}`,
+          title: `WhatsApp: ${notifSender}`,
           message: preview.substring(0, 180),
           type: "whatsapp_message",
           targetUrl: `/whatsapp-chat?phone=${cleanTarget}`,
           link: `/whatsapp-chat?phone=${cleanTarget}`,
           metadata: {
             phone: cleanTarget,
-            senderName: incomingInfo.senderName || updatedConv?.name || cleanTarget,
+            senderName: notifSender,
             flatNumber: updatedConv?.flatNumber || null,
             reservationCode: updatedConv?.reservationCode || null,
             unreadCount: updatedConv?.unreadCount || 1,
@@ -15483,16 +15658,22 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             updatedConv.chatLid = incomingInfo.chatLid;
           }
           if (!incomingInfo.fromMe && typeof createNotification === "function") {
+            const formattedTarget = formatPhoneDisplay(cleanTarget);
+            const safeConvName = sanitizeWhatsAppSenderName(updatedConv?.name);
+            const safePushName = sanitizeWhatsAppSenderName(incomingInfo.senderName);
+            const notifSender = (safeConvName && safeConvName !== cleanTarget && safeConvName !== formattedTarget)
+              ? safeConvName
+              : (safePushName || safeConvName || formattedTarget || cleanTarget);
             createNotification({
               category: "whatsapp",
-              title: `WhatsApp: ${incomingInfo.senderName || updatedConv?.name || cleanTarget}`,
+              title: `WhatsApp: ${notifSender}`,
               message: (incomingInfo.text || "Nova mensagem recebida").substring(0, 180),
               type: "whatsapp_message",
               targetUrl: `/whatsapp-chat?phone=${cleanTarget}`,
               link: `/whatsapp-chat?phone=${cleanTarget}`,
               metadata: {
                 phone: cleanTarget,
-                senderName: incomingInfo.senderName || updatedConv?.name || cleanTarget,
+                senderName: notifSender,
                 flatNumber: updatedConv?.flatNumber || null,
                 reservationCode: updatedConv?.reservationCode || null,
                 unreadCount: updatedConv?.unreadCount || 1,
@@ -20700,7 +20881,23 @@ export function findCheckoutTargetReservationsForFlat(db, flatId, flatNumber, to
     r.checkinDate < todayStr &&
     r.checkoutDate > todayStr
   );
-  return stayoverEarly;
+  if (stayoverEarly.length > 0) return stayoverEarly;
+
+  // 3. Caso o hóspede tenha dado entrada hoje (in_house / checkin) e solicite check-out antecipado no mesmo dia
+  const sameDayInHouse = db.reservations.filter(r => {
+    const st = String(r.status || "").toLowerCase().trim();
+    const isInHouse = st === "in_house" || st === "checkin" || st === "checked_in" || st === "hospedado";
+    return (
+      matchesFlat(r) &&
+      isActiveRes(r) &&
+      isInHouse &&
+      !isBlockedByUndoCooldown(r) &&
+      !r.checkoutDone &&
+      r.checkinDate === todayStr &&
+      r.checkoutDate > todayStr
+    );
+  });
+  return sameDayInHouse;
 }
 
 /**

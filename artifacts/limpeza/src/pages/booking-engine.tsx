@@ -1383,6 +1383,13 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro."
+    },
+    {
+      id: 19,
+      name: "Paloma Macedo",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Finalizei minha estadia! Uma experiência verdadeiramente incrível. Flat super aconchegante, muito agradável, sem contar a praticidade da reserva e de todo processo. Com certeza, voltarei outras muitas vezes! (Translated by Google) I've finished my stay! A truly incredible experience. The apartment was super cozy and very pleasant, not to mention the ease of booking and the whole process. I will definitely be back many more times!"
     }
   ]
 
@@ -2851,8 +2858,37 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           </div>
         </div>
 
-        <div className="max-w-5xl mx-auto pt-6 mt-8 border-t border-[#EFEAE2] text-center text-[#5B6673]/80 text-[11px]">
-          © {new Date().getFullYear()} <span translate="no">{brandName}</span>. Todos os direitos reservados.
+        <div className="max-w-5xl mx-auto pt-6 mt-8 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left text-[#5B6673]/90 text-[11px]">
+          <p>
+            © {new Date().getFullYear()} <span translate="no">{brandName}</span>. Todos os direitos reservados.
+          </p>
+          <nav aria-label="Documentos legais" className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
+            <a
+              href="/privacidade"
+              onClick={(e) => {
+                if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+                e.preventDefault()
+                setLocation("/privacidade")
+                window.scrollTo({ top: 0, behavior: "auto" })
+              }}
+              className="text-[#0F3D4C] font-semibold hover:underline min-h-[32px] inline-flex items-center"
+            >
+              Política de Privacidade
+            </a>
+            <span aria-hidden="true" className="text-[#C5A059]">•</span>
+            <a
+              href="/termos"
+              onClick={(e) => {
+                if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
+                e.preventDefault()
+                setLocation("/termos")
+                window.scrollTo({ top: 0, behavior: "auto" })
+              }}
+              className="text-[#0F3D4C] font-semibold hover:underline min-h-[32px] inline-flex items-center"
+            >
+              Termos de Serviço
+            </a>
+          </nav>
         </div>
       </footer>
 

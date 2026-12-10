@@ -11,7 +11,7 @@
  * - Base de conhecimento rica sobre o CorpFlats (Wi-Fi, garagem, café, horários, localização, comodidades)
  */
 
-import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
+import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, findReservationByPhone, isBuildingReceptionPhone, sanitizeWhatsAppSenderName, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
 import { buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation } from "./chat-service.mjs";
 import {
   getRoomMoveGroupReservations,
@@ -321,6 +321,10 @@ export const DEFAULT_AI_CONFIG = {
   responseDelaySeconds: 3,
   offHoursStart: "18:00",
   offHoursEnd: "08:00",
+  offlineAutoTriageEnabled: true,
+  offlineAutoTriageStart: "20:00",
+  offlineAutoTriageEnd: "08:00",
+  offlineAutoTriageCooldownHours: 24,
   handoverKeywords: [
     "humano", "atendente", "falar com pessoa", "falar com atendente",
     "gerente", "recepcao", "recepção", "pessoa real", "outro atendente",
@@ -444,6 +448,10 @@ export function getWhatsAppAiConfig(db) {
     if (current.responseDelaySeconds === undefined) current.responseDelaySeconds = DEFAULT_AI_CONFIG.responseDelaySeconds;
     if (!current.offHoursStart) current.offHoursStart = DEFAULT_AI_CONFIG.offHoursStart;
     if (!current.offHoursEnd) current.offHoursEnd = DEFAULT_AI_CONFIG.offHoursEnd;
+    if (current.offlineAutoTriageEnabled === undefined) current.offlineAutoTriageEnabled = DEFAULT_AI_CONFIG.offlineAutoTriageEnabled;
+    if (!current.offlineAutoTriageStart) current.offlineAutoTriageStart = DEFAULT_AI_CONFIG.offlineAutoTriageStart;
+    if (!current.offlineAutoTriageEnd) current.offlineAutoTriageEnd = DEFAULT_AI_CONFIG.offlineAutoTriageEnd;
+    if (current.offlineAutoTriageCooldownHours === undefined) current.offlineAutoTriageCooldownHours = DEFAULT_AI_CONFIG.offlineAutoTriageCooldownHours;
     if (!Array.isArray(current.handoverKeywords)) current.handoverKeywords = [...DEFAULT_AI_CONFIG.handoverKeywords];
     if (!current.systemPrompt) current.systemPrompt = DEFAULT_AI_CONFIG.systemPrompt;
     else {
@@ -15882,6 +15890,9 @@ const PAUSED_NON_VEHICLE_CAPTION_RE =
 const PAUSED_OUTBOUND_VEHICLE_PROMPT_RE =
   /(?:(?:envi[ae]|mand[ae]|inform[ae]|pass[ae]|cadastr[ae]|confirm[ae]|qual(?:\s+[eé])?|vai\s+vir|vem\s+de|est[aá]\s+de|tem|precisa|liberar|atualizar|trocar|substituir)[^\n.!?]{0,70}\b(?:placa|ve[ií]culo|carro|garagem|estacionamento|modelo|cor)\b|\b(?:placa|modelo\s+e\s+cor|dados\s+do\s+(?:carro|ve[ií]culo)|qual\s+flat[^\n.!?]{0,45}(?:carro|ve[ií]culo|placa)|liberar\s+na\s+garagem|autoriza[cç][aã]o\s+(?:de\s+|da\s+)?garagem)\b)/i;
 
+const PAUSED_MEDIA_CONTEXT_VEHICLE_RE =
+  /\b(?:garagem|estaciona\w*|vaga|manobrista|subsolo|ve[ií]culo|carro|autom[oó]vel|moto|motocicleta|scooter|caminhonete|camionete|suv|pickup|pick-?up|picape|utilit[aá]rio|furg[aã]o|van|frota|placa|renavam|chassi|locadora|alugad[oa]|aluguei|localiza|movida|unidas|crlv|crv)\b/i;
+
 const PAUSED_TRIVIAL_ACK_RE =
   /^(?:ok|okay|blz|beleza|certo|entendi|obrigad[oa]|muito\s+obrigad[oa]|valeu|tmj|show|perfeito|combinado|tudo\s+bem|sim|n[aã]o|claro|pode\s+deixar|👍|🙏|✅|👌)[.!?\s]*$/i;
 
@@ -15945,16 +15956,31 @@ export function shouldEvaluatePausedVehicleCapture({
     if (caption && PAUSED_NON_VEHICLE_CAPTION_RE.test(caption) && !captionHasVehicle) {
       return { shouldCall: false, reason: "media_non_vehicle_caption" };
     }
+    // Verifica se o hóspede mencionou veículo/garagem/placa nos últimos 10 min antes de mandar a mídia sem legenda (#INS-107)
+    const recentInbound = (Array.isArray(history) ? history : [])
+      .filter(m => m && !m.fromMe && m.text && !/^\[(image|audio|document|video|sticker)\]$/i.test(String(m.text).trim()))
+      .slice(-2);
+    const recentInboundMentionsVehicle = recentInbound.some(m => {
+      const tsMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+      const isVeryRecent = !tsMs || !Number.isFinite(tsMs) || (nowMs - tsMs) <= 10 * 60 * 1000;
+      const mTxt = String(m.text || "");
+      return isVeryRecent && (PAUSED_MEDIA_CONTEXT_VEHICLE_RE.test(mTxt) || hasExplicitVehiclePlate(mTxt));
+    });
     if (itemType === "document" || /\.pdf$/i.test(fileName)) {
       const hasDocVehicleHint =
         captionHasVehicle ||
         hasExplicitVehiclePlate(normalizedFileName) ||
         /\b(?:crlv|crv|veic\w*|placa|loca\w*|movida|localiza|unidas|carro|renavam|auto|garagem)\b/i.test(normalizedFileName);
-      if (!hasDocVehicleHint && !recentlyAskedVehicle && !quotedVehiclePrompt) {
+      if (!hasDocVehicleHint && !recentlyAskedVehicle && !quotedVehiclePrompt && !recentInboundMentionsVehicle) {
         return { shouldCall: false, reason: "document_without_vehicle_hint" };
       }
+      return { shouldCall: true, reason: "document_vehicle_candidate" };
     }
-    return { shouldCall: true, reason: "media_candidate" };
+    // Exige contexto explícito de veículo/garagem para áudios, imagens e vídeos quando a IA está pausada/desativada (#INS-107)
+    if (captionHasVehicle || recentlyAskedVehicle || quotedVehiclePrompt || recentInboundMentionsVehicle) {
+      return { shouldCall: true, reason: "media_vehicle_context_candidate" };
+    }
+    return { shouldCall: false, reason: "media_without_vehicle_context" };
   }
 
   if (hasExplicitVehiclePlate(cleanText)) {
@@ -17406,6 +17432,204 @@ export async function reprocessPendingEmailCorrectionsFromWhatsAppHistory({
   };
 }
 
+/**
+ * #INS-111: Triagem determinística fora do expediente (0 tokens Gemini, cooldown 24h)
+ * Executada exclusivamente quando a Sofia está desativada globalmente ou no canal ai_agent.
+ * - Leads noturnos / hóspedes OTA ainda não vinculados: envia acolhimento com orientação de identificação
+ *   (canal + código da reserva) e link de reserva direta (https://corpflats.com.br).
+ * - Hóspedes com reserva confirmada e Pré-Check-in pendente: envia link direto de Pré-Check-in Digital.
+ */
+export async function tryOfflineDeterministicAutoTriage({
+  db,
+  conv = null,
+  cleanTarget,
+  incomingInfo,
+  aiConfig,
+  saveDatabase,
+  sendZapiMessage,
+  appendMessageFn,
+  nowOverride = null
+}) {
+  if (!db || !cleanTarget || !incomingInfo || incomingInfo.fromMe || incomingInfo.isGroup) {
+    return { handled: false, reason: "invalid_context" };
+  }
+  if (aiConfig?.offlineAutoTriageEnabled === false) {
+    return { handled: false, reason: "disabled" };
+  }
+  if (isDeveloperPhone(cleanTarget, db) || isBuildingReceptionPhone(cleanTarget, db)) {
+    return { handled: false, reason: "internal_contact" };
+  }
+  if (conv?.aiPaused === true) {
+    return { handled: false, reason: "ai_paused" };
+  }
+  if (db?.zapiConfig?.enabled === false) {
+    return { handled: false, reason: "zapi_disabled" };
+  }
+
+  const nowDate = nowOverride ? new Date(nowOverride) : new Date();
+  const nowMs = Number.isNaN(nowDate.getTime()) ? Date.now() : nowDate.getTime();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Não interrompe conversas em que um operador humano respondeu nas últimas 12 horas
+  const recentHumanOperator = Array.isArray(conv?.messages) && conv.messages.some(m => {
+    if (!m || !m.fromMe || m.isBot || m.isAi) return false;
+    const te = String(m.triggerEvent || "");
+    if (te && te !== "chat_direct" && te !== "live_chat_manual_message" && !te.startsWith("qm_")) return false;
+    const tMs = m.timestamp ? new Date(m.timestamp).getTime() : NaN;
+    return Number.isFinite(tMs) && (nowMs - tMs) >= 0 && (nowMs - tMs) < 12 * 60 * 60 * 1000;
+  });
+  if (recentHumanOperator) {
+    return { handled: false, reason: "recent_human_operator" };
+  }
+
+  // Cooldown estrito de 24h por conversa para evitar repetição/spam
+  const cooldownHours = Math.max(1, Number(aiConfig?.offlineAutoTriageCooldownHours) || 24);
+  const cooldownMs = cooldownHours * 60 * 60 * 1000;
+  const lastTriageMs = conv?.lastOfflineAutoTriageAt ? new Date(conv.lastOfflineAutoTriageAt).getTime() : NaN;
+  const hasRecentTriageMsg = Array.isArray(conv?.messages) && conv.messages.some(m => {
+    if (!m || m.triggerEvent !== "offline_auto_triage") return false;
+    const tMs = m.timestamp ? new Date(m.timestamp).getTime() : NaN;
+    return Number.isFinite(tMs) && (nowMs - tMs) >= 0 && (nowMs - tMs) < cooldownMs;
+  });
+  if ((Number.isFinite(lastTriageMs) && (nowMs - lastTriageMs) >= 0 && (nowMs - lastTriageMs) < cooldownMs) || hasRecentTriageMsg) {
+    return { handled: false, reason: "cooldown_active" };
+  }
+
+  // Avalia janela noturna / fora do expediente no fuso de Brasília (padrão 20:00 às 08:00)
+  const brParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(new Date(nowMs));
+  const partMap = Object.fromEntries(brParts.map(p => [p.type, p.value]));
+  const todayStr = `${partMap.year}-${partMap.month}-${partMap.day}`;
+  const currentMin = (Number(partMap.hour) % 24) * 60 + Number(partMap.minute);
+  const parseHHMM = (str, fallbackMin) => {
+    const [h, m] = String(str || "").split(":").map(Number);
+    return Number.isFinite(h) && Number.isFinite(m) ? (h * 60 + m) : fallbackMin;
+  };
+  const startStr = String(aiConfig?.offlineAutoTriageStart || "20:00");
+  const endStr = String(aiConfig?.offlineAutoTriageEnd || "08:00");
+  const startMin = parseHHMM(startStr, 20 * 60);
+  const endMin = parseHHMM(endStr, 8 * 60);
+  const isWithinOffHours = startMin > endMin
+    ? (currentMin >= startMin || currentMin < endMin)
+    : (currentMin >= startMin && currentMin < endMin);
+
+  if (!isWithinOffHours) {
+    return { handled: false, reason: "within_business_hours" };
+  }
+
+  // Consulta determinística de reserva pelo telefone (0 tokens)
+  const matchedRes = findReservationByPhone(db, cleanTarget);
+  const resStatusLower = String(matchedRes?.status || "").toLowerCase().trim();
+  const resPaymentLower = String(matchedRes?.paymentStatus || "").toLowerCase().trim();
+  const isClosedOrCancelled = ["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show", "completed", "checked_out", "checkout"].includes(resStatusLower);
+  const isPreResPending = resStatusLower === "pre_reserva" || resStatusLower === "pendente" || resPaymentLower === "aguardando_pagamento";
+  const isAlreadyInHouse = ["in_house", "checkin", "checked_in", "hospedado"].includes(resStatusLower);
+  const isActiveOrFutureRes = Boolean(
+    matchedRes &&
+    !isClosedOrCancelled &&
+    !isPreResPending &&
+    (!matchedRes.checkoutDate || String(matchedRes.checkoutDate).slice(0, 10) >= todayStr)
+  );
+
+  const siteBaseUrl = String(aiConfig?.knowledgeBase?.siteUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  let triageType = "";
+  let replyText = "";
+  let reservationCodeForLog = null;
+
+  if (isActiveOrFutureRes) {
+    const isPreCheckinDone = Boolean(matchedRes.preCheckinCompleted || matchedRes.fnhrCompleted || isAlreadyInHouse);
+    if (isPreCheckinDone || !matchedRes.code) {
+      return { handled: false, reason: "guest_already_checked_in_or_completed" };
+    }
+    const rawName = sanitizeWhatsAppSenderName(matchedRes.guestName || incomingInfo.senderName || "");
+    const firstName = rawName ? rawName.split(/\s+/)[0] : "";
+    const greeting = firstName ? `Olá, *${firstName}*!` : "Olá!";
+    const preCheckinUrl = `${siteBaseUrl}/pre-checkin/${encodeURIComponent(matchedRes.code)}`;
+    triageType = "pending_precheckin";
+    reservationCodeForLog = matchedRes.code;
+    replyText =
+      `${greeting} Obrigado por falar com a *CorpFlats* (Edifício Soho Residence Service). 🏨✨\n\n` +
+      `Nosso atendimento humano funciona das *${endStr} às ${startStr}*, mas já localizamos sua reserva *${matchedRes.code}*!\n\n` +
+      `📝 Para agilizar sua entrada na portaria 24h (e cadastrar veículo se vier de carro), você já pode adiantar seu *Pré-Check-in Digital* com segurança pelo link oficial abaixo — não é necessário enviar CPF ou documentos soltos por aqui:\n` +
+      `${preCheckinUrl}\n\n` +
+      `Se precisar de qualquer outro auxílio, nossa equipe retornará sua mensagem logo às *${endStr}*!`;
+  } else {
+    const rawName = sanitizeWhatsAppSenderName(incomingInfo.senderName || conv?.name || "");
+    const firstName = (rawName && !/^\+?\d[\d\s\-()]+$/.test(rawName)) ? rawName.split(/\s+/)[0] : "";
+    const greeting = firstName ? `Olá, *${firstName}*!` : "Olá!";
+    triageType = "night_lead_or_ota_triage";
+    replyText =
+      `${greeting} Obrigado por entrar em contato com a *CorpFlats* (Edifício Soho Residence Service). 🏨✨\n\n` +
+      `Nosso atendimento humano funciona das *${endStr} às ${startStr}*, mas sua mensagem já ficou registrada para retornarmos logo no início do expediente!\n\n` +
+      `• *Já possui reserva (Booking.com / Airbnb)?* Caso ainda não tenha informado, deixe aqui o canal e o código da reserva (ou o nome do titular e a data de check-in) — não precisa enviar CPF ou fotos de documentos na conversa! Assim enviamos seu link oficial de Pré-Check-in Digital.\n` +
+      `• *Quer consultar tarifas, fotos ou reservar direto* (com melhor valor e cortesia de Early Check-in a partir das 10h conforme disponibilidade)? Acesse: ${siteBaseUrl}`;
+  }
+
+  // Respeita política do canal Z-API (testMode / whitelist / desativação)
+  const policy = evaluateZapiChannelPolicy(db.zapiConfig, {
+    channelId: "guest_schedule",
+    phone: cleanTarget,
+    message: replyText,
+    db
+  });
+  if (!policy?.allowed) {
+    return { handled: false, reason: policy?.reason || "channel_policy_blocked" };
+  }
+  if (typeof sendZapiMessage !== "function") {
+    return { handled: false, reason: "no_sender_fn" };
+  }
+
+  const sendRes = await sendZapiMessage(db.zapiConfig, {
+    phone: cleanTarget,
+    message: replyText,
+    channelId: "guest_schedule",
+    recipientRole: isActiveOrFutureRes ? "guest" : "lead",
+    triggerEvent: "offline_auto_triage",
+    db
+  });
+
+  if (!sendRes?.success) {
+    return { handled: false, reason: sendRes?.error || "send_failed" };
+  }
+
+  if (conv) {
+    conv.lastOfflineAutoTriageAt = nowIso;
+    conv.lastOfflineAutoTriageType = triageType;
+  }
+  if (typeof appendMessageFn === "function") {
+    appendMessageFn(db, {
+      phone: cleanTarget,
+      senderName: "CorpFlats",
+      senderPhone: db?.zapiConfig?.instanceId || "",
+      fromMe: true,
+      text: replyText,
+      type: "text",
+      isBot: true,
+      triggerEvent: "offline_auto_triage",
+      reservationCode: reservationCodeForLog,
+      status: "read",
+      timestamp: nowIso,
+      messageId: sendRes?.messageId || `msg_triage_${nowMs}`
+    });
+  }
+  if (typeof saveDatabase === "function") saveDatabase();
+
+  return {
+    handled: true,
+    mode: "offline_auto_triage",
+    triageType,
+    reservationCode: reservationCodeForLog,
+    message: replyText
+  };
+}
+
 export async function processAiInboundMessage({
   db,
   incomingInfo,
@@ -17613,6 +17837,29 @@ export async function processAiInboundMessage({
         });
       } catch (err) {
         console.warn("[Active Pre-Reservation Assistant] Erro ao avaliar conversa com Sofia desativada:", err.message);
+      }
+    }
+
+    // #INS-111: Triagem determinística fora do expediente (0 tokens Gemini, cooldown 24h)
+    // Garante acolhimento de leads noturnos (com link de reserva direta + instrução de identificação OTA)
+    // e envio de link de Pré-Check-in Digital para hóspedes confirmados pendentes quando a Sofia está desativada.
+    if (!isDev && !incomingInfo.fromMe && !incomingInfo.isGroup) {
+      try {
+        const offlineTriageRes = await tryOfflineDeterministicAutoTriage({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          sendZapiMessage,
+          appendMessageFn
+        });
+        if (offlineTriageRes?.handled) {
+          return offlineTriageRes;
+        }
+      } catch (err) {
+        console.warn("[Offline Auto-Triage] Erro na triagem determinística:", err?.message || err);
       }
     }
 
