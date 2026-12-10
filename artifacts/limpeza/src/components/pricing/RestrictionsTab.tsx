@@ -8,7 +8,9 @@ import {
   Copy,
   Terminal,
   Layers,
-  Send
+  Send,
+  RotateCcw,
+  AlertCircle
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -19,8 +21,31 @@ import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { RestrictionConfig } from "./types";
 
+type DeltaFieldKey =
+  | "rate"
+  | "minStay"
+  | "maxStay"
+  | "stopSell"
+  | "closedToArrival"
+  | "closedToDeparture"
+  | "advance";
+
+type SelectedFieldsMap = Record<DeltaFieldKey, boolean>;
+
+const EMPTY_SELECTED_FIELDS: SelectedFieldsMap = {
+  rate: false,
+  minStay: false,
+  maxStay: false,
+  stopSell: false,
+  closedToArrival: false,
+  closedToDeparture: false,
+  advance: false,
+};
+
 interface QueuedRestrictionRule extends RestrictionConfig {
   id: string;
+  selectedFields: SelectedFieldsMap;
+  independentMinStay: boolean;
 }
 
 interface ChannexTaskPreview {
@@ -59,10 +84,12 @@ export const RestrictionsTab: React.FC = () => {
     applyAsDefault: false,
   });
 
+  const [selectedFields, setSelectedFields] = useState<SelectedFieldsMap>({ ...EMPTY_SELECTED_FIELDS });
   const [independentMinStay, setIndependentMinStay] = useState(false);
   const [queuedRules, setQueuedRules] = useState<QueuedRestrictionRule[]>([]);
   const [recentTasks, setRecentTasks] = useState<ChannexTaskPreview[]>([]);
   const [savedSuccess, setSavedSuccess] = useState<string | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [rawInputs, setRawInputs] = useState<Record<string, string>>({});
@@ -73,13 +100,41 @@ export const RestrictionsTab: React.FC = () => {
       if (r.ok) {
         const d = await r.json();
         if (Array.isArray(d?.logs)) {
-          setRecentTasks(d.logs.filter((l: ChannexTaskPreview) => l.endpoint === "restrictions").slice(0, 4));
+          setRecentTasks(d.logs.filter((l: ChannexTaskPreview) => l.endpoint === "restrictions").slice(0, 6));
         }
       }
     } catch {
       // silent
     }
   }, []);
+
+  const markField = (field: DeltaFieldKey, active = true) => {
+    setValidationError(null);
+    setSelectedFields((prev) => (prev[field] === active ? prev : { ...prev, [field]: active }));
+  };
+
+  const toggleField = (field: DeltaFieldKey) => {
+    setValidationError(null);
+    setSelectedFields((prev) => ({ ...prev, [field]: !prev[field] }));
+  };
+
+  const resetSelectedFields = () => {
+    setSelectedFields({ ...EMPTY_SELECTED_FIELDS });
+    setValidationError(null);
+    setRestrictions((prev) => ({
+      ...prev,
+      rate: "",
+      minStay: 1,
+      minStayArrival: 1,
+      minStayThrough: 1,
+      maxStay: 30,
+      stopSell: false,
+      closedToArrival: false,
+      closedToDeparture: false,
+      applyAsDefault: false,
+    }));
+    setRawInputs({});
+  };
 
   const updateRestrictionNumber = (
     field: "minStay" | "minStayArrival" | "minStayThrough" | "maxStay" | "minAdvanceDays" | "maxAdvanceDays",
@@ -88,6 +143,13 @@ export const RestrictionsTab: React.FC = () => {
     max: number
   ) => {
     setRawInputs((prev) => ({ ...prev, [field]: raw }));
+    if (field === "minStay" || field === "minStayArrival" || field === "minStayThrough") {
+      markField("minStay", true);
+    } else if (field === "maxStay") {
+      markField("maxStay", true);
+    } else {
+      markField("advance", true);
+    }
     if (raw.trim() === "") return;
     const parsed = Number(raw);
     if (!Number.isNaN(parsed)) {
@@ -151,31 +213,91 @@ export const RestrictionsTab: React.FC = () => {
     loadRecentChannexTasks();
   }, [loadRecentChannexTasks]);
 
-  const buildPayloadFromConfig = (cfg: RestrictionConfig) => ({
-    dateStart: cfg.dateStart,
-    dateEnd: cfg.dateEnd,
-    planId: cfg.planId,
-    minStay: cfg.minStay,
-    minStayArrival: independentMinStay ? (cfg.minStayArrival ?? cfg.minStay) : cfg.minStay,
-    minStayThrough: independentMinStay ? (cfg.minStayThrough ?? cfg.minStay) : cfg.minStay,
-    maxStay: cfg.maxStay,
-    stopSell: cfg.stopSell,
-    closedToArrival: cfg.closedToArrival,
-    closedToDeparture: cfg.closedToDeparture,
-    minAdvanceDays: cfg.minAdvanceDays,
-    maxAdvanceDays: cfg.maxAdvanceDays,
-    ...(cfg.rate && Number(cfg.rate) > 0 ? { rate: Number(cfg.rate) } : {}),
-    applyAsDefault: Boolean(cfg.applyAsDefault),
-  });
+  const computeEffectiveFields = (cfg: RestrictionConfig, sel: SelectedFieldsMap): string[] => {
+    const fields: string[] = [];
+    const hasValidRate = Boolean(cfg.rate && Number(cfg.rate) > 0);
+    if (sel.rate && hasValidRate) {
+      fields.push("rate");
+    }
+    if (sel.minStay) {
+      fields.push("min_stay_arrival", "min_stay_through");
+    }
+    if (sel.maxStay) {
+      fields.push("max_stay");
+    }
+    if (sel.stopSell) {
+      fields.push("stop_sell");
+    }
+    if (sel.closedToArrival) {
+      fields.push("closed_to_arrival");
+    }
+    if (sel.closedToDeparture) {
+      fields.push("closed_to_departure");
+    }
+    return fields;
+  };
+
+  const buildPayloadFromConfig = (
+    cfg: RestrictionConfig,
+    sel: SelectedFieldsMap,
+    indepMin: boolean
+  ) => {
+    const fields = computeEffectiveFields(cfg, sel);
+    const payload: Record<string, any> = {
+      dateStart: cfg.dateStart,
+      dateEnd: cfg.dateEnd,
+      planId: cfg.planId,
+      applyAsDefault: Boolean(cfg.applyAsDefault),
+      fields,
+    };
+
+    if (sel.rate && cfg.rate && Number(cfg.rate) > 0) {
+      payload.rate = Number(cfg.rate);
+    }
+    if (sel.minStay) {
+      payload.minStay = cfg.minStay;
+      payload.minStayArrival = indepMin ? (cfg.minStayArrival ?? cfg.minStay) : cfg.minStay;
+      payload.minStayThrough = indepMin ? (cfg.minStayThrough ?? cfg.minStay) : cfg.minStay;
+    }
+    if (sel.maxStay) {
+      payload.maxStay = cfg.maxStay;
+    }
+    if (sel.stopSell) {
+      payload.stopSell = Boolean(cfg.stopSell);
+    }
+    if (sel.closedToArrival) {
+      payload.closedToArrival = Boolean(cfg.closedToArrival);
+    }
+    if (sel.closedToDeparture) {
+      payload.closedToDeparture = Boolean(cfg.closedToDeparture);
+    }
+    if (sel.advance) {
+      payload.minAdvanceDays = cfg.minAdvanceDays;
+      payload.maxAdvanceDays = cfg.maxAdvanceDays;
+    }
+
+    return payload;
+  };
+
+  const activeFieldCount =
+    computeEffectiveFields(restrictions, selectedFields).length + (selectedFields.advance ? 1 : 0);
 
   const handleAddToBatch = () => {
     if (!restrictions.dateStart || !restrictions.dateEnd) return;
+    if (activeFieldCount === 0) {
+      setValidationError("Marque ou altere ao menos 1 campo (Tarifa ou Restrição) para adicionar um delta limpo à fila.");
+      return;
+    }
+    setValidationError(null);
     setQueuedRules((prev) => [
       ...prev,
       {
         ...restrictions,
         minStayArrival: independentMinStay ? (restrictions.minStayArrival ?? restrictions.minStay) : restrictions.minStay,
         minStayThrough: independentMinStay ? (restrictions.minStayThrough ?? restrictions.minStay) : restrictions.minStay,
+        selectedFields: { ...selectedFields },
+        independentMinStay,
+        fields: computeEffectiveFields(restrictions, selectedFields),
         id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       },
     ]);
@@ -186,12 +308,21 @@ export const RestrictionsTab: React.FC = () => {
   };
 
   const handleSave = async (useBatch = false) => {
+    if (!useBatch && activeFieldCount === 0) {
+      setValidationError("Marque ou altere ao menos 1 campo (Tarifa ou Restrição) antes de salvar.");
+      return;
+    }
+    setValidationError(null);
     setIsSaving(true);
     try {
       const payload =
         useBatch && queuedRules.length > 0
-          ? { rules: queuedRules.map((r) => buildPayloadFromConfig(r)) }
-          : buildPayloadFromConfig(restrictions);
+          ? {
+              rules: queuedRules.map((r) =>
+                buildPayloadFromConfig(r, r.selectedFields, r.independentMinStay)
+              ),
+            }
+          : buildPayloadFromConfig(restrictions, selectedFields, independentMinStay);
 
       const res = await fetch("/api/wbp/restrictions", {
         method: "POST",
@@ -201,12 +332,13 @@ export const RestrictionsTab: React.FC = () => {
       if (res.ok) {
         if (useBatch) {
           setQueuedRules([]);
-          setSavedSuccess(`Lote com ${queuedRules.length} regras salvo e enfileirado em 1 chamada ARI para a Channex.io!`);
+          setSavedSuccess(`Lote com ${queuedRules.length} deltas salvo e enfileirado em 1 chamada ARI para a Channex.io!`);
         } else {
+          const fieldSummary = computeEffectiveFields(restrictions, selectedFields).join(", ") || "antecedência";
           setSavedSuccess(
             restrictions.applyAsDefault
-              ? "Regras salvas como padrão global e enfileiradas para a Channex.io!"
-              : `Regra aplicada somente de ${restrictions.dateStart} a ${restrictions.dateEnd} (${PLAN_LABELS[restrictions.planId]}) sem alterar o padrão global!`
+              ? `Padrão global atualizado (${fieldSummary}) e enfileirado para a Channex.io!`
+              : `Delta limpo (${fieldSummary}) aplicado de ${restrictions.dateStart} a ${restrictions.dateEnd} (${PLAN_LABELS[restrictions.planId]})!`
           );
         }
         setTimeout(() => {
@@ -228,6 +360,23 @@ export const RestrictionsTab: React.FC = () => {
     setTimeout(() => setCopiedId(null), 2000);
   };
 
+  const renderFieldTogglePill = (key: DeltaFieldKey) => {
+    const active = selectedFields[key];
+    return (
+      <button
+        type="button"
+        onClick={() => toggleField(key)}
+        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition-colors ${
+          active
+            ? "bg-[#0F3D4C] text-[#E5C98B] border-[#C5A059]/70"
+            : "bg-muted/40 text-muted-foreground border-border hover:border-[#C5A059]/50"
+        }`}
+      >
+        {active ? "✓ No Delta" : "+ Incluir"}
+      </button>
+    );
+  };
+
   return (
     <div className="space-y-6">
       <Card className="border-border shadow-xs overflow-hidden">
@@ -236,15 +385,15 @@ export const RestrictionsTab: React.FC = () => {
             <div className="flex items-center gap-2">
               <Sliders className="w-5 h-5 text-[#0F3D4C] dark:text-[#E5C98B]" />
               <CardTitle className="text-base font-bold text-foreground">
-                Regras, Restrições e Tarifas por Período (ARI • Channex.io)
+                Regras, Restrições e Tarifas por Período (Delta ARI • Channex.io)
               </CardTitle>
             </div>
             <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[11px] font-bold">
-              Channex API v1 • Lote Único
+              Channex API v1 • Delta por Campo
             </Badge>
           </div>
           <CardDescription className="text-xs">
-            Aplique regras por período e plano sem sobrescrever o padrão global, ou monte um lote multi-período/multi-plano para envio em 1 única chamada à Channex.io.
+            Somente os campos marcados como <strong className="text-foreground">✓ No Delta</strong> são alterados no PMS e enviados à Channex.io — campos desmarcados permanecem intactos nas datas escolhidas.
           </CardDescription>
         </CardHeader>
         <CardContent className="pt-4 space-y-5">
@@ -287,30 +436,46 @@ export const RestrictionsTab: React.FC = () => {
               </Select>
             </div>
             <div>
-              <Label className="text-xs font-semibold text-muted-foreground">
-                Tarifa do Período (R$ — opcional)
-              </Label>
+              <div className="flex items-center justify-between gap-1">
+                <Label className="text-xs font-semibold text-muted-foreground">
+                  Tarifa (R$)
+                </Label>
+                {renderFieldTogglePill("rate")}
+              </div>
               <Input
                 type="number"
                 step="0.01"
                 min="0"
                 placeholder="Manter atual"
                 value={restrictions.rate ?? ""}
-                onChange={(e) => setRestrictions((prev) => ({ ...prev, rate: e.target.value }))}
-                className="h-9 text-xs mt-1 font-bold"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setRestrictions((prev) => ({ ...prev, rate: v }));
+                  markField("rate", v.trim() !== "" && Number(v) > 0);
+                }}
+                className={`h-9 text-xs mt-1 font-bold ${
+                  selectedFields.rate ? "border-[#C5A059] ring-1 ring-[#C5A059]/30" : ""
+                }`}
               />
             </div>
           </div>
 
-          {/* 7 Restrictions Grid */}
+          {/* 7 Restrictions Grid — cada card tem toggle explícito de inclusão no delta */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             {/* 1. Min Stay (Arrival & Through) */}
-            <div className="p-3 bg-card border border-border rounded-xl space-y-2.5">
+            <div
+              className={`p-3 bg-card border rounded-xl space-y-2.5 transition-colors ${
+                selectedFields.minStay ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <Label className="text-xs font-bold text-foreground block">
-                    1. Estadia Mínima (Min Stay)
-                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Label className="text-xs font-bold text-foreground block">
+                      1. Estadia Mínima (Min Stay)
+                    </Label>
+                    {renderFieldTogglePill("minStay")}
+                  </div>
                   <span className="text-[11px] text-muted-foreground">
                     {independentMinStay
                       ? "Arrival (chegada) e Through (estadia) independentes"
@@ -339,7 +504,10 @@ export const RestrictionsTab: React.FC = () => {
                 </span>
                 <Switch
                   checked={independentMinStay}
-                  onCheckedChange={setIndependentMinStay}
+                  onCheckedChange={(val) => {
+                    setIndependentMinStay(val);
+                    markField("minStay", true);
+                  }}
                 />
               </div>
 
@@ -374,16 +542,23 @@ export const RestrictionsTab: React.FC = () => {
             </div>
 
             {/* 2. Max Stay */}
-            <div className="p-3 bg-card border border-border rounded-xl flex items-center justify-between">
+            <div
+              className={`p-3 bg-card border rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                selectedFields.maxStay ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div>
-                <Label className="text-xs font-bold text-foreground block">
-                  2. Estadia Máxima (Max Stay)
-                </Label>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs font-bold text-foreground block">
+                    2. Estadia Máxima (Max Stay)
+                  </Label>
+                  {renderFieldTogglePill("maxStay")}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
                   Limite contínuo por reserva (0 = sem limite)
                 </span>
               </div>
-              <div className="flex items-center gap-1.5 w-24">
+              <div className="flex items-center gap-1.5 w-24 shrink-0">
                 <Input
                   type="number"
                   min="0"
@@ -398,64 +573,101 @@ export const RestrictionsTab: React.FC = () => {
             </div>
 
             {/* 3. Stop Sell */}
-            <div className="p-3 bg-card border border-border rounded-xl flex items-center justify-between">
+            <div
+              className={`p-3 bg-card border rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                selectedFields.stopSell ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div>
-                <Label className="text-xs font-bold text-foreground block">
-                  3. Stop-Sell (Bloqueio de Vendas)
-                </Label>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs font-bold text-foreground block">
+                    3. Stop-Sell (Bloqueio de Vendas)
+                  </Label>
+                  {renderFieldTogglePill("stopSell")}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
-                  Interrompe vendas do plano apenas nas datas selecionadas
+                  Envia somente <code className="text-[10px]">stop_sell</code> sem sobrescrever tarifa/min-stay
                 </span>
               </div>
               <Switch
                 checked={restrictions.stopSell}
-                onCheckedChange={(val) => setRestrictions((prev) => ({ ...prev, stopSell: val }))}
+                onCheckedChange={(val) => {
+                  setRestrictions((prev) => ({ ...prev, stopSell: val }));
+                  markField("stopSell", true);
+                }}
               />
             </div>
 
             {/* 4. Closed to Arrival (CTA) */}
-            <div className="p-3 bg-card border border-border rounded-xl flex items-center justify-between">
+            <div
+              className={`p-3 bg-card border rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                selectedFields.closedToArrival ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div>
-                <Label className="text-xs font-bold text-foreground block">
-                  4. Fechado para Chegada (CTA)
-                </Label>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs font-bold text-foreground block">
+                    4. Fechado para Chegada (CTA)
+                  </Label>
+                  {renderFieldTogglePill("closedToArrival")}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
                   Impede check-in nas datas selecionadas
                 </span>
               </div>
               <Switch
                 checked={restrictions.closedToArrival}
-                onCheckedChange={(val) => setRestrictions((prev) => ({ ...prev, closedToArrival: val }))}
+                onCheckedChange={(val) => {
+                  setRestrictions((prev) => ({ ...prev, closedToArrival: val }));
+                  markField("closedToArrival", true);
+                }}
               />
             </div>
 
             {/* 5. Closed to Departure (CTD) */}
-            <div className="p-3 bg-card border border-border rounded-xl flex items-center justify-between">
+            <div
+              className={`p-3 bg-card border rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                selectedFields.closedToDeparture ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div>
-                <Label className="text-xs font-bold text-foreground block">
-                  5. Fechado para Saída (CTD)
-                </Label>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs font-bold text-foreground block">
+                    5. Fechado para Saída (CTD)
+                  </Label>
+                  {renderFieldTogglePill("closedToDeparture")}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
                   Impede check-out nas datas selecionadas
                 </span>
               </div>
               <Switch
                 checked={restrictions.closedToDeparture}
-                onCheckedChange={(val) => setRestrictions((prev) => ({ ...prev, closedToDeparture: val }))}
+                onCheckedChange={(val) => {
+                  setRestrictions((prev) => ({ ...prev, closedToDeparture: val }));
+                  markField("closedToDeparture", true);
+                }}
               />
             </div>
 
             {/* 6 & 7. Min and Max Advance Days */}
-            <div className="p-3 bg-card border border-border rounded-xl flex items-center justify-between">
+            <div
+              className={`p-3 bg-card border rounded-xl flex items-center justify-between gap-2 transition-colors ${
+                selectedFields.advance ? "border-[#C5A059] bg-[#C5A059]/[0.03]" : "border-border"
+              }`}
+            >
               <div>
-                <Label className="text-xs font-bold text-foreground block">
-                  6 e 7. Janela de Antecedência
-                </Label>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs font-bold text-foreground block">
+                    6 e 7. Janela de Antecedência
+                  </Label>
+                  {renderFieldTogglePill("advance")}
+                </div>
                 <span className="text-[11px] text-muted-foreground">
-                  Mín / Máx dias antes do check-in
+                  Mín / Máx dias antes do check-in (regra interna PMS)
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 shrink-0">
                 <Input
                   type="number"
                   min="0"
@@ -482,7 +694,14 @@ export const RestrictionsTab: React.FC = () => {
             </div>
           </div>
 
-          {/* Escopo de aplicação */}
+          {validationError && (
+            <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              {validationError}
+            </div>
+          )}
+
+          {/* Escopo de aplicação e controles de lote */}
           <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-xl bg-muted/25 border border-border/50 text-xs">
             <div className="flex items-center gap-2">
               <Switch
@@ -491,19 +710,31 @@ export const RestrictionsTab: React.FC = () => {
                 onCheckedChange={(val) => setRestrictions((prev) => ({ ...prev, applyAsDefault: val }))}
               />
               <Label htmlFor="apply-global-default" className="text-xs cursor-pointer font-medium">
-                Também atualizar o padrão global da propriedade (desmarcado = altera somente o período escolhido)
+                Também atualizar o padrão global (desmarcado = altera somente o período)
               </Label>
             </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleAddToBatch}
-              className="h-8 text-xs font-bold border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/5 gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Adicionar à Fila de Lote ({queuedRules.length})
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                onClick={resetSelectedFields}
+                className="h-8 text-xs text-muted-foreground hover:text-foreground gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Limpar Campos
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleAddToBatch}
+                className="h-8 text-xs font-bold border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/5 gap-1.5"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Adicionar à Fila de Lote ({queuedRules.length})
+              </Button>
+            </div>
           </div>
 
           {/* Fila de Lote Multi-Data / Multi-Plano (envio em 1 chamada batched) */}
@@ -512,7 +743,7 @@ export const RestrictionsTab: React.FC = () => {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-xs font-bold text-foreground">
                   <Layers className="w-4 h-4 text-[#C5A059]" />
-                  <span>Fila de Lote ARI ({queuedRules.length} regras — enviadas em 1 única chamada Channex)</span>
+                  <span>Fila de Lote Delta ARI ({queuedRules.length} regras — enviadas em 1 única chamada Channex)</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <Button
@@ -547,17 +778,36 @@ export const RestrictionsTab: React.FC = () => {
                         {PLAN_LABELS[rule.planId]}
                       </Badge>
                       <span>{rule.dateStart} → {rule.dateEnd}</span>
-                      {rule.rate && Number(rule.rate) > 0 && (
-                        <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                      {rule.selectedFields.rate && rule.rate && Number(rule.rate) > 0 && (
+                        <Badge className="bg-emerald-600/15 text-emerald-700 dark:text-emerald-300 border-emerald-600/30 text-[10px]">
                           R$ {Number(rule.rate).toFixed(2)}
-                        </span>
+                        </Badge>
                       )}
-                      <span className="text-muted-foreground">
-                        Min:{rule.minStayArrival ?? rule.minStay}/{rule.minStayThrough ?? rule.minStay} • Max:{rule.maxStay}
-                        {rule.stopSell ? " • STOP-SELL" : ""}
-                        {rule.closedToArrival ? " • CTA" : ""}
-                        {rule.closedToDeparture ? " • CTD" : ""}
-                      </span>
+                      {rule.selectedFields.minStay && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Min: {rule.minStayArrival ?? rule.minStay}/{rule.minStayThrough ?? rule.minStay}
+                        </Badge>
+                      )}
+                      {rule.selectedFields.maxStay && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Max: {rule.maxStay}
+                        </Badge>
+                      )}
+                      {rule.selectedFields.stopSell && (
+                        <Badge className="bg-rose-600/15 text-rose-700 dark:text-rose-300 border-rose-600/30 text-[10px]">
+                          Stop-Sell: {rule.stopSell ? "ON" : "OFF"}
+                        </Badge>
+                      )}
+                      {rule.selectedFields.closedToArrival && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          CTA: {rule.closedToArrival ? "ON" : "OFF"}
+                        </Badge>
+                      )}
+                      {rule.selectedFields.closedToDeparture && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          CTD: {rule.closedToDeparture ? "ON" : "OFF"}
+                        </Badge>
+                      )}
                     </div>
                     <Button
                       type="button"
@@ -583,7 +833,9 @@ export const RestrictionsTab: React.FC = () => {
               </span>
             ) : (
               <span className="text-xs text-muted-foreground">
-                Alterações disparam delta automático (`POST /api/v1/restrictions`) para os planos selecionados.
+                {activeFieldCount > 0
+                  ? `Pronto para enviar delta com ${activeFieldCount} campo(s) selecionado(s) para a Channex.io.`
+                  : "Edite ou clique em '+ Incluir' apenas nos campos que deseja atualizar nesta chamada."}
               </span>
             )}
 
@@ -594,7 +846,7 @@ export const RestrictionsTab: React.FC = () => {
               className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs h-9 px-4 gap-1.5 rounded-xl border border-[#C5A059]/40 shadow-xs"
             >
               <Save className="w-3.5 h-3.5 text-[#E5C98B]" />
-              {isSaving ? "Gravando..." : "Salvar e Sincronizar Regra"}
+              {isSaving ? "Gravando..." : "Salvar e Sincronizar Delta"}
             </Button>
           </div>
 

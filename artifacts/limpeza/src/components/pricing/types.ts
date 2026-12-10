@@ -122,4 +122,5 @@ export interface RestrictionConfig {
   maxAdvanceDays: number;
   rate?: string;
   applyAsDefault?: boolean;
+  fields?: string[];
 }

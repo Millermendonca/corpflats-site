@@ -3262,6 +3262,7 @@ export function triggerAutomaticPricingAriSync(
       minDate: start,
       maxDate: end,
       ...(planIds ? { planIds } : {}),
+      ...(Array.isArray(extraOpts?.fields) && extraOpts.fields.length > 0 ? { fields: extraOpts.fields } : {}),
       ...(Array.isArray(extraOpts?.restrictionSegments) ? { restrictionSegments: extraOpts.restrictionSegments } : {}),
       includeRestrictions: true,
       includeAvailability: false
@@ -3444,48 +3445,139 @@ app.post("/api/wbp/restrictions", (req, res) => {
 
     const applyRuleItem = (rule) => {
       if (!rule || typeof rule !== "object") return;
-      const minStayBase = Number(
-        rule.minStay ?? rule.minStayArrival ?? rule.min_los ?? state.defaults?.minStay ?? state.defaults?.min_los_weekday ?? 1
-      );
-      const minStayArrivalVal = Math.max(1, Number(rule.minStayArrival ?? rule.min_stay_arrival ?? minStayBase) || 1);
-      const minStayThroughVal = Math.max(1, Number(rule.minStayThrough ?? rule.min_stay_through ?? minStayBase) || 1);
-      const maxStayVal = Math.max(0, Number(rule.maxStay ?? rule.max_los ?? state.defaults?.maxStay ?? state.defaults?.max_los ?? 30) || 0);
-      const stopSellVal = Boolean(rule.stopSell ?? rule.close);
-      const ctaVal = Boolean(rule.closedToArrival ?? rule.closearr);
-      const ctdVal = Boolean(rule.closedToDeparture ?? rule.closedep);
-      const minAdvVal = Math.max(0, Number(rule.minAdvanceDays ?? rule.min_advanced_offset ?? 0) || 0);
-      const maxAdvVal = Math.max(0, Number(rule.maxAdvanceDays ?? rule.max_advanced_offset ?? 365) || 0);
-      const hasOptionalRate = rule.rate !== undefined && rule.rate !== null && String(rule.rate).trim() !== "" && Number(rule.rate) > 0;
-      const optionalRateNum = hasOptionalRate ? Number(rule.rate) : null;
 
-      const rulePayload = {
-        minStay: minStayBase,
-        minStayArrival: minStayArrivalVal,
-        minStayThrough: minStayThroughVal,
-        min_stay_arrival: minStayArrivalVal,
-        min_stay_through: minStayThroughVal,
-        maxStay: maxStayVal,
-        minNights: minStayBase,
-        maxNights: maxStayVal,
-        min_los: minStayBase,
-        min_los_weekday: minStayBase,
-        min_los_weekend: Math.max(minStayBase, Number(state.defaults?.min_los_weekend ?? 2)),
-        max_los: maxStayVal,
-        stopSell: stopSellVal,
-        close: stopSellVal ? 1 : 0,
-        closedToArrival: ctaVal,
-        closearr: ctaVal ? 1 : 0,
-        closedToDeparture: ctdVal,
-        closedep: ctdVal ? 1 : 0,
-        minAdvanceDays: minAdvVal,
-        min_advanced_offset: minAdvVal,
-        maxAdvanceDays: maxAdvVal,
-        max_advanced_offset: maxAdvVal
+      const explicitFieldSet =
+        Array.isArray(rule.fields) && rule.fields.length > 0
+          ? new Set(rule.fields.map((f) => String(f).trim()))
+          : null;
+
+      const wantsExplicitOrPresent = (aliases, hasProp) => {
+        if (explicitFieldSet) {
+          return aliases.some((a) => explicitFieldSet.has(a));
+        }
+        return hasProp;
       };
+
+      const hasMinStayProp =
+        rule.minStay !== undefined || rule.min_los !== undefined;
+      const hasMinArrivalProp =
+        rule.minStayArrival !== undefined || rule.min_stay_arrival !== undefined || hasMinStayProp;
+      const hasMinThroughProp =
+        rule.minStayThrough !== undefined || rule.min_stay_through !== undefined || hasMinStayProp;
+      const hasMaxStayProp =
+        rule.maxStay !== undefined || rule.max_los !== undefined;
+      const hasStopSellProp =
+        rule.stopSell !== undefined || rule.close !== undefined;
+      const hasCtaProp =
+        rule.closedToArrival !== undefined || rule.closearr !== undefined;
+      const hasCtdProp =
+        rule.closedToDeparture !== undefined || rule.closedep !== undefined;
+      const hasMinAdvProp =
+        rule.minAdvanceDays !== undefined || rule.min_advanced_offset !== undefined;
+      const hasMaxAdvProp =
+        rule.maxAdvanceDays !== undefined || rule.max_advanced_offset !== undefined;
+      const hasOptionalRate =
+        rule.rate !== undefined &&
+        rule.rate !== null &&
+        String(rule.rate).trim() !== "" &&
+        Number(rule.rate) > 0;
+
+      const applyRate =
+        hasOptionalRate && wantsExplicitOrPresent(["rate", "rates"], true);
+      const applyMinArrival = wantsExplicitOrPresent(
+        ["minStay", "min_stay", "minStayArrival", "min_stay_arrival", "min_los"],
+        hasMinArrivalProp
+      );
+      const applyMinThrough = wantsExplicitOrPresent(
+        ["minStay", "min_stay", "minStayThrough", "min_stay_through", "min_los"],
+        hasMinThroughProp
+      );
+      const applyMaxStay = wantsExplicitOrPresent(["maxStay", "max_stay", "max_los"], hasMaxStayProp);
+      const applyStopSell = wantsExplicitOrPresent(["stopSell", "stop_sell", "close"], hasStopSellProp);
+      const applyCta = wantsExplicitOrPresent(["closedToArrival", "closed_to_arrival", "cta", "closearr"], hasCtaProp);
+      const applyCtd = wantsExplicitOrPresent(["closedToDeparture", "closed_to_departure", "ctd", "closedep"], hasCtdProp);
+      const applyMinAdv = wantsExplicitOrPresent(["advance", "minAdvanceDays", "min_advanced_offset"], hasMinAdvProp);
+      const applyMaxAdv = wantsExplicitOrPresent(["advance", "maxAdvanceDays", "max_advanced_offset"], hasMaxAdvProp);
+
+      const optionalRateNum = applyRate ? Number(rule.rate) : null;
+      const rulePayload = {};
+      const channexFields = [];
+
+      if (applyMinArrival || applyMinThrough) {
+        const minStayBase = Math.max(
+          1,
+          Number(
+            rule.minStay ??
+              rule.minStayArrival ??
+              rule.min_stay_arrival ??
+              rule.minStayThrough ??
+              rule.min_stay_through ??
+              rule.min_los ??
+              state.defaults?.minStay ??
+              state.defaults?.min_los_weekday ??
+              1
+          ) || 1
+        );
+        rulePayload.minStay = minStayBase;
+        rulePayload.minNights = minStayBase;
+        rulePayload.min_los = minStayBase;
+        rulePayload.min_los_weekday = minStayBase;
+        rulePayload.min_los_weekend = Math.max(minStayBase, Number(state.defaults?.min_los_weekend ?? 2));
+        if (applyMinArrival) {
+          const minStayArrivalVal = Math.max(1, Number(rule.minStayArrival ?? rule.min_stay_arrival ?? minStayBase) || 1);
+          rulePayload.minStayArrival = minStayArrivalVal;
+          rulePayload.min_stay_arrival = minStayArrivalVal;
+          channexFields.push("min_stay_arrival");
+        }
+        if (applyMinThrough) {
+          const minStayThroughVal = Math.max(1, Number(rule.minStayThrough ?? rule.min_stay_through ?? minStayBase) || 1);
+          rulePayload.minStayThrough = minStayThroughVal;
+          rulePayload.min_stay_through = minStayThroughVal;
+          channexFields.push("min_stay_through");
+        }
+      }
+      if (applyMaxStay) {
+        const maxStayVal = Math.max(0, Number(rule.maxStay ?? rule.max_los ?? state.defaults?.maxStay ?? state.defaults?.max_los ?? 30) || 0);
+        rulePayload.maxStay = maxStayVal;
+        rulePayload.maxNights = maxStayVal;
+        rulePayload.max_los = maxStayVal;
+        channexFields.push("max_stay");
+      }
+      if (applyStopSell) {
+        const stopSellVal = Boolean(rule.stopSell ?? rule.close);
+        rulePayload.stopSell = stopSellVal;
+        rulePayload.close = stopSellVal ? 1 : 0;
+        channexFields.push("stop_sell");
+      }
+      if (applyCta) {
+        const ctaVal = Boolean(rule.closedToArrival ?? rule.closearr);
+        rulePayload.closedToArrival = ctaVal;
+        rulePayload.closearr = ctaVal ? 1 : 0;
+        channexFields.push("closed_to_arrival");
+      }
+      if (applyCtd) {
+        const ctdVal = Boolean(rule.closedToDeparture ?? rule.closedep);
+        rulePayload.closedToDeparture = ctdVal;
+        rulePayload.closedep = ctdVal ? 1 : 0;
+        channexFields.push("closed_to_departure");
+      }
+      if (applyMinAdv) {
+        const minAdvVal = Math.max(0, Number(rule.minAdvanceDays ?? rule.min_advanced_offset ?? 0) || 0);
+        rulePayload.minAdvanceDays = minAdvVal;
+        rulePayload.min_advanced_offset = minAdvVal;
+      }
+      if (applyMaxAdv) {
+        const maxAdvVal = Math.max(0, Number(rule.maxAdvanceDays ?? rule.max_advanced_offset ?? 365) || 0);
+        rulePayload.maxAdvanceDays = maxAdvVal;
+        rulePayload.max_advanced_offset = maxAdvVal;
+      }
+      if (applyRate) {
+        channexFields.push("rate");
+      }
 
       const hasDateRange = Boolean(rule.dateStart && rule.dateEnd);
       // CRITICAL: Only overwrite global defaults when explicitly requested or when no date range is specified.
-      if (!hasDateRange || rule.applyAsDefault === true) {
+      if ((!hasDateRange || rule.applyAsDefault === true) && Object.keys(rulePayload).length > 0) {
         state.defaults = { ...state.defaults, ...rulePayload };
       }
 
@@ -3497,24 +3589,23 @@ app.post("/api/wbp/restrictions", (req, res) => {
         const end = new Date(endStr + "T12:00:00Z");
         const pId = rule.planId === "sem_cafe" || rule.planId === "com_cafe" ? rule.planId : "all";
         const targetPlans = pId === "all" ? ["sem_cafe", "com_cafe"] : [pId];
-        const targetOverrides = hasOptionalRate ? getTariffOverrides() : null;
+        const targetOverrides = applyRate ? getTariffOverrides() : null;
+        const hasRestrictionPatch = Object.keys(rulePayload).length > 0;
 
         while (!isNaN(cur.getTime()) && !isNaN(end.getTime()) && cur <= end) {
           const dStr = cur.toISOString().substring(0, 10);
-          const entry = {
-            ...rulePayload,
-            date: dStr,
-            planId: pId
-          };
-          if (pId === "all") {
-            state.overrides[dStr] = entry;
-            state.overrides[`${dStr}_sem_cafe`] = { ...entry, planId: "sem_cafe" };
-            state.overrides[`${dStr}_com_cafe`] = { ...entry, planId: "com_cafe" };
-          } else {
-            state.overrides[`${dStr}_${pId}`] = entry;
+          if (hasRestrictionPatch) {
+            if (pId === "all") {
+              state.overrides[dStr] = { ...(state.overrides[dStr] || {}), ...rulePayload, date: dStr, planId: "all" };
+              state.overrides[`${dStr}_sem_cafe`] = { ...(state.overrides[`${dStr}_sem_cafe`] || {}), ...rulePayload, date: dStr, planId: "sem_cafe" };
+              state.overrides[`${dStr}_com_cafe`] = { ...(state.overrides[`${dStr}_com_cafe`] || {}), ...rulePayload, date: dStr, planId: "com_cafe" };
+            } else {
+              const specificKey = `${dStr}_${pId}`;
+              state.overrides[specificKey] = { ...(state.overrides[specificKey] || {}), ...rulePayload, date: dStr, planId: pId };
+            }
           }
 
-          if (hasOptionalRate && targetOverrides) {
+          if (applyRate && targetOverrides) {
             for (const pid of targetPlans) {
               const existingOv = targetOverrides.find(
                 (o) =>
@@ -3549,17 +3640,20 @@ app.post("/api/wbp/restrictions", (req, res) => {
           cur.setUTCDate(cur.getUTCDate() + 1);
         }
 
-        if (hasOptionalRate && targetOverrides) {
+        if (applyRate && targetOverrides) {
           db.tariffOverrides = targetOverrides;
         }
 
-        restrictionSegments.push({
-          startDate: startStr,
-          endDate: endStr,
-          planIds: targetPlans
-        });
-        if (!overallMinDate || startStr < overallMinDate) overallMinDate = startStr;
-        if (!overallMaxDate || endStr > overallMaxDate) overallMaxDate = endStr;
+        if (channexFields.length > 0) {
+          restrictionSegments.push({
+            startDate: startStr,
+            endDate: endStr,
+            planIds: targetPlans,
+            fields: channexFields
+          });
+          if (!overallMinDate || startStr < overallMinDate) overallMinDate = startStr;
+          if (!overallMaxDate || endStr > overallMaxDate) overallMaxDate = endStr;
+        }
       }
     };
 
@@ -3586,16 +3680,22 @@ app.post("/api/wbp/restrictions", (req, res) => {
     saveDatabase("wbp_restrictions_update");
     let syncScheduled = null;
     try {
-      const minD = overallMinDate || body.dateStart || getTodayStr();
-      const maxD = overallMaxDate || body.dateEnd || minD;
-      syncScheduled = notifyPmsMutation(db, {
-        type: "restrictions_updated",
-        minDate: minD,
-        maxDate: maxD,
-        includeRestrictions: true,
-        includeAvailability: false,
-        ...(restrictionSegments.length > 0 ? { restrictionSegments } : {})
-      });
+      const hasRulesPayload = Array.isArray(rules) && rules.length > 0;
+      const shouldSyncRestrictions =
+        restrictionSegments.length > 0 ||
+        (!hasRulesPayload && (Boolean(defaults) || Boolean(planDefaults) || Boolean(overrides)));
+      if (shouldSyncRestrictions) {
+        const minD = overallMinDate || body.dateStart || getTodayStr();
+        const maxD = overallMaxDate || body.dateEnd || minD;
+        syncScheduled = notifyPmsMutation(db, {
+          type: "restrictions_updated",
+          minDate: minD,
+          maxDate: maxD,
+          includeRestrictions: true,
+          includeAvailability: false,
+          ...(restrictionSegments.length > 0 ? { restrictionSegments } : {})
+        });
+      }
     } catch (_) {}
     res.json({ success: true, restrictions: state, syncScheduled });
   } catch (err) {
@@ -5087,10 +5187,10 @@ const DEFAULT_SITE_CONFIG = {
   ],
   gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 53,
+  gbpReviewCount: 58,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-12-07T13:36:53.826Z",
-  gbpSyncVersion: "2026-12-07-53-18",
+  gbpLastSyncedAt: "2026-12-10T05:32:45.640Z",
+  gbpSyncVersion: "2026-12-10-58-19",
   testimonials: [
     {
       id: 1,
@@ -5234,6 +5334,14 @@ const DEFAULT_SITE_CONFIG = {
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Superou minhas expectativas. Tive um problema na fechadura eletrônica no primeiro dia, prontamente me trocaram de flat. Muito arrumadinho. O local é perfeito. Próximo supermercado, restaurante no próprio hotel muito bom. Um dia teve um evento no hotel e durante a tarde foi difícil encontrar uma vaga para o carro, mas a noite já estava td ok. Com certeza minha hospedagem em Campos será essa. Tbm senti falta de um espelho fora do banheiro.",
+      avatar: ""
+    },
+    {
+      id: 19,
+      name: "Paloma Macedo",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Finalizei minha estadia! Uma experiência verdadeiramente incrível. Flat super aconchegante, muito agradável, sem contar a praticidade da reserva e de todo processo. Com certeza, voltarei outras muitas vezes! (Translated by Google) I've finished my stay! A truly incredible experience. The apartment was super cozy and very pleasant, not to mention the ease of booking and the whole process. I will definitely be back many more times!",
       avatar: ""
     }
   ],
@@ -73765,8 +73873,8 @@ app.post("/api/pms/blocks", (req, res) => {
   try {
     notifyPmsMutation(db, {
       type: "block_created",
-      minDate: newBlock.startDate,
-      maxDate: newBlock.endDate
+      checkinDate: newBlock.startDate,
+      checkoutDate: newBlock.endDate
     });
   } catch (_) {}
   res.status(201).json(newBlock);
@@ -73807,8 +73915,8 @@ const handleUpdateRoomBlock = (req, res) => {
     try {
       notifyPmsMutation(db, {
         type: "block_updated",
-        minDate: oldStart < normalizedStart ? oldStart : normalizedStart,
-        maxDate: oldEnd > normalizedEnd ? oldEnd : normalizedEnd
+        checkinDate: oldStart < normalizedStart ? oldStart : normalizedStart,
+        checkoutDate: oldEnd > normalizedEnd ? oldEnd : normalizedEnd
       });
     } catch (_) {}
     return res.json({
@@ -73869,8 +73977,8 @@ const handleUpdateRoomBlock = (req, res) => {
   try {
     notifyPmsMutation(db, {
       type: "block_updated",
-      minDate: oldStart < normalizedStart ? oldStart : normalizedStart,
-      maxDate: oldEnd > normalizedEnd ? oldEnd : normalizedEnd
+      checkinDate: oldStart < normalizedStart ? oldStart : normalizedStart,
+      checkoutDate: oldEnd > normalizedEnd ? oldEnd : normalizedEnd
     });
   } catch (_) {}
 
@@ -73955,8 +74063,8 @@ const handleDeleteRoomBlock = (req, res) => {
     try {
       notifyPmsMutation(db, {
         type: "block_deleted",
-        minDate: minMutDate,
-        maxDate: maxMutDate
+        checkinDate: minMutDate,
+        checkoutDate: maxMutDate
       });
     } catch (_) {}
 
@@ -74125,8 +74233,8 @@ const handleDeleteRoomBlock = (req, res) => {
     try {
       notifyPmsMutation(db, {
         type: "block_deleted",
-        minDate: minMutDate,
-        maxDate: maxMutDate
+        checkinDate: minMutDate,
+        checkoutDate: maxMutDate
       });
     } catch (_) {}
   }
@@ -83441,7 +83549,8 @@ app.post("/api/tariffs/settings", (req, res) => {
     extraBedFee,
     cardMarkupPercent,
     pixDiscountPercent,
-    directDiscountPercent
+    directDiscountPercent,
+    applyPlatformCommissionToOtaSync
   } = req.body || {};
 
   if (mode && (mode === "auto" || mode === "manual")) {
@@ -83468,6 +83577,9 @@ app.post("/api/tariffs/settings", (req, res) => {
   }
   if (directDiscountPercent !== undefined) {
     current.directDiscountPercent = Number(directDiscountPercent);
+  }
+  if (typeof applyPlatformCommissionToOtaSync === "boolean") {
+    current.applyPlatformCommissionToOtaSync = applyPlatformCommissionToOtaSync;
   }
   if (channelMarkups && typeof channelMarkups === "object") {
     current.channelMarkups = {
@@ -83499,7 +83611,7 @@ app.post("/api/tariffs/settings", (req, res) => {
       autoPublish: true
     }, db);
   }
-  triggerAutomaticPricingAriSync("tariff_settings_updated");
+  triggerAutomaticPricingAriSync("tariff_settings_updated", null, null, { fields: ["rate"] });
   saveDatabase("tariff_settings_update");
 
   const sebraeState = WbpPricingManager.getPricingState(db);
@@ -83866,7 +83978,8 @@ app.post("/api/tariffs/bulk-update", (req, res) => {
 
   db.tariffOverrides = overrides;
   triggerAutomaticPricingAriSync("tariff_bulk_update", startDate, endDate, {
-    ...(normPlanId !== "all" ? { planIds: [normPlanId] } : {})
+    ...(normPlanId !== "all" ? { planIds: [normPlanId] } : {}),
+    fields: ["rate"]
   });
   saveDatabase("tariff_bulk_update");
 
@@ -83891,9 +84004,13 @@ app.delete("/api/tariffs/overrides/:id", (req, res) => {
   }
 
   const removedDate = overrides[index]?.date || null;
+  const removedPlanId = overrides[index]?.planId || null;
   overrides.splice(index, 1);
   db.tariffOverrides = overrides;
-  triggerAutomaticPricingAriSync("tariff_override_delete", removedDate, removedDate);
+  triggerAutomaticPricingAriSync("tariff_override_delete", removedDate, removedDate, {
+    ...(removedPlanId === "sem_cafe" || removedPlanId === "com_cafe" ? { planIds: [removedPlanId] } : {}),
+    fields: ["rate"]
+  });
   saveDatabase("tariff_override_delete");
 
   res.json({

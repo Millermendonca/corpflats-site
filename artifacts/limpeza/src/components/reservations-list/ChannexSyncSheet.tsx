@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { WbpIntegrationMode } from "@/components/wbp/types";
 import { useToast } from "@/hooks/use-toast";
 
@@ -98,12 +99,15 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const [iframeTarget, setIframeTarget] = useState<string>("/channels");
   const [iframeOpen, setIframeOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [applyOtaMarkup, setApplyOtaMarkup] = useState<boolean>(false);
+  const [isSavingMarkup, setIsSavingMarkup] = useState(false);
 
   const loadChannexTelemetry = useCallback(async () => {
     try {
-      const [modeRes, chxRes] = await Promise.all([
+      const [modeRes, chxRes, tarRes] = await Promise.all([
         fetch("/api/wbp/mode"),
         fetch("/api/wbp/channex/config"),
+        fetch("/api/tariffs/settings"),
       ]);
       if (modeRes.ok) {
         const md = await modeRes.json();
@@ -114,10 +118,40 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
         if (cd?.config) setChannexConfig(cd.config);
         if (Array.isArray(cd?.taskLogs)) setTaskLogs(cd.taskLogs);
       }
+      if (tarRes.ok) {
+        const td = await tarRes.json();
+        if (typeof td?.settings?.applyPlatformCommissionToOtaSync === "boolean") {
+          setApplyOtaMarkup(td.settings.applyPlatformCommissionToOtaSync);
+        }
+      }
     } catch {
       // Resilient silent fallback
     }
   }, []);
+
+  const handleToggleOtaMarkup = async (nextVal: boolean) => {
+    setApplyOtaMarkup(nextVal);
+    setIsSavingMarkup(true);
+    try {
+      const res = await fetch("/api/tariffs/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ applyPlatformCommissionToOtaSync: nextVal }),
+      });
+      if (res.ok) {
+        toast({
+          title: nextVal ? "Comissão OTA ativa no envio base" : "Tarifa exata do PMS ativa no envio à Channex",
+          description: nextVal
+            ? "O PMS embutirá o markup OTA sobre a tarifa base antes de enviar à Channex."
+            : "O PMS enviará a tarifa exata cadastrada (ideal para modificadores por canal na Channex).",
+        });
+      }
+    } catch {
+      toast({ title: "Erro ao atualizar política de comissão OTA", variant: "destructive" });
+    } finally {
+      setIsSavingMarkup(false);
+    }
+  };
 
   const loadDiagnostics = useCallback(async () => {
     setIsLoadingDiag(true);
@@ -431,6 +465,23 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   </Label>
                 </div>
               </RadioGroup>
+
+              <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border bg-muted/20">
+                <div className="space-y-0.5">
+                  <Label htmlFor="chx-ota-markup-toggle" className="text-xs font-bold cursor-pointer block">
+                    Embutir comissão OTA na tarifa base enviada à Channex
+                  </Label>
+                  <p className="text-[11px] text-muted-foreground">
+                    Desligado = envia a tarifa exata do PMS (recomendado para modificadores por canal na Channex).
+                  </p>
+                </div>
+                <Switch
+                  id="chx-ota-markup-toggle"
+                  checked={applyOtaMarkup}
+                  disabled={isSavingMarkup}
+                  onCheckedChange={handleToggleOtaMarkup}
+                />
+              </div>
             </div>
 
             {/* Saúde & Diagnóstico Ao Vivo na Channex */}

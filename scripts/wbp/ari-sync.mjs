@@ -402,12 +402,62 @@ export function buildOtaFeeSyncSchedule(db) {
   return calculateChannelAdjustedFees(baseFees, tarSettings.channelMarkups || {});
 }
 
+const RESTRICTION_FIELD_ALIASES = {
+  rate: ["rate"],
+  rates: ["rate"],
+  min_stay: ["min_stay_arrival", "min_stay_through"],
+  minStay: ["min_stay_arrival", "min_stay_through"],
+  min_los: ["min_stay_arrival", "min_stay_through"],
+  min_stay_arrival: ["min_stay_arrival"],
+  minStayArrival: ["min_stay_arrival"],
+  min_stay_through: ["min_stay_through"],
+  minStayThrough: ["min_stay_through"],
+  max_stay: ["max_stay"],
+  maxStay: ["max_stay"],
+  max_los: ["max_stay"],
+  closed_to_arrival: ["closed_to_arrival"],
+  closedToArrival: ["closed_to_arrival"],
+  cta: ["closed_to_arrival"],
+  closearr: ["closed_to_arrival"],
+  closed_to_departure: ["closed_to_departure"],
+  closedToDeparture: ["closed_to_departure"],
+  ctd: ["closed_to_departure"],
+  closedep: ["closed_to_departure"],
+  stop_sell: ["stop_sell"],
+  stopSell: ["stop_sell"],
+  close: ["stop_sell"]
+};
+
+/**
+ * Normalizes an optional array of changed restriction/rate field names into a Set of canonical
+ * Channex keys. Returns null when omitted/empty (meaning full snapshot for Full Sync).
+ *
+ * @param {string[]|Set<string>|null|undefined} rawFields
+ * @returns {Set<string>|null}
+ */
+export function normalizeChannexRestrictionFields(rawFields) {
+  if (rawFields == null) return null;
+  const list = rawFields instanceof Set ? Array.from(rawFields) : Array.isArray(rawFields) ? rawFields : null;
+  if (!list || list.length === 0) return null;
+  const normalized = new Set();
+  for (const item of list) {
+    if (!item || typeof item !== "string") continue;
+    const trimmed = item.trim();
+    const mapped = RESTRICTION_FIELD_ALIASES[trimmed] || RESTRICTION_FIELD_ALIASES[trimmed.toLowerCase()];
+    if (mapped) {
+      for (const k of mapped) normalized.add(k);
+    }
+  }
+  return normalized.size > 0 ? normalized : null;
+}
+
 export function buildChannexRestrictionsValues(startDate, endDate, db, options = {}) {
   const ids = resolveChannexEntityIds(db);
   const propertyId = options.propertyId || ids.propertyId;
   const planIds = options.planIds || ["sem_cafe", "com_cafe"];
   const contiguous = options.contiguous !== false;
   const sellMode = options.sellMode || "per_person";
+  const defaultFieldsSet = normalizeChannexRestrictionFields(options.fields);
 
   const pricingState = WbpPricingManager.getPricingState(db);
   const settings = pricingState.settings || DEFAULT_SEBRAE_CONFIG;
@@ -431,12 +481,13 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         : 0;
   const otaMult = 1 + otaMarkupPct;
 
-  const planDatesMap = new Map();
+  // Map<planId, Map<nightDate, Set<string> | null>> where null = full snapshot (all fields)
+  const planDateFieldsMap = new Map();
   const segments =
     Array.isArray(options.restrictionSegments) && options.restrictionSegments.length > 0
       ? options.restrictionSegments
       : startDate && endDate
-        ? [{ startDate, endDate, planIds }]
+        ? [{ startDate, endDate, planIds, fields: options.fields }]
         : [];
 
   for (const seg of segments) {
@@ -451,139 +502,181 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         : seg?.planId && seg.planId !== "all"
           ? [seg.planId]
           : planIds;
+    const segFields =
+      seg && Object.prototype.hasOwnProperty.call(seg, "fields")
+        ? normalizeChannexRestrictionFields(seg.fields)
+        : defaultFieldsSet;
     const segNights = getNightsList(s, e);
     for (const pid of segPlans) {
       if (pid !== "sem_cafe" && pid !== "com_cafe") continue;
-      if (!planDatesMap.has(pid)) planDatesMap.set(pid, new Set());
-      const dateSet = planDatesMap.get(pid);
-      for (const n of segNights) dateSet.add(n);
+      if (!planDateFieldsMap.has(pid)) planDateFieldsMap.set(pid, new Map());
+      const dateFieldsMap = planDateFieldsMap.get(pid);
+      for (const n of segNights) {
+        if (!dateFieldsMap.has(n)) {
+          dateFieldsMap.set(n, segFields ? new Set(segFields) : null);
+        } else {
+          const existing = dateFieldsMap.get(n);
+          if (existing === null || segFields === null) {
+            dateFieldsMap.set(n, null);
+          } else {
+            for (const f of segFields) existing.add(f);
+          }
+        }
+      }
     }
   }
 
-  if (planDatesMap.size === 0) return [];
+  if (planDateFieldsMap.size === 0) return [];
 
   const result = [];
 
-  for (const [planId, nightsSet] of planDatesMap.entries()) {
-    const nights = Array.from(nightsSet).sort();
+  for (const [planId, dateFieldsMap] of planDateFieldsMap.entries()) {
+    const nights = Array.from(dateFieldsMap.keys()).sort();
     if (nights.length === 0) continue;
     const channexRatePlanId = options.ratePlanIds?.[planId] || ids.ratePlanIds[planId] || planId;
     const planDaily = [];
 
     for (const night of nights) {
-      const d = new Date(night + "T12:00:00Z");
-      const monthIdx = d.getUTCMonth();
-      const seasonInfo = seasonality[monthIdx] || { factor: 1.0, season: "Média" };
+      const activeFields = dateFieldsMap.get(night); // null = all fields (Full Sync)
+      const wantsField = (fieldName) => activeFields === null || activeFields.has(fieldName);
 
-      const baseDailyFromMode =
-        db?.tariffSettings?.mode === "manual" && Number(db?.tariffSettings?.baseDailyRate) > 0
-          ? round2(Number(db.tariffSettings.baseDailyRate))
-          : round2(sebraeBase.tarifaMinima * seasonInfo.factor);
-      const dayOfWeek = d.getUTCDay();
-      const isWeekend = dayOfWeek === 5 || dayOfWeek === 6;
-      const weekendPct = Number(settings.weekendMarkupPct ?? db?.tariffSettings?.weekendMarkupPct ?? 0.15);
-      const weekendMultiplier = isWeekend ? (1 + weekendPct) : 1.0;
-      let candidateBaseRate = round2(baseDailyFromMode * weekendMultiplier);
-
-      // Respect plan-specific override first, then global calendar override in db.tariffOverrides
-      // Supports channel === targetChannel, "all", or "direct" (base PMS calendar override)
-      let directPlanOverride = null;
-      let globalOverride = null;
-      if (Array.isArray(db?.tariffOverrides) && db.tariffOverrides.length > 0) {
-        const targetChan = String(options.targetChannel || "booking").toLowerCase();
-        const matchesGlobalFlat = (o) => !o.flatId || String(o.flatId).toLowerCase() === "all";
-        const channelRank = (o) => {
-          const ch = String(o.channel || "all").toLowerCase();
-          if (ch === targetChan) return 1;
-          if (ch === "all") return 2;
-          if (ch === "direct") return 3;
-          return 99;
-        };
-        const dayCandidates = db.tariffOverrides
-          .filter((o) => o && o.date === night && matchesGlobalFlat(o) && Number(o.rate) > 0 && channelRank(o) < 99)
-          .sort((a, b) => channelRank(a) - channelRank(b));
-
-        directPlanOverride = dayCandidates.find((o) => o.planId === planId) || null;
-        if (!directPlanOverride) {
-          globalOverride = dayCandidates.find((o) => !o.planId || String(o.planId).toLowerCase() === "all") || null;
-        }
-        if (globalOverride) {
-          candidateBaseRate = round2(Number(globalOverride.rate));
-        }
-      }
-
-      const calculatedPlans = calculateRatePlanPrices(candidateBaseRate, {
-        ...settings,
-        channelMarkupPct: otaMarkupPct
-      });
-      const calculated = calculatedPlans[planId] || calculatedPlans.sem_cafe;
-
-      const rawBSurcharge = Number(settings.breakfastSurchargePerGuest ?? DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest ?? 20.00);
-      const rawExtraBed = Number(settings.extraBedFee ?? DEFAULT_SEBRAE_CONFIG.extraBedFee ?? 60.00);
-      const bSurcharge = round2(rawBSurcharge * otaMult);
-      const extraBed = round2(rawExtraBed * otaMult);
-
-      const key = `${night}_${planId}`;
-      let effectiveRate = calculated.rate;
-      if (directPlanOverride) {
-        effectiveRate = round2(Number(directPlanOverride.rate) * (otaMarkupPct !== 0 ? otaMult : 1));
-      } else if (globalOverride) {
-        effectiveRate = calculated.rate;
-      } else if (pricingState.lastPublishedRates?.[key] != null) {
-        effectiveRate = round2(Number(pricingState.lastPublishedRates[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
-      } else if (pricingState.stagedModifications?.[key] != null) {
-        effectiveRate = round2(Number(pricingState.stagedModifications[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
-      }
-
-      // Enforce SEBRAE minimum floor safety (unless explicit manual mode or calendar override)
-      const hasManualOverride =
-        db?.tariffSettings?.mode === "manual" ||
-        Boolean(directPlanOverride) ||
-        Boolean(globalOverride);
-      if (!hasManualOverride) {
-        const minAllowed = planId === "com_cafe"
-          ? round2((sebraeBase.tarifaMinima + 2 * rawBSurcharge) * otaMult)
-          : round2(sebraeBase.tarifaMinima * otaMult);
-        if (effectiveRate < minAllowed) {
-          effectiveRate = minAllowed;
-        }
-      }
-
-      let rdefSingle = calculated.rdef_single;
-      let adult3 = calculated.adult_3;
-      if (effectiveRate !== calculated.rate) {
-        if (planId === "sem_cafe") {
-          rdefSingle = effectiveRate;
-          adult3 = round2(effectiveRate + extraBed);
-        } else {
-          rdefSingle = round2(Math.max(0, effectiveRate - bSurcharge));
-          adult3 = round2(effectiveRate + bSurcharge + extraBed);
-        }
-      }
-
-      const restrictions = resolveRestrictions(db, night, planId);
-
-      // Construct Channex restriction entry with ZERO null keys
+      // Construct Channex restriction entry with ZERO null keys and ONLY requested delta fields
       const entry = {
         property_id: propertyId,
         rate_plan_id: channexRatePlanId,
-        date: night,
-        min_stay_arrival: Math.max(1, Number(restrictions.min_stay_arrival ?? restrictions.min_los) || 1),
-        min_stay_through: Math.max(1, Number(restrictions.min_stay_through ?? restrictions.min_los) || 1),
-        max_stay: Math.max(0, Number(restrictions.max_los) || 0),
-        closed_to_arrival: Boolean(restrictions.closearr),
-        closed_to_departure: Boolean(restrictions.closedep),
-        stop_sell: Boolean(restrictions.close)
+        date: night
       };
 
-      if (sellMode === "per_room") {
-        entry.rate = Number(effectiveRate).toFixed(2);
-      } else {
-        entry.rates = [
-          { occupancy: 1, rate: Number(rdefSingle).toFixed(2) },
-          { occupancy: 2, rate: Number(effectiveRate).toFixed(2) },
-          { occupancy: 3, rate: Number(adult3).toFixed(2) }
-        ];
+      const needsAnyRestriction =
+        wantsField("min_stay_arrival") ||
+        wantsField("min_stay_through") ||
+        wantsField("max_stay") ||
+        wantsField("closed_to_arrival") ||
+        wantsField("closed_to_departure") ||
+        wantsField("stop_sell");
+
+      if (needsAnyRestriction) {
+        const restrictions = resolveRestrictions(db, night, planId);
+        if (wantsField("min_stay_arrival")) {
+          entry.min_stay_arrival = Math.max(1, Number(restrictions.min_stay_arrival ?? restrictions.min_los) || 1);
+        }
+        if (wantsField("min_stay_through")) {
+          entry.min_stay_through = Math.max(1, Number(restrictions.min_stay_through ?? restrictions.min_los) || 1);
+        }
+        if (wantsField("max_stay")) {
+          entry.max_stay = Math.max(0, Number(restrictions.max_los) || 0);
+        }
+        if (wantsField("closed_to_arrival")) {
+          entry.closed_to_arrival = Boolean(restrictions.closearr);
+        }
+        if (wantsField("closed_to_departure")) {
+          entry.closed_to_departure = Boolean(restrictions.closedep);
+        }
+        if (wantsField("stop_sell")) {
+          entry.stop_sell = Boolean(restrictions.close);
+        }
+      }
+
+      if (wantsField("rate")) {
+        const d = new Date(night + "T12:00:00Z");
+        const monthIdx = d.getUTCMonth();
+        const seasonInfo = seasonality[monthIdx] || { factor: 1.0, season: "Média" };
+
+        const baseDailyFromMode =
+          db?.tariffSettings?.mode === "manual" && Number(db?.tariffSettings?.baseDailyRate) > 0
+            ? round2(Number(db.tariffSettings.baseDailyRate))
+            : round2(sebraeBase.tarifaMinima * seasonInfo.factor);
+        const dayOfWeek = d.getUTCDay();
+        const isWeekend = dayOfWeek === 5 || dayOfWeek === 6;
+        const weekendPct = Number(settings.weekendMarkupPct ?? db?.tariffSettings?.weekendMarkupPct ?? 0.15);
+        const weekendMultiplier = isWeekend ? (1 + weekendPct) : 1.0;
+        let candidateBaseRate = round2(baseDailyFromMode * weekendMultiplier);
+
+        // Respect plan-specific override first, then global calendar override in db.tariffOverrides
+        // Supports channel === targetChannel, "all", or "direct" (base PMS calendar override)
+        let directPlanOverride = null;
+        let globalOverride = null;
+        if (Array.isArray(db?.tariffOverrides) && db.tariffOverrides.length > 0) {
+          const targetChan = String(options.targetChannel || "booking").toLowerCase();
+          const matchesGlobalFlat = (o) => !o.flatId || String(o.flatId).toLowerCase() === "all";
+          const channelRank = (o) => {
+            const ch = String(o.channel || "all").toLowerCase();
+            if (ch === targetChan) return 1;
+            if (ch === "all") return 2;
+            if (ch === "direct") return 3;
+            return 99;
+          };
+          const dayCandidates = db.tariffOverrides
+            .filter((o) => o && o.date === night && matchesGlobalFlat(o) && Number(o.rate) > 0 && channelRank(o) < 99)
+            .sort((a, b) => channelRank(a) - channelRank(b));
+
+          directPlanOverride = dayCandidates.find((o) => o.planId === planId) || null;
+          if (!directPlanOverride) {
+            globalOverride = dayCandidates.find((o) => !o.planId || String(o.planId).toLowerCase() === "all") || null;
+          }
+          if (globalOverride) {
+            candidateBaseRate = round2(Number(globalOverride.rate));
+          }
+        }
+
+        const calculatedPlans = calculateRatePlanPrices(candidateBaseRate, {
+          ...settings,
+          channelMarkupPct: otaMarkupPct
+        });
+        const calculated = calculatedPlans[planId] || calculatedPlans.sem_cafe;
+
+        const rawBSurcharge = Number(settings.breakfastSurchargePerGuest ?? DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest ?? 20.00);
+        const rawExtraBed = Number(settings.extraBedFee ?? DEFAULT_SEBRAE_CONFIG.extraBedFee ?? 60.00);
+        const bSurcharge = round2(rawBSurcharge * otaMult);
+        const extraBed = round2(rawExtraBed * otaMult);
+
+        const key = `${night}_${planId}`;
+        let effectiveRate = calculated.rate;
+        if (directPlanOverride) {
+          effectiveRate = round2(Number(directPlanOverride.rate) * (otaMarkupPct !== 0 ? otaMult : 1));
+        } else if (globalOverride) {
+          effectiveRate = calculated.rate;
+        } else if (pricingState.lastPublishedRates?.[key] != null) {
+          effectiveRate = round2(Number(pricingState.lastPublishedRates[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
+        } else if (pricingState.stagedModifications?.[key] != null) {
+          effectiveRate = round2(Number(pricingState.stagedModifications[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
+        }
+
+        // Enforce SEBRAE minimum floor safety (unless explicit manual mode or calendar override)
+        const hasManualOverride =
+          db?.tariffSettings?.mode === "manual" ||
+          Boolean(directPlanOverride) ||
+          Boolean(globalOverride);
+        if (!hasManualOverride) {
+          const minAllowed = planId === "com_cafe"
+            ? round2((sebraeBase.tarifaMinima + 2 * rawBSurcharge) * otaMult)
+            : round2(sebraeBase.tarifaMinima * otaMult);
+          if (effectiveRate < minAllowed) {
+            effectiveRate = minAllowed;
+          }
+        }
+
+        let rdefSingle = calculated.rdef_single;
+        let adult3 = calculated.adult_3;
+        if (effectiveRate !== calculated.rate) {
+          if (planId === "sem_cafe") {
+            rdefSingle = effectiveRate;
+            adult3 = round2(effectiveRate + extraBed);
+          } else {
+            rdefSingle = round2(Math.max(0, effectiveRate - bSurcharge));
+            adult3 = round2(effectiveRate + bSurcharge + extraBed);
+          }
+        }
+
+        if (sellMode === "per_room") {
+          entry.rate = Number(effectiveRate).toFixed(2);
+        } else {
+          entry.rates = [
+            { occupancy: 1, rate: Number(rdefSingle).toFixed(2) },
+            { occupancy: 2, rate: Number(effectiveRate).toFixed(2) },
+            { occupancy: 3, rate: Number(adult3).toFixed(2) }
+          ];
+        }
       }
 
       planDaily.push(entry);
@@ -594,25 +687,24 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
       continue;
     }
 
+    const entrySignature = (obj) => {
+      const { date: _d, date_from: _df, date_to: _dt, ...rest } = obj;
+      return JSON.stringify(rest);
+    };
+
     let current = {
       ...planDaily[0],
       date_from: planDaily[0].date,
       date_to: planDaily[0].date
     };
     delete current.date;
+    let currentSig = entrySignature(current);
 
     for (let i = 1; i < planDaily.length; i++) {
       const next = planDaily[i];
-      const sameRates = JSON.stringify(current.rates || current.rate) === JSON.stringify(next.rates || next.rate);
-      const sameRestrictions =
-        current.min_stay_arrival === next.min_stay_arrival &&
-        current.min_stay_through === next.min_stay_through &&
-        current.max_stay === next.max_stay &&
-        current.closed_to_arrival === next.closed_to_arrival &&
-        current.closed_to_departure === next.closed_to_departure &&
-        current.stop_sell === next.stop_sell;
+      const nextSig = entrySignature(next);
 
-      if (isNextDay(current.date_to, next.date) && sameRates && sameRestrictions) {
+      if (isNextDay(current.date_to, next.date) && currentSig === nextSig) {
         current.date_to = next.date;
       } else {
         result.push({ ...current });
@@ -622,6 +714,7 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
           date_to: next.date
         };
         delete current.date;
+        currentSig = nextSig;
       }
     }
     result.push({ ...current });
@@ -842,7 +935,8 @@ export class WbpAriSynchronizer {
         this.pendingRestrictionSegments.push({
           startDate,
           endDate,
-          planIds: Array.isArray(options.planIds) && options.planIds.length > 0 ? options.planIds : ["sem_cafe", "com_cafe"]
+          planIds: Array.isArray(options.planIds) && options.planIds.length > 0 ? options.planIds : ["sem_cafe", "com_cafe"],
+          ...(Array.isArray(options.fields) && options.fields.length > 0 ? { fields: options.fields } : {})
         });
       }
     }
@@ -1069,7 +1163,11 @@ export class WbpAriSynchronizer {
         const retryMeta = this._scheduleRateLimitRetry(
           startDate,
           endDate,
-          { includeAvailability: true, includeRestrictions },
+          {
+            ...options,
+            includeAvailability: true,
+            includeRestrictions
+          },
           availLimit.retryAfterMs
         );
         return {
@@ -1101,7 +1199,11 @@ export class WbpAriSynchronizer {
         const retryMeta = this._scheduleRateLimitRetry(
           startDate,
           endDate,
-          { includeAvailability: false, includeRestrictions: true },
+          {
+            ...options,
+            includeAvailability: false,
+            includeRestrictions: true
+          },
           restLimit.retryAfterMs
         );
         return {
@@ -1507,6 +1609,7 @@ export class WbpAriSynchronizer {
 
     if (wantsRest) {
       this.pendingNeedsRestrictions = true;
+      const topFields = Array.isArray(metaObj?.fields) && metaObj.fields.length > 0 ? metaObj.fields : undefined;
       if (Array.isArray(metaObj?.restrictionSegments) && metaObj.restrictionSegments.length > 0) {
         for (const seg of metaObj.restrictionSegments) {
           const s = seg?.startDate || seg?.date || minDate;
@@ -1518,7 +1621,16 @@ export class WbpAriSynchronizer {
               : seg?.planId && seg.planId !== "all"
                 ? [seg.planId]
                 : ["sem_cafe", "com_cafe"];
-          this.pendingRestrictionSegments.push({ startDate: s, endDate: e, planIds: segPlans });
+          const segFields =
+            Array.isArray(seg?.fields) && seg.fields.length > 0
+              ? seg.fields
+              : topFields;
+          this.pendingRestrictionSegments.push({
+            startDate: s,
+            endDate: e,
+            planIds: segPlans,
+            ...(segFields ? { fields: segFields } : {})
+          });
         }
       } else {
         const resolvedPlanIds =
@@ -1530,7 +1642,8 @@ export class WbpAriSynchronizer {
         this.pendingRestrictionSegments.push({
           startDate: minDate,
           endDate: maxDate,
-          planIds: resolvedPlanIds.length > 0 ? resolvedPlanIds : ["sem_cafe", "com_cafe"]
+          planIds: resolvedPlanIds.length > 0 ? resolvedPlanIds : ["sem_cafe", "com_cafe"],
+          ...(topFields ? { fields: topFields } : {})
         });
       }
     }

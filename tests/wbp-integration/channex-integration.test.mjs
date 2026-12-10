@@ -1066,6 +1066,76 @@ describe("Channex.io REST API v1 Integration & 14 Certification Tests", () => {
       "Background recovery poll must ignore non-booking channex_ari payloads instead of routing them to quarantine"
     );
   });
+
+  test("17. Field-Level Delta Restrictions & Exclusive Block Checkout Date (Zero Snapshot Bloat)", async () => {
+    setIntegrationMode(WBP_MODES.AUTO, db);
+    const cfg = getChannexConfig(db);
+    db.tariffSettings = { ...(db.tariffSettings || {}), applyPlatformCommissionToOtaSync: false };
+    db.tariffOverrides = [
+      { id: "ov-d1", date: "2027-11-22", flatId: null, channel: "all", planId: "sem_cafe", rate: 333 }
+    ];
+    const rState = getWbpRestrictionsState(db);
+    rState.overrides["2027-11-23_sem_cafe"] = { min_los: 3, min_stay_arrival: 3, min_stay_through: 3 };
+    rState.overrides["2027-11-14_sem_cafe"] = { close: 1, stopSell: true };
+
+    // 17a: Rate-only delta must emit ONLY rates (no min_stay, max_stay, cta, ctd, stop_sell)
+    const rateOnly = buildChannexRestrictionsValues("2027-11-22", "2027-11-22", db, {
+      restrictionSegments: [{ startDate: "2027-11-22", endDate: "2027-11-22", planIds: ["sem_cafe"], fields: ["rate"] }]
+    });
+    assert.equal(rateOnly.length, 1);
+    assert.equal(rateOnly[0].rate_plan_id, cfg.ratePlanSemCafeId);
+    assert.equal(rateOnly[0].rates.find((r) => r.occupancy === 2)?.rate, "333.00");
+    assert.equal("stop_sell" in rateOnly[0], false, "Rate-only delta must NOT carry stop_sell");
+    assert.equal("min_stay_arrival" in rateOnly[0], false, "Rate-only delta must NOT carry min_stay_arrival");
+    assert.equal("min_stay_through" in rateOnly[0], false, "Rate-only delta must NOT carry min_stay_through");
+    assert.equal("max_stay" in rateOnly[0], false, "Rate-only delta must NOT carry max_stay");
+    assert.equal("closed_to_arrival" in rateOnly[0], false, "Rate-only delta must NOT carry closed_to_arrival");
+    assert.equal("closed_to_departure" in rateOnly[0], false, "Rate-only delta must NOT carry closed_to_departure");
+
+    // 17b: Min-stay-only delta must emit ONLY min_stay_arrival & min_stay_through
+    const minStayOnly = buildChannexRestrictionsValues("2027-11-23", "2027-11-23", db, {
+      restrictionSegments: [{ startDate: "2027-11-23", endDate: "2027-11-23", planIds: ["sem_cafe"], fields: ["min_stay"] }]
+    });
+    assert.equal(minStayOnly.length, 1);
+    assert.equal(minStayOnly[0].min_stay_arrival, 3);
+    assert.equal(minStayOnly[0].min_stay_through, 3);
+    assert.equal("rates" in minStayOnly[0], false, "Min-stay-only delta must NOT carry rates");
+    assert.equal("stop_sell" in minStayOnly[0], false, "Min-stay-only delta must NOT carry stop_sell");
+    assert.equal("max_stay" in minStayOnly[0], false, "Min-stay-only delta must NOT carry max_stay");
+
+    // 17c: Stop-sell-only delta must emit ONLY stop_sell
+    const stopSellOnly = buildChannexRestrictionsValues("2027-11-14", "2027-11-14", db, {
+      restrictionSegments: [{ startDate: "2027-11-14", endDate: "2027-11-14", planIds: ["sem_cafe"], fields: ["stop_sell"] }]
+    });
+    assert.equal(stopSellOnly.length, 1);
+    assert.equal(stopSellOnly[0].stop_sell, true);
+    assert.equal("rates" in stopSellOnly[0], false, "Stop-sell-only delta must NOT carry rates");
+    assert.equal("min_stay_arrival" in stopSellOnly[0], false, "Stop-sell-only delta must NOT carry min_stay_arrival");
+
+    // 17d: Debounced incremental flush propagates segment-level fields cleanly in 1 call
+    simulator.requestLog = [];
+    ariSync.triggerIncrementalSync(
+      { minDate: "2027-11-22", maxDate: "2027-11-22" },
+      {
+        type: "restrictions_updated",
+        includeRestrictions: true,
+        includeAvailability: false,
+        restrictionSegments: [
+          { startDate: "2027-11-22", endDate: "2027-11-22", planIds: ["sem_cafe"], fields: ["rate"] }
+        ]
+      }
+    );
+    await ariSync.flushIncrementalSync();
+    const restCalls = simulator.requestLog.filter((c) => c.method === "POST" && c.path === "/api/v1/restrictions");
+    assert.equal(restCalls.length, 1);
+    assert.equal("stop_sell" in restCalls[0].body.values[0], false);
+    assert.equal(restCalls[0].body.values[0].rates.find((r) => r.occupancy === 2)?.rate, "333.00");
+
+    // Clean up
+    db.tariffOverrides = [];
+    delete rState.overrides["2027-11-23_sem_cafe"];
+    delete rState.overrides["2027-11-14_sem_cafe"];
+  });
 });
 
 
