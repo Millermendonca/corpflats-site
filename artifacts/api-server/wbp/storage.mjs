@@ -259,7 +259,14 @@ export class WbpStorage {
 
     const release = async (result = null, error = null) => {
       try {
-        if (!error) {
+        const effectiveError =
+          error ||
+          (result &&
+          typeof result === "object" &&
+          (result.status === "error" || result.recovered === false)
+            ? result.error || "processing_error"
+            : null);
+        if (!effectiveError) {
           await this.markPayloadProcessed({
             payloadId,
             idempotencyKey,

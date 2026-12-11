@@ -39,6 +39,8 @@ export const DEFAULT_SEBRAE_CONFIG = {
   targetMarginPct: 0.25, // 25%
   taxRatePct: 0.06, // 6% Simples Nacional / ISS
   breakfastSurchargePerGuest: 20.00,
+  comCafeExtraGuestNet: 20.00,
+  twinSurchargePerNight: 20.00,
   extraBedFee: 60.00,
   variationLimitPct: 0.30, // 30% default variation lock
   manualFloor: 189.09,
@@ -517,19 +519,28 @@ export function applyPricingLocks({
 export function calculateRatePlanPrices(baseRate, options = {}) {
   const bRate = round2(Number(baseRate));
   const bSurcharge = round2(Number(options.breakfastSurchargePerGuest ?? DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest));
+  const comCafeExtraGuest = round2(
+    Number(options.comCafeExtraGuestNet ?? options.breakfastSurchargePerGuest ?? DEFAULT_SEBRAE_CONFIG.comCafeExtraGuestNet ?? 20)
+  );
+  const twinAdd = round2(Number(options.twinSurchargePerNight ?? 0));
   const extraBed = round2(Number(options.extraBedFee ?? DEFAULT_SEBRAE_CONFIG.extraBedFee));
   const singleDisc = round2(Number(options.singleDiscount ?? 0));
+  const hasIndependentComCafe =
+    options.comCafeBaseRate != null &&
+    Number.isFinite(Number(options.comCafeBaseRate)) &&
+    Number(options.comCafeBaseRate) > 0;
 
-  // Plano "Sem café" (Room Only - Base)
+  // Plano "Sem café" (Room Only - Base, mesma tarifa para 1H e 2H + opcional twinAdd)
+  const semBase = round2(bRate + twinAdd);
   const semCafe = {
-    rate: bRate, // Standard 2 adults
-    rdef_single: round2(Math.max(0, bRate - singleDisc)), // 1 adult
-    adult_1: round2(Math.max(0, bRate - singleDisc)),
-    adult_2: bRate,
-    adult_3: round2(bRate + extraBed)
+    rate: semBase, // Standard 2 adults
+    rdef_single: round2(Math.max(0, semBase - singleDisc)), // 1 adult
+    adult_1: round2(Math.max(0, semBase - singleDisc)),
+    adult_2: semBase,
+    adult_3: round2(semBase + extraBed)
   };
 
-  // Plano "Com café" (Bed & Breakfast: Base + R$ per guest/night)
+  // Plano "Com café" (Independente quando comCafeBaseRate fornecido; fallback seguro = semCafeBase + breakfastSurcharge)
   const channelMultiplier = options.channelMarkupPct != null
     ? 1 + Number(options.channelMarkupPct)
     : 1;
@@ -544,17 +555,81 @@ export function calculateRatePlanPrices(baseRate, options = {}) {
     adult_3: applyChannel(semCafe.adult_3)
   };
 
+  const comBase1H = hasIndependentComCafe
+    ? round2(Number(options.comCafeBaseRate) + twinAdd)
+    : round2(Math.max(0, bRate - singleDisc) + bSurcharge + twinAdd);
+  const comBase2H = hasIndependentComCafe
+    ? round2(comBase1H + comCafeExtraGuest)
+    : round2(bRate + bSurcharge + comCafeExtraGuest + twinAdd);
+  const comBase3H = hasIndependentComCafe
+    ? round2(comBase1H + (2 * comCafeExtraGuest) + extraBed)
+    : round2(bRate + bSurcharge + (2 * comCafeExtraGuest) + extraBed + twinAdd);
+
   const comCafe = {
-    rate: applyChannel(bRate + (2 * bSurcharge)), // Standard 2 adults + 2 breakfasts
-    rdef_single: applyChannel(Math.max(0, bRate - singleDisc) + (1 * bSurcharge)), // 1 adult + 1 breakfast
-    adult_1: applyChannel(Math.max(0, bRate - singleDisc) + (1 * bSurcharge)),
-    adult_2: applyChannel(bRate + (2 * bSurcharge)),
-    adult_3: applyChannel(bRate + (3 * bSurcharge) + extraBed) // 3 adults + 3 breakfasts + extra bed
+    rate: applyChannel(comBase2H), // Standard 2 adults
+    rdef_single: applyChannel(comBase1H), // 1 adult
+    adult_1: applyChannel(comBase1H),
+    adult_2: applyChannel(comBase2H),
+    adult_3: applyChannel(comBase3H)
   };
 
   return {
     sem_cafe: semCafeFinal,
     com_cafe: comCafe
+  };
+}
+
+/**
+ * Calculates all 6 commercial rate plans across Flat Queen and Flat 2 Solteiro (Twin)
+ * with 100% independent Sem Café and Com Café base rates.
+ *
+ * @param {object} params
+ * @param {number} params.semCafeBaseRate
+ * @param {number|null} [params.comCafeBaseRate=null] - Independent 1H base rate for Com Café (fallback: semCafeBaseRate + breakfastSurchargePerGuest)
+ * @param {number} [params.comCafeExtraGuestNet=20] - Net surcharge for 2nd adult in Com Café
+ * @param {number} [params.breakfastSurchargePerGuest=20]
+ * @param {number} [params.twinSurchargePerNight=20] - Net surcharge per night for Flat 2 Solteiro plans
+ * @param {number} [params.extraBedFee=60]
+ * @param {number} [params.singleDiscount=0]
+ * @param {number} [params.channelMarkupPct=0]
+ * @returns {Record<string, { rate: number, rdef_single: number, adult_1: number, adult_2: number, adult_3: number }>}
+ */
+export function calculateSixPlanPrices({
+  semCafeBaseRate,
+  comCafeBaseRate = null,
+  comCafeExtraGuestNet = DEFAULT_SEBRAE_CONFIG.comCafeExtraGuestNet,
+  breakfastSurchargePerGuest = DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest,
+  twinSurchargePerNight = DEFAULT_SEBRAE_CONFIG.twinSurchargePerNight,
+  extraBedFee = DEFAULT_SEBRAE_CONFIG.extraBedFee,
+  singleDiscount = 0,
+  channelMarkupPct = 0
+} = {}) {
+  const queenPlans = calculateRatePlanPrices(semCafeBaseRate, {
+    comCafeBaseRate,
+    comCafeExtraGuestNet,
+    breakfastSurchargePerGuest,
+    twinSurchargePerNight: 0,
+    extraBedFee,
+    singleDiscount,
+    channelMarkupPct
+  });
+  const twinPlans = calculateRatePlanPrices(semCafeBaseRate, {
+    comCafeBaseRate,
+    comCafeExtraGuestNet,
+    breakfastSurchargePerGuest,
+    twinSurchargePerNight: Number(twinSurchargePerNight ?? 20),
+    extraBedFee,
+    singleDiscount,
+    channelMarkupPct
+  });
+
+  return {
+    queen_sem_cafe: queenPlans.sem_cafe,
+    queen_com_cafe: queenPlans.com_cafe,
+    queen_airbnb_com_cafe: { ...queenPlans.com_cafe },
+    twin_sem_cafe: twinPlans.sem_cafe,
+    twin_com_cafe: twinPlans.com_cafe,
+    twin_airbnb_com_cafe: { ...twinPlans.com_cafe }
   };
 }
 
@@ -568,13 +643,15 @@ export function resolveChannelEffectiveMarkupPct(channelMarkups = {}, channelKey
   const norm =
     raw === "site" || raw === "whatsapp" || raw === "direta" || raw === "direto"
       ? "direct"
-      : raw.includes("booking")
-        ? "booking"
-        : raw.includes("airbnb")
-          ? "airbnb"
-          : raw.includes("expedia")
-            ? "expedia"
-            : raw;
+      : raw === "booking_com_cafe" || raw === "bookingcomcafe" || raw.includes("7534145") || (raw.includes("booking") && raw.includes("com_cafe"))
+        ? "booking_com_cafe"
+        : raw.includes("booking")
+          ? "booking"
+          : raw.includes("airbnb")
+            ? "airbnb"
+            : raw.includes("expedia")
+              ? "expedia"
+              : raw;
 
   if (norm === "direct") {
     return Number(channelMarkups?.direct?.markupPct ?? 0);
@@ -584,8 +661,9 @@ export function resolveChannelEffectiveMarkupPct(channelMarkups = {}, channelKey
   }
 
   const defaultOtaCommissions = {
-    booking: 0.15,
-    airbnb: 0.15,
+    booking: 0.15,          // Booking Canal #1 (13017905 Sem Café — 15% real)
+    booking_com_cafe: 0.18, // Booking Canal #2 (7534145 Com Café — 18%)
+    airbnb: 0.16,           // Airbnb Brasil Host-Only Fee (16%)
     expedia: 0.18
   };
   const fallbackComm = defaultOtaCommissions[norm] ?? 0;
@@ -615,7 +693,7 @@ export function calculateChannelAdjustedFees(baseFees = {}, channelMarkups = {})
     cleaningFee: round2(Number(baseFees.cleaningFee ?? 50)),
     petFee: round2(Number(baseFees.petFee ?? 40)),
     extraBedFee: round2(Number(baseFees.extraBedFee ?? 60)),
-    twinFee: round2(Number(baseFees.twinFee ?? 30)),
+    twinFee: round2(Number(baseFees.twinFee ?? 20)),
     lateCheckoutFee: round2(Number(baseFees.lateCheckoutFee ?? 50))
   };
 
@@ -626,7 +704,7 @@ export function calculateChannelAdjustedFees(baseFees = {}, channelMarkups = {})
       markupPct: pct,
       markupPercentDisplay: round2(pct * 100),
       breakfastSurchargePerGuest: round2(normalizedBase.breakfastSurchargePerGuest * mult),
-      cleaningFee: round2(normalizedBase.cleaningFee * mult),
+      cleaningFee: chKey === "booking_com_cafe" ? 0 : round2(normalizedBase.cleaningFee * mult),
       petFee: round2(normalizedBase.petFee * mult),
       extraBedFee: round2(normalizedBase.extraBedFee * mult),
       twinFee: round2(normalizedBase.twinFee * mult),
@@ -638,6 +716,7 @@ export function calculateChannelAdjustedFees(baseFees = {}, channelMarkups = {})
     base: normalizedBase,
     direct: buildFor("direct"),
     booking: buildFor("booking"),
+    booking_com_cafe: buildFor("booking_com_cafe"),
     airbnb: buildFor("airbnb"),
     expedia: buildFor("expedia")
   };

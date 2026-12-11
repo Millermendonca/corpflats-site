@@ -93,7 +93,7 @@ export const DEFAULT_CHANNEX_CONFIG = {
   environment: CHANNEX_ENVIRONMENTS.STAGING,
   baseUrl: "https://staging.channex.io/api/v1",
   appOrigin: "https://staging.channex.io",
-  stagingApiKey: "Ebtam+V3YRHN91yc/Moj6H7CzqXmsaGKtAXiT7E0K7sNgQezbqpUf9zNjyDbYFa6",
+  stagingApiKey: process.env.CHANNEX_STAGING_API_KEY || "",
   propertyId: "0f29f1e1-b970-456c-9950-6f11f7a535b8",
   groupId: "d565df25-5a14-405b-89e0-85315b087f19",
   roomTypeId: "888b5a90-09cd-40e9-81fb-087127663233",
@@ -111,6 +111,7 @@ export const DEFAULT_CHANNEX_CONFIG = {
   ],
   currency: "BRL",
   timezone: "America/Sao_Paulo",
+  minStayType: "arrival",
   stateLengthDays: 500
 };
 
@@ -193,6 +194,50 @@ export function getChannexConfig(db = null) {
     ? "https://app.channex.io"
     : DEFAULT_CHANNEX_CONFIG.appOrigin;
 
+  const envRoomTypeQueen = process.env.CHANNEX_ROOM_TYPE_QUEEN_ID || "";
+  const envRoomTypeTwin = process.env.CHANNEX_ROOM_TYPE_TWIN_ID || "";
+  const resolvedRoomTypes =
+    saved.roomTypes && typeof saved.roomTypes === "object"
+      ? saved.roomTypes
+      : (envRoomTypeQueen || envRoomTypeTwin)
+        ? {
+            flat_queen: {
+              roomTypeId: envRoomTypeQueen,
+              title: "Flat Queen",
+              ratePlans: {
+                sem_cafe: process.env.CHANNEX_RATE_PLAN_QUEEN_SEM_CAFE_ID || "",
+                com_cafe: process.env.CHANNEX_RATE_PLAN_QUEEN_COM_CAFE_ID || "",
+                airbnb_com_cafe: process.env.CHANNEX_RATE_PLAN_QUEEN_AIRBNB_COM_CAFE_ID || ""
+              },
+              optionIds: { sem_cafe: [], com_cafe: [], airbnb_com_cafe: [] }
+            },
+            flat_twin: {
+              roomTypeId: envRoomTypeTwin,
+              title: "Flat 2 Solteiro",
+              ratePlans: {
+                sem_cafe: process.env.CHANNEX_RATE_PLAN_TWIN_SEM_CAFE_ID || "",
+                com_cafe: process.env.CHANNEX_RATE_PLAN_TWIN_COM_CAFE_ID || "",
+                airbnb_com_cafe: process.env.CHANNEX_RATE_PLAN_TWIN_AIRBNB_COM_CAFE_ID || ""
+              },
+              optionIds: { sem_cafe: [], com_cafe: [], airbnb_com_cafe: [] }
+            }
+          }
+        : null;
+
+  const resolvedRatePlans =
+    saved.ratePlans && typeof saved.ratePlans === "object"
+      ? saved.ratePlans
+      : resolvedRoomTypes
+        ? {
+            queen_sem_cafe: resolvedRoomTypes.flat_queen?.ratePlans?.sem_cafe || "",
+            queen_com_cafe: resolvedRoomTypes.flat_queen?.ratePlans?.com_cafe || "",
+            queen_airbnb_com_cafe: resolvedRoomTypes.flat_queen?.ratePlans?.airbnb_com_cafe || "",
+            twin_sem_cafe: resolvedRoomTypes.flat_twin?.ratePlans?.sem_cafe || "",
+            twin_com_cafe: resolvedRoomTypes.flat_twin?.ratePlans?.com_cafe || "",
+            twin_airbnb_com_cafe: resolvedRoomTypes.flat_twin?.ratePlans?.airbnb_com_cafe || ""
+          }
+        : null;
+
   return {
     provider: process.env.OTA_PROVIDER || saved.provider || DEFAULT_CHANNEX_CONFIG.provider,
     mode: getIntegrationMode(db),
@@ -202,7 +247,7 @@ export function getChannexConfig(db = null) {
     apiKey:
       saved.apiKey ||
       process.env.CHANNEX_API_KEY ||
-      (!isProduction && !isTestEnv() ? DEFAULT_CHANNEX_CONFIG.stagingApiKey : "") ||
+      (!isProduction && !isTestEnv() ? (process.env.CHANNEX_STAGING_API_KEY || DEFAULT_CHANNEX_CONFIG.stagingApiKey) : "") ||
       "",
     webhookSecret:
       saved.webhookSecret ||
@@ -214,9 +259,29 @@ export function getChannexConfig(db = null) {
     billingAccountId: saved.billingAccountId || process.env.CHANNEX_BILLING_ACCOUNT_ID || "",
     propertyId: saved.propertyId || process.env.CHANNEX_PROPERTY_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.propertyId),
     groupId: saved.groupId || process.env.CHANNEX_GROUP_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.groupId),
-    roomTypeId: saved.roomTypeId || process.env.CHANNEX_ROOM_TYPE_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.roomTypeId),
-    ratePlanSemCafeId: saved.ratePlanSemCafeId || process.env.CHANNEX_RATE_PLAN_SEM_CAFE_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId),
-    ratePlanComCafeId: saved.ratePlanComCafeId || process.env.CHANNEX_RATE_PLAN_COM_CAFE_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId),
+    roomTypeId: saved.roomTypeId || process.env.CHANNEX_ROOM_TYPE_ID || resolvedRoomTypes?.flat_queen?.roomTypeId || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.roomTypeId),
+    ratePlanSemCafeId: saved.ratePlanSemCafeId || process.env.CHANNEX_RATE_PLAN_SEM_CAFE_ID || resolvedRatePlans?.queen_sem_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId),
+    ratePlanComCafeId: saved.ratePlanComCafeId || process.env.CHANNEX_RATE_PLAN_COM_CAFE_ID || resolvedRatePlans?.queen_com_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId),
+    ratePlanSemCafeOptionIds: Array.isArray(saved.ratePlanSemCafeOptionIds)
+      ? saved.ratePlanSemCafeOptionIds
+      : (isProduction ? [] : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeOptionIds),
+    ratePlanComCafeOptionIds: Array.isArray(saved.ratePlanComCafeOptionIds)
+      ? saved.ratePlanComCafeOptionIds
+      : (isProduction ? [] : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds),
+    roomTypes: resolvedRoomTypes,
+    ratePlans: resolvedRatePlans,
+    ratePlanOptionIds: saved.ratePlanOptionIds && typeof saved.ratePlanOptionIds === "object" ? saved.ratePlanOptionIds : null,
+    channelRatePlans: saved.channelRatePlans || null,
+    channels: saved.channels || null,
+    bookingSemCafeChannelId: saved.bookingSemCafeChannelId || process.env.CHANNEX_BOOKING_SEM_CAFE_CHANNEL_ID || "",
+    bookingComCafeChannelId: saved.bookingComCafeChannelId || process.env.CHANNEX_BOOKING_COM_CAFE_CHANNEL_ID || "",
+    airbnbChannelId: saved.airbnbChannelId || process.env.CHANNEX_AIRBNB_CHANNEL_ID || "",
+    bookingSemCafeHotelId: saved.bookingSemCafeHotelId || process.env.BOOKING_SEM_CAFE_HOTEL_ID || "13017905",
+    bookingComCafeHotelId: saved.bookingComCafeHotelId || process.env.BOOKING_COM_CAFE_HOTEL_ID || "7534145",
+    airbnbSemCafeListingIds: Array.isArray(saved.airbnbSemCafeListingIds) ? saved.airbnbSemCafeListingIds : [],
+    airbnbComCafeListingIds: Array.isArray(saved.airbnbComCafeListingIds) ? saved.airbnbComCafeListingIds : [],
+    airbnbTwinListingIds: Array.isArray(saved.airbnbTwinListingIds) ? saved.airbnbTwinListingIds : [],
+    minStayType: saved.minStayType || process.env.CHANNEX_MIN_STAY_TYPE || DEFAULT_CHANNEX_CONFIG.minStayType,
     currency: process.env.CHANNEX_CURRENCY || saved.currency || DEFAULT_CHANNEX_CONFIG.currency,
     timezone: process.env.CHANNEX_TIMEZONE || saved.timezone || DEFAULT_CHANNEX_CONFIG.timezone,
     stateLengthDays: parseInt(process.env.CHANNEX_STATE_LENGTH_DAYS || String(saved.stateLengthDays || DEFAULT_CHANNEX_CONFIG.stateLengthDays), 10),
@@ -275,6 +340,22 @@ export function updateChannexConfig(partial = {}, db = null) {
       "roomTypeId",
       "ratePlanSemCafeId",
       "ratePlanComCafeId",
+      "ratePlanSemCafeOptionIds",
+      "ratePlanComCafeOptionIds",
+      "roomTypes",
+      "ratePlans",
+      "ratePlanOptionIds",
+      "channelRatePlans",
+      "channels",
+      "bookingSemCafeChannelId",
+      "bookingComCafeChannelId",
+      "airbnbChannelId",
+      "bookingSemCafeHotelId",
+      "bookingComCafeHotelId",
+      "airbnbSemCafeListingIds",
+      "airbnbComCafeListingIds",
+      "airbnbTwinListingIds",
+      "minStayType",
       "currency",
       "timezone",
       "stateLengthDays"

@@ -250,6 +250,61 @@ export function verifyChannexHmacSignature(
 }
 
 /**
+ * Propagates Channex webhook event type (`booking_cancellation` / `booking_modification`)
+ * into a booking revision payload when `attrs.status` is absent.
+ */
+function injectWebhookEventFallback(payloadObj, evt) {
+  if (!payloadObj || typeof payloadObj !== "object" || !evt) return payloadObj;
+  const copy = { ...payloadObj, _webhookEvent: evt };
+  const inferredStatus =
+    evt === "booking_cancellation"
+      ? "cancelled"
+      : evt === "booking_modification"
+        ? "modified"
+        : null;
+  if (inferredStatus) {
+    if (copy.data && typeof copy.data === "object") {
+      copy.data = { ...copy.data };
+      if (copy.data.attributes && typeof copy.data.attributes === "object" && !copy.data.attributes.status) {
+        copy.data.attributes = { ...copy.data.attributes, status: inferredStatus };
+      } else if (!copy.data.attributes && !copy.data.status) {
+        copy.data.status = inferredStatus;
+      }
+    } else if (copy.attributes && typeof copy.attributes === "object" && !copy.attributes.status) {
+      copy.attributes = { ...copy.attributes, status: inferredStatus };
+    } else if (!copy.attributes && !copy.status) {
+      copy.status = inferredStatus;
+    }
+  }
+  return copy;
+}
+
+/**
+ * Checks whether a Channex booking revision payload carries full booking details
+ * (or cancellation identifiers sufficient to process without fetching the full revision).
+ */
+function hasChannexRevisionFullDetails(obj, evt = "") {
+  return Boolean(
+    obj?.attributes?.rooms ||
+    obj?.rooms ||
+    obj?.data?.attributes?.rooms ||
+    obj?.attributes?.arrival_date ||
+    obj?.arrival_date ||
+    obj?.data?.attributes?.arrival_date ||
+    (evt === "booking_cancellation" &&
+      (obj?.ota_reservation_code ||
+        obj?.attributes?.ota_reservation_code ||
+        obj?.data?.attributes?.ota_reservation_code ||
+        obj?.booking_id ||
+        obj?.attributes?.booking_id ||
+        obj?.data?.attributes?.booking_id ||
+        obj?.unique_id ||
+        obj?.attributes?.unique_id ||
+        obj?.data?.attributes?.unique_id))
+  );
+}
+
+/**
  * Creates Express Router for inbound callbacks (Channex.io v1 & WebBookingPro):
  * - POST /channex (Channex.io v1 Webhook with HMAC-SHA256 verification)
  * - POST /BookingCreate (JSON)
@@ -405,25 +460,15 @@ export function createWbpCallbackRouter(options = {}) {
 
       // If the webhook is a lightweight notification (send_data: false or non_acked_booking)
       // without inline rooms/dates, fetch the revision by ID or trigger pollChannexFeed()
-      let revisionPayload = rawInner;
-      const checkHasFullDetails = (obj) =>
-        Boolean(
-          obj?.attributes?.rooms ||
-          obj?.rooms ||
-          obj?.data?.attributes?.rooms ||
-          obj?.attributes?.arrival_date ||
-          obj?.arrival_date ||
-          obj?.data?.attributes?.arrival_date
-        );
-
-      let hasFullDetails = checkHasFullDetails(revisionPayload);
+      let revisionPayload = injectWebhookEventFallback(rawInner, eventType);
+      let hasFullDetails = hasChannexRevisionFullDetails(revisionPayload, eventType);
 
       if (!hasFullDetails && revisionId && (channexClient?.apiKey || chxCfg.apiKey)) {
         try {
           const revRes = await channexClient.getBookingRevisionById(revisionId);
           if (revRes?.data) {
-            revisionPayload = sanitizeCardDataInMemory(revRes.data);
-            hasFullDetails = checkHasFullDetails(revisionPayload);
+            revisionPayload = injectWebhookEventFallback(sanitizeCardDataInMemory(revRes.data), eventType);
+            hasFullDetails = hasChannexRevisionFullDetails(revisionPayload, eventType);
           }
         } catch (fetchErr) {
           console.warn("[Channex Webhook] Falha ao buscar revision completa:", fetchErr.message);
@@ -437,11 +482,13 @@ export function createWbpCallbackRouter(options = {}) {
           try {
             const activeWorker =
               options.worker ||
+              options.backgroundWorker ||
               new WbpBackgroundWorker({
                 db,
                 storage,
                 channexClient,
-                alertsManager
+                alertsManager,
+                saveDatabase
               });
             const feedResult = await activeWorker.pollChannexFeed({
               propertyId: rawInner?.property_id || body.property_id || channexClient.propertyId
@@ -475,6 +522,11 @@ export function createWbpCallbackRouter(options = {}) {
             },
             alertsManager
           });
+          if (typeof saveDatabase === "function") {
+            try {
+              await Promise.resolve(saveDatabase("channex_webhook_unmapped_quarantine"));
+            } catch (_) {}
+          }
           return res.status(200).json({
             status: "quarantined",
             event: eventType,
@@ -519,9 +571,7 @@ export function createWbpCallbackRouter(options = {}) {
         });
 
         if (typeof saveDatabase === "function") {
-          try {
-            saveDatabase("manual_channex_webhook");
-          } catch (_) {}
+          await Promise.resolve(saveDatabase("manual_channex_webhook"));
         }
 
         await claim.release({ status: "processed", payloadId, result });
@@ -537,7 +587,8 @@ export function createWbpCallbackRouter(options = {}) {
           }
         }
       } catch (procErr) {
-        await claim.release({ status: "error", error: procErr.message });
+        console.error("[Channex Webhook] Erro ao processar revisão OTA:", procErr);
+        await claim.release(null, procErr.message || String(procErr));
       }
 
       return res.status(200).json({ status: "ok", event: eventType, acknowledged: acked, result });
@@ -607,7 +658,7 @@ export function createWbpCallbackRouter(options = {}) {
         await claim.release({ status: "processed", payloadId, result });
       } catch (procErr) {
         console.error("[WBP Callback] Erro ao processar reserva:", procErr);
-        await claim.release({ status: "error", error: procErr.message });
+        await claim.release(null, procErr.message || String(procErr));
       }
 
       return res.status(200).json({});
@@ -783,6 +834,7 @@ export class WbpBackgroundWorker {
     this.client = options.client || null;
     this.channexClient = options.channexClient || new ChannexClient({ db: this.db, ...options });
     this.alertsManager = options.alertsManager || getAlertsManager();
+    this.saveDatabase = typeof options.saveDatabase === "function" ? options.saveDatabase : null;
     this.intervalId = null;
     this.isPolling = false;
     this.intervalMs = options.intervalMs || 15 * 60 * 1000;
@@ -895,26 +947,45 @@ export class WbpBackgroundWorker {
 
         const claim = await this.storage.claimForProcessing(idempotencyKey, payloadId, orderId);
         if (claim.shouldProcess) {
-          const processResult = await processIncomingOTA(sanitized, {
-            db: this.db,
-            storage: this.storage,
-            alertsManager: this.alertsManager
-          });
+          try {
+            const processResult = await processIncomingOTA(sanitized, {
+              db: this.db,
+              storage: this.storage,
+              alertsManager: this.alertsManager,
+              saveDatabase: this.saveDatabase
+            });
 
-          await claim.release({ processedFromChannexFeed: true, result: processResult });
+            if (typeof this.saveDatabase === "function") {
+              await Promise.resolve(this.saveDatabase("channex_poll_feed_processed"));
+            }
 
-          // Mandatory Channex rule: Acknowledge revision ONLY after durable storage and processing!
-          await this.channexClient.ackBookingRevision(revisionId, reqOpts);
-          ackedInBatch++;
-          processedRevisions.push({
-            revisionId,
-            bookingId,
-            orderId,
-            mode: "auto",
-            payloadId,
-            acknowledged: true,
-            result: processResult
-          });
+            await claim.release({ processedFromChannexFeed: true, result: processResult });
+
+            // Mandatory Channex rule: Acknowledge revision ONLY after durable DB save + PMS processing!
+            await this.channexClient.ackBookingRevision(revisionId, reqOpts);
+            ackedInBatch++;
+            processedRevisions.push({
+              revisionId,
+              bookingId,
+              orderId,
+              mode: "auto",
+              payloadId,
+              acknowledged: true,
+              result: processResult
+            });
+          } catch (procErr) {
+            console.error(`[Channex Feed] Erro ao processar revisão ${revisionId}:`, procErr);
+            await claim.release(null, procErr.message || String(procErr));
+            processedRevisions.push({
+              revisionId,
+              bookingId,
+              orderId,
+              mode: "auto",
+              payloadId,
+              acknowledged: false,
+              error: procErr.message || String(procErr)
+            });
+          }
         }
       }
 
@@ -955,42 +1026,90 @@ export class WbpBackgroundWorker {
         this.channexClient?._resolveConfig?.()?.apiKey || this.channexClient?.apiKey || chxCfg.apiKey
       );
 
-      // 1. Startup Recovery: Recover any unprocessed raw payloads from prior crashes
-      const unprocessed = await this.storage.getUnprocessedPayloads();
-      for (const item of unprocessed) {
-        const claim = await this.storage.claimForProcessing(item.idempotencyKey, item.id, item.orderId);
-        if (claim.shouldProcess) {
-          const ep = String(item.endpoint || "").toLowerCase();
-          const chxEvt = ep.startsWith("channex_")
-            ? ep.slice("channex_".length)
-            : String(item.payload?.event || "").toLowerCase().trim();
-          const isNonBookingChannex =
-            (ep.startsWith("channex_") || String(item.idempotencyKey || "").startsWith("chx_evt_")) &&
-            chxEvt &&
-            !CHANNEX_BOOKING_EVENTS.has(chxEvt);
-          if (isNonBookingChannex) {
-            await claim.release({ recovered: true, ignoredNonBooking: true, event: chxEvt });
-            continue;
-          }
-          if (mode === WBP_MODES.AUTO) {
+      // 1. Startup Recovery: SOMENTE executar em mode === "auto"!
+      // Em mode === "observe", NUNCA chamar claim.release() com error=null para não marcar payloads observados como "processed"!
+      if (mode === WBP_MODES.AUTO) {
+        const unprocessed = await this.storage.getUnprocessedPayloads();
+        for (const item of unprocessed) {
+          const claim = await this.storage.claimForProcessing(item.idempotencyKey, item.id, item.orderId);
+          if (claim.shouldProcess) {
+            const ep = String(item.endpoint || "").toLowerCase();
+            const chxEvt = ep.startsWith("channex_")
+              ? ep.slice("channex_".length)
+              : String(item.payload?.event || "").toLowerCase().trim();
+            const isNonBookingChannex =
+              (ep.startsWith("channex_") || String(item.idempotencyKey || "").startsWith("chx_evt_")) &&
+              chxEvt &&
+              !CHANNEX_BOOKING_EVENTS.has(chxEvt);
+            if (isNonBookingChannex) {
+              await claim.release({ recovered: true, ignoredNonBooking: true, event: chxEvt });
+              continue;
+            }
             try {
-              const result = await processIncomingOTA(item.payload, {
+              const isChannexEnvelope =
+                ep.startsWith("channex_") ||
+                String(item.idempotencyKey || "").startsWith("chx_rev_") ||
+                String(item.idempotencyKey || "").startsWith("chx_evt_") ||
+                Boolean(item.payload?.event && item.payload?.payload);
+
+              let recoveryPayload = item.payload;
+              const revIdFromKey = item.idempotencyKey?.startsWith("chx_rev_")
+                ? item.idempotencyKey.replace(/^chx_rev_/, "")
+                : "";
+
+              if (isChannexEnvelope && recoveryPayload && typeof recoveryPayload === "object") {
+                const unwrappedInner =
+                  recoveryPayload.payload && typeof recoveryPayload.payload === "object"
+                    ? recoveryPayload.payload
+                    : recoveryPayload.data && typeof recoveryPayload.data === "object"
+                      ? recoveryPayload
+                      : recoveryPayload;
+                recoveryPayload = injectWebhookEventFallback(unwrappedInner, chxEvt);
+
+                const effectiveRevId =
+                  revIdFromKey ||
+                  String(
+                    recoveryPayload?.revision_id ||
+                      recoveryPayload?.booking_revision_id ||
+                      recoveryPayload?.id ||
+                      item.payload?.revision_id ||
+                      ""
+                  ).trim();
+
+                if (
+                  !hasChannexRevisionFullDetails(recoveryPayload, chxEvt) &&
+                  effectiveRevId &&
+                  hasChannexApiKey
+                ) {
+                  const revRes = await this.channexClient.getBookingRevisionById(effectiveRevId);
+                  if (revRes?.data) {
+                    recoveryPayload = injectWebhookEventFallback(
+                      sanitizeCardDataInMemory(revRes.data),
+                      chxEvt
+                    );
+                  }
+                }
+              }
+
+              const result = await processIncomingOTA(recoveryPayload, {
                 db: this.db,
                 storage: this.storage,
-                alertsManager: this.alertsManager
+                alertsManager: this.alertsManager,
+                saveDatabase: this.saveDatabase
               });
+              if (typeof this.saveDatabase === "function") {
+                await Promise.resolve(this.saveDatabase("channex_recovery_processed"));
+              }
               await claim.release({ recovered: true, result });
-              if (item.idempotencyKey?.startsWith("chx_rev_") && hasChannexApiKey) {
-                const revId = item.idempotencyKey.replace(/^chx_rev_/, "");
-                await this.channexClient.ackBookingRevision(revId);
+              if (revIdFromKey && hasChannexApiKey) {
+                await this.channexClient.ackBookingRevision(revIdFromKey);
               } else if (item.orderId && this.client) {
                 await this.client.ackBooking({ booking_id: item.orderId });
               }
             } catch (recErr) {
-              await claim.release({ recovered: false, error: recErr.message });
+              console.error("[Channex Recovery] Erro ao recuperar payload:", recErr);
+              await claim.release(null, recErr.message || String(recErr));
             }
-          } else {
-            await claim.release({ recovered: true, mode: "observe" });
           }
         }
       }
@@ -1049,15 +1168,23 @@ export class WbpBackgroundWorker {
             if (mode === WBP_MODES.AUTO) {
               const claim = await this.storage.claimForProcessing(idempotencyKey, payloadId, orderId);
               if (claim.shouldProcess) {
-                const processResult = await processIncomingOTA(sanitized, {
-                  db: this.db,
-                  storage: this.storage,
-                  alertsManager: this.alertsManager
-                });
-
-                await claim.release({ processedFromPolling: true, result: processResult });
-                await this.client.ackBooking({ booking_id: bookingId });
-                processedBookings.push({ bookingId, mode: "auto", payloadId, result: processResult });
+                try {
+                  const processResult = await processIncomingOTA(sanitized, {
+                    db: this.db,
+                    storage: this.storage,
+                    alertsManager: this.alertsManager,
+                    saveDatabase: this.saveDatabase
+                  });
+                  if (typeof this.saveDatabase === "function") {
+                    await Promise.resolve(this.saveDatabase("wbp_polling_processed"));
+                  }
+                  await claim.release({ processedFromPolling: true, result: processResult });
+                  await this.client.ackBooking({ booking_id: bookingId });
+                  processedBookings.push({ bookingId, mode: "auto", payloadId, result: processResult });
+                } catch (wbpProcErr) {
+                  console.error(`[WBP Polling] Erro ao processar reserva ${bookingId}:`, wbpProcErr);
+                  await claim.release(null, wbpProcErr.message || String(wbpProcErr));
+                }
               }
             }
           }

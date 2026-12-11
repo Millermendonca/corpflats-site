@@ -116,7 +116,11 @@ export class WbpAlertsManager {
     this.zapiSender = options.zapiSender || null;
     this.emailSender = options.emailSender || null;
     this.notificationSender = options.notificationSender || null;
-    this.serverBaseUrl = options.serverBaseUrl || process.env.SERVER_BASE_URL || "https://guestflow.corpflats.com.br";
+    this.serverBaseUrl =
+      options.serverBaseUrl ||
+      process.env.SERVER_BASE_URL ||
+      process.env.PUBLIC_APP_URL ||
+      "https://corpflats.com.br";
     this.schedulerTimer = null;
     this.sentAlertsLog = [];
   }
@@ -275,7 +279,7 @@ export class WbpAlertsManager {
     const reason = quarantineRecord.reason || "OVERBOOKING";
 
     // Toggle discrimination: overbooking vs general quarantine
-    const isOverbooking = reason === "OVERBOOKING";
+    const isOverbooking = reason === "OVERBOOKING" || reason === "CATEGORY_OVERBOOKING";
     const isTriggerEnabled = isOverbooking
       ? Boolean(settings.triggers.onOverbooking)
       : Boolean(settings.triggers.onQuarantine);
@@ -307,7 +311,7 @@ export class WbpAlertsManager {
 💰 *Valor*: R$ ${totalPrice} (${paymentCollect})
 
 *Ação Necessária*: Acesse a Central de Quarentena para verificar conflitos ou alocar manualmente:
-🔗 ${this.serverBaseUrl}/wbp/quarantine/${quarantineRecord.id}`;
+🔗 ${this.serverBaseUrl}/quarentena?id=${encodeURIComponent(quarantineRecord.id)}`;
 
     // Internal system notification
     this.pushNotification(db, {
@@ -343,12 +347,12 @@ export class WbpAlertsManager {
     const elapsed = failurePayload.elapsedMinutes || 15;
     const errorMsg = failurePayload.error || "Erro de rede / timeout";
 
-    const subject = `🚨 [ALERTA CRÍTICO] Falha na Sincronização ARI com WebBookingPro (> ${elapsed} min)`;
+    const subject = `🚨 [ALERTA CRÍTICO] Falha na Sincronização ARI com Channex.io (Channel Manager) (> ${elapsed} min)`;
     const text =
 `🚨 *ALERTA DE SISTEMA: Falha Crítica de Sincronização ARI*
 *CorpFlats Soho Residence*
 
-A sincronização de disponibilidade e tarifas com a WebBookingPro está falhando há *${elapsed} minutos*!
+A sincronização de disponibilidade e tarifas com a Channex.io (Channel Manager) está falhando há *${elapsed} minutos*!
 
 ❌ *Último Erro*: ${errorMsg}
 ⚠️ *Risco Operacional*: O channel manager pode vender diárias desatualizadas nas OTAs (risco de overbooking).
@@ -382,13 +386,13 @@ Por favor, verifique a conexão do servidor e os logs de auditoria.`;
 `✅ *RECUPERAÇÃO ARI: Sincronização Restabelecida*
 *CorpFlats Soho Residence*
 
-A comunicação e o envio de disponibilidade/tarifas com a WebBookingPro foram restabelecidos com sucesso.`;
+A comunicação e o envio de disponibilidade/tarifas com a Channex.io (Channel Manager) foram restabelecidos com sucesso.`;
 
     this.pushNotification(db, {
       category: "wbp_sync",
       severity: "info",
       title: "Sincronização ARI Restabelecida",
-      message: "Envio de ARI para WebBookingPro normalizado."
+      message: "Envio de ARI para Channex.io (Channel Manager) normalizado."
     });
 
     if (settings.channels.whatsapp && settings.recipients.adminWhatsApp) {
@@ -558,7 +562,7 @@ A alteração de preço para o plano *${planId}* na data *${date}* foi retida pe
 
 🛑 *Fila de Quarentena*: ${pendingQuarantine.length} pendentes${pendingQuarantine.length > 0 ? ` (Atenção: ${pendingQuarantine[0].reason} em ${pendingQuarantine[0].checkinDate})` : ""}
 
-🔄 *Saúde da Integração WBP*:
+🔄 *Saúde da Integração Channex.io*:
    • Status ARI: ✅ Conectado
    • Último Sync: ${lastAri}
    • Modo: ${mode.toUpperCase()}
@@ -567,7 +571,7 @@ A alteração de preço para o plano *${planId}* na data *${date}* foi retida pe
    • Check-ins Previstos: ${todayCheckins} (OTA: ${todayOtaCheckins})
    • Check-outs Previstos: ${todayCheckouts}
 
-🔗 Painel Geral: ${this.serverBaseUrl}/wbp/inbox
+🔗 Painel Geral: ${this.serverBaseUrl}/caixa-entrada-ota
 ────────────────────────────`;
 
     const subject = `📊 [RESUMO DIÁRIO] Operação OTA CorpFlats — ${todayStr}`;

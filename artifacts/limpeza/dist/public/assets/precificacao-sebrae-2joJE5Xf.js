@@ -1,0 +1,1 @@
+import{j as r}from"./vendor-react-TjzkMEfN.js";import i from"./tarifas-B408hBwY.js";import"./index.js";import"./vendor-radix-DfNxjuUB.js";import"./vendor-icons-D6wBWy6f.js";import"./switch-CCEoPl8d.js";import"./tabs-B8aZiq4a.js";import"./select-sBi56_RY.js";import"./table-CVoTYXGq.js";function u(){return r.jsx(i,{initialTab:"sebrae"})}export{u as default};

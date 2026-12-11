@@ -421,6 +421,314 @@ export function calculateCanonicalAvailability(startDate, endDate, options = {})
 }
 
 /**
+ * Normalizes bed/amenity tag text for deterministic matching (strips accents, emojis, punctuation).
+ * @param {string} val
+ * @returns {string}
+ */
+function normalizeFlatTagText(val) {
+  return String(val || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[–—]/g, "-")
+    .replace(/[^\p{L}\p{N}\s/_-]/gu, " ")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isTwinBedAlias(norm) {
+  if (!norm) return false;
+  if (
+    norm === "2 solteiro" ||
+    norm === "2 camas solteiro" ||
+    norm === "2 camas de solteiro" ||
+    norm === "camas solteiro" ||
+    norm === "camas de solteiro" ||
+    norm === "cama solteiro" ||
+    norm === "cama de solteiro" ||
+    norm === "duas camas de solteiro" ||
+    norm === "duas camas solteiro" ||
+    norm === "solteiro" ||
+    norm === "solteiro_duplo" ||
+    norm === "2_solteiro" ||
+    norm === "twin" ||
+    norm === "2_camas_solteiro" ||
+    norm === "two_single" ||
+    norm === "flat_twin"
+  ) {
+    return true;
+  }
+  return /\b(solteiro|twin|two_single)\b/.test(norm) && !/\b(casal|queen)\b/.test(norm);
+}
+
+function isQueenOnlyBedAlias(norm) {
+  if (!norm) return false;
+  if (
+    norm === "casal" ||
+    norm === "1 casal" ||
+    norm === "cama casal" ||
+    norm === "cama de casal" ||
+    norm === "cama inteira" ||
+    norm === "1 cama de casal" ||
+    norm === "1 cama casal" ||
+    norm === "cama_casal" ||
+    norm === "queen" ||
+    norm === "cama queen" ||
+    norm === "flat_queen"
+  ) {
+    return true;
+  }
+  return /\b(casal|queen)\b/.test(norm) && !/\b(solteiro|twin)\b/.test(norm);
+}
+
+/**
+ * Determines whether a physical flat is convertible to "2 Camas de Solteiro" (Twin).
+ * All 19 Soho flats serve as Flat Queen by default; flats tagged as "2 Camas de Solteiro"
+ * (or bedType === "solteiro_duplo") are convertible and can serve both Flat 2 Solteiro and Flat Queen.
+ *
+ * Precedence:
+ * 1. flat.tags (+ legacy features/amenities if present)
+ * 2. flat.bedType ("solteiro_duplo" vs "casal")
+ * 3. Legacy fallback on flat.colName ONLY when flat.tags is absent/empty and flat.bedType is absent.
+ *
+ * @param {object} flat
+ * @returns {boolean}
+ */
+export function isConvertibleTwinFlat(flat) {
+  if (!flat || typeof flat !== "object") return false;
+
+  const combinedTags = [
+    ...(Array.isArray(flat.tags) ? flat.tags : []),
+    ...(Array.isArray(flat.features) ? flat.features : []),
+    ...(Array.isArray(flat.amenities) ? flat.amenities : [])
+  ].filter((t) => t != null && String(t).trim() !== "");
+
+  if (combinedTags.length > 0) {
+    const hasTwin = combinedTags.some((t) => isTwinBedAlias(normalizeFlatTagText(t)));
+    const hasCasal = combinedTags.some((t) => isQueenOnlyBedAlias(normalizeFlatTagText(t)));
+    if (hasTwin && !hasCasal) return true;
+    if (hasCasal && !hasTwin) return false;
+  }
+
+  if (flat.bedType !== undefined && flat.bedType !== null) {
+    const rawBed = normalizeFlatTagText(flat.bedType);
+    if (isTwinBedAlias(rawBed)) return true;
+    if (isQueenOnlyBedAlias(rawBed)) return false;
+  }
+
+  if (flat.roomCategory === "flat_twin") return true;
+  if (flat.roomCategory === "flat_queen") return false;
+  if (flat.isConvertibleBed === true) return true;
+
+  // Fallback legacy colName ONLY if tags are absent/empty and bedType was not explicitly set
+  const hasExplicitTagsField = Array.isArray(flat.tags) && flat.tags.length > 0;
+  if (!hasExplicitTagsField && !flat.bedType) {
+    const colNorm = normalizeFlatTagText(flat.colName || flat.name || "");
+    if (/\b(solteiro|twin)\b/.test(colNorm)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Returns Brasília (America/Sao_Paulo, UTC-3 year-round) date/time components.
+ * Accepts Date, ISO string, timestamp, or a precomputed { dateStr, hours, minutes, seconds } object.
+ *
+ * @param {Date|string|number|object} [nowInput]
+ * @returns {{ dateStr: string, hours: number, minutes: number, seconds: number, totalSecondsOfDay: number }}
+ */
+export function getBrasiliaDateTime(nowInput = new Date()) {
+  if (
+    nowInput &&
+    typeof nowInput === "object" &&
+    !(nowInput instanceof Date) &&
+    typeof nowInput.dateStr === "string"
+  ) {
+    const hours = Math.max(0, Math.min(23, Number(nowInput.hours ?? 0) || 0));
+    const minutes = Math.max(0, Math.min(59, Number(nowInput.minutes ?? 0) || 0));
+    const seconds = Math.max(0, Math.min(59, Number(nowInput.seconds ?? 0) || 0));
+    return {
+      dateStr: normalizeDateStr(nowInput.dateStr),
+      hours,
+      minutes,
+      seconds,
+      totalSecondsOfDay: hours * 3600 + minutes * 60 + seconds
+    };
+  }
+
+  const d = nowInput instanceof Date ? nowInput : new Date(nowInput || Date.now());
+  const validDate = isNaN(d.getTime()) ? new Date() : d;
+  // Brasília is fixed UTC-3 year-round (no DST since 2019)
+  const brMs = validDate.getTime() - 3 * 60 * 60 * 1000;
+  const br = new Date(brMs);
+  const pad = (n) => String(n).padStart(2, "0");
+  const dateStr = `${br.getUTCFullYear()}-${pad(br.getUTCMonth() + 1)}-${pad(br.getUTCDate())}`;
+  const hours = br.getUTCHours();
+  const minutes = br.getUTCMinutes();
+  const seconds = br.getUTCSeconds();
+
+  return {
+    dateStr,
+    hours,
+    minutes,
+    seconds,
+    totalSecondsOfDay: hours * 3600 + minutes * 60 + seconds
+  };
+}
+
+/**
+ * Calculates Canonical Availability partitioned into Flat Queen and Flat 2 Solteiro (Twin)
+ * for a single stay night, strictly preserving the anti-overbooking invariant:
+ *   avail_queen + avail_twin <= totalFree
+ *
+ * Also enforces the daily 11:00 BRT same-day Twin cutoff in two safe phases:
+ * - Phase 1 ("close_twin", 10:59:30 <= t < 11:00:00): avail_twin = 0, twinClosed = true,
+ *   preserving pre-transfer avail_queen without expanding it yet.
+ * - Phase 2 ("transfer_queen", t >= 11:00:00): avail_twin = 0, twinClosed = true,
+ *   avail_queen = totalFree (100% of free flats, including convertible Twins, sell as Flat Queen).
+ *
+ * @param {object} db
+ * @param {string|Date} dateStr - YYYY-MM-DD
+ * @param {object} [options]
+ * @param {Date|string|number|object} [options.nowBrasilia]
+ * @param {number} [options.twinCutoffHour=11]
+ * @param {"close_twin"|"transfer_queen"|null} [options.cutoffPhase=null]
+ * @param {string|number} [options.excludeReservationId]
+ * @param {string|number} [options.excludePendingHoldReservationId]
+ * @param {number} [options.nowMs]
+ * @returns {{
+ *   date: string,
+ *   totalFree: number,
+ *   queenOnlyFree: number,
+ *   convertibleFree: number,
+ *   queen: number,
+ *   twin: number,
+ *   twinClosed: boolean,
+ *   freeFlats: string[],
+ *   freeQueenOnlyFlats: string[],
+ *   freeConvertibleFlats: string[]
+ * }}
+ */
+export function calculateCanonicalAvailabilityByCategory(db, dateStr, options = {}) {
+  const activeDb = db || (typeof global !== "undefined" && global.db ? global.db : {});
+  const targetDate = normalizeDateStr(dateStr);
+  const flats = getCanonicalFlats(activeDb);
+
+  const freeFlats = [];
+  const freeQueenOnlyFlats = [];
+  const freeConvertibleFlats = [];
+
+  for (const flat of flats) {
+    const blockCheck = checkFlatBlockedOnNight(flat, targetDate, activeDb, options);
+    if (!blockCheck.isBlocked) {
+      const fn = String(flat.number);
+      freeFlats.push(fn);
+      if (isConvertibleTwinFlat(flat)) {
+        freeConvertibleFlats.push(fn);
+      } else {
+        freeQueenOnlyFlats.push(fn);
+      }
+    }
+  }
+
+  const queenOnlyFree = freeQueenOnlyFlats.length;
+  const convertibleFree = freeConvertibleFlats.length;
+  const totalFree = queenOnlyFree + convertibleFree;
+
+  const brNow = getBrasiliaDateTime(options.nowBrasilia || new Date());
+  const todayBrasilia = brNow.dateStr;
+  const twinCutoffHour = Number(
+    options.twinCutoffHour ?? activeDb?.tariffSettings?.twinCutoffHour ?? 11
+  );
+  const cutoffSec = Math.max(0, Math.min(24, twinCutoffHour)) * 3600;
+  const closeTwinStartSec = Math.max(0, cutoffSec - 30);
+
+  let queen = 0;
+  let twin = 0;
+  let twinClosed = false;
+
+  if (targetDate === todayBrasilia) {
+    let effectivePhase = options.cutoffPhase || null;
+    if (!effectivePhase) {
+      if (brNow.totalSecondsOfDay >= cutoffSec) {
+        effectivePhase = "transfer_queen";
+      } else if (brNow.totalSecondsOfDay >= closeTwinStartSec) {
+        effectivePhase = "close_twin";
+      }
+    }
+
+    if (effectivePhase === "close_twin") {
+      twin = 0;
+      twinClosed = true;
+      queen = Math.min(
+        queenOnlyFree > 0 ? queenOnlyFree : Math.max(0, totalFree - convertibleFree),
+        totalFree
+      );
+      return {
+        date: targetDate,
+        totalFree,
+        queenOnlyFree,
+        convertibleFree,
+        queen,
+        twin,
+        twinClosed,
+        freeFlats,
+        freeQueenOnlyFlats,
+        freeConvertibleFlats
+      };
+    }
+
+    if (effectivePhase === "transfer_queen") {
+      twin = 0;
+      twinClosed = true;
+      queen = totalFree;
+      return {
+        date: targetDate,
+        totalFree,
+        queenOnlyFree,
+        convertibleFree,
+        queen,
+        twin,
+        twinClosed,
+        freeFlats,
+        freeQueenOnlyFlats,
+        freeConvertibleFlats
+      };
+    }
+  }
+
+  // Normal partition (future dates, or today before 10:59:30 BRT)
+  if (totalFree === 0) {
+    queen = 0;
+    twin = 0;
+  } else if (totalFree === 1) {
+    queen = 1;
+    twin = 0;
+  } else if (queenOnlyFree === 0 && convertibleFree >= 2) {
+    queen = Math.ceil(convertibleFree / 2);
+    twin = Math.floor(convertibleFree / 2);
+  } else {
+    queen = queenOnlyFree;
+    twin = convertibleFree;
+  }
+
+  return {
+    date: targetDate,
+    totalFree,
+    queenOnlyFree,
+    convertibleFree,
+    queen,
+    twin,
+    twinClosed,
+    freeFlats,
+    freeQueenOnlyFlats,
+    freeConvertibleFlats
+  };
+}
+
+/**
  * Checks for conflicts when creating, moving, or modifying a reservation.
  * Provides NON-BLOCKING conflict warnings for the reception, PMS, and bot.
  *

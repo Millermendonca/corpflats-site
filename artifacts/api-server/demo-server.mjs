@@ -407,6 +407,7 @@ import {
 import { createWbpCallbackRouter, WbpBackgroundWorker, verifyChannexHmacSignature } from "./wbp/callbacks.mjs";
 import { getIntegrationMode, isWbpEnabled, setIntegrationMode, getChannexConfig, updateChannexConfig, WBP_MODES } from "./wbp/config.mjs";
 import { defaultStorage as wbpStorage } from "./wbp/storage.mjs";
+import * as wbpAvailabilityMod from "./wbp/availability.mjs";
 import {
   calculateCanonicalAvailability,
   checkReservationConflicts,
@@ -425,6 +426,7 @@ import {
   STANDARD_SEBRAE_SEASONALITY_FACTORS,
   round2
 } from "./wbp/pricing.mjs";
+import * as wbpAriSyncMod from "./wbp/ari-sync.mjs";
 import {
   getAriSynchronizer,
   notifyPmsMutation,
@@ -451,7 +453,45 @@ import {
   getWbpAlertSettings,
   updateWbpAlertSettings
 } from "./wbp/alerts.mjs";
+import * as wbpClientMod from "./wbp/client.mjs";
 import { WBPClient, ChannexClient } from "./wbp/client.mjs";
+
+export function isFlatConvertibleTwin(flat) {
+  if (!flat || typeof flat !== "object") return false;
+  if (typeof wbpAvailabilityMod.isConvertibleTwinFlat === "function") {
+    return Boolean(wbpAvailabilityMod.isConvertibleTwinFlat(flat));
+  }
+  const tags = Array.isArray(flat.tags) ? flat.tags : [];
+  const joinedTags = tags.map((t) => String(t || "").toLowerCase()).join(" | ");
+  if (/(2\s*camas?\s*(de\s*)?solteiro|solteiro_duplo|\btwin\b)/i.test(joinedTags)) return true;
+  if (/(cama\s*(de\s*)?casal|\bqueen\b|\bcasal\b)/i.test(joinedTags)) return false;
+  const bt = String(flat.bedType || "").toLowerCase().trim();
+  if (bt === "solteiro_duplo" || bt === "twin" || bt === "2 solteiro" || bt === "two_single") return true;
+  if (bt === "casal" || bt === "queen") return false;
+  if (tags.length === 0) {
+    const col = String(flat.colName || "").toLowerCase();
+    if (col.includes("solteiro") || col.includes("twin")) return true;
+  }
+  return false;
+}
+
+export function isReservationTwoSingleBeds(resObj) {
+  if (!resObj || typeof resObj !== "object") return false;
+  if (resObj.twoSingleBeds === true || resObj.twinBeds === true) return true;
+  const pref = String(resObj.bedPreference || "").toLowerCase().trim();
+  if (pref === "two_single" || pref === "twin" || pref === "solteiro_duplo" || pref === "2_solteiro") return true;
+  const bt = String(resObj.bedType || "").toLowerCase().trim();
+  if (
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt === "2 solteiro" ||
+    bt === "2 camas de solteiro"
+  ) {
+    return true;
+  }
+  return false;
+}
 import {
   CreditCardVault,
   getCardVault,
@@ -2714,7 +2754,25 @@ if (pgPool) {
 const wbpAlertsManager = getAlertsManager();
 const wbpClient = new WBPClient({ db });
 const channexClient = new ChannexClient({ db });
-const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbpClient, channexClient, alertsManager: wbpAlertsManager });
+const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbpClient, channexClient, alertsManager: wbpAlertsManager, saveDatabase });
+const startTwinCutoffSchedulerSafe = () => {
+  const startTwinCutoffScheduler = wbpAriSyncMod.startTwinCutoffScheduler;
+  if (typeof startTwinCutoffScheduler === "function") {
+    try {
+      startTwinCutoffScheduler(db, { saveDatabase });
+    } catch (err) {
+      console.warn("[Channex Twin Cutoff] Aviso ao iniciar agendador 11h BRT:", err?.message || err);
+    }
+  }
+};
+const stopTwinCutoffSchedulerSafe = () => {
+  const stopTwinCutoffScheduler = wbpAriSyncMod.stopTwinCutoffScheduler;
+  if (typeof stopTwinCutoffScheduler === "function") {
+    try {
+      stopTwinCutoffScheduler();
+    } catch (_) {}
+  }
+};
 const wbpVault = getCardVault();
 const wbpProvisional = getProvisionalAdapter(wbpClient, db);
 
@@ -2758,10 +2816,12 @@ app.post("/api/wbp/mode", (req, res) => {
         wbpWorker.start();
         wbpAlertsManager.startDailySummaryScheduler(db);
         startCardAutoPurgeScheduler(db, wbpVault);
+        startTwinCutoffSchedulerSafe();
       } else if (updated === "off") {
         wbpWorker.stop();
         wbpAlertsManager.stopDailySummaryScheduler();
         stopCardAutoPurgeScheduler();
+        stopTwinCutoffSchedulerSafe();
       }
     }
     res.json({ success: true, mode: updated });
@@ -2844,8 +2904,9 @@ export const DEFAULT_FEE_SETTINGS = {
   pixInterRate: 0.0,            // 0% Banco Inter PIX Oficial
   mpCreditSpotRate: 3.99,       // 3.99% Mercado Pago Crédito à Vista
   mpCreditInstallmentRate: 5.49,// 5.49% Mercado Pago Crédito Parcelado
-  bookingCommissionRate: 15.0,  // 15.0% Comissão Booking.com
-  airbnbCommissionRate: 15.0,   // 15.0% Comissão Airbnb
+  bookingCommissionRate: 15.0,  // 15.0% Comissão Booking.com Sem Café (13017905)
+  bookingComCafeCommissionRate: 18.0, // 18.0% Comissão Booking.com Com Café (7534145)
+  airbnbCommissionRate: 16.0,   // 16.0% Comissão Airbnb Brasil Host-Only
   directRate: 0.0,              // 0% Vendas Diretas / WhatsApp
   issTaxRate: 6.0               // 6.0% Simples Nacional / ISS
 };
@@ -2900,8 +2961,9 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
       },
       channelMarkups: {
         direct: { channelName: "Venda Direta / Site / WhatsApp", markupPct: 0.0, commissionPct: 0.0, extraMarkupPct: 0.0, discountPct: 0.0 },
-        booking: { channelName: "Booking.com", markupPct: 0.15, commissionPct: 0.15, extraMarkupPct: 0.0, discountPct: 0.0 },
-        airbnb: { channelName: "Airbnb", markupPct: 0.15, commissionPct: 0.15, extraMarkupPct: 0.0, discountPct: 0.0 },
+        booking: { channelName: "Booking.com (Sem Café)", markupPct: 0.15, commissionPct: 0.15, extraMarkupPct: 0.0, discountPct: 0.0 },
+        booking_com_cafe: { channelName: "Booking.com (Com Café)", markupPct: 0.18, commissionPct: 0.18, extraMarkupPct: 0.0, discountPct: 0.0 },
+        airbnb: { channelName: "Airbnb", markupPct: 0.16, commissionPct: 0.16, extraMarkupPct: 0.0, discountPct: 0.0 },
         expedia: { channelName: "Expedia / Outras OTAs", markupPct: 0.18, commissionPct: 0.18, extraMarkupPct: 0.0, discountPct: 0.0 }
       },
       updatedAt: new Date().toISOString()
@@ -2994,14 +3056,15 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
       if (chKey === "direct") {
         mergedCh.discountPct = 0;
         mergedCh.markupPct = Number(mergedCh.markupPct ?? 0);
-      } else if (["booking", "airbnb", "expedia"].includes(chKey)) {
+      } else if (["booking", "booking_com_cafe", "airbnb", "expedia"].includes(chKey)) {
         const commProvided = chPatch.commissionPct !== undefined;
         const extraProvided = chPatch.extraMarkupPct !== undefined;
         const markupOnlyProvided = chPatch.markupPct !== undefined && !commProvided && !extraProvided;
         if (markupOnlyProvided && prevCh.extraMarkupPct === undefined) {
           mergedCh.markupPct = Number(chPatch.markupPct);
         } else {
-          const commVal = Number(mergedCh.commissionPct ?? (chKey === "expedia" ? 0.18 : 0.15));
+          const fallbackComm = chKey === "airbnb" ? 0.16 : ((chKey === "booking_com_cafe" || chKey === "expedia") ? 0.18 : 0.15);
+          const commVal = Number(mergedCh.commissionPct ?? fallbackComm);
           const extraVal = Number(mergedCh.extraMarkupPct ?? 0);
           mergedCh.commissionPct = commVal;
           mergedCh.commissionRate = commVal;
@@ -3039,25 +3102,22 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
     nestedBookingCommPct !== undefined ||
     pmBookingRate !== undefined
   ) {
-    const bPct = partial.channelCommissionPct !== undefined ? Number(partial.channelCommissionPct)
-               : partial.bookingCommissionPct !== undefined ? Number(partial.bookingCommissionPct)
-               : nestedBookingCommPct !== undefined ? Number(nestedBookingCommPct)
-               : partial.avgChannelCommissionPct !== undefined ? Number(partial.avgChannelCommissionPct)
+    const bPct = partial.channelCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.channelCommissionPct, 0)
+               : partial.bookingCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.bookingCommissionPct, 0.15)
+               : nestedBookingCommPct !== undefined ? normalizeCommissionDecimalInput(nestedBookingCommPct, 0.15)
+               : partial.avgChannelCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.avgChannelCommissionPct, 0.15)
                : partial.bookingCommissionRate !== undefined ? (Number(partial.bookingCommissionRate) / 100)
                : (Number(pmBookingRate) / 100);
     const bRate = partial.bookingCommissionRate !== undefined ? Number(partial.bookingCommissionRate)
                 : pmBookingRate !== undefined ? Number(pmBookingRate)
                 : Math.round(bPct * 10000) / 100;
-    const shouldSyncSebraeComm =
-      partial.channelCommissionPct !== undefined ||
-      partial.bookingCommissionRate !== undefined ||
-      partial.avgChannelCommissionPct !== undefined ||
-      pmBookingRate !== undefined;
-    if (shouldSyncSebraeComm) {
-      wbp.channelCommissionPct = bPct;
+    // P0-5: Comissão financeira dos canais NÃO contamina tarifa base SEBRAE (wbp.channelCommissionPct fica em 0)
+    if (partial.channelCommissionPct !== undefined) {
+      wbp.channelCommissionPct = Number(partial.channelCommissionPct) || 0;
     }
     fin.avgChannelCommissionPct = bPct;
     fee.bookingCommissionRate = bRate;
+    tar.bookingSemCafeCommissionPct = bPct;
     if (!tar.channelMarkups) tar.channelMarkups = {};
     if (!tar.channelMarkups.booking) tar.channelMarkups.booking = {};
     tar.channelMarkups.booking.commissionPct = bPct;
@@ -3078,14 +3138,15 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
     nestedAirbnbCommPct !== undefined ||
     pmAirbnbRate !== undefined
   ) {
-    const aPct = partial.airbnbCommissionPct !== undefined ? Number(partial.airbnbCommissionPct)
-               : nestedAirbnbCommPct !== undefined ? Number(nestedAirbnbCommPct)
+    const aPct = partial.airbnbCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.airbnbCommissionPct, 0.16)
+               : nestedAirbnbCommPct !== undefined ? normalizeCommissionDecimalInput(nestedAirbnbCommPct, 0.16)
                : partial.airbnbCommissionRate !== undefined ? (Number(partial.airbnbCommissionRate) / 100)
                : (Number(pmAirbnbRate) / 100);
     const aRate = partial.airbnbCommissionRate !== undefined ? Number(partial.airbnbCommissionRate)
                 : pmAirbnbRate !== undefined ? Number(pmAirbnbRate)
                 : Math.round(aPct * 10000) / 100;
     fee.airbnbCommissionRate = aRate;
+    tar.airbnbCommissionPct = aPct;
     if (!tar.channelMarkups) tar.channelMarkups = {};
     if (!tar.channelMarkups.airbnb) tar.channelMarkups.airbnb = {};
     tar.channelMarkups.airbnb.commissionPct = aPct;
@@ -3692,12 +3753,17 @@ app.post("/api/wbp/restrictions", (req, res) => {
       if (shouldSyncRestrictions) {
         const minD = overallMinDate || body.dateStart || getTodayStr();
         const maxD = overallMaxDate || body.dateEnd || minD;
+        const touchedStopSell =
+          restrictionSegments.some((seg) => Array.isArray(seg.fields) && seg.fields.includes("stop_sell")) ||
+          Boolean(defaults && (defaults.stopSell !== undefined || defaults.close !== undefined)) ||
+          Boolean(overrides && Object.values(overrides).some((o) => o && (o.stopSell !== undefined || o.close !== undefined))) ||
+          Boolean(body.stopSell !== undefined || body.close !== undefined);
         syncScheduled = notifyPmsMutation(db, {
           type: "restrictions_updated",
           minDate: minD,
           maxDate: maxD,
           includeRestrictions: true,
-          includeAvailability: false,
+          includeAvailability: touchedStopSell,
           ...(restrictionSegments.length > 0 ? { restrictionSegments } : {})
         });
       }
@@ -3871,16 +3937,48 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       const isPropertyCollect = item.paymentCollect === "Property";
       const paymentStatus = isPropertyCollect ? "pendente" : "pago_total";
       const totalGross = Number(item.totalPrice || 0);
-      const commAmount = Number((totalGross * 0.15).toFixed(2));
+      const resolveQuarantineCommPct = (channelName, hotelId, hasBreakfast) => {
+        const ch = String(channelName || "").toLowerCase();
+        const hId = String(hotelId || "").trim();
+        if (ch === "booking" && (hId === "7534145" || hasBreakfast)) {
+          const cfgComCafe = Number(db?.tariffSettings?.bookingComCafeCommissionPct ?? db?.tariffSettings?.channelMarkups?.booking_com_cafe?.commissionPct);
+          if (Number.isFinite(cfgComCafe) && cfgComCafe > 0 && cfgComCafe < 1) return cfgComCafe;
+          return 0.18;
+        }
+        const cfgPct = Number(db?.tariffSettings?.channelMarkups?.[ch]?.commissionPct);
+        if (Number.isFinite(cfgPct) && cfgPct > 0 && cfgPct < 1) return cfgPct;
+        if (ch === "airbnb") return 0.16;
+        if (ch === "booking") return 0.15;
+        if (ch === "expedia") return 0.18;
+        return 0.15;
+      };
+      const commAmount =
+        item.commissionAmount !== undefined && item.commissionAmount !== null && Number.isFinite(Number(item.commissionAmount))
+          ? Number(Number(item.commissionAmount).toFixed(2))
+          : Number((totalGross * resolveQuarantineCommPct(item.channel, item.hotelId || item.otaHotelId, Boolean(item.breakfastIncluded))).toFixed(2));
       const netAmount = Number((totalGross - commAmount).toFixed(2));
       const paidAmount = isPropertyCollect ? 0 : totalGross;
       const hasCard = Boolean(item.hasCard || item.cardReference);
+      const itemIsTwoSingle = isReservationTwoSingleBeds(item);
+      const matchedCrmGuest = (db.guests || []).find((g) => {
+        if (!g) return false;
+        if (item.guestId && String(g.id) === String(item.guestId)) return true;
+        if (item.guestEmail && g.email && String(g.email).trim().toLowerCase() === String(item.guestEmail).trim().toLowerCase()) return true;
+        const gPh = String(g.phone || g.whatsapp || "").replace(/\D/g, "");
+        const iPh = String(item.guestPhone || "").replace(/\D/g, "");
+        if (iPh.length >= 10 && gPh.length >= 10 && gPh.slice(-9) === iPh.slice(-9)) return true;
+        if (item.guestName && (g.fullName || g.name) && String(g.fullName || g.name).trim().toLowerCase() === String(item.guestName).trim().toLowerCase()) return true;
+        return false;
+      });
+      const resolvedOtaCode = item.otaReservationCode || item.ota_reservation_code || null;
 
       const newRes = {
         id: nextId,
         code,
         flatId: flatObj.id,
         flatNumber: String(resolvedFlatNumber),
+        guestId: matchedCrmGuest?.id || item.guestId || null,
+        guestCode: matchedCrmGuest?.guestCode || item.guestCode || null,
         guestName: item.guestName,
         guestEmail: item.guestEmail,
         guestPhone: item.guestPhone,
@@ -3891,6 +3989,10 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
         children: item.children || 0,
         totalAmount: totalGross,
         dailyRate: item.nights > 0 ? Number((totalGross / item.nights).toFixed(2)) : totalGross,
+        dailyRates: Array.isArray(item.dailyRates) ? item.dailyRates : [],
+        cleaningFee: Number(item.cleaningFee || 0),
+        notes: item.notes || "",
+        specialRequests: item.specialRequests || item.notes || "",
         paidAmount,
         netAmount,
         commissionAmount: commAmount,
@@ -3899,6 +4001,8 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
         cardExpMonth: item.cardReference?.cardExpMonth || item.cardExpMonth || "",
         cardExpYear: item.cardReference?.cardExpYear || item.cardExpYear || "",
         hasCard,
+        isVirtualCard: Boolean(item.isVirtualCard),
+        virtualCardMeta: item.virtualCardMeta || null,
         vaultStatus: hasCard ? "active" : undefined,
         paymentStatus,
         paymentMethod: item.channel,
@@ -3909,8 +4013,19 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
         wbpBookingId: item.bookingId || item.externalOrderId,
         channexBookingId: item.channexBookingId || null,
         channexRevisionId: item.channexRevisionId || null,
+        otaReservationCode: resolvedOtaCode,
+        ota_reservation_code: resolvedOtaCode,
+        deposits: item.deposits ?? null,
+        collectedTaxes: item.collectedTaxes ?? null,
         breakfastIncluded: Boolean(item.breakfastIncluded),
+        includeBreakfast: Boolean(item.breakfastIncluded),
+        hasBreakfast: Boolean(item.breakfastIncluded),
         ratePlanId: item.ratePlanId || "sem_cafe",
+        requestedRoomCategory: item.requestedRoomCategory || null,
+        twoSingleBeds: itemIsTwoSingle,
+        twinBeds: itemIsTwoSingle,
+        bedPreference: itemIsTwoSingle ? "two_single" : (item.bedPreference || "queen"),
+        bedType: itemIsTwoSingle ? "solteiro_duplo" : (item.bedType || "casal"),
         status: "ativa",
         pixTxId: null,
         pixCopiaECola: null,
@@ -4003,6 +4118,17 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       item.createdReservationCode = existingRes.code;
 
       saveDatabase("wbp_quarantine_linked_manual");
+      try {
+        const cin = existingRes.checkinDate || item.checkinDate;
+        const cout = existingRes.checkoutDate || item.checkoutDate;
+        if (cin && cout && typeof notifyPmsMutation === "function") {
+          notifyPmsMutation(db, {
+            type: "quarantine_linked_manual",
+            checkinDate: cin,
+            checkoutDate: cout
+          });
+        }
+      } catch (_) {}
 
       return res.json({
         success: true,
@@ -4035,6 +4161,15 @@ app.post("/api/wbp/quarantine/:id/reject", (req, res) => {
     item.resolutionNotes = notes || reason || "Rejeitado pelo operador";
 
     saveDatabase("wbp_quarantine_rejected");
+    try {
+      if (item.checkinDate && item.checkoutDate && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(db, {
+          type: "quarantine_rejected",
+          checkinDate: item.checkinDate,
+          checkoutDate: item.checkoutDate
+        });
+      }
+    } catch (_) {}
     res.json({ success: true, rejected: true, item });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -4078,6 +4213,17 @@ app.post("/api/wbp/quarantine/:id/link", (req, res) => {
     item.createdReservationCode = existingRes.code;
 
     saveDatabase("wbp_quarantine_linked_manual");
+    try {
+      const cin = existingRes.checkinDate || item.checkinDate;
+      const cout = existingRes.checkoutDate || item.checkoutDate;
+      if (cin && cout && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(db, {
+          type: "quarantine_linked_manual",
+          checkinDate: cin,
+          checkoutDate: cout
+        });
+      }
+    } catch (_) {}
     res.json({ success: true, linked: true, reservation: existingRes, item });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -4341,14 +4487,15 @@ app.get("/api/wbp/inbox", (req, res) => {
     const items = [...mappedQuarantine, ...mappedInbox];
     const mode = getIntegrationMode(db);
     const ariStatus = typeof getAriSynchronizer === "function" ? getAriSynchronizer().getStatus() : {};
-    const lastAriMs = ariStatus?.lastSyncAt ? Date.now() - new Date(ariStatus.lastSyncAt).getTime() : 0;
+    const lastAriTs = ariStatus?.lastSyncTimestamp || ariStatus?.lastSyncAt || null;
+    const lastAriMs = lastAriTs ? Date.now() - new Date(lastAriTs).getTime() : 0;
     const telemetry = {
       mode,
       lastPollingMinutesAgo: 0,
-      lastAriSyncSecondsAgo: ariStatus?.lastSyncAt ? Math.max(0, Math.floor(lastAriMs / 1000)) : 0,
+      lastAriSyncSecondsAgo: lastAriTs ? Math.max(0, Math.floor(lastAriMs / 1000)) : 0,
       pendingQuarantineCount: mappedQuarantine.length,
       isPollingActive: mode !== "off",
-      isAriSyncing: Boolean(ariStatus?.syncInProgress)
+      isAriSyncing: Boolean(ariStatus?.isPending ?? ariStatus?.syncInProgress)
     };
 
     res.json({
@@ -4604,8 +4751,31 @@ app.get("/api/wbp/channex/config", (req, res) => {
         propertyId: cfg.propertyId,
         groupId: cfg.groupId,
         roomTypeId: cfg.roomTypeId,
+        roomTypeQueenId: cfg.roomTypeQueenId || cfg.roomTypes?.queen?.roomTypeId || cfg.roomTypes?.flat_queen?.roomTypeId || cfg.roomTypeId || "",
+        roomTypeTwinId: cfg.roomTypeTwinId || cfg.roomTypes?.twin?.roomTypeId || cfg.roomTypes?.flat_twin?.roomTypeId || "",
         ratePlanSemCafeId: cfg.ratePlanSemCafeId,
         ratePlanComCafeId: cfg.ratePlanComCafeId,
+        ratePlanSemCafeOptionIds: cfg.ratePlanSemCafeOptionIds || [],
+        ratePlanComCafeOptionIds: cfg.ratePlanComCafeOptionIds || [],
+        roomTypes: cfg.roomTypes || null,
+        ratePlans: cfg.ratePlans || null,
+        ratePlanQueenSemCafeId: cfg.ratePlanQueenSemCafeId || cfg.ratePlans?.queen_sem_cafe?.id || cfg.ratePlans?.queen_sem_cafe || cfg.roomTypes?.flat_queen?.ratePlanSemCafeId || cfg.ratePlanSemCafeId || "",
+        ratePlanQueenComCafeId: cfg.ratePlanQueenComCafeId || cfg.ratePlans?.queen_com_cafe?.id || cfg.ratePlans?.queen_com_cafe || cfg.roomTypes?.flat_queen?.ratePlanComCafeId || cfg.ratePlanComCafeId || "",
+        ratePlanQueenAirbnbComCafeId: cfg.ratePlanQueenAirbnbComCafeId || cfg.ratePlans?.queen_airbnb_com_cafe?.id || cfg.ratePlans?.queen_airbnb_com_cafe || cfg.roomTypes?.flat_queen?.ratePlanAirbnbComCafeId || "",
+        ratePlanTwinSemCafeId: cfg.ratePlanTwinSemCafeId || cfg.ratePlans?.twin_sem_cafe?.id || cfg.ratePlans?.twin_sem_cafe || cfg.roomTypes?.flat_twin?.ratePlanSemCafeId || "",
+        ratePlanTwinComCafeId: cfg.ratePlanTwinComCafeId || cfg.ratePlans?.twin_com_cafe?.id || cfg.ratePlans?.twin_com_cafe || cfg.roomTypes?.flat_twin?.ratePlanComCafeId || "",
+        ratePlanTwinAirbnbComCafeId: cfg.ratePlanTwinAirbnbComCafeId || cfg.ratePlans?.twin_airbnb_com_cafe?.id || cfg.ratePlans?.twin_airbnb_com_cafe || cfg.roomTypes?.flat_twin?.ratePlanAirbnbComCafeId || "",
+        bookingSemCafeChannelId: cfg.bookingSemCafeChannelId || "",
+        bookingComCafeChannelId: cfg.bookingComCafeChannelId || "",
+        airbnbChannelId: cfg.airbnbChannelId || "",
+        airbnbSemCafeListingIds: Array.isArray(cfg.airbnbSemCafeListingIds) ? cfg.airbnbSemCafeListingIds : (cfg.airbnbListings?.semCafeListingIds || []),
+        airbnbComCafeListingIds: Array.isArray(cfg.airbnbComCafeListingIds) ? cfg.airbnbComCafeListingIds : (cfg.airbnbListings?.comCafeListingIds || []),
+        airbnbTwinListingIds: Array.isArray(cfg.airbnbTwinListingIds) ? cfg.airbnbTwinListingIds : (cfg.airbnbListings?.twinListingIds || []),
+        airbnbListings: {
+          semCafeListingIds: Array.isArray(cfg.airbnbSemCafeListingIds) ? cfg.airbnbSemCafeListingIds : (cfg.airbnbListings?.semCafeListingIds || []),
+          comCafeListingIds: Array.isArray(cfg.airbnbComCafeListingIds) ? cfg.airbnbComCafeListingIds : (cfg.airbnbListings?.comCafeListingIds || []),
+          twinListingIds: Array.isArray(cfg.airbnbTwinListingIds) ? cfg.airbnbTwinListingIds : (cfg.airbnbListings?.twinListingIds || [])
+        },
         currency: cfg.currency,
         timezone: cfg.timezone,
         stateLengthDays: cfg.stateLengthDays
@@ -4929,6 +5099,596 @@ app.post("/api/wbp/channex/setup-webhook", async (req, res) => {
       callbackUrl: targetUrl,
       isSigned: Boolean(isSigned && signingKeyId),
       createdNewSecret
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Helper & Endpoints de Tarifas Independentes e Gross-Up Channex (P0-5 / V4) ──
+function normalizeCommissionDecimalInput(raw, fallback) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return n >= 1 ? Math.round((n / 100) * 10000) / 10000 : Math.round(n * 10000) / 10000;
+}
+
+export function buildChannexChannelPricingPreview(targetDb = db) {
+  const tar = targetDb === db ? getTariffSettings() : (targetDb?.tariffSettings || {});
+  const cfg = getChannexConfig(targetDb);
+  const restr = getWbpRestrictionsState(targetDb);
+
+  const semCafeBase = Number(tar.baseDailyRate || 216.49);
+  const comCafeBaseRate = Number(tar.comCafeBaseRate ?? 260);
+  const comCafeExtraGuestNet = Number(tar.comCafeExtraGuestNet ?? tar.breakfastSurchargePerGuest ?? 20);
+  const twinSurchargePerNight = Number(tar.twinSurchargePerNight ?? 20);
+  const bookingGeniusMarkupPct = Number(tar.bookingGeniusMarkupPct ?? 17.65);
+  const cleaningFeeNet = Number(tar.cleaningFeeNet ?? tar.cleaningFeeSemCafe ?? 50);
+  const petFeeNet = Number(tar.petFeeNet ?? tar.petFee ?? 40);
+  const twinCutoffHour = Number(tar.twinCutoffHour ?? 11);
+  const airbnbComCafeStopSellThreshold = Number(tar.airbnbComCafeStopSellThreshold ?? 2);
+  const bookingSemCafeCommissionPct = normalizeCommissionDecimalInput(
+    tar.bookingSemCafeCommissionPct ?? tar.channelMarkups?.booking?.commissionPct,
+    0.15
+  );
+  const bookingComCafeCommissionPct = normalizeCommissionDecimalInput(
+    tar.bookingComCafeCommissionPct ?? tar.channelMarkups?.booking_com_cafe?.commissionPct,
+    0.18
+  );
+  const airbnbCommissionPct = normalizeCommissionDecimalInput(
+    tar.airbnbCommissionPct ?? tar.channelMarkups?.airbnb?.commissionPct,
+    0.16
+  );
+
+  const grossUpDiv = (net, commDec) => {
+    const denom = 1 - commDec;
+    return denom > 0 ? Math.ceil(net / denom) : Math.ceil(net);
+  };
+  const grossUpPct = (commDec) => {
+    const denom = 1 - commDec;
+    return denom > 0 ? Math.round(((1 / denom - 1) * 100) * 100) / 100 : 0;
+  };
+
+  return {
+    settings: {
+      applyPlatformCommissionToOtaSync: Boolean(tar.applyPlatformCommissionToOtaSync),
+      baseDailyRate: semCafeBase,
+      comCafeBaseRate,
+      comCafeExtraGuestNet,
+      comCafeOverrides: tar.comCafeOverrides && typeof tar.comCafeOverrides === "object" ? tar.comCafeOverrides : {},
+      breakfastSurchargePerGuest: Number(tar.breakfastSurchargePerGuest ?? 20),
+      twinSurchargePerNight,
+      bookingGeniusMarkupPct,
+      cleaningFeeNet,
+      petFeeNet,
+      twinCutoffHour,
+      airbnbComCafeStopSellThreshold,
+      bookingSemCafeCommissionPct,
+      bookingComCafeCommissionPct,
+      airbnbCommissionPct,
+      min_los_weekday: Number(tar.min_los_weekday ?? restr?.defaults?.min_los_weekday ?? 1),
+      min_los_weekend: Number(tar.min_los_weekend ?? restr?.defaults?.min_los_weekend ?? 1),
+      max_los: Number(tar.max_los ?? restr?.defaults?.max_los ?? 90)
+    },
+    channels: {
+      bookingSemCafeChannelId: cfg.bookingSemCafeChannelId || "",
+      bookingComCafeChannelId: cfg.bookingComCafeChannelId || "",
+      airbnbChannelId: cfg.airbnbChannelId || "",
+      airbnbSemCafeListingIds: Array.isArray(cfg.airbnbSemCafeListingIds) ? cfg.airbnbSemCafeListingIds : (cfg.airbnbListings?.semCafeListingIds || []),
+      airbnbComCafeListingIds: Array.isArray(cfg.airbnbComCafeListingIds) ? cfg.airbnbComCafeListingIds : (cfg.airbnbListings?.comCafeListingIds || []),
+      airbnbTwinListingIds: Array.isArray(cfg.airbnbTwinListingIds) ? cfg.airbnbTwinListingIds : (cfg.airbnbListings?.twinListingIds || []),
+      airbnbListings: {
+        semCafeListingIds: Array.isArray(cfg.airbnbSemCafeListingIds) ? cfg.airbnbSemCafeListingIds : (cfg.airbnbListings?.semCafeListingIds || []),
+        comCafeListingIds: Array.isArray(cfg.airbnbComCafeListingIds) ? cfg.airbnbComCafeListingIds : (cfg.airbnbListings?.comCafeListingIds || []),
+        twinListingIds: Array.isArray(cfg.airbnbTwinListingIds) ? cfg.airbnbTwinListingIds : (cfg.airbnbListings?.twinListingIds || [])
+      },
+      roomTypes: cfg.roomTypes || null
+    },
+    previews: {
+      bookingSemCafe: {
+        commissionPct: Math.round(bookingSemCafeCommissionPct * 10000) / 100,
+        commissionGrossUpPct: grossUpPct(bookingSemCafeCommissionPct),
+        geniusMarkupPct: bookingGeniusMarkupPct,
+        cleaningFeeGross: grossUpDiv(cleaningFeeNet, bookingSemCafeCommissionPct),
+        petFeeGross: grossUpDiv(petFeeNet, bookingSemCafeCommissionPct)
+      },
+      bookingComCafe: {
+        commissionPct: Math.round(bookingComCafeCommissionPct * 10000) / 100,
+        commissionGrossUpPct: grossUpPct(bookingComCafeCommissionPct),
+        cleaningFeeGross: 0,
+        petFeeGross: grossUpDiv(petFeeNet, bookingComCafeCommissionPct),
+        availabilityOffset: airbnbComCafeStopSellThreshold
+      },
+      airbnb: {
+        commissionPct: Math.round(airbnbCommissionPct * 10000) / 100,
+        commissionGrossUpPct: grossUpPct(airbnbCommissionPct),
+        cleaningFeeSemCafeGross: grossUpDiv(cleaningFeeNet, airbnbCommissionPct),
+        cleaningFeeComCafeGross: 0,
+        petFeeGross: grossUpDiv(petFeeNet, airbnbCommissionPct),
+        comCafeExtraGuestGrossClamped: Math.max(30, grossUpDiv(comCafeExtraGuestNet, airbnbCommissionPct))
+      }
+    }
+  };
+}
+
+export function applyTariffAndChannexPricingUpdate(targetDb = db, body = {}) {
+  const current = targetDb === db ? getTariffSettings() : (targetDb.tariffSettings || (targetDb.tariffSettings = {}));
+  const wbpState = WbpPricingManager.getPricingState(targetDb);
+  const wbpSettings = wbpState?.settings || {};
+  const restrState = getWbpRestrictionsState(targetDb);
+  if (!targetDb.siteConfig) targetDb.siteConfig = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG));
+  if (!targetDb.siteConfig.bedConfig) targetDb.siteConfig.bedConfig = { ...DEFAULT_SITE_CONFIG.bedConfig };
+  if (!targetDb.siteConfig.ratePlans) targetDb.siteConfig.ratePlans = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG.ratePlans));
+  if (!targetDb.siteConfig.petPolicy) targetDb.siteConfig.petPolicy = { ...DEFAULT_SITE_CONFIG.petPolicy };
+  if (!targetDb.settings) targetDb.settings = {};
+  if (!targetDb.settings.feeSettings) targetDb.settings.feeSettings = { ...DEFAULT_FEE_SETTINGS };
+
+  const changedFlags = {
+    rates: false,
+    restrictions: false,
+    bookingMarkup: false,
+    bookingComCafeOffset: false,
+    airbnbFees: false,
+    availability: false
+  };
+
+  const {
+    mode,
+    baseDailyRate,
+    weekendMarkupPct,
+    channelMarkups,
+    stayDiscounts,
+    corporateDiscounts,
+    breakfastSurchargePerGuest,
+    extraBedFee,
+    cardMarkupPercent,
+    pixDiscountPercent,
+    directDiscountPercent,
+    applyPlatformCommissionToOtaSync,
+    comCafeBaseRate,
+    comCafeExtraGuestNet,
+    comCafeOverrides,
+    twinSurchargePerNight,
+    bookingGeniusMarkupPct,
+    cleaningFeeNet,
+    cleaningFeeSemCafe,
+    cleaningFee,
+    petFeeNet,
+    petFee,
+    twinCutoffHour,
+    airbnbComCafeStopSellThreshold,
+    bookingSemCafeCommissionPct,
+    bookingComCafeCommissionPct,
+    airbnbCommissionPct,
+    min_los_weekday,
+    min_los_weekend,
+    max_los
+  } = body || {};
+
+  if (mode && (mode === "auto" || mode === "manual")) {
+    current.mode = mode;
+    changedFlags.rates = true;
+  }
+  if (baseDailyRate !== undefined && Number.isFinite(Number(baseDailyRate))) {
+    current.baseDailyRate = Number(baseDailyRate);
+    if (targetDb.siteConfig.ratePlans.room_only) {
+      targetDb.siteConfig.ratePlans.room_only.dailyRate = Number(baseDailyRate);
+    }
+    changedFlags.rates = true;
+  }
+  if (weekendMarkupPct !== undefined && Number.isFinite(Number(weekendMarkupPct))) {
+    current.weekendMarkupPct = Number(weekendMarkupPct);
+    changedFlags.rates = true;
+  }
+  if (breakfastSurchargePerGuest !== undefined && Number.isFinite(Number(breakfastSurchargePerGuest))) {
+    current.breakfastSurchargePerGuest = Math.max(0, Number(breakfastSurchargePerGuest));
+    wbpSettings.breakfastSurchargePerGuest = current.breakfastSurchargePerGuest;
+    changedFlags.rates = true;
+  }
+  if (comCafeBaseRate !== undefined && Number.isFinite(Number(comCafeBaseRate)) && Number(comCafeBaseRate) > 0) {
+    current.comCafeBaseRate = Math.round(Number(comCafeBaseRate) * 100) / 100;
+    wbpSettings.comCafeBaseRate = current.comCafeBaseRate;
+    if (targetDb.siteConfig.ratePlans.with_breakfast) {
+      targetDb.siteConfig.ratePlans.with_breakfast.dailyRate = current.comCafeBaseRate;
+      targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeEnabled = false;
+      targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeAmount = 0;
+    }
+    changedFlags.rates = true;
+  }
+  if (comCafeExtraGuestNet !== undefined && Number.isFinite(Number(comCafeExtraGuestNet))) {
+    current.comCafeExtraGuestNet = Math.max(0, Math.round(Number(comCafeExtraGuestNet) * 100) / 100);
+    wbpSettings.comCafeExtraGuestNet = current.comCafeExtraGuestNet;
+    changedFlags.rates = true;
+    changedFlags.airbnbFees = true;
+  }
+  if (comCafeOverrides && typeof comCafeOverrides === "object" && !Array.isArray(comCafeOverrides)) {
+    const mergedOv = { ...(current.comCafeOverrides && typeof current.comCafeOverrides === "object" ? current.comCafeOverrides : {}) };
+    for (const [k, v] of Object.entries(comCafeOverrides)) {
+      if (v === null || v === "" || v === undefined) {
+        delete mergedOv[k];
+      } else if (Number.isFinite(Number(v)) && Number(v) > 0) {
+        mergedOv[k] = Math.round(Number(v) * 100) / 100;
+      }
+    }
+    current.comCafeOverrides = mergedOv;
+    wbpSettings.comCafeOverrides = mergedOv;
+    if (targetDb.wbpPricing) targetDb.wbpPricing.comCafeOverrides = mergedOv;
+    changedFlags.rates = true;
+  }
+  if (twinSurchargePerNight !== undefined && Number.isFinite(Number(twinSurchargePerNight))) {
+    current.twinSurchargePerNight = Math.max(0, Math.round(Number(twinSurchargePerNight) * 100) / 100);
+    wbpSettings.twinSurchargePerNight = current.twinSurchargePerNight;
+    targetDb.siteConfig.bedConfig.twinFeeAmount = current.twinSurchargePerNight;
+    targetDb.siteConfig.bedConfig.twinFeeType = "per_night";
+    changedFlags.rates = true;
+  }
+  if (bookingGeniusMarkupPct !== undefined && Number.isFinite(Number(bookingGeniusMarkupPct))) {
+    current.bookingGeniusMarkupPct = Math.max(0, Math.round(Number(bookingGeniusMarkupPct) * 100) / 100);
+    wbpSettings.bookingGeniusMarkupPct = current.bookingGeniusMarkupPct;
+    changedFlags.bookingMarkup = true;
+  }
+  const resolvedCleaningInput = cleaningFeeNet ?? cleaningFeeSemCafe ?? cleaningFee;
+  if (resolvedCleaningInput !== undefined && Number.isFinite(Number(resolvedCleaningInput))) {
+    const cleanVal = Math.max(0, Math.round(Number(resolvedCleaningInput) * 100) / 100);
+    current.cleaningFeeNet = cleanVal;
+    current.cleaningFeeSemCafe = cleanVal;
+    current.cleaningFee = cleanVal;
+    wbpSettings.cleaningFeeNet = cleanVal;
+    if (targetDb.siteConfig.ratePlans.room_only) {
+      targetDb.siteConfig.ratePlans.room_only.cleaningFeeEnabled = cleanVal > 0;
+      targetDb.siteConfig.ratePlans.room_only.cleaningFeeAmount = cleanVal;
+    }
+    if (targetDb.siteConfig.ratePlans.with_breakfast) {
+      targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeEnabled = false;
+      targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeAmount = 0;
+    }
+    changedFlags.airbnbFees = true;
+  }
+  const resolvedPetInput = petFeeNet ?? petFee;
+  if (resolvedPetInput !== undefined && Number.isFinite(Number(resolvedPetInput))) {
+    const petVal = Math.max(0, Math.round(Number(resolvedPetInput) * 100) / 100);
+    current.petFeeNet = petVal;
+    current.petFee = petVal;
+    wbpSettings.petFeeNet = petVal;
+    targetDb.siteConfig.petPolicy.feeAmount = petVal;
+    targetDb.settings.petPolicy = { ...(targetDb.settings.petPolicy || {}), ...targetDb.siteConfig.petPolicy, feeAmount: petVal };
+    changedFlags.airbnbFees = true;
+  }
+  if (twinCutoffHour !== undefined && Number.isFinite(Number(twinCutoffHour))) {
+    const hr = Math.max(0, Math.min(23, Math.floor(Number(twinCutoffHour))));
+    current.twinCutoffHour = hr;
+    wbpSettings.twinCutoffHour = hr;
+    targetDb.siteConfig.bedConfig.cutoffHour = hr;
+    targetDb.siteConfig.bedConfig.twinSameDayCutoffTime = `${String(hr).padStart(2, "0")}:00`;
+    changedFlags.availability = true;
+    changedFlags.airbnbFees = true;
+  }
+  if (airbnbComCafeStopSellThreshold !== undefined && Number.isFinite(Number(airbnbComCafeStopSellThreshold))) {
+    const thr = Math.max(0, Math.floor(Number(airbnbComCafeStopSellThreshold)));
+    current.airbnbComCafeStopSellThreshold = thr;
+    wbpSettings.airbnbComCafeStopSellThreshold = thr;
+    changedFlags.restrictions = true;
+    changedFlags.bookingComCafeOffset = true;
+  }
+  if (extraBedFee !== undefined && Number.isFinite(Number(extraBedFee))) {
+    current.extraBedFee = Math.max(0, Number(extraBedFee));
+    wbpSettings.extraBedFee = current.extraBedFee;
+    changedFlags.rates = true;
+  }
+  if (cardMarkupPercent !== undefined && Number.isFinite(Number(cardMarkupPercent))) {
+    current.cardMarkupPercent = Math.max(0, Number(cardMarkupPercent));
+    current.pixDiscountPercent = current.cardMarkupPercent;
+  } else if (pixDiscountPercent !== undefined && Number.isFinite(Number(pixDiscountPercent))) {
+    current.pixDiscountPercent = Math.max(0, Number(pixDiscountPercent));
+    current.cardMarkupPercent = current.pixDiscountPercent;
+  }
+  if (directDiscountPercent !== undefined && Number.isFinite(Number(directDiscountPercent))) {
+    current.directDiscountPercent = Number(directDiscountPercent);
+  }
+  if (typeof applyPlatformCommissionToOtaSync === "boolean") {
+    current.applyPlatformCommissionToOtaSync = applyPlatformCommissionToOtaSync;
+    changedFlags.rates = true;
+  }
+  if (!current.channelMarkups) current.channelMarkups = {};
+  if (channelMarkups && typeof channelMarkups === "object") {
+    current.channelMarkups = {
+      ...current.channelMarkups,
+      ...channelMarkups
+    };
+    changedFlags.bookingMarkup = true;
+    changedFlags.airbnbFees = true;
+  }
+  if (bookingSemCafeCommissionPct !== undefined) {
+    const bDec = normalizeCommissionDecimalInput(bookingSemCafeCommissionPct, 0.15);
+    current.bookingSemCafeCommissionPct = bDec;
+    wbpSettings.bookingSemCafeCommissionPct = bDec;
+    current.channelMarkups.booking = {
+      ...(current.channelMarkups.booking || {}),
+      channelName: current.channelMarkups.booking?.channelName || "Booking.com (Sem Café)",
+      commissionPct: bDec,
+      commissionRate: bDec,
+      extraMarkupPct: Number(current.channelMarkups.booking?.extraMarkupPct ?? 0),
+      markupPct: Math.round((bDec + Number(current.channelMarkups.booking?.extraMarkupPct ?? 0)) * 10000) / 10000,
+      discountPct: 0.0
+    };
+    targetDb.settings.feeSettings.bookingCommissionRate = Math.round(bDec * 10000) / 100;
+    changedFlags.bookingMarkup = true;
+  }
+  if (bookingComCafeCommissionPct !== undefined) {
+    const bcDec = normalizeCommissionDecimalInput(bookingComCafeCommissionPct, 0.18);
+    current.bookingComCafeCommissionPct = bcDec;
+    wbpSettings.bookingComCafeCommissionPct = bcDec;
+    current.channelMarkups.booking_com_cafe = {
+      ...(current.channelMarkups.booking_com_cafe || {}),
+      channelName: current.channelMarkups.booking_com_cafe?.channelName || "Booking.com (Com Café)",
+      commissionPct: bcDec,
+      commissionRate: bcDec,
+      extraMarkupPct: Number(current.channelMarkups.booking_com_cafe?.extraMarkupPct ?? 0),
+      markupPct: Math.round((bcDec + Number(current.channelMarkups.booking_com_cafe?.extraMarkupPct ?? 0)) * 10000) / 10000,
+      discountPct: 0.0
+    };
+    targetDb.settings.feeSettings.bookingComCafeCommissionRate = Math.round(bcDec * 10000) / 100;
+    changedFlags.bookingMarkup = true;
+  }
+  if (airbnbCommissionPct !== undefined) {
+    const aDec = normalizeCommissionDecimalInput(airbnbCommissionPct, 0.16);
+    current.airbnbCommissionPct = aDec;
+    wbpSettings.airbnbCommissionPct = aDec;
+    current.channelMarkups.airbnb = {
+      ...(current.channelMarkups.airbnb || {}),
+      channelName: current.channelMarkups.airbnb?.channelName || "Airbnb",
+      commissionPct: aDec,
+      commissionRate: aDec,
+      extraMarkupPct: Number(current.channelMarkups.airbnb?.extraMarkupPct ?? 0),
+      markupPct: Math.round((aDec + Number(current.channelMarkups.airbnb?.extraMarkupPct ?? 0)) * 10000) / 10000,
+      discountPct: 0.0
+    };
+    targetDb.settings.feeSettings.airbnbCommissionRate = Math.round(aDec * 10000) / 100;
+    changedFlags.airbnbFees = true;
+  }
+  if (min_los_weekday !== undefined && Number.isFinite(Number(min_los_weekday))) {
+    const v = Math.max(1, Math.floor(Number(min_los_weekday)));
+    current.min_los_weekday = v;
+    if (restrState?.defaults) restrState.defaults.min_los_weekday = v;
+    changedFlags.restrictions = true;
+  }
+  if (min_los_weekend !== undefined && Number.isFinite(Number(min_los_weekend))) {
+    const v = Math.max(1, Math.floor(Number(min_los_weekend)));
+    current.min_los_weekend = v;
+    if (restrState?.defaults) restrState.defaults.min_los_weekend = v;
+    changedFlags.restrictions = true;
+  }
+  if (max_los !== undefined && Number.isFinite(Number(max_los))) {
+    const v = Math.max(1, Math.floor(Number(max_los)));
+    current.max_los = v;
+    if (restrState?.defaults) restrState.defaults.max_los = v;
+    changedFlags.restrictions = true;
+  }
+  if (stayDiscounts && typeof stayDiscounts === "object") {
+    current.stayDiscounts = {
+      ...(current.stayDiscounts || {}),
+      ...stayDiscounts
+    };
+  }
+  if (corporateDiscounts && typeof corporateDiscounts === "object") {
+    current.corporateDiscounts = {
+      ...(current.corporateDiscounts || {}),
+      ...corporateDiscounts
+    };
+  }
+
+  // Persistência opcional de IDs de canais Channex quando enviados pelo painel
+  const chxPatch = {};
+  if (body?.bookingSemCafeChannelId !== undefined) chxPatch.bookingSemCafeChannelId = String(body.bookingSemCafeChannelId || "").trim();
+  if (body?.bookingComCafeChannelId !== undefined) chxPatch.bookingComCafeChannelId = String(body.bookingComCafeChannelId || "").trim();
+  if (body?.airbnbChannelId !== undefined) chxPatch.airbnbChannelId = String(body.airbnbChannelId || "").trim();
+  const rawSemIds = body?.airbnbSemCafeListingIds ?? body?.semCafeListingIds ?? body?.airbnbListings?.semCafeListingIds;
+  const rawComIds = body?.airbnbComCafeListingIds ?? body?.comCafeListingIds ?? body?.airbnbListings?.comCafeListingIds;
+  const rawTwinIds = body?.airbnbTwinListingIds ?? body?.twinListingIds ?? body?.airbnbListings?.twinListingIds;
+  if (Array.isArray(rawSemIds)) chxPatch.airbnbSemCafeListingIds = rawSemIds.map((v) => String(v).trim()).filter(Boolean);
+  if (Array.isArray(rawComIds)) chxPatch.airbnbComCafeListingIds = rawComIds.map((v) => String(v).trim()).filter(Boolean);
+  if (Array.isArray(rawTwinIds)) chxPatch.airbnbTwinListingIds = rawTwinIds.map((v) => String(v).trim()).filter(Boolean);
+  if (Object.keys(chxPatch).length > 0) {
+    try {
+      updateChannexConfig(chxPatch, targetDb);
+    } catch (_) {
+      if (!targetDb.settings.channex_config) targetDb.settings.channex_config = {};
+      Object.assign(targetDb.settings.channex_config, chxPatch);
+    }
+  }
+
+  current.updatedAt = new Date().toISOString();
+  targetDb.tariffSettings = current;
+
+  syncFinancialAndTariffSettings(targetDb, body || {});
+  if (breakfastSurchargePerGuest !== undefined || extraBedFee !== undefined || weekendMarkupPct !== undefined) {
+    WbpPricingManager.updateSettings({
+      ...(breakfastSurchargePerGuest !== undefined ? { breakfastSurchargePerGuest: Number(breakfastSurchargePerGuest) } : {}),
+      ...(extraBedFee !== undefined ? { extraBedFee: Number(extraBedFee) } : {}),
+      ...(weekendMarkupPct !== undefined ? { weekendMarkupPct: Number(weekendMarkupPct) } : {}),
+      autoPublish: true
+    }, targetDb);
+  }
+
+  return { current, changedFlags };
+}
+
+export async function syncChannexChannelPricingSettings(targetDb = db, changedFlags = {}, explicitOpts = {}) {
+  const cfg = getChannexConfig(targetDb);
+  const tar = targetDb?.tariffSettings || {};
+  const isConnected = Boolean(cfg?.apiKey && cfg?.propertyId);
+  const shouldAttempt = isConnected && (explicitOpts.force === true || cfg.mode === "auto");
+  const summary = {
+    connected: isConnected,
+    attempted: false,
+    results: {},
+    warnings: []
+  };
+  if (!shouldAttempt) return summary;
+
+  summary.attempted = true;
+  const reqOpts = { bypassSwitch: Boolean(explicitOpts.bypassSwitch), apiKey: cfg.apiKey };
+
+  const updateBookingFn =
+    typeof channexClient?.updateBookingChannelDerivedMarkup === "function"
+      ? channexClient.updateBookingChannelDerivedMarkup.bind(channexClient)
+      : (typeof wbpClientMod?.updateBookingChannelDerivedMarkup === "function"
+          ? wbpClientMod.updateBookingChannelDerivedMarkup
+          : null);
+  const ensureOffsetFn =
+    typeof channexClient?.ensureBookingComCafeOffsetRule === "function"
+      ? channexClient.ensureBookingComCafeOffsetRule.bind(channexClient)
+      : (typeof wbpClientMod?.ensureBookingComCafeOffsetRule === "function"
+          ? wbpClientMod.ensureBookingComCafeOffsetRule
+          : null);
+  const syncAirbnbFn =
+    typeof channexClient?.syncAirbnbChannelListingFees === "function"
+      ? channexClient.syncAirbnbChannelListingFees.bind(channexClient)
+      : (typeof wbpClientMod?.syncAirbnbChannelListingFees === "function"
+          ? wbpClientMod.syncAirbnbChannelListingFees
+          : null);
+
+  const bSemCafeChannelId = explicitOpts.bookingSemCafeChannelId || cfg.bookingSemCafeChannelId || "";
+  const bComCafeChannelId = explicitOpts.bookingComCafeChannelId || cfg.bookingComCafeChannelId || "";
+  const airbnbChannelId = explicitOpts.airbnbChannelId || cfg.airbnbChannelId || "";
+
+  if (updateBookingFn && (changedFlags.bookingMarkup || explicitOpts.force)) {
+    const semCommPct = Math.round(normalizeCommissionDecimalInput(tar.bookingSemCafeCommissionPct ?? tar.channelMarkups?.booking?.commissionPct, 0.15) * 10000) / 100;
+    const comCommPct = Math.round(normalizeCommissionDecimalInput(tar.bookingComCafeCommissionPct ?? tar.channelMarkups?.booking_com_cafe?.commissionPct, 0.18) * 10000) / 100;
+    const geniusPct = Number(tar.bookingGeniusMarkupPct ?? 17.65);
+
+    if (bSemCafeChannelId) {
+      try {
+        summary.results.bookingSemCafe = await updateBookingFn(
+          { channelId: bSemCafeChannelId, commissionPct: semCommPct, geniusMarkupPct: geniusPct },
+          reqOpts
+        );
+      } catch (err) {
+        summary.warnings.push(`Booking Sem Café derived markup: ${err?.message || err}`);
+      }
+    }
+    if (bComCafeChannelId) {
+      try {
+        summary.results.bookingComCafe = await updateBookingFn(
+          { channelId: bComCafeChannelId, commissionPct: comCommPct, geniusMarkupPct: Number(explicitOpts.bookingComCafeGeniusMarkupPct || 0) },
+          reqOpts
+        );
+      } catch (err) {
+        summary.warnings.push(`Booking Com Café derived markup: ${err?.message || err}`);
+      }
+    }
+  }
+
+  if (ensureOffsetFn && bComCafeChannelId && (changedFlags.bookingComCafeOffset || explicitOpts.force)) {
+    try {
+      const rtIds = [
+        cfg.roomTypes?.flat_queen?.roomTypeId,
+        cfg.roomTypes?.flat_twin?.roomTypeId,
+        cfg.roomTypeId
+      ].filter(Boolean);
+      summary.results.bookingComCafeOffset = await ensureOffsetFn(
+        {
+          propertyId: cfg.propertyId,
+          bookingComCafeChannelId: bComCafeChannelId,
+          roomTypeIds: Array.from(new Set(rtIds)),
+          offset: Number(tar.airbnbComCafeStopSellThreshold ?? 2),
+          maxAvailability: Number(explicitOpts.maxAvailability ?? 4)
+        },
+        reqOpts
+      );
+    } catch (err) {
+      summary.warnings.push(`Booking Com Café availability offset rule: ${err?.message || err}`);
+    }
+  }
+
+  if (syncAirbnbFn && airbnbChannelId && (changedFlags.airbnbFees || explicitOpts.force)) {
+    try {
+      const listingsCfg = cfg.airbnbListings || {};
+      const semCafeListingIds = explicitOpts.semCafeListingIds || explicitOpts.airbnbSemCafeListingIds || cfg.airbnbSemCafeListingIds || listingsCfg.semCafeListingIds || [];
+      const comCafeListingIds = explicitOpts.comCafeListingIds || explicitOpts.airbnbComCafeListingIds || cfg.airbnbComCafeListingIds || listingsCfg.comCafeListingIds || [];
+      const twinListingIds = explicitOpts.twinListingIds || explicitOpts.airbnbTwinListingIds || cfg.airbnbTwinListingIds || listingsCfg.twinListingIds || [];
+      const airbnbCommPct = Math.round(normalizeCommissionDecimalInput(tar.airbnbCommissionPct ?? tar.channelMarkups?.airbnb?.commissionPct, 0.16) * 10000) / 100;
+      summary.results.airbnbListingFees = await syncAirbnbFn(
+        {
+          airbnbChannelId,
+          semCafeListingIds,
+          comCafeListingIds,
+          twinListingIds,
+          cleaningNet: Number(tar.cleaningFeeNet ?? tar.cleaningFeeSemCafe ?? 50),
+          petNet: Number(tar.petFeeNet ?? tar.petFee ?? 40),
+          comCafeExtraGuestNet: Number(tar.comCafeExtraGuestNet ?? tar.breakfastSurchargePerGuest ?? 20),
+          airbnbCommissionPct: airbnbCommPct,
+          twinCutoffHour: Number(tar.twinCutoffHour ?? 11),
+          minExtraGuestBrl: 30
+        },
+        reqOpts
+      );
+    } catch (err) {
+      summary.warnings.push(`Airbnb listing fees sync: ${err?.message || err}`);
+    }
+  }
+
+  return summary;
+}
+
+app.get("/api/wbp/channex/channel-pricing", (req, res) => {
+  try {
+    res.json({
+      success: true,
+      ...buildChannexChannelPricingPreview(db)
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/wbp/channex/channel-pricing", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { current, changedFlags } = applyTariffAndChannexPricingUpdate(db, body);
+    saveDatabase("channex_channel_pricing_update");
+
+    let channexChannelSync = null;
+    if (body.syncChannexChannels !== false) {
+      try {
+        channexChannelSync = await syncChannexChannelPricingSettings(db, changedFlags, {
+          force: Boolean(body.forceChannelSync),
+          bypassSwitch: Boolean(body.bypassSwitch),
+          bookingSemCafeChannelId: body.bookingSemCafeChannelId,
+          bookingComCafeChannelId: body.bookingComCafeChannelId,
+          airbnbChannelId: body.airbnbChannelId,
+          semCafeListingIds: body.semCafeListingIds || body.airbnbSemCafeListingIds || body.airbnbListings?.semCafeListingIds,
+          comCafeListingIds: body.comCafeListingIds || body.airbnbComCafeListingIds || body.airbnbListings?.comCafeListingIds,
+          twinListingIds: body.twinListingIds || body.airbnbTwinListingIds || body.airbnbListings?.twinListingIds
+        });
+      } catch (syncErr) {
+        channexChannelSync = { attempted: true, warnings: [syncErr?.message || String(syncErr)] };
+      }
+    }
+
+    const fieldsToSync = [];
+    if (changedFlags.rates) fieldsToSync.push("rate");
+    if (changedFlags.restrictions) fieldsToSync.push("min_stay_arrival", "max_stay", "stop_sell");
+    triggerAutomaticPricingAriSync("channex_channel_pricing_updated", null, null, {
+      ...(fieldsToSync.length > 0 ? { fields: fieldsToSync } : {})
+    });
+    if (changedFlags.availability && typeof notifyPmsMutation === "function") {
+      try {
+        const todayStr = getTodayStr();
+        notifyPmsMutation(db, {
+          type: "twin_cutoff_hour_updated",
+          minDate: todayStr,
+          maxDate: todayStr,
+          includeAvailability: true,
+          includeRestrictions: true
+        });
+      } catch (_) {}
+    }
+
+    res.json({
+      success: true,
+      ...buildChannexChannelPricingPreview(db),
+      settings: current,
+      channexChannelSync
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -5424,11 +6184,11 @@ const DEFAULT_SITE_CONFIG = {
   },
   bedConfig: {
     allowTwinBeds: true,
-    twinFeeAmount: 30,
-    twinFeeType: "per_stay",
-    cutoffHour: 12,
-    twinAllowedFlats: [113, 114, 115, 202, 905],
-    twinSameDayCutoffTime: "12:00"
+    twinFeeAmount: 20,
+    twinFeeType: "per_night",
+    cutoffHour: 11,
+    twinAllowedFlats: [113, 114, 905],
+    twinSameDayCutoffTime: "11:00"
   },
   extraBedConfig: {
     enabled: false,
@@ -7854,7 +8614,7 @@ export function reconcileUniversalIntegrity(incomingState = null) {
       r.status !== "no_show" &&
       r.checkinDate
     ) {
-      const isTwin = Boolean(r.twinBeds || r.bedType === "2 Solteiro" || r.bedType === "twin");
+      const isTwin = isReservationTwoSingleBeds(r);
       const isMattress = Boolean(r.extraMattress);
       const note = (r.specialRequests || r.notes || "").trim();
       const validNote = (note && !note.includes("Limpeza de check-out gerada automaticamente") && note.toLowerCase() !== "teste") ? note : null;
@@ -7868,8 +8628,10 @@ export function reconcileUniversalIntegrity(incomingState = null) {
       if (cleanReq) {
         cleanReq.autoReservationCode = r.code;
         cleanReq.autoReservationId = r.id;
-        if (!cleanReq.manualTwinBeds && cleanReq.twinBeds !== isTwin) {
+        if (!cleanReq.manualTwinBeds && (cleanReq.twinBeds !== isTwin || cleanReq.twoSingleBeds !== isTwin)) {
           cleanReq.twinBeds = isTwin;
+          cleanReq.twoSingleBeds = isTwin;
+          cleanReq.bedPreference = isTwin ? "two_single" : "queen";
           changed = true;
         }
         if (!cleanReq.manualExtraMattress && cleanReq.extraMattress !== isMattress) {
@@ -29712,6 +30474,9 @@ app.put("/api/flats/:id/tags", (req, res) => {
   const flat = (db.flats || []).find(f => f.id === id);
   if (!flat) return res.status(404).json({ error: "Flat não encontrado" });
 
+  const prevBedType = String(flat.bedType || "");
+  const prevIsTwin = isFlatConvertibleTwin(flat);
+
   const { tags, airConditionerType, bedType, hasMicrowave, features, amenities, notes, technicalSheet } = req.body;
 
   if (Array.isArray(tags)) {
@@ -29741,8 +30506,31 @@ app.put("/api/flats/:id/tags", (req, res) => {
   sanitizeFlatTagsAndAmenities(flat);
   flat.updatedAt = new Date().toISOString();
 
+  const nextBedType = String(flat.bedType || "");
+  const nextIsTwin = isFlatConvertibleTwin(flat);
+
   invalidateFlatsCache();
   saveDatabase("update_flat_tags");
+  if (prevBedType !== nextBedType || prevIsTwin !== nextIsTwin) {
+    try {
+      if (typeof notifyPmsMutation === "function") {
+        const todayStr = getTodayStr();
+        const endDate = new Date(`${todayStr}T12:00:00Z`);
+        endDate.setUTCDate(endDate.getUTCDate() + 499);
+        notifyPmsMutation(db, {
+          type: "flat_bed_type_changed",
+          flatId: flat.id,
+          flatNumber: String(flat.number),
+          prevBedType,
+          nextBedType,
+          minDate: todayStr,
+          maxDate: endDate.toISOString().slice(0, 10),
+          includeAvailability: true,
+          includeRestrictions: false
+        });
+      }
+    } catch (_) {}
+  }
   console.log(`[Flats] Particularidades e Ficha Técnica do Apt ${flat.number} atualizadas: ${(flat.tags || []).join(", ") || "Sem tags"}`);
   res.json({ success: true, flat });
 });
@@ -32249,17 +33037,38 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const isManualMattress = Boolean(req_.manualExtraMattress || req_.isManualInstruction);
     const isManualNote = Boolean(req_.manualAdminNote || req_.isManualInstruction);
 
-    // Instruções automáticas seguem ESTRITAMENTE a reserva de check-in de HOJE (dateStr)
+    // Instruções automáticas seguem ESTRITAMENTE a reserva de check-in de HOJE (dateStr) ou reserva atual/vinculada
     const arrivingTodayRes = checkinResToday || (db.reservations || []).find(r =>
       (r.flatId === flat.id || String(r.flatNumber) === String(flat.number)) &&
       r.checkinDate === dateStr &&
       r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" &&
       r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show"
     );
+    const linkedOrStayingResForBed = arrivingTodayRes ||
+      ((req_.autoReservationId || req_.reservationId)
+        ? (db.reservations || []).find(r =>
+            r &&
+            (r.id === req_.autoReservationId || r.id === req_.reservationId) &&
+            r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" && r.status !== "expirada"
+          )
+        : null) ||
+      (isStayover
+        ? (db.reservations || []).find(r =>
+            (r.flatId === flat.id || String(r.flatNumber) === String(flat.number)) &&
+            r.checkinDate <= dateStr && r.checkoutDate > dateStr &&
+            r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" &&
+            r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show"
+          )
+        : null);
 
     const hasTwinBeds = isManualTwin
-      ? Boolean(req_.twinBeds)
-      : Boolean(arrivingTodayRes && (arrivingTodayRes.twinBeds || arrivingTodayRes.bedType === "2 Solteiro" || arrivingTodayRes.bedType === "twin"));
+      ? Boolean(req_.twoSingleBeds || req_.twinBeds || req_.bedPreference === "two_single")
+      : Boolean(
+          req_.twoSingleBeds ||
+          req_.bedPreference === "two_single" ||
+          (arrivingTodayRes && isReservationTwoSingleBeds(arrivingTodayRes)) ||
+          (linkedOrStayingResForBed && isReservationTwoSingleBeds(linkedOrStayingResForBed))
+        );
 
     const hasExtraMattress = isManualMattress
       ? Boolean(req_.extraMattress)
@@ -32314,8 +33123,14 @@ app.get("/api/reservations/checkouts", (req, res) => {
     if (req_.extraMattress) instAutoParts.push("Colocar 1 colchão extra");
     const instText = req_.instructionText || req_.notes || sanitizeCardNote(req_.adminNote) || cleanPendingObs || (instAutoParts.length > 0 ? instAutoParts.join(" • ") : null);
 
+    const resolvedTwoSingleBeds = isBreakfastDishes
+      ? false
+      : Boolean(isInst ? (req_.twoSingleBeds || req_.twinBeds || req_.bedPreference === "two_single") : hasTwinBeds);
+
     const setupInfo = isInst ? {
-      twinBeds: Boolean(req_.twinBeds),
+      twinBeds: resolvedTwoSingleBeds,
+      twoSingleBeds: resolvedTwoSingleBeds,
+      bedPreference: resolvedTwoSingleBeds ? "two_single" : "queen",
       extraMattress: Boolean(req_.extraMattress),
       prefersHighFloor: Boolean(req_.prefersHighFloor),
       specialRequests: instText,
@@ -32323,13 +33138,17 @@ app.get("/api/reservations/checkouts", (req, res) => {
       guestName: req_.arrivingGuest || null
     } : isBreakfastDishes ? {
       twinBeds: false,
+      twoSingleBeds: false,
+      bedPreference: "queen",
       extraMattress: false,
       prefersHighFloor: false,
       specialRequests: null,
       adminNote: null,
       guestName: null
     } : {
-      twinBeds: hasTwinBeds,
+      twinBeds: resolvedTwoSingleBeds,
+      twoSingleBeds: resolvedTwoSingleBeds,
+      bedPreference: resolvedTwoSingleBeds ? "two_single" : "queen",
       extraMattress: hasExtraMattress,
       prefersHighFloor: hasPrefersHighFloor,
       specialRequests: resolvedSpecialRequests,
@@ -32503,8 +33322,13 @@ app.get("/api/reservations/checkouts", (req, res) => {
         dailyRate: Number(checkoutRes.dailyRate || 0),
         totalAmount: Number(checkoutRes.totalAmount || checkoutRes.price || 0),
         paidAmount: Number(checkoutRes.paidAmount || 0),
-        paymentStatus: checkoutRes.paymentStatus || (isStayover ? "pago_total" : "pendente")
+        paymentStatus: checkoutRes.paymentStatus || (isStayover ? "pago_total" : "pendente"),
+        twoSingleBeds: isReservationTwoSingleBeds(checkoutRes),
+        bedPreference: isReservationTwoSingleBeds(checkoutRes) ? "two_single" : (checkoutRes.bedPreference || "queen")
       } : null,
+      twoSingleBeds: resolvedTwoSingleBeds,
+      twinBeds: resolvedTwoSingleBeds,
+      bedPreference: resolvedTwoSingleBeds ? "two_single" : "queen",
       hasFutureCheckoutOnly,
       setupInfo,
       pendingPeriodicTasks: (isInst || isServiceCleaning || isBreakfastDishes) ? [] : pendingTasks,
@@ -32555,7 +33379,9 @@ app.get("/api/reservations/checkouts", (req, res) => {
           : ((typeof req_.smokedInRoom === "boolean" || typeof req_.guestSmoked === "boolean")
               ? Boolean(req_.smokedInRoom || req_.guestSmoked)
               : Boolean(!isInst && req_.status === "clean" && (checkoutRes?.smokedInRoom || checkoutRes?.guestSmoked))),
-        twinBeds: isBreakfastDishes ? false : hasTwinBeds,
+        twinBeds: resolvedTwoSingleBeds,
+        twoSingleBeds: resolvedTwoSingleBeds,
+        bedPreference: resolvedTwoSingleBeds ? "two_single" : "queen",
         extraMattress: isBreakfastDishes ? false : hasExtraMattress,
         adminNote: isBreakfastDishes ? null : resolvedSpecialRequests,
         pendingObservation: isBreakfastDishes ? (req_.status === "pending_issue" ? cleanPendingObs : null) : (req_.status === "pending_issue" ? (cleanPendingObs || resolvedSpecialRequests) : resolvedSpecialRequests),
@@ -32646,6 +33472,9 @@ app.get("/api/reservations/checkins", (req, res) => {
         notes: r.notes || "",
         earlyCheckinAuthorized: Boolean(r.earlyCheckinAuthorized),
         hasPreCheckin: Boolean(r.fnhrCompleted || (r.guests && r.guests.some(g => g.hasCompletedCheckin))),
+        twoSingleBeds: isReservationTwoSingleBeds(r),
+        twinBeds: isReservationTwoSingleBeds(r),
+        bedPreference: isReservationTwoSingleBeds(r) ? "two_single" : (r.bedPreference || "queen"),
         isSmoker,
         smokerGuestAlert: isSmoker,
         guestSmoked: isSmoker
@@ -32825,6 +33654,28 @@ app.get("/api/dashboard/summary", (req, res) => {
     return !isInst && !isBreakfastDishesRequest(r) && st !== "no_show";
   });
 
+  const twoSingleBedsFlats = [];
+  for (const r of requestsForDate) {
+    if (isBreakfastDishesRequest(r)) continue;
+    const flatObj = resolveCanonicalFlat(r.flatId, r.flatNumber);
+    const fNum = String(flatObj?.number || r.flatNumber || r.flatId || "");
+    const arrRes = (db.reservations || []).find(resItem =>
+      resItem &&
+      (resItem.flatId === flatObj?.id || String(resItem.flatNumber || "") === fNum) &&
+      resItem.checkinDate === dateStr &&
+      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(resItem.status || "").toLowerCase())
+    );
+    const isTwoSingle = Boolean(
+      r.twoSingleBeds ||
+      r.twinBeds ||
+      r.bedPreference === "two_single" ||
+      (arrRes && isReservationTwoSingleBeds(arrRes))
+    );
+    if (isTwoSingle && fNum && !twoSingleBedsFlats.includes(fNum)) {
+      twoSingleBedsFlats.push(fNum);
+    }
+  }
+
   res.json({
     date: dateStr,
     totalCheckouts: regularTurnovers.length,
@@ -32836,8 +33687,106 @@ app.get("/api/dashboard/summary", (req, res) => {
     totalBreakfastDishes,
     totalBreakfastDishesPending,
     totalBreakfastDishesDone,
+    totalTwoSingleBeds: twoSingleBedsFlats.length,
+    twoSingleBedsFlats,
     byUser: Object.values(byUserMap),
   });
+});
+
+// ── Unified Housekeeping Tasks & Dashboard Cards Endpoints (com selo twoSingleBeds) ──
+function buildHousekeepingTasksPayload(dateStr) {
+  const requestsForDate = getRequestsForDate(dateStr);
+  return requestsForDate.map((req_) => {
+    const flat = resolveCanonicalFlat(req_.flatId, req_.flatNumber) || {
+      id: req_.flatId,
+      number: req_.flatNumber || String(req_.flatId)
+    };
+    const arrivingRes = (db.reservations || []).find((r) =>
+      r &&
+      (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
+      r.checkinDate === dateStr &&
+      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+    );
+    const stayingRes = (db.reservations || []).find((r) =>
+      r &&
+      (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
+      r.checkinDate <= dateStr &&
+      r.checkoutDate > dateStr &&
+      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+    );
+    const linkedRes = arrivingRes ||
+      ((req_.autoReservationId || req_.reservationId)
+        ? (db.reservations || []).find((r) => r && (r.id === req_.autoReservationId || r.id === req_.reservationId))
+        : null) ||
+      stayingRes;
+    const isBreakfastDishes = isBreakfastDishesRequest(req_);
+    const twoSingleBeds = isBreakfastDishes
+      ? false
+      : Boolean(
+          req_.twoSingleBeds ||
+          req_.twinBeds ||
+          req_.bedPreference === "two_single" ||
+          (arrivingRes && isReservationTwoSingleBeds(arrivingRes)) ||
+          (linkedRes && isReservationTwoSingleBeds(linkedRes))
+        );
+    return {
+      id: req_.id,
+      flatId: flat.id,
+      flatNumber: String(flat.number),
+      requestDate: req_.requestDate || dateStr,
+      status: req_.status || "dirty",
+      source: req_.source || "checkout",
+      cleaningType: req_.cleaningType || "checkout",
+      arrivingGuest: arrivingRes?.guestName || req_.arrivingGuest || null,
+      leavingGuest: req_.leavingGuest || null,
+      assignedUserId: req_.assignedUserId || null,
+      twoSingleBeds,
+      twinBeds: twoSingleBeds,
+      bedPreference: twoSingleBeds ? "two_single" : "queen",
+      reservation: linkedRes
+        ? {
+            id: linkedRes.id,
+            code: linkedRes.code,
+            guestName: linkedRes.guestName,
+            checkinDate: linkedRes.checkinDate,
+            checkoutDate: linkedRes.checkoutDate,
+            twoSingleBeds: isReservationTwoSingleBeds(linkedRes),
+            bedPreference: isReservationTwoSingleBeds(linkedRes) ? "two_single" : (linkedRes.bedPreference || "queen")
+          }
+        : null,
+      setupInfo: {
+        twoSingleBeds,
+        twinBeds: twoSingleBeds,
+        bedPreference: twoSingleBeds ? "two_single" : "queen"
+      }
+    };
+  });
+}
+
+app.get("/api/tasks", (req, res) => {
+  try {
+    const dateStr = req.query.date || getTodayStr();
+    res.json(buildHousekeepingTasksPayload(dateStr));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/dashboard", (req, res) => {
+  try {
+    const dateStr = req.query.date || getTodayStr();
+    const tasks = buildHousekeepingTasksPayload(dateStr);
+    const twoSingleBedsFlats = tasks.filter((t) => t.twoSingleBeds).map((t) => t.flatNumber);
+    res.json({
+      date: dateStr,
+      totalTasks: tasks.length,
+      totalTwoSingleBeds: twoSingleBedsFlats.length,
+      twoSingleBedsFlats,
+      tasks
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ── Alerta Urgente Anserve (Voz Modo Rádio + Web Push + WhatsApp Trabalho) ──
@@ -33044,12 +33993,17 @@ app.patch("/api/cleaning/assignments/:requestId/priority", (req, res) => {
 // ── Twin Beds Toggle Endpoint (1 Cama Casal <-> 2 Camas Solteiro) ───────────
 app.patch("/api/cleaning/assignments/:requestId/twin-beds", (req, res) => {
   const reqId = Number(req.params.requestId);
-  const { flatId, flatNumber, requestDate, twinBeds } = req.body || {};
+  const { flatId, flatNumber, requestDate, twinBeds, twoSingleBeds } = req.body || {};
   const item = findOrUpsertCleaningRequest(reqId, flatNumber, flatId, requestDate);
   if (!item) return res.status(404).json({ error: "Solicitação não encontrada" });
 
-  const nextTwin = typeof twinBeds === "boolean" ? twinBeds : !item.twinBeds;
+  const nextTwin =
+    typeof twoSingleBeds === "boolean"
+      ? twoSingleBeds
+      : (typeof twinBeds === "boolean" ? twinBeds : !(item.twoSingleBeds || item.twinBeds));
   item.twinBeds = nextTwin;
+  item.twoSingleBeds = nextTwin;
+  item.bedPreference = nextTwin ? "two_single" : "queen";
   item.manualTwinBeds = true;
   item.isManualInstruction = true;
   item.updatedAt = new Date().toISOString();
@@ -33063,10 +34017,12 @@ app.patch("/api/cleaning/assignments/:requestId/twin-beds", (req, res) => {
   );
   if (relatedRes) {
     relatedRes.twinBeds = nextTwin;
-    if (!nextTwin && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin")) {
+    relatedRes.twoSingleBeds = nextTwin;
+    relatedRes.bedPreference = nextTwin ? "two_single" : "queen";
+    if (!nextTwin && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin" || relatedRes.bedType === "solteiro_duplo")) {
       relatedRes.bedType = "1 Casal";
-    } else if (nextTwin && (!relatedRes.bedType || relatedRes.bedType === "1 Casal")) {
-      relatedRes.bedType = "2 Solteiro";
+    } else if (nextTwin && (!relatedRes.bedType || relatedRes.bedType === "1 Casal" || relatedRes.bedType === "casal" || relatedRes.bedType === "queen")) {
+      relatedRes.bedType = "solteiro_duplo";
     }
     relatedRes.updatedAt = new Date().toISOString();
   }
@@ -35378,7 +36334,37 @@ app.get("/api/periodic-tasks/pending", (req, res) => {
       if (!flat || flat.isActive === false || String(flat.number) === "502" || flat.id === 9) continue;
 
       const status = computePeriodicTaskStatus(task, flat, todayStr);
-      result.push(status);
+      const arrivingResToday = (db.reservations || []).find((r) =>
+        r &&
+        (Number(r.flatId) === Number(flat.id) || String(r.flatNumber || "") === String(flat.number)) &&
+        r.checkinDate === todayStr &&
+        !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+      );
+      const stayingResToday = (db.reservations || []).find((r) =>
+        r &&
+        (Number(r.flatId) === Number(flat.id) || String(r.flatNumber || "") === String(flat.number)) &&
+        r.checkinDate <= todayStr &&
+        r.checkoutDate > todayStr &&
+        !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+      );
+      const cleanReqToday = (db.cleaningRequests || []).find((c) =>
+        c &&
+        !c.isDeleted &&
+        (Number(c.flatId) === Number(flat.id) || String(c.flatNumber || "") === String(flat.number)) &&
+        c.requestDate === todayStr
+      );
+      const twoSingleBeds = Boolean(
+        cleanReqToday?.twoSingleBeds ||
+        cleanReqToday?.twinBeds ||
+        cleanReqToday?.bedPreference === "two_single" ||
+        (arrivingResToday && isReservationTwoSingleBeds(arrivingResToday)) ||
+        (stayingResToday && isReservationTwoSingleBeds(stayingResToday))
+      );
+      result.push({
+        ...status,
+        twoSingleBeds,
+        bedPreference: twoSingleBeds ? "two_single" : "queen"
+      });
     }
   }
   res.json(result);
@@ -41146,10 +42132,10 @@ export function calculateCanonicalDirectStayQuote({
   const roomsList = Array.isArray(rooms) && rooms.length > 0
     ? rooms.map((r, idx) => ({
         id: r?.id ?? idx + 1,
-        bedType: r?.bedType === "twin" ? "twin" : "queen",
+        bedType: (r?.bedType === "twin" || r?.bedType === "two_single" || r?.bedType === "solteiro_duplo" || r?.twoSingleBeds === true) ? "twin" : "queen",
         adults: Math.min(3, Math.max(1, Number(r?.adults) || 2))
       }))
-    : [{ id: 1, bedType: bedType === "twin" ? "twin" : "queen", adults: Math.min(3, Math.max(1, Number(numGuests) || 2)) }];
+    : [{ id: 1, bedType: (bedType === "twin" || bedType === "two_single" || bedType === "solteiro_duplo") ? "twin" : "queen", adults: Math.min(3, Math.max(1, Number(numGuests) || 2)) }];
 
   const flatsCount = roomsList.length;
 
@@ -41165,6 +42151,28 @@ export function calculateCanonicalDirectStayQuote({
     siteCfg.pricing?.breakfastSurchargePerGuest ??
     20
   );
+  const comCafeExtraGuestNet = Number(
+    tarSettings.comCafeExtraGuestNet ??
+    wbpState.settings?.comCafeExtraGuestNet ??
+    breakfastSurchargePerGuest ??
+    20
+  );
+  const independentComCafeBase = Number(
+    tarSettings.comCafeBaseRate ??
+    wbpState.settings?.comCafeBaseRate ??
+    0
+  );
+  const hasIndependentComCafeRate = Number.isFinite(independentComCafeBase) && independentComCafeBase > 0;
+  const comCafeOverridesMap = (tarSettings.comCafeOverrides && typeof tarSettings.comCafeOverrides === "object")
+    ? tarSettings.comCafeOverrides
+    : {};
+  const allTariffOverrides = getTariffOverrides();
+  const normChanDirect = ["whatsapp", "site", "direta", "direto", "site_direto"].includes(String(channel || "direct").toLowerCase().trim())
+    ? "direct"
+    : String(channel || "direct").toLowerCase().trim();
+  const comCafeChanMarkupPct = normChanDirect === "direct"
+    ? 0
+    : resolveChannelEffectiveMarkupPct(tarSettings.channelMarkups, normChanDirect);
 
   const cardMarkupPercent = Number(
     siteCfg.pricing?.cardMarkupPercent ??
@@ -41185,12 +42193,42 @@ export function calculateCanonicalDirectStayQuote({
       : item.rate
   }));
 
+  const resolveIndependentComCafeNight1H = (dateStr, semCafeNightRate) => {
+    const explicitOv = comCafeOverridesMap[dateStr];
+    if (explicitOv !== undefined && explicitOv !== null && Number.isFinite(Number(explicitOv)) && Number(explicitOv) > 0) {
+      const rawOv = Number(explicitOv) * (1 + comCafeChanMarkupPct);
+      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
+    }
+    const planOv = allTariffOverrides.find(
+      (o) =>
+        o &&
+        o.date === dateStr &&
+        o.planId === "com_cafe" &&
+        (!o.channel || String(o.channel).toLowerCase() === "all" || String(o.channel).toLowerCase() === normChanDirect) &&
+        Number(o.rate) > 0
+    );
+    if (planOv) {
+      const rawOv = Number(planOv.rate) * (1 + comCafeChanMarkupPct);
+      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
+    }
+    if (hasIndependentComCafeRate) {
+      const rawBase = independentComCafeBase * (1 + comCafeChanMarkupPct);
+      return stayDiscountPct > 0 ? Math.round(rawBase * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawBase * 100) / 100;
+    }
+    return Math.round((semCafeNightRate + breakfastSurchargePerGuest) * 100) / 100;
+  };
+
   const isWithBf = ratePlan === "with_breakfast";
   const perNightCombinedRates = discountedSemCafeRates.map(item => {
     let nightSumAcrossFlats = 0;
     for (const rm of roomsList) {
-      const bfAdd = isWithBf ? rm.adults * breakfastSurchargePerGuest : 0;
-      nightSumAcrossFlats += Math.round((item.rate + bfAdd) * 100) / 100;
+      if (isWithBf) {
+        const rate1H = resolveIndependentComCafeNight1H(item.date, item.rate);
+        const extraGuestsAdd = Math.max(0, rm.adults - 1) * comCafeExtraGuestNet * (1 + comCafeChanMarkupPct);
+        nightSumAcrossFlats += Math.round((rate1H + extraGuestsAdd) * 100) / 100;
+      } else {
+        nightSumAcrossFlats += Math.round(item.rate * 100) / 100;
+      }
     }
     return {
       date: item.date,
@@ -41205,23 +42243,27 @@ export function calculateCanonicalDirectStayQuote({
 
   const avgDailyRatePerFlat = Math.round((pixAccommodationSubtotal / (nights * flatsCount)) * 100) / 100;
 
-  // Taxa de limpeza (0 no plano com café por padrão hoteleiro; R$ 50/flat no plano sem café)
-  const rawWbCfg = siteCfg.ratePlans?.with_breakfast || {};
+  // Taxa de limpeza: SEMPRE R$ 0 no plano Com Café; R$ 50/flat (cleaningFeeNet) apenas no plano Sem Café
   const rawRoCfg = siteCfg.ratePlans?.room_only || {};
+  const semCafeCleanDefault = Number(tarSettings.cleaningFeeNet ?? tarSettings.cleaningFeeSemCafe ?? rawRoCfg.cleaningFeeAmount ?? 50);
   const activePlanCfg = isWithBf
-    ? { cleaningFeeEnabled: Boolean(rawWbCfg.cleaningFeeEnabled), cleaningFeeAmount: Number(rawWbCfg.cleaningFeeAmount ?? 0), cleaningFeeType: rawWbCfg.cleaningFeeType || "per_stay" }
-    : { cleaningFeeEnabled: rawRoCfg.cleaningFeeEnabled !== false, cleaningFeeAmount: Number(rawRoCfg.cleaningFeeAmount ?? 50), cleaningFeeType: rawRoCfg.cleaningFeeType || "per_stay" };
+    ? { cleaningFeeEnabled: false, cleaningFeeAmount: 0, cleaningFeeType: "per_stay" }
+    : { cleaningFeeEnabled: rawRoCfg.cleaningFeeEnabled !== false && semCafeCleanDefault > 0, cleaningFeeAmount: semCafeCleanDefault, cleaningFeeType: rawRoCfg.cleaningFeeType || "per_stay" };
 
   const cleaningFeePerFlat = activePlanCfg.cleaningFeeEnabled
     ? (activePlanCfg.cleaningFeeType === "per_night" ? activePlanCfg.cleaningFeeAmount * nights : activePlanCfg.cleaningFeeAmount)
     : 0;
-  const cleaningFee = Math.round(cleaningFeePerFlat * flatsCount * 100) / 100;
+  const cleaningFee = isWithBf ? 0 : Math.round(cleaningFeePerFlat * flatsCount * 100) / 100;
 
-  // Camas Twin
+  // Camas Twin: aplica twinSurchargePerNight (padrão R$ 20/noite)
   const twinCount = roomsList.filter(r => r.bedType === "twin").length;
-  const twinFeeUnit = Number(siteCfg.bedConfig?.twinFeeAmount ?? 30);
+  const hasCanonicalTwinPerNight = tarSettings.twinSurchargePerNight !== undefined && Number.isFinite(Number(tarSettings.twinSurchargePerNight));
+  const twinFeeUnit = hasCanonicalTwinPerNight
+    ? Math.max(0, Number(tarSettings.twinSurchargePerNight))
+    : Number(siteCfg.bedConfig?.twinFeeAmount ?? 20);
+  const twinFeeTypeResolved = hasCanonicalTwinPerNight ? "per_night" : (siteCfg.bedConfig?.twinFeeType || "per_night");
   const twinFee = Math.round(
-    twinCount * (siteCfg.bedConfig?.twinFeeType === "per_night" ? twinFeeUnit * nights : twinFeeUnit) * 100
+    twinCount * (twinFeeTypeResolved === "per_night" ? twinFeeUnit * nights : twinFeeUnit) * 100
   ) / 100;
 
   // Colchonete Extra (3º hóspede) — desativado por padrão no site até o gestor habilitar
@@ -42038,9 +43080,10 @@ app.get("/api/reservations/availability", (req, res) => {
     }
 
     const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
+    const tarSettingsAvail = getTariffSettings();
     const bedCfg = siteCfg.bedConfig || DEFAULT_SITE_CONFIG.bedConfig;
-    const twinAllowed = (bedCfg.twinAllowedFlats || []).map(String);
-    const cutoffTime = bedCfg.twinSameDayCutoffTime || "12:00";
+    const twinCutoffHourAvail = Number(tarSettingsAvail.twinCutoffHour ?? bedCfg.cutoffHour ?? 11);
+    const cutoffTime = `${String(twinCutoffHourAvail).padStart(2, "0")}:00`;
 
     const allFlats = (db.flats || []).filter(f => !f.status || f.status !== "manutencao_bloqueada");
 
@@ -42073,8 +43116,8 @@ app.get("/api/reservations/availability", (req, res) => {
     const availableFlats = allFlats.filter(f => !occupiedFlatIds.has(String(f.number)) && !occupiedFlatIds.has(String(f.id)));
     const totalAvailable = availableFlats.length;
 
-    // Flats disponíveis que suportam 2 camas de solteiro
-    const availableTwinFlats = availableFlats.filter(f => twinAllowed.includes(String(f.number)));
+    // Flats disponíveis que suportam 2 camas de solteiro (lendo fonte canônica flat.tags / flat.bedType)
+    const availableTwinFlats = availableFlats.filter(f => isFlatConvertibleTwin(f));
     const twinAvailableCount = availableTwinFlats.length;
 
     // Validação de horário limite para o mesmo dia (sempre em America/Sao_Paulo)
@@ -42163,7 +43206,14 @@ app.get("/api/reservations/availability", (req, res) => {
       twinCutoffMessage: twinCutoffReached
         ? `Flats com 2 camas separadas de solteiro precisam ser reservados até no máximo às ${cutoffTime} do dia do check-in.`
         : (twinAvailableCount === 0 ? "Não há mais disponibilidade de flats com 2 camas de solteiro para as datas selecionadas (apenas Cama Queen Casal disponível)." : null),
-      bedConfig: bedCfg,
+      bedConfig: {
+        ...bedCfg,
+        cutoffHour: twinCutoffHourAvail,
+        twinSameDayCutoffTime: cutoffTime,
+        twinFeeAmount: Number(tarSettingsAvail.twinSurchargePerNight ?? bedCfg.twinFeeAmount ?? 20),
+        twinFeeType: "per_night",
+        twinAllowedFlats: allFlats.filter(f => isFlatConvertibleTwin(f)).map(f => Number(f.number) || f.number)
+      },
       extraBedConfig: (() => {
         const wbpStateAvail = WbpPricingManager.getPricingState(db);
         const resolvedExtraFee = Number(
@@ -42194,8 +43244,8 @@ app.get("/api/reservations/availability", (req, res) => {
           dailyRate: quoteSampleWithBf1.avgDailyRatePerFlat,
           dailyRate1Guest: quoteSampleWithBf1.avgDailyRatePerFlat,
           dailyRate2Guests: quoteSampleWithBf2.avgDailyRatePerFlat,
-          cleaningFeeEnabled: Boolean(siteCfg.ratePlans?.with_breakfast?.cleaningFeeEnabled),
-          cleaningFeeAmount: Number(siteCfg.ratePlans?.with_breakfast?.cleaningFeeAmount ?? 0)
+          cleaningFeeEnabled: false,
+          cleaningFeeAmount: 0
         },
         room_only: {
           ...DEFAULT_SITE_CONFIG.ratePlans.room_only,
@@ -44558,8 +45608,11 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
   }
 
   const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
+  const tarSettingsPkg = getTariffSettings();
   const bedCfg = siteCfg.bedConfig || DEFAULT_SITE_CONFIG.bedConfig;
-  const twinAllowed = (bedCfg.twinAllowedFlats || []).map(String);
+  const twinCutoffHourPkg = Number(tarSettingsPkg.twinCutoffHour ?? bedCfg.cutoffHour ?? 11);
+  const twinCutoffTimePkg = `${String(twinCutoffHourPkg).padStart(2, "0")}:00`;
+  const bNowPkg = getBrasiliaNow();
   const isExtraBedEnabledDirect = Boolean(siteCfg.extraBedConfig?.enabled);
   const maxAllowedAdults = isExtraBedEnabledDirect ? 3 : 2;
   const allFlats = (db.flats || []).filter((f) => !f.status || f.status !== "manutencao_bloqueada");
@@ -44701,9 +45754,14 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
     if (rAdults > maxAllowedAdults) {
       return res.status(400).json({ error: `O Flat ${i + 1} excede o limite de ${maxAllowedAdults} hóspede(s) por flat.` });
     }
-    const isTwin = room.bedType === "twin";
+    const isTwin = room.bedType === "twin" || room.bedType === "two_single" || room.bedType === "solteiro_duplo" || room.twoSingleBeds === true;
     if (isTwin && bedCfg.allowTwinBeds === false) {
       return res.status(400).json({ error: "A opção de 2 camas de solteiro não está disponível no momento." });
+    }
+    if (isTwin && rIn === bNowPkg.date && bNowPkg.timeStr >= twinCutoffTimePkg) {
+      return res.status(400).json({
+        error: `Para reservas no mesmo dia, a montagem com 2 camas de solteiro precisa ser solicitada até as ${twinCutoffTimePkg} (horário de Brasília).`
+      });
     }
 
     const freeForWindow = allFlats.filter((f) => !isOccupiedOnWindow(f, rIn, rOut, batchAllocations));
@@ -44715,7 +45773,7 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
 
     let chosen = null;
     if (isTwin) {
-      const freeTwins = freeForWindow.filter((f) => twinAllowed.includes(String(f.number)));
+      const freeTwins = freeForWindow.filter((f) => isFlatConvertibleTwin(f));
       if (freeTwins.length === 0) {
         return res.status(400).json({
           error: `Não há flats com suporte a 2 camas de solteiro disponíveis para o período ${rIn} a ${rOut} (Flat ${i + 1}).`
@@ -44723,7 +45781,12 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
       }
       chosen = freeTwins[0];
     } else {
-      freeForWindow.sort((a, b) => (usageCountMap.get(String(a.number)) || 0) - (usageCountMap.get(String(b.number)) || 0));
+      freeForWindow.sort((a, b) => {
+        const aConv = isFlatConvertibleTwin(a) ? 1 : 0;
+        const bConv = isFlatConvertibleTwin(b) ? 1 : 0;
+        if (aConv !== bConv) return aConv - bConv;
+        return (usageCountMap.get(String(a.number)) || 0) - (usageCountMap.get(String(b.number)) || 0);
+      });
       chosen = freeForWindow[0];
     }
 
@@ -44959,7 +46022,9 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
       includeBreakfast: rWithBf,
       hasBreakfast: rWithBf,
       breakfastIncluded: rWithBf,
-      bedType: alloc.isTwin ? "twin" : "queen",
+      bedType: alloc.isTwin ? "solteiro_duplo" : "queen",
+      bedPreference: alloc.isTwin ? "two_single" : "queen",
+      twoSingleBeds: Boolean(alloc.isTwin),
       twinBeds: alloc.isTwin,
       extraMattress: alloc.adults >= 3,
       dailyRate: avgRate,
@@ -45027,6 +46092,18 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
     defaultPixKey: DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
     saveDatabase
   });
+
+  try {
+    const ranges = createdReservations
+      .filter((r) => r?.checkinDate && r?.checkoutDate)
+      .map((r) => ({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate }));
+    if (ranges.length > 0 && typeof notifyPmsMutation === "function") {
+      notifyPmsMutation(db, {
+        type: "direct_booking_package_created",
+        availabilityRanges: ranges
+      });
+    }
+  } catch (_) {}
 
   let mpPreference = null;
   if (paymentMethodNorm === "cartao_credito" && pkgSummary && pkgSummary.cardPendingAmount > 0) {
@@ -45365,8 +46442,11 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
     }
 
     const siteCfg = db.siteConfig || DEFAULT_SITE_CONFIG;
+    const tarSettingsDirect = getTariffSettings();
     const bedCfg = siteCfg.bedConfig || DEFAULT_SITE_CONFIG.bedConfig;
-    const twinAllowed = (bedCfg.twinAllowedFlats || []).map(String);
+    const twinCutoffHourDirect = Number(tarSettingsDirect.twinCutoffHour ?? bedCfg.cutoffHour ?? 11);
+    const cutoffDirectTimeResolved = `${String(twinCutoffHourDirect).padStart(2, "0")}:00`;
+    const isDirectRoomTwin = (rm) => Boolean(rm && (rm.bedType === "twin" || rm.bedType === "two_single" || rm.bedType === "solteiro_duplo" || rm.twoSingleBeds === true));
 
     // 1. Busca todos os flats vagos no período
     const allFlats = (db.flats || []).filter(f => !f.status || f.status !== "manutencao_bloqueada");
@@ -45426,17 +46506,17 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
           });
         }
       }
-      if (roomsList.some(r => r?.bedType === "twin")) {
+      if (roomsList.some(r => isDirectRoomTwin(r))) {
         if (bedCfg.allowTwinBeds === false) {
           return res.status(400).json({
             error: "A opção de 2 camas de solteiro não está disponível para reserva online no momento."
           });
         }
-        const cutoffDirectTime = bedCfg.twinSameDayCutoffTime || "12:00";
+        const cutoffDirectTime = cutoffDirectTimeResolved;
         if (checkinDate === todayDirectStr) {
           if (bNowDirect.timeStr >= cutoffDirectTime) {
             return res.status(400).json({
-              error: `Para reservas no mesmo dia, a montagem com 2 camas de solteiro precisa ser solicitada até as ${cutoffDirectTime}.`
+              error: `Para reservas no mesmo dia, a montagem com 2 camas de solteiro precisa ser solicitada até as ${cutoffDirectTime} (horário de Brasília).`
             });
           }
         }
@@ -45472,12 +46552,12 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
     });
 
     for (const roomReq of roomsList) {
-      const isTwin = roomReq.bedType === "twin";
+      const isTwin = isDirectRoomTwin(roomReq);
       let chosen = null;
 
       if (isTwin) {
         const availableTwins = candidateFlats.filter(f =>
-          twinAllowed.includes(String(f.number)) && !allocatedFlats.some(a => a.id === f.id)
+          isFlatConvertibleTwin(f) && !allocatedFlats.some(a => a.id === f.id)
         );
         if (availableTwins.length === 0) {
           return res.status(400).json({
@@ -45498,13 +46578,19 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
           type: "bed_adjustment_only",
           isBedAdjustmentOnly: true,
           isPaidCleaning: false,
+          twinBeds: true,
+          twoSingleBeds: true,
+          bedPreference: "two_single",
           notes: "🛏️ CONFIGURAR 2 CAMAS DE SOLTEIRO PARA O CHECK-IN",
           createdAt: new Date().toISOString()
         });
       } else {
-        // Ordena por menor uso
+        // Prioriza flats somente Queen primeiro (preservando conversíveis para Twin), depois menor uso
         const availableQueen = candidateFlats.filter(f => !allocatedFlats.some(a => a.id === f.id));
         availableQueen.sort((a, b) => {
+          const aConv = isFlatConvertibleTwin(a) ? 1 : 0;
+          const bConv = isFlatConvertibleTwin(b) ? 1 : 0;
+          if (aConv !== bConv) return aConv - bConv;
           const usageA = usageCountMap.get(String(a.number)) || 0;
           const usageB = usageCountMap.get(String(b.number)) || 0;
           return usageA - usageB;
@@ -45703,8 +46789,10 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
       includeBreakfast: isWithBfDirect,
       hasBreakfast: isWithBfDirect,
       breakfastIncluded: isWithBfDirect,
-      bedType: roomsList.some(r => r.bedType === "twin") ? "twin" : "queen",
-      twinBeds: roomsList.some(r => r.bedType === "twin"),
+      bedType: roomsList.some(r => isDirectRoomTwin(r)) ? "solteiro_duplo" : "queen",
+      bedPreference: roomsList.some(r => isDirectRoomTwin(r)) ? "two_single" : "queen",
+      twoSingleBeds: roomsList.some(r => isDirectRoomTwin(r)),
+      twinBeds: roomsList.some(r => isDirectRoomTwin(r)),
       dailyRate: effectiveNightlyRate,
       dailyRates: directDailyRates,
       charges: directCharges,
@@ -46082,6 +47170,15 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
     if (db.funnelEvents.length > 2000) db.funnelEvents = db.funnelEvents.slice(-2000);
 
     saveDatabase();
+    try {
+      if (reservation?.checkinDate && reservation?.checkoutDate && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(db, {
+          type: "direct_booking_created",
+          checkinDate: reservation.checkinDate,
+          checkoutDate: reservation.checkoutDate
+        });
+      }
+    } catch (_) {}
 
     // 5. Integração PIX Banco Inter Oficial com Fallback Estático
     let pixData = null;
@@ -47590,6 +48687,7 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
   const nowIso = new Date(nowMs).toISOString();
   let expiredCount = 0;
   let remindedCount = 0;
+  const expiredRanges = [];
 
   const discardOrphanCheckoutCleaningsForExpiredRes = (r) => {
     if (!r || !Array.isArray(targetDb.cleaningRequests)) return;
@@ -47679,6 +48777,9 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       if (r.previousStatus === "expirada" || r.previousStatus === "pre_reserva") delete r.previousStatus;
       r.updatedAt = nowIso;
       expiredCount++;
+      if (r.checkinDate && r.checkoutDate) {
+        expiredRanges.push({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate });
+      }
       discardOrphanCheckoutCleaningsForExpiredRes(r);
     } else if (r.status === "expirada" && r.checkoutDone) {
       r.checkoutDone = false;
@@ -48088,6 +49189,9 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
     r.expiredAt = nowIso;
     r.updatedAt = nowIso;
     expiredCount++;
+    if (r.checkinDate && r.checkoutDate) {
+      expiredRanges.push({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate });
+    }
     discardOrphanCheckoutCleaningsForExpiredRes(r);
 
     if (Array.isArray(targetDb.whatsappQueue)) {
@@ -48215,6 +49319,14 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
         ? "pre_reservation_reminder_sent"
         : "backfill_orphan_pre_reservation_hold"
     );
+  }
+  if (expiredRanges.length > 0 && typeof notifyPmsMutation === "function") {
+    try {
+      notifyPmsMutation(targetDb, {
+        type: "pre_reservations_expired_sweep",
+        availabilityRanges: expiredRanges
+      });
+    } catch (_) {}
   }
   return expiredCount;
 }
@@ -50201,7 +51313,7 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       // Auto-alocação inteligente sem conflito no período
       const candidates = canonicalFlats.filter((fl) => {
         if (fl.status === "manutencao_bloqueada") return false;
-        if (wantTwin && twinAllowed.length > 0 && !twinAllowed.includes(String(fl.number))) return false;
+        if (wantTwin && !isFlatConvertibleTwin(fl)) return false;
         const usedInBatch = preparedDrafts.some(
           (prev) =>
             Number(prev.flat.id) === Number(fl.id) &&
@@ -51954,7 +53066,7 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     if (!chosenFlat) {
       const candidates = canonicalFlats.filter((fl) => {
         if (fl.status === "manutencao_bloqueada") return false;
-        if (wantTwin && twinAllowed.length > 0 && !twinAllowed.includes(String(fl.number))) return false;
+        if (wantTwin && !isFlatConvertibleTwin(fl)) return false;
         const usedInBatch = preparedDrafts.some(
           (prev) =>
             Number(prev.flat.id) === Number(fl.id) &&
@@ -55731,6 +56843,7 @@ app.post("/api/pms/reservations/import-csv", async (req, res) => {
   let insertedCount = 0;
   let updatedCount = 0;
   let skippedCount = 0;
+  const importedRanges = [];
 
   for (const item of itemsToImport) {
     const flat = flatsMap.get(String(item.flatNumber));
@@ -55856,6 +56969,10 @@ app.post("/api/pms/reservations/import-csv", async (req, res) => {
         updatedAt: new Date().toISOString()
       };
       updatedCount++;
+      if (existing.checkinDate && existing.checkoutDate && (existing.checkinDate !== item.checkinDate || existing.checkoutDate !== item.checkoutDate)) {
+        importedRanges.push({ checkinDate: existing.checkinDate, checkoutDate: existing.checkoutDate });
+      }
+      importedRanges.push({ checkinDate: item.checkinDate, checkoutDate: item.checkoutDate });
     } else {
       // Inserção de Nova Reserva
       const maxId = db.reservations.length > 0 ? Math.max(...db.reservations.map(r => r.id || 0)) : 0;
@@ -55911,12 +57028,21 @@ app.post("/api/pms/reservations/import-csv", async (req, res) => {
       };
       db.reservations.push(newRes);
       insertedCount++;
+      importedRanges.push({ checkinDate: newRes.checkinDate, checkoutDate: newRes.checkoutDate });
     }
   }
 
   // Sincroniza integridade universal (limpezas, checkouts, status de flats)
   reconcileUniversalIntegrity();
   saveDatabase("Reservas importadas via CSV com sucesso");
+  try {
+    if (importedRanges.length > 0 && typeof notifyPmsMutation === "function") {
+      notifyPmsMutation(db, {
+        type: "csv_reservations_imported",
+        availabilityRanges: importedRanges
+      });
+    }
+  } catch (_) {}
 
   logAuditEvent({
     level: "info",
@@ -84000,20 +85126,218 @@ app.post("/api/finance/settings", (req, res) => {
 });
 
 // ── Motor de Tarifas Inteligente & Gestor Multi-Canal (Tariff Engine) ──
+export function runPricingUnifiedV4Migration(targetDb = db, { skipSave = false } = {}) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  if (!targetDb.tariffSettings) targetDb.tariffSettings = {};
+  if (targetDb.tariffSettings.pricingUnifiedV4ChannexMigrated) return false;
+
+  const wbpState = WbpPricingManager.getPricingState(targetDb);
+  if (wbpState?.settings) {
+    wbpState.settings.channelCommissionPct = 0; // P0-5: PMS envia tarifa base limpa; gross-up fica nos Channel Modifiers da Channex
+    const canonicalBf = Number(targetDb.tariffSettings.breakfastSurchargePerGuest ?? 20.00) || 20.00;
+    wbpState.settings.breakfastSurchargePerGuest = canonicalBf;
+  }
+
+  targetDb.tariffSettings.applyPlatformCommissionToOtaSync = false;
+
+  if (!targetDb.tariffSettings.channelMarkups) targetDb.tariffSettings.channelMarkups = {};
+  const prevB = targetDb.tariffSettings.channelMarkups.booking || {};
+  const bookingSemComm =
+    prevB.commissionPct !== undefined && Number(prevB.commissionPct) > 0 && Number(prevB.commissionPct) < 1
+      ? Number(prevB.commissionPct)
+      : 0.15;
+  targetDb.tariffSettings.bookingSemCafeCommissionPct =
+    targetDb.tariffSettings.bookingSemCafeCommissionPct !== undefined && Number(targetDb.tariffSettings.bookingSemCafeCommissionPct) > 0
+      ? normalizeCommissionDecimalInput(targetDb.tariffSettings.bookingSemCafeCommissionPct, 0.15)
+      : bookingSemComm;
+  targetDb.tariffSettings.channelMarkups.booking = {
+    ...prevB,
+    channelName: prevB.channelName || "Booking.com (Sem Café)",
+    commissionPct: targetDb.tariffSettings.bookingSemCafeCommissionPct,
+    commissionRate: targetDb.tariffSettings.bookingSemCafeCommissionPct,
+    extraMarkupPct: Number(prevB.extraMarkupPct ?? 0),
+    markupPct: Math.round((targetDb.tariffSettings.bookingSemCafeCommissionPct + Number(prevB.extraMarkupPct ?? 0)) * 10000) / 10000,
+    discountPct: 0.0
+  };
+
+  const prevBC = targetDb.tariffSettings.channelMarkups.booking_com_cafe || {};
+  const bookingComComm =
+    targetDb.tariffSettings.bookingComCafeCommissionPct !== undefined && Number(targetDb.tariffSettings.bookingComCafeCommissionPct) > 0
+      ? normalizeCommissionDecimalInput(targetDb.tariffSettings.bookingComCafeCommissionPct, 0.18)
+      : (prevBC.commissionPct !== undefined && Number(prevBC.commissionPct) > 0 ? Number(prevBC.commissionPct) : 0.18);
+  targetDb.tariffSettings.bookingComCafeCommissionPct = bookingComComm;
+  targetDb.tariffSettings.channelMarkups.booking_com_cafe = {
+    ...prevBC,
+    channelName: prevBC.channelName || "Booking.com (Com Café)",
+    commissionPct: bookingComComm,
+    commissionRate: bookingComComm,
+    extraMarkupPct: Number(prevBC.extraMarkupPct ?? 0),
+    markupPct: Math.round((bookingComComm + Number(prevBC.extraMarkupPct ?? 0)) * 10000) / 10000,
+    discountPct: 0.0
+  };
+
+  const prevA = targetDb.tariffSettings.channelMarkups.airbnb || {};
+  const rawAirbnbComm = Number(prevA.commissionPct ?? 0.15);
+  const airbnbComm =
+    targetDb.tariffSettings.airbnbCommissionPct !== undefined && Number(targetDb.tariffSettings.airbnbCommissionPct) > 0
+      ? normalizeCommissionDecimalInput(targetDb.tariffSettings.airbnbCommissionPct, 0.16)
+      : (rawAirbnbComm === 0.15 || !Number.isFinite(rawAirbnbComm) || rawAirbnbComm <= 0 ? 0.16 : rawAirbnbComm);
+  targetDb.tariffSettings.airbnbCommissionPct = airbnbComm;
+  targetDb.tariffSettings.channelMarkups.airbnb = {
+    ...prevA,
+    channelName: prevA.channelName || "Airbnb",
+    commissionPct: airbnbComm,
+    commissionRate: airbnbComm,
+    extraMarkupPct: Number(prevA.extraMarkupPct ?? 0),
+    markupPct: Math.round((airbnbComm + Number(prevA.extraMarkupPct ?? 0)) * 10000) / 10000,
+    discountPct: 0.0
+  };
+
+  targetDb.tariffSettings.breakfastSurchargePerGuest = Number(targetDb.tariffSettings.breakfastSurchargePerGuest ?? 20.00) || 20.00;
+  targetDb.tariffSettings.comCafeExtraGuestNet =
+    targetDb.tariffSettings.comCafeExtraGuestNet !== undefined && Number.isFinite(Number(targetDb.tariffSettings.comCafeExtraGuestNet))
+      ? Number(targetDb.tariffSettings.comCafeExtraGuestNet)
+      : 20.00;
+  targetDb.tariffSettings.comCafeBaseRate =
+    targetDb.tariffSettings.comCafeBaseRate !== undefined && Number(targetDb.tariffSettings.comCafeBaseRate) > 0
+      ? Number(targetDb.tariffSettings.comCafeBaseRate)
+      : 260.00;
+  if (!targetDb.tariffSettings.comCafeOverrides || typeof targetDb.tariffSettings.comCafeOverrides !== "object") {
+    targetDb.tariffSettings.comCafeOverrides = {};
+  }
+  targetDb.tariffSettings.twinSurchargePerNight =
+    targetDb.tariffSettings.twinSurchargePerNight !== undefined && Number.isFinite(Number(targetDb.tariffSettings.twinSurchargePerNight))
+      ? Number(targetDb.tariffSettings.twinSurchargePerNight)
+      : 20.00;
+  targetDb.tariffSettings.bookingGeniusMarkupPct =
+    targetDb.tariffSettings.bookingGeniusMarkupPct !== undefined && Number.isFinite(Number(targetDb.tariffSettings.bookingGeniusMarkupPct))
+      ? Number(targetDb.tariffSettings.bookingGeniusMarkupPct)
+      : 17.65;
+  targetDb.tariffSettings.cleaningFeeNet =
+    targetDb.tariffSettings.cleaningFeeNet !== undefined && Number.isFinite(Number(targetDb.tariffSettings.cleaningFeeNet))
+      ? Number(targetDb.tariffSettings.cleaningFeeNet)
+      : Number(targetDb.tariffSettings.cleaningFeeSemCafe ?? 50.00);
+  targetDb.tariffSettings.cleaningFeeSemCafe = targetDb.tariffSettings.cleaningFeeNet;
+  targetDb.tariffSettings.cleaningFee = targetDb.tariffSettings.cleaningFeeNet;
+  targetDb.tariffSettings.petFeeNet =
+    targetDb.tariffSettings.petFeeNet !== undefined && Number.isFinite(Number(targetDb.tariffSettings.petFeeNet))
+      ? Number(targetDb.tariffSettings.petFeeNet)
+      : Number(targetDb.tariffSettings.petFee ?? 40.00);
+  targetDb.tariffSettings.petFee = targetDb.tariffSettings.petFeeNet;
+  targetDb.tariffSettings.twinCutoffHour =
+    targetDb.tariffSettings.twinCutoffHour !== undefined && Number.isFinite(Number(targetDb.tariffSettings.twinCutoffHour))
+      ? Number(targetDb.tariffSettings.twinCutoffHour)
+      : 11;
+  targetDb.tariffSettings.airbnbComCafeStopSellThreshold =
+    targetDb.tariffSettings.airbnbComCafeStopSellThreshold !== undefined && Number.isFinite(Number(targetDb.tariffSettings.airbnbComCafeStopSellThreshold))
+      ? Number(targetDb.tariffSettings.airbnbComCafeStopSellThreshold)
+      : 2;
+  targetDb.tariffSettings.min_los_weekday =
+    targetDb.tariffSettings.min_los_weekday !== undefined && Number.isFinite(Number(targetDb.tariffSettings.min_los_weekday))
+      ? Number(targetDb.tariffSettings.min_los_weekday)
+      : 1;
+  targetDb.tariffSettings.min_los_weekend =
+    targetDb.tariffSettings.min_los_weekend !== undefined && Number.isFinite(Number(targetDb.tariffSettings.min_los_weekend))
+      ? Number(targetDb.tariffSettings.min_los_weekend)
+      : 1;
+  targetDb.tariffSettings.max_los =
+    targetDb.tariffSettings.max_los !== undefined && Number.isFinite(Number(targetDb.tariffSettings.max_los))
+      ? Number(targetDb.tariffSettings.max_los)
+      : 90;
+
+  if (wbpState?.settings) {
+    wbpState.settings.comCafeBaseRate = targetDb.tariffSettings.comCafeBaseRate;
+    wbpState.settings.comCafeExtraGuestNet = targetDb.tariffSettings.comCafeExtraGuestNet;
+    wbpState.settings.comCafeOverrides = targetDb.tariffSettings.comCafeOverrides;
+    wbpState.settings.twinSurchargePerNight = targetDb.tariffSettings.twinSurchargePerNight;
+    wbpState.settings.bookingGeniusMarkupPct = targetDb.tariffSettings.bookingGeniusMarkupPct;
+    wbpState.settings.cleaningFeeNet = targetDb.tariffSettings.cleaningFeeNet;
+    wbpState.settings.petFeeNet = targetDb.tariffSettings.petFeeNet;
+    wbpState.settings.twinCutoffHour = targetDb.tariffSettings.twinCutoffHour;
+    wbpState.settings.airbnbComCafeStopSellThreshold = targetDb.tariffSettings.airbnbComCafeStopSellThreshold;
+    wbpState.settings.bookingSemCafeCommissionPct = targetDb.tariffSettings.bookingSemCafeCommissionPct;
+    wbpState.settings.bookingComCafeCommissionPct = targetDb.tariffSettings.bookingComCafeCommissionPct;
+    wbpState.settings.airbnbCommissionPct = targetDb.tariffSettings.airbnbCommissionPct;
+  }
+
+  const restrState = getWbpRestrictionsState(targetDb);
+  if (restrState?.defaults) {
+    restrState.defaults.min_los_weekday = targetDb.tariffSettings.min_los_weekday;
+    restrState.defaults.min_los_weekend = targetDb.tariffSettings.min_los_weekend;
+    restrState.defaults.max_los = targetDb.tariffSettings.max_los;
+  }
+
+  if (!targetDb.settings) targetDb.settings = {};
+  if (!targetDb.settings.feeSettings) targetDb.settings.feeSettings = { ...DEFAULT_FEE_SETTINGS };
+  if (Number(targetDb.settings.feeSettings.airbnbCommissionRate) === 15) {
+    targetDb.settings.feeSettings.airbnbCommissionRate = Math.round(airbnbComm * 10000) / 100;
+  }
+  targetDb.settings.feeSettings.bookingComCafeCommissionRate = Math.round(bookingComComm * 10000) / 100;
+
+  // P1-10: Limpar flats fantasmas "115" e "202" de twinAllowedFlats + alinhar corte 11h e limpeza 0 em Com Café
+  if (!targetDb.siteConfig) targetDb.siteConfig = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG));
+  if (!targetDb.siteConfig.bedConfig) targetDb.siteConfig.bedConfig = { ...DEFAULT_SITE_CONFIG.bedConfig };
+  const validFlatNums = new Set(CORPFLATS_19_FLATS.map((f) => String(f.number)));
+  if (Array.isArray(targetDb.siteConfig.bedConfig.twinAllowedFlats)) {
+    targetDb.siteConfig.bedConfig.twinAllowedFlats = targetDb.siteConfig.bedConfig.twinAllowedFlats.filter((num) => {
+      const s = String(num).trim();
+      return s !== "115" && s !== "202" && validFlatNums.has(s);
+    });
+  }
+  targetDb.siteConfig.bedConfig.cutoffHour = targetDb.tariffSettings.twinCutoffHour;
+  targetDb.siteConfig.bedConfig.twinSameDayCutoffTime = `${String(targetDb.tariffSettings.twinCutoffHour).padStart(2, "0")}:00`;
+  targetDb.siteConfig.bedConfig.twinFeeAmount = targetDb.tariffSettings.twinSurchargePerNight;
+  targetDb.siteConfig.bedConfig.twinFeeType = "per_night";
+
+  if (!targetDb.siteConfig.ratePlans) targetDb.siteConfig.ratePlans = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG.ratePlans));
+  if (targetDb.siteConfig.ratePlans.with_breakfast) {
+    targetDb.siteConfig.ratePlans.with_breakfast.dailyRate = targetDb.tariffSettings.comCafeBaseRate;
+    targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeEnabled = false;
+    targetDb.siteConfig.ratePlans.with_breakfast.cleaningFeeAmount = 0;
+  }
+  if (targetDb.siteConfig.ratePlans.room_only) {
+    targetDb.siteConfig.ratePlans.room_only.cleaningFeeEnabled = targetDb.tariffSettings.cleaningFeeNet > 0;
+    targetDb.siteConfig.ratePlans.room_only.cleaningFeeAmount = targetDb.tariffSettings.cleaningFeeNet;
+  }
+
+  targetDb.tariffSettings.pricingUnifiedV4ChannexMigrated = true;
+  if (!skipSave) {
+    try {
+      saveDatabase("pricing_unified_v4_channex_migration");
+    } catch (_) {}
+  }
+  return true;
+}
+
 export function getTariffSettings() {
   if (!db.tariffSettings) {
     db.tariffSettings = {
       mode: "auto", // "auto" (cálculo SEBRAE) ou "manual"
       baseDailyRate: 216.49,
       breakfastSurchargePerGuest: 20.00,
+      comCafeBaseRate: 260.00,
+      comCafeExtraGuestNet: 20.00,
+      comCafeOverrides: {},
+      twinSurchargePerNight: 20.00,
+      bookingGeniusMarkupPct: 17.65,
       extraBedFee: 60.00,
+      cleaningFeeNet: 50.00,
       cleaningFeeSemCafe: 50.00,
       cleaningFee: 50.00,
+      petFeeNet: 40.00,
       petFee: 40.00,
+      twinCutoffHour: 11,
+      airbnbComCafeStopSellThreshold: 2,
+      bookingSemCafeCommissionPct: 0.15,
+      bookingComCafeCommissionPct: 0.18,
+      airbnbCommissionPct: 0.16,
+      min_los_weekday: 1,
+      min_los_weekend: 1,
+      max_los: 90,
       directDiscountPercent: 0,
       cardMarkupPercent: 5,
       pixDiscountPercent: 5,
-      applyPlatformCommissionToOtaSync: true,
+      applyPlatformCommissionToOtaSync: false,
       currency: "BRL",
       minNights: 1,
       weekendMarkupPct: 0.15,
@@ -84038,16 +85362,23 @@ export function getTariffSettings() {
           discountPct: 0.0
         },
         booking: {
-          channelName: "Booking.com",
+          channelName: "Booking.com (Sem Café)",
           markupPct: 0.15,
           commissionPct: 0.15,
           extraMarkupPct: 0.0,
           discountPct: 0.0
         },
+        booking_com_cafe: {
+          channelName: "Booking.com (Com Café)",
+          markupPct: 0.18,
+          commissionPct: 0.18,
+          extraMarkupPct: 0.0,
+          discountPct: 0.0
+        },
         airbnb: {
           channelName: "Airbnb",
-          markupPct: 0.15,
-          commissionPct: 0.15,
+          markupPct: 0.16,
+          commissionPct: 0.16,
           extraMarkupPct: 0.0,
           discountPct: 0.0
         },
@@ -84105,7 +85436,7 @@ export function getTariffSettings() {
     db.tariffSettings.directDiscountPercent = 0;
     db.tariffSettings.cardMarkupPercent = Number(db.tariffSettings.cardMarkupPercent ?? 5) || 5;
     db.tariffSettings.pixDiscountPercent = db.tariffSettings.cardMarkupPercent;
-    db.tariffSettings.applyPlatformCommissionToOtaSync = true;
+    db.tariffSettings.applyPlatformCommissionToOtaSync = false;
 
     if (!db.tariffSettings.channelMarkups) db.tariffSettings.channelMarkups = {};
     db.tariffSettings.channelMarkups.direct = {
@@ -84185,6 +85516,27 @@ export function getTariffSettings() {
       setTimeout(() => triggerAutomaticPricingAriSync("pricing_unified_v3_migration"), 2000);
     } catch (_) {}
   }
+
+  // Migração V4 idempotente (P0-5 / Channex Híbrido: Sem Café vs Com Café independentes, Base Limpa, 15%/18%/16%, Twin R$20, Corte 11h, Limpeza fantasmas 115/202)
+  if (!isNodeTestRunner && !db.tariffSettings.pricingUnifiedV4ChannexMigrated) {
+    runPricingUnifiedV4Migration(db);
+  }
+  // Garante campos V4 preenchidos com defaults seguros sem sobrescrever valores já salvos
+  if (db.tariffSettings.comCafeBaseRate === undefined) db.tariffSettings.comCafeBaseRate = 260.00;
+  if (db.tariffSettings.comCafeExtraGuestNet === undefined) db.tariffSettings.comCafeExtraGuestNet = Number(db.tariffSettings.breakfastSurchargePerGuest ?? 20.00);
+  if (!db.tariffSettings.comCafeOverrides || typeof db.tariffSettings.comCafeOverrides !== "object") db.tariffSettings.comCafeOverrides = {};
+  if (db.tariffSettings.twinSurchargePerNight === undefined) db.tariffSettings.twinSurchargePerNight = 20.00;
+  if (db.tariffSettings.bookingGeniusMarkupPct === undefined) db.tariffSettings.bookingGeniusMarkupPct = 17.65;
+  if (db.tariffSettings.cleaningFeeNet === undefined) db.tariffSettings.cleaningFeeNet = Number(db.tariffSettings.cleaningFeeSemCafe ?? 50.00);
+  if (db.tariffSettings.petFeeNet === undefined) db.tariffSettings.petFeeNet = Number(db.tariffSettings.petFee ?? 40.00);
+  if (db.tariffSettings.twinCutoffHour === undefined) db.tariffSettings.twinCutoffHour = 11;
+  if (db.tariffSettings.airbnbComCafeStopSellThreshold === undefined) db.tariffSettings.airbnbComCafeStopSellThreshold = 2;
+  if (db.tariffSettings.bookingSemCafeCommissionPct === undefined) db.tariffSettings.bookingSemCafeCommissionPct = 0.15;
+  if (db.tariffSettings.bookingComCafeCommissionPct === undefined) db.tariffSettings.bookingComCafeCommissionPct = 0.18;
+  if (db.tariffSettings.airbnbCommissionPct === undefined) db.tariffSettings.airbnbCommissionPct = 0.16;
+  if (db.tariffSettings.min_los_weekday === undefined) db.tariffSettings.min_los_weekday = 1;
+  if (db.tariffSettings.min_los_weekend === undefined) db.tariffSettings.min_los_weekend = 1;
+  if (db.tariffSettings.max_los === undefined) db.tariffSettings.max_los = 90;
 
   // Migração oficial de Taxa de Limpeza (R$ 50) e Taxa Pet (R$ 40) com sincronização automática de canais
   if (!isNodeTestRunner && !db.tariffSettings.pricingCleaning50Pet40V1Migrated) {
@@ -84574,92 +85926,58 @@ app.get("/api/tariffs/settings", (req, res) => {
   });
 });
 
-app.post("/api/tariffs/settings", (req, res) => {
-  const current = getTariffSettings();
-  const {
-    mode,
-    baseDailyRate,
-    weekendMarkupPct,
-    channelMarkups,
-    stayDiscounts,
-    corporateDiscounts,
-    breakfastSurchargePerGuest,
-    extraBedFee,
-    cardMarkupPercent,
-    pixDiscountPercent,
-    directDiscountPercent,
-    applyPlatformCommissionToOtaSync
-  } = req.body || {};
+app.post("/api/tariffs/settings", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const { current, changedFlags } = applyTariffAndChannexPricingUpdate(db, body);
 
-  if (mode && (mode === "auto" || mode === "manual")) {
-    current.mode = mode;
-  }
-  if (baseDailyRate !== undefined) {
-    current.baseDailyRate = Number(baseDailyRate);
-  }
-  if (weekendMarkupPct !== undefined) {
-    current.weekendMarkupPct = Number(weekendMarkupPct);
-  }
-  if (breakfastSurchargePerGuest !== undefined) {
-    current.breakfastSurchargePerGuest = Math.max(0, Number(breakfastSurchargePerGuest));
-  }
-  if (extraBedFee !== undefined) {
-    current.extraBedFee = Math.max(0, Number(extraBedFee));
-  }
-  if (cardMarkupPercent !== undefined) {
-    current.cardMarkupPercent = Math.max(0, Number(cardMarkupPercent));
-    current.pixDiscountPercent = current.cardMarkupPercent;
-  } else if (pixDiscountPercent !== undefined) {
-    current.pixDiscountPercent = Math.max(0, Number(pixDiscountPercent));
-    current.cardMarkupPercent = current.pixDiscountPercent;
-  }
-  if (directDiscountPercent !== undefined) {
-    current.directDiscountPercent = Number(directDiscountPercent);
-  }
-  if (typeof applyPlatformCommissionToOtaSync === "boolean") {
-    current.applyPlatformCommissionToOtaSync = applyPlatformCommissionToOtaSync;
-  }
-  if (channelMarkups && typeof channelMarkups === "object") {
-    current.channelMarkups = {
-      ...current.channelMarkups,
-      ...channelMarkups
-    };
-  }
-  if (stayDiscounts && typeof stayDiscounts === "object") {
-    current.stayDiscounts = {
-      ...(current.stayDiscounts || {}),
-      ...stayDiscounts
-    };
-  }
-  if (corporateDiscounts && typeof corporateDiscounts === "object") {
-    current.corporateDiscounts = {
-      ...(current.corporateDiscounts || {}),
-      ...corporateDiscounts
-    };
-  }
-  current.updatedAt = new Date().toISOString();
-  db.tariffSettings = current;
+    const fieldsToSync = [];
+    if (changedFlags.rates || body.baseDailyRate !== undefined || body.comCafeBaseRate !== undefined || body.comCafeExtraGuestNet !== undefined || body.twinSurchargePerNight !== undefined) {
+      fieldsToSync.push("rate");
+    }
+    if (changedFlags.restrictions) {
+      fieldsToSync.push("min_stay_arrival", "max_stay", "stop_sell");
+    }
+    triggerAutomaticPricingAriSync("tariff_settings_updated", null, null, {
+      fields: fieldsToSync.length > 0 ? fieldsToSync : ["rate"]
+    });
+    if (changedFlags.availability && typeof notifyPmsMutation === "function") {
+      try {
+        const todayStr = getTodayStr();
+        notifyPmsMutation(db, {
+          type: "twin_cutoff_hour_updated",
+          minDate: todayStr,
+          maxDate: todayStr,
+          includeAvailability: true,
+          includeRestrictions: true
+        });
+      } catch (_) {}
+    }
+    saveDatabase("tariff_settings_update");
 
-  syncFinancialAndTariffSettings(db, req.body || {});
-  if (breakfastSurchargePerGuest !== undefined || extraBedFee !== undefined || weekendMarkupPct !== undefined) {
-    WbpPricingManager.updateSettings({
-      ...(breakfastSurchargePerGuest !== undefined ? { breakfastSurchargePerGuest: Number(breakfastSurchargePerGuest) } : {}),
-      ...(extraBedFee !== undefined ? { extraBedFee: Number(extraBedFee) } : {}),
-      ...(weekendMarkupPct !== undefined ? { weekendMarkupPct: Number(weekendMarkupPct) } : {}),
-      autoPublish: true
-    }, db);
+    let channexChannelSync = null;
+    if (changedFlags.bookingMarkup || changedFlags.airbnbFees || changedFlags.bookingComCafeOffset) {
+      try {
+        channexChannelSync = await syncChannexChannelPricingSettings(db, changedFlags, {
+          bypassSwitch: Boolean(body.bypassSwitch)
+        });
+      } catch (syncErr) {
+        channexChannelSync = { attempted: true, warnings: [syncErr?.message || String(syncErr)] };
+      }
+    }
+
+    const sebraeState = WbpPricingManager.getPricingState(db);
+    const sebraeCalculation = calculateSebraeRate(sebraeState.settings);
+
+    res.json({
+      success: true,
+      settings: current,
+      sebraeCalculation,
+      channexChannelSync
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  triggerAutomaticPricingAriSync("tariff_settings_updated", null, null, { fields: ["rate"] });
-  saveDatabase("tariff_settings_update");
-
-  const sebraeState = WbpPricingManager.getPricingState(db);
-  const sebraeCalculation = calculateSebraeRate(sebraeState.settings);
-
-  res.json({
-    success: true,
-    settings: current,
-    sebraeCalculation
-  });
 });
 
 app.get("/api/tariffs/calendar", (req, res) => {
@@ -84698,6 +86016,17 @@ app.get("/api/tariffs/calendar", (req, res) => {
     const rate = calculateDailyRate(flatId || null, dayStr, channel);
     const override = findEffectiveTariffOverride(flatId || null, dayStr, channel);
 
+    const comCafeOvVal = tarSettings.comCafeOverrides?.[dayStr];
+    const hasIndepComCafe = Number(tarSettings.comCafeBaseRate) > 0;
+    const comCafeExtraChan = Math.round(Number(tarSettings.comCafeExtraGuestNet ?? bfSurchargeBase) * (1 + chanMarkupPct) * 100) / 100;
+    const rateComCafe1 = (comCafeOvVal !== undefined && Number(comCafeOvVal) > 0)
+      ? Math.round(Number(comCafeOvVal) * (1 + chanMarkupPct) * 100) / 100
+      : (hasIndepComCafe
+          ? Math.round(Number(tarSettings.comCafeBaseRate) * (1 + chanMarkupPct) * 100) / 100
+          : Math.round((rate + bfForChannel) * 100) / 100);
+    const rateComCafe2 = Math.round((rateComCafe1 + comCafeExtraChan) * 100) / 100;
+    const rateComCafe3 = Math.round((rateComCafe2 + comCafeExtraChan + extraBedForChannel) * 100) / 100;
+
     days.push({
       date: dayStr,
       day,
@@ -84705,9 +86034,9 @@ app.get("/api/tariffs/calendar", (req, res) => {
       isWeekend,
       rate,
       rateSemCafe: rate,
-      rateComCafe1: Math.round((rate + bfForChannel) * 100) / 100,
-      rateComCafe2: Math.round((rate + bfForChannel * 2) * 100) / 100,
-      rateComCafe3: Math.round((rate + bfForChannel * 3 + extraBedForChannel) * 100) / 100,
+      rateComCafe1,
+      rateComCafe2,
+      rateComCafe3,
       hasOverride: Boolean(override),
       override: override || null
     });
@@ -85656,6 +86985,16 @@ app.post("/api/bot-actions/pre-reserve", verifyBotActionPermission("createPreRes
       throw qrErr;
     }
 
+    try {
+      if (newReservation?.checkinDate && newReservation?.checkoutDate && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(db, {
+          type: "bot_pre_reservation_created",
+          checkinDate: newReservation.checkinDate,
+          checkoutDate: newReservation.checkoutDate
+        });
+      }
+    } catch (_) {}
+
     // 5. Dispara a régua oficial de Pré-Reserva (tpl_pre_reserva com botões, PIX e link de cartão)
     const baseUrl = `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`;
     if (req.body.skipImmediateTrigger !== true && cleanPhone) {
@@ -85728,6 +87067,15 @@ app.post("/api/bot-actions/commit-reservation", verifyBotActionPermission("commi
         reservation.status = "expirada";
         reservation.updatedAt = new Date().toISOString();
         saveDatabase("commit_reservation_expired_auto");
+        try {
+          if (reservation.checkinDate && reservation.checkoutDate && typeof notifyPmsMutation === "function") {
+            notifyPmsMutation(db, {
+              type: "pre_reservation_expired",
+              checkinDate: reservation.checkinDate,
+              checkoutDate: reservation.checkoutDate
+            });
+          }
+        } catch (_) {}
       }
       return res.status(400).json({
         error: "PRE_RESERVATION_EXPIRED",
@@ -85809,6 +87157,15 @@ app.post("/api/bot-actions/commit-reservation", verifyBotActionPermission("commi
     }
 
     saveDatabase("bot_commit_reservation");
+    try {
+      if (reservation.checkinDate && reservation.checkoutDate && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(db, {
+          type: "bot_reservation_committed",
+          checkinDate: reservation.checkinDate,
+          checkoutDate: reservation.checkoutDate
+        });
+      }
+    } catch (_) {}
 
     res.json({
       success: true,
@@ -102126,41 +103483,11 @@ app.post("/api/integrations/microsoft-graph/config", (req, res) => {
   res.json({ success: true, message: "Configurações do Microsoft Graph salvas com sucesso!" });
 });
 
-app.post("/api/integrations/microsoft-graph/test-sync", async (req, res) => {
-  try {
-    const config = db.microsoftGraphConfig || {
-      tenantId: process.env.MS_TENANT_ID || "common",
-      clientId: process.env.MS_CLIENT_ID,
-      clientSecret: process.env.MS_CLIENT_SECRET,
-      filePath: process.env.MS_EXCEL_FILE_PATH || "/Hotel/Documentos hóspedes/Planilha.xlsx"
-    };
-
-    if (!config.clientId || !config.clientSecret) {
-      return res.status(400).json({ error: "Configure Client ID e Client Secret antes de testar a sincronização." });
-    }
-
-    const graph = new MicrosoftGraphService(config);
-    const token = await graph.getAccessToken();
-    const buf = await graph.downloadExcelBuffer(config.filePath);
-
-    if (!buf || buf.length < 1000) {
-      return res.status(400).json({ error: "Arquivo do Excel recebido é inválido ou está vazio." });
-    }
-
-    const cloudCache = path.join(DATA_DIR, "latest_sheet.xlsx");
-    fs.writeFileSync(cloudCache, buf);
-    const success = parseSpreadsheetBuffer(buf);
-
-    res.json({
-      success,
-      message: "Conexão com Microsoft Graph autenticada e planilha sincronizada com sucesso!",
-      bytesReceived: buf.length,
-      flatsCount: db.flats.length,
-      checkoutsCount: db.cleaningRequests.length
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+app.post("/api/integrations/microsoft-graph/test-sync", (req, res) => {
+  return res.status(410).json({
+    error: "LEGACY_SYNC_DISABLED",
+    message: "Sincronização legada por planilha Excel desativada para proteger o estoque Channex.io."
+  });
 });
 
 // Webhook endpoint para notificações push do Microsoft Graph (Tempo Real)
@@ -110010,9 +111337,24 @@ async function confirmReservationPayment(r, {
       }
 
       saveDatabase();
+      try {
+        const pkgRanges = settledList
+          .filter((s) => s?.checkinDate && s?.checkoutDate)
+          .map((s) => ({ checkinDate: s.checkinDate, checkoutDate: s.checkoutDate }));
+        if (pkgRanges.length > 0 && typeof notifyPmsMutation === "function") {
+          notifyPmsMutation(db, {
+            type: "reservation_payment_confirmed",
+            subtype: "package_settled",
+            availabilityRanges: pkgRanges
+          });
+        }
+      } catch (_) {}
     }
     return;
   }
+
+  const extPrevCheckinBefore = r.checkinDate || null;
+  const extPrevCheckoutBefore = r.checkoutDate || null;
 
   // Se havia uma alteração/prorrogação pendente que ainda não tinha atualizado datas/totalAmount (ex: Opção 2 c/ troca de flat), aplica antes do cálculo
   if (r.pendingStayExtension && r.pendingStayExtension.status !== "paid") {
@@ -110201,6 +111543,33 @@ async function confirmReservationPayment(r, {
     });
 
     saveDatabase();
+    try {
+      if (typeof notifyPmsMutation === "function") {
+        const cascadeRanges = [];
+        for (const seg of cascadeGroupSegs) {
+          if (seg?.checkinDate && seg?.checkoutDate) {
+            cascadeRanges.push({ checkinDate: seg.checkinDate, checkoutDate: seg.checkoutDate });
+          }
+          const segPrevIn = seg?.previousCheckinDate || (seg === r ? extPrevCheckinBefore : seg?.checkinDate);
+          const segPrevOut = seg?.previousCheckoutDate || (seg === r ? extPrevCheckoutBefore : seg?.checkoutDate);
+          if (segPrevIn && segPrevOut && (segPrevIn !== seg?.checkinDate || segPrevOut !== seg?.checkoutDate)) {
+            cascadeRanges.push({ checkinDate: segPrevIn, checkoutDate: segPrevOut });
+          }
+        }
+        if (cascadeRanges.length > 0) {
+          notifyPmsMutation(db, {
+            type: "reservation_payment_confirmed",
+            subtype: "cascade_settled",
+            checkinDate: activeCascadeSeg?.checkinDate || r.checkinDate,
+            checkoutDate: activeCascadeSeg?.checkoutDate || r.checkoutDate,
+            ...(extPrevCheckinBefore && extPrevCheckoutBefore && (extPrevCheckinBefore !== r.checkinDate || extPrevCheckoutBefore !== r.checkoutDate)
+              ? { previousCheckinDate: extPrevCheckinBefore, previousCheckoutDate: extPrevCheckoutBefore }
+              : {}),
+            availabilityRanges: cascadeRanges
+          });
+        }
+      }
+    } catch (_) {}
 
     if (activeCascadeSeg.paymentStatus === "pago_total") {
       try {
@@ -110420,6 +111789,29 @@ async function confirmReservationPayment(r, {
   }
 
   saveDatabase();
+  try {
+    if (typeof notifyPmsMutation === "function") {
+      const payRanges = [];
+      if (r.checkinDate && r.checkoutDate) {
+        payRanges.push({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate });
+      }
+      const prevIn = r.previousCheckinDate || extPrevCheckinBefore;
+      const prevOut = r.previousCheckoutDate || extPrevCheckoutBefore;
+      const datesShifted = Boolean(prevIn && prevOut && (prevIn !== r.checkinDate || prevOut !== r.checkoutDate));
+      if (datesShifted) {
+        payRanges.push({ checkinDate: prevIn, checkoutDate: prevOut });
+      }
+      if (payRanges.length > 0) {
+        notifyPmsMutation(db, {
+          type: "reservation_payment_confirmed",
+          checkinDate: r.checkinDate,
+          checkoutDate: r.checkoutDate,
+          ...(datesShifted ? { previousCheckinDate: prevIn, previousCheckoutDate: prevOut } : {}),
+          availabilityRanges: payRanges
+        });
+      }
+    }
+  } catch (_) {}
 
   if (r.paymentStatus === "pago_total") {
     try {
@@ -138494,6 +139886,7 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       wbpWorker.start();
       wbpAlertsManager.startDailySummaryScheduler(db);
       startCardAutoPurgeScheduler(db, wbpVault);
+      startTwinCutoffSchedulerSafe();
     }
     setTimeout(() => {
       if (!pgPool) {

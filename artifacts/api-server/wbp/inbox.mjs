@@ -20,6 +20,7 @@ import {
   getCanonicalFlats,
   checkFlatBlockedOnNight,
   calculateCanonicalAvailability,
+  isConvertibleTwinFlat,
   normalizeDateStr,
   getNightsBetween
 } from "./availability.mjs";
@@ -124,20 +125,140 @@ export function maskPanDeep(obj) {
 }
 
 /**
- * Checks whether a raw payload is a Channex v1 booking_revision or booking object.
+ * Resolves default OTA commission percentage (decimal) dynamically by channel & Booking Hotel ID:
+ * - Booking Canal #1 (13017905 Sem Café): 0.15
+ * - Booking Canal #2 (7534145 Com Café): 0.18
+ * - Airbnb Brasil Host-Only: 0.16
+ * - Expedia: 0.18
+ *
+ * @param {object} db
+ * @param {string} channel
+ * @param {object} [ctx]
+ * @returns {number}
+ */
+export function resolveOtaDefaultCommissionPct(db, channel, { hotelId = null, channelId = null, includeBreakfast = false } = {}) {
+  const toDec = (v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const dec = n >= 1 ? n / 100 : n;
+    return dec > 0 && dec < 1 ? dec : null;
+  };
+  const ch = String(channel || "").toLowerCase().trim();
+  const hId = hotelId != null ? String(hotelId).trim() : "";
+  const chId = channelId != null ? String(channelId).trim() : "";
+  const chxCfg = getChannexConfig(db);
+  const tar = db?.tariffSettings || {};
+  const markups = tar.channelMarkups || {};
+
+  // Explicit Booking Hotel ID / Channex Channel ID resolution
+  if (hId === "13017905" || (chId && chxCfg.bookingSemCafeChannelId && chId === String(chxCfg.bookingSemCafeChannelId))) {
+    return (
+      toDec(tar.bookingSemCafeCommissionPct) ??
+      toDec(markups?.booking?.commissionPct) ??
+      0.15
+    );
+  }
+  if (hId === "7534145" || (chId && chxCfg.bookingComCafeChannelId && chId === String(chxCfg.bookingComCafeChannelId))) {
+    return (
+      toDec(tar.bookingComCafeCommissionPct) ??
+      toDec(markups?.booking_com_cafe?.commissionPct) ??
+      0.18
+    );
+  }
+
+  if (ch === "airbnb") {
+    return toDec(tar.airbnbCommissionPct) ?? toDec(markups?.airbnb?.commissionPct) ?? 0.16;
+  }
+  if (ch === "booking") {
+    if (includeBreakfast) {
+      return (
+        toDec(tar.bookingComCafeCommissionPct) ??
+        toDec(markups?.booking_com_cafe?.commissionPct) ??
+        0.18
+      );
+    }
+    return (
+      toDec(tar.bookingSemCafeCommissionPct) ??
+      toDec(markups?.booking?.commissionPct) ??
+      0.15
+    );
+  }
+  if (ch === "expedia") {
+    return toDec(markups?.expedia?.commissionPct) ?? 0.18;
+  }
+  return toDec(markups?.[ch]?.commissionPct) ?? 0.15;
+}
+
+/**
+ * Unwraps a Channex webhook envelope `{ event, property_id, payload: { ... } }` if present,
+ * preserving the outer event name for cancellation/modification fallback inference.
+ * @param {object} rawPayload
+ * @returns {{ unwrapped: object, webhookEvent: string }}
+ */
+function unwrapChannexWebhookEnvelope(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== "object") {
+    return { unwrapped: rawPayload, webhookEvent: "" };
+  }
+  const outerEvent = String(rawPayload._webhookEvent || rawPayload.event || "").toLowerCase().trim();
+  const hasPayloadObj =
+    rawPayload.payload &&
+    typeof rawPayload.payload === "object" &&
+    !Array.isArray(rawPayload.payload);
+  if (hasPayloadObj) {
+    const inner = rawPayload.payload;
+    const looksLikeChannexInner = Boolean(
+      outerEvent ||
+      inner.data ||
+      inner.attributes ||
+      inner.type === "booking_revision" ||
+      inner.type === "booking" ||
+      inner.rooms ||
+      inner.arrival_date ||
+      inner.ota_reservation_code ||
+      inner.ota_name ||
+      inner.booking_id ||
+      inner.revision_id
+    );
+    if (looksLikeChannexInner) {
+      const innerEvent = String(inner._webhookEvent || inner.event || "").toLowerCase().trim();
+      return {
+        unwrapped: inner,
+        webhookEvent: outerEvent || innerEvent
+      };
+    }
+  }
+  return {
+    unwrapped: rawPayload,
+    webhookEvent: outerEvent
+  };
+}
+
+/**
+ * Checks whether a raw payload is a Channex v1 booking_revision or booking object
+ * (including raw Channex webhook envelopes `{ event, payload }`).
  * @param {object} rawPayload
  * @returns {boolean}
  */
 export function isChannexPayload(rawPayload) {
   if (!rawPayload || typeof rawPayload !== "object") return false;
-  const candidate = rawPayload.data || rawPayload;
+  const { unwrapped, webhookEvent } = unwrapChannexWebhookEnvelope(rawPayload);
+  const candidate = unwrapped?.data || unwrapped;
+  if (!candidate || typeof candidate !== "object") return false;
   const attrs = candidate.attributes || candidate;
+  const isChxBookingEvent =
+    webhookEvent === "booking" ||
+    webhookEvent === "booking_new" ||
+    webhookEvent === "booking_modification" ||
+    webhookEvent === "booking_cancellation" ||
+    webhookEvent === "booking_unmapped_room" ||
+    webhookEvent === "booking_unmapped_rate";
   return Boolean(
     candidate.type === "booking_revision" ||
     candidate.type === "booking" ||
     attrs.ota_reservation_code ||
     attrs.ota_name ||
-    (attrs.arrival_date && attrs.departure_date && Array.isArray(attrs.rooms))
+    (attrs.arrival_date && attrs.departure_date && Array.isArray(attrs.rooms)) ||
+    (isChxBookingEvent && (attrs.booking_id || attrs.revision_id || attrs.unique_id || attrs.id))
   );
 }
 
@@ -154,22 +275,34 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
   }
 
   const sanitized = stripCvvDeep(rawPayload);
-  const resource = sanitized.data || sanitized;
+  const { unwrapped, webhookEvent } = unwrapChannexWebhookEnvelope(sanitized);
+  const resource = unwrapped.data || unwrapped;
   const attrs = resource.attributes || resource;
 
-  const revisionId = String(resource.id || attrs.id || attrs.revision_id || "").trim();
-  const bookingId = String(attrs.booking_id || resource.booking_id || revisionId || "").trim();
+  const revisionId = String(resource.id || attrs.id || attrs.revision_id || resource.revision_id || sanitized.revision_id || "").trim();
+  const bookingId = String(attrs.booking_id || resource.booking_id || sanitized.booking_id || revisionId || "").trim();
   const uniqueId = String(attrs.unique_id || attrs.ota_reservation_code || bookingId || "").trim();
   const orderId = String(attrs.ota_reservation_code || uniqueId || bookingId || "").trim();
 
-  const statusRaw = String(attrs.status || "new").toLowerCase();
+  const webhookEvt = String(
+    webhookEvent || rawPayload?._webhookEvent || rawPayload?.event || resource?._webhookEvent || ""
+  ).toLowerCase();
+  const statusRaw =
+    String(attrs.status || "").toLowerCase() ||
+    (webhookEvt === "booking_cancellation"
+      ? "cancelled"
+      : webhookEvt === "booking_modification"
+        ? "modified"
+        : "new");
   const isCancellation = statusRaw === "cancelled" || statusRaw === "canceled";
   const isModification = statusRaw === "modified";
 
-  const otaNameRaw = String(attrs.ota_name || attrs.channel || "BookingCom").toLowerCase();
-  let channel = "booking";
-  if (otaNameRaw.includes("airbnb")) channel = "airbnb";
+  const otaNameRaw = String(attrs.ota_name || attrs.channel || "").trim().toLowerCase();
+  let channel = "ota";
+  if (otaNameRaw.includes("booking")) channel = "booking";
+  else if (otaNameRaw.includes("airbnb")) channel = "airbnb";
   else if (otaNameRaw.includes("expedia")) channel = "expedia";
+  else if (otaNameRaw) channel = otaNameRaw.replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "ota";
 
   const customer = attrs.customer || {};
   const firstName = customer.name || customer.first_name || "";
@@ -185,43 +318,153 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
   const nights = checkinDate && checkoutDate ? getNightsBetween(checkinDate, checkoutDate).length : 1;
 
   const chxCfg = getChannexConfig(db);
-  const hasConfiguredRoomType = Boolean(db?.wbpConfig?.channex?.roomTypeId);
+  const isProd = chxCfg.environment === "production";
+  const rtCfg = chxCfg.roomTypes || null;
+  const rpMap = chxCfg.ratePlans || {};
+  const rpOptMap = chxCfg.ratePlanOptionIds || {};
+
+  const queenRtId = rtCfg?.flat_queen?.roomTypeId || "";
+  const twinRtId = rtCfg?.flat_twin?.roomTypeId || "";
+
+  const roomTypeIdToCategory = new Map();
+  if (queenRtId) roomTypeIdToCategory.set(String(queenRtId).toLowerCase(), "flat_queen");
+  if (twinRtId) roomTypeIdToCategory.set(String(twinRtId).toLowerCase(), "flat_twin");
+  if (!isProd) {
+    roomTypeIdToCategory.set("flat_queen", "flat_queen");
+    roomTypeIdToCategory.set("rt-corpflats-flat-queen", "flat_queen");
+    roomTypeIdToCategory.set("flat_twin", "flat_twin");
+    roomTypeIdToCategory.set("rt-corpflats-flat-twin", "flat_twin");
+  }
+
+  const hasConfiguredRoomType = Boolean(
+    chxCfg.roomTypeId || queenRtId || twinRtId || db?.wbpMapping?.room?.channex_room_type_id
+  );
   const hasConfiguredRatePlans = Boolean(
-    db?.wbpConfig?.channex?.ratePlanSemCafeId || db?.wbpConfig?.channex?.ratePlanComCafeId
+    chxCfg.ratePlanSemCafeId ||
+    chxCfg.ratePlanComCafeId ||
+    Object.values(rpMap).some(Boolean)
   );
 
   const validRoomIds = new Set(
-    [chxCfg.roomTypeId, DEFAULT_CHANNEX_CONFIG.roomTypeId, "rt-corpflats-flat", "flat"]
-      .filter(Boolean)
-      .map((v) => String(v).toLowerCase())
-  );
-  const comCafeOptionIds = new Set(
     [
-      chxCfg.ratePlanComCafeId,
-      DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId,
-      ...(DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds || [])
-    ]
-      .filter(Boolean)
-      .map((v) => String(v).toLowerCase())
-  );
-  const validRateIds = new Set(
-    [
-      chxCfg.ratePlanSemCafeId,
-      chxCfg.ratePlanComCafeId,
-      DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId,
-      DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId,
-      ...(DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeOptionIds || []),
-      ...(DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds || []),
-      "rp-corpflats-sem-cafe",
-      "rp-corpflats-com-cafe",
-      "sem_cafe",
-      "com_cafe"
+      chxCfg.roomTypeId,
+      queenRtId,
+      twinRtId,
+      db?.wbpMapping?.room?.channex_room_type_id,
+      ...(!isProd
+        ? [
+            DEFAULT_CHANNEX_CONFIG.roomTypeId,
+            "rt-corpflats-flat",
+            "rt-corpflats-flat-queen",
+            "rt-corpflats-flat-twin",
+            "flat",
+            "flat_queen",
+            "flat_twin"
+          ]
+        : [])
     ]
       .filter(Boolean)
       .map((v) => String(v).toLowerCase())
   );
 
-  // Detect unmapped room_type_id or rate_plan_id (Certification Test #10 + unknown UUIDs)
+  const collectOptIds = (...sources) => {
+    const out = [];
+    for (const src of sources) {
+      if (Array.isArray(src)) out.push(...src);
+      else if (src) out.push(src);
+    }
+    return out;
+  };
+
+  const comCafeOptionIds = new Set(
+    collectOptIds(
+      chxCfg.ratePlanComCafeId,
+      chxCfg.ratePlanComCafeOptionIds,
+      rpMap.queen_com_cafe,
+      rpMap.queen_airbnb_com_cafe,
+      rpMap.twin_com_cafe,
+      rpMap.twin_airbnb_com_cafe,
+      rtCfg?.flat_queen?.ratePlans?.com_cafe,
+      rtCfg?.flat_queen?.ratePlans?.airbnb_com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.airbnb_com_cafe,
+      rtCfg?.flat_queen?.optionIds?.com_cafe,
+      rtCfg?.flat_queen?.optionIds?.airbnb_com_cafe,
+      rtCfg?.flat_twin?.optionIds?.com_cafe,
+      rtCfg?.flat_twin?.optionIds?.airbnb_com_cafe,
+      rpOptMap.queen_com_cafe,
+      rpOptMap.queen_airbnb_com_cafe,
+      rpOptMap.twin_com_cafe,
+      rpOptMap.twin_airbnb_com_cafe,
+      ...(!isProd ? [DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId, ...(DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds || [])] : [])
+    )
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase())
+  );
+
+  const twinRatePlanIds = new Set(
+    collectOptIds(
+      rpMap.twin_sem_cafe,
+      rpMap.twin_com_cafe,
+      rpMap.twin_airbnb_com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.sem_cafe,
+      rtCfg?.flat_twin?.ratePlans?.com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.airbnb_com_cafe,
+      rtCfg?.flat_twin?.optionIds?.sem_cafe,
+      rtCfg?.flat_twin?.optionIds?.com_cafe,
+      rtCfg?.flat_twin?.optionIds?.airbnb_com_cafe,
+      rpOptMap.twin_sem_cafe,
+      rpOptMap.twin_com_cafe,
+      rpOptMap.twin_airbnb_com_cafe
+    )
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase())
+  );
+
+  const validRateIds = new Set(
+    collectOptIds(
+      chxCfg.ratePlanSemCafeId,
+      chxCfg.ratePlanComCafeId,
+      chxCfg.ratePlanSemCafeOptionIds,
+      chxCfg.ratePlanComCafeOptionIds,
+      Object.values(rpMap),
+      ...Object.values(rpOptMap),
+      rtCfg?.flat_queen?.ratePlans?.sem_cafe,
+      rtCfg?.flat_queen?.ratePlans?.com_cafe,
+      rtCfg?.flat_queen?.ratePlans?.airbnb_com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.sem_cafe,
+      rtCfg?.flat_twin?.ratePlans?.com_cafe,
+      rtCfg?.flat_twin?.ratePlans?.airbnb_com_cafe,
+      rtCfg?.flat_queen?.optionIds?.sem_cafe,
+      rtCfg?.flat_queen?.optionIds?.com_cafe,
+      rtCfg?.flat_queen?.optionIds?.airbnb_com_cafe,
+      rtCfg?.flat_twin?.optionIds?.sem_cafe,
+      rtCfg?.flat_twin?.optionIds?.com_cafe,
+      rtCfg?.flat_twin?.optionIds?.airbnb_com_cafe,
+      ...(!isProd
+        ? [
+            DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId,
+            DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId,
+            ...(DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeOptionIds || []),
+            ...(DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds || []),
+            "rp-corpflats-sem-cafe",
+            "rp-corpflats-com-cafe",
+            "sem_cafe",
+            "com_cafe",
+            "queen_sem_cafe",
+            "queen_com_cafe",
+            "queen_airbnb_com_cafe",
+            "twin_sem_cafe",
+            "twin_com_cafe",
+            "twin_airbnb_com_cafe"
+          ]
+        : [])
+    )
+      .filter(Boolean)
+      .map((v) => String(v).toLowerCase())
+  );
+
+  // Detect unmapped room_type_id or rate_plan_id (Certification Test #10 + unknown/staging UUIDs in production)
   const hasUnmappedRoomOrRate = rooms.length > 0 && rooms.some((r) => {
     const rtRaw = r.room_type_id != null ? String(r.room_type_id).trim().toLowerCase() : "";
     const rpRaw = r.rate_plan_id != null ? String(r.rate_plan_id).trim().toLowerCase() : "";
@@ -253,14 +496,15 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       const rateMatches =
         validRateIds.has(rpRaw) ||
         (parentRpRaw && validRateIds.has(parentRpRaw)) ||
-        rpRaw.includes("sem_cafe") ||
-        rpRaw.includes("com_cafe") ||
-        rpRaw.includes("sem-cafe") ||
-        rpRaw.includes("com-cafe") ||
-        parentRpRaw.includes("sem_cafe") ||
-        parentRpRaw.includes("com_cafe") ||
-        parentRpRaw.includes("sem-cafe") ||
-        parentRpRaw.includes("com-cafe");
+        (!isProd &&
+          (rpRaw.includes("sem_cafe") ||
+            rpRaw.includes("com_cafe") ||
+            rpRaw.includes("sem-cafe") ||
+            rpRaw.includes("com-cafe") ||
+            parentRpRaw.includes("sem_cafe") ||
+            parentRpRaw.includes("com_cafe") ||
+            parentRpRaw.includes("sem-cafe") ||
+            parentRpRaw.includes("com-cafe")));
       if (!rateMatches) {
         return true;
       }
@@ -274,6 +518,34 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     primaryRoom.meta?.parent_rate_plan_id || attrs.meta?.parent_rate_plan_id || ""
   ).trim();
   const rawParentRatePlanId = primaryParentRatePlanId.toLowerCase();
+
+  // Helper to normalize OTA services & taxes per room and at booking level (distinguishing is_inclusive: true/false)
+  const parseOtaChargeList = (items = []) =>
+    (Array.isArray(items) ? items : [])
+      .filter((item) => item && Number(item.total_price ?? item.amount ?? 0) > 0)
+      .map((item) => ({
+        name: String(item.name || item.type || "Taxa OTA").trim(),
+        type: String(item.type || "service").toLowerCase(),
+        amount: Number(item.total_price ?? item.amount ?? 0),
+        isInclusive:
+          item.is_inclusive !== undefined
+            ? Boolean(item.is_inclusive)
+            : item.inclusive !== undefined
+              ? Boolean(item.inclusive)
+              : true
+      }));
+
+  const bookingLevelCharges = parseOtaChargeList([
+    ...(Array.isArray(attrs.services) ? attrs.services : []),
+    ...(Array.isArray(attrs.taxes) ? attrs.taxes : [])
+  ]);
+  const roomsCountSafe = Math.max(1, rooms.length);
+  const bookingLevelCleaningInclusive = bookingLevelCharges
+    .filter((c) => c.isInclusive && /clean|limpeza|faxina/i.test(`${c.name} ${c.type}`))
+    .reduce((acc, c) => acc + c.amount, 0);
+  const bookingLevelCleaningExclusive = bookingLevelCharges
+    .filter((c) => !c.isInclusive && /clean|limpeza|faxina/i.test(`${c.name} ${c.type}`))
+    .reduce((acc, c) => acc + c.amount, 0);
 
   const services = [
     ...(Array.isArray(attrs.services) ? attrs.services : []),
@@ -294,29 +566,7 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     hasBreakfastService;
   const ratePlanId = includeBreakfast ? "com_cafe" : "sem_cafe";
 
-  // Payment Collect: "ota" -> "Channel", "property" -> "Property"
-  const rawCollect = String(attrs.payment_collect || "ota").toLowerCase();
-  const paymentCollect = rawCollect === "property" ? "Property" : "Channel";
-
-  // Total price across all rooms in booking or attrs.amount
-  const roomsSum = rooms.reduce((sum, r) => sum + Number(r.amount || 0), 0);
-  const totalPrice = Number(attrs.amount || roomsSum || 0);
-  const currency = attrs.currency || "BRL";
-  const commissionAmount =
-    attrs.ota_commission != null
-      ? Number(attrs.ota_commission)
-      : Number((totalPrice * 0.15).toFixed(2));
-  const netAmount = Number((totalPrice - commissionAmount).toFixed(2));
-
-  // Total adults & children across rooms (or primary room)
-  const totalAdults =
-    rooms.reduce((sum, r) => sum + Number(r.occupancy?.adults || 0), 0) ||
-    Number(primaryRoom.occupancy?.adults || attrs.occupancy?.adults || 2);
-  const totalChildren =
-    rooms.reduce((sum, r) => sum + Number(r.occupancy?.children || 0), 0) ||
-    Number(primaryRoom.occupancy?.children || attrs.occupancy?.children || 0);
-
-  // Guarantee & Virtual Card extraction
+  // Guarantee & Virtual Card extraction (resolved BEFORE payment_collect so VCC signals are detected!)
   const guarantee = attrs.guarantee || {};
   const rawPan = String(guarantee.card_number || "").replace(/\s/g, "");
   const cleanDigits = rawPan.replace(/\D/g, "");
@@ -327,6 +577,58 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
   const cardExpYear = (expParts[1] || "").trim();
   const isVirtualCard = Boolean(guarantee.is_virtual);
   const virtualCardMeta = guarantee.meta || null;
+
+  // Payment Collect: null / "hotel" / "property" without VCC -> "Property"; "ota" / "channel" / airbnb / VCC -> "Channel"
+  const rawCollect = attrs.payment_collect != null ? String(attrs.payment_collect).trim().toLowerCase() : "";
+  const hasVccSignal = Boolean(
+    isVirtualCard ||
+    String(guarantee.card_type || "").toLowerCase().includes("virtual") ||
+    /virtual|vcc/i.test(String(attrs.notes || ""))
+  );
+  let paymentCollect;
+  if (rawCollect === "property" || rawCollect === "hotel") {
+    paymentCollect = "Property";
+  } else if (rawCollect === "ota" || rawCollect === "channel" || channel === "airbnb" || hasVccSignal) {
+    paymentCollect = "Channel";
+  } else {
+    // Channex v1: payment_collect === null on Booking.com without VCC means Pay at Property
+    paymentCollect = "Property";
+  }
+
+  // Dynamic commission by channel / Booking Hotel ID (13017905 -> 15%, 7534145 -> 18%, airbnb -> 16%)
+  const otaHotelId =
+    attrs.hotel_id ??
+    attrs.ota_hotel_id ??
+    attrs.meta?.hotel_id ??
+    attrs.meta?.ota_hotel_id ??
+    null;
+  const channexChannelId =
+    attrs.channel_id ??
+    resource.relationships?.channel?.data?.id ??
+    null;
+
+  // Total price across all rooms in booking or attrs.amount
+  const roomsSum = rooms.reduce((sum, r) => sum + Number(r.amount || 0), 0);
+  const totalPrice = Number(attrs.amount || roomsSum || 0);
+  const currency = attrs.currency || "BRL";
+  const defaultCommPct = resolveOtaDefaultCommissionPct(db, channel, {
+    hotelId: otaHotelId,
+    channelId: channexChannelId,
+    includeBreakfast
+  });
+  const commissionAmount =
+    attrs.ota_commission != null && attrs.ota_commission !== ""
+      ? Number(attrs.ota_commission)
+      : Number((totalPrice * defaultCommPct).toFixed(2));
+  const netAmount = Number((totalPrice - commissionAmount).toFixed(2));
+
+  // Total adults & children across rooms (or primary room)
+  const totalAdults =
+    rooms.reduce((sum, r) => sum + Number(r.occupancy?.adults || 0), 0) ||
+    Number(primaryRoom.occupancy?.adults || attrs.occupancy?.adults || 2);
+  const totalChildren =
+    rooms.reduce((sum, r) => sum + Number(r.occupancy?.children || 0), 0) ||
+    Number(primaryRoom.occupancy?.children || attrs.occupancy?.children || 0);
 
   if (rawPan && rawPan.length >= 12 && !rawPan.includes("*") && !rawPan.includes("•")) {
     try {
@@ -347,12 +649,42 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
 
   // Normalize dayRates from primaryRoom.days map { "YYYY-MM-DD": "280.00" }
   const daysObj = primaryRoom.days && typeof primaryRoom.days === "object" ? primaryRoom.days : {};
-  const dayRates = Object.entries(daysObj).map(([date, price]) => ({
-    Date: date,
-    Rate: Number(price)
-  }));
+  const dayRates = Object.entries(daysObj)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, price]) => ({
+      Date: date,
+      Rate: Number(price)
+    }));
 
-  // Normalize individual rooms for Multi-Room bookings (Certification Test #9)
+  const resolveRoomCategory = (r) => {
+    const rtRaw = String(r?.room_type_id || "").trim().toLowerCase();
+    const rpRaw = String(r?.rate_plan_id || "").trim().toLowerCase();
+    const pRpRaw = String(r?.meta?.parent_rate_plan_id || "").trim().toLowerCase();
+    if (roomTypeIdToCategory.has(rtRaw)) {
+      return roomTypeIdToCategory.get(rtRaw);
+    }
+    if (
+      twinRatePlanIds.has(rpRaw) ||
+      twinRatePlanIds.has(pRpRaw) ||
+      rtRaw.includes("twin") ||
+      rtRaw.includes("solteiro") ||
+      rpRaw.includes("twin_") ||
+      pRpRaw.includes("twin_")
+    ) {
+      return "flat_twin";
+    }
+    if (
+      rtRaw.includes("queen") ||
+      rpRaw.includes("queen_") ||
+      pRpRaw.includes("queen_") ||
+      (Boolean(queenRtId) && rtRaw === String(queenRtId).toLowerCase())
+    ) {
+      return "flat_queen";
+    }
+    return null;
+  };
+
+  // Normalize individual rooms for Single & Multi-Room bookings (with per-room cleaningFee & roomCategory!)
   const channexRooms = rooms.map((r, idx) => {
     const rCheckin = normalizeDateStr(r.checkin_date || checkinDate);
     const rCheckout = normalizeDateStr(r.checkout_date || checkoutDate);
@@ -361,6 +693,10 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     const rPlanRaw = String(r.rate_plan_id || "").toLowerCase();
     const rParentPlanId = String(r.meta?.parent_rate_plan_id || "").trim();
     const rParentPlanRaw = rParentPlanId.toLowerCase();
+    const rServices = Array.isArray(r.services) ? r.services : [];
+    const rHasBreakfastSvc = rServices.some((s) =>
+      String(s?.name || s?.type || "").toLowerCase().match(/breakfast|café|cafe/)
+    );
     const rBreakfast =
       comCafeOptionIds.has(rPlanRaw) ||
       comCafeOptionIds.has(rParentPlanRaw) ||
@@ -368,10 +704,34 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       rPlanRaw.includes("com-cafe") ||
       rParentPlanRaw.includes("com_cafe") ||
       rParentPlanRaw.includes("com-cafe") ||
-      includeBreakfast;
+      rHasBreakfastSvc;
+
+    const rCharges = parseOtaChargeList([
+      ...rServices,
+      ...(Array.isArray(r.taxes) ? r.taxes : [])
+    ]);
+    const rCleanInc =
+      rCharges.filter((c) => c.isInclusive && /clean|limpeza|faxina/i.test(`${c.name} ${c.type}`)).reduce((a, c) => a + c.amount, 0) +
+      bookingLevelCleaningInclusive / roomsCountSafe;
+    const rCleanExc =
+      rCharges.filter((c) => !c.isInclusive && /clean|limpeza|faxina/i.test(`${c.name} ${c.type}`)).reduce((a, c) => a + c.amount, 0) +
+      bookingLevelCleaningExclusive / roomsCountSafe;
+    // V2.0 rule: Com Café NEVER charges cleaning fee (0); Sem Café preserves exact per-room OTA cleaning fee
+    const rCleaningFee = rBreakfast ? 0 : Number((rCleanInc + rCleanExc).toFixed(2));
+    const rCleaningFeeExclusive = rBreakfast ? 0 : Number(rCleanExc.toFixed(2));
+    const rCleaningFeeInclusive = rCleaningFeeExclusive <= 0;
+
+    const rCategory = resolveRoomCategory(r);
+    const rTwoSingleBeds = rCategory === "flat_twin";
+    const rBedPreference = rTwoSingleBeds ? "two_single" : "queen";
+
     return {
       index: idx,
       roomTypeId: r.room_type_id ?? null,
+      roomCategory: rCategory,
+      requestedRoomCategory: rCategory,
+      bedPreference: rBedPreference,
+      twoSingleBeds: rTwoSingleBeds,
       ratePlanId: rBreakfast ? "com_cafe" : "sem_cafe",
       channexRatePlanId: r.rate_plan_id ?? null,
       parentRatePlanId: rParentPlanId || null,
@@ -384,9 +744,24 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       amount: rAmount,
       adults: Number(r.occupancy?.adults || 2),
       children: Number(r.occupancy?.children || 0),
-      days: r.days || {}
+      days: r.days || {},
+      cleaningFee: rCleaningFee,
+      cleaningFeeExclusive: rCleaningFeeExclusive,
+      cleaningFeeInclusive: rCleaningFeeInclusive,
+      otaCharges: [...rCharges, ...bookingLevelCharges]
     };
   });
+
+  const primaryNormalizedRoom = channexRooms[0] || null;
+  const totalCleaningFee = channexRooms.length > 0
+    ? Number(channexRooms.reduce((sum, rm) => sum + Number(rm.cleaningFee || 0), 0).toFixed(2))
+    : (includeBreakfast ? 0 : Number((bookingLevelCleaningInclusive + bookingLevelCleaningExclusive).toFixed(2)));
+  const totalCleaningFeeExclusive = channexRooms.length > 0
+    ? Number(channexRooms.reduce((sum, rm) => sum + Number(rm.cleaningFeeExclusive || 0), 0).toFixed(2))
+    : (includeBreakfast ? 0 : Number(bookingLevelCleaningExclusive.toFixed(2)));
+  const primaryRoomCategory = primaryNormalizedRoom?.roomCategory || null;
+  const primaryTwoSingleBeds = Boolean(primaryNormalizedRoom?.twoSingleBeds);
+  const primaryBedPreference = primaryTwoSingleBeds ? "two_single" : "queen";
 
   const maskedPayload = maskPanDeep(sanitized);
   const otaReservationCode =
@@ -410,6 +785,8 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     channexBookingId: bookingId,
     channexRevisionId: revisionId,
     channexUniqueId: uniqueId,
+    otaHotelId,
+    channexChannelId,
     otaReservationCode,
     ota_reservation_code: otaReservationCode,
     orderDate: attrs.inserted_at || new Date().toISOString(),
@@ -418,6 +795,10 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     hasUnmappedRoomOrRate,
     roomsCount: rooms.length || 1,
     channexRooms,
+    roomCategory: primaryRoomCategory,
+    requestedRoomCategory: primaryRoomCategory,
+    bedPreference: primaryBedPreference,
+    twoSingleBeds: primaryTwoSingleBeds,
     channel,
     guest: {
       name: fullName,
@@ -445,6 +826,10 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     currency,
     netAmount,
     commissionAmount,
+    cleaningFee: primaryNormalizedRoom ? primaryNormalizedRoom.cleaningFee : totalCleaningFee,
+    cleaningFeeExclusive: primaryNormalizedRoom ? primaryNormalizedRoom.cleaningFeeExclusive : totalCleaningFeeExclusive,
+    cleaningFeeInclusive: primaryNormalizedRoom ? primaryNormalizedRoom.cleaningFeeInclusive : totalCleaningFeeExclusive <= 0,
+    otaCharges: primaryNormalizedRoom ? primaryNormalizedRoom.otaCharges : bookingLevelCharges,
     deposits,
     collectedTaxes,
     collected_taxes: collectedTaxes,
@@ -667,7 +1052,12 @@ export function calculateFairShareStats(db) {
  */
 export function allocateFairShareFlat(checkinDate, checkoutDate, options = {}) {
   const db = options.db || (typeof global !== "undefined" && global.db ? global.db : {});
-  const flats = getCanonicalFlats(db);
+  const allFlats = getCanonicalFlats(db);
+  const roomCategory = options.roomCategory || null; // "flat_twin" | "flat_queen" | null
+  const flats =
+    roomCategory === "flat_twin"
+      ? allFlats.filter((f) => isConvertibleTwinFlat(f))
+      : allFlats;
   const nights = getNightsBetween(checkinDate, checkoutDate);
   const excludeFlatNumbers = new Set(
     Array.isArray(options.excludeFlatNumbers) ? options.excludeFlatNumbers.map(String) : []
@@ -703,6 +1093,16 @@ export function allocateFairShareFlat(checkinDate, checkoutDate, options = {}) {
   }
 
   if (candidateFlats.length === 0) {
+    if (roomCategory === "flat_twin") {
+      return {
+        allocated: false,
+        flat: null,
+        availableCount: 0,
+        reason: "CATEGORY_OVERBOOKING",
+        blockedDetails: blockedByFlat[0]?.block?.details || null
+      };
+    }
+
     const maintenanceBlock = blockedByFlat.find((b) =>
       b.block && (
         b.block.reason === "flat_maintenance" ||
@@ -739,6 +1139,16 @@ export function allocateFairShareFlat(checkinDate, checkoutDate, options = {}) {
   };
 
   candidateFlats.sort((a, b) => {
+    // For Flat Queen bookings, prioritize Queen-only flats (!isConvertibleTwinFlat) BEFORE convertible Twins
+    // to preserve convertible inventory for Flat 2 Solteiro demand.
+    if (roomCategory === "flat_queen") {
+      const catPrioA = isConvertibleTwinFlat(a) ? 2 : 1;
+      const catPrioB = isConvertibleTwinFlat(b) ? 2 : 1;
+      if (catPrioA !== catPrioB) {
+        return catPrioA - catPrioB;
+      }
+    }
+
     const prioA = hasPendingSameDayCheckout(a) ? 2 : 1;
     const prioB = hasPendingSameDayCheckout(b) ? 2 : 1;
     if (prioA !== prioB) {
@@ -800,13 +1210,30 @@ export function routeToQuarantine({ db, booking, reason, reasonDetails = {}, ale
     children: b.children || 0,
     totalPrice: b.totalPrice || 0,
     currency: b.currency || "BRL",
+    commissionAmount: b.commissionAmount ?? null,
+    cleaningFee: Number(b.cleaningFee || 0),
+    cleaningFeeExclusive: Number(b.cleaningFeeExclusive || 0),
+    cleaningFeeInclusive: b.cleaningFeeInclusive !== false,
+    otaCharges: Array.isArray(b.otaCharges) ? b.otaCharges : [],
+    otaReservationCode: b.otaReservationCode || null,
+    deposits: b.deposits ?? null,
+    collectedTaxes: b.collectedTaxes ?? null,
+    notes: b.notes || "",
+    dailyRates: Array.isArray(b.dayRates)
+      ? b.dayRates.map((d) => ({ date: normalizeDateStr(d.Date || d.date), rate: Number(d.Rate ?? d.rate ?? 0), channel: b.channel || "booking" }))
+      : [],
+    requestedRoomCategory: b.requestedRoomCategory || b.roomCategory || null,
+    bedPreference: b.bedPreference || (b.twoSingleBeds ? "two_single" : "queen"),
+    twoSingleBeds: Boolean(b.twoSingleBeds),
     ratePlanId: b.ratePlanId || "sem_cafe",
     breakfastIncluded: Boolean(b.includeBreakfast),
     paymentCollect: b.paymentCollect || "Channel",
     isModification: Boolean(b.isModification),
     isCancellation: Boolean(b.isCancellation),
-    reason, // OVERBOOKING | CONFLICT | MAINTENANCE_BLOCKED | CHECKED_IN_CANCELLATION | MODIFICATION_CONFLICT | AMBIGUOUS_MATCH | MALFORMED_PAYLOAD | UNMAPPED_ROOM_OR_RATE
+    reason, // OVERBOOKING | CATEGORY_OVERBOOKING | CONFLICT | MAINTENANCE_BLOCKED | CHECKED_IN_CANCELLATION | MODIFICATION_CONFLICT | AMBIGUOUS_MATCH | MALFORMED_PAYLOAD | UNMAPPED_ROOM_OR_RATE
     reasonDetails,
+    isVirtualCard: Boolean(b.isVirtualCard),
+    virtualCardMeta: b.virtualCardMeta || null,
     cardReference: {
       maskedPan: b.cardLast4 ? `**** **** **** ${b.cardLast4}` : "",
       cardBrand: b.cardBrand || "",
@@ -854,9 +1281,19 @@ export function handleOtaCancellation({ db, normalized, alertsManager = null, va
       (r.parentExternalOrderId && String(r.parentExternalOrderId) === String(normalized.externalOrderId)) ||
       (r.channexBookingId && normalized.channexBookingId && String(r.channexBookingId) === String(normalized.channexBookingId)) ||
       (r.wbpBookingId && String(r.wbpBookingId) === String(normalized.externalOrderId)) ||
+      (r.otaReservationCode && normalized.otaReservationCode && String(r.otaReservationCode) === String(normalized.otaReservationCode)) ||
+      (r.ota_reservation_code && normalized.otaReservationCode && String(r.ota_reservation_code) === String(normalized.otaReservationCode)) ||
       (r.code && String(r.code) === String(normalized.externalOrderId))
     )
   );
+
+  if (matching.length === 0) {
+    const manualMatch = findBestManualMatch(db, normalized);
+    if (manualMatch?.scoreResult?.isSafeMatch && manualMatch.bestMatch) {
+      applySafeReconciliationLink(manualMatch.bestMatch, normalized, { db });
+      matching.push(manualMatch.bestMatch);
+    }
+  }
 
   if (matching.length === 0) {
     return routeToQuarantine({
@@ -955,9 +1392,19 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
       (r.externalOrderId && String(r.externalOrderId) === String(normalized.externalOrderId)) ||
       (r.parentExternalOrderId && String(r.parentExternalOrderId) === String(normalized.externalOrderId)) ||
       (r.channexBookingId && normalized.channexBookingId && String(r.channexBookingId) === String(normalized.channexBookingId)) ||
-      (r.wbpBookingId && String(r.wbpBookingId) === String(normalized.externalOrderId))
+      (r.wbpBookingId && String(r.wbpBookingId) === String(normalized.externalOrderId)) ||
+      (r.otaReservationCode && normalized.otaReservationCode && String(r.otaReservationCode) === String(normalized.otaReservationCode)) ||
+      (r.ota_reservation_code && normalized.otaReservationCode && String(r.ota_reservation_code) === String(normalized.otaReservationCode))
     )
   );
+
+  if (matching.length === 0) {
+    const manualMatch = findBestManualMatch(db, normalized);
+    if (manualMatch?.scoreResult?.isSafeMatch && manualMatch.bestMatch) {
+      applySafeReconciliationLink(manualMatch.bestMatch, normalized, { db });
+      matching.push(manualMatch.bestMatch);
+    }
+  }
 
   if (matching.length === 0) {
     return routeToQuarantine({
@@ -1040,6 +1487,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
 
         const alloc = allocateFairShareFlat(spec.checkinDate, spec.checkoutDate, {
           db,
+          roomCategory: spec.roomCategory || normalized.roomCategory || null,
           excludeReservationId: targetRes.id,
           excludeFlatNumbers: usedFlatNumbers
         });
@@ -1067,6 +1515,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
       } else {
         const alloc = allocateFairShareFlat(spec.checkinDate, spec.checkoutDate, {
           db,
+          roomCategory: spec.roomCategory || normalized.roomCategory || null,
           excludeFlatNumbers: usedFlatNumbers
         });
         if (!alloc.allocated || !alloc.flat) {
@@ -1137,6 +1586,20 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
           r.collectedTaxes = normalized.collectedTaxes;
           r.collected_taxes = normalized.collectedTaxes;
         }
+        if (normalized.notes) {
+          r.notes = normalized.notes;
+          r.specialRequests = normalized.notes;
+        }
+        if (spec.roomCategory !== undefined && spec.roomCategory !== null) {
+          r.requestedRoomCategory = spec.roomCategory;
+          r.twoSingleBeds = spec.roomCategory === "flat_twin";
+          r.bedPreference = r.twoSingleBeds ? "two_single" : "queen";
+        }
+        if (spec.cleaningFee !== undefined) {
+          r.cleaningFee = Number(spec.cleaningFee || 0);
+          r.cleaningFeeInclusive = spec.cleaningFeeInclusive !== false;
+          r.extraChargesAtProperty = Number(spec.cleaningFeeExclusive || 0);
+        }
 
         const after = {
           flatId: r.flatId,
@@ -1175,7 +1638,12 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
         const spec = plan.spec;
         const rFlatNumber = String(plan.flat.number);
         const rTotal = Number(spec.amount || normalized.totalPrice);
-        const rCommission = Number((rTotal * 0.15).toFixed(2));
+        const rCommPct = resolveOtaDefaultCommissionPct(db, normalized.channel, {
+          hotelId: normalized.otaHotelId,
+          channelId: normalized.channexChannelId,
+          includeBreakfast: Boolean(spec.includeBreakfast)
+        });
+        const rCommission = Number((rTotal * rCommPct).toFixed(2));
         const rNet = Number((rTotal - rCommission).toFixed(2));
         const isPropertyCollect = normalized.paymentCollect === "Property";
         const nextId = db.reservations.reduce((max, item) => Math.max(max, Number(item.id) || 0), 0) + 1;
@@ -1220,6 +1688,15 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
           breakfastIncluded: Boolean(spec.includeBreakfast),
           ratePlanId: spec.ratePlanId || normalized.ratePlanId,
           parentRatePlanId: spec.parentRatePlanId || normalized.parentRatePlanId || null,
+          requestedRoomCategory: spec.roomCategory || normalized.roomCategory || null,
+          bedPreference: spec.twoSingleBeds ? "two_single" : "queen",
+          twoSingleBeds: Boolean(spec.twoSingleBeds),
+          cleaningFee: Number(spec.cleaningFee || 0),
+          cleaningFeeInclusive: spec.cleaningFeeInclusive !== false,
+          extraChargesAtProperty: Number(spec.cleaningFeeExclusive || 0),
+          otaCharges: Array.isArray(spec.otaCharges) ? spec.otaCharges : [],
+          notes: normalized.notes || "",
+          specialRequests: normalized.notes || "",
           status: "ativa",
           createdAt: new Date().toISOString(),
           pixTxId: null,
@@ -1361,17 +1838,23 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     guestCount: existing.guestCount
   };
 
-  // Case A: Is the current flat available for the new dates?
+  // Case A: Is the current flat available (and category-compatible) for the new dates?
   const nights = getNightsBetween(newCheckin, newCheckout);
-  let sameFlatFree = true;
+  const allFlatsForCheck = getCanonicalFlats(db);
+  const currentFlatObj = allFlatsForCheck.find(
+    (f) => String(f.number) === String(existing.flatNumber) || String(f.id) === String(existing.flatId)
+  ) || { id: existing.flatId, number: existing.flatNumber };
+  let sameFlatFree = !(normalized.roomCategory === "flat_twin" && !isConvertibleTwinFlat(currentFlatObj));
   const currentFlatRef = { id: existing.flatId, number: existing.flatNumber };
-  for (const night of nights) {
-    const check = checkFlatBlockedOnNight(currentFlatRef, night, db, {
-      excludeReservationId: existing.id
-    });
-    if (check.isBlocked) {
-      sameFlatFree = false;
-      break;
+  if (sameFlatFree) {
+    for (const night of nights) {
+      const check = checkFlatBlockedOnNight(currentFlatRef, night, db, {
+        excludeReservationId: existing.id
+      });
+      if (check.isBlocked) {
+        sameFlatFree = false;
+        break;
+      }
     }
   }
 
@@ -1404,6 +1887,20 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     if (normalized.collectedTaxes !== undefined) {
       existing.collectedTaxes = normalized.collectedTaxes;
       existing.collected_taxes = normalized.collectedTaxes;
+    }
+    if (normalized.notes) {
+      existing.notes = normalized.notes;
+      existing.specialRequests = normalized.notes;
+    }
+    if (normalized.roomCategory !== undefined && normalized.roomCategory !== null) {
+      existing.requestedRoomCategory = normalized.roomCategory;
+      existing.twoSingleBeds = normalized.roomCategory === "flat_twin";
+      existing.bedPreference = existing.twoSingleBeds ? "two_single" : "queen";
+    }
+    if (normalized.cleaningFee !== undefined) {
+      existing.cleaningFee = Number(normalized.cleaningFee || 0);
+      existing.cleaningFeeInclusive = normalized.cleaningFeeInclusive !== false;
+      existing.extraChargesAtProperty = Number(normalized.cleaningFeeExclusive || 0);
     }
 
     const after = {
@@ -1457,6 +1954,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
   // Case B: Try alternate flat via Fair-Share
   const alloc = allocateFairShareFlat(newCheckin, newCheckout, {
     db,
+    roomCategory: normalized.roomCategory || null,
     excludeReservationId: existing.id
   });
 
@@ -1492,6 +1990,20 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     if (normalized.collectedTaxes !== undefined) {
       existing.collectedTaxes = normalized.collectedTaxes;
       existing.collected_taxes = normalized.collectedTaxes;
+    }
+    if (normalized.notes) {
+      existing.notes = normalized.notes;
+      existing.specialRequests = normalized.notes;
+    }
+    if (normalized.roomCategory !== undefined && normalized.roomCategory !== null) {
+      existing.requestedRoomCategory = normalized.roomCategory;
+      existing.twoSingleBeds = normalized.roomCategory === "flat_twin";
+      existing.bedPreference = existing.twoSingleBeds ? "two_single" : "queen";
+    }
+    if (normalized.cleaningFee !== undefined) {
+      existing.cleaningFee = Number(normalized.cleaningFee || 0);
+      existing.cleaningFeeInclusive = normalized.cleaningFeeInclusive !== false;
+      existing.extraChargesAtProperty = Number(normalized.cleaningFeeExclusive || 0);
     }
 
     const after = {
@@ -1634,7 +2146,9 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       (r.externalOrderId && String(r.externalOrderId) === String(normalized.externalOrderId)) ||
       (r.parentExternalOrderId && String(r.parentExternalOrderId) === String(normalized.externalOrderId)) ||
       (r.channexBookingId && normalized.channexBookingId && String(r.channexBookingId) === String(normalized.channexBookingId)) ||
-      (r.wbpBookingId && String(r.wbpBookingId) === String(normalized.externalOrderId))
+      (r.wbpBookingId && String(r.wbpBookingId) === String(normalized.externalOrderId)) ||
+      (r.otaReservationCode && normalized.otaReservationCode && String(r.otaReservationCode) === String(normalized.otaReservationCode)) ||
+      (r.ota_reservation_code && normalized.otaReservationCode && String(r.ota_reservation_code) === String(normalized.otaReservationCode))
     )
   );
 
@@ -1682,7 +2196,10 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     }
   }
 
-  // 6. Fair-Share Flat Allocation (supports single-room and multi-room Channex bookings)
+  // 6. Fair-Share Flat Allocation (supports single-room and multi-room Channex bookings with category awareness)
+  const firstChannexRoom = Array.isArray(normalized.channexRooms) && normalized.channexRooms.length > 0
+    ? normalized.channexRooms[0]
+    : null;
   const roomsToAllocate =
     Array.isArray(normalized.channexRooms) && normalized.channexRooms.length > 1
       ? normalized.channexRooms
@@ -1698,7 +2215,16 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             ratePlanId: normalized.ratePlanId,
             parentRatePlanId: normalized.parentRatePlanId || null,
             otaReservationCode: normalized.otaReservationCode || null,
-            includeBreakfast: normalized.includeBreakfast
+            includeBreakfast: normalized.includeBreakfast,
+            roomCategory: firstChannexRoom?.roomCategory ?? normalized.roomCategory ?? null,
+            requestedRoomCategory: firstChannexRoom?.requestedRoomCategory ?? normalized.requestedRoomCategory ?? null,
+            bedPreference: firstChannexRoom?.bedPreference ?? normalized.bedPreference ?? "queen",
+            twoSingleBeds: Boolean(firstChannexRoom?.twoSingleBeds ?? normalized.twoSingleBeds),
+            cleaningFee: Number(firstChannexRoom?.cleaningFee ?? normalized.cleaningFee ?? 0),
+            cleaningFeeExclusive: Number(firstChannexRoom?.cleaningFeeExclusive ?? normalized.cleaningFeeExclusive ?? 0),
+            cleaningFeeInclusive: (firstChannexRoom?.cleaningFeeInclusive ?? normalized.cleaningFeeInclusive) !== false,
+            otaCharges: firstChannexRoom?.otaCharges ?? normalized.otaCharges ?? [],
+            days: firstChannexRoom?.days ?? null
           }
         ];
 
@@ -1708,6 +2234,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
   for (const roomSpec of roomsToAllocate) {
     const alloc = allocateFairShareFlat(roomSpec.checkinDate, roomSpec.checkoutDate, {
       db,
+      roomCategory: roomSpec.roomCategory || null,
       excludeFlatNumbers: usedFlatNumbers
     });
 
@@ -1721,6 +2248,20 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             message: `Datas de estadia inválidas para alocação: checkin=${roomSpec.checkinDate}, checkout=${roomSpec.checkoutDate}`,
             checkinDate: roomSpec.checkinDate,
             checkoutDate: roomSpec.checkoutDate
+          },
+          alertsManager
+        });
+      }
+
+      if (alloc.reason === "CATEGORY_OVERBOOKING") {
+        return routeToQuarantine({
+          db,
+          booking: normalized,
+          reason: "CATEGORY_OVERBOOKING",
+          reasonDetails: {
+            message: `Nenhum flat conversível (2 Camas de Solteiro) disponível para o período solicitado (${roomSpec.checkinDate} a ${roomSpec.checkoutDate}).`,
+            requestedRoomCategory: roomSpec.roomCategory,
+            availableCount: 0
           },
           alertsManager
         });
@@ -1874,9 +2415,39 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       : normalized.externalOrderId;
 
     const rTotal = Number(roomSpec.amount || normalized.totalPrice);
-    const rCommission = Number((rTotal * 0.15).toFixed(2));
+    const rCommPct = resolveOtaDefaultCommissionPct(db, normalized.channel, {
+      hotelId: normalized.otaHotelId,
+      channelId: normalized.channexChannelId,
+      includeBreakfast: Boolean(roomSpec.includeBreakfast)
+    });
+    const rCommission =
+      isMultiRoom && normalized.totalPrice > 0
+        ? Number(((rTotal / normalized.totalPrice) * normalized.commissionAmount).toFixed(2))
+        : Number(
+            normalized.commissionAmount != null
+              ? normalized.commissionAmount
+              : Number((rTotal * rCommPct).toFixed(2))
+          );
     const rNet = Number((rTotal - rCommission).toFixed(2));
     const rPaid = isPropertyCollect ? 0 : rTotal;
+    const rDailyRates =
+      roomSpec.days && typeof roomSpec.days === "object" && Object.keys(roomSpec.days).length > 0
+        ? Object.entries(roomSpec.days)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([date, rate]) => ({ date, rate: Number(rate) || 0, channel: normalized.channel }))
+        : Array.isArray(normalized.dayRates) && normalized.dayRates.length > 0
+          ? normalized.dayRates.map((d) => ({
+              date: normalizeDateStr(d.Date || d.date),
+              rate: Number(d.Rate ?? d.rate ?? 0),
+              channel: normalized.channel
+            }))
+          : [];
+    const rTwoSingleBeds = Boolean(roomSpec.twoSingleBeds);
+    const rBedPreference = rTwoSingleBeds ? "two_single" : "queen";
+    const rCleaningFee = Number(roomSpec.cleaningFee ?? normalized.cleaningFee ?? 0);
+    const rCleaningFeeExclusive = Number(roomSpec.cleaningFeeExclusive ?? 0);
+    const rCleaningFeeInclusive = roomSpec.cleaningFeeInclusive !== false;
+    const rOtaCharges = Array.isArray(roomSpec.otaCharges) ? roomSpec.otaCharges : (normalized.otaCharges || []);
 
     const nextId = db.reservations.reduce((max, r) => Math.max(max, Number(r.id) || 0), 0) + 1;
     const randSuffix = Math.floor(1000 + Math.random() * 9000);
@@ -1907,9 +2478,19 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       children: Number(roomSpec.children || 0),
       totalAmount: rTotal,
       dailyRate: roomSpec.nights > 0 ? Number((rTotal / roomSpec.nights).toFixed(2)) : rTotal,
+      dailyRates: rDailyRates,
       paidAmount: rPaid,
       netAmount: isMultiRoom ? rNet : normalized.netAmount,
       commissionAmount: isMultiRoom ? rCommission : normalized.commissionAmount,
+      cleaningFee: rCleaningFee,
+      cleaningFeeInclusive: rCleaningFeeInclusive,
+      extraChargesAtProperty: rCleaningFeeExclusive,
+      otaCharges: rOtaCharges,
+      notes: normalized.notes || "",
+      specialRequests: normalized.notes || "",
+      requestedRoomCategory: roomSpec.requestedRoomCategory || roomSpec.roomCategory || null,
+      bedPreference: rBedPreference,
+      twoSingleBeds: rTwoSingleBeds,
       deposits: normalized.deposits ?? null,
       collectedTaxes: normalized.collectedTaxes ?? null,
       collected_taxes: normalized.collectedTaxes ?? null,
@@ -1945,16 +2526,19 @@ export async function processIncomingOTA(rawPayload, options = {}) {
         {
           timestamp: new Date().toISOString(),
           action: "OTA_BOOKING_IMPORTED",
-          details: `Reserva importada via ${normalized.provider === "channex" ? "Channex.io" : "WebBookingPro"} (${normalized.channel.toUpperCase()}). Flat ${rFlatNumber} alocado via Fair-Share. PaymentCollect=${normalized.paymentCollect}.`
+          details: `Reserva importada via ${normalized.provider === "channex" ? "Channex.io" : "WebBookingPro"} (${normalized.channel.toUpperCase()}). Flat ${rFlatNumber} alocado via Fair-Share (${rTwoSingleBeds ? "2 Camas de Solteiro" : "Flat Queen"}). PaymentCollect=${normalized.paymentCollect}.`
         }
       ]
     };
 
     if (isPropertyCollect) {
-      newReservation.receptionAlert = `COBRAR NO CHECK-IN: R$ ${rTotal.toFixed(2)}`;
+      const totalAtCheckin = Number((rTotal + rCleaningFeeExclusive).toFixed(2));
+      newReservation.receptionAlert = `COBRAR NO CHECK-IN: R$ ${totalAtCheckin.toFixed(2)}`;
       if (alertsManager && typeof alertsManager.sendPropertyPaymentAlert === "function") {
         alertsManager.sendPropertyPaymentAlert(newReservation, db);
       }
+    } else if (rCleaningFeeExclusive > 0) {
+      newReservation.receptionAlert = `COBRAR TAXA DE LIMPEZA/EXTRAS NO CHECK-IN: R$ ${rCleaningFeeExclusive.toFixed(2)}`;
     }
 
     if (i === 0 && typeof globalThis.consumePendingVehicleForPhone === "function") {
@@ -2018,7 +2602,9 @@ export async function processIncomingOTA(rawPayload, options = {}) {
         scheduledDate: resItem.checkinDate,
         type: "checkin_preparacao",
         status: "pendente",
-        notes: `Preparação para check-in OTA (${resItem.guestName}, ${resItem.adults} adultos, café: ${resItem.breakfastIncluded ? "Sim" : "Não"})`
+        twoSingleBeds: Boolean(resItem.twoSingleBeds),
+        bedPreference: resItem.bedPreference || "queen",
+        notes: `Preparação para check-in OTA (${resItem.guestName}, ${resItem.adults} adultos, café: ${resItem.breakfastIncluded ? "Sim" : "Não"}${resItem.twoSingleBeds ? ", ⚠️ MONTAR 2 CAMAS DE SOLTEIRO" : ""})`
       });
     }
 

@@ -1,6 +1,139 @@
 import crypto from "node:crypto";
 import https from "node:https";
 import { getWbpConfig, getChannexConfig, updateChannexConfig, getIntegrationMode, WBP_MODES } from "./config.mjs";
+import { getCanonicalFlats, isConvertibleTwinFlat } from "./availability.mjs";
+
+/**
+ * Computes exact gross-up markup percent needed to net 100% after an OTA commission.
+ * Example: 15% commission -> 17.65%; 16% -> 19.05%; 18% -> 21.95%.
+ * Accepts either percentage (15) or decimal (0.15).
+ *
+ * @param {number} commissionPct
+ * @returns {number}
+ */
+export function calculateGrossUpPercent(commissionPct = 15) {
+  const raw = Number(commissionPct);
+  if (!Number.isFinite(raw) || raw <= 0) return 0;
+  const dec = raw >= 1 ? raw / 100 : raw;
+  if (dec >= 1) return 0;
+  return Number((((1 / (1 - dec)) - 1) * 100).toFixed(2));
+}
+
+/**
+ * Builds chained Channex `settings.derived_option.rate` rules for Booking.com / OTA channels.
+ * Example (Booking #1 13017905, 15% comm + 17.65% Genius):
+ *   [["increase_by_percent", "17.65"], ["increase_by_percent", "17.65"]]
+ * Example (Booking #2 7534145, 18% comm, 0% Genius):
+ *   [["increase_by_percent", "21.95"]]
+ *
+ * @param {object} [params]
+ * @param {number} [params.commissionPct=15]
+ * @param {number} [params.geniusMarkupPct=17.65]
+ * @returns {Array<[string, string]>}
+ */
+export function buildBookingChannelDerivedRateRules({ commissionPct = 15, geniusMarkupPct = 17.65 } = {}) {
+  const rules = [];
+  const commGrossUp = calculateGrossUpPercent(commissionPct);
+  if (commGrossUp > 0) {
+    rules.push(["increase_by_percent", commGrossUp.toFixed(2)]);
+  }
+  const rawGenius = Number(geniusMarkupPct ?? 0);
+  if (Number.isFinite(rawGenius) && rawGenius > 0) {
+    const geniusPctVal = rawGenius < 1 ? rawGenius * 100 : rawGenius;
+    rules.push(["increase_by_percent", Number(geniusPctVal).toFixed(2)]);
+  }
+  return rules;
+}
+
+/**
+ * Pure helper that computes Airbnb listing pricing_settings & availability_settings payloads
+ * for Sem Café, Com Café, and Twin listings:
+ * - Sem Café: Cleaning Fee = Math.ceil(cleaningNet / (1 - comm)) (50 -> 60), Pet = Math.ceil(petNet / (1 - comm)) (40 -> 48), 2 guests included, 0 extra.
+ * - Com Café: Cleaning Fee = 0, Pet = 48, 1 guest included (when extra > 0), 2nd guest = Math.max(minExtraGuestBrl, Math.ceil(comCafeExtraGuestNet / (1 - comm))).
+ * - Twin listings: booking_lead_time = 24 - twinCutoffHour (13h for 11:00 BRT) + allow_rtb_below_booking_lead_time = false.
+ * - Weekly & Monthly discounts strictly 0% / 0% (factors 1 / 1).
+ *
+ * @param {object} [params]
+ * @returns {{ summary: object, listings: Array<object> }}
+ */
+export function computeAirbnbListingFeesPayload({
+  semCafeListingIds = [],
+  comCafeListingIds = [],
+  twinListingIds = [],
+  cleaningNet = 50,
+  petNet = 40,
+  comCafeExtraGuestNet = 20,
+  airbnbCommissionPct = 16,
+  minExtraGuestBrl = 30,
+  twinCutoffHour = 11
+} = {}) {
+  const rawComm = Number(airbnbCommissionPct ?? 16);
+  const commDec = Number.isFinite(rawComm) && rawComm > 0 ? (rawComm >= 1 ? rawComm / 100 : rawComm) : 0.16;
+  const keepRatio = Math.max(0.01, 1 - commDec);
+
+  const cleaningGrossSemCafe = Number(cleaningNet) > 0 ? Math.ceil(Number(cleaningNet) / keepRatio) : 0;
+  const cleaningGrossComCafe = 0;
+  const petGross = Number(petNet) > 0 ? Math.ceil(Number(petNet) / keepRatio) : 0;
+  const extraNet = Math.max(0, Number(comCafeExtraGuestNet ?? 20));
+  const minExtra = Math.max(0, Number(minExtraGuestBrl ?? 30));
+  const extraGuestGrossComCafe = extraNet > 0 ? Math.max(minExtra, Math.ceil(extraNet / keepRatio)) : 0;
+  const twinLeadTimeHours = Math.max(0, Math.min(24, 24 - Number(twinCutoffHour ?? 11)));
+
+  const semSet = new Set((Array.isArray(semCafeListingIds) ? semCafeListingIds : []).map(String).filter(Boolean));
+  const comSet = new Set((Array.isArray(comCafeListingIds) ? comCafeListingIds : []).map(String).filter(Boolean));
+  const twinSet = new Set((Array.isArray(twinListingIds) ? twinListingIds : []).map(String).filter(Boolean));
+
+  const allListingIds = Array.from(new Set([...semSet, ...comSet, ...twinSet]));
+  const listings = allListingIds.map((listingId) => {
+    const isComCafe = comSet.has(listingId);
+    const isTwin = twinSet.has(listingId);
+
+    const pricing_settings = {
+      cleaning_fee: isComCafe ? cleaningGrossComCafe : cleaningGrossSemCafe,
+      short_term_cleaning_fee: 0,
+      pet_fee: petGross,
+      guests_included: isComCafe && extraNet > 0 ? 1 : 2,
+      price_per_extra_person: isComCafe ? extraGuestGrossComCafe : 0,
+      weekly_price_factor: 1,
+      monthly_price_factor: 1,
+      weekly_discount_pct: 0,
+      monthly_discount_pct: 0
+    };
+
+    const availability_settings = isTwin
+      ? {
+          booking_lead_time: twinLeadTimeHours,
+          allow_rtb_below_booking_lead_time: false
+        }
+      : {
+          booking_lead_time: 0,
+          allow_rtb_below_booking_lead_time: true
+        };
+
+    return {
+      listingId,
+      planType: isComCafe ? "com_cafe" : "sem_cafe",
+      isTwin,
+      pricing_settings,
+      availability_settings
+    };
+  });
+
+  return {
+    summary: {
+      airbnbCommissionPct: commDec,
+      cleaningGrossSemCafe,
+      cleaningGrossComCafe,
+      petGross,
+      extraGuestGrossComCafe,
+      weeklyDiscountPct: 0,
+      monthlyDiscountPct: 0,
+      twinBookingLeadTimeHours: twinLeadTimeHours,
+      twinAllowRtbBelowBookingLeadTime: false
+    },
+    listings
+  };
+}
 
 const channexHttpsAgent = new https.Agent({
   keepAlive: true,
@@ -162,6 +295,7 @@ export class ChannexClient {
       return live[k] || this[k] || "";
     };
     return {
+      environment: live.environment,
       baseUrl: pick("baseUrl"),
       appOrigin: pick("appOrigin"),
       apiKey: pick("apiKey"),
@@ -170,6 +304,13 @@ export class ChannexClient {
       roomTypeId: pick("roomTypeId"),
       ratePlanSemCafeId: pick("ratePlanSemCafeId"),
       ratePlanComCafeId: pick("ratePlanComCafeId"),
+      roomTypes: saved.roomTypes || live.roomTypes || null,
+      ratePlans: saved.ratePlans || live.ratePlans || null,
+      ratePlanOptionIds: saved.ratePlanOptionIds || live.ratePlanOptionIds || null,
+      bookingSemCafeChannelId: saved.bookingSemCafeChannelId || live.bookingSemCafeChannelId || "",
+      bookingComCafeChannelId: saved.bookingComCafeChannelId || live.bookingComCafeChannelId || "",
+      airbnbChannelId: saved.airbnbChannelId || live.airbnbChannelId || "",
+      minStayType: saved.minStayType || live.minStayType || "arrival",
       currency: pick("currency"),
       timezone: pick("timezone")
     };
@@ -415,10 +556,48 @@ export class ChannexClient {
   async autoSetupCorpFlats(options = {}) {
     const reqOpts = { ...options };
     const resolvedCfg = this._resolveConfig();
+    const isProduction = resolvedCfg.environment === "production";
+
+    const useTwoRoomTypes =
+      options.twoRoomTypes === true ||
+      options.mode === "two_room_types" ||
+      options.multiCategory === true ||
+      (options.twoRoomTypes !== false && (isProduction || Boolean(resolvedCfg.roomTypes)));
+
+    const extraBedEnabled = Boolean(this.db?.siteConfig?.extraBedConfig?.enabled);
+    const maxAdults =
+      options.maxAdults != null
+        ? Math.max(2, Number(options.maxAdults) || 2)
+        : extraBedEnabled
+          ? Math.max(2, Number(this.db?.siteConfig?.extraBedConfig?.maxGuests || 3))
+          : 2;
+
+    const seedBase = Number(this.db?.tariffSettings?.baseDailyRate || 220);
+    const seedBreakfast = Number(this.db?.tariffSettings?.breakfastSurchargePerGuest ?? 20);
+    const seedComCafeBase = Number(this.db?.tariffSettings?.comCafeBaseRate || (seedBase + seedBreakfast));
+    const seedComCafeExtra = Number(this.db?.tariffSettings?.comCafeExtraGuestNet ?? seedBreakfast);
+    const seedTwinSurcharge = Number(this.db?.tariffSettings?.twinSurchargePerNight ?? 20);
+    const seedExtraBed = Number(this.db?.tariffSettings?.extraBedFee ?? 60);
+
+    const buildRatePlanOptions = (occ1Rate, occ2Rate, occ3Rate) => {
+      const opts = [
+        { occupancy: 1, is_primary: false, rate: Number(occ1Rate).toFixed(2) },
+        { occupancy: 2, is_primary: true, rate: Number(occ2Rate).toFixed(2) }
+      ];
+      if (maxAdults >= 3 && occ3Rate != null) {
+        opts.push({ occupancy: 3, is_primary: false, rate: Number(occ3Rate).toFixed(2) });
+      }
+      return opts;
+    };
+
+    const extractOptionIds = (planObj) =>
+      (Array.isArray(planObj?.attributes?.options) ? planObj.attributes.options : [])
+        .map((o) => o?.id)
+        .filter(Boolean);
 
     // 1. Property
-    let propertyId = resolvedCfg.propertyId || this.propertyId;
-    let groupId = resolvedCfg.groupId || this.groupId;
+    let propertyId = resolvedCfg.propertyId || (isProduction ? "" : this.propertyId);
+    let groupId = resolvedCfg.groupId || (isProduction ? "" : this.groupId);
     const existingProps = await this.getPropertyOptions(reqOpts);
     const propList = existingProps?.data || [];
     const foundProp = propList.find(
@@ -444,7 +623,7 @@ export class ChannexClient {
           state: "RJ",
           city: "Campos dos Goytacazes",
           address: "Soho Residence",
-          zip_code: "28035-000",
+          zip_code: "28010-140",
           timezone: resolvedCfg.timezone || this.timezone || "America/Sao_Paulo",
           property_type: "apart_hotel",
           meta: {
@@ -455,7 +634,7 @@ export class ChannexClient {
             allow_availability_autoupdate_on_confirmation: true,
             allow_availability_autoupdate_on_modification: false,
             allow_availability_autoupdate_on_cancellation: false,
-            min_stay_type: "both",
+            min_stay_type: "arrival",
             state_length: 500
           }
         },
@@ -468,12 +647,281 @@ export class ChannexClient {
       }
     }
 
-    // 2. Room Type "Flat" (19 flats)
-    let roomTypeId = resolvedCfg.roomTypeId || this.roomTypeId;
+    // 2. Two Room Types (Flat Queen + Flat 2 Solteiro) + 6 Rate Plans Mode (V2.0 Production)
+    if (useTwoRoomTypes) {
+      const flats = getCanonicalFlats(this.db);
+      const totalFlatsCount = Math.max(1, flats.length || 19);
+      const convertibleCount = Math.max(1, flats.filter((f) => isConvertibleTwinFlat(f)).length || 10);
+
+      const existingRooms = await this.getRoomTypeOptions(propertyId, reqOpts);
+      const roomList = existingRooms?.data || [];
+
+      const findOrCreateRoomType = async ({ existingId, title, code, countOfRooms }) => {
+        const titleLower = title.toLowerCase();
+        const found = roomList.find(
+          (r) =>
+            (existingId && r.id === existingId) ||
+            (r.attributes?.title || "").toLowerCase() === titleLower
+        );
+        if (found) return found.id;
+        const created = await this.createRoomType(
+          {
+            property_id: propertyId,
+            title,
+            count_of_rooms: countOfRooms,
+            occ_adults: maxAdults,
+            occ_children: extraBedEnabled ? 1 : 0,
+            occ_infants: 1,
+            default_occupancy: 2,
+            room_kind: "room",
+            meta: {
+              pms: "Guest-Flow-Manager",
+              room_code: code
+            }
+          },
+          reqOpts
+        );
+        return created?.data?.id;
+      };
+
+      const queenRtId = await findOrCreateRoomType({
+        existingId: resolvedCfg.roomTypes?.flat_queen?.roomTypeId || "",
+        title: "Flat Queen",
+        code: "flat_queen",
+        countOfRooms: totalFlatsCount
+      });
+      const twinRtId = await findOrCreateRoomType({
+        existingId: resolvedCfg.roomTypes?.flat_twin?.roomTypeId || "",
+        title: "Flat 2 Solteiro",
+        code: "flat_twin",
+        countOfRooms: convertibleCount
+      });
+
+      let fullRateList = [];
+      try {
+        const listedRates = await this.listRatePlans(propertyId, reqOpts);
+        fullRateList = listedRates?.data || [];
+      } catch (_) {
+        const existingRates = await this.getRatePlanOptions(propertyId, reqOpts);
+        fullRateList = existingRates?.data || [];
+      }
+
+      const findOrCreateRatePlan = async ({ existingId, roomTypeId: rtId, title, mealType, planCode, occ1, occ2, occ3 }) => {
+        const titleLower = title.toLowerCase();
+        const found = fullRateList.find(
+          (rp) =>
+            (existingId && rp.id === existingId) ||
+            (rp.attributes?.room_type_id === rtId && (rp.attributes?.title || "").toLowerCase() === titleLower)
+        );
+        if (found) {
+          return { id: found.id, optionIds: extractOptionIds(found) };
+        }
+        const created = await this.createRatePlan(
+          {
+            property_id: propertyId,
+            room_type_id: rtId,
+            title,
+            sell_mode: "per_person",
+            rate_mode: "manual",
+            currency: resolvedCfg.currency || this.currency || "BRL",
+            meal_type: mealType,
+            ui_read_only: true,
+            meta: {
+              pms: "Guest-Flow-Manager",
+              plan_code: planCode
+            },
+            options: buildRatePlanOptions(occ1, occ2, occ3)
+          },
+          reqOpts
+        );
+        return {
+          id: created?.data?.id,
+          optionIds: extractOptionIds(created?.data)
+        };
+      };
+
+      const savedRps = resolvedCfg.ratePlans || {};
+      const qSem = await findOrCreateRatePlan({
+        existingId: savedRps.queen_sem_cafe || resolvedCfg.roomTypes?.flat_queen?.ratePlans?.sem_cafe || "",
+        roomTypeId: queenRtId,
+        title: "Flat Queen - Sem Café",
+        mealType: "none",
+        planCode: "queen_sem_cafe",
+        occ1: seedBase,
+        occ2: seedBase,
+        occ3: seedBase + seedExtraBed
+      });
+      const qCom = await findOrCreateRatePlan({
+        existingId: savedRps.queen_com_cafe || resolvedCfg.roomTypes?.flat_queen?.ratePlans?.com_cafe || "",
+        roomTypeId: queenRtId,
+        title: "Flat Queen - Com Café",
+        mealType: "breakfast",
+        planCode: "queen_com_cafe",
+        occ1: seedComCafeBase,
+        occ2: seedComCafeBase + seedComCafeExtra,
+        occ3: seedComCafeBase + 2 * seedComCafeExtra + seedExtraBed
+      });
+      const qAirCom = await findOrCreateRatePlan({
+        existingId: savedRps.queen_airbnb_com_cafe || resolvedCfg.roomTypes?.flat_queen?.ratePlans?.airbnb_com_cafe || "",
+        roomTypeId: queenRtId,
+        title: "Flat Queen - Airbnb Com Café",
+        mealType: "breakfast",
+        planCode: "queen_airbnb_com_cafe",
+        occ1: seedComCafeBase,
+        occ2: seedComCafeBase + seedComCafeExtra,
+        occ3: seedComCafeBase + 2 * seedComCafeExtra + seedExtraBed
+      });
+
+      const tSem = await findOrCreateRatePlan({
+        existingId: savedRps.twin_sem_cafe || resolvedCfg.roomTypes?.flat_twin?.ratePlans?.sem_cafe || "",
+        roomTypeId: twinRtId,
+        title: "Flat 2 Solteiro - Sem Café",
+        mealType: "none",
+        planCode: "twin_sem_cafe",
+        occ1: seedBase + seedTwinSurcharge,
+        occ2: seedBase + seedTwinSurcharge,
+        occ3: seedBase + seedTwinSurcharge + seedExtraBed
+      });
+      const tCom = await findOrCreateRatePlan({
+        existingId: savedRps.twin_com_cafe || resolvedCfg.roomTypes?.flat_twin?.ratePlans?.com_cafe || "",
+        roomTypeId: twinRtId,
+        title: "Flat 2 Solteiro - Com Café",
+        mealType: "breakfast",
+        planCode: "twin_com_cafe",
+        occ1: seedComCafeBase + seedTwinSurcharge,
+        occ2: seedComCafeBase + seedTwinSurcharge + seedComCafeExtra,
+        occ3: seedComCafeBase + seedTwinSurcharge + 2 * seedComCafeExtra + seedExtraBed
+      });
+      const tAirCom = await findOrCreateRatePlan({
+        existingId: savedRps.twin_airbnb_com_cafe || resolvedCfg.roomTypes?.flat_twin?.ratePlans?.airbnb_com_cafe || "",
+        roomTypeId: twinRtId,
+        title: "Flat 2 Solteiro - Airbnb Com Café",
+        mealType: "breakfast",
+        planCode: "twin_airbnb_com_cafe",
+        occ1: seedComCafeBase + seedTwinSurcharge,
+        occ2: seedComCafeBase + seedTwinSurcharge + seedComCafeExtra,
+        occ3: seedComCafeBase + seedTwinSurcharge + 2 * seedComCafeExtra + seedExtraBed
+      });
+
+      let webhookId = null;
+      if (options.callbackUrl) {
+        const createdWh = await this.createWebhook(
+          {
+            property_id: propertyId,
+            callback_url: options.callbackUrl,
+            event_mask: options.eventMask || "*",
+            is_active: true,
+            send_data: true
+          },
+          reqOpts
+        );
+        webhookId = createdWh?.data?.id || null;
+      }
+
+      const roomTypes = {
+        flat_queen: {
+          roomTypeId: queenRtId,
+          title: "Flat Queen",
+          ratePlans: {
+            sem_cafe: qSem.id,
+            com_cafe: qCom.id,
+            airbnb_com_cafe: qAirCom.id
+          },
+          optionIds: {
+            sem_cafe: qSem.optionIds,
+            com_cafe: qCom.optionIds,
+            airbnb_com_cafe: qAirCom.optionIds
+          }
+        },
+        flat_twin: {
+          roomTypeId: twinRtId,
+          title: "Flat 2 Solteiro",
+          ratePlans: {
+            sem_cafe: tSem.id,
+            com_cafe: tCom.id,
+            airbnb_com_cafe: tAirCom.id
+          },
+          optionIds: {
+            sem_cafe: tSem.optionIds,
+            com_cafe: tCom.optionIds,
+            airbnb_com_cafe: tAirCom.optionIds
+          }
+        }
+      };
+
+      const ratePlans = {
+        queen_sem_cafe: qSem.id,
+        queen_com_cafe: qCom.id,
+        queen_airbnb_com_cafe: qAirCom.id,
+        twin_sem_cafe: tSem.id,
+        twin_com_cafe: tCom.id,
+        twin_airbnb_com_cafe: tAirCom.id
+      };
+
+      const ratePlanOptionIds = {
+        queen_sem_cafe: qSem.optionIds,
+        queen_com_cafe: qCom.optionIds,
+        queen_airbnb_com_cafe: qAirCom.optionIds,
+        twin_sem_cafe: tSem.optionIds,
+        twin_com_cafe: tCom.optionIds,
+        twin_airbnb_com_cafe: tAirCom.optionIds
+      };
+
+      const ratePlanSemCafeOptionIds = [...qSem.optionIds, ...tSem.optionIds];
+      const ratePlanComCafeOptionIds = [
+        ...qCom.optionIds,
+        ...qAirCom.optionIds,
+        ...tCom.optionIds,
+        ...tAirCom.optionIds
+      ];
+
+      this.propertyId = propertyId;
+      if (groupId) this.groupId = groupId;
+      this.roomTypeId = queenRtId;
+      this.ratePlanSemCafeId = qSem.id;
+      this.ratePlanComCafeId = qCom.id;
+
+      if (this.db) {
+        updateChannexConfig(
+          {
+            propertyId,
+            ...(groupId ? { groupId } : {}),
+            roomTypeId: queenRtId,
+            ratePlanSemCafeId: qSem.id,
+            ratePlanComCafeId: qCom.id,
+            ratePlanSemCafeOptionIds,
+            ratePlanComCafeOptionIds,
+            roomTypes,
+            ratePlans,
+            ratePlanOptionIds,
+            minStayType: "arrival"
+          },
+          this.db
+        );
+      }
+
+      return {
+        mode: "two_room_types",
+        propertyId,
+        groupId: groupId || null,
+        roomTypeId: queenRtId,
+        ratePlanSemCafeId: qSem.id,
+        ratePlanComCafeId: qCom.id,
+        ratePlanSemCafeOptionIds,
+        ratePlanComCafeOptionIds,
+        roomTypes,
+        ratePlans,
+        ratePlanOptionIds,
+        webhookId
+      };
+    }
+
+    // Legacy 1 Room Type ("Flat", 19 units) + 2 Rate Plans ("Sem Café", "Com Café")
+    let roomTypeId = resolvedCfg.roomTypeId || (isProduction ? "" : this.roomTypeId);
     const existingRooms = await this.getRoomTypeOptions(propertyId, reqOpts);
     const foundRoom = (existingRooms?.data || []).find(
       (r) =>
-        r.id === roomTypeId ||
+        (roomTypeId && r.id === roomTypeId) ||
         (r.attributes?.title || "").toLowerCase() === "flat"
     );
     if (foundRoom) {
@@ -484,8 +932,8 @@ export class ChannexClient {
           property_id: propertyId,
           title: "Flat",
           count_of_rooms: 19,
-          occ_adults: 3,
-          occ_children: 1,
+          occ_adults: maxAdults,
+          occ_children: extraBedEnabled ? 1 : 0,
           occ_infants: 1,
           default_occupancy: 2,
           room_kind: "room",
@@ -500,18 +948,26 @@ export class ChannexClient {
     }
 
     // 3. Rate Plans: "Sem Café" and "Com Café"
-    const existingRates = await this.getRatePlanOptions(propertyId, reqOpts);
-    const rateList = existingRates?.data || [];
+    let rateList = [];
+    try {
+      const listedRates = await this.listRatePlans(propertyId, reqOpts);
+      rateList = listedRates?.data || [];
+    } catch (_) {
+      const existingRates = await this.getRatePlanOptions(propertyId, reqOpts);
+      rateList = existingRates?.data || [];
+    }
 
-    let ratePlanSemCafeId = resolvedCfg.ratePlanSemCafeId || this.ratePlanSemCafeId;
+    let ratePlanSemCafeId = resolvedCfg.ratePlanSemCafeId || (isProduction ? "" : this.ratePlanSemCafeId);
+    let ratePlanSemCafeOptionIds = [];
     const foundSemCafe = rateList.find(
       (rp) =>
-        rp.id === ratePlanSemCafeId ||
+        (ratePlanSemCafeId && rp.id === ratePlanSemCafeId) ||
         (rp.attributes?.title || "").toLowerCase().includes("sem café") ||
         (rp.attributes?.title || "").toLowerCase().includes("sem cafe")
     );
     if (foundSemCafe) {
       ratePlanSemCafeId = foundSemCafe.id;
+      ratePlanSemCafeOptionIds = extractOptionIds(foundSemCafe);
     } else {
       const createdSemCafe = await this.createRatePlan(
         {
@@ -527,26 +983,25 @@ export class ChannexClient {
             pms: "Guest-Flow-Manager",
             plan_code: "sem_cafe"
           },
-          options: [
-            { occupancy: 1, is_primary: false, rate: "250.00" },
-            { occupancy: 2, is_primary: true, rate: "280.00" },
-            { occupancy: 3, is_primary: false, rate: "350.00" }
-          ]
+          options: buildRatePlanOptions(seedBase, seedBase, seedBase + seedExtraBed)
         },
         reqOpts
       );
       ratePlanSemCafeId = createdSemCafe?.data?.id;
+      ratePlanSemCafeOptionIds = extractOptionIds(createdSemCafe?.data);
     }
 
-    let ratePlanComCafeId = resolvedCfg.ratePlanComCafeId || this.ratePlanComCafeId;
+    let ratePlanComCafeId = resolvedCfg.ratePlanComCafeId || (isProduction ? "" : this.ratePlanComCafeId);
+    let ratePlanComCafeOptionIds = [];
     const foundComCafe = rateList.find(
       (rp) =>
-        rp.id === ratePlanComCafeId ||
+        (ratePlanComCafeId && rp.id === ratePlanComCafeId) ||
         (rp.attributes?.title || "").toLowerCase().includes("com café") ||
         (rp.attributes?.title || "").toLowerCase().includes("com cafe")
     );
     if (foundComCafe) {
       ratePlanComCafeId = foundComCafe.id;
+      ratePlanComCafeOptionIds = extractOptionIds(foundComCafe);
     } else {
       const createdComCafe = await this.createRatePlan(
         {
@@ -562,15 +1017,16 @@ export class ChannexClient {
             pms: "Guest-Flow-Manager",
             plan_code: "com_cafe"
           },
-          options: [
-            { occupancy: 1, is_primary: false, rate: "285.00" },
-            { occupancy: 2, is_primary: true, rate: "350.00" },
-            { occupancy: 3, is_primary: false, rate: "455.00" }
-          ]
+          options: buildRatePlanOptions(
+            seedComCafeBase,
+            seedComCafeBase + seedComCafeExtra,
+            seedComCafeBase + 2 * seedComCafeExtra + seedExtraBed
+          )
         },
         reqOpts
       );
       ratePlanComCafeId = createdComCafe?.data?.id;
+      ratePlanComCafeOptionIds = extractOptionIds(createdComCafe?.data);
     }
 
     let webhookId = null;
@@ -601,7 +1057,9 @@ export class ChannexClient {
           ...(groupId ? { groupId } : {}),
           roomTypeId,
           ratePlanSemCafeId,
-          ratePlanComCafeId
+          ratePlanComCafeId,
+          ratePlanSemCafeOptionIds,
+          ratePlanComCafeOptionIds
         },
         this.db
       );
@@ -613,6 +1071,8 @@ export class ChannexClient {
       roomTypeId,
       ratePlanSemCafeId,
       ratePlanComCafeId,
+      ratePlanSemCafeOptionIds,
+      ratePlanComCafeOptionIds,
       webhookId
     };
   }
@@ -889,6 +1349,247 @@ export class ChannexClient {
   async getChannel(channelId, options = {}) {
     if (!channelId) throw new Error("channelId é obrigatório para getChannel.");
     return this.request("GET", `/channels/${channelId}`, null, options);
+  }
+
+  async updateChannel(channelId, channel = {}, options = {}) {
+    if (!channelId) throw new Error("channelId é obrigatório para updateChannel.");
+    return this.request("PUT", `/channels/${channelId}`, { channel }, options);
+  }
+
+  /**
+   * Updates a Channex channel's `settings.derived_option.rate` safely via GET + PUT,
+   * strictly omitting `rate_plans` so all existing room/rate mappings are preserved.
+   *
+   * @param {object} params
+   * @param {string} params.channelId
+   * @param {number} [params.commissionPct=15]
+   * @param {number} [params.geniusMarkupPct=17.65]
+   * @param {object} [options]
+   * @returns {Promise<{ ok: boolean, channelId: string, derivedRateRules: Array<[string, string]>, response: any }>}
+   */
+  async updateBookingChannelDerivedMarkup(
+    { channelId, commissionPct = 15, geniusMarkupPct = 17.65 } = {},
+    options = {}
+  ) {
+    if (!channelId) throw new Error("channelId é obrigatório para updateBookingChannelDerivedMarkup.");
+    const currentRes = await this.getChannel(channelId, options);
+    const attrs = currentRes?.data?.attributes || {};
+    const derivedRateRules = buildBookingChannelDerivedRateRules({ commissionPct, geniusMarkupPct });
+
+    const nextSettings = {
+      ...(attrs.settings && typeof attrs.settings === "object" ? attrs.settings : {}),
+      derived_option: {
+        ...(attrs.settings?.derived_option && typeof attrs.settings.derived_option === "object"
+          ? attrs.settings.derived_option
+          : {}),
+        rate: derivedRateRules
+      }
+    };
+
+    const channelPayload = {};
+    if (attrs.title !== undefined) channelPayload.title = attrs.title;
+    if (attrs.channel !== undefined) channelPayload.channel = attrs.channel;
+    if (attrs.is_active !== undefined) channelPayload.is_active = attrs.is_active;
+    if (attrs.properties !== undefined) channelPayload.properties = attrs.properties;
+    if (attrs.group_id !== undefined) channelPayload.group_id = attrs.group_id;
+    channelPayload.settings = nextSettings;
+    // CRITICAL: NEVER include `rate_plans` in PUT /channels/:id so existing OTA mappings are preserved!
+    delete channelPayload.rate_plans;
+
+    const response = await this.updateChannel(channelId, channelPayload, options);
+    return {
+      ok: true,
+      channelId,
+      derivedRateRules,
+      response
+    };
+  }
+
+  async listChannelAvailabilityRules(propertyId = this._resolveConfig().propertyId, options = {}) {
+    const query = propertyId ? `?filter[property_id]=${encodeURIComponent(propertyId)}` : "";
+    return this.request("GET", `/channel_availability_rules${query}`, null, options);
+  }
+
+  async createChannelAvailabilityRule(rule = {}, options = {}) {
+    return this.request("POST", "/channel_availability_rules", { channel_availability_rule: rule }, options);
+  }
+
+  async updateChannelAvailabilityRule(ruleId, rule = {}, options = {}) {
+    if (!ruleId) throw new Error("ruleId é obrigatório para updateChannelAvailabilityRule.");
+    return this.request("PUT", `/channel_availability_rules/${ruleId}`, { channel_availability_rule: rule }, options);
+  }
+
+  /**
+   * Creates or updates Channex `channel_availability_rules` (availability_offset = 2 and optional max_availability)
+   * exclusively on Booking Channel #2 (7534145 - Com Café) so the last 2 flats are protected 100% against Genius/overbooking.
+   *
+   * @param {object} params
+   * @param {string} [params.propertyId]
+   * @param {string} params.bookingComCafeChannelId
+   * @param {string[]} [params.roomTypeIds]
+   * @param {number} [params.offset=2]
+   * @param {number|null} [params.maxAvailability=4]
+   * @param {object} [options]
+   * @returns {Promise<{ ok: boolean, offsetRule: any, maxAvailabilityRule: any }>}
+   */
+  async ensureBookingComCafeOffsetRule(
+    {
+      propertyId,
+      bookingComCafeChannelId,
+      roomTypeIds,
+      offset = 2,
+      maxAvailability = 4
+    } = {},
+    options = {}
+  ) {
+    const resolvedCfg = this._resolveConfig();
+    const propId = propertyId || resolvedCfg.propertyId || this.propertyId;
+    const channelId = bookingComCafeChannelId || resolvedCfg.bookingComCafeChannelId;
+    if (!propId) throw new Error("propertyId é obrigatório para ensureBookingComCafeOffsetRule.");
+    if (!channelId) throw new Error("bookingComCafeChannelId é obrigatório para ensureBookingComCafeOffsetRule.");
+
+    const rtIds =
+      Array.isArray(roomTypeIds) && roomTypeIds.length > 0
+        ? roomTypeIds.filter(Boolean)
+        : [
+            resolvedCfg.roomTypes?.flat_queen?.roomTypeId,
+            resolvedCfg.roomTypes?.flat_twin?.roomTypeId,
+            resolvedCfg.roomTypeId
+          ].filter(Boolean);
+    const uniqueRoomTypeIds = Array.from(new Set(rtIds));
+
+    let existingRules = [];
+    try {
+      const listRes = await this.listChannelAvailabilityRules(propId, options);
+      existingRules = Array.isArray(listRes?.data) ? listRes.data : [];
+    } catch (_) {
+      existingRules = [];
+    }
+
+    const startDate = options.startDate || new Date().toISOString().substring(0, 10);
+
+    const upsertRule = async (type, value, title) => {
+      const payload = {
+        property_id: propId,
+        title,
+        type,
+        value: Math.max(0, Math.floor(Number(value))),
+        affected_channels: [channelId],
+        affected_room_types: uniqueRoomTypeIds,
+        start_date: startDate
+      };
+      const match = existingRules.find((r) => {
+        const a = r?.attributes || r || {};
+        const chs = Array.isArray(a.affected_channels) ? a.affected_channels : [];
+        return a.type === type && chs.includes(channelId);
+      });
+      if (match?.id) {
+        return this.updateChannelAvailabilityRule(match.id, payload, options);
+      }
+      return this.createChannelAvailabilityRule(payload, options);
+    };
+
+    const offsetRule = await upsertRule(
+      "availability_offset",
+      offset,
+      "Buffer Anti-Overbooking Booking Com Café (Offset 2)"
+    );
+
+    let maxAvailabilityRule = null;
+    if (maxAvailability != null && Number(maxAvailability) > 0) {
+      maxAvailabilityRule = await upsertRule(
+        "max_availability",
+        maxAvailability,
+        "Teto de Inventário Booking Com Café"
+      );
+    }
+
+    return {
+      ok: true,
+      propertyId: propId,
+      bookingComCafeChannelId: channelId,
+      roomTypeIds: uniqueRoomTypeIds,
+      offset: Math.max(0, Math.floor(Number(offset))),
+      maxAvailability: maxAvailability != null && Number(maxAvailability) > 0 ? Math.floor(Number(maxAvailability)) : null,
+      offsetRule,
+      maxAvailabilityRule
+    };
+  }
+
+  /**
+   * Synchronizes Airbnb listing pricing_settings (cleaning/pet/extra guest/0% discounts)
+   * and availability_settings (booking_lead_time=13 & allow_rtb_below_booking_lead_time=false on Twins)
+   * through Channex channel mapping endpoints.
+   *
+   * @param {object} params
+   * @param {object} [options]
+   * @returns {Promise<{ ok: boolean, airbnbChannelId: string, summary: object, results: Array<object> }>}
+   */
+  async syncAirbnbChannelListingFees(
+    {
+      airbnbChannelId,
+      semCafeListingIds = [],
+      comCafeListingIds = [],
+      twinListingIds = [],
+      cleaningNet = 50,
+      petNet = 40,
+      comCafeExtraGuestNet = 20,
+      airbnbCommissionPct = 16,
+      minExtraGuestBrl = 30,
+      twinCutoffHour = 11
+    } = {},
+    options = {}
+  ) {
+    const resolvedCfg = this._resolveConfig();
+    const channelId = airbnbChannelId || resolvedCfg.airbnbChannelId;
+    if (!channelId) throw new Error("airbnbChannelId é obrigatório para syncAirbnbChannelListingFees.");
+
+    const computed = computeAirbnbListingFeesPayload({
+      semCafeListingIds,
+      comCafeListingIds,
+      twinListingIds,
+      cleaningNet,
+      petNet,
+      comCafeExtraGuestNet,
+      airbnbCommissionPct,
+      minExtraGuestBrl,
+      twinCutoffHour
+    });
+
+    const results = [];
+    for (const item of computed.listings) {
+      const pricingRes = await this.request(
+        "PUT",
+        `/channels/${channelId}/mappings/${encodeURIComponent(item.listingId)}/pricing_settings`,
+        { pricing_settings: item.pricing_settings },
+        options
+      );
+      let availabilityRes = null;
+      if (item.isTwin || options.syncAllAvailabilitySettings === true) {
+        availabilityRes = await this.request(
+          "PUT",
+          `/channels/${channelId}/mappings/${encodeURIComponent(item.listingId)}/availability_settings`,
+          { availability_settings: item.availability_settings },
+          options
+        );
+      }
+      results.push({
+        listingId: item.listingId,
+        planType: item.planType,
+        isTwin: item.isTwin,
+        pricing_settings: item.pricing_settings,
+        availability_settings: item.availability_settings,
+        pricingRes,
+        availabilityRes
+      });
+    }
+
+    return {
+      ok: true,
+      airbnbChannelId: channelId,
+      summary: computed.summary,
+      results
+    };
   }
 
   // ── Webhooks, Signing Keys, Messages, Reviews, Live Feed & Availability Rules ──
@@ -1394,4 +2095,34 @@ export class WBPClient {
     }
     return this.request("AckBooking", { booking_id: String(params.booking_id) }, options);
   }
+}
+
+/**
+ * Standalone functional wrappers delegating to a provided ChannexClient instance (or creating one from `db`).
+ */
+export async function updateBookingChannelDerivedMarkup(clientOrParams = {}, maybeParams = null, maybeOptions = {}) {
+  if (clientOrParams instanceof ChannexClient) {
+    return clientOrParams.updateBookingChannelDerivedMarkup(maybeParams || {}, maybeOptions);
+  }
+  const { client, db, ...params } = clientOrParams || {};
+  const activeClient = client || new ChannexClient({ db });
+  return activeClient.updateBookingChannelDerivedMarkup(params, maybeParams || {});
+}
+
+export async function ensureBookingComCafeOffsetRule(clientOrParams = {}, maybeParams = null, maybeOptions = {}) {
+  if (clientOrParams instanceof ChannexClient) {
+    return clientOrParams.ensureBookingComCafeOffsetRule(maybeParams || {}, maybeOptions);
+  }
+  const { client, db, ...params } = clientOrParams || {};
+  const activeClient = client || new ChannexClient({ db });
+  return activeClient.ensureBookingComCafeOffsetRule(params, maybeParams || {});
+}
+
+export async function syncAirbnbChannelListingFees(clientOrParams = {}, maybeParams = null, maybeOptions = {}) {
+  if (clientOrParams instanceof ChannexClient) {
+    return clientOrParams.syncAirbnbChannelListingFees(maybeParams || {}, maybeOptions);
+  }
+  const { client, db, ...params } = clientOrParams || {};
+  const activeClient = client || new ChannexClient({ db });
+  return activeClient.syncAirbnbChannelListingFees(params, maybeParams || {});
 }

@@ -21,24 +21,27 @@ import { Badge } from "@/components/ui/badge";
 export const WbpHelpManualPage: React.FC = () => {
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 pb-24 space-y-8">
-      {/* Header */}
-      <div className="rounded-2xl border border-border bg-card p-6 shadow-xs space-y-3">
+      {/* Header Executivo CorpFlats */}
+      <div className="rounded-2xl border border-[#C5A059]/40 bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] p-6 shadow-xl text-white space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-xl bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center">
-              <BookOpen className="w-5 h-5 text-indigo-600" />
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#C5A059]/15 border border-[#C5A059]/40 flex items-center justify-center shrink-0">
+              <BookOpen className="w-5 h-5 text-[#E5C98B]" />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-black text-foreground tracking-tight">
+              <span className="text-[10px] font-bold uppercase tracking-widest text-[#E5C98B] block">
+                CORP FLΛTS • SOHO RESIDENCE (19 FLATS)
+              </span>
+              <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight">
                 Manual de Operação e Certificação — Channex.io (OTA Channel Manager)
               </h1>
-              <p className="text-xs text-muted-foreground">
-                Guia prático passo a passo para conectar Booking.com, Airbnb e Expedia aos 19 Flats do Soho Residence com segurança total
+              <p className="text-xs text-[#CBD5E1] mt-0.5">
+                Guia prático passo a passo para conectar Booking.com (Sem Café &amp; Com Café) e Airbnb aos 19 Flats do Soho Residence com zero overbooking
               </p>
             </div>
           </div>
-          <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 text-xs">
-            Channex REST API v1 • Certificação 14 Testes
+          <Badge className="bg-[#C5A059]/15 text-[#E5C98B] border border-[#C5A059]/40 text-xs font-bold">
+            Channex REST API v1 • Arquitetura V2.0
           </Badge>
         </div>
       </div>
@@ -46,8 +49,8 @@ export const WbpHelpManualPage: React.FC = () => {
       {/* Section 1: Arquitetura & Segurança */}
       <section className="rounded-2xl border border-border bg-card p-6 shadow-2xs space-y-4">
         <div className="flex items-center gap-2">
-          <KeyRound className="w-5 h-5 text-indigo-600" />
-          <h2 className="text-base font-bold text-foreground">
+          <KeyRound className="w-5 h-5 text-[#0F3D4C] dark:text-[#E5C98B]" />
+          <h2 className="text-base font-bold text-[#091E26] dark:text-white">
             1. Credenciais de Ambiente, Ambientes (Staging vs Produção) e Chave Geral
           </h2>
         </div>
@@ -88,46 +91,48 @@ export const WbpHelpManualPage: React.FC = () => {
       {/* Section 2: Auto-Setup 1-Clique e Mapeamento dos 19 Flats */}
       <section className="rounded-2xl border border-border bg-card p-6 shadow-2xs space-y-4">
         <div className="flex items-center gap-2">
-          <Layers className="w-5 h-5 text-sky-600" />
-          <h2 className="text-base font-bold text-foreground">
+          <Layers className="w-5 h-5 text-[#0F3D4C] dark:text-[#E5C98B]" />
+          <h2 className="text-base font-bold text-[#091E26] dark:text-white">
             2. Auto-Setup em 1 Clique (Inventário CorpFlats Soho — 19 Flats) e White-Label IFrame
           </h2>
         </div>
         <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-          Na tela <a href="/caixa-entrada-ota" className="text-primary underline font-semibold">Caixa de Entrada OTA</a>, clique em{" "}
+          Na tela <a href="/caixa-entrada-ota" className="text-[#0F3D4C] dark:text-[#E5C98B] underline font-bold">Caixa de Entrada OTA</a>, clique em{" "}
           <strong>"Auto-Setup 19 Flats"</strong>. O PMS criará ou vinculará automaticamente na Channex.io:
         </p>
         <ul className="list-disc pl-5 text-xs sm:text-sm text-muted-foreground space-y-1.5">
           <li>
-            <strong>Property:</strong> <code className="px-1 py-0.5 rounded bg-muted font-mono">CorpFlats Soho Residence</code>{" "}
+            <strong>Property Única ($8/mês total c/ 2 canais Booking):</strong> <code className="px-1 py-0.5 rounded bg-muted font-mono">CorpFlats Soho Residence</code>{" "}
             (<code className="font-mono">property_type: "apart_hotel"</code>, <code className="font-mono">BRL</code>, <code className="font-mono">America/Sao_Paulo</code>, <code className="font-mono">state_length: 500</code> dias).{" "}
-            <em>Nota Comercial de Billing:</em> Classificar como <code className="font-mono">"apart_hotel"</code> (categoria Hotel/Apart-Hotel com múltiplos quartos) enquadra os 19 flats em cobrança por propriedade única na Channex, evitando cobrança por unidade individual de Vacation Rental (<code className="font-mono">apartment</code>).
+            <em>Nota Comercial de Billing:</em> Classificar como <code className="font-mono">"apart_hotel"</code> enquadra os 19 flats em cobrança por propriedade única na Channex, evitando cobrança por unidade individual de Vacation Rental (<code className="font-mono">apartment</code>).
           </li>
           <li>
-            <strong>Room Type:</strong> <code className="px-1 py-0.5 rounded bg-muted font-mono">Flat</code> com{" "}
-            <code className="font-mono">count_of_rooms: 19</code> (representando o pool compartilhado dos 19 flats físicos: 113, 114, 116, 211, 212, 215, 313, 408, 509, 511, 512, 605, 712, 715, 904, 905, 907, 1004 e 1304) e ocupação de até 3 adultos (<code className="font-mono">default_occupancy: 2</code>).
+            <strong>2 Room Types Conversíveis (Máx. 2 Adultos · <code className="font-mono">occ_adults: 2</code>):</strong>{" "}
+            <code className="px-1 py-0.5 rounded bg-muted font-mono">Flat Queen</code> e{" "}
+            <code className="px-1 py-0.5 rounded bg-muted font-mono">Flat 2 Solteiro</code> sobre o pool compartilhado dos 19 flats físicos (113, 114, 116, 211, 212, 215, 313, 408, 509, 511, 512, 605, 712, 715, 904, 905, 907, 1004 e 1304), respeitando as tags do Mapa PMS (<code className="font-mono">avail_queen + avail_twin &lt;= total_livre</code>) e corte automático às <strong>11:00 BRT</strong> para check-in no mesmo dia.
           </li>
           <li>
-            <strong>Rate Plan 1 — Sem Café:</strong> <code className="font-mono">sell_mode: "per_person"</code>, <code className="font-mono">ui_read_only: true</code>, tarifas para 1, 2 (primária) e 3 hóspedes calculadas pelo Motor SEBRAE.
-          </li>
-          <li>
-            <strong>Rate Plan 2 — Com Café:</strong> <code className="font-mono">sell_mode: "per_person"</code>, <code className="font-mono">ui_read_only: true</code>, adicionando o suplemento de café da manhã por hóspede/noite.
+            <strong>6 Rate Plans Independentes (<code className="font-mono">sell_mode: "per_person"</code>, 1 e 2 hóspedes):</strong>{" "}
+            <code className="font-mono">queen_sem_cafe</code>, <code className="font-mono">queen_com_cafe</code>, <code className="font-mono">queen_airbnb_com_cafe</code>, <code className="font-mono">twin_sem_cafe</code>, <code className="font-mono">twin_com_cafe</code> e <code className="font-mono">twin_airbnb_com_cafe</code>. Planos <strong>Sem Café</strong> aplicam Taxa de Limpeza (gross-up por canal); planos <strong>Com Café</strong> usam tarifa base independente configurada em <code className="font-mono">/tarifas</code> com <strong>Taxa de Limpeza = R$ 0</strong>.
           </li>
         </ul>
-        <div className="p-3.5 rounded-xl border border-sky-500/30 bg-sky-500/5 text-xs flex items-start gap-2.5">
-          <ExternalLink className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
-          <div className="space-y-1">
-            <div>
+        <div className="p-4 rounded-xl border border-[#C5A059]/45 bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/70 text-xs flex items-start gap-2.5">
+          <ExternalLink className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0 mt-0.5" />
+          <div className="space-y-1.5">
+            <div className="text-[#091E26] dark:text-white">
               <strong>Conexão com Booking.com e Airbnb (IFrame White-Label):</strong> Clique no botão{" "}
-              <strong>"Conectar Canais (IFrame)"</strong> no topo da Caixa de Entrada OTA. O sistema gera um{" "}
+              <strong>"Canais OTA (IFrame)"</strong> no painel Channex. O sistema gera um{" "}
               <code className="font-mono">one_time_token</code> válido por 15 minutos e abre a tela oficial de canais da Channex dentro do próprio PMS.
             </div>
-            <div className="text-muted-foreground space-y-1">
+            <div className="text-muted-foreground space-y-1.5">
               <div>
-                <strong>Booking.com:</strong> Solicite <em>Channex.io (ID #3567)</em> na Extranet → mapeie o quarto <code className="font-mono">Flat</code> e os 2 planos tarifários (Read-Only para teste inicial; ative após validar). Tarifas derivadas na Booking.com (Não Reembolsável / Semanal) são identificadas automaticamente pelo PMS via <code className="font-mono">meta.parent_rate_plan_id</code> para preservar o status de café da manhã (<code className="font-mono">sem_cafe</code> vs <code className="font-mono">com_cafe</code>).
+                <strong>Booking.com (2 Canais na mesma Property):</strong> Solicite <em>Channex.io (ID #3567)</em> na Extranet.{" "}
+                <strong>Canal #1 (<code className="font-mono">13017905</code> · Sem Café · 15%)</strong>: mapeie <code className="font-mono">Flat Queen</code> e <code className="font-mono">Flat 2 Solteiro</code> aos planos <code className="font-mono">*_sem_cafe</code> (derived <code className="font-mono">+17,65%</code> comissão + <code className="font-mono">+17,65%</code> Genius 15% fixo).{" "}
+                <strong>Canal #2 (<code className="font-mono">7534145</code> · Com Café · 18% · Limpeza R$ 0)</strong>: mapeie aos planos <code className="font-mono">*_com_cafe</code> (derived <code className="font-mono">+21,95%</code> + regra nativa <code className="font-mono">availability_offset = 2</code> à prova de Genius).
               </div>
-              <div>
-                <strong>Airbnb:</strong> Autorize via OAuth 1-clique dentro do IFrame; vincule o anúncio principal ao quarto <code className="font-mono">Flat</code>, <strong>remova quaisquer calendários iCal antigos</strong> para evitar bloqueios duplicados e configure <em>Availability Settings</em> como <em>Unavailable by Default</em> por segurança.
+              <div className="p-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[#091E26] dark:text-amber-100">
+                <strong>Airbnb (4 Campeões — <code className="font-mono">max_days_notice = 365</code>):</strong> Autorize via OAuth 1-clique dentro do IFrame; vincule os 4 anúncios (<code className="font-mono">1304</code>/<code className="font-mono">715</code> Sem Café e <code className="font-mono">512</code>/<code className="font-mono">113</code> Com Café) aos 2 Room Types, <strong>remova quaisquer calendários iCal antigos</strong> para evitar bloqueios duplicados e configure a janela de reserva como <code className="px-1 py-0.5 rounded bg-[#091E26] text-[#E5C98B] font-mono font-bold">max_days_notice = 365</code>.{" "}
+                <strong className="text-rose-700 dark:text-rose-300">NUNCA utilize <em>Unavailable by Default</em> com a Channex</strong> — essa opção bloqueia o calendário além da janela de sync e causa erros de disponibilidade na API do Airbnb! Nos anúncios Twin (<code className="font-mono">715</code> e <code className="font-mono">113</code>), mantenha <code className="font-mono">booking_lead_time = 13</code> (corte 11:00 BRT) e <code className="font-mono">allow_rtb_below_booking_lead_time = false</code>.
               </div>
             </div>
           </div>
@@ -137,9 +142,9 @@ export const WbpHelpManualPage: React.FC = () => {
       {/* Section 3: ARI Separado, 500 Dias em 2 Chamadas e Rate Limits */}
       <section className="rounded-2xl border border-border bg-card p-6 shadow-2xs space-y-4">
         <div className="flex items-center gap-2">
-          <Zap className="w-5 h-5 text-amber-600" />
-          <h2 className="text-base font-bold text-foreground">
-            3. Sincronização de ARI (Disponibilidade Separada de Preços/Restrições) & Limite de 10 req/min
+          <Zap className="w-5 h-5 text-[#C5A059]" />
+          <h2 className="text-base font-bold text-[#091E26] dark:text-white">
+            3. Sincronização de ARI (Disponibilidade Separada de Preços/Restrições) &amp; Limite de 10 req/min
           </h2>
         </div>
         <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
@@ -147,16 +152,16 @@ export const WbpHelpManualPage: React.FC = () => {
           <strong>10 req/min por propriedade e endpoint</strong> (10 req/min em <code className="font-mono">/availability</code> e 10 req/min em <code className="font-mono">/restrictions</code>). Caso o limite seja atingido, o PMS agenda automaticamente uma nova tentativa após a janela de 60 segundos:
         </p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-          <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-1">
-            <div className="font-bold text-indigo-600 dark:text-indigo-400 font-mono">POST /api/v1/availability</div>
+          <div className="p-3.5 rounded-xl border border-[#0F3D4C]/25 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/50 space-y-1">
+            <div className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] font-mono">POST /api/v1/availability</div>
             <p className="text-muted-foreground">
-              Envia exclusivamente a quantidade de flats livres (<code className="font-mono">0 a 19</code>) para o Room Type <code className="font-mono">Flat</code> usando intervalos comprimidos (<code className="font-mono">date_from</code> / <code className="font-mono">date_to</code>). Disparado isoladamente quando há nova reserva, bloqueio ou manutenção (Testes #9 e #10).
+              Envia exclusivamente a quantidade de flats livres (<code className="font-mono">0 a 19</code>) para os Room Types <code className="font-mono">Flat Queen</code> e <code className="font-mono">Flat 2 Solteiro</code> usando intervalos comprimidos (<code className="font-mono">date_from</code> / <code className="font-mono">date_to</code>). Disparado isoladamente quando há nova reserva, bloqueio, mudança de tag de cama ou corte das 11:00 BRT.
             </p>
           </div>
-          <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-1">
-            <div className="font-bold text-indigo-600 dark:text-indigo-400 font-mono">POST /api/v1/restrictions</div>
+          <div className="p-3.5 rounded-xl border border-[#0F3D4C]/25 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/50 space-y-1">
+            <div className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] font-mono">POST /api/v1/restrictions</div>
             <p className="text-muted-foreground">
-              Envia exclusivamente tarifas por ocupação (1, 2 e 3 pessoas) e restrições (<code className="font-mono">min_stay_arrival</code>, <code className="font-mono">max_stay</code>, <code className="font-mono">stop_sell</code>, <code className="font-mono">closed_to_arrival</code>, <code className="font-mono">closed_to_departure</code>) sem nenhum campo <code className="font-mono">null</code>. Disparado isoladamente em alterações de preço/restrição (Testes #2 a #8).
+              Envia exclusivamente tarifas por ocupação (1 e 2 pessoas) e restrições (<code className="font-mono">min_stay_arrival</code>, <code className="font-mono">max_stay</code>, <code className="font-mono">stop_sell</code>, <code className="font-mono">closed_to_arrival</code>, <code className="font-mono">closed_to_departure</code>) sem nenhum campo <code className="font-mono">null</code> (e omitindo <code className="font-mono">min_stay_through</code>).
             </p>
           </div>
         </div>

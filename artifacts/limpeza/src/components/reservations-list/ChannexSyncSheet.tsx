@@ -100,6 +100,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const [iframeOpen, setIframeOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [applyOtaMarkup, setApplyOtaMarkup] = useState<boolean>(false);
+  const [tariffSettings, setTariffSettings] = useState<any>(null);
   const [isSavingMarkup, setIsSavingMarkup] = useState(false);
 
   const loadChannexTelemetry = useCallback(async () => {
@@ -120,8 +121,11 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
       }
       if (tarRes.ok) {
         const td = await tarRes.json();
-        if (typeof td?.settings?.applyPlatformCommissionToOtaSync === "boolean") {
-          setApplyOtaMarkup(td.settings.applyPlatformCommissionToOtaSync);
+        if (td?.settings) {
+          setTariffSettings(td.settings);
+          if (typeof td.settings.applyPlatformCommissionToOtaSync === "boolean") {
+            setApplyOtaMarkup(td.settings.applyPlatformCommissionToOtaSync);
+          }
         }
       }
     } catch {
@@ -264,7 +268,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
       if (data?.success) {
         toast({
           title: "Inventário configurado!",
-          description: "19 Flats + Tarifas Com Café e Sem Café sincronizados na Channex.",
+          description: "2 Room Types (Flat Queen + Flat 2 Solteiro) e 6 Rate Plans sincronizados na Channex.",
         });
         await loadChannexTelemetry();
         await loadDiagnostics();
@@ -314,6 +318,73 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const activeWebhook = diagnostics?.webhooks?.find((w) => w.isActive);
   const hasBookingCrs = Boolean(diagnostics?.installedApps?.some((a) => a.code === "booking_crs"));
   const hasPciApp = Boolean(diagnostics?.installedApps?.some((a) => a.code === "channex_pci"));
+
+  const extractEntityId = (val: any): string => {
+    if (!val) return "";
+    if (typeof val === "string") return val;
+    if (typeof val === "object") return String(val.id || val.roomTypeId || val.ratePlanId || val.channexId || "");
+    return "";
+  };
+
+  const queenRoomTypeId =
+    extractEntityId(channexConfig?.roomTypes?.queen) ||
+    extractEntityId(channexConfig?.roomTypes?.flat_queen) ||
+    channexConfig?.roomTypeQueenId ||
+    channexConfig?.roomTypeId ||
+    "";
+  const twinRoomTypeId =
+    extractEntityId(channexConfig?.roomTypes?.twin) ||
+    extractEntityId(channexConfig?.roomTypes?.flat_twin) ||
+    extractEntityId(channexConfig?.roomTypes?.two_single) ||
+    channexConfig?.roomTypeTwinId ||
+    "";
+
+  const rpMap = channexConfig?.ratePlans || {};
+  const ratePlanEntries = [
+    {
+      key: "queen_sem_cafe",
+      label: "Flat Queen • Sem Café",
+      meta: "Booking 13017905 & Airbnb 1304",
+      id: extractEntityId(rpMap.queen_sem_cafe) || channexConfig?.ratePlanQueenSemCafeId || channexConfig?.ratePlanSemCafeId || "",
+    },
+    {
+      key: "queen_com_cafe",
+      label: "Flat Queen • Com Café",
+      meta: "Booking 7534145 • Limpeza R$ 0",
+      id: extractEntityId(rpMap.queen_com_cafe) || channexConfig?.ratePlanQueenComCafeId || channexConfig?.ratePlanComCafeId || "",
+    },
+    {
+      key: "queen_airbnb_com_cafe",
+      label: "Flat Queen • Airbnb Com Café",
+      meta: "Airbnb 512 • stop_sell ≤ buffer",
+      id: extractEntityId(rpMap.queen_airbnb_com_cafe) || channexConfig?.ratePlanQueenAirbnbComCafeId || "",
+    },
+    {
+      key: "twin_sem_cafe",
+      label: "Flat 2 Solteiro • Sem Café",
+      meta: "Booking 13017905 & Airbnb 715",
+      id: extractEntityId(rpMap.twin_sem_cafe) || channexConfig?.ratePlanTwinSemCafeId || "",
+    },
+    {
+      key: "twin_com_cafe",
+      label: "Flat 2 Solteiro • Com Café",
+      meta: "Booking 7534145 • Limpeza R$ 0",
+      id: extractEntityId(rpMap.twin_com_cafe) || channexConfig?.ratePlanTwinComCafeId || "",
+    },
+    {
+      key: "twin_airbnb_com_cafe",
+      label: "Flat 2 Solteiro • Airbnb Com Café",
+      meta: "Airbnb 113 • stop_sell ≤ buffer",
+      id: extractEntityId(rpMap.twin_airbnb_com_cafe) || channexConfig?.ratePlanTwinAirbnbComCafeId || "",
+    },
+  ];
+  const configuredRoomTypesCount = [queenRoomTypeId, twinRoomTypeId].filter(Boolean).length;
+  const configuredRatePlansCount = ratePlanEntries.filter((rp) => Boolean(rp.id)).length;
+
+  const activeTwinCutoffHour = Number(tariffSettings?.twinCutoffHour ?? 11);
+  const activeComCafeBuffer = Number(tariffSettings?.airbnbComCafeStopSellThreshold ?? 2);
+  const activeGeniusMarkupPct = Number(tariffSettings?.bookingGeniusMarkupPct ?? 17.65);
+  const activeTwinSurcharge = Number(tariffSettings?.twinSurchargePerNight ?? 20);
 
   return (
     <>
@@ -466,30 +537,81 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                 </div>
               </RadioGroup>
 
-              <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border bg-muted/20">
-                <div className="space-y-0.5">
-                  <Label htmlFor="chx-ota-markup-toggle" className="text-xs font-bold cursor-pointer block">
-                    Embutir comissão OTA na tarifa base enviada à Channex
-                  </Label>
-                  <p className="text-[11px] text-muted-foreground">
-                    Desligado = envia a tarifa exata do PMS (recomendado para modificadores por canal na Channex).
-                  </p>
+              <div
+                className={`p-3 rounded-xl border space-y-2 ${
+                  !applyOtaMarkup
+                    ? "bg-emerald-500/5 border-emerald-500/30"
+                    : "bg-amber-500/10 border-amber-500/40"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Label htmlFor="chx-ota-markup-toggle" className="text-xs font-bold cursor-pointer">
+                        Embutir comissão OTA na tarifa base enviada à Channex
+                      </Label>
+                      <Badge
+                        className={
+                          !applyOtaMarkup
+                            ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-[9px] font-bold"
+                            : "bg-amber-600 text-white text-[9px] font-bold"
+                        }
+                      >
+                        {!applyOtaMarkup ? "Base Limpa (Recomendado)" : "Atenção: Risco Duplo Gross-Up"}
+                      </Badge>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-snug">
+                      {!applyOtaMarkup
+                        ? "Desligado (false) = Recomendado! O PMS envia a tarifa base líquida limpa para a Channex aplicar o gross-up independente de cada canal (Booking 13017905 +17,65% + Genius, Booking 7534145 +21,95%, Airbnb +19,05%)."
+                        : "Ligado (true) = O PMS soma comissão antes do envio. Mantenha DESLIGADO (Base Limpa) ao usar regras de gross-up por canal na Channex."}
+                    </p>
+                  </div>
+                  <Switch
+                    id="chx-ota-markup-toggle"
+                    checked={applyOtaMarkup}
+                    disabled={isSavingMarkup}
+                    onCheckedChange={handleToggleOtaMarkup}
+                  />
                 </div>
-                <Switch
-                  id="chx-ota-markup-toggle"
-                  checked={applyOtaMarkup}
-                  disabled={isSavingMarkup}
-                  onCheckedChange={handleToggleOtaMarkup}
-                />
+              </div>
+
+              {/* Resumo Compacto das Travas Ativas */}
+              <div className="rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-[#E5C98B]">
+                    Travas Comerciais Ativas (Channex V2.0)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigateFromOverlay(setLocation, "/tarifas?tab=canais-regras", () => onOpenChange(false))}
+                    className="text-[10px] font-bold text-[#E5C98B] hover:underline cursor-pointer"
+                  >
+                    Editar em /tarifas →
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
+                    ⏰ Corte Twin {String(activeTwinCutoffHour).padStart(2, "0")}h BRT
+                  </Badge>
+                  <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
+                    🛡️ Buffer Com Café ≤ {activeComCafeBuffer}
+                  </Badge>
+                  <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
+                    ⭐ Genius +{activeGeniusMarkupPct.toFixed(2).replace(".", ",")}%
+                  </Badge>
+                  <Badge className="bg-[#0F3D4C] text-[#F8FAFC] border border-[#C5A059]/30 text-[10px] font-semibold">
+                    🛏️ Twin +R$ {activeTwinSurcharge}/noite
+                  </Badge>
+                </div>
               </div>
             </div>
 
             {/* Saúde & Diagnóstico Ao Vivo na Channex */}
-            <div className="space-y-2 pt-2 border-t">
+            <div className="space-y-2.5 pt-2 border-t">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-black uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
                   <Webhook className="w-3.5 h-3.5 text-[#C5A059]" />
-                  Diagnóstico & Mapeamento Channex
+                  Diagnóstico &amp; Mapeamento Channex
                 </span>
                 <Button
                   variant="link"
@@ -519,16 +641,84 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                 </Badge>
               </div>
 
-              <div className="rounded-xl bg-muted/40 border p-3 text-[11px] space-y-1 font-mono">
-                <div className="truncate">Property: {channexConfig?.propertyId || "Não configurado"}</div>
-                <div className="truncate">Flat (19 un.): {channexConfig?.roomTypeId || "Não configurado"}</div>
-                <div className="truncate">Sem Café: {channexConfig?.ratePlanSemCafeId || "Não configurado"}</div>
-                <div className="truncate">Com Café: {channexConfig?.ratePlanComCafeId || "Não configurado"}</div>
-                {channexConfig?.webhookCallbackUrl && (
-                  <div className="truncate text-muted-foreground pt-0.5">
-                    Callback: {channexConfig.webhookCallbackUrl}
+              <div className="rounded-xl bg-muted/40 border p-3 text-[11px] space-y-2.5">
+                <div className="font-mono space-y-0.5 pb-2 border-b border-border/70">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate font-semibold">Property: {channexConfig?.propertyId || "Não configurado"}</span>
+                    {channexConfig?.propertyId && (
+                      <Button variant="ghost" size="sm" onClick={() => handleCopy(channexConfig.propertyId)} className="h-5 px-1.5 text-[10px] shrink-0">
+                        {copiedId === channexConfig.propertyId ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                      </Button>
+                    )}
                   </div>
-                )}
+                  {channexConfig?.webhookCallbackUrl && (
+                    <div className="truncate text-[10px] text-muted-foreground">
+                      Callback: {channexConfig.webhookCallbackUrl}
+                    </div>
+                  )}
+                </div>
+
+                {/* 2 Room Types (Flat Queen + Flat 2 Solteiro, máx. 2H) */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-[#0F3D4C] dark:text-[#E5C98B]">
+                      2 Room Types (Máx. 2H • Pool 19 Flats)
+                    </span>
+                    <Badge variant="outline" className="text-[9px] font-bold border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">
+                      {configuredRoomTypesCount}/2 ativos
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {[
+                      { label: "Flat Queen (máx. 2H)", id: queenRoomTypeId, desc: "Todos os 19 flats (conversíveis após 11h)" },
+                      { label: "Flat 2 Solteiro (máx. 2H)", id: twinRoomTypeId, desc: "Flats c/ tag '2 Camas de Solteiro' · Corte 11h" },
+                    ].map((rt) => (
+                      <div key={rt.label} className="rounded-lg border bg-background/80 px-2.5 py-1.5 flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-[11px] text-foreground flex items-center gap-1.5">
+                            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${rt.id ? "bg-emerald-500" : "bg-amber-500"}`} />
+                            <span className="truncate">{rt.label}</span>
+                          </div>
+                          <div className="text-[10px] text-muted-foreground truncate">{rt.desc}</div>
+                          <div className="font-mono text-[9.5px] text-muted-foreground truncate">
+                            {rt.id || "Pendente Auto-Setup"}
+                          </div>
+                        </div>
+                        {rt.id && (
+                          <Button variant="ghost" size="sm" onClick={() => handleCopy(rt.id)} className="h-5 px-1.5 text-[10px] shrink-0">
+                            {copiedId === rt.id ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                          </Button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 6 Rate Plans */}
+                <div className="space-y-1.5 pt-1 border-t border-border/70">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-[#0F3D4C] dark:text-[#E5C98B]">
+                      6 Rate Plans (Sem Café / Com Café Booking / Airbnb)
+                    </span>
+                    <Badge variant="outline" className="text-[9px] font-bold border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">
+                      {configuredRatePlansCount}/6 ativos
+                    </Badge>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {ratePlanEntries.map((rp) => (
+                      <div key={rp.key} className="rounded-lg border bg-background/80 px-2 py-1.5 space-y-0.5 min-w-0">
+                        <div className="flex items-center gap-1.5 font-bold text-[10.5px] text-foreground">
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${rp.id ? "bg-emerald-500" : "bg-amber-500"}`} />
+                          <span className="truncate">{rp.label}</span>
+                        </div>
+                        <div className="text-[9.5px] text-muted-foreground truncate">{rp.meta}</div>
+                        <div className="font-mono text-[9px] text-muted-foreground truncate">
+                          {rp.id || rp.key}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
 

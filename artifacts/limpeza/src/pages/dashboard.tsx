@@ -34,6 +34,26 @@ import {
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
+function hasTwoSingleBedsCleaning(flat: any, req: any, chk: any): boolean {
+  return Boolean(
+    flat?.twoSingleBeds === true ||
+    flat?.bedPreference === "two_single" ||
+    req?.twoSingleBeds === true ||
+    req?.twinBeds === true ||
+    req?.bedPreference === "two_single" ||
+    flat?.reservation?.twoSingleBeds === true ||
+    flat?.reservation?.bedPreference === "two_single" ||
+    flat?.nextReservation?.twoSingleBeds === true ||
+    flat?.nextReservation?.bedPreference === "two_single" ||
+    flat?.activeReservation?.twoSingleBeds === true ||
+    flat?.activeReservation?.bedPreference === "two_single" ||
+    chk?.twoSingleBeds === true ||
+    chk?.bedPreference === "two_single" ||
+    chk?.reservation?.twoSingleBeds === true ||
+    chk?.reservation?.bedPreference === "two_single"
+  )
+}
+
 function getDefaultDate(userRole?: string) {
   if (typeof window !== "undefined") {
     try {
@@ -396,9 +416,9 @@ export default function Dashboard() {
             {isAdmin && (
               <Button 
                 onClick={() => handleOpenManualModal()}
-                className="bg-primary hover:bg-primary/90 text-primary-foreground font-semibold shadow-xs flex items-center gap-1.5 text-xs h-9 cursor-pointer"
+                className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold shadow-xs flex items-center gap-1.5 text-xs h-9 rounded-xl cursor-pointer"
               >
-                <PlusCircle className="w-3.5 h-3.5" />
+                <PlusCircle className="w-3.5 h-3.5 text-[#E5C98B]" />
                 <span>Adicionar Quarto</span>
               </Button>
             )}
@@ -417,7 +437,7 @@ export default function Dashboard() {
                 ) : isPast ? (
                   <div className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">Passado</div>
                 ) : (
-                  <div className="text-[11px] text-blue-600 dark:text-blue-400 font-semibold">Futuro</div>
+                  <div className="text-[11px] text-[#0F3D4C] dark:text-[#E5C98B] font-semibold">Futuro</div>
                 )}
               </div>
               <Button variant="ghost" size="icon" className="h-8 w-8 rounded-lg cursor-pointer" onClick={() => setDate(format(addDays(parsedDate, 1), "yyyy-MM-dd"))}>
@@ -587,34 +607,53 @@ export default function Dashboard() {
               </div>
             )}
 
-            {/* Chip dedicado de Recolhimento de Louça de Café (quando houver cards no dia) */}
-            {Number((summary as any)?.totalBreakfastDishes || 0) > 0 && (
-              <button
-                type="button"
-                onClick={() => toggleFilter("breakfast_dishes")}
-                className={cn(
-                  "w-full sm:w-auto inline-flex items-center justify-between sm:justify-start gap-2.5 px-4 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer shadow-2xs",
-                  statusFilter === "breakfast_dishes"
-                    ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] ring-2 ring-[#C5A059]/40"
-                    : "bg-amber-50/80 dark:bg-amber-950/25 border-[#C5A059]/50 text-[#091E26] dark:text-[#E5C98B] hover:bg-amber-100/70"
-                )}
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <Coffee className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
-                  <span>Recolher Louça de Café</span>
-                </span>
-                <span className="inline-flex items-center gap-1.5 text-[11px]">
-                  <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 font-extrabold px-2 py-0 text-[10px]">
-                    {Number((summary as any)?.totalBreakfastDishesPending || 0)} pendente{Number((summary as any)?.totalBreakfastDishesPending || 0) === 1 ? "" : "s"}
-                  </Badge>
-                  {Number((summary as any)?.totalBreakfastDishesDone || 0) > 0 && (
-                    <Badge className="bg-emerald-600 text-white border-none font-bold px-2 py-0 text-[10px]">
-                      {Number((summary as any)?.totalBreakfastDishesDone || 0)} recolhida{Number((summary as any)?.totalBreakfastDishesDone || 0) === 1 ? "" : "s"}
-                    </Badge>
+            {/* Chip dedicado de Recolhimento de Louça de Café + Alerta 2 Camas de Solteiro */}
+            <div className="flex flex-wrap items-center gap-2">
+              {Number((summary as any)?.totalBreakfastDishes || 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={() => toggleFilter("breakfast_dishes")}
+                  className={cn(
+                    "w-full sm:w-auto inline-flex items-center justify-between sm:justify-start gap-2.5 px-4 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer shadow-2xs",
+                    statusFilter === "breakfast_dishes"
+                      ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059] ring-2 ring-[#C5A059]/40"
+                      : "bg-amber-50/80 dark:bg-amber-950/25 border-[#C5A059]/50 text-[#091E26] dark:text-[#E5C98B] hover:bg-amber-100/70"
                   )}
-                </span>
-              </button>
-            )}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <Coffee className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                    <span>Recolher Louça de Café</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 text-[11px]">
+                    <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 font-extrabold px-2 py-0 text-[10px]">
+                      {Number((summary as any)?.totalBreakfastDishesPending || 0)} pendente{Number((summary as any)?.totalBreakfastDishesPending || 0) === 1 ? "" : "s"}
+                    </Badge>
+                    {Number((summary as any)?.totalBreakfastDishesDone || 0) > 0 && (
+                      <Badge className="bg-emerald-600 text-white border-none font-bold px-2 py-0 text-[10px]">
+                        {Number((summary as any)?.totalBreakfastDishesDone || 0)} recolhida{Number((summary as any)?.totalBreakfastDishesDone || 0) === 1 ? "" : "s"}
+                      </Badge>
+                    )}
+                  </span>
+                </button>
+              )}
+
+              {(() => {
+                const twinFlatsToday = filteredFlats.filter((flat: any) => {
+                  const req = flat.cleaningRequest
+                  const chk = checkins?.find((c: any) => c.flatId === flat.flatId)
+                  return hasTwoSingleBedsCleaning(flat, req, chk)
+                })
+                if (twinFlatsToday.length === 0) return null
+                return (
+                  <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-xs shadow-2xs">
+                    <span>🛏️ 2 Camas de Solteiro</span>
+                    <Badge className="bg-[#0F3D4C] text-[#F8FAFC] border border-[#C5A059]/40 text-[10px] font-extrabold px-2 py-0">
+                      {twinFlatsToday.length} flat{twinFlatsToday.length === 1 ? "" : "s"} · Separar camas
+                    </Badge>
+                  </div>
+                )
+              })()}
+            </div>
 
             {/* Active Filter Notice */}
             {statusFilter !== "all" && (
@@ -648,13 +687,13 @@ export default function Dashboard() {
 
         {/* Batch Actions Bar */}
         {selectedRequestIds.length > 0 && (
-          <div className="sticky top-4 z-20 bg-sky-600 text-white p-3.5 rounded-xl shadow-lg mb-6 flex flex-wrap items-center justify-between gap-2 animate-in fade-in slide-in-from-top-3">
+          <div className="sticky top-4 z-20 bg-[#091E26] text-white border border-[#C5A059]/50 p-3.5 rounded-xl shadow-lg mb-6 flex flex-wrap items-center justify-between gap-2 animate-in fade-in slide-in-from-top-3">
             <div className="flex items-center gap-2 font-semibold text-sm">
-              <CheckSquare className="w-5 h-5 shrink-0" />
+              <CheckSquare className="w-5 h-5 text-[#E5C98B] shrink-0" />
               <span>{selectedRequestIds.length} flats selecionados</span>
             </div>
             <Button 
-              className="bg-white text-sky-800 hover:bg-slate-100 font-bold shadow-xs text-xs w-full sm:w-auto" 
+              className="bg-[#C5A059] text-[#091E26] hover:bg-[#E5C98B] font-bold shadow-xs text-xs w-full sm:w-auto rounded-xl" 
               onClick={handleBatchClaim}
               disabled={batchClaim.isPending}
             >
@@ -676,22 +715,40 @@ export default function Dashboard() {
               const req = flat.cleaningRequest
               const chk = checkins?.find((c: any) => c.flatId === flat.flatId)
               const cardId = req?.id || flat.flatId || flat.id
+              const isTwoSingle = hasTwoSingleBedsCleaning(flat, req, chk)
               
               return (
-                <FlatCard 
+                <div
                   key={`flat-card-${flat.flatId || flat.flatNumber}-${req?.id || flat.checkoutDate || 'item'}`}
-                  flat={flat}
-                  request={req}
-                  checkin={chk}
-                  date={selectedDateStr}
-                  isSelected={cardId ? selectedRequestIds.includes(cardId) : false}
-                  onToggleSelect={toggleSelect}
-                  selectable={!isAdmin}
-                  onSelectDate={setDate}
-                  userRole={user?.role}
-                  currentUserId={user?.id}
-                  currentUsername={user?.username}
-                />
+                  className="flex flex-col gap-1.5"
+                >
+                  {isTwoSingle && (
+                    <div
+                      data-testid={`badge-two-single-beds-${flat.flatNumber || flat.flatId}`}
+                      className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-xs shadow-sm"
+                    >
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        <span>🛏️ 2 Camas de Solteiro</span>
+                      </span>
+                      <span className="text-[10px] font-semibold text-[#F8FAFC] bg-[#0F3D4C] border border-[#C5A059]/40 px-2 py-0.5 rounded-md shrink-0">
+                        Separar camas
+                      </span>
+                    </div>
+                  )}
+                  <FlatCard 
+                    flat={flat}
+                    request={req ? { ...req, twoSingleBeds: isTwoSingle || req.twoSingleBeds } : req}
+                    checkin={chk}
+                    date={selectedDateStr}
+                    isSelected={cardId ? selectedRequestIds.includes(cardId) : false}
+                    onToggleSelect={toggleSelect}
+                    selectable={!isAdmin}
+                    onSelectDate={setDate}
+                    userRole={user?.role}
+                    currentUserId={user?.id}
+                    currentUsername={user?.username}
+                  />
+                </div>
               )
             })}
           </div>

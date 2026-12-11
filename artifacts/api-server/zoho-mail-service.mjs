@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import { notifyPmsMutation } from "./wbp/ari-sync.mjs";
 import {
   getSmtpConfig,
   sendEmailAsync,
@@ -7588,6 +7589,15 @@ export function ingestB2bVoucherIntoDb(
   }
 
   if (typeof saveDatabase === "function") saveDatabase();
+  try {
+    if (reservation?.checkinDate && reservation?.checkoutDate && typeof notifyPmsMutation === "function") {
+      notifyPmsMutation(db, {
+        type: created ? "b2b_reservation_created" : "b2b_reservation_updated",
+        checkinDate: reservation.checkinDate,
+        checkoutDate: reservation.checkoutDate
+      });
+    }
+  } catch (_) {}
   return { ok: true, created, reservation, agency, company, guest };
 }
 

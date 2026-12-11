@@ -6,13 +6,14 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
+import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { 
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter 
 } from "@/components/ui/dialog"
 import { 
   Coins, Sparkles, Save, RotateCcw, Coffee, Building2, 
-  Layers, Heart, ExternalLink,
+  Layers, Heart, ExternalLink, BedDouble, Clock, Award,
   Calendar as CalendarIcon, Sliders, ChevronLeft, ChevronRight,
   TrendingUp, Trash2, Calculator, Send, CheckCircle2, ShieldCheck, Percent, Globe
 } from "lucide-react"
@@ -789,7 +790,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     }
   }
 
-  // Salvamento Unificado da Aba 4 (Canais, Descontos, Planos, Taxas & Políticas)
+  // Salvamento Unificado da Aba 4 (Canais, Descontos, Planos, Taxas, Gross-Up Channex & Políticas)
   const handleSaveParameters = async () => {
     try {
       setSaving(true)
@@ -797,8 +798,83 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       const bfVal = Number(sebraeSettings.breakfastSurchargePerGuest ?? siteConfig?.pricing?.breakfastSurchargePerGuest ?? 20)
       const extraBedVal = Number(siteConfig?.extraBedConfig?.feeAmount ?? sebraeSettings.extraBedFee ?? 60)
 
+      const comCafeBaseVal = Number(tariffSettings?.comCafeBaseRate ?? siteConfig?.ratePlans?.with_breakfast?.dailyRate ?? 260)
+      const comCafeExtraGuestVal = Number(tariffSettings?.comCafeExtraGuestNet ?? bfVal ?? 20)
+      const twinSurchargeVal = Number(tariffSettings?.twinSurchargePerNight ?? siteConfig?.bedConfig?.twinFeeAmount ?? 20)
+      const twinCutoffVal = Math.min(23, Math.max(0, Math.round(Number(tariffSettings?.twinCutoffHour ?? siteConfig?.bedConfig?.cutoffHour ?? 11))))
+      const geniusMarkupVal = Math.max(0, Number(tariffSettings?.bookingGeniusMarkupPct ?? 17.65))
+      const cleaningNetVal = Math.max(0, Number(tariffSettings?.cleaningFeeNet ?? siteConfig?.ratePlans?.room_only?.cleaningFeeAmount ?? 50))
+      const petNetVal = Math.max(0, Number(tariffSettings?.petFeeNet ?? siteConfig?.petPolicy?.feeAmount ?? 40))
+      const comCafeStopSellVal = Math.max(0, Math.round(Number(tariffSettings?.airbnbComCafeStopSellThreshold ?? 2)))
+      const minLosWeekdayVal = Math.max(1, Math.round(Number(tariffSettings?.min_los_weekday ?? 1)))
+      const minLosWeekendVal = Math.max(1, Math.round(Number(tariffSettings?.min_los_weekend ?? 1)))
+      const maxLosVal = Math.max(minLosWeekdayVal, Math.round(Number(tariffSettings?.max_los ?? 90)))
+
+      const toDecComm = (v: unknown, fallback: number) => {
+        const n = Number(v)
+        if (!Number.isFinite(n) || n <= 0) return fallback
+        return n > 1 ? Math.round((n / 100) * 10000) / 10000 : Math.round(n * 10000) / 10000
+      }
+      const bookingSemCafeDec = toDecComm(tariffSettings?.bookingSemCafeCommissionPct ?? tariffSettings?.channelMarkups?.booking?.commissionPct, 0.15)
+      const bookingComCafeDec = toDecComm(tariffSettings?.bookingComCafeCommissionPct ?? tariffSettings?.channelMarkups?.bookingComCafe?.commissionPct, 0.18)
+      const airbnbDec = toDecComm(tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct, 0.16)
+
+      const mergedChannelMarkups = {
+        ...(tariffSettings?.channelMarkups || {}),
+        booking: {
+          ...(tariffSettings?.channelMarkups?.booking || {}),
+          commissionPct: bookingSemCafeDec,
+          extraMarkupPct: Number(tariffSettings?.channelMarkups?.booking?.extraMarkupPct ?? 0),
+          markupPct: Math.round((bookingSemCafeDec + Number(tariffSettings?.channelMarkups?.booking?.extraMarkupPct ?? 0)) * 10000) / 10000,
+        },
+        bookingComCafe: {
+          ...(tariffSettings?.channelMarkups?.bookingComCafe || {}),
+          commissionPct: bookingComCafeDec,
+          markupPct: bookingComCafeDec,
+        },
+        airbnb: {
+          ...(tariffSettings?.channelMarkups?.airbnb || {}),
+          commissionPct: airbnbDec,
+          extraMarkupPct: Number(tariffSettings?.channelMarkups?.airbnb?.extraMarkupPct ?? 0),
+          markupPct: Math.round((airbnbDec + Number(tariffSettings?.channelMarkups?.airbnb?.extraMarkupPct ?? 0)) * 10000) / 10000,
+        },
+      }
+
+      const cutoffTimeStr = `${String(twinCutoffVal).padStart(2, "0")}:00`
+      const { twinAllowedFlats: _legacyTwinFlats, ...cleanBedConfig } = siteConfig?.bedConfig || {}
+
       const normalizedSiteConfig = {
         ...siteConfig,
+        ratePlans: {
+          ...(siteConfig?.ratePlans || {}),
+          with_breakfast: {
+            ...(siteConfig?.ratePlans?.with_breakfast || {}),
+            name: siteConfig?.ratePlans?.with_breakfast?.name || "Com Café Incluso",
+            dailyRate: comCafeBaseVal,
+            cleaningFeeEnabled: false,
+            cleaningFeeAmount: 0,
+            cleaningFeeType: "per_stay",
+          },
+          room_only: {
+            ...(siteConfig?.ratePlans?.room_only || {}),
+            name: siteConfig?.ratePlans?.room_only?.name || "Sem Café",
+            cleaningFeeEnabled: cleaningNetVal > 0,
+            cleaningFeeAmount: cleaningNetVal,
+            cleaningFeeType: siteConfig?.ratePlans?.room_only?.cleaningFeeType || "per_stay",
+          },
+        },
+        bedConfig: {
+          ...cleanBedConfig,
+          allowTwinBeds: siteConfig?.bedConfig?.allowTwinBeds !== false,
+          twinFeeAmount: twinSurchargeVal,
+          twinFeeType: siteConfig?.bedConfig?.twinFeeType || "per_night",
+          twinSameDayCutoffTime: cutoffTimeStr,
+          cutoffHour: twinCutoffVal,
+        },
+        petPolicy: {
+          ...(siteConfig?.petPolicy || {}),
+          feeAmount: petNetVal,
+        },
         extraBedConfig: {
           ...(siteConfig?.extraBedConfig || {}),
           feeAmount: extraBedVal,
@@ -808,7 +884,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           directDiscountPercent: 0,
           cardMarkupPercent: cardMarkupVal,
           pixDiscountPercent: cardMarkupVal,
-          breakfastSurchargePerGuest: bfVal,
+          breakfastSurchargePerGuest: comCafeExtraGuestVal,
         },
       }
 
@@ -818,7 +894,22 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             ...tariffSettings,
-            breakfastSurchargePerGuest: bfVal,
+            channelMarkups: mergedChannelMarkups,
+            comCafeBaseRate: comCafeBaseVal,
+            comCafeExtraGuestNet: comCafeExtraGuestVal,
+            twinSurchargePerNight: twinSurchargeVal,
+            twinCutoffHour: twinCutoffVal,
+            bookingGeniusMarkupPct: geniusMarkupVal,
+            cleaningFeeNet: cleaningNetVal,
+            petFeeNet: petNetVal,
+            airbnbComCafeStopSellThreshold: comCafeStopSellVal,
+            bookingSemCafeCommissionPct: bookingSemCafeDec,
+            bookingComCafeCommissionPct: bookingComCafeDec,
+            airbnbCommissionPct: airbnbDec,
+            min_los_weekday: minLosWeekdayVal,
+            min_los_weekend: minLosWeekendVal,
+            max_los: maxLosVal,
+            breakfastSurchargePerGuest: comCafeExtraGuestVal,
             extraBedFee: extraBedVal,
             directDiscountPercent: 0,
             cardMarkupPercent: cardMarkupVal,
@@ -830,7 +921,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             ...sebraeSettings,
-            breakfastSurchargePerGuest: bfVal,
+            breakfastSurchargePerGuest: comCafeExtraGuestVal,
             extraBedFee: extraBedVal,
             autoPublish: true,
           })
@@ -865,8 +956,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           setCalculation(prev => ({ ...prev, ...tData.sebraeCalculation }))
         }
         toast({
-          title: "Parâmetros Salvos & Sincronizados! 💰",
-          description: "Café interno, acréscimo de cartão / desconto PIX, markups de Booking/Airbnb e políticas atualizados em todos os canais."
+          title: "Parâmetros & Gross-Up Channex Salvos! 💰",
+          description: `Com Café R$ ${comCafeBaseVal.toFixed(2)} (2º hósp. +R$ ${comCafeExtraGuestVal}), Twin +R$ ${twinSurchargeVal} (corte ${cutoffTimeStr}), Genius +${geniusMarkupVal}% e taxas sincronizados.`
         })
         loadCalendarData()
       } else {
@@ -889,11 +980,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       ratePlans: {
         with_breakfast: {
           name: "Com Café Incluso",
-          dailyRate: Math.round((baseRef + 20) * 100) / 100,
+          dailyRate: 260,
           cleaningFeeEnabled: false,
           cleaningFeeAmount: 0,
           cleaningFeeType: "per_stay",
-          description: "Diária com Café da Manhã servido exclusivamente no flat"
+          description: "Diária independente com Café da Manhã servido exclusivamente no flat (Limpeza R$ 0)"
         },
         room_only: {
           name: "Sem Café",
@@ -906,11 +997,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       },
       bedConfig: {
         allowTwinBeds: true,
-        twinFeeAmount: 30,
-        twinFeeType: "per_stay",
-        twinSameDayCutoffTime: "12:00",
-        twinAllowedFlats: siteConfig?.bedConfig?.twinAllowedFlats || [113, 114, 115, 202, 905],
-        cutoffHour: 12
+        twinFeeAmount: 20,
+        twinFeeType: "per_night",
+        twinSameDayCutoffTime: "11:00",
+        cutoffHour: 11
       },
       extraBedConfig: {
         enabled: false,
@@ -949,10 +1039,33 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     }
 
     setSiteConfig(updated)
+    setTariffSettings((prev: any) => ({
+      ...(prev || {}),
+      comCafeBaseRate: 260,
+      comCafeExtraGuestNet: 20,
+      twinSurchargePerNight: 20,
+      twinCutoffHour: 11,
+      bookingGeniusMarkupPct: 17.65,
+      cleaningFeeNet: 50,
+      petFeeNet: 40,
+      airbnbComCafeStopSellThreshold: 2,
+      bookingSemCafeCommissionPct: 0.15,
+      bookingComCafeCommissionPct: 0.18,
+      airbnbCommissionPct: 0.16,
+      min_los_weekday: 1,
+      min_los_weekend: 1,
+      max_los: 90,
+      channelMarkups: {
+        ...(prev?.channelMarkups || {}),
+        booking: { ...(prev?.channelMarkups?.booking || {}), commissionPct: 0.15, extraMarkupPct: 0, markupPct: 0.15 },
+        bookingComCafe: { ...(prev?.channelMarkups?.bookingComCafe || {}), commissionPct: 0.18, markupPct: 0.18 },
+        airbnb: { ...(prev?.channelMarkups?.airbnb || {}), commissionPct: 0.16, extraMarkupPct: 0, markupPct: 0.16 },
+      },
+    }))
     handleUpdateSebraeSettings({ breakfastSurchargePerGuest: 20, extraBedFee: 60 })
     toast({
-      title: "Valores Restaurados",
-      description: "Padrões aplicados na tela (Café R$ 20/hóspede, Limpeza R$ 50, Pet R$ 40, Cartão +5%). Clique em 'Salvar Todos os Parâmetros' para persistir.",
+      title: "Valores Padrão CorpFlats Restaurados",
+      description: "Com Café R$ 260 (+R$ 20 2º hósp.), Twin +R$ 20 (corte 11h), Genius +17,65%, Limpeza R$ 50, Pet R$ 40, Buffer ≤ 2. Clique em Salvar para persistir.",
     })
   }
 
@@ -960,7 +1073,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     return (
       <Shell>
         <div className="p-12 text-center text-slate-500">
-          <div className="w-8 h-8 border-4 border-sky-500 border-t-transparent rounded-full animate-spin mx-auto mb-3" />
+          <div className="w-8 h-8 border-4 border-[#0F3D4C] border-t-transparent rounded-full animate-spin mx-auto mb-3" />
           <p className="text-sm font-medium">Carregando Central de Tarifas & Precificação SEBRAE...</p>
         </div>
       </Shell>
@@ -970,11 +1083,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const flats = calendarData?.flats || []
   const withBreakfast = siteConfig?.ratePlans?.with_breakfast || {
     name: "Com Café Incluso",
-    dailyRate: 236.49,
+    dailyRate: 260,
     cleaningFeeEnabled: false,
     cleaningFeeAmount: 0,
     cleaningFeeType: "per_stay",
-    description: "Diária com Café da Manhã servido exclusivamente no flat"
+    description: "Diária independente com Café da Manhã servido exclusivamente no flat"
   }
   const roomOnly = siteConfig?.ratePlans?.room_only || {
     name: "Sem Café",
@@ -993,11 +1106,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   }
   const bedConfig = siteConfig?.bedConfig || {
     allowTwinBeds: true,
-    twinFeeAmount: 30,
-    twinFeeType: "per_stay",
-    twinSameDayCutoffTime: "12:00",
-    twinAllowedFlats: [113, 114, 115, 202, 905],
-    cutoffHour: 12
+    twinFeeAmount: 20,
+    twinFeeType: "per_night",
+    twinSameDayCutoffTime: "11:00",
+    cutoffHour: 11
   }
   const petPolicy = siteConfig?.petPolicy || {
     enabled: true,
@@ -1052,9 +1164,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const bookingExtraPctVal = Math.round(((tariffSettings?.channelMarkups?.booking?.extraMarkupPct ?? 0) * 100) * 10) / 10
   const bookingMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.booking, 0.15)
 
-  const airbnbCommPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.commissionPct ?? 0.15) * 100) * 10) / 10
+  const airbnbCommPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.commissionPct ?? 0.16) * 100) * 10) / 10
   const airbnbExtraPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.extraMarkupPct ?? 0) * 100) * 10) / 10
-  const airbnbMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.airbnb, 0.15)
+  const airbnbMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.airbnb, 0.16)
 
   const expediaCommPctVal = Math.round(((tariffSettings?.channelMarkups?.expedia?.commissionPct ?? 0.18) * 100) * 10) / 10
   const expediaMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.expedia, 0.18)
@@ -1065,12 +1177,78 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     : Number(calculation.tarifaMinima || 216.49)
   const effectiveBreakfastPerGuest = Number(sebraeSettings.breakfastSurchargePerGuest ?? pricing.breakfastSurchargePerGuest ?? 20)
   const effectiveCardMarkupPct = Number(pricing.cardMarkupPercent ?? pricing.pixDiscountPercent ?? 5)
-  const baseCleaningFeeVal = roomOnly.cleaningFeeEnabled !== false ? Number(roomOnly.cleaningFeeAmount ?? 50) : 0
+  const baseCleaningFeeVal = roomOnly.cleaningFeeEnabled !== false ? Number(tariffSettings?.cleaningFeeNet ?? roomOnly.cleaningFeeAmount ?? 50) : 0
   const baseExtraBedFeeVal = Number(extraBedConfig.feeAmount ?? sebraeSettings.extraBedFee ?? 60)
-  const baseTwinFeeVal = Number(bedConfig.twinFeeAmount ?? 30)
-  const basePetFeeVal = Number(petPolicy.feeAmount ?? 40)
+  const baseTwinFeeVal = Number(tariffSettings?.twinSurchargePerNight ?? bedConfig.twinFeeAmount ?? 20)
+  const basePetFeeVal = Number(tariffSettings?.petFeeNet ?? petPolicy.feeAmount ?? 40)
 
-  // Cálculo do Simulador Multi-Noites & Paridade (inclui diárias, café e todas as taxas com comissão em cada plataforma)
+  // ── Parâmetros Executivos V2.0: Tarifas Independentes, Twin, Genius & Gross-Up Channex ──
+  const toPctDisplay = (val: unknown, fallbackPct: number): number => {
+    const n = Number(val)
+    if (!Number.isFinite(n) || n <= 0) return fallbackPct
+    return n <= 1 ? Math.round(n * 10000) / 100 : Math.round(n * 100) / 100
+  }
+  const bookingSemCafeCommPct = toPctDisplay(
+    tariffSettings?.bookingSemCafeCommissionPct ?? tariffSettings?.channelMarkups?.booking?.commissionPct,
+    15
+  )
+  const bookingComCafeCommPct = toPctDisplay(
+    tariffSettings?.bookingComCafeCommissionPct ?? tariffSettings?.channelMarkups?.bookingComCafe?.commissionPct,
+    18
+  )
+  const airbnbChannelCommPct = toPctDisplay(
+    tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct,
+    16
+  )
+
+  const comCafeBaseRateVal = Number(tariffSettings?.comCafeBaseRate ?? withBreakfast.dailyRate ?? 260)
+  const comCafeExtraGuestNetVal = Number(tariffSettings?.comCafeExtraGuestNet ?? effectiveBreakfastPerGuest ?? 20)
+  const twinSurchargePerNightVal = Number(tariffSettings?.twinSurchargePerNight ?? bedConfig.twinFeeAmount ?? 20)
+  const twinCutoffHourVal = Math.min(23, Math.max(0, Math.round(Number(tariffSettings?.twinCutoffHour ?? bedConfig.cutoffHour ?? 11))))
+  const bookingGeniusMarkupPctVal = Math.max(0, Number(tariffSettings?.bookingGeniusMarkupPct ?? 17.65))
+  const cleaningFeeNetVal = Math.max(0, Number(tariffSettings?.cleaningFeeNet ?? baseCleaningFeeVal ?? 50))
+  const petFeeNetVal = Math.max(0, Number(tariffSettings?.petFeeNet ?? basePetFeeVal ?? 40))
+  const airbnbComCafeStopSellThresholdVal = Math.max(0, Math.round(Number(tariffSettings?.airbnbComCafeStopSellThreshold ?? 2)))
+  const minLosWeekdayVal = Math.max(1, Math.round(Number(tariffSettings?.min_los_weekday ?? 1)))
+  const minLosWeekendVal = Math.max(1, Math.round(Number(tariffSettings?.min_los_weekend ?? 1)))
+  const maxLosVal = Math.max(minLosWeekdayVal, Math.round(Number(tariffSettings?.max_los ?? 90)))
+
+  const bookingSemCafeFrac = Math.min(0.95, bookingSemCafeCommPct / 100)
+  const bookingComCafeFrac = Math.min(0.95, bookingComCafeCommPct / 100)
+  const airbnbFrac = Math.min(0.95, airbnbChannelCommPct / 100)
+
+  const bookingSemCafeGrossUpPct = (bookingSemCafeFrac / (1 - bookingSemCafeFrac)) * 100
+  const bookingComCafeGrossUpPct = (bookingComCafeFrac / (1 - bookingComCafeFrac)) * 100
+  const airbnbGrossUpPct = (airbnbFrac / (1 - airbnbFrac)) * 100
+
+  // Preview Airbnb 2º hóspede Com Café com auto-clamp >= R$ 30 (piso USD 5 API Airbnb)
+  const airbnbExtraGuestRawGross = comCafeExtraGuestNetVal > 0
+    ? Math.ceil(comCafeExtraGuestNetVal / (1 - airbnbFrac))
+    : 0
+  const airbnbExtraGuestClamped = comCafeExtraGuestNetVal > 0
+    ? Math.max(30, airbnbExtraGuestRawGross)
+    : 0
+  const isAirbnbExtraGuestClamped = comCafeExtraGuestNetVal > 0 && airbnbExtraGuestRawGross < 30
+
+  // Simulação ao vivo Booking Canal #1 (13017905 — Sem Café + Genius 15% fixo)
+  const simGeniusBasePms = effectiveBaseRate
+  const simGeniusAfterComm = simGeniusBasePms / (1 - bookingSemCafeFrac)
+  const simGeniusRackBooking = simGeniusAfterComm * (1 + bookingGeniusMarkupPctVal / 100)
+  const simGeniusN23GuestPay = simGeniusRackBooking * 0.85
+  const simGeniusN23Net = simGeniusN23GuestPay * (1 - bookingSemCafeFrac)
+  const simGeniusN1GuestPay = simGeniusRackBooking * 0.90
+  const simGeniusN1Net = simGeniusN1GuestPay * (1 - bookingSemCafeFrac)
+  const simNonGeniusGuestPay = simGeniusRackBooking
+  const simNonGeniusNet = simNonGeniusGuestPay * (1 - bookingSemCafeFrac)
+
+  // Preview taxas brutas com gross-up exato por canal
+  const booking15CleaningGross = cleaningFeeNetVal > 0 ? Math.round(cleaningFeeNetVal / (1 - bookingSemCafeFrac)) : 0
+  const booking15PetGross = petFeeNetVal > 0 ? Math.round(petFeeNetVal / (1 - bookingSemCafeFrac)) : 0
+  const booking18PetGross = petFeeNetVal > 0 ? Math.round(petFeeNetVal / (1 - bookingComCafeFrac)) : 0
+  const airbnb16CleaningSemCafeGross = cleaningFeeNetVal > 0 ? Math.ceil(cleaningFeeNetVal / (1 - airbnbFrac)) : 0
+  const airbnb16PetGross = petFeeNetVal > 0 ? Math.ceil(petFeeNetVal / (1 - airbnbFrac)) : 0
+
+  // Cálculo do Simulador Multi-Noites & Paridade (Sem Café c/ limpeza vs Com Café independente s/ limpeza)
   const simStayDiscountPct = simNights >= 30
     ? (stayDiscounts.monthlyPct ?? 0.25)
     : simNights >= 15
@@ -1078,27 +1256,27 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     : simNights >= 7
     ? (stayDiscounts.weeklyPct ?? 0.10)
     : 0
-  const simBreakfastAdd = simPlan === "com_cafe"
-    ? effectiveBreakfastPerGuest * simGuests
-    : 0
+  const simPlanBaseNight = simPlan === "com_cafe"
+    ? comCafeBaseRateVal + (simGuests >= 2 ? comCafeExtraGuestNetVal : 0)
+    : effectiveBaseRate
   const simExtraBedAdd = simGuests >= 3
     ? (extraBedConfig.feeType === "per_night" ? baseExtraBedFeeVal * simNights : baseExtraBedFeeVal)
     : 0
   const simCleaningAdd = simPlan === "sem_cafe" && roomOnly.cleaningFeeEnabled !== false
-    ? (roomOnly.cleaningFeeType === "per_night" ? baseCleaningFeeVal * simNights : baseCleaningFeeVal)
+    ? (roomOnly.cleaningFeeType === "per_night" ? cleaningFeeNetVal * simNights : cleaningFeeNetVal)
     : 0
   const simPetAdd = simHasPet
-    ? (petPolicy.feeType === "per_night" ? basePetFeeVal * simNights : basePetFeeVal)
+    ? (petPolicy.feeType === "per_night" ? petFeeNetVal * simNights : petFeeNetVal)
     : 0
   const simTwinAdd = simIsTwin
-    ? (bedConfig.twinFeeType === "per_night" ? baseTwinFeeVal * simNights : baseTwinFeeVal)
+    ? (bedConfig.twinFeeType === "per_stay" ? twinSurchargePerNightVal : twinSurchargePerNightVal * simNights)
     : 0
   const simFeesTotalBase = Math.round((simExtraBedAdd + simCleaningAdd + simPetAdd + simTwinAdd) * 100) / 100
-  const simDiscountedRoomBase = Math.round(effectiveBaseRate * (1 - simStayDiscountPct) * 100) / 100
-  const simDailyAfterDiscount = Math.round((simDiscountedRoomBase + simBreakfastAdd) * 100) / 100
+  const simDailyAfterDiscount = Math.round(simPlanBaseNight * (1 - simStayDiscountPct) * 100) / 100
   const simDirectTotal = Math.round((simDailyAfterDiscount * simNights + simFeesTotalBase) * 100) / 100
-  const simBookingTotal = Math.round((simDirectTotal * (1 + bookingMarkupPct / 100)) * 100) / 100
-  const simAirbnbTotal = Math.round((simDirectTotal * (1 + airbnbMarkupPct / 100)) * 100) / 100
+  const simBookingDivisor = 1 - (simPlan === "com_cafe" ? bookingComCafeFrac : bookingSemCafeFrac)
+  const simBookingTotal = Math.round((simDirectTotal / simBookingDivisor) * 100) / 100
+  const simAirbnbTotal = Math.round((simDirectTotal / (1 - airbnbFrac)) * 100) / 100
 
   return (
     <Shell>
@@ -1138,9 +1316,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             <Button
               size="sm"
               onClick={() => setIsBulkModalOpen(true)}
-              className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs gap-1.5 h-9 px-4 rounded-xl shadow-xs"
+              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs gap-1.5 h-9 px-4 rounded-xl shadow-xs"
             >
-              <Sliders className="w-3.5 h-3.5" />
+              <Sliders className="w-3.5 h-3.5 text-[#E5C98B]" />
               <span>Edição em Lote (Bulk)</span>
             </Button>
           </div>
@@ -1166,25 +1344,25 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
           <div className="overflow-x-auto pb-1 scrollbar-none">
             <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl h-auto flex gap-1 min-w-max border border-slate-200/70 dark:border-slate-700/60">
-              <TabsTrigger value="calendar" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white shadow-xs">
-                <CalendarIcon className="w-3.5 h-3.5 text-sky-600" />
-                <span>1. Calendário & Disponibilidade</span>
+              <TabsTrigger value="calendar" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
+                <CalendarIcon className="w-3.5 h-3.5 text-[#C5A059]" />
+                <span>1. Calendário &amp; Disponibilidade</span>
               </TabsTrigger>
-              <TabsTrigger value="sebrae" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white shadow-xs">
-                <Calculator className="w-3.5 h-3.5 text-emerald-600" />
-                <span>2. Engenharia SEBRAE & Custos</span>
+              <TabsTrigger value="sebrae" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
+                <Calculator className="w-3.5 h-3.5 text-emerald-500" />
+                <span>2. Engenharia SEBRAE &amp; Custos</span>
               </TabsTrigger>
-              <TabsTrigger value="sazonalidade" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white shadow-xs">
-                <TrendingUp className="w-3.5 h-3.5 text-rose-600" />
+              <TabsTrigger value="sazonalidade" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
+                <TrendingUp className="w-3.5 h-3.5 text-rose-500" />
                 <span>3. Sazonalidade Anual (12M)</span>
               </TabsTrigger>
-              <TabsTrigger value="canais-regras" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white shadow-xs">
-                <Sliders className="w-3.5 h-3.5 text-amber-600" />
-                <span>4. Canais, Descontos, Restrições & Políticas</span>
+              <TabsTrigger value="canais-regras" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
+                <Sliders className="w-3.5 h-3.5 text-[#C5A059]" />
+                <span>4. Regras Comerciais, Gross-Up &amp; Canais</span>
               </TabsTrigger>
-              <TabsTrigger value="previsualizacao" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-slate-900 dark:data-[state=active]:text-white shadow-xs relative">
-                <Send className="w-3.5 h-3.5 text-indigo-600" />
-                <span>5. Publicação em Lote & Travas (WBP)</span>
+              <TabsTrigger value="previsualizacao" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs relative">
+                <Send className="w-3.5 h-3.5 text-[#E5C98B]" />
+                <span>5. Publicação em Lote &amp; Travas (Channex)</span>
                 {sebraeSettings.hasStagedChanges && (
                   <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse ml-0.5" />
                 )}
@@ -1241,6 +1419,39 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   {tariffSettings?.mode === "manual" ? "Modo Manual" : "Modo SEBRAE"}
                 </Badge>
               </div>
+            </div>
+
+            {/* Faixa Executiva Rápida V2.0 (Atalho para Regras Comerciais & Gross-Up Channex) */}
+            <div className="rounded-2xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] border border-[#C5A059]/45 px-4 py-3 text-white flex flex-wrap items-center justify-between gap-3 shadow-sm">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Badge className="bg-[#C5A059] text-[#091E26] font-extrabold text-[10px] uppercase tracking-wider">
+                  Channex V2.0
+                </Badge>
+                <span className="text-[#CBD5E1]">
+                  Com Café (1H, Limp. R$ 0): <strong className="text-[#E5C98B] font-mono">R$ {comCafeBaseRateVal.toFixed(0)}</strong>
+                  {" "}(2º hósp. +R$ {comCafeExtraGuestNetVal} → Airbnb <strong className="text-[#E5C98B] font-mono">R$ {airbnbExtraGuestClamped}</strong>)
+                </span>
+                <span className="text-[#C5A059]/60">•</span>
+                <span className="text-[#CBD5E1]">
+                  2 Solteiro: <strong className="text-white font-mono">+R$ {twinSurchargePerNightVal}/n</strong> (corte {String(twinCutoffHourVal).padStart(2, "0")}h BRT)
+                </span>
+                <span className="text-[#C5A059]/60">•</span>
+                <span className="text-[#CBD5E1]">
+                  Genius: <strong className="text-[#E5C98B] font-mono">+{bookingGeniusMarkupPctVal.toFixed(2).replace(".", ",")}%</strong>
+                </span>
+                <span className="text-[#C5A059]/60">•</span>
+                <span className="text-[#CBD5E1]">
+                  Buffer Com Café: <strong className="text-white font-mono">≤ {airbnbComCafeStopSellThresholdVal} flats</strong>
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => setActiveTab("canais-regras")}
+                className="h-7 px-3 text-[11px] font-bold bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] rounded-lg shrink-0"
+              >
+                Configurar Gross-Up &amp; Regras →
+              </Button>
             </div>
 
             {/* Toolbar do Calendário */}
@@ -1686,6 +1897,747 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               ABA 4: CANAIS, DESCONTOS, RESTRIÇÕES & POLÍTICAS
               ═══════════════════════════════════════════════════════════════════ */}
           <TabsContent value="canais-regras" className="space-y-6">
+            {/* BLOCO EXECUTIVO CORPFLATS: Regras Comerciais, Tarifas Independentes & Gross-Up Channex */}
+            <Card className="rounded-3xl border-[#C5A059]/50 dark:border-[#C5A059]/40 shadow-md overflow-hidden">
+              <CardHeader className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border-b border-[#C5A059]/40 pb-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-widest text-[#E5C98B]">
+                        CORP FLΛTS • CHANNEX V2.0 • 19 FLATS SOHO
+                      </span>
+                      <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold">
+                        2 Room Types • 6 Rate Plans
+                      </Badge>
+                    </div>
+                    <CardTitle className="text-lg sm:text-xl font-black text-white tracking-tight">
+                      Regras Comerciais, Tarifas Independentes &amp; Gross-Up Channex
+                    </CardTitle>
+                    <CardDescription className="text-xs text-[#CBD5E1]">
+                      Configure tarifas Sem Café e Com Café 100% independentes, adicional 2 Camas de Solteiro com corte BRT, Genius Booking e taxas líquidas com gross-up automático por canal.
+                    </CardDescription>
+                  </div>
+                  <Button
+                    type="button"
+                    onClick={handleSaveParameters}
+                    disabled={saving}
+                    className="bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-extrabold text-xs gap-1.5 h-10 px-5 rounded-xl shadow-sm shrink-0"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{saving ? "Salvando..." : "Salvar & Sincronizar Channex"}</span>
+                  </Button>
+                </div>
+              </CardHeader>
+
+              <CardContent className="p-5 space-y-5 bg-[#F8FAFC] dark:bg-slate-950/60">
+                {/* Linha 1: (a) Tarifa Independente Com Café + Auto-Clamp Airbnb  &  (b) 2 Camas de Solteiro + Corte 11h */}
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* (a) Tarifa Base Independente Com Café (1H, Limpeza R$ 0) + 2º Hóspede */}
+                  <div className="rounded-2xl border border-[#0F3D4C]/25 dark:border-[#C5A059]/30 bg-white dark:bg-slate-900 p-4 space-y-3.5 shadow-2xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div className="w-8 h-8 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 flex items-center justify-center shrink-0">
+                          <Coffee className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-black text-[#091E26] dark:text-white">
+                            Tarifa Base Independente — Com Café (Hotel)
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Desacoplada de Sem Café · 1 hóspede base · Taxa de Limpeza = R$ 0
+                          </p>
+                        </div>
+                      </div>
+                      <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-[10px] font-bold shrink-0">
+                        Limpeza R$ 0
+                      </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <Label htmlFor="chx-com-cafe-base" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                          Tarifa Base Com Café 1H (R$/noite líq.)
+                        </Label>
+                        <Input
+                          id="chx-com-cafe-base"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={rawChannelInputs.comCafeBaseRate ?? comCafeBaseRateVal}
+                          onChange={e => {
+                            const raw = e.target.value
+                            setRawChannelInputs(prev => ({ ...prev, comCafeBaseRate: raw }))
+                            if (raw.trim() === "") return
+                            const val = Math.max(0, Number(raw))
+                            if (!Number.isNaN(val)) {
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeBaseRate: val }))
+                              setSiteConfig((sc: any) => sc ? ({
+                                ...sc,
+                                ratePlans: {
+                                  ...(sc.ratePlans || {}),
+                                  with_breakfast: { ...withBreakfast, dailyRate: val, cleaningFeeEnabled: false, cleaningFeeAmount: 0 }
+                                }
+                              }) : sc)
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = rawChannelInputs.comCafeBaseRate
+                            if (raw !== undefined) {
+                              const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 260 : Math.max(0, Number(raw))
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeBaseRate: val }))
+                              setRawChannelInputs(prev => { const n = { ...prev }; delete n.comCafeBaseRate; return n })
+                            }
+                          }}
+                          className="h-9 font-black font-mono text-sm border-[#0F3D4C]/30 focus-visible:ring-[#0F3D4C]"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor="chx-com-cafe-extra-guest" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                          Adicional 2º Hóspede Com Café (R$/noite líq.)
+                        </Label>
+                        <Input
+                          id="chx-com-cafe-extra-guest"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={rawChannelInputs.comCafeExtraGuestNet ?? comCafeExtraGuestNetVal}
+                          onChange={e => {
+                            const raw = e.target.value
+                            setRawChannelInputs(prev => ({ ...prev, comCafeExtraGuestNet: raw }))
+                            if (raw.trim() === "") return
+                            const val = Math.max(0, Number(raw))
+                            if (!Number.isNaN(val)) {
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeExtraGuestNet: val, breakfastSurchargePerGuest: val }))
+                              handleUpdateSebraeSettings({ breakfastSurchargePerGuest: val })
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = rawChannelInputs.comCafeExtraGuestNet
+                            if (raw !== undefined) {
+                              const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 20 : Math.max(0, Number(raw))
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeExtraGuestNet: val, breakfastSurchargePerGuest: val }))
+                              handleUpdateSebraeSettings({ breakfastSurchargePerGuest: val })
+                              setRawChannelInputs(prev => { const n = { ...prev }; delete n.comCafeExtraGuestNet; return n })
+                            }
+                          }}
+                          className="h-9 font-black font-mono text-sm border-[#0F3D4C]/30 focus-visible:ring-[#0F3D4C]"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Preview Auto-Clamp Airbnb >= R$ 30 + Canais Com Café */}
+                    <div className="rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="text-[#CBD5E1] font-semibold">
+                          Preview Airbnb 2º Hóspede (comissão {airbnbChannelCommPct}%):
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-black font-mono text-sm text-[#E5C98B]">
+                            R$ {airbnbExtraGuestClamped}
+                          </span>
+                          {isAirbnbExtraGuestClamped ? (
+                            <Badge className="bg-[#C5A059] text-[#091E26] font-extrabold text-[9.5px] px-1.5 py-0">
+                              Auto-clamp ≥ R$ 30 (bruto R$ {airbnbExtraGuestRawGross})
+                            </Badge>
+                          ) : (
+                            <Badge className="bg-emerald-600 text-white font-bold text-[9.5px] px-1.5 py-0">
+                              {comCafeExtraGuestNetVal > 0 ? "Acima do piso USD 5" : "2H incluso"}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-white/10 text-[11px]">
+                        <div className="bg-[#0F3D4C]/70 rounded-lg px-2.5 py-1.5">
+                          <span className="text-[#CBD5E1] block text-[10px]">Booking #2 (7534145 · +{bookingComCafeGrossUpPct.toFixed(2)}%)</span>
+                          <span className="font-mono font-bold text-white">
+                            1H R$ {(comCafeBaseRateVal / (1 - bookingComCafeFrac)).toFixed(2)} · 2H R$ {((comCafeBaseRateVal + comCafeExtraGuestNetVal) / (1 - bookingComCafeFrac)).toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="bg-[#0F3D4C]/70 rounded-lg px-2.5 py-1.5">
+                          <span className="text-[#CBD5E1] block text-[10px]">Airbnb 512/113 (+{airbnbGrossUpPct.toFixed(2)}%)</span>
+                          <span className="font-mono font-bold text-white">
+                            1H R$ {(comCafeBaseRateVal / (1 - airbnbFrac)).toFixed(2)} · +2º R$ {airbnbExtraGuestClamped}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* (b) Adicional 2 Camas de Solteiro + Horário de Corte BRT */}
+                  <div className="rounded-2xl border border-[#0F3D4C]/25 dark:border-[#C5A059]/30 bg-white dark:bg-slate-900 p-4 space-y-3.5 shadow-2xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div className="w-8 h-8 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 flex items-center justify-center shrink-0">
+                          <BedDouble className="w-4 h-4" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-black text-[#091E26] dark:text-white">
+                            2 Camas de Solteiro (Twin) &amp; Corte Check-in Hoje
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Pool conversível dinâmico via tags do Mapa PMS · Máx. 2 adultos
+                          </p>
+                        </div>
+                      </div>
+                      <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-[10px] font-bold shrink-0">
+                        Corte {String(twinCutoffHourVal).padStart(2, "0")}:00 BRT
+                      </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <Label htmlFor="chx-twin-surcharge" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                          Adicional 2 Solteiro (R$/noite líq.)
+                        </Label>
+                        <Input
+                          id="chx-twin-surcharge"
+                          type="number"
+                          min="0"
+                          step="1"
+                          value={rawChannelInputs.twinSurchargePerNight ?? twinSurchargePerNightVal}
+                          onChange={e => {
+                            const raw = e.target.value
+                            setRawChannelInputs(prev => ({ ...prev, twinSurchargePerNight: raw }))
+                            if (raw.trim() === "") return
+                            const val = Math.max(0, Number(raw))
+                            if (!Number.isNaN(val)) {
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), twinSurchargePerNight: val }))
+                              setSiteConfig((sc: any) => sc ? ({
+                                ...sc,
+                                bedConfig: { ...bedConfig, twinFeeAmount: val, twinFeeType: "per_night" }
+                              }) : sc)
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = rawChannelInputs.twinSurchargePerNight
+                            if (raw !== undefined) {
+                              const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 20 : Math.max(0, Number(raw))
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), twinSurchargePerNight: val }))
+                              setRawChannelInputs(prev => { const n = { ...prev }; delete n.twinSurchargePerNight; return n })
+                            }
+                          }}
+                          className="h-9 font-black font-mono text-sm border-[#0F3D4C]/30 focus-visible:ring-[#0F3D4C]"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor="chx-twin-cutoff" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200 flex items-center gap-1">
+                          <Clock className="w-3 h-3 text-[#C5A059]" />
+                          Horário Corte Check-in Hoje (BRT)
+                        </Label>
+                        <select
+                          id="chx-twin-cutoff"
+                          value={twinCutoffHourVal}
+                          onChange={e => {
+                            const h = Math.min(23, Math.max(0, Number(e.target.value)))
+                            const tStr = `${String(h).padStart(2, "0")}:00`
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), twinCutoffHour: h }))
+                            setSiteConfig((sc: any) => sc ? ({
+                              ...sc,
+                              bedConfig: { ...bedConfig, cutoffHour: h, twinSameDayCutoffTime: tStr }
+                            }) : sc)
+                          }}
+                          className="w-full h-9 rounded-md border border-[#0F3D4C]/30 bg-white dark:bg-slate-900 px-3 text-sm font-black font-mono text-[#091E26] dark:text-white"
+                        >
+                          {[8, 9, 10, 11, 12, 13, 14, 15, 16, 18].map(h => (
+                            <option key={h} value={h}>
+                              {String(h).padStart(2, "0")}:00 BRT (Airbnb lead_time = {24 - h}h)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl bg-[#0F3D4C]/[0.06] dark:bg-[#091E26]/70 border border-[#0F3D4C]/20 dark:border-[#C5A059]/35 p-3 space-y-1.5 text-xs">
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-600 dark:text-slate-300">Flat 2 Solteiro · Sem Café (Líq. PMS):</span>
+                        <span className="font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
+                          R$ {(effectiveBaseRate + twinSurchargePerNightVal).toFixed(2)}/noite
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center">
+                        <span className="text-slate-600 dark:text-slate-300">Flat 2 Solteiro · Com Café 1H (Líq. PMS):</span>
+                        <span className="font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
+                          R$ {(comCafeBaseRateVal + twinSurchargePerNightVal).toFixed(2)}/noite
+                        </span>
+                      </div>
+                      <p className="text-[10.5px] text-slate-600 dark:text-slate-400 pt-1.5 border-t border-[#0F3D4C]/15 dark:border-white/10 leading-snug">
+                        <strong>Trava dupla anti-corrida:</strong> às{" "}
+                        <code className="font-mono font-bold">{String(Math.max(0, twinCutoffHourVal - 1)).padStart(2, "0")}:59:30 BRT</code> zera{" "}
+                        <code className="font-mono">Flat 2 Solteiro</code> para hoje; às{" "}
+                        <code className="font-mono font-bold">{String(twinCutoffHourVal).padStart(2, "0")}:00:00 BRT</code> transfere 100% dos livres para{" "}
+                        <code className="font-mono">Flat Queen</code>. Airbnb usa <code className="font-mono">booking_lead_time = {24 - twinCutoffHourVal}</code> + <code className="font-mono">allow_rtb = false</code>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Linha 2: (c) Acréscimo Genius Booking (%) + Simulação Ao Vivo + Comissões por Canal */}
+                <div className="rounded-2xl border border-[#0F3D4C]/25 dark:border-[#C5A059]/30 bg-white dark:bg-slate-900 p-4 space-y-4 shadow-2xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <div className="w-8 h-8 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 flex items-center justify-center shrink-0">
+                        <Award className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-black text-[#091E26] dark:text-white">
+                          Acréscimo Genius Booking &amp; Comissões por Canal (Gross-Up Channex)
+                        </h3>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Regra encadeada no Canal #1 (13017905): +{bookingSemCafeGrossUpPct.toFixed(2)}% comissão + +{bookingGeniusMarkupPctVal.toFixed(2)}% Genius · Canal #2 (7534145) e Airbnb independentes
+                        </p>
+                      </div>
+                    </div>
+                    <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-[10px] font-bold self-start sm:self-auto">
+                      Canal #1 Genius 15% Fixo
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="space-y-1 p-3 rounded-xl bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/60 border border-[#C5A059]/45">
+                      <Label htmlFor="chx-genius-pct" className="text-[11px] font-black text-[#091E26] dark:text-[#E5C98B]">
+                        Acréscimo Genius Booking (%)
+                      </Label>
+                      <Input
+                        id="chx-genius-pct"
+                        type="number"
+                        min="0"
+                        max="50"
+                        step="0.01"
+                        value={rawChannelInputs.bookingGeniusMarkupPct ?? bookingGeniusMarkupPctVal}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, bookingGeniusMarkupPct: raw }))
+                          if (raw.trim() === "") return
+                          const val = Math.max(0, Number(raw))
+                          if (!Number.isNaN(val)) {
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), bookingGeniusMarkupPct: val }))
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.bookingGeniusMarkupPct
+                          if (raw !== undefined) {
+                            const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 17.65 : Math.max(0, Number(raw))
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), bookingGeniusMarkupPct: val }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.bookingGeniusMarkupPct; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm bg-white dark:bg-slate-950 border-[#C5A059]/60"
+                      />
+                      <span className="text-[10px] text-slate-600 dark:text-slate-400 block">
+                        Padrão 17,65% neutraliza Genius N2/3 (-15%)
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
+                      <Label htmlFor="chx-comm-b1" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        Booking #1 · 13017905 Sem Café (%)
+                      </Label>
+                      <Input
+                        id="chx-comm-b1"
+                        type="number"
+                        min="0"
+                        max="40"
+                        step="0.5"
+                        value={rawChannelInputs.bookingSemCafeComm ?? bookingSemCafeCommPct}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, bookingSemCafeComm: raw }))
+                          if (raw.trim() === "") return
+                          const pct = Math.max(0, Number(raw))
+                          if (!Number.isNaN(pct)) {
+                            const dec = Math.round((pct / 100) * 10000) / 10000
+                            setTariffSettings((prev: any) => ({
+                              ...(prev || {}),
+                              bookingSemCafeCommissionPct: dec,
+                              channelMarkups: {
+                                ...(prev?.channelMarkups || {}),
+                                booking: { ...(prev?.channelMarkups?.booking || {}), commissionPct: dec, markupPct: dec }
+                              }
+                            }))
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.bookingSemCafeComm
+                          if (raw !== undefined) {
+                            const dec = (raw.trim() === "" || Number.isNaN(Number(raw)) ? 15 : Math.max(0, Number(raw))) / 100
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), bookingSemCafeCommissionPct: dec }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.bookingSemCafeComm; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                      <span className="text-[10px] text-[#0F3D4C] dark:text-[#E5C98B] font-semibold block">
+                        Gross-up Channex: +{bookingSemCafeGrossUpPct.toFixed(2)}%
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
+                      <Label htmlFor="chx-comm-b2" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        Booking #2 · 7534145 Com Café (%)
+                      </Label>
+                      <Input
+                        id="chx-comm-b2"
+                        type="number"
+                        min="0"
+                        max="40"
+                        step="0.5"
+                        value={rawChannelInputs.bookingComCafeComm ?? bookingComCafeCommPct}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, bookingComCafeComm: raw }))
+                          if (raw.trim() === "") return
+                          const pct = Math.max(0, Number(raw))
+                          if (!Number.isNaN(pct)) {
+                            const dec = Math.round((pct / 100) * 10000) / 10000
+                            setTariffSettings((prev: any) => ({
+                              ...(prev || {}),
+                              bookingComCafeCommissionPct: dec,
+                              channelMarkups: {
+                                ...(prev?.channelMarkups || {}),
+                                bookingComCafe: { ...(prev?.channelMarkups?.bookingComCafe || {}), commissionPct: dec, markupPct: dec }
+                              }
+                            }))
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.bookingComCafeComm
+                          if (raw !== undefined) {
+                            const dec = (raw.trim() === "" || Number.isNaN(Number(raw)) ? 18 : Math.max(0, Number(raw))) / 100
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), bookingComCafeCommissionPct: dec }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.bookingComCafeComm; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                      <span className="text-[10px] text-[#0F3D4C] dark:text-[#E5C98B] font-semibold block">
+                        Gross-up Channex: +{bookingComCafeGrossUpPct.toFixed(2)}%
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
+                      <Label htmlFor="chx-comm-airbnb" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        Airbnb · 4 Campeões Brasil (%)
+                      </Label>
+                      <Input
+                        id="chx-comm-airbnb"
+                        type="number"
+                        min="0"
+                        max="40"
+                        step="0.5"
+                        value={rawChannelInputs.airbnbChannelComm ?? airbnbChannelCommPct}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, airbnbChannelComm: raw }))
+                          if (raw.trim() === "") return
+                          const pct = Math.max(0, Number(raw))
+                          if (!Number.isNaN(pct)) {
+                            const dec = Math.round((pct / 100) * 10000) / 10000
+                            setTariffSettings((prev: any) => ({
+                              ...(prev || {}),
+                              airbnbCommissionPct: dec,
+                              channelMarkups: {
+                                ...(prev?.channelMarkups || {}),
+                                airbnb: { ...(prev?.channelMarkups?.airbnb || {}), commissionPct: dec, markupPct: dec }
+                              }
+                            }))
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.airbnbChannelComm
+                          if (raw !== undefined) {
+                            const dec = (raw.trim() === "" || Number.isNaN(Number(raw)) ? 16 : Math.max(0, Number(raw))) / 100
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), airbnbCommissionPct: dec }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.airbnbChannelComm; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                      <span className="text-[10px] text-[#0F3D4C] dark:text-[#E5C98B] font-semibold block">
+                        Gross-up Channex: +{airbnbGrossUpPct.toFixed(2)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Simulação Ao Vivo: Base PMS -> Rack Booking -> Líquido Genius N2/3, N1, Não-Genius */}
+                  <div className="rounded-2xl bg-[#091E26] text-white border border-[#C5A059]/45 p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-black uppercase tracking-wider text-[#E5C98B]">
+                        Simulação Ao Vivo — Canal #1 (13017905 · Sem Café · Comissão {bookingSemCafeCommPct}%)
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                        <span className="px-2 py-0.5 rounded bg-white/10 text-[#CBD5E1]">
+                          Base PMS: <strong className="text-white">R$ {simGeniusBasePms.toFixed(2)}</strong>
+                        </span>
+                        <span className="text-[#C5A059]">→</span>
+                        <span className="px-2 py-0.5 rounded bg-[#0F3D4C] border border-[#C5A059]/40 text-[#E5C98B]">
+                          Rack Booking (+{bookingSemCafeGrossUpPct.toFixed(2)}% + {bookingGeniusMarkupPctVal.toFixed(2)}%): <strong>R$ {simGeniusRackBooking.toFixed(2)}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+                      <div className="rounded-xl bg-[#0F3D4C]/80 border border-emerald-400/35 p-3 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-emerald-300">Genius N2 / N3 (-15%)</span>
+                          <Badge className="bg-emerald-600 text-white text-[9.5px] font-bold">
+                            {((simGeniusN23Net / Math.max(1, simGeniusBasePms) - 1) * 100 >= -0.05 ? "+" : "")}
+                            {((simGeniusN23Net / Math.max(1, simGeniusBasePms) - 1) * 100).toFixed(1)}% vs Base
+                          </Badge>
+                        </div>
+                        <div className="text-[11px] text-[#CBD5E1]">
+                          Hóspede paga: <span className="font-mono font-bold text-white">R$ {simGeniusN23GuestPay.toFixed(2)}</span>
+                        </div>
+                        <div className="text-sm font-black font-mono text-[#E5C98B]">
+                          Líquido: R$ {simGeniusN23Net.toFixed(2)}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#0F3D4C]/80 border border-[#C5A059]/40 p-3 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-[#E5C98B]">Genius N1 (-10%)</span>
+                          <Badge className="bg-[#C5A059] text-[#091E26] text-[9.5px] font-extrabold">
+                            +{((simGeniusN1Net / Math.max(1, simGeniusBasePms) - 1) * 100).toFixed(1)}% bônus
+                          </Badge>
+                        </div>
+                        <div className="text-[11px] text-[#CBD5E1]">
+                          Hóspede paga: <span className="font-mono font-bold text-white">R$ {simGeniusN1GuestPay.toFixed(2)}</span>
+                        </div>
+                        <div className="text-sm font-black font-mono text-white">
+                          Líquido: R$ {simGeniusN1Net.toFixed(2)}
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#0F3D4C]/80 border border-[#C5A059]/40 p-3 space-y-1">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-[#F8FAFC]">Não-Genius (0%)</span>
+                          <Badge className="bg-[#C5A059] text-[#091E26] text-[9.5px] font-extrabold">
+                            +{((simNonGeniusNet / Math.max(1, simGeniusBasePms) - 1) * 100).toFixed(1)}% bônus
+                          </Badge>
+                        </div>
+                        <div className="text-[11px] text-[#CBD5E1]">
+                          Hóspede paga: <span className="font-mono font-bold text-white">R$ {simNonGeniusGuestPay.toFixed(2)}</span>
+                        </div>
+                        <div className="text-sm font-black font-mono text-white">
+                          Líquido: R$ {simNonGeniusNet.toFixed(2)}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Linha 3: (d) Taxas Base Líquidas com Preview Bruto + Buffer Com Café + Restrições Padrão */}
+                <div className="rounded-2xl border border-[#0F3D4C]/25 dark:border-[#C5A059]/30 bg-white dark:bg-slate-900 p-4 space-y-4 shadow-2xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-black text-[#091E26] dark:text-white flex items-center gap-2">
+                        <ShieldCheck className="w-4 h-4 text-[#C5A059]" />
+                        Taxas Base Líquidas (Gross-Up por Canal), Buffer Com Café &amp; Restrições Padrão
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Limpeza aplicada exclusivamente em Sem Café (Com Café = R$ 0) · Buffer fecha Com Café automaticamente nos últimos flats
+                      </p>
+                    </div>
+                    <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold self-start sm:self-auto">
+                      min {minLosWeekdayVal}/{minLosWeekendVal} · max {maxLosVal} noites
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-cleaning-net" className="text-[11px] font-bold">Limpeza Líq. Sem Café (R$)</Label>
+                      <Input
+                        id="chx-cleaning-net"
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={rawChannelInputs.cleaningFeeNet ?? cleaningFeeNetVal}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, cleaningFeeNet: raw }))
+                          if (raw.trim() === "") return
+                          const val = Math.max(0, Number(raw))
+                          if (!Number.isNaN(val)) {
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), cleaningFeeNet: val }))
+                            setSiteConfig((sc: any) => sc ? ({
+                              ...sc,
+                              ratePlans: {
+                                ...(sc.ratePlans || {}),
+                                room_only: { ...roomOnly, cleaningFeeEnabled: val > 0, cleaningFeeAmount: val }
+                              }
+                            }) : sc)
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.cleaningFeeNet
+                          if (raw !== undefined) {
+                            const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 50 : Math.max(0, Number(raw))
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), cleaningFeeNet: val }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.cleaningFeeNet; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-pet-net" className="text-[11px] font-bold">Taxa Pet Líq. (R$)</Label>
+                      <Input
+                        id="chx-pet-net"
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={rawChannelInputs.petFeeNet ?? petFeeNetVal}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, petFeeNet: raw }))
+                          if (raw.trim() === "") return
+                          const val = Math.max(0, Number(raw))
+                          if (!Number.isNaN(val)) {
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), petFeeNet: val }))
+                            setSiteConfig((sc: any) => sc ? ({
+                              ...sc,
+                              petPolicy: { ...petPolicy, feeAmount: val }
+                            }) : sc)
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.petFeeNet
+                          if (raw !== undefined) {
+                            const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 40 : Math.max(0, Number(raw))
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), petFeeNet: val }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.petFeeNet; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-com-cafe-buffer" className="text-[11px] font-bold">Buffer Com Café (flats)</Label>
+                      <Input
+                        id="chx-com-cafe-buffer"
+                        type="number"
+                        min="0"
+                        max="10"
+                        step="1"
+                        value={rawChannelInputs.airbnbComCafeStopSellThreshold ?? airbnbComCafeStopSellThresholdVal}
+                        onChange={e => {
+                          const raw = e.target.value
+                          setRawChannelInputs(prev => ({ ...prev, airbnbComCafeStopSellThreshold: raw }))
+                          if (raw.trim() === "") return
+                          const val = Math.max(0, Math.round(Number(raw)))
+                          if (!Number.isNaN(val)) {
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), airbnbComCafeStopSellThreshold: val }))
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = rawChannelInputs.airbnbComCafeStopSellThreshold
+                          if (raw !== undefined) {
+                            const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 2 : Math.max(0, Math.round(Number(raw)))
+                            setTariffSettings((prev: any) => ({ ...(prev || {}), airbnbComCafeStopSellThreshold: val }))
+                            setRawChannelInputs(prev => { const n = { ...prev }; delete n.airbnbComCafeStopSellThreshold; return n })
+                          }
+                        }}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-min-los-wd" className="text-[11px] font-bold">Min LOS Semana</Label>
+                      <Input
+                        id="chx-min-los-wd"
+                        type="number"
+                        min="1"
+                        max="30"
+                        step="1"
+                        value={minLosWeekdayVal}
+                        onChange={e => setTariffSettings((prev: any) => ({ ...(prev || {}), min_los_weekday: Math.max(1, Number(e.target.value) || 1) }))}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-min-los-we" className="text-[11px] font-bold">Min LOS FDS</Label>
+                      <Input
+                        id="chx-min-los-we"
+                        type="number"
+                        min="1"
+                        max="30"
+                        step="1"
+                        value={minLosWeekendVal}
+                        onChange={e => setTariffSettings((prev: any) => ({ ...(prev || {}), min_los_weekend: Math.max(1, Number(e.target.value) || 1) }))}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="chx-max-los" className="text-[11px] font-bold">Max LOS (noites)</Label>
+                      <Input
+                        id="chx-max-los"
+                        type="number"
+                        min="1"
+                        max="365"
+                        step="1"
+                        value={maxLosVal}
+                        onChange={e => setTariffSettings((prev: any) => ({ ...(prev || {}), max_los: Math.max(1, Number(e.target.value) || 90) }))}
+                        className="h-9 font-black font-mono text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Preview Automático dos Valores Brutos com Gross-Up */}
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                    <div className="p-3 rounded-xl border border-[#0F3D4C]/25 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/60 space-y-1">
+                      <div className="font-black text-[#091E26] dark:text-[#E5C98B] flex items-center justify-between">
+                        <span>🏨 Booking {bookingSemCafeCommPct}% (13017905)</span>
+                        <Badge variant="outline" className="text-[9.5px] border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">Sem Café</Badge>
+                      </div>
+                      <div className="flex justify-between pt-1">
+                        <span className="text-slate-600 dark:text-slate-300">Limpeza Bruta:</span>
+                        <span className="font-black font-mono text-[#091E26] dark:text-white">R$ {booking15CleaningGross}</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600 dark:text-slate-300">Pet Bruto:</span>
+                        <span className="font-black font-mono text-[#091E26] dark:text-white">R$ {booking15PetGross}</span>
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl border border-[#0F3D4C]/25 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/60 space-y-1">
+                      <div className="font-black text-[#091E26] dark:text-[#E5C98B] flex items-center justify-between">
+                        <span>🏨 Booking {bookingComCafeCommPct}% (7534145)</span>
+                        <Badge variant="outline" className="text-[9.5px] border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">Com Café · offset={airbnbComCafeStopSellThresholdVal}</Badge>
+                      </div>
+                      <div className="flex justify-between pt-1">
+                        <span className="text-slate-600 dark:text-slate-300">Limpeza Bruta:</span>
+                        <span className="font-black font-mono text-emerald-700 dark:text-emerald-400">R$ 0 (Isento)</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600 dark:text-slate-300">Pet Bruto:</span>
+                        <span className="font-black font-mono text-[#091E26] dark:text-white">R$ {booking18PetGross}</span>
+                      </div>
+                    </div>
+
+                    <div className="p-3 rounded-xl border border-[#0F3D4C]/25 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/60 space-y-1">
+                      <div className="font-black text-[#091E26] dark:text-[#E5C98B] flex items-center justify-between">
+                        <span>🏠 Airbnb {airbnbChannelCommPct}% (4 Campeões)</span>
+                        <Badge variant="outline" className="text-[9.5px] border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]">stop_sell ≤ {airbnbComCafeStopSellThresholdVal}</Badge>
+                      </div>
+                      <div className="flex justify-between pt-1">
+                        <span className="text-slate-600 dark:text-slate-300">Limpeza (Sem / Com Café):</span>
+                        <span className="font-black font-mono text-[#091E26] dark:text-white">R$ {airbnb16CleaningSemCafeGross} / R$ 0</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-slate-600 dark:text-slate-300">Pet Bruto:</span>
+                        <span className="font-black font-mono text-[#091E26] dark:text-white">R$ {airbnb16PetGross}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
             {/* Card 1: Motor de Precificação Base (SEBRAE vs Manual) */}
             <Card className="rounded-3xl border-slate-200 dark:border-slate-800 shadow-xs">
               <CardHeader className="pb-3">
@@ -2400,21 +3352,21 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         </CardDescription>
                       </div>
                     </div>
-                    <Badge className="bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs px-2 py-0.5">
-                      1p R$ {(effectiveBaseRate + effectiveBreakfastPerGuest).toFixed(2)} • 2p R$ {(effectiveBaseRate + effectiveBreakfastPerGuest * 2).toFixed(2)}
+                    <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 font-bold text-xs px-2 py-0.5">
+                      1H R$ {comCafeBaseRateVal.toFixed(2)} • 2H R$ {(comCafeBaseRateVal + comCafeExtraGuestNetVal).toFixed(2)}
                     </Badge>
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-4">
                   <div className="space-y-1.5">
                     <Label className="text-xs font-bold text-slate-700 dark:text-slate-300">
-                      Valor Interno do Café por Hóspede / Noite (R$)
+                      Adicional 2º Hóspede Com Café / Noite Líquido (R$)
                     </Label>
                     <Input
                       type="number"
                       min="0"
                       step="1"
-                      value={rawChannelInputs.breakfastInternal ?? effectiveBreakfastPerGuest}
+                      value={rawChannelInputs.breakfastInternal ?? comCafeExtraGuestNetVal}
                       onChange={e => {
                         const raw = e.target.value
                         setRawChannelInputs(prev => ({ ...prev, breakfastInternal: raw }))
@@ -2422,12 +3374,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         const val = Math.max(0, Number(raw))
                         if (!Number.isNaN(val)) {
                           handleUpdateSebraeSettings({ breakfastSurchargePerGuest: val })
+                          setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeExtraGuestNet: val, breakfastSurchargePerGuest: val }))
                           setSiteConfig({
                             ...siteConfig,
                             pricing: { ...(siteConfig.pricing || {}), breakfastSurchargePerGuest: val },
                             ratePlans: {
                               ...(siteConfig.ratePlans || {}),
-                              with_breakfast: { ...withBreakfast, dailyRate: Math.round((effectiveBaseRate + val) * 100) / 100 }
+                              with_breakfast: { ...withBreakfast, dailyRate: comCafeBaseRateVal, cleaningFeeEnabled: false, cleaningFeeAmount: 0 }
                             }
                           })
                         }
@@ -2437,12 +3390,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         if (raw !== undefined) {
                           const val = raw.trim() === "" || Number.isNaN(Number(raw)) ? 20 : Math.max(0, Number(raw))
                           handleUpdateSebraeSettings({ breakfastSurchargePerGuest: val })
+                          setTariffSettings((prev: any) => ({ ...(prev || {}), comCafeExtraGuestNet: val, breakfastSurchargePerGuest: val }))
                           setSiteConfig({
                             ...siteConfig,
                             pricing: { ...(siteConfig.pricing || {}), breakfastSurchargePerGuest: val },
                             ratePlans: {
                               ...(siteConfig.ratePlans || {}),
-                              with_breakfast: { ...withBreakfast, dailyRate: Math.round((effectiveBaseRate + val) * 100) / 100 }
+                              with_breakfast: { ...withBreakfast, dailyRate: comCafeBaseRateVal, cleaningFeeEnabled: false, cleaningFeeAmount: 0 }
                             }
                           })
                           setRawChannelInputs(prev => { const n = { ...prev }; delete n.breakfastInternal; return n })
@@ -2451,22 +3405,22 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                       className="font-black text-sm h-10 rounded-xl bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
                     />
                     <p className="text-[11px] text-slate-500">
-                      Cálculo interno: soma +1x (R$ {effectiveBreakfastPerGuest.toFixed(2)}) para 1 hóspede e +2x (R$ {(effectiveBreakfastPerGuest * 2).toFixed(2)}) para 2 hóspedes sobre a diária base. Nas plataformas, recebe a comissão de cada uma (Booking +{bookingMarkupPct}%: R$ {(effectiveBreakfastPerGuest * (1 + bookingMarkupPct / 100)).toFixed(2)}/hósp. • Airbnb +{airbnbMarkupPct}%: R$ {(effectiveBreakfastPerGuest * (1 + airbnbMarkupPct / 100)).toFixed(2)}/hósp.).
+                      Tarifa independente Com Café (1H = R$ {comCafeBaseRateVal.toFixed(2)} · 2H = R$ {(comCafeBaseRateVal + comCafeExtraGuestNetVal).toFixed(2)}). Airbnb 2º hóspede: R$ {airbnbExtraGuestClamped} (auto-clamp ≥ R$ 30).
                     </p>
                   </div>
 
                   <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
                     <div className="flex justify-between items-center">
-                      <span className="text-slate-600 dark:text-slate-400">1 Hóspede (Base + 1x Café):</span>
-                      <span className="font-black text-amber-700 dark:text-amber-400">R$ {(effectiveBaseRate + effectiveBreakfastPerGuest).toFixed(2)} / noite</span>
+                      <span className="text-slate-600 dark:text-slate-400">1 Hóspede (Tarifa Independente Com Café):</span>
+                      <span className="font-black text-[#0F3D4C] dark:text-[#E5C98B]">R$ {comCafeBaseRateVal.toFixed(2)} / noite</span>
                     </div>
                     <div className="flex justify-between items-center">
-                      <span className="text-slate-600 dark:text-slate-400">2 Hóspedes (Base + 2x Café):</span>
-                      <span className="font-black text-amber-700 dark:text-amber-400">R$ {(effectiveBaseRate + effectiveBreakfastPerGuest * 2).toFixed(2)} / noite</span>
+                      <span className="text-slate-600 dark:text-slate-400">2 Hóspedes (Base Com Café + 2º Hóspede):</span>
+                      <span className="font-black text-[#0F3D4C] dark:text-[#E5C98B]">R$ {(comCafeBaseRateVal + comCafeExtraGuestNetVal).toFixed(2)} / noite</span>
                     </div>
                     <div className="flex justify-between items-center pt-1 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500">
                       <span>Modalidade de limpeza:</span>
-                      <span className="font-bold text-slate-700 dark:text-slate-300">Padrão Hotelaria (sem taxa avulsa)</span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-400">R$ 0 — Padrão Hotelaria (isento em todos os canais)</span>
                     </div>
                   </div>
 
@@ -2752,27 +3706,28 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         </select>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 gap-2">
                       <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Trava Mesmo Dia</Label>
+                        <Label className="text-[11px] font-bold">Trava Mesmo Dia (BRT)</Label>
                         <Input
                           type="time"
-                          value={bedConfig.twinSameDayCutoffTime || "12:00"}
-                          onChange={e => setSiteConfig({ ...siteConfig, bedConfig: { ...bedConfig, twinSameDayCutoffTime: e.target.value } })}
-                          className="h-8 font-mono text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-[11px] font-bold">Flats Twin</Label>
-                        <Input
-                          type="text"
-                          value={Array.isArray(bedConfig.twinAllowedFlats) ? bedConfig.twinAllowedFlats.join(", ") : "113, 114, 115, 202, 905"}
+                          value={bedConfig.twinSameDayCutoffTime || `${String(twinCutoffHourVal).padStart(2, "0")}:00`}
                           onChange={e => {
-                            const arr = e.target.value.split(",").map((s: string) => s.trim()).filter(Boolean)
-                            setSiteConfig({ ...siteConfig, bedConfig: { ...bedConfig, twinAllowedFlats: arr } })
+                            const tVal = e.target.value
+                            const parsedH = Number(String(tVal).split(":")[0])
+                            setSiteConfig({
+                              ...siteConfig,
+                              bedConfig: { ...bedConfig, twinSameDayCutoffTime: tVal, cutoffHour: Number.isFinite(parsedH) ? parsedH : twinCutoffHourVal }
+                            })
+                            if (Number.isFinite(parsedH)) {
+                              setTariffSettings((prev: any) => ({ ...(prev || {}), twinCutoffHour: parsedH }))
+                            }
                           }}
                           className="h-8 font-mono text-xs"
                         />
+                      </div>
+                      <div className="p-2 rounded-lg bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10.5px] leading-snug">
+                        <strong>Pool Conversível Automático (19 Flats Soho):</strong> lê diretamente as tags <code className="font-mono text-white">2 Camas de Solteiro</code> do Mapa PMS — sem lista manual fixa.
                       </div>
                     </div>
                     <div className="text-[10.5px] text-slate-500">
@@ -2947,9 +3902,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               <Button
                 onClick={handleSaveParameters}
                 disabled={saving}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs gap-1.5 h-10 px-6 rounded-xl shadow-md"
+                className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-black text-xs gap-1.5 h-10 px-6 rounded-xl shadow-md"
               >
-                <Save className="w-4 h-4" />
+                <Save className="w-4 h-4 text-[#E5C98B]" />
                 <span>{saving ? "Salvando..." : "Salvar Todos os Parâmetros"}</span>
               </Button>
             </div>
@@ -3130,7 +4085,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             }
                           }}
                           className={`py-1 rounded-lg text-center font-bold text-[11px] transition-all border ${
-                            isChecked ? "bg-indigo-600 text-white border-indigo-600 shadow-2xs" : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                            isChecked ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs" : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
                           }`}
                         >
                           {dName}
@@ -3179,7 +4134,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                               }
                             }}
                             className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                              sel ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-50 text-slate-700"
+                              sel ? "bg-[#0F3D4C] text-white border-[#0F3D4C]" : "bg-slate-50 text-slate-700"
                             }`}
                           >
                             Flat {f.number}
@@ -3230,7 +4185,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                               }
                             }}
                             className={`px-3 py-1 rounded-lg text-[11px] font-bold border flex-1 ${
-                              sel ? "bg-indigo-600 text-white border-indigo-600" : "bg-slate-50 text-slate-700"
+                              sel ? "bg-[#0F3D4C] text-white border-[#0F3D4C]" : "bg-slate-50 text-slate-700"
                             }`}
                           >
                             {cLabel}

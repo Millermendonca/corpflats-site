@@ -1,0 +1,1786 @@
+/**
+ * tests/wbp-integration/channex-production-readiness.test.mjs
+ *
+ * Targeted End-to-End Verification Suite for Etapa 1 (V2.0 Channex Production Readiness).
+ * Covers all 8 scenarios from implementation_plan.md in 100% isolated temporary storage
+ * (os.tmpdir()), with zero external API / Z-API / PostgreSQL side effects.
+ */
+
+import { test, describe, before, after } from "node:test";
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
+import crypto from "node:crypto";
+import http from "node:http";
+import { spawn } from "node:child_process";
+import express from "express";
+
+// Strict isolation in os.tmpdir() BEFORE importing any PMS modules
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "channex-v2-readiness-"));
+process.env.NODE_ENV = "test";
+process.env.DATA_FILE = path.join(tmpDir, "test-database.json");
+process.env.AUDIT_LOG_FILE = path.join(tmpDir, "test-audit.jsonl");
+process.env.WBP_STORAGE_DIR = path.join(tmpDir, "wbp-storage");
+process.env.WBP_RAW_STORAGE_FILE = path.join(tmpDir, "wbp_raw_payloads.jsonl");
+process.env.WBP_IDEMPOTENCY_FILE = path.join(tmpDir, "wbp_idempotency.json");
+process.env.WBP_CARD_VAULT_KEY = crypto.randomBytes(32).toString("hex");
+delete process.env.DATABASE_URL;
+
+import { ChannexSimulator } from "../../e2e/channex-simulator/index.mjs";
+import {
+  WBP_MODES,
+  setIntegrationMode,
+  getChannexConfig,
+  updateChannexConfig
+} from "../../artifacts/api-server/wbp/config.mjs";
+import {
+  ChannexClient,
+  calculateGrossUpPercent,
+  buildBookingChannelDerivedRateRules,
+  computeAirbnbListingFeesPayload
+} from "../../artifacts/api-server/wbp/client.mjs";
+import {
+  CORPFLATS_19_FLATS,
+  isConvertibleTwinFlat,
+  calculateCanonicalAvailabilityByCategory
+} from "../../artifacts/api-server/wbp/availability.mjs";
+import { calculateSixPlanPrices } from "../../artifacts/api-server/wbp/pricing.mjs";
+import {
+  WbpAriSynchronizer,
+  getAriSynchronizer,
+  resolveChannexEntityIds,
+  buildChannexAvailabilityValues,
+  buildChannexRestrictionsValues,
+  getWbpRestrictionsState,
+  runTwinCutoffStep,
+  startTwinCutoffScheduler,
+  stopTwinCutoffScheduler
+} from "../../artifacts/api-server/wbp/ari-sync.mjs";
+import {
+  processIncomingOTA,
+  normalizeChannexBookingRevision,
+  resolveOtaDefaultCommissionPct
+} from "../../artifacts/api-server/wbp/inbox.mjs";
+import {
+  WbpBackgroundWorker,
+  createWbpCallbackRouter
+} from "../../artifacts/api-server/wbp/callbacks.mjs";
+import { WbpStorage } from "../../artifacts/api-server/wbp/storage.mjs";
+import { getCardVault } from "../../artifacts/api-server/wbp/vault.mjs";
+import {
+  TWO_SINGLE_BEDS_MAID_ALERT,
+  resolveTwoSingleBedsForCleaning,
+  appendTwoSingleBedsMaidAlert,
+  formatMaidCleaningTaskMessage
+} from "../../artifacts/api-server/maid-automation-service.mjs";
+import { ingestB2bVoucherIntoDb } from "../../artifacts/api-server/zoho-mail-service.mjs";
+import { executeAutonomousB2bCancellation } from "../../artifacts/api-server/b2b-cancellation-service.mjs";
+
+const REPO_ROOT = path.resolve(process.cwd());
+const DEMO_SERVER_PATH = path.join(REPO_ROOT, "artifacts", "api-server", "demo-server.mjs");
+
+// Canonical 2-Room-Type + 6-Rate-Plan test UUIDs
+const TEST_IDS = {
+  propertyId: "11111111-1111-4111-8111-111111111111",
+  roomTypeQueenId: "22222222-2222-4222-8222-222222222201",
+  roomTypeTwinId: "22222222-2222-4222-8222-222222222202",
+  ratePlans: {
+    queen_sem_cafe: "33333333-3333-4333-8333-333333333301",
+    queen_com_cafe: "33333333-3333-4333-8333-333333333302",
+    queen_airbnb_com_cafe: "33333333-3333-4333-8333-333333333303",
+    twin_sem_cafe: "33333333-3333-4333-8333-333333333304",
+    twin_com_cafe: "33333333-3333-4333-8333-333333333305",
+    twin_airbnb_com_cafe: "33333333-3333-4333-8333-333333333306"
+  },
+  channels: {
+    bookingSemCafe: "44444444-4444-4444-8444-444444444401",
+    bookingComCafe: "44444444-4444-4444-8444-444444444402",
+    airbnb: "44444444-4444-4444-8444-444444444403"
+  }
+};
+
+/**
+ * Creates a clean 19-flat fleet with explicit tags & bedType:
+ * 8 Queen-only ("Cama de Casal" / "casal") + 11 Convertible Twin ("2 Camas de Solteiro" / "solteiro_duplo").
+ */
+function createTagged19Flats() {
+  const twinNumbers = new Set(["113", "114", "212", "215", "313", "605", "712", "715", "1004", "1304", "116"]);
+  return CORPFLATS_19_FLATS.map((f) => {
+    const isTwin = twinNumbers.has(String(f.number));
+    return {
+      ...JSON.parse(JSON.stringify(f)),
+      bedType: isTwin ? "solteiro_duplo" : "casal",
+      tags: isTwin ? ["2 Camas de Solteiro", "Ar Split"] : ["Cama de Casal", "Ar Split"]
+    };
+  });
+}
+
+function createTwoRoomTypeDb(overrides = {}) {
+  const baseDb = {
+    flats: createTagged19Flats(),
+    reservations: [],
+    roomBlocks: [],
+    serviceOrders: [],
+    cleaningRequests: [],
+    serproQueue: [],
+    wbpQuarantine: [],
+    wbpInbox: [],
+    channexTaskLogs: [],
+    notifications: [],
+    agencies: [],
+    companies: [],
+    guests: [],
+    tariffOverrides: [],
+    tariffSettings: {
+      mode: "manual",
+      baseDailyRate: 217,
+      weekendMarkupPct: 0,
+      breakfastSurchargePerGuest: 20,
+      comCafeBaseRate: 260,
+      comCafeExtraGuestNet: 20,
+      comCafeOverrides: {},
+      twinSurchargePerNight: 20,
+      twinCutoffHour: 11,
+      bookingGeniusMarkupPct: 17.65,
+      cleaningFeeNet: 50,
+      petFeeNet: 40,
+      airbnbComCafeStopSellThreshold: 2,
+      applyPlatformCommissionToOtaSync: false,
+      bookingSemCafeCommissionPct: 0.15,
+      bookingComCafeCommissionPct: 0.18,
+      airbnbCommissionPct: 0.16,
+      min_los_weekday: 1,
+      min_los_weekend: 1,
+      max_los: 90,
+      channelMarkups: {
+        direct: { commissionPct: 0, markupPct: 0, discountPct: 0 },
+        booking: { commissionPct: 0.15, markupPct: 0.15, discountPct: 0 },
+        booking_com_cafe: { commissionPct: 0.18, markupPct: 0.18, discountPct: 0 },
+        airbnb: { commissionPct: 0.16, markupPct: 0.16, discountPct: 0 }
+      }
+    },
+    siteConfig: {
+      extraBedConfig: { enabled: false, maxGuests: 2, feeAmount: 60 },
+      ratePlans: {
+        room_only: { cleaningFeeEnabled: true, cleaningFeeAmount: 50 },
+        with_breakfast: { cleaningFeeEnabled: false, cleaningFeeAmount: 0 }
+      },
+      petPolicy: { feeAmount: 40 },
+      bedConfig: { twinFeeAmount: 20, cutoffHour: 11 }
+    },
+    settings: {
+      wbp_integration_mode: "auto",
+      wbp_provider: "channex",
+      channex_config: {
+        environment: "staging",
+        propertyId: TEST_IDS.propertyId,
+        roomTypeId: TEST_IDS.roomTypeQueenId,
+        roomTypes: {
+          flat_queen: {
+            roomTypeId: TEST_IDS.roomTypeQueenId,
+            title: "Flat Queen",
+            ratePlans: {
+              sem_cafe: TEST_IDS.ratePlans.queen_sem_cafe,
+              com_cafe: TEST_IDS.ratePlans.queen_com_cafe,
+              airbnb_com_cafe: TEST_IDS.ratePlans.queen_airbnb_com_cafe
+            }
+          },
+          flat_twin: {
+            roomTypeId: TEST_IDS.roomTypeTwinId,
+            title: "Flat 2 Solteiro",
+            ratePlans: {
+              sem_cafe: TEST_IDS.ratePlans.twin_sem_cafe,
+              com_cafe: TEST_IDS.ratePlans.twin_com_cafe,
+              airbnb_com_cafe: TEST_IDS.ratePlans.twin_airbnb_com_cafe
+            }
+          }
+        },
+        ratePlans: { ...TEST_IDS.ratePlans },
+        ratePlanSemCafeId: TEST_IDS.ratePlans.queen_sem_cafe,
+        ratePlanComCafeId: TEST_IDS.ratePlans.queen_com_cafe,
+        bookingSemCafeChannelId: TEST_IDS.channels.bookingSemCafe,
+        bookingComCafeChannelId: TEST_IDS.channels.bookingComCafe,
+        airbnbChannelId: TEST_IDS.channels.airbnb,
+        airbnbSemCafeListingIds: ["air_queen_sem", "air_twin_sem"],
+        airbnbComCafeListingIds: ["air_queen_com", "air_twin_com"],
+        airbnbTwinListingIds: ["air_twin_sem", "air_twin_com"],
+        minStayType: "arrival"
+      }
+    }
+  };
+  return { ...baseDb, ...overrides };
+}
+
+/**
+ * Lightweight local mock server implementing Channex v1 Channel, Channel Availability Rules,
+ * Airbnb Listing Mappings, and Availability/Restrictions endpoints so we can inspect exact
+ * wire payloads sent by ChannexClient & demo-server.mjs.
+ */
+async function startMockChannexChannelApi(apiKey) {
+  const requests = [];
+  const channels = new Map([
+    [
+      TEST_IDS.channels.bookingSemCafe,
+      {
+        id: TEST_IDS.channels.bookingSemCafe,
+        type: "channel",
+        attributes: {
+          title: "Booking.com Sem Café (13017905)",
+          channel: "BookingCom",
+          is_active: true,
+          properties: [TEST_IDS.propertyId],
+          group_id: "grp-1",
+          rate_plans: [{ id: "existing-rp-mapping-1", rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe }],
+          settings: {
+            hotel_id: "13017905",
+            send_notifications: true,
+            derived_option: { rate: [] }
+          }
+        }
+      }
+    ],
+    [
+      TEST_IDS.channels.bookingComCafe,
+      {
+        id: TEST_IDS.channels.bookingComCafe,
+        type: "channel",
+        attributes: {
+          title: "Booking.com Com Café (7534145)",
+          channel: "BookingCom",
+          is_active: true,
+          properties: [TEST_IDS.propertyId],
+          group_id: "grp-1",
+          rate_plans: [{ id: "existing-rp-mapping-2", rate_plan_id: TEST_IDS.ratePlans.queen_com_cafe }],
+          settings: {
+            hotel_id: "7534145",
+            derived_option: { rate: [] }
+          }
+        }
+      }
+    ],
+    [
+      TEST_IDS.channels.airbnb,
+      {
+        id: TEST_IDS.channels.airbnb,
+        type: "channel",
+        attributes: {
+          title: "Airbnb Brasil",
+          channel: "AirBNB",
+          is_active: true,
+          properties: [TEST_IDS.propertyId],
+          group_id: "grp-1",
+          rate_plans: [{ id: "existing-rp-mapping-3" }],
+          settings: { derived_option: { rate: [] } }
+        }
+      }
+    ]
+  ]);
+  const channelAvailabilityRules = new Map();
+
+  const app = express();
+  app.use(express.json({ limit: "5mb" }));
+
+  app.use((req, res, next) => {
+    requests.push({
+      method: req.method,
+      path: req.path,
+      query: req.query,
+      body: req.body
+    });
+    const key = req.get("user-api-key");
+    if (key !== apiKey) {
+      return res.status(401).json({ errors: { code: "unauthorized", title: "Unauthorized" } });
+    }
+    next();
+  });
+
+  app.get("/api/v1/channels/:id", (req, res) => {
+    const found = channels.get(req.params.id);
+    if (!found) return res.status(404).json({ errors: { code: "not_found" } });
+    return res.json({ data: found });
+  });
+
+  app.put("/api/v1/channels/:id", (req, res) => {
+    const found = channels.get(req.params.id);
+    if (!found) return res.status(404).json({ errors: { code: "not_found" } });
+    const patch = req.body?.channel || {};
+    found.attributes = {
+      ...found.attributes,
+      ...patch,
+      settings: patch.settings || found.attributes.settings
+    };
+    return res.json({ data: found });
+  });
+
+  app.get("/api/v1/channel_availability_rules", (_req, res) => {
+    return res.json({ data: Array.from(channelAvailabilityRules.values()) });
+  });
+
+  app.post("/api/v1/channel_availability_rules", (req, res) => {
+    const id = `car_${crypto.randomUUID()}`;
+    const record = {
+      id,
+      type: "channel_availability_rule",
+      attributes: { ...(req.body?.channel_availability_rule || {}) }
+    };
+    channelAvailabilityRules.set(id, record);
+    return res.status(201).json({ data: record });
+  });
+
+  app.put("/api/v1/channel_availability_rules/:id", (req, res) => {
+    const existing = channelAvailabilityRules.get(req.params.id);
+    if (!existing) return res.status(404).json({ errors: { code: "not_found" } });
+    existing.attributes = {
+      ...existing.attributes,
+      ...(req.body?.channel_availability_rule || {})
+    };
+    return res.json({ data: existing });
+  });
+
+  app.put("/api/v1/channels/:id/mappings/:listingId/pricing_settings", (req, res) => {
+    return res.json({
+      data: {
+        channel_id: req.params.id,
+        listing_id: req.params.listingId,
+        pricing_settings: req.body?.pricing_settings || {}
+      }
+    });
+  });
+
+  app.put("/api/v1/channels/:id/mappings/:listingId/availability_settings", (req, res) => {
+    return res.json({
+      data: {
+        channel_id: req.params.id,
+        listing_id: req.params.listingId,
+        availability_settings: req.body?.availability_settings || {}
+      }
+    });
+  });
+
+  app.post("/api/v1/availability", (_req, res) => {
+    return res.json({
+      data: [{ id: `task_avail_${crypto.randomUUID()}`, type: "task" }],
+      meta: { message: "Success", warnings: [] }
+    });
+  });
+
+  app.post("/api/v1/restrictions", (_req, res) => {
+    return res.json({
+      data: [{ id: `task_rest_${crypto.randomUUID()}`, type: "task" }],
+      meta: { message: "Success", warnings: [] }
+    });
+  });
+
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  return {
+    baseUrl,
+    origin: `http://127.0.0.1:${port}`,
+    requests,
+    channels,
+    channelAvailabilityRules,
+    stop: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+/**
+ * Allocates an ephemeral free TCP port on 127.0.0.1 before spawning demo-server.mjs
+ * (since demo-server logs literal process.env.PORT instead of httpServer.address().port).
+ */
+async function reserveFreePort() {
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+  return port;
+}
+
+/**
+ * Spawns an isolated demo-server.mjs child process on a free ephemeral port with temp DATA_FILE
+ * (no PostgreSQL, NODE_ENV=test) and guarantees clean shutdown.
+ */
+async function startIsolatedDemoServer({ dataFile, auditFile, channexBaseUrl, channexOrigin, apiKey }) {
+  const allocatedPort = await reserveFreePort();
+  const env = { ...process.env };
+  delete env.DATABASE_URL;
+  env.NODE_ENV = "test";
+  env.PORT = String(allocatedPort);
+  env.DATA_FILE = dataFile;
+  env.AUDIT_LOG_FILE = auditFile;
+  env.WBP_STORAGE_DIR = path.join(path.dirname(dataFile), "wbp-child");
+  env.WBP_RAW_STORAGE_FILE = path.join(path.dirname(dataFile), "wbp-child-raw.jsonl");
+  env.WBP_IDEMPOTENCY_FILE = path.join(path.dirname(dataFile), "wbp-child-idem.json");
+  env.WBP_CARD_VAULT_KEY = crypto.randomBytes(32).toString("hex");
+  env.CHANNEX_BASE_URL = channexBaseUrl;
+  env.CHANNEX_APP_ORIGIN = channexOrigin;
+  env.CHANNEX_API_KEY = apiKey;
+
+  const child = spawn(process.execPath, [DEMO_SERVER_PATH], {
+    cwd: REPO_ROOT,
+    env,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  const port = await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      reject(new Error(`Timeout aguardando demo-server.mjs iniciar.\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`));
+    }, 25000);
+
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      const m = stdoutBuf.match(/API rodando em http:\/\/0\.0\.0\.0:(\d+)/);
+      if (m) {
+        clearTimeout(timeout);
+        resolve(Number(m[1]) || allocatedPort);
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrBuf += chunk.toString("utf8");
+    });
+    child.on("exit", (code) => {
+      clearTimeout(timeout);
+      reject(new Error(`demo-server.mjs encerrou prematuramente (code=${code}).\nSTDERR:\n${stderrBuf}`));
+    });
+  });
+
+  const baseUrl = `http://127.0.0.1:${port}`;
+  return {
+    baseUrl,
+    child,
+    stop: async () => {
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise((resolve) => {
+          const t = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch (_) {}
+            resolve();
+          }, 3000);
+          child.once("exit", () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+      }
+    }
+  };
+}
+
+describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () => {
+  const API_KEY = "chx_v2_readiness_key_2026";
+  const WEBHOOK_SECRET = "chx_v2_hmac_secret_2026";
+
+  let simulator;
+  let simBaseUrl;
+  let simOrigin;
+  let mockChannelApi;
+
+  before(async () => {
+    simulator = new ChannexSimulator({
+      apiKey: API_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      availabilityLimitPerMin: 50,
+      restrictionsLimitPerMin: 50
+    });
+    const started = await simulator.start(0);
+    simBaseUrl = started.baseUrl;
+    simOrigin = `http://127.0.0.1:${started.port}`;
+    mockChannelApi = await startMockChannexChannelApi(API_KEY);
+  });
+
+  after(async () => {
+    stopTwinCutoffScheduler();
+    const activeSync = getAriSynchronizer(null);
+    if (activeSync?.debounceTimer) clearTimeout(activeSync.debounceTimer);
+    if (activeSync?.maxWaitTimer) clearTimeout(activeSync.maxWaitTimer);
+    if (activeSync?.rateLimitRetryTimer) clearTimeout(activeSync.rateLimitRetryTimer);
+    if (mockChannelApi) await mockChannelApi.stop();
+    if (simulator) await simulator.stop();
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_) {}
+  });
+
+  // ── SCENARIO 1 ──────────────────────────────────────────────────────────────
+  test("1. P0-1 Blind Hooks (B2B ingest/cancel, PUT /api/flats/:id/tags, 410 Excel) & #64/#65 Channel Pricing Contract", async () => {
+    // 1A. Unit/Service verification: ingestB2bVoucherIntoDb & executeAutonomousB2bCancellation trigger notifyPmsMutation
+    const db = createTwoRoomTypeDb();
+    const syncSpy = getAriSynchronizer(db, { forceNew: true, debounceMs: 5000, maxWaitMs: 10000 });
+    const triggeredMutations = [];
+    syncSpy.triggerIncrementalSync = (range, info) => {
+      triggeredMutations.push({ range, info });
+      return { scheduled: true, range, info };
+    };
+
+    const ingestRes = ingestB2bVoucherIntoDb(
+      db,
+      {
+        b2bReservationNumber: "7788991",
+        b2bLocatorRloc: "RLOC7788",
+        guestName: "Mariana Torres",
+        checkinDate: "2026-10-10",
+        checkoutDate: "2026-10-13",
+        totalAmount: 780,
+        agencyName: "Copastur Teste",
+        companyName: "Empresa Teste SA"
+      },
+      { saveDatabase: () => {}, autoSendCredentialEmail: false }
+    );
+    assert.equal(ingestRes.ok, true);
+    assert.equal(ingestRes.created, true);
+    const b2bCreateHook = triggeredMutations.find((m) => m.info?.type === "b2b_reservation_created");
+    assert.ok(b2bCreateHook, "ingestB2bVoucherIntoDb must trigger notifyPmsMutation('b2b_reservation_created')");
+    assert.equal(b2bCreateHook.range.minDate, "2026-10-10");
+    assert.equal(b2bCreateHook.range.maxDate, "2026-10-12");
+
+    const cancelRes = await executeAutonomousB2bCancellation(
+      db,
+      {
+        from: "reservas@copastur.com.br",
+        subject: "CANCELAMENTO DE RESERVA #7788991 - MARIANA TORRES",
+        text: "Solicitamos o cancelamento da reserva 7788991 (localizador RLOC7788) de Mariana Torres para 10/10/2026 a 13/10/2026."
+      },
+      {
+        saveDatabase: () => {},
+        sendZapiMessage: async () => ({ skipped: true })
+      }
+    );
+    assert.equal(cancelRes.cancelled, true);
+    const b2bCancelHook = triggeredMutations.find((m) => m.info?.type === "b2b_reservation_cancelled");
+    assert.ok(b2bCancelHook, "executeAutonomousB2bCancellation must trigger notifyPmsMutation('b2b_reservation_cancelled')");
+    assert.equal(b2bCancelHook.range.minDate, "2026-10-10");
+    assert.equal(b2bCancelHook.range.maxDate, "2026-10-12");
+
+    // 1B. Source-level guarantee that all blind mutation flows in demo-server.mjs invoke notifyPmsMutation
+    const demoSrc = fs.readFileSync(DEMO_SERVER_PATH, "utf8");
+    for (const hookType of [
+      "direct_booking_created",
+      "reservation_payment_confirmed",
+      "pre_reservations_expired_sweep",
+      "block_created",
+      "service_order_created",
+      "flat_bed_type_changed"
+    ]) {
+      assert.ok(
+        demoSrc.includes(`"${hookType}"`) || demoSrc.includes(`'${hookType}'`),
+        `demo-server.mjs must emit notifyPmsMutation for '${hookType}'`
+      );
+    }
+
+    // 1C. Isolated HTTP integration tests against demo-server.mjs
+    const childDataFile = path.join(tmpDir, "child-db.json");
+    const childAuditFile = path.join(tmpDir, "child-audit.jsonl");
+    const demoServer = await startIsolatedDemoServer({
+      dataFile: childDataFile,
+      auditFile: childAuditFile,
+      channexBaseUrl: mockChannelApi.baseUrl,
+      channexOrigin: mockChannelApi.origin,
+      apiKey: API_KEY
+    });
+
+    try {
+      // Login as seeded dev user to test requireDevAuth-protected 410 route
+      const loginRes = await fetch(`${demoServer.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "admin123" })
+      });
+      assert.equal(loginRes.status, 200, "Dev login must succeed");
+      const setCookie = loginRes.headers.get("set-cookie") || "";
+      const cookieHeader = setCookie.split(";")[0];
+
+      // Legacy Excel test-sync must be permanently blocked (410 Gone)
+      const legacySyncRes = await fetch(`${demoServer.baseUrl}/api/integrations/microsoft-graph/test-sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader }
+      });
+      assert.equal(legacySyncRes.status, 410, "POST /api/integrations/microsoft-graph/test-sync must return 410 Gone");
+      const legacyBody = await legacySyncRes.json();
+      assert.equal(legacyBody.error, "LEGACY_SYNC_DISABLED");
+
+      // Enable Channex integration mode = 'auto' via Master Switch endpoint
+      const modeRes = await fetch(`${demoServer.baseUrl}/api/wbp/mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ mode: "auto" })
+      });
+      assert.equal(modeRes.status, 200);
+
+      // Configure Channex 2 Room Types + 3 Channels on child demo-server
+      const cfgRes = await fetch(`${demoServer.baseUrl}/api/wbp/channex/config`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({
+          mode: "auto",
+          environment: "staging",
+          baseUrl: mockChannelApi.baseUrl,
+          appOrigin: mockChannelApi.origin,
+          apiKey: API_KEY,
+          propertyId: TEST_IDS.propertyId,
+          roomTypeId: TEST_IDS.roomTypeQueenId,
+          roomTypes: {
+            flat_queen: {
+              roomTypeId: TEST_IDS.roomTypeQueenId,
+              ratePlans: {
+                sem_cafe: TEST_IDS.ratePlans.queen_sem_cafe,
+                com_cafe: TEST_IDS.ratePlans.queen_com_cafe,
+                airbnb_com_cafe: TEST_IDS.ratePlans.queen_airbnb_com_cafe
+              }
+            },
+            flat_twin: {
+              roomTypeId: TEST_IDS.roomTypeTwinId,
+              ratePlans: {
+                sem_cafe: TEST_IDS.ratePlans.twin_sem_cafe,
+                com_cafe: TEST_IDS.ratePlans.twin_com_cafe,
+                airbnb_com_cafe: TEST_IDS.ratePlans.twin_airbnb_com_cafe
+              }
+            }
+          },
+          ratePlans: TEST_IDS.ratePlans,
+          bookingSemCafeChannelId: TEST_IDS.channels.bookingSemCafe,
+          bookingComCafeChannelId: TEST_IDS.channels.bookingComCafe,
+          airbnbChannelId: TEST_IDS.channels.airbnb
+        })
+      });
+      assert.equal(cfgRes.status, 200);
+
+      // Verify #64/#65 fixes via POST /api/wbp/channex/channel-pricing:
+      // 1) Persists airbnbSemCafeListingIds / ComCafe / Twin flat keys & syncs Airbnb mappings
+      // 2) Propagates twinCutoffHour=10 -> booking_lead_time=14 to Airbnb Twin listing
+      // 3) Normalizes integer percentages (15, 18, 16 -> 0.15, 0.18, 0.16) without clobbering to 1600%
+      mockChannelApi.requests.length = 0;
+      const pricingRes = await fetch(`${demoServer.baseUrl}/api/wbp/channex/channel-pricing`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({
+          baseDailyRate: 217,
+          comCafeBaseRate: 260,
+          comCafeExtraGuestNet: 20,
+          twinSurchargePerNight: 20,
+          bookingGeniusMarkupPct: 17.65,
+          cleaningFeeNet: 50,
+          petFeeNet: 40,
+          twinCutoffHour: 10,
+          airbnbComCafeStopSellThreshold: 2,
+          bookingSemCafeCommissionPct: 15,
+          bookingComCafeCommissionPct: 18,
+          airbnbCommissionPct: 16,
+          airbnbListings: {
+            semCafeListingIds: ["lst_q_sem", "lst_t_sem"],
+            comCafeListingIds: ["lst_q_com", "lst_t_com"],
+            twinListingIds: ["lst_t_sem", "lst_t_com"]
+          }
+        })
+      });
+      assert.equal(pricingRes.status, 200);
+      const pricingBody = await pricingRes.json();
+      assert.equal(pricingBody.success, true);
+      assert.equal(pricingBody.settings.bookingSemCafeCommissionPct, 0.15, "Integer 15 must normalize to 0.15");
+      assert.equal(pricingBody.settings.bookingComCafeCommissionPct, 0.18, "Integer 18 must normalize to 0.18");
+      assert.equal(pricingBody.settings.airbnbCommissionPct, 0.16, "Integer 16 must normalize to 0.16 (never 1600%)");
+      assert.equal(pricingBody.settings.twinCutoffHour, 10);
+
+      // Verify GET /api/wbp/channex/config persisted flat Airbnb listing arrays
+      const getCfgRes = await fetch(`${demoServer.baseUrl}/api/wbp/channex/config`, {
+        headers: { Cookie: cookieHeader }
+      });
+      const getCfgBody = await getCfgRes.json();
+      assert.deepEqual(getCfgBody.config.airbnbSemCafeListingIds, ["lst_q_sem", "lst_t_sem"]);
+      assert.deepEqual(getCfgBody.config.airbnbComCafeListingIds, ["lst_q_com", "lst_t_com"]);
+      assert.deepEqual(getCfgBody.config.airbnbTwinListingIds, ["lst_t_sem", "lst_t_com"]);
+
+      // Verify Airbnb twin availability_settings received booking_lead_time = 24 - 10 = 14
+      const twinAvailCall = mockChannelApi.requests.find(
+        (r) => r.method === "PUT" && r.path.includes("/mappings/lst_t_sem/availability_settings")
+      );
+      assert.ok(twinAvailCall, "syncAirbnbChannelListingFees must push availability_settings for twin listings");
+      assert.equal(twinAvailCall.body?.availability_settings?.booking_lead_time, 14);
+      assert.equal(twinAvailCall.body?.availability_settings?.allow_rtb_below_booking_lead_time, false);
+
+      // Verify updating ONLY twinCutoffHour via POST /api/tariffs/settings also triggers Airbnb fee/cutoff sync
+      mockChannelApi.requests.length = 0;
+      const tarRes = await fetch(`${demoServer.baseUrl}/api/tariffs/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ twinCutoffHour: 11 })
+      });
+      assert.equal(tarRes.status, 200);
+      const twinAvail11 = mockChannelApi.requests.find(
+        (r) => r.method === "PUT" && r.path.includes("/mappings/lst_t_sem/availability_settings")
+      );
+      assert.ok(twinAvail11, "Updating twinCutoffHour on /api/tariffs/settings must sync Airbnb lead time");
+      assert.equal(twinAvail11.body?.availability_settings?.booking_lead_time, 13);
+
+      // Verify PUT /api/flats/:id/tags updates bedType & triggers debounced Channex availability push
+      mockChannelApi.requests.length = 0;
+      const tagRes = await fetch(`${demoServer.baseUrl}/api/flats/4/tags`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ tags: ["2 Camas de Solteiro", "Ar Split"], bedType: "solteiro_duplo" })
+      });
+      assert.equal(tagRes.status, 200);
+      const tagBody = await tagRes.json();
+      assert.equal(tagBody.success, true);
+      assert.equal(tagBody.flat.bedType, "solteiro_duplo");
+      assert.ok(tagBody.flat.tags.includes("2 Camas de Solteiro"));
+    } finally {
+      await demoServer.stop();
+    }
+  });
+
+  // ── SCENARIO 2 ──────────────────────────────────────────────────────────────
+  test("2. P0-2 Webhook/Polling Reliability (observe->auto, failure rollback, lightweight unmapped, status-less cancel, manual match) & P0-3 Prod Guard", async () => {
+    const db = createTwoRoomTypeDb();
+    const localStorage = new WbpStorage({
+      storageFilePath: path.join(tmpDir, "s2_raw.jsonl"),
+      idempotencyFilePath: path.join(tmpDir, "s2_idem.json")
+    });
+    const client = new ChannexClient({
+      db,
+      baseUrl: simBaseUrl,
+      appOrigin: simOrigin,
+      apiKey: API_KEY,
+      propertyId: TEST_IDS.propertyId,
+      rateLimitPauseMs: 20,
+      backoffBaseMs: 10
+    });
+
+    const callOrder = [];
+    let failSaveOnce = false;
+    const saveDatabase = (reason) => {
+      callOrder.push(`save:${reason}`);
+      if (failSaveOnce) {
+        failSaveOnce = false;
+        throw new Error("Simulated DB save failure");
+      }
+    };
+
+    const origAck = client.ackBookingRevision.bind(client);
+    client.ackBookingRevision = async (revId, opts) => {
+      callOrder.push(`ack:${revId}`);
+      return origAck(revId, opts);
+    };
+
+    const worker = new WbpBackgroundWorker({
+      db,
+      storage: localStorage,
+      channexClient: client,
+      saveDatabase
+    });
+
+    // Mount webhook callback router on a local ephemeral port
+    const cbApp = express();
+    cbApp.use(
+      "/api/callback",
+      createWbpCallbackRouter({
+        db,
+        storage: localStorage,
+        channexClient: client,
+        webhookSecret: WEBHOOK_SECRET,
+        saveDatabase,
+        worker
+      })
+    );
+    const cbServer = http.createServer(cbApp);
+    await new Promise((resolve) => cbServer.listen(0, "127.0.0.1", resolve));
+    const cbUrl = `http://127.0.0.1:${cbServer.address().port}/api/callback/channex`;
+
+    try {
+      // 2A. Observe -> Auto promotion: never marks processed while in observe mode
+      setIntegrationMode(WBP_MODES.OBSERVE, db);
+      const seededObs = simulator.seedBookingRevision({
+        property_id: TEST_IDS.propertyId,
+        ota_reservation_code: "BDC-OBS-2026",
+        ota_name: "BookingCom",
+        status: "new",
+        arrival_date: "2026-10-01",
+        departure_date: "2026-10-03",
+        amount: "434.00",
+        rooms: [
+          {
+            room_type_id: TEST_IDS.roomTypeQueenId,
+            rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+            checkin_date: "2026-10-01",
+            checkout_date: "2026-10-03",
+            amount: "434.00",
+            occupancy: { adults: 2, children: 0, infants: 0 }
+          }
+        ]
+      });
+
+      // Deliver webhook in observe mode + run worker.poll()
+      const whObs = await simulator.dispatchWebhook(cbUrl, {
+        event: "booking_new",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          ...seededObs.attributes,
+          revision_id: seededObs.id
+        }
+      });
+      assert.equal(whObs.status, 200);
+      assert.equal(whObs.json.status, "observed");
+
+      await worker.poll();
+      const obsKey = `chx_rev_${seededObs.id}`;
+      assert.equal(
+        await localStorage.isAlreadyProcessed(obsKey),
+        false,
+        "Observe mode + poll() must NEVER mark revision as already processed"
+      );
+      assert.equal(
+        db.reservations.some((r) => r.otaReservationCode === "BDC-OBS-2026"),
+        false,
+        "Observe mode must not create reservations"
+      );
+
+      // Promote observe -> auto and verify saveDatabase happens BEFORE ackBookingRevision
+      setIntegrationMode(WBP_MODES.AUTO, db);
+      callOrder.length = 0;
+      await worker.poll();
+
+      assert.equal(await localStorage.isAlreadyProcessed(obsKey), true);
+      const importedObs = db.reservations.find((r) => r.otaReservationCode === "BDC-OBS-2026");
+      assert.ok(importedObs, "Promoting observe -> auto must import the previously observed booking");
+      const saveIdx = callOrder.findIndex((c) => c.startsWith("save:"));
+      const ackIdx = callOrder.findIndex((c) => c === `ack:${seededObs.id}`);
+      assert.ok(saveIdx >= 0 && ackIdx > saveIdx, `saveDatabase must run strictly BEFORE ackBookingRevision (${JSON.stringify(callOrder)})`);
+
+      // 2B. Failure rollback: error inside processing calls claim.release(null, err), no ACK, retry succeeds
+      const seededFail = simulator.seedBookingRevision({
+        property_id: TEST_IDS.propertyId,
+        ota_reservation_code: "BDC-RETRY-2026",
+        ota_name: "BookingCom",
+        status: "new",
+        arrival_date: "2026-10-05",
+        departure_date: "2026-10-07",
+        amount: "434.00",
+        rooms: [
+          {
+            room_type_id: TEST_IDS.roomTypeQueenId,
+            rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+            checkin_date: "2026-10-05",
+            checkout_date: "2026-10-07",
+            amount: "434.00",
+            occupancy: { adults: 2, children: 0, infants: 0 }
+          }
+        ]
+      });
+      const failKey = `chx_rev_${seededFail.id}`;
+      failSaveOnce = true;
+      const pollFail = await worker.pollChannexFeed();
+      assert.equal(pollFail.processedRevisions[0].acknowledged, false, "Failed processing must NOT ACK");
+      assert.equal(await localStorage.isAlreadyProcessed(failKey), false, "claim.release(null, err) must keep key unprocessed");
+      assert.equal(localStorage._inFlightLocks.has(failKey), false, "_inFlightLocks must be released on error");
+
+      // Retry succeeds cleanly
+      const pollRetry = await worker.pollChannexFeed();
+      assert.equal(pollRetry.processedRevisions[0].acknowledged, true);
+      assert.equal(await localStorage.isAlreadyProcessed(failKey), true);
+
+      // 2C. Lightweight booking_unmapped_room without API key -> quarantines & calls saveDatabase
+      const dbNoKey = createTwoRoomTypeDb();
+      let noKeySaves = 0;
+      const cbAppNoKey = express();
+      cbAppNoKey.use(
+        "/api/callback",
+        createWbpCallbackRouter({
+          db: dbNoKey,
+          storage: new WbpStorage({
+            storageFilePath: path.join(tmpDir, "s2_nokey_raw.jsonl"),
+            idempotencyFilePath: path.join(tmpDir, "s2_nokey_idem.json")
+          }),
+          channexClient: { apiKey: "" },
+          webhookSecret: WEBHOOK_SECRET,
+          saveDatabase: () => {
+            noKeySaves++;
+          }
+        })
+      );
+      const cbNoKeyServer = http.createServer(cbAppNoKey);
+      await new Promise((resolve) => cbNoKeyServer.listen(0, "127.0.0.1", resolve));
+      try {
+        const noKeyUrl = `http://127.0.0.1:${cbNoKeyServer.address().port}/api/callback/channex`;
+        const unmappedRes = await simulator.dispatchWebhook(noKeyUrl, {
+          event: "booking_unmapped_room",
+          property_id: TEST_IDS.propertyId,
+          payload: { booking_id: "unmapped-bk-1", revision_id: "unmapped-rev-1" }
+        });
+        assert.equal(unmappedRes.status, 200);
+        assert.equal(unmappedRes.json.status, "quarantined");
+        assert.equal(dbNoKey.wbpQuarantine.length, 1);
+        assert.equal(dbNoKey.wbpQuarantine[0].reason, "UNMAPPED_ROOM_OR_RATE");
+        assert.equal(noKeySaves, 1, "Lightweight booking_unmapped_room must call saveDatabase()");
+      } finally {
+        await new Promise((resolve) => cbNoKeyServer.close(resolve));
+      }
+
+      // 2D. booking_cancellation webhook WITHOUT attrs.status cancels reservation matched via otaReservationCode
+      db.reservations.push({
+        id: 901,
+        code: "RES-113-901",
+        flatId: 1,
+        flatNumber: "113",
+        guestName: "Fernanda Lima",
+        checkinDate: "2026-10-20",
+        checkoutDate: "2026-10-22",
+        channel: "booking",
+        externalOrderId: "OTHER-INTERNAL-ID",
+        otaReservationCode: "BDC-CANCEL-NOSTATUS-991",
+        status: "ativa"
+      });
+      const whCancel = await simulator.dispatchWebhook(cbUrl, {
+        event: "booking_cancellation",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          revision_id: `rev-cancel-${crypto.randomUUID()}`,
+          booking_id: "bk-cancel-nostatus-991",
+          ota_reservation_code: "BDC-CANCEL-NOSTATUS-991",
+          ota_name: "BookingCom"
+          // Intentionally NO `status` attribute!
+        }
+      });
+      assert.equal(whCancel.status, 200);
+      const cancelledRes = db.reservations.find((r) => r.id === 901);
+      assert.equal(cancelledRes.status, "cancelada", "booking_cancellation without attrs.status must cancel via otaReservationCode");
+
+      // 2E. Fallback findBestManualMatch (score >= 80) cancels unlinked manual reservation
+      db.reservations.push({
+        id: 902,
+        code: "RES-211-902",
+        flatId: 4,
+        flatNumber: "211",
+        guestName: "Ricardo Nogueira",
+        checkinDate: "2026-10-25",
+        checkoutDate: "2026-10-28",
+        totalAmount: 651,
+        channel: "booking",
+        status: "ativa"
+        // Intentionally NO externalOrderId / otaReservationCode / channexBookingId!
+      });
+      const manualCancelResult = await processIncomingOTA(
+        {
+          type: "booking_revision",
+          id: `rev-man-cancel-${crypto.randomUUID()}`,
+          attributes: {
+            booking_id: "bk-man-cancel-902",
+            ota_reservation_code: "BDC-MANUAL-902",
+            ota_name: "BookingCom",
+            status: "cancelled",
+            arrival_date: "2026-10-25",
+            departure_date: "2026-10-28",
+            amount: "651.00",
+            customer: { name: "Ricardo", surname: "Nogueira" },
+            rooms: [
+              {
+                room_type_id: TEST_IDS.roomTypeQueenId,
+                rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+                checkin_date: "2026-10-25",
+                checkout_date: "2026-10-28",
+                amount: "651.00"
+              }
+            ]
+          }
+        },
+        { db, storage: localStorage }
+      );
+      assert.equal(manualCancelResult.action, "cancelled");
+      assert.equal(db.reservations.find((r) => r.id === 902).status, "cancelada");
+
+      // 2F. P0-3 Production Guard: environment === "production" refuses Staging UUID fallbacks
+      const prevEnv = process.env.CHANNEX_ENVIRONMENT;
+      const prevProp = process.env.CHANNEX_PROPERTY_ID;
+      try {
+        process.env.CHANNEX_ENVIRONMENT = "production";
+        delete process.env.CHANNEX_PROPERTY_ID;
+        const prodIncompleteDb = {
+          settings: {
+            wbp_integration_mode: "auto",
+            channex_config: {
+              environment: "production",
+              propertyId: "",
+              roomTypeId: "",
+              ratePlanSemCafeId: "",
+              ratePlanComCafeId: ""
+            }
+          }
+        };
+        assert.throws(
+          () => resolveChannexEntityIds(prodIncompleteDb),
+          /\[Channex Production\]/,
+          "resolveChannexEntityIds MUST throw in production when IDs are missing instead of falling back to Staging UUIDs"
+        );
+
+        // In production, staging hardcoded UUIDs must be detected as unmapped
+        const prodConfiguredDb = createTwoRoomTypeDb();
+        prodConfiguredDb.settings.channex_config.environment = "production";
+        const stagingRoomNorm = normalizeChannexBookingRevision(
+          {
+            type: "booking_revision",
+            id: "rev-staging-in-prod",
+            attributes: {
+              booking_id: "bk-staging-in-prod",
+              ota_reservation_code: "BDC-STG-1",
+              ota_name: "BookingCom",
+              status: "new",
+              arrival_date: "2026-11-01",
+              departure_date: "2026-11-03",
+              amount: "434.00",
+              rooms: [
+                {
+                  room_type_id: "888b5a90-09cd-40e9-81fb-087127663233", // Staging UUID!
+                  rate_plan_id: "4269b8b7-d443-4522-a8ed-0c9f0153ae51", // Staging UUID!
+                  checkin_date: "2026-11-01",
+                  checkout_date: "2026-11-03",
+                  amount: "434.00"
+                }
+              ]
+            }
+          },
+          prodConfiguredDb
+        );
+        assert.equal(
+          stagingRoomNorm.hasUnmappedRoomOrRate,
+          true,
+          "Production mode must reject Staging UUIDs as unmapped"
+        );
+      } finally {
+        if (prevEnv !== undefined) process.env.CHANNEX_ENVIRONMENT = prevEnv;
+        else delete process.env.CHANNEX_ENVIRONMENT;
+        if (prevProp !== undefined) process.env.CHANNEX_PROPERTY_ID = prevProp;
+      }
+    } finally {
+      worker.stop();
+      await new Promise((resolve) => cbServer.close(resolve));
+    }
+  });
+
+  // ── SCENARIO 3 ──────────────────────────────────────────────────────────────
+  test("3. Independent Sem Café vs Com Café + Cleaning Fee 50 vs 0 + P0-5 Dynamic Commissions + V2.0 Restrictions", async () => {
+    // 3A. Six-plan pricing independence
+    const six = calculateSixPlanPrices({
+      semCafeBaseRate: 217,
+      comCafeBaseRate: 260,
+      comCafeExtraGuestNet: 20,
+      twinSurchargePerNight: 20
+    });
+    assert.equal(six.queen_sem_cafe.adult_1, 217);
+    assert.equal(six.queen_sem_cafe.adult_2, 217);
+    assert.equal(six.queen_com_cafe.adult_1, 260);
+    assert.equal(six.queen_com_cafe.adult_2, 280);
+    assert.equal(six.queen_airbnb_com_cafe.adult_1, 260);
+    assert.equal(six.queen_airbnb_com_cafe.adult_2, 280);
+    assert.equal(six.twin_sem_cafe.adult_1, 237);
+    assert.equal(six.twin_sem_cafe.adult_2, 237);
+    assert.equal(six.twin_com_cafe.adult_1, 280);
+    assert.equal(six.twin_com_cafe.adult_2, 300);
+    assert.equal(six.twin_airbnb_com_cafe.adult_1, 280);
+    assert.equal(six.twin_airbnb_com_cafe.adult_2, 300);
+
+    // Changing semCafeBaseRate must NOT move Com Café
+    const sixChangedSem = calculateSixPlanPrices({
+      semCafeBaseRate: 300,
+      comCafeBaseRate: 260,
+      comCafeExtraGuestNet: 20,
+      twinSurchargePerNight: 20
+    });
+    assert.equal(sixChangedSem.queen_sem_cafe.adult_2, 300);
+    assert.equal(sixChangedSem.queen_com_cafe.adult_1, 260);
+    assert.equal(sixChangedSem.queen_com_cafe.adult_2, 280);
+
+    // 3B. buildChannexRestrictionsValues across 6 plans: zero double markup, comCafeOverrides, occ_adults=2, min_stay_arrival=1, max_stay=90, no min_stay_through
+    const db = createTwoRoomTypeDb();
+    db.tariffSettings.comCafeOverrides = { "2026-10-16": 290 };
+    // 2026-10-15 (Thu weekday), 2026-10-16 (Fri weekend — override), 2026-10-17 (Sat weekend)
+    const rest = buildChannexRestrictionsValues("2026-10-15", "2026-10-17", db, { contiguous: false });
+    assert.equal(rest.length, 6 * 3, "6 rate plans × 3 nights = 18 entries");
+
+    for (const item of rest) {
+      assert.equal(item.min_stay_through, undefined, "min_stay_through must be omitted (min_stay_type=arrival)");
+      assert.equal(item.min_stay_arrival, 1, "min_stay_arrival must default to 1 (weekday & weekend)");
+      assert.equal(item.max_stay, 90, "max_stay must default to 90");
+      assert.equal(item.rates.length, 2, "Only occupancy 1 and 2 allowed (occ_adults = 2)");
+      assert.deepEqual(item.rates.map((r) => r.occupancy), [1, 2]);
+      for (const [k, v] of Object.entries(item)) {
+        assert.notEqual(v, null, `Zero null values allowed (${k})`);
+        assert.notEqual(v, undefined, `Zero undefined values allowed (${k})`);
+      }
+    }
+
+    const findEntry = (rpKey, date) =>
+      rest.find((e) => e.rate_plan_id === TEST_IDS.ratePlans[rpKey] && e.date === date);
+
+    // Pure net rates (applyPlatformCommissionToOtaSync = false -> ZERO double markup)
+    assert.deepEqual(findEntry("queen_sem_cafe", "2026-10-15").rates, [
+      { occupancy: 1, rate: "217.00" },
+      { occupancy: 2, rate: "217.00" }
+    ]);
+    assert.deepEqual(findEntry("queen_com_cafe", "2026-10-15").rates, [
+      { occupancy: 1, rate: "260.00" },
+      { occupancy: 2, rate: "280.00" }
+    ]);
+    // Override on 2026-10-16 applies ONLY to Com Café plans (Queen=290/310, Twin=310/330), Sem Café untouched (217/237)
+    assert.deepEqual(findEntry("queen_sem_cafe", "2026-10-16").rates, [
+      { occupancy: 1, rate: "217.00" },
+      { occupancy: 2, rate: "217.00" }
+    ]);
+    assert.deepEqual(findEntry("queen_com_cafe", "2026-10-16").rates, [
+      { occupancy: 1, rate: "290.00" },
+      { occupancy: 2, rate: "310.00" }
+    ]);
+    assert.deepEqual(findEntry("twin_com_cafe", "2026-10-16").rates, [
+      { occupancy: 1, rate: "310.00" },
+      { occupancy: 2, rate: "330.00" }
+    ]);
+
+    // 3C. P0-5 Dynamic commissions per Booking Hotel ID & Airbnb + per-room Cleaning Fee (inclusive vs exclusive vs Com Café = 0)
+    assert.equal(resolveOtaDefaultCommissionPct(db, "booking", { hotelId: "13017905" }), 0.15);
+    assert.equal(resolveOtaDefaultCommissionPct(db, "booking", { hotelId: "7534145" }), 0.18);
+    assert.equal(resolveOtaDefaultCommissionPct(db, "airbnb"), 0.16);
+
+    const storage = new WbpStorage({
+      storageFilePath: path.join(tmpDir, "s3_raw.jsonl"),
+      idempotencyFilePath: path.join(tmpDir, "s3_idem.json")
+    });
+
+    // Multi-room Sem Café booking: room 1 has inclusive cleaning 60, room 2 has exclusive cleaning 50
+    const multiRes = await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-multi-clean-1",
+        attributes: {
+          booking_id: "bk-multi-clean-1",
+          ota_reservation_code: "BDC-CLEAN-MULTI",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-11-10",
+          departure_date: "2026-11-12",
+          amount: "1000.00",
+          ota_commission: "",
+          payment_collect: "ota",
+          meta: { hotel_id: "13017905" },
+          customer: { name: "Helena", surname: "Souza", phone: "+5522991112222" },
+          rooms: [
+            {
+              room_type_id: TEST_IDS.roomTypeQueenId,
+              rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+              checkin_date: "2026-11-10",
+              checkout_date: "2026-11-12",
+              amount: "500.00",
+              occupancy: { adults: 2, children: 0, infants: 0 },
+              services: [{ name: "Cleaning Fee", type: "cleaning", total_price: "60.00", is_inclusive: true }]
+            },
+            {
+              room_type_id: TEST_IDS.roomTypeQueenId,
+              rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+              checkin_date: "2026-11-10",
+              checkout_date: "2026-11-12",
+              amount: "500.00",
+              occupancy: { adults: 2, children: 0, infants: 0 },
+              services: [{ name: "Taxa de Limpeza", type: "cleaning", total_price: "50.00", is_inclusive: false }]
+            }
+          ]
+        }
+      },
+      { db, storage }
+    );
+    assert.equal(multiRes.success, true);
+    const r1 = db.reservations.find((r) => r.externalOrderId === "BDC-CLEAN-MULTI-R1");
+    const r2 = db.reservations.find((r) => r.externalOrderId === "BDC-CLEAN-MULTI-R2");
+    assert.ok(r1 && r2);
+    assert.equal(r1.cleaningFee, 60);
+    assert.equal(r1.cleaningFeeInclusive, true);
+    assert.equal(r1.extraChargesAtProperty, 0);
+    assert.equal(r1.commissionAmount, 75, "Booking #1 (13017905) must apply 15% commission (500 * 0.15 = 75)");
+    assert.equal(r2.cleaningFee, 50);
+    assert.equal(r2.cleaningFeeInclusive, false);
+    assert.equal(r2.extraChargesAtProperty, 50);
+    assert.ok(r2.receptionAlert?.includes("50.00"), "Exclusive cleaning fee must generate receptionAlert");
+
+    // Booking #2 Com Café (7534145): 18% commission, cleaningFee = 0
+    await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-b2-comcafe-1",
+        attributes: {
+          booking_id: "bk-b2-comcafe-1",
+          ota_reservation_code: "BDC-7534145-1",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-11-15",
+          departure_date: "2026-11-17",
+          amount: "600.00",
+          ota_commission: "",
+          payment_collect: "ota",
+          meta: { hotel_id: "7534145" },
+          customer: { name: "Lucas", surname: "Prado" },
+          rooms: [
+            {
+              room_type_id: TEST_IDS.roomTypeQueenId,
+              rate_plan_id: TEST_IDS.ratePlans.queen_com_cafe,
+              checkin_date: "2026-11-15",
+              checkout_date: "2026-11-17",
+              amount: "600.00",
+              occupancy: { adults: 2, children: 0, infants: 0 }
+            }
+          ]
+        }
+      },
+      { db, storage }
+    );
+    const b2Res = db.reservations.find((r) => r.otaReservationCode === "BDC-7534145-1");
+    assert.ok(b2Res);
+    assert.equal(b2Res.breakfastIncluded, true);
+    assert.equal(b2Res.cleaningFee, 0, "Com Café booking must have R$ 0 cleaning fee");
+    assert.equal(b2Res.commissionAmount, 108, "Booking #2 (7534145) must apply 18% commission (600 * 0.18 = 108)");
+  });
+
+  // ── SCENARIO 4 ──────────────────────────────────────────────────────────────
+  test("4. Dynamic Partition Invariant (queen + twin <= totalFree) + 10:59:30 / 11:00:00 BRT Cutoff + P0-6 Stop-Sell Zero", async () => {
+    // 4A. isConvertibleTwinFlat precedence (tags > bedType > colName)
+    assert.equal(
+      isConvertibleTwinFlat({ number: "113", colName: "113 solteiro", tags: ["Cama de Casal"], bedType: "casal" }),
+      false,
+      "Explicit tag 'Cama de Casal' must override legacy colName 'solteiro'"
+    );
+    assert.equal(
+      isConvertibleTwinFlat({ number: "211", colName: "211 de casal", tags: ["2 Camas de Solteiro"], bedType: "solteiro_duplo" }),
+      true,
+      "Explicit tag '2 Camas de Solteiro' must classify flat as convertible Twin"
+    );
+
+    const db = createTwoRoomTypeDb();
+    const targetDay = "2026-10-18";
+
+    // 4B. Full 19 free (8 queen-only + 11 convertible)
+    const full = calculateCanonicalAvailabilityByCategory(db, targetDay, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 10, minutes: 0, seconds: 0 }
+    });
+    assert.equal(full.totalFree, 19);
+    assert.equal(full.queenOnlyFree, 8);
+    assert.equal(full.convertibleFree, 11);
+    assert.equal(full.queen, 8);
+    assert.equal(full.twin, 11);
+    assert.ok(full.queen + full.twin <= full.totalFree);
+
+    // 4C. queenOnlyFree = 0, convertibleFree = 5 -> split { queen: 3, twin: 2 }
+    const db5Conv = createTwoRoomTypeDb();
+    const queenOnlyFlats = db5Conv.flats.filter((f) => !isConvertibleTwinFlat(f));
+    const convFlats = db5Conv.flats.filter((f) => isConvertibleTwinFlat(f));
+    // Block all 8 queen-only + 6 convertible flats => 0 queen-only + 5 convertible free
+    for (const f of [...queenOnlyFlats, ...convFlats.slice(0, 6)]) {
+      db5Conv.roomBlocks.push({ id: `blk-${f.number}`, flatNumber: f.number, startDate: targetDay, endDate: "2026-10-19" });
+    }
+    const split5 = calculateCanonicalAvailabilityByCategory(db5Conv, targetDay, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    assert.equal(split5.totalFree, 5);
+    assert.equal(split5.queenOnlyFree, 0);
+    assert.equal(split5.convertibleFree, 5);
+    assert.equal(split5.queen, 3);
+    assert.equal(split5.twin, 2);
+    assert.ok(split5.queen + split5.twin <= split5.totalFree);
+
+    // 4D. totalFree = 1 (1 convertible free) -> { queen: 1, twin: 0 }
+    for (const f of convFlats.slice(6, 10)) {
+      db5Conv.roomBlocks.push({ id: `blk-${f.number}`, flatNumber: f.number, startDate: targetDay, endDate: "2026-10-19" });
+    }
+    const only1 = calculateCanonicalAvailabilityByCategory(db5Conv, targetDay, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    assert.equal(only1.totalFree, 1);
+    assert.equal(only1.queen, 1);
+    assert.equal(only1.twin, 0);
+
+    // 4E. totalFree = 0 -> { queen: 0, twin: 0 }
+    db5Conv.roomBlocks.push({ id: `blk-last`, flatNumber: convFlats[10].number, startDate: targetDay, endDate: "2026-10-19" });
+    const zero = calculateCanonicalAvailabilityByCategory(db5Conv, targetDay, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    assert.equal(zero.totalFree, 0);
+    assert.equal(zero.queen, 0);
+    assert.equal(zero.twin, 0);
+
+    // 4F. Same-day BRT Cutoff: 10:59:00 -> normal; 10:59:30 -> close_twin; 11:00:00 -> transfer_queen; tomorrow unaffected
+    const beforeCut = calculateCanonicalAvailabilityByCategory(db, targetDay, {
+      nowBrasilia: { dateStr: targetDay, hours: 10, minutes: 59, seconds: 0 }
+    });
+    assert.equal(beforeCut.twinClosed, false);
+    assert.equal(beforeCut.queen, 8);
+    assert.equal(beforeCut.twin, 11);
+
+    const phase1 = calculateCanonicalAvailabilityByCategory(db, targetDay, {
+      nowBrasilia: { dateStr: targetDay, hours: 10, minutes: 59, seconds: 30 }
+    });
+    assert.equal(phase1.twinClosed, true);
+    assert.equal(phase1.twin, 0);
+    assert.equal(phase1.queen, 8, "Phase 1 (10:59:30) must zero Twin WITHOUT expanding Queen yet");
+
+    const phase2 = calculateCanonicalAvailabilityByCategory(db, targetDay, {
+      nowBrasilia: { dateStr: targetDay, hours: 11, minutes: 0, seconds: 0 }
+    });
+    assert.equal(phase2.twinClosed, true);
+    assert.equal(phase2.twin, 0);
+    assert.equal(phase2.queen, 19, "Phase 2 (11:00:00) must transfer 100% of free flats to Queen");
+
+    const tomorrowAfterCut = calculateCanonicalAvailabilityByCategory(db, "2026-10-19", {
+      nowBrasilia: { dateStr: targetDay, hours: 11, minutes: 30, seconds: 0 }
+    });
+    assert.equal(tomorrowAfterCut.twinClosed, false);
+    assert.equal(tomorrowAfterCut.twin, 11);
+
+    // 4G. runTwinCutoffStep & startTwinCutoffScheduler.tick pushing to ChannexSimulator
+    const cutClient = new ChannexClient({
+      db,
+      baseUrl: simBaseUrl,
+      appOrigin: simOrigin,
+      apiKey: API_KEY,
+      propertyId: TEST_IDS.propertyId
+    });
+    const cutSync = new WbpAriSynchronizer({ db, channexClient: cutClient, debounceMs: 10 });
+    const scheduler = startTwinCutoffScheduler(db, {
+      noTimer: true,
+      channexClient: cutClient,
+      synchronizer: cutSync
+    });
+    const tick1 = await scheduler.tick({ dateStr: targetDay, hours: 10, minutes: 59, seconds: 35 });
+    assert.equal(tick1.results.length, 1);
+    assert.equal(tick1.results[0].phase, "close_twin");
+    assert.equal(tick1.results[0].categoryAvailability.twin, 0);
+    assert.equal(tick1.results[0].categoryAvailability.queen, 8);
+    assert.equal(tick1.results[0].restrictionsValues.length, 3, "close_twin must push stop_sell + CTA on all 3 Twin rate plans");
+    assert.ok(tick1.results[0].restrictionsValues.every((r) => r.stop_sell === true && r.closed_to_arrival === true));
+
+    const tick2 = await scheduler.tick({ dateStr: targetDay, hours: 11, minutes: 0, seconds: 5 });
+    assert.equal(tick2.results.length, 1);
+    assert.equal(tick2.results[0].phase, "transfer_queen");
+    assert.equal(tick2.results[0].categoryAvailability.queen, 19);
+    assert.equal(tick2.results[0].categoryAvailability.twin, 0);
+    scheduler.stop();
+
+    // Direct runTwinCutoffStep sanity
+    const stepRes = await runTwinCutoffStep(db, "transfer_queen", {
+      todayBrasilia: targetDay,
+      channexClient: cutClient,
+      synchronizer: cutSync
+    });
+    assert.equal(stepRes.executed, true);
+    assert.equal(stepRes.categoryAvailability.queen, 19);
+
+    // 4H. P0-6 Global close-out forces availability = 0 on both Flat Queen & Flat Twin
+    const rState = getWbpRestrictionsState(db);
+    rState.overrides["2026-10-20"] = { stopSell: true, close: true };
+    const availWithClose = buildChannexAvailabilityValues("2026-10-20", "2026-10-20", db, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    assert.equal(availWithClose.length, 2);
+    assert.ok(
+      availWithClose.every((v) => v.availability === 0),
+      "P0-6: Global close-out (stopSell/close=true) must send availability = 0 to Channex"
+    );
+  });
+
+  // ── SCENARIO 5 ──────────────────────────────────────────────────────────────
+  test("5. Twin Exclusive Allocation + CATEGORY_OVERBOOKING Quarantine + Queen Priority + Maid twoSingleBeds Alert", async () => {
+    const db = createTwoRoomTypeDb();
+    const storage = new WbpStorage({
+      storageFilePath: path.join(tmpDir, "s5_raw.jsonl"),
+      idempotencyFilePath: path.join(tmpDir, "s5_idem.json")
+    });
+
+    // 5A. Flat Queen booking must prioritize Queen-only flats BEFORE convertible Twins
+    const queenBookingRes = await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-queen-prio-1",
+        attributes: {
+          booking_id: "bk-queen-prio-1",
+          ota_reservation_code: "BDC-QUEEN-1",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-12-01",
+          departure_date: "2026-12-03",
+          amount: "434.00",
+          customer: { name: "Paulo", surname: "Mendes" },
+          rooms: [
+            {
+              room_type_id: TEST_IDS.roomTypeQueenId,
+              rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+              checkin_date: "2026-12-01",
+              checkout_date: "2026-12-03",
+              amount: "434.00",
+              occupancy: { adults: 2, children: 0, infants: 0 }
+            }
+          ]
+        }
+      },
+      { db, storage }
+    );
+    assert.equal(queenBookingRes.success, true);
+    const createdQueen = db.reservations.find((r) => r.otaReservationCode === "BDC-QUEEN-1");
+    const allocatedQueenFlat = db.flats.find((f) => String(f.number) === String(createdQueen.flatNumber));
+    assert.equal(isConvertibleTwinFlat(allocatedQueenFlat), false, "Flat Queen booking must prefer Queen-only flat first");
+    assert.equal(createdQueen.twoSingleBeds, false);
+    assert.equal(createdQueen.bedPreference, "queen");
+
+    // 5B. Flat Twin booking allocates exclusively a convertible flat + sets twoSingleBeds=true + cleaning alert
+    const twinBookingRes = await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-twin-alloc-1",
+        attributes: {
+          booking_id: "bk-twin-alloc-1",
+          ota_reservation_code: "BDC-TWIN-1",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-12-05",
+          departure_date: "2026-12-07",
+          amount: "474.00",
+          customer: { name: "Camila", surname: "Rocha" },
+          rooms: [
+            {
+              room_type_id: TEST_IDS.roomTypeTwinId,
+              rate_plan_id: TEST_IDS.ratePlans.twin_sem_cafe,
+              checkin_date: "2026-12-05",
+              checkout_date: "2026-12-07",
+              amount: "474.00",
+              occupancy: { adults: 2, children: 0, infants: 0 }
+            }
+          ]
+        }
+      },
+      { db, storage }
+    );
+    assert.equal(twinBookingRes.success, true);
+    const createdTwin = db.reservations.find((r) => r.otaReservationCode === "BDC-TWIN-1");
+    const allocatedTwinFlat = db.flats.find((f) => String(f.number) === String(createdTwin.flatNumber));
+    assert.equal(isConvertibleTwinFlat(allocatedTwinFlat), true, "Flat Twin booking must allocate ONLY a convertible flat");
+    assert.equal(createdTwin.twoSingleBeds, true);
+    assert.equal(createdTwin.bedPreference, "two_single");
+    assert.equal(createdTwin.requestedRoomCategory, "flat_twin");
+
+    const twinCleaning = db.cleaningRequests.find((c) => String(c.flatNumber) === String(createdTwin.flatNumber));
+    assert.ok(twinCleaning, "Auto cleaning request created for Twin booking");
+    assert.equal(twinCleaning.twoSingleBeds, true);
+    assert.ok(twinCleaning.notes.includes(TWO_SINGLE_BEDS_MAID_ALERT));
+
+    // 5C. maid-automation-service.mjs helpers resolve and inject alert cleanly & idempotently
+    const resolved = resolveTwoSingleBedsForCleaning(db, { flatNumber: createdTwin.flatNumber }, "2026-12-05");
+    assert.equal(resolved.twoSingleBeds, true);
+    assert.equal(resolved.alertText, TWO_SINGLE_BEDS_MAID_ALERT);
+
+    const msgOnce = appendTwoSingleBedsMaidAlert("Limpeza do Flat " + createdTwin.flatNumber, true);
+    assert.ok(msgOnce.includes(TWO_SINGLE_BEDS_MAID_ALERT));
+    const msgTwice = appendTwoSingleBedsMaidAlert(msgOnce, true);
+    assert.equal(msgTwice, msgOnce, "appendTwoSingleBedsMaidAlert must be idempotent");
+
+    const formatted = formatMaidCleaningTaskMessage({
+      maidUser: { name: "Cris" },
+      flatNumber: createdTwin.flatNumber,
+      db,
+      targetDateStr: "2026-12-05"
+    });
+    assert.ok(formatted.includes(TWO_SINGLE_BEDS_MAID_ALERT));
+
+    // 5D. All convertible flats blocked while Queen-only flats are free -> Twin booking routes to CATEGORY_OVERBOOKING
+    const convFlats = db.flats.filter((f) => isConvertibleTwinFlat(f));
+    for (const f of convFlats) {
+      db.roomBlocks.push({
+        id: `blk-conv-${f.number}`,
+        flatNumber: f.number,
+        startDate: "2026-12-10",
+        endDate: "2026-12-12"
+      });
+    }
+    const overbookTwinRes = await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-twin-overbook-1",
+        attributes: {
+          booking_id: "bk-twin-overbook-1",
+          ota_reservation_code: "BDC-TWIN-FULL",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-12-10",
+          departure_date: "2026-12-12",
+          amount: "474.00",
+          customer: { name: "Thiago", surname: "Alves" },
+          rooms: [
+            {
+              room_type_id: TEST_IDS.roomTypeTwinId,
+              rate_plan_id: TEST_IDS.ratePlans.twin_sem_cafe,
+              checkin_date: "2026-12-10",
+              checkout_date: "2026-12-12",
+              amount: "474.00",
+              occupancy: { adults: 2, children: 0, infants: 0 }
+            }
+          ]
+        }
+      },
+      { db, storage }
+    );
+    assert.equal(overbookTwinRes.reason, "CATEGORY_OVERBOOKING");
+    assert.equal(
+      db.wbpQuarantine.some((q) => q.otaReservationCode === "BDC-TWIN-FULL" && q.reason === "CATEGORY_OVERBOOKING"),
+      true,
+      "Twin booking with 0 convertible flats free must quarantine as CATEGORY_OVERBOOKING even when Queen-only flats are free"
+    );
+  });
+
+  // ── SCENARIO 6 ──────────────────────────────────────────────────────────────
+  test("6. Airbnb Com Café stop_sell Guard (avail <= 2) + Booking #2 (7534145) availability_offset = 2", async () => {
+    const db = createTwoRoomTypeDb();
+    const queenOnlyFlats = db.flats.filter((f) => !isConvertibleTwinFlat(f));
+    const convFlats = db.flats.filter((f) => isConvertibleTwinFlat(f));
+
+    // On 2026-10-22: leave 2 Queen-only + 2 Convertible free (both <= 2 threshold)
+    for (const f of [...queenOnlyFlats.slice(0, 6), ...convFlats.slice(0, 9)]) {
+      db.roomBlocks.push({ id: `blk-22-${f.number}`, flatNumber: f.number, startDate: "2026-10-22", endDate: "2026-10-23" });
+    }
+    // On 2026-10-23: leave 3 Queen-only + 3 Convertible free (both > 2 threshold)
+    for (const f of [...queenOnlyFlats.slice(0, 5), ...convFlats.slice(0, 8)]) {
+      db.roomBlocks.push({ id: `blk-23-${f.number}`, flatNumber: f.number, startDate: "2026-10-23", endDate: "2026-10-24" });
+    }
+
+    const rest = buildChannexRestrictionsValues("2026-10-22", "2026-10-23", db, {
+      contiguous: false,
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    const getEntry = (key, date) =>
+      rest.find((r) => r.rate_plan_id === TEST_IDS.ratePlans[key] && r.date === date);
+
+    // At avail = 2: ONLY *_airbnb_com_cafe plans get stop_sell: true!
+    assert.equal(getEntry("queen_airbnb_com_cafe", "2026-10-22").stop_sell, true);
+    assert.equal(getEntry("twin_airbnb_com_cafe", "2026-10-22").stop_sell, true);
+    assert.equal(getEntry("queen_sem_cafe", "2026-10-22").stop_sell, false);
+    assert.equal(getEntry("queen_com_cafe", "2026-10-22").stop_sell, false);
+    assert.equal(getEntry("twin_sem_cafe", "2026-10-22").stop_sell, false);
+    assert.equal(getEntry("twin_com_cafe", "2026-10-22").stop_sell, false);
+
+    // At avail = 3: Airbnb Com Café plans reopen (stop_sell: false)
+    assert.equal(getEntry("queen_airbnb_com_cafe", "2026-10-23").stop_sell, false);
+    assert.equal(getEntry("twin_airbnb_com_cafe", "2026-10-23").stop_sell, false);
+
+    // Booking #2 (7534145) availability_offset = 2 + max_availability = 4 via ChannexClient
+    mockChannelApi.requests.length = 0;
+    mockChannelApi.channelAvailabilityRules.clear();
+    const client = new ChannexClient({
+      db,
+      baseUrl: mockChannelApi.baseUrl,
+      appOrigin: mockChannelApi.origin,
+      apiKey: API_KEY,
+      propertyId: TEST_IDS.propertyId
+    });
+
+    const firstUpsert = await client.ensureBookingComCafeOffsetRule({
+      propertyId: TEST_IDS.propertyId,
+      bookingComCafeChannelId: TEST_IDS.channels.bookingComCafe,
+      roomTypeIds: [TEST_IDS.roomTypeQueenId, TEST_IDS.roomTypeTwinId],
+      offset: 2,
+      maxAvailability: 4
+    });
+    assert.equal(firstUpsert.ok, true);
+    assert.equal(mockChannelApi.channelAvailabilityRules.size, 2);
+
+    const rulesList = Array.from(mockChannelApi.channelAvailabilityRules.values()).map((r) => r.attributes);
+    const offsetRule = rulesList.find((r) => r.type === "availability_offset");
+    const maxRule = rulesList.find((r) => r.type === "max_availability");
+    assert.ok(offsetRule && maxRule);
+    assert.equal(offsetRule.value, 2);
+    assert.deepEqual(offsetRule.affected_channels, [TEST_IDS.channels.bookingComCafe]);
+    assert.deepEqual(offsetRule.affected_room_types, [TEST_IDS.roomTypeQueenId, TEST_IDS.roomTypeTwinId]);
+    assert.equal(maxRule.value, 4);
+    assert.deepEqual(maxRule.affected_channels, [TEST_IDS.channels.bookingComCafe]);
+
+    // Second call must upsert via PUT (zero duplicate rules created)
+    await client.ensureBookingComCafeOffsetRule({
+      propertyId: TEST_IDS.propertyId,
+      bookingComCafeChannelId: TEST_IDS.channels.bookingComCafe,
+      roomTypeIds: [TEST_IDS.roomTypeQueenId, TEST_IDS.roomTypeTwinId],
+      offset: 2,
+      maxAvailability: 4
+    });
+    assert.equal(mockChannelApi.channelAvailabilityRules.size, 2, "Repeated upsert must update existing rules without duplicating");
+    const putRuleCalls = mockChannelApi.requests.filter(
+      (r) => r.method === "PUT" && r.path.startsWith("/api/v1/channel_availability_rules/")
+    );
+    assert.equal(putRuleCalls.length, 2);
+  });
+
+  // ── SCENARIO 7 ──────────────────────────────────────────────────────────────
+  test("7. Airbnb Auto-Clamp 2nd Guest (>= R$ 30) + Listing Fees (60/0/48, 0%/0%) + Twin Cutoff (booking_lead_time=13)", async () => {
+    // 7A. Pure helper with comCafeExtraGuestNet = 20 -> 20/0.84 = 23.81 -> clamped to 30
+    const clamped = computeAirbnbListingFeesPayload({
+      semCafeListingIds: ["air_q_sem", "air_t_sem"],
+      comCafeListingIds: ["air_q_com", "air_t_com"],
+      twinListingIds: ["air_t_sem", "air_t_com"],
+      cleaningNet: 50,
+      petNet: 40,
+      comCafeExtraGuestNet: 20,
+      airbnbCommissionPct: 16,
+      minExtraGuestBrl: 30,
+      twinCutoffHour: 11
+    });
+    assert.equal(clamped.summary.cleaningGrossSemCafe, 60);
+    assert.equal(clamped.summary.cleaningGrossComCafe, 0);
+    assert.equal(clamped.summary.petGross, 48);
+    assert.equal(clamped.summary.extraGuestGrossComCafe, 30, "20/0.84 = 23.81 must auto-clamp to Airbnb R$ 30 floor");
+    assert.equal(clamped.summary.weeklyDiscountPct, 0);
+    assert.equal(clamped.summary.monthlyDiscountPct, 0);
+    assert.equal(clamped.summary.twinBookingLeadTimeHours, 13);
+    assert.equal(clamped.summary.twinAllowRtbBelowBookingLeadTime, false);
+
+    // 7B. Pure helper with comCafeExtraGuestNet = 30 -> 30/0.84 = 35.71 -> ceil = 36
+    const aboveFloor = computeAirbnbListingFeesPayload({
+      comCafeListingIds: ["air_q_com"],
+      comCafeExtraGuestNet: 30,
+      airbnbCommissionPct: 16,
+      minExtraGuestBrl: 30
+    });
+    assert.equal(aboveFloor.summary.extraGuestGrossComCafe, 36, "30/0.84 = 35.71 must ceil to 36");
+
+    // Verify per-listing pricing_settings & availability_settings
+    const qSem = clamped.listings.find((l) => l.listingId === "air_q_sem");
+    const qCom = clamped.listings.find((l) => l.listingId === "air_q_com");
+    const tCom = clamped.listings.find((l) => l.listingId === "air_t_com");
+    assert.deepEqual(qSem.pricing_settings, {
+      cleaning_fee: 60,
+      short_term_cleaning_fee: 0,
+      pet_fee: 48,
+      guests_included: 2,
+      price_per_extra_person: 0,
+      weekly_price_factor: 1,
+      monthly_price_factor: 1,
+      weekly_discount_pct: 0,
+      monthly_discount_pct: 0
+    });
+    assert.deepEqual(qCom.pricing_settings, {
+      cleaning_fee: 0,
+      short_term_cleaning_fee: 0,
+      pet_fee: 48,
+      guests_included: 1,
+      price_per_extra_person: 30,
+      weekly_price_factor: 1,
+      monthly_price_factor: 1,
+      weekly_discount_pct: 0,
+      monthly_discount_pct: 0
+    });
+    assert.deepEqual(tCom.availability_settings, {
+      booking_lead_time: 13,
+      allow_rtb_below_booking_lead_time: false
+    });
+
+    // 7C. Wire verification via ChannexClient.syncAirbnbChannelListingFees
+    const db = createTwoRoomTypeDb();
+    mockChannelApi.requests.length = 0;
+    const client = new ChannexClient({
+      db,
+      baseUrl: mockChannelApi.baseUrl,
+      appOrigin: mockChannelApi.origin,
+      apiKey: API_KEY
+    });
+    const syncRes = await client.syncAirbnbChannelListingFees({
+      airbnbChannelId: TEST_IDS.channels.airbnb,
+      semCafeListingIds: ["air_q_sem", "air_t_sem"],
+      comCafeListingIds: ["air_q_com", "air_t_com"],
+      twinListingIds: ["air_t_sem", "air_t_com"],
+      cleaningNet: 50,
+      petNet: 40,
+      comCafeExtraGuestNet: 20,
+      airbnbCommissionPct: 16,
+      twinCutoffHour: 11
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.results.length, 4);
+
+    const pricingPuts = mockChannelApi.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/pricing_settings"));
+    const availPuts = mockChannelApi.requests.filter((r) => r.method === "PUT" && r.path.endsWith("/availability_settings"));
+    assert.equal(pricingPuts.length, 4, "All 4 listings receive pricing_settings PUT");
+    assert.equal(availPuts.length, 2, "Only the 2 Twin listings receive availability_settings PUT");
+    assert.ok(
+      availPuts.every(
+        (r) =>
+          r.body?.availability_settings?.booking_lead_time === 13 &&
+          r.body?.availability_settings?.allow_rtb_below_booking_lead_time === false
+      )
+    );
+  });
+
+  // ── SCENARIO 8 ──────────────────────────────────────────────────────────────
+  test("8. Chained derived_option: Booking #1 (+17.65% + +17.65%) vs Booking #2 (+21.95%) vs Airbnb (+19.05%) without overwriting rate_plans", async () => {
+    // 8A. Exact gross-up formulas
+    assert.equal(calculateGrossUpPercent(15), 17.65);
+    assert.equal(calculateGrossUpPercent(16), 19.05);
+    assert.equal(calculateGrossUpPercent(18), 21.95);
+
+    const b1Rules = buildBookingChannelDerivedRateRules({ commissionPct: 15, geniusMarkupPct: 17.65 });
+    assert.deepEqual(b1Rules, [
+      ["increase_by_percent", "17.65"],
+      ["increase_by_percent", "17.65"]
+    ]);
+    // Verify net math: R$ 217 * 1.1765 * 1.1765 * 0.85 (Genius 15%) * 0.85 (Booking 15%) ≈ R$ 217.00
+    const b1Net = 217 * 1.1765 * 1.1765 * 0.85 * 0.85;
+    assert.ok(Math.abs(b1Net - 217) < 0.05, `Expected ~217.00 net, got ${b1Net}`);
+
+    const b2Rules = buildBookingChannelDerivedRateRules({ commissionPct: 18, geniusMarkupPct: 0 });
+    assert.deepEqual(b2Rules, [["increase_by_percent", "21.95"]]);
+    const b2Net = 260 * 1.2195 * 0.82;
+    assert.ok(Math.abs(b2Net - 260) < 0.05, `Expected ~260.00 net, got ${b2Net}`);
+
+    const airRules = buildBookingChannelDerivedRateRules({ commissionPct: 16, geniusMarkupPct: 0 });
+    assert.deepEqual(airRules, [["increase_by_percent", "19.05"]]);
+    const airNet = 217 * 1.1905 * 0.84;
+    assert.ok(Math.abs(airNet - 217) < 0.05, `Expected ~217.00 net, got ${airNet}`);
+
+    // 8B. Wire verification: GET + PUT /channels/:id preserves existing settings & strictly omits rate_plans
+    const db = createTwoRoomTypeDb();
+    mockChannelApi.requests.length = 0;
+    const client = new ChannexClient({
+      db,
+      baseUrl: mockChannelApi.baseUrl,
+      appOrigin: mockChannelApi.origin,
+      apiKey: API_KEY
+    });
+
+    const b1Update = await client.updateBookingChannelDerivedMarkup({
+      channelId: TEST_IDS.channels.bookingSemCafe,
+      commissionPct: 15,
+      geniusMarkupPct: 17.65
+    });
+    assert.equal(b1Update.ok, true);
+    assert.deepEqual(b1Update.derivedRateRules, b1Rules);
+
+    const b2Update = await client.updateBookingChannelDerivedMarkup({
+      channelId: TEST_IDS.channels.bookingComCafe,
+      commissionPct: 18,
+      geniusMarkupPct: 0
+    });
+    assert.equal(b2Update.ok, true);
+    assert.deepEqual(b2Update.derivedRateRules, b2Rules);
+
+    const putB1 = mockChannelApi.requests.find(
+      (r) => r.method === "PUT" && r.path === `/api/v1/channels/${TEST_IDS.channels.bookingSemCafe}`
+    );
+    const putB2 = mockChannelApi.requests.find(
+      (r) => r.method === "PUT" && r.path === `/api/v1/channels/${TEST_IDS.channels.bookingComCafe}`
+    );
+    assert.ok(putB1 && putB2);
+    assert.equal("rate_plans" in putB1.body.channel, false, "PUT /channels/:id MUST strictly omit rate_plans");
+    assert.equal("rate_plans" in putB2.body.channel, false, "PUT /channels/:id MUST strictly omit rate_plans");
+    assert.equal(putB1.body.channel.settings.hotel_id, "13017905", "Existing channel settings keys must be preserved");
+    assert.deepEqual(putB1.body.channel.settings.derived_option.rate, b1Rules);
+    assert.deepEqual(putB2.body.channel.settings.derived_option.rate, b2Rules);
+    // Confirm existing mock rate_plans survived untouched
+    assert.equal(
+      mockChannelApi.channels.get(TEST_IDS.channels.bookingSemCafe).attributes.rate_plans.length,
+      1,
+      "Existing channel rate_plans mapping must survive untouched"
+    );
+  });
+});

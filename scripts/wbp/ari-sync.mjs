@@ -19,8 +19,13 @@
 
 import crypto from "node:crypto";
 import { WBPClient, ChannexClient } from "./client.mjs";
-import { getIntegrationMode, getChannexConfig, getActiveProvider, isWbpEnabled, WBP_MODES } from "./config.mjs";
-import { calculateCanonicalAvailability, CORPFLATS_19_FLATS } from "./availability.mjs";
+import { getIntegrationMode, getChannexConfig, getActiveProvider, isWbpEnabled, isTestEnv, WBP_MODES } from "./config.mjs";
+import {
+  calculateCanonicalAvailability,
+  calculateCanonicalAvailabilityByCategory,
+  getBrasiliaDateTime,
+  CORPFLATS_19_FLATS
+} from "./availability.mjs";
 import {
   WbpPricingManager,
   calculateRatePlanPrices,
@@ -31,6 +36,15 @@ import {
   round2,
   DEFAULT_SEBRAE_CONFIG
 } from "./pricing.mjs";
+
+export const ALL_SIX_RATE_PLAN_KEYS = [
+  "queen_sem_cafe",
+  "queen_com_cafe",
+  "queen_airbnb_com_cafe",
+  "twin_sem_cafe",
+  "twin_com_cafe",
+  "twin_airbnb_com_cafe"
+];
 
 export const DEFAULT_WBP_MAPPING = {
   room: {
@@ -64,8 +78,8 @@ export const DEFAULT_WBP_MAPPING = {
 
 export const DEFAULT_RESTRICTIONS = {
   min_los_weekday: 1, // Sun-Thu nights
-  min_los_weekend: 2, // Fri-Sat nights
-  max_los: 30,
+  min_los_weekend: 1, // Fri-Sat nights (V2.0: min 1 night)
+  max_los: 90,        // V2.0: max 90 nights
   close: false,
   closearr: false,
   closedep: false,
@@ -160,22 +174,108 @@ export function getWbpMapping(db) {
 }
 
 /**
- * Resolves Channex UUIDs for property, room_type, and rate_plans from config + mapping.
+ * Resolves Channex UUIDs for property, room_type(s), and rate_plan(s) from config + mapping.
+ * Strictly blocks Staging UUID fallbacks when environment === "production" (P0-3).
+ * Supports both 2 Room Types + 6 Rate Plans (V2.0) and legacy 1 Room Type + 2 Rate Plans.
+ *
  * @param {object} db
- * @returns {{ propertyId: string, roomTypeId: string, ratePlanIds: { sem_cafe: string, com_cafe: string } }}
+ * @returns {object}
  */
 export function resolveChannexEntityIds(db) {
   const cfg = getChannexConfig(db);
+  const isProd = cfg.environment === "production";
   const mapping = getWbpMapping(db);
   const semCafePlan = (mapping.ratePlans || []).find((rp) => rp.pms_plan_id === "sem_cafe");
   const comCafePlan = (mapping.ratePlans || []).find((rp) => rp.pms_plan_id === "com_cafe");
 
+  const propertyId = cfg.propertyId || (isProd ? "" : "0f29f1e1-b970-456c-9950-6f11f7a535b8");
+
+  const hasTwoRoomTypes = Boolean(
+    cfg.roomTypes &&
+    (cfg.roomTypes.flat_queen?.roomTypeId || cfg.roomTypes.flat_twin?.roomTypeId)
+  );
+
+  if (hasTwoRoomTypes) {
+    const qRt = cfg.roomTypes.flat_queen?.roomTypeId || "";
+    const tRt = cfg.roomTypes.flat_twin?.roomTypeId || "";
+    const rps = cfg.ratePlans || {};
+    const qSem = rps.queen_sem_cafe || cfg.roomTypes.flat_queen?.ratePlans?.sem_cafe || "";
+    const qCom = rps.queen_com_cafe || cfg.roomTypes.flat_queen?.ratePlans?.com_cafe || "";
+    const qAirCom = rps.queen_airbnb_com_cafe || cfg.roomTypes.flat_queen?.ratePlans?.airbnb_com_cafe || "";
+    const tSem = rps.twin_sem_cafe || cfg.roomTypes.flat_twin?.ratePlans?.sem_cafe || "";
+    const tCom = rps.twin_com_cafe || cfg.roomTypes.flat_twin?.ratePlans?.com_cafe || "";
+    const tAirCom = rps.twin_airbnb_com_cafe || cfg.roomTypes.flat_twin?.ratePlans?.airbnb_com_cafe || "";
+
+    if (isProd && (!propertyId || !qRt || !tRt || !qSem || !qCom || !tSem || !tCom)) {
+      throw new Error(
+        `[Channex Production] IDs de produção (2 Room Types) incompletos (propertyId=${!!propertyId}, flat_queen=${!!qRt}, flat_twin=${!!tRt}, queen_sem=${!!qSem}, queen_com=${!!qCom}, twin_sem=${!!tSem}, twin_com=${!!tCom}). Configure CHANNEX_* ou execute Auto-Setup em produção.`
+      );
+    }
+
+    return {
+      propertyId,
+      mode: "two_room_types",
+      isTwoRoomTypes: true,
+      roomTypeId: qRt,
+      roomTypes: {
+        flat_queen: {
+          roomTypeId: qRt,
+          ratePlanIds: {
+            sem_cafe: qSem,
+            com_cafe: qCom,
+            airbnb_com_cafe: qAirCom
+          }
+        },
+        flat_twin: {
+          roomTypeId: tRt,
+          ratePlanIds: {
+            sem_cafe: tSem,
+            com_cafe: tCom,
+            airbnb_com_cafe: tAirCom
+          }
+        }
+      },
+      ratePlanIds: {
+        sem_cafe: qSem,
+        com_cafe: qCom,
+        queen_sem_cafe: qSem,
+        queen_com_cafe: qCom,
+        queen_airbnb_com_cafe: qAirCom,
+        twin_sem_cafe: tSem,
+        twin_com_cafe: tCom,
+        twin_airbnb_com_cafe: tAirCom
+      }
+    };
+  }
+
+  const roomTypeId =
+    cfg.roomTypeId ||
+    mapping.room?.channex_room_type_id ||
+    (isProd ? "" : "888b5a90-09cd-40e9-81fb-087127663233");
+  const semCafeId =
+    cfg.ratePlanSemCafeId ||
+    semCafePlan?.channex_rate_plan_id ||
+    (isProd ? "" : "4269b8b7-d443-4522-a8ed-0c9f0153ae51");
+  const comCafeId =
+    cfg.ratePlanComCafeId ||
+    comCafePlan?.channex_rate_plan_id ||
+    (isProd ? "" : "2c43ec3b-0cdc-45ed-8dde-210af7d6aa26");
+
+  if (isProd && (!propertyId || !roomTypeId || !semCafeId || !comCafeId)) {
+    throw new Error(
+      `[Channex Production] IDs de produção incompletos (propertyId=${!!propertyId}, roomTypeId=${!!roomTypeId}, semCafe=${!!semCafeId}, comCafe=${!!comCafeId}). Configure CHANNEX_* ou execute Auto-Setup em produção.`
+    );
+  }
+
   return {
-    propertyId: cfg.propertyId || "0f29f1e1-b970-456c-9950-6f11f7a535b8",
-    roomTypeId: cfg.roomTypeId || mapping.room?.channex_room_type_id || "888b5a90-09cd-40e9-81fb-087127663233",
+    propertyId,
+    mode: "single_room_type",
+    isTwoRoomTypes: false,
+    roomTypeId,
+    roomTypes: null,
     ratePlanIds: {
-      sem_cafe: cfg.ratePlanSemCafeId || semCafePlan?.channex_rate_plan_id || "4269b8b7-d443-4522-a8ed-0c9f0153ae51",
-      com_cafe: cfg.ratePlanComCafeId || comCafePlan?.channex_rate_plan_id || "2c43ec3b-0cdc-45ed-8dde-210af7d6aa26"
+      sem_cafe: semCafeId,
+      com_cafe: comCafeId
     }
   };
 }
@@ -242,17 +342,38 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
     max_advanced_offset: defaults.max_advanced_offset
   };
 
-  if (state.planDefaults?.[planId]) {
+  const basePlanId = String(planId || "sem_cafe").includes("com_cafe") ? "com_cafe" : "sem_cafe";
+  let hasExplicitMinStayThrough = false;
+  const checkExplicitThrough = (obj) => {
+    if (obj && typeof obj === "object" && (obj.min_stay_through != null || obj.minStayThrough != null)) {
+      hasExplicitMinStayThrough = true;
+    }
+  };
+
+  if (state.planDefaults?.[basePlanId]) {
+    Object.assign(resolved, state.planDefaults[basePlanId]);
+    checkExplicitThrough(state.planDefaults[basePlanId]);
+  }
+  if (planId !== basePlanId && state.planDefaults?.[planId]) {
     Object.assign(resolved, state.planDefaults[planId]);
+    checkExplicitThrough(state.planDefaults[planId]);
   }
 
   if (state.overrides?.[dateStr]) {
     Object.assign(resolved, state.overrides[dateStr]);
+    checkExplicitThrough(state.overrides[dateStr]);
+  }
+
+  const baseSpecificKey = `${dateStr}_${basePlanId}`;
+  if (state.overrides?.[baseSpecificKey]) {
+    Object.assign(resolved, state.overrides[baseSpecificKey]);
+    checkExplicitThrough(state.overrides[baseSpecificKey]);
   }
 
   const specificKey = `${dateStr}_${planId}`;
-  if (state.overrides?.[specificKey]) {
+  if (planId !== basePlanId && state.overrides?.[specificKey]) {
     Object.assign(resolved, state.overrides[specificKey]);
+    checkExplicitThrough(state.overrides[specificKey]);
   }
 
   resolved.min_los = Math.max(1, Number(resolved.min_los) || 1);
@@ -270,6 +391,7 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
   resolved.closedep = Boolean(resolved.closedep ?? resolved.closedToDeparture);
   resolved.min_advanced_offset = Math.max(0, Number(resolved.min_advanced_offset) || 0);
   resolved.max_advanced_offset = Math.max(0, Number(resolved.max_advanced_offset) || 0);
+  resolved._hasExplicitMinStayThrough = hasExplicitMinStayThrough;
 
   return resolved;
 }
@@ -286,10 +408,12 @@ export function resolveRestrictions(db, dateStr, planId = "sem_cafe") {
  * @returns {Array<{ property_id: string, room_type_id: string, date_from?: string, date_to?: string, date?: string, availability: number }>}
  */
 export function buildChannexAvailabilityValues(startDate, endDate, db, options = {}) {
+  const cfg = getChannexConfig(db);
+  const isProd = cfg.environment === "production";
   const ids = resolveChannexEntityIds(db);
   const propertyId = options.propertyId || ids.propertyId;
-  const roomTypeId = options.roomTypeId || ids.roomTypeId;
   const contiguous = options.contiguous !== false;
+  const useTwoRoomTypes = ids.isTwoRoomTypes && !options.roomTypeId && !options.forceSingleRoomType;
 
   const ranges =
     Array.isArray(options.availabilityRanges) && options.availabilityRanges.length > 0
@@ -310,13 +434,126 @@ export function buildChannexAvailabilityValues(startDate, endDate, db, options =
   const nights = Array.from(uniqueNightsSet).sort();
   if (nights.length === 0) return [];
 
+  const restrState = getWbpRestrictionsState(db);
+  const overrides = restrState?.overrides || {};
+  const defaultStopSell = Boolean(restrState?.defaults?.stopSell || restrState?.defaults?.close);
+  const strictBoolClose = isProd || useTwoRoomTypes || options.enforceCloseoutZeroAvailability === true;
+
+  const isNightGloballyClosed = (night) => {
+    const ovAll = overrides[night];
+    if (ovAll && typeof ovAll === "object") {
+      if (ovAll.stopSell !== undefined) {
+        return Boolean(ovAll.stopSell);
+      }
+      if (ovAll.close !== undefined) {
+        if (ovAll.close === 1 || ovAll.close === "1") return true;
+        if ((strictBoolClose || ovAll.planId === "all") && ovAll.close === true) return true;
+        if (ovAll.close === 0 || ovAll.close === "0" || ovAll.close === false) return false;
+      }
+    }
+    const ovSem = overrides[`${night}_sem_cafe`];
+    const ovCom = overrides[`${night}_com_cafe`];
+    const semHasFlag = ovSem && (ovSem.stopSell !== undefined || ovSem.close !== undefined);
+    const comHasFlag = ovCom && (ovCom.stopSell !== undefined || ovCom.close !== undefined);
+    const semClosed = semHasFlag
+      ? Boolean(ovSem.stopSell ?? (Number(ovSem.close) === 1 || ovSem.close === true))
+      : defaultStopSell;
+    const comClosed = comHasFlag
+      ? Boolean(ovCom.stopSell ?? (Number(ovCom.close) === 1 || ovCom.close === true))
+      : defaultStopSell;
+    return semClosed && comClosed;
+  };
+
+  const compressRoomDaily = (dailyList) => {
+    if (dailyList.length === 0) return [];
+    if (!contiguous) {
+      return dailyList.map((item) => ({
+        property_id: item.property_id,
+        room_type_id: item.room_type_id,
+        date: item.date,
+        availability: item.availability
+      }));
+    }
+    const compressed = [];
+    let current = {
+      property_id: dailyList[0].property_id,
+      room_type_id: dailyList[0].room_type_id,
+      date_from: dailyList[0].date,
+      date_to: dailyList[0].date,
+      availability: dailyList[0].availability
+    };
+    for (let i = 1; i < dailyList.length; i++) {
+      const next = dailyList[i];
+      if (
+        isNextDay(current.date_to, next.date) &&
+        current.availability === next.availability &&
+        current.room_type_id === next.room_type_id
+      ) {
+        current.date_to = next.date;
+      } else {
+        compressed.push({ ...current });
+        current = {
+          property_id: next.property_id,
+          room_type_id: next.room_type_id,
+          date_from: next.date,
+          date_to: next.date,
+          availability: next.availability
+        };
+      }
+    }
+    compressed.push({ ...current });
+    return compressed;
+  };
+
+  if (useTwoRoomTypes) {
+    const categories =
+      Array.isArray(options.categories) && options.categories.length > 0
+        ? options.categories
+        : ["flat_queen", "flat_twin"];
+    const queenRtId = ids.roomTypes?.flat_queen?.roomTypeId || "";
+    const twinRtId = ids.roomTypes?.flat_twin?.roomTypeId || "";
+    const queenDaily = [];
+    const twinDaily = [];
+
+    for (const night of nights) {
+      const closed = isNightGloballyClosed(night);
+      const cat = calculateCanonicalAvailabilityByCategory(db, night, {
+        nowBrasilia: options.nowBrasilia,
+        twinCutoffHour: options.twinCutoffHour,
+        cutoffPhase: options.cutoffPhase
+      });
+
+      if (categories.includes("flat_queen") && queenRtId) {
+        queenDaily.push({
+          property_id: propertyId,
+          room_type_id: queenRtId,
+          date: night,
+          availability: closed ? 0 : Math.max(0, Math.min(19, Math.floor(Number(cat.queen) || 0)))
+        });
+      }
+      if (categories.includes("flat_twin") && twinRtId) {
+        twinDaily.push({
+          property_id: propertyId,
+          room_type_id: twinRtId,
+          date: night,
+          availability: closed ? 0 : Math.max(0, Math.min(19, Math.floor(Number(cat.twin) || 0)))
+        });
+      }
+    }
+
+    return [...compressRoomDaily(queenDaily), ...compressRoomDaily(twinDaily)];
+  }
+
+  const roomTypeId = options.roomTypeId || ids.roomTypeId;
   const minNight = nights[0];
   const maxNight = nights[nights.length - 1];
   const availMap = calculateCanonicalAvailability(minNight, addDays(maxNight, 1), { db });
 
   const daily = nights.map((night) => {
     const rawFree = availMap.get(night) ?? 19;
-    const availability = Math.max(0, Math.min(19, Math.floor(Number(rawFree) || 0)));
+    const availability = isNightGloballyClosed(night)
+      ? 0
+      : Math.max(0, Math.min(19, Math.floor(Number(rawFree) || 0)));
     return {
       property_id: propertyId,
       room_type_id: roomTypeId,
@@ -325,45 +562,7 @@ export function buildChannexAvailabilityValues(startDate, endDate, db, options =
     };
   });
 
-  if (!contiguous) {
-    return daily.map((item) => ({
-      property_id: item.property_id,
-      room_type_id: item.room_type_id,
-      date: item.date,
-      availability: item.availability
-    }));
-  }
-
-  const compressed = [];
-  let current = {
-    property_id: daily[0].property_id,
-    room_type_id: daily[0].room_type_id,
-    date_from: daily[0].date,
-    date_to: daily[0].date,
-    availability: daily[0].availability
-  };
-
-  for (let i = 1; i < daily.length; i++) {
-    const next = daily[i];
-    if (
-      isNextDay(current.date_to, next.date) &&
-      current.availability === next.availability &&
-      current.room_type_id === next.room_type_id
-    ) {
-      current.date_to = next.date;
-    } else {
-      compressed.push({ ...current });
-      current = {
-        property_id: next.property_id,
-        room_type_id: next.room_type_id,
-        date_from: next.date,
-        date_to: next.date,
-        availability: next.availability
-      };
-    }
-  }
-  compressed.push({ ...current });
-  return compressed;
+  return compressRoomDaily(daily);
 }
 
 /**
@@ -452,12 +651,72 @@ export function normalizeChannexRestrictionFields(rawFields) {
 }
 
 export function buildChannexRestrictionsValues(startDate, endDate, db, options = {}) {
+  const chxCfg = getChannexConfig(db);
+  const isProd = chxCfg.environment === "production";
   const ids = resolveChannexEntityIds(db);
   const propertyId = options.propertyId || ids.propertyId;
-  const planIds = options.planIds || ["sem_cafe", "com_cafe"];
+  const isTwoRoomTypes = ids.isTwoRoomTypes && !options.forceSingleRoomType;
+
+  const configuredSixPlans = ALL_SIX_RATE_PLAN_KEYS.filter(
+    (k) => Boolean(options.ratePlanIds?.[k] || ids.ratePlanIds?.[k])
+  );
+
+  const expandPlanList = (rawList) => {
+    if (!isTwoRoomTypes) {
+      return (Array.isArray(rawList) ? rawList : ["sem_cafe", "com_cafe"]).filter(
+        (p) => p === "sem_cafe" || p === "com_cafe"
+      );
+    }
+    const baseList = Array.isArray(rawList) && rawList.length > 0 ? rawList : configuredSixPlans;
+    const expanded = [];
+    const addIfConfigured = (k) => {
+      if ((options.ratePlanIds?.[k] || ids.ratePlanIds?.[k]) && !expanded.includes(k)) {
+        expanded.push(k);
+      }
+    };
+    for (const p of baseList) {
+      if (p === "all") {
+        configuredSixPlans.forEach(addIfConfigured);
+      } else if (p === "sem_cafe") {
+        ["queen_sem_cafe", "twin_sem_cafe"].forEach(addIfConfigured);
+      } else if (p === "com_cafe") {
+        ["queen_com_cafe", "queen_airbnb_com_cafe", "twin_com_cafe", "twin_airbnb_com_cafe"].forEach(addIfConfigured);
+      } else if (p === "flat_queen") {
+        ["queen_sem_cafe", "queen_com_cafe", "queen_airbnb_com_cafe"].forEach(addIfConfigured);
+      } else if (p === "flat_twin") {
+        ["twin_sem_cafe", "twin_com_cafe", "twin_airbnb_com_cafe"].forEach(addIfConfigured);
+      } else if (ALL_SIX_RATE_PLAN_KEYS.includes(p)) {
+        addIfConfigured(p);
+      }
+    }
+    return expanded;
+  };
+
+  const planIds = expandPlanList(options.planIds);
   const contiguous = options.contiguous !== false;
   const sellMode = options.sellMode || "per_person";
   const defaultFieldsSet = normalizeChannexRestrictionFields(options.fields);
+
+  const explicitMinStayType = options.minStayType || db?.settings?.channex_config?.minStayType || null;
+  const propertyMinStayType = explicitMinStayType || "arrival";
+  const airbnbComCafeStopSellThreshold = Number(
+    options.airbnbComCafeStopSellThreshold ??
+    db?.tariffSettings?.airbnbComCafeStopSellThreshold ??
+    2
+  );
+
+  let maxAdults;
+  if (options.maxAdults != null) {
+    maxAdults = Math.max(2, Number(options.maxAdults) || 2);
+  } else if (db?.siteConfig?.extraBedConfig !== undefined) {
+    maxAdults = db.siteConfig.extraBedConfig?.enabled
+      ? Math.max(2, Number(db.siteConfig.extraBedConfig?.maxGuests || 3))
+      : 2;
+  } else if (isProd || isTwoRoomTypes) {
+    maxAdults = 2;
+  } else {
+    maxAdults = 3;
+  }
 
   const pricingState = WbpPricingManager.getPricingState(db);
   const settings = pricingState.settings || DEFAULT_SEBRAE_CONFIG;
@@ -496,19 +755,19 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
     if (!sRaw || !eRaw) continue;
     const s = sRaw <= eRaw ? sRaw : eRaw;
     const e = sRaw <= eRaw ? eRaw : sRaw;
-    const segPlans =
+    const segPlansRaw =
       Array.isArray(seg?.planIds) && seg.planIds.length > 0
         ? seg.planIds
         : seg?.planId && seg.planId !== "all"
           ? [seg.planId]
           : planIds;
+    const segPlans = expandPlanList(segPlansRaw);
     const segFields =
       seg && Object.prototype.hasOwnProperty.call(seg, "fields")
         ? normalizeChannexRestrictionFields(seg.fields)
         : defaultFieldsSet;
     const segNights = getNightsList(s, e);
     for (const pid of segPlans) {
-      if (pid !== "sem_cafe" && pid !== "com_cafe") continue;
       if (!planDateFieldsMap.has(pid)) planDateFieldsMap.set(pid, new Map());
       const dateFieldsMap = planDateFieldsMap.get(pid);
       for (const n of segNights) {
@@ -528,12 +787,31 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
 
   if (planDateFieldsMap.size === 0) return [];
 
+  const catAvailCache = new Map();
+  const getCatAvail = (night) => {
+    if (!catAvailCache.has(night)) {
+      catAvailCache.set(
+        night,
+        calculateCanonicalAvailabilityByCategory(db, night, {
+          nowBrasilia: options.nowBrasilia,
+          twinCutoffHour: options.twinCutoffHour,
+          cutoffPhase: options.cutoffPhase
+        })
+      );
+    }
+    return catAvailCache.get(night);
+  };
+
   const result = [];
 
   for (const [planId, dateFieldsMap] of planDateFieldsMap.entries()) {
     const nights = Array.from(dateFieldsMap.keys()).sort();
     if (nights.length === 0) continue;
     const channexRatePlanId = options.ratePlanIds?.[planId] || ids.ratePlanIds[planId] || planId;
+    const isTwinPlan = planId.startsWith("twin_");
+    const isComCafePlan = planId.includes("com_cafe");
+    const isAirbnbComCafePlan = planId.endsWith("airbnb_com_cafe");
+    const basePlanKey = isComCafePlan ? "com_cafe" : "sem_cafe";
     const planDaily = [];
 
     for (const night of nights) {
@@ -560,7 +838,9 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         if (wantsField("min_stay_arrival")) {
           entry.min_stay_arrival = Math.max(1, Number(restrictions.min_stay_arrival ?? restrictions.min_los) || 1);
         }
-        if (wantsField("min_stay_through")) {
+        const allowLegacyExplicitThrough =
+          !isProd && !isTwoRoomTypes && !explicitMinStayType && Boolean(restrictions._hasExplicitMinStayThrough);
+        if ((propertyMinStayType === "both" || allowLegacyExplicitThrough) && wantsField("min_stay_through")) {
           entry.min_stay_through = Math.max(1, Number(restrictions.min_stay_through ?? restrictions.min_los) || 1);
         }
         if (wantsField("max_stay")) {
@@ -575,6 +855,19 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         if (wantsField("stop_sell")) {
           entry.stop_sell = Boolean(restrictions.close);
         }
+
+        // V2.0 Category guards: Airbnb Com Café stop_sell when category avail <= threshold + Twin 11h cutoff
+        if (isAirbnbComCafePlan || isTwinPlan) {
+          const catAvail = getCatAvail(night);
+          const categoryFree = isTwinPlan ? catAvail.twin : catAvail.queen;
+          if (isAirbnbComCafePlan && wantsField("stop_sell") && categoryFree <= airbnbComCafeStopSellThreshold) {
+            entry.stop_sell = true;
+          }
+          if (isTwinPlan && catAvail.twinClosed) {
+            if (wantsField("stop_sell")) entry.stop_sell = true;
+            if (wantsField("closed_to_arrival")) entry.closed_to_arrival = true;
+          }
+        }
       }
 
       if (wantsField("rate")) {
@@ -588,12 +881,11 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
             : round2(sebraeBase.tarifaMinima * seasonInfo.factor);
         const dayOfWeek = d.getUTCDay();
         const isWeekend = dayOfWeek === 5 || dayOfWeek === 6;
-        const weekendPct = Number(settings.weekendMarkupPct ?? db?.tariffSettings?.weekendMarkupPct ?? 0.15);
+        const weekendPct = Number(db?.tariffSettings?.weekendMarkupPct ?? settings.weekendMarkupPct ?? 0.15);
         const weekendMultiplier = isWeekend ? (1 + weekendPct) : 1.0;
         let candidateBaseRate = round2(baseDailyFromMode * weekendMultiplier);
 
         // Respect plan-specific override first, then global calendar override in db.tariffOverrides
-        // Supports channel === targetChannel, "all", or "direct" (base PMS calendar override)
         let directPlanOverride = null;
         let globalOverride = null;
         if (Array.isArray(db?.tariffOverrides) && db.tariffOverrides.length > 0) {
@@ -610,7 +902,10 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
             .filter((o) => o && o.date === night && matchesGlobalFlat(o) && Number(o.rate) > 0 && channelRank(o) < 99)
             .sort((a, b) => channelRank(a) - channelRank(b));
 
-          directPlanOverride = dayCandidates.find((o) => o.planId === planId) || null;
+          directPlanOverride =
+            dayCandidates.find((o) => o.planId === planId) ||
+            dayCandidates.find((o) => o.planId === basePlanKey) ||
+            null;
           if (!directPlanOverride) {
             globalOverride = dayCandidates.find((o) => !o.planId || String(o.planId).toLowerCase() === "all") || null;
           }
@@ -619,38 +914,92 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
           }
         }
 
+        // Independent Com Café daily base rate (100% decoupled from Sem Café when configured)
+        const rawComCafeDailyOverride =
+          db?.tariffSettings?.comCafeOverrides?.[night] ??
+          db?.tariffSettings?.planOverrides?.com_cafe?.[night] ??
+          null;
+        const rawComCafeBase = db?.tariffSettings?.comCafeBaseRate;
+        const hasComCafeDailyOverride =
+          rawComCafeDailyOverride != null &&
+          Number.isFinite(Number(rawComCafeDailyOverride)) &&
+          Number(rawComCafeDailyOverride) > 0;
+        const hasIndependentComCafeBase =
+          hasComCafeDailyOverride ||
+          (rawComCafeBase != null && Number.isFinite(Number(rawComCafeBase)) && Number(rawComCafeBase) > 0);
+
+        const resolvedComCafeBase1H = hasComCafeDailyOverride
+          ? round2(Number(rawComCafeDailyOverride))
+          : hasIndependentComCafeBase
+            ? round2(Number(rawComCafeBase) * weekendMultiplier)
+            : null;
+
+        const rawBSurcharge = Number(
+          db?.tariffSettings?.breakfastSurchargePerGuest ??
+          settings.breakfastSurchargePerGuest ??
+          DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest ??
+          20.00
+        );
+        const rawComCafeExtraGuest = Number(
+          db?.tariffSettings?.comCafeExtraGuestNet ??
+          settings.comCafeExtraGuestNet ??
+          rawBSurcharge
+        );
+        const rawTwinSurcharge = isTwinPlan
+          ? Number(db?.tariffSettings?.twinSurchargePerNight ?? settings.twinSurchargePerNight ?? 20.00)
+          : 0;
+        const rawExtraBed = Number(
+          db?.tariffSettings?.extraBedFee ??
+          settings.extraBedFee ??
+          DEFAULT_SEBRAE_CONFIG.extraBedFee ??
+          60.00
+        );
+
         const calculatedPlans = calculateRatePlanPrices(candidateBaseRate, {
           ...settings,
+          breakfastSurchargePerGuest: rawBSurcharge,
+          comCafeBaseRate: resolvedComCafeBase1H,
+          comCafeExtraGuestNet: rawComCafeExtraGuest,
+          twinSurchargePerNight: rawTwinSurcharge,
+          extraBedFee: rawExtraBed,
           channelMarkupPct: otaMarkupPct
         });
-        const calculated = calculatedPlans[planId] || calculatedPlans.sem_cafe;
+        const calculated = calculatedPlans[basePlanKey] || calculatedPlans.sem_cafe;
 
-        const rawBSurcharge = Number(settings.breakfastSurchargePerGuest ?? DEFAULT_SEBRAE_CONFIG.breakfastSurchargePerGuest ?? 20.00);
-        const rawExtraBed = Number(settings.extraBedFee ?? DEFAULT_SEBRAE_CONFIG.extraBedFee ?? 60.00);
-        const bSurcharge = round2(rawBSurcharge * otaMult);
+        const bSurcharge = round2(rawComCafeExtraGuest * otaMult);
         const extraBed = round2(rawExtraBed * otaMult);
+        const twinAddScaled = round2(rawTwinSurcharge * otaMult);
 
         const key = `${night}_${planId}`;
+        const baseKey = `${night}_${basePlanKey}`;
         let effectiveRate = calculated.rate;
         if (directPlanOverride) {
-          effectiveRate = round2(Number(directPlanOverride.rate) * (otaMarkupPct !== 0 ? otaMult : 1));
+          const ovTwinBonus = directPlanOverride.planId === planId ? 0 : rawTwinSurcharge;
+          effectiveRate = round2((Number(directPlanOverride.rate) + ovTwinBonus) * (otaMarkupPct !== 0 ? otaMult : 1));
+        } else if (isComCafePlan && hasIndependentComCafeBase) {
+          effectiveRate = calculated.rate;
         } else if (globalOverride) {
           effectiveRate = calculated.rate;
         } else if (pricingState.lastPublishedRates?.[key] != null) {
           effectiveRate = round2(Number(pricingState.lastPublishedRates[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
+        } else if (pricingState.lastPublishedRates?.[baseKey] != null) {
+          effectiveRate = round2((Number(pricingState.lastPublishedRates[baseKey]) + rawTwinSurcharge) * (otaMarkupPct !== 0 ? otaMult : 1));
         } else if (pricingState.stagedModifications?.[key] != null) {
           effectiveRate = round2(Number(pricingState.stagedModifications[key]) * (otaMarkupPct !== 0 ? otaMult : 1));
+        } else if (pricingState.stagedModifications?.[baseKey] != null) {
+          effectiveRate = round2((Number(pricingState.stagedModifications[baseKey]) + rawTwinSurcharge) * (otaMarkupPct !== 0 ? otaMult : 1));
         }
 
-        // Enforce SEBRAE minimum floor safety (unless explicit manual mode or calendar override)
+        // Enforce SEBRAE minimum floor safety (unless explicit manual mode, independent Com Café, or calendar override)
         const hasManualOverride =
           db?.tariffSettings?.mode === "manual" ||
           Boolean(directPlanOverride) ||
-          Boolean(globalOverride);
+          Boolean(globalOverride) ||
+          (isComCafePlan && hasIndependentComCafeBase);
         if (!hasManualOverride) {
-          const minAllowed = planId === "com_cafe"
-            ? round2((sebraeBase.tarifaMinima + 2 * rawBSurcharge) * otaMult)
-            : round2(sebraeBase.tarifaMinima * otaMult);
+          const minAllowed = isComCafePlan
+            ? round2((sebraeBase.tarifaMinima + rawBSurcharge + rawComCafeExtraGuest + rawTwinSurcharge) * otaMult)
+            : round2((sebraeBase.tarifaMinima + rawTwinSurcharge) * otaMult);
           if (effectiveRate < minAllowed) {
             effectiveRate = minAllowed;
           }
@@ -659,7 +1008,7 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
         let rdefSingle = calculated.rdef_single;
         let adult3 = calculated.adult_3;
         if (effectiveRate !== calculated.rate) {
-          if (planId === "sem_cafe") {
+          if (!isComCafePlan) {
             rdefSingle = effectiveRate;
             adult3 = round2(effectiveRate + extraBed);
           } else {
@@ -667,15 +1016,20 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
             adult3 = round2(effectiveRate + bSurcharge + extraBed);
           }
         }
+        // Keep lint happy if twinAddScaled unused
+        void twinAddScaled;
 
         if (sellMode === "per_room") {
           entry.rate = Number(effectiveRate).toFixed(2);
         } else {
-          entry.rates = [
+          const ratesArr = [
             { occupancy: 1, rate: Number(rdefSingle).toFixed(2) },
-            { occupancy: 2, rate: Number(effectiveRate).toFixed(2) },
-            { occupancy: 3, rate: Number(adult3).toFixed(2) }
+            { occupancy: 2, rate: Number(effectiveRate).toFixed(2) }
           ];
+          if (maxAdults >= 3) {
+            ratesArr.push({ occupancy: 3, rate: Number(adult3).toFixed(2) });
+          }
+          entry.rates = ratesArr;
         }
       }
 
@@ -737,6 +1091,7 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
           : undefined;
         const baseEntries = buildChannexRestrictionsValues(startDate, endDate, db, {
           ...options,
+          forceSingleRoomType: true,
           planIds: [planId],
           restrictionSegments: filteredSegments,
           ratePlanIds: { [planId]: chRatePlanId },
@@ -1579,7 +1934,13 @@ export class WbpAriSynchronizer {
       rawType.startsWith("maintenance") ||
       rawType.startsWith("availability") ||
       rawType.includes("ota_") ||
-      rawType.includes("quarantine")
+      rawType.includes("quarantine") ||
+      rawType.includes("booking") ||
+      rawType.includes("pre_reservation") ||
+      rawType.includes("b2b_reservation") ||
+      rawType.includes("csv_reservation") ||
+      rawType.includes("flat_tag") ||
+      rawType.includes("bed_type")
     ) {
       wantsAvail = true;
     } else if (
@@ -1637,10 +1998,12 @@ export class WbpAriSynchronizer {
           });
         }
       } else {
+        const validPlanId = (p) =>
+          p === "sem_cafe" || p === "com_cafe" || ALL_SIX_RATE_PLAN_KEYS.includes(p);
         const resolvedPlanIds =
           Array.isArray(metaObj?.planIds) && metaObj.planIds.length > 0
-            ? metaObj.planIds.filter((p) => p === "sem_cafe" || p === "com_cafe")
-            : metaObj?.planId && (metaObj.planId === "sem_cafe" || metaObj.planId === "com_cafe")
+            ? metaObj.planIds.filter(validPlanId)
+            : metaObj?.planId && validPlanId(metaObj.planId)
               ? [metaObj.planId]
               : ["sem_cafe", "com_cafe"];
         this.pendingRestrictionSegments.push({
@@ -1962,4 +2325,278 @@ export function notifyPmsMutation(db, mutationInfo = {}) {
 
   const synchronizer = getAriSynchronizer(db);
   return synchronizer.triggerIncrementalSync({ minDate, maxDate }, mutationInfo);
+}
+
+// ── Daily 10:59:30 / 11:00:00 BRT Same-Day Twin Cutoff Scheduler ─────────────
+
+let _twinCutoffSchedulerTimer = null;
+
+/**
+ * Executes a single phase of the daily same-day Twin cutoff ONLY for `todayBrasilia`:
+ * - phase === "close_twin" (10:59:30 BRT): sets Flat 2 Solteiro availability = 0 + stop_sell = true + closed_to_arrival = true
+ *   while preserving pre-transfer Flat Queen availability.
+ * - phase === "transfer_queen" (11:00:00 BRT): keeps Flat 2 Solteiro = 0 and transfers 100% of free flats
+ *   (including convertible Twins) to Flat Queen.
+ *
+ * @param {object} db
+ * @param {"close_twin" | "transfer_queen"} phase
+ * @param {object} [options]
+ * @returns {Promise<object>}
+ */
+export async function runTwinCutoffStep(db, phase, options = {}) {
+  if (phase !== "close_twin" && phase !== "transfer_queen") {
+    throw new Error(`Fase de corte Twin inválida: '${phase}'. Use 'close_twin' ou 'transfer_queen'.`);
+  }
+
+  const brNow = getBrasiliaDateTime(options.nowBrasilia || new Date());
+  const todayBrasilia = options.todayBrasilia || brNow.dateStr;
+  const twinCutoffHour = Number(
+    options.twinCutoffHour ?? db?.tariffSettings?.twinCutoffHour ?? 11
+  );
+
+  // Anchor synthetic Brasília clock to todayBrasilia so dateStr === todayBrasilia always holds in tests
+  const effectiveNowBrasilia =
+    options.nowBrasilia ||
+    {
+      dateStr: todayBrasilia,
+      hours: phase === "close_twin" ? Math.max(0, twinCutoffHour - 1) : twinCutoffHour,
+      minutes: phase === "close_twin" ? 59 : 0,
+      seconds: phase === "close_twin" ? 30 : 0
+    };
+
+  const categoryAvailability = calculateCanonicalAvailabilityByCategory(db, todayBrasilia, {
+    nowBrasilia: effectiveNowBrasilia,
+    twinCutoffHour,
+    cutoffPhase: phase
+  });
+
+  const mode = getIntegrationMode(db);
+  if (mode === WBP_MODES.OFF && !options.bypassSwitch) {
+    return {
+      executed: false,
+      skipped: true,
+      reason: "integration_off",
+      phase,
+      date: todayBrasilia,
+      categoryAvailability,
+      availabilityValues: [],
+      restrictionsValues: []
+    };
+  }
+
+  const ids = resolveChannexEntityIds(db);
+  const availOpts = {
+    nowBrasilia: effectiveNowBrasilia,
+    twinCutoffHour,
+    cutoffPhase: phase,
+    contiguous: true
+  };
+  const availabilityValues = buildChannexAvailabilityValues(todayBrasilia, todayBrasilia, db, availOpts);
+
+  let restrictionsValues = [];
+  if (phase === "close_twin" && ids.isTwoRoomTypes) {
+    const twinPlanKeys = ["twin_sem_cafe", "twin_com_cafe", "twin_airbnb_com_cafe"].filter(
+      (k) => Boolean(ids.ratePlanIds?.[k])
+    );
+    if (twinPlanKeys.length > 0) {
+      restrictionsValues = buildChannexRestrictionsValues(todayBrasilia, todayBrasilia, db, {
+        nowBrasilia: effectiveNowBrasilia,
+        twinCutoffHour,
+        cutoffPhase: "close_twin",
+        planIds: twinPlanKeys,
+        fields: ["stop_sell", "closed_to_arrival"]
+      });
+    }
+  }
+
+  if (mode === WBP_MODES.OBSERVE && !options.bypassSwitch) {
+    return {
+      executed: true,
+      mode: "observe",
+      phase,
+      date: todayBrasilia,
+      categoryAvailability,
+      availabilityValues,
+      restrictionsValues,
+      syncResult: null
+    };
+  }
+
+  const sync = options.synchronizer || getAriSynchronizer(db);
+  const activeClient = options.channexClient || sync?.channexClient;
+  const reqOpts = { bypassSwitch: Boolean(options.bypassSwitch) };
+
+  let availabilityTaskIds = [];
+  let restrictionsTaskIds = [];
+
+  if (activeClient && availabilityValues.length > 0) {
+    const availRes = await activeClient.updateAvailability(availabilityValues, reqOpts);
+    availabilityTaskIds = availRes?.taskIds || [];
+    if (sync && typeof sync.recordChannexTaskLog === "function") {
+      sync.recordChannexTaskLog({
+        endpoint: "availability",
+        taskIds: availabilityTaskIds,
+        valuesCount: availabilityValues.length,
+        dateFrom: todayBrasilia,
+        dateTo: todayBrasilia,
+        trigger: `twin_cutoff_${phase}`,
+        status: "success"
+      });
+    }
+  }
+
+  if (activeClient && restrictionsValues.length > 0) {
+    const restRes = await activeClient.updateRestrictions(restrictionsValues, reqOpts);
+    restrictionsTaskIds = restRes?.taskIds || [];
+    if (sync && typeof sync.recordChannexTaskLog === "function") {
+      sync.recordChannexTaskLog({
+        endpoint: "restrictions",
+        taskIds: restrictionsTaskIds,
+        valuesCount: restrictionsValues.length,
+        dateFrom: todayBrasilia,
+        dateTo: todayBrasilia,
+        trigger: `twin_cutoff_${phase}`,
+        status: "success",
+        warnings: restRes?.warnings || []
+      });
+    }
+  }
+
+  if (db) {
+    if (!db.wbpState) db.wbpState = {};
+    if (!db.wbpState.twinCutoffLastRun) db.wbpState.twinCutoffLastRun = {};
+    db.wbpState.twinCutoffLastRun[phase] = todayBrasilia;
+    db.wbpState.twinCutoffLastRun.updatedAt = new Date().toISOString();
+  }
+
+  if (typeof options.saveDatabase === "function") {
+    try {
+      await Promise.resolve(options.saveDatabase(`twin_cutoff_${phase}`));
+    } catch (_) {}
+  }
+
+  return {
+    executed: true,
+    mode,
+    phase,
+    date: todayBrasilia,
+    categoryAvailability,
+    availabilityValues,
+    restrictionsValues,
+    syncResult: {
+      availabilityTaskIds,
+      restrictionsTaskIds
+    }
+  };
+}
+
+/**
+ * Starts the daily Brasília (America/Sao_Paulo) Twin cutoff scheduler:
+ * - 10:59:30 BRT: executes `close_twin` (zeroes Flat 2 Solteiro + stop_sell/CTA for today)
+ * - 11:00:00 BRT: executes `transfer_queen` (transfers 100% of free flats to Flat Queen for today)
+ *
+ * @param {object} db
+ * @param {object} [options]
+ * @returns {{ stop: () => void, tick: (nowOverride?: Date|string|object) => Promise<object> }}
+ */
+export function startTwinCutoffScheduler(db, options = {}) {
+  if (_twinCutoffSchedulerTimer && !options.forceNew) {
+    clearInterval(_twinCutoffSchedulerTimer);
+    _twinCutoffSchedulerTimer = null;
+  }
+
+  let inProgress = false;
+  const runState = {
+    lastCloseTwinDate: db?.wbpState?.twinCutoffLastRun?.close_twin || null,
+    lastTransferQueenDate: db?.wbpState?.twinCutoffLastRun?.transfer_queen || null
+  };
+
+  const tick = async (nowOverride = null) => {
+    if (inProgress) return { skipped: true, reason: "in_progress" };
+    if (!isWbpEnabled(db) && !options.bypassSwitch) {
+      return { skipped: true, reason: "integration_off" };
+    }
+
+    const brNow = getBrasiliaDateTime(nowOverride || new Date());
+    const todayBrasilia = brNow.dateStr;
+    const twinCutoffHour = Number(
+      options.twinCutoffHour ?? db?.tariffSettings?.twinCutoffHour ?? 11
+    );
+    const cutoffSec = Math.max(0, Math.min(24, twinCutoffHour)) * 3600;
+    const closeTwinStartSec = Math.max(0, cutoffSec - 30);
+
+    inProgress = true;
+    try {
+      const results = [];
+      if (
+        brNow.totalSecondsOfDay >= closeTwinStartSec &&
+        brNow.totalSecondsOfDay < cutoffSec &&
+        runState.lastCloseTwinDate !== todayBrasilia
+      ) {
+        const res = await runTwinCutoffStep(db, "close_twin", {
+          ...options,
+          nowBrasilia: brNow,
+          todayBrasilia,
+          twinCutoffHour
+        });
+        runState.lastCloseTwinDate = todayBrasilia;
+        results.push(res);
+      } else if (
+        brNow.totalSecondsOfDay >= cutoffSec &&
+        runState.lastTransferQueenDate !== todayBrasilia
+      ) {
+        if (runState.lastCloseTwinDate !== todayBrasilia) {
+          const closeRes = await runTwinCutoffStep(db, "close_twin", {
+            ...options,
+            nowBrasilia: brNow,
+            todayBrasilia,
+            twinCutoffHour
+          });
+          runState.lastCloseTwinDate = todayBrasilia;
+          results.push(closeRes);
+        }
+        const transferRes = await runTwinCutoffStep(db, "transfer_queen", {
+          ...options,
+          nowBrasilia: brNow,
+          todayBrasilia,
+          twinCutoffHour
+        });
+        runState.lastTransferQueenDate = todayBrasilia;
+        results.push(transferRes);
+      }
+      return { checkedAt: brNow, results };
+    } finally {
+      inProgress = false;
+    }
+  };
+
+  const shouldRegisterTimer = (!isTestEnv() || options.allowInTest === true) && options.noTimer !== true;
+  if (shouldRegisterTimer) {
+    const intervalMs = Math.max(1000, Number(options.intervalMs || 10000));
+    _twinCutoffSchedulerTimer = setInterval(() => {
+      tick().catch((err) => {
+        console.warn("[Twin Cutoff Scheduler] Erro no tick diário:", err?.message || err);
+      });
+    }, intervalMs);
+    if (_twinCutoffSchedulerTimer?.unref) {
+      _twinCutoffSchedulerTimer.unref();
+    }
+  }
+
+  return {
+    tick,
+    stop: () => {
+      if (_twinCutoffSchedulerTimer) {
+        clearInterval(_twinCutoffSchedulerTimer);
+        _twinCutoffSchedulerTimer = null;
+      }
+    }
+  };
+}
+
+export function stopTwinCutoffScheduler() {
+  if (_twinCutoffSchedulerTimer) {
+    clearInterval(_twinCutoffSchedulerTimer);
+    _twinCutoffSchedulerTimer = null;
+  }
 }

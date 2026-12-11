@@ -186,7 +186,7 @@ function TaskFormDialog({
                 onClick={() => setPeriodType("calendar_days")}
                 className={`p-2.5 rounded-xl border text-left transition-all ${
                   periodType === "calendar_days"
-                    ? "bg-blue-500/15 border-blue-500 text-blue-950 dark:text-blue-300 font-bold shadow-2xs"
+                    ? "bg-[#0F3D4C]/12 border-[#0F3D4C] text-[#091E26] dark:text-[#E5C98B] font-bold shadow-2xs"
                     : "bg-background border-border text-muted-foreground hover:bg-muted/50"
                 }`}
               >
@@ -331,6 +331,35 @@ function TaskFormDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  )
+}
+
+function hasTwoSingleBedsTask(item: any): boolean {
+  if (!item) return false
+  return Boolean(
+    item.twoSingleBeds === true ||
+    item.twinBeds === true ||
+    item.bedPreference === "two_single" ||
+    item.reservation?.twoSingleBeds === true ||
+    item.reservation?.bedPreference === "two_single" ||
+    item.nextReservation?.twoSingleBeds === true ||
+    item.nextReservation?.bedPreference === "two_single" ||
+    item.activeReservation?.twoSingleBeds === true ||
+    item.activeReservation?.bedPreference === "two_single"
+  )
+}
+
+function TwoSingleBedsExecutiveBadge() {
+  return (
+    <Badge
+      data-testid="badge-two-single-beds"
+      className="bg-[#091E26] hover:bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-[10px] px-2 py-0.5 rounded-lg inline-flex items-center gap-1.5 shadow-2xs"
+    >
+      <span>🛏️ 2 Camas de Solteiro</span>
+      <span className="text-[9px] font-semibold text-[#F8FAFC]/90 border-l border-[#C5A059]/40 pl-1.5">
+        Separar camas
+      </span>
+    </Badge>
   )
 }
 
@@ -610,7 +639,9 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {pendingDueOrOverdue.map((item: any) => (
+              {pendingDueOrOverdue.map((item: any) => {
+                const isTwoSingle = hasTwoSingleBedsTask(item)
+                return (
                 <Card key={`${item.taskId}-${item.flatId}`} className="border-l-4 border-l-destructive/60 shadow-2xs">
                   <CardContent className="p-4 space-y-2">
                     <div className="flex items-start justify-between gap-2">
@@ -621,10 +652,11 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
                               🧹 Camareira
                             </Badge>
                           ) : (
-                            <Badge className="bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 text-[9px] font-bold">
+                            <Badge className="bg-[#0F3D4C]/15 text-[#0F3D4C] dark:bg-[#091E26] dark:text-[#E5C98B] border border-[#C5A059]/40 text-[9px] font-bold">
                               🛠️ Manutenção Admin
                             </Badge>
                           )}
+                          {isTwoSingle && <TwoSingleBedsExecutiveBadge />}
                         </div>
                         <p className="font-bold text-sm text-slate-900 dark:text-slate-100 break-words">{item.taskName}</p>
                         <p className="text-xs text-muted-foreground">
@@ -637,14 +669,15 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
                       <p className="text-xs text-muted-foreground line-clamp-2">{item.taskDescription}</p>
                     )}
                     <Button
-                      size="sm" className="w-full mt-2 font-semibold text-xs gap-1.5"
+                      size="sm" className="w-full mt-2 bg-[#0F3D4C] hover:bg-[#091E26] text-white font-semibold text-xs gap-1.5 rounded-xl border border-[#C5A059]/30"
                       onClick={() => { setExecDialogTaskId(item.taskId); setExecFlatId(item.flatId) }}
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" /> Marcar como Executada
+                      <CheckCircle2 className="w-3.5 h-3.5 text-[#E5C98B]" /> Marcar como Executada
                     </Button>
                   </CardContent>
                 </Card>
-              ))}
+                )
+              })}
             </div>
           )}
         </section>
@@ -657,21 +690,24 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
               Próximas Manutenções Programadas ({pendingUpcoming.length})
             </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-              {pendingUpcoming.slice(0, 12).map((item: any) => (
-                <Card key={`${item.taskId}-${item.flatId}`} className="opacity-75 shadow-2xs">
+              {pendingUpcoming.slice(0, 12).map((item: any) => {
+                const isTwoSingle = hasTwoSingleBedsTask(item)
+                return (
+                <Card key={`${item.taskId}-${item.flatId}`} className="opacity-85 shadow-2xs">
                   <CardContent className="p-3.5 space-y-1.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 mb-1">
+                        <div className="flex items-center gap-1.5 flex-wrap mb-1">
                           {item.assignToHousekeeping ? (
                             <Badge variant="outline" className="text-[9px] text-emerald-700 border-emerald-300">
                               🧹 Camareira
                             </Badge>
                           ) : (
-                            <Badge variant="outline" className="text-[9px] text-purple-700 border-purple-300">
+                            <Badge variant="outline" className="text-[9px] text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/40">
                               🛠️ Manutenção
                             </Badge>
                           )}
+                          {isTwoSingle && <TwoSingleBedsExecutiveBadge />}
                         </div>
                         <p className="font-semibold text-sm break-words">{item.taskName}</p>
                         <p className="text-xs text-muted-foreground">
@@ -682,7 +718,8 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
                     </div>
                   </CardContent>
                 </Card>
-              ))}
+                )
+              })}
             </div>
           </section>
         )}
@@ -760,7 +797,10 @@ export default function Tasks({ embedded = false }: { embedded?: boolean } = {})
           </DialogHeader>
           {execItem && (
             <div className="space-y-3 py-2">
-              <p className="text-sm"><span className="font-medium">{execItem.taskName}</span> — Flat {execItem.flatNumber}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-sm"><span className="font-medium">{execItem.taskName}</span> — Flat {execItem.flatNumber}</p>
+                {hasTwoSingleBedsTask(execItem) && <TwoSingleBedsExecutiveBadge />}
+              </div>
               <div>
                 <Label>Observação (opcional)</Label>
                 <Textarea value={execNotes} onChange={e => setExecNotes(e.target.value)} rows={2} placeholder="Algum detalhe?" />

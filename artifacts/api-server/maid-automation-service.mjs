@@ -107,6 +107,158 @@ Muito obrigado pela sua dedicação e excelência! ✨`
   }
 ];
 
+// ── Utilitários de Alerta de 2 Camas de Solteiro (Governança / Camareiras) ───
+
+export const TWO_SINGLE_BEDS_MAID_ALERT = "⚠️ MONTAR 2 CAMAS DE SOLTEIRO";
+
+export function isReservationTwoSingleBeds(obj) {
+  if (!obj || typeof obj !== "object") return false;
+  if (obj.twoSingleBeds === true || obj.twinBeds === true) return true;
+  const pref = String(obj.bedPreference || "").toLowerCase().trim();
+  if (pref === "two_single" || pref === "twin" || pref === "solteiro_duplo" || pref === "2_solteiro") return true;
+  const bt = String(obj.bedType || "").toLowerCase().trim();
+  if (
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt === "2 solteiro" ||
+    bt === "2 camas de solteiro"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveTwoSingleBedsForCleaning(db, cleaningReqOrFlat = null, targetDateStr = null) {
+  const refDate = targetDateStr || cleaningReqOrFlat?.requestDate || getBrasiliaNow().date;
+  const flatId = cleaningReqOrFlat?.flatId != null ? Number(cleaningReqOrFlat.flatId) : null;
+  const flatObj = (db?.flats || []).find(
+    (f) =>
+      (flatId !== null && Number(f.id) === flatId) ||
+      (cleaningReqOrFlat?.flatNumber && String(f.number) === String(cleaningReqOrFlat.flatNumber))
+  );
+  const flatNumber = String(flatObj?.number || cleaningReqOrFlat?.flatNumber || (flatId != null ? flatId : "")).trim();
+
+  if (isReservationTwoSingleBeds(cleaningReqOrFlat)) {
+    return {
+      twoSingleBeds: true,
+      reservation: null,
+      flatNumber,
+      alertText: TWO_SINGLE_BEDS_MAID_ALERT
+    };
+  }
+
+  const inactive = new Set(["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"]);
+  const activeReservations = (db?.reservations || []).filter(
+    (r) => r && !inactive.has(String(r.status || "").toLowerCase().trim())
+  );
+
+  // 1. Reserva explicitamente vinculada à solicitação de limpeza
+  if (cleaningReqOrFlat && (cleaningReqOrFlat.autoReservationId || cleaningReqOrFlat.reservationId || cleaningReqOrFlat.autoReservationCode)) {
+    const linked = activeReservations.find(
+      (r) =>
+        (cleaningReqOrFlat.autoReservationId && Number(r.id) === Number(cleaningReqOrFlat.autoReservationId)) ||
+        (cleaningReqOrFlat.reservationId && Number(r.id) === Number(cleaningReqOrFlat.reservationId)) ||
+        (cleaningReqOrFlat.autoReservationCode && r.code === cleaningReqOrFlat.autoReservationCode)
+    );
+    if (linked) {
+      const flag = isReservationTwoSingleBeds(linked);
+      return {
+        twoSingleBeds: flag,
+        reservation: linked,
+        flatNumber,
+        alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
+      };
+    }
+  }
+
+  const sameFlat = (r) =>
+    (flatObj?.id != null && Number(r.flatId) === Number(flatObj.id)) ||
+    (flatId !== null && Number(r.flatId) === flatId) ||
+    (flatNumber && String(r.flatNumber || "") === flatNumber);
+
+  // 2. Reserva de check-in no mesmo dia da faxina
+  const arrivingSameDay = activeReservations.find((r) => sameFlat(r) && String(r.checkinDate || "").slice(0, 10) === refDate);
+  if (arrivingSameDay) {
+    const flag = isReservationTwoSingleBeds(arrivingSameDay);
+    return {
+      twoSingleBeds: flag,
+      reservation: arrivingSameDay,
+      flatNumber,
+      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
+    };
+  }
+
+  // 3. Próxima reserva futura de entrada no flat (mais próxima após refDate)
+  const nextUpcoming = activeReservations
+    .filter((r) => sameFlat(r) && String(r.checkinDate || "").slice(0, 10) > refDate)
+    .sort((a, b) => String(a.checkinDate || "").localeCompare(String(b.checkinDate || "")))[0];
+  if (nextUpcoming) {
+    const flag = isReservationTwoSingleBeds(nextUpcoming);
+    return {
+      twoSingleBeds: flag,
+      reservation: nextUpcoming,
+      flatNumber,
+      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
+    };
+  }
+
+  // 4. Reserva em estada ativa (stayover)
+  const inHouse = activeReservations.find(
+    (r) =>
+      sameFlat(r) &&
+      String(r.checkinDate || "").slice(0, 10) <= refDate &&
+      String(r.checkoutDate || "").slice(0, 10) > refDate
+  );
+  if (inHouse) {
+    const flag = isReservationTwoSingleBeds(inHouse);
+    return {
+      twoSingleBeds: flag,
+      reservation: inHouse,
+      flatNumber,
+      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
+    };
+  }
+
+  return { twoSingleBeds: false, reservation: null, flatNumber, alertText: "" };
+}
+
+export function appendTwoSingleBedsMaidAlert(message, twoSingleBeds) {
+  if (!message || !twoSingleBeds) return message || "";
+  if (String(message).includes("MONTAR 2 CAMAS DE SOLTEIRO")) return message;
+  return `${message}\n\n🛏️ *${TWO_SINGLE_BEDS_MAID_ALERT}* — Separar a cama em 2 camas de solteiro para o próximo hóspede!`;
+}
+
+export function formatMaidCleaningTaskMessage({
+  maidUser = {},
+  flatNumber,
+  cleaningRequest = null,
+  reservation = null,
+  db = null,
+  targetDateStr = null
+} = {}) {
+  const maidName = maidUser?.name || maidUser?.username || "Camareira";
+  const resolvedFlat = String(flatNumber || cleaningRequest?.flatNumber || reservation?.flatNumber || "").trim();
+  const twinInfo = db
+    ? resolveTwoSingleBedsForCleaning(db, cleaningRequest || { flatNumber: resolvedFlat }, targetDateStr)
+    : { twoSingleBeds: isReservationTwoSingleBeds(reservation) || isReservationTwoSingleBeds(cleaningRequest), reservation };
+  const hasTwoSingle = Boolean(
+    twinInfo.twoSingleBeds ||
+    isReservationTwoSingleBeds(reservation) ||
+    isReservationTwoSingleBeds(cleaningRequest)
+  );
+  const nextRes = reservation || twinInfo.reservation || null;
+  const guestLine = nextRes?.guestName ? `\n👤 *Próximo hóspede:* ${nextRes.guestName}` : "";
+  const checkinLine = nextRes?.checkinDate ? `\n📅 *Entrada:* ${formatDateBr(nextRes.checkinDate)}` : "";
+
+  const baseMsg =
+    `🧹 *Limpeza de Apartamento • CorpFlats*\n\n` +
+    `Olá, *${maidName}*!\n` +
+    `🚪 *Flat ${resolvedFlat || "—"}* liberado para preparação.${guestLine}${checkinLine}`;
+
+  return appendTwoSingleBedsMaidAlert(baseMsg, hasTwoSingle);
+}
+
 // ── Utilitários de Data e Moeda ─────────────────────────────────────────────
 
 export function getBrasiliaNow() {
@@ -639,6 +791,14 @@ export function resolveMaidTemplateTags(templateText, maidUser, stats = {}, extr
   }
 
   const sampleAvgScore = opts.avgScore || stats.avgScore || opts.media_dia || stats.media_dia || "5.0";
+  const hasTwoSingleBeds = Boolean(
+    opts.twoSingleBeds === true ||
+    opts.bedPreference === "two_single" ||
+    isReservationTwoSingleBeds(opts.reservation) ||
+    isReservationTwoSingleBeds(opts.cleaningRequest) ||
+    (opts.db && roomNumber && resolveTwoSingleBedsForCleaning(opts.db, { flatNumber: roomNumber }, opts.targetDateStr).twoSingleBeds)
+  );
+  const bedAlertLine = hasTwoSingleBeds ? TWO_SINGLE_BEDS_MAID_ALERT : "";
 
   let out = templateText
     .replace(/\{\{nome_camareira\}\}/g, name)
@@ -661,7 +821,14 @@ export function resolveMaidTemplateTags(templateText, maidUser, stats = {}, extr
     .replace(/\{\{detalhamento_dias\}\}/g, stats.dayBreakdown || "• Sem diárias no período.")
     .replace(/\{\{lista_avaliacoes\}\}/g, sampleReviewsList)
     .replace(/\{\{media_dia\}\}/g, String(sampleAvgScore))
+    .replace(/\{\{alerta_cama\}\}/g, bedAlertLine)
+    .replace(/\{\{alerta_camas\}\}/g, bedAlertLine)
+    .replace(/\{\{aviso_camas\}\}/g, bedAlertLine)
     .replace(/\{\{nome_hotel\}\}/g, "CorpFlats");
+
+  if (hasTwoSingleBeds) {
+    out = appendTwoSingleBedsMaidAlert(out, true);
+  }
 
   return out;
 }
@@ -2935,9 +3102,13 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
     const cleanPh = cleanWhatsAppPhone(targetPhone);
 
     const stats = getMaidStats(db, maidUser.id);
+    const testRoomNumber = req.body?.roomNumber || req.body?.flatNumber || "211";
+    const testTwinInfo = resolveTwoSingleBedsForCleaning(db, { flatNumber: testRoomNumber });
     const extra = {
-      roomNumber: "211",
-      elapsedMinutes: trigger.thresholdMinutes || 40
+      roomNumber: String(testRoomNumber),
+      elapsedMinutes: trigger.thresholdMinutes || 40,
+      twoSingleBeds: req.body?.twoSingleBeds !== undefined ? Boolean(req.body.twoSingleBeds) : testTwinInfo.twoSingleBeds,
+      reservation: testTwinInfo.reservation
     };
 
     const renderedMessage = resolveMaidTemplateTags(trigger.template, maidUser, stats, extra);
@@ -3024,7 +3195,22 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
     for (const maid of maids) {
       const cleanPh = cleanWhatsAppPhone(maid.whatsapp || maid.phone);
       const stats = getMaidStats(db, maid.id);
-      const renderedMessage = resolveMaidTemplateTags(trigger.template, maid, stats, { roomNumber: "113", elapsedMinutes: trigger.thresholdMinutes || 40 });
+      const activeMaidCleaning = (db.cleaningRequests || []).find(
+        (c) =>
+          c &&
+          !c.isDeleted &&
+          Number(c.assignedUserId) === Number(maid.id) &&
+          (c.status === "cleaning_now" || c.status === "in_progress" || c.status === "will_clean" || c.status === "dirty")
+      );
+      const dispatchRoom = activeMaidCleaning?.flatNumber || "113";
+      const dispatchTwin = resolveTwoSingleBedsForCleaning(db, activeMaidCleaning || { flatNumber: dispatchRoom });
+      const renderedMessage = resolveMaidTemplateTags(trigger.template, maid, stats, {
+        roomNumber: String(dispatchRoom),
+        elapsedMinutes: trigger.thresholdMinutes || 40,
+        twoSingleBeds: trigger.id === "trigger_overtime_cleaning" ? dispatchTwin.twoSingleBeds : false,
+        reservation: dispatchTwin.reservation,
+        cleaningRequest: activeMaidCleaning
+      });
 
       const result = await sendZapiMessage(db.zapiConfig, {
         phone: cleanPh,
@@ -3139,12 +3325,21 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
               const cleanPh = cleanWhatsAppPhone(assignedUser.whatsapp || assignedUser.phone);
               const flat = (db.flats || []).find(f => f.id === reqItem.flatId);
               const roomNumber = flat ? flat.number : (reqItem.flatNumber || String(reqItem.flatId));
+              const twinCheck = resolveTwoSingleBedsForCleaning(db, reqItem, bNow.date);
 
               const renderedMsg = resolveMaidTemplateTags(
                 overtimeTrigger.template, 
                 assignedUser, 
                 {}, 
-                { roomNumber, elapsedMinutes: elapsedMins }
+                {
+                  roomNumber,
+                  elapsedMinutes: elapsedMins,
+                  twoSingleBeds: twinCheck.twoSingleBeds,
+                  reservation: twinCheck.reservation,
+                  cleaningRequest: reqItem,
+                  db,
+                  targetDateStr: bNow.date
+                }
               );
 
               console.log(`[Auto-Limpeza WhatsApp] Disparando alerta de >${thresholdMins}min para ${assignedUser.username} (Quarto ${roomNumber})...`);

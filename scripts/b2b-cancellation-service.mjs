@@ -12,6 +12,7 @@
  */
 
 import { sendZapiMessage } from "./zapi-service.mjs";
+import { notifyPmsMutation } from "./wbp/ari-sync.mjs";
 
 const DEFAULT_ADMIN_WHATSAPP = "5522998505276";
 const HOTEL_OWN_BOT_PHONES = new Set(["5522997124021", "22997124021"]);
@@ -1432,6 +1433,15 @@ export async function executeAutonomousB2bCancellation(db, emailData = {}, optio
   if (typeof options.saveDatabase === "function") {
     options.saveDatabase("b2b_autonomous_cancellation");
   }
+  try {
+    if (reservation?.checkinDate && reservation?.checkoutDate && typeof notifyPmsMutation === "function") {
+      notifyPmsMutation(db, {
+        type: "b2b_reservation_cancelled",
+        checkinDate: reservation.checkinDate,
+        checkoutDate: reservation.checkoutDate
+      });
+    }
+  } catch (_) {}
 
   return {
     success: true,
