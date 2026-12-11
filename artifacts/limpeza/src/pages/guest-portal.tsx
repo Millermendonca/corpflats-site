@@ -3246,6 +3246,46 @@ export default function GuestPortal() {
 
       {/* ── Main Container ──────────────────────────────────────────────── */}
       <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-16">
+        {/* ── Atalho Direto para Central Financeira do Solicitante (Boletos, Notas & Histórico) ── */}
+        {isRequesterPortalView && !hideFinancialForGuest && (data?.financialHubUrl || data?.requesterPortalUrl) && (
+          <section
+            aria-label="Central do Solicitante — Boletos, Notas e Histórico"
+            className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/45 rounded-[22px] p-4 shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+          >
+            <div className="min-w-0 space-y-0.5">
+              <span className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#E5C98B] block">
+                Central do Solicitante • Boletos, Notas e Histórico
+              </span>
+              <p className="text-xs text-slate-200/90 leading-snug">
+                Consulte todas as reservas da empresa, boletos (Pago, Em Aberto, Em Atraso) e Notas Fiscais (NFS-e) em um só lugar.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {data?.financialHubUrl && (
+                <button
+                  type="button"
+                  onClick={() => setLocation(data.financialHubUrl)}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-10 px-4 py-2 rounded-xl bg-white hover:bg-slate-100 text-[#091E26] font-extrabold text-xs shadow-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5C98B]"
+                >
+                  <Receipt className="w-3.5 h-3.5 text-[#0F3D4C] shrink-0" aria-hidden="true" />
+                  <span>Ver Todas as Reservas &amp; Financeiro</span>
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              )}
+              {data?.requesterPortalUrl && (
+                <button
+                  type="button"
+                  onClick={() => setLocation(data.requesterPortalUrl)}
+                  className="inline-flex items-center justify-center gap-1.5 min-h-10 px-3.5 py-2 rounded-xl bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs shadow-sm transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E5C98B]"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Abrir Portal do Solicitante</span>
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         {/* ── Barra Executiva de Navegação Cruzada (Gestor de Viagem / Outras Estadias) ── */}
         {(combinedRequesterPortals.length > 0 || otherOwnStays.length > 0) && (
           <section
@@ -5744,7 +5784,12 @@ export default function GuestPortal() {
           {/* Acordeão 1: Financeiro Quitado / Faturado (Apenas quando pago ou faturado; pendente fica aberto na Zona 1) */}
           {(isPaid || isFaturadoBoleto) && !isCancelled && !isExpiredPreReservation && (() => {
             const hasExpiredExtensionAlert = Boolean(isPaid && reservation?.expiredStayExtension && !reservation?.pendingStayExtension && !hideFinancialForGuest)
-            const isFinanceExpanded = openFinanceSection || paymentSuccessNotice || hasExpiredExtensionAlert
+            const hasVisibleFaturadoDocsForRequester = Boolean(
+              isRequesterPortalView &&
+              !hideFinancialForGuest &&
+              (isFaturadoBoleto || (Array.isArray(data?.boletos) && data.boletos.length > 0) || (Array.isArray(data?.nfseInvoices) && data.nfseInvoices.length > 0))
+            )
+            const isFinanceExpanded = openFinanceSection || paymentSuccessNotice || hasExpiredExtensionAlert || hasVisibleFaturadoDocsForRequester
 
             return (
               <div className="bg-white border border-[#E7E0D5] rounded-[20px] overflow-hidden shadow-2xs">

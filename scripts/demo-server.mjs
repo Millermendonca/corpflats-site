@@ -185,7 +185,8 @@ import {
   sanitizeRequesterStayQueues,
   matchClientPhone,
   markReservationConfirmationDispatched,
-  hasReservationBreakfast
+  hasReservationBreakfast,
+  setZapiFinancialHubUrlResolver
 } from "./zapi-service.mjs";
 import {
   initMaidAutomationEngine,
@@ -7528,6 +7529,25 @@ export function reconcileUniversalIntegrity(incomingState = null) {
         }
       });
     }
+
+    // 1.Y Fila persistente de retentativa de WhatsApp Faturado (db.boletoWhatsappRetryQueue)
+    if (Array.isArray(incomingState.boletoWhatsappRetryQueue) && incomingState.boletoWhatsappRetryQueue.length > 0) {
+      if (!Array.isArray(db.boletoWhatsappRetryQueue)) db.boletoWhatsappRetryQueue = [];
+      incomingState.boletoWhatsappRetryQueue.forEach(incItem => {
+        if (!incItem || !incItem.id) return;
+        const idx = db.boletoWhatsappRetryQueue.findIndex(q => q && String(q.id) === String(incItem.id));
+        if (idx === -1) {
+          db.boletoWhatsappRetryQueue.push({ ...incItem });
+          changed = true;
+        } else {
+          const cur = db.boletoWhatsappRetryQueue[idx];
+          if (String(incItem.updatedAt || "") > String(cur.updatedAt || "")) {
+            db.boletoWhatsappRetryQueue[idx] = { ...cur, ...incItem };
+            changed = true;
+          }
+        }
+      });
+    }
   }
 
   if (ensureB2bSeedData(db)) {
@@ -10010,6 +10030,12 @@ function sanitizeReservationFlags() {
     try {
       saveDatabase("backfill_company_requesters");
       console.log("[Auto-Fix] Lista de funcionários solicitantes por empresa migrada/sincronizada.");
+    } catch (_) {}
+  }
+  if (typeof sanitizeDuplicateCompaniesAndTypos === "function" && sanitizeDuplicateCompaniesAndTypos(db)) {
+    try {
+      saveDatabase("sanitize_duplicate_companies_and_typos");
+      console.log("[Auto-Fix] Empresas duplicadas sem CNPJ (Goal/RPM) unificadas e typos de e-mail corrigidos.");
     } catch (_) {}
   }
 }
@@ -15685,8 +15711,9 @@ async function _loadDatabaseImpl() {
           console.log("[PostgreSQL] Hidratação e reconciliação concluídas com sucesso!");
           const didSanitizeFatBoletos = sanitizeFaturadoBoletoReservations(db);
           const didSanitizeCompanyRequesters = sanitizePollutedCompanyContactsAndRequesters(db);
+          const didSanitizeDupCompanies = typeof sanitizeDuplicateCompaniesAndTypos === "function" ? sanitizeDuplicateCompaniesAndTypos(db) : false;
           const didBackfillReqTokens = ensureAllReservationsRequesterTokens(db);
-          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters || didSanitizeFlatsTags || didBackfillReqTokens);
+          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters || didSanitizeDupCompanies || didSanitizeFlatsTags || didBackfillReqTokens);
           if (hadReconcileChanges) {
             console.log("[PostgreSQL] Estado universal reconciliado sem perdas e sincronizado na nuvem!");
           }
@@ -22776,6 +22803,7 @@ function pruneDatabase() {
     notifications: 150,
     nfseRetryQueue: 100,
     boletoRetryQueue: 100,
+    boletoWhatsappRetryQueue: 100,
     zapiRawWebhookLogs: 15,
     channexTaskLogs: 80,
     funnelEvents: 250,
@@ -24468,6 +24496,26 @@ if (process.env.NODE_ENV !== "test") {
   }, 6 * 60 * 60 * 1000);
 }
 initWhatsAppEngine(app, () => db, saveDatabase, createNotification, (text, ctx) => analyzeTextSentimentWithAI(text, ctx));
+setZapiFinancialHubUrlResolver((reservation, activeDb, appOrigin) => {
+  const targetDb = activeDb || db;
+  if (!reservation || !targetDb) return "";
+  const matchedComp =
+    (reservation.companyId ? (targetDb.companies || []).find(c => c && Number(c.id) === Number(reservation.companyId)) : null) ||
+    (reservation.companyCnpj ? (targetDb.companies || []).find(c => c && onlyDigits(c.cnpj) === onlyDigits(reservation.companyCnpj) && onlyDigits(c.cnpj).length === 14) : null);
+  const compId = matchedComp?.id || reservation.companyId || null;
+  const hubRole = compId ? "company" : (reservation.agencyId ? "agency" : "requester");
+  const hubSpec = resolveFinancialHubSpecForReservationAndRecipient(reservation, {
+    role: hubRole,
+    companyId: compId,
+    agencyId: reservation.agencyId || null,
+    email: reservation.requesterInfo?.email || reservation.requesterEmail || "",
+    phone: reservation.requesterInfo?.whatsapp || reservation.requesterInfo?.phone || reservation.requesterPhone || "",
+    name: reservation.requesterInfo?.name || reservation.requesterName || reservation.companyName || "",
+    document: reservation.companyCnpj || reservation.agencyCnpj || reservation.requesterInfo?.cpf || ""
+  }, targetDb);
+  const out = hubSpec ? resolveFinancialHubUrlForEntity(targetDb, hubSpec, appOrigin) : null;
+  return out?.url || "";
+});
 initMaidAutomationEngine(app, () => db, saveDatabase);
 
 if (process.env.NODE_ENV !== "test") {
@@ -24782,6 +24830,9 @@ export function diffReservationFields(oldRes, newBody, flatsList = []) {
     specialRequests: "Pedidos Especiais",
     isMonthlyGuest: "Cliente Mensalista",
     requesterType: "Tipo de Solicitante",
+    requesterName: "Nome do Solicitante",
+    requesterPhone: "WhatsApp do Solicitante",
+    requesterEmail: "E-mail do Solicitante",
     companyName: "Empresa Solicitante",
     companyId: "ID da Empresa",
     guestDocument: "CPF / Documento do Hóspede",
@@ -42454,6 +42505,14 @@ export function serializePublicNfseInvoice(inv) {
   if (!inv) return null;
   const statusLower = String(inv.status || "").trim().toLowerCase();
   if (statusLower !== "autorizada") return null;
+  // Em produção, nunca expõe notas legadas simuladas geradas com CPF fictício 00000000191 nos portais do cliente
+  if (
+    process.env.NODE_ENV !== "test" &&
+    inv.simulated === true &&
+    /^0{8,}191$/.test(_fhOnlyDigits(inv.tomadorCpfCnpj || ""))
+  ) {
+    return null;
+  }
   const ref = String(inv.numeroNfse || inv.id || "").trim();
   if (!ref) return null;
   const encodedRef = encodeURIComponent(ref);
@@ -42778,7 +42837,10 @@ export function ensureFinancialHubToken(targetDb = db, spec = {}, { regenerate =
 }
 
 export function resolveFinancialHubSpecForReservationAndRecipient(r, opts = {}, targetDb = db) {
-  const role = String(opts.role || "").trim().toLowerCase();
+  const rawRole = String(opts.role || "").trim().toLowerCase();
+  const role = (rawRole === "financialresponsible" || rawRole === "financial-responsible")
+    ? "financial_responsible"
+    : rawRole;
   const compId = opts.companyId || r?.companyId || null;
   const agId = opts.agencyId || r?.agencyId || null;
   const gId = opts.guestId || r?.guestId || null;
@@ -42800,7 +42862,7 @@ export function resolveFinancialHubSpecForReservationAndRecipient(r, opts = {}, 
       document: _fhOnlyDigits(compRec.cnpj || r?.companyCnpj || "")
     };
   }
-  if ((role === "agency" || role === "requester") && agRec) {
+  if ((role === "agency" || role === "financial_responsible" || role === "requester") && agRec) {
     return {
       kind: "agency",
       agencyId: agRec.id,
@@ -44104,6 +44166,226 @@ export function ensureCompanyRequestersBackfill(targetDb = db) {
         }
       }
     }
+  }
+
+  return changed;
+}
+
+/**
+ * Higienização idempotente de CRM (boot / pós-hidratação PG):
+ * 1. Corrige o typo exato "rpmhospitalar.commbr" -> "rpmhospitalar.com.br" em empresas,
+ *    reservas, boletos, notas fiscais e tokens da Central Financeira.
+ * 2. Unifica com segurança cadastros legados duplicados SEM CNPJ ("Goal" -> GOAL PRIME CNPJ 08332038000173,
+ *    "RPM" -> RPM HOSPITALAR CNPJ 40396103000137), re-vinculando hóspedes, reservas, boletos, notas,
+ *    agências e solicitantes para a empresa canônica com CNPJ antes de aplicar tombstone e remover a casca legada.
+ */
+export function sanitizeDuplicateCompaniesAndTypos(targetDb = db) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  let changed = false;
+  const nowIso = new Date().toISOString();
+  const rpmTypoRe = /rpmhospitalar\.commbr/gi;
+
+  const fixEmailStr = (val) => {
+    if (typeof val !== "string" || !rpmTypoRe.test(val)) return { value: val, changed: false };
+    rpmTypoRe.lastIndex = 0;
+    return { value: val.replace(rpmTypoRe, "rpmhospitalar.com.br"), changed: true };
+  };
+  const fixField = (obj, key) => {
+    if (!obj || typeof obj !== "object") return;
+    if (typeof obj[key] === "string") {
+      const res = fixEmailStr(obj[key]);
+      if (res.changed) {
+        obj[key] = res.value;
+        changed = true;
+      }
+    } else if (Array.isArray(obj[key])) {
+      let arrChanged = false;
+      const next = obj[key].map((item) => {
+        if (typeof item === "string") {
+          const res = fixEmailStr(item);
+          if (res.changed) {
+            arrChanged = true;
+            return res.value;
+          }
+        }
+        return item;
+      });
+      if (arrChanged) {
+        obj[key] = next;
+        changed = true;
+      }
+    }
+  };
+
+  // 1. Correção de typo de domínio de e-mail ("rpmhospitalar.commbr" -> "rpmhospitalar.com.br")
+  for (const c of (targetDb.companies || [])) {
+    if (!c) continue;
+    fixField(c, "financialEmail");
+    fixField(c, "emailFinanceiro");
+    fixField(c, "email");
+    fixField(c, "financialResponsibleEmail");
+    if (c.financialResponsible) fixField(c.financialResponsible, "email");
+    if (Array.isArray(c.requesters)) {
+      for (const rq of c.requesters) {
+        if (rq) fixField(rq, "email");
+      }
+    }
+  }
+  for (const r of (targetDb.reservations || [])) {
+    if (!r) continue;
+    fixField(r, "companyEmail");
+    fixField(r, "requesterEmail");
+    fixField(r, "financialResponsibleEmail");
+    fixField(r, "financialEmail");
+    fixField(r, "nfDeliveryEmails");
+    if (r.requesterInfo) fixField(r.requesterInfo, "email");
+    if (r.financialResponsible) fixField(r.financialResponsible, "email");
+    if (r.billingRecipients) fixField(r.billingRecipients, "extraEmails");
+  }
+  for (const b of (targetDb.boletos || [])) {
+    if (!b) continue;
+    fixField(b, "financialEmail");
+    fixField(b, "payerEmail");
+    fixField(b, "requesterEmail");
+    fixField(b, "nfDeliveryEmails");
+    if (b.payer) fixField(b.payer, "email");
+    if (b.financialResponsible) fixField(b.financialResponsible, "email");
+  }
+  for (const inv of (targetDb.invoices || [])) {
+    if (!inv) continue;
+    fixField(inv, "tomadorEmail");
+    fixField(inv, "email");
+    fixField(inv, "deliveryEmails");
+  }
+  for (const tok of (targetDb.financialHubTokens || [])) {
+    if (!tok) continue;
+    fixField(tok, "email");
+  }
+
+  // 2. Unificação segura de empresas duplicadas legadas sem CNPJ -> empresa canônica com CNPJ
+  const companies = Array.isArray(targetDb.companies) ? targetDb.companies : [];
+  const digitsOnly = (v) => String(v || "").replace(/\D/g, "");
+  const mergeRules = [
+    {
+      canonicalCnpj: "08332038000173",
+      legacyNormalizedNames: new Set(["goal", "goal prime"]),
+      canonicalLabel: "GOAL PRIME"
+    },
+    {
+      canonicalCnpj: "40396103000137",
+      legacyNormalizedNames: new Set(["rpm", "rpm hospitalar"]),
+      canonicalLabel: "RPM HOSPITALAR"
+    }
+  ];
+
+  const legacyIdsToRemove = new Set();
+
+  for (const rule of mergeRules) {
+    const canonical = companies.find(c => c && digitsOnly(c.cnpj) === rule.canonicalCnpj);
+    if (!canonical) continue;
+
+    const canonId = Number(canonical.id);
+    const canonName = String(canonical.corporateName || canonical.tradeName || rule.canonicalLabel).trim();
+    const canonTradeName = String(canonical.tradeName || canonical.corporateName || rule.canonicalLabel).trim();
+    const canonCnpj = String(canonical.cnpj || "").trim();
+
+    const legacyShells = companies.filter((c) => {
+      if (!c || Number(c.id) === canonId) return false;
+      // Só unifica cascas legadas sem CNPJ válido de 14 dígitos (nunca funde CNPJs distintos)
+      if (digitsOnly(c.cnpj).length === 14) return false;
+      const names = [c.tradeName, c.corporateName, c.nomeFantasia, c.razaoSocial]
+        .map(_normalizeDeletedCompanyName)
+        .filter(Boolean);
+      return names.some(n => rule.legacyNormalizedNames.has(n));
+    });
+
+    for (const legacy of legacyShells) {
+      const legacyId = Number(legacy.id);
+      if (!Number.isFinite(legacyId) || legacyId <= 0 || legacyId === canonId) continue;
+
+      for (const g of (targetDb.guests || [])) {
+        if (g && Number(g.companyId) === legacyId) {
+          g.companyId = canonId;
+          const curGCompNorm = _normalizeDeletedCompanyName(g.companyName);
+          if (!curGCompNorm || rule.legacyNormalizedNames.has(curGCompNorm)) {
+            g.companyName = canonTradeName;
+          }
+          changed = true;
+        }
+      }
+
+      for (const r of (targetDb.reservations || [])) {
+        if (r && Number(r.companyId) === legacyId) {
+          r.companyId = canonId;
+          r.companyName = canonName;
+          if (canonCnpj) r.companyCnpj = canonCnpj;
+          if (r.companyInfo && typeof r.companyInfo === "object") {
+            r.companyInfo = { ...r.companyInfo, id: canonId, name: canonName, cnpj: canonCnpj || r.companyInfo.cnpj };
+          }
+          changed = true;
+        }
+      }
+
+      for (const b of (targetDb.boletos || [])) {
+        if (b && Number(b.companyId) === legacyId) {
+          b.companyId = canonId;
+          b.companyName = canonName;
+          changed = true;
+        }
+      }
+
+      for (const inv of (targetDb.invoices || [])) {
+        if (inv && Number(inv.companyId) === legacyId) {
+          inv.companyId = canonId;
+          changed = true;
+        }
+      }
+
+      for (const ag of (targetDb.agencies || [])) {
+        if (ag && Array.isArray(ag.clientCompanyIds) && ag.clientCompanyIds.some(cid => Number(cid) === legacyId)) {
+          const mapped = ag.clientCompanyIds.map(cid => (Number(cid) === legacyId ? canonId : cid));
+          ag.clientCompanyIds = Array.from(new Set(mapped.map(x => Number(x))));
+          changed = true;
+        }
+      }
+
+      // Mescla solicitantes válidos da casca legada na canônica (preservando o isDefault da canônica)
+      if (Array.isArray(legacy.requesters) && legacy.requesters.length > 0) {
+        const existingCanonReqs = Array.isArray(canonical.requesters) ? [...canonical.requesters] : [];
+        const hasCanonDefault = existingCanonReqs.some(rq => rq && rq.isDefault);
+        const mergedCandidates = [
+          ...existingCanonReqs,
+          ...legacy.requesters
+            .filter(rq => rq && rq.name)
+            .map(rq => ({ ...rq, isDefault: hasCanonDefault ? false : Boolean(rq.isDefault) }))
+        ];
+        canonical.requesters = normalizeCompanyRequestersList(mergedCandidates, canonId);
+        changed = true;
+      }
+
+      // Revoga tokens exclusivos kind="company" da casca legada; re-aponta tokens de requester para a canônica
+      for (const tok of (targetDb.financialHubTokens || [])) {
+        if (!tok || Number(tok.companyId) !== legacyId) continue;
+        if (tok.kind === "company" && !tok.revokedAt) {
+          tok.revokedAt = nowIso;
+          tok.updatedAt = nowIso;
+          tok.revokedReason = `merged_into_company_${canonId}`;
+          changed = true;
+        } else if (tok.kind !== "company") {
+          tok.companyId = canonId;
+          tok.updatedAt = nowIso;
+          changed = true;
+        }
+      }
+
+      recordDeletedCompanyTombstone(targetDb, legacy);
+      legacyIdsToRemove.add(legacyId);
+      changed = true;
+    }
+  }
+
+  if (legacyIdsToRemove.size > 0 && Array.isArray(targetDb.companies)) {
+    targetDb.companies = targetDb.companies.filter(c => c && !legacyIdsToRemove.has(Number(c.id)));
   }
 
   return changed;
@@ -51244,6 +51526,42 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
   const existingById = new Map(allPkg.map((r) => [String(r.id), r]));
   const packageIdSet = new Set(allPkg.map((r) => String(r.id)));
 
+  // Snapshot do solicitante e do estado de pré-reserva ANTES de qualquer mutação no CRM ou nos flats
+  const prevPkgRecipients = primaryExisting ? getReservationRecipients(primaryExisting, db) : null;
+  const prevPkgReqPhoneRaw = String(
+    prevPkgRecipients?.requester?.phone ||
+    primaryExisting?.requesterInfo?.whatsapp ||
+    primaryExisting?.requesterInfo?.phone ||
+    primaryExisting?.requesterPhone ||
+    ""
+  ).trim();
+  const prevPkgReqPhoneDigits = prevPkgReqPhoneRaw.replace(/\D/g, "");
+  const prevPkgReqEmailNorm = String(
+    prevPkgRecipients?.requester?.email ||
+    primaryExisting?.requesterInfo?.email ||
+    primaryExisting?.requesterEmail ||
+    ""
+  ).trim().toLowerCase();
+  const prevPkgReqType = String(prevPkgRecipients?.requester?.type || primaryExisting?.requesterType || "").trim().toLowerCase();
+  const prevPkgReqNameRaw = String(
+    prevPkgRecipients?.requester?.name ||
+    primaryExisting?.requesterInfo?.name ||
+    primaryExisting?.requesterName ||
+    ""
+  ).trim();
+  const prevPkgCompanyId = primaryExisting?.companyId ? Number(primaryExisting.companyId) : null;
+  const prevPkgCompanyRequesterId = String(primaryExisting?.companyRequesterId || primaryExisting?.requesterInfo?.companyRequesterId || "").trim();
+  const prevPkgHadActivePreRes = existingActive.some((r) => {
+    const st = String(r.status || "").toLowerCase().trim();
+    return st === "pre_reserva" || st === "pendente" || st === "pending_payment";
+  });
+  const prevPkgWasExpiredOrConfirmed = !prevPkgHadActivePreRes;
+  const prevPkgExpiresAt = primaryExisting?.expiresAt || existingActive.find((r) => r.expiresAt)?.expiresAt || null;
+  const prevPkgFlatsSig = existingActive
+    .map((r) => `${r.flatId}:${r.checkinDate}:${r.checkoutDate}:${Number(r.guestCount || r.adults || 1)}:${Boolean(r.includeBreakfast)}`)
+    .sort()
+    .join("|");
+
   const {
     packageFlats = [],
     requesterType = primaryExisting?.requesterType || "other_person",
@@ -52335,6 +52653,13 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       holdDurationMinutes: finalFlatStatus === "pre_reserva" ? resolvedHoldMins : undefined,
       holdDurationLabel: finalFlatStatus === "pre_reserva" ? (holdInfoPkg?.holdDurationLabel || (resolvedHoldMins >= 60 ? `${Math.round(resolvedHoldMins / 60)}h` : `${resolvedHoldMins} minutos`)) : undefined,
       sendExpirationReminder: finalFlatStatus === "pre_reserva" ? (holdInfoPkg?.sendExpirationReminder ?? (payload.sendExpirationReminder !== false)) : undefined,
+      ...(finalFlatStatus === "pre_reserva" && holdInfoPkg?.reminderAt !== undefined
+        ? {
+            reminderAt: holdInfoPkg.reminderAt,
+            reminderLeadMinutes: holdInfoPkg.reminderLeadMinutes || 0,
+            reminderLeadLabel: holdInfoPkg.reminderLeadLabel || ""
+          }
+        : {}),
       channel: isB2b ? "b2b" : channel,
       paymentMethod: effectivePayMethod,
       isFaturadoBoleto: isFaturadoPkg,
@@ -52419,6 +52744,11 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       if (finalFlatStatus !== "pre_reserva") {
         delete existingRes.expiresAt;
         delete existingRes.reminderAt;
+      }
+      if (existingRes.validatedRequesterWhatsapp) {
+        if (!solPhone || !matchClientPhone(existingRes.validatedRequesterWhatsapp, solPhone)) {
+          delete existingRes.validatedRequesterWhatsapp;
+        }
       }
       Object.assign(existingRes, commonFields);
       existingRes.calendarSequence = (existingRes.calendarSequence || 0) + 1;
@@ -52560,12 +52890,99 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     }
   }
 
+  const finalList = getPackageReservations(db, pkgCode);
+  const finalActiveItems = finalList.filter((r) => isPackageItemActive(r));
+  const updatedSummaryAfter = computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix });
+  const nextPkgRecipients = finalActiveItems[0] ? getReservationRecipients(finalActiveItems[0], db) : null;
+  const isActiveUnpaidPreResPkg = Boolean(
+    finalActiveItems.length > 0 &&
+    !isFaturadoPkg &&
+    !isB2b &&
+    updatedSummaryAfter &&
+    !updatedSummaryAfter.isPaid &&
+    Number(updatedSummaryAfter.pendingAmount || 0) > 0.01 &&
+    finalActiveItems.some((r) => {
+      const st = String(r.status || "").toLowerCase().trim();
+      return st === "pre_reserva" || st === "pendente" || st === "pending_payment";
+    })
+  );
+
+  if (isActiveUnpaidPreResPkg && payload.sendWhatsapp !== false) {
+    const nextPkgReqPhoneRaw = String(nextPkgRecipients?.requester?.phone || updatedSummaryAfter?.requesterPhone || "").trim();
+    const nextPkgReqPhoneDigits = nextPkgReqPhoneRaw.replace(/\D/g, "");
+    const nextPkgReqEmailNorm = String(nextPkgRecipients?.requester?.email || updatedSummaryAfter?.requesterEmail || "").trim().toLowerCase();
+    const nextPkgReqType = String(nextPkgRecipients?.requester?.type || updatedSummaryAfter?.requesterType || finalActiveItems[0]?.requesterType || "").trim().toLowerCase();
+    const nextPkgReqNameRaw = String(nextPkgRecipients?.requester?.name || updatedSummaryAfter?.requesterName || "").trim();
+    const nextPkgCompanyId = finalActiveItems[0]?.companyId ? Number(finalActiveItems[0].companyId) : null;
+    const nextPkgCompanyRequesterId = String(finalActiveItems[0]?.companyRequesterId || finalActiveItems[0]?.requesterInfo?.companyRequesterId || "").trim();
+
+    const hasNextPkgReqContact = Boolean(nextPkgReqPhoneDigits.length >= 10 || nextPkgReqEmailNorm);
+    const didPkgReqPhoneChange = Boolean(
+      nextPkgReqPhoneDigits.length >= 10 &&
+      (prevPkgReqPhoneDigits.length < 8 || !matchClientPhone(nextPkgReqPhoneRaw, prevPkgReqPhoneRaw))
+    );
+    const didPkgReqEmailChange = Boolean(
+      nextPkgReqEmailNorm &&
+      nextPkgReqEmailNorm !== prevPkgReqEmailNorm
+    );
+    const didPkgReqPersonSwitch = Boolean(
+      hasNextPkgReqContact && (
+        (prevPkgReqType && nextPkgReqType && nextPkgReqType !== prevPkgReqType) ||
+        (prevPkgCompanyId !== nextPkgCompanyId && (nextPkgReqType === "company" || prevPkgReqType === "company")) ||
+        (Boolean(prevPkgCompanyRequesterId) && Boolean(nextPkgCompanyRequesterId) && nextPkgCompanyRequesterId !== prevPkgCompanyRequesterId) ||
+        (Boolean(prevPkgReqNameRaw) && Boolean(nextPkgReqNameRaw) && !areGuestNamesCompatible(prevPkgReqNameRaw, nextPkgReqNameRaw))
+      )
+    );
+    const didPkgRequesterChange = Boolean(didPkgReqPhoneChange || didPkgReqEmailChange || didPkgReqPersonSwitch);
+
+    const nextPkgFlatsSig = finalActiveItems
+      .map((r) => `${r.flatId}:${r.checkinDate}:${r.checkoutDate}:${Number(r.guestCount || r.adults || 1)}:${Boolean(r.includeBreakfast)}`)
+      .sort()
+      .join("|");
+    const didPkgCorePreResChange = Boolean(
+      financialChanged ||
+      prevPkgWasExpiredOrConfirmed ||
+      nextPkgFlatsSig !== prevPkgFlatsSig ||
+      Boolean(prevPkgExpiresAt && updatedSummaryAfter?.expiresAt && prevPkgExpiresAt !== updatedSummaryAfter.expiresAt)
+    );
+
+    if (didPkgRequesterChange || didPkgCorePreResChange) {
+      const onlyEmailChangedOnSamePkgReq = Boolean(
+        !didPkgCorePreResChange &&
+        !didPkgReqPhoneChange &&
+        !didPkgReqPersonSwitch &&
+        didPkgReqEmailChange
+      );
+      console.log(`[WhatsApp Trigger] Pacote em pré-reserva ${pkgCode} teve ${didPkgRequesterChange ? "solicitante alterado" : "dados atualizados"}. Reenviando mensagem consolidada com link de pagamento e PIX.`);
+      try {
+        await dispatchPackagePreReservationCreated(db, pkgCode, baseUrl, {
+          computeCardAmountFromPix,
+          cleanWhatsAppPhone,
+          sendZapiMessage,
+          sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+          sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+          hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+          checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+          createNotification: typeof createNotification === "function" ? createNotification : undefined,
+          scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((targetDb) => scheduleUpcomingReservationTriggers(targetDb, saveDatabase)) : undefined,
+          appendMessageToConversation,
+          sendEmailAsync,
+          wrapEmailTemplate,
+          saveDatabase,
+          skipWhatsapp: onlyEmailChangedOnSamePkgReq,
+          suppressExternalSend: Boolean(ctx.suppressExternalSend)
+        });
+      } catch (pkgDispErr) {
+        console.warn(`[WhatsApp Trigger] Erro ao reenviar pré-reserva consolidada do pacote ${pkgCode}:`, pkgDispErr?.message || pkgDispErr);
+      }
+    }
+  }
+
   try {
     scheduleUpcomingReservationTriggers(db, saveDatabase);
   } catch (_) {}
   saveDatabase("package_updated");
 
-  const finalList = getPackageReservations(db, pkgCode);
   return {
     packageCode: pkgCode,
     reservations: finalList,
@@ -56039,6 +56456,14 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const oldGuestPhoneTopRaw = String(r.guestPhone || "").trim();
   const oldGuestPhoneSlot1Raw = String(r.guests?.[0]?.phone || r.guests?.[0]?.whatsapp || "").trim();
   const oldGuestPhone = oldGuestPhoneTopRaw.replace(/\D/g, "");
+  const oldRecipientsBeforePut = getReservationRecipients(r, db);
+  const oldRequesterPhoneRaw = String(oldRecipientsBeforePut.requester?.phone || "").trim();
+  const oldRequesterPhoneDigits = oldRequesterPhoneRaw.replace(/\D/g, "");
+  const oldRequesterEmailNorm = String(oldRecipientsBeforePut.requester?.email || "").trim().toLowerCase();
+  const oldRequesterTypeResolved = String(oldRecipientsBeforePut.requester?.type || r.requesterType || "guest").trim().toLowerCase();
+  const oldRequesterNameRaw = String(oldRecipientsBeforePut.requester?.name || "").trim();
+  const oldRequesterCompanyId = r.companyId ? Number(r.companyId) : null;
+  const oldCompanyRequesterId = String(r.companyRequesterId || r.requesterInfo?.companyRequesterId || "").trim();
   const oldCompanionPhonesByIndex = new Map();
   if (Array.isArray(r.guests)) {
     r.guests.forEach((g, idx) => {
@@ -56062,6 +56487,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const oldIncludeBreakfastBeforePut = hasReservationBreakfast(r);
   const oldResSnapshot = {
     ...r,
+    requesterInfo: r.requesterInfo ? { ...r.requesterInfo } : null,
     includeBreakfast: oldIncludeBreakfastBeforePut,
     hasBreakfast: oldIncludeBreakfastBeforePut,
     totalAmount: oldTotalAmount,
@@ -56422,6 +56848,75 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       phone: r.agencyAgentPhone || r.requesterInfo?.phone || "",
       email: cleanEditedSolicitante
     };
+  }
+  const touchedRequesterFieldsOnPut = Boolean(
+    req.body.requesterType !== undefined ||
+    req.body.requesterName !== undefined ||
+    req.body.requesterPhone !== undefined ||
+    req.body.requesterEmail !== undefined ||
+    req.body.requesterInfo !== undefined ||
+    req.body.companyId !== undefined ||
+    req.body.companyName !== undefined ||
+    req.body.companyRequesterId !== undefined ||
+    req.body.agencyId !== undefined ||
+    req.body.agencyAgentPhone !== undefined ||
+    req.body.requesterIsGuest1 !== undefined
+  );
+  if (req.body.requesterInfo && typeof req.body.requesterInfo === "object") {
+    const infoPhoneClean = String(req.body.requesterInfo.whatsapp ?? req.body.requesterInfo.phone ?? "").trim();
+    const infoNameClean = req.body.requesterInfo.name !== undefined ? String(req.body.requesterInfo.name || "").trim() : undefined;
+    const infoEmailClean = req.body.requesterInfo.email !== undefined ? String(req.body.requesterInfo.email || "").trim() : undefined;
+    r.requesterInfo = {
+      ...r.requesterInfo,
+      ...(infoPhoneClean ? { phone: infoPhoneClean, whatsapp: infoPhoneClean } : {})
+    };
+    if (req.body.requesterPhone === undefined && (req.body.requesterInfo.phone !== undefined || req.body.requesterInfo.whatsapp !== undefined)) {
+      r.requesterPhone = infoPhoneClean;
+    }
+    if (req.body.requesterName === undefined && infoNameClean !== undefined) {
+      r.requesterName = infoNameClean;
+    }
+    if (req.body.requesterEmail === undefined && infoEmailClean !== undefined) {
+      r.requesterEmail = infoEmailClean;
+    }
+  } else if (req.body.requesterInfo === undefined && r.requesterInfo && typeof r.requesterInfo === "object") {
+    if (req.body.requesterName !== undefined || req.body.requesterPhone !== undefined || req.body.requesterEmail !== undefined) {
+      r.requesterInfo = {
+        ...r.requesterInfo,
+        ...(req.body.requesterName !== undefined ? { name: String(req.body.requesterName || "").trim() } : {}),
+        ...(req.body.requesterPhone !== undefined ? { phone: String(req.body.requesterPhone || "").trim(), whatsapp: String(req.body.requesterPhone || "").trim() } : {}),
+        ...(req.body.requesterEmail !== undefined ? { email: String(req.body.requesterEmail || "").trim() } : {})
+      };
+    }
+  }
+  if (
+    req.body.requesterType === "guest" &&
+    oldRequesterTypeResolved !== "guest" &&
+    !r.companyId &&
+    !r.agencyId &&
+    !(r.packageId || r.packageCode) &&
+    req.body.hideFinancialForGuest === undefined &&
+    req.body.nfHideFromGuest === undefined
+  ) {
+    r.hideFinancialForGuest = false;
+    r.nfHideFromGuest = false;
+  }
+  if (touchedRequesterFieldsOnPut && r.validatedRequesterWhatsapp) {
+    const candReqPhoneOnPut = String(
+      r.requesterInfo?.whatsapp ||
+      r.requesterInfo?.phone ||
+      r.requesterPhone ||
+      r.agencyAgentPhone ||
+      (r.requesterType === "guest" ? (r.guestPhone || r.guests?.[0]?.phone || "") : "") ||
+      ""
+    ).trim();
+    if (
+      !candReqPhoneOnPut ||
+      !matchClientPhone(r.validatedRequesterWhatsapp, candReqPhoneOnPut) ||
+      (req.body.requesterType !== undefined && String(req.body.requesterType || "").trim().toLowerCase() !== oldRequesterTypeResolved)
+    ) {
+      delete r.validatedRequesterWhatsapp;
+    }
   }
   if (
     req.body.financialResponsible !== undefined ||
@@ -57917,6 +58412,48 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     }
   }
 
+  if (touchedRequesterFieldsOnPut && r.validatedRequesterWhatsapp) {
+    const postSyncReqPhone = String(
+      r.requesterInfo?.whatsapp ||
+      r.requesterInfo?.phone ||
+      r.requesterPhone ||
+      r.agencyAgentPhone ||
+      ""
+    ).trim();
+    if (!postSyncReqPhone || !matchClientPhone(r.validatedRequesterWhatsapp, postSyncReqPhone)) {
+      delete r.validatedRequesterWhatsapp;
+    }
+  }
+
+  if (
+    (r.packageId || r.packageCode) &&
+    touchedRequesterFieldsOnPut &&
+    typeof getPackageReservations === "function"
+  ) {
+    const pkgSibsForReq = getPackageReservations(db, r.packageId || r.packageCode);
+    for (const sib of pkgSibsForReq) {
+      if (!sib || sib.id === r.id || !isPackageItemActive(sib)) continue;
+      if (req.body.requesterType !== undefined) sib.requesterType = r.requesterType;
+      if (req.body.requesterName !== undefined || req.body.requesterInfo !== undefined) sib.requesterName = r.requesterName;
+      if (req.body.requesterPhone !== undefined || req.body.requesterInfo !== undefined) sib.requesterPhone = r.requesterPhone;
+      if (req.body.requesterEmail !== undefined || req.body.requesterInfo !== undefined) sib.requesterEmail = r.requesterEmail;
+      if (req.body.requesterDocument !== undefined) sib.requesterDocument = r.requesterDocument;
+      if (req.body.requesterInfo !== undefined || req.body.requesterPhone !== undefined || req.body.requesterName !== undefined || req.body.requesterEmail !== undefined) {
+        sib.requesterInfo = r.requesterInfo ? { ...r.requesterInfo } : null;
+      }
+      if (req.body.companyId !== undefined) sib.companyId = r.companyId;
+      if (req.body.companyName !== undefined) sib.companyName = r.companyName;
+      if (req.body.companyCnpj !== undefined) sib.companyCnpj = r.companyCnpj;
+      if (req.body.companyRequesterId !== undefined || r.companyRequesterId !== undefined) sib.companyRequesterId = r.companyRequesterId;
+      if (sib.validatedRequesterWhatsapp) {
+        const sibReqPh = String(sib.requesterInfo?.whatsapp || sib.requesterInfo?.phone || sib.requesterPhone || "").trim();
+        if (!sibReqPh || !matchClientPhone(sib.validatedRequesterWhatsapp, sibReqPh)) {
+          delete sib.validatedRequesterWhatsapp;
+        }
+      }
+    }
+  }
+
   // RFC 5546: Incrementa SEQUENCE ao remarcar datas ou alterar flat/status
   if (oldCheckin !== r.checkinDate || oldCheckout !== r.checkoutDate || oldFlatId !== r.flatId || oldStatus !== r.status) {
     r.calendarSequence = (r.calendarSequence || 0) + 1;
@@ -58459,6 +58996,41 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       }
     }
     r.guestPhoneUpdatedAt = new Date().toISOString();
+  }
+
+  const newRecipientsAfterPut = getReservationRecipients(r, db);
+  const newRequesterPhoneRaw = String(newRecipientsAfterPut.requester?.phone || "").trim();
+  const newRequesterPhoneDigits = newRequesterPhoneRaw.replace(/\D/g, "");
+  const newRequesterEmailNorm = String(newRecipientsAfterPut.requester?.email || "").trim().toLowerCase();
+  const newRequesterTypeResolved = String(newRecipientsAfterPut.requester?.type || r.requesterType || "guest").trim().toLowerCase();
+  const newRequesterNameRaw = String(newRecipientsAfterPut.requester?.name || "").trim();
+  const newRequesterCompanyId = r.companyId ? Number(r.companyId) : null;
+  const newCompanyRequesterId = String(r.companyRequesterId || r.requesterInfo?.companyRequesterId || "").trim();
+
+  const hasNewRequesterContactOnPut = Boolean(newRequesterPhoneDigits.length >= 10 || newRequesterEmailNorm);
+  const didRequesterPhoneChangeOnPut = Boolean(
+    newRequesterPhoneDigits.length >= 10 &&
+    (oldRequesterPhoneDigits.length < 8 || !matchClientPhone(newRequesterPhoneRaw, oldRequesterPhoneRaw))
+  );
+  const didRequesterEmailChangeOnPut = Boolean(
+    newRequesterEmailNorm &&
+    newRequesterEmailNorm !== oldRequesterEmailNorm
+  );
+  const didRequesterPersonSwitchOnPut = Boolean(
+    hasNewRequesterContactOnPut && (
+      newRequesterTypeResolved !== oldRequesterTypeResolved ||
+      (oldRequesterCompanyId !== newRequesterCompanyId && (newRequesterTypeResolved === "company" || oldRequesterTypeResolved === "company")) ||
+      (Boolean(oldCompanyRequesterId) && Boolean(newCompanyRequesterId) && newCompanyRequesterId !== oldCompanyRequesterId) ||
+      (Boolean(oldRequesterNameRaw) && Boolean(newRequesterNameRaw) && !areGuestNamesCompatible(oldRequesterNameRaw, newRequesterNameRaw))
+    )
+  );
+  const didRequesterChangeOnPut = Boolean(
+    didRequesterPhoneChangeOnPut ||
+    didRequesterEmailChangeOnPut ||
+    didRequesterPersonSwitchOnPut
+  );
+  if (newRecipientsAfterPut.requester?.isDifferentFromGuest) {
+    ensureLocalRequesterPortalToken(db, r);
   }
 
   if (putOverbookingConflicts.length > 0) {
@@ -59080,7 +59652,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         }
         saveDatabase();
       }
-      const preResModified = Boolean(
+      const preResCoreDataModified = Boolean(
         isDatesOrFlatChanged ||
         holdWasUpdatedOnPut ||
         oldStatus !== "pre_reserva" ||
@@ -59090,9 +59662,23 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         wasGuestPhoneJustAdded ||
         guestFacingDiffs.length > 0
       );
-      if (preResModified && pendingAmt > 0) {
+      const preResModified = Boolean(preResCoreDataModified || didRequesterChangeOnPut);
+      if (preResModified && pendingAmt > 0 && String(r.status || "").toLowerCase().trim() !== "expirada") {
         if ((r.packageId || r.packageCode) && (!r.pendingStayExtension || r.pendingStayExtension.status !== "pending_payment")) {
-          console.log(`[WhatsApp Trigger] Pré-reserva de pacote ${r.packageCode || r.packageId} (${r.code}) teve dados atualizados. Sincronizando PIX único e reenviando mensagem consolidada do pacote.`);
+          const shouldRegeneratePkgPix = Boolean(
+            isDatesOrFlatChanged ||
+            oldStatus !== "pre_reserva" ||
+            oldStatus === "expirada" ||
+            Math.abs(pendingAmt - oldPendingAmount) > 0.01 ||
+            Math.abs(totalAmt - oldTotalAmount) > 0.01
+          );
+          const onlyEmailChangedOnSamePkgPutReq = Boolean(
+            !preResCoreDataModified &&
+            !didRequesterPhoneChangeOnPut &&
+            !didRequesterPersonSwitchOnPut &&
+            didRequesterEmailChangeOnPut
+          );
+          console.log(`[WhatsApp Trigger] Pré-reserva de pacote ${r.packageCode || r.packageId} (${r.code}) teve ${didRequesterChangeOnPut ? "solicitante alterado" : "dados atualizados"}. Sincronizando PIX único e reenviando mensagem consolidada do pacote.`);
           (async () => {
             try {
               await syncPackagePixAndPaymentLinks(db, r.packageId || r.packageCode, {
@@ -59101,7 +59687,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
                 generateStaticPixPayload,
                 computeCardAmountFromPix,
                 defaultPixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
-                forceRegeneratePix: true,
+                forceRegeneratePix: shouldRegeneratePkgPix,
                 saveDatabase
               });
               await dispatchPackagePreReservationCreated(db, r.packageId || r.packageCode, editBaseUrl, {
@@ -59111,15 +59697,31 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
                 appendMessageToConversation,
                 sendEmailAsync,
                 wrapEmailTemplate,
-                saveDatabase
+                saveDatabase,
+                skipWhatsapp: onlyEmailChangedOnSamePkgPutReq
               });
             } catch (err) {
               console.warn("[WhatsApp Trigger] Erro ao reenviar pacote consolidado na edição da pré-reserva:", err?.message || err);
             }
           })();
         } else {
-          console.log(`[WhatsApp Trigger] Pré-reserva não paga ${r.code} (${r.guestName}) teve datas/flat/valores/validade atualizados ou foi reativada. Reenviando mensagem de pré-reserva com novo link e PIX Copia e Cola atualizado.`);
-          triggerImmediateWhatsApp(db, saveDatabase, "pre_reservation_created", { ...r, _isPreReservationUpdate: true }, editBaseUrl).catch(err => {
+          const shouldBypassPreResDedup = Boolean(
+            preResCoreDataModified ||
+            didRequesterPhoneChangeOnPut ||
+            didRequesterPersonSwitchOnPut
+          );
+          console.log(`[WhatsApp Trigger] Pré-reserva não paga ${r.code} (${r.guestName}) teve ${didRequesterChangeOnPut ? "solicitante alterado" : "datas/flat/valores/validade atualizados ou foi reativada"}. Reenviando mensagem de pré-reserva com link e PIX Copia e Cola atualizado.`);
+          triggerImmediateWhatsApp(
+            db,
+            saveDatabase,
+            "pre_reservation_created",
+            {
+              ...r,
+              _isPreReservationUpdate: shouldBypassPreResDedup,
+              _forceInitialWelcome: true
+            },
+            editBaseUrl
+          ).catch(err => {
             console.warn("[WhatsApp Trigger] Erro ao reenviar pre_reservation_created na edição da pré-reserva:", err.message);
           });
         }
@@ -59460,6 +60062,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         Math.abs(pendingAmt - oldPendingAmount) > 0.01 ||
         Math.abs(totalAmt - oldTotalAmount) > 0.01 ||
         wasGuestPhoneJustAdded ||
+        didRequesterChangeOnPut ||
         (priorActiveExt.isPreReservationHold !== useExtensionPreResHold) ||
         req.body.extensionHoldMode !== undefined
       );
@@ -61357,6 +61960,36 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     return { linkedRequesterPortals: portals.slice(0, 6), otherOwnStays: stays.slice(0, 6) };
   })();
 
+  let guestPortalFinancialHubUrl = null;
+  let guestPortalRequesterUrl = null;
+  if (isRequesterView && !hideFinancialForGuest && hasValidTokenOrStaff) {
+    try {
+      const reqTokGp = ensureLocalRequesterPortalToken(db, r);
+      const targetLocGp = r.packageCode || r.packageId || r.code;
+      guestPortalRequesterUrl = `/solicitante/${encodeURIComponent(targetLocGp)}${reqTokGp ? `?t=${encodeURIComponent(reqTokGp)}` : ""}`;
+      const matchedCompGp =
+        (r.companyId ? (db.companies || []).find(c => c && Number(c.id) === Number(r.companyId)) : null) ||
+        (r.companyCnpj ? (db.companies || []).find(c => c && onlyDigits(c.cnpj) === onlyDigits(r.companyCnpj) && onlyDigits(c.cnpj).length === 14) : null) ||
+        (r.companyName ? (db.companies || []).find(c => c && (String(c.tradeName || "").toLowerCase() === String(r.companyName).toLowerCase() || String(c.corporateName || "").toLowerCase() === String(r.companyName).toLowerCase())) : null);
+      const effectiveCompIdGp = matchedCompGp?.id || r.companyId || null;
+      const hubRoleGp = effectiveCompIdGp ? "company" : (r.agencyId || isB2b ? "agency" : "requester");
+      const hubSpecGp = resolveFinancialHubSpecForReservationAndRecipient(r, {
+        role: hubRoleGp,
+        email: portalRecips.requester?.email || r.requesterInfo?.email || r.requesterEmail || "",
+        phone: portalRecips.requester?.phone || r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || "",
+        name: resolvedPortalRequesterLabel || r.requesterInfo?.name || r.requesterName || "",
+        document: r.companyCnpj || r.agencyCnpj || r.requesterInfo?.cpf || "",
+        companyId: effectiveCompIdGp,
+        agencyId: r.agencyId || null
+      }, db);
+      const gpBaseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+      const hubOutGp = resolveFinancialHubUrlForEntity(db, hubSpecGp, gpBaseUrl);
+      if (hubOutGp?.path) {
+        guestPortalFinancialHubUrl = hubOutGp.path;
+      }
+    } catch (_) {}
+  }
+
   res.json({
     checkinProvider: db.settings?.checkinProvider || "proprio",
     hideFinancialForGuest,
@@ -61366,6 +61999,8 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     packageSummary: showPackageFinancials ? pkgPortalSummary : null,
     linkedRequesterPortals,
     otherOwnStays,
+    financialHubUrl: guestPortalFinancialHubUrl,
+    requesterPortalUrl: guestPortalRequesterUrl,
     nfseInvoices: guestPortalFinDocs.nfseInvoices,
     boletos: guestPortalFinDocs.boletos,
     preBoletos: guestPortalFinDocs.preBoletos,
@@ -113782,7 +114417,9 @@ async function dispatchFaturadoBillingPackage({
   isReminder = false,
   reminderType = null,
   includeNfse = true,
-  _skipNfseCatchup = false
+  skipEmail = false,
+  _skipNfseCatchup = false,
+  _fromWhatsappRetry = false
 }) {
   const _isSettledStatus = (st) => {
     const s = String(st || "").trim().toLowerCase();
@@ -114024,7 +114661,7 @@ async function dispatchFaturadoBillingPackage({
     };
     preparedEntries.push(entry);
 
-    if (flags.sendEmail !== false) {
+    if (!skipEmail && flags.sendEmail !== false) {
       const recEmailList = parseEmailList(rec.email).filter(e => !sentEmailsSet.has(e));
       if (recEmailList.length > 0) {
         const bucketKey = `${includeNfseForRec ? "with_nfse" : "no_nfse"}::${isGuestRecipient ? "guest" : "corp"}::${recHubUrl || "no_hub"}`;
@@ -114180,11 +114817,15 @@ async function dispatchFaturadoBillingPackage({
     }
   }
 
+  const waMsgSender = _checkoutAutoNfseTestHooks?.sendZapiMessage || (typeof sendZapiMessage === "function" ? sendZapiMessage : null);
+  const waDocSender = _checkoutAutoNfseTestHooks?.sendZapiDocument || (typeof sendZapiDocument === "function" ? sendZapiDocument : null);
+
   const sendFaturadoZapiDocWithRetry = async (docPayload) => {
+    if (!waDocSender) return { success: false, error: "Função sendZapiDocument indisponível" };
     let lastRes = null;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        lastRes = await sendZapiDocument(db.zapiConfig, docPayload);
+        lastRes = await waDocSender(db.zapiConfig, docPayload);
         if (lastRes?.success) return lastRes;
         const isPermanent = Boolean(
           lastRes?.blockedByChannelPause ||
@@ -114207,6 +114848,7 @@ async function dispatchFaturadoBillingPackage({
   };
 
   let hadEligibleWaTargets = false;
+  let hadRetryableWaFailure = false;
   let lastWaFailureReason = null;
   let waTargetIdx = 0;
 
@@ -114225,6 +114867,7 @@ async function dispatchFaturadoBillingPackage({
       let anyPdfSuccessForRec = false;
       let recWaError = null;
       let recBlockedByPause = false;
+      let recPermanentNonRetryable = false;
 
       try {
         const nfLine = includeNfseForRec
@@ -114297,8 +114940,8 @@ async function dispatchFaturadoBillingPackage({
 
           const waMsg = introBlock + bolCardText + footerHint;
 
-          if (typeof sendZapiMessage === "function") {
-            const msgRes = await sendZapiMessage(db.zapiConfig, {
+          if (waMsgSender) {
+            const msgRes = await waMsgSender(db.zapiConfig, {
               phone: cleanRecPhone,
               message: waMsg,
               buttons: boletoButtons,
@@ -114316,10 +114959,11 @@ async function dispatchFaturadoBillingPackage({
             } else if (msgRes) {
               recWaError = msgRes.error || recWaError || "Falha ao enviar texto do boleto via Z-API";
               if (msgRes.blockedByChannelPause) recBlockedByPause = true;
+              if (msgRes.blockedByBlacklist || msgRes.noWhatsAppAccount) recPermanentNonRetryable = true;
             }
           }
 
-          if (typeof sendZapiDocument === "function" && !recBlockedByPause) {
+          if (waDocSender && !recBlockedByPause && !recPermanentNonRetryable) {
             const pdfBuf = boletoPdfBuffersMap.get(bol.id);
             if (pdfBuf) {
               if (process.env.NODE_ENV !== "test") {
@@ -114343,13 +114987,14 @@ async function dispatchFaturadoBillingPackage({
               } else {
                 recWaError = docRes?.error || recWaError;
                 if (docRes?.blockedByChannelPause) recBlockedByPause = true;
+                if (docRes?.blockedByBlacklist || docRes?.noWhatsAppAccount) recPermanentNonRetryable = true;
                 console.warn(`[Faturado Dispatch WhatsApp Boleto PDF Error] (${cleanRecPhone}):`, docRes?.error);
               }
             }
           }
         }
 
-        if (typeof sendZapiDocument === "function" && nfsePdfBuf && includeNfseForRec && !recBlockedByPause) {
+        if (waDocSender && nfsePdfBuf && includeNfseForRec && !recBlockedByPause && !recPermanentNonRetryable) {
           if (process.env.NODE_ENV !== "test") {
             await new Promise(resolve => setTimeout(resolve, 1000));
           }
@@ -114371,6 +115016,7 @@ async function dispatchFaturadoBillingPackage({
           } else {
             recWaError = nfDocRes?.error || recWaError;
             if (nfDocRes?.blockedByChannelPause) recBlockedByPause = true;
+            if (nfDocRes?.blockedByBlacklist || nfDocRes?.noWhatsAppAccount) recPermanentNonRetryable = true;
             console.warn(`[Faturado Dispatch WhatsApp NFSe PDF Error] (${cleanRecPhone}):`, nfDocRes?.error);
           }
         }
@@ -114381,6 +115027,9 @@ async function dispatchFaturadoBillingPackage({
           recResult.whatsappError = recWaError || "Falha no envio WhatsApp via Z-API";
           recResult.blockedByChannelPause = recBlockedByPause;
           lastWaFailureReason = recResult.whatsappError;
+          if (!recPermanentNonRetryable) {
+            hadRetryableWaFailure = true;
+          }
         } else {
           whatsappCount++;
         }
@@ -114388,6 +115037,7 @@ async function dispatchFaturadoBillingPackage({
         recResult.whatsappSent = false;
         recResult.whatsappError = waErr?.message || String(waErr);
         lastWaFailureReason = recResult.whatsappError;
+        hadRetryableWaFailure = true;
         console.warn(`[Faturado Dispatch WhatsApp Error] (${cleanRecPhone}):`, waErr.message);
       }
     }
@@ -114395,8 +115045,20 @@ async function dispatchFaturadoBillingPackage({
     dispatchedTo.push(recResult);
   }
 
+  let whatsappRetryQueued = false;
+  let whatsappRetryId = null;
+  if (whatsappCount > 0 && typeof removeBoletoWhatsappRetryItems === "function") {
+    removeBoletoWhatsappRetryItems(validBoletos);
+  } else if (hadEligibleWaTargets && whatsappCount === 0 && hadRetryableWaFailure && !isReminder && !_fromWhatsappRetry && typeof enqueueBoletoWhatsappRetry === "function") {
+    const queuedWa = enqueueBoletoWhatsappRetry(validBoletos, linkedRes, lastWaFailureReason);
+    if (queuedWa) {
+      whatsappRetryQueued = true;
+      whatsappRetryId = queuedWa.id;
+    }
+  }
+
   // Se havia telefones elegíveis para WhatsApp do Faturado e NENHUM foi entregue, alerta o gestor!
-  if (hadEligibleWaTargets && whatsappCount === 0 && (process.env.NODE_ENV !== "test" || _checkoutAutoNfseTestHooks?.sendZapiMessage)) {
+  if (hadEligibleWaTargets && whatsappCount === 0 && !_fromWhatsappRetry && (process.env.NODE_ENV !== "test" || _checkoutAutoNfseTestHooks?.sendZapiMessage)) {
     const alertRef = linkedRes || {
       id: firstBoleto.reservationId || firstBoleto.id,
       code: firstBoleto.reservationCode || firstBoleto.code,
@@ -114405,13 +115067,14 @@ async function dispatchFaturadoBillingPackage({
     sendCheckoutAutoNfseManagerAlert(alertRef, {
       alertKey: `faturado_wa_failed_${firstBoleto.code}`,
       title: `⚠️ Faturado Emitido, mas WhatsApp NÃO Enviado — ${firstBoleto.reservationCode || firstBoleto.code}`,
-      message: `Boleto #${firstBoleto.code}${linkedInvoice ? ` + NFS-e #${linkedInvoice.numeroNfse}` : ""} emitido, porém falha no envio WhatsApp: ${lastWaFailureReason || "Verifique Z-API / canal pausado."}`,
+      message: `Boleto #${firstBoleto.code}${linkedInvoice ? ` + NFS-e #${linkedInvoice.numeroNfse}` : ""} emitido, porém falha no envio WhatsApp: ${lastWaFailureReason || "Verifique Z-API / canal pausado."}${whatsappRetryQueued ? " Reenvio automático de WhatsApp agendado na fila." : ""}`,
       whatsappText:
         `⚠️ *Alerta Faturamento: Falha no Envio WhatsApp*\n\n` +
         `• *Reserva / Boleto:* ${firstBoleto.reservationCode || firstBoleto.code} (Boleto #${firstBoleto.code})\n` +
         `${linkedInvoice ? `• *NFS-e:* Nº ${linkedInvoice.numeroNfse}\n` : ""}` +
         `• *E-mails enviados:* ${emailCount}\n` +
-        `• *Motivo WhatsApp:* ${lastWaFailureReason || "Canal Z-API pausado ou indisponível"}\n\n` +
+        `• *Motivo WhatsApp:* ${lastWaFailureReason || "Canal Z-API pausado ou indisponível"}\n` +
+        `${whatsappRetryQueued ? `• *Ação Automática:* Reenvio somente WhatsApp agendado automaticamente.\n` : ""}\n` +
         `Confira em /pagamentos ou /whatsapp-automation.`
     }).catch(() => {});
   }
@@ -114423,7 +115086,7 @@ async function dispatchFaturadoBillingPackage({
       if (!Array.isArray(dbBol.dispatchHistory)) dbBol.dispatchHistory = [];
       dbBol.dispatchHistory.unshift({
         id: `disp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        type: isReminder ? `reminder_${reminderType || "due"}` : "billing_package",
+        type: isReminder ? `reminder_${reminderType || "due"}` : (_fromWhatsappRetry ? "billing_whatsapp_retry" : "billing_package"),
         dispatchedAt: nowIso,
         emailCount,
         whatsappCount,
@@ -114447,6 +115110,8 @@ async function dispatchFaturadoBillingPackage({
     dispatchedTo,
     emailCount,
     whatsappCount,
+    whatsappRetryQueued,
+    whatsappRetryId,
     timestamp: nowIso
   };
 }
@@ -115440,6 +116105,154 @@ async function processBoletoRetryQueue({ forceAll = false } = {}) {
   return { processed: Math.min(dueItems.length, 3), succeeded, failed };
 }
 
+// ── Fila Persistente de Retentativa Automática de WhatsApp Faturado (somente WhatsApp, sem duplicar e-mail) ──
+function removeBoletoWhatsappRetryItems(boletos = []) {
+  if (!Array.isArray(db.boletoWhatsappRetryQueue) || db.boletoWhatsappRetryQueue.length === 0) return;
+  const list = (Array.isArray(boletos) ? boletos : [boletos]).filter(Boolean);
+  const bolIdSet = new Set(list.map(b => Number(b.id)).filter(Boolean));
+  const bolCodeSet = new Set(list.map(b => String(b.code || "").trim()).filter(Boolean));
+  if (bolIdSet.size === 0 && bolCodeSet.size === 0) return;
+  db.boletoWhatsappRetryQueue = db.boletoWhatsappRetryQueue.filter(q => {
+    if (!q) return false;
+    const qIds = Array.isArray(q.boletoIds) ? q.boletoIds.map(Number) : [];
+    const qCodes = Array.isArray(q.boletoCodes) ? q.boletoCodes.map(c => String(c || "").trim()) : [];
+    if (qIds.some(id => bolIdSet.has(id))) return false;
+    if (qCodes.some(code => bolCodeSet.has(code))) return false;
+    return true;
+  });
+}
+
+function enqueueBoletoWhatsappRetry(boletos = [], reservation = null, errorMessage = "") {
+  const list = (Array.isArray(boletos) ? boletos : [boletos]).filter(Boolean);
+  if (list.length === 0) return null;
+  if (!Array.isArray(db.boletoWhatsappRetryQueue)) db.boletoWhatsappRetryQueue = [];
+  const firstBol = list[0];
+  const bolIds = list.map(b => Number(b.id)).filter(Boolean);
+  const bolCodes = list.map(b => String(b.code || "").trim()).filter(Boolean);
+  const cleanErr = String(errorMessage || "Falha ao enviar pacote faturado via WhatsApp").slice(0, 500);
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+
+  const existing = db.boletoWhatsappRetryQueue.find(q =>
+    q && (
+      (Array.isArray(q.boletoIds) && q.boletoIds.some(id => bolIds.includes(Number(id)))) ||
+      (Array.isArray(q.boletoCodes) && q.boletoCodes.some(c => bolCodes.includes(String(c || "").trim())))
+    )
+  );
+  if (existing) {
+    existing.attempts = (existing.attempts || 1) + 1;
+    existing.lastError = cleanErr;
+    existing.lastAttemptAt = nowIso;
+    existing.updatedAt = nowIso;
+    const maxAttempts = existing.maxAttempts || 12;
+    if (existing.attempts >= maxAttempts) {
+      existing.status = "exhausted";
+      existing.nextRetryAt = null;
+    } else {
+      const delayMinutes = [5, 15, 30, 60][Math.min(existing.attempts - 1, 3)];
+      existing.status = "pending";
+      existing.nextRetryAt = new Date(now + delayMinutes * 60 * 1000).toISOString();
+    }
+    saveDatabase("boleto_wa_retry_updated");
+    return existing;
+  }
+
+  const newItem = {
+    id: `bol_wa_retry_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    status: "pending",
+    attempts: 1,
+    maxAttempts: 12,
+    boletoIds: bolIds,
+    boletoCodes: bolCodes,
+    reservationId: reservation?.id || firstBol.reservationId || null,
+    reservationCode: reservation?.code || firstBol.reservationCode || null,
+    packageId: firstBol.packageId || reservation?.packageCode || reservation?.packageId || null,
+    companyName: firstBol.companyName || reservation?.companyName || "",
+    lastError: cleanErr,
+    firstFailedAt: nowIso,
+    lastAttemptAt: nowIso,
+    nextRetryAt: new Date(now + 5 * 60 * 1000).toISOString(),
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
+  db.boletoWhatsappRetryQueue.unshift(newItem);
+  saveDatabase("boleto_wa_retry_enqueued");
+  return newItem;
+}
+
+async function processSingleBoletoWhatsappRetryItem(item) {
+  if (!item) return { ok: false, error: "Item inválido" };
+  const targetBoletos = (db.boletos || []).filter(b =>
+    b && (
+      (Array.isArray(item.boletoIds) && item.boletoIds.includes(Number(b.id))) ||
+      (Array.isArray(item.boletoCodes) && b.code && item.boletoCodes.includes(String(b.code)))
+    )
+  );
+  if (targetBoletos.length === 0) {
+    db.boletoWhatsappRetryQueue = (db.boletoWhatsappRetryQueue || []).filter(q => q && q.id !== item.id);
+    saveDatabase("boleto_wa_retry_orphan_removed");
+    return { ok: false, removed: true, error: "Boleto não encontrado" };
+  }
+
+  const activeBoletos = targetBoletos.filter(b => !isBoletoStatusPaid(b.status) && !isBoletoStatusCancelled(b.status));
+  if (activeBoletos.length === 0) {
+    removeBoletoWhatsappRetryItems(targetBoletos);
+    saveDatabase("boleto_wa_retry_settled_removed");
+    return { ok: false, removed: true, error: "Boleto já pago ou cancelado" };
+  }
+
+  // Se já houve entrega WhatsApp bem-sucedida posteriormente (ex.: reenvio manual em /pagamentos), remove da fila sem duplicar
+  const alreadyDeliveredWa = activeBoletos.every(b =>
+    Array.isArray(b.dispatchHistory) && b.dispatchHistory.some(dh => dh && Number(dh.whatsappCount || 0) > 0)
+  );
+  if (alreadyDeliveredWa) {
+    removeBoletoWhatsappRetryItems(activeBoletos);
+    saveDatabase("boleto_wa_retry_already_sent");
+    return { ok: true, alreadySent: true };
+  }
+
+  try {
+    const disp = await dispatchFaturadoBillingPackage({
+      boletos: activeBoletos,
+      isReminder: false,
+      includeNfse: true,
+      skipEmail: true,
+      _skipNfseCatchup: true,
+      _fromWhatsappRetry: true
+    });
+    if (disp && Number(disp.whatsappCount || 0) > 0) {
+      removeBoletoWhatsappRetryItems(activeBoletos);
+      saveDatabase("boleto_wa_retry_succeeded");
+      return { ok: true, success: true, dispatchResult: disp };
+    }
+    const errMsg = (disp?.dispatchedTo || []).find(r => r?.whatsappError)?.whatsappError || "Falha no reenvio WhatsApp do boleto";
+    enqueueBoletoWhatsappRetry(activeBoletos, null, errMsg);
+    return { ok: false, success: false, error: errMsg };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    enqueueBoletoWhatsappRetry(activeBoletos, null, errMsg);
+    return { ok: false, success: false, error: errMsg };
+  }
+}
+
+async function processBoletoWhatsappRetryQueue({ forceAll = false } = {}) {
+  if (!Array.isArray(db.boletoWhatsappRetryQueue) || db.boletoWhatsappRetryQueue.length === 0) {
+    return { processed: 0, succeeded: 0, failed: 0 };
+  }
+  const nowIso = new Date().toISOString();
+  const dueItems = db.boletoWhatsappRetryQueue.filter(i =>
+    i && i.status === "pending" && (forceAll || (i.nextRetryAt && i.nextRetryAt <= nowIso))
+  );
+  let succeeded = 0;
+  let failed = 0;
+  for (const item of dueItems.slice(0, 3)) {
+    const out = await processSingleBoletoWhatsappRetryItem(item).catch(e => ({ ok: false, error: e?.message }));
+    if (out?.ok) succeeded++;
+    else failed++;
+  }
+  return { processed: Math.min(dueItems.length, 3), succeeded, failed };
+}
+
 app.get("/api/boletos/retry-queue", (req, res) => {
   const userAuth = getAuthUser(req);
   if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev" && userAuth.role !== "recepcao")) {
@@ -115447,7 +116260,9 @@ app.get("/api/boletos/retry-queue", (req, res) => {
   }
   res.json({
     items: db.boletoRetryQueue || [],
-    pendingCount: (db.boletoRetryQueue || []).filter(i => i && i.status === "pending").length
+    pendingCount: (db.boletoRetryQueue || []).filter(i => i && i.status === "pending").length,
+    whatsappRetryItems: db.boletoWhatsappRetryQueue || [],
+    whatsappPendingCount: (db.boletoWhatsappRetryQueue || []).filter(i => i && i.status === "pending").length
   });
 });
 
@@ -115458,10 +116273,18 @@ app.post("/api/boletos/retry-queue/:id/retry", async (req, res) => {
   }
   const id = String(req.params.id || "");
   const item = (db.boletoRetryQueue || []).find(i => i && i.id === id);
-  if (!item) return res.status(404).json({ error: "Item de retentativa de boleto não encontrado." });
-  const out = await processSingleBoletoRetryItem(item);
-  if (!out.ok) return res.status(502).json({ error: out.error, item });
-  res.json({ success: true, result: out.result });
+  if (item) {
+    const out = await processSingleBoletoRetryItem(item);
+    if (!out.ok) return res.status(502).json({ error: out.error, item });
+    return res.json({ success: true, result: out.result });
+  }
+  const waItem = (db.boletoWhatsappRetryQueue || []).find(i => i && i.id === id);
+  if (waItem) {
+    const out = await processSingleBoletoWhatsappRetryItem(waItem);
+    if (!out.ok) return res.status(502).json({ error: out.error, item: waItem });
+    return res.json({ success: true, result: out.dispatchResult || out });
+  }
+  return res.status(404).json({ error: "Item de retentativa de boleto não encontrado." });
 });
 
 if (process.env.NODE_ENV !== "test") {
@@ -115469,6 +116292,9 @@ if (process.env.NODE_ENV !== "test") {
     if (typeof pgPool !== "undefined" && pgPool && typeof pgHydratedSuccessfully !== "undefined" && !pgHydratedSuccessfully) return;
     processBoletoRetryQueue({ forceAll: false }).catch(err => {
       console.warn("[Boleto Retry Queue Scheduler] Erro:", err?.message || err);
+    });
+    processBoletoWhatsappRetryQueue({ forceAll: false }).catch(err => {
+      console.warn("[Boleto WhatsApp Retry Queue Scheduler] Erro:", err?.message || err);
     });
   }, 2 * 60 * 1000);
 }
@@ -116123,7 +116949,8 @@ app.post("/api/boletos/:id/dispatch", async (req, res) => {
       financialResponsibleOverride: b.financialResponsible || bol.financialResponsible,
       isReminder: Boolean(b.isReminder),
       reminderType: b.reminderType || null,
-      includeNfse: b.includeNfse !== false
+      includeNfse: b.includeNfse !== false,
+      skipEmail: Boolean(b.whatsappOnly || b.skipEmail)
     });
 
     saveDatabase("boleto_dispatched_" + bol.id);
@@ -116697,6 +117524,9 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
     rawPath.startsWith("/portal");
 
   const isVerifyFnrh = rawPath.startsWith("/verificar-ficha");
+  const isFinancialHub =
+    rawPath.startsWith("/painel-financeiro") ||
+    rawPath.startsWith("/financeiro-cliente");
   const isMyAccount =
     rawPath.startsWith("/minha-conta") ||
     rawPath.startsWith("/minhaconta") ||
@@ -116937,6 +117767,11 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
     desc = "Consulta pública de autenticidade e assinatura eletrônica da Ficha Nacional de Registro de Hóspedes.";
     image = resolvePreviewImageUrl("", "fnrh-preview.jpg");
     imageAlt = "Verificação Oficial de Ficha FNRH • CorpFlats";
+  } else if (isFinancialHub) {
+    title = "📊 Painel Financeiro (Boletos & Notas) • CorpFlats";
+    desc = "Consulte boletos faturados (Pago, Em Aberto, Em Atraso), 2ª via PDF, PIX, Notas Fiscais (NFS-e) e histórico de reservas.";
+    image = resolvePreviewImageUrl(zCfg.portalPreviewImage, "portal-preview.jpg");
+    imageAlt = "Painel Financeiro • CorpFlats";
   } else if (isMyAccount) {
     title = "👤 Minha Conta & Histórico de Estadias • CorpFlats";
     desc = "Consulte suas reservas, recibos, notas fiscais (NFS-e) e preferências de hospedagem na CorpFlats.";
@@ -137594,6 +138429,10 @@ export {
   enqueueBoletoRetry,
   processSingleBoletoRetryItem,
   processBoletoRetryQueue,
+  enqueueBoletoWhatsappRetry,
+  removeBoletoWhatsappRetryItems,
+  processSingleBoletoWhatsappRetryItem,
+  processBoletoWhatsappRetryQueue,
   setCheckoutAutoNfseTestHooks,
   filterCanonicalVisibleMinibarOrders,
   formatAggregatedMinibarItemsSummary,

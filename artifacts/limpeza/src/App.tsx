@@ -373,10 +373,17 @@ function StaffRoute({ path, component, moduleName }: { path: string; component: 
 }
 
 function GuestPortalWrapper(props: any) {
+  let isRequesterQuery = false;
   if (typeof window !== 'undefined') {
     const sp = new URLSearchParams(window.location.search);
     if (sp.get('preview') === 'smart_flat') {
       return <SmartFlatPreview />;
+    }
+    const hasGuestIndex = Boolean((sp.get('guest') || sp.get('guestIndex') || sp.get('hospede') || '').trim());
+    const hasRequesterFlag = sp.get('requester') === '1' || sp.get('view') === 'requester';
+    const rawReqTok = (sp.get('t') || sp.get('token') || '').trim();
+    if (!hasGuestIndex && (hasRequesterFlag || /^REQ_/i.test(rawReqTok))) {
+      isRequesterQuery = true;
     }
   }
   const routeCode = String(
@@ -386,7 +393,7 @@ function GuestPortalWrapper(props: any) {
       ? (window.location.pathname.match(/\/(?:minha-reserva|portal-hospede|guest-portal|copiar-pix|pix)\/([^/?#]+)/i)?.[1] || '')
       : '')
   ).trim();
-  if (routeCode.toUpperCase().startsWith('PKG-')) {
+  if (routeCode.toUpperCase().startsWith('PKG-') || isRequesterQuery) {
     return <RequesterPortal {...props} />;
   }
   return <GuestPortal {...props} />;

@@ -2750,6 +2750,45 @@ export function setZapiGlobalDbGetter(getter) {
   globalDbGetter = typeof getter === "function" ? getter : () => getter;
 }
 
+// Referência opcional ao resolvedor canônico do Painel Financeiro (Boletos & Notas) registrado pelo servidor
+let globalFinancialHubUrlResolver = null;
+export function setZapiFinancialHubUrlResolver(resolver) {
+  globalFinancialHubUrlResolver = typeof resolver === "function" ? resolver : null;
+}
+
+export function resolveRequesterFinancialHubUrlSafe(reservation = {}, db = null, appOrigin = "https://corpflats.com.br") {
+  const activeDb = db || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
+  const cleanOrigin = String(appOrigin || "https://corpflats.com.br").replace(/\/+$/, "");
+  if (typeof globalFinancialHubUrlResolver === "function") {
+    try {
+      const resolved = globalFinancialHubUrlResolver(reservation, activeDb, cleanOrigin);
+      if (resolved && typeof resolved === "string" && resolved.trim()) {
+        return resolved.trim();
+      }
+    } catch (_) {}
+  }
+  if (!activeDb || !reservation) return "";
+  const compId = reservation.companyId ? Number(reservation.companyId) : null;
+  const compCnpj = String(reservation.companyCnpj || "").replace(/\D/g, "");
+  const comp = (activeDb.companies || []).find((c) =>
+    c && (
+      (compId && Number(c.id) === compId) ||
+      (compCnpj.length === 14 && String(c.cnpj || "").replace(/\D/g, "") === compCnpj)
+    )
+  );
+  if (comp?.financialHubToken) {
+    return `${cleanOrigin}/painel-financeiro/${encodeURIComponent(String(comp.financialHubToken).trim())}`;
+  }
+  const tokens = Array.isArray(activeDb.financialHubTokens) ? activeDb.financialHubTokens : [];
+  if (comp?.id) {
+    const tokRec = tokens.find((t) => t && !t.revokedAt && t.kind === "company" && Number(t.companyId) === Number(comp.id) && t.token);
+    if (tokRec?.token) {
+      return `${cleanOrigin}/painel-financeiro/${encodeURIComponent(String(tokRec.token).trim())}`;
+    }
+  }
+  return "";
+}
+
 // ── Governança dos 7 Canais Independentes Z-API ─────────────────────────────
 export const VALID_ZAPI_CHANNEL_IDS = [
   "guest_schedule",
@@ -5403,10 +5442,13 @@ export function healRequesterPortalUrlWithDb(rawUrl, db = null) {
     }
     const pathname = parsed.pathname || "";
     const pkgInMinMatch = pathname.match(/^\/(?:minha-reserva|portal-hospede|guest-portal)\/(PKG-[A-Z0-9]{4,12})$/i);
+    const singleReqInMinMatch = (parsed.searchParams.get("requester") === "1" || parsed.searchParams.get("view") === "requester")
+      ? pathname.match(/^\/(?:minha-reserva|portal-hospede|guest-portal)\/([^/]+)$/i)
+      : null;
     const solMatch = pathname.match(/^\/solicitante\/([^/]+)$/i);
-    if (!pkgInMinMatch && !solMatch) return rawUrl;
+    if (!pkgInMinMatch && !singleReqInMinMatch && !solMatch) return rawUrl;
 
-    const locator = decodeURIComponent((pkgInMinMatch ? pkgInMinMatch[1] : solMatch[1]) || "").trim();
+    const locator = decodeURIComponent((pkgInMinMatch ? pkgInMinMatch[1] : (singleReqInMinMatch ? singleReqInMinMatch[1] : solMatch[1])) || "").trim();
     if (!locator) return rawUrl;
     const locatorUpper = locator.toUpperCase();
     const isPkgLoc = /^PKG-[A-Z0-9]{4,12}$/i.test(locatorUpper);
@@ -5427,9 +5469,11 @@ export function healRequesterPortalUrlWithDb(rawUrl, db = null) {
     const ensuredTok = resolveOrEnsureRequesterPortalToken(matchedRes, db, isPkgLoc ? locatorUpper : "");
     if (!ensuredTok) return rawUrl;
 
-    if (pkgInMinMatch) {
-      parsed.pathname = `/solicitante/${encodeURIComponent(locatorUpper)}`;
+    if (pkgInMinMatch || singleReqInMinMatch) {
+      const targetLoc = isPkgLoc ? locatorUpper : (String(matchedRes.code || locator).trim());
+      parsed.pathname = `/solicitante/${encodeURIComponent(targetLoc)}`;
       parsed.searchParams.delete("requester");
+      parsed.searchParams.delete("view");
     }
     if (!parsed.searchParams.get("t") && !parsed.searchParams.get("token")) {
       parsed.searchParams.set("t", ensuredTok);
@@ -5445,7 +5489,7 @@ export function healRequesterPortalUrlsInText(text, db = null) {
     return text;
   }
   return text.replace(
-    /https?:\/\/(?:[a-z0-9.-]+\.)?(?:corpflats\.com\.br|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?)\/(?:solicitante\/[^\s*_<>")]+|(?:minha-reserva|portal-hospede|guest-portal)\/PKG-[A-Z0-9]{4,12}[^\s*_<>")]*)/gi,
+    /https?:\/\/(?:[a-z0-9.-]+\.)?(?:corpflats\.com\.br|localhost(?::\d+)?|127\.0\.0\.1(?::\d+)?)\/(?:solicitante\/[^\s*_<>")]+|(?:minha-reserva|portal-hospede|guest-portal)\/(?:PKG-[A-Z0-9]{4,12}[^\s*_<>")]*|[^\s*_<>")?#]+\?(?:[^\s*_<>")]*&)?(?:requester=1|view=requester)[^\s*_<>")]*))/gi,
     (match) => {
       const trailMatch = match.match(/([),.;!?>\]*_]+)$/);
       const trailing = trailMatch ? trailMatch[1] : "";
@@ -5640,9 +5684,10 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const resolvedReqTokForTags = needsRequesterAuthToken
     ? resolveOrEnsureRequesterPortalToken(reservation, db, pkgCodeForLinks)
     : String(reservation.requesterPortalToken || "").trim();
-  const singleRequesterQuery = resolvedReqTokForTags
-    ? `?requester=1&t=${encodeURIComponent(resolvedReqTokForTags)}`
-    : `?requester=1`;
+  const singleRequesterTokenQuery = resolvedReqTokForTags
+    ? `?t=${encodeURIComponent(resolvedReqTokForTags)}`
+    : "";
+  const singleSolicitantePortalUrl = `${appOrigin}/solicitante/${encodeURIComponent(resCode)}${singleRequesterTokenQuery}`;
   const pkgPortalTokenForLinks = usePackageSolicitantePortal ? resolvedReqTokForTags : "";
   const pkgSolicitantePortalUrl = usePackageSolicitantePortal
     ? `${appOrigin}/solicitante/${encodeURIComponent(pkgCodeForLinks)}${pkgPortalTokenForLinks ? `?t=${encodeURIComponent(pkgPortalTokenForLinks)}` : ""}`
@@ -5652,14 +5697,14 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const linkPortalHospede = usePackageSolicitantePortal
     ? pkgSolicitantePortalUrl
     : ((recipientIsRequester && requester.isDifferentFromGuest)
-        ? `${appOrigin}/minha-reserva/${resCode}${singleRequesterQuery}`
+        ? singleSolicitantePortalUrl
         : (recipientGuestIndex && Number(recipientGuestIndex) > 1 
             ? `${appOrigin}/minha-reserva/${resCode}?guest=${recipientGuestIndex}` 
             : `${appOrigin}/minha-reserva/${resCode}`));
   const linkPagamento = usePackageSolicitantePortal
     ? pkgSolicitantePortalUrl
     : ((recipientIsRequester && requester.isDifferentFromGuest)
-        ? `${appOrigin}/minha-reserva/${resCode}${singleRequesterQuery}`
+        ? singleSolicitantePortalUrl
         : `${appOrigin}/minha-reserva/${resCode}`);
   const linkCafeManha = (!suppressStayOpsForRequester && (hasBreakfast || isBreakfastExplicitTemplate) && !isCancelled && !isUnpaidPreReservaTag) ? `${appOrigin}/cafe/${resCode}` : "";
   const linkCheckout = suppressStayOpsForRequester ? "" : `${appOrigin}/checkout/${resCode}`;
@@ -6827,11 +6872,11 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
   const btnRequesterTok = needsBtnRequesterToken
     ? resolveOrEnsureRequesterPortalToken(reservation, db, pkgCodeForBtn)
     : String(reservation?.requesterPortalToken || "").trim();
-  const btnRequesterQuery = btnRequesterTok ? `?requester=1&t=${encodeURIComponent(btnRequesterTok)}` : `?requester=1`;
+  const btnRequesterTokenQuery = btnRequesterTok ? `?t=${encodeURIComponent(btnRequesterTok)}` : "";
   const linkPortalHospede = usePackagePortalForBtn
-    ? `${appOrigin}/solicitante/${encodeURIComponent(pkgCodeForBtn)}${btnRequesterTok ? `?t=${encodeURIComponent(btnRequesterTok)}` : ""}`
+    ? `${appOrigin}/solicitante/${encodeURIComponent(pkgCodeForBtn)}${btnRequesterTokenQuery}`
     : ((isRequesterBtnTarget && hasSeparateRequester)
-        ? `${appOrigin}/minha-reserva/${resCode}${btnRequesterQuery}`
+        ? `${appOrigin}/solicitante/${encodeURIComponent(resCode)}${btnRequesterTokenQuery}`
         : (targetGuestIdx && Number(targetGuestIdx) > 1
             ? `${appOrigin}/minha-reserva/${resCode}?guest=${targetGuestIdx}`
             : `${appOrigin}/minha-reserva/${resCode}`));
@@ -7226,6 +7271,26 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       }
       return b;
     });
+    // Em confirmação de reserva faturada para solicitante distinto (ex.: empresa PJ), inclui atalho direto
+    // para o Painel Financeiro (Boletos & Notas) no 2º slot, mantendo no máximo 2 botões interativos.
+    if (
+      isRequesterBtnTarget &&
+      hasSeparateRequester &&
+      isFaturadoBoletoBtn &&
+      (templateId === "tpl_requester_reservation_confirmed" || triggerEvent === "requester_reservation_confirmed") &&
+      list.length < 2 &&
+      !list.some(b => b && (b.id === "btn_financial_hub" || String(b.url || "").includes("/painel-financeiro/")))
+    ) {
+      const hubBtnUrl = resolveRequesterFinancialHubUrlSafe(reservation, db, appOrigin);
+      if (hubBtnUrl) {
+        list.push({
+          id: "btn_financial_hub",
+          type: "URL",
+          label: "📊 Boletos e Notas",
+          url: hubBtnUrl
+        });
+      }
+    }
   } else if (
     !hideFinancialForGuest &&
     !isOtaBtn &&
@@ -8185,8 +8250,18 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
     };
   }
 
+  if (/^\/(painel-financeiro|financeiro-cliente)(\/|$)/i.test(pathname)) {
+    return {
+      slot: "portal",
+      linkUrl: cleaned,
+      ...resolveSlotPreviewImageUrls("portal", config),
+      title: "📊 Painel Financeiro (Boletos & Notas) • CorpFlats",
+      linkDescription: "Consulte todos os boletos faturados (Pago, Em Aberto, Em Atraso), 2ª via PDF, PIX, Notas Fiscais (NFS-e) e histórico de reservas."
+    };
+  }
+
   if (/^\/(minha-reserva|portal-hospede|guest-portal|portal|minha-conta|solicitante)(\/|$)/i.test(pathname)) {
-    const isSolicitanteRoute = /^\/solicitante(\/|$)/i.test(pathname);
+    const isSolicitanteRoute = /^\/solicitante(\/|$)/i.test(pathname) || parsed.searchParams.get("requester") === "1" || parsed.searchParams.get("view") === "requester";
     if (isPreReserva || isPaymentPendingParam) {
       return {
         slot: "preReserva",
@@ -19789,6 +19864,28 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
 
       const targetMode = tpl.recipientTarget || "guest";
       const targetsToSchedule = buildTemplateTargets(tpl, recipients, { targetMode });
+
+      if (
+        (tpl.triggerEvent === "pre_reservation_expiring_soon" || tpl.id === "tpl_pre_reserva_lembrete" || tpl.triggerEvent === "payment_pending") &&
+        Array.isArray(db.whatsappQueue)
+      ) {
+        const activeTargetTypeSet = new Set(targetsToSchedule.map(t => t.type));
+        for (const qStale of db.whatsappQueue) {
+          if (!qStale || (qStale.status !== "scheduled" && qStale.status !== "pending")) continue;
+          if (qStale.triggerEvent !== tpl.triggerEvent) continue;
+          const sameResStale =
+            (qStale.reservationCode && resv.code && qStale.reservationCode === resv.code) ||
+            (qStale.reservationCode && resvForTpl.code && qStale.reservationCode === resvForTpl.code) ||
+            (qStale.reservationId && resv.id && qStale.reservationId === resv.id);
+          if (!sameResStale) continue;
+          if (!activeTargetTypeSet.has(qStale.recipientType || "guest")) {
+            qStale.status = "cancelled";
+            qStale.error = "Cancelado: solicitante/destinatário da pré-reserva foi alterado";
+            qStale.updatedAt = nowIso;
+            hasChanges = true;
+          }
+        }
+      }
 
       for (const targetItem of targetsToSchedule) {
         // Hóspede frequente/recorrente nunca recebe a 1ª mensagem de apresentação institucional (corpflats_intro)

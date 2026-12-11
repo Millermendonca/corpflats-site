@@ -7613,9 +7613,9 @@ export default function PmsCalendar(props?: {
     setFormRequesterId(resItem.requesterInfo?.guestId ? String(resItem.requesterInfo.guestId) : (resItem.requesterInfo?.name ? "manual" : ""))
     setRequesterSearchFilter("")
     setShowRequesterSuggestions(false)
-    setFormRequesterName(resItem.requesterInfo?.name || "")
-    setFormRequesterPhone(resItem.requesterInfo?.phone || "")
-    setFormRequesterEmail(resItem.requesterInfo?.email || "")
+    setFormRequesterName(resItem.requesterInfo?.name || (resolvedReqType !== "guest" ? (resItem.requesterName || "") : ""))
+    setFormRequesterPhone(resItem.requesterInfo?.whatsapp || resItem.requesterInfo?.phone || (resolvedReqType !== "guest" ? (resItem.requesterPhone || "") : ""))
+    setFormRequesterEmail(resItem.requesterInfo?.email || (resolvedReqType !== "guest" ? (resItem.requesterEmail || "") : ""))
     setFormRequesterCpf(resItem.requesterInfo?.cpf || "")
     const cleanResCompCnpj = String(resItem.companyCnpj || "").replace(/\D/g, "")
     const matchedCompany = resItem.companyId
@@ -18540,6 +18540,7 @@ export default function PmsCalendar(props?: {
                         if (formChannel === "b2b") {
                           stableSelectChannel("whatsapp")
                         }
+                        const wasCompanyReq = formRequesterType === "company"
                         setFormRequesterType("guest")
                         setFormRequesterId("")
                         setFormRequesterName("")
@@ -18549,13 +18550,18 @@ export default function PmsCalendar(props?: {
                         setFormCompanyRequesterId("")
                         setFormCompanyRequesterRole("")
                         setCompanyRequesterError(null)
-                        const nextInv = (formInvoiceRecipientType === "requester" || formInvoiceRecipientType === "agency")
-                          ? (formCompanyId ? "company" : "guest")
+                        if (wasCompanyReq) {
+                          setFormCompanyId("")
+                          setFormCompanyName("")
+                          setFormCompanyCnpj("")
+                        }
+                        const nextInv = (formInvoiceRecipientType === "requester" || formInvoiceRecipientType === "agency" || (wasCompanyReq && formInvoiceRecipientType === "company"))
+                          ? (!wasCompanyReq && formCompanyId ? "company" : "guest")
                           : formInvoiceRecipientType
                         if (nextInv !== formInvoiceRecipientType) {
                           setFormInvoiceRecipientType(nextInv)
                         }
-                        if (!selectedRes && !nfHideManuallySetRef.current && formFlats.length < 2 && nextInv !== "company") {
+                        if (formFlats.length < 2 && nextInv !== "company") {
                           setFormNfHideFromGuest(false)
                         }
                         syncSigiloAutoDefault("guest", formFlats.length)
@@ -18574,7 +18580,19 @@ export default function PmsCalendar(props?: {
                         if (formChannel === "b2b") {
                           stableSelectChannel("whatsapp")
                         }
+                        const wasCompanyReq = formRequesterType === "company"
                         setFormRequesterType("other_person")
+                        setFormCompanyRequesterId("")
+                        setFormCompanyRequesterRole("")
+                        setCompanyRequesterError(null)
+                        if (wasCompanyReq) {
+                          setFormCompanyId("")
+                          setFormCompanyName("")
+                          setFormCompanyCnpj("")
+                          if (formInvoiceRecipientType === "company") {
+                            setFormInvoiceRecipientType("guest")
+                          }
+                        }
                         if (!primaryFlat.requesterIsGuest1 && primaryFlat.guest1.name.trim() && formRequesterName.trim().toLowerCase() === primaryFlat.guest1.name.trim().toLowerCase()) {
                           setFormRequesterName("")
                         }

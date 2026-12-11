@@ -261,8 +261,8 @@ const portalBtnG1 = btnsGuest1.find(b => b.id === "btn_portal");
 const portalBtnG2 = btnsGuest2.find(b => b.id === "btn_portal");
 
 check(
-  "12. Botão do Portal para Solicitante leva ?requester=1",
-  Boolean(portalBtnReq?.url?.includes("/minha-reserva/RES-509-9901?requester=1")),
+  "12. Botão do Portal para Solicitante aponta para Área do Solicitante (/solicitante/:code?t=...)",
+  Boolean(portalBtnReq?.url?.includes("/solicitante/RES-509-9901?t=")),
   `URL obtida: ${portalBtnReq?.url}`
 );
 check(

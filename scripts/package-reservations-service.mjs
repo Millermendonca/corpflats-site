@@ -1990,7 +1990,7 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       ? deps.cleanWhatsAppPhone(summary.requesterPhone)
       : cleanPhoneLocal(summary.requesterPhone);
 
-  if (cleanPhone && cleanPhone.length >= 10 && typeof deps.sendZapiMessage === "function" && !deps.suppressExternalSend) {
+  if (cleanPhone && cleanPhone.length >= 10 && typeof deps.sendZapiMessage === "function" && !deps.suppressExternalSend && !deps.skipWhatsapp) {
     try {
       const triggerEvt = isPaid ? "payment_confirmed" : (allConfirmed ? "requester_reservation_confirmed" : "pre_reservation_created");
       const requesterSelfFlat = activeItems.find((r) => r.requesterIsGuest1 === true && (!r.packageIndex || Number(r.packageIndex) === 1))
