@@ -1147,6 +1147,27 @@ Excelente viagem! Qualquer dúvida, fale conosco por aqui.`,
     ]
   },
   {
+    id: "tpl_pre_checkin_resign_in_house",
+    triggerEvent: "pre_checkin_resign_in_house",
+    title: "Re-assinatura de Ficha (Já Hospedado) • Confirmação Simples",
+    description: "Enviado automaticamente no lugar da confirmação de chegada quando o hóspede já está hospedado no flat e reassina/atualiza sua ficha de Check-in Online (FNRH).",
+    enabled: true,
+    channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
+    recipientTarget: "guest",
+    triggerTiming: "immediate",
+    offsetValue: 0,
+    offsetUnit: "minutes",
+    fixedTime: "",
+    message: `Olá, *{{primeiro_nome}}*! ✅
+A atualização da sua ficha de check-in foi concluída (*Flat {{quarto}}* • {{data_checkin}} a {{data_checkout}}).
+
+Sua reserva já está atualizada e você não precisa fazer mais nada. Qualquer dúvida, fale conosco por aqui!`,
+    footer: "CorpFlats • Ficha Atualizada",
+    buttons: [
+      { id: "btn_portal", type: "URL", label: "🏨 Portal do Hóspede", url: "{{link_portal_hospede}}" }
+    ]
+  },
+  {
     id: "tpl_checkin_day_instructions",
     triggerEvent: "checkin_day_instructions",
     title: "Dia do Check-in (08:30) • Instruções de Chegada & Acesso",
@@ -5093,6 +5114,7 @@ export const GUEST_ONLY_STAY_AND_POST_EVENTS = new Set([
   "checkin_day_instructions",
   "pre_checkin_reminder",
   "pre_checkin_completed",
+  "pre_checkin_resign_in_house",
   "pre_checkin_enter_prompt",
   "room_ready",
   "room_ready_direct",
@@ -5140,6 +5162,7 @@ export const GUEST_ONLY_TEMPLATE_IDS = new Set([
   "tpl_checkin_day_instructions",
   "tpl_pre_checkin_reminder",
   "tpl_pre_checkin_completed",
+  "tpl_pre_checkin_resign_in_house",
   "tpl_pre_checkin_enter_prompt",
   "tpl_room_ready_direct",
   "tpl_room_ready_ota",
@@ -5430,6 +5453,7 @@ const EMAIL_SUBJECT_BY_EVENT = {
   refund_completed: "Confirmação de estorno da sua reserva",
   pre_checkin_reminder: "Lembrete: faça seu pré-check-in digital",
   pre_checkin_completed: "Check-in online concluído • Instruções para sua chegada",
+  pre_checkin_resign_in_house: "Atualização da ficha concluída • Reserva atualizada",
   checkin_day_instructions: "Instruções para o seu check-in",
   checkin_completed: "Boas-vindas ao seu flat",
   breakfast_reminder: "Escolha seu café da manhã",
@@ -5462,7 +5486,10 @@ export function buildMirrorEmailSubject(tpl, reservation = {}, db = {}, baseUrl 
   }
   const hotelName = db?.siteConfig?.branding?.brandName || "CorpFlats";
   const event = String(tpl?.triggerEvent || "");
-  let label = EMAIL_SUBJECT_BY_EVENT[event] || "Informações da sua reserva";
+  let label =
+    (tpl?.id === "tpl_pre_checkin_resign_in_house" || tpl?._isInHouseReSignatureTemplate)
+      ? EMAIL_SUBJECT_BY_EVENT.pre_checkin_resign_in_house
+      : (EMAIL_SUBJECT_BY_EVENT[event] || "Informações da sua reserva");
   if (reservation._isExtensionPaymentConfirmed) {
     const isStayExtSubj = Boolean(
       reservation._isStayExtensionPayment === true ||
@@ -7245,7 +7272,11 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
       "room_ready_regular"
     ]);
 
-    const isPreCheckinCompletedTpl = templateId === "tpl_pre_checkin_completed" || triggerEvent === "pre_checkin_completed";
+    const isPreCheckinCompletedTpl =
+      templateId === "tpl_pre_checkin_completed" ||
+      templateId === "tpl_pre_checkin_resign_in_house" ||
+      triggerEvent === "pre_checkin_completed" ||
+      triggerEvent === "pre_checkin_resign_in_house";
     const isRoomReadyTplOrEvent =
       templateId === "tpl_room_ready_direct" ||
       templateId === "tpl_room_ready_ota" ||
@@ -7638,7 +7669,12 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
 
   // Blindagem de entrega no check-in concluído: remove botão CALL (btn_admin) que combinado com imagem de cabeçalho
   // e URL com ?guest=2 causou descarte silencioso do HydratedFourRowTemplate no WhatsApp; garante apenas botões URL do mesmo domínio.
-  if (templateId === "tpl_pre_checkin_completed" || triggerEvent === "pre_checkin_completed") {
+  if (
+    templateId === "tpl_pre_checkin_completed" ||
+    templateId === "tpl_pre_checkin_resign_in_house" ||
+    triggerEvent === "pre_checkin_completed" ||
+    triggerEvent === "pre_checkin_resign_in_house"
+  ) {
     list = list.filter(b => {
       if (!b) return false;
       if (b.id === "btn_admin" || b.type === "CALL" || /falar\s+com\s+atendimento/i.test(String(b.label || ""))) {
@@ -12841,6 +12877,7 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
 
   if (Array.isArray(db.whatsappTemplates) && db.whatsappTemplates.length > 0) {
     for (const [seedId, afterId] of [
+      ["tpl_pre_checkin_resign_in_house", "tpl_pre_checkin_completed"],
       ["tpl_nps_satisfaction_check_returning", "tpl_nps_satisfaction_check"],
       ["tpl_nps_score_5_already_reviewed", "tpl_post_checkout_review"]
     ]) {
@@ -19698,7 +19735,9 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
           id: `auto_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
           reservationCode: resCode,
           reservationId: resId,
+          templateId: tpl.id || null,
           title: tpl.title || null,
+          footer: tpl.footer || null,
           guestName: reservation.guestName,
           guestPhone: target.phone,
           recipientType: target.type,
@@ -19992,8 +20031,13 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
     }
 
     for (const tpl of activeTemplates) {
-      // tpl_nps_satisfaction_check_returning é selecionado dinamicamente no lugar de tpl_nps_satisfaction_check para hóspedes recorrentes (nunca agendado em duplicidade)
-      if (tpl.id === "tpl_nps_satisfaction_check_returning" || tpl.triggerEvent === "post_checkout_review_returning") {
+      // tpl_nps_satisfaction_check_returning e tpl_pre_checkin_resign_in_house são selecionados dinamicamente (nunca agendados em duplicidade)
+      if (
+        tpl.id === "tpl_nps_satisfaction_check_returning" ||
+        tpl.triggerEvent === "post_checkout_review_returning" ||
+        tpl.id === "tpl_pre_checkin_resign_in_house" ||
+        tpl.triggerEvent === "pre_checkin_resign_in_house"
+      ) {
         continue;
       }
 
@@ -20413,6 +20457,64 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
       return;
     }
 
+    // TRAVA DE RESTRIÇÃO CADASTRAL FRIGOBAR: Retém envio automático da senha da porta até quitação ou override do Admin
+    const DOOR_PASSWORD_EVENTS = new Set([
+      "checkin_day_instructions",
+      "room_ready",
+      "room_ready_ota",
+      "room_ready_regular",
+      "flat_ready",
+      "sameday_reservation"
+    ]);
+    if (DOOR_PASSWORD_EVENTS.has(eventName) && !reservation.minibarRestrictionOverrideBy) {
+      const dynRestr = typeof globalThis.checkGuestMinibarRestriction === "function"
+        ? globalThis.checkGuestMinibarRestriction({
+            guestId: reservation.guestId,
+            guestName: reservation.guestName,
+            guestPhone: reservation.guestPhone,
+            guestEmail: reservation.guestEmail,
+            guestDocument: reservation.guestDocument
+          })
+        : { restricted: false };
+      if (reservation.minibarRestrictionHold?.active || dynRestr.restricted) {
+        if (!reservation.minibarRestrictionHold) {
+          reservation.minibarRestrictionHold = {
+            active: true,
+            appliedAt: new Date().toISOString(),
+            totalWithCharges: dynRestr.totalWithCharges || 0,
+            originReservationCode: dynRestr.primaryDebt?.reservationCode || "",
+            paymentUrl: dynRestr.primaryPaymentUrl || ""
+          };
+        }
+        reservation.minibarRestrictionHold.heldTriggerEvent = eventName;
+        const holdUrl = dynRestr.primaryPaymentUrl || reservation.minibarRestrictionHold.paymentUrl || "";
+        const holdAmt = Number(dynRestr.totalWithCharges || reservation.minibarRestrictionHold.totalWithCharges || 0).toFixed(2);
+        console.log(`[WhatsApp Trigger 🔒] Evento '${eventName}' RETIDO para ${reservation.code}: Restrição Cadastral Ativa (Frigobar R$ ${holdAmt}).`);
+        if (!reservation.minibarRestrictionHold.guestHoldNoticeSentAt && reservation.guestPhone && db?.zapiConfig?.enabled) {
+          reservation.minibarRestrictionHold.guestHoldNoticeSentAt = new Date().toISOString();
+          const firstNameHold = String(reservation.guestName || "Hóspede").trim().split(/\s+/)[0] || "Hóspede";
+          const holdMsg =
+            `Olá, ${firstNameHold}!\n\n` +
+            `Para liberarmos automaticamente a senha de acesso do *Flat ${reservation.flatNumber || ""}* (Reserva *${reservation.code}*), identificamos uma pendência anterior de frigobar no valor atualizado de *R$ ${holdAmt}*.\n\n` +
+            `✅ Assim que efetuar a regularização pelo link oficial abaixo (PIX ou Cartão), sua senha da porta é liberada automaticamente na hora:\n` +
+            `🔗 ${holdUrl}\n\n` +
+            `Caso já tenha quitado, basta enviar o comprovante por aqui para liberação imediata.`;
+          try {
+            await sendZapiMessage(db.zapiConfig, {
+              phone: reservation.guestPhone,
+              message: holdMsg,
+              channelId: "stay_operations",
+              recipientRole: "guest",
+              triggerEvent: "minibar_restriction_door_password_held",
+              db
+            });
+          } catch (_) {}
+          if (typeof saveDatabase === "function") saveDatabase("minibar_restriction_hold_wa_sent");
+        }
+        return;
+      }
+    }
+
     const now = reservation?._nowOverride instanceof Date
       ? reservation._nowOverride
       : (reservation?._nowOverride
@@ -20574,6 +20676,11 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
     // e tpl_nps_satisfaction_check_returning é escolhido dinamicamente por destinatário
     if (eventName === "post_checkout_review") {
       templates = templates.filter(t => t.id !== "tpl_post_checkout_review" && t.id !== "tpl_nps_satisfaction_check_returning");
+    }
+
+    // REGRA ANTI-DUPLICAÇÃO: tpl_pre_checkin_resign_in_house é selecionado dinamicamente em getEffectivePreCheckinCompletedTemplate
+    if (eventName === "pre_checkin_completed") {
+      templates = templates.filter(t => t.id !== "tpl_pre_checkin_resign_in_house");
     }
 
     if (templates.length === 0 && eventName === "corpflats_intro") {
@@ -21065,7 +21172,9 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
         const effectiveDispatchTpl =
           eventName === "post_checkout_review"
             ? getEffectivePostCheckoutSurveyTemplate(db, tpl, reservation, target)
-            : tpl;
+            : eventName === "pre_checkin_completed"
+              ? getEffectivePreCheckinCompletedTemplate(db, tpl, reservation, target)
+              : tpl;
         const dispatchRes = await dispatchTemplateToTarget(db, saveDatabase, { tpl: effectiveDispatchTpl, eventName, reservation, target, baseUrl });
         if (target.phone) {
           attemptedWaCount++;
@@ -24790,6 +24899,86 @@ export function getNpsThanksTemplate(db) {
     return fromDb.enabled === false ? null : fromDb;
   }
   return DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_nps_feedback_thanks") || null;
+}
+
+export function getInHouseReSignPreCheckinTemplate(db) {
+  const fromDb = (db?.whatsappTemplates || []).find(
+    t => t && (t.id === "tpl_pre_checkin_resign_in_house" || t.triggerEvent === "pre_checkin_resign_in_house")
+  );
+  if (fromDb) {
+    return fromDb.enabled === false ? null : fromDb;
+  }
+  return DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_pre_checkin_resign_in_house") || null;
+}
+
+/**
+ * Verifica se o hóspede já está hospedado (in-house) no momento da re-assinatura da FNRH:
+ * 1) Hint explícito calculado antes da mutação (`_isAlreadyInHouse`), OU
+ * 2) Entrada física já confirmada (`hasGuestPhysicallyCheckedIn`), OU
+ * 3) Estadia ativa em curso cuja data de check-in já passou (`checkinDate < hoje <= checkoutDate`),
+ *    cobrindo casos em que o hóspede retirou o cartão na portaria sem clicar em "Já Cheguei".
+ */
+export function isGuestAlreadyInHouseForPreCheckin(db, reservation = null) {
+  if (!reservation) return false;
+  const stLower = String(reservation.status || "").toLowerCase().trim();
+  if (
+    stLower === "cancelada" ||
+    stLower === "cancelado" ||
+    stLower === "cancelled" ||
+    stLower === "expirada" ||
+    stLower === "no_show" ||
+    stLower === "pre_reserva" ||
+    stLower === "pendente" ||
+    stLower === "pending_payment"
+  ) {
+    return false;
+  }
+
+  if (reservation._isAlreadyInHouse === true) return true;
+  if (hasGuestPhysicallyCheckedIn(db, reservation)) return true;
+
+  const refNow = reservation?._nowOverride instanceof Date
+    ? reservation._nowOverride
+    : (reservation?._nowOverride
+        ? new Date(reservation._nowOverride)
+        : (db?._nowOverride instanceof Date
+            ? db._nowOverride
+            : (db?._nowOverride ? new Date(db._nowOverride) : new Date())));
+  const { todayStr } = getBrasiliaDateParts(refNow);
+  const ciDate = String(reservation.checkinDate || "").trim().substring(0, 10);
+  const coDate = String(reservation.checkoutDate || "").trim().substring(0, 10);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(ciDate) && ciDate < todayStr) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(coDate) || coDate >= todayStr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldUseInHouseReSignPreCheckinTemplate(db, reservation = null, target = null) {
+  if (!reservation) return false;
+  const isReSign = Boolean(reservation._wasReSignature || reservation._targetGuestHadSignedBefore);
+  if (!isReSign) return false;
+  return isGuestAlreadyInHouseForPreCheckin(db, reservation);
+}
+
+/**
+ * Seleciona dinamicamente o template de confirmação pós Check-in Online:
+ * - Re-assinatura / atualização de ficha por hóspede que JÁ está hospedado -> tpl_pre_checkin_resign_in_house (mensagem simples sem instruções de chegada/recepção)
+ * - Demais casos (1ª assinatura ou re-assinatura antes da chegada) -> baseTpl (tpl_pre_checkin_completed)
+ */
+export function getEffectivePreCheckinCompletedTemplate(db, baseTpl, reservation = null, target = null) {
+  if (!baseTpl) return baseTpl;
+  if (!shouldUseInHouseReSignPreCheckinTemplate(db, reservation, target)) {
+    return baseTpl;
+  }
+  const inHouseReSignTpl = getInHouseReSignPreCheckinTemplate(db);
+  if (!inHouseReSignTpl) return baseTpl;
+  return {
+    ...inHouseReSignTpl,
+    triggerEvent: "pre_checkin_completed",
+    _isInHouseReSignatureTemplate: true
+  };
 }
 
 export function getReturningNpsSurveyTemplate(db) {

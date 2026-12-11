@@ -663,7 +663,7 @@ export function resolveChannelEffectiveMarkupPct(channelMarkups = {}, channelKey
   const defaultOtaCommissions = {
     booking: 0.15,          // Booking Canal #1 (13017905 Sem Café — 15% real)
     booking_com_cafe: 0.18, // Booking Canal #2 (7534145 Com Café — 18%)
-    airbnb: 0.16,           // Airbnb Brasil Host-Only Fee (16%)
+    airbnb: 0.1821,         // Airbnb Brasil Host-Only Fee (16% + IVA = 18.21% efetivo)
     expedia: 0.18
   };
   const fallbackComm = defaultOtaCommissions[norm] ?? 0;

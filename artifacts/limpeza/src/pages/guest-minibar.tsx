@@ -920,6 +920,12 @@ export default function GuestMinibar() {
 
     if (partialMode === "configured_split" && activeGuestConfiguredShare) {
       const shareAmt = Number(activeGuestConfiguredShare.amount || 0);
+      const activeLateCharges = activeGuestConfiguredShare?.lateCharges?.active
+        ? activeGuestConfiguredShare.lateCharges
+        : null;
+      const totalWithCharges = activeLateCharges && Number(activeLateCharges.totalCharges || 0) > 0.01
+        ? Number(activeLateCharges.totalWithCharges || shareAmt)
+        : shareAmt;
       const shareItems: any[] = Array.isArray(activeGuestConfiguredShare.items)
         ? activeGuestConfiguredShare.items
         : [];
@@ -930,27 +936,46 @@ export default function GuestMinibar() {
           : `Divisão configurada (${activeGuestConfiguredShare.guestName})`,
         subtotal: Number(it.totalPrice || 0)
       }));
+      const baseSummaryLines =
+        lines.length > 0
+          ? lines
+          : shareAmt > 0
+          ? [
+              {
+                label: `Cota de Frigobar — ${activeGuestConfiguredShare.guestName}`,
+                sublabel:
+                  splitMode === "half_and_half"
+                    ? "Divisão Meio a Meio (50/50)"
+                    : splitMode === "by_item"
+                    ? "Itens atribuídos no extrato"
+                    : "100% Titular (Padrão)",
+                subtotal: shareAmt
+              }
+            ]
+          : [];
+      const finalSummaryLines =
+        activeLateCharges && Number(activeLateCharges.totalCharges || 0) > 0.01
+          ? [
+              ...baseSummaryLines,
+              {
+                label: `Multa Moratória (${activeLateCharges.finePct}%)`,
+                sublabel: "Após vencimento da Notificação Formal (CDC Art. 52 §1º)",
+                subtotal: Number(activeLateCharges.fineAmount || 0)
+              },
+              {
+                label: `Juros de Mora (${activeLateCharges.monthlyInterestPct}% a.m. • ${activeLateCharges.daysInArrears}d)`,
+                sublabel: "Pro rata die sobre o saldo em aberto",
+                subtotal: Number(activeLateCharges.interestAmount || 0)
+              }
+            ]
+          : baseSummaryLines;
 
       return {
-        amountToPay: shareAmt,
+        amountToPay: totalWithCharges,
+        principalAmount: shareAmt,
+        lateCharges: activeLateCharges,
         itemsCount: shareItems.reduce((acc, i) => acc + (Number(i.quantity) || 1), 0),
-        summaryLines:
-          lines.length > 0
-            ? lines
-            : shareAmt > 0
-            ? [
-                {
-                  label: `Cota de Frigobar — ${activeGuestConfiguredShare.guestName}`,
-                  sublabel:
-                    splitMode === "half_and_half"
-                      ? "Divisão Meio a Meio (50/50)"
-                      : splitMode === "by_item"
-                      ? "Itens atribuídos no extrato"
-                      : "100% Titular (Padrão)",
-                  subtotal: shareAmt
-                }
-              ]
-            : [],
+        summaryLines: finalSummaryLines,
         selectedLaunchItemsPayload: Array.isArray(activeGuestConfiguredShare.selectedLaunchItems)
           ? activeGuestConfiguredShare.selectedLaunchItems
           : []
@@ -2848,6 +2873,18 @@ export default function GuestMinibar() {
                     <strong className="text-[#091E26] font-mono">{formatBRL(line.subtotal)}</strong>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {(paymentSelectionSummary as any)?.lateCharges?.active && (
+              <div className="p-3 rounded-xl bg-[#091E26] text-[#F8FAFC] border border-[#C5A059]/45 space-y-1 text-xs">
+                <div className="font-extrabold text-[#E5C98B] flex items-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
+                  <span>Restrição Cadastral Ativa — Desbloqueio Imediato após Quitação</span>
+                </div>
+                <p className="text-[11px] text-slate-200 leading-relaxed">
+                  O total acima inclui encargos legais (multa de {(paymentSelectionSummary as any).lateCharges.finePct}% e juros de {(paymentSelectionSummary as any).lateCharges.monthlyInterestPct}% a.m.). Confirmado o pagamento via PIX ou Cartão, a restrição é removida automaticamente na hora e sua Carta de Quitação e Anuência é enviada.
+                </p>
               </div>
             )}
           </Card>

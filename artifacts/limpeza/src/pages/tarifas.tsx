@@ -817,7 +817,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       }
       const bookingSemCafeDec = toDecComm(tariffSettings?.bookingSemCafeCommissionPct ?? tariffSettings?.channelMarkups?.booking?.commissionPct, 0.15)
       const bookingComCafeDec = toDecComm(tariffSettings?.bookingComCafeCommissionPct ?? tariffSettings?.channelMarkups?.bookingComCafe?.commissionPct, 0.18)
-      const airbnbDec = toDecComm(tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct, 0.16)
+      const airbnbDec = toDecComm(tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct, 0.1821)
 
       const mergedChannelMarkups = {
         ...(tariffSettings?.channelMarkups || {}),
@@ -888,45 +888,54 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         },
       }
 
-      const [tRes] = await Promise.all([
-        fetch("/api/tariffs/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...tariffSettings,
-            channelMarkups: mergedChannelMarkups,
-            comCafeBaseRate: comCafeBaseVal,
-            comCafeExtraGuestNet: comCafeExtraGuestVal,
-            twinSurchargePerNight: twinSurchargeVal,
-            twinCutoffHour: twinCutoffVal,
-            bookingGeniusMarkupPct: geniusMarkupVal,
-            cleaningFeeNet: cleaningNetVal,
-            petFeeNet: petNetVal,
-            airbnbComCafeStopSellThreshold: comCafeStopSellVal,
-            bookingSemCafeCommissionPct: bookingSemCafeDec,
-            bookingComCafeCommissionPct: bookingComCafeDec,
-            airbnbCommissionPct: airbnbDec,
-            min_los_weekday: minLosWeekdayVal,
-            min_los_weekend: minLosWeekendVal,
-            max_los: maxLosVal,
-            breakfastSurchargePerGuest: comCafeExtraGuestVal,
-            extraBedFee: extraBedVal,
-            directDiscountPercent: 0,
-            cardMarkupPercent: cardMarkupVal,
-            pixDiscountPercent: cardMarkupVal,
-          })
-        }),
-        fetch("/api/wbp/pricing/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...sebraeSettings,
-            breakfastSurchargePerGuest: comCafeExtraGuestVal,
-            extraBedFee: extraBedVal,
-            autoPublish: true,
-          })
-        }).catch(() => null),
-      ])
+      const {
+        bookingSemCafeCommissionPct: _omitBSem,
+        bookingComCafeCommissionPct: _omitBCom,
+        airbnbCommissionPct: _omitAirbnb,
+        ...cleanSebraeSettings
+      } = (sebraeSettings || {}) as any
+
+      const tRes = await fetch("/api/tariffs/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...tariffSettings,
+          channelMarkups: mergedChannelMarkups,
+          comCafeBaseRate: comCafeBaseVal,
+          comCafeExtraGuestNet: comCafeExtraGuestVal,
+          twinSurchargePerNight: twinSurchargeVal,
+          twinCutoffHour: twinCutoffVal,
+          bookingGeniusMarkupPct: geniusMarkupVal,
+          cleaningFeeNet: cleaningNetVal,
+          petFeeNet: petNetVal,
+          airbnbComCafeStopSellThreshold: comCafeStopSellVal,
+          bookingSemCafeCommissionPct: bookingSemCafeDec,
+          bookingComCafeCommissionPct: bookingComCafeDec,
+          airbnbCommissionPct: airbnbDec,
+          min_los_weekday: minLosWeekdayVal,
+          min_los_weekend: minLosWeekendVal,
+          max_los: maxLosVal,
+          breakfastSurchargePerGuest: comCafeExtraGuestVal,
+          extraBedFee: extraBedVal,
+          directDiscountPercent: 0,
+          cardMarkupPercent: cardMarkupVal,
+          pixDiscountPercent: cardMarkupVal,
+        })
+      })
+
+      await fetch("/api/wbp/pricing/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...cleanSebraeSettings,
+          bookingSemCafeCommissionPct: bookingSemCafeDec,
+          bookingComCafeCommissionPct: bookingComCafeDec,
+          airbnbCommissionPct: airbnbDec,
+          breakfastSurchargePerGuest: comCafeExtraGuestVal,
+          extraBedFee: extraBedVal,
+          autoPublish: true,
+        })
+      }).catch(() => null)
 
       const sRes = await fetch("/api/site-content", {
         method: "PUT",
@@ -1051,7 +1060,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       airbnbComCafeStopSellThreshold: 2,
       bookingSemCafeCommissionPct: 0.15,
       bookingComCafeCommissionPct: 0.18,
-      airbnbCommissionPct: 0.16,
+      airbnbCommissionPct: 0.1821,
       min_los_weekday: 1,
       min_los_weekend: 1,
       max_los: 90,
@@ -1059,7 +1068,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         ...(prev?.channelMarkups || {}),
         booking: { ...(prev?.channelMarkups?.booking || {}), commissionPct: 0.15, extraMarkupPct: 0, markupPct: 0.15 },
         bookingComCafe: { ...(prev?.channelMarkups?.bookingComCafe || {}), commissionPct: 0.18, markupPct: 0.18 },
-        airbnb: { ...(prev?.channelMarkups?.airbnb || {}), commissionPct: 0.16, extraMarkupPct: 0, markupPct: 0.16 },
+        airbnb: { ...(prev?.channelMarkups?.airbnb || {}), commissionPct: 0.1821, extraMarkupPct: 0, markupPct: 0.1821 },
       },
     }))
     handleUpdateSebraeSettings({ breakfastSurchargePerGuest: 20, extraBedFee: 60 })
@@ -1164,9 +1173,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const bookingExtraPctVal = Math.round(((tariffSettings?.channelMarkups?.booking?.extraMarkupPct ?? 0) * 100) * 10) / 10
   const bookingMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.booking, 0.15)
 
-  const airbnbCommPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.commissionPct ?? 0.16) * 100) * 10) / 10
-  const airbnbExtraPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.extraMarkupPct ?? 0) * 100) * 10) / 10
-  const airbnbMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.airbnb, 0.16)
+  const airbnbCommPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.commissionPct ?? 0.1821) * 100) * 100) / 100
+  const airbnbExtraPctVal = Math.round(((tariffSettings?.channelMarkups?.airbnb?.extraMarkupPct ?? 0) * 100) * 100) / 100
+  const airbnbMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.airbnb, 0.1821)
 
   const expediaCommPctVal = Math.round(((tariffSettings?.channelMarkups?.expedia?.commissionPct ?? 0.18) * 100) * 10) / 10
   const expediaMarkupPct = resolveEffectiveChannelPct(tariffSettings?.channelMarkups?.expedia, 0.18)
@@ -1198,7 +1207,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   )
   const airbnbChannelCommPct = toPctDisplay(
     tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct,
-    16
+    18.21
   )
 
   const comCafeBaseRateVal = Number(tariffSettings?.comCafeBaseRate ?? withBreakfast.dailyRate ?? 260)
@@ -2318,14 +2327,14 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
 
                     <div className="space-y-1 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50">
                       <Label htmlFor="chx-comm-airbnb" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                        Airbnb · 4 Campeões Brasil (%)
+                        Airbnb · Brasil 16% + IVA (%)
                       </Label>
                       <Input
                         id="chx-comm-airbnb"
                         type="number"
                         min="0"
                         max="40"
-                        step="0.5"
+                        step="0.01"
                         value={rawChannelInputs.airbnbChannelComm ?? airbnbChannelCommPct}
                         onChange={e => {
                           const raw = e.target.value
@@ -2347,7 +2356,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         onBlur={() => {
                           const raw = rawChannelInputs.airbnbChannelComm
                           if (raw !== undefined) {
-                            const dec = (raw.trim() === "" || Number.isNaN(Number(raw)) ? 16 : Math.max(0, Number(raw))) / 100
+                            const dec = (raw.trim() === "" || Number.isNaN(Number(raw)) ? 18.21 : Math.max(0, Number(raw))) / 100
                             setTariffSettings((prev: any) => ({ ...(prev || {}), airbnbCommissionPct: dec }))
                             setRawChannelInputs(prev => { const n = { ...prev }; delete n.airbnbChannelComm; return n })
                           }

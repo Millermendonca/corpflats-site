@@ -327,6 +327,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
   const [paymentMethod, setPaymentMethod] = useState<"pix" | "card">("pix")
   const [isProcessing, setIsProcessing] = useState(false)
   const [confirmedReservation, setConfirmedReservation] = useState<any | null>(null)
+  const [minibarRestrictionBlock, setMinibarRestrictionBlock] = useState<any | null>(null)
   const [pixCopied, setPixCopied] = useState(false)
   const [pixKeyCopied, setPixKeyCopied] = useState(false)
   const [settings, setSettings] = useState<any>(null)
@@ -1147,6 +1148,9 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
             description: "Sua solicitação de reserva foi confirmada com sucesso.",
           })
         }
+      } else if (res.status === 403 && data?.code === "GUEST_MINIBAR_RESTRICTION" && data?.restriction) {
+        setCheckoutModalOpen(false)
+        setMinibarRestrictionBlock(data.restriction)
       } else {
         toast({
           variant: "destructive",
@@ -3036,6 +3040,58 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
           />
         </Suspense>
       )}
+
+      {/* ── Modal de Restrição Cadastral Ativa (Frigobar) com Desbloqueio Imediato ── */}
+      <Dialog open={Boolean(minibarRestrictionBlock)} onOpenChange={(o) => !o && setMinibarRestrictionBlock(null)}>
+        <DialogContent className="sm:max-w-md bg-white border border-[#C5A059]/45 shadow-xl rounded-[24px] p-6 space-y-4">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-extrabold text-[#091E26] flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-[#C5A059] shrink-0" />
+              <span>Regularização Necessária para Nova Reserva</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs text-[#475569] leading-relaxed">
+              Identificamos uma pendência em aberto referente ao consumo de frigobar de uma estadia anterior na CorpFlats. Assim que quitada, seu cadastro é desbloqueado automaticamente na hora.
+            </DialogDescription>
+          </DialogHeader>
+          {minibarRestrictionBlock && (
+            <div className="space-y-4">
+              <div className="p-4 rounded-2xl bg-[#091E26] text-white border border-[#C5A059]/40 space-y-1.5 text-xs">
+                <div className="text-[10px] uppercase tracking-widest font-bold text-[#E5C98B]">
+                  Pendência Identificada
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Reserva de Origem:</span>
+                  <strong className="font-mono">{minibarRestrictionBlock.primaryDebt?.reservationCode || "—"}</strong>
+                </div>
+                <div className="flex items-center justify-between text-sm pt-1 border-t border-white/10">
+                  <span className="text-slate-200">Total Atualizado:</span>
+                  <strong className="font-mono text-[#E5C98B]">
+                    R$ {Number(minibarRestrictionBlock.totalWithCharges || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                  </strong>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {minibarRestrictionBlock.primaryPaymentUrl && (
+                  <a
+                    href={minibarRestrictionBlock.primaryPaymentUrl}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/50 font-bold text-xs flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span>Regularizar Pendência e Desbloquear Agora</span>
+                  </a>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setMinibarRestrictionBlock(null)}
+                  className="w-full rounded-xl text-xs font-bold"
+                >
+                  Fechar
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* ── Modal de Pagamento PIX Banco Inter ────────────────────────────── */}
       <Dialog open={pixModalOpen} onOpenChange={setPixModalOpen}>

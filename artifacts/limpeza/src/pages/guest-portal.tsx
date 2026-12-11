@@ -4674,6 +4674,43 @@ export default function GuestPortal() {
               )}
             </div>
 
+            {/* Aviso de Retenção Automática da Senha da Porta por Restrição Cadastral de Frigobar */}
+            {Boolean((reservation as any).minibarRestrictionHold?.active) && !isCancelled && (
+              <div className="p-4 rounded-2xl bg-[#091E26] text-white border border-[#C5A059]/50 space-y-2.5 shadow-md">
+                <div className="flex items-start gap-2.5">
+                  <Lock className="w-4 h-4 text-[#C5A059] shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0 flex-1">
+                    <span className="text-xs font-extrabold text-[#E5C98B] block">
+                      Liberação da Senha Aguardando Regularização de Frigobar
+                    </span>
+                    <p className="text-[11.5px] text-slate-200 leading-relaxed">
+                      {(reservation as any).minibarRestrictionHold.message}
+                      {Number((reservation as any).minibarRestrictionHold.totalWithCharges || 0) > 0 && (
+                        <>
+                          {" "}Saldo atualizado:{" "}
+                          <strong className="text-[#E5C98B] font-mono">
+                            R${" "}
+                            {Number((reservation as any).minibarRestrictionHold.totalWithCharges).toLocaleString("pt-BR", {
+                              minimumFractionDigits: 2
+                            })}
+                          </strong>{" "}
+                          (Reserva {(reservation as any).minibarRestrictionHold.originReservationCode}).
+                        </>
+                      )}
+                    </p>
+                  </div>
+                </div>
+                {(reservation as any).minibarRestrictionHold.paymentUrl && (
+                  <a
+                    href={(reservation as any).minibarRestrictionHold.paymentUrl}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0F3D4C] hover:bg-[#134D5F] text-white border border-[#C5A059]/60 font-extrabold text-xs flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span>Regularizar Agora e Liberar Senha Automaticamente</span>
+                  </a>
+                )}
+              </div>
+            )}
+
             {/* Status de Check-in e Governança no Dia da Chegada */}
             {data.isCheckinToday && !isCancelled && (
               <>

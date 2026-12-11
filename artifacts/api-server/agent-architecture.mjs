@@ -2313,6 +2313,59 @@ export const gerarLinkReservaTool = {
   async execute(args, context) {
     try {
       const db = context.runtime?.db;
+
+      // Lei 2 + Lei 3 (AGENTS.md): Trava determinística no backend contra Restrição Cadastral Ativa de Frigobar
+      if (typeof globalThis.checkGuestMinibarRestriction === 'function') {
+        const restrCandidates = [
+          {
+            guestId: context.hospede?.id || null,
+            guestName: String(args.nome_hospede || args.nome_solicitante || context.hospede?.nome || '').trim(),
+            guestPhone: String(context.telefone_remetente || args.telefone_hospede || '').trim(),
+            guestEmail: String(args.email_hospede || args.email_solicitante || '').trim().toLowerCase(),
+            guestDocument: String(args.cpf_hospede || args.documento_hospede || args.documento_solicitante || '').trim(),
+          },
+          ...(Array.isArray(args.flats)
+            ? args.flats.flatMap((fl) => [
+                fl?.nome_hospede_1 || fl?.telefone_hospede_1
+                  ? { guestName: fl.nome_hospede_1, guestPhone: fl.telefone_hospede_1 }
+                  : null,
+                fl?.nome_hospede_2 || fl?.telefone_hospede_2
+                  ? { guestName: fl.nome_hospede_2, guestPhone: fl.telefone_hospede_2 }
+                  : null,
+              ]).filter(Boolean)
+            : []),
+        ];
+        for (const cand of restrCandidates) {
+          const restr = globalThis.checkGuestMinibarRestriction(cand);
+          if (restr && restr.restricted) {
+            const valFmt = Number(restr.totalWithCharges || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            const origRes = restr.primaryDebt?.reservationCode || 'estadia anterior';
+            const origFlat = restr.primaryDebt?.flatNumber ? ` (Flat ${restr.primaryDebt.flatNumber})` : '';
+            const payUrl = restr.primaryPaymentUrl || 'https://corpflats.com.br';
+            const msgIA =
+              `BLOQUEIO POR RESTRIÇÃO CADASTRAL DE FRIGOBAR: NÃO gere reserva nem PIX de hospedagem. ` +
+              `Informe ao cliente de forma educada, reservada e respeitosa que o sistema identificou uma pendência em aberto referente ao consumo de frigobar da reserva ${origRes}${origFlat}, no valor atualizado de R$ ${valFmt}. ` +
+              `Envie exatamente este link oficial para regularização imediata (PIX ou Cartão): ${payUrl} ` +
+              `Explique que, assim que o pagamento for confirmado, a restrição cadastral é removida automaticamente na hora e você poderá concluir a nova reserva imediatamente. ` +
+              `Se o cliente afirmar que já pagou ou contestar o valor, peça o comprovante/relato e acione a ferramenta notificar_administrador.`;
+            return {
+              status: 'BLOQUEADO_PELA_REGRA',
+              codigo_regra_bloqueio: 'RESTRICAO_CADASTRAL_FRIGOBAR',
+              dados: {
+                valor_principal: restr.totalPrincipal,
+                encargos_moratorios: restr.totalLateCharges,
+                valor_atualizado: restr.totalWithCharges,
+                reserva_origem: origRes,
+                flat_origem: restr.primaryDebt?.flatNumber || null,
+                link_quitacao: payUrl,
+              },
+              instrucao_para_ia: msgIA,
+              instrucao_resposta_ia: msgIA,
+            };
+          }
+        }
+      }
+
       const extraBedEnabled = Boolean(db?.siteConfig?.extraBedConfig?.enabled);
       const maxGuestsPerFlat = extraBedEnabled ? 3 : 2;
       const cardMarkupPct = Number(db?.siteConfig?.pricing?.cardMarkupPercent ?? db?.tariffSettings?.cardMarkupPercent ?? 5.0);

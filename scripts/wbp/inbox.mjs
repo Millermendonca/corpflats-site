@@ -128,7 +128,7 @@ export function maskPanDeep(obj) {
  * Resolves default OTA commission percentage (decimal) dynamically by channel & Booking Hotel ID:
  * - Booking Canal #1 (13017905 Sem Café): 0.15
  * - Booking Canal #2 (7534145 Com Café): 0.18
- * - Airbnb Brasil Host-Only: 0.16
+ * - Airbnb Brasil Host-Only (16% + IVA): 0.1821
  * - Expedia: 0.18
  *
  * @param {object} db
@@ -167,7 +167,7 @@ export function resolveOtaDefaultCommissionPct(db, channel, { hotelId = null, ch
   }
 
   if (ch === "airbnb") {
-    return toDec(tar.airbnbCommissionPct) ?? toDec(markups?.airbnb?.commissionPct) ?? 0.16;
+    return toDec(tar.airbnbCommissionPct) ?? toDec(markups?.airbnb?.commissionPct) ?? 0.1821;
   }
   if (ch === "booking") {
     if (includeBreakfast) {
@@ -2564,6 +2564,11 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     }
 
     db.reservations.push(newReservation);
+    try {
+      if (typeof globalThis.applyMinibarRestrictionHoldIfNeeded === "function") {
+        globalThis.applyMinibarRestrictionHoldIfNeeded(newReservation, { source: newReservation.channel || "ota_channex" });
+      }
+    } catch (_) {}
     createdReservations.push(newReservation);
   }
 

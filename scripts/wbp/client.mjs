@@ -48,8 +48,8 @@ export function buildBookingChannelDerivedRateRules({ commissionPct = 15, genius
 /**
  * Pure helper that computes Airbnb listing pricing_settings & availability_settings payloads
  * for Sem Café, Com Café, and Twin listings:
- * - Sem Café: Cleaning Fee = Math.ceil(cleaningNet / (1 - comm)) (50 -> 60), Pet = Math.ceil(petNet / (1 - comm)) (40 -> 48), 2 guests included, 0 extra.
- * - Com Café: Cleaning Fee = 0, Pet = 48, 1 guest included (when extra > 0), 2nd guest = Math.max(minExtraGuestBrl, Math.ceil(comCafeExtraGuestNet / (1 - comm))).
+ * - Sem Café: Cleaning Fee = Math.ceil(cleaningNet / (1 - comm)) (50 -> 62 @ 18.21%), Pet = Math.ceil(petNet / (1 - comm)) (40 -> 49 @ 18.21%), 2 guests included, 0 extra.
+ * - Com Café: Cleaning Fee = 0, Pet = 49, 1 guest included (when extra > 0), 2nd guest = Math.max(minExtraGuestBrl, Math.ceil(comCafeExtraGuestNet / (1 - comm))).
  * - Twin listings: booking_lead_time = 24 - twinCutoffHour (13h for 11:00 BRT) + allow_rtb_below_booking_lead_time = false.
  * - Weekly & Monthly discounts strictly 0% / 0% (factors 1 / 1).
  *
@@ -63,12 +63,12 @@ export function computeAirbnbListingFeesPayload({
   cleaningNet = 50,
   petNet = 40,
   comCafeExtraGuestNet = 20,
-  airbnbCommissionPct = 16,
+  airbnbCommissionPct = 18.21,
   minExtraGuestBrl = 30,
   twinCutoffHour = 11
 } = {}) {
-  const rawComm = Number(airbnbCommissionPct ?? 16);
-  const commDec = Number.isFinite(rawComm) && rawComm > 0 ? (rawComm >= 1 ? rawComm / 100 : rawComm) : 0.16;
+  const rawComm = Number(airbnbCommissionPct ?? 18.21);
+  const commDec = Number.isFinite(rawComm) && rawComm > 0 ? (rawComm >= 1 ? rawComm / 100 : rawComm) : 0.1821;
   const keepRatio = Math.max(0.01, 1 - commDec);
 
   const cleaningGrossSemCafe = Number(cleaningNet) > 0 ? Math.ceil(Number(cleaningNet) / keepRatio) : 0;
@@ -1534,7 +1534,7 @@ export class ChannexClient {
       cleaningNet = 50,
       petNet = 40,
       comCafeExtraGuestNet = 20,
-      airbnbCommissionPct = 16,
+      airbnbCommissionPct = 18.21,
       minExtraGuestBrl = 30,
       twinCutoffHour = 11
     } = {},

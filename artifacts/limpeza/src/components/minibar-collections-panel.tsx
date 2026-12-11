@@ -4,15 +4,19 @@ import {
   AlertTriangle,
   Bell,
   BellOff,
+  Building2,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   CreditCard,
   DollarSign,
+  Download,
   ExternalLink,
   FileText,
+  Gavel,
   History,
+  Lock,
   Mail,
   MessageSquare,
   PauseCircle,
@@ -22,6 +26,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Scale,
   Search,
   Send,
   ShieldAlert,
@@ -74,13 +79,28 @@ export interface CollectionsSettings {
   paymentConfirmationWhatsAppTemplate?: string;
   sendCourtesyOnlyCheckoutWhatsApp?: boolean;
   courtesyOnlyCheckoutWhatsAppTemplate?: string;
+  escalationEnabled?: boolean;
+  escalationStage1DelayHours?: number;
+  escalationStage2DelayDays?: number;
+  escalationIncludeAllRetroactive?: boolean;
+  escalationPauseOnWhatsAppReply?: boolean;
+  escalationFinePct?: number;
+  escalationMonthlyInterestPct?: number;
+  escalationBoletoDueDays?: number;
+  escalationBoletoMinAmount?: number;
+  escalationCorporateAutoNotify?: boolean;
+  escalationLegalEmails?: string;
 }
 
 export interface CollectionsSummary {
   pendingTargetsCount: number;
   pendingTotalAmount: number;
+  pendingTotalWithCharges?: number;
   pausedCount: number;
   day7EscalatedCount: number;
+  stage1RestrictedCount?: number;
+  stage2JudicialCount?: number;
+  contestationHoldCount?: number;
   suspiciousPaidOrdersCount: number;
 }
 
@@ -108,8 +128,24 @@ export interface PendingCollectionTarget {
   guestPhone?: string;
   guestEmail?: string;
   guestDocument?: string;
+  debtorDocumentFormatted?: string;
+  hasValidDebtorDocument?: boolean;
   splitMode?: string;
   pendingAmount: number;
+  lateCharges?: {
+    active: boolean;
+    waived?: boolean;
+    waivedReason?: string;
+    principalAmount: number;
+    finePct: number;
+    fineAmount: number;
+    monthlyInterestPct: number;
+    daysInArrears: number;
+    interestAmount: number;
+    totalCharges: number;
+    totalWithCharges: number;
+  };
+  totalDueWithCharges?: number;
   totalReservationPending?: number;
   items?: Array<{
     productId?: string;
@@ -133,6 +169,36 @@ export interface PendingCollectionTarget {
   pausedAt?: string | null;
   pausedReason?: string | null;
   crmTagged: boolean;
+  crmRestricted?: boolean;
+  crmJudicial?: boolean;
+  escalation?: {
+    stage: number;
+    stage1ExecutedAt?: string | null;
+    stage2ExecutedAt?: string | null;
+    legalStatus?: string;
+    legalStatusLabel?: string;
+    legalStatusNotes?: string;
+    contestationHold?: {
+      active: boolean;
+      replyAt?: string | null;
+      previewText?: string;
+      stageBlocked?: number;
+    } | null;
+    chargesWaived?: boolean;
+    chargesWaivedReason?: string;
+    corporateEscalatedAt?: string | null;
+    corporateRecipients?: string[];
+    boletoId?: number | null;
+    boletoCode?: string | null;
+    boletoSkippedReason?: string | null;
+    dossierProtocol?: string | null;
+    dossierPdfUrl?: string | null;
+    dossierSentTo?: string[];
+    dossierSentAt?: string | null;
+    clearanceProtocol?: string | null;
+    events?: Array<{ at?: string; type?: string; title?: string; detail?: string }>;
+  };
+  corporateLink?: { label: string; emailsCount: number; phonesCount: number } | null;
   paymentUrl?: string;
   pendingOrderId?: string | null;
   history?: PendingCollectionHistoryEntry[];
@@ -153,6 +219,8 @@ export interface PaidCollectionOrder {
   manualPaymentConfirmed?: boolean;
   hasInvoice?: boolean;
   invoiceStatus?: string | null;
+  hasClearancePdf?: boolean;
+  clearanceProtocol?: string | null;
   itemsSummary?: string;
   verificationStatus:
     | "verified_e2e"
@@ -399,10 +467,26 @@ export function MinibarCollectionsPanel({
   const [courtesyOnlyTemplate, setCourtesyOnlyTemplate] = useState(
     DEFAULT_COURTESY_ONLY_WA_TEMPLATE
   );
+  // Post-formal escalation settings state
+  const [escalationEnabled, setEscalationEnabled] = useState(true);
+  const [escalationStage1DelayHours, setEscalationStage1DelayHours] = useState("48");
+  const [escalationStage2DelayDays, setEscalationStage2DelayDays] = useState("5");
+  const [escalationIncludeAllRetroactive, setEscalationIncludeAllRetroactive] = useState(true);
+  const [escalationPauseOnWhatsAppReply, setEscalationPauseOnWhatsAppReply] = useState(true);
+  const [escalationFinePct, setEscalationFinePct] = useState("2");
+  const [escalationMonthlyInterestPct, setEscalationMonthlyInterestPct] = useState("1");
+  const [escalationBoletoDueDays, setEscalationBoletoDueDays] = useState("5");
+  const [escalationBoletoMinAmount, setEscalationBoletoMinAmount] = useState("2.50");
+  const [escalationCorporateAutoNotify, setEscalationCorporateAutoNotify] = useState(true);
+  const [escalationLegalEmails, setEscalationLegalEmails] = useState("");
   const [settingsErrors, setSettingsErrors] = useState<{
     hour?: string;
     lookback?: string;
     maxDays?: string;
+    stage1Hours?: string;
+    stage2Days?: string;
+    finePct?: string;
+    interestPct?: string;
   }>({});
   const [savingSettings, setSavingSettings] = useState(false);
   const [runningAudit, setRunningAudit] = useState(false);
@@ -414,7 +498,7 @@ export function MinibarCollectionsPanel({
   // Filters & search
   const [pendingSearch, setPendingSearch] = useState("");
   const [pendingStatusFilter, setPendingStatusFilter] = useState<
-    "todos" | "ativos" | "pausados" | "dia7" | "crm"
+    "todos" | "ativos" | "pausados" | "dia7" | "etapa1" | "etapa2" | "contestacao" | "crm"
   >("todos");
   const [recentPaidSearch, setRecentPaidSearch] = useState("");
   const [recentPaidFilter, setRecentPaidFilter] = useState<
@@ -423,9 +507,19 @@ export function MinibarCollectionsPanel({
 
   // Per-row action states
   const [sendingTargetKey, setSendingTargetKey] = useState<string | null>(null);
+  const [escalatingTargetKey, setEscalatingTargetKey] = useState<string | null>(null);
   const [togglingPauseKey, setTogglingPauseKey] = useState<string | null>(null);
   const [copiedTargetKey, setCopiedTargetKey] = useState<string | null>(null);
   const [expandedHistoryKey, setExpandedHistoryKey] = useState<string | null>(null);
+
+  // Legal status & contestation dialog state
+  const [legalStatusModalTarget, setLegalStatusModalTarget] = useState<PendingCollectionTarget | null>(null);
+  const [selectedLegalStatus, setSelectedLegalStatus] = useState<string>("protesto_cartorio");
+  const [legalStatusNotes, setLegalStatusNotes] = useState("");
+  const [submittingLegalStatus, setSubmittingLegalStatus] = useState(false);
+  const [contestationModalTarget, setContestationModalTarget] = useState<PendingCollectionTarget | null>(null);
+  const [contestationNotes, setContestationNotes] = useState("");
+  const [submittingContestation, setSubmittingContestation] = useState(false);
 
   // Pause dialog state
   const [pauseModalTarget, setPauseModalTarget] = useState<PendingCollectionTarget | null>(null);
@@ -496,13 +590,28 @@ export function MinibarCollectionsPanel({
           String(data.settings.courtesyOnlyCheckoutWhatsAppTemplate || "").trim() ||
             DEFAULT_COURTESY_ONLY_WA_TEMPLATE
         );
+        setEscalationEnabled(data.settings.escalationEnabled !== false);
+        setEscalationStage1DelayHours(String(data.settings.escalationStage1DelayHours ?? 48));
+        setEscalationStage2DelayDays(String(data.settings.escalationStage2DelayDays ?? 5));
+        setEscalationIncludeAllRetroactive(data.settings.escalationIncludeAllRetroactive !== false);
+        setEscalationPauseOnWhatsAppReply(data.settings.escalationPauseOnWhatsAppReply !== false);
+        setEscalationFinePct(String(data.settings.escalationFinePct ?? 2));
+        setEscalationMonthlyInterestPct(String(data.settings.escalationMonthlyInterestPct ?? 1));
+        setEscalationBoletoDueDays(String(data.settings.escalationBoletoDueDays ?? 5));
+        setEscalationBoletoMinAmount(String(data.settings.escalationBoletoMinAmount ?? 2.5));
+        setEscalationCorporateAutoNotify(data.settings.escalationCorporateAutoNotify !== false);
+        setEscalationLegalEmails(String(data.settings.escalationLegalEmails || ""));
       }
 
       const nextSummary: CollectionsSummary = {
         pendingTargetsCount: Number(data.summary?.pendingTargetsCount ?? (data.pendingTargets?.length || 0)),
         pendingTotalAmount: Number(data.summary?.pendingTotalAmount ?? 0),
+        pendingTotalWithCharges: Number(data.summary?.pendingTotalWithCharges ?? data.summary?.pendingTotalAmount ?? 0),
         pausedCount: Number(data.summary?.pausedCount ?? 0),
         day7EscalatedCount: Number(data.summary?.day7EscalatedCount ?? 0),
+        stage1RestrictedCount: Number(data.summary?.stage1RestrictedCount ?? 0),
+        stage2JudicialCount: Number(data.summary?.stage2JudicialCount ?? 0),
+        contestationHoldCount: Number(data.summary?.contestationHoldCount ?? 0),
         suspiciousPaidOrdersCount: Number(
           data.summary?.suspiciousPaidOrdersCount ?? (data.suspiciousPaidOrders?.length || 0)
         )
@@ -547,8 +656,22 @@ export function MinibarCollectionsPanel({
     const parsedHour = Number(reminderHour);
     const parsedLookback = Number(lookbackDays);
     const parsedMaxDays = Number(maxDays);
+    const parsedStage1Hours = Number(escalationStage1DelayHours);
+    const parsedStage2Days = Number(escalationStage2DelayDays);
+    const parsedFinePct = Number(String(escalationFinePct).replace(",", "."));
+    const parsedInterestPct = Number(String(escalationMonthlyInterestPct).replace(",", "."));
+    const parsedBoletoDueDays = Number(escalationBoletoDueDays);
+    const parsedBoletoMinAmt = Number(String(escalationBoletoMinAmount).replace(",", "."));
 
-    const nextErrors: { hour?: string; lookback?: string; maxDays?: string } = {};
+    const nextErrors: {
+      hour?: string;
+      lookback?: string;
+      maxDays?: string;
+      stage1Hours?: string;
+      stage2Days?: string;
+      finePct?: string;
+      interestPct?: string;
+    } = {};
     if (!Number.isInteger(parsedHour) || parsedHour < 0 || parsedHour > 23) {
       nextErrors.hour = "Informe uma hora inteira entre 0 e 23.";
     }
@@ -557,6 +680,18 @@ export function MinibarCollectionsPanel({
     }
     if (!Number.isInteger(parsedMaxDays) || parsedMaxDays < 1 || parsedMaxDays > 30) {
       nextErrors.maxDays = "Informe entre 1 e 30 dias para a régua de avisos.";
+    }
+    if (!Number.isInteger(parsedStage1Hours) || parsedStage1Hours < 1 || parsedStage1Hours > 720) {
+      nextErrors.stage1Hours = "Informe entre 1 e 720 horas.";
+    }
+    if (!Number.isInteger(parsedStage2Days) || parsedStage2Days < 1 || parsedStage2Days > 60) {
+      nextErrors.stage2Days = "Informe entre 1 e 60 dias.";
+    }
+    if (!Number.isFinite(parsedFinePct) || parsedFinePct < 0 || parsedFinePct > 10) {
+      nextErrors.finePct = "Informe entre 0% e 10% (padrão CDC: 2%).";
+    }
+    if (!Number.isFinite(parsedInterestPct) || parsedInterestPct < 0 || parsedInterestPct > 10) {
+      nextErrors.interestPct = "Informe entre 0% e 10% ao mês (padrão: 1%).";
     }
 
     setSettingsErrors(nextErrors);
@@ -572,6 +707,7 @@ export function MinibarCollectionsPanel({
       maxDaysInputRef.current?.focus();
       return;
     }
+    if (Object.keys(nextErrors).length > 0) return;
 
     setSavingSettings(true);
     try {
@@ -590,7 +726,18 @@ export function MinibarCollectionsPanel({
             paymentConfirmationTemplate.trim() || DEFAULT_PAYMENT_CONFIRMATION_WA_TEMPLATE,
           sendCourtesyOnlyCheckoutWhatsApp: sendCourtesyOnlyWa,
           courtesyOnlyCheckoutWhatsAppTemplate:
-            courtesyOnlyTemplate.trim() || DEFAULT_COURTESY_ONLY_WA_TEMPLATE
+            courtesyOnlyTemplate.trim() || DEFAULT_COURTESY_ONLY_WA_TEMPLATE,
+          escalationEnabled,
+          escalationStage1DelayHours: parsedStage1Hours,
+          escalationStage2DelayDays: parsedStage2Days,
+          escalationIncludeAllRetroactive,
+          escalationPauseOnWhatsAppReply,
+          escalationFinePct: parsedFinePct,
+          escalationMonthlyInterestPct: parsedInterestPct,
+          escalationBoletoDueDays: Number.isInteger(parsedBoletoDueDays) ? Math.max(1, Math.min(30, parsedBoletoDueDays)) : 5,
+          escalationBoletoMinAmount: Number.isFinite(parsedBoletoMinAmt) ? Math.max(2.5, parsedBoletoMinAmt) : 2.5,
+          escalationCorporateAutoNotify,
+          escalationLegalEmails: escalationLegalEmails.trim()
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -966,6 +1113,137 @@ export function MinibarCollectionsPanel({
     }
   };
 
+  // Escalar manualmente (Etapa 1 ou Etapa 2)
+  const handleEscalateNow = async (target: PendingCollectionTarget, targetStage: 1 | 2) => {
+    setEscalatingTargetKey(target.targetKey);
+    try {
+      const res = await fetch("/api/minibar/collections/escalate-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          reservationCode: target.reservationCode,
+          guestIndex: target.guestIndex,
+          targetStage
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Não foi possível executar o escalonamento.");
+      }
+      const msg = data.message || `Etapa ${targetStage} executada para ${target.guestName}.`;
+      setStatusAnnouncement(msg);
+      toast({
+        title: targetStage === 2 ? "Etapa 2 executada (Boleto + Dossiê)" : "Etapa 1 executada (Restrição + Encargos)",
+        description: msg
+      });
+      await fetchOverview(false);
+      onDataChanged?.();
+    } catch (err: any) {
+      toast({
+        title: "Erro ao escalar inadimplência",
+        description: err?.message || "Tente novamente.",
+        variant: "destructive"
+      });
+    } finally {
+      setEscalatingTargetKey(null);
+    }
+  };
+
+  // Abonar ou reativar encargos moratórios (acordo amigável)
+  const handleToggleWaiveCharges = async (target: PendingCollectionTarget, waive: boolean) => {
+    setEscalatingTargetKey(target.targetKey);
+    try {
+      const res = await fetch("/api/minibar/collections/waive-charges", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          reservationCode: target.reservationCode,
+          guestIndex: target.guestIndex,
+          waived: waive,
+          reason: waive ? "Abono de multa/juros concedido no painel administrativo" : ""
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) throw new Error(data?.error || "Falha ao atualizar encargos.");
+      setStatusAnnouncement(data.message || "Encargos atualizados.");
+      toast({ title: waive ? "Encargos abonados" : "Encargos reativados", description: data.message });
+      await fetchOverview(false);
+      onDataChanged?.();
+    } catch (err: any) {
+      toast({ title: "Erro ao atualizar encargos", description: err?.message, variant: "destructive" });
+    } finally {
+      setEscalatingTargetKey(null);
+    }
+  };
+
+  // Resolver contestação WhatsApp
+  const handleSubmitContestationResolve = async (action: "resume" | "keep_paused") => {
+    if (!contestationModalTarget) return;
+    setSubmittingContestation(true);
+    try {
+      const res = await fetch("/api/minibar/collections/contestation/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          reservationCode: contestationModalTarget.reservationCode,
+          guestIndex: contestationModalTarget.guestIndex,
+          action,
+          notes: contestationNotes.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) throw new Error(data?.error || "Falha ao registrar revisão.");
+      const msg = action === "resume"
+        ? "Contestação revisada — escalonamento automático liberado."
+        : "Contestação revisada — cobrança mantida pausada em negociação.";
+      setStatusAnnouncement(msg);
+      toast({ title: "Revisão registrada", description: msg });
+      setContestationModalTarget(null);
+      setContestationNotes("");
+      await fetchOverview(false);
+      onDataChanged?.();
+    } catch (err: any) {
+      toast({ title: "Erro ao resolver contestação", description: err?.message, variant: "destructive" });
+    } finally {
+      setSubmittingContestation(false);
+    }
+  };
+
+  // Atualizar status jurídico externo (Protesto / SPC / Acordo / Incobrável)
+  const handleConfirmLegalStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!legalStatusModalTarget) return;
+    setSubmittingLegalStatus(true);
+    try {
+      const res = await fetch("/api/minibar/collections/legal-status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          reservationCode: legalStatusModalTarget.reservationCode,
+          guestIndex: legalStatusModalTarget.guestIndex,
+          legalStatus: selectedLegalStatus,
+          notes: legalStatusNotes.trim()
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) throw new Error(data?.error || "Falha ao atualizar status jurídico.");
+      setStatusAnnouncement(`Status jurídico atualizado para ${data.label || selectedLegalStatus}.`);
+      toast({ title: "Status jurídico atualizado", description: data.label || selectedLegalStatus });
+      setLegalStatusModalTarget(null);
+      setLegalStatusNotes("");
+      await fetchOverview(false);
+      onDataChanged?.();
+    } catch (err: any) {
+      toast({ title: "Erro ao atualizar status", description: err?.message, variant: "destructive" });
+    } finally {
+      setSubmittingLegalStatus(false);
+    }
+  };
+
   // Filtered lists
   const filteredPendingTargets = useMemo(() => {
     const q = pendingSearch.trim().toLowerCase();
@@ -975,6 +1253,9 @@ export function MinibarCollectionsPanel({
       if (pendingStatusFilter === "dia7" && !(t.reminderCount >= t.maxDays || Boolean(t.formalNoticeSentAt))) {
         return false;
       }
+      if (pendingStatusFilter === "etapa1" && Number(t.escalation?.stage || 0) !== 1) return false;
+      if (pendingStatusFilter === "etapa2" && Number(t.escalation?.stage || 0) < 2) return false;
+      if (pendingStatusFilter === "contestacao" && !t.escalation?.contestationHold?.active) return false;
       if (pendingStatusFilter === "crm" && !t.crmTagged) return false;
       if (!q) return true;
       return (
@@ -1316,10 +1597,12 @@ export function MinibarCollectionsPanel({
               <span>Total Pendente Pós-Check-out</span>
             </span>
             <div className="text-xl font-black text-amber-700 dark:text-amber-300">
-              {formatBRL(summary.pendingTotalAmount)}
+              {formatBRL(summary.pendingTotalWithCharges ?? summary.pendingTotalAmount)}
             </div>
             <span className="text-[10px] text-muted-foreground block">
-              Soma das cotas em aberto na janela configurada
+              {Number(summary.pendingTotalWithCharges || 0) > Number(summary.pendingTotalAmount || 0) + 0.01
+                ? `Principal: ${formatBRL(summary.pendingTotalAmount)} + encargos moratórios`
+                : "Soma das cotas em aberto na janela configurada"}
             </span>
           </Card>
 
@@ -1363,7 +1646,11 @@ export function MinibarCollectionsPanel({
             >
               {summary.day7EscalatedCount}
             </div>
-            <span className="text-[10px] text-muted-foreground block">Aviso formal + tag CRM aplicada</span>
+              <span className="text-[10px] text-muted-foreground block">
+                {Number(summary.stage1RestrictedCount || 0) + Number(summary.stage2JudicialCount || 0) > 0
+                  ? `${summary.stage1RestrictedCount || 0} Etapa 1 (Restrição) • ${summary.stage2JudicialCount || 0} Etapa 2 (Jurídico)`
+                  : "Aviso formal + tag CRM aplicada"}
+              </span>
           </Card>
         </div>
 
@@ -1411,7 +1698,12 @@ export function MinibarCollectionsPanel({
                     { id: "todos", label: `Todos (${pendingTargets.length})` },
                     { id: "ativos", label: "Ativos" },
                     { id: "pausados", label: `Pausados (${summary.pausedCount})` },
-                    { id: "dia7", label: `Dia 7 / Formal (${summary.day7EscalatedCount})` },
+                    { id: "dia7", label: `Formal D+7 (${summary.day7EscalatedCount})` },
+                    { id: "etapa1", label: `Etapa 1 • Restrição (${summary.stage1RestrictedCount || 0})` },
+                    { id: "etapa2", label: `Etapa 2 • Jurídico (${summary.stage2JudicialCount || 0})` },
+                    ...(Number(summary.contestationHoldCount || 0) > 0
+                      ? [{ id: "contestacao" as const, label: `✋ Contestação WA (${summary.contestationHoldCount})` }]
+                      : []),
                     { id: "crm", label: "Com Tag CRM" }
                   ] as const
                 ).map((pill) => (
@@ -1453,7 +1745,11 @@ export function MinibarCollectionsPanel({
                   const isDay7Formal = target.reminderCount >= targetMaxDays || Boolean(target.formalNoticeSentAt);
                   const isMidStage = !isDay7Formal && target.reminderCount >= 4;
                   const splitLabel = formatSplitModeLabel(target.splitMode);
+                  const escStage = Number(target.escalation?.stage || 0);
+                  const hasContestationHold = Boolean(target.escalation?.contestationHold?.active);
+                  const hasActiveLateCharges = Boolean(target.lateCharges?.active && Number(target.lateCharges?.totalCharges || 0) > 0.01);
                   const isSending = sendingTargetKey === target.targetKey;
+                  const isEscalating = escalatingTargetKey === target.targetKey;
                   const isTogglingPause = togglingPauseKey === target.targetKey;
                   const isCopied = copiedTargetKey === target.targetKey;
                   const isHistoryOpen = expandedHistoryKey === target.targetKey;
@@ -1514,9 +1810,46 @@ export function MinibarCollectionsPanel({
 
                             {/* Badge Tag CRM */}
                             {target.crmTagged && (
-                              <Badge className="bg-purple-500/15 text-purple-800 dark:text-purple-300 border border-purple-500/40 text-[10px] font-bold gap-1">
+                              <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold gap-1">
                                 <Tag className="w-3 h-3 shrink-0" />
                                 <span>Tag CRM: Pendência Frigobar</span>
+                              </Badge>
+                            )}
+
+                            {/* Badges de Escalonamento Pós-Formal (Etapa 1 / Etapa 2 / Contestação / Corporativo) */}
+                            {escStage === 1 && (
+                              <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/50 text-[10px] font-black gap-1">
+                                <Lock className="w-3 h-3 shrink-0" />
+                                <span>Etapa 1 • Restrição Ativa</span>
+                              </Badge>
+                            )}
+
+                            {escStage >= 2 && (
+                              <Badge className="bg-rose-700 text-white border border-rose-800 text-[10px] font-black gap-1">
+                                <Scale className="w-3 h-3 shrink-0" />
+                                <span>
+                                  Etapa 2 • {target.escalation?.legalStatusLabel || "Jurídico / Protesto"}
+                                </span>
+                              </Badge>
+                            )}
+
+                            {hasContestationHold && (
+                              <Badge className="bg-amber-500 text-slate-950 border border-amber-600 text-[10px] font-black gap-1">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>Contestação WA (Pausado)</span>
+                              </Badge>
+                            )}
+
+                            {target.escalation?.corporateEscalatedAt && (
+                              <Badge className="bg-[#091E26]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold gap-1">
+                                <Building2 className="w-3 h-3 shrink-0" />
+                                <span>Corporativo Acionado</span>
+                              </Badge>
+                            )}
+
+                            {target.escalation?.boletoCode && (
+                              <Badge variant="outline" className="border-emerald-500/40 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-bold">
+                                Boleto Inter #{target.escalation.boletoCode}
                               </Badge>
                             )}
 
@@ -1578,23 +1911,72 @@ export function MinibarCollectionsPanel({
                                 <strong>Último aviso:</strong>{" "}
                                 {target.lastSentAt ? formatDateTimeBr(target.lastSentAt) : "Nenhum enviado ainda"}
                               </span>
-                              {target.paused && target.pausedReason && (
-                                <span className="text-amber-700 dark:text-amber-300">
-                                  <strong>Motivo pausa:</strong> {target.pausedReason}
-                                </span>
+                                {target.paused && target.pausedReason && (
+                                  <span className="text-amber-700 dark:text-amber-300">
+                                    <strong>Motivo pausa:</strong> {target.pausedReason}
+                                  </span>
+                                )}
+                                {target.debtorDocumentFormatted && (
+                                  <span className="font-mono">
+                                    <strong>Doc:</strong> {target.debtorDocumentFormatted}{" "}
+                                    {target.hasValidDebtorDocument ? "✓" : "⚠ CPF ausente"}
+                                  </span>
+                                )}
+                              </div>
+
+                              {/* Banner de Contestação WhatsApp (Trava Automática) */}
+                              {hasContestationHold && (
+                                <div className="mt-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/40 text-amber-950 dark:text-amber-200 text-[11px] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div className="space-y-0.5 min-w-0">
+                                    <span className="font-black block">
+                                      ✋ Escalonamento pausado automaticamente — hóspede respondeu no WhatsApp:
+                                    </span>
+                                    <span className="italic block truncate">
+                                      &ldquo;{target.escalation?.contestationHold?.previewText || "Mensagem recebida"}&rdquo;
+                                    </span>
+                                  </div>
+                                  {canConfigureRules && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      onClick={() => {
+                                        setContestationModalTarget(target);
+                                        setContestationNotes("");
+                                      }}
+                                      className="h-7 rounded-lg text-[11px] font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white shrink-0"
+                                    >
+                                      Revisar & Liberar
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
+
+                              {target.escalation?.boletoSkippedReason && escStage >= 2 && (
+                                <div className="mt-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                                  <strong>⚠ Aviso Boleto Inter:</strong> {target.escalation.boletoSkippedReason}
+                                </div>
                               )}
                             </div>
                           </div>
-                        </div>
 
-                        {/* Valor Pendente */}
+                        {/* Valor Pendente (+ Encargos Moratórios) */}
                         <div className="flex lg:flex-col items-baseline lg:items-end justify-between gap-1 shrink-0 pt-1 lg:pt-0 border-t lg:border-t-0 border-border">
                           <span className="text-[10px] uppercase tracking-wide font-bold text-muted-foreground">
-                            Valor Pendente
+                            {hasActiveLateCharges ? "Total Atualizado" : "Valor Pendente"}
                           </span>
                           <div className="text-lg sm:text-xl font-black font-mono text-amber-700 dark:text-amber-300">
-                            {formatBRL(target.pendingAmount)}
+                            {formatBRL(hasActiveLateCharges ? target.totalDueWithCharges : target.pendingAmount)}
                           </div>
+                          {hasActiveLateCharges && target.lateCharges && (
+                            <span className="text-[10px] text-rose-700 dark:text-rose-300 font-semibold text-right">
+                              Principal {formatBRL(target.pendingAmount)} + Multa/Juros {formatBRL(target.lateCharges.totalCharges)}
+                            </span>
+                          )}
+                          {target.escalation?.chargesWaived && escStage >= 1 && (
+                            <span className="text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">
+                              Encargos abonados (acordo)
+                            </span>
+                          )}
                           {typeof target.totalReservationPending === "number" &&
                             target.totalReservationPending > target.pendingAmount + 0.01 && (
                               <span className="text-[10px] text-muted-foreground">
@@ -1716,6 +2098,81 @@ export function MinibarCollectionsPanel({
                             <ExternalLink className="w-3.5 h-3.5" />
                             <span className="sr-only sm:not-sr-only">Abrir</span>
                           </Button>
+
+                          {/* Ações de Escalonamento Pós-Formal (Admin CorpFlats) */}
+                          {canConfigureRules && escStage === 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isEscalating}
+                              onClick={() => handleEscalateNow(target, 1)}
+                              className="h-8 rounded-xl text-xs font-bold gap-1.5 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45"
+                            >
+                              <Lock className="w-3.5 h-3.5 text-[#E5C98B]" />
+                              <span>{isEscalating ? "Escalando..." : "Escalar Etapa 1"}</span>
+                            </Button>
+                          )}
+
+                          {canConfigureRules && escStage === 1 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={isEscalating}
+                              onClick={() => handleEscalateNow(target, 2)}
+                              className="h-8 rounded-xl text-xs font-bold gap-1.5 bg-rose-700 hover:bg-rose-800 text-white"
+                            >
+                              <Scale className="w-3.5 h-3.5" />
+                              <span>{isEscalating ? "Gerando Dossiê..." : "Escalar Etapa 2 (Boleto/Dossiê)"}</span>
+                            </Button>
+                          )}
+
+                          {escStage >= 1 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                window.open(
+                                  `/api/minibar/collections/dossier-pdf?reservationCode=${encodeURIComponent(target.reservationCode)}&guestIndex=${target.guestIndex}`,
+                                  "_blank"
+                                )
+                              }
+                              className="h-8 rounded-xl text-xs font-bold gap-1.5 border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Dossiê PDF</span>
+                            </Button>
+                          )}
+
+                          {canConfigureRules && escStage >= 1 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={isEscalating}
+                              onClick={() => handleToggleWaiveCharges(target, !target.escalation?.chargesWaived)}
+                              className="h-8 rounded-xl text-xs font-bold gap-1.5"
+                            >
+                              <span>{target.escalation?.chargesWaived ? "Reativar Encargos" : "Abonar Encargos"}</span>
+                            </Button>
+                          )}
+
+                          {canConfigureRules && escStage >= 1 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => {
+                                setLegalStatusModalTarget(target);
+                                setSelectedLegalStatus(target.escalation?.legalStatus || "protesto_cartorio");
+                                setLegalStatusNotes(target.escalation?.legalStatusNotes || "");
+                              }}
+                              className="h-8 rounded-xl text-xs font-bold gap-1.5"
+                            >
+                              <Gavel className="w-3.5 h-3.5" />
+                              <span>Status Jurídico</span>
+                            </Button>
+                          )}
                         </div>
 
                         {historyList.length > 0 && (
@@ -2005,16 +2462,35 @@ export function MinibarCollectionsPanel({
                       {formatBRL(ord.totalAmount)}
                     </td>
                     <td className="p-3.5 text-right border-b border-border/60">
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => openReopenModal(ord)}
-                        className="h-8 rounded-xl text-[11px] font-bold gap-1 border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-500/10"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Reabrir como Pendente</span>
-                      </Button>
+                      <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                        {ord.hasClearancePdf && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() =>
+                              window.open(
+                                `/api/minibar/collections/clearance-pdf?reservationCode=${encodeURIComponent(ord.reservationCode)}&guestIndex=${ord.guestIndex || 1}`,
+                                "_blank"
+                              )
+                            }
+                            className="h-8 rounded-xl text-[11px] font-bold gap-1 border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B] hover:bg-[#0F3D4C]/10"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Carta Anuência PDF</span>
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => openReopenModal(ord)}
+                          className="h-8 rounded-xl text-[11px] font-bold gap-1 border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-500/10"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Reabrir como Pendente</span>
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -2339,6 +2815,220 @@ export function MinibarCollectionsPanel({
                     )}
                   </div>
 
+                  {/* Escalonamento Automático Pós-Notificação Formal (Etapa 1 + Etapa 2) */}
+                  <fieldset className="p-4 rounded-2xl border border-[#C5A059]/45 bg-[#091E26]/[0.03] dark:bg-[#091E26]/60 space-y-4">
+                    <legend className="px-2 text-xs font-black text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                      <Scale className="w-4 h-4 text-[#C5A059] shrink-0" />
+                      <span>Escalonamento Automático Pós-Notificação Formal (Etapas 1 e 2)</span>
+                    </legend>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                      <div className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor={`${uid}-esc-enabled`} className="text-xs font-bold cursor-pointer block">
+                            Motor Pós-Formal
+                          </Label>
+                          <span className="text-[10px] text-muted-foreground block">
+                            {escalationEnabled ? "Etapas 1 e 2 automáticas" : "Somente manual"}
+                          </span>
+                        </div>
+                        <Switch
+                          id={`${uid}-esc-enabled`}
+                          checked={escalationEnabled}
+                          onCheckedChange={setEscalationEnabled}
+                        />
+                      </div>
+
+                      <div className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor={`${uid}-esc-wa-guard`} className="text-xs font-bold cursor-pointer block">
+                            Trava Contestação WA
+                          </Label>
+                          <span className="text-[10px] text-muted-foreground block">
+                            Pausa se hóspede respondeu
+                          </span>
+                        </div>
+                        <Switch
+                          id={`${uid}-esc-wa-guard`}
+                          checked={escalationPauseOnWhatsAppReply}
+                          onCheckedChange={setEscalationPauseOnWhatsAppReply}
+                        />
+                      </div>
+
+                      <div className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor={`${uid}-esc-corp`} className="text-xs font-bold cursor-pointer block">
+                            Corporativo Discreto
+                          </Label>
+                          <span className="text-[10px] text-muted-foreground block">
+                            Aciona solicitante (CDC/LGPD)
+                          </span>
+                        </div>
+                        <Switch
+                          id={`${uid}-esc-corp`}
+                          checked={escalationCorporateAutoNotify}
+                          onCheckedChange={setEscalationCorporateAutoNotify}
+                        />
+                      </div>
+
+                      <div className="p-3 rounded-xl border border-border bg-card flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor={`${uid}-esc-retro`} className="text-xs font-bold cursor-pointer block">
+                            Incluir Retroativos
+                          </Label>
+                          <span className="text-[10px] text-muted-foreground block">
+                            Todas com D+7 vencido &gt; 48h
+                          </span>
+                        </div>
+                        <Switch
+                          id={`${uid}-esc-retro`}
+                          checked={escalationIncludeAllRetroactive}
+                          onCheckedChange={setEscalationIncludeAllRetroactive}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-s1h`} className="text-[11px] font-bold">
+                          Etapa 1 (horas pós-D+7)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-s1h`}
+                          name="escalationStage1DelayHours"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={720}
+                          value={escalationStage1DelayHours}
+                          onChange={(e) => {
+                            setEscalationStage1DelayHours(e.target.value);
+                            if (settingsErrors.stage1Hours) setSettingsErrors(prev => ({ ...prev, stage1Hours: undefined }));
+                          }}
+                          aria-invalid={Boolean(settingsErrors.stage1Hours)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                        {settingsErrors.stage1Hours && (
+                          <p className="text-[10px] text-rose-600 font-semibold">{settingsErrors.stage1Hours}</p>
+                        )}
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-s2d`} className="text-[11px] font-bold">
+                          Etapa 2 (dias pós-Etapa 1)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-s2d`}
+                          name="escalationStage2DelayDays"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={60}
+                          value={escalationStage2DelayDays}
+                          onChange={(e) => {
+                            setEscalationStage2DelayDays(e.target.value);
+                            if (settingsErrors.stage2Days) setSettingsErrors(prev => ({ ...prev, stage2Days: undefined }));
+                          }}
+                          aria-invalid={Boolean(settingsErrors.stage2Days)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-fine`} className="text-[11px] font-bold">
+                          Multa Moratória (%)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-fine`}
+                          name="escalationFinePct"
+                          type="number"
+                          step="0.1"
+                          inputMode="decimal"
+                          min={0}
+                          max={10}
+                          value={escalationFinePct}
+                          onChange={(e) => setEscalationFinePct(e.target.value)}
+                          aria-invalid={Boolean(settingsErrors.finePct)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-int`} className="text-[11px] font-bold">
+                          Juros (% ao mês)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-int`}
+                          name="escalationMonthlyInterestPct"
+                          type="number"
+                          step="0.1"
+                          inputMode="decimal"
+                          min={0}
+                          max={10}
+                          value={escalationMonthlyInterestPct}
+                          onChange={(e) => setEscalationMonthlyInterestPct(e.target.value)}
+                          aria-invalid={Boolean(settingsErrors.interestPct)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-bdue`} className="text-[11px] font-bold">
+                          Venc. Boleto Inter (dias)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-bdue`}
+                          name="escalationBoletoDueDays"
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={30}
+                          value={escalationBoletoDueDays}
+                          onChange={(e) => setEscalationBoletoDueDays(e.target.value)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor={`${uid}-esc-bmin`} className="text-[11px] font-bold">
+                          Mín. Boleto Inter (R$)
+                        </Label>
+                        <Input
+                          id={`${uid}-esc-bmin`}
+                          name="escalationBoletoMinAmount"
+                          type="number"
+                          step="0.50"
+                          inputMode="decimal"
+                          min={2.5}
+                          value={escalationBoletoMinAmount}
+                          onChange={(e) => setEscalationBoletoMinAmount(e.target.value)}
+                          className="h-9 rounded-xl text-xs font-bold"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor={`${uid}-esc-emails`} className="text-xs font-bold">
+                        E-mails do Financeiro / Jurídico / Cobrança (Dossiê PDF + Carta de Anuência)
+                      </Label>
+                      <Input
+                        id={`${uid}-esc-emails`}
+                        name="escalationLegalEmails"
+                        type="text"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        placeholder="financeiro@corpflats.com.br, juridico@escritorio.com.br (separe múltiplos por vírgula)"
+                        value={escalationLegalEmails}
+                        onChange={(e) => setEscalationLegalEmails(e.target.value)}
+                        className="h-9 rounded-xl text-xs"
+                      />
+                      <p className="text-[10px] text-muted-foreground">
+                        Recebe automaticamente o Dossiê Probatório + FNRH + Boleto Inter na Etapa 2, e a Carta de Quitação/Anuência assim que o hóspede quitar (prazo Súmula 548 STJ). Se ficar vazio, usa o e-mail administrativo padrão.
+                      </p>
+                    </div>
+                  </fieldset>
+
                   <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center justify-between gap-2.5 pt-1">
                     <Button
                       type="submit"
@@ -2630,6 +3320,143 @@ export function MinibarCollectionsPanel({
               </DialogFooter>
             </form>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* DIALOG 4: REVISAR CONTESTAÇÃO WHATSAPP */}
+      <Dialog open={Boolean(contestationModalTarget)} onOpenChange={(open) => !open && setContestationModalTarget(null)}>
+        <DialogContent className="sm:max-w-md rounded-3xl p-6 overscroll-contain">
+          <DialogHeader>
+            <DialogTitle className="text-base font-black flex items-center gap-2 text-[#0F3D4C] dark:text-[#E5C98B]">
+              <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+              <span>Revisar Contestação WhatsApp</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              {contestationModalTarget
+                ? `${contestationModalTarget.guestName} • Flat ${contestationModalTarget.flatNumber} (${contestationModalTarget.reservationCode})`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {contestationModalTarget && (
+            <div className="space-y-4 pt-1">
+              <div className="p-3 rounded-2xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-1">
+                <span className="font-bold text-amber-900 dark:text-amber-200 block">Resposta detectada no WhatsApp:</span>
+                <p className="italic text-foreground">
+                  &ldquo;{contestationModalTarget.escalation?.contestationHold?.previewText || "Mensagem recebida"}&rdquo;
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor={`${uid}-contest-notes`} className="text-xs font-bold">
+                  Observação da revisão (auditoria)
+                </Label>
+                <Textarea
+                  id={`${uid}-contest-notes`}
+                  rows={2}
+                  value={contestationNotes}
+                  onChange={(e) => setContestationNotes(e.target.value)}
+                  placeholder="Ex.: Conversa verificada no chat, sem comprovante válido — liberar escalonamento..."
+                  className="rounded-xl text-xs"
+                />
+              </div>
+              <DialogFooter className="gap-2 sm:gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={submittingContestation}
+                  onClick={() => handleSubmitContestationResolve("keep_paused")}
+                  className="rounded-xl text-xs font-bold"
+                >
+                  Manter Pausado (Acordo)
+                </Button>
+                <Button
+                  type="button"
+                  disabled={submittingContestation}
+                  onClick={() => handleSubmitContestationResolve("resume")}
+                  className="rounded-xl text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                >
+                  {submittingContestation ? "Salvando..." : "Liberar Escalonamento"}
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* DIALOG 5: ATUALIZAR STATUS JURÍDICO EXTERNO */}
+      <Dialog open={Boolean(legalStatusModalTarget)} onOpenChange={(open) => !open && setLegalStatusModalTarget(null)}>
+        <DialogContent className="sm:max-w-md rounded-3xl p-6 overscroll-contain">
+          <DialogHeader>
+            <DialogTitle className="text-base font-black flex items-center gap-2 text-[#0F3D4C] dark:text-[#E5C98B]">
+              <Gavel className="w-5 h-5 text-[#C5A059] shrink-0" />
+              <span>Acompanhamento Jurídico / Protesto</span>
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              {legalStatusModalTarget
+                ? `${legalStatusModalTarget.guestName} • Flat ${legalStatusModalTarget.flatNumber} (${legalStatusModalTarget.reservationCode})`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleConfirmLegalStatus} className="space-y-4 pt-1">
+            <fieldset className="space-y-2">
+              <legend className="text-xs font-bold text-foreground mb-1">Status no Cartório / Birô</legend>
+              {[
+                { value: "dossier_sent", label: "Dossiê Enviado ao Jurídico" },
+                { value: "protesto_cartorio", label: "Em Protesto (Cartório / Cenprot)" },
+                { value: "negativado_spc_serasa", label: "Negativado (SPC / Serasa)" },
+                { value: "em_acordo", label: "Em Acordo / Parcelamento" },
+                { value: "incobravel", label: "Baixado / Incobrável" }
+              ].map((st) => (
+                <label
+                  key={st.value}
+                  className={`flex items-center gap-2.5 p-2.5 rounded-xl border cursor-pointer text-xs font-bold ${
+                    selectedLegalStatus === st.value
+                      ? "border-[#0F3D4C] bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B]"
+                      : "border-border hover:bg-muted/40"
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="legalStatusOption"
+                    value={st.value}
+                    checked={selectedLegalStatus === st.value}
+                    onChange={() => setSelectedLegalStatus(st.value)}
+                    className="accent-[#0F3D4C]"
+                  />
+                  <span>{st.label}</span>
+                </label>
+              ))}
+            </fieldset>
+            <div className="space-y-1.5">
+              <Label htmlFor={`${uid}-legal-notes`} className="text-xs font-bold">
+                Protocolo de Cartório / Observações
+              </Label>
+              <Textarea
+                id={`${uid}-legal-notes`}
+                rows={2}
+                value={legalStatusNotes}
+                onChange={(e) => setLegalStatusNotes(e.target.value)}
+                placeholder="Ex.: Protocolo Cenprot #123456 em 12/12/2026..."
+                className="rounded-xl text-xs"
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setLegalStatusModalTarget(null)}
+                className="rounded-xl text-xs font-bold"
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="submit"
+                disabled={submittingLegalStatus}
+                className="rounded-xl text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+              >
+                {submittingLegalStatus ? "Salvando..." : "Salvar Status"}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
 

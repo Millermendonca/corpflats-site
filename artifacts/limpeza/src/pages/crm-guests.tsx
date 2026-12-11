@@ -2573,6 +2573,25 @@ export default function CrmGuests() {
                                       🚬 Fumante
                                     </Badge>
                                   )}
+                                  {Boolean(
+                                    g.minibarRestriction?.active ||
+                                    (g.tags || []).includes("Restrição Cadastral — Frigobar") ||
+                                    (g.tags || []).includes("Encaminhado Jurídico/Protesto")
+                                  ) && (
+                                    <a
+                                      href="/frigobar?tab=cobrancas"
+                                      onClick={(e) => e.stopPropagation()}
+                                      title="Hóspede com Restrição Cadastral Ativa por inadimplência de frigobar — clique para abrir o painel de cobranças"
+                                      className="inline-flex items-center gap-1 text-[9px] bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-black px-1.5 py-0.5 rounded-md hover:brightness-110"
+                                    >
+                                      <span>🔒 Restrição Frigobar</span>
+                                      {Number(g.minibarRestriction?.totalWithCharges || 0) > 0 && (
+                                        <span className="font-mono">
+                                          (R$ {Number(g.minibarRestriction.totalWithCharges).toFixed(2)})
+                                        </span>
+                                      )}
+                                    </a>
+                                  )}
                                 </div>
                                 {g.lastStayDate && (
                                   <span className="text-[10px] text-muted-foreground">
@@ -2655,7 +2674,10 @@ export default function CrmGuests() {
                                     t === 'Consumidor Nespresso' ? 'bg-amber-800 text-white' :
                                     t === 'Apreciador Cerveja' ? 'bg-amber-600 text-white' :
                                     t === 'Prefere Snacks' ? 'bg-orange-500 text-white' :
-                                    t === 'Consumo Alto' ? 'bg-rose-600 text-white' : 'bg-muted text-muted-foreground'
+                                    t === 'Consumo Alto' ? 'bg-rose-600 text-white' :
+                                    t === 'Restrição Cadastral — Frigobar' ? 'bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-bold' :
+                                    t === 'Encaminhado Jurídico/Protesto' ? 'bg-rose-700 text-white font-bold' :
+                                    t === 'Pendência Frigobar' ? 'bg-amber-600 text-white font-bold' : 'bg-muted text-muted-foreground'
                                   }`}
                                 >
                                   {t}

@@ -14095,6 +14095,38 @@ export default function PmsCalendar(props?: {
 
       if (resp.status === 409) {
         const errJson = await resp.json().catch(() => ({}))
+        if (errJson?.code === "GUEST_MINIBAR_RESTRICTION_OVERRIDE_REQUIRED") {
+          const restr = errJson.restriction || {}
+          const originRes = restr.primaryDebt?.reservationCode || "estadia anterior"
+          const valFmt = Number(restr.totalWithCharges || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })
+          const canOverride = currentUser?.role === "admin" || currentUser?.role === "dev"
+          if (!canOverride) {
+            toast({
+              title: "Hóspede com Restrição Cadastral Ativa (Frigobar)",
+              description: errJson.error || `Pendência de R$ ${valFmt} (${originRes}). Somente a Administração pode autorizar override.`,
+              variant: "destructive"
+            })
+            return
+          }
+          const confirmOverride = window.confirm(
+            `🔒 ALERTA DE RESTRIÇÃO CADASTRAL (FRIGOBAR)\n\n` +
+            `Este hóspede possui inadimplência escalada da reserva ${originRes} no valor atualizado de R$ ${valFmt}.\n\n` +
+            `Deseja confirmar o OVERRIDE ADMINISTRATIVO para criar esta reserva mesmo com a restrição ativa?`
+          )
+          if (!confirmOverride) {
+            toast({
+              title: "Reserva não criada (Restrição mantida)",
+              description: `Envie o link de quitação ao hóspede em /frigobar?tab=cobrancas (R$ ${valFmt}).`,
+              variant: "destructive"
+            })
+            return
+          }
+          resp = await sendSaveRequest({
+            ...payload,
+            overrideMinibarRestriction: true,
+            overrideReason: "Override administrativo confirmado no PMS Calendário"
+          })
+        } else {
         if (isSimpleCreateSubmit) {
           toast({
             title: "Apartamento indisponível neste período",
@@ -14128,6 +14160,7 @@ export default function PmsCalendar(props?: {
             ? { packageFlats: payload.packageFlats.map((pf: any) => ({ ...pf, forceOverbooking: true })) }
             : {}),
         })
+        }
       }
 
       if (!resp.ok) {
@@ -17533,6 +17566,41 @@ export default function PmsCalendar(props?: {
                     <Badge className="text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white shrink-0 gap-1 shadow-xs">
                       🚬 Hóspede Fumante
                     </Badge>
+                  )}
+                  {Boolean((selectedRes as any)?.minibarRestrictionHold?.active) && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <Badge className="text-xs font-black bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 shrink-0 gap-1 shadow-xs">
+                        🔒 Senha Retida (Frigobar R$ {Number((selectedRes as any).minibarRestrictionHold.totalWithCharges || 0).toFixed(2)})
+                      </Badge>
+                      {(currentUser?.role === "admin" || currentUser?.role === "dev") && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={async () => {
+                            if (!window.confirm("Confirmar liberação manual da senha da porta mesmo com pendência de frigobar em aberto?")) return
+                            try {
+                              const r = await fetch(`/api/pms/reservations/${encodeURIComponent(String(selectedRes.id || selectedRes.code))}/release-minibar-hold`, {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                credentials: "include",
+                                body: JSON.stringify({ reason: "Liberação manual no detalhe da reserva PMS" })
+                              })
+                              const d = await r.json().catch(() => ({}))
+                              if (!r.ok || !d?.success) throw new Error(d?.error || "Falha ao liberar retenção.")
+                              toast({ title: "Senha liberada!", description: d.message })
+                              setSelectedRes((prev: any) => prev ? { ...prev, minibarRestrictionHold: { ...(prev.minibarRestrictionHold || {}), active: false } } : prev)
+                              fetchData()
+                            } catch (err: any) {
+                              toast({ title: "Erro ao liberar retenção", description: err?.message, variant: "destructive" })
+                            }
+                          }}
+                          className="h-7 px-2.5 text-[11px] font-bold rounded-lg border-[#C5A059]/60 bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                        >
+                          Liberar Senha (Admin)
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

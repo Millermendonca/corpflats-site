@@ -84,6 +84,29 @@ import pg from "pg";
 import QRCode from "qrcode";
 import { uploadImageToStorage } from "./storage-service.mjs";
 import {
+  MINIBAR_CRM_PENDING_TAG,
+  MINIBAR_CRM_RESTRICTED_TAG,
+  MINIBAR_CRM_JUDICIAL_TAG,
+  MINIBAR_ESCALATION_SETTINGS_DEFAULTS,
+  LEGAL_STATUS_LABELS,
+  ensureEscalationState,
+  isValidRealCpfCnpj,
+  formatCpfCnpj,
+  formatDateTimeBr as formatMinibarEscDateTimeBr,
+  computeMinibarLateCharges,
+  findGuestWhatsAppReplySince,
+  resolveDebtorLegalIdentity,
+  resolveCorporateEscalationContacts,
+  evaluateGuestMinibarRestriction,
+  buildStage1GuestMessages,
+  buildStage1CorporateMessages,
+  buildStage2GuestMessages,
+  buildStage2LegalEmail,
+  buildClearanceMessages,
+  generateMinibarLegalDossierPdf,
+  generateMinibarClearanceLetterPdf
+} from "./minibar-escalation-service.mjs";
+import {
   createGeminiInteraction,
   convertLegacyContentsToInteractionsInput,
   buildCompatGenerateContentData,
@@ -2560,7 +2583,8 @@ export function getDefaultMinibarSettings() {
     paymentConfirmationWhatsAppTemplate: DEFAULT_MINIBAR_PAYMENT_CONFIRMATION_WA_TEMPLATE,
     sendCourtesyOnlyCheckoutWhatsApp: true,
     courtesyOnlyCheckoutWhatsAppTemplate: DEFAULT_MINIBAR_COURTESY_ONLY_WA_TEMPLATE,
-    legacyUnrequestedInvoicesClearedAt: null
+    legacyUnrequestedInvoicesClearedAt: null,
+    ...MINIBAR_ESCALATION_SETTINGS_DEFAULTS
   };
 }
 
@@ -3094,15 +3118,20 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
     if (cPm && cPm.gatewayFeeRate !== undefined) pmCardRate = Number(cPm.gatewayFeeRate);
   }
 
+  // P0-5: channelCommissionPct do motor SEBRAE (0%) é isolado e NUNCA sobrescreve a comissão real da Booking.com (15%)
+  if (partial.channelCommissionPct !== undefined) {
+    wbp.channelCommissionPct = Number(partial.channelCommissionPct) || 0;
+  }
+
   if (
+    partial.bookingSemCafeCommissionPct !== undefined ||
     partial.bookingCommissionRate !== undefined ||
-    partial.channelCommissionPct !== undefined ||
     partial.avgChannelCommissionPct !== undefined ||
     partial.bookingCommissionPct !== undefined ||
     nestedBookingCommPct !== undefined ||
     pmBookingRate !== undefined
   ) {
-    const bPct = partial.channelCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.channelCommissionPct, 0)
+    const bPct = partial.bookingSemCafeCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.bookingSemCafeCommissionPct, 0.15)
                : partial.bookingCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.bookingCommissionPct, 0.15)
                : nestedBookingCommPct !== undefined ? normalizeCommissionDecimalInput(nestedBookingCommPct, 0.15)
                : partial.avgChannelCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.avgChannelCommissionPct, 0.15)
@@ -3111,10 +3140,6 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
     const bRate = partial.bookingCommissionRate !== undefined ? Number(partial.bookingCommissionRate)
                 : pmBookingRate !== undefined ? Number(pmBookingRate)
                 : Math.round(bPct * 10000) / 100;
-    // P0-5: Comissão financeira dos canais NÃO contamina tarifa base SEBRAE (wbp.channelCommissionPct fica em 0)
-    if (partial.channelCommissionPct !== undefined) {
-      wbp.channelCommissionPct = Number(partial.channelCommissionPct) || 0;
-    }
     fin.avgChannelCommissionPct = bPct;
     fee.bookingCommissionRate = bRate;
     tar.bookingSemCafeCommissionPct = bPct;
@@ -3138,8 +3163,8 @@ export function syncFinancialAndTariffSettings(db, partial = {}) {
     nestedAirbnbCommPct !== undefined ||
     pmAirbnbRate !== undefined
   ) {
-    const aPct = partial.airbnbCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.airbnbCommissionPct, 0.16)
-               : nestedAirbnbCommPct !== undefined ? normalizeCommissionDecimalInput(nestedAirbnbCommPct, 0.16)
+    const aPct = partial.airbnbCommissionPct !== undefined ? normalizeCommissionDecimalInput(partial.airbnbCommissionPct, 0.1821)
+               : nestedAirbnbCommPct !== undefined ? normalizeCommissionDecimalInput(nestedAirbnbCommPct, 0.1821)
                : partial.airbnbCommissionRate !== undefined ? (Number(partial.airbnbCommissionRate) / 100)
                : (Number(pmAirbnbRate) / 100);
     const aRate = partial.airbnbCommissionRate !== undefined ? Number(partial.airbnbCommissionRate)
@@ -4045,6 +4070,11 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       }
 
       db.reservations.push(newRes);
+      try {
+        if (typeof applyMinibarRestrictionHoldIfNeeded === "function") {
+          applyMinibarRestrictionHoldIfNeeded(newRes, { source: "ota_quarantine" });
+        }
+      } catch (_) {}
 
       if (hasCard) {
         try {
@@ -4793,14 +4823,14 @@ app.post("/api/wbp/channex/config", (req, res) => {
     const body = req.body || {};
     const updated = updateChannexConfig(body, db);
     // Sync runtime instances
-    if (updated.baseUrl) channexClient.baseUrl = updated.baseUrl;
-    if (updated.appOrigin) channexClient.appOrigin = updated.appOrigin;
-    if (updated.apiKey) channexClient.apiKey = updated.apiKey;
-    if (updated.propertyId) channexClient.propertyId = updated.propertyId;
-    if (updated.groupId) channexClient.groupId = updated.groupId;
-    if (updated.roomTypeId) channexClient.roomTypeId = updated.roomTypeId;
-    if (updated.ratePlanSemCafeId) channexClient.ratePlanSemCafeId = updated.ratePlanSemCafeId;
-    if (updated.ratePlanComCafeId) channexClient.ratePlanComCafeId = updated.ratePlanComCafeId;
+    if (updated.baseUrl !== undefined) channexClient.baseUrl = updated.baseUrl;
+    if (updated.appOrigin !== undefined) channexClient.appOrigin = updated.appOrigin;
+    if (updated.apiKey !== undefined) channexClient.apiKey = updated.apiKey;
+    if (body.propertyId !== undefined || updated.propertyId) channexClient.propertyId = updated.propertyId || "";
+    if (body.groupId !== undefined || updated.groupId) channexClient.groupId = updated.groupId || "";
+    if (body.roomTypeId !== undefined || updated.roomTypeId) channexClient.roomTypeId = updated.roomTypeId || "";
+    if (body.ratePlanSemCafeId !== undefined || updated.ratePlanSemCafeId) channexClient.ratePlanSemCafeId = updated.ratePlanSemCafeId || "";
+    if (body.ratePlanComCafeId !== undefined || updated.ratePlanComCafeId) channexClient.ratePlanComCafeId = updated.ratePlanComCafeId || "";
     saveDatabase("channex_config_updated");
     res.json({ success: true, config: updated });
   } catch (err) {
@@ -5430,7 +5460,7 @@ export function applyTariffAndChannexPricingUpdate(targetDb = db, body = {}) {
     changedFlags.bookingMarkup = true;
   }
   if (airbnbCommissionPct !== undefined) {
-    const aDec = normalizeCommissionDecimalInput(airbnbCommissionPct, 0.16);
+    const aDec = normalizeCommissionDecimalInput(airbnbCommissionPct, 0.1821);
     current.airbnbCommissionPct = aDec;
     wbpSettings.airbnbCommissionPct = aDec;
     current.channelMarkups.airbnb = {
@@ -5606,7 +5636,7 @@ export async function syncChannexChannelPricingSettings(targetDb = db, changedFl
       const semCafeListingIds = explicitOpts.semCafeListingIds || explicitOpts.airbnbSemCafeListingIds || cfg.airbnbSemCafeListingIds || listingsCfg.semCafeListingIds || [];
       const comCafeListingIds = explicitOpts.comCafeListingIds || explicitOpts.airbnbComCafeListingIds || cfg.airbnbComCafeListingIds || listingsCfg.comCafeListingIds || [];
       const twinListingIds = explicitOpts.twinListingIds || explicitOpts.airbnbTwinListingIds || cfg.airbnbTwinListingIds || listingsCfg.twinListingIds || [];
-      const airbnbCommPct = Math.round(normalizeCommissionDecimalInput(tar.airbnbCommissionPct ?? tar.channelMarkups?.airbnb?.commissionPct, 0.16) * 10000) / 100;
+      const airbnbCommPct = Math.round(normalizeCommissionDecimalInput(tar.airbnbCommissionPct ?? tar.channelMarkups?.airbnb?.commissionPct, 0.1821) * 10000) / 100;
       summary.results.airbnbListingFees = await syncAirbnbFn(
         {
           airbnbChannelId,
@@ -45618,6 +45648,42 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
   const allFlats = (db.flats || []).filter((f) => !f.status || f.status !== "manutencao_bloqueada");
   const nowMs = Date.now();
 
+  // Trava de Restrição Cadastral Ativa (Frigobar Inadimplente Etapa >= 1) em Pacotes Multi-Flat do Site
+  {
+    const pkgIdentities = [
+      { guestName: solName, guestDocument: solDoc, guestPhone: solPhoneRaw, guestEmail: solEmail }
+    ];
+    for (const rm of roomsInput) {
+      if (rm?.guest1) {
+        pkgIdentities.push({
+          guestName: rm.guest1.name,
+          guestDocument: rm.guest1.document || rm.guest1.cpf,
+          guestPhone: rm.guest1.phone || rm.guest1.whatsapp,
+          guestEmail: rm.guest1.email
+        });
+      }
+      if (rm?.guest2) {
+        pkgIdentities.push({
+          guestName: rm.guest2.name,
+          guestDocument: rm.guest2.document || rm.guest2.cpf,
+          guestPhone: rm.guest2.phone || rm.guest2.whatsapp,
+          guestEmail: rm.guest2.email
+        });
+      }
+    }
+    for (const idObj of pkgIdentities) {
+      const restr = checkGuestMinibarRestriction(idObj);
+      if (restr.restricted) {
+        return res.status(403).json({
+          success: false,
+          code: "GUEST_MINIBAR_RESTRICTION",
+          error: `Identificamos uma pendência de frigobar de estadia anterior (Reserva ${restr.primaryDebt?.reservationCode || ""} — R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}). Regularize pelo link oficial para liberar sua nova reserva automaticamente na hora.`,
+          restriction: restr
+        });
+      }
+    }
+  }
+
   const usageCountMap = new Map();
   (db.reservations || []).forEach((r) => {
     if (r && r.status !== "cancelada") {
@@ -46342,6 +46408,30 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
     const cleanPhone = rawPhoneStr.replace(/\D/g, "");
     const isIntlDirectPhone = rawPhoneStr.startsWith("+") && !cleanPhone.startsWith("55");
     const cleanEmailEarly = String(guestEmail || "").trim().toLowerCase();
+
+    // Trava de Restrição Cadastral Ativa (Frigobar Inadimplente Etapa >= 1) no Motor de Reservas
+    {
+      const identitiesToCheck = [
+        !isGuestPendingDirect
+          ? { guestName: rawGuestNameStr, guestDocument: rawDocStr, guestPhone: rawPhoneStr, guestEmail: cleanEmailEarly }
+          : null,
+        isSeparateRequester
+          ? { guestName: reqNameClean, guestDocument: reqDocClean, guestPhone: reqPhoneRaw, guestEmail: reqEmailClean }
+          : null
+      ].filter(Boolean);
+      for (const idObj of identitiesToCheck) {
+        const restr = checkGuestMinibarRestriction(idObj);
+        if (restr.restricted) {
+          return res.status(403).json({
+            success: false,
+            code: "GUEST_MINIBAR_RESTRICTION",
+            error: `Identificamos uma pendência de frigobar de estadia anterior (Reserva ${restr.primaryDebt?.reservationCode || ""} — R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}). Regularize pelo link oficial para liberar sua nova reserva automaticamente na hora.`,
+            restriction: restr
+          });
+        }
+      }
+    }
+
     const existingGuestWithDoc = !isGuestPendingDirect
       ? (db.guests || []).find(g =>
           (g.docPhotoUrl || g.documentPhotoUrl) &&
@@ -50477,6 +50567,41 @@ app.post("/api/pms/reservations/:id/quick-checkin", (req, res) => {
   const r = (db.reservations || []).find(x => x && (x.id === numId || x.code === param || x.reservationCode === param));
   if (!r) return res.status(404).json({ error: "Reserva não encontrada." });
 
+  // Trava de Restrição Cadastral Ativa no Check-in Rápido (exige Override do Admin/Dev)
+  const checkinRestr = checkGuestMinibarRestriction({
+    guestId: r.guestId,
+    guestName: r.guestName,
+    guestPhone: r.guestPhone,
+    guestEmail: r.guestEmail,
+    guestDocument: r.guestDocument
+  });
+  if (checkinRestr.restricted && !r.minibarRestrictionOverrideBy) {
+    const wantsOverride = Boolean(req.body?.overrideMinibarRestriction);
+    const isAdminOrDev = userAuth.role === "admin" || userAuth.role === "dev";
+    if (!wantsOverride || !isAdminOrDev) {
+      return res.status(409).json({
+        success: false,
+        code: "GUEST_MINIBAR_RESTRICTION_OVERRIDE_REQUIRED",
+        error: isAdminOrDev
+          ? `Hóspede com Restrição Cadastral Ativa por pendência de frigobar (R$ ${Number(checkinRestr.totalWithCharges || 0).toFixed(2)}). Confirme o Override Administrativo para liberar o check-in.`
+          : `Check-in retido: hóspede possui Restrição Cadastral Ativa por pendência de frigobar (R$ ${Number(checkinRestr.totalWithCharges || 0).toFixed(2)}). Somente a Administração pode autorizar override.`,
+        restriction: checkinRestr
+      });
+    }
+    r.minibarRestrictionOverrideBy = {
+      id: userAuth.id,
+      name: userAuth.name || userAuth.username || "Admin",
+      role: userAuth.role,
+      at: new Date().toISOString(),
+      reason: String(req.body?.overrideReason || "Override administrativo no check-in").trim()
+    };
+    if (r.minibarRestrictionHold) {
+      r.minibarRestrictionHold.active = false;
+      r.minibarRestrictionHold.releasedAt = new Date().toISOString();
+      r.minibarRestrictionHold.releasedBy = r.minibarRestrictionOverrideBy.name;
+    }
+  }
+
   const nowIso = new Date().toISOString();
   r.status = "in_house";
   r.actualCheckinAt = r.actualCheckinAt || nowIso;
@@ -52600,6 +52725,46 @@ app.post("/api/pms/reservations/package", async (req, res) => {
   try {
     const authUser = requirePmsPackageStaffAuth(req, res);
     if (!authUser) return;
+    // Verifica restrição cadastral ativa de frigobar antes de criar pacote PMS (Admin pode dar override)
+    {
+      const pkgBody = req.body || {};
+      const flatsArr = Array.isArray(pkgBody.packageFlats) ? pkgBody.packageFlats : [];
+      const candidates = [
+        {
+          guestId: pkgBody.guestId,
+          guestName: pkgBody.guestName,
+          guestPhone: pkgBody.guestPhone,
+          guestEmail: pkgBody.guestEmail,
+          guestDocument: pkgBody.guestDocument
+        }
+      ];
+      for (const pf of flatsArr) {
+        if (pf) {
+          candidates.push({
+            guestId: pf.guestId,
+            guestName: pf.guestName,
+            guestPhone: pf.guestPhone,
+            guestEmail: pf.guestEmail,
+            guestDocument: pf.guestDocument
+          });
+        }
+      }
+      for (const c of candidates) {
+        const restr = checkGuestMinibarRestriction(c);
+        if (restr.restricted) {
+          const isAdminOrDev = authUser.role === "admin" || authUser.role === "dev";
+          if (!(Boolean(pkgBody.overrideMinibarRestriction) && isAdminOrDev)) {
+            return res.status(409).json({
+              success: false,
+              code: "GUEST_MINIBAR_RESTRICTION_OVERRIDE_REQUIRED",
+              error: `Hóspede com Restrição Cadastral Ativa por pendência de frigobar (R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}). Confirme o Override Administrativo para criar o pacote.`,
+              restriction: restr
+            });
+          }
+          break;
+        }
+      }
+    }
     const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
     const result = await createMultiFlatPackageFromPayload(req.body || {}, {
       authUser,
@@ -55097,6 +55262,62 @@ app.post("/api/pms/reservations", async (req, res) => {
   );
   if (!flatId || !checkinDate || !checkoutDate || (!hasGuestProvided && !hasSeparateRequester)) {
     return res.status(400).json({ error: "Apartamento, Datas e Hóspede (ou Solicitante) são obrigatórios." });
+  }
+
+  // Trava de Restrição Cadastral Ativa na criação manual pelo PMS (exige confirmação de Override do Admin/Dev)
+  {
+    const pmsAuthUser = getAuthUser(req);
+    const pmsCandidates = [
+      {
+        guestId: req.body?.guestId,
+        guestName,
+        guestPhone,
+        guestEmail,
+        guestDocument
+      },
+      ...(Array.isArray(guests)
+        ? guests.map(g => ({
+            guestId: g?.guestId,
+            guestName: g?.name,
+            guestPhone: g?.phone,
+            guestEmail: g?.email,
+            guestDocument: g?.cpf || g?.document
+          }))
+        : [])
+    ];
+    for (const c of pmsCandidates) {
+      const restr = checkGuestMinibarRestriction(c);
+      if (restr.restricted) {
+        const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+        const isAdminOrDev = isTestBypass || pmsAuthUser?.role === "admin" || pmsAuthUser?.role === "dev";
+        const wantsOverride = Boolean(req.body?.overrideMinibarRestriction);
+        if (!(wantsOverride && isAdminOrDev)) {
+          return res.status(409).json({
+            success: false,
+            code: "GUEST_MINIBAR_RESTRICTION_OVERRIDE_REQUIRED",
+            error: isAdminOrDev
+              ? `Hóspede com Restrição Cadastral Ativa por pendência de frigobar (Reserva ${restr.primaryDebt?.reservationCode || ""} — R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}). Confirme o Override Administrativo para criar esta reserva.`
+              : `Criação bloqueada: hóspede possui Restrição Cadastral Ativa por pendência de frigobar (R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}). Somente a Administração pode autorizar override.`,
+            restriction: restr
+          });
+        }
+        logAuditEvent({
+          level: "warn",
+          category: "financial",
+          action: "MINIBAR_RESTRICTION_OVERRIDE_RESERVATION",
+          actor: pmsAuthUser
+            ? { id: pmsAuthUser.id, name: pmsAuthUser.name || pmsAuthUser.username || "Admin", role: pmsAuthUser.role }
+            : { id: 0, name: "Admin", role: "admin" },
+          details: {
+            guestName: c.guestName || guestName,
+            originReservationCode: restr.primaryDebt?.reservationCode || null,
+            pendingAmountWithCharges: restr.totalWithCharges,
+            reason: String(req.body?.overrideReason || "Override administrativo na criação de reserva").trim()
+          }
+        });
+        break;
+      }
+    }
   }
 
   // Trava contra hóspede duplicado dentro da mesma reserva (Hóspede 1 vs Hóspede 2 vs Hóspede 3)
@@ -63342,8 +63563,57 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       refundReceiptId: hideFinancialForGuest ? null : (r.refundReceiptId || null),
       refundCompletedAt: hideFinancialForGuest ? null : (r.refundCompletedAt || null),
       refundMessage: hideFinancialForGuest ? null : (r.refundStatus ? buildGuestRefundStatusText(r) : null),
-      doorPassword: (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.doorPassword || null) : null,
-      accessCode: (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.accessCode || null) : null,
+      doorPassword: (() => {
+        const dynRestr = !r.minibarRestrictionOverrideBy
+          ? checkGuestMinibarRestriction({
+              guestId: r.guestId,
+              guestName: r.guestName,
+              guestPhone: r.guestPhone,
+              guestEmail: r.guestEmail,
+              guestDocument: r.guestDocument
+            })
+          : { restricted: false };
+        const isHeldByMinibarRestr = Boolean(
+          !r.minibarRestrictionOverrideBy && (r.minibarRestrictionHold?.active || dynRestr.restricted)
+        );
+        if (isHeldByMinibarRestr) return null;
+        return (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.doorPassword || null) : null;
+      })(),
+      accessCode: (() => {
+        const dynRestr = !r.minibarRestrictionOverrideBy
+          ? checkGuestMinibarRestriction({
+              guestId: r.guestId,
+              guestName: r.guestName,
+              guestPhone: r.guestPhone,
+              guestEmail: r.guestEmail,
+              guestDocument: r.guestDocument
+            })
+          : { restricted: false };
+        const isHeldByMinibarRestr = Boolean(
+          !r.minibarRestrictionOverrideBy && (r.minibarRestrictionHold?.active || dynRestr.restricted)
+        );
+        if (isHeldByMinibarRestr) return null;
+        return (isPortalUnlocked && (isCheckinToday || (todayStr >= (hasRoomMoveGroup ? (refreshedRmSummary?.originalCheckinDate || r.checkinDate) : r.checkinDate) && todayStr <= (hasRoomMoveGroup ? (refreshedRmSummary?.finalCheckoutDate || r.checkoutDate) : r.checkoutDate)) || r.status === "in_house" || r.status === "checkin")) ? (r.accessCode || null) : null;
+      })(),
+      minibarRestrictionHold: (() => {
+        if (r.minibarRestrictionOverrideBy) return null;
+        const dynRestr = checkGuestMinibarRestriction({
+          guestId: r.guestId,
+          guestName: r.guestName,
+          guestPhone: r.guestPhone,
+          guestEmail: r.guestEmail,
+          guestDocument: r.guestDocument
+        });
+        if (!dynRestr.restricted && !r.minibarRestrictionHold?.active) return null;
+        return {
+          active: true,
+          totalWithCharges: dynRestr.restricted ? dynRestr.totalWithCharges : Number(r.minibarRestrictionHold?.totalWithCharges || 0),
+          originReservationCode: dynRestr.primaryDebt?.reservationCode || r.minibarRestrictionHold?.originReservationCode || "",
+          originFlatNumber: dynRestr.primaryDebt?.flatNumber || r.minibarRestrictionHold?.originFlatNumber || "",
+          paymentUrl: dynRestr.primaryPaymentUrl || r.minibarRestrictionHold?.paymentUrl || "",
+          message: "A liberação automática da senha da porta está aguardando a quitação de uma pendência anterior de frigobar. Assim que quitada pelo link abaixo, o acesso é liberado automaticamente na hora."
+        };
+      })(),
       guestName: r.guestName,
       guestPhone: r.guestPhone,
       guestEmail: r.guestEmail,
@@ -85533,7 +85803,48 @@ export function getTariffSettings() {
   if (db.tariffSettings.airbnbComCafeStopSellThreshold === undefined) db.tariffSettings.airbnbComCafeStopSellThreshold = 2;
   if (db.tariffSettings.bookingSemCafeCommissionPct === undefined) db.tariffSettings.bookingSemCafeCommissionPct = 0.15;
   if (db.tariffSettings.bookingComCafeCommissionPct === undefined) db.tariffSettings.bookingComCafeCommissionPct = 0.18;
-  if (db.tariffSettings.airbnbCommissionPct === undefined) db.tariffSettings.airbnbCommissionPct = 0.16;
+  if (db.tariffSettings.airbnbCommissionPct === undefined) db.tariffSettings.airbnbCommissionPct = 0.1821;
+  // Migração idempotente Airbnb Brasil (16% + IVA = 18,21% efetivo -> +22,26% gross-up Channex) & proteção Booking #1 != 0
+  if (!isNodeTestRunner && !db.tariffSettings.pricingAirbnbIva1821V1Migrated) {
+    const curAirbnb = Number(db.tariffSettings.airbnbCommissionPct ?? 0);
+    if (!Number.isFinite(curAirbnb) || curAirbnb <= 0 || Math.abs(curAirbnb - 0.15) < 0.001 || Math.abs(curAirbnb - 0.16) < 0.001) {
+      db.tariffSettings.airbnbCommissionPct = 0.1821;
+      if (!db.tariffSettings.channelMarkups) db.tariffSettings.channelMarkups = {};
+      const prevA = db.tariffSettings.channelMarkups.airbnb || {};
+      const extraA = Number(prevA.extraMarkupPct ?? 0);
+      db.tariffSettings.channelMarkups.airbnb = {
+        ...prevA,
+        channelName: prevA.channelName || "Airbnb",
+        commissionPct: 0.1821,
+        commissionRate: 0.1821,
+        extraMarkupPct: extraA,
+        markupPct: Math.round((0.1821 + extraA) * 10000) / 10000,
+        discountPct: 0.0
+      };
+      if (db.wbpPricing?.settings) db.wbpPricing.settings.airbnbCommissionPct = 0.1821;
+      if (db.settings?.feeSettings) db.settings.feeSettings.airbnbCommissionRate = 18.21;
+    }
+    const curBookingSem = Number(db.tariffSettings.bookingSemCafeCommissionPct ?? 0);
+    if (!Number.isFinite(curBookingSem) || curBookingSem <= 0) {
+      db.tariffSettings.bookingSemCafeCommissionPct = 0.15;
+      if (!db.tariffSettings.channelMarkups) db.tariffSettings.channelMarkups = {};
+      const prevB = db.tariffSettings.channelMarkups.booking || {};
+      const extraB = Number(prevB.extraMarkupPct ?? 0);
+      db.tariffSettings.channelMarkups.booking = {
+        ...prevB,
+        channelName: prevB.channelName || "Booking.com (Sem Café)",
+        commissionPct: 0.15,
+        commissionRate: 0.15,
+        extraMarkupPct: extraB,
+        markupPct: Math.round((0.15 + extraB) * 10000) / 10000,
+        discountPct: 0.0
+      };
+      if (db.wbpPricing?.settings) db.wbpPricing.settings.bookingSemCafeCommissionPct = 0.15;
+      if (db.settings?.feeSettings) db.settings.feeSettings.bookingCommissionRate = 15.0;
+    }
+    db.tariffSettings.pricingAirbnbIva1821V1Migrated = true;
+    try { saveDatabase("pricing_airbnb_iva_1821_migration"); } catch (_) {}
+  }
   if (db.tariffSettings.min_los_weekday === undefined) db.tariffSettings.min_los_weekday = 1;
   if (db.tariffSettings.min_los_weekend === undefined) db.tariffSettings.min_los_weekend = 1;
   if (db.tariffSettings.max_los === undefined) db.tariffSettings.max_los = 90;
@@ -115670,6 +115981,107 @@ function markBoletoAsPaid(boleto, { paidAmount, paidAt, endToEndId, source = "Ma
 
   syncBoletoWithAccountsReceivable(boleto);
 
+  // Caso especial: Boleto Registrado de Inadimplência de Frigobar (Etapa 2)
+  // Liquida diretamente no módulo de frigobar sem duplicar em r.payments de hospedagem!
+  if (boleto.billingScope === "minibar_delinquency" || boleto.isMinibarDelinquencyBoleto) {
+    const mbRef = boleto.minibarEscalationRef || {};
+    const targetRes = (db.reservations || []).find(x =>
+      x &&
+      ((mbRef.reservationCode && x.code === mbRef.reservationCode) ||
+        (boleto.reservationCode && x.code === boleto.reservationCode) ||
+        (boleto.reservationId && Number(x.id) === Number(boleto.reservationId)))
+    );
+    const targetGuestIdx = Number(mbRef.guestIndex || boleto.guestIndex || 1);
+    const flatStr = String(boleto.flatNumber || targetRes?.flatNumber || targetRes?.flatId || "").trim();
+    const stmtBefore = targetRes ? buildReservationMinibarStatement(targetRes, flatStr) : null;
+    const shareBefore = (stmtBefore?.splitBreakdown?.shares || []).find(s => Number(s.guestIndex || 1) === targetGuestIdx);
+    const principalAmt = Number(mbRef.principalAmount ?? shareBefore?.amount ?? resolvedPaid);
+    const lateChargesAmt = Math.max(0, Number((resolvedPaid - principalAmt).toFixed(2)));
+    if (!Array.isArray(db.minibarOrders)) db.minibarOrders = [];
+    const existingBolMbOrder = db.minibarOrders.find(
+      o => o && (o.interBoletoId === boleto.id || o.interBoletoCode === boleto.code)
+    );
+    const settleTargetOrder = existingBolMbOrder || {
+      id: `ORD-MB-BOL-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      flatNumber: flatStr,
+      reservationId: targetRes?.id || boleto.reservationId || null,
+      reservationCode: targetRes?.code || boleto.reservationCode || "",
+      guestId: mbRef.guestId || (targetGuestIdx === 1 ? targetRes?.guestId || null : null),
+      guestIndex: targetGuestIdx,
+      guestRole: targetGuestIdx > 1 ? "acompanhante" : "titular",
+      guestName: boleto.payer?.nome || boleto.guestName || targetRes?.guestName || "Hóspede",
+      guestPhone: boleto.payer?.telefone ? `${boleto.payer.ddd || ""}${boleto.payer.telefone}` : (targetRes?.guestPhone || ""),
+      guestDocument: boleto.payer?.cpfCnpj || targetRes?.guestDocument || "",
+      guestEmail: boleto.payer?.email || targetRes?.guestEmail || "",
+      items: Array.isArray(shareBefore?.orderItems) && shareBefore.orderItems.length > 0
+        ? [
+            ...shareBefore.orderItems.map(it => ({ ...it })),
+            ...(lateChargesAmt > 0.01
+              ? [{
+                  productId: "minibar_late_charges",
+                  productName: "Encargos Moratórios (Multa + Juros)",
+                  quantity: 1,
+                  unitPrice: lateChargesAmt,
+                  totalPrice: lateChargesAmt,
+                  isCourtesy: false
+                }]
+              : [])
+          ]
+        : [{
+            productId: "boleto_minibar_settlement",
+            productName: `Quitação de Frigobar via Boleto Inter #${boleto.code}`,
+            quantity: 1,
+            unitPrice: resolvedPaid,
+            totalPrice: resolvedPaid,
+            isCourtesy: false
+          }],
+      selectedLaunchItems: Array.isArray(shareBefore?.selectedLaunchItems) ? shareBefore.selectedLaunchItems.map(it => ({ ...it })) : [],
+      partialMode: stmtBefore?.splitBreakdown?.mode === "half_and_half" ? "equal_split" : (stmtBefore?.splitBreakdown?.mode === "by_item" ? "items" : "full"),
+      settlesLaunchOrders: true,
+      principalAmount: principalAmt,
+      lateChargesAmount: lateChargesAmt,
+      totalAmount: resolvedPaid,
+      paymentMethod: "boleto_inter",
+      paymentStatus: "pendente",
+      interBoletoId: boleto.id,
+      interBoletoCode: boleto.code,
+      source: "minibar_delinquency_boleto",
+      fiscalPreferences: {
+        wantsInvoice: true,
+        invoiceDescriptionType: "detailed",
+        documentType: String(boleto.payer?.cpfCnpj || "").replace(/\D/g, "").length === 14 ? "cnpj" : "cpf",
+        documentNumber: String(boleto.payer?.cpfCnpj || "").replace(/\D/g, ""),
+        email: boleto.payer?.email || targetRes?.guestEmail || "",
+        phone: targetRes?.guestPhone || "",
+        payerName: boleto.payer?.nome || boleto.guestName || ""
+      },
+      invoice: { status: "pendente" },
+      notes: `Liquidado via Boleto Registrado Inter #${boleto.code} (${source})`,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    if (!existingBolMbOrder) db.minibarOrders.push(settleTargetOrder);
+    settleMinibarOrder(settleTargetOrder, {
+      paidAt: nowIso,
+      pixEndToEndId: endToEndId || null,
+      amount: resolvedPaid,
+      paymentMethod: "boleto_inter",
+      boletoId: boleto.id,
+      boletoCode: boleto.code,
+      skipCancelBoletoId: boleto.id,
+      source: `inter_boleto_${source}`
+    });
+    createNotification({
+      category: "financial",
+      title: `🏦 Boleto Frigobar Liquidado: R$ ${resolvedPaid.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} (#${boleto.code})`,
+      message: `Boleto de inadimplência de frigobar #${boleto.code} (${boleto.payer?.nome || boleto.guestName}) liquidado via ${source}. Restrição cadastral removida e Carta de Anuência emitida.`,
+      severity: "success",
+      metadata: { boletoId: boleto.id, boletoCode: boleto.code, reservationCode: boleto.reservationCode, amount: resolvedPaid },
+      targetUrl: `/frigobar?tab=cobrancas`
+    });
+    return enrichBoletoDynamicStatus(boleto);
+  }
+
   if (Array.isArray(boleto.reservationIds) && boleto.reservationIds.length > 1) {
     const activeSibs = boleto.reservationIds
       .map(linkedResId => (db.reservations || []).find(x => x && Number(x.id) === Number(linkedResId)))
@@ -127259,6 +127671,32 @@ function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
     splitBreakdown.canSplitBill = false;
   }
 
+  // Enriquecimento de Encargos Moratórios & Status de Escalonamento por cota (Etapa 1 / Etapa 2)
+  ensureMinibarSettingsDefaults(db);
+  let totalLateChargesSum = 0;
+  let anyActiveLateCharges = false;
+  if (reservation && splitBreakdown && Array.isArray(splitBreakdown.shares)) {
+    for (const sh of splitBreakdown.shares) {
+      const gKey = String(Number(sh.guestIndex || 1));
+      const remSt = reservation.minibarReminderState?.[gKey] || null;
+      const esc = remSt?.escalation || null;
+      const lc = computeMinibarLateCharges({
+        principalAmount: Number(sh.amount || 0),
+        escalationState: esc,
+        settings: db.minibarSettings
+      });
+      sh.lateCharges = lc;
+      sh.totalWithLateCharges = lc.totalWithCharges;
+      sh.escalationStage = Number(esc?.stage || 0);
+      sh.legalStatus = esc?.legalStatus || "none";
+      if (lc.active && lc.totalCharges > 0) {
+        anyActiveLateCharges = true;
+        totalLateChargesSum = Number((totalLateChargesSum + lc.totalCharges).toFixed(2));
+      }
+    }
+  }
+  const statementTotalWithLateCharges = Number((pendingBalance + totalLateChargesSum).toFixed(2));
+
   // Anota cada item pendente com sua alocação atual
   for (const day of dailyLaunches) {
     for (const item of day.items) {
@@ -127306,6 +127744,12 @@ function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
     dailyLaunches,
     pendingLaunchedItems,
     pendingBalance,
+    lateChargesSummary: {
+      active: anyActiveLateCharges,
+      totalLateCharges: totalLateChargesSum,
+      totalWithLateCharges: statementTotalWithLateCharges
+    },
+    totalWithLateCharges: statementTotalWithLateCharges,
     totalLaunchedAmount: Number(totalLaunchedAmount.toFixed(2)),
     totalPaidAmount,
     consumedCourtesyItems,
@@ -127326,10 +127770,8 @@ function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// Blindagem de Integridade PIX, Auditoria, Reabertura e Régua de Cobrança (D+1..D+7)
+// Blindagem de Integridade PIX, Auditoria, Reabertura e Régua de Cobrança (D+1..D+7 + Etapas 1/2)
 // ══════════════════════════════════════════════════════════════════════════════
-
-const MINIBAR_CRM_PENDING_TAG = "Pendência Frigobar";
 
 const _minibarTestHooks = {
   createInterPixCob: null,
@@ -127341,7 +127783,10 @@ const _minibarTestHooks = {
   checkMercadoPagoPaymentByRef: null,
   sendZapiMessage: null,
   sendEmailAsync: null,
-  appendMessageToConversation: null
+  appendMessageToConversation: null,
+  issueInterBoleto: null,
+  cancelInterBoleto: null,
+  generateBoletoPdfBuffer: null
 };
 
 function setMinibarTestHooks(hooks = null) {
@@ -127884,7 +128329,12 @@ function removeCrmGuestTag(guest, tagLabel = MINIBAR_CRM_PENDING_TAG) {
 function applyPaymentDeductionToLaunchOrders(order, pendingLaunchOrders, nowIso) {
   if (!order || !Array.isArray(pendingLaunchOrders) || pendingLaunchOrders.length === 0) return;
 
-  let amountToDeduct = Number(order.totalAmount || 0);
+  // Deduz apenas o valor principal (excluindo eventuais encargos moratórios de atraso)
+  let amountToDeduct = Number(
+    order.principalAmount !== undefined && order.principalAmount !== null
+      ? order.principalAmount
+      : order.totalAmount || 0
+  );
   const payerGuestIdx = Number(order.guestIndex || 1);
 
   const selectedItems =
@@ -127895,7 +128345,7 @@ function applyPaymentDeductionToLaunchOrders(order, pendingLaunchOrders, nowIso)
       : [];
 
   for (const sel of selectedItems) {
-    if (!sel || sel.productId === "split_share" || sel.productId === "partial_payment") continue;
+    if (!sel || sel.productId === "split_share" || sel.productId === "partial_payment" || sel.productId === "minibar_late_charges") continue;
     let qtyToMark = Number(sel.quantity) || 0;
     if (qtyToMark <= 0) continue;
 
@@ -128501,9 +128951,28 @@ function settleMinibarOrder(order, paymentDetails = {}) {
       crmGuest.lastMinibarConsumptionAt = nowIso;
       if (isGuestShareCleared) {
         removeCrmGuestTag(crmGuest, MINIBAR_CRM_PENDING_TAG);
+        // Remove tags de restrição/jurídico apenas se não houver outra reserva do mesmo hóspede ainda restrita
+        const stillRestr = checkGuestMinibarRestriction({
+          guestId: crmGuest.id,
+          guestName: crmGuest.fullName || crmGuest.name,
+          guestPhone: crmGuest.phone,
+          guestEmail: crmGuest.email,
+          guestDocument: crmGuest.document || crmGuest.documentNumber
+        });
+        if (!stillRestr.restricted) {
+          removeCrmGuestTag(crmGuest, MINIBAR_CRM_RESTRICTED_TAG);
+          removeCrmGuestTag(crmGuest, MINIBAR_CRM_JUDICIAL_TAG);
+          if (crmGuest.minibarRestriction) {
+            crmGuest.minibarRestriction = {
+              ...crmGuest.minibarRestriction,
+              active: false,
+              clearedAt: nowIso
+            };
+          }
+        }
       }
     }
-    // Se a reserva inteira zerou saldo, remove a tag também de eventuais outros hóspedes da reserva
+    // Se a reserva inteira zerou saldo, remove as tags também de eventuais outros hóspedes da reserva
     if (reservation && (!hasAnyRemainingLaunch || (postSettleStatement && postSettleStatement.pendingBalance <= 0.01))) {
       for (const gSlot of getReservationAllGuests(reservation)) {
         const gCrm = findOrCreateCrmGuestForMinibarTarget({
@@ -128514,7 +128983,46 @@ function settleMinibarOrder(order, paymentDetails = {}) {
           guestDocument: gSlot.document || gSlot.cpf,
           createIfMissing: false
         });
-        if (gCrm) removeCrmGuestTag(gCrm, MINIBAR_CRM_PENDING_TAG);
+        if (gCrm) {
+          removeCrmGuestTag(gCrm, MINIBAR_CRM_PENDING_TAG);
+          const otherRestr = checkGuestMinibarRestriction({
+            guestId: gCrm.id,
+            guestName: gCrm.fullName || gCrm.name,
+            guestPhone: gCrm.phone,
+            guestEmail: gCrm.email,
+            guestDocument: gCrm.document || gCrm.documentNumber
+          });
+          if (!otherRestr.restricted) {
+            removeCrmGuestTag(gCrm, MINIBAR_CRM_RESTRICTED_TAG);
+            removeCrmGuestTag(gCrm, MINIBAR_CRM_JUDICIAL_TAG);
+            if (gCrm.minibarRestriction) {
+              gCrm.minibarRestriction = { ...gCrm.minibarRestriction, active: false, clearedAt: nowIso };
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 3.B Reabilitação Automática Pós-Escalonamento (cancela Boleto Inter paralelo, libera senhas retidas e envia Carta de Quitação/Anuência PDF)
+  if (reservation && isGuestShareCleared) {
+    const gKeysToRehab = (!hasAnyRemainingLaunch || (postSettleStatement && postSettleStatement.pendingBalance <= 0.01))
+      ? Array.from(new Set([String(payerIdx), ...Object.keys(reservation.minibarReminderState || {})]))
+      : [String(payerIdx)];
+    for (const gKey of gKeysToRehab) {
+      const remSt = reservation.minibarReminderState?.[gKey];
+      const esc = remSt?.escalation;
+      if (esc && Number(esc.stage || 0) >= 1 && !esc.clearanceSentAt) {
+        rehabilitateMinibarDelinquentOnSettlement(reservation, Number(gKey), {
+          order,
+          paidAt: nowIso,
+          amount: Number(paymentDetails.amount || order.paidAmount || order.totalAmount || 0),
+          paymentMethod: paymentDetails.paymentMethod || order.paymentMethod || "pix",
+          endToEndId: paymentDetails.pixEndToEndId || order.pixEndToEndId || null,
+          skipCancelBoletoId: paymentDetails.skipCancelBoletoId || null
+        }).catch(err => {
+          console.warn("[Minibar Rehabilitation] Aviso ao executar reabilitação:", err?.message || err);
+        });
       }
     }
   }
@@ -129132,7 +129640,11 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
     const withinReferenceWindow = rawDaysDiff <= effectiveLookback;
     const withinReopenWindow = daysSinceReopened !== null && daysSinceReopened <= effectiveLookback;
     const withinRetroactiveWindow = daysSinceRetroactive !== null && daysSinceRetroactive <= effectiveLookback;
-    if (!withinReferenceWindow && !withinReopenWindow && !withinRetroactiveWindow) continue;
+    const hasFormalOrEscalatedState = Object.values(r.minibarReminderState || {}).some(
+      st => st && (Boolean(st.formalNoticeSentAt) || Number(st.reminderCount || 0) >= maxDays || Number(st.escalation?.stage || 0) >= 1)
+    );
+    const keepForPostFormalEscalation = Boolean(cfg.escalationIncludeAllRetroactive !== false && hasFormalOrEscalatedState);
+    if (!withinReferenceWindow && !withinReopenWindow && !withinRetroactiveWindow && !keepForPostFormalEscalation) continue;
 
     const splitMode = statement.splitBreakdown?.mode || "titular";
     const shares = (statement.splitBreakdown?.shares || []).filter(s => Number(s.amount || 0) > 0.01);
@@ -129194,6 +129706,28 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
 
       const reminderCount = Number(remState.reminderCount || 0);
       const nextStep = Math.min(maxDays, reminderCount + 1);
+      const escState = remState.escalation && typeof remState.escalation === "object"
+        ? ensureEscalationState(remState)
+        : ensureEscalationState(null);
+      const pendingAmtNum = Number(Number(share.amount).toFixed(2));
+      const lateCharges = computeMinibarLateCharges({
+        principalAmount: pendingAmtNum,
+        escalationState: escState,
+        settings: cfg,
+        nowDate: nowOverride
+      });
+      const debtorIdentity = resolveDebtorLegalIdentity(db, r, {
+        guestIndex,
+        guestId: share.guestId || crmGuest?.id || null,
+        guestName: share.guestName || r.guestName || "Hóspede",
+        guestPhone,
+        guestEmail,
+        guestDocument
+      });
+      const corporateContacts = resolveCorporateEscalationContacts(db, r, {
+        guestPhone,
+        guestEmail
+      });
 
       targets.push({
         targetKey: `${r.code}::G${guestIndex}`,
@@ -129206,9 +129740,13 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
         guestRole: share.role || (guestIndex > 1 ? "acompanhante" : "titular"),
         guestPhone,
         guestEmail,
-        guestDocument,
+        guestDocument: debtorIdentity.cpfCnpj || guestDocument,
+        debtorDocumentFormatted: debtorIdentity.formattedDocument,
+        hasValidDebtorDocument: debtorIdentity.isValidDocument,
         splitMode,
-        pendingAmount: Number(Number(share.amount).toFixed(2)),
+        pendingAmount: pendingAmtNum,
+        lateCharges,
+        totalDueWithCharges: lateCharges.totalWithCharges,
         totalReservationPending: Number(Number(statement.pendingBalance).toFixed(2)),
         items: displayItems,
         itemsSummary,
@@ -129225,6 +129763,15 @@ function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = nu
         pausedAt: remState.pausedAt || null,
         pausedReason: remState.pausedReason || "",
         crmTagged: hasCrmGuestTag(crmGuest, MINIBAR_CRM_PENDING_TAG),
+        crmRestricted: hasCrmGuestTag(crmGuest, MINIBAR_CRM_RESTRICTED_TAG) || Number(escState.stage || 0) >= 1,
+        crmJudicial: hasCrmGuestTag(crmGuest, MINIBAR_CRM_JUDICIAL_TAG) || Number(escState.stage || 0) >= 2,
+        escalation: {
+          ...escState,
+          legalStatusLabel: LEGAL_STATUS_LABELS[escState.legalStatus || "none"] || escState.legalStatus || "Sem escalonamento"
+        },
+        corporateLink: corporateContacts.hasCorporateLink
+          ? { label: corporateContacts.label, emailsCount: corporateContacts.emails.length, phonesCount: corporateContacts.phones.length }
+          : null,
         hadPriorConsumptionWhatsapp: Boolean(
           statement?.hadPriorConsumptionWhatsapp || reminderCount > 0 || remState.lastSentAt
         ),
@@ -129741,6 +130288,1210 @@ async function processDailyMinibarPaymentReminders({
   }
 }
 
+// ══════════════════════════════════════════════════════════════════════════════
+// MOTOR AUTOMÁTICO DE ESCALONAMENTO PÓS-NOTIFICAÇÃO FORMAL (ETAPA 1 + ETAPA 2)
+// ══════════════════════════════════════════════════════════════════════════════
+
+async function _callMinibarIssueInterBoleto(params) {
+  if (typeof _minibarTestHooks.issueInterBoleto === "function") {
+    return await _minibarTestHooks.issueInterBoleto(params);
+  }
+  return await issueInterBoleto(params);
+}
+
+async function _callMinibarCancelInterBoleto(boleto, reason = "ACERTOS") {
+  if (typeof _minibarTestHooks.cancelInterBoleto === "function") {
+    return await _minibarTestHooks.cancelInterBoleto(boleto, reason);
+  }
+  return await cancelInterBoleto(boleto, reason);
+}
+
+async function _callMinibarGenerateBoletoPdfBuffer(boleto, issuer = {}) {
+  if (typeof _minibarTestHooks.generateBoletoPdfBuffer === "function") {
+    return await _minibarTestHooks.generateBoletoPdfBuffer(boleto, issuer);
+  }
+  return await generateBoletoPdfBuffer(boleto, issuer);
+}
+
+function checkGuestMinibarRestriction(identity = {}) {
+  const serverBaseUrl = (process.env.SERVER_BASE_URL || db.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  return evaluateGuestMinibarRestriction(db, identity, {
+    buildReservationMinibarStatement,
+    isReservationConsumptionFaturado,
+    serverBaseUrl
+  });
+}
+globalThis.checkGuestMinibarRestriction = checkGuestMinibarRestriction;
+
+function applyMinibarRestrictionHoldIfNeeded(reservation, { source = "ota_b2b" } = {}) {
+  if (!reservation || reservation.minibarRestrictionOverrideBy) return null;
+  const stLower = String(reservation.status || "").toLowerCase();
+  if (stLower === "cancelada" || stLower === "cancelled" || stLower === "completed" || stLower === "checked_out") {
+    return null;
+  }
+  const restr = checkGuestMinibarRestriction({
+    guestId: reservation.guestId,
+    guestName: reservation.guestName,
+    guestPhone: reservation.guestPhone,
+    guestEmail: reservation.guestEmail,
+    guestDocument: reservation.guestDocument
+  });
+  if (!restr.restricted) return null;
+
+  const nowIso = new Date().toISOString();
+  reservation.minibarRestrictionHold = {
+    active: true,
+    appliedAt: nowIso,
+    source,
+    totalPrincipal: restr.totalPrincipal,
+    totalWithCharges: restr.totalWithCharges,
+    originReservationCode: restr.primaryDebt?.reservationCode || "",
+    originFlatNumber: restr.primaryDebt?.flatNumber || "",
+    paymentUrl: restr.primaryPaymentUrl || "",
+    debtsCount: restr.debts.length
+  };
+  if (!reservation.receptionAlert) {
+    reservation.receptionAlert = `🔒 RESTRIÇÃO FRIGOBAR: R$ ${Number(restr.totalWithCharges || 0).toFixed(2)} em aberto (${restr.primaryDebt?.reservationCode || ""})`;
+  }
+
+  if (typeof createNotification === "function") {
+    createNotification({
+      category: "financial",
+      title: `🔒 Senha Retida por Inadimplência de Frigobar — ${reservation.guestName} (Flat ${reservation.flatNumber || "—"})`,
+      message: `Nova reserva ${reservation.code} (${reservation.channel || source}) de hóspede com Restrição Cadastral Ativa (R$ ${Number(restr.totalWithCharges || 0).toFixed(2)} da reserva ${restr.primaryDebt?.reservationCode || ""}). Senha automática da porta retida até quitação ou override do Admin.`,
+      severity: "error",
+      metadata: {
+        reservationCode: reservation.code,
+        originReservationCode: restr.primaryDebt?.reservationCode || "",
+        totalWithCharges: restr.totalWithCharges
+      },
+      targetUrl: "/frigobar?tab=cobrancas"
+    });
+  }
+
+  const managerPhone = String(
+    db.minibarSettings?.notificationManagerWhatsApp || db.settings?.adminPhone || db.settings?.ownerPhone || ""
+  ).trim();
+  if (cleanWhatsAppPhone(managerPhone).length >= 10) {
+    const zapiConfig =
+      db.zapiConfig && db.zapiConfig.instanceId && db.zapiConfig.token
+        ? db.zapiConfig
+        : db.settings?.zapiConfig || db.zapiConfig || {};
+    _callMinibarSendZapiMessage(zapiConfig, {
+      phone: managerPhone,
+      message:
+        `🔒 *ALERTA CRÍTICO — HÓSPEDE RESTRITO RESERVOU VIA ${(reservation.channel || source).toUpperCase()}*\n\n` +
+        `• Hóspede: ${reservation.guestName}\n` +
+        `• Nova Reserva: ${reservation.code} (Flat ${reservation.flatNumber || "—"} | ${reservation.checkinDate} a ${reservation.checkoutDate})\n` +
+        `• Pendência anterior: Reserva ${restr.primaryDebt?.reservationCode || "—"} — *R$ ${Number(restr.totalWithCharges || 0).toFixed(2)}*\n\n` +
+        `⛔ A liberação automática da senha da porta foi *RETIDA* até a quitação pelo link abaixo ou liberação manual pelo Admin no PMS:\n` +
+        `🔗 ${restr.primaryPaymentUrl || ""}`,
+      channelId: "ai_agent",
+      isAdminAlert: true,
+      triggerEvent: "minibar_restriction_ota_hold_alert",
+      db
+    }).catch(() => {});
+  }
+
+  return reservation.minibarRestrictionHold;
+}
+globalThis.applyMinibarRestrictionHoldIfNeeded = applyMinibarRestrictionHoldIfNeeded;
+
+function resolveMinibarLegalEmails() {
+  ensureMinibarSettingsDefaults(db);
+  const raw = String(
+    db.minibarSettings?.escalationLegalEmails ||
+    db.settings?.legalEmail ||
+    db.settings?.financialEmail ||
+    db.settings?.adminEmail ||
+    db.settings?.emailSettings?.fromEmail ||
+    "reservas@corpflats.com.br"
+  );
+  const out = [];
+  const seen = new Set();
+  for (const part of raw.split(/[,;\s]+/)) {
+    const clean = part.trim().toLowerCase();
+    if (clean && clean.includes("@") && clean.includes(".") && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+async function releaseMinibarRestrictionHoldsForGuest(identity = {}) {
+  const releasedCodes = [];
+  const todayStr = getBrasiliaNow().date;
+  const stillRestr = checkGuestMinibarRestriction(identity);
+  if (stillRestr.restricted) return releasedCodes; // Ainda possui outro débito em aberto
+
+  const cleanDoc = String(identity.guestDocument || identity.cpfCnpj || "").replace(/\D/g, "");
+  const cleanPhone8 = String(identity.guestPhone || identity.phone || "").replace(/\D/g, "").slice(-8);
+  const cleanEmail = String(identity.guestEmail || identity.email || "").trim().toLowerCase();
+  const qGuestId = identity.guestId ? Number(identity.guestId) : null;
+
+  for (const r of db.reservations || []) {
+    if (!r || !r.minibarRestrictionHold?.active) continue;
+    const rDoc = String(r.guestDocument || "").replace(/\D/g, "");
+    const rPhone8 = String(r.guestPhone || "").replace(/\D/g, "").slice(-8);
+    const rEmail = String(r.guestEmail || "").trim().toLowerCase();
+    const match =
+      (qGuestId && r.guestId && Number(r.guestId) === qGuestId) ||
+      (cleanDoc.length >= 11 && rDoc === cleanDoc) ||
+      (cleanPhone8.length >= 8 && rPhone8 === cleanPhone8) ||
+      (cleanEmail && rEmail === cleanEmail);
+    if (!match) continue;
+
+    r.minibarRestrictionHold.active = false;
+    r.minibarRestrictionHold.releasedAt = new Date().toISOString();
+    r.minibarRestrictionHold.releasedBy = "auto_settlement";
+    if (r.receptionAlert && r.receptionAlert.includes("RESTRIÇÃO FRIGOBAR")) {
+      r.receptionAlert = "";
+    }
+    releasedCodes.push(r.code);
+
+    // Se o check-in for hoje (ou já em andamento) e houve evento de senha retido, libera o disparo automaticamente!
+    const heldEvent = r.minibarRestrictionHold.heldTriggerEvent || null;
+    if (heldEvent && r.checkinDate && String(r.checkinDate).slice(0, 10) <= todayStr && String(r.checkoutDate || "").slice(0, 10) >= todayStr) {
+      try {
+        if (typeof triggerImmediateWhatsApp === "function") {
+          triggerImmediateWhatsApp(db, saveDatabase, heldEvent, r).catch(() => {});
+        }
+      } catch (_) {}
+    }
+  }
+  return releasedCodes;
+}
+
+async function rehabilitateMinibarDelinquentOnSettlement(reservation, guestIndex = 1, paymentInfo = {}) {
+  if (!reservation) return { rehabilitated: false };
+  const guestKey = String(Number(guestIndex) || 1);
+  if (!reservation.minibarReminderState || !reservation.minibarReminderState[guestKey]) {
+    return { rehabilitated: false };
+  }
+  const remState = reservation.minibarReminderState[guestKey];
+  const esc = ensureEscalationState(remState);
+  if (Number(esc.stage || 0) < 1) return { rehabilitated: false };
+
+  const nowIso = paymentInfo.paidAt || new Date().toISOString();
+  const wasStage2 = Number(esc.stage || 0) >= 2;
+  const flatStr = String(reservation.flatNumber || reservation.flatId || "").trim();
+  const target = {
+    reservationCode: reservation.code,
+    flatNumber: flatStr,
+    guestIndex: Number(guestKey),
+    guestId: paymentInfo.order?.guestId || (Number(guestKey) === 1 ? reservation.guestId : null),
+    guestName: paymentInfo.order?.guestName || reservation.guestName || "Hóspede",
+    guestPhone: paymentInfo.order?.guestPhone || (Number(guestKey) === 1 ? reservation.guestPhone : ""),
+    guestEmail: paymentInfo.order?.guestEmail || (Number(guestKey) === 1 ? reservation.guestEmail : ""),
+    guestDocument: paymentInfo.order?.guestDocument || (Number(guestKey) === 1 ? reservation.guestDocument : ""),
+    pendingAmount: Number(paymentInfo.amount || paymentInfo.order?.totalAmount || 0)
+  };
+  const identity = resolveDebtorLegalIdentity(db, reservation, target);
+
+  // 1. Cancela eventual Boleto Inter em aberto para evitar cobrança dupla ou protesto indevido
+  let linkedBoleto = null;
+  if (Array.isArray(db.boletos)) {
+    const openBol = db.boletos.find(b =>
+      b &&
+      (b.id === esc.boletoId ||
+        (b.billingScope === "minibar_delinquency" &&
+          b.minibarEscalationRef?.reservationCode === reservation.code &&
+          Number(b.minibarEscalationRef?.guestIndex || 1) === Number(guestKey)))
+    );
+    linkedBoleto = openBol || null;
+    if (
+      openBol &&
+      openBol.id !== paymentInfo.skipCancelBoletoId &&
+      !isBoletoStatusPaid(openBol.status) &&
+      !isBoletoStatusCancelled(openBol.status)
+    ) {
+      try {
+        await _callMinibarCancelInterBoleto(openBol, "ACERTOS");
+      } catch (cancelErr) {
+        console.warn("[Minibar Rehab] Aviso ao cancelar boleto paralelo no Inter:", cancelErr?.message || cancelErr);
+      }
+      openBol.status = "cancelado";
+      openBol.cancelledAt = nowIso;
+      openBol.cancelReason = "Quitado por outro meio no Portal de Frigobar";
+      openBol.updatedAt = nowIso;
+    }
+  }
+
+  // 2. Gera Carta de Quitação e Anuência em PDF (Identidade Visual CorpFlats)
+  const methodLabels = {
+    pix: "PIX",
+    credit_card: "Cartão de Crédito",
+    cartao_credito: "Cartão de Crédito",
+    boleto_inter: "Boleto Registrado Banco Inter",
+    pix_avulso: "PIX Avulso",
+    cartao_maquininha: "Cartão Maquininha",
+    dinheiro: "Dinheiro",
+    transferencia: "Transferência Bancária",
+    cortesia_admin: "Abono Administrativo"
+  };
+  const normPaymentInfo = {
+    amount: Number(paymentInfo.amount || paymentInfo.order?.totalAmount || 0),
+    paidAt: nowIso,
+    paymentMethod: paymentInfo.paymentMethod || paymentInfo.order?.paymentMethod || "pix",
+    methodLabel: methodLabels[paymentInfo.paymentMethod || paymentInfo.order?.paymentMethod] || (paymentInfo.paymentMethod || "PIX"),
+    endToEndId: paymentInfo.endToEndId || paymentInfo.order?.pixEndToEndId || null,
+    orderId: paymentInfo.order?.id || null
+  };
+
+  let clearancePdf = null;
+  try {
+    clearancePdf = await generateMinibarClearanceLetterPdf({
+      reservation,
+      target,
+      identity,
+      paymentInfo: normPaymentInfo,
+      boleto: linkedBoleto,
+      uploadToR2: process.env.NODE_ENV !== "test"
+    });
+  } catch (pdfErr) {
+    console.warn("[Minibar Rehab] Erro ao gerar Carta de Quitação PDF:", pdfErr?.message || pdfErr);
+  }
+
+  const clearanceProtocol = clearancePdf?.protocol || `QUIT-MB-${reservation.code}-G${guestKey}`;
+  esc.legalStatus = "quitado";
+  esc.legalStatusUpdatedAt = nowIso;
+  esc.clearanceProtocol = clearanceProtocol;
+  esc.clearancePdfUrl = clearancePdf?.r2Url || `/api/minibar/collections/clearance-pdf?reservationCode=${encodeURIComponent(reservation.code)}&guestIndex=${guestKey}`;
+  esc.clearanceSentAt = nowIso;
+  if (esc.contestationHold) esc.contestationHold.active = false;
+  esc.events.push({
+    at: nowIso,
+    type: "rehabilitation_completed",
+    title: "Quitação Confirmada & Reabilitação Automática",
+    detail: `R$ ${Number(normPaymentInfo.amount).toFixed(2)} (${normPaymentInfo.methodLabel}) • Protocolo ${clearanceProtocol}`
+  });
+
+  // 3. Libera retenções de senha em reservas futuras desse hóspede
+  const releasedReservationCodes = await releaseMinibarRestrictionHoldsForGuest({
+    guestId: identity.guestId,
+    guestDocument: identity.cpfCnpj,
+    guestPhone: identity.phone,
+    guestEmail: identity.email
+  });
+
+  // 4. Dispara mensagens e Carta de Quitação/Anuência PDF (Hóspede + Jurídico/Financeiro + Gestor)
+  const msgs = buildClearanceMessages(target, {
+    paymentInfo: normPaymentInfo,
+    clearanceProtocol,
+    wasStage2
+  });
+  const zapiConfig =
+    db.zapiConfig && db.zapiConfig.instanceId && db.zapiConfig.token
+      ? db.zapiConfig
+      : db.settings?.zapiConfig || db.zapiConfig || {};
+  const pdfAttachment = clearancePdf?.buffer
+    ? [{ filename: clearancePdf.fileName || `${clearanceProtocol}.pdf`, content: clearancePdf.buffer, contentType: "application/pdf" }]
+    : [];
+
+  if (cleanWhatsAppPhone(identity.phone).length >= 10) {
+    try {
+      await _callMinibarSendZapiMessage(zapiConfig, {
+        phone: identity.phone,
+        message: msgs.guestWhatsappText,
+        channelId: "stay_operations",
+        recipientRole: "guest",
+        triggerEvent: "minibar_clearance_rehabilitation",
+        db
+      });
+      _callMinibarAppendConversation(db, {
+        phone: identity.phone,
+        text: msgs.guestWhatsappText,
+        type: "text",
+        sender: "CorpFlats (Financeiro)"
+      });
+    } catch (_) {}
+  }
+
+  if (identity.email && identity.email.includes("@")) {
+    try {
+      _callMinibarSendEmailAsync({
+        db,
+        saveDatabase,
+        reservationId: reservation.code || reservation.id,
+        recipient: identity.email,
+        subject: msgs.guestEmailSubject,
+        bodyHtml: msgs.guestEmailHtml,
+        attachments: pdfAttachment,
+        metadata: { trigger: "minibar_clearance_guest", reservationCode: reservation.code, clearanceProtocol }
+      });
+    } catch (_) {}
+  }
+
+  // Envia Carta de Anuência ao Jurídico/Financeiro (obrigatório quando atingiu Etapa 2 ou já teve apontamento)
+  const legalEmails = resolveMinibarLegalEmails();
+  if (wasStage2 && legalEmails.length > 0) {
+    try {
+      _callMinibarSendEmailAsync({
+        db,
+        saveDatabase,
+        reservationId: reservation.code || reservation.id,
+        recipient: legalEmails.join(", "),
+        subject: msgs.legalEmailSubject,
+        bodyHtml: msgs.legalEmailHtml,
+        attachments: pdfAttachment,
+        metadata: { trigger: "minibar_clearance_legal", reservationCode: reservation.code, clearanceProtocol }
+      });
+    } catch (_) {}
+  }
+
+  // Alerta urgente ao Gestor no WhatsApp (lembrando prazo de 5 dias úteis — Súmula 548 STJ)
+  const managerPhone = String(
+    db.minibarSettings?.notificationManagerWhatsApp || db.settings?.adminPhone || db.settings?.ownerPhone || ""
+  ).trim();
+  if (cleanWhatsAppPhone(managerPhone).length >= 10) {
+    try {
+      await _callMinibarSendZapiMessage(zapiConfig, {
+        phone: managerPhone,
+        message:
+          `✅ *INADIMPLENTE QUITOU FRIGOBAR — REABILITAÇÃO AUTOMÁTICA*\n\n` +
+          `• Hóspede: ${identity.name} (${reservation.code} • Flat ${flatStr})\n` +
+          `• Valor quitado: R$ ${Number(normPaymentInfo.amount).toFixed(2)} (${normPaymentInfo.methodLabel})\n` +
+          `• Protocolo Carta de Anuência: ${clearanceProtocol}\n` +
+          `• Restrição cadastral: REMOVIDA AUTOMATICAMENTE\n` +
+          (releasedReservationCodes.length > 0 ? `• Senhas desbloqueadas: ${releasedReservationCodes.join(", ")}\n` : "") +
+          (wasStage2
+            ? `\n⚖️ *ATENÇÃO LEGAL (Súmula 548 STJ):* O caso já estava na Etapa 2 (Jurídico/Protesto). Carta de Anuência enviada automaticamente para ${legalEmails.join(", ")}. Confirme a baixa de eventual protesto/SPC em até 5 dias úteis.`
+            : ""),
+        channelId: "ai_agent",
+        isAdminAlert: true,
+        triggerEvent: "minibar_clearance_manager_alert",
+        db
+      });
+    } catch (_) {}
+  }
+
+  logAuditEvent({
+    level: "info",
+    category: "financial",
+    action: "MINIBAR_DEBTOR_REHABILITATED",
+    actor: { id: 0, name: "Sistema", role: "admin" },
+    details: {
+      reservationCode: reservation.code,
+      guestIndex: Number(guestKey),
+      guestName: identity.name,
+      wasStage2,
+      clearanceProtocol,
+      releasedReservationCodes,
+      paidAmount: normPaymentInfo.amount,
+      paymentMethod: normPaymentInfo.paymentMethod
+    }
+  });
+
+  saveDatabase("minibar_debtor_rehabilitated");
+  return {
+    rehabilitated: true,
+    clearanceProtocol,
+    wasStage2,
+    releasedReservationCodes,
+    legalNotified: wasStage2 && legalEmails.length > 0
+  };
+}
+
+let _isRunningMinibarEscalations = false;
+
+async function processMinibarPostFormalEscalations({
+  force = false,
+  targetReservationCode = null,
+  targetGuestIndex = null,
+  targetStage = null,
+  actorName = "Sistema",
+  nowOverride = null
+} = {}) {
+  if (_isRunningMinibarEscalations && !force) {
+    return { success: true, skipped: true, reason: "ALREADY_RUNNING", stage1Count: 0, stage2Count: 0, contestationPausedCount: 0, settledBeforeEscalationCount: 0, results: [] };
+  }
+  _isRunningMinibarEscalations = true;
+  try {
+    ensureMinibarSettingsDefaults(db);
+    const cfg = db.minibarSettings;
+    const brNow = getBrasiliaContextFromNow(nowOverride);
+    const nowDateObj = nowOverride ? new Date(nowOverride) : new Date();
+    const nowMs = nowDateObj.getTime();
+    const nowIso = nowDateObj.toISOString();
+    const reminderHour = Number.isFinite(Number(cfg.dailyPaymentReminderHour)) ? Number(cfg.dailyPaymentReminderHour) : 10;
+    const stage1DelayHours = Math.max(1, Math.min(720, Number(cfg.escalationStage1DelayHours ?? 48)));
+    const stage2DelayDays = Math.max(1, Math.min(60, Number(cfg.escalationStage2DelayDays ?? 5)));
+    const boletoDueDays = Math.max(1, Math.min(30, Number(cfg.escalationBoletoDueDays ?? 5)));
+    const boletoMinAmount = Math.max(2.5, Number(cfg.escalationBoletoMinAmount ?? 2.5));
+
+    if (!force) {
+      if (cfg.escalationEnabled === false) {
+        return { success: true, skipped: true, reason: "DISABLED", stage1Count: 0, stage2Count: 0, contestationPausedCount: 0, settledBeforeEscalationCount: 0, results: [] };
+      }
+      if (brNow.hour < reminderHour) {
+        return { success: true, skipped: true, reason: "BEFORE_SCHEDULED_HOUR", scheduledHour: reminderHour, currentHour: brNow.hour, stage1Count: 0, stage2Count: 0, contestationPausedCount: 0, settledBeforeEscalationCount: 0, results: [] };
+      }
+    }
+
+    const targets = collectPendingMinibarCollectionTargets({
+      lookbackDays: 365,
+      nowOverride
+    }).filter(t => {
+      if (targetReservationCode && String(t.reservationCode) !== String(targetReservationCode)) return false;
+      if (targetGuestIndex !== null && targetGuestIndex !== undefined && Number(t.guestIndex) !== Number(targetGuestIndex)) return false;
+      return true;
+    });
+
+    const zapiConfig =
+      db.zapiConfig && db.zapiConfig.instanceId && db.zapiConfig.token
+        ? db.zapiConfig
+        : db.settings?.zapiConfig || db.zapiConfig || {};
+    const managerPhone = String(
+      cfg.notificationManagerWhatsApp || db.settings?.adminPhone || db.settings?.ownerPhone || ""
+    ).trim();
+
+    let stage1Count = 0;
+    let stage2Count = 0;
+    let contestationPausedCount = 0;
+    let settledBeforeEscalationCount = 0;
+    const results = [];
+
+    for (const target of targets) {
+      const reservation = (db.reservations || []).find(
+        r => r && (r.code === target.reservationCode || String(r.id) === String(target.reservationId))
+      );
+      if (!reservation) continue;
+      if (!reservation.minibarReminderState || typeof reservation.minibarReminderState !== "object") {
+        reservation.minibarReminderState = {};
+      }
+      const guestKey = String(target.guestIndex || 1);
+      if (!reservation.minibarReminderState[guestKey]) {
+        reservation.minibarReminderState[guestKey] = {
+          reminderCount: 0,
+          lastSentDate: null,
+          lastSentAt: null,
+          paused: false,
+          pausedAt: null,
+          pausedReason: "",
+          formalNoticeSentAt: null,
+          history: []
+        };
+      }
+      const remState = reservation.minibarReminderState[guestKey];
+      const esc = ensureEscalationState(remState);
+      const currentStage = Number(esc.stage || 0);
+
+      // Somente pendências que já receberam Notificação Formal (ou forçadas manualmente pelo Admin)
+      const formalIso = remState.formalNoticeSentAt || (Number(remState.reminderCount || 0) >= Number(target.maxDays || 7) ? remState.lastSentAt : null);
+      if (!force && !formalIso) continue;
+      if (!force && remState.paused) continue;
+      if (!force && esc.contestationHold?.active) continue;
+      if (currentStage >= 2 && (!force || targetStage !== 2)) continue;
+
+      // Decide qual etapa executar (SEMPRE progressiva: 0 -> 1, depois 1 -> 2; nunca pula direto para 2!)
+      let nextStage = null;
+      if (currentStage === 0) {
+        if (force) {
+          nextStage = 1;
+        } else {
+          const formalMs = new Date(formalIso).getTime();
+          if (Number.isFinite(formalMs) && (nowMs - formalMs) >= stage1DelayHours * 3600 * 1000) {
+            nextStage = 1;
+          }
+        }
+      } else if (currentStage === 1) {
+        if (force && (targetStage === 2 || targetStage === null)) {
+          nextStage = 2;
+        } else if (!force && esc.stage1ExecutedAt) {
+          const s1Ms = new Date(esc.stage1ExecutedAt).getTime();
+          if (Number.isFinite(s1Ms) && (nowMs - s1Ms) >= stage2DelayDays * 24 * 3600 * 1000) {
+            nextStage = 2;
+          }
+        }
+      }
+
+      if (!nextStage) continue;
+
+      // 1. PRÉ-CHECAGEM AO VIVO OBRIGATÓRIA NO BANCO INTER E MERCADO PAGO ANTES DE ESCALAR
+      const openOrders = (db.minibarOrders || []).filter(
+        o => o && o.paymentStatus === "pendente" && doesMinibarOrderMatchReservation(o, reservation)
+      );
+      for (const ord of openOrders) {
+        if (
+          ord.paymentMethod === "pix" &&
+          (ord.pixTxId || (Array.isArray(ord.pixTxIdHistory) && ord.pixTxIdHistory.length > 0))
+        ) {
+          try {
+            const v = await verifyMinibarOrderPixPayment(ord);
+            if (v && v.verified && v.endToEndId) {
+              settleMinibarOrder(ord, {
+                paidAt: v.paidAt || nowIso,
+                pixEndToEndId: v.endToEndId,
+                amount: v.amount || ord.totalAmount,
+                paymentMethod: "pix",
+                source: "pre_escalation_inter_check",
+                skipPaymentConfirmationWhatsApp: true
+              });
+            }
+          } catch (_) {}
+        } else if (
+          (ord.paymentMethod === "credit_card" || ord.paymentMethod === "cartao_credito") &&
+          ord.mpPreferenceId
+        ) {
+          try {
+            const mp = await _callMinibarCheckMpPayment("MB-" + ord.id);
+            if (mp) {
+              settleMinibarOrder(ord, {
+                paidAt: mp.date_approved || nowIso,
+                mpPaymentId: String(mp.id),
+                amount: mp.transaction_amount || ord.totalAmount,
+                paymentMethod: ord.paymentMethod,
+                source: "pre_escalation_mp_check",
+                skipPaymentConfirmationWhatsApp: true
+              });
+            }
+          } catch (_) {}
+        }
+      }
+
+      const freshStmt = buildReservationMinibarStatement(reservation, target.flatNumber);
+      const freshShare = (freshStmt.splitBreakdown?.shares || []).find(
+        s => Number(s.guestIndex) === Number(target.guestIndex)
+      );
+      const freshPrincipal = Number(Number(freshShare?.amount || 0).toFixed(2));
+      if (freshStmt.pendingBalance <= 0.01 || freshPrincipal <= 0.01) {
+        settledBeforeEscalationCount += 1;
+        results.push({
+          targetKey: target.targetKey,
+          reservationCode: target.reservationCode,
+          guestIndex: target.guestIndex,
+          guestName: target.guestName,
+          status: "settled_on_precheck",
+          message: "Pagamento confirmado na verificação bancária ao vivo; escalonamento cancelado."
+        });
+        continue;
+      }
+
+      // 2. TRAVA AUTOMÁTICA DE CONTESTAÇÃO VIA WHATSAPP (somente em execução automática)
+      if (!force && cfg.escalationPauseOnWhatsAppReply !== false) {
+        const sinceIso = nextStage === 1 ? formalIso : (esc.stage1ExecutedAt || formalIso);
+        const replyCheck = findGuestWhatsAppReplySince(db, target.guestPhone, sinceIso);
+        const alreadyReviewedThisReply = Boolean(
+          replyCheck.hasReply &&
+          esc.contestationHold?.reviewedAt &&
+          new Date(esc.contestationHold.reviewedAt).getTime() >= new Date(replyCheck.replyAt).getTime()
+        );
+        if (replyCheck.hasReply && !alreadyReviewedThisReply) {
+          esc.contestationHold = {
+            active: true,
+            replyAt: replyCheck.replyAt,
+            previewText: replyCheck.previewText,
+            detectedAt: nowIso,
+            stageBlocked: nextStage,
+            reviewedAt: null,
+            reviewedBy: null
+          };
+          esc.legalStatus = "contestation_review";
+          esc.legalStatusUpdatedAt = nowIso;
+          esc.events.push({
+            at: nowIso,
+            type: "contestation_hold",
+            title: `Escalonamento Etapa ${nextStage} Pausado — Resposta no WhatsApp`,
+            detail: `Hóspede respondeu em ${formatMinibarEscDateTimeBr(replyCheck.replyAt)}: "${replyCheck.previewText}"`
+          });
+
+          if (typeof createNotification === "function") {
+            createNotification({
+              category: "financial",
+              title: `✋ Escalonamento Pausado (Resposta WA) — Flat ${target.flatNumber}`,
+              message: `${target.guestName} (${target.reservationCode}) respondeu no WhatsApp após a Notificação Formal: "${replyCheck.previewText}". Revise antes de prosseguir com a Etapa ${nextStage}.`,
+              severity: "warning",
+              metadata: { reservationCode: target.reservationCode, guestIndex: target.guestIndex, stageBlocked: nextStage },
+              targetUrl: "/frigobar?tab=cobrancas"
+            });
+          }
+          if (cleanWhatsAppPhone(managerPhone).length >= 10) {
+            try {
+              await _callMinibarSendZapiMessage(zapiConfig, {
+                phone: managerPhone,
+                message:
+                  `✋ *ESCALONAMENTO FRIGOBAR PAUSADO PARA REVISÃO*\n\n` +
+                  `• Hóspede: ${target.guestName} (Flat ${target.flatNumber} • ${target.reservationCode})\n` +
+                  `• Valor: R$ ${freshPrincipal.toFixed(2)}\n` +
+                  `• Motivo: O hóspede respondeu no WhatsApp após a notificação formal:\n` +
+                  `_"${replyCheck.previewText}"_\n\n` +
+                  `🔎 Revise a conversa no chat e, se aplicável, libere ou ajuste no painel /frigobar?tab=cobrancas.`,
+                channelId: "ai_agent",
+                isAdminAlert: true,
+                triggerEvent: "minibar_escalation_contestation_hold",
+                db
+              });
+            } catch (_) {}
+          }
+
+          contestationPausedCount += 1;
+          results.push({
+            targetKey: target.targetKey,
+            reservationCode: target.reservationCode,
+            guestIndex: target.guestIndex,
+            guestName: target.guestName,
+            stageBlocked: nextStage,
+            status: "paused_contestation_wa",
+            replyPreview: replyCheck.previewText,
+            message: "Escalonamento pausado automaticamente porque o hóspede respondeu no WhatsApp."
+          });
+          continue;
+        }
+      }
+
+      const identity = resolveDebtorLegalIdentity(db, reservation, target);
+
+      // ═══════════════════════════════════════════════════════════════════════
+      // EXECUÇÃO DA ETAPA 1 (48h pós-formal): Restrição + Encargos + Corp + Aviso Final
+      // ═══════════════════════════════════════════════════════════════════════
+      if (nextStage === 1) {
+        esc.stage = 1;
+        esc.stage1ExecutedAt = nowIso;
+        esc.legalStatus = "restricted";
+        esc.legalStatusUpdatedAt = nowIso;
+        if (esc.contestationHold) esc.contestationHold.active = false;
+
+        const lateCharges = computeMinibarLateCharges({
+          principalAmount: freshPrincipal,
+          escalationState: esc,
+          settings: cfg,
+          nowDate: nowDateObj
+        });
+
+        // 1A. Ativa Restrição Cadastral Ativa no CRM
+        const crmGuest = findOrCreateCrmGuestForMinibarTarget({
+          guestId: identity.guestId || target.guestId,
+          guestName: identity.name || target.guestName,
+          guestPhone: identity.phone || target.guestPhone,
+          guestEmail: identity.email || target.guestEmail,
+          guestDocument: identity.cpfCnpj || target.guestDocument,
+          reservationCode: target.reservationCode,
+          createIfMissing: true
+        });
+        if (crmGuest) {
+          addCrmGuestTag(crmGuest, MINIBAR_CRM_PENDING_TAG);
+          addCrmGuestTag(crmGuest, MINIBAR_CRM_RESTRICTED_TAG);
+          crmGuest.minibarRestriction = {
+            active: true,
+            stage: 1,
+            activatedAt: nowIso,
+            originReservationCode: target.reservationCode,
+            originFlatNumber: target.flatNumber,
+            principalAmount: freshPrincipal,
+            totalWithCharges: lateCharges.totalWithCharges,
+            paymentUrl: target.paymentUrl
+          };
+        }
+
+        // Aplica também retenção em eventuais reservas futuras já confirmadas desse hóspede
+        for (const futRes of db.reservations || []) {
+          if (!futRes || futRes.code === reservation.code) continue;
+          if (futRes.checkoutDate && String(futRes.checkoutDate).slice(0, 10) < brNow.date) continue;
+          const fSt = String(futRes.status || "").toLowerCase();
+          if (fSt === "cancelada" || fSt === "cancelled" || fSt === "completed" || fSt === "checked_out") continue;
+          applyMinibarRestrictionHoldIfNeeded(futRes, { source: "stage1_active_restriction" });
+        }
+
+        // 1B. Envia Aviso Final ao Hóspede (WhatsApp + E-mail)
+        const s1Msgs = buildStage1GuestMessages(target, { lateCharges, stage2DelayDays });
+        let guestWaSent = false;
+        let guestEmailSent = false;
+
+        if (cleanWhatsAppPhone(identity.phone || target.guestPhone).length >= 10) {
+          try {
+            const waOut = await _callMinibarSendZapiMessage(zapiConfig, {
+              phone: identity.phone || target.guestPhone,
+              message: s1Msgs.whatsappText,
+              channelId: "stay_operations",
+              recipientRole: "guest",
+              triggerEvent: "minibar_escalation_stage1_guest",
+              db
+            });
+            if (!waOut || waOut.success !== false) {
+              guestWaSent = true;
+              _callMinibarAppendConversation(db, {
+                phone: identity.phone || target.guestPhone,
+                text: s1Msgs.whatsappText,
+                type: "text",
+                sender: "CorpFlats (Financeiro)"
+              });
+            }
+          } catch (_) {}
+        }
+
+        const gEmail = identity.email || target.guestEmail;
+        if (gEmail && gEmail.includes("@")) {
+          try {
+            _callMinibarSendEmailAsync({
+              db,
+              saveDatabase,
+              reservationId: reservation.code || reservation.id,
+              recipient: gEmail,
+              subject: s1Msgs.emailSubject,
+              bodyHtml: s1Msgs.emailHtml,
+              metadata: { trigger: "minibar_escalation_stage1_guest", reservationCode: reservation.code, guestIndex: target.guestIndex }
+            });
+            guestEmailSent = true;
+          } catch (_) {}
+        }
+
+        // 1C. Escalonamento Corporativo Discreto (CDC/LGPD — sem itens individuais)
+        let corporateNotified = false;
+        const corpRecipientsLog = [];
+        if (cfg.escalationCorporateAutoNotify !== false) {
+          const corp = resolveCorporateEscalationContacts(db, reservation, target);
+          if (corp.hasCorporateLink) {
+            const corpMsgs = buildStage1CorporateMessages(target, {
+              corporateLabel: corp.label,
+              lateCharges
+            });
+            if (corp.emails.length > 0) {
+              try {
+                _callMinibarSendEmailAsync({
+                  db,
+                  saveDatabase,
+                  reservationId: reservation.code || reservation.id,
+                  recipient: corp.emails.join(", "),
+                  subject: corpMsgs.emailSubject,
+                  bodyHtml: corpMsgs.emailHtml,
+                  metadata: { trigger: "minibar_escalation_stage1_corporate", reservationCode: reservation.code, guestIndex: target.guestIndex }
+                });
+                corporateNotified = true;
+                corpRecipientsLog.push(...corp.emails.map(e => `email:${e}`));
+              } catch (_) {}
+            }
+            for (const cPhone of corp.phones) {
+              try {
+                const cWa = await _callMinibarSendZapiMessage(zapiConfig, {
+                  phone: cPhone,
+                  message: corpMsgs.whatsappText,
+                  channelId: "stay_operations",
+                  recipientRole: "requester",
+                  triggerEvent: "minibar_escalation_stage1_corporate",
+                  db
+                });
+                if (!cWa || cWa.success !== false) {
+                  corporateNotified = true;
+                  corpRecipientsLog.push(`wa:${cPhone}`);
+                }
+              } catch (_) {}
+            }
+            if (corporateNotified) {
+              esc.corporateEscalatedAt = nowIso;
+              esc.corporateRecipients = corpRecipientsLog;
+            }
+          }
+        }
+
+        esc.events.push({
+          at: nowIso,
+          type: "stage1_executed",
+          title: "Etapa 1 — Restrição Cadastral Ativa + Encargos Moratórios",
+          detail: `Principal R$ ${freshPrincipal.toFixed(2)} → Atualizado R$ ${lateCharges.totalWithCharges.toFixed(2)} | Hóspede (${[guestWaSent ? "WA" : null, guestEmailSent ? "E-mail" : null].filter(Boolean).join("+") || "sem canal"})${corporateNotified ? ` | Corporativo acionado (${corpRecipientsLog.length})` : ""}`
+        });
+
+        if (typeof createNotification === "function") {
+          createNotification({
+            category: "financial",
+            title: `🔒 Etapa 1 Ativada (Restrição + Encargos) — Flat ${target.flatNumber}`,
+            message: `Restrição cadastral ativada para ${identity.name} (${target.reservationCode}). Saldo atualizado: R$ ${lateCharges.totalWithCharges.toFixed(2)}.${corporateNotified ? " Solicitante/Empresa notificado(a) discretamente." : ""} Etapa 2 (Boleto/Dossiê) programada para +${stage2DelayDays}d.`,
+            severity: "warning",
+            metadata: { reservationCode: target.reservationCode, guestIndex: target.guestIndex, stage: 1 },
+            targetUrl: "/frigobar?tab=cobrancas"
+          });
+        }
+
+        logAuditEvent({
+          level: "warn",
+          category: "financial",
+          action: "MINIBAR_ESCALATION_STAGE1_EXECUTED",
+          actor: { id: 0, name: force ? String(actorName || "Administrador") : "Sistema", role: "admin" },
+          details: {
+            reservationCode: target.reservationCode,
+            guestIndex: target.guestIndex,
+            guestName: identity.name,
+            principalAmount: freshPrincipal,
+            totalWithCharges: lateCharges.totalWithCharges,
+            guestWaSent,
+            guestEmailSent,
+            corporateNotified,
+            corpRecipientsLog
+          }
+        });
+
+        stage1Count += 1;
+        results.push({
+          targetKey: target.targetKey,
+          reservationCode: target.reservationCode,
+          guestIndex: target.guestIndex,
+          guestName: identity.name,
+          stageExecuted: 1,
+          principalAmount: freshPrincipal,
+          totalWithCharges: lateCharges.totalWithCharges,
+          guestWaSent,
+          guestEmailSent,
+          corporateNotified,
+          status: "stage1_executed",
+          message: `Etapa 1 executada: restrição cadastral ativa, encargos aplicados (R$ ${lateCharges.totalWithCharges.toFixed(2)})${corporateNotified ? " e corporativo acionado" : ""}.`
+        });
+        continue;
+      }
+
+      // ═══════════════════════════════════════════════════════════════════════
+      // EXECUÇÃO DA ETAPA 2 (+5 dias pós-Etapa 1): Boleto Inter + Dossiê Probatório PDF
+      // ═══════════════════════════════════════════════════════════════════════
+      if (nextStage === 2) {
+        const lateCharges = computeMinibarLateCharges({
+          principalAmount: freshPrincipal,
+          escalationState: esc,
+          settings: cfg,
+          nowDate: nowDateObj
+        });
+
+        // 2A. Emissão de Boleto Registrado Banco Inter (EXIGE CPF/CNPJ REAL VÁLIDO e valor >= mínimo bancário)
+        // Proibição de bis in idem: como a multa de 2% já está consolidada no valorNominal, multa no boleto = 0 (NAOTEMMULTA) e mora = 1% a.m. após vencimento!
+        let emittedBoleto = null;
+        let boletoPdfBuffer = null;
+        let boletoSkippedReason = null;
+
+        if (!identity.isValidDocument) {
+          boletoSkippedReason = `CPF/CNPJ válido ausente (${identity.formattedDocument}) — completar cadastro antes de emitir título/protestar.`;
+        } else if (lateCharges.totalWithCharges < boletoMinAmount) {
+          boletoSkippedReason = `Valor atualizado (R$ ${lateCharges.totalWithCharges.toFixed(2)}) inferior ao mínimo configurado para Boleto Inter (R$ ${boletoMinAmount.toFixed(2)}).`;
+        } else {
+          try {
+            const dueYmd = addDaysToIsoDate(brNow.date, boletoDueDays);
+            const seuNum = `MB${String(target.reservationCode || "RES").replace(/[^A-Za-z0-9]/g, "").slice(-8)}G${guestKey}`.slice(0, 15);
+            const issued = await _callMinibarIssueInterBoleto({
+              seuNumero: seuNum,
+              amount: lateCharges.totalWithCharges,
+              dueDate: dueYmd,
+              payer: {
+                cpfCnpj: identity.cpfCnpj,
+                personType: identity.personType,
+                name: identity.name,
+                email: identity.email || "financeiro@corpflats.com.br",
+                phone: identity.phone,
+                street: identity.address?.street,
+                streetNumber: identity.address?.number,
+                complement: identity.address?.complement,
+                neighborhood: identity.address?.neighborhood,
+                city: identity.address?.city,
+                state: identity.address?.state,
+                cep: identity.address?.cep
+              },
+              finePct: 0, // Evita cobrança duplicada de multa (multa de 2% já inclusa no saldo atualizado)
+              interestPct: Number(cfg.escalationMonthlyInterestPct ?? 1),
+              autoWriteOffDays: 60,
+              messages: [
+                `Consumo de Frigobar - Flat ${target.flatNumber} (Res. ${target.reservationCode})`,
+                `Principal R$ ${freshPrincipal.toFixed(2)} + Encargos R$ ${lateCharges.totalCharges.toFixed(2)}`,
+                `Titulo sujeito a protesto em cartorio (Cenprot) apos vencimento.`
+              ],
+              pixKey: db.settings?.interConfig?.pixKey || "47964813000165"
+            });
+
+            if (!Array.isArray(db.boletos)) db.boletos = [];
+            const nextBolId = db.boletos.length > 0 ? Math.max(...db.boletos.map(b => Number(b.id) || 0)) + 1 : 1;
+            emittedBoleto = {
+              id: nextBolId,
+              code: issued.seuNumero || seuNum,
+              seuNumero: issued.seuNumero || seuNum,
+              nossoNumero: issued.nossoNumero || null,
+              codigoSolicitacao: issued.codigoSolicitacao || null,
+              linhaDigitavel: issued.linhaDigitavel || "",
+              codigoBarras: issued.codigoBarras || "",
+              pixCopiaECola: issued.pixCopiaECola || "",
+              pixTxId: issued.txid || null,
+              amount: lateCharges.totalWithCharges,
+              valorNominal: lateCharges.totalWithCharges,
+              dueDate: dueYmd,
+              issueDate: brNow.date,
+              status: "aberto",
+              finePct: 0,
+              interestPct: Number(cfg.escalationMonthlyInterestPct ?? 1),
+              billingScope: "minibar_delinquency",
+              boletoKind: "minibar_delinquency",
+              isMinibarDelinquencyBoleto: true,
+              reservationId: reservation.id,
+              reservationCode: reservation.code,
+              flatNumber: target.flatNumber,
+              guestIndex: target.guestIndex,
+              guestName: identity.name,
+              payer: {
+                cpfCnpj: identity.cpfCnpj,
+                nome: identity.name,
+                email: identity.email,
+                telefone: identity.phone
+              },
+              description: `Inadimplência Frigobar Flat ${target.flatNumber} (${reservation.code})`,
+              minibarEscalationRef: {
+                reservationId: reservation.id,
+                reservationCode: reservation.code,
+                guestIndex: target.guestIndex,
+                guestId: identity.guestId,
+                targetKey: target.targetKey,
+                principalAmount: freshPrincipal,
+                lateChargesAmount: lateCharges.totalCharges
+              },
+              createdAt: nowIso,
+              updatedAt: nowIso
+            };
+            db.boletos.push(emittedBoleto);
+            esc.boletoId = emittedBoleto.id;
+            esc.boletoCode = emittedBoleto.code;
+            esc.boletoSkippedReason = null;
+
+            try {
+              boletoPdfBuffer = await _callMinibarGenerateBoletoPdfBuffer(emittedBoleto);
+            } catch (_) {}
+          } catch (bolErr) {
+            boletoSkippedReason = `Falha na emissão do Boleto Inter: ${bolErr?.message || bolErr}`;
+          }
+        }
+        if (boletoSkippedReason) esc.boletoSkippedReason = boletoSkippedReason;
+
+        // 2B. Gera Dossiê Probatório Completo em PDF (Identidade Visual CorpFlats)
+        const resInspections = (db.minibarInspections || []).filter(
+          i =>
+            i &&
+            ((reservation.code && i.reservationCode === reservation.code) ||
+              (reservation.id && String(i.reservationId) === String(reservation.id)))
+        );
+        const dossierPdf = await generateMinibarLegalDossierPdf({
+          reservation,
+          target,
+          identity,
+          lateCharges,
+          boleto: emittedBoleto,
+          inspections: resInspections,
+          reminderHistory: remState.history || [],
+          escalationEvents: esc.events || [],
+          boletoSkippedReason,
+          uploadToR2: process.env.NODE_ENV !== "test"
+        });
+
+        esc.stage = 2;
+        esc.stage2ExecutedAt = nowIso;
+        esc.legalStatus = "dossier_sent";
+        esc.legalStatusUpdatedAt = nowIso;
+        esc.dossierProtocol = dossierPdf.protocol;
+        esc.dossierPdfUrl = dossierPdf.r2Url || `/api/minibar/collections/dossier-pdf?reservationCode=${encodeURIComponent(reservation.code)}&guestIndex=${guestKey}`;
+        esc.dossierSentAt = nowIso;
+        if (esc.contestationHold) esc.contestationHold.active = false;
+
+        // Atualiza CRM com tag jurídica
+        const crmGuest = findOrCreateCrmGuestForMinibarTarget({
+          guestId: identity.guestId || target.guestId,
+          guestName: identity.name || target.guestName,
+          guestPhone: identity.phone || target.guestPhone,
+          guestEmail: identity.email || target.guestEmail,
+          guestDocument: identity.cpfCnpj || target.guestDocument,
+          reservationCode: target.reservationCode,
+          createIfMissing: true
+        });
+        if (crmGuest) {
+          addCrmGuestTag(crmGuest, MINIBAR_CRM_PENDING_TAG);
+          addCrmGuestTag(crmGuest, MINIBAR_CRM_RESTRICTED_TAG);
+          addCrmGuestTag(crmGuest, MINIBAR_CRM_JUDICIAL_TAG);
+          crmGuest.minibarRestriction = {
+            ...(crmGuest.minibarRestriction || {}),
+            active: true,
+            stage: 2,
+            stage2At: nowIso,
+            dossierProtocol: dossierPdf.protocol,
+            boletoCode: emittedBoleto?.code || null,
+            totalWithCharges: lateCharges.totalWithCharges
+          };
+        }
+
+        // 2C. Monta anexos e envia Dossiê ao Financeiro / Jurídico / Cobrança
+        const legalAttachments = [];
+        if (dossierPdf?.buffer) {
+          legalAttachments.push({ filename: dossierPdf.fileName, content: dossierPdf.buffer, contentType: "application/pdf" });
+        }
+        if (boletoPdfBuffer) {
+          legalAttachments.push({ filename: `Boleto-Inter-${emittedBoleto.code}.pdf`, content: boletoPdfBuffer, contentType: "application/pdf" });
+        }
+        if (identity.fnrhInfo?.filePath && fs.existsSync(identity.fnrhInfo.filePath)) {
+          legalAttachments.push({ filename: `FNRH_${reservation.code}.pdf`, path: identity.fnrhInfo.filePath, contentType: "application/pdf" });
+        }
+
+        const legalEmails = resolveMinibarLegalEmails();
+        const legalEmail = buildStage2LegalEmail(target, {
+          identity,
+          lateCharges,
+          boleto: emittedBoleto,
+          dossierProtocol: dossierPdf.protocol,
+          boletoSkippedReason
+        });
+        if (legalEmails.length > 0) {
+          try {
+            _callMinibarSendEmailAsync({
+              db,
+              saveDatabase,
+              reservationId: reservation.code || reservation.id,
+              recipient: legalEmails.join(", "),
+              subject: legalEmail.emailSubject,
+              bodyHtml: legalEmail.emailHtml,
+              attachments: legalAttachments,
+              metadata: {
+                trigger: "minibar_escalation_stage2_legal_dossier",
+                reservationCode: reservation.code,
+                guestIndex: target.guestIndex,
+                dossierProtocol: dossierPdf.protocol
+              }
+            });
+            esc.dossierSentTo = legalEmails;
+          } catch (_) {}
+        }
+
+        // 2D. Aviso de protocolo e Boleto ao Hóspede (WA + E-mail)
+        const s2GuestMsgs = buildStage2GuestMessages(target, {
+          lateCharges,
+          boleto: emittedBoleto,
+          dossierProtocol: dossierPdf.protocol
+        });
+        let guestWaSent = false;
+        let guestEmailSent = false;
+
+        if (cleanWhatsAppPhone(identity.phone || target.guestPhone).length >= 10) {
+          try {
+            const waOut = await _callMinibarSendZapiMessage(zapiConfig, {
+              phone: identity.phone || target.guestPhone,
+              message: s2GuestMsgs.whatsappText,
+              channelId: "stay_operations",
+              recipientRole: "guest",
+              triggerEvent: "minibar_escalation_stage2_guest",
+              db
+            });
+            if (!waOut || waOut.success !== false) {
+              guestWaSent = true;
+              _callMinibarAppendConversation(db, {
+                phone: identity.phone || target.guestPhone,
+                text: s2GuestMsgs.whatsappText,
+                type: "text",
+                sender: "CorpFlats (Financeiro)"
+              });
+            }
+          } catch (_) {}
+        }
+
+        const gEmail = identity.email || target.guestEmail;
+        if (gEmail && gEmail.includes("@")) {
+          try {
+            _callMinibarSendEmailAsync({
+              db,
+              saveDatabase,
+              reservationId: reservation.code || reservation.id,
+              recipient: gEmail,
+              subject: s2GuestMsgs.emailSubject,
+              bodyHtml: s2GuestMsgs.emailHtml,
+              attachments: boletoPdfBuffer
+                ? [{ filename: `Boleto-Inter-${emittedBoleto.code}.pdf`, content: boletoPdfBuffer, contentType: "application/pdf" }]
+                : [],
+              metadata: { trigger: "minibar_escalation_stage2_guest", reservationCode: reservation.code, dossierProtocol: dossierPdf.protocol }
+            });
+            guestEmailSent = true;
+          } catch (_) {}
+        }
+
+        esc.events.push({
+          at: nowIso,
+          type: "stage2_executed",
+          title: `Etapa 2 — Dossiê ${dossierPdf.protocol} Enviado ao Jurídico`,
+          detail: `${emittedBoleto ? `Boleto Inter #${emittedBoleto.code} (R$ ${lateCharges.totalWithCharges.toFixed(2)})` : `Sem boleto (${boletoSkippedReason})`} • E-mails jurídico: ${legalEmails.join(", ") || "nenhum"}`
+        });
+
+        if (typeof createNotification === "function") {
+          createNotification({
+            category: "financial",
+            title: `⚖️ Etapa 2 Executada (Dossiê ${dossierPdf.protocol}) — Flat ${target.flatNumber}`,
+            message: `Dossiê probatório de ${identity.name} (${target.reservationCode}, R$ ${lateCharges.totalWithCharges.toFixed(2)}) enviado para ${legalEmails.join(", ") || "painel"}.${emittedBoleto ? ` Boleto Inter #${emittedBoleto.code} emitido.` : ` ${boletoSkippedReason || ""}`}`,
+            severity: "error",
+            metadata: { reservationCode: target.reservationCode, guestIndex: target.guestIndex, stage: 2, dossierProtocol: dossierPdf.protocol },
+            targetUrl: "/frigobar?tab=cobrancas"
+          });
+        }
+
+        if (cleanWhatsAppPhone(managerPhone).length >= 10) {
+          try {
+            await _callMinibarSendZapiMessage(zapiConfig, {
+              phone: managerPhone,
+              message:
+                `⚖️ *ETAPA 2 EXECUTADA — DOSSIÊ JURÍDICO / PROTESTO (FRIGOBAR)*\n\n` +
+                `• Protocolo: *${dossierPdf.protocol}*\n` +
+                `• Devedor: ${identity.name} (${identity.formattedDocument})\n` +
+                `• Reserva: ${target.reservationCode} (Flat ${target.flatNumber})\n` +
+                `• Valor atualizado: *R$ ${lateCharges.totalWithCharges.toFixed(2)}*\n` +
+                `• Boleto Inter: ${emittedBoleto ? `Emitido (#${emittedBoleto.code}, venc. ${emittedBoleto.dueDate})` : `Não emitido (${boletoSkippedReason})`}\n` +
+                `• Dossiê enviado para: ${legalEmails.join(", ") || "Disponível no painel"}\n\n` +
+                `🔗 Acompanhe e baixe o Dossiê PDF em /frigobar?tab=cobrancas.`,
+              channelId: "ai_agent",
+              isAdminAlert: true,
+              triggerEvent: "minibar_escalation_stage2_manager_alert",
+              db
+            });
+          } catch (_) {}
+        }
+
+        logAuditEvent({
+          level: "warn",
+          category: "financial",
+          action: "MINIBAR_ESCALATION_STAGE2_EXECUTED",
+          actor: { id: 0, name: force ? String(actorName || "Administrador") : "Sistema", role: "admin" },
+          details: {
+            reservationCode: target.reservationCode,
+            guestIndex: target.guestIndex,
+            guestName: identity.name,
+            dossierProtocol: dossierPdf.protocol,
+            boletoCode: emittedBoleto?.code || null,
+            boletoSkippedReason,
+            legalEmails,
+            totalWithCharges: lateCharges.totalWithCharges
+          }
+        });
+
+        stage2Count += 1;
+        results.push({
+          targetKey: target.targetKey,
+          reservationCode: target.reservationCode,
+          guestIndex: target.guestIndex,
+          guestName: identity.name,
+          stageExecuted: 2,
+          dossierProtocol: dossierPdf.protocol,
+          boletoIssued: Boolean(emittedBoleto),
+          boletoCode: emittedBoleto?.code || null,
+          boletoSkippedReason,
+          legalEmails,
+          totalWithCharges: lateCharges.totalWithCharges,
+          guestWaSent,
+          guestEmailSent,
+          status: "stage2_executed",
+          message: `Etapa 2 executada: Dossiê ${dossierPdf.protocol} enviado${emittedBoleto ? ` + Boleto Inter #${emittedBoleto.code} emitido` : ` (${boletoSkippedReason})`}.`
+        });
+      }
+    }
+
+    if (stage1Count > 0 || stage2Count > 0 || contestationPausedCount > 0 || settledBeforeEscalationCount > 0) {
+      saveDatabase("minibar_post_formal_escalations");
+    }
+
+    return {
+      success: true,
+      date: brNow.date,
+      stage1Count,
+      stage2Count,
+      contestationPausedCount,
+      settledBeforeEscalationCount,
+      results
+    };
+  } finally {
+    _isRunningMinibarEscalations = false;
+  }
+}
+
 async function notifyAdminMinibarInvoiceFailure(order, channelLabel, errorReason) {
   try {
     const msgTitle = `⚠️ Falha no Envio de NF do Frigobar — Flat ${order.flatNumber}`;
@@ -130247,6 +131998,8 @@ app.get("/api/minibar/reservation-context/:code", (req, res) => {
       consumedCourtesyItems: statement.consumedCourtesyItems,
       welcomeKitSummary: statement.welcomeKitSummary,
       pendingBalance: statement.pendingBalance,
+      lateChargesSummary: statement.lateChargesSummary || { active: false, totalLateCharges: 0, totalWithLateCharges: statement.pendingBalance },
+      totalWithLateCharges: statement.totalWithLateCharges ?? statement.pendingBalance,
       totalLaunchedAmount: statement.totalLaunchedAmount,
       totalPaidAmount: statement.totalPaidAmount,
       splitConfig: statement.splitConfig,
@@ -131225,6 +132978,36 @@ app.post("/api/minibar/orders", async (req, res) => {
       return res.status(400).json({ success: false, error: "Nenhum produto válido encontrado nos itens." });
     }
 
+    // Incidência automática de Encargos Moratórios (Etapa 1 / Etapa 2) no pagamento pelo portal
+    let principalAmount = Number(Number(totalAmount || 0).toFixed(2));
+    let lateChargesAmount = 0;
+    let appliedLateChargesDetail = null;
+    if (principalAmount > 0.01 && reservation && !orderItems.some(it => it.productId === "minibar_late_charges")) {
+      const remStForPayer = reservation.minibarReminderState?.[String(reqGuestIndex)] || null;
+      const escForPayer = remStForPayer?.escalation || null;
+      if (escForPayer && Number(escForPayer.stage || 0) >= 1 && !escForPayer.chargesWaived) {
+        ensureMinibarSettingsDefaults(db);
+        const lc = computeMinibarLateCharges({
+          principalAmount,
+          escalationState: escForPayer,
+          settings: db.minibarSettings
+        });
+        if (lc.active && lc.totalCharges > 0.01) {
+          lateChargesAmount = lc.totalCharges;
+          appliedLateChargesDetail = lc;
+          orderItems.push({
+            productId: "minibar_late_charges",
+            productName: `Encargos Moratórios (Multa ${lc.finePct}% + Juros ${lc.monthlyInterestPct}% a.m. • ${lc.daysInArrears}d)`,
+            quantity: 1,
+            unitPrice: lc.totalCharges,
+            totalPrice: lc.totalCharges,
+            isCourtesy: false
+          });
+          totalAmount = lc.totalWithCharges;
+        }
+      }
+    }
+
     const orderId = existingOrder ? existingOrder.id : `ORD-MB-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const cleanDoc = finalGuestDoc;
     const cleanEmail = finalGuestEmail;
@@ -131369,7 +133152,12 @@ app.post("/api/minibar/orders", async (req, res) => {
         if (recordedSelectedLaunchItems.length > 0) existingOrder.selectedLaunchItems = recordedSelectedLaunchItems;
         existingOrder.updatedAt = new Date().toISOString();
         if (orderItems.length > 0) existingOrder.items = orderItems;
-        if (totalAmount > 0) existingOrder.totalAmount = totalAmount;
+        if (totalAmount > 0) {
+          existingOrder.totalAmount = totalAmount;
+          existingOrder.principalAmount = principalAmount;
+          existingOrder.lateChargesAmount = lateChargesAmount;
+          if (appliedLateChargesDetail) existingOrder.lateCharges = appliedLateChargesDetail;
+        }
         saveDatabase("minibar_order_updated_card");
 
         return res.json({
@@ -131399,6 +133187,9 @@ app.post("/api/minibar/orders", async (req, res) => {
         selectedLaunchItems: recordedSelectedLaunchItems,
         partialMode: partialMode || "full",
         settlesLaunchOrders,
+        principalAmount,
+        lateChargesAmount,
+        lateCharges: appliedLateChargesDetail,
         totalAmount,
         paymentMethod: "credit_card",
         paymentStatus: "pendente",
@@ -131578,7 +133369,12 @@ app.post("/api/minibar/orders", async (req, res) => {
       if (recordedSelectedLaunchItems.length > 0) existingOrder.selectedLaunchItems = recordedSelectedLaunchItems;
       existingOrder.updatedAt = new Date().toISOString();
       if (orderItems.length > 0) existingOrder.items = orderItems;
-      if (totalAmount > 0) existingOrder.totalAmount = totalAmount;
+      if (totalAmount > 0) {
+        existingOrder.totalAmount = totalAmount;
+        existingOrder.principalAmount = principalAmount;
+        existingOrder.lateChargesAmount = lateChargesAmount;
+        if (appliedLateChargesDetail) existingOrder.lateCharges = appliedLateChargesDetail;
+      }
       saveDatabase("minibar_order_updated_pix");
 
       return res.json({
@@ -131611,6 +133407,9 @@ app.post("/api/minibar/orders", async (req, res) => {
       selectedLaunchItems: recordedSelectedLaunchItems,
       partialMode: partialMode || "full",
       settlesLaunchOrders,
+      principalAmount,
+      lateChargesAmount,
+      lateCharges: appliedLateChargesDetail,
       totalAmount,
       paymentMethod: "pix",
       paymentStatus: "pendente",
@@ -137437,7 +139236,18 @@ app.put("/api/minibar/settings", (req, res) => {
       "sendPaymentConfirmationWhatsApp",
       "paymentConfirmationWhatsAppTemplate",
       "sendCourtesyOnlyCheckoutWhatsApp",
-      "courtesyOnlyCheckoutWhatsAppTemplate"
+      "courtesyOnlyCheckoutWhatsAppTemplate",
+      "escalationEnabled",
+      "escalationStage1DelayHours",
+      "escalationStage2DelayDays",
+      "escalationIncludeAllRetroactive",
+      "escalationPauseOnWhatsAppReply",
+      "escalationFinePct",
+      "escalationMonthlyInterestPct",
+      "escalationBoletoDueDays",
+      "escalationBoletoMinAmount",
+      "escalationCorporateAutoNotify",
+      "escalationLegalEmails"
     ];
     if (!isCorpFlatsAdmin && req.body && adminOnlyRuleFields.some(k => req.body[k] !== undefined)) {
       return res.status(403).json({
@@ -137460,7 +139270,18 @@ app.put("/api/minibar/settings", (req, res) => {
       sendPaymentConfirmationWhatsApp,
       paymentConfirmationWhatsAppTemplate,
       sendCourtesyOnlyCheckoutWhatsApp,
-      courtesyOnlyCheckoutWhatsAppTemplate
+      courtesyOnlyCheckoutWhatsAppTemplate,
+      escalationEnabled,
+      escalationStage1DelayHours,
+      escalationStage2DelayDays,
+      escalationIncludeAllRetroactive,
+      escalationPauseOnWhatsAppReply,
+      escalationFinePct,
+      escalationMonthlyInterestPct,
+      escalationBoletoDueDays,
+      escalationBoletoMinAmount,
+      escalationCorporateAutoNotify,
+      escalationLegalEmails
     } = req.body || {};
 
     if (restockerWorkWhatsapp !== undefined) {
@@ -137517,6 +139338,45 @@ app.put("/api/minibar/settings", (req, res) => {
       const cleanCourtesyTpl = String(courtesyOnlyCheckoutWhatsAppTemplate || "").trim();
       db.minibarSettings.courtesyOnlyCheckoutWhatsAppTemplate =
         cleanCourtesyTpl || DEFAULT_MINIBAR_COURTESY_ONLY_WA_TEMPLATE;
+    }
+    if (escalationEnabled !== undefined) {
+      db.minibarSettings.escalationEnabled = Boolean(escalationEnabled);
+    }
+    if (escalationStage1DelayHours !== undefined) {
+      const h1 = parseInt(escalationStage1DelayHours, 10);
+      if (!isNaN(h1)) db.minibarSettings.escalationStage1DelayHours = Math.max(1, Math.min(720, h1));
+    }
+    if (escalationStage2DelayDays !== undefined) {
+      const d2 = parseInt(escalationStage2DelayDays, 10);
+      if (!isNaN(d2)) db.minibarSettings.escalationStage2DelayDays = Math.max(1, Math.min(60, d2));
+    }
+    if (escalationIncludeAllRetroactive !== undefined) {
+      db.minibarSettings.escalationIncludeAllRetroactive = Boolean(escalationIncludeAllRetroactive);
+    }
+    if (escalationPauseOnWhatsAppReply !== undefined) {
+      db.minibarSettings.escalationPauseOnWhatsAppReply = Boolean(escalationPauseOnWhatsAppReply);
+    }
+    if (escalationFinePct !== undefined) {
+      const fp = Number(escalationFinePct);
+      if (Number.isFinite(fp)) db.minibarSettings.escalationFinePct = Math.max(0, Math.min(10, Number(fp.toFixed(2))));
+    }
+    if (escalationMonthlyInterestPct !== undefined) {
+      const ip = Number(escalationMonthlyInterestPct);
+      if (Number.isFinite(ip)) db.minibarSettings.escalationMonthlyInterestPct = Math.max(0, Math.min(10, Number(ip.toFixed(2))));
+    }
+    if (escalationBoletoDueDays !== undefined) {
+      const bd = parseInt(escalationBoletoDueDays, 10);
+      if (!isNaN(bd)) db.minibarSettings.escalationBoletoDueDays = Math.max(1, Math.min(30, bd));
+    }
+    if (escalationBoletoMinAmount !== undefined) {
+      const bm = Number(escalationBoletoMinAmount);
+      if (Number.isFinite(bm)) db.minibarSettings.escalationBoletoMinAmount = Math.max(2.5, Number(bm.toFixed(2)));
+    }
+    if (escalationCorporateAutoNotify !== undefined) {
+      db.minibarSettings.escalationCorporateAutoNotify = Boolean(escalationCorporateAutoNotify);
+    }
+    if (escalationLegalEmails !== undefined) {
+      db.minibarSettings.escalationLegalEmails = String(escalationLegalEmails || "").trim().slice(0, 500);
     }
     db.minibarSettings.updatedAt = new Date().toISOString();
 
@@ -137816,12 +139676,28 @@ app.get("/api/minibar/collections/overview", (req, res) => {
       pendingTotalAmount: Number(
         pendingTargets.reduce((sum, t) => sum + Number(t.pendingAmount || 0), 0).toFixed(2)
       ),
+      pendingTotalWithCharges: Number(
+        pendingTargets.reduce((sum, t) => sum + Number(t.totalDueWithCharges ?? t.pendingAmount ?? 0), 0).toFixed(2)
+      ),
       pausedCount: pendingTargets.filter(t => t.paused).length,
       day7EscalatedCount: pendingTargets.filter(
         t => t.reminderCount >= t.maxDays || Boolean(t.formalNoticeSentAt)
       ).length,
+      stage1RestrictedCount: pendingTargets.filter(t => Number(t.escalation?.stage || 0) === 1).length,
+      stage2JudicialCount: pendingTargets.filter(t => Number(t.escalation?.stage || 0) >= 2).length,
+      contestationHoldCount: pendingTargets.filter(t => Boolean(t.escalation?.contestationHold?.active)).length,
       suspiciousPaidOrdersCount: suspiciousPaidOrders.length
     };
+
+    const enrichedRecentPaid = recentPaidOrders.map(po => {
+      const linkedRes = (db.reservations || []).find(r => r && r.code === po.reservationCode);
+      const escSt = linkedRes?.minibarReminderState?.[String(po.guestIndex || 1)]?.escalation || null;
+      return {
+        ...po,
+        hasClearancePdf: Boolean(escSt && (escSt.clearanceProtocol || Number(escSt.stage || 0) >= 1)),
+        clearanceProtocol: escSt?.clearanceProtocol || null
+      };
+    });
 
     res.json({
       success: true,
@@ -137837,13 +139713,24 @@ app.get("/api/minibar/collections/overview", (req, res) => {
           cfg.paymentConfirmationWhatsAppTemplate || DEFAULT_MINIBAR_PAYMENT_CONFIRMATION_WA_TEMPLATE,
         sendCourtesyOnlyCheckoutWhatsApp: cfg.sendCourtesyOnlyCheckoutWhatsApp !== false,
         courtesyOnlyCheckoutWhatsAppTemplate:
-          cfg.courtesyOnlyCheckoutWhatsAppTemplate || DEFAULT_MINIBAR_COURTESY_ONLY_WA_TEMPLATE
+          cfg.courtesyOnlyCheckoutWhatsAppTemplate || DEFAULT_MINIBAR_COURTESY_ONLY_WA_TEMPLATE,
+        escalationEnabled: cfg.escalationEnabled !== false,
+        escalationStage1DelayHours: Number(cfg.escalationStage1DelayHours ?? 48),
+        escalationStage2DelayDays: Number(cfg.escalationStage2DelayDays ?? 5),
+        escalationIncludeAllRetroactive: cfg.escalationIncludeAllRetroactive !== false,
+        escalationPauseOnWhatsAppReply: cfg.escalationPauseOnWhatsAppReply !== false,
+        escalationFinePct: Number(cfg.escalationFinePct ?? 2),
+        escalationMonthlyInterestPct: Number(cfg.escalationMonthlyInterestPct ?? 1),
+        escalationBoletoDueDays: Number(cfg.escalationBoletoDueDays ?? 5),
+        escalationBoletoMinAmount: Number(cfg.escalationBoletoMinAmount ?? 2.5),
+        escalationCorporateAutoNotify: cfg.escalationCorporateAutoNotify !== false,
+        escalationLegalEmails: String(cfg.escalationLegalEmails || "")
       },
       summary,
       delinquencyStats,
       pendingTargets,
       suspiciousPaidOrders,
-      recentPaidOrders,
+      recentPaidOrders: enrichedRecentPaid,
       lastAuditReport: db.minibarLastAuditReport || null
     });
   } catch (err) {
@@ -138218,6 +140105,351 @@ app.post("/api/minibar/collections/audit-false-paid", async (req, res) => {
       success: true,
       report
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Consulta Rápida de Restrição Cadastral (PMS / Recepção / CRM) ────────────
+app.post("/api/guests/check-restriction", (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && !userAuth) {
+      return res.status(401).json({ success: false, error: "Não autenticado." });
+    }
+    const { guestId, guestName, guestPhone, guestEmail, guestDocument } = req.body || {};
+    const restriction = checkGuestMinibarRestriction({
+      guestId,
+      guestName,
+      guestPhone,
+      guestEmail,
+      guestDocument
+    });
+    res.json({ success: true, restriction });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Liberação Manual de Senha Retida por Restrição de Frigobar (Exclusivo Admin/Dev) ──
+app.post("/api/pms/reservations/:id/release-minibar-hold", (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev"))) {
+      return res.status(403).json({ success: false, error: "Somente a Administração CorpFlats pode liberar manualmente uma senha retida por inadimplência." });
+    }
+    const param = String(req.params.id || "").trim();
+    const numId = Number(param);
+    const r = (db.reservations || []).find(x => x && (x.id === numId || x.code === param || x.reservationCode === param));
+    if (!r) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+
+    const nowIso = new Date().toISOString();
+    const actorName = userAuth?.name || userAuth?.username || "Administrador";
+    const reason = String(req.body?.reason || "Liberação excepcional autorizada pela Administração").trim();
+    r.minibarRestrictionOverrideBy = {
+      id: userAuth?.id || 0,
+      name: actorName,
+      role: userAuth?.role || "admin",
+      at: nowIso,
+      reason
+    };
+    const heldEvent = r.minibarRestrictionHold?.heldTriggerEvent || null;
+    if (r.minibarRestrictionHold) {
+      r.minibarRestrictionHold.active = false;
+      r.minibarRestrictionHold.releasedAt = nowIso;
+      r.minibarRestrictionHold.releasedBy = actorName;
+      r.minibarRestrictionHold.releaseReason = reason;
+    }
+    if (r.receptionAlert && r.receptionAlert.includes("RESTRIÇÃO FRIGOBAR")) {
+      r.receptionAlert = "";
+    }
+    logAuditEvent({
+      level: "warn",
+      category: "financial",
+      action: "MINIBAR_RESTRICTION_HOLD_MANUAL_RELEASE",
+      actor: userAuth ? { id: userAuth.id, name: actorName, role: userAuth.role } : { id: 0, name: actorName, role: "admin" },
+      details: { reservationCode: r.code, flatNumber: r.flatNumber, reason }
+    });
+    saveDatabase("minibar_hold_manual_release");
+    if (heldEvent && typeof triggerImmediateWhatsApp === "function") {
+      triggerImmediateWhatsApp(db, saveDatabase, heldEvent, r).catch(() => {});
+    }
+    res.json({ success: true, reservationCode: r.code, message: "Retenção liberada manualmente pela Administração." });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ── Governança de Escalonamento Pós-Formal (Etapa 1 / Etapa 2 / Contestação / Encargos / PDFs) ──
+app.post("/api/minibar/collections/escalate-now", async (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev"))) {
+      return res.status(403).json({ success: false, error: "Ação restrita à Administração CorpFlats." });
+    }
+    const { reservationCode, guestIndex = 1, targetStage = null } = req.body || {};
+    if (!reservationCode) {
+      return res.status(400).json({ success: false, error: "Código da reserva (reservationCode) é obrigatório." });
+    }
+    const actorName = userAuth?.name || userAuth?.username || "Administrador";
+    const result = await processMinibarPostFormalEscalations({
+      force: true,
+      targetReservationCode: String(reservationCode).trim(),
+      targetGuestIndex: Number(guestIndex) || 1,
+      targetStage: targetStage ? Number(targetStage) : null,
+      actorName
+    });
+    const first = (result.results || [])[0] || null;
+    if (!first) {
+      return res.status(404).json({
+        success: false,
+        error: "Nenhuma pendência elegível para escalonamento foi encontrada para esta reserva/cota."
+      });
+    }
+    res.json({ success: true, ...result, result: first, message: first.message });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/minibar/collections/contestation/resolve", (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev"))) {
+      return res.status(403).json({ success: false, error: "Ação restrita à Administração CorpFlats." });
+    }
+    const { reservationCode, guestIndex = 1, action = "resume", notes = "" } = req.body || {};
+    const reservation = (db.reservations || []).find(r => r && (r.code === reservationCode || String(r.id) === String(reservationCode)));
+    if (!reservation) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+    const gKey = String(Number(guestIndex) || 1);
+    if (!reservation.minibarReminderState?.[gKey]) {
+      return res.status(404).json({ success: false, error: "Histórico de cobrança não encontrado para esta cota." });
+    }
+    const remState = reservation.minibarReminderState[gKey];
+    const esc = ensureEscalationState(remState);
+    const nowIso = new Date().toISOString();
+    const actorName = userAuth?.name || userAuth?.username || "Administrador";
+    if (!esc.contestationHold) esc.contestationHold = {};
+    esc.contestationHold.active = false;
+    esc.contestationHold.reviewedAt = nowIso;
+    esc.contestationHold.reviewedBy = actorName;
+    esc.contestationHold.reviewNotes = String(notes || "").trim();
+    if (action === "keep_paused") {
+      remState.paused = true;
+      remState.pausedAt = nowIso;
+      remState.pausedReason = String(notes || "Pausado após revisão de contestação WhatsApp").trim();
+      esc.legalStatus = "em_acordo";
+    } else {
+      remState.paused = false;
+      esc.legalStatus = Number(esc.stage || 0) >= 2 ? "dossier_sent" : (Number(esc.stage || 0) === 1 ? "restricted" : "none");
+    }
+    esc.legalStatusUpdatedAt = nowIso;
+    esc.events.push({
+      at: nowIso,
+      type: "contestation_reviewed",
+      title: action === "keep_paused" ? "Contestação Revisada — Mantido em Acordo/Pausa" : "Contestação Revisada — Escalonamento Liberado",
+      detail: `${actorName}${notes ? `: ${notes}` : ""}`
+    });
+    saveDatabase("minibar_contestation_resolved");
+    res.json({ success: true, escalation: esc, message: "Revisão de contestação registrada com sucesso." });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/minibar/collections/waive-charges", (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev"))) {
+      return res.status(403).json({ success: false, error: "Ação restrita à Administração CorpFlats." });
+    }
+    const { reservationCode, guestIndex = 1, waived = true, reason = "" } = req.body || {};
+    const reservation = (db.reservations || []).find(r => r && (r.code === reservationCode || String(r.id) === String(reservationCode)));
+    if (!reservation) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+    if (!reservation.minibarReminderState) reservation.minibarReminderState = {};
+    const gKey = String(Number(guestIndex) || 1);
+    if (!reservation.minibarReminderState[gKey]) {
+      reservation.minibarReminderState[gKey] = { reminderCount: 0, paused: false, formalNoticeSentAt: null, history: [] };
+    }
+    const esc = ensureEscalationState(reservation.minibarReminderState[gKey]);
+    const nowIso = new Date().toISOString();
+    const actorName = userAuth?.name || userAuth?.username || "Administrador";
+    esc.chargesWaived = Boolean(waived);
+    esc.chargesWaivedAt = esc.chargesWaived ? nowIso : null;
+    esc.chargesWaivedBy = esc.chargesWaived ? actorName : null;
+    esc.chargesWaivedReason = esc.chargesWaived ? String(reason || "Abono de encargos autorizado em acordo amigável").trim() : "";
+    esc.events.push({
+      at: nowIso,
+      type: esc.chargesWaived ? "charges_waived" : "charges_restored",
+      title: esc.chargesWaived ? "Encargos Moratórios Abonados (Acordo)" : "Encargos Moratórios Reativados",
+      detail: `${actorName}${esc.chargesWaivedReason ? `: ${esc.chargesWaivedReason}` : ""}`
+    });
+    saveDatabase("minibar_late_charges_waived");
+    res.json({ success: true, escalation: esc, message: esc.chargesWaived ? "Encargos moratórios abonados com sucesso." : "Encargos moratórios reativados." });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/minibar/collections/legal-status", (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev"))) {
+      return res.status(403).json({ success: false, error: "Ação restrita à Administração CorpFlats." });
+    }
+    const { reservationCode, guestIndex = 1, legalStatus, notes = "" } = req.body || {};
+    if (!legalStatus || !LEGAL_STATUS_LABELS[legalStatus]) {
+      return res.status(400).json({ success: false, error: "Status jurídico inválido." });
+    }
+    const reservation = (db.reservations || []).find(r => r && (r.code === reservationCode || String(r.id) === String(reservationCode)));
+    if (!reservation) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+    if (!reservation.minibarReminderState) reservation.minibarReminderState = {};
+    const gKey = String(Number(guestIndex) || 1);
+    if (!reservation.minibarReminderState[gKey]) {
+      reservation.minibarReminderState[gKey] = { reminderCount: 0, paused: false, formalNoticeSentAt: null, history: [] };
+    }
+    const esc = ensureEscalationState(reservation.minibarReminderState[gKey]);
+    const nowIso = new Date().toISOString();
+    const actorName = userAuth?.name || userAuth?.username || "Administrador";
+    esc.legalStatus = legalStatus;
+    esc.legalStatusUpdatedAt = nowIso;
+    esc.legalStatusNotes = String(notes || "").trim();
+    esc.events.push({
+      at: nowIso,
+      type: "legal_status_updated",
+      title: `Status Jurídico: ${LEGAL_STATUS_LABELS[legalStatus]}`,
+      detail: `${actorName}${esc.legalStatusNotes ? ` — ${esc.legalStatusNotes}` : ""}`
+    });
+    logAuditEvent({
+      level: "info",
+      category: "financial",
+      action: "MINIBAR_LEGAL_STATUS_UPDATED",
+      actor: userAuth ? { id: userAuth.id, name: actorName, role: userAuth.role } : { id: 0, name: actorName, role: "admin" },
+      details: { reservationCode: reservation.code, guestIndex: Number(gKey), legalStatus, notes: esc.legalStatusNotes }
+    });
+    saveDatabase("minibar_legal_status_updated");
+    res.json({ success: true, escalation: esc, label: LEGAL_STATUS_LABELS[legalStatus] });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/minibar/collections/dossier-pdf", async (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && !isMinibarAdmin(userAuth)) {
+      return res.status(403).json({ success: false, error: "Acesso restrito ao Gestor e Administração." });
+    }
+    const reservationCode = String(req.query?.reservationCode || "").trim();
+    const guestIndex = Number(req.query?.guestIndex || 1);
+    const reservation = (db.reservations || []).find(r => r && (r.code === reservationCode || String(r.id) === reservationCode));
+    if (!reservation) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+
+    const flatStr = String(reservation.flatNumber || reservation.flatId || "").trim();
+    const stmt = buildReservationMinibarStatement(reservation, flatStr);
+    const share = (stmt?.splitBreakdown?.shares || []).find(s => Number(s.guestIndex || 1) === guestIndex) || null;
+    const remState = reservation.minibarReminderState?.[String(guestIndex)] || {};
+    const esc = ensureEscalationState(remState);
+    const principalAmt = Number(share?.amount ?? stmt?.pendingBalance ?? 0);
+    const lateCharges = computeMinibarLateCharges({
+      principalAmount: principalAmt,
+      escalationState: esc,
+      settings: db.minibarSettings || {}
+    });
+    const target = {
+      reservationCode: reservation.code,
+      flatNumber: flatStr,
+      guestIndex,
+      guestName: share?.guestName || reservation.guestName || "Hóspede",
+      guestRole: guestIndex > 1 ? "acompanhante" : "titular",
+      guestPhone: share?.phone || (guestIndex === 1 ? reservation.guestPhone : ""),
+      guestEmail: share?.email || (guestIndex === 1 ? reservation.guestEmail : ""),
+      guestDocument: share?.document || share?.cpf || (guestIndex === 1 ? reservation.guestDocument : ""),
+      items: share?.items || stmt?.pendingLaunchedItems || [],
+      itemsSummary: (stmt?.pendingLaunchedItems || []).map(it => `${it.remainingQuantity ?? it.quantity}x ${it.productName}`).join(", "),
+      referenceDateYmd: resolveReservationMinibarReferenceDateYmd(reservation, flatStr),
+      referenceDateBr: formatMinibarDateBr(resolveReservationMinibarReferenceDateYmd(reservation, flatStr))
+    };
+    const identity = resolveDebtorLegalIdentity(db, reservation, target);
+    const linkedBoleto = esc.boletoId ? (db.boletos || []).find(b => b && b.id === esc.boletoId) : null;
+    const resInspections = (db.minibarInspections || []).filter(
+      i => i && ((reservation.code && i.reservationCode === reservation.code) || String(i.reservationId) === String(reservation.id))
+    );
+    const pdfOut = await generateMinibarLegalDossierPdf({
+      reservation,
+      target,
+      identity,
+      lateCharges,
+      boleto: linkedBoleto,
+      inspections: resInspections,
+      reminderHistory: remState.history || [],
+      escalationEvents: esc.events || [],
+      boletoSkippedReason: esc.boletoSkippedReason || null,
+      uploadToR2: false
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${pdfOut.fileName}"`);
+    return res.send(pdfOut.buffer);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get("/api/minibar/collections/clearance-pdf", async (req, res) => {
+  try {
+    const userAuth = getAuthUser(req);
+    const isTestBypass = process.env.NODE_ENV === "test" && req.headers["x-enforce-auth"] !== "true";
+    if (!isTestBypass && !isMinibarAdmin(userAuth)) {
+      return res.status(403).json({ success: false, error: "Acesso restrito ao Gestor e Administração." });
+    }
+    const reservationCode = String(req.query?.reservationCode || "").trim();
+    const guestIndex = Number(req.query?.guestIndex || 1);
+    const reservation = (db.reservations || []).find(r => r && (r.code === reservationCode || String(r.id) === reservationCode));
+    if (!reservation) return res.status(404).json({ success: false, error: "Reserva não encontrada." });
+
+    const flatStr = String(reservation.flatNumber || reservation.flatId || "").trim();
+    const paidOrder = (db.minibarOrders || [])
+      .filter(o => o && o.paymentStatus === "pago" && doesMinibarOrderMatchReservation(o, reservation) && Number(o.guestIndex || 1) === guestIndex)
+      .sort((a, b) => String(b.paidAt || "").localeCompare(String(a.paidAt || "")))[0] || null;
+    const remState = reservation.minibarReminderState?.[String(guestIndex)] || {};
+    const esc = ensureEscalationState(remState);
+    const linkedBoleto = esc.boletoId ? (db.boletos || []).find(b => b && b.id === esc.boletoId) : null;
+
+    const target = {
+      reservationCode: reservation.code,
+      flatNumber: flatStr,
+      guestIndex,
+      guestName: paidOrder?.guestName || reservation.guestName || "Hóspede",
+      guestPhone: paidOrder?.guestPhone || reservation.guestPhone || "",
+      guestEmail: paidOrder?.guestEmail || reservation.guestEmail || "",
+      guestDocument: paidOrder?.guestDocument || reservation.guestDocument || "",
+      pendingAmount: Number(paidOrder?.totalAmount || 0)
+    };
+    const identity = resolveDebtorLegalIdentity(db, reservation, target);
+    const pdfOut = await generateMinibarClearanceLetterPdf({
+      reservation,
+      target,
+      identity,
+      paymentInfo: {
+        amount: Number(paidOrder?.paidAmount || paidOrder?.totalAmount || linkedBoleto?.paidAmount || 0),
+        paidAt: paidOrder?.paidAt || esc.clearanceSentAt || new Date().toISOString(),
+        paymentMethod: paidOrder?.paymentMethod || "pix",
+        endToEndId: paidOrder?.pixEndToEndId || linkedBoleto?.pixEndToEndId || null,
+        orderId: paidOrder?.id || null
+      },
+      boleto: linkedBoleto,
+      uploadToR2: false
+    });
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${pdfOut.fileName}"`);
+    return res.send(pdfOut.buffer);
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -139926,13 +142158,15 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
       }, 60000);
     }, 20000);
 
-    // Motor periódico de avisos diários de cobrança de Frigobar pós-check-out (D+1 a D+7, a cada 15 min)
+    // Motor periódico de avisos diários de cobrança de Frigobar pós-check-out (D+1 a D+7 + Escalonamento Etapas 1/2, a cada 15 min)
     setTimeout(() => {
       setInterval(() => {
         if (pgPool && !pgHydratedSuccessfully) return;
-        processDailyMinibarPaymentReminders({ force: false }).catch(err => {
-          console.warn("[Minibar Daily Reminder Scheduler] Aviso:", err?.message || err);
-        });
+        processDailyMinibarPaymentReminders({ force: false })
+          .then(() => processMinibarPostFormalEscalations({ force: false }))
+          .catch(err => {
+            console.warn("[Minibar Daily Reminder / Escalation Scheduler] Aviso:", err?.message || err);
+          });
       }, 15 * 60 * 1000);
     }, 45000);
 
@@ -140079,6 +142313,10 @@ export {
   collectPendingMinibarCollectionTargets,
   computeMinibarDelinquencyStats,
   processDailyMinibarPaymentReminders,
+  processMinibarPostFormalEscalations,
+  checkGuestMinibarRestriction,
+  applyMinibarRestrictionHoldIfNeeded,
+  rehabilitateMinibarDelinquentOnSettlement,
   setMinibarTestHooks,
   buildReservationMinibarStatement,
   runCheckoutAutoBillingAndNfse,

@@ -1082,6 +1082,7 @@ export function BookingFunnelModal({
   }, [currentStep, requesterType])
   const [isProcessing, setIsProcessing] = useState(false)
   const [confirmedReservation, setConfirmedReservation] = useState<any | null>(null)
+  const [minibarRestrictionBlock, setMinibarRestrictionBlock] = useState<any | null>(null)
   const [pixData, setPixData] = useState<any | null>(null)
   const [mpInitPoint, setMpInitPoint] = useState<string | null>(null)
   const [pixCopied, setPixCopied] = useState(false)
@@ -2367,6 +2368,8 @@ export function BookingFunnelModal({
         } catch {}
         setCurrentStep(4)
         if (onSuccessBooking) onSuccessBooking(data.reservation)
+      } else if (res.status === 403 && data?.code === "GUEST_MINIBAR_RESTRICTION" && data?.restriction) {
+        setMinibarRestrictionBlock(data.restriction)
       } else {
         toast({
           variant: "destructive",
@@ -4095,6 +4098,53 @@ export function BookingFunnelModal({
                   className="w-full text-[11px] text-slate-400 hover:text-slate-600 font-semibold min-h-[36px]"
                 >
                   Fechar janela mesmo assim
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+        {minibarRestrictionBlock && (
+          <div className="fixed inset-0 z-[70] bg-[#091E26]/75 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white border border-[#C5A059]/50 rounded-[24px] p-6 shadow-2xl space-y-4">
+              <div className="space-y-1">
+                <span className="text-[10px] font-black uppercase tracking-widest text-[#C5A059] block">
+                  Atendimento CorpFlats
+                </span>
+                <h3 className="text-base font-extrabold text-[#091E26]">
+                  Regularização Necessária para Nova Reserva
+                </h3>
+                <p className="text-xs text-[#475569] leading-relaxed">
+                  Identificamos uma pendência de frigobar referente a uma estadia anterior. Assim que quitada pelo link oficial abaixo, seu cadastro é desbloqueado automaticamente na hora.
+                </p>
+              </div>
+              <div className="p-3.5 rounded-2xl bg-[#091E26] text-white border border-[#C5A059]/40 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-300">Reserva de Origem:</span>
+                  <strong className="font-mono">{minibarRestrictionBlock.primaryDebt?.reservationCode || "—"}</strong>
+                </div>
+                <div className="flex items-center justify-between text-sm pt-1 border-t border-white/10">
+                  <span className="text-slate-200">Total Atualizado:</span>
+                  <strong className="font-mono text-[#E5C98B]">
+                    R$ {Number(minibarRestrictionBlock.totalWithCharges || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                  </strong>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {minibarRestrictionBlock.primaryPaymentUrl && (
+                  <a
+                    href={minibarRestrictionBlock.primaryPaymentUrl}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/50 font-bold text-xs flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <span>Regularizar Pendência e Desbloquear Agora</span>
+                  </a>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setMinibarRestrictionBlock(null)}
+                  className="w-full rounded-xl text-xs font-bold"
+                >
+                  Voltar
                 </Button>
               </div>
             </div>

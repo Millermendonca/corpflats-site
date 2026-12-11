@@ -185,8 +185,19 @@ export function isWbpAutoMode(db = null) {
 export function getChannexConfig(db = null) {
   loadWbpEnvFiles();
   const saved = db?.settings?.channex_config || {};
-  const environment = saved.environment || process.env.CHANNEX_ENVIRONMENT || DEFAULT_CHANNEX_CONFIG.environment;
+  const envEnvironment = String(process.env.CHANNEX_ENVIRONMENT || "").trim().toLowerCase();
+  const hasValidEnvEnvironment = Object.values(CHANNEX_ENVIRONMENTS).includes(envEnvironment);
+  const savedEnvironment = String(saved.environment || "").trim().toLowerCase();
+  const hasValidSavedEnvironment = Object.values(CHANNEX_ENVIRONMENTS).includes(savedEnvironment);
+  // process.env.CHANNEX_ENVIRONMENT takes strict precedence over stale persisted DB environment
+  const environment = hasValidEnvEnvironment
+    ? envEnvironment
+    : (hasValidSavedEnvironment ? savedEnvironment : DEFAULT_CHANNEX_CONFIG.environment);
   const isProduction = environment === CHANNEX_ENVIRONMENTS.PRODUCTION;
+  // When process.env switches environment (e.g. staging -> production), ignore stale saved entities/URLs/keys from the other environment
+  const isSavedEnvMismatched = Boolean(hasValidSavedEnvironment && savedEnvironment !== environment);
+  const effSaved = isSavedEnvMismatched ? {} : saved;
+
   const defaultBaseUrl = isProduction
     ? "https://app.channex.io/api/v1"
     : DEFAULT_CHANNEX_CONFIG.baseUrl;
@@ -197,8 +208,8 @@ export function getChannexConfig(db = null) {
   const envRoomTypeQueen = process.env.CHANNEX_ROOM_TYPE_QUEEN_ID || "";
   const envRoomTypeTwin = process.env.CHANNEX_ROOM_TYPE_TWIN_ID || "";
   const resolvedRoomTypes =
-    saved.roomTypes && typeof saved.roomTypes === "object"
-      ? saved.roomTypes
+    effSaved.roomTypes && typeof effSaved.roomTypes === "object"
+      ? effSaved.roomTypes
       : (envRoomTypeQueen || envRoomTypeTwin)
         ? {
             flat_queen: {
@@ -225,8 +236,8 @@ export function getChannexConfig(db = null) {
         : null;
 
   const resolvedRatePlans =
-    saved.ratePlans && typeof saved.ratePlans === "object"
-      ? saved.ratePlans
+    effSaved.ratePlans && typeof effSaved.ratePlans === "object"
+      ? effSaved.ratePlans
       : resolvedRoomTypes
         ? {
             queen_sem_cafe: resolvedRoomTypes.flat_queen?.ratePlans?.sem_cafe || "",
@@ -238,53 +249,60 @@ export function getChannexConfig(db = null) {
           }
         : null;
 
+  const safeSavedBaseUrl = effSaved.baseUrl && (!isProduction || !String(effSaved.baseUrl).includes("staging.channex.io"))
+    ? effSaved.baseUrl
+    : "";
+  const safeSavedAppOrigin = effSaved.appOrigin && (!isProduction || !String(effSaved.appOrigin).includes("staging.channex.io"))
+    ? effSaved.appOrigin
+    : "";
+
   return {
-    provider: process.env.OTA_PROVIDER || saved.provider || DEFAULT_CHANNEX_CONFIG.provider,
+    provider: process.env.OTA_PROVIDER || effSaved.provider || DEFAULT_CHANNEX_CONFIG.provider,
     mode: getIntegrationMode(db),
     environment,
-    baseUrl: saved.baseUrl || process.env.CHANNEX_BASE_URL || defaultBaseUrl,
-    appOrigin: saved.appOrigin || process.env.CHANNEX_APP_ORIGIN || defaultAppOrigin,
+    baseUrl: process.env.CHANNEX_BASE_URL || safeSavedBaseUrl || defaultBaseUrl,
+    appOrigin: process.env.CHANNEX_APP_ORIGIN || safeSavedAppOrigin || defaultAppOrigin,
     apiKey:
-      saved.apiKey ||
       process.env.CHANNEX_API_KEY ||
+      effSaved.apiKey ||
       (!isProduction && !isTestEnv() ? (process.env.CHANNEX_STAGING_API_KEY || DEFAULT_CHANNEX_CONFIG.stagingApiKey) : "") ||
       "",
     webhookSecret:
-      saved.webhookSecret ||
       process.env.CHANNEX_WEBHOOK_SECRET ||
+      effSaved.webhookSecret ||
       process.env.WBP_SHARED_SECRET ||
       "",
-    webhookId: saved.webhookId || process.env.CHANNEX_WEBHOOK_ID || "",
-    signingKeyId: saved.signingKeyId || process.env.CHANNEX_SIGNING_KEY_ID || "",
-    billingAccountId: saved.billingAccountId || process.env.CHANNEX_BILLING_ACCOUNT_ID || "",
-    propertyId: saved.propertyId || process.env.CHANNEX_PROPERTY_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.propertyId),
-    groupId: saved.groupId || process.env.CHANNEX_GROUP_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.groupId),
-    roomTypeId: saved.roomTypeId || process.env.CHANNEX_ROOM_TYPE_ID || resolvedRoomTypes?.flat_queen?.roomTypeId || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.roomTypeId),
-    ratePlanSemCafeId: saved.ratePlanSemCafeId || process.env.CHANNEX_RATE_PLAN_SEM_CAFE_ID || resolvedRatePlans?.queen_sem_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId),
-    ratePlanComCafeId: saved.ratePlanComCafeId || process.env.CHANNEX_RATE_PLAN_COM_CAFE_ID || resolvedRatePlans?.queen_com_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId),
-    ratePlanSemCafeOptionIds: Array.isArray(saved.ratePlanSemCafeOptionIds)
-      ? saved.ratePlanSemCafeOptionIds
+    webhookId: effSaved.webhookId || process.env.CHANNEX_WEBHOOK_ID || "",
+    signingKeyId: effSaved.signingKeyId || process.env.CHANNEX_SIGNING_KEY_ID || "",
+    billingAccountId: effSaved.billingAccountId || process.env.CHANNEX_BILLING_ACCOUNT_ID || "",
+    propertyId: effSaved.propertyId || process.env.CHANNEX_PROPERTY_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.propertyId),
+    groupId: effSaved.groupId || process.env.CHANNEX_GROUP_ID || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.groupId),
+    roomTypeId: effSaved.roomTypeId || process.env.CHANNEX_ROOM_TYPE_ID || resolvedRoomTypes?.flat_queen?.roomTypeId || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.roomTypeId),
+    ratePlanSemCafeId: effSaved.ratePlanSemCafeId || process.env.CHANNEX_RATE_PLAN_SEM_CAFE_ID || resolvedRatePlans?.queen_sem_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeId),
+    ratePlanComCafeId: effSaved.ratePlanComCafeId || process.env.CHANNEX_RATE_PLAN_COM_CAFE_ID || resolvedRatePlans?.queen_com_cafe || (isProduction ? "" : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeId),
+    ratePlanSemCafeOptionIds: Array.isArray(effSaved.ratePlanSemCafeOptionIds)
+      ? effSaved.ratePlanSemCafeOptionIds
       : (isProduction ? [] : DEFAULT_CHANNEX_CONFIG.ratePlanSemCafeOptionIds),
-    ratePlanComCafeOptionIds: Array.isArray(saved.ratePlanComCafeOptionIds)
-      ? saved.ratePlanComCafeOptionIds
+    ratePlanComCafeOptionIds: Array.isArray(effSaved.ratePlanComCafeOptionIds)
+      ? effSaved.ratePlanComCafeOptionIds
       : (isProduction ? [] : DEFAULT_CHANNEX_CONFIG.ratePlanComCafeOptionIds),
     roomTypes: resolvedRoomTypes,
     ratePlans: resolvedRatePlans,
-    ratePlanOptionIds: saved.ratePlanOptionIds && typeof saved.ratePlanOptionIds === "object" ? saved.ratePlanOptionIds : null,
-    channelRatePlans: saved.channelRatePlans || null,
-    channels: saved.channels || null,
-    bookingSemCafeChannelId: saved.bookingSemCafeChannelId || process.env.CHANNEX_BOOKING_SEM_CAFE_CHANNEL_ID || "",
-    bookingComCafeChannelId: saved.bookingComCafeChannelId || process.env.CHANNEX_BOOKING_COM_CAFE_CHANNEL_ID || "",
-    airbnbChannelId: saved.airbnbChannelId || process.env.CHANNEX_AIRBNB_CHANNEL_ID || "",
-    bookingSemCafeHotelId: saved.bookingSemCafeHotelId || process.env.BOOKING_SEM_CAFE_HOTEL_ID || "13017905",
-    bookingComCafeHotelId: saved.bookingComCafeHotelId || process.env.BOOKING_COM_CAFE_HOTEL_ID || "7534145",
-    airbnbSemCafeListingIds: Array.isArray(saved.airbnbSemCafeListingIds) ? saved.airbnbSemCafeListingIds : [],
-    airbnbComCafeListingIds: Array.isArray(saved.airbnbComCafeListingIds) ? saved.airbnbComCafeListingIds : [],
-    airbnbTwinListingIds: Array.isArray(saved.airbnbTwinListingIds) ? saved.airbnbTwinListingIds : [],
-    minStayType: saved.minStayType || process.env.CHANNEX_MIN_STAY_TYPE || DEFAULT_CHANNEX_CONFIG.minStayType,
-    currency: process.env.CHANNEX_CURRENCY || saved.currency || DEFAULT_CHANNEX_CONFIG.currency,
-    timezone: process.env.CHANNEX_TIMEZONE || saved.timezone || DEFAULT_CHANNEX_CONFIG.timezone,
-    stateLengthDays: parseInt(process.env.CHANNEX_STATE_LENGTH_DAYS || String(saved.stateLengthDays || DEFAULT_CHANNEX_CONFIG.stateLengthDays), 10),
+    ratePlanOptionIds: effSaved.ratePlanOptionIds && typeof effSaved.ratePlanOptionIds === "object" ? effSaved.ratePlanOptionIds : null,
+    channelRatePlans: effSaved.channelRatePlans || null,
+    channels: effSaved.channels || null,
+    bookingSemCafeChannelId: effSaved.bookingSemCafeChannelId || process.env.CHANNEX_BOOKING_SEM_CAFE_CHANNEL_ID || "",
+    bookingComCafeChannelId: effSaved.bookingComCafeChannelId || process.env.CHANNEX_BOOKING_COM_CAFE_CHANNEL_ID || "",
+    airbnbChannelId: effSaved.airbnbChannelId || process.env.CHANNEX_AIRBNB_CHANNEL_ID || "",
+    bookingSemCafeHotelId: effSaved.bookingSemCafeHotelId || saved.bookingSemCafeHotelId || process.env.BOOKING_SEM_CAFE_HOTEL_ID || "13017905",
+    bookingComCafeHotelId: effSaved.bookingComCafeHotelId || saved.bookingComCafeHotelId || process.env.BOOKING_COM_CAFE_HOTEL_ID || "7534145",
+    airbnbSemCafeListingIds: Array.isArray(effSaved.airbnbSemCafeListingIds) ? effSaved.airbnbSemCafeListingIds : (Array.isArray(saved.airbnbSemCafeListingIds) ? saved.airbnbSemCafeListingIds : []),
+    airbnbComCafeListingIds: Array.isArray(effSaved.airbnbComCafeListingIds) ? effSaved.airbnbComCafeListingIds : (Array.isArray(saved.airbnbComCafeListingIds) ? saved.airbnbComCafeListingIds : []),
+    airbnbTwinListingIds: Array.isArray(effSaved.airbnbTwinListingIds) ? effSaved.airbnbTwinListingIds : (Array.isArray(saved.airbnbTwinListingIds) ? saved.airbnbTwinListingIds : []),
+    minStayType: effSaved.minStayType || saved.minStayType || process.env.CHANNEX_MIN_STAY_TYPE || DEFAULT_CHANNEX_CONFIG.minStayType,
+    currency: process.env.CHANNEX_CURRENCY || effSaved.currency || DEFAULT_CHANNEX_CONFIG.currency,
+    timezone: process.env.CHANNEX_TIMEZONE || effSaved.timezone || DEFAULT_CHANNEX_CONFIG.timezone,
+    stateLengthDays: parseInt(process.env.CHANNEX_STATE_LENGTH_DAYS || String(effSaved.stateLengthDays || DEFAULT_CHANNEX_CONFIG.stateLengthDays), 10),
     availabilityRateLimitPerMin: parseInt(process.env.CHANNEX_AVAIL_LIMIT_PER_MIN || "10", 10),
     restrictionsRateLimitPerMin: parseInt(process.env.CHANNEX_RESTRICTIONS_LIMIT_PER_MIN || "10", 10),
     rateLimitPauseMs: parseInt(process.env.CHANNEX_RATE_LIMIT_PAUSE_MS || "60000", 10),

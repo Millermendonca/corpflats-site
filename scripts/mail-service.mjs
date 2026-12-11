@@ -2361,8 +2361,8 @@ export function hasReceptionEmailInComms(reservation, db = {}, options = {}) {
     if (!isToReception) return false;
 
     const trigger = String(c.metadata?.trigger || "").trim();
-    // CRÍTICO: "pre_checkin_completed" é o e-mail espelho enviado ao HÓSPEDE, nunca à recepção
-    if (trigger === "pre_checkin_completed") return false;
+    // CRÍTICO: "pre_checkin_completed" / "pre_checkin_resign_in_house" são e-mails espelho enviados ao HÓSPEDE, nunca à recepção
+    if (trigger === "pre_checkin_completed" || trigger === "pre_checkin_resign_in_house") return false;
 
     const isReceptionDispatch =
       trigger === "morning_checkin_07h" ||
@@ -5021,7 +5021,7 @@ export function isEmailAddressedToReception(commOrParams, db = null) {
   if (commOrParams.type && commOrParams.type !== "email") return false;
   if (commOrParams.direction === "inbound") return false;
   const trigger = String(commOrParams.metadata?.trigger || commOrParams.trigger || "").trim();
-  if (trigger === "pre_checkin_completed") return false;
+  if (trigger === "pre_checkin_completed" || trigger === "pre_checkin_resign_in_house") return false;
 
   const receptionAddrs = getReceptionEmailAddresses(db);
   const allRecipients = [
