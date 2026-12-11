@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { cleanWhatsAppPhone, buildDirectWaWebUrl, sendDirectZapiWithFallback } from "@/hooks/use-quick-messages";
+import { resolveReservationCardPricing } from "@/lib/card-pricing";
 import { useToast } from "@/hooks/use-toast";
 
 export interface CreatedPackageSuccessData {
@@ -104,6 +105,21 @@ export function PackageCreatedSuccessCard({
 
   const hasPendingPix = !data.isPaid && !data.isFaturadoBoleto && data.pendingAmount > 0.01;
   const reqFirstName = String(data.requesterName || "Cliente").trim().split(/\s+/)[0] || "Cliente";
+  const pkgCardPricing = resolveReservationCardPricing(
+    data.packageSummary || data.reservations?.[0] || null,
+    {
+      totalAmount: data.totalAmount,
+      paidAmount: data.paidAmount,
+      pendingAmount: data.pendingAmount,
+      fallbackToTotalWhenZeroPending: true,
+    }
+  );
+  const cardPendingAmount =
+    data.packageSummary?.cardPendingAmount !== undefined && data.packageSummary?.cardPendingAmount !== null
+      ? Number(data.packageSummary.cardPendingAmount)
+      : pkgCardPricing.cardPendingAmount;
+  const pixSummaryLabel =
+    pkgCardPricing.hasPixDiscount && pkgCardPricing.isStandardMarkup ? "Saldo PIX (-5%)" : "Saldo PIX";
 
   const whatsappSummaryMessage = [
     `Olá, *${reqFirstName}*! ${hasPendingPix ? "⏳" : "✅"}`,
@@ -119,7 +135,7 @@ export function PackageCreatedSuccessCard({
       ? `*Condição:* Faturado (Boleto a Prazo)`
       : data.isPaid
         ? `*Status:* Confirmado e Quitado`
-        : `*Saldo PIX (-5%):* *R$ ${fmtMoney(data.pendingAmount)}*`,
+        : `*${pixSummaryLabel}:* *R$ ${fmtMoney(data.pendingAmount)}*\n*Saldo Cartão:* *R$ ${fmtMoney(cardPendingAmount)}*`,
     "",
     hasPendingPix
       ? `Toque nos botões abaixo para pagar ou copiar o PIX:`
@@ -249,6 +265,11 @@ export function PackageCreatedSuccessCard({
             <span className={cn("text-sm sm:text-base font-black", data.pendingAmount > 0.01 ? "text-[#E5C98B]" : "text-emerald-300")}>
               R$ {fmtMoney(data.isFaturadoBoleto ? 0 : data.pendingAmount)}
             </span>
+            {hasPendingPix && (
+              <span className="text-[10px] font-semibold text-slate-300 block">
+                Cartão: R$ {fmtMoney(cardPendingAmount)}
+              </span>
+            )}
           </div>
         </div>
       </div>

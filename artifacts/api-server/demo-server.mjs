@@ -179,6 +179,10 @@ import {
   extractPixPayloadAmount,
   isPixPayloadStaleForAmount,
   computeCardAmountFromPix,
+  normalizeCardPricingMode,
+  resolveReservationCardPricing,
+  applyCustomCardPricingToReservation,
+  proratePackageCardPricing,
   invokeMaidReviewHookSafe,
   hasPdfAlreadyBeenSentOrInFlight,
   evaluateStayContactEligibility,
@@ -7782,10 +7786,11 @@ export function reconcileUniversalIntegrity(incomingState = null) {
       }
     }
 
-    // Sincronização do valor de Cartão (+5%) e payloads PIX/Mercado Pago quando houver saldo pendente
+    // Sincronização do valor de Cartão (respeitando valor exato / sem acréscimo quando configurado) e payloads PIX/Mercado Pago
     const resTotalAmt = Number(r.totalAmount) || 0;
-    if (resTotalAmt > 0) {
-      const expectedCardTot = computeCardAmountFromPix(resTotalAmt);
+    const syncCardPricing = resolveReservationCardPricing(r, { db, totalAmount: resTotalAmt });
+    if (resTotalAmt > 0 && !(r.mpPaymentId && (r.paymentStatus === "pago_total" || r.paymentStatus === "pago"))) {
+      const expectedCardTot = syncCardPricing.cardTotalAmount;
       if (Number(r.cardTotalAmount) !== expectedCardTot) {
         r.cardTotalAmount = expectedCardTot;
         changed = true;
@@ -7823,7 +7828,12 @@ export function reconcileUniversalIntegrity(incomingState = null) {
           r.pixChargedAmount = pendingAmt;
           changed = true;
         }
-        const expectedCardPending = computeCardAmountFromPix(pendingAmt);
+        const expectedCardPending = resolveReservationCardPricing(r, {
+          db,
+          totalAmount: resTotalAmt,
+          paidAmount: Number(r.paidAmount) || 0,
+          pendingAmount: pendingAmt
+        }).cardPendingAmount;
         if (r.mpInitPoint && (!r.mpChargedAmount || Math.abs(Number(r.mpChargedAmount) - expectedCardPending) > 0.01)) {
           r.mpInitPoint = null;
           r.mpPreferenceId = null;
@@ -24813,6 +24823,8 @@ export function diffReservationFields(oldRes, newBody, flatsList = []) {
     boletoCustomDueDate: "Vencimento do Faturamento",
     dailyRate: "Valor da Diária",
     totalAmount: "Valor Total",
+    cardTotalAmount: "Valor no Cartão de Crédito",
+    cardPricingMode: "Regra de Valor no Cartão",
     paidAmount: "Valor Pago",
     paymentStatus: "Status do Pagamento",
     status: "Status da Reserva",
@@ -24909,11 +24921,14 @@ export function diffReservationFields(oldRes, newBody, flatsList = []) {
           newValue: Boolean(newVal) ? "Sim" : "Não"
         });
       }
-    } else if (key === "dailyRate" || key === "totalAmount" || key === "paidAmount") {
+    } else if (key === "dailyRate" || key === "totalAmount" || key === "paidAmount" || key === "cardTotalAmount") {
       let numOld = Number(oldVal) || 0;
       const numNew = Number(newVal) || 0;
       if (key === "paidAmount" && numOld === 0 && wasOldEffectivelyPaidTotal && Number(oldRes?.totalAmount) > 0) {
         numOld = Number(oldRes.totalAmount);
+      }
+      if (key === "cardTotalAmount" && numOld === 0 && Number(oldRes?.totalAmount) > 0) {
+        numOld = resolveReservationCardPricing(oldRes).cardTotalAmount;
       }
       if (Math.abs(numOld - numNew) > 0.01) {
         changes.push({
@@ -24921,6 +24936,22 @@ export function diffReservationFields(oldRes, newBody, flatsList = []) {
           label,
           oldValue: `R$ ${numOld.toFixed(2).replace(".", ",")}`,
           newValue: `R$ ${numNew.toFixed(2).replace(".", ",")}`
+        });
+      }
+    } else if (key === "cardPricingMode") {
+      const CARD_MODE_LABELS = {
+        auto: "Padrão (+5%)",
+        same_as_pix: "Sem acréscimo (Igual ao PIX)",
+        custom: "Valor Exato Personalizado"
+      };
+      const normOldMode = normalizeCardPricingMode(oldVal, oldRes?.customCardAmount, Boolean(oldRes?.ignoreCardSurcharge));
+      const normNewMode = normalizeCardPricingMode(newVal, newBody?.customCardAmount, Boolean(newBody?.ignoreCardSurcharge));
+      if (normOldMode !== normNewMode) {
+        changes.push({
+          field: key,
+          label,
+          oldValue: CARD_MODE_LABELS[normOldMode] || normOldMode,
+          newValue: CARD_MODE_LABELS[normNewMode] || normNewMode
         });
       }
     } else if (key === "paymentStatus") {
@@ -49118,6 +49149,9 @@ app.get("/api/pms/reservations/central", (req, res) => {
           checkoutTime: r.checkoutTime || db.settings?.checkoutTime || "12:00",
           nights,
           totalAmount,
+          cardPricingMode: normalizeCardPricingMode(r.cardPricingMode, r.customCardAmount, Boolean(r.ignoreCardSurcharge)),
+          customCardAmount: r.customCardAmount ?? null,
+          cardTotalAmount: resolveReservationCardPricing(r, { db, totalAmount, paidAmount }).cardTotalAmount,
           adr,
           paidAmount,
           balanceDue,
@@ -51267,6 +51301,10 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     createdReservations.push(newRes);
   }
 
+  if (createdReservations.length > 0) {
+    proratePackageCardPricing(createdReservations, payload, { db });
+  }
+
   let pkgCrmSyncResult = null;
   if (createdReservations.length > 0 && typeof syncReservationBillingAndTariffToCrm === "function") {
     try {
@@ -52253,6 +52291,8 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
   const prevPkgSummary = computePackageSummary(db, pkgCode, { computeCardAmountFromPix });
   const prevTotalAmt = Number(prevPkgSummary?.totalAmount || 0);
   const prevPendingAmt = Number(prevPkgSummary?.pendingAmount || 0);
+  const prevCardPendingAmt = Number(prevPkgSummary?.cardPendingAmount || 0);
+  const prevCardPricingMode = String(prevPkgSummary?.cardPricingMode || "auto");
 
   let nextResId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
   const touchedReservations = [];
@@ -52838,6 +52878,11 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     }
   }
 
+  const activeTouchedForCard = touchedReservations.filter((tr) => isPackageItemActive(tr));
+  if (activeTouchedForCard.length > 0) {
+    proratePackageCardPricing(activeTouchedForCard, payload, { db });
+  }
+
   let pkgCrmSyncResult = null;
   if (touchedReservations.length > 0 && typeof syncReservationBillingAndTariffToCrm === "function") {
     try {
@@ -52847,10 +52892,28 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
 
   const baseUrl = String(ctx.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
   const updatedSummaryPre = computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix });
+  const pkgCardPricingChanged =
+    prevCardPricingMode !== String(updatedSummaryPre?.cardPricingMode || "auto") ||
+    Math.abs((Number(updatedSummaryPre?.cardPendingAmount) || 0) - prevCardPendingAmt) > 0.01;
   const financialChanged =
     shouldClearGateway ||
+    pkgCardPricingChanged ||
     Math.abs((Number(updatedSummaryPre?.totalAmount) || 0) - prevTotalAmt) > 0.01 ||
     Math.abs((Number(updatedSummaryPre?.pendingAmount) || 0) - prevPendingAmt) > 0.01;
+
+  if (pkgCardPricingChanged) {
+    for (const r of getPackageReservations(db, pkgCode)) {
+      if (isPackageItemActive(r)) {
+        r.mpInitPoint = null;
+        r.mpPreferenceId = null;
+        r.mpChargedAmount = null;
+        r.mpExternalReference = null;
+        r.packageMpInitPoint = null;
+        r.packageMpPreferenceId = null;
+        r.packageMpChargedAmount = null;
+      }
+    }
+  }
 
   if (shouldClearGateway) {
     for (const r of getPackageReservations(db, pkgCode)) {
@@ -53015,6 +53078,58 @@ app.put("/api/pms/packages/:packageId", async (req, res) => {
       error: err.message,
       conflicts: err.conflicts || undefined
     });
+  }
+});
+
+app.patch("/api/pms/packages/:packageId/card-pricing", async (req, res) => {
+  try {
+    const authUser = requirePmsPackageStaffAuth(req, res);
+    if (!authUser) return;
+    const pkgCode = String(req.params.packageId || "").trim().toUpperCase();
+    const allPkg = getPackageReservations(db, pkgCode);
+    const activeItems = allPkg.filter((r) => isPackageItemActive(r));
+    if (activeItems.length === 0) {
+      return res.status(404).json({ error: "Pacote não encontrado ou sem flats ativos." });
+    }
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const prevSummary = computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix });
+    proratePackageCardPricing(activeItems, req.body || {}, { db });
+    const nowIso = new Date().toISOString();
+    const editorName = authUser.username || authUser.name || "Administrador";
+    for (const r of activeItems) {
+      r.mpInitPoint = null;
+      r.mpPreferenceId = null;
+      r.mpChargedAmount = null;
+      r.mpExternalReference = null;
+      r.packageMpInitPoint = null;
+      r.packageMpPreferenceId = null;
+      r.packageMpChargedAmount = null;
+      r.updatedAt = nowIso;
+      addReservationAuditLog(r, {
+        action: "updated",
+        actor: { id: authUser.id || null, name: editorName, role: authUser.role || "admin", type: "user" },
+        source: "PMS Valor Exato no Cartão (Pacote)",
+        description: `Regra de valor no cartão do pacote ${pkgCode} atualizada (${r.cardPricingMode === "same_as_pix" ? "Sem acréscimo" : r.cardPricingMode === "custom" ? `Valor exato R$ ${Number(r.packageCustomCardAmount || r.cardTotalAmount || 0).toFixed(2)}` : "Padrão +5%"}). Link anterior do Mercado Pago invalidado.`
+      });
+    }
+    const summary = await syncPackagePixAndPaymentLinks(db, pkgCode, {
+      baseUrl,
+      createInterPixCob,
+      generateStaticPixPayload,
+      computeCardAmountFromPix,
+      defaultPixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
+      saveDatabase
+    });
+    saveDatabase("package_card_pricing_updated");
+    return res.json({
+      success: true,
+      packageCode: pkgCode,
+      previousCardPendingAmount: prevSummary?.cardPendingAmount ?? null,
+      packageSummary: summary,
+      reservations: allPkg
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
   }
 });
 
@@ -54771,7 +54886,16 @@ app.post("/api/pms/reservations", async (req, res) => {
     charges: normalizedCharges,
     cleaningFee: cleaningFeeOnCreate,
     totalAmount: finalTotalAmount,
-    cardTotalAmount: computeCardAmountFromPix(finalTotalAmount),
+    ...(() => {
+      const createCardTmp = { totalAmount: finalTotalAmount, paidAmount: resolvedPaidAmount };
+      const resolvedCreateCard = applyCustomCardPricingToReservation(createCardTmp, req.body, { db });
+      return {
+        cardPricingMode: createCardTmp.cardPricingMode,
+        customCardAmount: createCardTmp.customCardAmount,
+        ignoreCardSurcharge: createCardTmp.ignoreCardSurcharge,
+        cardTotalAmount: resolvedCreateCard.cardTotalAmount
+      };
+    })(),
     paidAmount: resolvedPaidAmount,
     paymentStatus: resolvedPaymentStatus,
     paymentCollect: req.body.paymentCollect || (isPropertyCollect ? "Property" : (isOta ? "Channel" : undefined)),
@@ -56474,6 +56598,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     });
   }
   const oldTotalAmount = Number(r.totalAmount) || 0;
+  const oldCardPricingBeforePut = resolveReservationCardPricing(r, { db });
   const oldChanLowerInit = String(r.channel || "").toLowerCase();
   const oldIsOtaInit = oldChanLowerInit.includes("booking") || oldChanLowerInit.includes("airbnb");
   const oldWasAlreadyPaid = Boolean(
@@ -58032,6 +58157,19 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   r.totalPrice = r.totalAmount;
   r.amountPaid = r.paidAmount;
 
+  const updatedCardPricingOnPut = applyCustomCardPricingToReservation(r, req.body, {
+    db,
+    preserveExisting: true,
+    totalAmount: Number(r.totalAmount) || 0,
+    paidAmount: Number(r.paidAmount) || 0
+  });
+  const isCardPricingChangedOnPut = Boolean(
+    oldCardPricingBeforePut.cardPricingMode !== updatedCardPricingOnPut.cardPricingMode ||
+    Math.abs((oldCardPricingBeforePut.customCardAmount || 0) - (updatedCardPricingOnPut.customCardAmount || 0)) > 0.01 ||
+    Math.abs(oldCardPricingBeforePut.cardTotalAmount - updatedCardPricingOnPut.cardTotalAmount) > 0.01 ||
+    Math.abs(oldCardPricingBeforePut.cardPendingAmount - updatedCardPricingOnPut.cardPendingAmount) > 0.01
+  );
+
   // Comparação de alterações (diffReservationFields) SOMENTE após a normalização completa do pagamento
   const normalizedDiffPayload = {
     ...req.body,
@@ -58040,6 +58178,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     isFaturadoBoleto: r.isFaturadoBoleto,
     isConsumptionFaturado: r.isConsumptionFaturado,
     totalAmount: r.totalAmount,
+    cardTotalAmount: r.cardTotalAmount,
+    cardPricingMode: r.cardPricingMode,
+    customCardAmount: r.customCardAmount,
+    ignoreCardSurcharge: r.ignoreCardSurcharge,
     paidAmount: r.paidAmount,
     paymentStatus: r.paymentStatus,
     dailyRate: r.dailyRate,
@@ -58049,15 +58191,22 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const diffs = diffReservationFields(oldResSnapshot, normalizedDiffPayload, db.flats || []);
 
   // Atualização imediata do PIX Copia e Cola e invalidação de preferência antiga de Cartão
-  // sempre que o saldo pendente, valor total, diárias ou datas de reserva não paga forem alterados
+  // sempre que o saldo pendente, valor total, valor do cartão, diárias ou datas de reserva não paga forem alterados
   {
     const updatedTotalAmt = Number(r.totalAmount) || 0;
     const updatedPaidAmt = Number(r.paidAmount) || 0;
     const updatedPendingAmt = Math.max(0, Math.round((updatedTotalAmt - updatedPaidAmt) * 100) / 100);
-    r.cardTotalAmount = computeCardAmountFromPix(updatedTotalAmt);
+    r.cardTotalAmount = updatedCardPricingOnPut.cardTotalAmount;
+    if (isCardPricingChangedOnPut) {
+      r.mpInitPoint = null;
+      r.mpPreferenceId = null;
+      r.mpChargedAmount = null;
+      r.mpExternalReference = null;
+    }
     const isFinancialOrStayUpdated = !isFlatOnlyDragMoveOnPut && Boolean(
       Math.abs(updatedPendingAmt - oldPendingAmount) > 0.01 ||
       Math.abs(updatedTotalAmt - oldTotalAmount) > 0.01 ||
+      isCardPricingChangedOnPut ||
       isDatesOrFlatChanged ||
       req.body.dailyRate !== undefined ||
       req.body.dailyRates !== undefined ||
@@ -59659,11 +59808,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         oldStatus === "expirada" ||
         Math.abs(pendingAmt - oldPendingAmount) > 0.01 ||
         Math.abs(totalAmt - oldTotalAmount) > 0.01 ||
+        isCardPricingChangedOnPut ||
         wasGuestPhoneJustAdded ||
         guestFacingDiffs.length > 0
       );
       const preResModified = Boolean(preResCoreDataModified || didRequesterChangeOnPut);
-      if (preResModified && pendingAmt > 0 && String(r.status || "").toLowerCase().trim() !== "expirada") {
+      if (preResModified && req.body.skipAutoResendWhatsapp !== true && pendingAmt > 0 && String(r.status || "").toLowerCase().trim() !== "expirada") {
         if ((r.packageId || r.packageCode) && (!r.pendingStayExtension || r.pendingStayExtension.status !== "pending_payment")) {
           const shouldRegeneratePkgPix = Boolean(
             isDatesOrFlatChanged ||
@@ -60734,7 +60884,7 @@ function ensureReservationCompositeTotal(r) {
   const curTot = Number(r.totalAmount) || 0;
   if (!r.earlyCheckout && chargesSum > 0 && ratesSum > 0 && Math.abs(curTot - ratesSum) < 0.05) {
     r.totalAmount = Math.round((ratesSum + chargesSum) * 100) / 100;
-    r.cardTotalAmount = computeCardAmountFromPix(r.totalAmount);
+    r.cardTotalAmount = resolveReservationCardPricing(r, { db, totalAmount: r.totalAmount }).cardTotalAmount;
   }
   return Number(r.totalAmount) || 0;
 }
@@ -61040,8 +61190,14 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
     const singleNights = r.checkinDate && r.checkoutDate
       ? Math.max(1, Math.round((new Date(`${r.checkoutDate}T12:00:00Z`) - new Date(`${r.checkinDate}T12:00:00Z`)) / 86400000))
       : 1;
-    const singleCardTotal = Number(r.cardTotalAmount) || computeCardAmountFromPix(Number(r.totalAmount) || 0);
-    const singleCardPending = computeCardAmountFromPix(singlePendingAmount);
+    const singleCardPricing = resolveReservationCardPricing(r, {
+      db,
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: Number(r.paidAmount) || 0,
+      pendingAmount: singlePendingAmount
+    });
+    const singleCardTotal = singleCardPricing.cardTotalAmount;
+    const singleCardPending = singleCardPricing.cardPendingAmount;
     const singleIsPaid = Boolean(
       !isPreReservationBlocked(r) &&
       (r.paymentStatus === "pago_total" || r.paymentStatus === "pago" || (Number(r.paidAmount) >= Number(r.totalAmount) && Number(r.totalAmount) > 0))
@@ -61184,6 +61340,11 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
         totalAmount: Number(r.totalAmount) || 0,
         paidAmount: Number(r.paidAmount) || 0,
         pendingAmount: singlePendingAmount,
+        cardPricingMode: singleCardPricing.cardPricingMode,
+        customCardAmount: singleCardPricing.customCardAmount,
+        ignoreCardSurcharge: singleCardPricing.ignoreCardSurcharge,
+        hasPixDiscount: singleCardPricing.hasPixDiscount,
+        isStandardMarkup: singleCardPricing.isStandardMarkup,
         cardTotalAmount: singleCardTotal,
         cardPendingAmount: singleCardPending,
         paymentStatus: r.paymentStatus || "pendente",
@@ -61576,7 +61737,9 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     const portalPkgSumPre = ((r.packageId || r.packageCode) && !r.pendingStayExtension) ? computePackageSummary(db, r.packageId || r.packageCode, { computeCardAmountFromPix }) : null;
     const mpRefCode = portalPkgSumPre ? (r.packageCode || r.code) : (r.mpExternalReference || r.code);
     const fallbackExpectedPix = portalPkgSumPre ? portalPkgSumPre.pendingAmount : expectedPendingForPoll;
-    const fallbackExpectedCard = portalPkgSumPre ? portalPkgSumPre.cardPendingAmount : computeCardAmountFromPix(expectedPendingForPoll);
+    const fallbackExpectedCard = portalPkgSumPre
+      ? portalPkgSumPre.cardPendingAmount
+      : resolveReservationCardPricing(r, { db, totalAmount: expectedTotalForPoll, pendingAmount: expectedPendingForPoll }).cardPendingAmount;
     const effectivePixTxId = (!portalPkgSumPre && r.pendingStayExtension) ? r.pixTxId : (r.packagePixTxId || r.pixTxId);
     const prefersCard = Boolean(
       req.query?.payment === "success" ||
@@ -61692,8 +61855,14 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     ? (isPaid ? resolvedTotal : Number(refreshedRmSummary?.paidAmount || 0))
     : (isPaid ? (resolvedTotal > 0 ? resolvedTotal : (isOta ? 0 : (Number(r.paidAmount) || 0))) : (isUnpaidPre && !isPaid ? 0 : (Number(r.paidAmount) || 0)));
   const pendingAmount = Math.max(0, Math.round((resolvedTotal - resolvedPaid) * 100) / 100);
-  const cardTotalAmount = computeCardAmountFromPix(resolvedTotal);
-  const cardPendingAmount = computeCardAmountFromPix(pendingAmount);
+  const portalCardPricing = resolveReservationCardPricing(r, {
+    db,
+    totalAmount: resolvedTotal,
+    paidAmount: resolvedPaid,
+    pendingAmount
+  });
+  const cardTotalAmount = portalCardPricing.cardTotalAmount;
+  const cardPendingAmount = portalCardPricing.cardPendingAmount;
 
   if (!hasRoomMoveGroup && isPaid && resolvedTotal > 0 && r.paidAmount !== resolvedTotal) {
     r.paidAmount = resolvedTotal;
@@ -61825,6 +61994,10 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const portalEffectivePaid = showPackageFinancials ? pkgPortalSummary.paidAmount : resolvedPaid;
   const portalEffectiveCardTotal = showPackageFinancials ? pkgPortalSummary.cardTotalAmount : cardTotalAmount;
   const portalEffectiveCardPending = showPackageFinancials ? pkgPortalSummary.cardPendingAmount : cardPendingAmount;
+  const portalEffectiveCardPricingMode = showPackageFinancials ? (pkgPortalSummary.cardPricingMode || "auto") : portalCardPricing.cardPricingMode;
+  const portalEffectiveCustomCardAmount = showPackageFinancials ? (pkgPortalSummary.customCardAmount ?? null) : portalCardPricing.customCardAmount;
+  const portalEffectiveHasPixDiscount = showPackageFinancials ? Boolean(pkgPortalSummary.hasPixDiscount) : portalCardPricing.hasPixDiscount;
+  const portalEffectiveIsStandardMarkup = showPackageFinancials ? (pkgPortalSummary.isStandardMarkup !== false) : portalCardPricing.isStandardMarkup;
   const portalEffectiveIsPaid = showPackageFinancials ? pkgPortalSummary.isPaid : isPaid;
   const portalEffectivePixCopia = showPackageFinancials ? (pkgPortalSummary.pixCopiaECola || r.pixCopiaECola) : r.pixCopiaECola;
   const portalEffectivePixTxId = showPackageFinancials ? (pkgPortalSummary.pixTxId || r.pixTxId) : r.pixTxId;
@@ -62076,9 +62249,14 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
             : enrichReservationPayments(r)),
       totalAmount: hideFinancialForGuest ? 0 : portalEffectiveTotal,
       paidAmount: hideFinancialForGuest ? 0 : portalEffectivePaid,
+      cardPricingMode: hideFinancialForGuest ? "auto" : portalEffectiveCardPricingMode,
+      customCardAmount: hideFinancialForGuest ? null : portalEffectiveCustomCardAmount,
+      ignoreCardSurcharge: hideFinancialForGuest ? false : portalEffectiveCardPricingMode === "same_as_pix",
+      hasPixDiscount: hideFinancialForGuest ? false : portalEffectiveHasPixDiscount,
+      isStandardMarkup: hideFinancialForGuest ? true : portalEffectiveIsStandardMarkup,
       cardTotalAmount: hideFinancialForGuest ? 0 : portalEffectiveCardTotal,
       cardPendingAmount: hideFinancialForGuest ? 0 : portalEffectiveCardPending,
-      pixDiscountPercent: hideFinancialForGuest ? 0 : 5,
+      pixDiscountPercent: hideFinancialForGuest ? 0 : (portalEffectiveHasPixDiscount ? (portalEffectiveIsStandardMarkup ? portalCardPricing.cardMarkupPercent : portalCardPricing.effectivePixDiscountPct) : 0),
       isPaid: isB2b ? true : portalEffectiveIsPaid,
       isFaturadoBoleto: isFaturadoPortal,
       paymentStatus: hideFinancialForGuest
@@ -109901,7 +110079,12 @@ async function confirmReservationPayment(r, {
       /cart[aã]o|card|credito|crédito|debito|débito|mercadopago|infinite/i.test(String(paymentMethod || "")) ||
       String(source || "").toLowerCase().includes("mercado pago")
     );
-    const cardPendingBefore = computeCardAmountFromPix(pendingGroupBefore);
+    const cardPendingBefore = resolveReservationCardPricing(activeCascadeSeg || r, {
+      db,
+      totalAmount: totalGroupAmount,
+      paidAmount: priorGroupPaid,
+      pendingAmount: pendingGroupBefore
+    }).cardPendingAmount;
     const isComplementaryPayment = Boolean(
       priorGroupPaid > 0 &&
       pendingGroupBefore > 0 &&
@@ -110075,7 +110258,13 @@ async function confirmReservationPayment(r, {
   }
 
   // Determina se o pagamento recebido refere-se à liquidação de saldo complementar (quando já havia sinal pago)
-  const cardPendingBefore = computeCardAmountFromPix(pendingBefore);
+  const confirmCardPricing = resolveReservationCardPricing(r, {
+    db,
+    totalAmount,
+    paidAmount: priorPaid,
+    pendingAmount: pendingBefore
+  });
+  const cardPendingBefore = confirmCardPricing.cardPendingAmount;
   const isComplementaryPayment = Boolean(
     priorPaid > 0 &&
     pendingBefore > 0 &&
@@ -110098,8 +110287,15 @@ async function confirmReservationPayment(r, {
     : Math.max(priorPaid, valorPago);
   const cumulativePaid = Math.max(priorPaid, rawCumulativePaid);
 
-  // Se o pagamento foi efetuado no Cartão de Crédito com o valor normal (+5%), ajusta o totalAmount para refletir o valor efetivamente cobrado no cartão
-  if (isCard && cumulativePaid > totalAmount && totalAmount > 0) {
+  // Se o pagamento foi efetuado no Cartão de Crédito (valor com acréscimo ou valor exato personalizado), ajusta o totalAmount para refletir o valor efetivamente cobrado no cartão
+  const isFullCustomCardSettlement = Boolean(
+    isCard &&
+    confirmCardPricing.isCustomCardPricing &&
+    cardPendingBefore > 0 &&
+    Math.abs(valorPago - cardPendingBefore) <= 0.5 &&
+    Math.abs(cumulativePaid - totalAmount) > 0.01
+  );
+  if (isCard && totalAmount > 0 && (cumulativePaid > totalAmount || isFullCustomCardSettlement)) {
     r.basePixTotalAmount = r.basePixTotalAmount || totalAmount;
     r.totalAmount = cumulativePaid;
     r.cardTotalAmount = cumulativePaid;
@@ -110586,7 +110782,12 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
     }
 
     const expectedPendingInStatus = Math.max(0, Math.round(((Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)) * 100) / 100) || Number(r.totalAmount) || 0;
-    const expectedCardPendingInStatus = computeCardAmountFromPix(expectedPendingInStatus);
+    const expectedCardPendingInStatus = resolveReservationCardPricing(r, {
+      db,
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: Number(r.paidAmount) || 0,
+      pendingAmount: expectedPendingInStatus
+    }).cardPendingAmount;
     const mpRefInStatus = r.mpExternalReference || r.code;
     const prefersCard = Boolean(
       /cart[aã]o|card|credito|crédito|debito|débito|mercadopago/i.test(String(r.paymentMethod || ""))
@@ -110707,9 +110908,15 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
       }
     }
 
-    // Sincroniza PIX Copia e Cola e link do Cartão caso o valor pendente da reserva tenha sido alterado
+    // Sincroniza PIX Copia e Cola e link do Cartão caso o valor pendente ou valor do cartão da reserva tenha sido alterado
     const pendingAmt = Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)) || Number(r.totalAmount) || 0;
-    const cardPendingAmt = computeCardAmountFromPix(pendingAmt);
+    const statusCardPricing = resolveReservationCardPricing(r, {
+      db,
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: Number(r.paidAmount) || 0,
+      pendingAmount: pendingAmt
+    });
+    const cardPendingAmt = statusCardPricing.cardPendingAmount;
     let syncedPayloads = false;
     if (pendingAmt > 0 && (!r.pixCopiaECola || isPixPayloadStaleForAmount(r, pendingAmt))) {
       const cleanTxId = buildReservationStaticPixTxId(r, pendingAmt);
@@ -110741,7 +110948,12 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
       paymentMethod: r.paymentMethod || "pix",
       paidAmount: r.paidAmount || 0,
       totalAmount: r.totalAmount || 0,
-      cardTotalAmount: computeCardAmountFromPix(r.totalAmount || 0),
+      cardPricingMode: statusCardPricing.cardPricingMode,
+      customCardAmount: statusCardPricing.customCardAmount,
+      ignoreCardSurcharge: statusCardPricing.ignoreCardSurcharge,
+      hasPixDiscount: statusCardPricing.hasPixDiscount,
+      isStandardMarkup: statusCardPricing.isStandardMarkup,
+      cardTotalAmount: statusCardPricing.cardTotalAmount,
       cardPendingAmount: cardPendingAmt,
       checkinDate: r.checkinDate,
       checkoutDate: r.checkoutDate,
@@ -110931,7 +111143,13 @@ app.post("/api/pms/reservations/:code/change-payment-method", async (req, res) =
     }
 
     const pendingAmt = Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)) || Number(r.totalAmount) || 0;
-    const cardPendingAmt = computeCardAmountFromPix(pendingAmt);
+    const methodCardPricing = resolveReservationCardPricing(r, {
+      db,
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: Number(r.paidAmount) || 0,
+      pendingAmount: pendingAmt
+    });
+    const cardPendingAmt = methodCardPricing.cardPendingAmount;
     const hasPriorPaidForMethod =
       Number(r.paidAmount || 0) > 0.01 &&
       Number(r.totalAmount || 0) > 0 &&
@@ -110985,10 +111203,24 @@ app.post("/api/pms/reservations/:code/change-payment-method", async (req, res) =
         paymentMethod: "pix",
         pixAmount: pendingAmt,
         cardAmount: cardPendingAmt,
+        cardTotalAmount: methodCardPricing.cardTotalAmount,
+        cardPendingAmount: cardPendingAmt,
+        cardPricingMode: methodCardPricing.cardPricingMode,
+        customCardAmount: methodCardPricing.customCardAmount,
+        hasPixDiscount: methodCardPricing.hasPixDiscount,
+        isStandardMarkup: methodCardPricing.isStandardMarkup,
         pixCopiaECola: r.pixCopiaECola,
         pixTxId: r.pixTxId,
         paymentStatus: r.paymentStatus,
-        reservation: r
+        reservation: {
+          ...r,
+          cardTotalAmount: methodCardPricing.cardTotalAmount,
+          cardPendingAmount: cardPendingAmt,
+          cardPricingMode: methodCardPricing.cardPricingMode,
+          customCardAmount: methodCardPricing.customCardAmount,
+          hasPixDiscount: methodCardPricing.hasPixDiscount,
+          isStandardMarkup: methodCardPricing.isStandardMarkup
+        }
       });
     } else {
       // Cartão de Crédito (Mercado Pago - Valor Normal +5%)
@@ -111033,11 +111265,25 @@ app.post("/api/pms/reservations/:code/change-payment-method", async (req, res) =
         isPaid: false,
         paymentMethod: "cartao_credito",
         cardAmount: cardPendingAmt,
+        cardTotalAmount: methodCardPricing.cardTotalAmount,
+        cardPendingAmount: cardPendingAmt,
+        cardPricingMode: methodCardPricing.cardPricingMode,
+        customCardAmount: methodCardPricing.customCardAmount,
+        hasPixDiscount: methodCardPricing.hasPixDiscount,
+        isStandardMarkup: methodCardPricing.isStandardMarkup,
         pixAmount: pendingAmt,
         initPoint: r.mpInitPoint,
         preferenceId: r.mpPreferenceId,
         paymentStatus: r.paymentStatus,
-        reservation: r
+        reservation: {
+          ...r,
+          cardTotalAmount: methodCardPricing.cardTotalAmount,
+          cardPendingAmount: cardPendingAmt,
+          cardPricingMode: methodCardPricing.cardPricingMode,
+          customCardAmount: methodCardPricing.customCardAmount,
+          hasPixDiscount: methodCardPricing.hasPixDiscount,
+          isStandardMarkup: methodCardPricing.isStandardMarkup
+        }
       });
     }
   } catch (err) {
@@ -111253,7 +111499,12 @@ app.post("/api/pms/mercadopago/create-preference", async (req, res) => {
         }
       } else {
         const pendingAmt = Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)) || Number(r.totalAmount) || chargeAmount;
-        chargeAmount = computeCardAmountFromPix(pendingAmt);
+        chargeAmount = resolveReservationCardPricing(r, {
+          db,
+          totalAmount: Number(r.totalAmount) || 0,
+          paidAmount: Number(r.paidAmount) || 0,
+          pendingAmount: pendingAmt
+        }).cardPendingAmount;
       }
     }
 
@@ -118377,7 +118628,26 @@ app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) =
     }
   }
 
-  const cardPendingAmount = computeCardAmountFromPix(pendingAmount);
+  const copyCardPricing = pkgCopySummary
+    ? {
+        cardPendingAmount: pkgCopySummary.cardPendingAmount,
+        hasPixDiscount: Boolean(pkgCopySummary.hasPixDiscount),
+        isStandardMarkup: pkgCopySummary.isStandardMarkup !== false
+      }
+    : (r && !isSundayUpsell
+        ? resolveReservationCardPricing(r, { db, totalAmount, paidAmount, pendingAmount })
+        : {
+            cardPendingAmount: computeCardAmountFromPix(pendingAmount),
+            hasPixDiscount: true,
+            isStandardMarkup: true
+          });
+  const cardPendingAmount = copyCardPricing.cardPendingAmount;
+  const copyPixLabel = copyCardPricing.hasPixDiscount
+    ? (copyCardPricing.isStandardMarkup ? "Valor com Desconto no PIX (-5%):" : "Valor com Desconto no PIX:")
+    : "Valor no PIX:";
+  const copyCardValStyle = copyCardPricing.hasPixDiscount
+    ? "color: #94a3b8; text-decoration: line-through;"
+    : "color: #ffffff; font-weight: 700;";
   const formattedValue = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(pendingAmount);
   const formattedCardValue = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(cardPendingAmount);
   const formattedUpsellNormalValue = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" }).format(upsellNormalDailyRate);
@@ -118514,10 +118784,10 @@ app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) =
       </div>` : `
       <div class="detail-row" style="border-top: 1px solid #334155; margin-top: 6px; padding-top: 8px;">
         <span class="detail-label">Valor no Cartão de Crédito:</span>
-        <span class="detail-val" style="color: #94a3b8; text-decoration: line-through;">${formattedCardValue}</span>
+        <span class="detail-val" style="${copyCardValStyle}">${formattedCardValue}</span>
       </div>
       <div class="detail-row">
-        <span class="detail-label">Valor com Desconto no PIX (-5%):</span>
+        <span class="detail-label">${copyPixLabel}</span>
         <span class="detail-val price">${formattedValue}</span>
       </div>`}
     </div>

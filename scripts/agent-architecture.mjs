@@ -27,6 +27,7 @@ import {
   formatReservationChannelLabel,
   resolveReservationGuestCount,
   computeCardAmountFromPix,
+  resolveReservationCardPricing,
   sendZapiMessage,
   sendZapiDocument,
   appendMessageToConversation,
@@ -639,12 +640,23 @@ export function injectSessionContext(params = {}) {
         : {}),
       ...(ocultarFinanceiro
         ? {}
-        : {
-            valor_diaria: Number(sourceRes.dailyRate || 237),
-            valor_total: effectiveTotalAmount,
-            valor_pago: effectivePaidAmount,
-            saldo_pendente: effectivePendingAmount,
-          }),
+        : (() => {
+            const ctxCardInfo = resolveReservationCardPricing(sourceRes, {
+              db,
+              totalAmount: effectiveTotalAmount,
+              paidAmount: effectivePaidAmount,
+              pendingAmount: effectivePendingAmount,
+            });
+            return {
+              valor_diaria: Number(sourceRes.dailyRate || 237),
+              valor_total: effectiveTotalAmount,
+              valor_pago: effectivePaidAmount,
+              saldo_pendente: effectivePendingAmount,
+              valor_cartao_total: ctxCardInfo.cardTotalAmount,
+              valor_cartao_pendente: ctxCardInfo.cardPendingAmount,
+              regra_valor_cartao: ctxCardInfo.cardPricingMode,
+            };
+          })()),
       quantidade_hospedes: resolveReservationGuestCount(sourceRes),
       acesso_imovel: 'Cartão NFC retirado na recepção 24h',
       wifi_rede: `apto ${flatNum}`,
@@ -5903,7 +5915,7 @@ export const alterarDatasReservaTool = {
 
             const newTotalAlt = Number(((typeof targetRes.totalAmount === 'number' ? targetRes.totalAmount : origTotalAlt) + diferencaValor).toFixed(2));
             targetRes.totalAmount = newTotalAlt;
-            targetRes.cardTotalAmount = computeCardAmountFromPix(newTotalAlt);
+            targetRes.cardTotalAmount = resolveReservationCardPricing(targetRes, { db, totalAmount: newTotalAlt }).cardTotalAmount;
             targetRes.pixCopiaECola = pixChargeAlt.pixCopiaECola;
             targetRes.pixTxId = pixChargeAlt.txid;
             targetRes.pixChargedAmount = diferencaValor;
@@ -6433,7 +6445,7 @@ export const estenderEstadiaTool = {
         targetRes.checkoutDate = novaSaida;
         targetRes.nights = novasDiariasTotais;
         targetRes.totalAmount = Number(((Number(targetRes.totalAmount) || 0) + valorAdicional).toFixed(2));
-        targetRes.cardTotalAmount = computeCardAmountFromPix(targetRes.totalAmount);
+        targetRes.cardTotalAmount = resolveReservationCardPricing(targetRes, { db, totalAmount: targetRes.totalAmount }).cardTotalAmount;
         targetRes.pixCopiaECola = pixCharge.pixCopiaECola;
         targetRes.pixTxId = pixCharge.txid;
         targetRes.pixChargedAmount = valorAdicional;

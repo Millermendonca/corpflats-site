@@ -3,6 +3,7 @@ import { format, parseISO, differenceInDays } from "date-fns"
 import { useToast } from "@/hooks/use-toast"
 import { getCheckinUrl } from "@/lib/checkin-url"
 import { formatEmailList } from "@/lib/email-utils"
+import { resolveReservationCardPricing, sanitizeCardDiscountLabelsInText } from "@/lib/card-pricing"
 
 export interface ButtonAction {
   id: string
@@ -633,7 +634,13 @@ export function renderQuickMessage(
   const paidAmount = Math.round(Math.max(explicitPaid || 0, Number(resItem.amountPaid) || 0, paymentsSum) * 100) / 100
   const pendingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100)
   const pixBaseAmount = pendingAmount > 0 ? pendingAmount : totalAmount
-  const cardBaseAmount = Math.round(pixBaseAmount * 1.05 * 100) / 100
+  const cardPricing = resolveReservationCardPricing(resItem, {
+    totalAmount,
+    paidAmount,
+    pendingAmount,
+    fallbackToTotalWhenZeroPending: true,
+  })
+  const cardBaseAmount = cardPricing.cardPendingAmount
 
   const fmtBRL = (val: number) => val.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
   const formattedTotal = totalAmount > 0 ? fmtBRL(totalAmount) : "R$ 0,00"
@@ -774,6 +781,8 @@ export function renderQuickMessage(
       const breakdownSection = extLines.length > 0
         ? `\n\n🧾 *Composição da Extensão:*\n${extLines.join("\n")}`
         : ""
+      const pixExtLabel = cardPricing.hasPixDiscount && cardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX"
+      const cardExtLabel = cardPricing.isStandardMarkup ? "Cartão (+5%)" : "Cartão"
       text = `Olá, *{{primeiro_nome}}*! ⏳
 Registramos a *Pré-Reserva de Extensão* (*{{numero_reserva}} • Flat {{quarto}}*), aguardando pagamento para confirmação automática.${origStayNote}${breakdownSection}
 
@@ -781,16 +790,18 @@ Registramos a *Pré-Reserva de Extensão* (*{{numero_reserva}} • Flat {{quarto
 • Total: *{{valor_total}}* • Pago: *{{valor_pago}}*
 
 💰 *Saldo da extensão:*
-• PIX (-5%): *{{valor_pix}}*
-• Cartão (+5%): *{{valor_cartao}}*
+• ${pixExtLabel}: *{{valor_pix}}*
+• ${cardExtLabel}: *{{valor_cartao}}*
 
 Use os botões abaixo para pagar ou copiar o PIX:`
     } else {
+      const pixExtLabel = cardPricing.hasPixDiscount && cardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX"
+      const cardExtLabel = cardPricing.isStandardMarkup ? "Cartão (+5%)" : "Cartão"
       text = `Olá, *{{primeiro_nome}}*! ⏳
 Sua reserva *{{numero_reserva}}* (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) possui saldo complementar pendente.
 
 • Total: *{{valor_total}}* • Pago: *{{valor_pago}}*
-• PIX (-5%): *{{valor_pix}}* • Cartão (+5%): *{{valor_cartao}}*
+• ${pixExtLabel}: *{{valor_pix}}* • ${cardExtLabel}: *{{valor_cartao}}*
 
 Use os botões abaixo para pagar ou copiar o PIX:`
     }
@@ -802,6 +813,9 @@ Use os botões abaixo para pagar ou copiar o PIX:`
   }
   for (const [tag, val] of Object.entries(tagMap)) {
     text = text.split(tag).join(val)
+  }
+  if (!hideFinancialForGuest && !cardPricing.isStandardMarkup) {
+    text = sanitizeCardDiscountLabelsInText(text, cardPricing)
   }
   if (hideFinancialForGuest) {
     text = text.replace(/^[ \t]*•[^:\n]+:[ \t]*(\*\*[ \t]*)?(\([ \t]*\))?[ \t]*\n?/gm, "")

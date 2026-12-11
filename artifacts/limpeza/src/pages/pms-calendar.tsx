@@ -110,6 +110,12 @@ import {
 } from "@/components/package-created-success-card"
 import { validateEmailList, formatEmailList, parseEmailList, getPrimaryEmail } from "@/lib/email-utils"
 import { SimplifiedReservationForm } from "@/components/simplified-reservation-form"
+import { CardPricingControl } from "@/components/card-pricing-control"
+import {
+  type CardPricingMode,
+  normalizeCardPricingMode,
+  resolveReservationCardPricing,
+} from "@/lib/card-pricing"
 import {
   applySimpleDailyRateEdit,
   applySimpleTotalEdit,
@@ -3568,6 +3574,9 @@ export default function PmsCalendar(props?: {
 
   const [formPayments, setFormPayments] = useState<ReservationPaymentItem[]>([])
   const [formTotalAmount, setFormTotalAmount] = useState("")
+  const [formCardPricingMode, setFormCardPricingMode] = useState<CardPricingMode>("auto")
+  const [formCustomCardAmount, setFormCustomCardAmount] = useState<number | null>(null)
+  const [savingCardAndResending, setSavingCardAndResending] = useState(false)
   const [formPaidAmount, setFormPaidAmount] = useState("0")
   const [formPaymentStatus, setFormPaymentStatus] = useState("pendente")
   const [formStatus, setFormStatus] = useState<"confirmada" | "pre_reserva">("pre_reserva")
@@ -7076,6 +7085,8 @@ export default function PmsCalendar(props?: {
     setPkgExtraCharges([])
     setPackagePricingMode("sum")
     setPackagePricingInput("")
+    setFormCardPricingMode("auto")
+    setFormCustomCardAmount(null)
     setPackageEmitBoletoNow(false)
     setPkgChargeTarget("package")
     setFormCompanyCnpj("")
@@ -7647,6 +7658,8 @@ export default function PmsCalendar(props?: {
     setPkgExtraCharges([])
     setPackagePricingMode("sum")
     setPackagePricingInput("")
+    setFormCardPricingMode("auto")
+    setFormCustomCardAmount(null)
     setPackageEmitBoletoNow(false)
     setPkgChargeTarget("package")
 
@@ -7902,6 +7915,17 @@ export default function PmsCalendar(props?: {
       ? compositeFromRatesAndCharges
       : (rawResTotal > 0 ? rawResTotal : (compositeFromRatesAndCharges > 0 ? compositeFromRatesAndCharges : (baseDailyRate * nights + finalChargesSum)));
     setFormTotalAmount(totCalculated > 0 ? String(totCalculated) : "");
+    const loadedCardMode = normalizeCardPricingMode(
+      resItem.cardPricingMode,
+      resItem.customCardAmount,
+      Boolean(resItem.ignoreCardSurcharge)
+    );
+    setFormCardPricingMode(loadedCardMode);
+    setFormCustomCardAmount(
+      loadedCardMode === "custom" && Number(resItem.customCardAmount) > 0
+        ? Number(resItem.customCardAmount)
+        : null
+    );
 
     const rawPaid = isUnpaidPreReserva ? 0 : (Number(resItem.paidAmount) || 0);
     const effectivePaid = isResCurrentlyPaid
@@ -8173,6 +8197,44 @@ export default function PmsCalendar(props?: {
       setPkgExtraCharges(collectedPkgCharges)
       setFormFlats(hydratedPkgFlats)
       setFormTotalAmount(pkgGrandTotal > 0 ? String(pkgGrandTotal) : "")
+      const hasPkgCustomCard = activePkgSiblings.some(
+        (s: any) =>
+          normalizeCardPricingMode(s.cardPricingMode, s.customCardAmount, Boolean(s.ignoreCardSurcharge)) === "custom"
+      )
+      const hasPkgSameCard = activePkgSiblings.some(
+        (s: any) =>
+          normalizeCardPricingMode(s.cardPricingMode, s.customCardAmount, Boolean(s.ignoreCardSurcharge)) === "same_as_pix"
+      )
+      const loadedPkgCardMode: CardPricingMode = hasPkgCustomCard
+        ? "custom"
+        : hasPkgSameCard
+          ? "same_as_pix"
+          : normalizeCardPricingMode(
+              primaryPkgSib.cardPricingMode,
+              primaryPkgSib.packageCustomCardAmount ?? primaryPkgSib.customCardAmount,
+              Boolean(primaryPkgSib.ignoreCardSurcharge)
+            )
+      const summedPkgCustomCard = round2(
+        activePkgSiblings.reduce(
+          (acc: number, s: any) =>
+            acc +
+            resolveReservationCardPricing(s, {
+              totalAmount: Number(s.totalAmount) || 0,
+              paidAmount: Number(s.paidAmount) || 0,
+            }).cardTotalAmount,
+          0
+        )
+      )
+      setFormCardPricingMode(loadedPkgCardMode)
+      setFormCustomCardAmount(
+        loadedPkgCardMode === "custom"
+          ? Number(primaryPkgSib.packageCustomCardAmount) > 0
+            ? Number(primaryPkgSib.packageCustomCardAmount)
+            : summedPkgCustomCard > 0
+              ? summedPkgCustomCard
+              : null
+          : null
+      )
       setFormPaidAmount(String(allUnpaidPre ? 0 : pkgPaidSum))
       setFormPayments(allUnpaidPre ? [] : consolidatedPays)
       setFormPaymentStatus(
@@ -8442,6 +8504,8 @@ export default function PmsCalendar(props?: {
     )
 
     setFormTotalAmount(String(computedTotal))
+    setFormCardPricingMode("auto")
+    setFormCustomCardAmount(null)
     const resolvedMethod = isFaturado
       ? (isB2b ? "faturado_b2b" : "boleto_faturado")
       : (draft.paymentMethod || (isOta ? chan : isB2b ? "vcn_b2b" : "pix"))
@@ -10371,8 +10435,24 @@ export default function PmsCalendar(props?: {
           ? Math.max(curTot, rawExplicitPaid)
           : rawExplicitPaid);
     const remaining = formIsFaturadoBoleto ? 0 : (isResPaid ? 0 : Math.max(0, round2(curTot - curPaid)));
-    const cardRemaining = round2(remaining * 1.05);
-    return { curTot, rawSum, flat1Sub, extraFlatsSub, pkgChargesSub, curPaid, remaining, cardRemaining, isResPaid };
+    const resolvedCard = resolveReservationCardPricing(
+      {
+        totalAmount: curTot,
+        paidAmount: curPaid,
+        cardPricingMode: formCardPricingMode,
+        customCardAmount: formCardPricingMode === "custom" ? formCustomCardAmount : null,
+        ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
+      },
+      {
+        totalAmount: curTot,
+        paidAmount: curPaid,
+        pendingAmount: remaining,
+      }
+    );
+    const cardRemaining = resolvedCard.cardPendingAmount;
+    const cardTotal = resolvedCard.cardTotalAmount;
+    const isStandardCardMarkup = resolvedCard.isStandardMarkup;
+    return { curTot, rawSum, flat1Sub, extraFlatsSub, pkgChargesSub, curPaid, remaining, cardRemaining, cardTotal, isStandardCardMarkup, isResPaid };
   };
 
   const syncTotalsAndPayments = (
@@ -13352,6 +13432,15 @@ export default function PmsCalendar(props?: {
       }
     }
 
+    if (formCardPricingMode === "custom" && !(formCustomCardAmount && formCustomCardAmount > 0)) {
+      toast({
+        title: "Informe o valor exato no cartão",
+        description: "Digite um valor maior que R$ 0,00 para o Cartão de Crédito ou selecione Padrão / Sem Acréscimo.",
+        variant: "destructive"
+      })
+      return
+    }
+
     setSavingRes(true)
     try {
       const calcTot = calculateTotal(pFlat)
@@ -13934,6 +14023,9 @@ export default function PmsCalendar(props?: {
           .reduce((acc: number, c: any) => acc + (Number(c.amount) || 0), 0),
         payments: normalizedPayments,
         totalAmount,
+        cardPricingMode: formCardPricingMode,
+        customCardAmount: formCardPricingMode === "custom" ? formCustomCardAmount : null,
+        ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
         paidAmount: resolvedPaidAmount,
         paymentStatus: resolvedPaymentStatus,
         notes: isMultiFlatSubmit ? "" : primaryPayloadFlat.notes,
@@ -14162,6 +14254,131 @@ export default function PmsCalendar(props?: {
       })
     } finally {
       setSavingRes(false)
+    }
+  }
+
+  const handleSaveCardPricingAndResendPaymentLink = async () => {
+    if (!selectedRes) return
+    if (formCardPricingMode === "custom" && !(formCustomCardAmount && formCustomCardAmount > 0)) {
+      toast({
+        title: "Informe o valor exato no cartão",
+        description: "Digite um valor maior que R$ 0,00 ou selecione Padrão / Sem Acréscimo.",
+        variant: "destructive",
+      })
+      return
+    }
+
+    setSavingCardAndResending(true)
+    try {
+      const cardPayload = {
+        cardPricingMode: formCardPricingMode,
+        customCardAmount: formCardPricingMode === "custom" ? formCustomCardAmount : null,
+        ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
+      }
+
+      let updatedEffectiveRes: any = null
+
+      if (isPackageEditMode && editingPackageCode) {
+        const resp = await fetch(`/api/pms/packages/${encodeURIComponent(editingPackageCode)}/card-pricing`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify(cardPayload),
+        })
+        const json = await resp.json().catch(() => ({}))
+        if (!resp.ok) {
+          toast({
+            title: "Erro ao atualizar valor do cartão no pacote",
+            description: json.error || "Não foi possível salvar os novos valores.",
+            variant: "destructive",
+          })
+          return
+        }
+        if (Array.isArray(json.reservations)) {
+          const byId = new Map<string, any>(json.reservations.map((u: any) => [String(u.id), u]))
+          setData((prev) => ({
+            ...prev,
+            reservations: prev.reservations.map((r: any) => (byId.has(String(r.id)) ? { ...r, ...byId.get(String(r.id)) } : r)),
+          }))
+          const freshSelected = byId.get(String(selectedRes.id))
+          if (freshSelected) setSelectedRes(freshSelected)
+        }
+        const sum = json.packageSummary
+        updatedEffectiveRes = {
+          ...selectedRes,
+          code: editingPackageCode,
+          packageCode: editingPackageCode,
+          packageId: editingPackageCode,
+          totalAmount: sum?.totalAmount ?? computeUnifiedReservationTotals().curTot,
+          paidAmount: sum?.paidAmount ?? computeUnifiedReservationTotals().curPaid,
+          cardPricingMode: sum?.cardPricingMode ?? formCardPricingMode,
+          customCardAmount: sum?.customCardAmount ?? (formCardPricingMode === "custom" ? formCustomCardAmount : null),
+          ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
+          cardTotalAmount: sum?.cardTotalAmount ?? computeUnifiedReservationTotals().cardTotal,
+          cardPendingAmount: sum?.cardPendingAmount ?? computeUnifiedReservationTotals().cardRemaining,
+          mpInitPoint: null,
+        }
+      } else {
+        const resp = await fetch(`/api/pms/reservations/${selectedRes.id}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({
+            ...cardPayload,
+            skipAutoResendWhatsapp: true,
+          }),
+        })
+        const json = await resp.json().catch(() => ({}))
+        if (!resp.ok) {
+          toast({
+            title: "Erro ao atualizar valor do cartão",
+            description: json.error || "Não foi possível salvar os novos valores.",
+            variant: "destructive",
+          })
+          return
+        }
+        const savedRes = json.reservation || json
+        if (savedRes && savedRes.id) {
+          setData((prev) => ({
+            ...prev,
+            reservations: prev.reservations.map((r: any) => (r.id === savedRes.id ? { ...r, ...savedRes } : r)),
+          }))
+          setSelectedRes(savedRes)
+        }
+        updatedEffectiveRes = {
+          ...selectedRes,
+          ...(savedRes || {}),
+          ...cardPayload,
+        }
+      }
+
+      notifyCalendarUpdated()
+      fetchData(false)
+
+      const paymentQm =
+        activeQuickMessages.find((q) => q.id === "qm_payment_pending") ||
+        activeQuickMessages.find((q) => /pagamento|cobran[cç]a|pix|pr[eé]-?reserva/i.test(`${q.id} ${q.title}`))
+
+      toast({
+        title: "💳 Valor no Cartão Atualizado!",
+        description:
+          "Portal do hóspede e link do Mercado Pago atualizados. Confira a mensagem abaixo para reenviar.",
+      })
+
+      if (paymentQm && updatedEffectiveRes) {
+        setConfirmingModalQuickMsg({
+          qm: paymentQm,
+          effectiveRes: updatedEffectiveRes,
+        })
+      }
+    } catch (err: any) {
+      toast({
+        title: "Erro de Conexão",
+        description: err?.message || "Falha ao salvar valor do cartão.",
+        variant: "destructive",
+      })
+    } finally {
+      setSavingCardAndResending(false)
     }
   }
 
@@ -17756,6 +17973,10 @@ export default function PmsCalendar(props?: {
                     onRecalculateTariff={handleRecalculateSimpleTariff}
                     whatsappPaymentMode={formStatus === "pre_reserva" ? "pre_reserva" : "paid"}
                     onChangeWhatsappPaymentMode={handleSimpleWhatsappPaymentMode}
+                    cardPricingMode={formCardPricingMode}
+                    customCardAmount={formCustomCardAmount}
+                    onChangeCardPricingMode={setFormCardPricingMode}
+                    onChangeCustomCardAmount={setFormCustomCardAmount}
                     submitAttempted={simpleSubmitAttempted}
                     fieldRefs={{
                       channelBookingRef: simpleChannelBookingRef,
@@ -20425,6 +20646,26 @@ export default function PmsCalendar(props?: {
                                   hasBreakfast: formIncludeBreakfast,
                                   totalAmount: liveTot > 0 ? liveTot : selectedRes?.totalAmount,
                                   paidAmount: livePaid,
+                                  cardPricingMode: formCardPricingMode,
+                                  customCardAmount: formCardPricingMode === "custom" ? formCustomCardAmount : null,
+                                  ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
+                                  ...(() => {
+                                    const effTotForCard = liveTot > 0 ? liveTot : (Number(selectedRes?.totalAmount) || 0);
+                                    const effCard = resolveReservationCardPricing(
+                                      {
+                                        totalAmount: effTotForCard,
+                                        paidAmount: livePaid,
+                                        cardPricingMode: formCardPricingMode,
+                                        customCardAmount: formCardPricingMode === "custom" ? formCustomCardAmount : null,
+                                        ignoreCardSurcharge: formCardPricingMode === "same_as_pix",
+                                      },
+                                      { totalAmount: effTotForCard, paidAmount: livePaid }
+                                    );
+                                    return {
+                                      cardTotalAmount: effCard.cardTotalAmount,
+                                      cardPendingAmount: effCard.cardPendingAmount,
+                                    };
+                                  })(),
                                   dailyRates: formDailyRates.length > 0 ? formDailyRates : selectedRes?.dailyRates,
                                   charges: formCharges,
                                   cleaningFee: formCharges
@@ -21539,10 +21780,38 @@ export default function PmsCalendar(props?: {
 
                   {/* 1. Cockpit Financeiro: Barra de Indicadores Unificada */}
                   {(() => {
-                    const { curTot, curPaid, remaining, cardRemaining, isResPaid } = computeUnifiedReservationTotals();
+                    const { curTot, curPaid, remaining, cardRemaining, isStandardCardMarkup, isResPaid } = computeUnifiedReservationTotals();
                     const isPaid = isResPaid || (curTot > 0 && remaining === 0);
                     const totalNightsAll = isMultiFlat ? formFlats.reduce((s, fl) => s + (fl.dailyRates?.length || 0), 0) : formDailyRates.length;
                     const totalChargesAll = isMultiFlat ? (pkgExtraCharges.length + formFlats.reduce((s, fl) => s + (fl.charges?.length || 0), 0)) : formCharges.length;
+                    const showCardPricingEditor =
+                      !formIsFaturadoBoleto &&
+                      formChannel !== "b2b" &&
+                      curTot > 0 &&
+                      ((formChannel !== "booking" && formChannel !== "airbnb") || (curPaid > 0 && remaining > 0.01));
+                    const savedCardMode = selectedRes
+                      ? normalizeCardPricingMode(
+                          selectedRes.cardPricingMode,
+                          isPackageEditMode
+                            ? (selectedRes.packageCustomCardAmount ?? selectedRes.customCardAmount)
+                            : selectedRes.customCardAmount,
+                          Boolean(selectedRes.ignoreCardSurcharge)
+                        )
+                      : "auto";
+                    const savedCustomAmt = selectedRes
+                      ? (savedCardMode === "custom"
+                          ? Number(
+                              isPackageEditMode
+                                ? (selectedRes.packageCustomCardAmount ?? selectedRes.customCardAmount ?? 0)
+                                : (selectedRes.customCardAmount ?? 0)
+                            ) || null
+                          : null)
+                      : null;
+                    const hasUnsavedCardChanges = Boolean(
+                      selectedRes &&
+                      (formCardPricingMode !== savedCardMode ||
+                        Math.abs(Number(formCustomCardAmount || 0) - Number(savedCustomAmt || 0)) > 0.01)
+                    );
 
                     return (
                       <div className="space-y-2.5">
@@ -21665,9 +21934,26 @@ export default function PmsCalendar(props?: {
                           <span>
                             💎 Ao salvar, será {isPackageEditMode ? "atualizado" : "gerado"} <strong>1 PIX / Link Único</strong> para o solicitante cobrar apenas o saldo restante de{" "}
                             <strong>R$ {remaining.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</strong>{" "}
-                            (Cartão +5%: <strong>R$ {cardRemaining.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</strong>).
+                            ({isStandardCardMarkup ? "Cartão +5%" : "Cartão"}: <strong>R$ {cardRemaining.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</strong>).
                           </span>
                         </div>
+                      )}
+
+                      {showCardPricingEditor && (
+                        <CardPricingControl
+                          mode={formCardPricingMode}
+                          customCardAmount={formCustomCardAmount}
+                          pixTotalAmount={curTot}
+                          paidAmount={curPaid}
+                          pendingAmount={remaining}
+                          isExistingReservation={Boolean(selectedRes)}
+                          isPackage={isMultiFlat}
+                          hasUnsavedCardChanges={hasUnsavedCardChanges}
+                          savingAndResending={savingCardAndResending}
+                          onChangeMode={setFormCardPricingMode}
+                          onChangeCustomCardAmount={setFormCustomCardAmount}
+                          onSaveAndResendPaymentLink={selectedRes && remaining > 0.01 ? handleSaveCardPricingAndResendPaymentLink : undefined}
+                        />
                       )}
                       </div>
                     );

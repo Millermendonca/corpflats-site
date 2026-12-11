@@ -42,6 +42,8 @@ import {
   type SimpleWhatsappPaymentMode,
 } from "@/lib/simplified-reservation-helpers";
 import { getBestCrmGuestDisplayName } from "@/lib/crm-guest-search";
+import { CardPricingControl } from "@/components/card-pricing-control";
+import type { CardPricingMode } from "@/lib/card-pricing";
 
 export interface SimpleMultiFlatItemLike {
   uid: string;
@@ -144,6 +146,12 @@ export interface SimplifiedMultiFlatSectionProps {
   onChangeSaveBillingToCrm?: (val: boolean) => void;
   saveFixedRateToCrm?: boolean;
   onChangeSaveFixedRateToCrm?: (val: boolean) => void;
+
+  // Valor no Cartão de Crédito (opcional: padrão +5%, sem acréscimo ou valor exato)
+  cardPricingMode?: CardPricingMode;
+  customCardAmount?: number | null;
+  onChangeCardPricingMode?: (mode: CardPricingMode) => void;
+  onChangeCustomCardAmount?: (amount: number | null) => void;
 
   submitAttempted: boolean;
 }
@@ -252,6 +260,10 @@ export function SimplifiedMultiFlatSection({
   onChangeWhatsappPaymentMode,
   sendWhatsappOnCreate,
   onChangeSendWhatsappOnCreate,
+  cardPricingMode = "auto",
+  customCardAmount = null,
+  onChangeCardPricingMode,
+  onChangeCustomCardAmount,
   saveBillingToCrm,
   onChangeSaveBillingToCrm,
   saveFixedRateToCrm,
@@ -1228,6 +1240,19 @@ export function SimplifiedMultiFlatSection({
             Total do Pacote: R$ {fmtBrl(packageTotalAmount)}
           </span>
         </div>
+
+        {/* Regra de Valor no Cartão de Crédito (apenas quando não OTA/Boleto) */}
+        {!isOtaOrigin && !isFaturadoBoleto && onChangeCardPricingMode && onChangeCustomCardAmount && packageTotalAmount > 0 && (
+          <CardPricingControl
+            mode={cardPricingMode}
+            customCardAmount={customCardAmount}
+            pixTotalAmount={packageTotalAmount}
+            isPackage
+            compact
+            onChangeMode={onChangeCardPricingMode}
+            onChangeCustomCardAmount={onChangeCustomCardAmount}
+          />
+        )}
 
         {/* Salvar padrões CRM */}
         {!isOtaOrigin && (onChangeSaveBillingToCrm || onChangeSaveFixedRateToCrm) && (

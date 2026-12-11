@@ -126,9 +126,28 @@ function buildPackageSummaryForSession(db: any, sourceRes: any, baseUrl: string)
   }
 
   const cardMarkupPct = Number(db?.siteConfig?.pricing?.cardMarkupPercent ?? db?.tariffSettings?.cardMarkupPercent ?? 5.0);
-  const cardPendingAmount = computeCardAmountLocal(pendingAmount, cardMarkupPct);
-  const isAllPaid = activeItems.length > 0 && pendingAmount <= 0.01;
   const primary = activeItems.find((r: any) => r.isPackagePrimary) || activeItems[0] || all[0];
+  let summedCustomCard = 0;
+  let hasAnySameAsPix = false;
+  let hasAnyCustomCard = false;
+  for (const r of activeItems) {
+    const rm = String(r.cardPricingMode || '').toLowerCase();
+    if (rm === 'same_as_pix' || r.ignoreCardSurcharge === true) {
+      hasAnySameAsPix = true;
+      summedCustomCard = round2(summedCustomCard + round2(Number(r.totalAmount) || 0));
+    } else if (rm === 'custom' && Number(r.customCardAmount) > 0) {
+      hasAnyCustomCard = true;
+      summedCustomCard = round2(summedCustomCard + round2(Number(r.customCardAmount)));
+    } else {
+      summedCustomCard = round2(summedCustomCard + computeCardAmountLocal(round2(Number(r.totalAmount) || 0), cardMarkupPct));
+    }
+  }
+  const cardPendingAmount = hasAnyCustomCard
+    ? (pendingAmount <= 0.01 ? 0 : (paidAmount <= 0.01 ? summedCustomCard : Math.max(0.01, round2(summedCustomCard - paidAmount))))
+    : hasAnySameAsPix
+      ? pendingAmount
+      : computeCardAmountLocal(pendingAmount, cardMarkupPct);
+  const isAllPaid = activeItems.length > 0 && pendingAmount <= 0.01;
 
   const missingCredentialItems = activeItems.filter((r: any) => {
     const guestCount = Math.max(1, Number(r.guestCount || r.adults) || 1);

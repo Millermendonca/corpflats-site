@@ -63,6 +63,8 @@ import {
   SimplifiedMultiFlatSection,
   type SimpleMultiFlatItemLike,
 } from "@/components/simplified-multi-flat-section";
+import { CardPricingControl } from "@/components/card-pricing-control";
+import type { CardPricingMode } from "@/lib/card-pricing";
 
 export interface SimplifiedReservationFormProps {
   channel: string;
@@ -193,6 +195,11 @@ export interface SimplifiedReservationFormProps {
 
   whatsappPaymentMode?: SimpleWhatsappPaymentMode;
   onChangeWhatsappPaymentMode?: (mode: SimpleWhatsappPaymentMode) => void;
+
+  cardPricingMode?: CardPricingMode;
+  customCardAmount?: number | null;
+  onChangeCardPricingMode?: (mode: CardPricingMode) => void;
+  onChangeCustomCardAmount?: (amount: number | null) => void;
 
   submitAttempted: boolean;
   inheritedCrmContext?: SimpleCrmGuestInspection;
@@ -376,6 +383,10 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
   onRecalculateTariff,
   whatsappPaymentMode = "pre_reserva",
   onChangeWhatsappPaymentMode,
+  cardPricingMode = "auto",
+  customCardAmount = null,
+  onChangeCardPricingMode,
+  onChangeCustomCardAmount,
   submitAttempted,
   inheritedCrmContext,
   fieldRefs,
@@ -1071,6 +1082,10 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
           onChangeWhatsappPaymentMode={onChangeWhatsappPaymentMode}
           sendWhatsappOnCreate={multiFlatSendWhatsappOnCreate}
           onChangeSendWhatsappOnCreate={onMultiFlatChangeSendWhatsappOnCreate}
+          cardPricingMode={cardPricingMode}
+          customCardAmount={customCardAmount}
+          onChangeCardPricingMode={onChangeCardPricingMode}
+          onChangeCustomCardAmount={onChangeCustomCardAmount}
           saveBillingToCrm={saveBillingToCrm}
           onChangeSaveBillingToCrm={onChangeSaveBillingToCrm}
           saveFixedRateToCrm={saveFixedRateToCrm}
@@ -2191,6 +2206,18 @@ export const SimplifiedReservationForm = memo(function SimplifiedReservationForm
             Total: R$ {formatBrl(displayedTotal)}
           </span>
         </div>
+
+        {/* Regra de Valor no Cartão de Crédito (quando canal direto/WhatsApp e não Boleto Faturado) */}
+        {!isOtaChannel && !isFaturadoBoleto && onChangeCardPricingMode && onChangeCustomCardAmount && displayedTotal > 0 && (
+          <CardPricingControl
+            mode={cardPricingMode}
+            customCardAmount={customCardAmount}
+            pixTotalAmount={displayedTotal}
+            compact
+            onChangeMode={onChangeCardPricingMode}
+            onChangeCustomCardAmount={onChangeCustomCardAmount}
+          />
+        )}
 
         {/* Opções de gravação automática no CRM (Faturamento marcado por padrão; Tarifa Fixa opcional) */}
         {!isOtaChannel && (isCompanyMode || Boolean(guest1.name.trim())) && (onChangeSaveBillingToCrm || onChangeSaveFixedRateToCrm) && (

@@ -439,6 +439,248 @@ export function computeCardAmountFromPix(pixAmount, cardMarkupPercent = 5) {
   return Math.round(base * (1 + pct / 100) * 100) / 100;
 }
 
+export function normalizeCardPricingMode(rawMode, customCardAmount = null, ignoreCardSurcharge = false) {
+  const mode = String(rawMode || "").trim().toLowerCase();
+  if (mode === "same_as_pix" || mode === "no_surcharge" || mode === "sem_acrescimo" || mode === "igual_pix") {
+    return "same_as_pix";
+  }
+  if (mode === "custom" || mode === "manual" || mode === "exact" || mode === "exato") {
+    const num = Number(customCardAmount);
+    return Number.isFinite(num) && num > 0 ? "custom" : "auto";
+  }
+  if (mode === "auto" || mode === "default" || mode === "automatico" || mode === "automático") {
+    return "auto";
+  }
+  if (ignoreCardSurcharge === true) {
+    return "same_as_pix";
+  }
+  const num = Number(customCardAmount);
+  if (customCardAmount !== null && customCardAmount !== undefined && customCardAmount !== "" && Number.isFinite(num) && num > 0) {
+    return "custom";
+  }
+  return "auto";
+}
+
+export function resolveReservationCardPricing(reservation, opts = {}) {
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const r = reservation && typeof reservation === "object" ? reservation : {};
+  const totalAmount = round2(
+    opts.totalAmount !== undefined ? Number(opts.totalAmount) : (Number(r.totalAmount ?? r.totalPrice) || 0)
+  );
+  const paidAmount = round2(
+    opts.paidAmount !== undefined ? Number(opts.paidAmount) : (Number(r.paidAmount ?? r.amountPaid) || 0)
+  );
+  const pendingAmount = opts.pendingAmount !== undefined
+    ? Math.max(0, round2(Number(opts.pendingAmount)))
+    : Math.max(0, round2(totalAmount - paidAmount));
+
+  const rawMarkup =
+    opts.cardMarkupPercent !== undefined
+      ? opts.cardMarkupPercent
+      : (opts.db?.siteConfig?.pricing?.cardMarkupPercent ?? opts.db?.tariffSettings?.cardMarkupPercent ?? 5);
+  const cardMarkupPercent = Number.isFinite(Number(rawMarkup)) && Number(rawMarkup) >= 0 ? Number(rawMarkup) : 5;
+
+  const rawCustomVal =
+    r.customCardAmount !== undefined && r.customCardAmount !== null && r.customCardAmount !== ""
+      ? round2(Number(r.customCardAmount))
+      : null;
+  const validCustom = rawCustomVal !== null && Number.isFinite(rawCustomVal) && rawCustomVal > 0 ? rawCustomVal : null;
+  const mode = normalizeCardPricingMode(r.cardPricingMode, validCustom, Boolean(r.ignoreCardSurcharge));
+
+  const baseForPending = pendingAmount > 0.01 ? pendingAmount : (opts.fallbackToTotalWhenZeroPending ? totalAmount : 0);
+  let cardTotalAmount = 0;
+  let cardPendingAmount = 0;
+
+  if (mode === "same_as_pix") {
+    cardTotalAmount = totalAmount;
+    cardPendingAmount = baseForPending;
+  } else if (mode === "custom" && validCustom !== null) {
+    cardTotalAmount = validCustom;
+    if (pendingAmount <= 0.01) {
+      cardPendingAmount = opts.fallbackToTotalWhenZeroPending ? cardTotalAmount : 0;
+    } else if (paidAmount <= 0.01) {
+      cardPendingAmount = cardTotalAmount;
+    } else {
+      const diff = round2(cardTotalAmount - paidAmount);
+      cardPendingAmount = diff > 0.01 ? diff : cardTotalAmount;
+    }
+  } else {
+    cardTotalAmount = computeCardAmountFromPix(totalAmount, cardMarkupPercent);
+    cardPendingAmount = computeCardAmountFromPix(baseForPending, cardMarkupPercent);
+  }
+
+  const refPix = pendingAmount > 0.01 ? pendingAmount : totalAmount;
+  const refCard = pendingAmount > 0.01 ? cardPendingAmount : cardTotalAmount;
+  const hasPixDiscount = refCard > refPix + 0.01;
+  const defaultCardForRef = computeCardAmountFromPix(refPix, cardMarkupPercent);
+  const isStandardMarkup = mode === "auto" || (hasPixDiscount && Math.abs(refCard - defaultCardForRef) <= 0.05);
+  const effectivePixDiscountPct = hasPixDiscount && refCard > 0
+    ? (isStandardMarkup
+        ? Math.round(cardMarkupPercent * 10) / 10
+        : Math.round(((refCard - refPix) / refCard) * 1000) / 10)
+    : 0;
+
+  return {
+    cardPricingMode: mode,
+    customCardAmount: mode === "custom" ? validCustom : null,
+    ignoreCardSurcharge: mode === "same_as_pix",
+    isCustomCardPricing: mode !== "auto",
+    cardTotalAmount,
+    cardPendingAmount,
+    hasPixDiscount,
+    isStandardMarkup,
+    effectivePixDiscountPct,
+    cardMarkupPercent
+  };
+}
+
+export function applyCustomCardPricingToReservation(reservation, input = {}, opts = {}) {
+  if (!reservation || typeof reservation !== "object") {
+    return resolveReservationCardPricing({}, opts);
+  }
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const hasInput =
+    input &&
+    typeof input === "object" &&
+    (input.cardPricingMode !== undefined ||
+      input.customCardAmount !== undefined ||
+      input.ignoreCardSurcharge !== undefined);
+
+  if (hasInput) {
+    const rawCustom =
+      input.customCardAmount !== undefined && input.customCardAmount !== null && input.customCardAmount !== ""
+        ? round2(Number(input.customCardAmount))
+        : (input.cardPricingMode === "custom" && reservation.customCardAmount ? round2(Number(reservation.customCardAmount)) : null);
+    const validCustom = rawCustom !== null && Number.isFinite(rawCustom) && rawCustom > 0 ? rawCustom : null;
+    const nextMode = normalizeCardPricingMode(
+      input.cardPricingMode !== undefined
+        ? input.cardPricingMode
+        : (input.ignoreCardSurcharge === true ? "same_as_pix" : (validCustom !== null ? "custom" : "auto")),
+      validCustom,
+      Boolean(input.ignoreCardSurcharge)
+    );
+    reservation.cardPricingMode = nextMode;
+    reservation.customCardAmount = nextMode === "custom" ? validCustom : null;
+    reservation.ignoreCardSurcharge = nextMode === "same_as_pix";
+  } else if (!opts.preserveExisting) {
+    reservation.cardPricingMode = normalizeCardPricingMode(
+      reservation.cardPricingMode,
+      reservation.customCardAmount,
+      Boolean(reservation.ignoreCardSurcharge)
+    );
+    if (reservation.cardPricingMode !== "custom") {
+      reservation.customCardAmount = null;
+    }
+    reservation.ignoreCardSurcharge = reservation.cardPricingMode === "same_as_pix";
+  }
+
+  const resolved = resolveReservationCardPricing(reservation, opts);
+  reservation.cardTotalAmount = resolved.cardTotalAmount;
+  return resolved;
+}
+
+export function proratePackageCardPricing(items, input = {}, opts = {}) {
+  const list = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (list.length === 0) return { cardPricingMode: "auto", customCardAmount: null, cardTotalAmount: 0 };
+  const round2 = (v) => Math.round((Number(v) || 0) * 100) / 100;
+  const rawMarkup =
+    opts.cardMarkupPercent !== undefined
+      ? opts.cardMarkupPercent
+      : (opts.db?.siteConfig?.pricing?.cardMarkupPercent ?? opts.db?.tariffSettings?.cardMarkupPercent ?? 5);
+  const cardMarkupPercent = Number.isFinite(Number(rawMarkup)) && Number(rawMarkup) >= 0 ? Number(rawMarkup) : 5;
+
+  const hasExplicitInput =
+    input &&
+    typeof input === "object" &&
+    (input.cardPricingMode !== undefined ||
+      input.customCardAmount !== undefined ||
+      input.packageCustomCardAmount !== undefined ||
+      input.ignoreCardSurcharge !== undefined);
+
+  const primary = list[0];
+  const rawCustomInput = hasExplicitInput
+    ? (input.customCardAmount !== undefined ? input.customCardAmount : input.packageCustomCardAmount)
+    : (primary?.packageCustomCardAmount ?? null);
+  const parsedCustom =
+    rawCustomInput !== undefined && rawCustomInput !== null && rawCustomInput !== ""
+      ? round2(Number(rawCustomInput))
+      : null;
+  const validPkgCustom = parsedCustom !== null && Number.isFinite(parsedCustom) && parsedCustom > 0 ? parsedCustom : null;
+
+  const mode = hasExplicitInput
+    ? normalizeCardPricingMode(
+        input.cardPricingMode !== undefined
+          ? input.cardPricingMode
+          : (input.ignoreCardSurcharge === true ? "same_as_pix" : (validPkgCustom !== null ? "custom" : "auto")),
+        validPkgCustom,
+        Boolean(input.ignoreCardSurcharge)
+      )
+    : normalizeCardPricingMode(primary?.cardPricingMode, validPkgCustom, Boolean(primary?.ignoreCardSurcharge));
+
+  if (mode === "same_as_pix") {
+    let sum = 0;
+    for (const r of list) {
+      const rTot = round2(Number(r.totalAmount) || 0);
+      r.cardPricingMode = "same_as_pix";
+      r.customCardAmount = null;
+      r.packageCustomCardAmount = null;
+      r.ignoreCardSurcharge = true;
+      r.cardTotalAmount = rTot;
+      sum = round2(sum + rTot);
+    }
+    return { cardPricingMode: "same_as_pix", customCardAmount: null, cardTotalAmount: sum };
+  }
+
+  if (mode === "custom" && validPkgCustom !== null) {
+    const totalBase = round2(list.reduce((s, r) => s + Math.max(0, Number(r.totalAmount) || 0), 0));
+    let allocated = 0;
+    list.forEach((r, idx) => {
+      const isLast = idx === list.length - 1;
+      const rTot = Math.max(0, Number(r.totalAmount) || 0);
+      const share = isLast
+        ? Math.max(0, round2(validPkgCustom - allocated))
+        : (totalBase > 0 ? round2((rTot / totalBase) * validPkgCustom) : round2(validPkgCustom / list.length));
+      allocated = round2(allocated + share);
+      r.cardPricingMode = "custom";
+      r.customCardAmount = share;
+      r.packageCustomCardAmount = validPkgCustom;
+      r.ignoreCardSurcharge = false;
+      r.cardTotalAmount = share;
+    });
+    return { cardPricingMode: "custom", customCardAmount: validPkgCustom, cardTotalAmount: validPkgCustom };
+  }
+
+  let sumAuto = 0;
+  for (const r of list) {
+    const rCard = computeCardAmountFromPix(Number(r.totalAmount) || 0, cardMarkupPercent);
+    r.cardPricingMode = "auto";
+    r.customCardAmount = null;
+    r.packageCustomCardAmount = null;
+    r.ignoreCardSurcharge = false;
+    r.cardTotalAmount = rCard;
+    sumAuto = round2(sumAuto + rCard);
+  }
+  return { cardPricingMode: "auto", customCardAmount: null, cardTotalAmount: sumAuto };
+}
+
+export function sanitizeCardDiscountLabelsInText(text, cardPricing) {
+  if (!text || typeof text !== "string" || !cardPricing || cardPricing.isStandardMarkup) {
+    return text;
+  }
+  let out = text
+    .replace(/\bPIX\s*\(\s*-?5%\s*(?:OFF)?\s*\)/gi, "PIX")
+    .replace(/\bCart[aã]o(?:\s+de\s+Cr[eé]dito)?\s*\(\s*\+?5%\s*\)/gi, (m) =>
+      m.replace(/\s*\(\s*\+?5%\s*\)/i, "")
+    );
+  if (!cardPricing.hasPixDiscount) {
+    out = out
+      .replace(/Valor com Desconto no PIX/gi, "Valor no PIX")
+      .replace(/no PIX\s*\(\s*com desconto\s*\)/gi, "no PIX")
+      .replace(/com desconto no PIX/gi, "no PIX");
+  }
+  return out;
+}
+
 // ── Utilitário Canônico de Fuso Horário de Brasília (America/Sao_Paulo) ────────
 export function getBrasiliaDateParts(d = new Date()) {
   const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -4753,7 +4995,14 @@ export function buildRequesterFinancialAndBillingSummary(reservation = {}, db = 
     paymentsSum
   ) * 100) / 100;
   const pendingAmount = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
-  const cardPendingAmount = computeCardAmountFromPix(pendingAmount > 0 ? pendingAmount : totalAmount);
+  const reqCardPricing = resolveReservationCardPricing(reservation, {
+    db,
+    totalAmount,
+    paidAmount,
+    pendingAmount,
+    fallbackToTotalWhenZeroPending: true
+  });
+  const cardPendingAmount = reqCardPricing.cardPendingAmount;
 
   const rawMethod = String(reservation?.paymentMethod || "").toLowerCase().trim();
   const isFaturadoBoleto = Boolean(
@@ -4810,8 +5059,9 @@ export function buildRequesterFinancialAndBillingSummary(reservation = {}, db = 
     if (paidAmount > 0.01) {
       lines.push(`• Valor Já Pago: *${formatCurrency(paidAmount)}*`);
     }
-    lines.push(`• Forma de Pagamento: *${rawMethod && !rawMethod.includes("pix") ? methodLabel : "PIX (-5%) ou Cartão de Crédito"}*`);
-    lines.push(`• Saldo em Aberto: *${formatCurrency(pendingAmount)} no PIX (-5%)* ou *${formatCurrency(cardPendingAmount)} no Cartão*`);
+    const pixBadgeLabel = reqCardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX";
+    lines.push(`• Forma de Pagamento: *${rawMethod && !rawMethod.includes("pix") ? methodLabel : `${pixBadgeLabel} ou Cartão de Crédito`}*`);
+    lines.push(`• Saldo em Aberto: *${formatCurrency(pendingAmount)} no ${pixBadgeLabel}* ou *${formatCurrency(cardPendingAmount)} no Cartão*`);
     lines.push(`• Nota Fiscal (NFS-e): *Será emitida e enviada automaticamente no momento do check-out.*`);
   }
 
@@ -5709,8 +5959,15 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const linkCafeManha = (!suppressStayOpsForRequester && (hasBreakfast || isBreakfastExplicitTemplate) && !isCancelled && !isUnpaidPreReservaTag) ? `${appOrigin}/cafe/${resCode}` : "";
   const linkCheckout = suppressStayOpsForRequester ? "" : `${appOrigin}/checkout/${resCode}`;
 
-  const cardTotalAmount = computeCardAmountFromPix(totalAmount);
-  const cardPendingAmount = computeCardAmountFromPix(pendingAmount > 0 ? pendingAmount : totalAmount);
+  const tplCardPricing = resolveReservationCardPricing(reservation, {
+    db,
+    totalAmount,
+    paidAmount,
+    pendingAmount,
+    fallbackToTotalWhenZeroPending: true
+  });
+  const cardTotalAmount = tplCardPricing.cardTotalAmount;
+  const cardPendingAmount = tplCardPricing.cardPendingAmount;
 
   // Formatação clara da validade da pré-reserva (ou pré-reserva de diária extra) em fuso horário America/Sao_Paulo
   let validadePreReserva = "";
@@ -5917,7 +6174,8 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
 
   let instrucaoSaldo = "";
   if (!isFaturadoBoletoRes && !isPaidStatusOnly && !isPaid && pendingAmount > 0) {
-    instrucaoSaldo = `ℹ️ *Saldo pendente:* *${formatCurrency(pendingAmount)}* no PIX (-5%) ou *${formatCurrency(cardPendingAmount)}* no Cartão — pague pelos botões abaixo.`;
+    const saldoPixLbl = tplCardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX";
+    instrucaoSaldo = `ℹ️ *Saldo pendente:* *${formatCurrency(pendingAmount)}* no ${saldoPixLbl} ou *${formatCurrency(cardPendingAmount)}* no Cartão — pague pelos botões abaixo.`;
   } else {
     instrucaoSaldo = "";
   }
@@ -6535,6 +6793,10 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
 
   for (const [tag, val] of Object.entries(tagsMap)) {
     rendered = rendered.split(tag).join(val !== undefined && val !== null ? String(val) : "");
+  }
+
+  if (!hideFinancialForGuest && !tplCardPricing.isStandardMarkup) {
+    rendered = sanitizeCardDiscountLabelsInText(rendered, tplCardPricing);
   }
 
   if (hideFinancialForGuest) {

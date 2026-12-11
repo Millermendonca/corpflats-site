@@ -41,6 +41,7 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { resolveReservationCardPricing } from "@/lib/card-pricing"
 import {
   Accordion,
   AccordionContent,
@@ -634,6 +635,12 @@ export default function RequesterPortal() {
     const r = data?.reservation
     if (!r) return null
     const stLower = String(r.status || "").toLowerCase()
+    const pendingVal = r.pendingAmount ?? Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0))
+    const resolvedCard = resolveReservationCardPricing(r, {
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: Number(r.paidAmount) || 0,
+      pendingAmount: pendingVal,
+    })
     return {
       packageCode: r.code,
       requesterName: data?.requester?.name || "",
@@ -642,9 +649,13 @@ export default function RequesterPortal() {
       requesterDocument: data?.requester?.document || "",
       totalAmount: r.totalAmount || 0,
       paidAmount: r.paidAmount || 0,
-      pendingAmount: r.pendingAmount ?? Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)),
-      cardTotalAmount: r.cardTotalAmount || computeCardAmount(r.totalAmount || 0),
-      cardPendingAmount: r.cardPendingAmount || computeCardAmount(r.pendingAmount || 0),
+      pendingAmount: pendingVal,
+      cardPricingMode: r.cardPricingMode ?? resolvedCard.cardPricingMode,
+      customCardAmount: r.customCardAmount ?? resolvedCard.customCardAmount,
+      hasPixDiscount: typeof r.hasPixDiscount === "boolean" ? r.hasPixDiscount : resolvedCard.hasPixDiscount,
+      isStandardMarkup: typeof r.isStandardMarkup === "boolean" ? r.isStandardMarkup : resolvedCard.isStandardMarkup,
+      cardTotalAmount: Number(r.cardTotalAmount) > 0 ? Number(r.cardTotalAmount) : resolvedCard.cardTotalAmount,
+      cardPendingAmount: r.cardPendingAmount !== undefined && r.cardPendingAmount !== null ? Number(r.cardPendingAmount) : resolvedCard.cardPendingAmount,
       isPaid: Boolean(r.isPaid),
       isFaturadoBoleto: Boolean(r.isFaturadoBoleto),
       isAllCancelled: stLower === "cancelada" || stLower === "cancelled",
@@ -673,8 +684,20 @@ export default function RequesterPortal() {
   const totalAmount = Number(summary?.totalAmount || 0)
   const paidAmount = Number(summary?.paidAmount || 0)
   const pendingAmount = Math.max(0, Number(summary?.pendingAmount ?? totalAmount - paidAmount))
-  const cardTotalAmount = Number(summary?.cardTotalAmount || computeCardAmount(totalAmount))
-  const cardPendingAmount = Number(summary?.cardPendingAmount || computeCardAmount(pendingAmount))
+  const resolvedSummaryCard = resolveReservationCardPricing(summary, {
+    totalAmount,
+    paidAmount,
+    pendingAmount,
+  })
+  const cardTotalAmount = Number(summary?.cardTotalAmount) > 0 ? Number(summary.cardTotalAmount) : resolvedSummaryCard.cardTotalAmount
+  const cardPendingAmount =
+    summary?.cardPendingAmount !== undefined && summary?.cardPendingAmount !== null
+      ? Number(summary.cardPendingAmount)
+      : resolvedSummaryCard.cardPendingAmount
+  const hasPixDiscount =
+    typeof summary?.hasPixDiscount === "boolean" ? summary.hasPixDiscount : resolvedSummaryCard.hasPixDiscount
+  const isStandardMarkup =
+    typeof summary?.isStandardMarkup === "boolean" ? summary.isStandardMarkup : resolvedSummaryCard.isStandardMarkup
   const isAllCancelled = Boolean(
     summary?.isAllCancelled || (items.length > 0 && items.every((it) => it.isCancelled || it.status === "cancelada"))
   )
@@ -759,6 +782,26 @@ export default function RequesterPortal() {
           await fetchPortalData(locatorCode, true)
         } else if (json.packageSummary) {
           setData((prev: any) => (prev ? { ...prev, packageSummary: json.packageSummary } : prev))
+        } else if (json.totalAmount !== undefined || json.cardPendingAmount !== undefined || json.cardPricingMode !== undefined || json.pixCopiaECola || json.mpInitPoint !== undefined) {
+          setData((prev: any) =>
+            prev?.reservation
+              ? {
+                  ...prev,
+                  reservation: {
+                    ...prev.reservation,
+                    ...(json.totalAmount !== undefined ? { totalAmount: json.totalAmount } : {}),
+                    ...(json.cardPricingMode !== undefined ? { cardPricingMode: json.cardPricingMode } : {}),
+                    ...(json.customCardAmount !== undefined ? { customCardAmount: json.customCardAmount } : {}),
+                    ...(typeof json.hasPixDiscount === "boolean" ? { hasPixDiscount: json.hasPixDiscount } : {}),
+                    ...(typeof json.isStandardMarkup === "boolean" ? { isStandardMarkup: json.isStandardMarkup } : {}),
+                    ...(json.cardTotalAmount !== undefined ? { cardTotalAmount: json.cardTotalAmount } : {}),
+                    ...(json.cardPendingAmount !== undefined ? { cardPendingAmount: json.cardPendingAmount } : {}),
+                    ...(json.pixCopiaECola ? { pixCopiaECola: json.pixCopiaECola } : {}),
+                    ...(json.mpInitPoint !== undefined ? { mpInitPoint: json.mpInitPoint } : {}),
+                  },
+                }
+              : prev
+          )
         }
       } catch {}
     }, 6000)
@@ -833,8 +876,16 @@ export default function RequesterPortal() {
         }),
       })
       const json = await res.json().catch(() => ({}))
-      if (res.ok && json.packageSummary) {
-        setData((prev: any) => (prev ? { ...prev, packageSummary: json.packageSummary } : prev))
+      if (res.ok && (json.packageSummary || json.reservation)) {
+        setData((prev: any) =>
+          prev
+            ? {
+                ...prev,
+                ...(json.packageSummary ? { packageSummary: json.packageSummary } : {}),
+                ...(json.reservation ? { reservation: { ...(prev.reservation || {}), ...json.reservation } } : {}),
+              }
+            : prev
+        )
       } else if (!res.ok) {
         toast({
           title: "Não foi possível alterar a forma de pagamento",
@@ -863,6 +914,26 @@ export default function RequesterPortal() {
       } else {
         if (json.packageSummary) {
           setData((prev: any) => (prev ? { ...prev, packageSummary: json.packageSummary } : prev))
+        } else if (json.totalAmount !== undefined || json.cardPendingAmount !== undefined || json.cardPricingMode !== undefined || json.pixCopiaECola || json.mpInitPoint !== undefined) {
+          setData((prev: any) =>
+            prev?.reservation
+              ? {
+                  ...prev,
+                  reservation: {
+                    ...prev.reservation,
+                    ...(json.totalAmount !== undefined ? { totalAmount: json.totalAmount } : {}),
+                    ...(json.cardPricingMode !== undefined ? { cardPricingMode: json.cardPricingMode } : {}),
+                    ...(json.customCardAmount !== undefined ? { customCardAmount: json.customCardAmount } : {}),
+                    ...(typeof json.hasPixDiscount === "boolean" ? { hasPixDiscount: json.hasPixDiscount } : {}),
+                    ...(typeof json.isStandardMarkup === "boolean" ? { isStandardMarkup: json.isStandardMarkup } : {}),
+                    ...(json.cardTotalAmount !== undefined ? { cardTotalAmount: json.cardTotalAmount } : {}),
+                    ...(json.cardPendingAmount !== undefined ? { cardPendingAmount: json.cardPendingAmount } : {}),
+                    ...(json.pixCopiaECola ? { pixCopiaECola: json.pixCopiaECola } : {}),
+                    ...(json.mpInitPoint !== undefined ? { mpInitPoint: json.mpInitPoint } : {}),
+                  },
+                }
+              : prev
+          )
         }
         setPaymentPendingFeedback(true)
         setTimeout(() => setPaymentPendingFeedback(false), 7000)
@@ -2154,7 +2225,8 @@ export default function RequesterPortal() {
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
                 <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  Valor Total {isPackage ? "do Pacote" : "da Reserva"} (PIX -5%)
+                  Valor Total {isPackage ? "do Pacote" : "da Reserva"}{" "}
+                  {hasPixDiscount ? (isStandardMarkup ? "(PIX -5%)" : "(PIX)") : "(PIX)"}
                 </span>
                 <span className="text-lg font-black text-slate-900 font-mono block mt-0.5">
                   R$ {formatMoney(totalAmount)}
@@ -2224,7 +2296,9 @@ export default function RequesterPortal() {
                     </div>
                     <div>
                       <span className="font-bold text-xs sm:text-sm block text-slate-900">
-                        PIX Instantâneo (-5%)
+                        {hasPixDiscount
+                          ? (isStandardMarkup ? "PIX Instantâneo (-5%)" : "PIX com Desconto")
+                          : "PIX Instantâneo"}
                       </span>
                       <span className="text-[11px] text-slate-600 font-mono">
                         R$ {formatMoney(pendingAmount)} • Baixa Automática

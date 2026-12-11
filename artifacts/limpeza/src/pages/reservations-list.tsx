@@ -1414,6 +1414,9 @@ export default function ReservationsListPage() {
               checkoutDate: confirmingQuickMsg.row.checkoutDate,
               totalAmount: confirmingQuickMsg.row.totalAmount,
               paidAmount: confirmingQuickMsg.row.paidAmount,
+              cardPricingMode: confirmingQuickMsg.row.cardPricingMode,
+              customCardAmount: confirmingQuickMsg.row.customCardAmount,
+              cardTotalAmount: confirmingQuickMsg.row.cardTotalAmount,
               channel: confirmingQuickMsg.row.channel,
             }
           }

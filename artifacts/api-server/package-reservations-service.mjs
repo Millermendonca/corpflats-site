@@ -4,7 +4,9 @@ import {
   evaluateFlatCheckinReadiness,
   DEFAULT_WHATSAPP_TEMPLATES,
   resolveWhatsAppTags,
-  isFrequentOrReturningGuestRecipient
+  isFrequentOrReturningGuestRecipient,
+  resolveReservationCardPricing,
+  normalizeCardPricingMode
 } from "./zapi-service.mjs";
 
 const inFlightInvalidGuestPhoneAlerts = new Set();
@@ -612,6 +614,13 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
   let totalAmount = 0;
   let paidAmount = 0;
   let pendingAmount = 0;
+  let summedCustomCardTotal = 0;
+  let hasAnySameAsPix = false;
+  let hasAnyCustomCard = false;
+
+  const pkgMarkupPct = Number.isFinite(Number(db?.siteConfig?.pricing?.cardMarkupPercent ?? db?.tariffSettings?.cardMarkupPercent))
+    ? Number(db?.siteConfig?.pricing?.cardMarkupPercent ?? db?.tariffSettings?.cardMarkupPercent)
+    : 5;
 
   for (const r of activeItems) {
     const rTotal = round2(Number(r.totalAmount) || 0);
@@ -620,10 +629,50 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
     totalAmount = round2(totalAmount + rTotal);
     paidAmount = round2(paidAmount + rPaid);
     pendingAmount = round2(pendingAmount + Math.max(0, round2(rTotal - rPaid)));
+
+    const rCardInfo = resolveReservationCardPricing(r, {
+      db,
+      totalAmount: rTotal,
+      paidAmount: rPaid,
+      pendingAmount: Math.max(0, round2(rTotal - rPaid)),
+      cardMarkupPercent: pkgMarkupPct
+    });
+    if (rCardInfo.cardPricingMode === "same_as_pix") hasAnySameAsPix = true;
+    if (rCardInfo.cardPricingMode === "custom") hasAnyCustomCard = true;
+    summedCustomCardTotal = round2(summedCustomCardTotal + rCardInfo.cardTotalAmount);
   }
 
-  const cardTotalAmount = computeCardFn(totalAmount);
-  const cardPendingAmount = computeCardFn(pendingAmount);
+  const pkgCardPricingMode = hasAnyCustomCard
+    ? "custom"
+    : hasAnySameAsPix
+      ? "same_as_pix"
+      : normalizeCardPricingMode(primary?.cardPricingMode, primary?.packageCustomCardAmount ?? primary?.customCardAmount, Boolean(primary?.ignoreCardSurcharge));
+
+  let cardTotalAmount = 0;
+  let cardPendingAmount = 0;
+  if (pkgCardPricingMode === "same_as_pix") {
+    cardTotalAmount = totalAmount;
+    cardPendingAmount = pendingAmount;
+  } else if (pkgCardPricingMode === "custom" && summedCustomCardTotal > 0) {
+    cardTotalAmount = summedCustomCardTotal;
+    if (pendingAmount <= 0.01) {
+      cardPendingAmount = 0;
+    } else if (paidAmount <= 0.01) {
+      cardPendingAmount = cardTotalAmount;
+    } else {
+      const diff = round2(cardTotalAmount - paidAmount);
+      cardPendingAmount = diff > 0.01 ? diff : cardTotalAmount;
+    }
+  } else {
+    cardTotalAmount = computeCardFn(totalAmount);
+    cardPendingAmount = computeCardFn(pendingAmount);
+  }
+
+  const pkgRefPix = pendingAmount > 0.01 ? pendingAmount : totalAmount;
+  const pkgRefCard = pendingAmount > 0.01 ? cardPendingAmount : cardTotalAmount;
+  const hasPixDiscount = pkgRefCard > pkgRefPix + 0.01;
+  const defaultPkgCardForRef = computeCardFn(pkgRefPix);
+  const isStandardMarkup = pkgCardPricingMode === "auto" || (hasPixDiscount && Math.abs(pkgRefCard - defaultPkgCardForRef) <= 0.05);
 
   const missingCredentialItems = activeItems.filter((r) => isFlatGuestCredentialIncomplete(r));
   const activeCodes = activeItems.map((r) => r.code).filter(Boolean);
@@ -709,6 +758,12 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
     totalAmount,
     paidAmount,
     pendingAmount,
+    cardPricingMode: pkgCardPricingMode,
+    customCardAmount: pkgCardPricingMode === "custom" ? cardTotalAmount : null,
+    ignoreCardSurcharge: pkgCardPricingMode === "same_as_pix",
+    isCustomCardPricing: pkgCardPricingMode !== "auto",
+    hasPixDiscount,
+    isStandardMarkup,
     cardTotalAmount,
     cardPendingAmount,
     isPaid: isAllPaid,
@@ -956,6 +1011,9 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
         totalAmount: rTot,
         paidAmount: rPaid,
         pendingAmount: Math.max(0, round2(rTot - rPaid)),
+        cardPricingMode: r.cardPricingMode || "auto",
+        customCardAmount: r.customCardAmount ?? null,
+        cardTotalAmount: resolveReservationCardPricing(r, { db, totalAmount: rTot, paidAmount: rPaid, cardMarkupPercent: pkgMarkupPct }).cardTotalAmount,
         refundStatus: r.refundStatus || null,
         refundResolution: r.refundResolution || null,
         refundAmount: round2(Number(r.refundAmount) || 0),
@@ -1065,9 +1123,10 @@ export async function syncPackagePixAndPaymentLinks(db, packageIdOrRes, deps = {
       r.packagePixCopiaECola = pixCopiaECola;
       r.packagePixChargedAmount = pendingAmt;
 
+      const existingChargedMp = Number(r.packageMpChargedAmount ?? r.mpChargedAmount ?? 0);
       if (
-        r.mpInitPoint &&
-        (!r.packageMpChargedAmount || Math.abs(Number(r.packageMpChargedAmount) - cardPending) > 0.01)
+        (r.mpInitPoint || r.packageMpInitPoint) &&
+        (!existingChargedMp || Math.abs(existingChargedMp - cardPending) > 0.01)
       ) {
         r.mpInitPoint = null;
         r.mpPreferenceId = null;
@@ -1918,11 +1977,12 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       })
       .join("\n");
 
+    const pixLabelPkg = summary.isStandardMarkup !== false ? "PIX (-5%)" : "PIX";
     const finBlock = hasPartialPayment
       ? `• Total: *R$ ${formatMoneyBr(summary.totalAmount)}* • Pago: *R$ ${formatMoneyBr(paidAmt)}*\n` +
-        `• Saldo PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+        `• Saldo ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*\n` +
         `• Saldo Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
-      : `• PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+      : `• ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*\n` +
         `• Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
 
     const credNote = summary.needsGuestCredentials
@@ -1956,14 +2016,15 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       ? `Olá, *${reqNameFirst}*! Seu pacote de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está confirmado!`
       : `Olá, *${reqNameFirst}*! Sua reserva de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está registrada.`;
 
+    const pixLabelPkg2 = summary.isStandardMarkup !== false ? "PIX (-5%)" : "PIX";
     const financialLines = isPaid
       ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
       : isFaturado
         ? `💰 *Total faturado:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
         : hasPartialPayment
           ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} • *Pago:* R$ ${formatMoneyBr(paidAmt)}\n` +
-            `• Saldo PIX (-5%): *R$ ${formatMoneyBr(pendingAmt)}* • Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
-          : `💰 *PIX (-5%):* *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+            `• Saldo ${pixLabelPkg2}: *R$ ${formatMoneyBr(pendingAmt)}* • Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
+          : `💰 *${pixLabelPkg2}:* *R$ ${formatMoneyBr(pendingAmt)}*\n` +
             `• *Cartão de Crédito:* *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
 
     const footerGuidance = !isPaid && !isFaturado
@@ -2888,9 +2949,28 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
       0
     )
   );
+  const preSettleSummary = computePackageSummary(db, pkgCode, {
+    baseUrl,
+    computeCardAmountFromPix: deps.computeCardAmountFromPix
+  });
+  const expectedPkgCardPending = round2(Number(preSettleSummary?.cardPendingAmount) || 0);
   const incomingCardAmount = round2(Number(paymentMeta.amount) || 0);
+  const matchesCustomCardSettlement = Boolean(
+    methodNorm === "cartao_credito" &&
+    incomingCardAmount > 0 &&
+    sumBaseTarget > 0 &&
+    preSettleSummary?.isCustomCardPricing &&
+    expectedPkgCardPending > 0 &&
+    Math.abs(incomingCardAmount - expectedPkgCardPending) <= 0.5 &&
+    Math.abs(incomingCardAmount - sumBaseTarget) > 0.01
+  );
   const cardProratedTotals = new Map();
-  if (methodNorm === "cartao_credito" && incomingCardAmount > 0 && sumBaseTarget > 0 && incomingCardAmount > sumBaseTarget + 0.01) {
+  if (
+    methodNorm === "cartao_credito" &&
+    incomingCardAmount > 0 &&
+    sumBaseTarget > 0 &&
+    (incomingCardAmount > sumBaseTarget + 0.01 || matchesCustomCardSettlement)
+  ) {
     let allocatedSoFar = 0;
     targetProrateItems.forEach((r, idx) => {
       const rPendingBase = round2(Math.max(0, (Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)) || Number(r.totalAmount) || 0);

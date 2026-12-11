@@ -28,6 +28,7 @@ import { FinancialDocumentsSection } from "@/components/financial-documents-sect
 import { CheckoutNfseRequestCard } from "@/components/checkout-nfse-request-card"
 import { generateLodgingJsonLd } from "@/lib/calendar-helper"
 import { calculateCancellationPolicy } from "@/lib/cancellation-helper"
+import { resolveReservationCardPricing } from "@/lib/card-pricing"
 import { FrozenSlot, useStableCallback } from "@/lib/render-freeze"
 
 function formatHonestGuestRefundText(resObj: any): string {
@@ -1567,17 +1568,33 @@ export default function GuestPortal() {
     const hasAmt = totAmt > 0 || (!isOta && rawPaid > 0)
     const paidAmt = isPaid ? (totAmt > 0 ? totAmt : (isOta ? 0 : rawPaid)) : rawPaid
     const pendingAmt = Math.max(0, totAmt - paidAmt)
-    const calcCard = (pixAmt: number) => Math.round((Number(pixAmt) || 0) * 1.05 * 100) / 100
+    const cardPricingSource: any = pkgSum || reservation
+    const computedCardPricing = resolveReservationCardPricing(cardPricingSource, {
+      totalAmount: totAmt,
+      paidAmount: paidAmt,
+      pendingAmount: pendingAmt,
+    })
+    const canUseServerCardValues = Boolean(pkgSum || totAmt === rawTot)
     const cardTot = hideFinancial
       ? 0
-      : (pkgSum
-          ? (Number(pkgSum.cardTotalAmount) || calcCard(totAmt))
-          : (totAmt !== rawTot ? calcCard(totAmt) : (Number(reservation?.cardTotalAmount) || calcCard(totAmt))))
+      : (canUseServerCardValues && Number(cardPricingSource?.cardTotalAmount) > 0
+          ? Number(cardPricingSource.cardTotalAmount)
+          : computedCardPricing.cardTotalAmount)
     const cardPend = hideFinancial
       ? 0
-      : (pkgSum
-          ? (Number(pkgSum.cardPendingAmount) || calcCard(pendingAmt))
-          : (totAmt !== rawTot ? calcCard(pendingAmt) : (Number(reservation?.cardPendingAmount) || calcCard(pendingAmt))))
+      : (canUseServerCardValues && cardPricingSource?.cardPendingAmount !== undefined && cardPricingSource?.cardPendingAmount !== null
+          ? Number(cardPricingSource.cardPendingAmount)
+          : computedCardPricing.cardPendingAmount)
+    const hasPixDiscount = hideFinancial
+      ? false
+      : (canUseServerCardValues && typeof cardPricingSource?.hasPixDiscount === "boolean"
+          ? cardPricingSource.hasPixDiscount
+          : computedCardPricing.hasPixDiscount)
+    const isStandardMarkup = hideFinancial
+      ? true
+      : (canUseServerCardValues && typeof cardPricingSource?.isStandardMarkup === "boolean"
+          ? cardPricingSource.isStandardMarkup
+          : computedCardPricing.isStandardMarkup)
 
     const packages: StayPackageGroup[] = pkgSum
       ? pkgSum.items
@@ -1663,6 +1680,8 @@ export default function GuestPortal() {
       pendingAmount: pendingAmt,
       cardTotalAmount: cardTot,
       cardPendingAmount: cardPend,
+      hasPixDiscount,
+      isStandardMarkup,
       stayPackages: packages,
       resolvedPayments: payments,
     }
@@ -1792,10 +1811,15 @@ export default function GuestPortal() {
               if (
                 prev.reservation.pixCopiaECola === json.pixCopiaECola &&
                 Number(prev.reservation.totalAmount) === Number(json.totalAmount) &&
+                Number(prev.reservation.cardTotalAmount || 0) === Number(json.cardTotalAmount ?? prev.reservation.cardTotalAmount ?? 0) &&
+                Number(prev.reservation.cardPendingAmount || 0) === Number(json.cardPendingAmount ?? prev.reservation.cardPendingAmount ?? 0) &&
+                String(prev.reservation.cardPricingMode || "auto") === String(json.cardPricingMode ?? prev.reservation.cardPricingMode ?? "auto") &&
                 prev.reservation.mpInitPoint === json.mpInitPoint &&
                 prev.reservation.pendingStayExtension?.expiresAt === json.pendingStayExtension?.expiresAt &&
                 prev.packageSummary?.activeFlatsCount === json.packageSummary?.activeFlatsCount &&
                 prev.packageSummary?.pendingAmount === json.packageSummary?.pendingAmount &&
+                prev.packageSummary?.cardPendingAmount === json.packageSummary?.cardPendingAmount &&
+                prev.packageSummary?.cardPricingMode === json.packageSummary?.cardPricingMode &&
                 prev.packageSummary?.isPaid === json.packageSummary?.isPaid
               ) {
                 return prev
@@ -1810,6 +1834,10 @@ export default function GuestPortal() {
                   dailyRates: Array.isArray(json.dailyRates) ? json.dailyRates : prev.reservation.dailyRates,
                   pendingStayExtension: json.pendingStayExtension !== undefined ? json.pendingStayExtension : prev.reservation.pendingStayExtension,
                   totalAmount: json.totalAmount ?? prev.reservation.totalAmount,
+                  cardPricingMode: json.cardPricingMode ?? prev.reservation.cardPricingMode,
+                  customCardAmount: json.customCardAmount !== undefined ? json.customCardAmount : prev.reservation.customCardAmount,
+                  hasPixDiscount: typeof json.hasPixDiscount === "boolean" ? json.hasPixDiscount : prev.reservation.hasPixDiscount,
+                  isStandardMarkup: typeof json.isStandardMarkup === "boolean" ? json.isStandardMarkup : prev.reservation.isStandardMarkup,
                   cardTotalAmount: json.cardTotalAmount ?? prev.reservation.cardTotalAmount,
                   cardPendingAmount: json.cardPendingAmount ?? prev.reservation.cardPendingAmount,
                   pixCopiaECola: json.pixCopiaECola ?? prev.reservation.pixCopiaECola,
@@ -2058,6 +2086,8 @@ export default function GuestPortal() {
     pendingAmount,
     cardTotalAmount,
     cardPendingAmount,
+    hasPixDiscount,
+    isStandardMarkup,
     stayPackages,
     resolvedPayments,
   } = portalFinancialSummary
@@ -2820,7 +2850,7 @@ export default function GuestPortal() {
           // Atualiza dados completos da reserva imediatamente preservando o localizador da rota (ex: PKG-...)
           setTimeout(() => fetchPortalData(targetLocator, true), 300)
         } else {
-          if (json.pixCopiaECola || json.totalAmount !== undefined || json.mpInitPoint !== undefined || json.packageSummary) {
+          if (json.pixCopiaECola || json.totalAmount !== undefined || json.cardPendingAmount !== undefined || json.cardPricingMode !== undefined || json.mpInitPoint !== undefined || json.packageSummary) {
             setData((prev: any) => prev ? ({
               ...prev,
               packageSummary: json.packageSummary ?? prev.packageSummary,
@@ -2828,6 +2858,10 @@ export default function GuestPortal() {
                 ...prev.reservation,
                 ...(json.pixCopiaECola ? { pixCopiaECola: json.pixCopiaECola } : {}),
                 ...(json.totalAmount !== undefined ? { totalAmount: json.totalAmount } : {}),
+                ...(json.cardPricingMode !== undefined ? { cardPricingMode: json.cardPricingMode } : {}),
+                ...(json.customCardAmount !== undefined ? { customCardAmount: json.customCardAmount } : {}),
+                ...(typeof json.hasPixDiscount === "boolean" ? { hasPixDiscount: json.hasPixDiscount } : {}),
+                ...(typeof json.isStandardMarkup === "boolean" ? { isStandardMarkup: json.isStandardMarkup } : {}),
                 ...(json.cardTotalAmount !== undefined ? { cardTotalAmount: json.cardTotalAmount } : {}),
                 ...(json.cardPendingAmount !== undefined ? { cardPendingAmount: json.cardPendingAmount } : {}),
                 ...(json.mpInitPoint !== undefined ? { mpInitPoint: json.mpInitPoint } : {})
@@ -4283,7 +4317,11 @@ export default function GuestPortal() {
                   )}
 
                   <div className="p-3 bg-emerald-50/85 rounded-2xl border border-emerald-200">
-                    <span className="text-emerald-800 font-bold uppercase text-[10px] block">Valor com Desconto no PIX (-5%)</span>
+                    <span className="text-emerald-800 font-bold uppercase text-[10px] block">
+                      {hasPixDiscount
+                        ? (isStandardMarkup ? "Valor com Desconto no PIX (-5%)" : "Valor com Desconto no PIX")
+                        : "Valor no PIX"}
+                    </span>
                     <span className="text-sm sm:text-base font-extrabold font-mono text-emerald-700 block mt-0.5">
                       R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
                     </span>
@@ -4350,7 +4388,11 @@ export default function GuestPortal() {
                       >
                         <QrCode className="w-4 h-4 shrink-0" />
                         <div>
-                          <span className="font-extrabold text-xs block leading-tight">PIX (-5% OFF)</span>
+                          <span className="font-extrabold text-xs block leading-tight">
+                            {hasPixDiscount
+                              ? (isStandardMarkup ? "PIX (-5% OFF)" : "PIX (Com Desconto)")
+                              : "PIX Instantâneo"}
+                          </span>
                           <span className={`text-[10px] hidden sm:block ${paymentMethodTab === "pix" ? "text-white/75" : "text-[#5B6673]"}`}>
                             R$ {pendingAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })} • Baixa Imediata
                           </span>

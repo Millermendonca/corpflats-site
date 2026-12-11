@@ -98,6 +98,9 @@ export interface UnifiedReservationRow {
   checkoutTime: string;
   nights: number;
   totalAmount: number;
+  cardPricingMode?: string | null;
+  customCardAmount?: number | null;
+  cardTotalAmount?: number | null;
   adr: number;
   paidAmount: number;
   balanceDue: number;
