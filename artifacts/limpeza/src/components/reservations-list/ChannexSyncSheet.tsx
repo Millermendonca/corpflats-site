@@ -14,7 +14,9 @@ import {
   Check,
   CreditCard,
   Webhook,
-  Activity
+  Activity,
+  SlidersHorizontal,
+  AlertTriangle
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { navigateFromOverlay } from "@/lib/back-navigation";
@@ -91,6 +93,8 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const [isPolling, setIsPolling] = useState(false);
   const [isSyncingAri, setIsSyncingAri] = useState(false);
   const [isSettingUp, setIsSettingUp] = useState(false);
+  const [isSyncingChannelRules, setIsSyncingChannelRules] = useState(false);
+  const [channelSyncResult, setChannelSyncResult] = useState<any>(null);
   const [isLoadingDiag, setIsLoadingDiag] = useState(false);
   const [channexConfig, setChannexConfig] = useState<any>(null);
   const [diagnostics, setDiagnostics] = useState<ChannexDiagnostics | null>(null);
@@ -281,6 +285,111 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
       }
     } finally {
       setIsSettingUp(false);
+    }
+  };
+
+  const formatDerivedRulesText = (rules: any): string => {
+    if (!Array.isArray(rules) || rules.length === 0) return "";
+    return rules
+      .map((r: any) => {
+        const pct = Array.isArray(r) ? r[1] : r?.value;
+        if (pct === undefined || pct === null) return "";
+        const num = Number(pct);
+        const formatted = Number.isFinite(num)
+          ? num.toFixed(2).replace(".", ",")
+          : String(pct).replace(".", ",");
+        return `+${formatted}%`;
+      })
+      .filter(Boolean)
+      .join("/");
+  };
+
+  const handleSyncChannelRules = async () => {
+    setIsSyncingChannelRules(true);
+    try {
+      const res = await fetch("/api/wbp/channex/channel-pricing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          force: true,
+          forceChannelSync: true,
+          bypassSwitch: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        toast({
+          title: "Erro ao sincronizar regras dos canais",
+          description: data?.error || "Não foi possível sincronizar os canais na Channex.io.",
+          variant: "destructive",
+        });
+        return;
+      }
+
+      const sync = data?.channexChannelSync || {};
+      const results = sync?.results || {};
+      const warnings = Array.isArray(sync?.warnings) ? sync.warnings : [];
+
+      const b1Rules = formatDerivedRulesText(results?.bookingSemCafe?.derivedRateRules);
+      const b2Rules = formatDerivedRulesText(results?.bookingComCafe?.derivedRateRules);
+      const b2Offset = results?.bookingComCafeOffset;
+      const airbnbSum = results?.airbnbListingFees?.summary;
+      const airbnbListingsCount = Array.isArray(results?.airbnbListingFees?.results)
+        ? results.airbnbListingFees.results.length
+        : 0;
+
+      const summaryParts: string[] = [];
+      if (b1Rules) summaryParts.push(`Booking #1 ${b1Rules}`);
+      if (b2Offset?.ok) {
+        summaryParts.push(
+          `Booking #2 ${b2Rules ? `${b2Rules} ` : ""}offset=${b2Offset.offset ?? 2}/max=${b2Offset.maxAvailability ?? 4}`
+        );
+      } else if (b2Rules) {
+        summaryParts.push(`Booking #2 ${b2Rules}`);
+      }
+      if (airbnbSum) {
+        summaryParts.push(
+          `Airbnb fees ${airbnbSum.cleaningGrossSemCafe ?? 62}/${airbnbSum.cleaningGrossComCafe ?? 0}/${airbnbSum.petGross ?? 49}/${airbnbSum.extraGuestGrossComCafe ?? 30}`
+        );
+      }
+
+      setChannelSyncResult({
+        syncedAt: new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+        connected: Boolean(sync?.connected),
+        attempted: Boolean(sync?.attempted),
+        b1Label: b1Rules ? `Booking #1 ${b1Rules}` : null,
+        b2Label: b2Offset?.ok
+          ? `Booking #2 ${b2Rules ? `${b2Rules} • ` : ""}offset=${b2Offset.offset ?? 2}/max=${b2Offset.maxAvailability ?? 4}`
+          : b2Rules
+            ? `Booking #2 ${b2Rules}`
+            : null,
+        airbnbLabel: airbnbSum
+          ? `Airbnb fees ${airbnbSum.cleaningGrossSemCafe ?? 62}/${airbnbSum.cleaningGrossComCafe ?? 0}/${airbnbSum.petGross ?? 49}/${airbnbSum.extraGuestGrossComCafe ?? 30}${airbnbSum.twinBookingLeadTimeHours !== undefined ? ` • lead_time=${airbnbSum.twinBookingLeadTimeHours}h` : ""}${airbnbListingsCount > 0 ? ` (${airbnbListingsCount} anúncios)` : ""}`
+          : null,
+        warnings,
+      });
+
+      toast({
+        title: warnings.length > 0
+          ? "Regras de Canais Sincronizadas com Avisos"
+          : "Regras de Canais Sincronizadas na Channex!",
+        description: summaryParts.length > 0
+          ? summaryParts.join(" • ")
+          : sync?.connected === false
+            ? "Channex não conectada (configure API Key e Property ID)."
+            : "Configurações processadas na Channex.io.",
+        variant: warnings.length > 0 && summaryParts.length === 0 ? "destructive" : "default",
+      });
+
+      await loadChannexTelemetry();
+      await loadDiagnostics();
+    } catch {
+      toast({
+        title: "Erro de comunicação ao sincronizar canais",
+        variant: "destructive",
+      });
+    } finally {
+      setIsSyncingChannelRules(false);
     }
   };
 
@@ -481,6 +590,90 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                   Reservas & Cartões PCI
                 </Button>
               </div>
+
+              {/* Botão Executivo: Sincronizar Regras de Canais (Markup + Buffer Com Café + Fees Airbnb) */}
+              <Button
+                size="sm"
+                onClick={handleSyncChannelRules}
+                disabled={isSyncingChannelRules}
+                data-testid="btn-sync-channex-channel-rules"
+                className="w-full justify-center gap-2 h-10 text-xs font-extrabold rounded-xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:from-[#0F3D4C] hover:to-[#091E26] text-white border border-[#C5A059]/60 shadow-sm"
+              >
+                <SlidersHorizontal className={`w-3.5 h-3.5 text-[#E5C98B] shrink-0 ${isSyncingChannelRules ? "animate-spin" : ""}`} />
+                <span className="truncate">
+                  {isSyncingChannelRules
+                    ? "Sincronizando Regras dos Canais..."
+                    : "Sincronizar Regras de Canais (Markup + Buffer Com Café + Fees Airbnb)"}
+                </span>
+              </Button>
+
+              {channelSyncResult && (
+                <div
+                  data-testid="channex-channel-rules-result"
+                  className="rounded-xl bg-[#091E26] text-white border border-[#C5A059]/50 p-3 space-y-2 text-[11px]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-widest text-[#E5C98B]">
+                      Retorno da Sincronização de Canais
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <Badge
+                        className={
+                          channelSyncResult.warnings?.length > 0
+                            ? "bg-amber-600 text-white text-[9.5px] font-bold"
+                            : channelSyncResult.connected
+                              ? "bg-emerald-600 text-white text-[9.5px] font-bold"
+                              : "bg-slate-600 text-white text-[9.5px] font-bold"
+                        }
+                      >
+                        {channelSyncResult.warnings?.length > 0
+                          ? `${channelSyncResult.warnings.length} aviso(s)`
+                          : channelSyncResult.connected
+                            ? "OK"
+                            : "Desconectado"}
+                      </Badge>
+                      <span className="font-mono text-[10px] text-[#CBD5E1]">{channelSyncResult.syncedAt}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {channelSyncResult.b1Label && (
+                      <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold font-mono">
+                        🏨 {channelSyncResult.b1Label}
+                      </Badge>
+                    )}
+                    {channelSyncResult.b2Label && (
+                      <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold font-mono">
+                        ☕ {channelSyncResult.b2Label}
+                      </Badge>
+                    )}
+                    {channelSyncResult.airbnbLabel && (
+                      <Badge className="bg-[#0F3D4C] text-[#F8FAFC] border border-[#C5A059]/45 text-[10px] font-bold font-mono">
+                        🏠 {channelSyncResult.airbnbLabel}
+                      </Badge>
+                    )}
+                    {!channelSyncResult.b1Label && !channelSyncResult.b2Label && !channelSyncResult.airbnbLabel && (
+                      <span className="text-[11px] text-[#CBD5E1]">
+                        {channelSyncResult.connected
+                          ? "Nenhum canal elegível atualizado nesta execução."
+                          : "Configure CHANNEX_API_KEY e Property ID para sincronizar os canais."}
+                      </span>
+                    )}
+                  </div>
+
+                  {Array.isArray(channelSyncResult.warnings) && channelSyncResult.warnings.length > 0 && (
+                    <div className="rounded-lg bg-amber-500/15 border border-amber-400/40 p-2 space-y-1 text-[10.5px] text-amber-200">
+                      <div className="font-bold flex items-center gap-1 text-amber-300">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        <span>Avisos da Channex:</span>
+                      </div>
+                      {channelSyncResult.warnings.map((w: string, i: number) => (
+                        <div key={i} className="font-mono text-[10px] break-words">• {w}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Modo Operacional */}
@@ -562,7 +755,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                     </div>
                     <p className="text-[11px] text-muted-foreground leading-snug">
                       {!applyOtaMarkup
-                        ? "Desligado (false) = Recomendado! O PMS envia a tarifa base líquida limpa para a Channex aplicar o gross-up independente de cada canal (Booking 13017905 +17,65% + Genius, Booking 7534145 +21,95%, Airbnb +19,05%)."
+                        ? "Desligado (false) = Recomendado! O PMS envia a tarifa base líquida limpa para a Channex aplicar o gross-up independente de cada canal (Booking 13017905 +17,65% + Genius, Booking 7534145 +21,95%, Airbnb 18,21% +22,26%)."
                         : "Ligado (true) = O PMS soma comissão antes do envio. Mantenha DESLIGADO (Base Limpa) ao usar regras de gross-up por canal na Channex."}
                     </p>
                   </div>

@@ -116,6 +116,19 @@ export const DEFAULT_CHANNEX_CONFIG = {
 };
 
 /**
+ * Canonical production Channex Channel IDs and Airbnb Listing IDs on app.channex.io.
+ * Applied automatically in "production" when no saved override / env var is configured.
+ */
+export const DEFAULT_PRODUCTION_CHANNEL_CONFIG = {
+  bookingSemCafeChannelId: "a219d16a-9175-4994-b3d9-204d1e136151",
+  bookingComCafeChannelId: "c6cfed45-0e5e-4d18-b90c-9b1ca3e5ff45",
+  airbnbChannelId: "43ae23ba-7b9b-4024-8b67-a451b7adf726",
+  airbnbSemCafeListingIds: ["738341871324660878", "50282998"],
+  airbnbComCafeListingIds: ["53590384", "834825083960231755"],
+  airbnbTwinListingIds: ["50282998", "834825083960231755"]
+};
+
+/**
  * Retrieves the current integration mode.
  * Priority: process.env.CHANNEX_INTEGRATION_MODE -> process.env.WBP_INTEGRATION_MODE -> db.settings.wbp_integration_mode -> 'off'.
  *
@@ -256,6 +269,16 @@ export function getChannexConfig(db = null) {
     ? effSaved.appOrigin
     : "";
 
+  const resolveListingIds = (effVal, savedVal, prodDefault) => {
+    const clean = (arr) =>
+      Array.isArray(arr) ? arr.map((v) => String(v || "").trim()).filter(Boolean) : [];
+    const fromEff = clean(effVal);
+    if (fromEff.length > 0) return fromEff;
+    const fromSaved = clean(savedVal);
+    if (fromSaved.length > 0) return fromSaved;
+    return isProduction ? [...prodDefault] : [];
+  };
+
   return {
     provider: process.env.OTA_PROVIDER || effSaved.provider || DEFAULT_CHANNEX_CONFIG.provider,
     mode: getIntegrationMode(db),
@@ -291,14 +314,35 @@ export function getChannexConfig(db = null) {
     ratePlanOptionIds: effSaved.ratePlanOptionIds && typeof effSaved.ratePlanOptionIds === "object" ? effSaved.ratePlanOptionIds : null,
     channelRatePlans: effSaved.channelRatePlans || null,
     channels: effSaved.channels || null,
-    bookingSemCafeChannelId: effSaved.bookingSemCafeChannelId || process.env.CHANNEX_BOOKING_SEM_CAFE_CHANNEL_ID || "",
-    bookingComCafeChannelId: effSaved.bookingComCafeChannelId || process.env.CHANNEX_BOOKING_COM_CAFE_CHANNEL_ID || "",
-    airbnbChannelId: effSaved.airbnbChannelId || process.env.CHANNEX_AIRBNB_CHANNEL_ID || "",
+    bookingSemCafeChannelId:
+      effSaved.bookingSemCafeChannelId ||
+      process.env.CHANNEX_BOOKING_SEM_CAFE_CHANNEL_ID ||
+      (isProduction ? DEFAULT_PRODUCTION_CHANNEL_CONFIG.bookingSemCafeChannelId : ""),
+    bookingComCafeChannelId:
+      effSaved.bookingComCafeChannelId ||
+      process.env.CHANNEX_BOOKING_COM_CAFE_CHANNEL_ID ||
+      (isProduction ? DEFAULT_PRODUCTION_CHANNEL_CONFIG.bookingComCafeChannelId : ""),
+    airbnbChannelId:
+      effSaved.airbnbChannelId ||
+      process.env.CHANNEX_AIRBNB_CHANNEL_ID ||
+      (isProduction ? DEFAULT_PRODUCTION_CHANNEL_CONFIG.airbnbChannelId : ""),
     bookingSemCafeHotelId: effSaved.bookingSemCafeHotelId || saved.bookingSemCafeHotelId || process.env.BOOKING_SEM_CAFE_HOTEL_ID || "13017905",
     bookingComCafeHotelId: effSaved.bookingComCafeHotelId || saved.bookingComCafeHotelId || process.env.BOOKING_COM_CAFE_HOTEL_ID || "7534145",
-    airbnbSemCafeListingIds: Array.isArray(effSaved.airbnbSemCafeListingIds) ? effSaved.airbnbSemCafeListingIds : (Array.isArray(saved.airbnbSemCafeListingIds) ? saved.airbnbSemCafeListingIds : []),
-    airbnbComCafeListingIds: Array.isArray(effSaved.airbnbComCafeListingIds) ? effSaved.airbnbComCafeListingIds : (Array.isArray(saved.airbnbComCafeListingIds) ? saved.airbnbComCafeListingIds : []),
-    airbnbTwinListingIds: Array.isArray(effSaved.airbnbTwinListingIds) ? effSaved.airbnbTwinListingIds : (Array.isArray(saved.airbnbTwinListingIds) ? saved.airbnbTwinListingIds : []),
+    airbnbSemCafeListingIds: resolveListingIds(
+      effSaved.airbnbSemCafeListingIds,
+      saved.airbnbSemCafeListingIds,
+      DEFAULT_PRODUCTION_CHANNEL_CONFIG.airbnbSemCafeListingIds
+    ),
+    airbnbComCafeListingIds: resolveListingIds(
+      effSaved.airbnbComCafeListingIds,
+      saved.airbnbComCafeListingIds,
+      DEFAULT_PRODUCTION_CHANNEL_CONFIG.airbnbComCafeListingIds
+    ),
+    airbnbTwinListingIds: resolveListingIds(
+      effSaved.airbnbTwinListingIds,
+      saved.airbnbTwinListingIds,
+      DEFAULT_PRODUCTION_CHANNEL_CONFIG.airbnbTwinListingIds
+    ),
     minStayType: effSaved.minStayType || saved.minStayType || process.env.CHANNEX_MIN_STAY_TYPE || DEFAULT_CHANNEX_CONFIG.minStayType,
     currency: process.env.CHANNEX_CURRENCY || effSaved.currency || DEFAULT_CHANNEX_CONFIG.currency,
     timezone: process.env.CHANNEX_TIMEZONE || effSaved.timezone || DEFAULT_CHANNEX_CONFIG.timezone,

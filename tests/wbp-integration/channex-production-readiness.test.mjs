@@ -2128,6 +2128,8 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
         (r) => r.method === "GET" && r.path === "/api/v1/webhooks"
       );
       assert.equal(postWebhookCalls.length, 1, "POST /api/v1/webhooks called strictly once across both runs");
+      assert.deepEqual(postWebhookCalls[0].body?.webhook?.request_params, {}, "createWebhook must send request_params: {}");
+      assert.deepEqual(postWebhookCalls[0].body?.webhook?.headers, {}, "createWebhook must send headers: {}");
       assert.ok(getWebhookCalls.length >= 2, "GET /api/v1/webhooks checked before creation on every run");
 
       // In test environments (isTestEnv() === true), omitting callbackUrl must skip auto-creation even if SERVER_BASE_URL is set
@@ -2135,6 +2137,108 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       const setupWithoutExplicitCb = await prodClient.autoSetupCorpFlats({ bypassSwitch: true });
       assert.equal(setupWithoutExplicitCb.webhookId, null, "isTestEnv() must skip implicit SERVER_BASE_URL webhook creation");
       assert.equal(prodSim.webhooks.size, 1);
+
+      // 10C. ChannexApiError serializes errObj.details on 422 validation_error & webhook failure never aborts UUID persistence
+      prodSim.injectFault(422, {
+        errors: {
+          code: "validation_error",
+          title: "Validation Error",
+          details: { request_params: ["must be a map"] }
+        }
+      });
+      await assert.rejects(
+        () => prodClient.createWebhook({ property_id: setup1.propertyId, callback_url: callbackUrl, event_mask: "*" }, { bypassSwitch: true }),
+        (err) => {
+          assert.equal(err.status, 422);
+          assert.equal(err.code, "validation_error");
+          assert.ok(err.message.includes("request_params"), "ChannexApiError.message must include serialized errObj.details");
+          assert.ok(err.message.includes("must be a map"), "ChannexApiError.message must preserve validation error details");
+          return true;
+        }
+      );
+
+      // Simulate webhook creation returning 422 during autoSetupCorpFlats -> warning returned, UUIDs still persisted!
+      const resilientDb = {
+        flats: CORPFLATS_19_FLATS.map((f) => ({ ...f })),
+        tariffSettings: { baseDailyRate: 217, comCafeBaseRate: 260, comCafeExtraGuestNet: 20, twinSurchargePerNight: 20 },
+        settings: {
+          wbp_integration_mode: "off",
+          channex_config: { environment: "staging", propertyId: "stale-prop" }
+        }
+      };
+      const resilientClient = new ChannexClient({
+        db: resilientDb,
+        baseUrl: prodSimBaseUrl,
+        appOrigin: prodSimOrigin,
+        apiKey: API_KEY
+      });
+      const origCreateWh = resilientClient.createWebhook.bind(resilientClient);
+      resilientClient.createWebhook = async (...args) => {
+        prodSim.injectFault(422, {
+          errors: {
+            code: "validation_error",
+            title: "Validation Error",
+            details: { callback_url: ["unreachable"] }
+          }
+        });
+        return origCreateWh(...args);
+      };
+      const setupWithWhWarn = await resilientClient.autoSetupCorpFlats({
+        bypassSwitch: true,
+        callbackUrl: "https://unreachable.example.test/api/callback/channex"
+      });
+      assert.equal(setupWithWhWarn.webhookId, null);
+      assert.ok(
+        typeof setupWithWhWarn.webhookWarning === "string" &&
+          setupWithWhWarn.webhookWarning.includes("callback_url") &&
+          setupWithWhWarn.webhookWarning.includes("unreachable"),
+        "Webhook failure must surface serialized details in webhookWarning"
+      );
+      const resilientCfg = getChannexConfig(resilientDb);
+      assert.equal(resilientCfg.environment, "production");
+      assert.equal(resilientCfg.propertyId, setupWithWhWarn.propertyId, "UUIDs must still persist when webhook creation fails");
+      assert.equal(resilientCfg.roomTypes.flat_queen.roomTypeId, setupWithWhWarn.roomTypes.flat_queen.roomTypeId);
+      assert.equal(resilientCfg.roomTypes.flat_twin.roomTypeId, setupWithWhWarn.roomTypes.flat_twin.roomTypeId);
+
+      // 10D. Production defaults for 3 Channex Channel IDs & 4 champion Airbnb Listing IDs (with override support & zero leak in staging)
+      assert.equal(resilientCfg.bookingSemCafeChannelId, "a219d16a-9175-4994-b3d9-204d1e136151");
+      assert.equal(resilientCfg.bookingComCafeChannelId, "c6cfed45-0e5e-4d18-b90c-9b1ca3e5ff45");
+      assert.equal(resilientCfg.airbnbChannelId, "43ae23ba-7b9b-4024-8b67-a451b7adf726");
+      assert.deepEqual(resilientCfg.airbnbSemCafeListingIds, ["738341871324660878", "50282998"]);
+      assert.deepEqual(resilientCfg.airbnbComCafeListingIds, ["53590384", "834825083960231755"]);
+      assert.deepEqual(resilientCfg.airbnbTwinListingIds, ["50282998", "834825083960231755"]);
+
+      // Explicit saved overrides must take precedence over production defaults
+      const overrideDb = {
+        settings: {
+          channex_config: {
+            environment: "production",
+            bookingSemCafeChannelId: "custom-booking-1",
+            bookingComCafeChannelId: "custom-booking-2",
+            airbnbChannelId: "custom-airbnb",
+            airbnbSemCafeListingIds: ["999001"],
+            airbnbComCafeListingIds: ["999002"],
+            airbnbTwinListingIds: ["999002"]
+          }
+        }
+      };
+      const overrideCfg = getChannexConfig(overrideDb);
+      assert.equal(overrideCfg.bookingSemCafeChannelId, "custom-booking-1");
+      assert.equal(overrideCfg.bookingComCafeChannelId, "custom-booking-2");
+      assert.equal(overrideCfg.airbnbChannelId, "custom-airbnb");
+      assert.deepEqual(overrideCfg.airbnbSemCafeListingIds, ["999001"]);
+      assert.deepEqual(overrideCfg.airbnbComCafeListingIds, ["999002"]);
+      assert.deepEqual(overrideCfg.airbnbTwinListingIds, ["999002"]);
+
+      // Staging environment must NOT inherit production channel/listing IDs
+      process.env.CHANNEX_ENVIRONMENT = "staging";
+      const stagingCleanCfg = getChannexConfig({ settings: { channex_config: { environment: "staging" } } });
+      assert.equal(stagingCleanCfg.bookingSemCafeChannelId, "");
+      assert.equal(stagingCleanCfg.bookingComCafeChannelId, "");
+      assert.equal(stagingCleanCfg.airbnbChannelId, "");
+      assert.deepEqual(stagingCleanCfg.airbnbSemCafeListingIds, []);
+      assert.deepEqual(stagingCleanCfg.airbnbComCafeListingIds, []);
+      assert.deepEqual(stagingCleanCfg.airbnbTwinListingIds, []);
     } finally {
       await prodSim.stop();
       for (const k of envKeys) {

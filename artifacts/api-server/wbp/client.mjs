@@ -439,6 +439,18 @@ export class ChannexClient {
           const errObj = data?.errors || {};
           const errCode = errObj.code || (response.status === 429 ? "http_too_many_requests" : "api_error");
           const errTitle = errObj.title || response.statusText || "Erro retornado pela Channex API";
+          let errDetailsSuffix = "";
+          if (errObj.details !== undefined && errObj.details !== null) {
+            try {
+              const serializedDetails =
+                typeof errObj.details === "string"
+                  ? errObj.details.trim()
+                  : JSON.stringify(errObj.details);
+              if (serializedDetails && serializedDetails !== "{}" && serializedDetails !== "[]") {
+                errDetailsSuffix = ` — details: ${serializedDetails}`;
+              }
+            } catch (_) {}
+          }
           const isRateLimit = response.status === 429 || errCode === "http_too_many_requests";
           const isServerError = response.status >= 500;
           const isRetryable = isRateLimit || isServerError;
@@ -451,7 +463,7 @@ export class ChannexClient {
             continue;
           }
 
-          throw new ChannexApiError(`Channex Erro [${response.status} ${errCode}]: ${errTitle}`, {
+          throw new ChannexApiError(`Channex Erro [${response.status} ${errCode}]: ${errTitle}${errDetailsSuffix}`, {
             status: response.status,
             code: errCode,
             path: normalizedPath,
@@ -661,7 +673,9 @@ export class ChannexClient {
           callback_url: callbackUrl,
           event_mask: options.eventMask || "*",
           is_active: true,
-          send_data: true
+          send_data: true,
+          request_params: {},
+          headers: {}
         },
         reqOpts
       );
@@ -876,7 +890,14 @@ export class ChannexClient {
         occ3: seedComCafeBase + seedTwinSurcharge + 2 * seedComCafeExtra + seedExtraBed
       });
 
-      const webhookId = await ensurePropertyWebhook(propertyId);
+      let webhookId = null;
+      let webhookWarning = null;
+      try {
+        webhookId = await ensurePropertyWebhook(propertyId);
+      } catch (whErr) {
+        webhookWarning = whErr?.message || String(whErr);
+        console.warn(`[Channex Auto-Setup] Aviso ao configurar webhook (UUIDs preservados): ${webhookWarning}`);
+      }
 
       const roomTypes = {
         flat_queen: {
@@ -976,7 +997,8 @@ export class ChannexClient {
         roomTypes,
         ratePlans,
         ratePlanOptionIds,
-        webhookId
+        webhookId,
+        ...(webhookWarning ? { webhookWarning } : {})
       };
     }
 
@@ -1093,7 +1115,14 @@ export class ChannexClient {
       ratePlanComCafeOptionIds = extractOptionIds(createdComCafe?.data);
     }
 
-    const webhookId = await ensurePropertyWebhook(propertyId);
+    let webhookId = null;
+    let webhookWarning = null;
+    try {
+      webhookId = await ensurePropertyWebhook(propertyId);
+    } catch (whErr) {
+      webhookWarning = whErr?.message || String(whErr);
+      console.warn(`[Channex Auto-Setup] Aviso ao configurar webhook (UUIDs preservados): ${webhookWarning}`);
+    }
 
     this.propertyId = propertyId;
     if (groupId) this.groupId = groupId;
@@ -1128,7 +1157,8 @@ export class ChannexClient {
       ratePlanComCafeId,
       ratePlanSemCafeOptionIds,
       ratePlanComCafeOptionIds,
-      webhookId
+      webhookId,
+      ...(webhookWarning ? { webhookWarning } : {})
     };
   }
 
