@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import https from "node:https";
-import { getWbpConfig, getChannexConfig, updateChannexConfig, getIntegrationMode, WBP_MODES } from "./config.mjs";
+import { getWbpConfig, getChannexConfig, updateChannexConfig, getIntegrationMode, WBP_MODES, isTestEnv } from "./config.mjs";
 import { getCanonicalFlats, isConvertibleTwinFlat } from "./availability.mjs";
 
 /**
@@ -285,19 +285,46 @@ export class ChannexClient {
    */
   _resolveConfig() {
     const live = getChannexConfig(this.db);
-    const saved = this.db?.settings?.channex_config || {};
+    const rawSaved = this.db?.settings?.channex_config || {};
+    const savedEnv = String(rawSaved.environment || "").trim().toLowerCase();
+    const isSavedEnvMismatched = Boolean(
+      (savedEnv === "staging" || savedEnv === "production") && savedEnv !== live.environment
+    );
+    const saved = isSavedEnvMismatched ? {} : rawSaved;
+    const isProduction = live.environment === "production";
+    const sameBootEnv = this._bootConfig?.environment === live.environment;
+
+    const isUnsafeStagingUrl = (k, val) =>
+      isProduction &&
+      (k === "baseUrl" || k === "appOrigin") &&
+      String(val || "").includes("staging.channex.io");
+
+    const pickUrl = (k) => {
+      const isCustomized =
+        Boolean(this[k]) &&
+        (Boolean(this._explicitOptions?.[k]) || this[k] !== this._bootConfig?.[k]);
+      if (isCustomized && !isUnsafeStagingUrl(k, this[k])) {
+        return this[k];
+      }
+      if (saved[k] && !isUnsafeStagingUrl(k, saved[k])) {
+        return saved[k];
+      }
+      return live[k] || (!isUnsafeStagingUrl(k, this[k]) && sameBootEnv ? this[k] : "") || "";
+    };
+
     const pick = (k) => {
       if (saved[k]) return saved[k];
       const isCustomized =
         Boolean(this[k]) &&
         (Boolean(this._explicitOptions?.[k]) || this[k] !== this._bootConfig?.[k]);
       if (isCustomized) return this[k];
-      return live[k] || this[k] || "";
+      return live[k] || (sameBootEnv ? this[k] : "") || "";
     };
+
     return {
       environment: live.environment,
-      baseUrl: pick("baseUrl"),
-      appOrigin: pick("appOrigin"),
+      baseUrl: pickUrl("baseUrl"),
+      appOrigin: pickUrl("appOrigin"),
       apiKey: pick("apiKey"),
       propertyId: pick("propertyId"),
       groupId: pick("groupId"),
@@ -595,6 +622,52 @@ export class ChannexClient {
         .map((o) => o?.id)
         .filter(Boolean);
 
+    const resolveCallbackUrl = () => {
+      if (options.callbackUrl !== undefined) {
+        return String(options.callbackUrl || "").trim();
+      }
+      if (isTestEnv()) {
+        return "";
+      }
+      const serverBase = String(process.env.SERVER_BASE_URL || "").trim().replace(/\/+$/, "");
+      if (!serverBase) return "";
+      return `${serverBase}/api/callback/channex`;
+    };
+
+    const ensurePropertyWebhook = async (targetPropertyId) => {
+      const callbackUrl = resolveCallbackUrl();
+      if (!callbackUrl) return null;
+      const normalizedTargetUrl = callbackUrl.replace(/\/+$/, "").toLowerCase();
+      try {
+        const existingWhRes = await this.listWebhooks(targetPropertyId, reqOpts);
+        const whList = Array.isArray(existingWhRes?.data) ? existingWhRes.data : [];
+        const existingMatch = whList.find((wh) => {
+          const attrs = wh?.attributes || wh || {};
+          const whUrl = String(attrs.callback_url || "").trim().replace(/\/+$/, "").toLowerCase();
+          const whPropId = attrs.property_id;
+          const isActive = attrs.is_active !== false;
+          const sameProperty = !whPropId || whPropId === targetPropertyId;
+          return isActive && sameProperty && whUrl === normalizedTargetUrl;
+        });
+        if (existingMatch?.id) {
+          return existingMatch.id;
+        }
+      } catch (_) {
+        // Fall back to createWebhook if listing fails
+      }
+      const createdWh = await this.createWebhook(
+        {
+          property_id: targetPropertyId,
+          callback_url: callbackUrl,
+          event_mask: options.eventMask || "*",
+          is_active: true,
+          send_data: true
+        },
+        reqOpts
+      );
+      return createdWh?.data?.id || null;
+    };
+
     // 1. Property
     let propertyId = resolvedCfg.propertyId || (isProduction ? "" : this.propertyId);
     let groupId = resolvedCfg.groupId || (isProduction ? "" : this.groupId);
@@ -803,20 +876,7 @@ export class ChannexClient {
         occ3: seedComCafeBase + seedTwinSurcharge + 2 * seedComCafeExtra + seedExtraBed
       });
 
-      let webhookId = null;
-      if (options.callbackUrl) {
-        const createdWh = await this.createWebhook(
-          {
-            property_id: propertyId,
-            callback_url: options.callbackUrl,
-            event_mask: options.eventMask || "*",
-            is_active: true,
-            send_data: true
-          },
-          reqOpts
-        );
-        webhookId = createdWh?.data?.id || null;
-      }
+      const webhookId = await ensurePropertyWebhook(propertyId);
 
       const roomTypes = {
         flat_queen: {
@@ -884,6 +944,9 @@ export class ChannexClient {
       if (this.db) {
         updateChannexConfig(
           {
+            environment: resolvedCfg.environment,
+            baseUrl: resolvedCfg.baseUrl,
+            appOrigin: resolvedCfg.appOrigin,
             propertyId,
             ...(groupId ? { groupId } : {}),
             roomTypeId: queenRtId,
@@ -894,6 +957,7 @@ export class ChannexClient {
             roomTypes,
             ratePlans,
             ratePlanOptionIds,
+            ...(webhookId ? { webhookId } : {}),
             minStayType: "arrival"
           },
           this.db
@@ -1029,20 +1093,7 @@ export class ChannexClient {
       ratePlanComCafeOptionIds = extractOptionIds(createdComCafe?.data);
     }
 
-    let webhookId = null;
-    if (options.callbackUrl) {
-      const createdWh = await this.createWebhook(
-        {
-          property_id: propertyId,
-          callback_url: options.callbackUrl,
-          event_mask: options.eventMask || "*",
-          is_active: true,
-          send_data: true
-        },
-        reqOpts
-      );
-      webhookId = createdWh?.data?.id || null;
-    }
+    const webhookId = await ensurePropertyWebhook(propertyId);
 
     this.propertyId = propertyId;
     if (groupId) this.groupId = groupId;
@@ -1053,13 +1104,17 @@ export class ChannexClient {
     if (this.db) {
       updateChannexConfig(
         {
+          environment: resolvedCfg.environment,
+          baseUrl: resolvedCfg.baseUrl,
+          appOrigin: resolvedCfg.appOrigin,
           propertyId,
           ...(groupId ? { groupId } : {}),
           roomTypeId,
           ratePlanSemCafeId,
           ratePlanComCafeId,
           ratePlanSemCafeOptionIds,
-          ratePlanComCafeOptionIds
+          ratePlanComCafeOptionIds,
+          ...(webhookId ? { webhookId } : {})
         },
         this.db
       );

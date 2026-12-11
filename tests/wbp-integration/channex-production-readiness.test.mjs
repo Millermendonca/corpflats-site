@@ -1783,4 +1783,364 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       "Existing channel rate_plans mapping must survive untouched"
     );
   });
+
+  // ── SCENARIO 9 ──────────────────────────────────────────────────────────────
+  test("9. Production Regressions: CHANNEX_ENVIRONMENT=production Override, syncFinancialAndTariffSettings(channelCommissionPct: 0) Guard & Airbnb Brasil 18.21% Default", async () => {
+    // 9A. getChannexConfig(db): process.env.CHANNEX_ENVIRONMENT="production" strictly overrides
+    //     saved.environment="staging" and discards all staging UUIDs/keys/URLs (zero staging.channex.io leak).
+    const envKeys = [
+      "CHANNEX_ENVIRONMENT",
+      "CHANNEX_BASE_URL",
+      "CHANNEX_APP_ORIGIN",
+      "CHANNEX_API_KEY",
+      "CHANNEX_STAGING_API_KEY",
+      "CHANNEX_WEBHOOK_SECRET",
+      "CHANNEX_WEBHOOK_ID",
+      "CHANNEX_SIGNING_KEY_ID",
+      "CHANNEX_BILLING_ACCOUNT_ID",
+      "CHANNEX_PROPERTY_ID",
+      "CHANNEX_GROUP_ID",
+      "CHANNEX_ROOM_TYPE_ID",
+      "CHANNEX_RATE_PLAN_SEM_CAFE_ID",
+      "CHANNEX_RATE_PLAN_COM_CAFE_ID",
+      "CHANNEX_ROOM_TYPE_QUEEN_ID",
+      "CHANNEX_ROOM_TYPE_TWIN_ID"
+    ];
+    const savedEnvSnapshot = {};
+    for (const k of envKeys) {
+      savedEnvSnapshot[k] = process.env[k];
+      delete process.env[k];
+    }
+
+    try {
+      process.env.CHANNEX_ENVIRONMENT = "production";
+
+      const staleStagingDb = {
+        settings: {
+          channex_config: {
+            environment: "staging",
+            baseUrl: "https://staging.channex.io/api/v1",
+            appOrigin: "https://staging.channex.io",
+            apiKey: "stale_staging_api_key_999",
+            webhookSecret: "stale_staging_hmac_secret",
+            webhookId: "staging-wh-999",
+            signingKeyId: "staging-sk-999",
+            billingAccountId: "staging-ba-999",
+            propertyId: "0f29f1e1-b970-456c-9950-6f11f7a535b8",
+            groupId: "d565df25-5a14-405b-89e0-85315b087f19",
+            roomTypeId: "888b5a90-09cd-40e9-81fb-087127663233",
+            ratePlanSemCafeId: "4269b8b7-d443-4522-a8ed-0c9f0153ae51",
+            ratePlanComCafeId: "2c43ec3b-0cdc-45ed-8dde-210af7d6aa26",
+            ratePlanSemCafeOptionIds: ["staging-opt-1"],
+            ratePlanComCafeOptionIds: ["staging-opt-2"],
+            roomTypes: { flat_queen: { roomTypeId: "staging-queen-rt" } },
+            ratePlans: { queen_sem_cafe: "staging-queen-rp" },
+            bookingSemCafeHotelId: "13017905",
+            bookingComCafeHotelId: "7534145"
+          }
+        }
+      };
+
+      const prodCfg = getChannexConfig(staleStagingDb);
+      assert.equal(prodCfg.environment, "production");
+      assert.equal(prodCfg.baseUrl, "https://app.channex.io/api/v1");
+      assert.equal(prodCfg.appOrigin, "https://app.channex.io");
+      assert.equal(prodCfg.baseUrl.includes("staging.channex.io"), false, "staging.channex.io must never leak in production");
+      assert.equal(prodCfg.appOrigin.includes("staging.channex.io"), false, "staging.channex.io origin must never leak in production");
+      assert.equal(prodCfg.apiKey, "");
+      assert.equal(prodCfg.webhookSecret, "");
+      assert.equal(prodCfg.webhookId, "");
+      assert.equal(prodCfg.propertyId, "");
+      assert.equal(prodCfg.groupId, "");
+      assert.equal(prodCfg.roomTypeId, "");
+      assert.equal(prodCfg.ratePlanSemCafeId, "");
+      assert.equal(prodCfg.ratePlanComCafeId, "");
+      assert.deepEqual(prodCfg.ratePlanSemCafeOptionIds, []);
+      assert.deepEqual(prodCfg.ratePlanComCafeOptionIds, []);
+      assert.equal(prodCfg.roomTypes, null);
+      assert.equal(prodCfg.ratePlans, null);
+      assert.equal(prodCfg.bookingSemCafeHotelId, "13017905");
+      assert.equal(prodCfg.bookingComCafeHotelId, "7534145");
+
+      // Poisoned saved.environment="production" carrying staging.channex.io URLs must also sanitize to app.channex.io
+      const poisonedProdDb = {
+        settings: {
+          channex_config: {
+            environment: "production",
+            baseUrl: "https://staging.channex.io/api/v1",
+            appOrigin: "https://staging.channex.io"
+          }
+        }
+      };
+      const sanitizedProdCfg = getChannexConfig(poisonedProdDb);
+      assert.equal(sanitizedProdCfg.environment, "production");
+      assert.equal(sanitizedProdCfg.baseUrl, "https://app.channex.io/api/v1");
+      assert.equal(sanitizedProdCfg.appOrigin, "https://app.channex.io");
+    } finally {
+      for (const k of envKeys) {
+        if (savedEnvSnapshot[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnvSnapshot[k];
+      }
+    }
+
+    // 9B. syncFinancialAndTariffSettings(db, { channelCommissionPct: 0 }) must NEVER zero
+    //     bookingSemCafeCommissionPct (0.15) nor channelMarkups.booking.commissionPct (0.15).
+    const s9DataFile = path.join(tmpDir, "child-db-s9.json");
+    const s9AuditFile = path.join(tmpDir, "child-audit-s9.jsonl");
+    const demoServer = await startIsolatedDemoServer({
+      dataFile: s9DataFile,
+      auditFile: s9AuditFile,
+      channexBaseUrl: mockChannelApi.baseUrl,
+      channexOrigin: mockChannelApi.origin,
+      apiKey: API_KEY
+    });
+
+    try {
+      const loginRes = await fetch(`${demoServer.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "admin123" })
+      });
+      assert.equal(loginRes.status, 200, "Admin login must succeed");
+      const cookieHeader = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+
+      const finRes = await fetch(`${demoServer.baseUrl}/api/finance/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ channelCommissionPct: 0 })
+      });
+      assert.equal(finRes.status, 200);
+      const finBody = await finRes.json();
+      assert.equal(finBody.success, true);
+      assert.equal(finBody.allSettings.wbpPricingSettings.channelCommissionPct, 0);
+      assert.equal(
+        finBody.allSettings.tariffSettings.bookingSemCafeCommissionPct,
+        0.15,
+        "channelCommissionPct=0 must NEVER zero bookingSemCafeCommissionPct"
+      );
+      assert.equal(
+        finBody.allSettings.tariffSettings.channelMarkups.booking.commissionPct,
+        0.15,
+        "channelCommissionPct=0 must NEVER zero channelMarkups.booking.commissionPct"
+      );
+      assert.equal(finBody.allSettings.feeSettings.bookingCommissionRate, 15);
+
+      // Also verify POST /api/wbp/pricing/settings with { channelCommissionPct: 0 } keeps Booking #1 at 15%
+      const wbpRes = await fetch(`${demoServer.baseUrl}/api/wbp/pricing/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({ channelCommissionPct: 0 })
+      });
+      assert.equal(wbpRes.status, 200);
+
+      const cpRes = await fetch(`${demoServer.baseUrl}/api/wbp/channex/channel-pricing`, {
+        headers: { Cookie: cookieHeader }
+      });
+      assert.equal(cpRes.status, 200);
+      const cpBody = await cpRes.json();
+      assert.equal(cpBody.success, true);
+      assert.equal(cpBody.settings.bookingSemCafeCommissionPct, 0.15);
+      assert.equal(cpBody.previews.bookingSemCafe.commissionPct, 15);
+      assert.equal(cpBody.previews.bookingSemCafe.commissionGrossUpPct, 17.65);
+
+      // Re-confirm tariffSettings.channelMarkups.booking.commissionPct stayed 0.15 after POST /api/wbp/pricing/settings
+      const finVerifyRes = await fetch(`${demoServer.baseUrl}/api/finance/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({})
+      });
+      assert.equal(finVerifyRes.status, 200);
+      const finVerifyBody = await finVerifyRes.json();
+      assert.equal(finVerifyBody.allSettings.tariffSettings.bookingSemCafeCommissionPct, 0.15);
+      assert.equal(finVerifyBody.allSettings.tariffSettings.channelMarkups.booking.commissionPct, 0.15);
+    } finally {
+      await demoServer.stop();
+    }
+
+    // 9C. Default Airbnb Brasil 18.21% (16% + IVA):
+    //     computeAirbnbListingFeesPayload({}) -> Cleaning 62 (Sem Café) / 0 (Com Café), Pet 49, clamp 2nd guest 30,
+    //     calculateGrossUpPercent(18.21) === 22.26, resolveOtaDefaultCommissionPct({}, "airbnb") === 0.1821.
+    const defaultAirbnb = computeAirbnbListingFeesPayload({});
+    assert.equal(defaultAirbnb.summary.airbnbCommissionPct, 0.1821);
+    assert.equal(defaultAirbnb.summary.cleaningGrossSemCafe, 62, "Math.ceil(50 / (1 - 0.1821)) = 62");
+    assert.equal(defaultAirbnb.summary.cleaningGrossComCafe, 0, "Com Café cleaning fee must remain 0");
+    assert.equal(defaultAirbnb.summary.petGross, 49, "Math.ceil(40 / (1 - 0.1821)) = 49");
+    assert.equal(defaultAirbnb.summary.extraGuestGrossComCafe, 30, "20 / 0.8179 = 24.45 -> clamped to R$ 30");
+
+    const defaultAirbnbListings = computeAirbnbListingFeesPayload({
+      semCafeListingIds: ["air_br_q_sem"],
+      comCafeListingIds: ["air_br_t_com"],
+      twinListingIds: ["air_br_t_com"]
+    });
+    const semItem = defaultAirbnbListings.listings.find((l) => l.listingId === "air_br_q_sem");
+    const comTwinItem = defaultAirbnbListings.listings.find((l) => l.listingId === "air_br_t_com");
+    assert.equal(semItem.pricing_settings.cleaning_fee, 62);
+    assert.equal(semItem.pricing_settings.pet_fee, 49);
+    assert.equal(comTwinItem.pricing_settings.cleaning_fee, 0);
+    assert.equal(comTwinItem.pricing_settings.pet_fee, 49);
+    assert.equal(comTwinItem.pricing_settings.price_per_extra_person, 30);
+    assert.equal(comTwinItem.availability_settings.booking_lead_time, 13);
+    assert.equal(comTwinItem.availability_settings.allow_rtb_below_booking_lead_time, false);
+
+    assert.equal(calculateGrossUpPercent(18.21), 22.26);
+    assert.equal(calculateGrossUpPercent(0.1821), 22.26);
+    assert.deepEqual(buildBookingChannelDerivedRateRules({ commissionPct: 18.21, geniusMarkupPct: 0 }), [
+      ["increase_by_percent", "22.26"]
+    ]);
+    assert.equal(resolveOtaDefaultCommissionPct({}, "airbnb"), 0.1821);
+  });
+
+  // ── SCENARIO 10 ─────────────────────────────────────────────────────────────
+  test("10. Production Auto-Setup Regressions: Staging->Production Config Promotion + Idempotent Webhook Persistence", async () => {
+    const envKeys = [
+      "CHANNEX_ENVIRONMENT",
+      "CHANNEX_BASE_URL",
+      "CHANNEX_APP_ORIGIN",
+      "CHANNEX_API_KEY",
+      "SERVER_BASE_URL"
+    ];
+    const savedEnvSnapshot = {};
+    for (const k of envKeys) {
+      savedEnvSnapshot[k] = process.env[k];
+      delete process.env[k];
+    }
+
+    const prodSim = new ChannexSimulator({
+      apiKey: API_KEY,
+      webhookSecret: WEBHOOK_SECRET,
+      availabilityLimitPerMin: 50,
+      restrictionsLimitPerMin: 50
+    });
+    const prodSimInfo = await prodSim.start(0);
+    const prodSimBaseUrl = prodSimInfo.baseUrl;
+    const prodSimOrigin = `http://127.0.0.1:${prodSimInfo.port}`;
+
+    try {
+      process.env.CHANNEX_ENVIRONMENT = "production";
+
+      // 10A. updateChannexConfig(partial, db) writing entity fields without partial.environment
+      //      must promote target.environment/baseUrl/appOrigin from stale "staging" to "production"
+      //      and purge stale staging credentials/UUIDs so getChannexConfig(db) returns the new production IDs.
+      const directDb = {
+        settings: {
+          channex_config: {
+            environment: "staging",
+            baseUrl: "https://staging.channex.io/api/v1",
+            appOrigin: "https://staging.channex.io",
+            apiKey: "stale_staging_key",
+            propertyId: "old-staging-prop",
+            roomTypeId: "old-staging-rt",
+            webhookId: "old-staging-wh",
+            bookingSemCafeHotelId: "13017905"
+          }
+        }
+      };
+      updateChannexConfig({ propertyId: "prod-prop-direct-1" }, directDb);
+      assert.equal(directDb.settings.channex_config.environment, "production");
+      assert.equal(directDb.settings.channex_config.baseUrl, "https://app.channex.io/api/v1");
+      assert.equal(directDb.settings.channex_config.appOrigin, "https://app.channex.io");
+      assert.equal(directDb.settings.channex_config.apiKey, undefined);
+      assert.equal(directDb.settings.channex_config.roomTypeId, undefined);
+      assert.equal(directDb.settings.channex_config.webhookId, undefined);
+
+      const directCfg = getChannexConfig(directDb);
+      assert.equal(directCfg.environment, "production");
+      assert.equal(directCfg.propertyId, "prod-prop-direct-1");
+      assert.equal(directCfg.baseUrl, "https://app.channex.io/api/v1");
+      assert.equal(directCfg.appOrigin, "https://app.channex.io");
+      assert.equal(directCfg.bookingSemCafeHotelId, "13017905");
+
+      // 10B. autoSetupCorpFlats() with CHANNEX_ENVIRONMENT="production" over stale saved.environment="staging"
+      //      persists environment="production", propertyId, roomTypes, ratePlans & webhookId immediately visible
+      //      in getChannexConfig(db), and reuses the active webhook idempotently on subsequent runs.
+      const setupDb = {
+        flats: CORPFLATS_19_FLATS.map((f) => ({ ...f })),
+        tariffSettings: {
+          baseDailyRate: 217,
+          comCafeBaseRate: 260,
+          comCafeExtraGuestNet: 20,
+          twinSurchargePerNight: 20
+        },
+        settings: {
+          wbp_integration_mode: "off",
+          channex_config: {
+            environment: "staging",
+            baseUrl: "https://staging.channex.io/api/v1",
+            appOrigin: "https://staging.channex.io",
+            apiKey: "stale_staging_key_should_be_cleared",
+            propertyId: "0f29f1e1-b970-456c-9950-6f11f7a535b8",
+            roomTypeId: "888b5a90-09cd-40e9-81fb-087127663233",
+            ratePlanSemCafeId: "4269b8b7-d443-4522-a8ed-0c9f0153ae51",
+            ratePlanComCafeId: "2c43ec3b-0cdc-45ed-8dde-210af7d6aa26",
+            webhookId: "stale-staging-webhook-id"
+          }
+        }
+      };
+
+      const prodClient = new ChannexClient({
+        db: setupDb,
+        baseUrl: prodSimBaseUrl,
+        appOrigin: prodSimOrigin,
+        apiKey: API_KEY
+      });
+
+      const callbackUrl = "https://corpflats.com.br/api/callback/channex";
+      const setup1 = await prodClient.autoSetupCorpFlats({
+        bypassSwitch: true,
+        callbackUrl
+      });
+
+      assert.equal(setup1.mode, "two_room_types");
+      assert.ok(setup1.propertyId && setup1.propertyId !== "0f29f1e1-b970-456c-9950-6f11f7a535b8");
+      assert.ok(setup1.roomTypes?.flat_queen?.roomTypeId);
+      assert.ok(setup1.roomTypes?.flat_twin?.roomTypeId);
+      assert.ok(setup1.ratePlans?.queen_sem_cafe);
+      assert.ok(setup1.ratePlans?.queen_com_cafe);
+      assert.ok(setup1.ratePlans?.queen_airbnb_com_cafe);
+      assert.ok(setup1.ratePlans?.twin_sem_cafe);
+      assert.ok(setup1.ratePlans?.twin_com_cafe);
+      assert.ok(setup1.ratePlans?.twin_airbnb_com_cafe);
+      assert.ok(setup1.webhookId && setup1.webhookId !== "stale-staging-webhook-id");
+
+      // Immediately visible in getChannexConfig(setupDb) without being discarded by isSavedEnvMismatched!
+      const liveAfterSetup = getChannexConfig(setupDb);
+      assert.equal(liveAfterSetup.environment, "production");
+      assert.equal(liveAfterSetup.propertyId, setup1.propertyId);
+      assert.equal(liveAfterSetup.roomTypes.flat_queen.roomTypeId, setup1.roomTypes.flat_queen.roomTypeId);
+      assert.equal(liveAfterSetup.roomTypes.flat_twin.roomTypeId, setup1.roomTypes.flat_twin.roomTypeId);
+      assert.deepEqual(liveAfterSetup.ratePlans, setup1.ratePlans);
+      assert.equal(liveAfterSetup.webhookId, setup1.webhookId);
+      assert.equal(liveAfterSetup.baseUrl.includes("staging.channex.io"), false);
+      assert.equal(liveAfterSetup.appOrigin.includes("staging.channex.io"), false);
+      assert.equal(prodSim.webhooks.size, 1, "Exactly 1 webhook created on Channex");
+
+      // Second autoSetupCorpFlats with the same callbackUrl must be 100% idempotent (listWebhooks -> reuse id)
+      const setup2 = await prodClient.autoSetupCorpFlats({
+        bypassSwitch: true,
+        callbackUrl
+      });
+      assert.equal(setup2.webhookId, setup1.webhookId, "Repeated autoSetupCorpFlats must reuse active webhook ID");
+      assert.equal(prodSim.webhooks.size, 1, "No duplicate webhook created on repeated autoSetupCorpFlats");
+      const postWebhookCalls = prodSim.requestLog.filter(
+        (r) => r.method === "POST" && r.path === "/api/v1/webhooks"
+      );
+      const getWebhookCalls = prodSim.requestLog.filter(
+        (r) => r.method === "GET" && r.path === "/api/v1/webhooks"
+      );
+      assert.equal(postWebhookCalls.length, 1, "POST /api/v1/webhooks called strictly once across both runs");
+      assert.ok(getWebhookCalls.length >= 2, "GET /api/v1/webhooks checked before creation on every run");
+
+      // In test environments (isTestEnv() === true), omitting callbackUrl must skip auto-creation even if SERVER_BASE_URL is set
+      process.env.SERVER_BASE_URL = "https://corpflats.com.br";
+      const setupWithoutExplicitCb = await prodClient.autoSetupCorpFlats({ bypassSwitch: true });
+      assert.equal(setupWithoutExplicitCb.webhookId, null, "isTestEnv() must skip implicit SERVER_BASE_URL webhook creation");
+      assert.equal(prodSim.webhooks.size, 1);
+    } finally {
+      await prodSim.stop();
+      for (const k of envKeys) {
+        if (savedEnvSnapshot[k] === undefined) delete process.env[k];
+        else process.env[k] = savedEnvSnapshot[k];
+      }
+    }
+  });
 });

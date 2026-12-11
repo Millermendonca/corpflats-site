@@ -13,7 +13,7 @@ import {
 } from "@/components/ui/dialog"
 import { 
   Coins, Sparkles, Save, RotateCcw, Coffee, Building2, 
-  Layers, Heart, ExternalLink, BedDouble, Clock, Award,
+  Layers, Heart, ExternalLink, BedDouble, Clock, Award, Eraser, RefreshCw,
   Calendar as CalendarIcon, Sliders, ChevronLeft, ChevronRight,
   TrendingUp, Trash2, Calculator, Send, CheckCircle2, ShieldCheck, Percent, Globe
 } from "lucide-react"
@@ -179,23 +179,45 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     channel: string;
     currentRate: number;
     override: any;
+    hasComCafeOverride?: boolean;
+    comCafeOverride?: number | null;
   } | null>(null)
   const [singleRateInput, setSingleRateInput] = useState<number>(0)
   const [singleReasonInput, setSingleReasonInput] = useState<string>("")
   const [singlePlanId, setSinglePlanId] = useState<"all" | "sem_cafe" | "com_cafe">("all")
   const [singleApplyAllChannels, setSingleApplyAllChannels] = useState<boolean>(true)
 
+  // Barra Inline de Ação em Lote por Período (Tab 1 — POST /api/tariffs/overrides/batch)
+  const getMonthBounds = (monthStr: string) => {
+    const [y, m] = monthStr.split("-").map(Number)
+    const lastDay = new Date(y, m, 0).getDate()
+    return {
+      from: `${y}-${String(m).padStart(2, "0")}-01`,
+      to: `${y}-${String(m).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`,
+    }
+  }
+  const initialBounds = getMonthBounds(initialMonthStr)
+  const [batchDateFrom, setBatchDateFrom] = useState<string>(initialBounds.from)
+  const [batchDateTo, setBatchDateTo] = useState<string>(initialBounds.to)
+  const [batchWeekdays, setBatchWeekdays] = useState<number[]>([1, 2, 3, 4, 5, 6, 0])
+  const [batchPlanScope, setBatchPlanScope] = useState<"sem_cafe" | "com_cafe" | "both">("both")
+  const [batchActionType, setBatchActionType] = useState<"fixed" | "percent" | "clear">("fixed")
+  const [batchValueInput, setBatchValueInput] = useState<string>("260")
+  const [batchReasonInput, setBatchReasonInput] = useState<string>("")
+  const [batchSyncing, setBatchSyncing] = useState<boolean>(false)
+  const [syncingDates, setSyncingDates] = useState<string[]>([])
+
   // Modal de Edição em Lote - Bulk Update (Modal 6)
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false)
-  const [bulkStartDate, setBulkStartDate] = useState<string>("")
-  const [bulkEndDate, setBulkEndDate] = useState<string>("")
+  const [bulkStartDate, setBulkStartDate] = useState<string>(initialBounds.from)
+  const [bulkEndDate, setBulkEndDate] = useState<string>(initialBounds.to)
   const [bulkFlatMode, setBulkFlatMode] = useState<"all" | "selected">("all")
   const [bulkSelectedFlats, setBulkSelectedFlats] = useState<string[]>([])
   const [bulkChannelMode, setBulkChannelMode] = useState<"all" | "selected">("all")
   const [bulkSelectedChannels, setBulkSelectedChannels] = useState<string[]>(["direct"])
   const [bulkPlanId, setBulkPlanId] = useState<"all" | "sem_cafe" | "com_cafe">("all")
   const [bulkDaysOfWeek, setBulkDaysOfWeek] = useState<number[]>([0, 1, 2, 3, 4, 5, 6])
-  const [bulkAdjustmentType, setBulkAdjustmentType] = useState<"fixed" | "percent">("fixed")
+  const [bulkAdjustmentType, setBulkAdjustmentType] = useState<"fixed" | "percent" | "clear">("fixed")
   const [bulkValue, setBulkValue] = useState<number>(250)
   const [bulkReason, setBulkReason] = useState<string>("")
 
@@ -229,6 +251,15 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     }
   }
 
+  // Título Oficial da Página (/tarifas)
+  useEffect(() => {
+    const prevTitle = document.title
+    document.title = "Tarifas & Channel Manager • CorpFlats"
+    return () => {
+      document.title = prevTitle
+    }
+  }, [])
+
   // Carregamento Inicial Unificado
   useEffect(() => {
     loadAllData()
@@ -240,6 +271,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       loadCalendarData()
     }
   }, [selectedMonth, selectedChannel])
+
+  // Sincroniza período sugerido da barra de lote ao trocar o mês no calendário
+  useEffect(() => {
+    const bounds = getMonthBounds(selectedMonth)
+    setBatchDateFrom(bounds.from)
+    setBatchDateTo(bounds.to)
+  }, [selectedMonth])
 
   const loadAllData = async () => {
     try {
@@ -322,9 +360,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     }
   }
 
-  const loadCalendarData = async () => {
+  const loadCalendarData = async (options?: { silent?: boolean }) => {
     try {
-      setCalLoading(true)
+      if (!options?.silent) setCalLoading(true)
       const res = await fetch(`/api/tariffs/calendar?month=${selectedMonth}&channel=${selectedChannel}`)
       if (res.ok) {
         const cData = await res.json()
@@ -333,7 +371,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     } catch (err) {
       console.error("Erro ao carregar calendário:", err)
     } finally {
-      setCalLoading(false)
+      if (!options?.silent) setCalLoading(false)
     }
   }
 
@@ -650,6 +688,285 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     return calendarData.days.slice(startIdx, startIdx + 7)
   }, [calendarData, viewMode, currentWeekIndex])
 
+  // Enumera datas YYYY-MM-DD dentro de [fromStr, toStr] filtrando dias da semana (0=Dom..6=Sáb)
+  const enumerateMatchingDates = (fromStr: string, toStr: string, weekdays?: number[]): string[] => {
+    if (!fromStr || !toStr || fromStr > toStr) return []
+    const [fy, fm, fd] = fromStr.split("-").map(Number)
+    const [ty, tm, td] = toStr.split("-").map(Number)
+    if (!fy || !fm || !fd || !ty || !tm || !td) return []
+    const start = new Date(fy, fm - 1, fd)
+    const end = new Date(ty, tm - 1, td)
+    const allowedSet = Array.isArray(weekdays) && weekdays.length > 0 ? new Set(weekdays) : null
+    const dates: string[] = []
+    const cursor = new Date(start.getTime())
+    let guard = 0
+    while (cursor <= end && guard < 400) {
+      if (!allowedSet || allowedSet.has(cursor.getDay())) {
+        const y = cursor.getFullYear()
+        const m = String(cursor.getMonth() + 1).padStart(2, "0")
+        const d = String(cursor.getDate()).padStart(2, "0")
+        dates.push(`${y}-${m}-${d}`)
+      }
+      cursor.setDate(cursor.getDate() + 1)
+      guard += 1
+    }
+    return dates
+  }
+
+  // Executor unificado otimista via POST /api/tariffs/overrides/batch (zero congelamento da grade)
+  const runOverridesBatch = async (params: {
+    action: "set" | "clear";
+    dateFrom: string;
+    dateTo: string;
+    weekdays?: number[];
+    planScope: "sem_cafe" | "com_cafe" | "both";
+    flatId?: number | null;
+    channel?: string;
+    mode?: "fixed" | "percent";
+    value?: number;
+    reason?: string;
+    closeOnStart?: () => void;
+  }) => {
+    const {
+      action,
+      dateFrom,
+      dateTo,
+      weekdays = [],
+      planScope,
+      flatId = null,
+      channel = "all",
+      mode = "fixed",
+      value,
+      reason,
+      closeOnStart,
+    } = params
+
+    if (!dateFrom || !dateTo) {
+      toast({ title: "Período obrigatório", description: "Informe as datas De e Até.", variant: "destructive" })
+      return false
+    }
+    if (dateFrom > dateTo) {
+      toast({ title: "Período inválido", description: "A data inicial deve ser menor ou igual à data final.", variant: "destructive" })
+      return false
+    }
+    if (action === "set") {
+      if (mode === "fixed" && (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
+        toast({ title: "Valor inválido", description: "Informe um valor fixo em R$ maior que zero.", variant: "destructive" })
+        return false
+      }
+      if (mode === "percent" && (!Number.isFinite(Number(value)) || Number(value) <= -100)) {
+        toast({ title: "Percentual inválido", description: "Informe um percentual maior que -100%.", variant: "destructive" })
+        return false
+      }
+    }
+
+    const matchingDates = enumerateMatchingDates(dateFrom, dateTo, weekdays)
+    const matchingSet = new Set(matchingDates)
+    const snapshotCalendar = calendarData
+    const isGlobal = flatId === null || flatId === undefined
+    const affectsSemCafe = planScope === "sem_cafe" || planScope === "both"
+    const affectsComCafe = planScope === "com_cafe" || planScope === "both"
+    const numericVal = Number(value ?? 0)
+    const fallbackComCafeBase = Number(tariffSettings?.comCafeBaseRate ?? siteConfig?.ratePlans?.with_breakfast?.dailyRate ?? 260)
+    const fallbackSemCafeBase = Number(tariffSettings?.mode === "manual" ? (tariffSettings?.baseDailyRate || 216.49) : (calculation.tarifaMinima || 216.49))
+
+    // 1. Atualização OTIMISTA imediata na célula/grade (<16ms)
+    if (calendarData && matchingDates.length > 0) {
+      setCalendarData((prev: any) => {
+        if (!prev) return prev
+        const nextComCafeOverrides: Record<string, number> = { ...(prev.comCafeOverrides || {}) }
+        let nextOverrides = Array.isArray(prev.overrides) ? [...prev.overrides] : []
+
+        const nextDays = Array.isArray(prev.days)
+          ? prev.days.map((d: any) => {
+              if (!matchingSet.has(d.date)) return d
+              const updatedDay = { ...d }
+              if (action === "set") {
+                if (isGlobal && affectsSemCafe) {
+                  const nextRate = mode === "fixed"
+                    ? numericVal
+                    : Math.round(Number(d.rate || fallbackSemCafeBase) * (1 + numericVal / 100) * 100) / 100
+                  updatedDay.rate = nextRate
+                  updatedDay.hasOverride = true
+                  updatedDay.override = {
+                    ...(d.override || {}),
+                    id: d.override?.id || `opt-${d.date}`,
+                    date: d.date,
+                    rate: nextRate,
+                    channel,
+                    reason: reason || (mode === "percent" ? `Ajuste ${numericVal}%` : `R$ ${nextRate}`),
+                  }
+                }
+                if (isGlobal && affectsComCafe) {
+                  const baseCf = Number(d.comCafeOverride ?? nextComCafeOverrides[d.date] ?? fallbackComCafeBase)
+                  const nextCfRate = mode === "fixed"
+                    ? numericVal
+                    : Math.round(baseCf * (1 + numericVal / 100) * 100) / 100
+                  updatedDay.hasComCafeOverride = true
+                  updatedDay.comCafeOverride = nextCfRate
+                  nextComCafeOverrides[d.date] = nextCfRate
+                }
+              } else {
+                if (isGlobal && affectsSemCafe) {
+                  const restoredRate = Number(d.sebraeRate ?? d.baseRate ?? fallbackSemCafeBase)
+                  updatedDay.rate = restoredRate
+                  updatedDay.hasOverride = false
+                  updatedDay.override = null
+                }
+                if (isGlobal && affectsComCafe) {
+                  updatedDay.hasComCafeOverride = false
+                  updatedDay.comCafeOverride = null
+                  delete nextComCafeOverrides[d.date]
+                }
+              }
+              return updatedDay
+            })
+          : prev.days
+
+        if (!isGlobal && affectsSemCafe) {
+          const targetFlatIdStr = String(flatId)
+          if (action === "clear") {
+            nextOverrides = nextOverrides.filter(
+              (o: any) => !(matchingSet.has(o.date) && String(o.flatId) === targetFlatIdStr)
+            )
+          } else {
+            for (const dt of matchingDates) {
+              const dayObj = (prev.days || []).find((x: any) => x.date === dt)
+              const existingIdx = nextOverrides.findIndex(
+                (o: any) => o.date === dt && String(o.flatId) === targetFlatIdStr && (channel === "all" || o.channel === channel || o.channel === "all")
+              )
+              const prevFlatRate = existingIdx >= 0 ? Number(nextOverrides[existingIdx].rate) : Number(dayObj?.rate ?? fallbackSemCafeBase)
+              const nextRate = mode === "fixed"
+                ? numericVal
+                : Math.round(prevFlatRate * (1 + numericVal / 100) * 100) / 100
+              const entry = {
+                ...(existingIdx >= 0 ? nextOverrides[existingIdx] : {}),
+                id: existingIdx >= 0 ? nextOverrides[existingIdx].id : `opt-${targetFlatIdStr}-${dt}`,
+                date: dt,
+                flatId: Number(flatId),
+                channel,
+                rate: nextRate,
+                reason: reason || "Ajuste manual",
+              }
+              if (existingIdx >= 0) nextOverrides[existingIdx] = entry
+              else nextOverrides.push(entry)
+            }
+          }
+        } else if (isGlobal && action === "clear" && affectsSemCafe) {
+          nextOverrides = nextOverrides.filter((o: any) => !(matchingSet.has(o.date) && !o.flatId))
+        }
+
+        return {
+          ...prev,
+          days: nextDays,
+          overrides: nextOverrides,
+          comCafeOverrides: nextComCafeOverrides,
+        }
+      })
+    }
+
+    if (closeOnStart) closeOnStart()
+    setBatchSyncing(true)
+    setSyncingDates(prev => Array.from(new Set([...prev, ...matchingDates])))
+
+    try {
+      const payload: Record<string, any> = {
+        action,
+        dateFrom,
+        dateTo,
+        weekdays: weekdays.length === 7 ? [] : weekdays,
+        planScope,
+        flatId: isGlobal ? null : Number(flatId),
+        channel,
+      }
+      if (action === "set") {
+        payload.mode = mode
+        payload.value = numericVal
+        if (reason) payload.reason = reason
+      }
+
+      const res = await fetch("/api/tariffs/overrides/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      const data = await res.json().catch(() => ({}))
+
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.message || data?.error || "Falha ao processar lote de overrides")
+      }
+
+      // 2. Reconciliação imediata com retorno autoritativo do backend
+      setCalendarData((prev: any) => {
+        if (!prev) return prev
+        const entriesByDate = new Map<string, any>()
+        if (Array.isArray(data.updatedEntries)) {
+          for (const e of data.updatedEntries) {
+            if (e?.date) entriesByDate.set(e.date, e)
+          }
+        }
+        const serverComCafe = data.comCafeOverrides && typeof data.comCafeOverrides === "object"
+          ? data.comCafeOverrides
+          : prev.comCafeOverrides
+        const affectedSet = new Set<string>(Array.isArray(data.affectedDates) ? data.affectedDates : matchingDates)
+        const nextDays = Array.isArray(prev.days)
+          ? prev.days.map((d: any) => {
+              if (!affectedSet.has(d.date)) return d
+              const entry = entriesByDate.get(d.date)
+              const hasCf = serverComCafe && serverComCafe[d.date] !== undefined
+              const nextDay = {
+                ...d,
+                hasComCafeOverride: Boolean(hasCf),
+                comCafeOverride: hasCf ? Number(serverComCafe[d.date]) : null,
+              }
+              if (isGlobal && entry?.semCafeRate != null && action === "set" && selectedChannel === "direct") {
+                nextDay.rate = Number(entry.semCafeRate)
+                nextDay.hasOverride = true
+              }
+              return nextDay
+            })
+          : prev.days
+
+        return {
+          ...prev,
+          days: nextDays,
+          overrides: Array.isArray(data.overrides) ? data.overrides : prev.overrides,
+          comCafeOverrides: serverComCafe,
+        }
+      })
+
+      const planLabel = planScope === "sem_cafe" ? "Sem Café" : planScope === "com_cafe" ? "Com Café" : "Sem Café + Com Café"
+      const daysCount = Array.isArray(data.affectedDates) ? data.affectedDates.length : matchingDates.length
+      if (action === "clear") {
+        toast({
+          title: "Overrides Limpos — Base Restaurada! ⚡",
+          description: `${data.removedCount ?? daysCount} override(s) removido(s) em ${daysCount} dia(s) (${planLabel}) e enfileirado na Channex.`,
+        })
+      } else {
+        toast({
+          title: "Tarifas Atualizadas em Lote! 🚀",
+          description: `${data.upsertedCount ?? daysCount} ajuste(s) aplicado(s) em ${daysCount} dia(s) (${planLabel}) e sincronizado com a Channex.`,
+        })
+      }
+
+      // Atualização silenciosa em background (sem congelar a tela) para refletir cálculo SEBRAE/canais exato
+      void loadCalendarData({ silent: true })
+      return true
+    } catch (err: any) {
+      // Rollback seguro em caso de erro
+      if (snapshotCalendar) setCalendarData(snapshotCalendar)
+      toast({
+        title: "Erro ao atualizar tarifas",
+        description: err?.message || "Alteração revertida automaticamente.",
+        variant: "destructive",
+      })
+      return false
+    } finally {
+      setBatchSyncing(false)
+      setSyncingDates(prev => prev.filter(dt => !matchingSet.has(dt)))
+    }
+  }
+
   // Abertura de Edição Individual de Célula (Modal 5)
   const handleOpenCellEditor = (day: any, flat: any | null) => {
     setEditingCell({
@@ -658,7 +975,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       flatNumber: flat ? String(flat.number) : null,
       channel: selectedChannel,
       currentRate: day.rate,
-      override: day.override
+      override: day.override,
+      hasComCafeOverride: Boolean(day.hasComCafeOverride),
+      comCafeOverride: day.comCafeOverride ?? null,
     })
     setSingleRateInput(Math.round(day.rate))
     setSingleReasonInput(day.override?.reason || "")
@@ -666,60 +985,63 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     setSingleApplyAllChannels(!flat)
   }
 
-  // Salvamento de Override Individual
+  // Salvamento Otimista de Override Individual via POST /api/tariffs/overrides/batch
   const handleSaveSingleOverride = async () => {
     if (!editingCell) return
-    try {
-      setSaving(true)
-      const res = await fetch("/api/tariffs/bulk-update", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          startDate: editingCell.date,
-          endDate: editingCell.date,
-          flatIds: editingCell.flatId ? [editingCell.flatId] : ["all"],
-          channels: singleApplyAllChannels ? ["all"] : [editingCell.channel],
-          planId: singlePlanId,
-          rate: Number(singleRateInput),
-          reason: singleReasonInput || "Ajuste manual individual"
-        })
-      })
-      if (res.ok) {
-        const planLabel = singlePlanId === "sem_cafe" ? "Sem Café" : singlePlanId === "com_cafe" ? "Com Café" : "Todos os planos"
-        toast({
-          title: "Tarifa Atualizada! 💰",
-          description: `Diária ajustada para R$ ${singleRateInput} (${planLabel}) em ${editingCell.date} e enfileirada na Channex.`
-        })
-        setEditingCell(null)
-        loadCalendarData()
-      } else {
-        throw new Error("Erro ao salvar diária")
-      }
-    } catch (err) {
-      toast({ title: "Erro ao salvar", description: "Não foi possível aplicar o valor.", variant: "destructive" })
-    } finally {
-      setSaving(false)
-    }
+    const targetCell = editingCell
+    const planScope: "sem_cafe" | "com_cafe" | "both" =
+      singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both"
+
+    await runOverridesBatch({
+      action: "set",
+      dateFrom: targetCell.date,
+      dateTo: targetCell.date,
+      weekdays: [],
+      planScope,
+      flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
+      channel: singleApplyAllChannels ? "all" : targetCell.channel,
+      mode: "fixed",
+      value: Number(singleRateInput),
+      reason: singleReasonInput || "Ajuste manual individual",
+      closeOnStart: () => setEditingCell(null),
+    })
   }
 
-  // Exclusão de Override Individual (Restaurar SEBRAE)
-  const handleRemoveOverride = async (overrideId: string) => {
-    try {
-      setSaving(true)
-      const res = await fetch(`/api/tariffs/overrides/${overrideId}`, { method: "DELETE" })
-      if (res.ok) {
-        toast({
-          title: "Tarifa Restaurada! ⚡",
-          description: "A diária voltou a ser calculada automaticamente pelo SEBRAE."
-        })
-        setEditingCell(null)
-        loadCalendarData()
-      }
-    } catch (err) {
-      toast({ title: "Erro ao remover", variant: "destructive" })
-    } finally {
-      setSaving(false)
-    }
+  // Limpeza Otimista de Override Individual (Restaurar Base) via POST /api/tariffs/overrides/batch
+  const handleRemoveOverride = async (_overrideId?: string) => {
+    if (!editingCell) return
+    const targetCell = editingCell
+    const planScope: "sem_cafe" | "com_cafe" | "both" =
+      singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both"
+
+    await runOverridesBatch({
+      action: "clear",
+      dateFrom: targetCell.date,
+      dateTo: targetCell.date,
+      weekdays: [],
+      planScope,
+      flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
+      channel: singleApplyAllChannels ? "all" : targetCell.channel,
+      closeOnStart: () => setEditingCell(null),
+    })
+  }
+
+  // Execução da Barra Inline de Ação em Lote por Período (Tab 1)
+  const handleExecuteInlineBatch = async (overrideAction?: "set" | "clear") => {
+    const action: "set" | "clear" = overrideAction ?? (batchActionType === "clear" ? "clear" : "set")
+    const mode: "fixed" | "percent" = batchActionType === "percent" ? "percent" : "fixed"
+    await runOverridesBatch({
+      action,
+      dateFrom: batchDateFrom,
+      dateTo: batchDateTo,
+      weekdays: batchWeekdays,
+      planScope: batchPlanScope,
+      flatId: null,
+      channel: "all",
+      mode,
+      value: action === "set" ? Number(batchValueInput) : undefined,
+      reason: batchReasonInput.trim() || undefined,
+    })
   }
 
   // Execução de Edição em Lote (Modal 6)
@@ -747,42 +1069,63 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       return
     }
 
-    let finalRate = bulkValue
-    if (bulkAdjustmentType === "percent") {
-      const base = tariffSettings?.baseDailyRate || calculation.tarifaMinima || 276.63
-      finalRate = Math.round(base * (1 + bulkValue / 100))
+    const planScope: "sem_cafe" | "com_cafe" | "both" =
+      bulkPlanId === "sem_cafe" ? "sem_cafe" : bulkPlanId === "com_cafe" ? "com_cafe" : "both"
+
+    // Caminho principal rápido via POST /api/tariffs/overrides/batch (todos os flats ou 1 flat específico)
+    if (bulkFlatMode === "all" || bulkSelectedFlats.length === 1) {
+      const targetChannel = bulkChannelMode === "all" ? "all" : (bulkSelectedChannels[0] || "all")
+      setBulkLoading(true)
+      try {
+        await runOverridesBatch({
+          action: bulkAdjustmentType === "clear" ? "clear" : "set",
+          dateFrom: bulkStartDate,
+          dateTo: bulkEndDate,
+          weekdays: bulkDaysOfWeek,
+          planScope,
+          flatId: bulkFlatMode === "selected" ? Number(bulkSelectedFlats[0]) : null,
+          channel: targetChannel,
+          mode: bulkAdjustmentType === "percent" ? "percent" : "fixed",
+          value: bulkAdjustmentType === "clear" ? undefined : Number(bulkValue),
+          reason: bulkReason || undefined,
+          closeOnStart: () => setIsBulkModalOpen(false),
+        })
+      } finally {
+        setBulkLoading(false)
+      }
+      return
     }
 
+    // Múltiplos flats específicos selecionados: limpa ou aplica via batch por flat
     try {
       setBulkLoading(true)
-      const payload = {
-        startDate: bulkStartDate,
-        endDate: bulkEndDate,
-        flatIds: bulkFlatMode === "all" ? ["all"] : bulkSelectedFlats,
-        channels: bulkChannelMode === "all" ? ["all"] : bulkSelectedChannels,
-        planId: bulkPlanId,
-        daysOfWeek: bulkDaysOfWeek,
-        rate: finalRate,
-        reason: bulkReason || `Ajuste em lote (${bulkAdjustmentType === "percent" ? `${bulkValue}%` : `R$ ${finalRate}`})`
-      }
-
-      const res = await fetch("/api/tariffs/bulk-update", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      })
-      const data = await res.json()
-
-      if (res.ok && data.success) {
-        toast({
-          title: "Atualização em Lote Aplicada! 🚀",
-          description: `${data.updatedCount} diárias atualizadas com sucesso.`
+      const targetChannel = bulkChannelMode === "all" ? "all" : (bulkSelectedChannels[0] || "all")
+      for (const fId of bulkSelectedFlats) {
+        await fetch("/api/tariffs/overrides/batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: bulkAdjustmentType === "clear" ? "clear" : "set",
+            dateFrom: bulkStartDate,
+            dateTo: bulkEndDate,
+            weekdays: bulkDaysOfWeek.length === 7 ? [] : bulkDaysOfWeek,
+            planScope,
+            flatId: Number(fId),
+            channel: targetChannel,
+            ...(bulkAdjustmentType !== "clear" ? {
+              mode: bulkAdjustmentType === "percent" ? "percent" : "fixed",
+              value: Number(bulkValue),
+              reason: bulkReason || undefined,
+            } : {}),
+          }),
         })
-        setIsBulkModalOpen(false)
-        loadCalendarData()
-      } else {
-        throw new Error(data.message || "Erro no processamento do lote")
       }
+      toast({
+        title: bulkAdjustmentType === "clear" ? "Overrides Limpos nos Flats Selecionados! ⚡" : "Atualização em Lote Aplicada! 🚀",
+        description: `${bulkSelectedFlats.length} flats atualizados entre ${bulkStartDate} e ${bulkEndDate}.`,
+      })
+      setIsBulkModalOpen(false)
+      void loadCalendarData({ silent: true })
     } catch (err: any) {
       toast({ title: "Erro na Edição em Lote", description: err.message, variant: "destructive" })
     } finally {
@@ -1287,6 +1630,101 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const simBookingTotal = Math.round((simDirectTotal / simBookingDivisor) * 100) / 100
   const simAirbnbTotal = Math.round((simDirectTotal / (1 - airbnbFrac)) * 100) / 100
 
+  // Helper reutilizável: Preview Instantâneo de Canais (PIX -> Booking #1 Genius -> Booking #2 Com Café -> Airbnb 18,21%)
+  const renderChannelPreviewStrip = (
+    targetNetValue: number,
+    scope: "sem_cafe" | "com_cafe" | "both",
+    compact = false
+  ) => {
+    const safeNet = Number.isFinite(targetNetValue) && targetNetValue > 0 ? targetNetValue : 0
+    const semCafePreviewBase = scope === "com_cafe" ? effectiveBaseRate : safeNet
+    const comCafePreviewBase = scope === "sem_cafe" ? comCafeBaseRateVal : safeNet
+
+    const b1AfterComm = semCafePreviewBase / (1 - bookingSemCafeFrac)
+    const b1Rack = b1AfterComm * (1 + bookingGeniusMarkupPctVal / 100)
+    const b1GeniusN23Guest = b1Rack * 0.85
+    const b2ComCafe1H = comCafePreviewBase / (1 - bookingComCafeFrac)
+    const b2ComCafe2H = (comCafePreviewBase + comCafeExtraGuestNetVal) / (1 - bookingComCafeFrac)
+    const airbnbBruto = safeNet / (1 - airbnbFrac)
+
+    return (
+      <div
+        data-testid="channel-instant-preview"
+        className={`rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 ${compact ? "p-2.5" : "p-3"} space-y-2`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <span className="text-[10px] font-black uppercase tracking-widest text-[#E5C98B]">
+            Preview Instantâneo por Canal (Gross-Up Channex)
+          </span>
+          <span className="text-[10px] font-mono text-[#CBD5E1]">
+            {scope === "sem_cafe" ? "Alvo: Sem Café" : scope === "com_cafe" ? "Alvo: Com Café (Limp. R$ 0)" : "Alvo: Sem Café & Com Café"}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+          <div className="rounded-lg bg-[#0F3D4C]/80 border border-emerald-400/35 px-2.5 py-2 space-y-0.5">
+            <span className="text-[10px] font-bold text-emerald-300 block">🌐 Líquido PIX (Base)</span>
+            <span className="font-black font-mono text-sm text-white block">R$ {safeNet.toFixed(2)}</span>
+            <span className="text-[9.5px] text-[#CBD5E1] block">Recebido líquido PMS</span>
+          </div>
+
+          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
+            <span className="text-[10px] font-bold text-[#E5C98B] block">🏨 Booking #1 Sem Café</span>
+            <span className="font-black font-mono text-sm text-white block">R$ {b1Rack.toFixed(2)}</span>
+            <span className="text-[9.5px] text-[#CBD5E1] block">
+              Genius -15%: <strong className="text-[#E5C98B] font-mono">R$ {b1GeniusN23Guest.toFixed(2)}</strong>
+            </span>
+          </div>
+
+          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
+            <span className="text-[10px] font-bold text-[#E5C98B] block">
+              ☕ Booking #2 Com Café (+{bookingComCafeGrossUpPct.toFixed(2).replace(".", ",")}%)
+            </span>
+            <span className="font-black font-mono text-sm text-white block">R$ {b2ComCafe1H.toFixed(2)}</span>
+            <span className="text-[9.5px] text-[#CBD5E1] block">
+              2H: <strong className="text-white font-mono">R$ {b2ComCafe2H.toFixed(2)}</strong> · Limp. R$ 0
+            </span>
+          </div>
+
+          <div className="rounded-lg bg-[#0F3D4C]/80 border border-rose-400/35 px-2.5 py-2 space-y-0.5">
+            <span className="text-[10px] font-bold text-rose-300 block">
+              🏠 Airbnb {airbnbChannelCommPct.toFixed(2).replace(".", ",")}% (+{airbnbGrossUpPct.toFixed(2).replace(".", ",")}%)
+            </span>
+            <span className="font-black font-mono text-sm text-white block">R$ {airbnbBruto.toFixed(2)}</span>
+            <span className="text-[9.5px] text-[#CBD5E1] block">
+              {scope === "com_cafe" ? "Limpeza R$ 0 (Com Café)" : `Limp. Sem Café R$ ${airbnb16CleaningSemCafeGross}`}
+            </span>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // Valor de referência do preview instantâneo para a Barra de Lote Inline
+  const inlineBatchPreviewNet = (() => {
+    const rawNum = Number(batchValueInput)
+    const refBase = batchPlanScope === "com_cafe" ? comCafeBaseRateVal : effectiveBaseRate
+    if (batchActionType === "fixed") return Number.isFinite(rawNum) && rawNum > 0 ? rawNum : refBase
+    if (batchActionType === "percent") {
+      return Number.isFinite(rawNum) ? Math.max(0, Math.round(refBase * (1 + rawNum / 100) * 100) / 100) : refBase
+    }
+    return refBase
+  })()
+
+  // Valor de referência do preview instantâneo para o Modal 6 (Bulk)
+  const modalBulkPreviewNet = (() => {
+    const refBase = bulkPlanId === "com_cafe" ? comCafeBaseRateVal : effectiveBaseRate
+    if (bulkAdjustmentType === "fixed") return Number.isFinite(bulkValue) && bulkValue > 0 ? bulkValue : refBase
+    if (bulkAdjustmentType === "percent") {
+      return Number.isFinite(bulkValue) ? Math.max(0, Math.round(refBase * (1 + bulkValue / 100) * 100) / 100) : refBase
+    }
+    return refBase
+  })()
+
+  const batchMatchingDaysCount = enumerateMatchingDates(batchDateFrom, batchDateTo, batchWeekdays).length
+
+  const formatLocalYmd = (dt: Date) =>
+    `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`
+
   return (
     <Shell>
       <div className="p-4 sm:p-8 max-w-7xl mx-auto space-y-6 pb-28">
@@ -1405,26 +1843,26 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <ShieldCheck className="w-5 h-5 text-amber-600" />
               </div>
 
-              <div className="p-3 bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 rounded-xl flex items-center justify-between">
+              <div className="p-3 bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/70 border border-[#0F3D4C]/25 dark:border-[#C5A059]/35 rounded-xl flex items-center justify-between">
                 <div>
-                  <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300 block">Sazonalidade do Mês ({selectedMonth})</span>
-                  <span className="text-lg font-black text-sky-700 dark:text-sky-400 font-mono">
+                  <span className="text-[11px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B] block">Sazonalidade do Mês ({selectedMonth})</span>
+                  <span className="text-lg font-black text-[#091E26] dark:text-white font-mono">
                     {calendarData?.seasonName || "Média"} ({Number(calendarData?.seasonalityFactor ?? 1.0).toFixed(2)}x)
                   </span>
                 </div>
-                <Badge variant="outline" className="text-[10px] border-sky-300 text-sky-700">
+                <Badge variant="outline" className="text-[10px] border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B]">
                   Base R$ {(calendarData?.sebraeBaseRate ?? effectiveBaseRate).toFixed(0)}
                 </Badge>
               </div>
 
-              <div className="p-3 bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/60 rounded-xl flex items-center justify-between">
+              <div className="p-3 bg-[#091E26] border border-[#C5A059]/45 rounded-xl flex items-center justify-between text-white">
                 <div>
-                  <span className="text-[11px] font-semibold text-indigo-800 dark:text-indigo-300 block">Acréscimo Fim de Semana</span>
-                  <span className="text-lg font-black text-indigo-700 dark:text-indigo-400 font-mono">
+                  <span className="text-[11px] font-semibold text-[#E5C98B] block">Acréscimo Fim de Semana</span>
+                  <span className="text-lg font-black text-white font-mono">
                     +{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}% (Sex/Sáb)
                   </span>
                 </div>
-                <Badge variant="outline" className="text-[10px] border-indigo-300 text-indigo-700">
+                <Badge className="text-[10px] bg-[#0F3D4C] border border-[#C5A059]/40 text-[#E5C98B]">
                   {tariffSettings?.mode === "manual" ? "Modo Manual" : "Modo SEBRAE"}
                 </Badge>
               </div>
@@ -1485,11 +1923,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     type="button"
                     onClick={() => setSelectedChannel("booking")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                      selectedChannel === "booking" ? "bg-white text-sky-700 shadow-xs" : "text-slate-600 hover:text-slate-900"
+                      selectedChannel === "booking" ? "bg-[#0F3D4C] text-white shadow-xs" : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
                     }`}
                   >
                     <span>🏨 Booking.com</span>
-                    <Badge variant="outline" className="text-[10px] py-0 px-1 border-sky-300 text-sky-700">
+                    <Badge variant="outline" className={`text-[10px] py-0 px-1 ${selectedChannel === "booking" ? "border-[#C5A059] text-[#E5C98B]" : "border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B]"}`}>
                       +{bookingMarkupPct}%
                     </Badge>
                   </button>
@@ -1544,6 +1982,308 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               </div>
             </div>
 
+            {/* Barra Executiva de Ação em Lote por Período (Tab 1 — POST /api/tariffs/overrides/batch) */}
+            <div
+              data-testid="tab1-batch-override-bar"
+              className="rounded-2xl border border-[#C5A059]/45 bg-white dark:bg-slate-900 shadow-xs overflow-hidden"
+            >
+              <div className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 border-b border-[#C5A059]/40">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sliders className="w-4 h-4 text-[#E5C98B] shrink-0" />
+                  <span className="text-xs font-black tracking-tight">
+                    Ação em Lote por Período (1 Clique • Channex ARI)
+                  </span>
+                  <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
+                    {batchMatchingDaysCount} dia{batchMatchingDaysCount === 1 ? "" : "s"} selecionado{batchMatchingDaysCount === 1 ? "" : "s"}
+                  </Badge>
+                  {batchSyncing && (
+                    <Badge className="bg-[#C5A059] text-[#091E26] text-[10px] font-extrabold gap-1">
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                      Sincronizando...
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const b = getMonthBounds(selectedMonth)
+                      setBatchDateFrom(b.from)
+                      setBatchDateTo(b.to)
+                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
+                  >
+                    Este Mês
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t0 = new Date()
+                      const t7 = new Date(t0.getTime() + 6 * 86400000)
+                      setBatchDateFrom(formatLocalYmd(t0))
+                      setBatchDateTo(formatLocalYmd(t7))
+                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white transition-colors cursor-pointer"
+                  >
+                    Próx. 7d
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const t0 = new Date()
+                      const t30 = new Date(t0.getTime() + 29 * 86400000)
+                      setBatchDateFrom(formatLocalYmd(t0))
+                      setBatchDateTo(formatLocalYmd(t30))
+                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white transition-colors cursor-pointer"
+                  >
+                    Próx. 30d
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const b = getMonthBounds(selectedMonth)
+                      setBatchDateFrom(b.from)
+                      setBatchDateTo(b.to)
+                      setBatchWeekdays([5, 6])
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
+                  >
+                    FDS do Mês
+                  </button>
+                </div>
+              </div>
+
+              <div className="p-4 space-y-3 bg-[#F8FAFC] dark:bg-slate-900/70">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+                  {/* De -> Até */}
+                  <div className="lg:col-span-4 grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <Label htmlFor="batch-date-from" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        De
+                      </Label>
+                      <Input
+                        id="batch-date-from"
+                        type="date"
+                        value={batchDateFrom}
+                        onChange={e => setBatchDateFrom(e.target.value)}
+                        className="h-9 text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="batch-date-to" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        Até
+                      </Label>
+                      <Input
+                        id="batch-date-to"
+                        type="date"
+                        value={batchDateTo}
+                        onChange={e => setBatchDateTo(e.target.value)}
+                        className="h-9 text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Chips Dias da Semana Seg..Dom */}
+                  <div className="lg:col-span-5 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                        Dias da Semana
+                      </Label>
+                      <div className="flex items-center gap-1.5 text-[10px]">
+                        <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Todos</button>
+                        <span className="text-slate-300">•</span>
+                        <button type="button" onClick={() => setBatchWeekdays([5, 6])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Sex/Sáb</button>
+                        <span className="text-slate-300">•</span>
+                        <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Dom–Qui</button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-7 gap-1">
+                      {([
+                        { id: 1, label: "Seg" },
+                        { id: 2, label: "Ter" },
+                        { id: 3, label: "Qua" },
+                        { id: 4, label: "Qui" },
+                        { id: 5, label: "Sex" },
+                        { id: 6, label: "Sáb" },
+                        { id: 0, label: "Dom" },
+                      ] as const).map(day => {
+                        const active = batchWeekdays.includes(day.id)
+                        return (
+                          <button
+                            key={day.id}
+                            type="button"
+                            onClick={() => {
+                              if (active) {
+                                setBatchWeekdays(batchWeekdays.filter(d => d !== day.id))
+                              } else {
+                                setBatchWeekdays([...batchWeekdays, day.id])
+                              }
+                            }}
+                            className={`h-9 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                              active
+                                ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs"
+                                : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#C5A059]"
+                            }`}
+                          >
+                            {day.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Seletor de Plano: Sem Café / Com Café / Ambos */}
+                  <div className="lg:col-span-3 space-y-1">
+                    <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                      Plano Alvo
+                    </Label>
+                    <div className="grid grid-cols-3 gap-1">
+                      {([
+                        { id: "sem_cafe", label: "Sem Café" },
+                        { id: "com_cafe", label: "Com Café" },
+                        { id: "both", label: "Ambos" },
+                      ] as const).map(opt => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setBatchPlanScope(opt.id)}
+                          className={`h-9 px-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                            batchPlanScope === opt.id
+                              ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/70 shadow-2xs"
+                              : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#0F3D4C]"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Linha 2: Ação (Fixo / % / Limpar), Valor, Motivo e Botões 1-Clique */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end pt-1">
+                  <div className="lg:col-span-5 space-y-1">
+                    <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                      Ação em Lote
+                    </Label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => { setBatchActionType("fixed"); if (!batchValueInput || Number(batchValueInput) <= 50) setBatchValueInput("260") }}
+                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                          batchActionType === "fixed"
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                            : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                        }`}
+                      >
+                        Definir R$ Fixo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => { setBatchActionType("percent"); setBatchValueInput("15") }}
+                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                          batchActionType === "percent"
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                            : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                        }`}
+                      >
+                        Ajustar %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchActionType("clear")}
+                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                          batchActionType === "clear"
+                            ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                            : "bg-white dark:bg-slate-950 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-900/60 hover:bg-rose-50"
+                        }`}
+                      >
+                        <Eraser className="w-3 h-3 shrink-0" />
+                        <span className="truncate">Limpar Overrides</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {batchActionType !== "clear" ? (
+                    <>
+                      <div className="lg:col-span-2 space-y-1">
+                        <Label htmlFor="batch-value-input" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                          {batchActionType === "fixed" ? "Diária Líq. (R$)" : "Variação (%)"}
+                        </Label>
+                        <Input
+                          id="batch-value-input"
+                          type="number"
+                          step={batchActionType === "fixed" ? "1" : "1"}
+                          value={batchValueInput}
+                          onChange={e => setBatchValueInput(e.target.value)}
+                          placeholder={batchActionType === "fixed" ? "260" : "+15 ou -10"}
+                          className="h-9 font-black font-mono text-sm bg-white dark:bg-slate-950 border-[#0F3D4C]/35"
+                        />
+                      </div>
+
+                      <div className="lg:col-span-2 space-y-1">
+                        <Label htmlFor="batch-reason-input" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
+                          Motivo (opcional)
+                        </Label>
+                        <Input
+                          id="batch-reason-input"
+                          value={batchReasonInput}
+                          onChange={e => setBatchReasonInput(e.target.value)}
+                          placeholder="Ex: Feriado, Evento"
+                          className="h-9 text-xs bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700"
+                        />
+                      </div>
+
+                      <div className="lg:col-span-3 flex items-center gap-1.5">
+                        <Button
+                          type="button"
+                          onClick={() => handleExecuteInlineBatch("set")}
+                          disabled={batchSyncing || batchMatchingDaysCount === 0}
+                          className="flex-1 h-9 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-extrabold text-xs rounded-xl gap-1.5"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 text-[#E5C98B]" />
+                          <span>Aplicar ({batchMatchingDaysCount}d)</span>
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => handleExecuteInlineBatch("clear")}
+                          disabled={batchSyncing || batchMatchingDaysCount === 0}
+                          title="Limpar Overrides (Voltar p/ Base) neste período em 1 clique"
+                          className="h-9 px-2.5 text-xs font-bold border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 rounded-xl shrink-0"
+                        >
+                          <Eraser className="w-3.5 h-3.5" />
+                        </Button>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="lg:col-span-7 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 p-2 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/50">
+                      <span className="text-xs text-rose-900 dark:text-rose-200 font-medium px-1">
+                        Remove todos os overrides manuais ({batchPlanScope === "both" ? "Sem Café + Com Café" : batchPlanScope === "sem_cafe" ? "Sem Café" : "Com Café"}) em{" "}
+                        <strong>{batchMatchingDaysCount} dia(s)</strong>, restaurando a tarifa base automática na Channex.
+                      </span>
+                      <Button
+                        type="button"
+                        onClick={() => handleExecuteInlineBatch("clear")}
+                        disabled={batchSyncing || batchMatchingDaysCount === 0}
+                        className="h-9 px-4 bg-[#091E26] hover:bg-rose-700 text-[#E5C98B] hover:text-white border border-[#C5A059]/60 font-extrabold text-xs rounded-xl gap-1.5 shrink-0"
+                      >
+                        <Eraser className="w-3.5 h-3.5" />
+                        <span>Limpar Overrides (Voltar p/ Base)</span>
+                      </Button>
+                    </div>
+                  )}
+                </div>
+
+                {/* Preview Instantâneo de Canais no Lote */}
+                {batchActionType !== "clear" && renderChannelPreviewStrip(inlineBatchPreviewNet, batchPlanScope, true)}
+              </div>
+            </div>
+
             {/* Legenda Visual */}
             <div className="flex flex-wrap items-center gap-4 text-[11px] px-2 text-slate-500">
               <div className="flex items-center gap-1.5">
@@ -1555,10 +2295,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <span className="font-bold text-amber-900 dark:text-amber-200">✏️ Custom Override (Ajuste Manual)</span>
               </div>
               <div className="flex items-center gap-1.5">
-                <div className="w-3 h-3 rounded bg-indigo-50 border border-indigo-200" />
-                <span>🟣 Fim de Semana (+{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}%)</span>
+                <div className="w-3 h-3 rounded bg-[#0F3D4C]/15 border border-[#0F3D4C]/40" />
+                <span>📅 Fim de Semana (+{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}%)</span>
               </div>
-              <span className="ml-auto text-slate-400">Clique na célula para ajuste individual</span>
+              <span className="ml-auto text-slate-400">Clique na célula para ajuste individual otimista</span>
             </div>
 
             {/* Grade Matriz: Flats x Dias */}
@@ -1575,8 +2315,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         return (
                           <th
                             key={d.date}
-                            className={`p-2.5 text-center min-w-[76px] border-r border-slate-200/60 dark:border-slate-700/60 ${
-                              d.isWeekend ? "bg-indigo-50/60 dark:bg-indigo-950/30 font-black text-indigo-950 dark:text-indigo-200" : "font-bold text-slate-600 dark:text-slate-300"
+                            className={`p-2.5 text-center min-w-[78px] border-r border-slate-200/60 dark:border-slate-700/60 ${
+                              d.isWeekend ? "bg-[#0F3D4C]/12 dark:bg-[#091E26] font-black text-[#091E26] dark:text-[#E5C98B]" : "font-bold text-slate-600 dark:text-slate-300"
                             }`}
                           >
                             <div className="text-[10px] uppercase tracking-wider">{dayName}</div>
@@ -1592,28 +2332,42 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                       <td className="p-3 sticky left-0 bg-slate-50 dark:bg-slate-800 z-20 border-r border-slate-200 dark:border-slate-700 flex items-center gap-1.5 text-slate-900 dark:text-slate-100">
                         <span>⭐ Geral (Todos)</span>
                       </td>
-                      {displayDays.map((d: any) => (
-                        <td
-                          key={d.date}
-                          onClick={() => handleOpenCellEditor(d, null)}
-                          className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-sky-500 hover:z-10 ${
-                            d.hasOverride
-                              ? "bg-amber-100/80 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 font-black"
-                              : d.isWeekend
-                              ? "bg-indigo-50/40 dark:bg-indigo-950/20 text-indigo-950 dark:text-indigo-200"
-                              : "text-slate-700 dark:text-slate-300"
-                          }`}
-                        >
-                          <div className="text-xs leading-tight">
-                            R$ {Math.round(d.rate)}
-                          </div>
-                          {d.hasOverride && (
-                            <span className="text-[9px] block text-amber-700 dark:text-amber-300 font-bold">
-                              Custom
-                            </span>
-                          )}
-                        </td>
-                      ))}
+                      {displayDays.map((d: any) => {
+                        const isCellSyncing = syncingDates.includes(d.date)
+                        return (
+                          <td
+                            key={d.date}
+                            onClick={() => handleOpenCellEditor(d, null)}
+                            className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-[#C5A059] hover:z-10 relative ${
+                              d.hasOverride
+                                ? "bg-amber-100/80 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 font-black"
+                                : d.isWeekend
+                                ? "bg-[#0F3D4C]/[0.06] dark:bg-[#091E26]/60 text-[#091E26] dark:text-[#E5C98B]"
+                                : "text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {isCellSyncing && (
+                              <span
+                                title="Sincronizando com a Channex..."
+                                className="w-1.5 h-1.5 rounded-full bg-[#C5A059] animate-ping absolute top-1 right-1"
+                              />
+                            )}
+                            <div className="text-xs leading-tight font-mono">
+                              R$ {Math.round(d.rate)}
+                            </div>
+                            {d.hasOverride && (
+                              <span className="text-[9px] block text-amber-700 dark:text-amber-300 font-bold">
+                                Custom
+                              </span>
+                            )}
+                            {d.hasComCafeOverride && d.comCafeOverride != null && (
+                              <span className="text-[8.5px] mt-0.5 inline-block px-1 rounded bg-[#091E26] text-[#E5C98B] font-mono font-bold">
+                                ☕ {Math.round(Number(d.comCafeOverride))}
+                              </span>
+                            )}
+                          </td>
+                        )
+                      })}
                     </tr>
 
                     {/* Linhas dos Flats Individuais */}
@@ -1633,17 +2387,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             <td
                               key={`${flat.id}-${d.date}`}
                               onClick={() => handleOpenCellEditor({ ...d, rate: effectiveRate, override: flatOverride || d.override }, flat)}
-                              className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-sky-500 hover:z-10 ${
+                              className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-[#C5A059] hover:z-10 ${
                                 hasFlatOverride
                                   ? "bg-amber-200/70 dark:bg-amber-900/50 text-amber-950 dark:text-amber-100 font-black"
                                   : d.hasOverride
                                   ? "bg-amber-50/60 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200"
                                   : d.isWeekend
-                                  ? "bg-indigo-50/20 text-slate-800 dark:text-slate-300"
+                                  ? "bg-[#0F3D4C]/[0.04] text-slate-800 dark:text-slate-300"
                                   : "text-slate-600 dark:text-slate-300"
                               }`}
                             >
-                              <div className="text-[11px] font-bold leading-tight">
+                              <div className="text-[11px] font-bold font-mono leading-tight">
                                 R$ {Math.round(effectiveRate)}
                               </div>
                               {hasFlatOverride && (
@@ -1667,8 +2421,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <CardTitle className="text-sm font-black flex items-center gap-2">
-                      <Calculator className="w-4 h-4 text-sky-600" />
-                      Simulador de Reserva Multi-Noites & Paridade entre Canais
+                      <Calculator className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
+                      Simulador de Reserva Multi-Noites &amp; Paridade entre Canais
                     </CardTitle>
                     <CardDescription className="text-xs">
                       Simule pacotes com desconto progressivo por duração de estadia e compare valores brutos/líquidos entre Venda Direta, Booking e Airbnb
@@ -3941,47 +4695,66 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             ═══════════════════════════════════════════════════════════════════ */}
         {editingCell && (
           <Dialog open={Boolean(editingCell)} onOpenChange={open => !open && setEditingCell(null)}>
-            <DialogContent className="sm:max-w-md">
-              <DialogHeader>
-                <DialogTitle className="text-base font-black">Ajustar Tarifa Diária</DialogTitle>
+            <DialogContent className="sm:max-w-xl border-[#C5A059]/40">
+              <DialogHeader className="pb-2 border-b border-border/70">
+                <DialogTitle className="text-base font-black text-[#091E26] dark:text-white flex items-center gap-2">
+                  <Coins className="w-4 h-4 text-[#C5A059]" />
+                  <span>Ajustar Tarifa Diária</span>
+                </DialogTitle>
                 <DialogDescription className="text-xs">
-                  {editingCell.flatNumber ? `Flat ${editingCell.flatNumber}` : "Todos os Flats (Geral)"} • Data: {editingCell.date} • Canal: {editingCell.channel}
+                  {editingCell.flatNumber ? `Flat ${editingCell.flatNumber}` : "Todos os Flats (Geral)"} • Data:{" "}
+                  <strong className="font-mono">{editingCell.date}</strong> • Canal: {editingCell.channel}
                 </DialogDescription>
               </DialogHeader>
-              <div className="space-y-4 py-2">
-                <div className="space-y-1.5">
-                  <Label className="text-xs font-bold">Valor da Diária (R$)</Label>
-                  <Input
-                    type="number"
-                    step="0.01"
-                    value={singleRateInput}
-                    onChange={e => setSingleRateInput(Number(e.target.value))}
-                    className="font-black text-base h-11"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label className="text-xs font-bold">Plano Tarifário Alvo (Channex ARI)</Label>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {([
-                      { id: "all", label: "Todos (Base)" },
-                      { id: "sem_cafe", label: "Sem Café" },
-                      { id: "com_cafe", label: "Com Café" }
-                    ] as const).map(opt => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setSinglePlanId(opt.id)}
-                        className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition-colors ${
-                          singlePlanId === opt.id
-                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
-                            : "bg-muted/30 border-border text-foreground hover:bg-muted/60"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+              <div className="space-y-3.5 py-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-bold">Valor Líquido Base PMS (R$)</Label>
+                    <Input
+                      type="number"
+                      step="0.01"
+                      value={singleRateInput}
+                      onChange={e => setSingleRateInput(Number(e.target.value))}
+                      className="font-black font-mono text-base h-11 border-[#0F3D4C]/35 focus-visible:ring-[#0F3D4C]"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-bold">Plano Tarifário Alvo (Channex ARI)</Label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {([
+                        { id: "all", label: "Ambos" },
+                        { id: "sem_cafe", label: "Sem Café" },
+                        { id: "com_cafe", label: "Com Café" }
+                      ] as const).map(opt => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            setSinglePlanId(opt.id)
+                            if (opt.id === "com_cafe" && editingCell.comCafeOverride != null) {
+                              setSingleRateInput(Math.round(Number(editingCell.comCafeOverride)))
+                            }
+                          }}
+                          className={`h-11 px-2 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                            singlePlanId === opt.id
+                              ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                              : "bg-muted/30 border-border text-foreground hover:bg-muted/60"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
+
+                {/* Preview Instantâneo de Canais (PIX -> Booking #1 Genius -> Booking #2 Com Café -> Airbnb 18,21%) */}
+                {renderChannelPreviewStrip(
+                  singleRateInput,
+                  singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both",
+                  true
+                )}
+
                 <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-muted/30 border border-border/60">
                   <div className="text-[11px]">
                     <span className="font-bold block text-foreground">Sincronizar em Todos os Canais (incl. OTAs)</span>
@@ -4002,24 +4775,29 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   />
                 </div>
               </div>
-              <DialogFooter className="flex items-center justify-between sm:justify-between w-full">
-                {editingCell.override ? (
+              <DialogFooter className="flex items-center justify-between sm:justify-between w-full gap-2">
+                {(editingCell.override || editingCell.hasComCafeOverride) ? (
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => handleRemoveOverride(editingCell.override.id)}
+                    onClick={() => handleRemoveOverride(editingCell.override?.id)}
                     className="text-rose-600 hover:bg-rose-50 text-xs font-bold gap-1"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Voltar ao SEBRAE</span>
+                    <span>Limpar Override (Voltar p/ Base)</span>
                   </Button>
                 ) : <div />}
                 <div className="flex gap-2">
                   <Button variant="outline" size="sm" onClick={() => setEditingCell(null)}>
                     Cancelar
                   </Button>
-                  <Button size="sm" onClick={handleSaveSingleOverride} disabled={saving} className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold">
+                  <Button
+                    size="sm"
+                    onClick={handleSaveSingleOverride}
+                    disabled={saving}
+                    className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-bold rounded-xl"
+                  >
                     Salvar Tarifa
                   </Button>
                 </div>
@@ -4033,14 +4811,14 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             ═══════════════════════════════════════════════════════════════════ */}
         {isBulkModalOpen && (
           <Dialog open={isBulkModalOpen} onOpenChange={setIsBulkModalOpen}>
-            <DialogContent className="sm:max-w-lg">
+            <DialogContent className="sm:max-w-xl max-h-[92vh] overflow-y-auto border-[#C5A059]/40">
               <DialogHeader>
-                <DialogTitle className="text-base font-black flex items-center gap-2">
-                  <Sliders className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
+                <DialogTitle className="text-base font-black flex items-center gap-2 text-[#091E26] dark:text-white">
+                  <Sliders className="w-4 h-4 text-[#C5A059]" />
                   <span>Edição de Tarifas em Lote (Bulk Update)</span>
                 </DialogTitle>
                 <DialogDescription className="text-xs">
-                  Aplique tarifas para múltiplos flats, canais e intervalos de datas com regras flexíveis.
+                  Aplique tarifas ou limpe overrides para múltiplos flats, canais e intervalos de datas em 1 operação Channex.
                 </DialogDescription>
               </DialogHeader>
 
@@ -4072,11 +4850,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   <div className="flex items-center justify-between">
                     <Label className="text-xs font-bold">Dias da Semana</Label>
                     <div className="flex gap-1.5 text-[10px]">
-                      <button type="button" onClick={() => setBulkDaysOfWeek([0, 1, 2, 3, 4, 5, 6])} className="text-sky-600 hover:underline font-bold">Todos</button>
+                      <button type="button" onClick={() => setBulkDaysOfWeek([0, 1, 2, 3, 4, 5, 6])} className="text-[#0F3D4C] dark:text-[#E5C98B] hover:underline font-bold">Todos</button>
                       <span>•</span>
-                      <button type="button" onClick={() => setBulkDaysOfWeek([5, 6])} className="text-sky-600 hover:underline font-bold">Sex/Sáb</button>
+                      <button type="button" onClick={() => setBulkDaysOfWeek([5, 6])} className="text-[#0F3D4C] dark:text-[#E5C98B] hover:underline font-bold">Sex/Sáb</button>
                       <span>•</span>
-                      <button type="button" onClick={() => setBulkDaysOfWeek([0, 1, 2, 3, 4])} className="text-sky-600 hover:underline font-bold">Dom-Qui</button>
+                      <button type="button" onClick={() => setBulkDaysOfWeek([0, 1, 2, 3, 4])} className="text-[#0F3D4C] dark:text-[#E5C98B] hover:underline font-bold">Dom-Qui</button>
                     </div>
                   </div>
                   <div className="grid grid-cols-7 gap-1">
@@ -4210,7 +4988,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   <Label className="text-xs font-bold">Plano Tarifário (Channex ARI)</Label>
                   <div className="grid grid-cols-3 gap-1.5">
                     {([
-                      { id: "all", label: "Todos os Planos" },
+                      { id: "all", label: "Ambos os Planos" },
                       { id: "sem_cafe", label: "Apenas Sem Café" },
                       { id: "com_cafe", label: "Apenas Com Café" }
                     ] as const).map(opt => (
@@ -4230,16 +5008,16 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   </div>
                 </div>
 
-                {/* 5. Tipo de Ajuste e Valor com Preview */}
-                <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-2 border border-slate-200 dark:border-slate-700">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-xs font-bold">Tipo de Ajuste</Label>
-                    <div className="flex gap-1">
+                {/* 5. Tipo de Ajuste e Valor com Preview Instantâneo de Canais */}
+                <div className="p-3 bg-slate-50 dark:bg-slate-800/60 rounded-xl space-y-2.5 border border-slate-200 dark:border-slate-700">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-xs font-bold">Tipo de Ação</Label>
+                    <div className="flex flex-wrap gap-1">
                       <Button
                         type="button"
                         size="sm"
                         variant={bulkAdjustmentType === "fixed" ? "default" : "outline"}
-                        onClick={() => { setBulkAdjustmentType("fixed"); setBulkValue(250) }}
+                        onClick={() => { setBulkAdjustmentType("fixed"); setBulkValue(260) }}
                         className="h-6 text-[10px] px-2 font-bold"
                       >
                         Valor Fixo (R$)
@@ -4251,42 +5029,66 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         onClick={() => { setBulkAdjustmentType("percent"); setBulkValue(15) }}
                         className="h-6 text-[10px] px-2 font-bold"
                       >
-                        Acréscimo (%)
+                        Ajustar (%)
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={bulkAdjustmentType === "clear" ? "default" : "outline"}
+                        onClick={() => setBulkAdjustmentType("clear")}
+                        className={`h-6 text-[10px] px-2 font-bold ${bulkAdjustmentType === "clear" ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]" : "text-rose-700 border-rose-300"}`}
+                      >
+                        Limpar Overrides
                       </Button>
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3 items-center">
-                    <div>
-                      <Input
-                        type="number"
-                        value={bulkValue}
-                        onChange={e => setBulkValue(Number(e.target.value))}
-                        className="h-9 font-black text-sm"
-                      />
-                    </div>
-                    <div className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
-                      {bulkAdjustmentType === "fixed" ? (
-                        <span>Diária fixada em <strong>R$ {bulkValue}</strong></span>
-                      ) : (
-                        <span>
-                          Ex: R$ {Math.round(effectiveBaseRate)} + {bulkValue}% = <strong>R$ {Math.round(effectiveBaseRate * (1 + bulkValue / 100))}</strong>
-                        </span>
+                  {bulkAdjustmentType !== "clear" ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-3 items-center">
+                        <div>
+                          <Input
+                            type="number"
+                            value={bulkValue}
+                            onChange={e => setBulkValue(Number(e.target.value))}
+                            className="h-9 font-black font-mono text-sm"
+                          />
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
+                          {bulkAdjustmentType === "fixed" ? (
+                            <span>Diária líquida fixada em <strong>R$ {bulkValue}</strong></span>
+                          ) : (
+                            <span>
+                              Ex: R$ {Math.round(effectiveBaseRate)} {bulkValue >= 0 ? "+" : ""}{bulkValue}% = <strong>R$ {Math.round(effectiveBaseRate * (1 + bulkValue / 100))}</strong>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      {renderChannelPreviewStrip(
+                        modalBulkPreviewNet,
+                        bulkPlanId === "sem_cafe" ? "sem_cafe" : bulkPlanId === "com_cafe" ? "com_cafe" : "both",
+                        true
                       )}
-                    </div>
-                  </div>
+                    </>
+                  ) : (
+                    <p className="text-[11px] text-rose-700 dark:text-rose-300 font-medium">
+                      Remove todos os overrides manuais no período selecionado e restaura a tarifa base automática na Channex em 1 chamada.
+                    </p>
+                  )}
                 </div>
 
                 {/* 6. Motivo */}
-                <div className="space-y-1">
-                  <Label className="text-xs font-bold">Motivo / Identificador da Regra</Label>
-                  <Input
-                    placeholder="Ex: Pacote Réveillon, Alta Temporada, Feriado"
-                    value={bulkReason}
-                    onChange={e => setBulkReason(e.target.value)}
-                    className="h-9 text-xs"
-                  />
-                </div>
+                {bulkAdjustmentType !== "clear" && (
+                  <div className="space-y-1">
+                    <Label className="text-xs font-bold">Motivo / Identificador da Regra</Label>
+                    <Input
+                      placeholder="Ex: Pacote Réveillon, Alta Temporada, Feriado"
+                      value={bulkReason}
+                      onChange={e => setBulkReason(e.target.value)}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                )}
               </div>
 
               <DialogFooter>
@@ -4299,8 +5101,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   disabled={bulkLoading}
                   className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-black text-xs gap-1.5 px-4 rounded-xl border border-[#C5A059]/40"
                 >
-                  <Sliders className="w-3.5 h-3.5 text-[#E5C98B]" />
-                  <span>{bulkLoading ? "Aplicando..." : "Aplicar Atualização em Massa"}</span>
+                  {bulkAdjustmentType === "clear" ? (
+                    <>
+                      <Eraser className="w-3.5 h-3.5 text-[#E5C98B]" />
+                      <span>{bulkLoading ? "Limpando..." : "Limpar Overrides (Voltar p/ Base)"}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Sliders className="w-3.5 h-3.5 text-[#E5C98B]" />
+                      <span>{bulkLoading ? "Aplicando..." : "Aplicar Atualização em Massa"}</span>
+                    </>
+                  )}
                 </Button>
               </DialogFooter>
             </DialogContent>

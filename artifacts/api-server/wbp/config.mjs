@@ -343,6 +343,59 @@ export function updateChannexConfig(partial = {}, db = null) {
     if (!db.settings.channex_config) db.settings.channex_config = {};
     const target = db.settings.channex_config;
 
+    const envEnvironment = String(process.env.CHANNEX_ENVIRONMENT || "").trim().toLowerCase();
+    const hasValidEnvEnvironment = Object.values(CHANNEX_ENVIRONMENTS).includes(envEnvironment);
+    const prevSavedEnvironment = String(target.environment || "").trim().toLowerCase();
+    const hasValidPrevSavedEnvironment = Object.values(CHANNEX_ENVIRONMENTS).includes(prevSavedEnvironment);
+
+    const entityFields = [
+      "propertyId",
+      "groupId",
+      "roomTypeId",
+      "ratePlanSemCafeId",
+      "ratePlanComCafeId",
+      "ratePlanSemCafeOptionIds",
+      "ratePlanComCafeOptionIds",
+      "roomTypes",
+      "ratePlans",
+      "ratePlanOptionIds",
+      "channelRatePlans",
+      "channels",
+      "bookingSemCafeChannelId",
+      "bookingComCafeChannelId",
+      "airbnbChannelId",
+      "webhookId",
+      "signingKeyId",
+      "billingAccountId"
+    ];
+    const hasEntityWrite = entityFields.some((k) => partial[k] !== undefined);
+
+    const explicitPartialEnv = String(partial.environment || "").trim().toLowerCase();
+    const hasValidPartialEnv = Object.values(CHANNEX_ENVIRONMENTS).includes(explicitPartialEnv);
+
+    // Determine effective environment being persisted so stale "staging" in DB never causes
+    // getChannexConfig(db) to discard newly persisted production UUIDs via isSavedEnvMismatched.
+    const nextEnvironment = hasValidPartialEnv
+      ? explicitPartialEnv
+      : (hasValidEnvEnvironment && hasEntityWrite ? envEnvironment : null);
+
+    // When switching persisted environments (e.g. staging -> production), clear stale
+    // environment-scoped credentials/UUIDs/URLs before applying partial so nothing leaks across envs.
+    if (nextEnvironment && hasValidPrevSavedEnvironment && prevSavedEnvironment !== nextEnvironment) {
+      const envScopedFields = [
+        "baseUrl",
+        "appOrigin",
+        "apiKey",
+        "webhookSecret",
+        ...entityFields
+      ];
+      for (const k of envScopedFields) {
+        if (partial[k] === undefined) {
+          delete target[k];
+        }
+      }
+    }
+
     const allowedFields = [
       "provider",
       "environment",
@@ -383,6 +436,33 @@ export function updateChannexConfig(partial = {}, db = null) {
         target[k] = partial[k];
       }
     }
+
+    // Bug A guard: when process.env.CHANNEX_ENVIRONMENT is set and entity fields are persisted
+    // without an explicit partial.environment, persist environment + canonical baseUrl/appOrigin.
+    if (hasValidEnvEnvironment && hasEntityWrite && !hasValidPartialEnv) {
+      const isProduction = envEnvironment === CHANNEX_ENVIRONMENTS.PRODUCTION;
+      target.environment = envEnvironment;
+      if (
+        partial.baseUrl === undefined ||
+        (isProduction && String(partial.baseUrl).includes("staging.channex.io"))
+      ) {
+        target.baseUrl = isProduction ? "https://app.channex.io/api/v1" : DEFAULT_CHANNEX_CONFIG.baseUrl;
+      }
+      if (
+        partial.appOrigin === undefined ||
+        (isProduction && String(partial.appOrigin).includes("staging.channex.io"))
+      ) {
+        target.appOrigin = isProduction ? "https://app.channex.io" : DEFAULT_CHANNEX_CONFIG.appOrigin;
+      }
+    } else if (nextEnvironment === CHANNEX_ENVIRONMENTS.PRODUCTION) {
+      if (!target.baseUrl || String(target.baseUrl).includes("staging.channex.io")) {
+        target.baseUrl = "https://app.channex.io/api/v1";
+      }
+      if (!target.appOrigin || String(target.appOrigin).includes("staging.channex.io")) {
+        target.appOrigin = "https://app.channex.io";
+      }
+    }
+
     // Sync into db.wbpMapping if roomTypeId / ratePlanIds are updated
     if (db.wbpMapping) {
       if (partial.roomTypeId && db.wbpMapping.room) {

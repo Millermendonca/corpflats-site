@@ -86138,20 +86138,19 @@ export function findEffectiveTariffOverride(flatId, date, channel = "direct") {
   }
 
   const dateStr = String(date).substring(0, 10);
+  const eligibleOverrides = overrides.filter((o) => o && o.date === dateStr && o.planId !== "com_cafe");
   let matchedOverride = null;
 
   // 1. Resolução para Flat Específico (apenas se flatId foi fornecido e não é global/all)
   if (targetFlatId || targetFlatNumber) {
     // P1: Flat específico + Canal exato
-    matchedOverride = overrides.find(o =>
-      o.date === dateStr &&
+    matchedOverride = eligibleOverrides.find(o =>
       (String(o.flatId) === targetFlatId || (targetFlatNumber && String(o.flatNumber) === targetFlatNumber)) &&
       (String(o.channel).toLowerCase() === normChannel)
     );
     // P2: Flat específico + Canal "all"
     if (!matchedOverride) {
-      matchedOverride = overrides.find(o =>
-        o.date === dateStr &&
+      matchedOverride = eligibleOverrides.find(o =>
         (String(o.flatId) === targetFlatId || (targetFlatNumber && String(o.flatNumber) === targetFlatNumber)) &&
         (!o.channel || String(o.channel).toLowerCase() === "all")
       );
@@ -86161,8 +86160,7 @@ export function findEffectiveTariffOverride(flatId, date, channel = "direct") {
   // 2. Resolução Global (aplica para visão geral ou como fallback para flat específico)
   if (!matchedOverride) {
     // P3: Flat global (null/'all') + Canal exato
-    matchedOverride = overrides.find(o =>
-      o.date === dateStr &&
+    matchedOverride = eligibleOverrides.find(o =>
       (!o.flatId || String(o.flatId).toLowerCase() === "all" || o.flatId === null) &&
       (String(o.channel).toLowerCase() === normChannel)
     );
@@ -86170,8 +86168,7 @@ export function findEffectiveTariffOverride(flatId, date, channel = "direct") {
 
   if (!matchedOverride) {
     // P4: Flat global (null/'all') + Canal "all"
-    matchedOverride = overrides.find(o =>
-      o.date === dateStr &&
+    matchedOverride = eligibleOverrides.find(o =>
       (!o.flatId || String(o.flatId).toLowerCase() === "all" || o.flatId === null) &&
       (!o.channel || String(o.channel).toLowerCase() === "all")
     );
@@ -86328,9 +86325,10 @@ app.get("/api/tariffs/calendar", (req, res) => {
     const override = findEffectiveTariffOverride(flatId || null, dayStr, channel);
 
     const comCafeOvVal = tarSettings.comCafeOverrides?.[dayStr];
+    const hasComCafeOverride = comCafeOvVal !== undefined && comCafeOvVal !== null && Number(comCafeOvVal) > 0;
     const hasIndepComCafe = Number(tarSettings.comCafeBaseRate) > 0;
     const comCafeExtraChan = Math.round(Number(tarSettings.comCafeExtraGuestNet ?? bfSurchargeBase) * (1 + chanMarkupPct) * 100) / 100;
-    const rateComCafe1 = (comCafeOvVal !== undefined && Number(comCafeOvVal) > 0)
+    const rateComCafe1 = hasComCafeOverride
       ? Math.round(Number(comCafeOvVal) * (1 + chanMarkupPct) * 100) / 100
       : (hasIndepComCafe
           ? Math.round(Number(tarSettings.comCafeBaseRate) * (1 + chanMarkupPct) * 100) / 100
@@ -86349,7 +86347,9 @@ app.get("/api/tariffs/calendar", (req, res) => {
       rateComCafe2,
       rateComCafe3,
       hasOverride: Boolean(override),
-      override: override || null
+      override: override || null,
+      hasComCafeOverride,
+      comCafeOverride: hasComCafeOverride ? Number(comCafeOvVal) : null
     });
   }
 
@@ -86380,6 +86380,7 @@ app.get("/api/tariffs/calendar", (req, res) => {
     seasonalityFactor: Number(seasonInfo.factor),
     seasonName: seasonInfo.season || "Média",
     settings: tarSettings,
+    comCafeOverrides: tarSettings.comCafeOverrides || {},
     days,
     flats,
     overrides: getTariffOverrides()
@@ -86695,6 +86696,347 @@ app.delete("/api/tariffs/overrides/:id", (req, res) => {
     success: true,
     deletedId: id
   });
+});
+
+// ── Ação Rápida em Lote para Overrides de Tarifas (Set Fixo / Set % / Clear) ──
+export function applyTariffOverridesBatch(targetDb = db, payload = {}, options = {}) {
+  const {
+    action,
+    dateFrom: rawDateFrom,
+    dateTo: rawDateTo,
+    startDate,
+    endDate,
+    weekdays,
+    planScope: rawPlanScope = "both",
+    flatId = null,
+    channel: rawChannel = "all",
+    mode: rawMode = "fixed",
+    value,
+    reason
+  } = payload || {};
+
+  const normAction = String(action || "").toLowerCase().trim();
+  if (normAction !== "set" && normAction !== "clear") {
+    return { statusCode: 400, error: "INVALID_ACTION", message: "action deve ser 'set' ou 'clear'." };
+  }
+
+  const dateFrom = String(rawDateFrom || startDate || "").trim().slice(0, 10);
+  const dateTo = String(rawDateTo || endDate || "").trim().slice(0, 10);
+  const isoRegex = /^\d{4}-\d{2}-\d{2}$/;
+  if (!isoRegex.test(dateFrom) || !isoRegex.test(dateTo)) {
+    return { statusCode: 400, error: "INVALID_DATE_RANGE", message: "dateFrom e dateTo são obrigatórios no formato YYYY-MM-DD." };
+  }
+  const startDt = new Date(`${dateFrom}T12:00:00Z`);
+  const endDt = new Date(`${dateTo}T12:00:00Z`);
+  if (
+    isNaN(startDt.getTime()) ||
+    isNaN(endDt.getTime()) ||
+    startDt.toISOString().slice(0, 10) !== dateFrom ||
+    endDt.toISOString().slice(0, 10) !== dateTo ||
+    startDt > endDt
+  ) {
+    return { statusCode: 400, error: "INVALID_DATE_RANGE", message: "Intervalo de datas inválido (dateFrom deve ser <= dateTo)." };
+  }
+  const spanDays = Math.round((endDt.getTime() - startDt.getTime()) / 86400000) + 1;
+  if (spanDays > 500) {
+    return { statusCode: 400, error: "DATE_RANGE_TOO_LARGE", message: "O período máximo por lote é de 500 dias." };
+  }
+
+  const planScope = String(rawPlanScope || "both").toLowerCase().trim();
+  if (!["sem_cafe", "com_cafe", "both"].includes(planScope)) {
+    return { statusCode: 400, error: "INVALID_PLAN_SCOPE", message: "planScope deve ser 'sem_cafe', 'com_cafe' ou 'both'." };
+  }
+
+  let weekdaySet = new Set([0, 1, 2, 3, 4, 5, 6]);
+  if (Array.isArray(weekdays) && weekdays.length > 0) {
+    const validDays = weekdays
+      .map((d) => Number(d))
+      .filter((d) => Number.isInteger(d) && d >= 0 && d <= 6);
+    if (validDays.length === 0) {
+      return { statusCode: 400, error: "INVALID_WEEKDAYS", message: "weekdays deve conter inteiros entre 0 (Dom) e 6 (Sáb)." };
+    }
+    weekdaySet = new Set(validDays);
+  }
+
+  const mode = String(rawMode || "fixed").toLowerCase().trim();
+  let numValue = null;
+  if (normAction === "set") {
+    if (mode !== "fixed" && mode !== "percent") {
+      return { statusCode: 400, error: "INVALID_MODE", message: "mode deve ser 'fixed' ou 'percent'." };
+    }
+    numValue = Number(value);
+    if (value === undefined || value === null || value === "" || !Number.isFinite(numValue)) {
+      return { statusCode: 400, error: "INVALID_VALUE", message: "value deve ser um número válido quando action='set'." };
+    }
+    if (mode === "fixed" && numValue <= 0) {
+      return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'fixed', value deve ser maior que zero." };
+    }
+    if (mode === "percent" && numValue <= -100) {
+      return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'percent', value deve ser maior que -100." };
+    }
+  }
+
+  let normChannel = String(rawChannel || "all").toLowerCase().trim();
+  if (["whatsapp", "site", "direta", "direto"].includes(normChannel)) {
+    normChannel = "direct";
+  }
+  if (!normChannel) normChannel = "all";
+
+  const isGlobalFlat =
+    flatId === null ||
+    flatId === undefined ||
+    flatId === "" ||
+    String(flatId).trim().toLowerCase() === "all" ||
+    String(flatId).trim().toLowerCase() === "null";
+  const normFlatId = isGlobalFlat ? null : String(flatId).trim();
+  let flatObj = null;
+  if (normFlatId && Array.isArray(targetDb?.flats)) {
+    flatObj = targetDb.flats.find((f) => String(f.id) === normFlatId || String(f.number) === normFlatId) || null;
+  }
+
+  const affectedDates = [];
+  const cur = new Date(startDt);
+  while (cur <= endDt) {
+    const dStr = cur.toISOString().slice(0, 10);
+    if (weekdaySet.has(cur.getUTCDay())) {
+      affectedDates.push(dStr);
+    }
+    cur.setUTCDate(cur.getUTCDate() + 1);
+  }
+  const affectedDateSet = new Set(affectedDates);
+
+  if (!Array.isArray(targetDb.tariffOverrides)) targetDb.tariffOverrides = [];
+  const overrides = targetDb.tariffOverrides;
+  const tarSettings = targetDb === db ? getTariffSettings() : (targetDb.tariffSettings || (targetDb.tariffSettings = {}));
+  if (!tarSettings.comCafeOverrides || typeof tarSettings.comCafeOverrides !== "object") {
+    tarSettings.comCafeOverrides = {};
+  }
+  const wbpState = WbpPricingManager.getPricingState(targetDb);
+
+  const matchesTargetFlat = (o) => {
+    if (!o) return false;
+    if (normFlatId === null) {
+      return !o.flatId || String(o.flatId).toLowerCase() === "all" || o.flatId === null;
+    }
+    return (
+      String(o.flatId) === normFlatId ||
+      (flatObj && (String(o.flatId) === String(flatObj.id) || String(o.flatNumber) === String(flatObj.number)))
+    );
+  };
+  const matchesTargetChannel = (o, { broadWhenAll = true } = {}) => {
+    const oCh = String(o?.channel || "all").toLowerCase().trim();
+    if (normChannel === "all") {
+      return broadWhenAll ? true : oCh === "all";
+    }
+    return oCh === normChannel;
+  };
+
+  let removedCount = 0;
+  let upsertedCount = 0;
+  const updatedEntries = [];
+  const nowIso = new Date().toISOString();
+  const applySemCafe = planScope === "sem_cafe" || planScope === "both";
+  const applyComCafe = planScope === "com_cafe" || planScope === "both";
+
+  if (normAction === "clear") {
+    if (applySemCafe || applyComCafe) {
+      const remaining = [];
+      for (const o of overrides) {
+        if (!o || !affectedDateSet.has(o.date)) {
+          remaining.push(o);
+          continue;
+        }
+        const oPlan = String(o.planId || "all").toLowerCase();
+        const planMatch =
+          planScope === "both"
+            ? true
+            : planScope === "sem_cafe"
+              ? (oPlan === "sem_cafe" || oPlan === "all" || !o.planId)
+              : (oPlan === "com_cafe");
+        if (planMatch && matchesTargetFlat(o) && matchesTargetChannel(o, { broadWhenAll: true })) {
+          removedCount++;
+        } else {
+          remaining.push(o);
+        }
+      }
+      targetDb.tariffOverrides = remaining;
+    }
+
+    if (applyComCafe) {
+      for (const dStr of affectedDates) {
+        let deletedForDay = false;
+        if (Object.prototype.hasOwnProperty.call(tarSettings.comCafeOverrides, dStr)) {
+          delete tarSettings.comCafeOverrides[dStr];
+          deletedForDay = true;
+        }
+        if (tarSettings.planOverrides?.com_cafe && Object.prototype.hasOwnProperty.call(tarSettings.planOverrides.com_cafe, dStr)) {
+          delete tarSettings.planOverrides.com_cafe[dStr];
+          deletedForDay = true;
+        }
+        if (wbpState?.settings?.comCafeOverrides && Object.prototype.hasOwnProperty.call(wbpState.settings.comCafeOverrides, dStr)) {
+          delete wbpState.settings.comCafeOverrides[dStr];
+        }
+        if (targetDb.wbpPricing?.comCafeOverrides && Object.prototype.hasOwnProperty.call(targetDb.wbpPricing.comCafeOverrides, dStr)) {
+          delete targetDb.wbpPricing.comCafeOverrides[dStr];
+        }
+        if (deletedForDay) removedCount++;
+      }
+    }
+  } else {
+    // action === "set"
+    const defaultReason = reason
+      ? String(reason).trim()
+      : (mode === "percent"
+          ? `Ajuste em lote (${numValue >= 0 ? "+" : ""}${numValue}%)`
+          : `Tarifa fixa em lote (R$ ${round2(numValue)})`);
+
+    const quoteChannelForPercent = normChannel === "all" ? "direct" : normChannel;
+
+    for (const dStr of affectedDates) {
+      const dayEntry = { date: dStr };
+
+      if (applySemCafe) {
+        let nextSemRate = round2(numValue);
+        if (mode === "percent") {
+          const baseSemCurrent = targetDb === db
+            ? calculateDailyRate(normFlatId, dStr, quoteChannelForPercent)
+            : Number(tarSettings.baseDailyRate || 216.49);
+          nextSemRate = Math.max(1, round2(baseSemCurrent * (1 + numValue / 100)));
+        }
+
+        if (normChannel === "all") {
+          targetDb.tariffOverrides = targetDb.tariffOverrides.filter(
+            (o) =>
+              !(
+                o &&
+                o.date === dStr &&
+                matchesTargetFlat(o) &&
+                String(o.channel || "all").toLowerCase().trim() === "direct" &&
+                (!o.planId || o.planId === "all" || o.planId === "sem_cafe")
+              )
+          );
+        }
+
+        const existing = targetDb.tariffOverrides.find(
+          (o) =>
+            o &&
+            o.date === dStr &&
+            matchesTargetFlat(o) &&
+            matchesTargetChannel(o, { broadWhenAll: false }) &&
+            (!o.planId || o.planId === "all" || o.planId === "sem_cafe")
+        );
+
+        if (existing) {
+          existing.rate = nextSemRate;
+          existing.planId = "sem_cafe";
+          existing.reason = defaultReason;
+          existing.updatedAt = nowIso;
+        } else {
+          targetDb.tariffOverrides.push({
+            id: `tov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            flatId: normFlatId ? (flatObj ? flatObj.id : normFlatId) : null,
+            flatNumber: flatObj ? String(flatObj.number) : null,
+            date: dStr,
+            channel: normChannel,
+            planId: "sem_cafe",
+            rate: nextSemRate,
+            reason: defaultReason,
+            updatedAt: nowIso
+          });
+        }
+        upsertedCount++;
+        dayEntry.semCafeRate = nextSemRate;
+      }
+
+      if (applyComCafe) {
+        let nextComRate = round2(numValue);
+        if (mode === "percent") {
+          const curComOv = tarSettings.comCafeOverrides[dStr];
+          const curComBase =
+            curComOv !== undefined && curComOv !== null && Number(curComOv) > 0
+              ? Number(curComOv)
+              : (Number(tarSettings.comCafeBaseRate) > 0
+                  ? Number(tarSettings.comCafeBaseRate)
+                  : ((targetDb === db ? calculateDailyRate(normFlatId, dStr, "direct") : Number(tarSettings.baseDailyRate || 216.49)) +
+                     Number(tarSettings.breakfastSurchargePerGuest ?? 20)));
+          nextComRate = Math.max(1, round2(curComBase * (1 + numValue / 100)));
+        }
+
+        tarSettings.comCafeOverrides[dStr] = nextComRate;
+        // Remove qualquer override legado de planId="com_cafe" em db.tariffOverrides nessa data para evitar duplicidade/precedência conflitante no ARI
+        targetDb.tariffOverrides = targetDb.tariffOverrides.filter(
+          (o) =>
+            !(
+              o &&
+              o.date === dStr &&
+              o.planId === "com_cafe" &&
+              matchesTargetFlat(o) &&
+              matchesTargetChannel(o, { broadWhenAll: true })
+            )
+        );
+        upsertedCount++;
+        dayEntry.comCafeRate = nextComRate;
+      }
+
+      updatedEntries.push(dayEntry);
+    }
+  }
+
+  // Sincroniza comCafeOverrides no WbpPricingManager
+  if (applyComCafe) {
+    if (wbpState?.settings) {
+      wbpState.settings.comCafeOverrides = { ...tarSettings.comCafeOverrides };
+    }
+    if (targetDb.wbpPricing) {
+      targetDb.wbpPricing.comCafeOverrides = { ...tarSettings.comCafeOverrides };
+    }
+  }
+  tarSettings.updatedAt = nowIso;
+  targetDb.tariffSettings = tarSettings;
+
+  const saveFn = options.saveDatabase !== undefined ? options.saveDatabase : saveDatabase;
+  if (typeof saveFn === "function") {
+    saveFn("tariff_overrides_batch");
+  }
+
+  const syncPlanIds = planScope === "both" ? ["sem_cafe", "com_cafe"] : [planScope];
+  const syncFn = options.triggerAriSync !== undefined ? options.triggerAriSync : triggerAutomaticPricingAriSync;
+  if (typeof syncFn === "function") {
+    syncFn("tariff_overrides_batch", dateFrom, dateTo, {
+      planIds: syncPlanIds,
+      fields: ["rate"]
+    });
+  }
+
+  return {
+    success: true,
+    action: normAction,
+    planScope,
+    dateFrom,
+    dateTo,
+    affectedDates,
+    removedCount,
+    upsertedCount,
+    updatedEntries,
+    overrides: targetDb.tariffOverrides,
+    comCafeOverrides: tarSettings.comCafeOverrides
+  };
+}
+
+app.post("/api/tariffs/overrides/batch", (req, res) => {
+  try {
+    const result = applyTariffOverridesBatch(db, req.body || {});
+    if (result.error) {
+      return res.status(result.statusCode || 400).json({
+        success: false,
+        error: result.error,
+        message: result.message
+      });
+    }
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // ── Chave Mestra & API de Ações do Sistema (Bot Actions API) ────────────
