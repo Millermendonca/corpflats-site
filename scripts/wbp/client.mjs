@@ -556,7 +556,10 @@ export class ChannexClient {
   // ── Rate Plans API ───────────────────────────────────────────────────────
 
   async listRatePlans(propertyId = this._resolveConfig().propertyId, options = {}) {
-    const query = propertyId ? `?filter[property_id]=${encodeURIComponent(propertyId)}` : "";
+    const limit = Math.max(1, Number(options.limit || 100));
+    const query = propertyId
+      ? `?filter[property_id]=${encodeURIComponent(propertyId)}&pagination[limit]=${limit}`
+      : `?pagination[limit]=${limit}`;
     return this.request("GET", `/rate_plans${query}`, null, options);
   }
 
@@ -794,12 +797,13 @@ export class ChannexClient {
       }
 
       const findOrCreateRatePlan = async ({ existingId, roomTypeId: rtId, title, mealType, planCode, occ1, occ2, occ3 }) => {
-        const titleLower = title.toLowerCase();
-        const found = fullRateList.find(
-          (rp) =>
-            (existingId && rp.id === existingId) ||
-            (rp.attributes?.room_type_id === rtId && (rp.attributes?.title || "").toLowerCase() === titleLower)
-        );
+        const titleLower = String(title || "").trim().toLowerCase();
+        const found = fullRateList.find((rp) => {
+          if (existingId && rp.id === existingId) return true;
+          const rpRtId = rp?.attributes?.room_type_id || rp?.relationships?.room_type?.data?.id || "";
+          const rpTitleLower = String(rp?.attributes?.title || "").trim().toLowerCase();
+          return rpTitleLower === titleLower && (!rpRtId || rpRtId === rtId);
+        });
         if (found) {
           return { id: found.id, optionIds: extractOptionIds(found) };
         }
@@ -1043,13 +1047,19 @@ export class ChannexClient {
       rateList = existingRates?.data || [];
     }
 
+    const matchesLegacyRoomType = (rp) => {
+      const rpRtId = rp?.attributes?.room_type_id || rp?.relationships?.room_type?.data?.id || "";
+      return !rpRtId || rpRtId === roomTypeId;
+    };
+
     let ratePlanSemCafeId = resolvedCfg.ratePlanSemCafeId || (isProduction ? "" : this.ratePlanSemCafeId);
     let ratePlanSemCafeOptionIds = [];
     const foundSemCafe = rateList.find(
       (rp) =>
         (ratePlanSemCafeId && rp.id === ratePlanSemCafeId) ||
-        (rp.attributes?.title || "").toLowerCase().includes("sem café") ||
-        (rp.attributes?.title || "").toLowerCase().includes("sem cafe")
+        (matchesLegacyRoomType(rp) &&
+          ((rp.attributes?.title || "").toLowerCase().includes("sem café") ||
+            (rp.attributes?.title || "").toLowerCase().includes("sem cafe")))
     );
     if (foundSemCafe) {
       ratePlanSemCafeId = foundSemCafe.id;
@@ -1082,8 +1092,9 @@ export class ChannexClient {
     const foundComCafe = rateList.find(
       (rp) =>
         (ratePlanComCafeId && rp.id === ratePlanComCafeId) ||
-        (rp.attributes?.title || "").toLowerCase().includes("com café") ||
-        (rp.attributes?.title || "").toLowerCase().includes("com cafe")
+        (matchesLegacyRoomType(rp) &&
+          ((rp.attributes?.title || "").toLowerCase().includes("com café") ||
+            (rp.attributes?.title || "").toLowerCase().includes("com cafe")))
     );
     if (foundComCafe) {
       ratePlanComCafeId = foundComCafe.id;

@@ -2230,6 +2230,79 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       assert.deepEqual(overrideCfg.airbnbComCafeListingIds, ["999002"]);
       assert.deepEqual(overrideCfg.airbnbTwinListingIds, ["999002"]);
 
+      // 10E. Real Channex JSON:API shape: GET /api/v1/rate_plans returns room_type in relationships.room_type.data.id
+      //      (with attributes.room_type_id omitted) -> autoSetupCorpFlats MUST reuse all 6 Rate Plans (0 POST /rate_plans)
+      //      and persist all UUIDs cleanly.
+      process.env.CHANNEX_ENVIRONMENT = "production";
+      const jsonApiDb = {
+        flats: CORPFLATS_19_FLATS.map((f) => ({ ...f })),
+        tariffSettings: { baseDailyRate: 217, comCafeBaseRate: 260, comCafeExtraGuestNet: 20, twinSurchargePerNight: 20 },
+        settings: {
+          wbp_integration_mode: "off",
+          channex_config: { environment: "staging", propertyId: "stale-staging-prop" }
+        }
+      };
+      const jsonApiClient = new ChannexClient({
+        db: jsonApiDb,
+        baseUrl: prodSimBaseUrl,
+        appOrigin: prodSimOrigin,
+        apiKey: API_KEY
+      });
+      const origListRatePlans = jsonApiClient.listRatePlans.bind(jsonApiClient);
+      jsonApiClient.listRatePlans = async (...args) => {
+        const res = await origListRatePlans(...args);
+        return {
+          ...res,
+          data: (res?.data || []).map((rp) => {
+            const rtId = rp?.attributes?.room_type_id || rp?.relationships?.room_type?.data?.id;
+            const { room_type_id: _omitted, ...restAttrs } = rp.attributes || {};
+            return {
+              ...rp,
+              attributes: restAttrs,
+              relationships: {
+                ...(rp.relationships || {}),
+                room_type: { data: { id: rtId, type: "room_type" } }
+              }
+            };
+          })
+        };
+      };
+
+      const postRatePlansBefore = prodSim.requestLog.filter(
+        (r) => r.method === "POST" && r.path === "/api/v1/rate_plans"
+      ).length;
+      const reusedSetup = await jsonApiClient.autoSetupCorpFlats({
+        bypassSwitch: true,
+        callbackUrl
+      });
+      const postRatePlansAfter = prodSim.requestLog.filter(
+        (r) => r.method === "POST" && r.path === "/api/v1/rate_plans"
+      ).length;
+      const listRatePlansReq = [...prodSim.requestLog]
+        .reverse()
+        .find((r) => r.method === "GET" && r.path === "/api/v1/rate_plans");
+
+      assert.equal(
+        postRatePlansAfter - postRatePlansBefore,
+        0,
+        "autoSetupCorpFlats must reuse all 6 existing Rate Plans via relationships.room_type.data.id (0 POST /rate_plans)"
+      );
+      assert.equal(
+        String(listRatePlansReq?.query?.pagination?.limit || ""),
+        "100",
+        "listRatePlans must request pagination[limit]=100"
+      );
+      assert.deepEqual(reusedSetup.ratePlans, setup1.ratePlans);
+      assert.equal(reusedSetup.webhookId, setup1.webhookId);
+
+      const reusedCfg = getChannexConfig(jsonApiDb);
+      assert.equal(reusedCfg.environment, "production");
+      assert.equal(reusedCfg.propertyId, setup1.propertyId);
+      assert.equal(reusedCfg.roomTypes.flat_queen.roomTypeId, setup1.roomTypes.flat_queen.roomTypeId);
+      assert.equal(reusedCfg.roomTypes.flat_twin.roomTypeId, setup1.roomTypes.flat_twin.roomTypeId);
+      assert.deepEqual(reusedCfg.ratePlans, setup1.ratePlans);
+      assert.equal(reusedCfg.webhookId, setup1.webhookId);
+
       // Staging environment must NOT inherit production channel/listing IDs
       process.env.CHANNEX_ENVIRONMENT = "staging";
       const stagingCleanCfg = getChannexConfig({ settings: { channex_config: { environment: "staging" } } });
