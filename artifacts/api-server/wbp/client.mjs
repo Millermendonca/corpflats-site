@@ -138,31 +138,41 @@ export function computeAirbnbListingFeesPayload({
 const CHANNEX_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Extracts a map of `{ [airbnbListingId]: channexMappingUuid }` from Channex API responses
- * (`GET /channels/:id`, `GET /channels/:id/mappings`, and/or `GET /channels/:id/action/listings`).
+ * Extracts `{ mappings, pricingSettings, availabilitySettings }` keyed by Airbnb `listing_id`
+ * from Channex API responses (`GET /channels/:id`, `GET /channels/:id/mappings`, and/or `GET /channels/:id/action/listings`).
  *
  * @param {object} [sources]
- * @returns {Record<string, string>}
+ * @returns {{ mappings: Record<string, string>, pricingSettings: Record<string, object>, availabilitySettings: Record<string, object> }}
  */
-export function extractAirbnbListingMappingMap({
+export function extractAirbnbListingMappingDetails({
   channelResponse = null,
   mappingsResponse = null,
   actionListingsResponse = null
 } = {}) {
   const map = new Map();
+  const pricingSettingsMap = new Map();
+  const availabilitySettingsMap = new Map();
   const isUuid = (v) => CHANNEX_UUID_REGEX.test(String(v || "").trim());
 
-  const recordPair = (rawListingId, rawMappingId, isActive = true) => {
+  const recordPair = (rawListingId, rawMappingId, isActive = true, existingPricingSetting = null, existingAvailabilitySetting = null) => {
     const lid = String(rawListingId ?? "").trim();
     const mid = String(rawMappingId ?? "").trim();
     if (!lid || !mid) return;
     const existing = map.get(lid);
-    if (!existing) {
+    const shouldReplace =
+      !existing ||
+      (!existing.isUuid && isUuid(mid)) ||
+      (!existing.isActive && isActive && isUuid(mid));
+    if (shouldReplace) {
       map.set(lid, { mappingId: mid, isActive: Boolean(isActive), isUuid: isUuid(mid) });
-      return;
     }
-    if ((!existing.isUuid && isUuid(mid)) || (!existing.isActive && isActive && isUuid(mid))) {
-      map.set(lid, { mappingId: mid, isActive: Boolean(isActive), isUuid: isUuid(mid) });
+    if (existingPricingSetting && typeof existingPricingSetting === "object" && (shouldReplace || !pricingSettingsMap.has(lid))) {
+      pricingSettingsMap.set(lid, { ...existingPricingSetting });
+      pricingSettingsMap.set(mid, { ...existingPricingSetting });
+    }
+    if (existingAvailabilitySetting && typeof existingAvailabilitySetting === "object" && (shouldReplace || !availabilitySettingsMap.has(lid))) {
+      availabilitySettingsMap.set(lid, { ...existingAvailabilitySetting });
+      availabilitySettingsMap.set(mid, { ...existingAvailabilitySetting });
     }
   };
 
@@ -177,6 +187,24 @@ export function extractAirbnbListingMappingMap({
       (attrs.rate_params && typeof attrs.rate_params === "object" ? attrs.rate_params : null) ||
       (entry.rate_params && typeof entry.rate_params === "object" ? entry.rate_params : null) ||
       {};
+
+    const existingPricingSetting =
+      (settings.pricing_setting && typeof settings.pricing_setting === "object" ? settings.pricing_setting : null) ||
+      (settings.pricing_settings && typeof settings.pricing_settings === "object" ? settings.pricing_settings : null) ||
+      (attrs.pricing_setting && typeof attrs.pricing_setting === "object" ? attrs.pricing_setting : null) ||
+      (attrs.pricing_settings && typeof attrs.pricing_settings === "object" ? attrs.pricing_settings : null) ||
+      (entry.pricing_setting && typeof entry.pricing_setting === "object" ? entry.pricing_setting : null) ||
+      (entry.pricing_settings && typeof entry.pricing_settings === "object" ? entry.pricing_settings : null) ||
+      null;
+
+    const existingAvailabilitySetting =
+      (settings.availability_setting && typeof settings.availability_setting === "object" ? settings.availability_setting : null) ||
+      (settings.availability_settings && typeof settings.availability_settings === "object" ? settings.availability_settings : null) ||
+      (attrs.availability_setting && typeof attrs.availability_setting === "object" ? attrs.availability_setting : null) ||
+      (attrs.availability_settings && typeof attrs.availability_settings === "object" ? attrs.availability_settings : null) ||
+      (entry.availability_setting && typeof entry.availability_setting === "object" ? entry.availability_setting : null) ||
+      (entry.availability_settings && typeof entry.availability_settings === "object" ? entry.availability_settings : null) ||
+      null;
 
     const mappingId =
       entry.mapping_id ||
@@ -202,22 +230,22 @@ export function extractAirbnbListingMappingMap({
       ];
       for (const cand of listingCandidates) {
         if (cand !== undefined && cand !== null && String(cand).trim() !== "") {
-          recordPair(cand, mappingId, isActive);
+          recordPair(cand, mappingId, isActive, existingPricingSetting, existingAvailabilitySetting);
         }
       }
     }
 
     // Handle action/listings items exposing `{ id: "738341871324660878", mapping_id: "<uuid>" }` or `mappings: [...]`
     if (entry.id && !isUuid(entry.id)) {
-      if (entry.mapping_id) recordPair(entry.id, entry.mapping_id, isActive);
-      if (attrs.mapping_id) recordPair(entry.id, attrs.mapping_id, isActive);
+      if (entry.mapping_id) recordPair(entry.id, entry.mapping_id, isActive, existingPricingSetting, existingAvailabilitySetting);
+      if (attrs.mapping_id) recordPair(entry.id, attrs.mapping_id, isActive, existingPricingSetting, existingAvailabilitySetting);
       const subMappings = Array.isArray(entry.mappings)
         ? entry.mappings
         : (Array.isArray(attrs.mappings) ? attrs.mappings : []);
       for (const sub of subMappings) {
         const subMid = typeof sub === "string" ? sub : (sub?.id || sub?.mapping_id || "");
         if (subMid && isUuid(subMid)) {
-          recordPair(entry.id, subMid, sub?.is_active !== false);
+          recordPair(entry.id, subMid, sub?.is_active !== false, existingPricingSetting, existingAvailabilitySetting);
         }
       }
     }
@@ -263,11 +291,30 @@ export function extractAirbnbListingMappingMap({
     inspectCollection(Array.isArray(aData) ? aData : (aData?.listings || aData?.data || aData));
   }
 
-  const out = {};
+  const mappings = {};
   for (const [lid, info] of map.entries()) {
-    out[lid] = info.mappingId;
+    mappings[lid] = info.mappingId;
   }
-  return out;
+  const pricingSettings = {};
+  for (const [k, v] of pricingSettingsMap.entries()) {
+    pricingSettings[k] = v;
+  }
+  const availabilitySettings = {};
+  for (const [k, v] of availabilitySettingsMap.entries()) {
+    availabilitySettings[k] = v;
+  }
+  return { mappings, pricingSettings, availabilitySettings };
+}
+
+/**
+ * Extracts a map of `{ [airbnbListingId]: channexMappingUuid }` from Channex API responses
+ * (`GET /channels/:id`, `GET /channels/:id/mappings`, and/or `GET /channels/:id/action/listings`).
+ *
+ * @param {object} [sources]
+ * @returns {Record<string, string>}
+ */
+export function extractAirbnbListingMappingMap(sources = {}) {
+  return extractAirbnbListingMappingDetails(sources).mappings;
 }
 
 const channexHttpsAgent = new https.Agent({
@@ -1771,6 +1818,8 @@ export class ChannexClient {
    */
   async resolveAirbnbListingMappings(channelId, targetListingIds = [], options = {}) {
     const resolvedMap = {};
+    const pricingSettings = {};
+    const availabilitySettings = {};
     const dbSavedMap = this.db?.settings?.channex_config?.airbnbListingMappings;
     if (dbSavedMap && typeof dbSavedMap === "object") {
       for (const [k, v] of Object.entries(dbSavedMap)) {
@@ -1792,16 +1841,25 @@ export class ChannexClient {
         ? Object.keys(resolvedMap).length === 0
         : targets.some((id) => !CHANNEX_UUID_REGEX.test(id) && !resolvedMap[id]);
 
-    if (!hasUnresolvedTargets()) {
-      return resolvedMap;
-    }
+    const mergeDetails = (details) => {
+      if (!details) return;
+      Object.assign(resolvedMap, details.mappings || {});
+      for (const [k, v] of Object.entries(details.pricingSettings || {})) {
+        if (!pricingSettings[k] && v && typeof v === "object") pricingSettings[k] = v;
+      }
+      for (const [k, v] of Object.entries(details.availabilitySettings || {})) {
+        if (!availabilitySettings[k] && v && typeof v === "object") availabilitySettings[k] = v;
+      }
+    };
 
-    let channelResponse = null;
-    try {
-      channelResponse = await this.getChannel(channelId, options);
-      Object.assign(resolvedMap, extractAirbnbListingMappingMap({ channelResponse }));
-    } catch (_) {
-      // Non-fatal: continue to fallback discovery endpoints
+    const needsChannelFetch = hasUnresolvedTargets() || options.includeDetails === true;
+    if (needsChannelFetch) {
+      try {
+        const channelResponse = await this.getChannel(channelId, options);
+        mergeDetails(extractAirbnbListingMappingDetails({ channelResponse }));
+      } catch (_) {
+        // Non-fatal: continue to fallback discovery endpoints
+      }
     }
 
     const probeOpts = { ...options, maxRetries: 0 };
@@ -1809,7 +1867,7 @@ export class ChannexClient {
     if (hasUnresolvedTargets()) {
       try {
         const mappingsResponse = await this.listChannelMappings(channelId, probeOpts);
-        Object.assign(resolvedMap, extractAirbnbListingMappingMap({ mappingsResponse }));
+        mergeDetails(extractAirbnbListingMappingDetails({ mappingsResponse }));
       } catch (_) {
         // Non-fatal: some Channex environments/mocks do not expose GET /channels/:id/mappings
       }
@@ -1818,7 +1876,7 @@ export class ChannexClient {
     if (hasUnresolvedTargets()) {
       try {
         const actionListingsResponse = await this.listAirbnbChannelListings(channelId, probeOpts);
-        Object.assign(resolvedMap, extractAirbnbListingMappingMap({ actionListingsResponse }));
+        mergeDetails(extractAirbnbListingMappingDetails({ actionListingsResponse }));
       } catch (_) {
         // Non-fatal: continue cleanly with whatever mappings were resolved
       }
@@ -1831,6 +1889,9 @@ export class ChannexClient {
       }
     }
 
+    if (options.includeDetails === true) {
+      return { mappings: resolvedMap, pricingSettings, availabilitySettings };
+    }
     return resolvedMap;
   }
 
@@ -1875,10 +1936,13 @@ export class ChannexClient {
     });
 
     const targetListingIds = computed.listings.map((item) => item.listingId);
-    const resolvedMappings =
+    const discovery =
       targetListingIds.length > 0
-        ? await this.resolveAirbnbListingMappings(channelId, targetListingIds, options)
-        : {};
+        ? await this.resolveAirbnbListingMappings(channelId, targetListingIds, { ...options, includeDetails: true })
+        : { mappings: {}, pricingSettings: {}, availabilitySettings: {} };
+    const resolvedMappings = discovery.mappings || {};
+    const existingPricingByKey = discovery.pricingSettings || {};
+    const existingAvailByKey = discovery.availabilitySettings || {};
 
     const results = [];
     const warnings = [];
@@ -1910,11 +1974,37 @@ export class ChannexClient {
 
       // Clean fallback: use resolved mapping UUID when available, or raw ID for non-numeric/custom test IDs
       const targetMappingId = mappedUuid || rawId;
+      const existingPricingSetting = existingPricingByKey[rawId] || existingPricingByKey[targetMappingId] || null;
+      const existingAvailabilitySetting = existingAvailByKey[rawId] || existingAvailByKey[targetMappingId] || null;
+
+      const fallbackDailyPrice = item.planType === "com_cafe" ? 317 : 263;
+      const resolvedDailyPrice =
+        existingPricingSetting?.default_daily_price != null && Number(existingPricingSetting.default_daily_price) > 0
+          ? existingPricingSetting.default_daily_price
+          : fallbackDailyPrice;
+      const resolvedWeekendPrice =
+        existingPricingSetting?.default_weekend_price != null && Number(existingPricingSetting.default_weekend_price) > 0
+          ? existingPricingSetting.default_weekend_price
+          : resolvedDailyPrice;
+
+      const pricingPayload = {
+        ...(existingPricingSetting && typeof existingPricingSetting === "object" ? existingPricingSetting : {}),
+        ...item.pricing_settings,
+        currency: existingPricingSetting?.currency || "BRL",
+        default_daily_price: resolvedDailyPrice,
+        default_weekend_price: resolvedWeekendPrice
+      };
+
+      const availabilityPayload = {
+        ...(existingAvailabilitySetting && typeof existingAvailabilitySetting === "object" ? existingAvailabilitySetting : {}),
+        ...item.availability_settings
+      };
+
       try {
         const pricingRes = await this.request(
           "PUT",
           `/channels/${channelId}/mappings/${encodeURIComponent(targetMappingId)}/pricing_settings`,
-          { pricing_settings: item.pricing_settings },
+          { pricing_settings: pricingPayload },
           options
         );
         let availabilityRes = null;
@@ -1922,7 +2012,7 @@ export class ChannexClient {
           availabilityRes = await this.request(
             "PUT",
             `/channels/${channelId}/mappings/${encodeURIComponent(targetMappingId)}/availability_settings`,
-            { availability_settings: item.availability_settings },
+            { availability_settings: availabilityPayload },
             options
           );
         }
@@ -1932,8 +2022,8 @@ export class ChannexClient {
           mappingId: targetMappingId,
           planType: item.planType,
           isTwin: item.isTwin,
-          pricing_settings: item.pricing_settings,
-          availability_settings: item.availability_settings,
+          pricing_settings: pricingPayload,
+          availability_settings: availabilityPayload,
           pricingRes,
           availabilityRes
         });
@@ -1946,8 +2036,8 @@ export class ChannexClient {
           planType: item.planType,
           isTwin: item.isTwin,
           error: errMsg,
-          pricing_settings: item.pricing_settings,
-          availability_settings: item.availability_settings,
+          pricing_settings: pricingPayload,
+          availability_settings: availabilityPayload,
           pricingRes: null,
           availabilityRes: null
         });

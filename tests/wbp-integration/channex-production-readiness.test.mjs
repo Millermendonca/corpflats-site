@@ -2394,7 +2394,19 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
               channel: "AirBNB",
               rate_plans: Object.entries(MAP_IDS).map(([lid, mid]) => ({
                 id: mid,
-                settings: { listing_id: lid }
+                settings: {
+                  listing_id: lid,
+                  ...(lid === "738341871324660878"
+                    ? {
+                        pricing_setting: {
+                          currency: "BRL",
+                          default_daily_price: 279,
+                          default_weekend_price: 310,
+                          security_deposit: 0
+                        }
+                      }
+                    : {})
+                }
               }))
             }
           }
@@ -2441,6 +2453,21 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
           errors: { code: "validation_error", title: "Validation Error", details: { id: ["is invalid"] } }
         });
       }
+      if (field === "pricing_settings") {
+        const ps = req.body?.pricing_settings || {};
+        const missing = {};
+        if (!ps.currency || String(ps.currency).trim() === "") {
+          missing.currency = ["can't be blank"];
+        }
+        if (ps.default_daily_price == null || Number(ps.default_daily_price) <= 0) {
+          missing.default_daily_price = ["can't be blank"];
+        }
+        if (Object.keys(missing).length > 0) {
+          return res.status(422).json({
+            errors: { code: "validation_error", title: "Validation Error", details: missing }
+          });
+        }
+      }
       return res.json({ data: { id, [field]: req.body?.[field] || {} } });
     };
     strictApp.put(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/mappings/:id/pricing_settings`, handleStrictPut("pricing_settings"));
@@ -2479,7 +2506,22 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       assert.equal(res1.summary.extraGuestGrossComCafe, 30);
       for (const item of res1.results) {
         assert.equal(item.mappingId, MAP_IDS[item.listingId], `Listing ${item.listingId} must resolve to UUID`);
+        assert.equal(item.pricing_settings.currency, "BRL", "PUT pricing_settings must include non-empty currency");
+        assert.ok(Number(item.pricing_settings.default_daily_price) > 0, "PUT pricing_settings must include positive default_daily_price");
+        assert.ok(Number(item.pricing_settings.default_weekend_price) > 0, "PUT pricing_settings must include positive default_weekend_price");
       }
+      const existingMergedItem = res1.results.find((r) => r.listingId === "738341871324660878");
+      assert.equal(existingMergedItem.pricing_settings.default_daily_price, 279, "Must preserve existing default_daily_price from rp.settings.pricing_setting");
+      assert.equal(existingMergedItem.pricing_settings.default_weekend_price, 310, "Must preserve existing default_weekend_price from rp.settings.pricing_setting");
+      assert.equal(existingMergedItem.pricing_settings.security_deposit, 0, "Must preserve existing fields from rp.settings.pricing_setting");
+      assert.equal(existingMergedItem.pricing_settings.cleaning_fee, 62, "Computed cleaning_fee must still override existing");
+      const fallbackSemItem = res1.results.find((r) => r.listingId === "50282998");
+      const fallbackComItem = res1.results.find((r) => r.listingId === "53590384");
+      assert.equal(fallbackSemItem.pricing_settings.default_daily_price, 263, "Sem Café fallback default_daily_price must be 263");
+      assert.equal(fallbackSemItem.pricing_settings.default_weekend_price, 263);
+      assert.equal(fallbackComItem.pricing_settings.default_daily_price, 317, "Com Café fallback default_daily_price must be 317");
+      assert.equal(fallbackComItem.pricing_settings.default_weekend_price, 317);
+
       const pricingPaths1 = calls.filter((c) => c.method === "PUT" && c.path.endsWith("/pricing_settings")).map((c) => c.path);
       const availPaths1 = calls.filter((c) => c.method === "PUT" && c.path.endsWith("/availability_settings")).map((c) => c.path);
       assert.equal(pricingPaths1.length, 4);

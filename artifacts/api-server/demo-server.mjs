@@ -86167,7 +86167,35 @@ export function getTariffSettings() {
     runChannexPostGoLiveCleanupV1(db);
   }
 
+  // Migração única de limpeza total dos overrides residuais de certificação em Nov/2027 (V2)
+  if (!isNodeTestRunner && (!pgPool || pgHydratedSuccessfully) && !db.tariffSettings.channexNov2027CertCleanupV2) {
+    runChannexNov2027CertCleanupV2(db);
+  }
+
   return db.tariffSettings;
+}
+
+export function runChannexNov2027CertCleanupV2(targetDb = db, { skipSave = false } = {}) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  if (!targetDb.tariffSettings) targetDb.tariffSettings = {};
+  if (targetDb.tariffSettings.channexNov2027CertCleanupV2) return false;
+
+  const nov2027KeyRegex = /^2027-11-\d{2}($|_)/;
+  if (targetDb.wbpRestrictions?.overrides && typeof targetDb.wbpRestrictions.overrides === "object") {
+    for (const key of Object.keys(targetDb.wbpRestrictions.overrides)) {
+      if (nov2027KeyRegex.test(key)) {
+        delete targetDb.wbpRestrictions.overrides[key];
+      }
+    }
+  }
+
+  targetDb.tariffSettings.channexNov2027CertCleanupV2 = true;
+  if (!skipSave) {
+    try {
+      saveDatabase("channex_nov2027_cert_cleanup_v2");
+    } catch (_) {}
+  }
+  return true;
 }
 
 export function runChannexPostGoLiveCleanupV1(targetDb = db, { skipSave = false } = {}) {
