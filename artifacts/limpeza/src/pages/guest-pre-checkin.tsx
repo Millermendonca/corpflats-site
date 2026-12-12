@@ -5775,7 +5775,7 @@ export default function GuestPreCheckin() {
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200"
               }`}
             >
-              🏡 1. Regras do Imóvel e Conveniência
+              🏡 1. Regras do Imóvel e Convivência
             </button>
             <button
               type="button"
@@ -5792,7 +5792,7 @@ export default function GuestPreCheckin() {
 
           <div className="py-3 text-xs leading-relaxed text-slate-700 whitespace-pre-line bg-slate-50 p-4 rounded-2xl border border-slate-200/80 font-sans max-h-96 overflow-y-auto">
             {termsModalTab === "rules" ? (
-              settings?.houseRules || "Regras de Convivência:\n• Check-in a partir das 14h / Check-out até 12h.\n• Silêncio após às 22h.\n• Proibido fumar dentro dos apartamentos e nas áreas comuns fechadas.\n• Utilização do estacionamento rotativo em vagas disponíveis."
+              settings?.houseRules || "Regras de Convivência:\n• Check-in a partir das 14h / Check-out até 12h.\n• Acesso da Equipe & Não Perturbe: Nossa equipe pode entrar (com anúncio na porta) para conferência de frigobar, limpeza (quando contratada) e remoção de louças do café (a partir das 10h). Caso não deseje a entrada, ative o Modo Não Perturbe no Portal do Hóspede ou na TV do flat — se desativado, entendemos que está autorizado.\n• Silêncio após às 22h.\n• Proibido fumar dentro dos apartamentos e nas áreas comuns fechadas.\n• Utilização do estacionamento rotativo em vagas disponíveis."
             ) : (
               settings?.contractTerms || "Termos e Condições de Locação por Temporada:\n• A locação tem finalidade estritamente residencial por temporada (Lei 8.245/91).\n• O hóspede se compromete a zelar pelo imóvel e seus equipamentos."
             )}

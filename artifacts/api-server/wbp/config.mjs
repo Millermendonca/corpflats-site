@@ -123,7 +123,15 @@ export const DEFAULT_PRODUCTION_CHANNEL_CONFIG = {
   bookingSemCafeChannelId: "a219d16a-9175-4994-b3d9-204d1e136151",
   bookingComCafeChannelId: "c6cfed45-0e5e-4d18-b90c-9b1ca3e5ff45",
   airbnbChannelId: "43ae23ba-7b9b-4024-8b67-a451b7adf726",
-  airbnbSemCafeListingIds: ["738341871324660878", "50282998"],
+  airbnbSemCafeListingIds: [
+    "738341871324660878",
+    "50282998",
+    "738344296056913416",
+    "783497341494389309",
+    "555103974358802526",
+    "51864885",
+    "50921670"
+  ],
   airbnbComCafeListingIds: ["53590384", "834825083960231755"],
   airbnbTwinListingIds: ["50282998", "834825083960231755"]
 };

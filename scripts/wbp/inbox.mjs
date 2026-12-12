@@ -2628,10 +2628,29 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     }
 
     // Delega boas-vindas OTA à régua oficial (zapi-service.mjs) — sem envio hardcoded que burla canais/whitelist e duplica confirmação
-    if (normalized.guestPhone && typeof globalThis.triggerImmediateWhatsApp === "function" && createdReservations.length > 0) {
+    const triggerImmediateFn =
+      typeof options?.triggerImmediateWhatsApp === "function"
+        ? options.triggerImmediateWhatsApp
+        : (typeof globalThis.triggerImmediateWhatsApp === "function" ? globalThis.triggerImmediateWhatsApp : null);
+    const saveDbFn =
+      typeof options?.saveDatabase === "function"
+        ? options.saveDatabase
+        : (typeof globalThis.saveDatabase === "function" ? globalThis.saveDatabase : null);
+
+    if (triggerImmediateFn && createdReservations.length > 0) {
       for (const createdRes of createdReservations) {
-        globalThis.triggerImmediateWhatsApp(db, null, "reservation_created", createdRes).catch((err) => {
-          console.warn(`[WBP Inbox] Aviso ao acionar régua reservation_created (${createdRes?.code || createdRes?.id}):`, err?.message || err);
+        const hasGuestContact = Boolean(
+          String(createdRes?.guestPhone || "").trim() ||
+          String(createdRes?.guestEmail || "").trim()
+        );
+        if (!hasGuestContact) continue;
+        Promise.resolve(
+          triggerImmediateFn(db, saveDbFn, "reservation_created", createdRes)
+        ).catch((err) => {
+          console.warn(
+            `[WBP Inbox] Aviso ao acionar régua reservation_created (${createdRes?.code || createdRes?.id}):`,
+            err?.message || err
+          );
         });
       }
     }

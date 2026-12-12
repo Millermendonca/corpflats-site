@@ -15,8 +15,8 @@ import {
 } from "lucide-react";
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo";
 
-const LAST_UPDATED_LABEL = "10 de dezembro de 2026";
-const LAST_UPDATED_ISO = "2026-12-10";
+const LAST_UPDATED_LABEL = "11 de dezembro de 2026";
+const LAST_UPDATED_ISO = "2026-12-11";
 
 const OFFICIAL_COMPANY = {
   brandName: "CorpFlats",
@@ -591,7 +591,7 @@ const TERMS_SECTIONS: LegalSectionItem[] = [
   { id: "checkin-acesso", label: "Check-in Digital, Horários e Acesso" },
   { id: "cancelamento", label: "Cancelamento e No-Show" },
   { id: "regras-casa", label: "Regras da Casa, Pets e Áreas Comuns" },
-  { id: "limpeza-danos", label: "Limpeza, Enxoval e Responsabilidade" },
+  { id: "limpeza-danos", label: "Limpeza, Acesso ao Flat e Responsabilidade" },
   { id: "uso-site", label: "Uso do Site e Portais Digitais" },
   { id: "foro", label: "Disposições Gerais e Foro" },
 ];
@@ -765,17 +765,56 @@ export function TermsOfServicePage() {
         </ul>
       </section>
 
-      <section id="limpeza-danos" className="scroll-mt-6 space-y-3">
+      <section id="limpeza-danos" className="scroll-mt-6 space-y-3.5">
         <h2 className="font-['Plus_Jakarta_Sans',sans-serif] text-xl font-bold text-[#091E26] border-b border-[#C5A059]/30 pb-2">
-          6. Limpeza, Conservação e Responsabilidade por Avarias
+          6. Limpeza, Acesso da Equipe ao Flat (Não Perturbe) e Responsabilidade por Avarias
         </h2>
         <p className="text-sm sm:text-[15px] leading-relaxed text-[#334155]">
-          A diária não inclui arrumação diária intermediária; caso deseje limpeza extra com troca completa de enxoval
-          durante a estadia, o serviço pode ser solicitado à parte pelo valor de R$ 70,00 por intervenção. A CorpFlats
-          não cobra caução prévio, mas o titular da reserva responde civil e patrimonialmente por avarias a móveis,
-          eletrodomésticos, manchas permanentes em enxoval, consumo de frigobar não quitado, multas condominiais ou
-          extravio do cartão magnético NFC (taxa de 2ª via: R$ 15,00), nos termos dos Arts. 186 e 927 do Código Civil.
+          A diária padrão não inclui arrumação diária intermediária (salvo quando contratada à parte ou inclusa em
+          plano/convênio corporativo); caso deseje limpeza extra com troca completa de enxoval durante a estadia, o
+          serviço pode ser solicitado à parte pelo valor de R$ 70,00 por intervenção. A CorpFlats não cobra caução
+          prévio, mas o titular da reserva responde civil e patrimonialmente por avarias a móveis, eletrodomésticos,
+          manchas permanentes em enxoval, consumo de frigobar não quitado, multas condominiais ou extravio do cartão
+          magnético NFC (taxa de 2ª via: R$ 15,00), nos termos dos Arts. 186 e 927 do Código Civil.
         </p>
+        <div className="rounded-xl bg-[#FAF7F2] border border-[#C5A059]/45 p-4 space-y-2.5">
+          <h3 className="font-['Plus_Jakarta_Sans',sans-serif] text-sm sm:text-[15px] font-bold text-[#091E26]">
+            Acesso da Equipe Operacional ao Flat &amp; Modo Não Perturbe
+          </h3>
+          <ul role="list" className="space-y-2 text-xs sm:text-sm leading-relaxed text-[#334155]">
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#0F3D4C] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong className="text-[#091E26]">Serviços operacionais no flat:</strong> durante a estadia, nossa
+                equipe devidamente identificada poderá acessar o apartamento em horário operacional para{" "}
+                <strong className="text-[#091E26]">conferência e reposição do frigobar</strong>,{" "}
+                <strong className="text-[#091E26]">limpeza/arrumação</strong> (quando contratada ou inclusa no plano)
+                e <strong className="text-[#091E26]">remoção das louças e bandejas do café da manhã</strong> (a partir
+                das 10:00).
+              </span>
+            </li>
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#0F3D4C] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong className="text-[#091E26]">Privacidade via Modo Não Perturbe:</strong> caso o hóspede não deseje
+                a entrada de colaboradores no flat, é necessário ativar o{" "}
+                <strong className="text-[#091E26]">Modo Não Perturbe</strong> pelo Portal do Hóspede ou pela TV do
+                apartamento (&ldquo;Apenas Hoje&rdquo; ou &ldquo;Durante Toda a Estadia&rdquo;).
+              </span>
+            </li>
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#0F3D4C] shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                <strong className="text-[#091E26]">Autorização padrão e exceções:</strong> caso o Modo Não Perturbe não
+                esteja ativado, entende-se que o acesso da equipe para os serviços acima está autorizado — sempre
+                precedido de batidas e anúncio verbal na porta (padrão hoteleiro). Enquanto o aviso estiver ativo, esses
+                serviços internos ficam suspensos (mantendo-se normalmente a entrega do café da manhã agendado),
+                ressalvado o acesso em casos de emergência, segurança, manutenção urgente ou conferência/limpeza após o
+                check-out.
+              </span>
+            </li>
+          </ul>
+        </div>
       </section>
 
       <section id="uso-site" className="scroll-mt-6 space-y-3">

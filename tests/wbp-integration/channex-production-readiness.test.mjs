@@ -38,7 +38,8 @@ import {
   ChannexClient,
   calculateGrossUpPercent,
   buildBookingChannelDerivedRateRules,
-  computeAirbnbListingFeesPayload
+  computeAirbnbListingFeesPayload,
+  extractAirbnbListingMappingMap
 } from "../../artifacts/api-server/wbp/client.mjs";
 import {
   CORPFLATS_19_FLATS,
@@ -2200,11 +2201,20 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       assert.equal(resilientCfg.roomTypes.flat_queen.roomTypeId, setupWithWhWarn.roomTypes.flat_queen.roomTypeId);
       assert.equal(resilientCfg.roomTypes.flat_twin.roomTypeId, setupWithWhWarn.roomTypes.flat_twin.roomTypeId);
 
-      // 10D. Production defaults for 3 Channex Channel IDs & 4 champion Airbnb Listing IDs (with override support & zero leak in staging)
+      // 10D. Production defaults for 3 Channex Channel IDs & 9 Airbnb Listing IDs (7 Sem Café + 2 Com Café, with override support & zero leak in staging)
       assert.equal(resilientCfg.bookingSemCafeChannelId, "a219d16a-9175-4994-b3d9-204d1e136151");
       assert.equal(resilientCfg.bookingComCafeChannelId, "c6cfed45-0e5e-4d18-b90c-9b1ca3e5ff45");
       assert.equal(resilientCfg.airbnbChannelId, "43ae23ba-7b9b-4024-8b67-a451b7adf726");
-      assert.deepEqual(resilientCfg.airbnbSemCafeListingIds, ["738341871324660878", "50282998"]);
+      assert.deepEqual(resilientCfg.airbnbSemCafeListingIds, [
+        "738341871324660878",
+        "50282998",
+        "738344296056913416",
+        "783497341494389309",
+        "555103974358802526",
+        "51864885",
+        "50921670"
+      ]);
+      assert.equal(resilientCfg.airbnbSemCafeListingIds.length, 7);
       assert.deepEqual(resilientCfg.airbnbComCafeListingIds, ["53590384", "834825083960231755"]);
       assert.deepEqual(resilientCfg.airbnbTwinListingIds, ["50282998", "834825083960231755"]);
 
@@ -2318,6 +2328,387 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
         if (savedEnvSnapshot[k] === undefined) delete process.env[k];
         else process.env[k] = savedEnvSnapshot[k];
       }
+    }
+  });
+
+  // ── SCENARIO 11 ─────────────────────────────────────────────────────────────
+  test("11. Airbnb Mapping UUID Resolution: numeric listing_id -> Channex mapping_id across GET /channels/:id, /mappings & /action/listings (prevents 422 id is invalid)", async () => {
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const PROD_AIRBNB_CHANNEL_ID = "43ae23ba-7b9b-4024-8b67-a451b7adf726";
+    const MAP_IDS = {
+      "738341871324660878": "99990001-1111-4111-8111-111111111101",
+      "50282998": "99990002-1111-4111-8111-111111111102",
+      "53590384": "99990003-1111-4111-8111-111111111103",
+      "834825083960231755": "99990004-1111-4111-8111-111111111104"
+    };
+
+    // 11A. Pure helper handles rate_plans, mappings and action/listings shapes cleanly without treating numeric listing_id as mappingId
+    const extracted = extractAirbnbListingMappingMap({
+      channelResponse: {
+        data: {
+          id: PROD_AIRBNB_CHANNEL_ID,
+          attributes: {
+            rate_plans: [
+              { id: MAP_IDS["738341871324660878"], settings: { listing_id: "738341871324660878" } }
+            ]
+          }
+        }
+      },
+      mappingsResponse: {
+        data: [
+          {
+            id: MAP_IDS["50282998"],
+            type: "mapping",
+            attributes: { id: MAP_IDS["50282998"], settings: { listing_id: 50282998 } }
+          }
+        ]
+      },
+      actionListingsResponse: {
+        data: [
+          { id: "53590384", mapping_id: MAP_IDS["53590384"] },
+          { id: "99999999", title: "Unmapped listing without UUID" }
+        ]
+      }
+    });
+    assert.equal(extracted["738341871324660878"], MAP_IDS["738341871324660878"]);
+    assert.equal(extracted["50282998"], MAP_IDS["50282998"]);
+    assert.equal(extracted["53590384"], MAP_IDS["53590384"]);
+    assert.equal(extracted["99999999"], undefined, "Unmapped numeric listing_id must never map to itself");
+
+    // 11B. Strict UUID-validating mock server replicating real Channex 422 {"id":["is invalid"]} on numeric listing IDs
+    let mode = "channel_rate_plans";
+    const calls = [];
+    const strictApp = express();
+    strictApp.use(express.json());
+    strictApp.use((req, _res, next) => {
+      calls.push({ method: req.method, path: req.path, body: req.body });
+      next();
+    });
+    strictApp.get(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}`, (_req, res) => {
+      if (mode === "channel_rate_plans") {
+        return res.json({
+          data: {
+            id: PROD_AIRBNB_CHANNEL_ID,
+            type: "channel",
+            attributes: {
+              channel: "AirBNB",
+              rate_plans: Object.entries(MAP_IDS).map(([lid, mid]) => ({
+                id: mid,
+                settings: { listing_id: lid }
+              }))
+            }
+          }
+        });
+      }
+      // In fallback modes, channel detail omits rate_plans
+      return res.json({
+        data: {
+          id: PROD_AIRBNB_CHANNEL_ID,
+          type: "channel",
+          attributes: { channel: "AirBNB", rate_plans: [] }
+        }
+      });
+    });
+    strictApp.get(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/mappings`, (_req, res) => {
+      if (mode === "mappings_endpoint") {
+        return res.json({
+          data: Object.entries(MAP_IDS).map(([lid, mid]) => ({
+            id: mid,
+            type: "mapping",
+            attributes: { id: mid, settings: { listing_id: lid } }
+          }))
+        });
+      }
+      if (mode === "partial_mapped") {
+        // Only 3 of 4 champion listings are mapped; 834825083960231755 is unmapped
+        return res.json({
+          data: ["738341871324660878", "50282998", "53590384"].map((lid) => ({
+            id: MAP_IDS[lid],
+            type: "mapping",
+            attributes: { id: MAP_IDS[lid], settings: { listing_id: lid } }
+          }))
+        });
+      }
+      return res.status(404).json({ errors: { code: "not_found", title: "Not Found" } });
+    });
+    strictApp.get(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/action/listings`, (_req, res) => {
+      return res.json({ data: [] });
+    });
+    const handleStrictPut = (field) => (req, res) => {
+      const id = req.params.id;
+      if (!UUID_RE.test(id)) {
+        return res.status(422).json({
+          errors: { code: "validation_error", title: "Validation Error", details: { id: ["is invalid"] } }
+        });
+      }
+      return res.json({ data: { id, [field]: req.body?.[field] || {} } });
+    };
+    strictApp.put(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/mappings/:id/pricing_settings`, handleStrictPut("pricing_settings"));
+    strictApp.put(`/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/mappings/:id/availability_settings`, handleStrictPut("availability_settings"));
+
+    const strictServer = http.createServer(strictApp);
+    await new Promise((resolve) => strictServer.listen(0, "127.0.0.1", resolve));
+    const { port } = strictServer.address();
+    const strictBaseUrl = `http://127.0.0.1:${port}/api/v1`;
+    const strictOrigin = `http://127.0.0.1:${port}`;
+
+    try {
+      const db = createTwoRoomTypeDb();
+      const client = new ChannexClient({
+        db,
+        baseUrl: strictBaseUrl,
+        appOrigin: strictOrigin,
+        apiKey: API_KEY
+      });
+
+      // Mode 1: Resolves all 4 UUIDs directly from GET /channels/:id (zero extra /mappings or /action/listings calls!)
+      mode = "channel_rate_plans";
+      calls.length = 0;
+      const res1 = await client.syncAirbnbChannelListingFees({
+        airbnbChannelId: PROD_AIRBNB_CHANNEL_ID,
+        semCafeListingIds: ["738341871324660878", "50282998"],
+        comCafeListingIds: ["53590384", "834825083960231755"],
+        twinListingIds: ["50282998", "834825083960231755"]
+      });
+      assert.equal(res1.ok, true);
+      assert.deepEqual(res1.warnings, []);
+      assert.equal(res1.results.length, 4);
+      assert.equal(res1.summary.cleaningGrossSemCafe, 62);
+      assert.equal(res1.summary.cleaningGrossComCafe, 0);
+      assert.equal(res1.summary.petGross, 49);
+      assert.equal(res1.summary.extraGuestGrossComCafe, 30);
+      for (const item of res1.results) {
+        assert.equal(item.mappingId, MAP_IDS[item.listingId], `Listing ${item.listingId} must resolve to UUID`);
+      }
+      const pricingPaths1 = calls.filter((c) => c.method === "PUT" && c.path.endsWith("/pricing_settings")).map((c) => c.path);
+      const availPaths1 = calls.filter((c) => c.method === "PUT" && c.path.endsWith("/availability_settings")).map((c) => c.path);
+      assert.equal(pricingPaths1.length, 4);
+      assert.equal(availPaths1.length, 2);
+      assert.ok(pricingPaths1.every((p) => UUID_RE.test(p.split("/")[6])), "Every PUT pricing_settings must use a mapping UUID");
+      assert.ok(availPaths1.every((p) => UUID_RE.test(p.split("/")[6])), "Every PUT availability_settings must use a mapping UUID");
+      assert.equal(
+        calls.some((c) => c.path.endsWith("/mappings")),
+        false,
+        "Must not call fallback GET /mappings when GET /channels/:id already resolved all UUIDs"
+      );
+
+      // Mode 2: Fallback to GET /channels/:id/mappings when GET /channels/:id omits rate_plans
+      mode = "mappings_endpoint";
+      calls.length = 0;
+      const res2 = await client.syncAirbnbChannelListingFees({
+        airbnbChannelId: PROD_AIRBNB_CHANNEL_ID,
+        semCafeListingIds: ["738341871324660878", "50282998"],
+        comCafeListingIds: ["53590384", "834825083960231755"],
+        twinListingIds: ["50282998", "834825083960231755"]
+      });
+      assert.equal(res2.ok, true);
+      assert.deepEqual(res2.warnings, []);
+      assert.equal(res2.results.length, 4);
+      assert.equal(
+        calls.some((c) => c.method === "GET" && c.path === `/api/v1/channels/${PROD_AIRBNB_CHANNEL_ID}/mappings`),
+        true,
+        "Must fall back to GET /channels/:id/mappings when rate_plans is empty"
+      );
+
+      // Mode 3: Partial mapping (3 mapped + 1 unmapped numeric listing) -> 3 succeed cleanly, 1 skipped with warning, 0 invalid numeric PUTs!
+      mode = "partial_mapped";
+      calls.length = 0;
+      const res3 = await client.syncAirbnbChannelListingFees({
+        airbnbChannelId: PROD_AIRBNB_CHANNEL_ID,
+        semCafeListingIds: ["738341871324660878", "50282998"],
+        comCafeListingIds: ["53590384", "834825083960231755"],
+        twinListingIds: ["50282998", "834825083960231755"]
+      });
+      assert.equal(res3.ok, true);
+      assert.equal(res3.partial, true);
+      assert.equal(res3.warnings.length, 1);
+      assert.ok(res3.warnings[0].includes("834825083960231755"));
+      const skippedItem = res3.results.find((r) => r.listingId === "834825083960231755");
+      assert.equal(skippedItem.skipped, true);
+      assert.equal(skippedItem.mappingId, null);
+      const puts3 = calls.filter((c) => c.method === "PUT");
+      assert.equal(puts3.length, 4, "3 pricing_settings + 1 twin availability_settings PUT for mapped listings only");
+      assert.ok(puts3.every((c) => !c.path.includes("834825083960231755")), "Must never send numeric listing_id to PUT /mappings/:id");
+    } finally {
+      await new Promise((resolve) => strictServer.close(resolve));
+    }
+  });
+
+  // ── SCENARIO 12 ─────────────────────────────────────────────────────────────
+  test("12. Post-Channex Immediate WhatsApp/Mirror-Email Trigger: OTA Phone, CRM-Recovered Phone & Email-Only Relay with saveDatabase & PIX Suppression", async () => {
+    const db = createTwoRoomTypeDb();
+    const storage = new WbpStorage({
+      rawFile: path.join(tmpDir, "s12-raw.jsonl"),
+      idempotencyFile: path.join(tmpDir, "s12-idem.json")
+    });
+
+    // Seed a returning CRM guest so we can verify CRM phone inheritance when OTA omits phone
+    db.guests.push({
+      id: 901,
+      guestCode: "HOSP-00901",
+      name: "Mariana Vasconcelos",
+      fullName: "Mariana Vasconcelos",
+      phone: "+5522998112233",
+      email: "mariana.crm@example.com",
+      tags: ["VIP"]
+    });
+
+    const triggered = [];
+    const mockSaveDb = () => {};
+    const mockTrigger = async (targetDb, saveDbArg, eventName, resObj) => {
+      triggered.push({ targetDb, saveDbArg, eventName, reservation: resObj });
+      return { ok: true };
+    };
+
+    const prevGlobalTrigger = globalThis.triggerImmediateWhatsApp;
+    const prevGlobalSaveDb = globalThis.saveDatabase;
+
+    try {
+      // 12A. OTA Booking.com WITH customer.phone via explicit options.triggerImmediateWhatsApp & options.saveDatabase
+      const r1 = await processIncomingOTA(
+        {
+          type: "booking_revision",
+          id: "rev-wa-s12-ota-phone",
+          attributes: {
+            booking_id: "bk-wa-s12-ota-phone",
+            ota_reservation_code: "BDC-S12-PHONE",
+            ota_name: "BookingCom",
+            status: "new",
+            arrival_date: "2027-01-10",
+            departure_date: "2027-01-12",
+            amount: "434.00",
+            customer: { name: "Lucas", surname: "Barreto", phone: "+5522999887766", mail: "lucas@guest.booking.com" },
+            rooms: [
+              {
+                room_type_id: TEST_IDS.roomTypeQueenId,
+                rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+                checkin_date: "2027-01-10",
+                checkout_date: "2027-01-12",
+                amount: "434.00",
+                occupancy: { adults: 2, children: 0, infants: 0 }
+              }
+            ]
+          }
+        },
+        { db, storage, triggerImmediateWhatsApp: mockTrigger, saveDatabase: mockSaveDb }
+      );
+      assert.equal(r1.success, true);
+      assert.equal(triggered.length, 1);
+      assert.equal(triggered[0].eventName, "reservation_created");
+      assert.equal(triggered[0].saveDbArg, mockSaveDb, "Must pass non-null saveDatabase to triggerImmediateWhatsApp");
+      assert.equal(triggered[0].reservation.guestPhone, "+5522999887766");
+      assert.equal(triggered[0].reservation.pixTxId, null, "Feature 23 PIX suppression must remain intact");
+      assert.equal(triggered[0].reservation.pixCopiaECola, null);
+
+      // 12B. OTA Airbnb WITHOUT phone, matching returning CRM guest -> inherits CRM phone & fires via globalThis fallback
+      globalThis.triggerImmediateWhatsApp = mockTrigger;
+      globalThis.saveDatabase = mockSaveDb;
+
+      const r2 = await processIncomingOTA(
+        {
+          type: "booking_revision",
+          id: "rev-wa-s12-crm-phone",
+          attributes: {
+            booking_id: "bk-wa-s12-crm-phone",
+            ota_reservation_code: "HM-S12-CRM",
+            ota_name: "AirBNB",
+            status: "new",
+            arrival_date: "2027-01-14",
+            departure_date: "2027-01-16",
+            amount: "520.00",
+            customer: { name: "Mariana", surname: "Vasconcelos", phone: "", mail: "" },
+            rooms: [
+              {
+                room_type_id: TEST_IDS.roomTypeQueenId,
+                rate_plan_id: TEST_IDS.ratePlans.queen_com_cafe,
+                checkin_date: "2027-01-14",
+                checkout_date: "2027-01-16",
+                amount: "520.00",
+                occupancy: { adults: 2, children: 0, infants: 0 }
+              }
+            ]
+          }
+        },
+        { db, storage }
+      );
+      assert.equal(r2.success, true);
+      assert.equal(triggered.length, 2, "Must fire via globalThis.triggerImmediateWhatsApp using CRM-recovered phone");
+      assert.equal(triggered[1].saveDbArg, mockSaveDb, "Must resolve globalThis.saveDatabase fallback");
+      assert.equal(triggered[1].reservation.guestPhone, "+5522998112233");
+      assert.equal(triggered[1].reservation.pixTxId, null);
+      assert.equal(triggered[1].reservation.pixCopiaECola, null);
+
+      // 12C. OTA Booking.com WITHOUT phone and WITHOUT CRM match, WITH relay email -> still fires for Mirror Email!
+      const r3 = await processIncomingOTA(
+        {
+          type: "booking_revision",
+          id: "rev-wa-s12-email-only",
+          attributes: {
+            booking_id: "bk-wa-s12-email-only",
+            ota_reservation_code: "BDC-S12-EMAIL",
+            ota_name: "BookingCom",
+            status: "new",
+            arrival_date: "2027-01-18",
+            departure_date: "2027-01-20",
+            amount: "434.00",
+            customer: { name: "Fernanda", surname: "Oliveira", phone: "", mail: "fernanda.xyz@guest.booking.com" },
+            rooms: [
+              {
+                room_type_id: TEST_IDS.roomTypeQueenId,
+                rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+                checkin_date: "2027-01-18",
+                checkout_date: "2027-01-20",
+                amount: "434.00",
+                occupancy: { adults: 1, children: 0, infants: 0 }
+              }
+            ]
+          }
+        },
+        { db, storage }
+      );
+      assert.equal(r3.success, true);
+      assert.equal(triggered.length, 3, "Must fire for email-only OTA reservation (@guest.booking.com mirror email)");
+      assert.equal(triggered[2].reservation.guestPhone, "");
+      assert.equal(triggered[2].reservation.guestEmail, "fernanda.xyz@guest.booking.com");
+      assert.equal(triggered[2].saveDbArg, mockSaveDb);
+      assert.equal(triggered[2].reservation.pixTxId, null);
+      assert.equal(triggered[2].reservation.pixCopiaECola, null);
+
+      // 12D. OTA reservation with NEITHER phone NOR email -> cleanly skips triggerImmediateWhatsApp
+      const r4 = await processIncomingOTA(
+        {
+          type: "booking_revision",
+          id: "rev-wa-s12-no-contact",
+          attributes: {
+            booking_id: "bk-wa-s12-no-contact",
+            ota_reservation_code: "BDC-S12-NONE",
+            ota_name: "BookingCom",
+            status: "new",
+            arrival_date: "2027-01-22",
+            departure_date: "2027-01-24",
+            amount: "434.00",
+            customer: { name: "Anonimo", surname: "SemContato", phone: "", mail: "" },
+            rooms: [
+              {
+                room_type_id: TEST_IDS.roomTypeQueenId,
+                rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+                checkin_date: "2027-01-22",
+                checkout_date: "2027-01-24",
+                amount: "434.00",
+                occupancy: { adults: 1, children: 0, infants: 0 }
+              }
+            ]
+          }
+        },
+        { db, storage }
+      );
+      assert.equal(r4.success, true);
+      assert.equal(triggered.length, 3, "Must skip triggerImmediateWhatsApp when guest has neither phone nor email");
+    } finally {
+      if (prevGlobalTrigger === undefined) delete globalThis.triggerImmediateWhatsApp;
+      else globalThis.triggerImmediateWhatsApp = prevGlobalTrigger;
+      if (prevGlobalSaveDb === undefined) delete globalThis.saveDatabase;
+      else globalThis.saveDatabase = prevGlobalSaveDb;
     }
   });
 });

@@ -357,6 +357,10 @@ export const SEO_LANDING_PAGES: Record<LandingPageSlug, SeoLandingPageSpec> = {
         q: "Qual é a política de cancelamento e reembolso?",
         a: "Cancelamento gratuito com 100% de reembolso até 24 horas antes das 14:00 do dia do check-in. Faltando menos de 24 horas para o check-in, é cobrado 100% do valor da reserva.",
       },
+      {
+        q: "A equipe entra no flat durante a estadia? Como funciona o Modo Não Perturbe?",
+        a: "Durante a estadia, nossa equipe identificada pode entrar no flat em horário operacional (sempre após bater e se anunciar na porta) para conferência e reposição do frigobar, remoção de louças do café da manhã (a partir das 10:00) e limpeza/arrumação quando contratada ou inclusa no plano. Caso não deseje a entrada, basta ativar o Modo Não Perturbe pelo Portal do Hóspede ou pela TV do flat — enquanto estiver desativado, entendemos que o acesso para esses serviços está autorizado.",
+      },
     ],
     relatedLinks: [
       {

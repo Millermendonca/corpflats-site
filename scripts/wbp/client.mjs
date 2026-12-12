@@ -135,6 +135,141 @@ export function computeAirbnbListingFeesPayload({
   };
 }
 
+const CHANNEX_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Extracts a map of `{ [airbnbListingId]: channexMappingUuid }` from Channex API responses
+ * (`GET /channels/:id`, `GET /channels/:id/mappings`, and/or `GET /channels/:id/action/listings`).
+ *
+ * @param {object} [sources]
+ * @returns {Record<string, string>}
+ */
+export function extractAirbnbListingMappingMap({
+  channelResponse = null,
+  mappingsResponse = null,
+  actionListingsResponse = null
+} = {}) {
+  const map = new Map();
+  const isUuid = (v) => CHANNEX_UUID_REGEX.test(String(v || "").trim());
+
+  const recordPair = (rawListingId, rawMappingId, isActive = true) => {
+    const lid = String(rawListingId ?? "").trim();
+    const mid = String(rawMappingId ?? "").trim();
+    if (!lid || !mid) return;
+    const existing = map.get(lid);
+    if (!existing) {
+      map.set(lid, { mappingId: mid, isActive: Boolean(isActive), isUuid: isUuid(mid) });
+      return;
+    }
+    if ((!existing.isUuid && isUuid(mid)) || (!existing.isActive && isActive && isUuid(mid))) {
+      map.set(lid, { mappingId: mid, isActive: Boolean(isActive), isUuid: isUuid(mid) });
+    }
+  };
+
+  const inspectEntry = (entry, fallbackKey = "") => {
+    if (!entry || typeof entry !== "object") return;
+    const attrs = entry.attributes && typeof entry.attributes === "object" ? entry.attributes : entry;
+    const settings =
+      (attrs.settings && typeof attrs.settings === "object" ? attrs.settings : null) ||
+      (entry.settings && typeof entry.settings === "object" ? entry.settings : null) ||
+      {};
+    const rateParams =
+      (attrs.rate_params && typeof attrs.rate_params === "object" ? attrs.rate_params : null) ||
+      (entry.rate_params && typeof entry.rate_params === "object" ? entry.rate_params : null) ||
+      {};
+
+    const mappingId =
+      entry.mapping_id ||
+      attrs.mapping_id ||
+      (isUuid(entry.id) ? entry.id : "") ||
+      (isUuid(attrs.id) ? attrs.id : "") ||
+      (isUuid(fallbackKey) ? fallbackKey : "") ||
+      "";
+
+    const isActive = attrs.is_active !== false && entry.is_active !== false;
+
+    if (mappingId) {
+      const listingCandidates = [
+        settings.listing_id,
+        settings.parent_listing_id,
+        attrs.listing_id,
+        attrs.parent_listing_id,
+        entry.listing_id,
+        entry.parent_listing_id,
+        rateParams.listing_id,
+        rateParams.parent_listing_id,
+        rateParams.room_id
+      ];
+      for (const cand of listingCandidates) {
+        if (cand !== undefined && cand !== null && String(cand).trim() !== "") {
+          recordPair(cand, mappingId, isActive);
+        }
+      }
+    }
+
+    // Handle action/listings items exposing `{ id: "738341871324660878", mapping_id: "<uuid>" }` or `mappings: [...]`
+    if (entry.id && !isUuid(entry.id)) {
+      if (entry.mapping_id) recordPair(entry.id, entry.mapping_id, isActive);
+      if (attrs.mapping_id) recordPair(entry.id, attrs.mapping_id, isActive);
+      const subMappings = Array.isArray(entry.mappings)
+        ? entry.mappings
+        : (Array.isArray(attrs.mappings) ? attrs.mappings : []);
+      for (const sub of subMappings) {
+        const subMid = typeof sub === "string" ? sub : (sub?.id || sub?.mapping_id || "");
+        if (subMid && isUuid(subMid)) {
+          recordPair(entry.id, subMid, sub?.is_active !== false);
+        }
+      }
+    }
+  };
+
+  const inspectCollection = (col) => {
+    if (!col) return;
+    if (Array.isArray(col)) {
+      for (const item of col) inspectEntry(item);
+    } else if (typeof col === "object") {
+      for (const [k, v] of Object.entries(col)) {
+        if (v && typeof v === "object") {
+          inspectEntry(v, k);
+        } else if (typeof v === "string" && isUuid(v)) {
+          recordPair(k, v, true);
+        }
+      }
+    }
+  };
+
+  if (channelResponse) {
+    const chData = channelResponse?.data || channelResponse;
+    const chAttrs = chData?.attributes || chData || {};
+    inspectCollection(chAttrs.rate_plans);
+    inspectCollection(chAttrs.mappings);
+    inspectCollection(chAttrs.known_mappings);
+    inspectCollection(chAttrs.settings?.mappings);
+    inspectCollection(chAttrs.settings?.rate_plans);
+    inspectCollection(chAttrs.settings?.listings);
+    inspectCollection(chData?.relationships?.known_mappings?.data);
+    inspectCollection(chData?.relationships?.mappings?.data);
+    inspectCollection(channelResponse?.included);
+  }
+
+  if (mappingsResponse) {
+    const mData = mappingsResponse?.data ?? mappingsResponse;
+    inspectCollection(mData);
+    inspectCollection(mappingsResponse?.included);
+  }
+
+  if (actionListingsResponse) {
+    const aData = actionListingsResponse?.data ?? actionListingsResponse;
+    inspectCollection(Array.isArray(aData) ? aData : (aData?.listings || aData?.data || aData));
+  }
+
+  const out = {};
+  for (const [lid, info] of map.entries()) {
+    out[lid] = info.mappingId;
+  }
+  return out;
+}
+
 const channexHttpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 10,
@@ -1612,14 +1747,101 @@ export class ChannexClient {
     };
   }
 
+  async listChannelMappings(channelId, options = {}) {
+    if (!channelId) throw new Error("channelId é obrigatório para listChannelMappings.");
+    return this.request("GET", `/channels/${channelId}/mappings`, null, options);
+  }
+
+  async listAirbnbChannelListings(channelId, options = {}) {
+    if (!channelId) throw new Error("channelId é obrigatório para listAirbnbChannelListings.");
+    return this.request("GET", `/channels/${channelId}/action/listings`, null, options);
+  }
+
+  /**
+   * Resolves Channex mapping UUIDs for Airbnb listing IDs via:
+   * 1. Explicit overrides (`options.listingMappingIds` / `db.settings.channex_config.airbnbListingMappings`)
+   * 2. `GET /api/v1/channels/{channelId}` (`rate_plans` / `known_mappings` / `mappings` / `included`)
+   * 3. `GET /api/v1/channels/{channelId}/mappings` (when any target listingId is still unresolved)
+   * 4. `GET /api/v1/channels/{channelId}/action/listings` (final fallback when still unresolved)
+   *
+   * @param {string} channelId
+   * @param {string[]} [targetListingIds=[]]
+   * @param {object} [options={}]
+   * @returns {Promise<Record<string, string>>}
+   */
+  async resolveAirbnbListingMappings(channelId, targetListingIds = [], options = {}) {
+    const resolvedMap = {};
+    const dbSavedMap = this.db?.settings?.channex_config?.airbnbListingMappings;
+    if (dbSavedMap && typeof dbSavedMap === "object") {
+      for (const [k, v] of Object.entries(dbSavedMap)) {
+        if (k && v) resolvedMap[String(k).trim()] = String(v).trim();
+      }
+    }
+    if (options.listingMappingIds && typeof options.listingMappingIds === "object") {
+      for (const [k, v] of Object.entries(options.listingMappingIds)) {
+        if (k && v) resolvedMap[String(k).trim()] = String(v).trim();
+      }
+    }
+
+    const targets = (Array.isArray(targetListingIds) ? targetListingIds : [])
+      .map((id) => String(id || "").trim())
+      .filter(Boolean);
+
+    const hasUnresolvedTargets = () =>
+      targets.length === 0
+        ? Object.keys(resolvedMap).length === 0
+        : targets.some((id) => !CHANNEX_UUID_REGEX.test(id) && !resolvedMap[id]);
+
+    if (!hasUnresolvedTargets()) {
+      return resolvedMap;
+    }
+
+    let channelResponse = null;
+    try {
+      channelResponse = await this.getChannel(channelId, options);
+      Object.assign(resolvedMap, extractAirbnbListingMappingMap({ channelResponse }));
+    } catch (_) {
+      // Non-fatal: continue to fallback discovery endpoints
+    }
+
+    const probeOpts = { ...options, maxRetries: 0 };
+
+    if (hasUnresolvedTargets()) {
+      try {
+        const mappingsResponse = await this.listChannelMappings(channelId, probeOpts);
+        Object.assign(resolvedMap, extractAirbnbListingMappingMap({ mappingsResponse }));
+      } catch (_) {
+        // Non-fatal: some Channex environments/mocks do not expose GET /channels/:id/mappings
+      }
+    }
+
+    if (hasUnresolvedTargets()) {
+      try {
+        const actionListingsResponse = await this.listAirbnbChannelListings(channelId, probeOpts);
+        Object.assign(resolvedMap, extractAirbnbListingMappingMap({ actionListingsResponse }));
+      } catch (_) {
+        // Non-fatal: continue cleanly with whatever mappings were resolved
+      }
+    }
+
+    // Re-apply explicit overrides with highest precedence
+    if (options.listingMappingIds && typeof options.listingMappingIds === "object") {
+      for (const [k, v] of Object.entries(options.listingMappingIds)) {
+        if (k && v) resolvedMap[String(k).trim()] = String(v).trim();
+      }
+    }
+
+    return resolvedMap;
+  }
+
   /**
    * Synchronizes Airbnb listing pricing_settings (cleaning/pet/extra guest/0% discounts)
    * and availability_settings (booking_lead_time=13 & allow_rtb_below_booking_lead_time=false on Twins)
-   * through Channex channel mapping endpoints.
+   * through Channex channel mapping endpoints, resolving Airbnb numeric listing_id -> Channex mapping UUID first.
    *
    * @param {object} params
    * @param {object} [options]
-   * @returns {Promise<{ ok: boolean, airbnbChannelId: string, summary: object, results: Array<object> }>}
+   * @returns {Promise<{ ok: boolean, airbnbChannelId: string, summary: object, resolvedMappings: Record<string, string>, warnings: string[], results: Array<object> }>}
    */
   async syncAirbnbChannelListingFees(
     {
@@ -1652,38 +1874,97 @@ export class ChannexClient {
       twinCutoffHour
     });
 
+    const targetListingIds = computed.listings.map((item) => item.listingId);
+    const resolvedMappings =
+      targetListingIds.length > 0
+        ? await this.resolveAirbnbListingMappings(channelId, targetListingIds, options)
+        : {};
+
     const results = [];
+    const warnings = [];
+    let syncedCount = 0;
+
     for (const item of computed.listings) {
-      const pricingRes = await this.request(
-        "PUT",
-        `/channels/${channelId}/mappings/${encodeURIComponent(item.listingId)}/pricing_settings`,
-        { pricing_settings: item.pricing_settings },
-        options
-      );
-      let availabilityRes = null;
-      if (item.isTwin || options.syncAllAvailabilitySettings === true) {
-        availabilityRes = await this.request(
+      const rawId = String(item.listingId || "").trim();
+      const isAlreadyUuid = CHANNEX_UUID_REGEX.test(rawId);
+      const isNumericAirbnbId = /^\d{5,}$/.test(rawId);
+      const mappedUuid = resolvedMappings[rawId] || (isAlreadyUuid ? rawId : "");
+
+      if (!mappedUuid && isNumericAirbnbId && options.allowRawNumericListingIdFallback !== true) {
+        const warnMsg = `Airbnb listing_id ${rawId} não possui mapping_id UUID encontrado no canal ${channelId} (verifique o mapeamento do anúncio na Channex).`;
+        warnings.push(warnMsg);
+        results.push({
+          listingId: rawId,
+          mappingId: null,
+          planType: item.planType,
+          isTwin: item.isTwin,
+          skipped: true,
+          warning: warnMsg,
+          pricing_settings: item.pricing_settings,
+          availability_settings: item.availability_settings,
+          pricingRes: null,
+          availabilityRes: null
+        });
+        continue;
+      }
+
+      // Clean fallback: use resolved mapping UUID when available, or raw ID for non-numeric/custom test IDs
+      const targetMappingId = mappedUuid || rawId;
+      try {
+        const pricingRes = await this.request(
           "PUT",
-          `/channels/${channelId}/mappings/${encodeURIComponent(item.listingId)}/availability_settings`,
-          { availability_settings: item.availability_settings },
+          `/channels/${channelId}/mappings/${encodeURIComponent(targetMappingId)}/pricing_settings`,
+          { pricing_settings: item.pricing_settings },
           options
         );
+        let availabilityRes = null;
+        if (item.isTwin || options.syncAllAvailabilitySettings === true) {
+          availabilityRes = await this.request(
+            "PUT",
+            `/channels/${channelId}/mappings/${encodeURIComponent(targetMappingId)}/availability_settings`,
+            { availability_settings: item.availability_settings },
+            options
+          );
+        }
+        syncedCount += 1;
+        results.push({
+          listingId: rawId,
+          mappingId: targetMappingId,
+          planType: item.planType,
+          isTwin: item.isTwin,
+          pricing_settings: item.pricing_settings,
+          availability_settings: item.availability_settings,
+          pricingRes,
+          availabilityRes
+        });
+      } catch (listingErr) {
+        const errMsg = `Listing ${rawId} (mapping ${targetMappingId}): ${listingErr?.message || listingErr}`;
+        warnings.push(errMsg);
+        results.push({
+          listingId: rawId,
+          mappingId: targetMappingId,
+          planType: item.planType,
+          isTwin: item.isTwin,
+          error: errMsg,
+          pricing_settings: item.pricing_settings,
+          availability_settings: item.availability_settings,
+          pricingRes: null,
+          availabilityRes: null
+        });
       }
-      results.push({
-        listingId: item.listingId,
-        planType: item.planType,
-        isTwin: item.isTwin,
-        pricing_settings: item.pricing_settings,
-        availability_settings: item.availability_settings,
-        pricingRes,
-        availabilityRes
-      });
+    }
+
+    if (computed.listings.length > 0 && syncedCount === 0 && options.throwOnAllFailed !== false) {
+      throw new Error(warnings.join(" | ") || `Nenhum anúncio Airbnb pôde ser sincronizado no canal ${channelId}.`);
     }
 
     return {
-      ok: true,
+      ok: syncedCount > 0 || computed.listings.length === 0,
+      ...(warnings.length > 0 && syncedCount > 0 ? { partial: true } : {}),
       airbnbChannelId: channelId,
       summary: computed.summary,
+      resolvedMappings,
+      warnings,
       results
     };
   }

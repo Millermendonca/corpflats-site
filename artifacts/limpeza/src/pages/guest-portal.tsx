@@ -5444,10 +5444,10 @@ export default function GuestPortal() {
               : "Controle de privacidade para reposição diária do frigobar"
 
           const inactiveDescription = isB2b
-            ? "Ative o modo Não Perturbe caso prefira que a equipe de governança (arrumação diária) e a equipe de reposição do frigobar não entrem no seu flat."
+            ? "Ative o modo Não Perturbe caso prefira que a equipe de governança (arrumação diária) e a equipe de reposição do frigobar não entrem no seu flat. Enquanto estiver desativado, entendemos que o acesso da equipe (sempre anunciado na porta) está autorizado."
             : includesBreakfastDishes
-              ? "Ative o modo Não Perturbe caso prefira que ninguém entre no seu flat para recolher as louças do café da manhã nem para conferência/reposição diária do frigobar."
-              : "Sua reserva não possui entrada diária de camareira — apenas a equipe de reposição passa diariamente para conferir o frigobar. Ative abaixo caso prefira que ninguém bata ou entre no seu flat."
+              ? "Ative o modo Não Perturbe caso prefira que ninguém entre no seu flat para recolher as louças do café da manhã nem para conferência/reposição diária do frigobar. Enquanto estiver desativado, entendemos que o acesso da equipe (sempre anunciado na porta) está autorizado."
+              : "Sua reserva não possui entrada diária de camareira — apenas a equipe de reposição passa diariamente para conferir o frigobar. Ative abaixo caso prefira que ninguém bata ou entre no seu flat; enquanto estiver desativado, entendemos que a entrada para conferência (sempre anunciada na porta) está autorizada."
 
           const activeDescription =
             activeMode === "today"
@@ -6132,7 +6132,7 @@ export default function GuestPortal() {
                     Regras dos Flats & Contrato
                   </span>
                   <span className="text-[11px] text-[#5B6673] block truncate mt-0.5">
-                    🚭 Não fumante • 🐾 Pet até 10 kg • 👥 Capacidade: {reservation.guestCount || 1} {(reservation.guestCount || 1) === 1 ? "hóspede" : "hóspedes"}
+                    🚭 Não fumante • 🚪 Acesso/Não Perturbe • 🐾 Pet até 10 kg • 👥 Capacidade: {reservation.guestCount || 1} {(reservation.guestCount || 1) === 1 ? "hóspede" : "hóspedes"}
                   </span>
                 </div>
               </div>
@@ -6143,10 +6143,16 @@ export default function GuestPortal() {
 
             {openRulesSection && (
               <div className="px-4 pb-4 pt-3 border-t border-[#EFEAE2] space-y-3 text-xs">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-[#5B6673]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[#5B6673]">
                   <div className="p-3 bg-rose-50/75 border border-rose-200/80 rounded-xl">
                     <span className="font-extrabold text-rose-900 block mb-0.5">🚭 100% Não Fumante</span>
                     <span className="text-[11px] text-rose-800">Proibido fumar nos quartos e sacadas. Sujeito a taxa de higienização.</span>
+                  </div>
+                  <div className="p-3 bg-[#FAF7F2] border border-[#C5A059]/40 rounded-xl">
+                    <span className="font-extrabold text-[#091E26] block mb-0.5">🚪 Acesso da Equipe &amp; Não Perturbe</span>
+                    <span className="text-[11px]">
+                      Nossa equipe entra (com anúncio na porta) para conferência de frigobar, limpeza (quando contratada) e remoção de louças do café. Caso não queira a entrada, ative o <strong className="text-[#091E26]">Não Perturbe</strong> — se não estiver ativo, entendemos que está autorizado.
+                    </span>
                   </div>
                   <div className="p-3 bg-[#FAF7F2] border border-[#E7E0D5] rounded-xl">
                     <span className="font-extrabold text-[#091E26] block mb-0.5">🐾 Pet de Pequeno Porte</span>

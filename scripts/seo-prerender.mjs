@@ -69,8 +69,8 @@ export const PUBLIC_LEGAL_PAGES_CATALOG = {
     h1: "Termos de Serviço e Condições de Hospedagem",
     ogImageUrl: `${OFFICIAL_ORIGIN}/previews/v3/termos-preview.jpg`,
     imageAlt: "Termos de Serviço & Hospedagem • CorpFlats",
-    lastUpdatedIso: "2026-12-10",
-    lastUpdatedLabel: "10 de dezembro de 2026",
+    lastUpdatedIso: "2026-12-11",
+    lastUpdatedLabel: "11 de dezembro de 2026",
   },
 };
 
@@ -377,6 +377,10 @@ export const PUBLIC_SEO_PAGES_CATALOG = {
       {
         q: "Qual é a política de cancelamento e reembolso?",
         a: "Cancelamento gratuito com 100% de reembolso até 24 horas antes das 14:00 do dia do check-in. Faltando menos de 24 horas para o check-in, é cobrado 100% do valor da reserva.",
+      },
+      {
+        q: "A equipe entra no flat durante a estadia? Como funciona o Modo Não Perturbe?",
+        a: "Durante a estadia, nossa equipe identificada pode entrar no flat em horário operacional (sempre após bater e se anunciar na porta) para conferência e reposição do frigobar, remoção de louças do café da manhã (a partir das 10:00) e limpeza/arrumação quando contratada ou inclusa no plano. Caso não deseje a entrada, basta ativar o Modo Não Perturbe pelo Portal do Hóspede ou pela TV do flat — enquanto estiver desativado, entendemos que o acesso para esses serviços está autorizado.",
       },
     ],
   },
@@ -1498,7 +1502,8 @@ function buildLegalSsrSemanticSnapshotHtml(spec) {
       `<section><h2>2. Reservas, Pagamentos e NFS-e</h2><p>Reservas diretas contam com 5% de desconto no PIX, pagamento por cartão ou faturamento corporativo B2B aprovado, além de emissão automática de Nota Fiscal de Serviços Eletrônica (NFS-e Nacional).</p></section>` +
       `<section><h2>3. Check-in Digital (14h), Check-out (12h) e Acesso</h2><p>Check-in a partir das 14:00 e check-out até as 12:00. O acesso ao flat e a retirada do cartão NFC na recepção 24h dependem da conclusão prévia do check-in digital com documento oficial e selfie do titular.</p></section>` +
       `<section><h2>4. Cancelamento e No-Show</h2><p>Cancelamento gratuito com reembolso integral até 24 horas antes do check-in (até as 14:00 do dia anterior à entrada). Cancelamentos após esse prazo, No-Show ou saída antecipada não geram reembolso.</p></section>` +
-      `<section><h2>5. Regras da Casa, Política Pet e Responsabilidade</h2><p>Limite de até 3 ocupantes conforme reserva; visitantes não podem pernoitar; política Pet permite até 2 cães de pequeno porte (até 10 kg, taxa R$ 40,00 por cão/estadia); proibido fumar nos flats e dependências; áreas comuns (jacuzzi aquecida, saunas, academia e salão de jogos, sem piscina) funcionam das 06:00 às 22:00; 1 vaga coberta rotativa inclusa; extravio de cartão NFC sujeito à taxa de R$ 15,00 e limpeza extra opcional de R$ 70,00.</p></section>`;
+      `<section><h2>5. Regras da Casa, Política Pet e Responsabilidade</h2><p>Limite de até 3 ocupantes conforme reserva; visitantes não podem pernoitar; política Pet permite até 2 cães de pequeno porte (até 10 kg, taxa R$ 40,00 por cão/estadia); proibido fumar nos flats e dependências; áreas comuns (jacuzzi aquecida, saunas, academia e salão de jogos, sem piscina) funcionam das 06:00 às 22:00; 1 vaga coberta rotativa inclusa; extravio de cartão NFC sujeito à taxa de R$ 15,00 e limpeza extra opcional de R$ 70,00.</p></section>` +
+      `<section><h2>6. Acesso da Equipe ao Flat e Modo Não Perturbe</h2><p>Durante a estadia, a equipe identificada da CorpFlats poderá acessar o flat (mediante anúncio prévio na porta) para conferência/reposição do frigobar, remoção de louças do café da manhã (a partir das 10:00) e limpeza quando contratada ou inclusa no plano. Caso o hóspede não deseje a entrada, deve ativar o Modo Não Perturbe no Portal do Hóspede ou na TV do flat; enquanto desativado, entende-se que o acesso para esses serviços está autorizado (ressalvadas emergências, segurança e conferência pós-check-out).</p></section>`;
 
   return (
     `<main id="ssr-seo-snapshot" data-seo-route="${escapeHtml(spec.slug)}" style="min-height:100vh;background:#F8FAFC;color:#1E293B;font-family:Inter,system-ui,-apple-system,sans-serif;">` +

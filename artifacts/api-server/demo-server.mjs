@@ -2772,13 +2772,16 @@ ensureHrCollections(db);
 ensurePowerOutageCollections(db);
 
 // ── Channel Manager (Channex.io v1 & WebBookingPro) Callbacks, Mode, Availability & Pricing ───────────
+// Expõe hooks globais de persistência e disparo imediato de WhatsApp para ingestão OTA (wbp/inbox.mjs)
+globalThis.triggerImmediateWhatsApp = triggerImmediateWhatsApp;
+globalThis.saveDatabase = saveDatabase;
 if (pgPool) {
   wbpStorage.pgPool = pgPool;
 }
 const wbpAlertsManager = getAlertsManager();
 const wbpClient = new WBPClient({ db });
 const channexClient = new ChannexClient({ db });
-const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbpClient, channexClient, alertsManager: wbpAlertsManager, saveDatabase });
+const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbpClient, channexClient, alertsManager: wbpAlertsManager, saveDatabase, triggerImmediateWhatsApp });
 const startTwinCutoffSchedulerSafe = () => {
   const startTwinCutoffScheduler = wbpAriSyncMod.startTwinCutoffScheduler;
   if (typeof startTwinCutoffScheduler === "function") {
@@ -2815,7 +2818,7 @@ wbpAriSync.onTaskLogged = () => {
   } catch (_) {}
 };
 
-const wbpCallbackRouter = createWbpCallbackRouter({ db, storage: wbpStorage, client: wbpClient, channexClient, worker: wbpWorker, alertsManager: wbpAlertsManager, saveDatabase });
+const wbpCallbackRouter = createWbpCallbackRouter({ db, storage: wbpStorage, client: wbpClient, channexClient, worker: wbpWorker, alertsManager: wbpAlertsManager, saveDatabase, triggerImmediateWhatsApp });
 app.use("/api/callback/wbp", wbpCallbackRouter);
 app.use("/api/callback", wbpCallbackRouter);
 
@@ -5733,6 +5736,15 @@ const DEFAULT_PET_RULES = `• Permissão: Permitida a hospedagem exclusivamente
 • Higiene e Cuidados: Proibido dar banho no animal utilizando toalhas ou enxoval do flat, bem como permitir que o pet suba em camas e sofás sem proteção própria.
 • Responsabilidade e Avarias: O titular da reserva responde integralmente por quaisquer danos a móveis, colchões, enxoval de cama/banho, odores ou sujeiras causadas pelo pet, arcando com os custos de reposição ou higienização extraordinária.`;
 
+const HOUSE_RULES_FLAT_ACCESS_BLOCK = `🚪 Acesso da Equipe ao Flat & Modo Não Perturbe
+• Entradas Operacionais Autorizadas: Durante a estadia, nossa equipe devidamente identificada poderá entrar no apartamento em horário operacional para: (i) conferência e reposição do frigobar; (ii) limpeza/arrumação ou troca de enxoval, quando contratada ou inclusa no plano/convênio; e (iii) recolhimento das louças, garrafas térmicas e bandejas do café da manhã (a partir das 10:00h).
+• Como Solicitar Privacidade (Modo Não Perturbe): Caso não deseje a entrada de colaboradores no flat, é necessário ativar o Modo "Não Perturbe" diretamente pelo Portal do Hóspede ou pela TV do apartamento (opção "Apenas Hoje" ou "Durante Toda a Estadia").
+• Autorização Padrão: Caso o Modo "Não Perturbe" não esteja ativado, entenderemos que o acesso da equipe para os serviços acima está autorizado — sempre precedido de batidas e anúncio verbal na porta, seguindo o padrão hoteleiro.
+• Efeitos e Exceções: Enquanto o Modo "Não Perturbe" estiver ativo, os serviços internos (conferência de frigobar, recolhimento de louças e limpeza contratada) ficam suspensos, mantendo-se normalmente a entrega do café da manhã agendado. O recurso não impede o acesso em casos de emergência, segurança, manutenção urgente ou conferência/limpeza final após o check-out.`;
+
+const CONTRACT_TERMS_FLAT_ACCESS_CLAUSES = `3.3. O HÓSPEDE declara ciência e autoriza o acesso da equipe operacional da CorpFlats, devidamente identificada e mediante anúncio prévio na porta, para conferência e reposição do frigobar, remoção de louças e bandejas do café da manhã (a partir das 10:00h) e limpeza/arrumação quando contratada ou inclusa no plano/convênio, sempre que o Modo "Não Perturbe" não estiver ativado.
+3.4. Caso o HÓSPEDE não deseje a entrada da equipe no apartamento, deverá ativar o Modo "Não Perturbe" pelo Portal do Hóspede ou pela TV do flat. Enquanto estiver ativo, os serviços internos correspondentes ficam suspensos (mantendo-se normalmente a entrega do café da manhã agendado), ressalvado o acesso em casos de emergência, segurança, manutenção estrutural urgente ou conferência/limpeza final após o encerramento da estadia (check-out).`;
+
 const DEFAULT_HOUSE_RULES = `TERMOS, REGRAS E CONDIÇÕES DE RESERVA - CORPFLATS
 
 1. REGRAS DA CASA E CONVIVÊNCIA
@@ -5743,6 +5755,8 @@ const DEFAULT_HOUSE_RULES = `TERMOS, REGRAS E CONDIÇÕES DE RESERVA - CORPFLATS
 • Check-out: Até as 12:00h.
 • Check-in Digital Obrigatório: O acesso ao flat e a retirada do cartão na recepção são liberados apenas após a conclusão do check-in digital, com o envio de foto de documento oficial (frente e verso) de todos os ocupantes e selfie do titular da reserva.
 • Identificação da Unidade: O número do apartamento e as instruções detalhadas de acesso serão enviados por mensagem no dia da entrada, até as 14:00h.
+
+${HOUSE_RULES_FLAT_ACCESS_BLOCK}
 
 🐾 Política Pet (Cães de Pequeno Porte)
 • Permissão: Permitida a hospedagem exclusivamente de cães de pequeno porte (até 10 kg e altura de cernelha de até 35–40 cm). Outros animais não são autorizados.
@@ -5784,9 +5798,10 @@ Cláusula 2 – Do Check-in Digital e Acesso
 2.1. O pagamento integral da reserva não isenta a obrigatoriedade da realização prévia do Check-in Digital.
 2.2. O titular da reserva deve fornecer cópia legível de documento oficial de identidade de todos os ocupantes e selfie de validação. O acesso à unidade não será autorizado pelo condomínio caso a identificação não tenha sido concluída.
 
-Cláusula 3 – Da Limpeza e Serviços Adicionais
-3.1. A diária não inclui serviço de limpeza diária de quarto ou arrumação intermediária.
+Cláusula 3 – Da Limpeza, Serviços Internos e Acesso da Equipe
+3.1. A diária padrão não inclui serviço de limpeza diária de quarto ou arrumação intermediária, salvo quando expressamente contratado à parte ou incluso em plano/convênio corporativo.
 3.2. Caso o HÓSPEDE solicite higienização extra durante a estadia, o serviço poderá ser contratado à parte pelo valor de R$ 70,00 por intervenção, incluindo a troca integral de roupas de cama e toalhas.
+${CONTRACT_TERMS_FLAT_ACCESS_CLAUSES}
 
 Cláusula 4 – Da Ausência de Depósito Caução e Reparação de Danos
 4.1. A CorpFlats não exige caução prévio financeiro no momento da reserva.
@@ -6987,7 +7002,7 @@ export function getOfficialFaqSeed() {
   {
     "id": "faq-recolhimento-loucas",
     "question": "O que fazer com as louças e a bandeja após o café da manhã?",
-    "answer": "🍽️ *Recolhimento de Louças & Bandejas:*\n\nAo finalizar o seu café da manhã, pedimos a gentileza de *manter todas as louças, garrafas térmicas, bandejas e porcelanas dentro do próprio apartamento*.\n\n⚠️ *Avisos Importantes:*\n1. *Não deixe a bandeja no corredor* do condomínio por normas prediais e higiene coletiva.\n2. *Não entregue as louças ao restaurante do prédio nem às camareiras do condomínio*, pois todos os utensílios são de propriedade exclusiva da CorpFlats.\n\nNossa equipe interna de governança fará o recolhimento com todo cuidado! 🙏✨",
+    "answer": "🍽️ *Recolhimento de Louças & Bandejas:*\n\nAo finalizar o seu café da manhã, pedimos a gentileza de *manter todas as louças, garrafas térmicas, bandejas e porcelanas dentro do próprio apartamento*.\n\n• *Horário de Recolhimento:* Nossa equipe passa a partir das *10:00h* para retirar as louças (caso queira guardar algum alimento ou bebida, coloque-o dentro do frigobar).\n• *Privacidade (Não Perturbe):* Caso prefira que ninguém entre no flat, basta ativar o *Modo Não Perturbe* no Portal do Hóspede ou na TV do flat (enquanto desativado, entendemos que a entrada está autorizada).\n\n⚠️ *Avisos Importantes:*\n1. *Não deixe a bandeja no corredor* do condomínio por normas prediais e higiene coletiva.\n2. *Não entregue as louças ao restaurante do prédio nem às camareiras do condomínio*, pois todos os utensílios são de propriedade exclusiva da CorpFlats.\n\nNossa equipe interna de governança fará o recolhimento com todo cuidado! 🙏✨",
     "category": "cafe_manha",
     "keywords": [
       "loucas",
@@ -7334,6 +7349,39 @@ export function getOfficialFaqSeed() {
     "approvedAt": "2026-10-11T00:00:00.000Z"
   },
   {
+    "id": "faq-acesso-flat-nao-perturbe",
+    "question": "A equipe entra no flat durante a estadia? Como funciona o Modo Não Perturbe?",
+    "answer": "🚪 *Acesso da Equipe ao Flat & Modo Não Perturbe:*\n\nDurante a estadia, nossa equipe devidamente identificada pode entrar no apartamento em horário operacional (sempre após bater e se anunciar na porta) para:\n• *Conferência e reposição do frigobar*;\n• *Remoção das louças e bandejas do café da manhã* (a partir das 10:00h);\n• *Limpeza/arrumação ou troca de enxoval*, quando contratada à parte ou inclusa no plano/convênio.\n\n🔕 *Prefere que ninguém entre?*\nBasta ativar o *Modo Não Perturbe* diretamente pelo *Portal do Hóspede* ou pela *TV do flat* (opção *Apenas Hoje* ou *Durante Toda a Estadia*). Enquanto estiver ativo, esses serviços internos ficam suspensos (a entrega do café agendado continua normalmente).\n\n✅ *Autorização Padrão:* Caso o Modo Não Perturbe *não* esteja ativado, entendemos que o acesso da equipe para esses serviços está autorizado (ressalvados ainda casos de emergência, segurança ou conferência após o check-out).",
+    "category": "regras_visitas_pets",
+    "keywords": [
+      "nao perturbe",
+      "não perturbe",
+      "dnd",
+      "entrar no flat",
+      "acesso ao flat",
+      "acesso da equipe",
+      "camareira entra",
+      "frigobar conferencia",
+      "conferencia frigobar",
+      "privacidade",
+      "autorizacao entrada"
+    ],
+    "variations": [
+      "Alguém entra no flat durante a hospedagem?",
+      "A camareira ou equipe do frigobar entra no quarto?",
+      "Como faço para ninguém entrar no meu flat?",
+      "Como funciona o Não Perturbe?",
+      "Onde ativo o Não Perturbe?",
+      "Se eu não ativar o Não Perturbe vocês entram no flat?"
+    ],
+    "status": "ativo",
+    "scope": "all",
+    "clientPhones": [],
+    "createdAt": "2026-12-11T00:00:00.000Z",
+    "updatedAt": "2026-12-11T00:00:00.000Z",
+    "approvedAt": "2026-12-11T00:00:00.000Z"
+  },
+  {
     "id": "faq-rule-include-vip-convenio",
     "question": "Qual o procedimento para reservas corporativas com faturamento?",
     "answer": "Prezado parceiro corporativo! Sua empresa possui tarifa comissionada e faturamento direto com a CorpFlats em 15 dias. Basta nos enviar a ordem de serviço ou solicitar a reserva diretamente pelo nosso canal exclusivo de gestão executiva.",
@@ -7386,6 +7434,7 @@ export function seedInitialFaqItems(dbInstance) {
         (existing.answer?.toLowerCase().includes("piscina") && !existing.answer?.toLowerCase().includes("não temos piscina") && !existing.answer?.toLowerCase().includes("não possui piscina"))
       )) ||
       (s.id === "faq-cafe-quarto" && (existing.answer?.includes("06:30") || existing.answer?.includes("07:00"))) ||
+      (s.id === "faq-recolhimento-loucas" && !/n[aã]o\s+perturbe/i.test(String(existing.answer || ""))) ||
       (s.id === "faq-regras-visitas" && Array.isArray(existing.variations) && existing.variations.some(v => String(v).includes("piscina")))
     ) {
       existing.question = s.question;
@@ -86035,6 +86084,49 @@ export function getTariffSettings() {
     } catch (_) {}
   }
 
+  // Migração oficial de Política de Acesso da Equipe ao Flat & Modo Não Perturbe (V1)
+  if (!isNodeTestRunner && (!pgPool || pgHydratedSuccessfully) && !db.tariffSettings.flatAccessDndPolicyV1Migrated) {
+    if (!db.settings) db.settings = {};
+    let settingsPolicyChanged = false;
+
+    if (!db.settings.houseRules || !String(db.settings.houseRules).trim()) {
+      db.settings.houseRules = DEFAULT_HOUSE_RULES;
+      settingsPolicyChanged = true;
+    } else if (!/n[aã]o\s+perturbe/i.test(String(db.settings.houseRules))) {
+      const curRules = String(db.settings.houseRules);
+      if (curRules.includes("🐾 Política Pet")) {
+        db.settings.houseRules = curRules.replace("🐾 Política Pet", `${HOUSE_RULES_FLAT_ACCESS_BLOCK}\n\n🐾 Política Pet`);
+      } else {
+        db.settings.houseRules = `${curRules.trimEnd()}\n\n${HOUSE_RULES_FLAT_ACCESS_BLOCK}`;
+      }
+      settingsPolicyChanged = true;
+    }
+
+    if (!db.settings.contractTerms || !String(db.settings.contractTerms).trim()) {
+      db.settings.contractTerms = DEFAULT_CONTRACT_TERMS;
+      settingsPolicyChanged = true;
+    } else if (!/n[aã]o\s+perturbe/i.test(String(db.settings.contractTerms))) {
+      const curContract = String(db.settings.contractTerms);
+      if (curContract.includes("Cláusula 3 – Da Limpeza e Serviços Adicionais") && curContract.includes("Cláusula 4 –")) {
+        db.settings.contractTerms = curContract
+          .replace("Cláusula 3 – Da Limpeza e Serviços Adicionais", "Cláusula 3 – Da Limpeza, Serviços Internos e Acesso da Equipe")
+          .replace(/\r?\n\r?\nCláusula 4 –/, `\n${CONTRACT_TERMS_FLAT_ACCESS_CLAUSES}\n\nCláusula 4 –`);
+      } else {
+        db.settings.contractTerms = `${curContract.trimEnd()}\n\nCláusula 7 – Do Acesso da Equipe ao Flat e Modo Não Perturbe\n${CONTRACT_TERMS_FLAT_ACCESS_CLAUSES}`;
+      }
+      settingsPolicyChanged = true;
+    }
+
+    if (settingsPolicyChanged) {
+      db.settings.termsAndRules = `${db.settings.houseRules}\n\n=========================================\n\n${db.settings.contractTerms}`;
+    }
+
+    db.tariffSettings.flatAccessDndPolicyV1Migrated = true;
+    try {
+      saveDatabase("settings_flat_access_dnd_policy_v1");
+    } catch (_) {}
+  }
+
   // Sincronização automática de avaliações Google (sempre que DEFAULT_SITE_CONFIG.gbpSyncVersion avançar)
   if (!isNodeTestRunner && (!pgPool || pgHydratedSuccessfully)) {
     if (!db.siteConfig) db.siteConfig = JSON.parse(JSON.stringify(DEFAULT_SITE_CONFIG));
@@ -86069,7 +86161,92 @@ export function getTariffSettings() {
     }
   }
 
+  // Migração única pós-virada Channex (V1): vinculação segura de otaReservationCode das 4 reservas pré-virada,
+  // limpeza de overrides residuais de certificação (2027-11-15..19) e expansão p/ os 7 anúncios Airbnb Sem Café
+  if (!isNodeTestRunner && (!pgPool || pgHydratedSuccessfully) && !db.tariffSettings.channexPostGoLiveCleanupV1) {
+    runChannexPostGoLiveCleanupV1(db);
+  }
+
   return db.tariffSettings;
+}
+
+export function runChannexPostGoLiveCleanupV1(targetDb = db, { skipSave = false } = {}) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  if (!targetDb.tariffSettings) targetDb.tariffSettings = {};
+  if (targetDb.tariffSettings.channexPostGoLiveCleanupV1) return false;
+
+  const stripDiacritics = (v) =>
+    String(v || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase();
+
+  // 1. Preencher otaReservationCode e ota_reservation_code nas 4 reservas pré-virada (apenas se ausente e nome conferindo)
+  const PRE_CUTOVER_OTA_LINKS = [
+    { id: 1181, code: "HMN8BTHQ3K", nameRegex: /\brebec+a\b/i },
+    { id: 1182, code: "HMS45D2NAW", nameRegex: /\blucas\b/i },
+    { id: 1183, code: "6021533858", nameRegex: /\bandreia\b/i },
+    { id: 1184, code: "6859531212", nameRegex: /\bcarolini\b/i }
+  ];
+  const nowIso = new Date().toISOString();
+  if (Array.isArray(targetDb.reservations)) {
+    for (const entry of PRE_CUTOVER_OTA_LINKS) {
+      const resObj = targetDb.reservations.find((r) => r && Number(r.id) === entry.id);
+      if (!resObj) continue;
+      const normName = stripDiacritics(resObj.guestName || resObj.guest?.name || "");
+      if (!entry.nameRegex.test(normName)) continue;
+      let resChanged = false;
+      if (!resObj.otaReservationCode) {
+        resObj.otaReservationCode = entry.code;
+        resChanged = true;
+      }
+      if (!resObj.ota_reservation_code) {
+        resObj.ota_reservation_code = entry.code;
+        resChanged = true;
+      }
+      if (resChanged) {
+        resObj.updatedAt = nowIso;
+      }
+    }
+  }
+
+  // 2. Remover chaves residuais de certificação (/^2027-11-1[5-9]($|_)/) em db.wbpRestrictions?.overrides
+  const certDateKeyRegex = /^2027-11-1[5-9]($|_)/;
+  if (targetDb.wbpRestrictions?.overrides && typeof targetDb.wbpRestrictions.overrides === "object") {
+    for (const key of Object.keys(targetDb.wbpRestrictions.overrides)) {
+      if (certDateKeyRegex.test(key)) {
+        delete targetDb.wbpRestrictions.overrides[key];
+      }
+    }
+  }
+
+  // 3. Unir os 5 novos anúncios Sem Café do Owner Miller em db.settings.channex_config.airbnbSemCafeListingIds (sem duplicar)
+  const EXTRA_MILLER_SEM_CAFE_IDS = [
+    "738344296056913416", // 313
+    "783497341494389309", // 114
+    "555103974358802526", // 116
+    "51864885",           // 605
+    "50921670"            // 712
+  ];
+  const chxCfg = targetDb.settings?.channex_config;
+  if (chxCfg && typeof chxCfg === "object") {
+    if (Array.isArray(chxCfg.airbnbSemCafeListingIds) && chxCfg.airbnbSemCafeListingIds.length > 0) {
+      const existingClean = chxCfg.airbnbSemCafeListingIds.map((v) => String(v).trim()).filter(Boolean);
+      chxCfg.airbnbSemCafeListingIds = Array.from(new Set([...existingClean, ...EXTRA_MILLER_SEM_CAFE_IDS]));
+    }
+    if (Array.isArray(chxCfg.airbnbListings?.semCafeListingIds) && chxCfg.airbnbListings.semCafeListingIds.length > 0) {
+      const existingNested = chxCfg.airbnbListings.semCafeListingIds.map((v) => String(v).trim()).filter(Boolean);
+      chxCfg.airbnbListings.semCafeListingIds = Array.from(new Set([...existingNested, ...EXTRA_MILLER_SEM_CAFE_IDS]));
+    }
+  }
+
+  targetDb.tariffSettings.channexPostGoLiveCleanupV1 = true;
+  if (!skipSave) {
+    try {
+      saveDatabase("channex_post_golive_cleanup_v1");
+    } catch (_) {}
+  }
+  return true;
 }
 
 export function getTariffOverrides() {
