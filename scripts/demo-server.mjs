@@ -87149,6 +87149,20 @@ app.get("/api/tariffs/calendar", (req, res) => {
   const allChannelFees = buildOtaFeeSyncSchedule(db);
   const activeChannelFees = allChannelFees[normChan] || allChannelFees.direct;
 
+  const toDecCommLocal = (v, fallback) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return n > 1 ? Math.min(0.95, n / 100) : Math.min(0.95, n);
+  };
+  const b1CommFrac = toDecCommLocal(tarSettings.bookingSemCafeCommissionPct ?? tarSettings.channelMarkups?.booking?.commissionPct, 0.15);
+  const b2CommFrac = toDecCommLocal(tarSettings.bookingComCafeCommissionPct ?? tarSettings.channelMarkups?.bookingComCafe?.commissionPct, 0.18);
+  const airCommFrac = toDecCommLocal(tarSettings.airbnbCommissionPct ?? tarSettings.channelMarkups?.airbnb?.commissionPct, 0.1821);
+  const geniusMarkupPctVal = Math.max(0, Number(tarSettings.bookingGeniusMarkupPct ?? 17.65));
+  const comCafeExtraNetVal = Math.max(0, Number(tarSettings.comCafeExtraGuestNet ?? bfSurchargeBase ?? 20));
+  const airbnbExtraGuestGross = comCafeExtraNetVal > 0 ? Math.max(30, Math.ceil(comCafeExtraNetVal / (1 - airCommFrac))) : 0;
+  const canonicalTotalUnits = getCanonicalFlats(db).length || 19;
+  const twinCutoffHourCal = Math.min(23, Math.max(0, Math.round(Number(tarSettings.twinCutoffHour ?? 11))));
+
   const daysInMonth = new Date(year, m, 0).getDate();
   const days = [];
 
@@ -87157,7 +87171,7 @@ app.get("/api/tariffs/calendar", (req, res) => {
     const dObj = new Date(Date.UTC(year, m - 1, day, 12, 0, 0));
     const dayOfWeek = dObj.getUTCDay();
     const isWeekend = (dayOfWeek === 5 || dayOfWeek === 6);
-    const rate = calculateDailyRate(flatId || null, dayStr, channel);
+    const ratePixSemCafe = round2(calculateDailyRate(flatId || null, dayStr, "direct"));
     const override = findEffectiveTariffOverride(flatId || null, dayStr, channel);
 
     const scopedComCafeOv = findEffectiveTariffOverride(flatId || null, dayStr, channel, "com_cafe");
@@ -87167,17 +87181,60 @@ app.get("/api/tariffs/calendar", (req, res) => {
     const hasComCafeOverride = hasScopedComCafeOv || hasGlobalComCafeOv;
     const comCafeOverrideNumeric = hasScopedComCafeOv ? Number(scopedComCafeOv.rate) : (hasGlobalComCafeOv ? Number(globalComCafeOvVal) : null);
     const hasIndepComCafe = Number(tarSettings.comCafeBaseRate) > 0;
-    const comCafeExtraChan = Math.round(Number(tarSettings.comCafeExtraGuestNet ?? bfSurchargeBase) * (1 + chanMarkupPct) * 100) / 100;
-    const scopedComCafeAppliesMarkup = hasScopedComCafeOv && String(scopedComCafeOv.channel || "all").toLowerCase().trim() === "all";
-    const rateComCafe1 = hasScopedComCafeOv
-      ? Math.round(Number(scopedComCafeOv.rate) * (scopedComCafeAppliesMarkup ? (1 + chanMarkupPct) : 1) * 100) / 100
+    const rawWkndPct = Number(tarSettings.weekendMarkupPct ?? wbpState.settings?.weekendMarkupPct ?? 0.15);
+    const wkndFrac = Number.isFinite(rawWkndPct) && rawWkndPct > 0 ? (rawWkndPct > 1 ? rawWkndPct / 100 : rawWkndPct) : 0;
+    const wkndMult = isWeekend ? (1 + wkndFrac) : 1.0;
+    const ratePixComCafe1 = hasScopedComCafeOv
+      ? round2(Number(scopedComCafeOv.rate))
       : hasGlobalComCafeOv
-        ? Math.round(Number(globalComCafeOvVal) * (1 + chanMarkupPct) * 100) / 100
+        ? round2(Number(globalComCafeOvVal))
         : (hasIndepComCafe
-            ? Math.round(Number(tarSettings.comCafeBaseRate) * (1 + chanMarkupPct) * 100) / 100
-            : Math.round((rate + bfForChannel) * 100) / 100);
-    const rateComCafe2 = Math.round((rateComCafe1 + comCafeExtraChan) * 100) / 100;
-    const rateComCafe3 = Math.round((rateComCafe2 + comCafeExtraChan + extraBedForChannel) * 100) / 100;
+            ? round2(Number(tarSettings.comCafeBaseRate) * wkndMult)
+            : round2(ratePixSemCafe + bfSurchargeBase));
+    const ratePixComCafe2 = round2(ratePixComCafe1 + comCafeExtraNetVal);
+
+    const booking1NoGenius = round2(ratePixSemCafe / (1 - b1CommFrac));
+    const booking1Rack = round2(booking1NoGenius * (1 + geniusMarkupPctVal / 100));
+    const booking1Genius15 = round2(booking1Rack * 0.85);
+    const booking2ComCafe1 = round2(ratePixComCafe1 / (1 - b2CommFrac));
+    const booking2ComCafe2 = round2(ratePixComCafe2 / (1 - b2CommFrac));
+    const airbnbSemCafe = round2(ratePixSemCafe / (1 - airCommFrac));
+    const airbnbComCafe1 = round2(ratePixComCafe1 / (1 - airCommFrac));
+    const airbnbComCafe2 = round2(airbnbComCafe1 + airbnbExtraGuestGross);
+
+    const rate =
+      normChan === "booking"
+        ? booking1Rack
+        : normChan === "booking_com_cafe"
+          ? booking2ComCafe1
+          : normChan === "airbnb"
+            ? airbnbSemCafe
+            : ratePixSemCafe;
+    const rateComCafe1 =
+      normChan === "booking" || normChan === "booking_com_cafe"
+        ? booking2ComCafe1
+        : normChan === "airbnb"
+          ? airbnbComCafe1
+          : ratePixComCafe1;
+    const rateComCafe2 =
+      normChan === "booking" || normChan === "booking_com_cafe"
+        ? booking2ComCafe2
+        : normChan === "airbnb"
+          ? airbnbComCafe2
+          : ratePixComCafe2;
+    const rateComCafe3 = round2(rateComCafe2 + comCafeExtraNetVal + extraBedForChannel);
+
+    let freeTotal = canonicalTotalUnits;
+    let freeQueen = canonicalTotalUnits;
+    let freeTwin = 0;
+    try {
+      const catAvail = wbpAvailabilityMod.calculateCanonicalAvailabilityByCategory(db, dayStr, {
+        twinCutoffHour: twinCutoffHourCal
+      });
+      freeTotal = Number(catAvail.totalFree ?? canonicalTotalUnits);
+      freeQueen = Number(catAvail.queen ?? freeTotal);
+      freeTwin = Number(catAvail.twin ?? 0);
+    } catch (_) {}
 
     days.push({
       date: dayStr,
@@ -87189,6 +87246,26 @@ app.get("/api/tariffs/calendar", (req, res) => {
       rateComCafe1,
       rateComCafe2,
       rateComCafe3,
+      ratePixSemCafe,
+      ratePixComCafe1,
+      ratePixComCafe2,
+      freeTotal,
+      freeQueen,
+      freeTwin,
+      totalUnits: canonicalTotalUnits,
+      channelQuotes: {
+        directSemCafe: ratePixSemCafe,
+        directComCafe1: ratePixComCafe1,
+        directComCafe2: ratePixComCafe2,
+        booking1Rack,
+        booking1Genius15,
+        booking1NoGenius,
+        booking2ComCafe1,
+        booking2ComCafe2,
+        airbnbSemCafe,
+        airbnbComCafe1,
+        airbnbComCafe2
+      },
       hasOverride: Boolean(override),
       override: override || null,
       hasComCafeOverride,

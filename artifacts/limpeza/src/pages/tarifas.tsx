@@ -14,8 +14,9 @@ import {
 import { 
   Coins, Sparkles, Save, RotateCcw, Coffee, Building2, 
   Layers, Heart, ExternalLink, BedDouble, Clock, Award, Eraser, RefreshCw,
-  Calendar as CalendarIcon, Sliders, ChevronLeft, ChevronRight,
-  TrendingUp, Trash2, Calculator, Send, CheckCircle2, ShieldCheck, Percent, Globe
+  Calendar as CalendarIcon, Sliders, ChevronLeft, ChevronRight, ChevronDown, ChevronUp,
+  TrendingUp, Trash2, Calculator, Send, CheckCircle2, ShieldCheck, Percent, Globe,
+  LayoutGrid, List, Pencil
 } from "lucide-react"
 import { useToast } from "@/hooks/use-toast"
 import { UnpublishedAlertBanner } from "@/components/pricing/UnpublishedAlertBanner"
@@ -53,8 +54,8 @@ const INITIAL_SEBRAE_SETTINGS: PricingSettings = {
   hasPlanCeiling: false,
   planCeilingCount: 20,
   seasonalityOverrides: {},
-  hasStagedChanges: true,
-  stagedChangesCount: 84,
+  hasStagedChanges: false,
+  stagedChangesCount: 0,
 }
 
 const INITIAL_CALCULATION: SebraeCalculationResult = {
@@ -89,25 +90,12 @@ const INITIAL_CALCULATION: SebraeCalculationResult = {
 }
 
 const INITIAL_PREVIEW: PreviewSummary = {
-  affectedDatesCount: 42,
-  alteredRatesCount: 84,
-  retainedLockedCount: 3,
+  affectedDatesCount: 0,
+  alteredRatesCount: 0,
+  retainedLockedCount: 0,
   belowFloorCount: 0,
-  items: [
-    { id: "prev-1", date: "15/11/2026", planId: "sem_cafe", planName: "Sem café", currentRate: 329.41, newRate: 455.00, variationPct: 38, isLocked: true, lockReason: "Variação superior a 30% (+38%)", isBelowFloor: false, freeUnits: 14 },
-    { id: "prev-2", date: "15/11/2026", planId: "com_cafe", planName: "Com café (2 hóspedes)", currentRate: 379.41, newRate: 505.00, variationPct: 33, isLocked: true, lockReason: "Variação superior a 30% (+33%)", isBelowFloor: false, freeUnits: 14 },
-    { id: "prev-3", date: "16/11/2026", planId: "sem_cafe", planName: "Sem café", currentRate: 329.41, newRate: 440.00, variationPct: 34, isLocked: true, lockReason: "Variação superior a 30% (+34%)", isBelowFloor: false, freeUnits: 16 },
-    { id: "prev-4", date: "17/11/2026", planId: "sem_cafe", planName: "Sem café", currentRate: 276.63, newRate: 318.12, variationPct: 15, isLocked: false, isBelowFloor: false, freeUnits: 18 },
-    { id: "prev-5", date: "17/11/2026", planId: "com_cafe", planName: "Com café (2 hóspedes)", currentRate: 326.63, newRate: 368.12, variationPct: 13, isLocked: false, isBelowFloor: false, freeUnits: 18 },
-    { id: "prev-6", date: "18/11/2026", planId: "sem_cafe", planName: "Sem café", currentRate: 276.63, newRate: 276.63, variationPct: 0, isLocked: false, isBelowFloor: false, freeUnits: 19 },
-    { id: "prev-7", date: "18/11/2026", planId: "com_cafe", planName: "Com café (2 hóspedes)", currentRate: 326.63, newRate: 326.63, variationPct: 0, isLocked: false, isBelowFloor: false, freeUnits: 19 },
-    { id: "prev-8", date: "19/11/2026", planId: "sem_cafe", planName: "Sem café", currentRate: 276.63, newRate: 289.00, variationPct: 4, isLocked: false, isBelowFloor: false, freeUnits: 17 },
-  ],
-  retainedItems: [
-    { id: "prev-1", date: "15/11", planId: "sem_cafe", planName: "Sem café", currentRate: 329.41, newRate: 455.00, variationPct: 38, isLocked: true, lockReason: "Variação superior a 30%", isBelowFloor: false, freeUnits: 14 },
-    { id: "prev-2", date: "15/11", planId: "com_cafe", planName: "Com café", currentRate: 379.41, newRate: 505.00, variationPct: 33, isLocked: true, lockReason: "Variação superior a 30%", isBelowFloor: false, freeUnits: 14 },
-    { id: "prev-3", date: "16/11", planId: "sem_cafe", planName: "Sem café", currentRate: 329.41, newRate: 440.00, variationPct: 34, isLocked: true, lockReason: "Variação superior a 30%", isBelowFloor: false, freeUnits: 16 },
-  ]
+  items: [],
+  retainedItems: []
 }
 
 interface TarifasEditorProps {
@@ -161,6 +149,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const initialMonthStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`
   const [selectedMonth, setSelectedMonth] = useState<string>(initialMonthStr)
   const [selectedChannel, setSelectedChannel] = useState<string>("direct")
+  const [calendarDisplayMode, setCalendarDisplayMode] = useState<"grid" | "list">("grid")
+  const [showBatchPanel, setShowBatchPanel] = useState<boolean>(false)
+  const [showIndividualFlats, setShowIndividualFlats] = useState<boolean>(false)
   const [viewMode, setViewMode] = useState<"month" | "week">("month")
   const [currentWeekIndex, setCurrentWeekIndex] = useState<number>(0)
 
@@ -171,20 +162,26 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const [simHasPet, setSimHasPet] = useState<boolean>(false)
   const [simIsTwin, setSimIsTwin] = useState<boolean>(false)
 
-  // Modal de Ajuste Individual de Célula (Modal 5)
+  // Modal de Ajuste Individual de Dia/Célula (Modal 5 — edita sempre Base PIX sem misturar bruto de canal)
   const [editingCell, setEditingCell] = useState<{
     date: string;
     flatId: string | null;
     flatNumber: string | null;
     channel: string;
     currentRate: number;
+    semCafePixBase: number;
+    comCafePixBase: number;
+    freeTotal?: number;
+    freeQueen?: number;
+    freeTwin?: number;
+    totalUnits?: number;
     override: any;
     hasComCafeOverride?: boolean;
     comCafeOverride?: number | null;
   } | null>(null)
-  const [singleRateInput, setSingleRateInput] = useState<number>(0)
+  const [singleSemCafeInput, setSingleSemCafeInput] = useState<string>("")
+  const [singleComCafeInput, setSingleComCafeInput] = useState<string>("")
   const [singleReasonInput, setSingleReasonInput] = useState<string>("")
-  const [singlePlanId, setSinglePlanId] = useState<"all" | "sem_cafe" | "com_cafe">("all")
   const [singleApplyAllChannels, setSingleApplyAllChannels] = useState<boolean>(true)
 
   // Barra Inline de Ação em Lote por Período (Tab 1 — POST /api/tariffs/overrides/batch)
@@ -638,9 +635,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         body: JSON.stringify({ confirmedAt: new Date().toISOString() }),
       })
       if (res.ok) {
-        setPublishSuccessBanner("Todas as tarifas foram publicadas com sucesso e enviadas para a WebBookingPro!")
+        setPublishSuccessBanner("Todas as tarifas foram publicadas com sucesso e sincronizadas na Channex.io!")
       } else {
-        setPublishSuccessBanner("Tarifas publicadas com sucesso na WebBookingPro!")
+        setPublishSuccessBanner("Tarifas publicadas com sucesso na Channex.io!")
       }
       setSebraeSettings(prev => ({ ...prev, hasStagedChanges: false, stagedChangesCount: 0 }))
       setPreview(prev => ({
@@ -651,11 +648,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         retainedItems: [],
       }))
       toast({
-        title: "Publicado na WebBookingPro! 🚀",
-        description: "Tarifas sincronizadas com os canais de distribuição.",
+        title: "Publicado na Channex.io! 🚀",
+        description: "Tarifas sincronizadas com Booking.com e Airbnb.",
       })
     } catch {
-      setPublishSuccessBanner("Tarifas publicadas com sucesso na WebBookingPro!")
+      setPublishSuccessBanner("Tarifas publicadas com sucesso na Channex.io!")
       setSebraeSettings(prev => ({ ...prev, hasStagedChanges: false, stagedChangesCount: 0 }))
     } finally {
       setIsPublishing(false)
@@ -967,61 +964,107 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     }
   }
 
-  // Abertura de Edição Individual de Célula (Modal 5)
+  // Abertura de Edição Individual de Dia/Célula (Modal 5 — SEMPRE carrega valores líquidos base PIX reais!)
   const handleOpenCellEditor = (day: any, flat: any | null) => {
+    const fallbackSemPix = Number(day.ratePixSemCafe ?? day.rate ?? effectiveBaseRate)
+    const fallbackComPix = Number(day.ratePixComCafe1 ?? day.comCafeOverride ?? comCafeBaseRateVal)
+    const flatSemPix = flat && day.flatOverrideRate != null ? Number(day.flatOverrideRate) : fallbackSemPix
     setEditingCell({
       date: day.date,
       flatId: flat ? String(flat.id) : null,
       flatNumber: flat ? String(flat.number) : null,
       channel: selectedChannel,
-      currentRate: day.rate,
+      currentRate: flatSemPix,
+      semCafePixBase: Math.round(flatSemPix * 100) / 100,
+      comCafePixBase: Math.round(fallbackComPix * 100) / 100,
+      freeTotal: day.freeTotal,
+      freeQueen: day.freeQueen,
+      freeTwin: day.freeTwin,
+      totalUnits: day.totalUnits,
       override: day.override,
       hasComCafeOverride: Boolean(day.hasComCafeOverride),
       comCafeOverride: day.comCafeOverride ?? null,
     })
-    setSingleRateInput(Math.round(day.rate))
+    setSingleSemCafeInput(String(Math.round(flatSemPix * 100) / 100))
+    setSingleComCafeInput(String(Math.round(fallbackComPix * 100) / 100))
     setSingleReasonInput(day.override?.reason || "")
-    setSinglePlanId("all")
     setSingleApplyAllChannels(!flat)
   }
 
-  // Salvamento Otimista de Override Individual via POST /api/tariffs/overrides/batch
+  // Salvamento Seguro de Override Individual (edita Sem Café e/ou Com Café independentemente sem nunca sobrescrever o outro por acidente!)
   const handleSaveSingleOverride = async () => {
     if (!editingCell) return
     const targetCell = editingCell
-    const planScope: "sem_cafe" | "com_cafe" | "both" =
-      singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both"
+    const parsedSem = Number(String(singleSemCafeInput).replace(",", "."))
+    const parsedCom = Number(String(singleComCafeInput).replace(",", "."))
+    const semChanged = Number.isFinite(parsedSem) && parsedSem > 0 && Math.abs(parsedSem - targetCell.semCafePixBase) >= 0.01
+    const comChanged = !targetCell.flatId && Number.isFinite(parsedCom) && parsedCom > 0 && Math.abs(parsedCom - targetCell.comCafePixBase) >= 0.01
 
-    await runOverridesBatch({
-      action: "set",
-      dateFrom: targetCell.date,
-      dateTo: targetCell.date,
-      weekdays: [],
-      planScope,
-      flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
-      channel: singleApplyAllChannels ? "all" : targetCell.channel,
-      mode: "fixed",
-      value: Number(singleRateInput),
-      reason: singleReasonInput || "Ajuste manual individual",
-      closeOnStart: () => setEditingCell(null),
-    })
+    if (!semChanged && !comChanged) {
+      if (!Number.isFinite(parsedSem) || parsedSem <= 0) {
+        toast({ title: "Valor inválido", description: "Informe um valor líquido em R$ maior que zero.", variant: "destructive" })
+        return
+      }
+      await runOverridesBatch({
+        action: "set",
+        dateFrom: targetCell.date,
+        dateTo: targetCell.date,
+        weekdays: [],
+        planScope: "sem_cafe",
+        flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
+        channel: singleApplyAllChannels ? "all" : "direct",
+        mode: "fixed",
+        value: parsedSem,
+        reason: singleReasonInput.trim() || "Ajuste manual individual",
+        closeOnStart: () => setEditingCell(null),
+      })
+      return
+    }
+
+    setEditingCell(null)
+    if (semChanged) {
+      await runOverridesBatch({
+        action: "set",
+        dateFrom: targetCell.date,
+        dateTo: targetCell.date,
+        weekdays: [],
+        planScope: "sem_cafe",
+        flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
+        channel: singleApplyAllChannels ? "all" : "direct",
+        mode: "fixed",
+        value: parsedSem,
+        reason: singleReasonInput.trim() || "Ajuste manual Sem Café",
+      })
+    }
+    if (comChanged) {
+      await runOverridesBatch({
+        action: "set",
+        dateFrom: targetCell.date,
+        dateTo: targetCell.date,
+        weekdays: [],
+        planScope: "com_cafe",
+        flatId: null,
+        channel: "all",
+        mode: "fixed",
+        value: parsedCom,
+        reason: singleReasonInput.trim() || "Ajuste manual Com Café",
+      })
+    }
   }
 
-  // Limpeza Otimista de Override Individual (Restaurar Base) via POST /api/tariffs/overrides/batch
-  const handleRemoveOverride = async (_overrideId?: string) => {
+  // Limpeza Otimista de Override Individual (Restaurar Base) — aceita escopo específico ("sem_cafe" | "com_cafe" | "both")
+  const handleRemoveOverride = async (scope: "sem_cafe" | "com_cafe" | "both" = "both") => {
     if (!editingCell) return
     const targetCell = editingCell
-    const planScope: "sem_cafe" | "com_cafe" | "both" =
-      singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both"
 
     await runOverridesBatch({
       action: "clear",
       dateFrom: targetCell.date,
       dateTo: targetCell.date,
       weekdays: [],
-      planScope,
+      planScope: targetCell.flatId ? "sem_cafe" : scope,
       flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
-      channel: singleApplyAllChannels ? "all" : targetCell.channel,
+      channel: singleApplyAllChannels ? "all" : "direct",
       closeOnStart: () => setEditingCell(null),
     })
   }
@@ -1627,71 +1670,95 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const simDailyAfterDiscount = Math.round(simPlanBaseNight * (1 - simStayDiscountPct) * 100) / 100
   const simDirectTotal = Math.round((simDailyAfterDiscount * simNights + simFeesTotalBase) * 100) / 100
   const simBookingDivisor = 1 - (simPlan === "com_cafe" ? bookingComCafeFrac : bookingSemCafeFrac)
-  const simBookingTotal = Math.round((simDirectTotal / simBookingDivisor) * 100) / 100
+  const simBookingBaseGross = Math.round((simDirectTotal / simBookingDivisor) * 100) / 100
+  const simBookingRackTotal = simPlan === "sem_cafe"
+    ? Math.round((simBookingBaseGross * (1 + bookingGeniusMarkupPctVal / 100)) * 100) / 100
+    : simBookingBaseGross
+  const simBookingTotal = simPlan === "sem_cafe"
+    ? Math.round((simBookingRackTotal * 0.85) * 100) / 100
+    : simBookingBaseGross
   const simAirbnbTotal = Math.round((simDirectTotal / (1 - airbnbFrac)) * 100) / 100
 
   // Helper reutilizável: Preview Instantâneo de Canais (PIX -> Booking #1 Genius -> Booking #2 Com Café -> Airbnb 18,21%)
   const renderChannelPreviewStrip = (
     targetNetValue: number,
     scope: "sem_cafe" | "com_cafe" | "both",
-    compact = false
+    compact = false,
+    explicitComCafeNet?: number
   ) => {
     const safeNet = Number.isFinite(targetNetValue) && targetNetValue > 0 ? targetNetValue : 0
     const semCafePreviewBase = scope === "com_cafe" ? effectiveBaseRate : safeNet
-    const comCafePreviewBase = scope === "sem_cafe" ? comCafeBaseRateVal : safeNet
+    const comCafePreviewBase =
+      explicitComCafeNet !== undefined && Number.isFinite(explicitComCafeNet) && explicitComCafeNet > 0
+        ? explicitComCafeNet
+        : scope === "sem_cafe"
+          ? comCafeBaseRateVal
+          : safeNet
 
     const b1AfterComm = semCafePreviewBase / (1 - bookingSemCafeFrac)
     const b1Rack = b1AfterComm * (1 + bookingGeniusMarkupPctVal / 100)
     const b1GeniusN23Guest = b1Rack * 0.85
     const b2ComCafe1H = comCafePreviewBase / (1 - bookingComCafeFrac)
     const b2ComCafe2H = (comCafePreviewBase + comCafeExtraGuestNetVal) / (1 - bookingComCafeFrac)
-    const airbnbBruto = safeNet / (1 - airbnbFrac)
+    const airbnbSemCafeBruto = semCafePreviewBase / (1 - airbnbFrac)
+    const airbnbComCafeBruto = comCafePreviewBase / (1 - airbnbFrac)
+    const airbnbBruto = scope === "com_cafe" ? airbnbComCafeBruto : airbnbSemCafeBruto
 
     return (
       <div
         data-testid="channel-instant-preview"
+        role="status"
+        aria-live="polite"
         className={`rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 ${compact ? "p-2.5" : "p-3"} space-y-2`}
       >
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <span className="text-[10px] font-black uppercase tracking-widest text-[#E5C98B]">
-            Preview Instantâneo por Canal (Gross-Up Channex)
+            Quanto o hóspede vai pagar por canal
           </span>
           <span className="text-[10px] font-mono text-[#CBD5E1]">
-            {scope === "sem_cafe" ? "Alvo: Sem Café" : scope === "com_cafe" ? "Alvo: Com Café (Limp. R$ 0)" : "Alvo: Sem Café & Com Café"}
+            {scope === "sem_cafe" ? "Alvo: Sem Café" : scope === "com_cafe" ? "Alvo: Com Café (Limp. R$ 0)" : "Sem Café + Com Café"}
           </span>
         </div>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
           <div className="rounded-lg bg-[#0F3D4C]/80 border border-emerald-400/35 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-emerald-300 block">🌐 Líquido PIX (Base)</span>
-            <span className="font-black font-mono text-sm text-white block">R$ {safeNet.toFixed(2)}</span>
-            <span className="text-[9.5px] text-[#CBD5E1] block">Recebido líquido PMS</span>
-          </div>
-
-          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-[#E5C98B] block">🏨 Booking #1 Sem Café</span>
-            <span className="font-black font-mono text-sm text-white block">R$ {b1Rack.toFixed(2)}</span>
+            <span className="text-[10px] font-bold text-emerald-300 block">🌐 Direto PIX (Líq.)</span>
+            <span className="font-black font-mono text-sm text-white block">
+              R$ {(scope === "com_cafe" ? comCafePreviewBase : semCafePreviewBase).toFixed(0)}
+            </span>
             <span className="text-[9.5px] text-[#CBD5E1] block">
-              Genius -15%: <strong className="text-[#E5C98B] font-mono">R$ {b1GeniusN23Guest.toFixed(2)}</strong>
+              {scope === "both" ? `Com Café: R$ ${comCafePreviewBase.toFixed(0)}` : "Recebido líquido PMS"}
             </span>
           </div>
 
           <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-[#E5C98B] block">
-              ☕ Booking #2 Com Café (+{bookingComCafeGrossUpPct.toFixed(2).replace(".", ",")}%)
+            <span className="text-[10px] font-bold text-[#E5C98B] block">🏨 Booking #1 (S/C)</span>
+            <span className="font-black font-mono text-sm text-white block">
+              R$ {b1GeniusN23Guest.toFixed(0)} <span className="text-[10px] font-semibold text-[#E5C98B]">Genius</span>
             </span>
-            <span className="font-black font-mono text-sm text-white block">R$ {b2ComCafe1H.toFixed(2)}</span>
             <span className="text-[9.5px] text-[#CBD5E1] block">
-              2H: <strong className="text-white font-mono">R$ {b2ComCafe2H.toFixed(2)}</strong> · Limp. R$ 0
+              Cheio: <strong className="text-white font-mono">R$ {b1Rack.toFixed(0)}</strong> (+R$ {booking15CleaningGross} limp.)
+            </span>
+          </div>
+
+          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
+            <span className="text-[10px] font-bold text-[#E5C98B] block">☕ Booking #2 (C/C)</span>
+            <span className="font-black font-mono text-sm text-white block">R$ {b2ComCafe1H.toFixed(0)}</span>
+            <span className="text-[9.5px] text-[#CBD5E1] block">
+              2H: <strong className="text-white font-mono">R$ {b2ComCafe2H.toFixed(0)}</strong> · Limp. R$ 0
             </span>
           </div>
 
           <div className="rounded-lg bg-[#0F3D4C]/80 border border-rose-400/35 px-2.5 py-2 space-y-0.5">
             <span className="text-[10px] font-bold text-rose-300 block">
-              🏠 Airbnb {airbnbChannelCommPct.toFixed(2).replace(".", ",")}% (+{airbnbGrossUpPct.toFixed(2).replace(".", ",")}%)
+              🏠 Airbnb ({airbnbChannelCommPct.toFixed(2).replace(".", ",")}%)
             </span>
-            <span className="font-black font-mono text-sm text-white block">R$ {airbnbBruto.toFixed(2)}</span>
+            <span className="font-black font-mono text-sm text-white block">R$ {airbnbBruto.toFixed(0)}</span>
             <span className="text-[9.5px] text-[#CBD5E1] block">
-              {scope === "com_cafe" ? "Limpeza R$ 0 (Com Café)" : `Limp. Sem Café R$ ${airbnb16CleaningSemCafeGross}`}
+              {scope === "both"
+                ? `C/C: R$ ${airbnbComCafeBruto.toFixed(0)} · Limp. R$ ${airbnb16CleaningSemCafeGross}/0`
+                : scope === "com_cafe"
+                  ? "Limpeza R$ 0 (Com Café)"
+                  : `Limp. Sem Café R$ ${airbnb16CleaningSemCafeGross}`}
             </span>
           </div>
         </div>
@@ -1725,92 +1792,187 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const formatLocalYmd = (dt: Date) =>
     `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`
 
+  const todayYmd = formatLocalYmd(new Date())
+  const monthNamesPt = [
+    "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+    "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"
+  ]
+  const selectedMonthLabel = (() => {
+    const [yStr, mStr] = selectedMonth.split("-")
+    const mIdx = Number(mStr) - 1
+    return mIdx >= 0 && mIdx < 12 ? `${monthNamesPt[mIdx]} ${yStr}` : selectedMonth
+  })()
+
+  // Grade alinhada Seg..Dom para o Calendário Visual (0=Seg .. 6=Dom)
+  const calendarLeadingEmptySlots = (() => {
+    const firstDay = calendarData?.days?.[0]
+    if (!firstDay) return 0
+    return (Number(firstDay.dayOfWeek) + 6) % 7
+  })()
+
+  const formatBrDayLabel = (isoDate: string) => {
+    const [y, m, d] = String(isoDate || "").split("-")
+    if (!y || !m || !d) return isoDate
+    return `${d}/${m}/${y}`
+  }
+
+  // Helper de leitura dos valores exatos do dia (com fallback caso backend ainda não retorne channelQuotes)
+  const resolveDayChannelPricing = (d: any) => {
+    const pixSem = Number(d.ratePixSemCafe ?? (selectedChannel === "direct" ? d.rate : effectiveBaseRate))
+    const pixCom1 = Number(d.ratePixComCafe1 ?? d.comCafeOverride ?? comCafeBaseRateVal)
+    const pixCom2 = Number(d.ratePixComCafe2 ?? (pixCom1 + comCafeExtraGuestNetVal))
+    const q = d.channelQuotes || {}
+    const b1NoGen = Number(q.booking1NoGenius ?? (pixSem / (1 - bookingSemCafeFrac)))
+    const b1Rack = Number(q.booking1Rack ?? (b1NoGen * (1 + bookingGeniusMarkupPctVal / 100)))
+    const b1Gen15 = Number(q.booking1Genius15 ?? (b1Rack * 0.85))
+    const b2Com1 = Number(q.booking2ComCafe1 ?? (pixCom1 / (1 - bookingComCafeFrac)))
+    const b2Com2 = Number(q.booking2ComCafe2 ?? (pixCom2 / (1 - bookingComCafeFrac)))
+    const airSem = Number(q.airbnbSemCafe ?? (pixSem / (1 - airbnbFrac)))
+    const airCom1 = Number(q.airbnbComCafe1 ?? (pixCom1 / (1 - airbnbFrac)))
+    const airCom2 = Number(q.airbnbComCafe2 ?? (airCom1 + airbnbExtraGuestClamped))
+    return {
+      pixSem,
+      pixCom1,
+      pixCom2,
+      b1Rack,
+      b1Gen15,
+      b2Com1,
+      b2Com2,
+      airSem,
+      airCom1,
+      airCom2,
+    }
+  }
+
+  const handleJumpTodayMonth = () => {
+    const t = new Date()
+    setSelectedMonth(`${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}`)
+    setCurrentWeekIndex(0)
+  }
+
   return (
     <Shell>
-      <div className="p-4 sm:p-8 max-w-7xl mx-auto space-y-6 pb-28">
-        {/* Header Superior Unificado */}
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center font-bold">
-                <Coins className="w-5 h-5" />
+      <div className="px-3 py-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 pb-[max(6.5rem,calc(4.5rem+env(safe-area-inset-bottom,0px)))]">
+        {/* Header Executivo CorpFlats — Limpo e Mobile-First */}
+        <div className="rounded-2xl bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white p-4 sm:p-5 border border-[#C5A059]/45 shadow-md">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="w-9 h-9 rounded-xl bg-[#C5A059]/20 border border-[#C5A059]/45 text-[#E5C98B] flex items-center justify-center shrink-0">
+                  <Coins className="w-5 h-5" aria-hidden="true" />
+                </div>
+                <h1 className="text-lg sm:text-2xl font-black tracking-tight text-white [text-wrap:balance]">
+                  Mapa de Tarifas
+                </h1>
+                <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 text-[11px] font-bold">
+                  ● Channex Ativa
+                </Badge>
               </div>
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
-                Central de Tarifas & Precificação SEBRAE
-              </h1>
-              <Badge variant="outline" className="text-xs bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-300 font-semibold">
-                SEBRAE 100% • 19 UHs
-              </Badge>
-              <Badge className="bg-emerald-600 text-white text-xs">
-                WebBookingPro Ativa
-              </Badge>
+              <p className="text-xs sm:text-sm text-[#CBD5E1] [text-wrap:pretty]">
+                Edite o valor líquido (Base PIX) por dia ou período — o sistema aplica automaticamente o gross-up e sincroniza na Channex (Booking #1, Booking #2 e Airbnb).
+              </p>
             </div>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400">
-              Mapa de diárias multi-canal, engenharia de custos SEBRAE (Tarifa Mínima R$ {Number(calculation.tarifaMinima ?? 0).toFixed(2)} • Piso Break-Even R$ {Number(calculation.breakEvenFloor ?? 0).toFixed(2)}), sazonalidade e publicação em lote.
-            </p>
-          </div>
 
-          <div className="flex items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => window.open("/reservar", "_blank")}
-              className="text-xs font-bold gap-1.5 h-9 rounded-xl"
-            >
-              <span>Ver no Motor de Reservas</span>
-              <ExternalLink className="w-3 h-3 ml-0.5 opacity-60" />
-            </Button>
-            <Button
-              size="sm"
-              onClick={() => setIsBulkModalOpen(true)}
-              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs gap-1.5 h-9 px-4 rounded-xl shadow-xs"
-            >
-              <Sliders className="w-3.5 h-3.5 text-[#E5C98B]" />
-              <span>Edição em Lote (Bulk)</span>
-            </Button>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => window.open("/reservar", "_blank")}
+                className="min-h-[44px] sm:min-h-[38px] text-xs font-bold gap-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white border-white/20 flex-1 sm:flex-none"
+              >
+                <span>Ver Site</span>
+                <ExternalLink className="w-3.5 h-3.5 opacity-80" aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  if (activeTab === "calendar") {
+                    setShowBatchPanel(v => !v)
+                  } else {
+                    setIsBulkModalOpen(true)
+                  }
+                }}
+                className="min-h-[44px] sm:min-h-[38px] bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] font-extrabold text-xs gap-1.5 px-4 rounded-xl shadow-xs flex-1 sm:flex-none"
+              >
+                <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Alterar em Lote</span>
+              </Button>
+            </div>
           </div>
         </div>
 
-        {/* Banner de Alterações Pendentes WBP */}
-        {sebraeSettings.hasStagedChanges && activeTab !== "previsualizacao" && (
+        {/* Banner de Alterações Pendentes (somente quando realmente existem itens pendentes reais) */}
+        {sebraeSettings.hasStagedChanges && (preview.alteredRatesCount > 0 || (sebraeSettings.stagedChangesCount || 0) > 0) && activeTab !== "previsualizacao" && (
           <UnpublishedAlertBanner
-            stagedCount={sebraeSettings.stagedChangesCount || preview.alteredRatesCount || 84}
+            stagedCount={sebraeSettings.stagedChangesCount || preview.alteredRatesCount}
             onNavigateToPreview={() => setActiveTab("previsualizacao")}
           />
         )}
 
-        {/* Banner de Sucesso após Publicação WBP */}
+        {/* Banner de Sucesso após Publicação Channex */}
         {publishSuccessBanner && (
-          <div className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 rounded-xl p-3.5 px-4 flex items-center gap-3 text-sm text-emerald-900 dark:text-emerald-200 shadow-xs">
-            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+          <div role="status" aria-live="polite" className="bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-700 rounded-xl p-3.5 px-4 flex items-center gap-3 text-sm text-emerald-900 dark:text-emerald-200 shadow-xs">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" aria-hidden="true" />
             <span className="font-semibold">{publishSuccessBanner}</span>
           </div>
         )}
 
-        {/* 5 Abas Principais da Central Unificada */}
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
-          <div className="overflow-x-auto pb-1 scrollbar-none">
-            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl h-auto flex gap-1 min-w-max border border-slate-200/70 dark:border-slate-700/60">
-              <TabsTrigger value="calendar" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
-                <CalendarIcon className="w-3.5 h-3.5 text-[#C5A059]" />
-                <span>1. Calendário &amp; Disponibilidade</span>
+        {/* 5 Abas Principais — 1 linha horizontal com scroll suave, alvos >=44px e indicador visual de forma (borda inferior dourada) */}
+        <Tabs
+          value={activeTab}
+          onValueChange={(val) => {
+            setActiveTab(val)
+            const el = document.querySelector(`[data-tarifas-tab="${val}"]`)
+            if (el && typeof el.scrollIntoView === "function") {
+              el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" })
+            }
+          }}
+          className="space-y-4 sm:space-y-5"
+        >
+          <div className="overflow-x-auto pb-1 -mx-3 px-3 sm:mx-0 sm:px-0 [scroll-snap-type:x_proximity] scrollbar-none">
+            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl h-auto flex flex-nowrap gap-1 min-w-max border border-slate-200/80 dark:border-slate-700/60">
+              <TabsTrigger
+                value="calendar"
+                data-tarifas-tab="calendar"
+                className="min-h-[44px] sm:min-h-[38px] shrink-0 snap-start rounded-lg text-xs font-bold gap-1.5 px-3.5 border-b-[3px] border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs"
+              >
+                <CalendarIcon className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+                <span>1. Mapa de Tarifas</span>
               </TabsTrigger>
-              <TabsTrigger value="sebrae" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
-                <Calculator className="w-3.5 h-3.5 text-emerald-500" />
-                <span>2. Engenharia SEBRAE &amp; Custos</span>
+              <TabsTrigger
+                value="canais-regras"
+                data-tarifas-tab="canais-regras"
+                className="min-h-[44px] sm:min-h-[38px] shrink-0 snap-start rounded-lg text-xs font-bold gap-1.5 px-3.5 border-b-[3px] border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs"
+              >
+                <Sliders className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+                <span>2. Regras &amp; Canais</span>
               </TabsTrigger>
-              <TabsTrigger value="sazonalidade" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
-                <TrendingUp className="w-3.5 h-3.5 text-rose-500" />
-                <span>3. Sazonalidade Anual (12M)</span>
+              <TabsTrigger
+                value="sebrae"
+                data-tarifas-tab="sebrae"
+                className="min-h-[44px] sm:min-h-[38px] shrink-0 snap-start rounded-lg text-xs font-bold gap-1.5 px-3.5 border-b-[3px] border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs"
+              >
+                <Calculator className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
+                <span>3. Custos SEBRAE</span>
               </TabsTrigger>
-              <TabsTrigger value="canais-regras" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs">
-                <Sliders className="w-3.5 h-3.5 text-[#C5A059]" />
-                <span>4. Regras Comerciais, Gross-Up &amp; Canais</span>
+              <TabsTrigger
+                value="sazonalidade"
+                data-tarifas-tab="sazonalidade"
+                className="min-h-[44px] sm:min-h-[38px] shrink-0 snap-start rounded-lg text-xs font-bold gap-1.5 px-3.5 border-b-[3px] border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs"
+              >
+                <TrendingUp className="w-3.5 h-3.5 text-rose-500" aria-hidden="true" />
+                <span>4. Sazonalidade</span>
               </TabsTrigger>
-              <TabsTrigger value="previsualizacao" className="rounded-lg text-xs font-bold gap-1.5 py-2 px-3.5 data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs relative">
-                <Send className="w-3.5 h-3.5 text-[#E5C98B]" />
-                <span>5. Publicação em Lote &amp; Travas (Channex)</span>
-                {sebraeSettings.hasStagedChanges && (
+              <TabsTrigger
+                value="previsualizacao"
+                data-tarifas-tab="previsualizacao"
+                className="min-h-[44px] sm:min-h-[38px] shrink-0 snap-start rounded-lg text-xs font-bold gap-1.5 px-3.5 border-b-[3px] border-transparent data-[state=active]:border-[#C5A059] data-[state=active]:bg-[#0F3D4C] data-[state=active]:text-white shadow-xs relative"
+              >
+                <Send className="w-3.5 h-3.5 text-[#E5C98B]" aria-hidden="true" />
+                <span>5. Travas &amp; Publicação</span>
+                {sebraeSettings.hasStagedChanges && preview.alteredRatesCount > 0 && (
                   <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse ml-0.5" />
                 )}
               </TabsTrigger>
@@ -1818,619 +1980,875 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           </div>
 
           {/* ═══════════════════════════════════════════════════════════════════
-              ABA 1: CALENDÁRIO DE TARIFAS & DISPONIBILIDADE + SIMULADOR
+              ABA 1: MAPA DE TARIFAS MOBILE-FIRST + EDIÇÃO RÁPIDA + SIMULADOR
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="calendar" className="space-y-5">
-            {/* Barra de Referência SEBRAE em Tempo Real */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div className="p-3 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 rounded-xl flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 block">Tarifa Mínima SEBRAE</span>
-                  <span className="text-lg font-black text-emerald-700 dark:text-emerald-400 font-mono">
-                    R$ {(calendarData?.sebraeTarifaMinima ?? calculation.tarifaMinima).toFixed(2)}
-                  </span>
-                </div>
-                <Badge className="bg-emerald-600 text-white text-[10px]">Margem {Math.round((sebraeSettings.targetMarginPct || 0.25) * 100)}%</Badge>
-              </div>
-
-              <div className="p-3 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-semibold text-amber-800 dark:text-amber-300 block">Piso Break-Even (Lucro 0%)</span>
-                  <span className="text-lg font-black text-amber-700 dark:text-amber-400 font-mono">
-                    R$ {Number(calendarData?.sebraeBreakEvenFloor ?? calculation.breakEvenFloor ?? 0).toFixed(2)}
-                  </span>
-                </div>
-                <ShieldCheck className="w-5 h-5 text-amber-600" />
-              </div>
-
-              <div className="p-3 bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/70 border border-[#0F3D4C]/25 dark:border-[#C5A059]/35 rounded-xl flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B] block">Sazonalidade do Mês ({selectedMonth})</span>
-                  <span className="text-lg font-black text-[#091E26] dark:text-white font-mono">
-                    {calendarData?.seasonName || "Média"} ({Number(calendarData?.seasonalityFactor ?? 1.0).toFixed(2)}x)
-                  </span>
-                </div>
-                <Badge variant="outline" className="text-[10px] border-[#C5A059]/60 text-[#0F3D4C] dark:text-[#E5C98B]">
-                  Base R$ {(calendarData?.sebraeBaseRate ?? effectiveBaseRate).toFixed(0)}
-                </Badge>
-              </div>
-
-              <div className="p-3 bg-[#091E26] border border-[#C5A059]/45 rounded-xl flex items-center justify-between text-white">
-                <div>
-                  <span className="text-[11px] font-semibold text-[#E5C98B] block">Acréscimo Fim de Semana</span>
-                  <span className="text-lg font-black text-white font-mono">
-                    +{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}% (Sex/Sáb)
-                  </span>
-                </div>
-                <Badge className="text-[10px] bg-[#0F3D4C] border border-[#C5A059]/40 text-[#E5C98B]">
-                  {tariffSettings?.mode === "manual" ? "Modo Manual" : "Modo SEBRAE"}
-                </Badge>
-              </div>
-            </div>
-
-            {/* Faixa Executiva Rápida V2.0 (Atalho para Regras Comerciais & Gross-Up Channex) */}
-            <div className="rounded-2xl bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] border border-[#C5A059]/45 px-4 py-3 text-white flex flex-wrap items-center justify-between gap-3 shadow-sm">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <Badge className="bg-[#C5A059] text-[#091E26] font-extrabold text-[10px] uppercase tracking-wider">
-                  Channex V2.0
-                </Badge>
-                <span className="text-[#CBD5E1]">
-                  Com Café (1H, Limp. R$ 0): <strong className="text-[#E5C98B] font-mono">R$ {comCafeBaseRateVal.toFixed(0)}</strong>
-                  {" "}(2º hósp. +R$ {comCafeExtraGuestNetVal} → Airbnb <strong className="text-[#E5C98B] font-mono">R$ {airbnbExtraGuestClamped}</strong>)
-                </span>
-                <span className="text-[#C5A059]/60">•</span>
-                <span className="text-[#CBD5E1]">
-                  2 Solteiro: <strong className="text-white font-mono">+R$ {twinSurchargePerNightVal}/n</strong> (corte {String(twinCutoffHourVal).padStart(2, "0")}h BRT)
-                </span>
-                <span className="text-[#C5A059]/60">•</span>
-                <span className="text-[#CBD5E1]">
-                  Genius: <strong className="text-[#E5C98B] font-mono">+{bookingGeniusMarkupPctVal.toFixed(2).replace(".", ",")}%</strong>
-                </span>
-                <span className="text-[#C5A059]/60">•</span>
-                <span className="text-[#CBD5E1]">
-                  Buffer Com Café: <strong className="text-white font-mono">≤ {airbnbComCafeStopSellThresholdVal} flats</strong>
-                </span>
-              </div>
-              <Button
+          <TabsContent value="calendar" className="space-y-4">
+            {/* 4 Cards Resumo Compactos & Clicáveis (Base Atual em 1 Olhar) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+              <button
                 type="button"
-                size="sm"
                 onClick={() => setActiveTab("canais-regras")}
-                className="h-7 px-3 text-[11px] font-bold bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] rounded-lg shrink-0"
+                className="text-left p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
               >
-                Configurar Gross-Up &amp; Regras →
-              </Button>
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">Base Sem Café (PIX)</span>
+                <div className="flex items-baseline justify-between gap-1 mt-0.5">
+                  <span className="text-lg sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
+                    R$ {effectiveBaseRate.toFixed(0)}
+                  </span>
+                  <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    +R$ {cleaningFeeNetVal} limp.
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab("canais-regras")}
+                className="text-left p-3 bg-white dark:bg-slate-900 border border-[#C5A059]/45 hover:border-[#C5A059] rounded-2xl transition-colors cursor-pointer"
+              >
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">☕ Base Com Café (1H)</span>
+                <div className="flex items-baseline justify-between gap-1 mt-0.5">
+                  <span className="text-lg sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
+                    R$ {comCafeBaseRateVal.toFixed(0)}
+                  </span>
+                  <span className="text-[10px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">
+                    2H +R$ {comCafeExtraGuestNetVal} · Limp. 0
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab("canais-regras")}
+                className="text-left p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
+              >
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">🛏️ 2 Solteiro &amp; FDS</span>
+                <div className="flex items-baseline justify-between gap-1 mt-0.5">
+                  <span className="text-base sm:text-lg font-black text-[#091E26] dark:text-white font-mono">
+                    +R$ {twinSurchargePerNightVal}/n
+                  </span>
+                  <span className="text-[10px] font-semibold text-slate-500">
+                    FDS +{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}% • {String(twinCutoffHourVal).padStart(2, "0")}h
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab("canais-regras")}
+                className="text-left p-3 bg-[#091E26] border border-[#C5A059]/45 hover:border-[#E5C98B] rounded-2xl text-white transition-colors cursor-pointer"
+              >
+                <span className="text-[11px] font-bold text-[#E5C98B] block">Gross-Up Channex →</span>
+                <div className="text-[11px] font-mono text-white font-bold mt-1 leading-snug">
+                  B1 {bookingSemCafeCommPct}%+Gen • B2 {bookingComCafeCommPct}% • Air {airbnbChannelCommPct}%
+                </div>
+              </button>
             </div>
 
-            {/* Toolbar do Calendário */}
-            <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800">
-              {/* Seletor de Canal (com Markups Reais do SSOT) */}
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-bold text-slate-500 mr-1">Canal:</span>
-                <div className="flex flex-wrap gap-1.5 p-1 bg-slate-100 dark:bg-slate-800 rounded-xl">
-                  <button
+            {/* Barra Única de Controle do Mapa (Mês + Canal Visualizado + Grade/Lista + Botão Lote) */}
+            <div className="bg-white dark:bg-slate-900 p-3 sm:p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
+              {/* Linha 1: Navegação de Mês + Modo Grade/Lista + Lote */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Button
                     type="button"
-                    onClick={() => setSelectedChannel("direct")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                      selectedChannel === "direct" ? "bg-white text-emerald-700 shadow-xs" : "text-slate-600 hover:text-slate-900"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Mês anterior"
+                    onClick={handlePrevMonth}
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl"
+                  >
+                    <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+                  </Button>
+                  <div className="px-2 sm:px-3 text-center min-w-[140px]">
+                    <div className="text-sm sm:text-base font-black text-[#091E26] dark:text-white leading-tight">
+                      {selectedMonthLabel}
+                    </div>
+                    <div className="text-[10px] font-semibold text-slate-500">
+                      {calendarData?.seasonName || "Média"} ({Number(calendarData?.seasonalityFactor ?? 1.0).toFixed(2)}x)
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label="Próximo mês"
+                    onClick={handleNextMonth}
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl"
+                  >
+                    <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={handleJumpTodayMonth}
+                    className="min-h-[44px] sm:min-h-[38px] px-2.5 text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] rounded-xl"
+                  >
+                    Hoje
+                  </Button>
+                </div>
+
+                <div className="flex items-center gap-2 ml-auto">
+                  {/* Alternador Calendário / Lista (ótimo no mobile) */}
+                  <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl" role="group" aria-label="Formato de exibição">
+                    <button
+                      type="button"
+                      onClick={() => setCalendarDisplayMode("grid")}
+                      aria-pressed={calendarDisplayMode === "grid"}
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                        calendarDisplayMode === "grid"
+                          ? "bg-[#0F3D4C] text-white shadow-2xs"
+                          : "text-slate-600 dark:text-slate-300"
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Calendário</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCalendarDisplayMode("list")}
+                      aria-pressed={calendarDisplayMode === "list"}
+                      className={`min-h-[36px] px-2.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                        calendarDisplayMode === "list"
+                          ? "bg-[#0F3D4C] text-white shadow-2xs"
+                          : "text-slate-600 dark:text-slate-300"
+                      }`}
+                    >
+                      <List className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Lista</span>
+                    </button>
+                  </div>
+
+                  <Button
+                    type="button"
+                    variant={showBatchPanel ? "default" : "outline"}
+                    size="sm"
+                    aria-expanded={showBatchPanel}
+                    onClick={() => setShowBatchPanel(v => !v)}
+                    className={`min-h-[44px] sm:min-h-[38px] px-3 rounded-xl text-xs font-bold gap-1.5 ${
+                      showBatchPanel
+                        ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                        : "border-[#0F3D4C]/35 text-[#0F3D4C] dark:text-[#E5C98B]"
                     }`}
                   >
-                    <span>🌐 Direto</span>
-                    <Badge variant="outline" className="text-[10px] py-0 px-1 border-emerald-300 text-emerald-700">
-                      {directMarkupPct > 0 ? `+${directMarkupPct}%` : "0%"}
-                    </Badge>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedChannel("booking")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                      selectedChannel === "booking" ? "bg-[#0F3D4C] text-white shadow-xs" : "text-slate-600 hover:text-slate-900 dark:text-slate-300"
-                    }`}
-                  >
-                    <span>🏨 Booking.com</span>
-                    <Badge variant="outline" className={`text-[10px] py-0 px-1 ${selectedChannel === "booking" ? "border-[#C5A059] text-[#E5C98B]" : "border-[#0F3D4C]/40 text-[#0F3D4C] dark:text-[#E5C98B]"}`}>
-                      +{bookingMarkupPct}%
-                    </Badge>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedChannel("airbnb")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
-                      selectedChannel === "airbnb" ? "bg-white text-rose-700 shadow-xs" : "text-slate-600 hover:text-slate-900"
-                    }`}
-                  >
-                    <span>🏠 Airbnb</span>
-                    <Badge variant="outline" className="text-[10px] py-0 px-1 border-rose-300 text-rose-700">
-                      +{airbnbMarkupPct}%
-                    </Badge>
-                  </button>
+                    <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden xs:inline">Período em Lote</span>
+                    <span className="xs:hidden">Lote</span>
+                    {showBatchPanel ? <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" /> : <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />}
+                  </Button>
                 </div>
               </div>
 
-              {/* Navegação de Mês & Alternância de Visualização */}
+              {/* Linha 2: O que visualizar nos preços do calendário (4 visões claras — toque >=44px) */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                <span className="text-[11px] font-bold text-slate-500 shrink-0">Visualizar preços de:</span>
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 flex-1">
+                  {([
+                    { id: "direct", icon: "🌐", label: "Base PIX", sub: "Líquido" },
+                    { id: "booking", icon: "🏨", label: "Booking #1", sub: "S/C · Genius" },
+                    { id: "booking_com_cafe", icon: "☕", label: "Booking #2", sub: "C/C · 18%" },
+                    { id: "airbnb", icon: "🏠", label: "Airbnb", sub: "18,21% real" },
+                  ] as const).map(ch => {
+                    const active = selectedChannel === ch.id
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        onClick={() => setSelectedChannel(ch.id)}
+                        aria-pressed={active}
+                        className={`min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center justify-between sm:justify-start gap-1.5 cursor-pointer ${
+                          active
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C] ring-2 ring-[#C5A059]/40 shadow-2xs"
+                            : "bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-[#C5A059]"
+                        }`}
+                      >
+                        <span className="truncate">{ch.icon} {ch.label}</span>
+                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${active ? "bg-[#091E26] text-[#E5C98B]" : "bg-white dark:bg-slate-900 text-slate-500"}`}>
+                          {ch.sub}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Painel Colapsável de Ação em Lote por Período (abre sob demanda sem ocupar a tela do celular!) */}
+            {showBatchPanel && (
+              <div
+                data-testid="tab1-batch-override-bar"
+                className="rounded-2xl border border-[#C5A059]/50 bg-white dark:bg-slate-900 shadow-sm overflow-hidden"
+              >
+                <div className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 border-b border-[#C5A059]/40">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Sliders className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                    <span className="text-xs font-black tracking-tight">
+                      Alterar Período em Lote (sincroniza direto na Channex)
+                    </span>
+                    <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
+                      {batchMatchingDaysCount} dia{batchMatchingDaysCount === 1 ? "" : "s"}
+                    </Badge>
+                    {batchSyncing && (
+                      <Badge className="bg-[#C5A059] text-[#091E26] text-[10px] font-extrabold gap-1">
+                        <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
+                        Sincronizando...
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = getMonthBounds(selectedMonth)
+                        setBatchDateFrom(b.from)
+                        setBatchDateTo(b.to)
+                        setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
+                    >
+                      Este Mês
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const t0 = new Date()
+                        const t7 = new Date(t0.getTime() + 6 * 86400000)
+                        setBatchDateFrom(formatLocalYmd(t0))
+                        setBatchDateTo(formatLocalYmd(t7))
+                        setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white transition-colors cursor-pointer"
+                    >
+                      Próx. 7d
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const b = getMonthBounds(selectedMonth)
+                        setBatchDateFrom(b.from)
+                        setBatchDateTo(b.to)
+                        setBatchWeekdays([5, 6])
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
+                    >
+                      FDS do Mês
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-3.5 sm:p-4 space-y-3.5 bg-[#F8FAFC] dark:bg-slate-900/70">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
+                    {/* De -> Até */}
+                    <div className="lg:col-span-4 grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="batch-date-from" className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                          De
+                        </Label>
+                        <Input
+                          id="batch-date-from"
+                          type="date"
+                          value={batchDateFrom}
+                          onChange={e => setBatchDateFrom(e.target.value)}
+                          className="min-h-[44px] sm:min-h-[38px] text-base sm:text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="batch-date-to" className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                          Até
+                        </Label>
+                        <Input
+                          id="batch-date-to"
+                          type="date"
+                          value={batchDateTo}
+                          onChange={e => setBatchDateTo(e.target.value)}
+                          className="min-h-[44px] sm:min-h-[38px] text-base sm:text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Chips Dias da Semana Seg..Dom */}
+                    <div className="lg:col-span-5 space-y-1">
+                      <div className="flex items-center justify-between">
+                        <Label className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                          Dias da Semana
+                        </Label>
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Todos</button>
+                          <span className="text-slate-300">•</span>
+                          <button type="button" onClick={() => setBatchWeekdays([5, 6])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Sex/Sáb</button>
+                          <span className="text-slate-300">•</span>
+                          <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Dom–Qui</button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-7 gap-1">
+                        {([
+                          { id: 1, label: "Seg" },
+                          { id: 2, label: "Ter" },
+                          { id: 3, label: "Qua" },
+                          { id: 4, label: "Qui" },
+                          { id: 5, label: "Sex" },
+                          { id: 6, label: "Sáb" },
+                          { id: 0, label: "Dom" },
+                        ] as const).map(day => {
+                          const active = batchWeekdays.includes(day.id)
+                          return (
+                            <button
+                              key={day.id}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => {
+                                if (active) {
+                                  setBatchWeekdays(batchWeekdays.filter(d => d !== day.id))
+                                } else {
+                                  setBatchWeekdays([...batchWeekdays, day.id])
+                                }
+                              }}
+                              className={`min-h-[44px] sm:min-h-[38px] rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                                active
+                                  ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs"
+                                  : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#C5A059]"
+                              }`}
+                            >
+                              {day.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Seletor de Plano: Sem Café / Com Café / Ambos */}
+                    <div className="lg:col-span-3 space-y-1">
+                      <Label className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                        Plano Alvo
+                      </Label>
+                      <div className="grid grid-cols-3 gap-1">
+                        {([
+                          { id: "sem_cafe", label: "Sem Café" },
+                          { id: "com_cafe", label: "Com Café" },
+                          { id: "both", label: "Ambos" },
+                        ] as const).map(opt => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            aria-pressed={batchPlanScope === opt.id}
+                            onClick={() => setBatchPlanScope(opt.id)}
+                            className={`min-h-[44px] sm:min-h-[38px] px-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                              batchPlanScope === opt.id
+                                ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/70 shadow-2xs"
+                                : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#0F3D4C]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Linha 2: Ação (Fixo / % / Limpar), Valor, Motivo e Botões */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end pt-1">
+                    <div className="lg:col-span-5 space-y-1">
+                      <Label className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                        O que fazer?
+                      </Label>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        <button
+                          type="button"
+                          aria-pressed={batchActionType === "fixed"}
+                          onClick={() => { setBatchActionType("fixed"); if (!batchValueInput || Number(batchValueInput) <= 50) setBatchValueInput("260") }}
+                          className={`min-h-[44px] sm:min-h-[38px] px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                            batchActionType === "fixed"
+                              ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                              : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                          }`}
+                        >
+                          R$ Fixo
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={batchActionType === "percent"}
+                          onClick={() => { setBatchActionType("percent"); setBatchValueInput("15") }}
+                          className={`min-h-[44px] sm:min-h-[38px] px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                            batchActionType === "percent"
+                              ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                              : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                          }`}
+                        >
+                          Ajustar %
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={batchActionType === "clear"}
+                          onClick={() => setBatchActionType("clear")}
+                          className={`min-h-[44px] sm:min-h-[38px] px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer flex items-center justify-center gap-1 ${
+                            batchActionType === "clear"
+                              ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                              : "bg-white dark:bg-slate-950 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-900/60 hover:bg-rose-50"
+                          }`}
+                        >
+                          <Eraser className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span className="truncate">Voltar Base</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {batchActionType !== "clear" ? (
+                      <>
+                        <div className="lg:col-span-2 space-y-1">
+                          <Label htmlFor="batch-value-input" className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                            {batchActionType === "fixed" ? "Base PIX (R$)" : "Variação (%)"}
+                          </Label>
+                          <Input
+                            id="batch-value-input"
+                            type="text"
+                            inputMode="decimal"
+                            enterKeyHint="done"
+                            value={batchValueInput}
+                            onChange={e => setBatchValueInput(e.target.value)}
+                            placeholder={batchActionType === "fixed" ? "260" : "+15 ou -10"}
+                            className="min-h-[44px] sm:min-h-[38px] font-black font-mono text-base sm:text-sm bg-white dark:bg-slate-950 border-[#0F3D4C]/35"
+                          />
+                        </div>
+
+                        <div className="lg:col-span-2 space-y-1">
+                          <Label htmlFor="batch-reason-input" className="text-xs font-bold text-[#1E293B] dark:text-slate-200">
+                            Motivo (opcional)
+                          </Label>
+                          <Input
+                            id="batch-reason-input"
+                            value={batchReasonInput}
+                            onChange={e => setBatchReasonInput(e.target.value)}
+                            placeholder="Ex: Feriado, Réveillon"
+                            className="min-h-[44px] sm:min-h-[38px] text-base sm:text-xs bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+
+                        <div className="lg:col-span-3 flex items-center gap-2">
+                          <Button
+                            type="button"
+                            onClick={() => handleExecuteInlineBatch("set")}
+                            disabled={batchSyncing || batchMatchingDaysCount === 0}
+                            className="flex-1 min-h-[44px] sm:min-h-[38px] bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-extrabold text-xs rounded-xl gap-1.5"
+                          >
+                            <CheckCircle2 className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+                            <span>Aplicar ({batchMatchingDaysCount}d)</span>
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            aria-label="Limpar overrides neste período"
+                            onClick={() => handleExecuteInlineBatch("clear")}
+                            disabled={batchSyncing || batchMatchingDaysCount === 0}
+                            title="Voltar para a base neste período"
+                            className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] px-2.5 text-xs font-bold border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 rounded-xl shrink-0"
+                          >
+                            <Eraser className="w-4 h-4" aria-hidden="true" />
+                          </Button>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="lg:col-span-7 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/50">
+                        <span className="text-xs text-rose-900 dark:text-rose-200 font-medium">
+                          Remove ajustes manuais ({batchPlanScope === "both" ? "Sem Café + Com Café" : batchPlanScope === "sem_cafe" ? "Sem Café" : "Com Café"}) em{" "}
+                          <strong>{batchMatchingDaysCount} dia(s)</strong>, restaurando a tarifa base na Channex.
+                        </span>
+                        <Button
+                          type="button"
+                          onClick={() => handleExecuteInlineBatch("clear")}
+                          disabled={batchSyncing || batchMatchingDaysCount === 0}
+                          className="min-h-[44px] sm:min-h-[38px] px-4 bg-[#091E26] hover:bg-rose-700 text-[#E5C98B] hover:text-white border border-[#C5A059]/60 font-extrabold text-xs rounded-xl gap-1.5 shrink-0"
+                        >
+                          <Eraser className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Restaurar Base ({batchMatchingDaysCount}d)</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Preview Instantâneo de Canais no Lote */}
+                  {batchActionType !== "clear" && renderChannelPreviewStrip(inlineBatchPreviewNet, batchPlanScope, true)}
+                </div>
+              </div>
+            )}
+
+            {/* Legenda Clara + Dica de 1 Toque */}
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-slate-600 dark:text-slate-400">
               <div className="flex flex-wrap items-center gap-3">
-                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
-                  <Button variant="ghost" size="sm" onClick={() => setViewMode("month")} className={`h-7 px-2.5 text-xs font-bold rounded-lg ${viewMode === "month" ? "bg-white shadow-xs" : ""}`}>
-                    Mensal
-                  </Button>
-                  <Button variant="ghost" size="sm" onClick={() => setViewMode("week")} className={`h-7 px-2.5 text-xs font-bold rounded-lg ${viewMode === "week" ? "bg-white shadow-xs" : ""}`}>
-                    Semanal
-                  </Button>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-white border border-slate-300 dark:bg-slate-800" />
+                  Automático (Base)
+                </span>
+                <span className="inline-flex items-center gap-1.5 font-bold text-amber-800 dark:text-amber-300">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-amber-200 border border-amber-500" />
+                  Custom (Editado)
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
+                  Livres/19
+                </span>
+              </div>
+              <span className="text-[11px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">
+                👆 Toque em qualquer dia para editar
+              </span>
+            </div>
+
+            {/* VISÃO 1: CALENDÁRIO MENSAL VISUAL (7 COLUNAS SEG–DOM, PERFEITO NO CELULAR E DESKTOP!) */}
+            {calendarDisplayMode === "grid" ? (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+                {/* Cabeçalho Dias da Semana Seg..Dom */}
+                <div className="grid grid-cols-7 bg-[#091E26] text-white text-center border-b border-[#C5A059]/35">
+                  {["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"].map((lbl, idx) => (
+                    <div
+                      key={lbl}
+                      className={`py-2 text-[11px] font-extrabold uppercase tracking-wider ${
+                        idx === 4 || idx === 5 ? "text-[#E5C98B] bg-[#0F3D4C]/60" : "text-slate-200"
+                      }`}
+                    >
+                      {lbl}
+                    </div>
+                  ))}
                 </div>
 
-                <div className="flex items-center gap-1">
-                  <Button variant="outline" size="sm" onClick={handlePrevMonth} className="h-8 w-8 p-0 rounded-lg">
-                    <ChevronLeft className="w-4 h-4" />
-                  </Button>
-                  <span className="text-xs font-black min-w-[110px] text-center text-slate-800 dark:text-slate-200">
-                    {selectedMonth}
-                  </span>
-                  <Button variant="outline" size="sm" onClick={handleNextMonth} className="h-8 w-8 p-0 rounded-lg">
-                    <ChevronRight className="w-4 h-4" />
-                  </Button>
-                </div>
+                {calLoading ? (
+                  <div className="p-10 text-center text-slate-500 text-xs font-semibold">
+                    <div className="w-6 h-6 border-2 border-[#0F3D4C] border-t-transparent rounded-full animate-spin mx-auto mb-2" />
+                    Atualizando tarifas do mês...
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-7 divide-x divide-y divide-slate-100 dark:divide-slate-800">
+                    {Array.from({ length: calendarLeadingEmptySlots }).map((_, i) => (
+                      <div key={`empty-${i}`} className="bg-slate-50/70 dark:bg-slate-950/40 min-h-[72px] sm:min-h-[104px]" aria-hidden="true" />
+                    ))}
 
-                {viewMode === "week" && (
-                  <div className="flex items-center gap-1">
-                    <Button variant="ghost" size="sm" disabled={currentWeekIndex <= 0} onClick={() => setCurrentWeekIndex(i => Math.max(0, i - 1))} className="h-8 px-2 text-xs">
-                      Semana Ant.
-                    </Button>
-                    <Button variant="ghost" size="sm" disabled={(currentWeekIndex + 1) * 7 >= (calendarData?.days?.length || 0)} onClick={() => setCurrentWeekIndex(i => i + 1)} className="h-8 px-2 text-xs">
-                      Próx. Semana
-                    </Button>
+                    {(calendarData?.days || []).map((d: any) => {
+                      const isToday = d.date === todayYmd
+                      const isCellSyncing = syncingDates.includes(d.date)
+                      const isCustom = Boolean(d.hasOverride || d.hasComCafeOverride)
+                      const p = resolveDayChannelPricing(d)
+                      const freeTotal = typeof d.freeTotal === "number" ? d.freeTotal : null
+                      const totalUnits = Number(d.totalUnits || 19)
+                      const availTone =
+                        freeTotal === null
+                          ? "bg-slate-200 text-slate-600"
+                          : freeTotal === 0
+                            ? "bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300"
+                            : freeTotal <= 4
+                              ? "bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300"
+                              : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300"
+
+                      let primaryPrice = Math.round(p.pixSem)
+                      let primaryTag = "S/C"
+                      let secondaryLine = `☕ R$ ${Math.round(p.pixCom1)}`
+                      if (selectedChannel === "booking") {
+                        primaryPrice = Math.round(p.b1Gen15)
+                        primaryTag = "Gen"
+                        secondaryLine = `Cheio ${Math.round(p.b1Rack)}`
+                      } else if (selectedChannel === "booking_com_cafe") {
+                        primaryPrice = Math.round(p.b2Com1)
+                        primaryTag = "1H"
+                        secondaryLine = `2H ${Math.round(p.b2Com2)}`
+                      } else if (selectedChannel === "airbnb") {
+                        primaryPrice = Math.round(p.airSem)
+                        primaryTag = "S/C"
+                        secondaryLine = `☕ ${Math.round(p.airCom1)}`
+                      }
+
+                      return (
+                        <button
+                          key={d.date}
+                          type="button"
+                          onClick={() => handleOpenCellEditor(d, null)}
+                          aria-label={`Editar tarifas de ${formatBrDayLabel(d.date)}: Sem Café R$ ${Math.round(p.pixSem)}, Com Café R$ ${Math.round(p.pixCom1)}`}
+                          className={`group relative text-left p-1.5 sm:p-2.5 min-h-[76px] sm:min-h-[108px] flex flex-col justify-between transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0F3D4C] ${
+                            isCustom
+                              ? "bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80"
+                              : d.isWeekend
+                                ? "bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/40 hover:bg-[#0F3D4C]/[0.10]"
+                                : "bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                          } ${isToday ? "ring-2 ring-inset ring-[#C5A059] z-10" : ""}`}
+                        >
+                          {isCellSyncing && (
+                            <span
+                              title="Sincronizando com a Channex..."
+                              className="w-2 h-2 rounded-full bg-[#C5A059] animate-ping absolute top-1.5 right-1.5"
+                            />
+                          )}
+
+                          {/* Topo: Número do Dia + Disponibilidade */}
+                          <div className="flex items-center justify-between gap-0.5 w-full">
+                            <span className={`text-xs sm:text-sm font-black leading-none ${
+                              isToday
+                                ? "bg-[#0F3D4C] text-[#E5C98B] px-1.5 py-0.5 rounded-md"
+                                : d.isWeekend
+                                  ? "text-[#0F3D4C] dark:text-[#E5C98B]"
+                                  : "text-slate-700 dark:text-slate-200"
+                            }`}>
+                              {d.day}
+                            </span>
+                            {freeTotal !== null && (
+                              <span
+                                title={`${freeTotal} de ${totalUnits} flats livres`}
+                                className={`text-[9px] sm:text-[10px] font-extrabold font-mono px-1 sm:px-1.5 py-0.5 rounded-md leading-none ${availTone}`}
+                              >
+                                <span className="sm:hidden">{freeTotal}</span>
+                                <span className="hidden sm:inline">{freeTotal}/{totalUnits}</span>
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Preço Principal + Secundário */}
+                          <div className="mt-1 sm:mt-2 space-y-0.5 w-full">
+                            <div className="flex items-baseline gap-1 flex-wrap">
+                              <span className="text-[11px] sm:text-sm font-black font-mono text-[#091E26] dark:text-white leading-none">
+                                <span className="hidden sm:inline">R$ </span>{primaryPrice}
+                              </span>
+                              <span className="hidden sm:inline text-[9px] font-bold text-slate-400 uppercase">
+                                {primaryTag}
+                              </span>
+                            </div>
+                            <div className="text-[9px] sm:text-[10.5px] font-mono font-semibold text-[#0F3D4C] dark:text-[#E5C98B] truncate leading-tight">
+                              {secondaryLine}
+                            </div>
+                          </div>
+
+                          {/* Rodapé sutil: badge Custom */}
+                          <div className="flex items-center justify-between w-full mt-0.5 min-h-[12px]">
+                            {isCustom ? (
+                              <span className="text-[8.5px] sm:text-[9.5px] font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-tight truncate">
+                                {d.hasOverride && d.hasComCafeOverride ? "Custom 2x" : d.hasComCafeOverride ? "Custom ☕" : "Custom"}
+                              </span>
+                            ) : (
+                              <span className="text-[8.5px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity hidden sm:inline">
+                                Editar
+                              </span>
+                            )}
+                          </div>
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
               </div>
-            </div>
+            ) : (
+              /* VISÃO 2: LISTA DIÁRIA MOBILE-FIRST (CARDS EMPILHADOS, ZERO SCROLL HORIZONTAL!) */
+              <div className="space-y-2">
+                {(calendarData?.days || []).map((d: any) => {
+                  const isToday = d.date === todayYmd
+                  const isCustom = Boolean(d.hasOverride || d.hasComCafeOverride)
+                  const p = resolveDayChannelPricing(d)
+                  const dayShort = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"][d.dayOfWeek]
+                  const freeTotal = typeof d.freeTotal === "number" ? d.freeTotal : null
+                  const totalUnits = Number(d.totalUnits || 19)
+                  return (
+                    <div
+                      key={d.date}
+                      className={`rounded-2xl border p-3 sm:p-3.5 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                        isCustom
+                          ? "bg-amber-50/80 dark:bg-amber-950/25 border-amber-300 dark:border-amber-800/60"
+                          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800"
+                      } ${isToday ? "ring-2 ring-[#C5A059]" : ""}`}
+                    >
+                      <div className="flex items-center justify-between sm:justify-start gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <div className={`w-11 h-11 rounded-xl flex flex-col items-center justify-center font-black shrink-0 ${
+                            isToday
+                              ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]"
+                              : d.isWeekend
+                                ? "bg-[#0F3D4C] text-white"
+                                : "bg-slate-100 dark:bg-slate-800 text-[#091E26] dark:text-white"
+                          }`}>
+                            <span className="text-[10px] uppercase leading-none opacity-80">{dayShort}</span>
+                            <span className="text-base font-mono leading-tight">{String(d.day).padStart(2, "0")}</span>
+                          </div>
+                          <div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-black text-[#091E26] dark:text-white">
+                                {formatBrDayLabel(d.date)}
+                              </span>
+                              {isToday && <Badge className="bg-[#C5A059] text-[#091E26] text-[9px] py-0 px-1.5 font-extrabold">Hoje</Badge>}
+                              {isCustom && <Badge className="bg-amber-500 text-white text-[9px] py-0 px-1.5 font-bold">Custom</Badge>}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {freeTotal !== null ? (
+                                <span className={freeTotal <= 4 ? "font-bold text-amber-700 dark:text-amber-400" : "font-semibold text-emerald-700 dark:text-emerald-400"}>
+                                  {freeTotal}/{totalUnits} livres{typeof d.freeTwin === "number" ? ` (${d.freeTwin} Twin)` : ""}
+                                </span>
+                              ) : (
+                                <span>{d.isWeekend ? "Fim de Semana" : "Dia de Semana"}</span>
+                              )}
+                            </div>
+                          </div>
+                        </div>
 
-            {/* Barra Executiva de Ação em Lote por Período (Tab 1 — POST /api/tariffs/overrides/batch) */}
-            <div
-              data-testid="tab1-batch-override-bar"
-              className="rounded-2xl border border-[#C5A059]/45 bg-white dark:bg-slate-900 shadow-xs overflow-hidden"
-            >
-              <div className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] px-4 py-2.5 text-white flex flex-wrap items-center justify-between gap-2 border-b border-[#C5A059]/40">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Sliders className="w-4 h-4 text-[#E5C98B] shrink-0" />
-                  <span className="text-xs font-black tracking-tight">
-                    Ação em Lote por Período (1 Clique • Channex ARI)
-                  </span>
-                  <Badge className="bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/45 text-[10px] font-bold">
-                    {batchMatchingDaysCount} dia{batchMatchingDaysCount === 1 ? "" : "s"} selecionado{batchMatchingDaysCount === 1 ? "" : "s"}
-                  </Badge>
-                  {batchSyncing && (
-                    <Badge className="bg-[#C5A059] text-[#091E26] text-[10px] font-extrabold gap-1">
-                      <RefreshCw className="w-3 h-3 animate-spin" />
-                      Sincronizando...
-                    </Badge>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const b = getMonthBounds(selectedMonth)
-                      setBatchDateFrom(b.from)
-                      setBatchDateTo(b.to)
-                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
-                  >
-                    Este Mês
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const t0 = new Date()
-                      const t7 = new Date(t0.getTime() + 6 * 86400000)
-                      setBatchDateFrom(formatLocalYmd(t0))
-                      setBatchDateTo(formatLocalYmd(t7))
-                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white transition-colors cursor-pointer"
-                  >
-                    Próx. 7d
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const t0 = new Date()
-                      const t30 = new Date(t0.getTime() + 29 * 86400000)
-                      setBatchDateFrom(formatLocalYmd(t0))
-                      setBatchDateTo(formatLocalYmd(t30))
-                      setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white transition-colors cursor-pointer"
-                  >
-                    Próx. 30d
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const b = getMonthBounds(selectedMonth)
-                      setBatchDateFrom(b.from)
-                      setBatchDateTo(b.to)
-                      setBatchWeekdays([5, 6])
-                    }}
-                    className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/20 text-[10px] font-bold text-[#E5C98B] transition-colors cursor-pointer"
-                  >
-                    FDS do Mês
-                  </button>
-                </div>
-              </div>
-
-              <div className="p-4 space-y-3 bg-[#F8FAFC] dark:bg-slate-900/70">
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
-                  {/* De -> Até */}
-                  <div className="lg:col-span-4 grid grid-cols-2 gap-2">
-                    <div className="space-y-1">
-                      <Label htmlFor="batch-date-from" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                        De
-                      </Label>
-                      <Input
-                        id="batch-date-from"
-                        type="date"
-                        value={batchDateFrom}
-                        onChange={e => setBatchDateFrom(e.target.value)}
-                        className="h-9 text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
-                      />
-                    </div>
-                    <div className="space-y-1">
-                      <Label htmlFor="batch-date-to" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                        Até
-                      </Label>
-                      <Input
-                        id="batch-date-to"
-                        type="date"
-                        value={batchDateTo}
-                        onChange={e => setBatchDateTo(e.target.value)}
-                        className="h-9 text-xs font-mono font-bold bg-white dark:bg-slate-950 border-[#0F3D4C]/25"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Chips Dias da Semana Seg..Dom */}
-                  <div className="lg:col-span-5 space-y-1">
-                    <div className="flex items-center justify-between">
-                      <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                        Dias da Semana
-                      </Label>
-                      <div className="flex items-center gap-1.5 text-[10px]">
-                        <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 5, 6, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Todos</button>
-                        <span className="text-slate-300">•</span>
-                        <button type="button" onClick={() => setBatchWeekdays([5, 6])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Sex/Sáb</button>
-                        <span className="text-slate-300">•</span>
-                        <button type="button" onClick={() => setBatchWeekdays([1, 2, 3, 4, 0])} className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] hover:underline cursor-pointer">Dom–Qui</button>
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-7 gap-1">
-                      {([
-                        { id: 1, label: "Seg" },
-                        { id: 2, label: "Ter" },
-                        { id: 3, label: "Qua" },
-                        { id: 4, label: "Qui" },
-                        { id: 5, label: "Sex" },
-                        { id: 6, label: "Sáb" },
-                        { id: 0, label: "Dom" },
-                      ] as const).map(day => {
-                        const active = batchWeekdays.includes(day.id)
-                        return (
-                          <button
-                            key={day.id}
-                            type="button"
-                            onClick={() => {
-                              if (active) {
-                                setBatchWeekdays(batchWeekdays.filter(d => d !== day.id))
-                              } else {
-                                setBatchWeekdays([...batchWeekdays, day.id])
-                              }
-                            }}
-                            className={`h-9 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                              active
-                                ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs"
-                                : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#C5A059]"
-                            }`}
-                          >
-                            {day.label}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Seletor de Plano: Sem Café / Com Café / Ambos */}
-                  <div className="lg:col-span-3 space-y-1">
-                    <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                      Plano Alvo
-                    </Label>
-                    <div className="grid grid-cols-3 gap-1">
-                      {([
-                        { id: "sem_cafe", label: "Sem Café" },
-                        { id: "com_cafe", label: "Com Café" },
-                        { id: "both", label: "Ambos" },
-                      ] as const).map(opt => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setBatchPlanScope(opt.id)}
-                          className={`h-9 px-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                            batchPlanScope === opt.id
-                              ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/70 shadow-2xs"
-                              : "bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-[#0F3D4C]"
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Linha 2: Ação (Fixo / % / Limpar), Valor, Motivo e Botões 1-Clique */}
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end pt-1">
-                  <div className="lg:col-span-5 space-y-1">
-                    <Label className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                      Ação em Lote
-                    </Label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => { setBatchActionType("fixed"); if (!batchValueInput || Number(batchValueInput) <= 50) setBatchValueInput("260") }}
-                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                          batchActionType === "fixed"
-                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
-                            : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                        }`}
-                      >
-                        Definir R$ Fixo
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setBatchActionType("percent"); setBatchValueInput("15") }}
-                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
-                          batchActionType === "percent"
-                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
-                            : "bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700"
-                        }`}
-                      >
-                        Ajustar %
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setBatchActionType("clear")}
-                        className={`h-9 px-2 rounded-lg text-[11px] font-bold border transition-all cursor-pointer flex items-center justify-center gap-1 ${
-                          batchActionType === "clear"
-                            ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
-                            : "bg-white dark:bg-slate-950 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-900/60 hover:bg-rose-50"
-                        }`}
-                      >
-                        <Eraser className="w-3 h-3 shrink-0" />
-                        <span className="truncate">Limpar Overrides</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {batchActionType !== "clear" ? (
-                    <>
-                      <div className="lg:col-span-2 space-y-1">
-                        <Label htmlFor="batch-value-input" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                          {batchActionType === "fixed" ? "Diária Líq. (R$)" : "Variação (%)"}
-                        </Label>
-                        <Input
-                          id="batch-value-input"
-                          type="number"
-                          step={batchActionType === "fixed" ? "1" : "1"}
-                          value={batchValueInput}
-                          onChange={e => setBatchValueInput(e.target.value)}
-                          placeholder={batchActionType === "fixed" ? "260" : "+15 ou -10"}
-                          className="h-9 font-black font-mono text-sm bg-white dark:bg-slate-950 border-[#0F3D4C]/35"
-                        />
-                      </div>
-
-                      <div className="lg:col-span-2 space-y-1">
-                        <Label htmlFor="batch-reason-input" className="text-[11px] font-bold text-[#1E293B] dark:text-slate-200">
-                          Motivo (opcional)
-                        </Label>
-                        <Input
-                          id="batch-reason-input"
-                          value={batchReasonInput}
-                          onChange={e => setBatchReasonInput(e.target.value)}
-                          placeholder="Ex: Feriado, Evento"
-                          className="h-9 text-xs bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-700"
-                        />
-                      </div>
-
-                      <div className="lg:col-span-3 flex items-center gap-1.5">
                         <Button
                           type="button"
-                          onClick={() => handleExecuteInlineBatch("set")}
-                          disabled={batchSyncing || batchMatchingDaysCount === 0}
-                          className="flex-1 h-9 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-extrabold text-xs rounded-xl gap-1.5"
+                          size="sm"
+                          onClick={() => handleOpenCellEditor(d, null)}
+                          className="sm:hidden min-h-[44px] px-3.5 bg-[#0F3D4C] hover:bg-[#091E26] text-white rounded-xl text-xs font-bold gap-1.5"
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5 text-[#E5C98B]" />
-                          <span>Aplicar ({batchMatchingDaysCount}d)</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="outline"
-                          onClick={() => handleExecuteInlineBatch("clear")}
-                          disabled={batchSyncing || batchMatchingDaysCount === 0}
-                          title="Limpar Overrides (Voltar p/ Base) neste período em 1 clique"
-                          className="h-9 px-2.5 text-xs font-bold border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:text-rose-300 rounded-xl shrink-0"
-                        >
-                          <Eraser className="w-3.5 h-3.5" />
+                          <Pencil className="w-3.5 h-3.5 text-[#E5C98B]" aria-hidden="true" />
+                          <span>Editar</span>
                         </Button>
                       </div>
-                    </>
-                  ) : (
-                    <div className="lg:col-span-7 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 p-2 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/50">
-                      <span className="text-xs text-rose-900 dark:text-rose-200 font-medium px-1">
-                        Remove todos os overrides manuais ({batchPlanScope === "both" ? "Sem Café + Com Café" : batchPlanScope === "sem_cafe" ? "Sem Café" : "Com Café"}) em{" "}
-                        <strong>{batchMatchingDaysCount} dia(s)</strong>, restaurando a tarifa base automática na Channex.
-                      </span>
+
+                      {/* Grid de preços por canal legível em 1 passada */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1 sm:max-w-2xl">
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
+                          <span className="text-[10px] font-bold text-slate-500 block">🌐 Base PIX</span>
+                          <span className="text-xs font-black font-mono text-[#091E26] dark:text-white">
+                            R$ {Math.round(p.pixSem)} <span className="text-slate-400">|</span> ☕ {Math.round(p.pixCom1)}
+                          </span>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
+                          <span className="text-[10px] font-bold text-slate-500 block">🏨 B1 Genius</span>
+                          <span className="text-xs font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
+                            R$ {Math.round(p.b1Gen15)} <span className="text-[10px] font-normal text-slate-400">({Math.round(p.b1Rack)})</span>
+                          </span>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
+                          <span className="text-[10px] font-bold text-slate-500 block">☕ B2 Com Café</span>
+                          <span className="text-xs font-black font-mono text-[#091E26] dark:text-white">
+                            R$ {Math.round(p.b2Com1)} <span className="text-[10px] font-normal text-slate-400">/ 2H {Math.round(p.b2Com2)}</span>
+                          </span>
+                        </div>
+                        <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 px-2.5 py-1.5 border border-slate-200/70 dark:border-slate-700/60">
+                          <span className="text-[10px] font-bold text-slate-500 block">🏠 Airbnb</span>
+                          <span className="text-xs font-black font-mono text-rose-700 dark:text-rose-300">
+                            R$ {Math.round(p.airSem)} <span className="text-slate-400">|</span> ☕ {Math.round(p.airCom1)}
+                          </span>
+                        </div>
+                      </div>
+
                       <Button
                         type="button"
-                        onClick={() => handleExecuteInlineBatch("clear")}
-                        disabled={batchSyncing || batchMatchingDaysCount === 0}
-                        className="h-9 px-4 bg-[#091E26] hover:bg-rose-700 text-[#E5C98B] hover:text-white border border-[#C5A059]/60 font-extrabold text-xs rounded-xl gap-1.5 shrink-0"
+                        size="sm"
+                        onClick={() => handleOpenCellEditor(d, null)}
+                        className="hidden sm:inline-flex min-h-[38px] px-3.5 bg-[#0F3D4C] hover:bg-[#091E26] text-white rounded-xl text-xs font-bold gap-1.5 shrink-0"
                       >
-                        <Eraser className="w-3.5 h-3.5" />
-                        <span>Limpar Overrides (Voltar p/ Base)</span>
+                        <Pencil className="w-3.5 h-3.5 text-[#E5C98B]" aria-hidden="true" />
+                        <span>Editar</span>
                       </Button>
                     </div>
-                  )}
-                </div>
+                  )
+                })}
+              </div>
+            )}
 
-                {/* Preview Instantâneo de Canais no Lote */}
-                {batchActionType !== "clear" && renderChannelPreviewStrip(inlineBatchPreviewNet, batchPlanScope, true)}
-              </div>
-            </div>
-
-            {/* Legenda Visual */}
-            <div className="flex flex-wrap items-center gap-4 text-[11px] px-2 text-slate-500">
-              <div className="flex items-center gap-1.5">
-                <div className="w-3 h-3 rounded bg-slate-100 border border-slate-300 dark:bg-slate-800" />
-                <span>⚡ Tarifa SEBRAE Automática</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-3 h-3 rounded bg-amber-100 border border-amber-400 dark:bg-amber-950/80" />
-                <span className="font-bold text-amber-900 dark:text-amber-200">✏️ Custom Override (Ajuste Manual)</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <div className="w-3 h-3 rounded bg-[#0F3D4C]/15 border border-[#0F3D4C]/40" />
-                <span>📅 Fim de Semana (+{Math.round((tariffSettings?.weekendMarkupPct ?? 0.15) * 100)}%)</span>
-              </div>
-              <span className="ml-auto text-slate-400">Clique na célula para ajuste individual otimista</span>
-            </div>
-
-            {/* Grade Matriz: Flats x Dias */}
+            {/* Acordeão Opcional: Exceções por Flat Individual (somente Site Direto — evita poluir com 19 linhas repetidas!) */}
             <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-slate-900 shadow-xs">
-              <div className="overflow-x-auto max-h-[600px] relative">
-                <table className="w-full text-left border-collapse text-xs">
-                  <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 z-30 shadow-xs">
-                    <tr>
-                      <th className="p-3 font-black text-slate-700 dark:text-slate-300 min-w-[130px] sticky left-0 bg-slate-100 dark:bg-slate-800 z-40 border-r border-slate-200 dark:border-slate-700">
-                        Apartamento
-                      </th>
-                      {displayDays.map((d: any) => {
-                        const dayName = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"][d.dayOfWeek]
-                        return (
-                          <th
-                            key={d.date}
-                            className={`p-2.5 text-center min-w-[78px] border-r border-slate-200/60 dark:border-slate-700/60 ${
-                              d.isWeekend ? "bg-[#0F3D4C]/12 dark:bg-[#091E26] font-black text-[#091E26] dark:text-[#E5C98B]" : "font-bold text-slate-600 dark:text-slate-300"
-                            }`}
-                          >
-                            <div className="text-[10px] uppercase tracking-wider">{dayName}</div>
-                            <div className="text-xs font-black">{String(d.day).padStart(2, "0")}</div>
-                          </th>
-                        )
-                      })}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {/* Linha 1: Tarifa Geral (Todos os Flats) */}
-                    <tr className="bg-slate-50/50 dark:bg-slate-850/50 hover:bg-slate-100/50 font-bold">
-                      <td className="p-3 sticky left-0 bg-slate-50 dark:bg-slate-800 z-20 border-r border-slate-200 dark:border-slate-700 flex items-center gap-1.5 text-slate-900 dark:text-slate-100">
-                        <span>⭐ Geral (Todos)</span>
-                      </td>
-                      {displayDays.map((d: any) => {
-                        const isCellSyncing = syncingDates.includes(d.date)
-                        return (
-                          <td
-                            key={d.date}
-                            onClick={() => handleOpenCellEditor(d, null)}
-                            className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-[#C5A059] hover:z-10 relative ${
-                              d.hasOverride
-                                ? "bg-amber-100/80 dark:bg-amber-950/60 text-amber-950 dark:text-amber-100 font-black"
-                                : d.isWeekend
-                                ? "bg-[#0F3D4C]/[0.06] dark:bg-[#091E26]/60 text-[#091E26] dark:text-[#E5C98B]"
-                                : "text-slate-700 dark:text-slate-300"
-                            }`}
-                          >
-                            {isCellSyncing && (
-                              <span
-                                title="Sincronizando com a Channex..."
-                                className="w-1.5 h-1.5 rounded-full bg-[#C5A059] animate-ping absolute top-1 right-1"
-                              />
-                            )}
-                            <div className="text-xs leading-tight font-mono">
-                              R$ {Math.round(d.rate)}
-                            </div>
-                            {d.hasOverride && (
-                              <span className="text-[9px] block text-amber-700 dark:text-amber-300 font-bold">
-                                Custom
-                              </span>
-                            )}
-                            {d.hasComCafeOverride && d.comCafeOverride != null && (
-                              <span className="text-[8.5px] mt-0.5 inline-block px-1 rounded bg-[#091E26] text-[#E5C98B] font-mono font-bold">
-                                ☕ {Math.round(Number(d.comCafeOverride))}
-                              </span>
-                            )}
-                          </td>
-                        )
-                      })}
-                    </tr>
+              <button
+                type="button"
+                aria-expanded={showIndividualFlats}
+                onClick={() => setShowIndividualFlats(v => !v)}
+                className="w-full min-h-[48px] px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors cursor-pointer"
+              >
+                <div>
+                  <span className="text-xs font-black text-[#091E26] dark:text-white block">
+                    Ajuste por Flat Individual ({flats.length} flats — opcional, somente Site Direto)
+                  </span>
+                  <span className="text-[11px] text-slate-500 block">
+                    Na Channex (Booking e Airbnb), os 19 flats usam a tarifa global do calendário acima. Abra aqui apenas se quiser dar preço diferente a um flat específico no site.
+                  </span>
+                </div>
+                {showIndividualFlats ? (
+                  <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                )}
+              </button>
 
-                    {/* Linhas dos Flats Individuais */}
-                    {flats.map((flat: any) => (
-                      <tr key={flat.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
-                        <td className="p-2.5 sticky left-0 bg-white dark:bg-slate-900 z-20 border-r border-slate-200 dark:border-slate-800 font-bold text-slate-800 dark:text-slate-200 text-xs">
-                          Flat {flat.number}
-                        </td>
+              {showIndividualFlats && (
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Grade de tarifas por flat individual"
+                  className="overflow-x-auto max-h-[480px] relative border-t border-slate-200 dark:border-slate-800"
+                >
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 z-30 shadow-xs">
+                      <tr>
+                        <th scope="col" className="p-3 font-black text-slate-700 dark:text-slate-300 min-w-[115px] sticky left-0 bg-slate-100 dark:bg-slate-800 z-40 border-r border-slate-200 dark:border-slate-700">
+                          Flat
+                        </th>
                         {displayDays.map((d: any) => {
-                          const flatOverride = (calendarData?.overrides || []).find((o: any) => 
-                            o.date === d.date && (String(o.flatId) === String(flat.id) || String(o.flatNumber) === String(flat.number)) && (o.channel === "all" || o.channel === selectedChannel)
-                          )
-                          const hasFlatOverride = Boolean(flatOverride)
-                          const effectiveRate = hasFlatOverride ? flatOverride.rate : d.rate
-
+                          const dayName = ["Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"][d.dayOfWeek]
                           return (
-                            <td
-                              key={`${flat.id}-${d.date}`}
-                              onClick={() => handleOpenCellEditor({ ...d, rate: effectiveRate, override: flatOverride || d.override }, flat)}
-                              className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-[#C5A059] hover:z-10 ${
-                                hasFlatOverride
-                                  ? "bg-amber-200/70 dark:bg-amber-900/50 text-amber-950 dark:text-amber-100 font-black"
-                                  : d.hasOverride
-                                  ? "bg-amber-50/60 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200"
-                                  : d.isWeekend
-                                  ? "bg-[#0F3D4C]/[0.04] text-slate-800 dark:text-slate-300"
-                                  : "text-slate-600 dark:text-slate-300"
+                            <th
+                              key={d.date}
+                              scope="col"
+                              className={`p-2 text-center min-w-[68px] border-r border-slate-200/60 dark:border-slate-700/60 ${
+                                d.isWeekend ? "bg-[#0F3D4C]/12 dark:bg-[#091E26] font-black text-[#091E26] dark:text-[#E5C98B]" : "font-bold text-slate-600 dark:text-slate-300"
                               }`}
                             >
-                              <div className="text-[11px] font-bold font-mono leading-tight">
-                                R$ {Math.round(effectiveRate)}
-                              </div>
-                              {hasFlatOverride && (
-                                <span className="text-[8.5px] block text-amber-800 dark:text-amber-300 font-black">
-                                  Override
-                                </span>
-                              )}
-                            </td>
+                              <div className="text-[10px] uppercase">{dayName}</div>
+                              <div className="text-xs font-black">{String(d.day).padStart(2, "0")}</div>
+                            </th>
                           )
                         })}
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {flats.map((flat: any) => (
+                        <tr key={flat.id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
+                          <th scope="row" className="p-2.5 sticky left-0 bg-white dark:bg-slate-900 z-20 border-r border-slate-200 dark:border-slate-800 font-bold text-slate-800 dark:text-slate-200 text-xs">
+                            Flat {flat.number}
+                          </th>
+                          {displayDays.map((d: any) => {
+                            const flatOverride = (calendarData?.overrides || []).find((o: any) =>
+                              o.date === d.date && (String(o.flatId) === String(flat.id) || String(o.flatNumber) === String(flat.number)) && (o.channel === "all" || o.channel === "direct")
+                            )
+                            const hasFlatOverride = Boolean(flatOverride)
+                            const basePix = Number(d.ratePixSemCafe ?? d.rate)
+                            const effectiveRate = hasFlatOverride ? Number(flatOverride.rate) : basePix
+
+                            return (
+                              <td
+                                key={`${flat.id}-${d.date}`}
+                                onClick={() => handleOpenCellEditor({ ...d, flatOverrideRate: effectiveRate, override: flatOverride || d.override }, flat)}
+                                className={`p-2 text-center border-r border-slate-100 dark:border-slate-800 cursor-pointer transition-all hover:ring-2 hover:ring-[#C5A059] ${
+                                  hasFlatOverride
+                                    ? "bg-amber-200/70 dark:bg-amber-900/50 text-amber-950 dark:text-amber-100 font-black"
+                                    : d.hasOverride
+                                      ? "bg-amber-50/60 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200"
+                                      : "text-slate-600 dark:text-slate-300"
+                                }`}
+                              >
+                                <div className="text-[11px] font-bold font-mono leading-tight">
+                                  R$ {Math.round(effectiveRate)}
+                                </div>
+                                {hasFlatOverride && (
+                                  <span className="text-[8.5px] block text-amber-800 dark:text-amber-300 font-black">
+                                    Flat
+                                  </span>
+                                )}
+                              </td>
+                            )
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
 
-            {/* Simulador de Reserva Multi-Noites & Paridade entre Canais */}
+            {/* Simulador de Reserva Multi-Noites & Paridade entre Canais (Corrigido c/ Gross-Up Real + Cores Oficiais) */}
             <Card className="border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs">
               <CardHeader className="pb-3 border-b border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
-                    <CardTitle className="text-sm font-black flex items-center gap-2">
-                      <Calculator className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
-                      Simulador de Reserva Multi-Noites &amp; Paridade entre Canais
+                    <CardTitle className="text-sm font-black flex items-center gap-2 text-[#091E26] dark:text-white">
+                      <Calculator className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+                      Simulador de Estadia &amp; Paridade entre Canais
                     </CardTitle>
                     <CardDescription className="text-xs">
-                      Simule pacotes com desconto progressivo por duração de estadia e compare valores brutos/líquidos entre Venda Direta, Booking e Airbnb
+                      Confira quanto o hóspede paga no Site Direto, Booking.com e Airbnb com gross-up exato de diárias e taxas
                     </CardDescription>
                   </div>
                   {simStayDiscountPct > 0 && (
-                    <Badge className="bg-emerald-600 text-white text-xs">
-                      Desconto Progressivo Ativo: -{Math.round(simStayDiscountPct * 100)}% ({simNights} noites)
+                    <Badge className="bg-emerald-600 text-white text-xs w-fit">
+                      Desconto Estadia: -{Math.round(simStayDiscountPct * 100)}% ({simNights} noites)
                     </Badge>
                   )}
                 </div>
@@ -2439,7 +2857,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div>
                     <Label className="text-xs font-bold">Quantidade de Noites</Label>
-                    <div className="flex items-center gap-1.5 mt-1">
+                    <div className="flex items-center gap-1.5 mt-1.5">
                       {[1, 3, 7, 15, 30].map(n => (
                         <Button
                           key={n}
@@ -2447,7 +2865,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           size="sm"
                           variant={simNights === n ? "default" : "outline"}
                           onClick={() => setSimNights(n)}
-                          className="h-8 text-xs font-bold flex-1"
+                          className={`min-h-[40px] sm:min-h-[34px] text-xs font-bold flex-1 rounded-xl ${simNights === n ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white" : ""}`}
                         >
                           {n}d
                         </Button>
@@ -2456,13 +2874,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   </div>
                   <div>
                     <Label className="text-xs font-bold">Plano Tarifário</Label>
-                    <div className="flex items-center gap-2 mt-1">
+                    <div className="flex items-center gap-2 mt-1.5">
                       <Button
                         type="button"
                         size="sm"
                         variant={simPlan === "sem_cafe" ? "default" : "outline"}
                         onClick={() => setSimPlan("sem_cafe")}
-                        className="h-8 text-xs font-bold flex-1"
+                        className={`min-h-[40px] sm:min-h-[34px] text-xs font-bold flex-1 rounded-xl ${simPlan === "sem_cafe" ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white" : ""}`}
                       >
                         Sem Café
                       </Button>
@@ -2471,7 +2889,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         size="sm"
                         variant={simPlan === "com_cafe" ? "default" : "outline"}
                         onClick={() => setSimPlan("com_cafe")}
-                        className="h-8 text-xs font-bold flex-1"
+                        className={`min-h-[40px] sm:min-h-[34px] text-xs font-bold flex-1 rounded-xl ${simPlan === "com_cafe" ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white" : ""}`}
                       >
                         ☕ Com Café
                       </Button>
@@ -2479,17 +2897,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   </div>
                   <div>
                     <Label className="text-xs font-bold">Hóspedes no Flat</Label>
-                    <div className="flex items-center gap-2 mt-1">
-                      {[1, 2, 3].map(g => (
+                    <div className="flex items-center gap-2 mt-1.5">
+                      {[1, 2].map(g => (
                         <Button
                           key={g}
                           type="button"
                           size="sm"
                           variant={simGuests === g ? "default" : "outline"}
                           onClick={() => setSimGuests(g)}
-                          className="h-8 text-xs font-bold flex-1"
+                          className={`min-h-[40px] sm:min-h-[34px] text-xs font-bold flex-1 rounded-xl ${simGuests === g ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white" : ""}`}
                         >
-                          {g} {g === 1 ? "Hósp." : "Hósp."}
+                          {g} {g === 1 ? "Hóspede" : "Hóspedes"}
                         </Button>
                       ))}
                     </div>
@@ -2497,64 +2915,68 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
-                  <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-slate-700 dark:text-slate-300">
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-700 dark:text-slate-300 min-h-[36px]">
                     <input
                       type="checkbox"
                       checked={simHasPet}
                       onChange={e => setSimHasPet(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      className="w-4 h-4 rounded border-slate-300 accent-[#0F3D4C]"
                     />
-                    <span>🐾 Incluir Pet (+R$ {basePetFeeVal.toFixed(2)} base)</span>
+                    <span>🐾 Incluir Pet (+R$ {basePetFeeVal.toFixed(0)} base)</span>
                   </label>
-                  <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-slate-700 dark:text-slate-300">
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-slate-700 dark:text-slate-300 min-h-[36px]">
                     <input
                       type="checkbox"
                       checked={simIsTwin}
                       onChange={e => setSimIsTwin(e.target.checked)}
-                      className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      className="w-4 h-4 rounded border-slate-300 accent-[#0F3D4C]"
                     />
-                    <span>🛏️ 2 Camas Solteiro Twin (+R$ {baseTwinFeeVal.toFixed(2)} base)</span>
+                    <span>🛏️ 2 Camas Solteiro (+R$ {baseTwinFeeVal.toFixed(0)}/noite)</span>
                   </label>
                   {simPlan === "sem_cafe" && simCleaningAdd > 0 && (
                     <span className="text-[11px] text-slate-500">
-                      🧹 Inclui Taxa de Limpeza (R$ {simCleaningAdd.toFixed(2)} base / R$ {(simCleaningAdd * (1 + bookingMarkupPct / 100)).toFixed(2)} Booking)
+                      🧹 Limpeza: R$ {simCleaningAdd.toFixed(0)} PIX · R$ {booking15CleaningGross} Booking · R$ {airbnb16CleaningSemCafeGross} Airbnb
                     </span>
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-2">
-                  <div className="p-3.5 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex justify-between items-center">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                  <div className="p-3.5 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex justify-between items-center gap-2">
                     <div>
-                      <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 block">🌐 Site Direto PIX ({simNights} noites)</span>
+                      <span className="text-xs font-bold text-emerald-900 dark:text-emerald-200 block">🌐 Site Direto PIX ({simNights}n)</span>
                       <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                        R$ {simDailyAfterDiscount.toFixed(2)}/noite {simFeesTotalBase > 0 ? `+ R$ ${simFeesTotalBase.toFixed(2)} taxas` : ""}
+                        R$ {simDailyAfterDiscount.toFixed(0)}/n {simFeesTotalBase > 0 ? `+ R$ ${simFeesTotalBase.toFixed(0)} taxas` : ""}
                       </span>
                     </div>
-                    <span className="text-base font-black text-emerald-700 dark:text-emerald-400 font-mono">
+                    <span className="text-base font-black text-emerald-700 dark:text-emerald-400 font-mono shrink-0">
                       R$ {simDirectTotal.toFixed(2)}
                     </span>
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-sky-50/50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 flex justify-between items-center">
+                  <div className="p-3.5 rounded-xl bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] border border-[#0F3D4C]/30 dark:border-[#C5A059]/40 flex justify-between items-center gap-2">
                     <div>
-                      <span className="text-xs font-bold text-sky-900 dark:text-sky-200 block">🏨 Booking.com (+{bookingMarkupPct}%)</span>
-                      <span className="text-[11px] text-sky-700 dark:text-sky-400">
-                        Base + {bookingCommPctVal}% comissão (diárias e taxas)
+                      <span className="text-xs font-bold text-[#091E26] dark:text-[#E5C98B] block">
+                        {simPlan === "com_cafe" ? `☕ Booking #2 Com Café (${bookingComCafeCommPct}%)` : `🏨 Booking #1 Sem Café (Genius -15%)`}
+                      </span>
+                      <span className="text-[11px] text-[#0F3D4C] dark:text-[#CBD5E1]">
+                        {simPlan === "com_cafe"
+                          ? `Gross-up +${bookingComCafeGrossUpPct.toFixed(2).replace(".", ",")}% · Limp. R$ 0`
+                          : `Cheio (sem Genius): R$ ${simBookingRackTotal.toFixed(2)}`}
                       </span>
                     </div>
-                    <span className="text-base font-black text-sky-700 dark:text-sky-400 font-mono">
+                    <span className="text-base font-black text-[#0F3D4C] dark:text-white font-mono shrink-0">
                       R$ {simBookingTotal.toFixed(2)}
                     </span>
                   </div>
 
-                  <div className="p-3.5 rounded-xl bg-rose-50/50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 flex justify-between items-center">
+                  <div className="p-3.5 rounded-xl bg-rose-50/50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/60 flex justify-between items-center gap-2">
                     <div>
-                      <span className="text-xs font-bold text-rose-900 dark:text-rose-200 block">🏠 Airbnb (+{airbnbMarkupPct}%)</span>
+                      <span className="text-xs font-bold text-rose-900 dark:text-rose-200 block">🏠 Airbnb ({airbnbChannelCommPct.toFixed(2).replace(".", ",")}%)</span>
                       <span className="text-[11px] text-rose-700 dark:text-rose-400">
-                        Base + {airbnbCommPctVal}% comissão (diárias e taxas)
+                        Gross-up +{airbnbGrossUpPct.toFixed(2).replace(".", ",")}% (diárias + taxas)
                       </span>
                     </div>
-                    <span className="text-base font-black text-rose-700 dark:text-rose-400 font-mono">
+                    <span className="text-base font-black text-rose-700 dark:text-rose-400 font-mono shrink-0">
                       R$ {simAirbnbTotal.toFixed(2)}
                     </span>
                   </div>
@@ -3406,8 +3828,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               <CardHeader className="pb-3">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-sky-950 text-sky-600 flex items-center justify-center font-bold">
-                      <Sparkles className="w-5 h-5" />
+                    <div className="w-9 h-9 rounded-xl bg-[#0F3D4C]/12 dark:bg-[#091E26] text-[#0F3D4C] dark:text-[#E5C98B] flex items-center justify-center font-bold">
+                      <Sparkles className="w-5 h-5" aria-hidden="true" />
                     </div>
                     <div>
                       <CardTitle className="text-base font-black">Motor de Precificação Base</CardTitle>
@@ -3492,7 +3914,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                 <div className="flex items-center justify-between">
                   <div>
                     <CardTitle className="text-base font-black flex items-center gap-2">
-                      <Globe className="w-4 h-4 text-sky-600" />
+                      <Globe className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
                       Canais de Distribuição, Comissões & Repasse de Markups
                     </CardTitle>
                     <CardDescription className="text-xs">
@@ -3569,10 +3991,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   </div>
 
                   {/* Booking */}
-                  <div className="p-4 rounded-2xl border border-sky-200 dark:border-sky-900/60 bg-sky-50/30 space-y-2.5">
+                  <div className="p-4 rounded-2xl border border-[#0F3D4C]/30 dark:border-[#C5A059]/35 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/40 space-y-2.5">
                     <div className="flex items-center justify-between">
-                      <span className="font-black text-xs text-sky-900 dark:text-sky-300">🏨 Booking.com</span>
-                      <Badge className="bg-sky-600 text-white font-bold text-[10px]">Base +{bookingMarkupPct}%</Badge>
+                      <span className="font-black text-xs text-[#091E26] dark:text-[#E5C98B]">🏨 Booking.com</span>
+                      <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 font-bold text-[10px]">Base +{bookingMarkupPct}%</Badge>
                     </div>
                     <div className="grid grid-cols-2 gap-2 pt-1">
                       <div className="space-y-1">
@@ -3682,20 +4104,20 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         />
                       </div>
                     </div>
-                    <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-sky-200/60 space-y-1 text-xs">
+                    <div className="p-2 rounded-lg bg-white/80 dark:bg-slate-900/60 border border-[#0F3D4C]/25 space-y-1 text-xs">
                       <div className="flex justify-between items-center">
                         <span className="text-slate-600 dark:text-slate-400">Sem Café (Base +{bookingMarkupPct}%):</span>
-                        <span className="font-black font-mono text-sky-700 dark:text-sky-400">
+                        <span className="font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
                           R$ {(effectiveBaseRate * (1 + bookingMarkupPct / 100)).toFixed(2)}
                         </span>
                       </div>
                       <div className="flex justify-between items-center text-[11px]">
                         <span className="text-slate-500">Com Café (1p / 2p):</span>
-                        <span className="font-bold font-mono text-sky-800 dark:text-sky-300">
+                        <span className="font-bold font-mono text-[#091E26] dark:text-slate-200">
                           R$ {((effectiveBaseRate + effectiveBreakfastPerGuest) * (1 + bookingMarkupPct / 100)).toFixed(2)} / R$ {((effectiveBaseRate + effectiveBreakfastPerGuest * 2) * (1 + bookingMarkupPct / 100)).toFixed(2)}
                         </span>
                       </div>
-                      <div className="pt-1 border-t border-sky-100 dark:border-slate-800 text-[10px] text-slate-500 flex flex-wrap gap-x-2 gap-y-0.5">
+                      <div className="pt-1 border-t border-[#0F3D4C]/15 dark:border-slate-800 text-[10px] text-slate-500 flex flex-wrap gap-x-2 gap-y-0.5">
                         <span>Café: <strong>R$ {(effectiveBreakfastPerGuest * (1 + bookingMarkupPct / 100)).toFixed(2)}</strong></span>
                         <span>• Limp: <strong>R$ {(baseCleaningFeeVal * (1 + bookingMarkupPct / 100)).toFixed(2)}</strong></span>
                         <span>• Pet: <strong>R$ {(basePetFeeVal * (1 + bookingMarkupPct / 100)).toFixed(2)}</strong></span>
@@ -4013,7 +4435,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             ...tariffSettings,
                             corporateDiscounts: { ...corporateDiscounts, breakfastIncluded: e.target.checked }
                           })}
-                          className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                          className="rounded border-slate-300 text-[#0F3D4C] focus:ring-[#0F3D4C]"
                         />
                         <span>Café da Manhã Incluso B2B</span>
                       </label>
@@ -4025,7 +4447,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             ...tariffSettings,
                             corporateDiscounts: { ...corporateDiscounts, customNegotiation: e.target.checked }
                           })}
-                          className="rounded border-slate-300 text-sky-600 focus:ring-sky-500"
+                          className="rounded border-slate-300 text-[#0F3D4C] focus:ring-[#0F3D4C]"
                         />
                         <span>Acordo / Faturamento Customizado</span>
                       </label>
@@ -4370,7 +4792,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   {/* Colchonete Extra / 3º Hóspede */}
                   <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2.5">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-xs flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-sky-600" /> 3º Hóspede (Colchonete)</span>
+                      <span className="font-bold text-xs flex items-center gap-1.5"><Layers className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B]" /> 3º Hóspede (Colchonete)</span>
                       <Badge className={extraBedConfig.enabled ? "bg-emerald-100 text-emerald-800 text-[10px]" : "bg-slate-100 text-slate-600 text-[10px]"}>
                         {extraBedConfig.enabled ? `Ativo (Até 3 hósp.) • R$ ${extraBedConfig.feeAmount || 60}` : "Desativado (Máx. 2 hósp.)"}
                       </Badge>
@@ -4691,114 +5113,146 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         </Tabs>
 
         {/* ═══════════════════════════════════════════════════════════════════
-            MODAL DE AJUSTE INDIVIDUAL DE CÉLULA (OVERRIDE - MODAL 5)
+            MODAL DE AJUSTE RÁPIDO DO DIA (MODAL 5 — 2 PLANOS INDEPENDENTES, SEM BUG DE CANAL BRUTO!)
             ═══════════════════════════════════════════════════════════════════ */}
         {editingCell && (
           <Dialog open={Boolean(editingCell)} onOpenChange={open => !open && setEditingCell(null)}>
-            <DialogContent className="sm:max-w-xl border-[#C5A059]/40">
-              <DialogHeader className="pb-2 border-b border-border/70">
+            <DialogContent className="sm:max-w-xl max-h-[92dvh] overflow-y-auto border-[#C5A059]/45 p-4 sm:p-6">
+              <DialogHeader className="pb-2.5 border-b border-border/70 text-left">
                 <DialogTitle className="text-base font-black text-[#091E26] dark:text-white flex items-center gap-2">
-                  <Coins className="w-4 h-4 text-[#C5A059]" />
-                  <span>Ajustar Tarifa Diária</span>
+                  <Coins className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+                  <span>Tarifa de {formatBrDayLabel(editingCell.date)}</span>
                 </DialogTitle>
-                <DialogDescription className="text-xs">
-                  {editingCell.flatNumber ? `Flat ${editingCell.flatNumber}` : "Todos os Flats (Geral)"} • Data:{" "}
-                  <strong className="font-mono">{editingCell.date}</strong> • Canal: {editingCell.channel}
+                <DialogDescription className="text-xs flex flex-wrap items-center gap-2 pt-0.5">
+                  <span>{editingCell.flatNumber ? `Flat ${editingCell.flatNumber} (somente Site)` : "Todos os 19 Flats (Site + Channex)"}</span>
+                  {typeof editingCell.freeTotal === "number" && (
+                    <Badge variant="outline" className="text-[10px] font-mono border-emerald-400 text-emerald-700 dark:text-emerald-300">
+                      {editingCell.freeTotal}/{editingCell.totalUnits || 19} livres
+                      {typeof editingCell.freeTwin === "number" ? ` • ${editingCell.freeTwin} Twin` : ""}
+                    </Badge>
+                  )}
                 </DialogDescription>
               </DialogHeader>
-              <div className="space-y-3.5 py-2">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-bold">Valor Líquido Base PMS (R$)</Label>
-                    <Input
-                      type="number"
-                      step="0.01"
-                      value={singleRateInput}
-                      onChange={e => setSingleRateInput(Number(e.target.value))}
-                      className="font-black font-mono text-base h-11 border-[#0F3D4C]/35 focus-visible:ring-[#0F3D4C]"
-                    />
-                  </div>
-                  <div className="space-y-1.5">
-                    <Label className="text-xs font-bold">Plano Tarifário Alvo (Channex ARI)</Label>
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {([
-                        { id: "all", label: "Ambos" },
-                        { id: "sem_cafe", label: "Sem Café" },
-                        { id: "com_cafe", label: "Com Café" }
-                      ] as const).map(opt => (
+
+              <div className="space-y-4 py-2">
+                <div className={`grid grid-cols-1 ${editingCell.flatId ? "" : "sm:grid-cols-2"} gap-3`}>
+                  {/* Input Sem Café (Base PIX) */}
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label htmlFor="single-sem-cafe-rate" className="text-xs font-extrabold text-[#091E26] dark:text-white">
+                        Sem Café — Base PIX (R$)
+                      </Label>
+                      {editingCell.override && (
                         <button
-                          key={opt.id}
                           type="button"
-                          onClick={() => {
-                            setSinglePlanId(opt.id)
-                            if (opt.id === "com_cafe" && editingCell.comCafeOverride != null) {
-                              setSingleRateInput(Math.round(Number(editingCell.comCafeOverride)))
-                            }
-                          }}
-                          className={`h-11 px-2 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                            singlePlanId === opt.id
-                              ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
-                              : "bg-muted/30 border-border text-foreground hover:bg-muted/60"
-                          }`}
+                          onClick={() => handleRemoveOverride("sem_cafe")}
+                          className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
                         >
-                          {opt.label}
+                          Voltar p/ base
                         </button>
-                      ))}
+                      )}
                     </div>
+                    <Input
+                      id="single-sem-cafe-rate"
+                      type="text"
+                      inputMode="decimal"
+                      enterKeyHint="done"
+                      value={singleSemCafeInput}
+                      onChange={e => setSingleSemCafeInput(e.target.value)}
+                      className="font-black font-mono text-base h-12 bg-white dark:bg-slate-950 border-[#0F3D4C]/40 focus-visible:ring-[#0F3D4C]"
+                    />
+                    <span className="text-[10.5px] text-slate-500 block">
+                      Atual: R$ {editingCell.semCafePixBase.toFixed(0)} {editingCell.override ? "(Custom)" : "(Base)"} • +R$ {cleaningFeeNetVal} limpeza
+                    </span>
                   </div>
+
+                  {/* Input Com Café 1H (Base PIX) — independente */}
+                  {!editingCell.flatId && (
+                    <div className="p-3 rounded-xl bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/60 border border-[#C5A059]/45 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label htmlFor="single-com-cafe-rate" className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B]">
+                          ☕ Com Café 1H — Base PIX (R$)
+                        </Label>
+                        {editingCell.hasComCafeOverride && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveOverride("com_cafe")}
+                            className="text-[11px] font-bold text-rose-600 hover:underline cursor-pointer"
+                          >
+                            Voltar p/ base
+                          </button>
+                        )}
+                      </div>
+                      <Input
+                        id="single-com-cafe-rate"
+                        type="text"
+                        inputMode="decimal"
+                        enterKeyHint="done"
+                        value={singleComCafeInput}
+                        onChange={e => setSingleComCafeInput(e.target.value)}
+                        className="font-black font-mono text-base h-12 bg-white dark:bg-slate-950 border-[#C5A059]/60 focus-visible:ring-[#0F3D4C]"
+                      />
+                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400 block">
+                        Atual: R$ {editingCell.comCafePixBase.toFixed(0)} {editingCell.hasComCafeOverride ? "(Custom)" : "(Base)"} • 2H +R$ {comCafeExtraGuestNetVal} · Limp. R$ 0
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                {/* Preview Instantâneo de Canais (PIX -> Booking #1 Genius -> Booking #2 Com Café -> Airbnb 18,21%) */}
+                {/* Preview Instantâneo de TODOS os 4 canais usando os 2 valores independentes acima */}
                 {renderChannelPreviewStrip(
-                  singleRateInput,
-                  singlePlanId === "sem_cafe" ? "sem_cafe" : singlePlanId === "com_cafe" ? "com_cafe" : "both",
-                  true
+                  Number(String(singleSemCafeInput).replace(",", ".")) || editingCell.semCafePixBase,
+                  editingCell.flatId ? "sem_cafe" : "both",
+                  true,
+                  Number(String(singleComCafeInput).replace(",", ".")) || editingCell.comCafePixBase
                 )}
 
-                <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-muted/30 border border-border/60">
-                  <div className="text-[11px]">
-                    <span className="font-bold block text-foreground">Sincronizar em Todos os Canais (incl. OTAs)</span>
-                    <span className="text-muted-foreground">Desative para restringir apenas ao canal "{editingCell.channel}"</span>
-                  </div>
-                  <Switch
-                    checked={singleApplyAllChannels}
-                    onCheckedChange={setSingleApplyAllChannels}
-                  />
-                </div>
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold">Motivo / Justificativa</Label>
+                  <Label htmlFor="single-override-reason" className="text-xs font-bold">
+                    Motivo / Etiqueta (opcional)
+                  </Label>
                   <Input
-                    placeholder="Ex: Feriado Local, Ajuste VIP, Promoção"
+                    id="single-override-reason"
+                    placeholder="Ex: Feriado Local, Evento, Promoção"
                     value={singleReasonInput}
                     onChange={e => setSingleReasonInput(e.target.value)}
-                    className="text-xs h-9"
+                    className="text-base sm:text-xs min-h-[44px] sm:min-h-[38px]"
                   />
                 </div>
               </div>
-              <DialogFooter className="flex items-center justify-between sm:justify-between w-full gap-2">
+
+              <DialogFooter className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between w-full gap-2 pt-2">
                 {(editingCell.override || editingCell.hasComCafeOverride) ? (
                   <Button
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={() => handleRemoveOverride(editingCell.override?.id)}
-                    className="text-rose-600 hover:bg-rose-50 text-xs font-bold gap-1"
+                    onClick={() => handleRemoveOverride("both")}
+                    className="min-h-[44px] sm:min-h-[38px] text-rose-600 hover:bg-rose-50 text-xs font-bold gap-1.5 justify-center"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Limpar Override (Voltar p/ Base)</span>
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Restaurar Tarifa Base</span>
                   </Button>
-                ) : <div />}
-                <div className="flex gap-2">
-                  <Button variant="outline" size="sm" onClick={() => setEditingCell(null)}>
+                ) : <div className="hidden sm:block" />}
+                <div className="flex flex-col-reverse sm:flex-row gap-2 w-full sm:w-auto">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setEditingCell(null)}
+                    className="min-h-[44px] sm:min-h-[38px] rounded-xl text-xs font-bold"
+                  >
                     Cancelar
                   </Button>
                   <Button
+                    type="button"
                     size="sm"
                     onClick={handleSaveSingleOverride}
-                    disabled={saving}
-                    className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-bold rounded-xl"
+                    disabled={saving || batchSyncing}
+                    className="min-h-[44px] sm:min-h-[38px] px-5 bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 font-extrabold text-xs rounded-xl gap-1.5"
                   >
-                    Salvar Tarifa
+                    <Save className="w-3.5 h-3.5 text-[#E5C98B]" aria-hidden="true" />
+                    <span>Salvar &amp; Sincronizar</span>
                   </Button>
                 </div>
               </DialogFooter>

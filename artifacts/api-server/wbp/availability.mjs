@@ -649,6 +649,21 @@ export function calculateCanonicalAvailabilityByCategory(db, dateStr, options = 
   let twin = 0;
   let twinClosed = false;
 
+  // Normal balanced partition: all convertible Twin flats can also serve as Flat Queen.
+  // Never starve Flat Queen below ceil(totalFree / 2) while convertible flats have surplus
+  // (prevents Booking #2 availability_offset=2 and Airbnb Com Café stop_sell<=2 from closing
+  // Flat Queen Com Café when the building still has plenty of convertible flats free).
+  // Strictly preserves both anti-overbooking invariants:
+  //   1) queen + twin === totalFree
+  //   2) twin <= convertibleFree (never sells more Twin than physical convertible flats)
+  const normalQueen =
+    totalFree === 0
+      ? 0
+      : totalFree === 1
+        ? 1
+        : Math.max(queenOnlyFree, Math.ceil(totalFree / 2));
+  const normalTwin = totalFree - normalQueen;
+
   if (targetDate === todayBrasilia) {
     let effectivePhase = options.cutoffPhase || null;
     if (!effectivePhase) {
@@ -662,10 +677,7 @@ export function calculateCanonicalAvailabilityByCategory(db, dateStr, options = 
     if (effectivePhase === "close_twin") {
       twin = 0;
       twinClosed = true;
-      queen = Math.min(
-        queenOnlyFree > 0 ? queenOnlyFree : Math.max(0, totalFree - convertibleFree),
-        totalFree
-      );
+      queen = Math.min(normalQueen, totalFree);
       return {
         date: targetDate,
         totalFree,
@@ -700,19 +712,8 @@ export function calculateCanonicalAvailabilityByCategory(db, dateStr, options = 
   }
 
   // Normal partition (future dates, or today before 10:59:30 BRT)
-  if (totalFree === 0) {
-    queen = 0;
-    twin = 0;
-  } else if (totalFree === 1) {
-    queen = 1;
-    twin = 0;
-  } else if (queenOnlyFree === 0 && convertibleFree >= 2) {
-    queen = Math.ceil(convertibleFree / 2);
-    twin = Math.floor(convertibleFree / 2);
-  } else {
-    queen = queenOnlyFree;
-    twin = convertibleFree;
-  }
+  queen = normalQueen;
+  twin = normalTwin;
 
   return {
     date: targetDate,

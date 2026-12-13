@@ -1259,16 +1259,36 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
     const db = createTwoRoomTypeDb();
     const targetDay = "2026-10-18";
 
-    // 4B. Full 19 free (8 queen-only + 11 convertible)
+    // 4B. Full 19 free (8 queen-only + 11 convertible) -> balanced { queen: 10, twin: 9 }
     const full = calculateCanonicalAvailabilityByCategory(db, targetDay, {
       nowBrasilia: { dateStr: "2026-10-17", hours: 10, minutes: 0, seconds: 0 }
     });
     assert.equal(full.totalFree, 19);
     assert.equal(full.queenOnlyFree, 8);
     assert.equal(full.convertibleFree, 11);
-    assert.equal(full.queen, 8);
-    assert.equal(full.twin, 11);
+    assert.equal(full.queen, 10);
+    assert.equal(full.twin, 9);
     assert.ok(full.queen + full.twin <= full.totalFree);
+    assert.ok(full.twin <= full.convertibleFree);
+
+    // 4B2. Anti-starvation regression: queenOnlyFree = 2, convertibleFree = 10 (total = 12) -> balanced { queen: 6, twin: 6 }
+    // Prevents Booking #2 (offset=2) & Airbnb 512 (stop_sell<=2) from falsely closing Queen Com Café when 12 flats are free.
+    const dbAntiStarve = createTwoRoomTypeDb();
+    const qOnlyAS = dbAntiStarve.flats.filter((f) => !isConvertibleTwinFlat(f));
+    const convAS = dbAntiStarve.flats.filter((f) => isConvertibleTwinFlat(f));
+    for (const f of [...qOnlyAS.slice(0, 6), ...convAS.slice(0, 1)]) {
+      dbAntiStarve.roomBlocks.push({ id: `blk-as-${f.number}`, flatNumber: f.number, startDate: targetDay, endDate: "2026-10-19" });
+    }
+    const balanced12 = calculateCanonicalAvailabilityByCategory(dbAntiStarve, targetDay, {
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    assert.equal(balanced12.totalFree, 12);
+    assert.equal(balanced12.queenOnlyFree, 2);
+    assert.equal(balanced12.convertibleFree, 10);
+    assert.equal(balanced12.queen, 6);
+    assert.equal(balanced12.twin, 6);
+    assert.ok(balanced12.queen + balanced12.twin <= balanced12.totalFree);
+    assert.ok(balanced12.twin <= balanced12.convertibleFree);
 
     // 4C. queenOnlyFree = 0, convertibleFree = 5 -> split { queen: 3, twin: 2 }
     const db5Conv = createTwoRoomTypeDb();
@@ -1313,15 +1333,15 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       nowBrasilia: { dateStr: targetDay, hours: 10, minutes: 59, seconds: 0 }
     });
     assert.equal(beforeCut.twinClosed, false);
-    assert.equal(beforeCut.queen, 8);
-    assert.equal(beforeCut.twin, 11);
+    assert.equal(beforeCut.queen, 10);
+    assert.equal(beforeCut.twin, 9);
 
     const phase1 = calculateCanonicalAvailabilityByCategory(db, targetDay, {
       nowBrasilia: { dateStr: targetDay, hours: 10, minutes: 59, seconds: 30 }
     });
     assert.equal(phase1.twinClosed, true);
     assert.equal(phase1.twin, 0);
-    assert.equal(phase1.queen, 8, "Phase 1 (10:59:30) must zero Twin WITHOUT expanding Queen yet");
+    assert.equal(phase1.queen, 10, "Phase 1 (10:59:30) must zero Twin WITHOUT expanding Queen yet");
 
     const phase2 = calculateCanonicalAvailabilityByCategory(db, targetDay, {
       nowBrasilia: { dateStr: targetDay, hours: 11, minutes: 0, seconds: 0 }
@@ -1334,7 +1354,7 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       nowBrasilia: { dateStr: targetDay, hours: 11, minutes: 30, seconds: 0 }
     });
     assert.equal(tomorrowAfterCut.twinClosed, false);
-    assert.equal(tomorrowAfterCut.twin, 11);
+    assert.equal(tomorrowAfterCut.twin, 9);
 
     // 4G. runTwinCutoffStep & startTwinCutoffScheduler.tick pushing to ChannexSimulator
     const cutClient = new ChannexClient({
@@ -1354,7 +1374,7 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
     assert.equal(tick1.results.length, 1);
     assert.equal(tick1.results[0].phase, "close_twin");
     assert.equal(tick1.results[0].categoryAvailability.twin, 0);
-    assert.equal(tick1.results[0].categoryAvailability.queen, 8);
+    assert.equal(tick1.results[0].categoryAvailability.queen, 10);
     assert.equal(tick1.results[0].restrictionsValues.length, 3, "close_twin must push stop_sell + CTA on all 3 Twin rate plans");
     assert.ok(tick1.results[0].restrictionsValues.every((r) => r.stop_sell === true && r.closed_to_arrival === true));
 
@@ -1567,6 +1587,21 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
     // At avail = 3: Airbnb Com Café plans reopen (stop_sell: false)
     assert.equal(getEntry("queen_airbnb_com_cafe", "2026-10-23").stop_sell, false);
     assert.equal(getEntry("twin_airbnb_com_cafe", "2026-10-23").stop_sell, false);
+
+    // Anti-starvation check: 2 queen-only + 10 convertible = 12 total -> balanced 6 Queen / 6 Twin -> BOTH Airbnb Com Café OPEN!
+    const dbBalanced12 = createTwoRoomTypeDb();
+    const qOnlyB12 = dbBalanced12.flats.filter((f) => !isConvertibleTwinFlat(f));
+    const convB12 = dbBalanced12.flats.filter((f) => isConvertibleTwinFlat(f));
+    for (const f of [...qOnlyB12.slice(0, 6), ...convB12.slice(0, 1)]) {
+      dbBalanced12.roomBlocks.push({ id: `blk-b12-${f.number}`, flatNumber: f.number, startDate: "2026-10-24", endDate: "2026-10-25" });
+    }
+    const restB12 = buildChannexRestrictionsValues("2026-10-24", "2026-10-24", dbBalanced12, {
+      contiguous: false,
+      nowBrasilia: { dateStr: "2026-10-17", hours: 9, minutes: 0, seconds: 0 }
+    });
+    const getB12 = (key) => restB12.find((r) => r.rate_plan_id === TEST_IDS.ratePlans[key] && r.date === "2026-10-24");
+    assert.equal(getB12("queen_airbnb_com_cafe").stop_sell, false, "Balanced 6/6 must keep Airbnb Queen Com Café OPEN");
+    assert.equal(getB12("twin_airbnb_com_cafe").stop_sell, false, "Balanced 6/6 must keep Airbnb Twin Com Café OPEN");
 
     // Booking #2 (7534145) availability_offset = 2 + max_availability = 4 via ChannexClient
     mockChannelApi.requests.length = 0;
