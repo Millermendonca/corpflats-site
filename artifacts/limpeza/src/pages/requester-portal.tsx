@@ -707,6 +707,11 @@ export default function RequesterPortal() {
   const isFaturadoBoleto = Boolean(summary?.isFaturadoBoleto)
   const isOtaPackage = Boolean(summary?.isOtaPackage)
   const isOtaPayAtProperty = Boolean(summary?.isOtaPayAtProperty)
+  const otaChannelLabel = String(summary?.channel || "").toLowerCase().includes("airbnb")
+    ? "Airbnb"
+    : String(summary?.channel || "").toLowerCase().includes("expedia")
+      ? "Expedia"
+      : "Booking.com"
   const isPaid = Boolean(!isAllCancelled && !isAllExpired && (summary?.isPaid || (totalAmount > 0 && pendingAmount <= 0.01)))
   const hasUnpaidPreReservation = Boolean(
     !isPaid &&
@@ -2223,16 +2228,20 @@ export default function RequesterPortal() {
                 className={
                   isPaid
                     ? "bg-emerald-600 text-white font-bold text-xs px-3 py-1"
-                    : isFaturadoBoleto
-                      ? "bg-indigo-600 text-white font-bold text-xs px-3 py-1"
-                      : "bg-amber-600 text-white font-bold text-xs px-3 py-1"
+                    : isOtaPayAtProperty
+                      ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 font-bold text-xs px-3 py-1"
+                      : isFaturadoBoleto
+                        ? "bg-indigo-600 text-white font-bold text-xs px-3 py-1"
+                        : "bg-amber-600 text-white font-bold text-xs px-3 py-1"
                 }
               >
                 {isPaid
-                  ? "✓ Pago Integralmente"
-                  : isFaturadoBoleto
-                    ? "🏦 Faturado Corporativo"
-                    : `⏳ Pendente PIX: R$ ${formatMoney(pendingAmount)}`}
+                  ? (isOtaPackage ? `✓ Pago via ${otaChannelLabel}` : "✓ Pago Integralmente")
+                  : isOtaPayAtProperty
+                    ? `🏨 Confirmada • Pagamento no Check-in`
+                    : isFaturadoBoleto
+                      ? "🏦 Faturado Corporativo"
+                      : `⏳ Pendente PIX: R$ ${formatMoney(pendingAmount)}`}
               </Badge>
             </div>
 
@@ -2241,7 +2250,11 @@ export default function RequesterPortal() {
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
                 <span className="text-[10px] font-bold uppercase text-slate-500 block">
                   Valor Total {isPackage ? "do Pacote" : "da Reserva"}{" "}
-                  {hasPixDiscount ? (isStandardMarkup ? "(PIX -5%)" : "(PIX)") : "(PIX)"}
+                  {isOtaPackage
+                    ? `(${otaChannelLabel})`
+                    : hasPixDiscount
+                      ? (isStandardMarkup ? "(PIX -5%)" : "(PIX)")
+                      : "(PIX)"}
                 </span>
                 <span className="text-lg font-black text-slate-900 font-mono block mt-0.5">
                   R$ {formatMoney(totalAmount)}
@@ -2255,11 +2268,15 @@ export default function RequesterPortal() {
               </div>
               <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
                 <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  {pendingAmount > 0.01 ? "Saldo Pendente (Cartão)" : "Saldo Restante"}
+                  {pendingAmount > 0.01
+                    ? (isOtaPackage ? `Acerto no Check-in (${otaChannelLabel})` : "Saldo Pendente (Cartão)")
+                    : "Saldo Restante"}
                 </span>
                 <span className="text-lg font-black text-slate-900 font-mono block mt-0.5">
                   {pendingAmount > 0.01
-                    ? `R$ ${formatMoney(pendingAmount)} (Cartão R$ ${formatMoney(cardPendingAmount)})`
+                    ? (isOtaPackage
+                        ? `R$ ${formatMoney(pendingAmount)}`
+                        : `R$ ${formatMoney(pendingAmount)} (Cartão R$ ${formatMoney(cardPendingAmount)})`)
                     : "R$ 0,00"}
                 </span>
               </div>

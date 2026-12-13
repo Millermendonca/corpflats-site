@@ -1354,20 +1354,32 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
   const isVirtualCard = Boolean(guarantee.is_virtual);
   const virtualCardMeta = guarantee.meta || null;
 
-  // Payment Collect: null / "hotel" / "property" without VCC -> "Property"; "ota" / "channel" / airbnb / VCC -> "Channel"
+  // Payment Collect: null / "hotel" / "property" without VCC or Payments-by-Booking bank transfer -> "Property";
+  // "ota" / "channel" / airbnb / VCC / Booking Bank Transfer -> "Channel"
   const rawCollect = attrs.payment_collect != null ? String(attrs.payment_collect).trim().toLowerCase() : "";
+  const rawPaymentType = attrs.payment_type != null ? String(attrs.payment_type).trim().toLowerCase() : "";
+  const notesTextForPay = String(attrs.notes || "");
   const hasVccSignal = Boolean(
     isVirtualCard ||
     String(guarantee.card_type || "").toLowerCase().includes("virtual") ||
-    /virtual|vcc/i.test(String(attrs.notes || ""))
+    /virtual|vcc/i.test(notesTextForPay)
+  );
+  const hasBookingChannelPayoutSignal = Boolean(
+    channel === "booking" &&
+    (
+      rawPaymentType === "bank_transfer" ||
+      rawPaymentType === "virtual_card" ||
+      rawPaymentType === "online" ||
+      /payments?\s*by\s*booking|bank\s*transfer|transfer[eê]ncia\s*banc[aá]ria|booking\.com\s*will\s*pay|pago\s*pela\s*booking|prepaid\s*via\s*booking/i.test(notesTextForPay)
+    )
   );
   let paymentCollect;
   if (rawCollect === "property" || rawCollect === "hotel") {
     paymentCollect = "Property";
-  } else if (rawCollect === "ota" || rawCollect === "channel" || channel === "airbnb" || hasVccSignal) {
+  } else if (rawCollect === "ota" || rawCollect === "channel" || channel === "airbnb" || hasVccSignal || hasBookingChannelPayoutSignal) {
     paymentCollect = "Channel";
   } else {
-    // Channex v1: payment_collect === null on Booking.com without VCC means Pay at Property
+    // Channex v1: payment_collect === null on Booking.com without VCC/bank-transfer signal means Pay at Property
     paymentCollect = "Property";
   }
 
