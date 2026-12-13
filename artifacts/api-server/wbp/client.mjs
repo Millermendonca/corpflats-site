@@ -1995,8 +1995,40 @@ export class ChannexClient {
         default_weekend_price: resolvedWeekendPrice
       };
 
+      let fetchedAvailSetting = null;
+      if (item.isTwin || options.syncAllAvailabilitySettings === true) {
+        try {
+          const curAvailRes = await this.request(
+            "GET",
+            `/channels/${channelId}/mappings/${encodeURIComponent(targetMappingId)}/availability_settings`,
+            null,
+            options
+          );
+          const curAvailData = curAvailRes?.data?.attributes || curAvailRes?.data || curAvailRes?.availability_settings || null;
+          if (curAvailData && typeof curAvailData === "object") {
+            fetchedAvailSetting =
+              (curAvailData.availability_settings && typeof curAvailData.availability_settings === "object"
+                ? curAvailData.availability_settings
+                : curAvailData);
+          }
+        } catch (_) {}
+      }
+
+      const baseAvailSetting =
+        (fetchedAvailSetting && typeof fetchedAvailSetting === "object" ? fetchedAvailSetting : null) ||
+        (existingAvailabilitySetting && typeof existingAvailabilitySetting === "object" ? existingAvailabilitySetting : null) ||
+        {};
+
       const availabilityPayload = {
-        ...(existingAvailabilitySetting && typeof existingAvailabilitySetting === "object" ? existingAvailabilitySetting : {}),
+        max_days_notice: 365,
+        allow_rtb_beyond_max_days_notice: false,
+        default_min_nights: 1,
+        default_max_nights: 90,
+        allow_rtb_above_max_nights: false,
+        day_of_week_check_in: [true, true, true, true, true, true, true],
+        day_of_week_check_out: [true, true, true, true, true, true, true],
+        turnover_days: 0,
+        ...baseAvailSetting,
         ...item.availability_settings
       };
 

@@ -28,6 +28,7 @@ import {
 } from './gerenciar-nota-fiscal-nfse.tool';
 import { notificarAdministradorTool } from './notificar-administrador.tool';
 import { ofertarDomingoSemPressaTool } from './ofertar-domingo-sem-pressa.tool';
+import { vincularReservaPorCodigoTool } from './vincular-reserva-por-codigo.tool';
 
 export {
   consultarDisponibilidadeTool,
@@ -50,6 +51,7 @@ export {
   buildStandardStayDescription,
   notificarAdministradorTool,
   ofertarDomingoSemPressaTool,
+  vincularReservaPorCodigoTool,
 };
 
 export const ALL_AGENT_TOOLS: AgentToolDefinition<any>[] = [
@@ -72,6 +74,7 @@ export const ALL_AGENT_TOOLS: AgentToolDefinition<any>[] = [
   gerenciarNotaFiscalNfseTool,
   notificarAdministradorTool,
   ofertarDomingoSemPressaTool,
+  vincularReservaPorCodigoTool,
 ];
 
 export function getToolsForState(estado: EstadoSessao): AgentToolDefinition<any>[] {

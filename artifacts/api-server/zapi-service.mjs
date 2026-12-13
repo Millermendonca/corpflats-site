@@ -327,13 +327,30 @@ export function isTemplateAllowedForChannel(template, rawChannel) {
  */
 export function sanitizeCardNote(note) {
   if (!note || typeof note !== "string") return null;
-  let cleaned = note
-    .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
-    .trim();
+  const otaTechnicalLinePatterns = [
+    /^\s*(?:listing\s+(?:base\s+price|cancellation\s+payout|cancellation\s+host\s+fee|security\s+price|payout|host\s+fee|guest\s+fee|cleaning\s+fee|fee)|transient\s+occupancy\s+tax(?:\s+paid\s+amount)?|occupancy\s+tax(?:\s+amount\s+paid\s+to\s+host)?|extra\s+guest\s+fee|co-?host\s+payout|cleaning\s+fee|security\s+deposit|host\s+(?:payout|fee|service\s+fee)|guest\s+(?:fee|service\s+fee)|service\s+fee|expected\s+payout(?:\s+amount)?|payout\s+amount|channel\s+commission|ota\s+commission|commission\s+amount|pet\s+fee|resort\s+fee|linen\s+fee|management\s+fee|community\s+fee|taxes?\s+paid|tax\s+amount|number\s+of\s+pets|confirmation\s+code|thread\s+id|listing\s+id|reservation\s+id|booking\s+id|channel\s+id|rate\s+plan(?:\s+id)?|payment\s+collect|payment\s+type|currency|total\s+price|net\s+amount|gross\s+amount)\s*:/i,
+    /^\s*(?:you\s+have\s+received\s+a\s+virtual\s+credit\s+card|virtual\s+credit\s+card|vcc\s*:|this\s+booking\s+is\s+paid|booking\.com\s+pays|payment\s+charge|booker\s+is\s+a\s+genius|genius\s+booker|payment\s+will\s+be\s+processed|commission\s*:|cancellation\s+policy\s*:)/i,
+    /^\s*(?:reserva\s+b2b\s*#|h[óo]spede\s+corporativo\s+b2b|despesas\s+autorizadas\s+b2b\s*:|acordo\s+corporativo\s+escalonado\s*:)/i
+  ];
+  const filteredLines = note
+    .split(/\r?\n/)
+    .map(line =>
+      line
+        .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Pagamento\s+integral[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Quita[çc][ãa]o\s+de\s+saldo[^\n•]*/gi, "")
+        .trim()
+    )
+    .filter(line => {
+      if (!line) return false;
+      if (line.toLowerCase() === "teste") return false;
+      return !otaTechnicalLinePatterns.some(rx => rx.test(line));
+    });
+  let cleaned = filteredLines.join("\n").trim();
   cleaned = cleaned.replace(/^[•\s\-,|]+|[•\s\-,|]+$/g, "").trim();
   return cleaned.length > 0 ? cleaned : null;
 }

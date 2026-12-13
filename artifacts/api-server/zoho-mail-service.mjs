@@ -1608,11 +1608,34 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
       const prevParseAttempts = Number(existingMsg?.b2bParseAttempts || 0);
       const prevParseAtMs = existingMsg?.b2bLastParseAt ? new Date(existingMsg.b2bLastParseAt).getTime() : 0;
       const withinParseCooldown = prevParseAtMs > 0 && (Date.now() - prevParseAtMs) < 6 * 60 * 60 * 1000;
+      const MAX_B2B_PARSE_ATTEMPTS = 5;
+      const hasTerminalB2bReservation = Boolean(
+        subjResNum &&
+        (db.reservations || []).some(
+          (r) =>
+            r &&
+            (String(r.b2bReservationNumber || "") === subjResNum ||
+              String(r.externalReservationNumber || "") === subjResNum) &&
+            ["cancelada", "cancelled", "no_show", "completed", "checked_out"].includes(
+              String(r.status || "").toLowerCase().trim()
+            )
+        )
+      );
+      const exhaustedParseRetries = prevParseAttempts >= MAX_B2B_PARSE_ATTEMPTS;
+      const blockedByUnparsedCooldown = prevParseAttempts >= 2 && withinParseCooldown;
+      if (!alreadyParsedPersistently && (exhaustedParseRetries || hasTerminalB2bReservation)) {
+        mapped.b2bParsed = true;
+        if (!hasProcessedZohoB2bParsedKey(db, [zId])) {
+          markProcessedZohoB2bParsedKey(db, [zId]);
+          b2bLedgerMutated = true;
+        }
+      }
       const canRetryIncompleteB2b = Boolean(
         existingMsg &&
         subjResNum &&
         !isStaleForBackgroundAi &&
         !hasCompleteB2bReservation &&
+        !hasTerminalB2bReservation &&
         prevParseAttempts < 2 &&
         !withinParseCooldown
       );
@@ -1620,6 +1643,9 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
       const needsB2bParse =
         !mapped.b2bCancelled &&
         !isKnownCancelledB2b &&
+        !hasTerminalB2bReservation &&
+        !exhaustedParseRetries &&
+        !blockedByUnparsedCooldown &&
         isB2bConfirmationEmail &&
         (!alreadyParsedPersistently || canRetryIncompleteB2b);
 
@@ -1763,12 +1789,14 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
                 b2bLedgerMutated = true;
               }
             }
+            let b2bIngestOk = false;
             if (parsedB2b.b2bReservationNumber && parsedB2b.guestName && parsedB2b.checkinDate) {
               const ingestRes = ingestB2bVoucherIntoDb(db, parsedB2b, {
                 saveDatabase,
                 autoSendCredentialEmail: false
               });
               if (ingestRes?.ok) {
+                b2bIngestOk = true;
                 await enrichB2bIngestedEntitiesCnpj(db, { ...ingestRes, saveDatabase });
                 addedOrUpdated++;
               }
@@ -1781,6 +1809,8 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             const shouldMarkParsed =
               (!contentFetchFailed && !attFetchFailed) ||
               gotCompleteAgency ||
+              b2bIngestOk ||
+              mapped.b2bParseAttempts >= MAX_B2B_PARSE_ATTEMPTS ||
               (!parsedB2b.b2bReservationNumber && !contentFetchFailed) ||
               isStaleForBackgroundAi;
             if (shouldMarkParsed) {
@@ -7026,6 +7056,17 @@ export function ingestB2bVoucherIntoDb(
     });
   }
 
+  const beforeInventorySnapshot = reservation
+    ? {
+        status: String(reservation.status || "").toLowerCase().trim(),
+        checkinDate: String(reservation.checkinDate || "").slice(0, 10),
+        checkoutDate: String(reservation.checkoutDate || "").slice(0, 10),
+        flatId: reservation.flatId != null ? String(reservation.flatId) : "",
+        flatNumber: reservation.flatNumber != null ? String(reservation.flatNumber) : "",
+        twoSingleBeds: Boolean(reservation.twoSingleBeds || reservation.twinBeds || reservation.bedPreference === "two_single")
+      }
+    : null;
+
   const checkinDate = parsed.checkinDate || reservation?.checkinDate;
   let checkoutDate = (parsed._explicitCheckout === false && reservation?.checkoutDate) ? "" : (parsed.checkoutDate || "");
   const parsedDailyRate = Number(parsed.dailyRate) || 0;
@@ -7591,11 +7632,36 @@ export function ingestB2bVoucherIntoDb(
   if (typeof saveDatabase === "function") saveDatabase();
   try {
     if (reservation?.checkinDate && reservation?.checkoutDate && typeof notifyPmsMutation === "function") {
-      notifyPmsMutation(db, {
-        type: created ? "b2b_reservation_created" : "b2b_reservation_updated",
-        checkinDate: reservation.checkinDate,
-        checkoutDate: reservation.checkoutDate
-      });
+      const terminalStatuses = new Set(["cancelada", "cancelled", "no_show", "completed", "checked_out"]);
+      const afterStatus = String(reservation.status || "").toLowerCase().trim();
+      const afterCheckin = String(reservation.checkinDate || "").slice(0, 10);
+      const afterCheckout = String(reservation.checkoutDate || "").slice(0, 10);
+      const afterFlatId = reservation.flatId != null ? String(reservation.flatId) : "";
+      const afterFlatNum = reservation.flatNumber != null ? String(reservation.flatNumber) : "";
+      const afterTwin = Boolean(reservation.twoSingleBeds || reservation.twinBeds || reservation.bedPreference === "two_single");
+      const inventoryChanged = Boolean(
+        created ||
+        !beforeInventorySnapshot ||
+        beforeInventorySnapshot.status !== afterStatus ||
+        beforeInventorySnapshot.checkinDate !== afterCheckin ||
+        beforeInventorySnapshot.checkoutDate !== afterCheckout ||
+        beforeInventorySnapshot.flatId !== afterFlatId ||
+        beforeInventorySnapshot.flatNumber !== afterFlatNum ||
+        beforeInventorySnapshot.twoSingleBeds !== afterTwin
+      );
+      const isStaticTerminal = Boolean(
+        !created &&
+        beforeInventorySnapshot &&
+        terminalStatuses.has(beforeInventorySnapshot.status) &&
+        terminalStatuses.has(afterStatus)
+      );
+      if (inventoryChanged && !isStaticTerminal) {
+        notifyPmsMutation(db, {
+          type: created ? "b2b_reservation_created" : "b2b_reservation_updated",
+          checkinDate: reservation.checkinDate,
+          checkoutDate: reservation.checkoutDate
+        });
+      }
     }
   } catch (_) {}
   return { ok: true, created, reservation, agency, company, guest };

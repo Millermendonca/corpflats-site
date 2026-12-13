@@ -513,7 +513,7 @@ export function FlatCard({
         .then(res => res.json())
         .then(data => {
           if (Array.isArray(data)) {
-            setStaffList(data.filter(u => u.role === "camareira" || u.role === "admin"))
+            setStaffList(data.filter(u => u.active !== false && (u.role === "camareira" || u.role === "admin")))
           }
         })
         .catch(() => {})

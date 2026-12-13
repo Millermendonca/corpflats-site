@@ -1193,6 +1193,7 @@ export function getBotActionsSettings(db) {
         calcular_orcamento: s.allowedActions?.calcular_orcamento !== false,
         gerar_link_reserva: s.allowedActions?.gerar_link_reserva !== false,
         consultar_detalhes_reserva: s.allowedActions?.consultar_detalhes_reserva !== false,
+        vincular_reserva_por_codigo: s.allowedActions?.vincular_reserva_por_codigo !== false,
         atualizar_dados_hospede: s.allowedActions?.atualizar_dados_hospede !== false,
         solicitar_early_checkin: s.allowedActions?.solicitar_early_checkin !== false,
         estender_estadia: s.allowedActions?.estender_estadia !== false,
@@ -1234,6 +1235,7 @@ export function getBotActionsSettings(db) {
       calcular_orcamento: true,
       gerar_link_reserva: true,
       consultar_detalhes_reserva: true,
+      vincular_reserva_por_codigo: true,
       atualizar_dados_hospede: true,
       solicitar_early_checkin: true,
       estender_estadia: true,
@@ -4711,7 +4713,7 @@ export async function executeBotAction(db, actionName, args = {}) {
   if (isRegisteredAgentTool(actionName)) {
     const bypassGlobalApiActions = Boolean(
       args?._allowBypassGlobalApiActions &&
-      actionName === "atualizar_dados_hospede"
+      (actionName === "atualizar_dados_hospede" || actionName === "vincular_reserva_por_codigo")
     );
     if ((!settings.apiActionsEnabled && !bypassGlobalApiActions) || settings.allowedActions?.[actionName] === false) {
       const msgDisabled = settings.handoverMessage || "Esta ação do sistema está pausada ou requer atendimento humano.";
@@ -9754,11 +9756,24 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
     conv
   });
   const hasVehicleRegistrationBypass = Boolean(vehicleGateForBypass?.shouldCall);
-  const allowBypassToolsForTurn =
-    (hasActiveContactCorrectionBypass || hasVehicleRegistrationBypass) &&
+  const otaLinkGateForBypass = shouldEvaluatePausedOtaLink({
+    text: messageText,
+    incomingInfo: mediaInfo || { quotedText: effectiveQuotedText },
+    history: effectiveHistory,
+    guestContext,
+    conv,
+    db
+  });
+  const hasOtaLinkBypass = Boolean(otaLinkGateForBypass?.shouldCall);
+  const allowBypassToolsForTurn = [
+    ...((hasActiveContactCorrectionBypass || hasVehicleRegistrationBypass) &&
     botSettings.allowedActions?.atualizar_dados_hospede !== false
       ? ["atualizar_dados_hospede"]
-      : [];
+      : []),
+    ...(hasOtaLinkBypass && botSettings.allowedActions?.vincular_reserva_por_codigo !== false
+      ? ["vincular_reserva_por_codigo"]
+      : [])
+  ];
   const tools = buildGeminiTools(botSettings, guestContext.estadoAtual, {
     allowBypassGlobalApiActionsForTools: allowBypassToolsForTurn
   });
@@ -9767,7 +9782,7 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
 
   let systemActionsNotice = "";
   if (!botSettings.apiActionsEnabled && allowBypassToolsForTurn.length > 0) {
-    systemActionsNotice = `[SISTEMA: OPERAÇÕES COMERCIAIS PAUSADAS | ATUALIZAÇÃO CADASTRAL/VEÍCULO ATIVA] Para dados de veículo/placa/garagem ou correção de e-mail/telefone pendente, chame imediatamente a ferramenta \`atualizar_dados_hospede\` com os dados informados pelo cliente.`;
+    systemActionsNotice = `[SISTEMA: OPERAÇÕES COMERCIAIS PAUSADAS | VÍNCULO OTA & CADASTRO ATIVOS] Se o hóspede enviou código de reserva OTA/PMS (ex: Airbnb HM..., Booking ou RES-...), chame IMEDIATAMENTE \`vincular_reserva_por_codigo\`. Para dados de veículo/placa/garagem ou correção de e-mail/telefone pendente, chame IMEDIATAMENTE \`atualizar_dados_hospede\`.`;
   } else if (!botSettings.apiActionsEnabled) {
     systemActionsNotice = `[SISTEMA: OPERAÇÕES AUTOMATIZADAS PAUSADAS] Responda dúvidas institucionais pela Base de Conhecimento; para reservas/cotações/pagamentos, transfira cordialmente para a recepção.`;
   } else {
@@ -9939,6 +9954,37 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
         let candidateText = geminiRes.text;
         let finalFnCall = geminiRes.functionCall || null;
         let finalFnResult = geminiRes.functionResult || null;
+
+        // Safety-Net determinístico de vínculo OTA: se o modelo respondeu em texto puro sem chamar `vincular_reserva_por_codigo`
+        // apesar de haver um código explícito de reserva (Airbnb HM..., RES-... ou código existente no banco), executa a ferramenta!
+        if (!finalFnCall && botSettings.allowedActions?.vincular_reserva_por_codigo !== false) {
+          const safetyOtaHint = extractOtaReservationCodeHint(messageText, db);
+          if (safetyOtaHint?.code && (safetyOtaHint.matchedInDb || safetyOtaHint.isExplicitFormat)) {
+            const safetyOtaArgs = {
+              codigo_reserva: safetyOtaHint.code,
+              ...(safetyOtaHint.channel ? { canal: safetyOtaHint.channel } : {})
+            };
+            const safetyOtaResult = await executeBotAction(db, "vincular_reserva_por_codigo", {
+              ...safetyOtaArgs,
+              requesterRole: "guest",
+              requesterPhone: phone,
+              saveDatabase,
+              sendZapiMessage,
+              createNotification,
+              conversation: conv,
+              guestContext,
+              _allowBypassGlobalApiActions: true
+            });
+            if (safetyOtaResult) {
+              finalFnCall = { name: "vincular_reserva_por_codigo", args: safetyOtaArgs };
+              finalFnResult = safetyOtaResult;
+              const truthfulOtaText = buildFallbackOtaLinkConfirmationFromToolResult(safetyOtaResult);
+              if (truthfulOtaText) {
+                candidateText = truthfulOtaText;
+              }
+            }
+          }
+        }
 
         // Safety-Net determinístico de veículo: se o modelo respondeu em texto puro sem chamar `atualizar_dados_hospede`
         // apesar de haver placa explícita na mensagem do cliente, executa a ferramenta de verdade antes de responder!
@@ -16066,6 +16112,442 @@ const COMPACT_PAUSED_VEHICLE_TOOLS = [
   }
 ];
 
+const COMPACT_PAUSED_OTA_LINK_TOOLS = [
+  {
+    functionDeclarations: [
+      {
+        name: "vincular_reserva_por_codigo",
+        description:
+          "Localiza uma reserva OTA/PMS (Airbnb, Booking.com ou direta) pelo código da reserva (ex: HMJ3DTXN39, 6021533858, RES-511-7790) " +
+          "ou por canal + nome do titular + data de check-in, vincula o WhatsApp do remetente na reserva e dispara a régua oficial (Pré-Check-in Digital + Manual PDF).",
+        parameters: {
+          type: "OBJECT",
+          properties: {
+            codigo_reserva: {
+              type: "STRING",
+              description: "Código da reserva informado pelo hóspede (sem # e sem o nome do canal)."
+            },
+            canal: {
+              type: "STRING",
+              description: "Canal mencionado pelo hóspede (airbnb, booking, site, whatsapp)."
+            },
+            nome_titular: {
+              type: "STRING",
+              description: "Nome do titular da reserva, caso informado."
+            },
+            data_checkin: {
+              type: "STRING",
+              description: "Data de check-in mencionada (YYYY-MM-DD ou natural), se informada."
+            }
+          }
+        }
+      }
+    ]
+  }
+];
+
+function extractOtaReservationCodeHint(rawText = "", db = null) {
+  const txt = String(rawText || "").trim();
+  if (!txt) return null;
+
+  const lower = txt.toLowerCase();
+  const channel = lower.includes("airbnb")
+    ? "airbnb"
+    : (lower.includes("booking") ? "booking" : "");
+
+  const normCode = (s) => String(s || "").trim().toUpperCase().replace(/^#+/, "").replace(/[^A-Z0-9_-]/g, "");
+  const stripPref = (s) => normCode(s).replace(/^(?:ABB|BDC|AIRBNB|BOOKING|CHX)[-_:]?/, "");
+
+  // 1. Código Airbnb explícito (ex: HMJ3DTXN39, HMMSCN8E3Y — 8 a 12 chars iniciando com HM)
+  const airbnbMatch = txt.match(/(?:#|\b)(?:ABB[-_:]?)?(HM[A-Z0-9]{6,10})\b/i);
+  if (airbnbMatch) {
+    const code = normCode(airbnbMatch[1]);
+    return {
+      code,
+      channel: channel || "airbnb",
+      isExplicitFormat: true,
+      matchedInDb: Boolean(
+        Array.isArray(db?.reservations) &&
+        db.reservations.some((r) =>
+          r && [r.otaReservationCode, r.ota_reservation_code, r.externalOrderId, r.wbpBookingId, r.channexUniqueId, r.code]
+            .some((v) => v && (normCode(v) === code || stripPref(v) === code))
+        )
+      )
+    };
+  }
+
+  // 2. Código interno PMS (ex: RES-511-7790 ou CF-123456)
+  const pmsMatch = txt.match(/(?:#|\b)((?:RES|CF)-\d{2,4}-[A-Z0-9]{2,8}|CF-[A-Z0-9]{4,10})\b/i);
+  if (pmsMatch) {
+    const code = normCode(pmsMatch[1]);
+    return {
+      code,
+      channel: channel || "site",
+      isExplicitFormat: true,
+      matchedInDb: Boolean(
+        Array.isArray(db?.reservations) &&
+        db.reservations.some((r) => r && (normCode(r.code) === code || normCode(r.reservationCode) === code))
+      )
+    };
+  }
+
+  // 3. Código Booking numérico (8 a 12 dígitos) ou qualquer token alfanumérico que exista exatamente no db.reservations
+  const numMatches = txt.match(/(?:#|\b)(\d{8,12})\b/g) || [];
+  for (const rawTok of numMatches) {
+    const cleanNum = normCode(rawTok);
+    const inDb = Boolean(
+      Array.isArray(db?.reservations) &&
+      db.reservations.some((r) =>
+        r && [r.otaReservationCode, r.ota_reservation_code, r.externalOrderId, r.wbpBookingId, r.channexUniqueId]
+          .some((v) => v && (normCode(v) === cleanNum || stripPref(v) === cleanNum))
+      )
+    );
+    if (inDb || /\b(?:booking|reserva|c[oó]digo|confirma[cç][aã]o|localizador)\b/i.test(txt)) {
+      return {
+        code: cleanNum,
+        channel: channel || "booking",
+        isExplicitFormat: Boolean(inDb || /\b(?:booking|reserva|c[oó]digo|confirma[cç][aã]o|localizador)\b/i.test(txt)),
+        matchedInDb: inDb
+      };
+    }
+  }
+
+  // 4. Token alfanumérico genérico que coincida exatamente com otaReservationCode de alguma reserva ativa no banco
+  if (Array.isArray(db?.reservations)) {
+    const tokens = (txt.match(/\b[A-Z0-9]{6,14}\b/gi) || []).map(normCode);
+    for (const tk of tokens) {
+      if (!/[0-9]/.test(tk)) continue;
+      const hit = db.reservations.find((r) =>
+        r && [r.otaReservationCode, r.ota_reservation_code, r.externalOrderId, r.wbpBookingId, r.channexUniqueId]
+          .some((v) => v && (normCode(v) === tk || stripPref(v) === stripPref(tk)))
+      );
+      if (hit) {
+        return {
+          code: tk,
+          channel: channel || String(hit.channel || "").toLowerCase(),
+          isExplicitFormat: true,
+          matchedInDb: true
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function shouldEvaluatePausedOtaLink({ text = "", incomingInfo = null, history = [], guestContext = null, conv = null, db = null } = {}) {
+  const txt = String(text || incomingInfo?.text || "").trim();
+  if (!txt) return { shouldCall: false, reason: "empty_text" };
+
+  // Se o remetente já tem reserva ativa/futura vinculada, só aciona se houver um código explícito diferente da reserva atual
+  const curRes = guestContext?.contextoSessao?.reserva_atual || guestContext?.contextoSessao?.reserva_ativa || null;
+  const hasActiveStay = Boolean(
+    curRes &&
+    guestContext?.estadoAtual !== "POS_CHECKOUT" &&
+    guestContext?.contextoSessao?.possui_reserva_ativa_ou_futura !== false
+  );
+
+  const hint = extractOtaReservationCodeHint(txt, db);
+  if (hint?.code) {
+    if (hasActiveStay) {
+      const curCode = String(curRes.id || curRes.reserva_id || "").trim().toUpperCase();
+      if (curCode === hint.code) {
+        return { shouldCall: false, reason: "already_linked_same_code" };
+      }
+    }
+    return {
+      shouldCall: true,
+      reason: hint.matchedInDb ? "ota_code_matched_in_db" : "explicit_ota_code",
+      hint
+    };
+  }
+
+  if (hasActiveStay) {
+    return { shouldCall: false, reason: "already_has_active_stay" };
+  }
+
+  // Menção explícita a reserva feita no Airbnb ou Booking (ex: "Meu nome é Gabriel e acabei de fazer uma reserva pelo airbnb")
+  const mentionsOta = /\b(?:airbnb|air\s*bnb|booking(?:\.com)?)\b/i.test(txt);
+  const mentionsMadeBooking = /\b(?:fiz\s+(?:uma\s+)?reserva|acabei\s+de\s+(?:fazer\s+)?reserv|minha\s+reserva|j[aá]\s+(?:tenho|fiz)\s+reserva|reservei|pr[eé][\s-]?check[\s-]?in|c[oó]digo\s+da\s+reserva)\b/i.test(txt);
+  if (mentionsOta && mentionsMadeBooking) {
+    return { shouldCall: true, reason: "ota_booking_self_identification", hint: null };
+  }
+
+  return { shouldCall: false, reason: "no_ota_link_signal" };
+}
+
+function buildFallbackOtaLinkConfirmationFromToolResult(fnResult) {
+  if (!fnResult || typeof fnResult !== "object") return "";
+  const d = fnResult.dados || {};
+  if (fnResult.status === "SUCESSO_EXECUTADO") {
+    const firstName = String(d.nome_titular || "").trim().split(/\s+/)[0] || "";
+    const greeting = firstName ? `Perfeito, ${firstName}! ` : "Perfeito! ";
+    const codeLabel = d.codigo_ota || d.reserva_id || "";
+    const canalLabel = d.canal_reserva ? ` (${d.canal_reserva})` : "";
+    const linkPart = d.link_pre_checkin ? `\n\n🔗 *Pré-Check-in Digital:* ${d.link_pre_checkin}` : "";
+    if (d.whatsapp_regua_disparada) {
+      return `${greeting}Localizamos sua reserva *${codeLabel}*${canalLabel} e vinculamos este WhatsApp ao seu cadastro! ✅\n\nAcabamos de enviar aqui as mensagens oficiais com o *Manual do Hóspede* e o link do seu *Pré-Check-in Digital* — todas as próximas orientações da estadia seguirão automaticamente por aqui.${linkPart}`;
+    }
+    return `${greeting}Localizamos sua reserva *${codeLabel}*${canalLabel} e vinculamos este WhatsApp ao seu cadastro! ✅ Todas as orientações da sua estadia passarão a chegar automaticamente por aqui.${linkPart}`;
+  }
+  if (fnResult.codigo_regra_bloqueio === "RESERVA_JA_POSSUI_OUTRO_TELEFONE") {
+    return `Localizamos sua reserva pelo código informado, porém ela já está vinculada a outro número de WhatsApp no nosso sistema. Por segurança, já avisamos nossa recepção para confirmar e concluir o vínculo em instantes! Você é o titular usando outro número ou acompanhante da reserva?`;
+  }
+  if (fnResult.codigo_regra_bloqueio === "RESERVA_ENCERRADA_OU_CANCELADA") {
+    return `Localizamos uma reserva com o código informado, porém ela consta como encerrada/cancelada no sistema. Se você tiver uma nova reserva ativa, pode nos enviar o novo código por aqui!`;
+  }
+  if (fnResult.codigo_regra_bloqueio === "CODIGO_RESERVA_NAO_ENCONTRADO") {
+    return `Ainda não localizamos uma reserva ativa com esse código no nosso sistema (se você acabou de concluir a reserva na plataforma, pode levar alguns instantes para sincronizar). Pode conferir o código ou nos informar o nome completo do titular e a data de check-in? Já avisamos nossa equipe para verificar também!`;
+  }
+  return "";
+}
+
+async function tryAutoLinkOtaReservationInPausedConversation({
+  db,
+  conv,
+  cleanTarget,
+  incomingInfo,
+  aiConfig,
+  saveDatabase,
+  createNotification,
+  sendZapiMessage,
+  appendMessageFn,
+  aiClientMock = null,
+  allowAutonomousReply = true
+}) {
+  try {
+    const botSettings = getBotActionsSettings(db);
+    if (!botSettings || botSettings.allowedActions?.vincular_reserva_por_codigo === false) {
+      return { handled: false, skippedReason: "ota_link_action_disabled" };
+    }
+
+    const effectiveMsgText = String(incomingInfo?.text || incomingInfo?.caption || "").trim();
+    if (!effectiveMsgText) {
+      return { handled: false, skippedReason: "empty_message" };
+    }
+
+    const prevPaused = conv ? conv.aiPaused : undefined;
+    const prevPausedAt = conv ? conv.aiPausedAt : undefined;
+    const prevPausedReason = conv ? conv.aiPausedReason : undefined;
+
+    const gateHistory = Array.isArray(conv?.messages) ? conv.messages.slice(-8) : [];
+    const llmHistory = gateHistory.slice(-4);
+    const guestContext = buildGuestContext({ db, phone: cleanTarget, history: llmHistory });
+    guestContext.history = llmHistory;
+
+    const gate = shouldEvaluatePausedOtaLink({
+      text: effectiveMsgText,
+      incomingInfo,
+      history: gateHistory,
+      guestContext,
+      conv,
+      db
+    });
+    if (!gate.shouldCall) {
+      return { handled: false, skippedReason: `paused_ota_link_pre_gate:${gate.reason}` };
+    }
+
+    if (guestContext?.contextoSessao) {
+      const mergedRuntime = {
+        ...(guestContext.contextoSessao.runtime || {}),
+        db,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        selectFairShareFlat,
+        triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification
+      };
+      Object.defineProperty(guestContext.contextoSessao, "runtime", {
+        value: mergedRuntime,
+        enumerable: false,
+        writable: true,
+        configurable: true
+      });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
+    const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
+      ? aiClientMock.callGeminiAi
+      : (apiKey ? callGeminiAi : null);
+
+    let geminiRes = null;
+    let calledOtaTool = false;
+    let fnCallObj = null;
+    let fnResult = null;
+
+    if (invokeGemini) {
+      const otaSystemInstruction = [
+        `# VINCULADOR OPERACIONAL DE RESERVAS OTA/PMS`,
+        `Sua ÚNICA tarefa é identificar se o hóspede informou um código de reserva (Airbnb HM..., Booking.com ou RES-...) ou se identificou como titular de uma reserva recém-feita na OTA.`,
+        `- Se SIM: chame IMEDIATAMENTE \`vincular_reserva_por_codigo\` extraindo \`codigo_reserva\` (sem # e sem o nome da plataforma), \`canal\`, \`nome_titular\` e \`data_checkin\` (quando mencionados).`,
+        `- Após o retorno da ferramenta, responda em 1 parágrafo curto, cordial e objetivo seguindo estritamente \`instrucao_para_ia\`.`,
+        `- Se a mensagem NÃO for sobre localizar/vincular uma reserva existente: NÃO chame ferramentas e responda exatamente \`NO_OTA_LINK_ACTION\`.`
+      ].join("\n");
+
+      geminiRes = await invokeGemini({
+        apiKey,
+        systemInstruction: otaSystemInstruction,
+        prompt: effectiveMsgText,
+        quotedText: String(incomingInfo?.quotedText || "").trim(),
+        history: llmHistory,
+        db,
+        tools: COMPACT_PAUSED_OTA_LINK_TOOLS,
+        requesterRole: "guest",
+        requesterPhone: cleanTarget,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext,
+        maxOutputTokensOverride: 512,
+        telemetryModule: "sofia_paused_ota_link",
+        allowBypassGlobalApiActionsForTools: ["vincular_reserva_por_codigo"],
+        role: "lite",
+        thinkingLevel: "low"
+      });
+
+      calledOtaTool = geminiRes?.functionCall?.name === "vincular_reserva_por_codigo";
+      fnCallObj = geminiRes?.functionCall || null;
+      fnResult = geminiRes?.functionResult || null;
+    }
+
+    // Safety-net determinístico: se há código OTA/PMS explícito na mensagem e a LLM não acionou a tool (ou API indisponível), executa a tool de verdade!
+    const fallbackHint = gate.hint || extractOtaReservationCodeHint(effectiveMsgText, db);
+    if (!calledOtaTool && fallbackHint?.code && (fallbackHint.matchedInDb || fallbackHint.isExplicitFormat)) {
+      const fallbackArgs = {
+        codigo_reserva: fallbackHint.code,
+        ...(fallbackHint.channel ? { canal: fallbackHint.channel } : {})
+      };
+      fnCallObj = { name: "vincular_reserva_por_codigo", args: fallbackArgs };
+      fnResult = await executeBotAction(db, "vincular_reserva_por_codigo", {
+        ...fallbackArgs,
+        requesterRole: "guest",
+        requesterPhone: cleanTarget,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext,
+        _allowBypassGlobalApiActions: true
+      });
+      calledOtaTool = true;
+    }
+
+    if (!calledOtaTool || !fnResult) {
+      return { handled: false };
+    }
+
+    if (fnResult.codigo_regra_bloqueio === "DADOS_INSUFICIENTES_VINCULO") {
+      return { handled: false };
+    }
+
+    // Se o hóspede mandou uma mensagem longa com outra solicitação além de se identificar (ex: "quero mudar de 1 para 2 hóspedes")
+    // e não localizamos a reserva por falta de código, não bloqueia silenciosamente com erro genérico se não havia código explícito.
+    if (fnResult.codigo_regra_bloqueio === "CODIGO_RESERVA_NAO_ENCONTRADO" && !fallbackHint?.code) {
+      return { handled: false, skippedReason: "ota_self_id_not_found_without_code" };
+    }
+
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    const rawCandidate = String(geminiRes?.text || "").trim();
+    const usedFallbackDirectTool = !(geminiRes?.functionCall?.name === "vincular_reserva_por_codigo");
+    let replyText = (!usedFallbackDirectTool && rawCandidate && !/^NO_OTA_LINK_ACTION$/i.test(rawCandidate))
+      ? stripRedundantGreetingForOngoingConversation(rawCandidate, llmHistory, effectiveMsgText, guestContext)
+      : buildFallbackOtaLinkConfirmationFromToolResult(fnResult);
+
+    if (!replyText) {
+      replyText = buildFallbackOtaLinkConfirmationFromToolResult(fnResult);
+    }
+
+    if (!allowAutonomousReply) {
+      if (conv && replyText) {
+        conv.copilotSuggestion = {
+          text: replyText,
+          generatedAt: new Date().toISOString(),
+          source: "auto_ota_reservation_link"
+        };
+      }
+      if (typeof createNotification === "function") {
+        try {
+          createNotification(
+            "ota_reservation_linked_silent",
+            `🔗 Vínculo OTA processado no WhatsApp (${cleanTarget}) — status: ${fnResult.status}`,
+            { phone: cleanTarget, replyText, toolStatus: fnResult.status, reservationCode: fnResult.dados?.reserva_id }
+          );
+        } catch (_) {}
+      }
+      if (typeof saveDatabase === "function") {
+        await saveDatabase();
+      }
+      return {
+        handled: false,
+        silentOtaLinked: fnResult.status === "SUCESSO_EXECUTADO",
+        aiPausedPreserved: Boolean(conv?.aiPaused),
+        suggestedReplyText: replyText,
+        functionCall: fnCallObj,
+        functionResult: fnResult
+      };
+    }
+
+    // Se a régua oficial (boas-vindas + Pré-Check-in Digital) já foi disparada agora mesmo por `updateGuestPhoneAndResendInstructions`,
+    // ainda enviamos a resposta curta da Sofia confirmando o vínculo da reserva (ou o aviso amigável caso não encontrada/conflito).
+    let sentId = "";
+    if (replyText && typeof sendZapiMessage === "function") {
+      const zapiSendRes = await sendZapiMessage(db.zapiConfig, {
+        phone: cleanTarget,
+        message: replyText,
+        channelId: "guest_schedule",
+        recipientRole: "guest",
+        db
+      });
+      sentId = String(zapiSendRes?.data?.messageId || zapiSendRes?.data?.zaapId || zapiSendRes?.messageId || "");
+    }
+
+    if (replyText && typeof appendMessageFn === "function") {
+      appendMessageFn(db, {
+        phone: cleanTarget,
+        senderName: aiConfig?.agentName || "Sofia",
+        fromMe: true,
+        isBot: true,
+        isAi: true,
+        text: replyText,
+        type: "text",
+        status: "delivered",
+        isAutoOtaLinkCapture: true,
+        timestamp: new Date().toISOString(),
+        ...(sentId ? { messageId: sentId, zapiMessageId: sentId } : {})
+      });
+    }
+
+    if (conv && prevPaused !== undefined) {
+      conv.aiPaused = prevPaused;
+      conv.aiPausedAt = prevPausedAt;
+      conv.aiPausedReason = prevPausedReason;
+    }
+
+    if (typeof saveDatabase === "function") {
+      await saveDatabase();
+    }
+
+    return {
+      handled: true,
+      autoOtaLinkedInPausedChat: fnResult.status === "SUCESSO_EXECUTADO",
+      aiPausedPreserved: Boolean(conv?.aiPaused),
+      replyText,
+      functionCall: fnCallObj,
+      functionResult: fnResult
+    };
+  } catch (err) {
+    console.warn("[WhatsApp AI Paused OTA Link] Aviso:", err?.message || err);
+    return { handled: false, error: err?.message || String(err) };
+  }
+}
+
 async function tryAutoRegisterVehicleInPausedConversation({
   db,
   conv,
@@ -17781,6 +18263,23 @@ export async function processAiInboundMessage({
       }
     }
 
+    const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      allowAutonomousReply: true
+    });
+    if (disabledOtaRes?.handled) {
+      return disabledOtaRes;
+    }
+
     const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
       db,
       conv,
@@ -17884,6 +18383,23 @@ export async function processAiInboundMessage({
       .filter(Boolean);
     const isAllowed = isDev || allowed.some(a => targetNorm.endsWith(a.slice(-8)) || a.endsWith(targetNorm.slice(-8)));
     if (!isAllowed && aiChannel?.redirectToWhitelistOnTest !== true) {
+      const testModeOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: true
+      });
+      if (testModeOtaRes?.handled) {
+        return testModeOtaRes;
+      }
+
       const testModeVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
@@ -18056,6 +18572,22 @@ export async function processAiInboundMessage({
       conv.aiPausedReason = null;
       conv.isDeveloper = true;
     } else {
+      const pausedOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (pausedOtaRes?.handled) {
+        return pausedOtaRes;
+      }
+
       const pausedVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
@@ -18098,6 +18630,22 @@ export async function processAiInboundMessage({
 
   // Se o operador humano está conduzindo a conversa no histórico (mesmo que aiPaused não estivesse marcado)
   if (!isDev && !isPendingCorrectionReply && conv && conv.aiPaused !== false && hasHumanOperatorMessagesInConversation(conv, db)) {
+    const operatorOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock
+    });
+    if (operatorOtaRes?.handled) {
+      return operatorOtaRes;
+    }
+
     const operatorVehRes = await tryAutoRegisterVehicleInPausedConversation({
       db,
       conv,
@@ -18260,8 +18808,22 @@ export async function processAiInboundMessage({
 
   // 4. Verifica Modo de Atuação
   if (aiConfig.mode === "copilot" && !isPendingCorrectionReply) {
+    let copilotOtaRes = null;
     let copilotVehRes = null;
     if (!isDev) {
+      copilotOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: false
+      });
       copilotVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
@@ -18297,6 +18859,7 @@ export async function processAiInboundMessage({
     return {
       skipped: true,
       reason: "mode_copilot_only",
+      ...(copilotOtaRes?.silentOtaLinked ? { silentOtaLinked: true, suggestedReplyText: copilotOtaRes.suggestedReplyText } : {}),
       ...(copilotVehRes?.silentVehicleCaptured ? { silentVehicleCaptured: true, suggestedReplyText: copilotVehRes.suggestedReplyText } : {}),
       ...(activePreResEval ? { activePreReservation: activePreResEval } : {})
     };
@@ -18323,6 +18886,19 @@ export async function processAiInboundMessage({
     }
 
     if (!isOffHours) {
+      await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: false
+      });
       const offHoursVehRes = await tryAutoRegisterVehicleInPausedConversation({
         db,
         conv,
@@ -18368,6 +18944,23 @@ export async function processAiInboundMessage({
 
   // 5.5. Se a chave comercial global apiActionsEnabled=false, garante captura operacional de veículo/garagem antes da resposta sem tools (#INS-087)
   if (!isDev && !isPendingCorrectionReply && getBotActionsSettings(db)?.apiActionsEnabled === false) {
+    const otaOnlyRes = await tryAutoLinkOtaReservationInPausedConversation({
+      db,
+      conv,
+      cleanTarget,
+      incomingInfo,
+      aiConfig,
+      saveDatabase,
+      createNotification,
+      sendZapiMessage,
+      appendMessageFn,
+      aiClientMock,
+      allowAutonomousReply: true
+    });
+    if (otaOnlyRes?.handled) {
+      return otaOnlyRes;
+    }
+
     const vehicleOnlyRes = await tryAutoRegisterVehicleInPausedConversation({
       db,
       conv,

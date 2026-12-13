@@ -729,13 +729,30 @@ function getBrasiliaNow() {
  */
 export function sanitizeCardNote(note) {
   if (!note || typeof note !== "string") return null;
-  let cleaned = note
-    .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
-    .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
-    .trim();
+  const otaTechnicalLinePatterns = [
+    /^\s*(?:listing\s+(?:base\s+price|cancellation\s+payout|cancellation\s+host\s+fee|security\s+price|payout|host\s+fee|guest\s+fee|cleaning\s+fee|fee)|transient\s+occupancy\s+tax(?:\s+paid\s+amount)?|occupancy\s+tax(?:\s+amount\s+paid\s+to\s+host)?|extra\s+guest\s+fee|co-?host\s+payout|cleaning\s+fee|security\s+deposit|host\s+(?:payout|fee|service\s+fee)|guest\s+(?:fee|service\s+fee)|service\s+fee|expected\s+payout(?:\s+amount)?|payout\s+amount|channel\s+commission|ota\s+commission|commission\s+amount|pet\s+fee|resort\s+fee|linen\s+fee|management\s+fee|community\s+fee|taxes?\s+paid|tax\s+amount|number\s+of\s+pets|confirmation\s+code|thread\s+id|listing\s+id|reservation\s+id|booking\s+id|channel\s+id|rate\s+plan(?:\s+id)?|payment\s+collect|payment\s+type|currency|total\s+price|net\s+amount|gross\s+amount)\s*:/i,
+    /^\s*(?:you\s+have\s+received\s+a\s+virtual\s+credit\s+card|virtual\s+credit\s+card|vcc\s*:|this\s+booking\s+is\s+paid|booking\.com\s+pays|payment\s+charge|booker\s+is\s+a\s+genius|genius\s+booker|payment\s+will\s+be\s+processed|commission\s*:|cancellation\s+policy\s*:)/i,
+    /^\s*(?:reserva\s+b2b\s*#|h[óo]spede\s+corporativo\s+b2b|despesas\s+autorizadas\s+b2b\s*:|acordo\s+corporativo\s+escalonado\s*:)/i
+  ];
+  const filteredLines = note
+    .split(/\r?\n/)
+    .map(line =>
+      line
+        .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Pagamento\s+integral[^\n•]*/gi, "")
+        .replace(/(?:•\s*)?Quita[çc][ãa]o\s+de\s+saldo[^\n•]*/gi, "")
+        .trim()
+    )
+    .filter(line => {
+      if (!line) return false;
+      if (line.toLowerCase() === "teste") return false;
+      return !otaTechnicalLinePatterns.some(rx => rx.test(line));
+    });
+  let cleaned = filteredLines.join("\n").trim();
   cleaned = cleaned.replace(/^[•\s\-,|]+|[•\s\-,|]+$/g, "").trim();
   return cleaned.length > 0 ? cleaned : null;
 }
@@ -3802,6 +3819,27 @@ app.post("/api/wbp/restrictions", (req, res) => {
   }
 });
 
+// #INS-119: Encerra automaticamente alertas críticos de quarentena no sininho ao resolver/rejeitar/vincular
+export function markQuarantineNotificationsRead(targetDb, quarantineId) {
+  if (!targetDb || !Array.isArray(targetDb.notifications) || !quarantineId) return 0;
+  const qId = String(quarantineId).trim();
+  if (!qId) return 0;
+  const nowIso = new Date().toISOString();
+  let updated = 0;
+  for (const n of targetDb.notifications) {
+    if (!n || n.read) continue;
+    const matchesQ =
+      (n.quarantineId && String(n.quarantineId).trim() === qId) ||
+      (n.metadata?.quarantineId && String(n.metadata.quarantineId).trim() === qId);
+    if (matchesQ) {
+      n.read = true;
+      n.readAt = nowIso;
+      updated += 1;
+    }
+  }
+  return updated;
+}
+
 // ── WebBookingPro: Quarantine Management Endpoints (Feature 20) ───────────
 app.get("/api/wbp/quarantine", (req, res) => {
   try {
@@ -4020,7 +4058,7 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
         dailyRates: Array.isArray(item.dailyRates) ? item.dailyRates : [],
         cleaningFee: Number(item.cleaningFee || 0),
         notes: item.notes || "",
-        specialRequests: item.specialRequests || item.notes || "",
+        specialRequests: sanitizeCardNote(item.specialRequests || item.notes || "") || "",
         paidAmount,
         netAmount,
         commissionAmount: commAmount,
@@ -4095,6 +4133,7 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       item.createdReservationId = newRes.id;
       item.createdReservationCode = newRes.code;
 
+      markQuarantineNotificationsRead(db, item.id);
       saveDatabase("wbp_quarantine_resolved");
 
       // Trigger incremental ARI sync for stay dates
@@ -4150,6 +4189,7 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       item.createdReservationId = existingRes.id;
       item.createdReservationCode = existingRes.code;
 
+      markQuarantineNotificationsRead(db, item.id);
       saveDatabase("wbp_quarantine_linked_manual");
       try {
         const cin = existingRes.checkinDate || item.checkinDate;
@@ -4193,6 +4233,7 @@ app.post("/api/wbp/quarantine/:id/reject", (req, res) => {
     item.resolutionAction = "rejected_cancelled";
     item.resolutionNotes = notes || reason || "Rejeitado pelo operador";
 
+    markQuarantineNotificationsRead(db, item.id);
     saveDatabase("wbp_quarantine_rejected");
     try {
       if (item.checkinDate && item.checkoutDate && typeof notifyPmsMutation === "function") {
@@ -4245,6 +4286,7 @@ app.post("/api/wbp/quarantine/:id/link", (req, res) => {
     item.createdReservationId = existingRes.id;
     item.createdReservationCode = existingRes.code;
 
+    markQuarantineNotificationsRead(db, item.id);
     saveDatabase("wbp_quarantine_linked_manual");
     try {
       const cin = existingRes.checkinDate || item.checkinDate;
@@ -8490,6 +8532,19 @@ export function reconcileUniversalIntegrity(incomingState = null) {
     changed = true;
   }
 
+  // 2.6b. #INS-125: Saneamento idempotente de reservas já expiradas sem pagamento que ainda mantêm paymentStatus pendente/pendente_pix
+  if (Array.isArray(db.reservations)) {
+    for (const r of db.reservations) {
+      if (!r || String(r.status || "").toLowerCase().trim() !== "expirada") continue;
+      const paidAmt = Number(r.paidAmount || 0);
+      const paySt = String(r.paymentStatus || "").toLowerCase().trim();
+      if (paidAmt <= 0.01 && (paySt === "pendente" || paySt === "pendente_pix" || paySt === "pendente_cartao" || paySt === "pending" || !paySt)) {
+        r.paymentStatus = "expirado";
+        changed = true;
+      }
+    }
+  }
+
   // 2.7. Saneamento de IDs inválidos/duplicados e bloqueios órfãos em db.roomBlocks
   if (typeof sanitizeRoomBlocks === "function" && sanitizeRoomBlocks(db)) {
     changed = true;
@@ -8695,8 +8750,10 @@ export function reconcileUniversalIntegrity(incomingState = null) {
     ) {
       const isTwin = isReservationTwoSingleBeds(r);
       const isMattress = Boolean(r.extraMattress);
-      const note = (r.specialRequests || r.notes || "").trim();
-      const validNote = (note && !note.includes("Limpeza de check-out gerada automaticamente") && note.toLowerCase() !== "teste") ? note : null;
+      const rawNote = (r.specialRequests || r.notes || "").trim();
+      const validNote = typeof sanitizeCardNote === "function"
+        ? sanitizeCardNote(rawNote)
+        : ((rawNote && !rawNote.includes("Limpeza de check-out gerada automaticamente") && rawNote.toLowerCase() !== "teste") ? rawNote : null);
 
       const cleanReq = (db.cleaningRequests || []).find(c =>
         (String(c.flatNumber) === String(r.flatNumber) || (r.flatId && c.flatId === r.flatId)) &&
@@ -9633,67 +9690,70 @@ export function sanitizePeriodicTasks() {
   return changed;
 }
 
-// Blindagem e Persistência Garantida dos Dados das Camareiras (Cris e Grazi)
+// Blindagem e Persistência Garantida dos Dados das Camareiras (respeitando exclusões e inativações administrativas)
 export function sanitizeMaidUsers() {
   if (!Array.isArray(db.users)) db.users = [];
 
   let changed = false;
 
-  // 1. Cris (id: 2) - Telefone/WhatsApp: 22988486446 | Chave PIX: 22988486446
-  let cris = db.users.find(u => u.id === 2 || (u.username && u.username.toLowerCase() === "cris"));
-  if (!cris) {
-    cris = {
-      id: 2,
-      username: "Cris",
-      role: "camareira",
-      contractType: "prestador",
-      passwordHash: hashPassword("1234")
-    };
-    db.users.push(cris);
-    changed = true;
+  // 1. Cris (id: 2) - Nunca recria se excluída e NUNCA reativa se marcada como inativa (active: false)
+  const cris = db.users.find(u => u.id === 2 || (u.username && u.username.toLowerCase() === "cris"));
+  if (cris) {
+    if (!cris.name) { cris.name = "Cris"; changed = true; }
+    if (!cris.phone) { cris.phone = "22988486446"; changed = true; }
+    if (!cris.whatsapp) { cris.whatsapp = "5522988486446"; changed = true; }
+    if (!cris.pixKey) { cris.pixKey = "22988486446"; changed = true; }
+    if (!cris.role) { cris.role = "camareira"; changed = true; }
+    if (cris.contractType !== "prestador") { cris.contractType = "prestador"; changed = true; }
   }
-  if (!cris.name || cris.name !== "Cris") { cris.name = "Cris"; changed = true; }
-  if (cris.phone !== "22988486446") { cris.phone = "22988486446"; changed = true; }
-  if (cris.whatsapp !== "5522988486446") { cris.whatsapp = "5522988486446"; changed = true; }
-  if (cris.pixKey !== "22988486446") { cris.pixKey = "22988486446"; changed = true; }
-  if (cris.role !== "camareira") { cris.role = "camareira"; changed = true; }
-  if (cris.contractType !== "prestador") { cris.contractType = "prestador"; changed = true; }
-  if (cris.active !== true) { cris.active = true; changed = true; }
 
-  // 2. Grazi (id: 3) - Telefone/WhatsApp: 22999106204 | Chave PIX (CPF): 12977795766
-  let grazi = db.users.find(u => u.id === 3 || (u.username && u.username.toLowerCase() === "grazi"));
-  if (!grazi) {
-    grazi = {
-      id: 3,
-      username: "Grazi",
-      role: "camareira",
-      contractType: "prestador",
-      passwordHash: hashPassword("1234")
-    };
-    db.users.push(grazi);
-    changed = true;
+  // 2. Grazi (id: 3) - Nunca recria se excluída e NUNCA reativa se marcada como inativa (active: false)
+  const grazi = db.users.find(u => u.id === 3 || (u.username && u.username.toLowerCase() === "grazi"));
+  if (grazi) {
+    if (!grazi.name) { grazi.name = "Grazi"; changed = true; }
+    if (!grazi.phone) { grazi.phone = "22999106204"; changed = true; }
+    if (!grazi.whatsapp) { grazi.whatsapp = "5522999106204"; changed = true; }
+    if (!grazi.pixKey) { grazi.pixKey = "12977795766"; changed = true; }
+    if (!grazi.role) { grazi.role = "camareira"; changed = true; }
+    if (grazi.contractType !== "prestador") { grazi.contractType = "prestador"; changed = true; }
   }
-  if (!grazi.name || grazi.name !== "Grazi") { grazi.name = "Grazi"; changed = true; }
-  if (grazi.phone !== "22999106204") { grazi.phone = "22999106204"; changed = true; }
-  if (grazi.whatsapp !== "5522999106204") { grazi.whatsapp = "5522999106204"; changed = true; }
-  if (grazi.pixKey !== "12977795766") { grazi.pixKey = "12977795766"; changed = true; }
-  if (grazi.role !== "camareira") { grazi.role = "camareira"; changed = true; }
-  if (grazi.contractType !== "prestador") { grazi.contractType = "prestador"; changed = true; }
-  if (grazi.active !== true) { grazi.active = true; changed = true; }
 
-  // 3. Garante que os números das camareiras estejam no testAllowedPhones da zapiConfig e allowMaidsInTestMode seja true
+  // 3. Mantém apenas números de camareiras ATIVAS no testAllowedPhones da zapiConfig
   if (db.zapiConfig) {
     const existingAllowed = String(db.zapiConfig.testAllowedPhones || "");
-    const numbersToAdd = ["22988486446", "22999106204"];
-    let newAllowed = existingAllowed;
-    for (const num of numbersToAdd) {
-      if (!newAllowed.includes(num)) {
-        newAllowed = (newAllowed ? newAllowed + ", " : "") + num;
-        changed = true;
+    const activeMaidPhones = [];
+    if (cris && cris.active !== false && cris.phone) activeMaidPhones.push(String(cris.phone).replace(/\D/g, ""));
+    if (grazi && grazi.active !== false && grazi.phone) activeMaidPhones.push(String(grazi.phone).replace(/\D/g, ""));
+
+    const inactiveMaidPhones = new Set();
+    if (!cris || cris.active === false) {
+      inactiveMaidPhones.add("22988486446");
+      inactiveMaidPhones.add("5522988486446");
+    }
+    if (grazi && grazi.active === false) {
+      inactiveMaidPhones.add("22999106204");
+      inactiveMaidPhones.add("5522999106204");
+    }
+
+    const parts = existingAllowed
+      .split(",")
+      .map(s => s.trim())
+      .filter(s => {
+        if (!s) return false;
+        const digits = s.replace(/\D/g, "");
+        return !inactiveMaidPhones.has(digits);
+      });
+
+    for (const num of activeMaidPhones) {
+      if (num && !parts.some(p => p.replace(/\D/g, "").endsWith(num.slice(-9)))) {
+        parts.push(num);
       }
     }
+
+    const newAllowed = parts.join(", ");
     if (newAllowed !== existingAllowed) {
       db.zapiConfig.testAllowedPhones = newAllowed;
+      changed = true;
     }
     if (db.zapiConfig.allowMaidsInTestMode !== true) {
       db.zapiConfig.allowMaidsInTestMode = true;
@@ -9704,7 +9764,7 @@ export function sanitizeMaidUsers() {
   if (changed) {
     try {
       saveDatabase();
-      console.log("[Sanitize Maids] Dados, telefones e contractType: 'prestador' de Cris e Grazi blindados e sincronizados com sucesso.");
+      console.log("[Sanitize Maids] Dados das camareiras sincronizados (respeitando status ativo/inativo).");
     } catch (_) {}
   }
   return changed;
@@ -10661,6 +10721,110 @@ function sanitizeReservationFlags() {
     try {
       saveDatabase("repair_incident_sept30");
       console.log("[Auto-Fix] Dados do incidente de 30/09 regularizados com sucesso.");
+    } catch (_) {}
+  }
+  if (!db.settings.deactivateFormerMaidCrisV1) {
+    const todayBrCris = typeof getTodayStr === "function" ? getTodayStr() : getBrasiliaNow().date;
+    let crisUpdated = false;
+    let releasedOpenCards = 0;
+    const crisUser = (db.users || []).find(
+      u => u && (Number(u.id) === 2 || String(u.username || "").trim().toLowerCase() === "cris")
+    );
+    if (crisUser && crisUser.active !== false) {
+      crisUser.active = false;
+      crisUpdated = true;
+    }
+    for (const c of (db.cleaningRequests || [])) {
+      if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+      const isAssignedCris =
+        Number(c.assignedUserId) === 2 ||
+        String(c.assignedUsername || "").trim().toLowerCase() === "cris" ||
+        String(c.assignedUserName || "").trim().toLowerCase() === "cris";
+      if (!isAssignedCris) continue;
+      const cardDate = String(c.requestDate || c.effectiveDate || "");
+      if (c.status === "will_clean" && (!cardDate || cardDate >= todayBrCris)) {
+        c.status = "dirty";
+        c.assignedUserId = null;
+        c.assignedUsername = null;
+        c.assignedUserName = null;
+        c.willCleanAt = null;
+        c.updatedAt = new Date().toISOString();
+        releasedOpenCards++;
+      }
+    }
+    sanitizeMaidUsers();
+    db.settings.deactivateFormerMaidCrisV1 = true;
+    try {
+      if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+      saveDatabase("deactivate_former_maid_cris_v1");
+      console.log(
+        `[Auto-Fix] Ex-camareira Cris inativada (${crisUpdated ? "sim" : "já inativa"}) e ${releasedOpenCards} card(s) em 'will_clean' devolvido(s) para disponível.`
+      );
+    } catch (_) {}
+  }
+  if (!db.settings.cleanedOtaFinancialSpecialRequestsV1) {
+    let cleanedResCount = 0;
+    let cleanedCardNotesCount = 0;
+    for (const r of (db.reservations || [])) {
+      if (!r || !r.specialRequests) continue;
+      const chan = String(r.channel || "").toLowerCase();
+      const isOtaLike =
+        chan.includes("airbnb") ||
+        chan.includes("booking") ||
+        chan.includes("expedia") ||
+        chan.includes("ota") ||
+        chan.includes("channex") ||
+        Boolean(r.channexBookingId || r.otaReservationCode || r.wbpBookingId);
+      if (!isOtaLike) continue;
+      const sanitizedSr = sanitizeCardNote(String(r.specialRequests)) || "";
+      if (sanitizedSr !== String(r.specialRequests).trim()) {
+        r.specialRequests = sanitizedSr;
+        cleanedResCount++;
+      }
+    }
+    const prunedOtaInstructions = pruneOrphanAutoInstructionCards(db, {
+      reason: "ota_financial_note_cleanup"
+    });
+    for (const c of (db.cleaningRequests || [])) {
+      if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+      if (c.isManualInstruction || c.manualAdminNote) continue;
+      let mutatedCard = false;
+      for (const field of ["instructionText", "adminNote", "pendingObservation", "notes"]) {
+        if (typeof c[field] === "string" && c[field].trim()) {
+          const nextVal = sanitizeCardNote(c[field]);
+          if (nextVal !== c[field].trim()) {
+            c[field] = nextVal;
+            mutatedCard = true;
+          }
+        }
+      }
+      if (mutatedCard) {
+        const isEmptyAutoInst =
+          isInstructionCleaningCard(c) &&
+          !c.twinBeds &&
+          !c.twoSingleBeds &&
+          !c.extraMattress &&
+          !c.instructionText &&
+          !c.adminNote &&
+          !c.pendingObservation &&
+          !c.notes;
+        if (isEmptyAutoInst) {
+          c.isDeleted = true;
+          c.status = "deleted";
+          c.deletedAt = new Date().toISOString();
+          c.deletedBy = "ota_financial_note_cleanup";
+        }
+        c.updatedAt = new Date().toISOString();
+        cleanedCardNotesCount++;
+      }
+    }
+    db.settings.cleanedOtaFinancialSpecialRequestsV1 = true;
+    try {
+      if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+      saveDatabase("clean_ota_financial_special_requests_v1");
+      console.log(
+        `[Auto-Fix] Notas financeiras OTA higienizadas (${cleanedResCount} reservas, ${prunedOtaInstructions} card(s) de instrução descartados, ${cleanedCardNotesCount} cards limpos).`
+      );
     } catch (_) {}
   }
   if (!db.reservations) return;
@@ -25147,7 +25311,7 @@ export function getAuthUser(req) {
     const data = verifyAuthToken(token);
     if (!data || data.v !== AUTH_SESSION_VERSION) return null; // Invalida qualquer sessão legada ou sem assinatura HMAC
     const found = db.users.find(u => u.id === data.id);
-    if (!found) return null;
+    if (!found || found.active === false) return null;
     if (data.shiftDate && found.role === "anserve_repositora") {
       const todayBr = getBrasiliaNow().date;
       if (String(data.shiftDate) !== String(todayBr)) {
@@ -26111,6 +26275,46 @@ export function consumePendingVehicleForPhone(dbInstance, rawPhone, extraMatch =
 globalThis.consumePendingVehicleForPhone = consumePendingVehicleForPhone;
 
 // ── Serviço de Notificação & Autorização Automática de Garagem ───────────────
+const pendingAutosaveGarageTimers = new Map();
+
+export function cancelPendingAutosaveGarageTimer(resKey) {
+  const key = String(resKey ?? "").trim();
+  if (!key) return;
+  const existing = pendingAutosaveGarageTimers.get(key);
+  if (existing) {
+    clearTimeout(existing);
+    pendingAutosaveGarageTimers.delete(key);
+  }
+}
+
+export function scheduleDeferredAutosaveGarageDispatch(targetDb, saveDbFn, reservation, delayMs = 15000) {
+  if (!reservation) return false;
+  const key = String(reservation.id ?? reservation.code ?? "").trim();
+  if (!key) return false;
+  cancelPendingAutosaveGarageTimer(key);
+  const safeDelay = Math.max(0, Number(delayMs) || 15000);
+  const timer = setTimeout(() => {
+    pendingAutosaveGarageTimers.delete(key);
+    try {
+      const liveRes = (targetDb?.reservations || []).find(
+        (x) => x && (String(x.id) === key || String(x.code) === key)
+      ) || reservation;
+      if (!liveRes || !liveRes.vehicle?.plate) return;
+      if (typeof isPreReservationBlocked === "function" && isPreReservationBlocked(liveRes)) return;
+      const validPlateNow = normalizeValidVehiclePlate(liveRes.vehicle.plate);
+      if (!validPlateNow) return;
+      triggerGarageEmailNotification(targetDb, saveDbFn, liveRes, { ...liveRes.vehicle, plate: validPlateNow }, {
+        trigger: "pre_checkin_autosave_debounced"
+      });
+    } catch (err) {
+      console.warn("[GarageService] Erro no disparo debounced do autosave:", err?.message || err);
+    }
+  }, safeDelay);
+  if (typeof timer.unref === "function") timer.unref();
+  pendingAutosaveGarageTimers.set(key, timer);
+  return true;
+}
+
 export function triggerGarageEmailNotification(db, saveDatabase, reservation, vehicleInput = null, options = {}) {
   try {
     if (!reservation) return null;
@@ -26122,6 +26326,25 @@ export function triggerGarageEmailNotification(db, saveDatabase, reservation, ve
 
     const cleanPlate = String(vehicle.plate).toUpperCase().trim();
     if (!cleanPlate) return null;
+
+    // #INS-117: Rejeita placas manifestamente inválidas (ex.: "KKKK", sem dígitos ou menos de 6 alfanuméricos)
+    const plateAlnum = cleanPlate.replace(/[^A-Z0-9]/g, "");
+    const hasRepeatedSingleChar = plateAlnum.length > 0 && /^(.)\1+$/.test(plateAlnum);
+    const hasPlateLetters = /[A-Z]/.test(plateAlnum);
+    const hasPlateDigits = /\d/.test(plateAlnum);
+    const isPreCheckinTrigger = String(options.trigger || "").toLowerCase().includes("pre_checkin");
+    const isPlateInvalidForGarage = isPreCheckinTrigger
+      ? !normalizeValidVehiclePlate(cleanPlate)
+      : (plateAlnum.length < 6 || !hasPlateLetters || !hasPlateDigits || hasRepeatedSingleChar);
+    if (isPlateInvalidForGarage && !options.allowUnvalidatedPlate) {
+      console.log(`[GarageService ⛔] Placa inválida bloqueada (${cleanPlate}) na reserva ${reservation.code || reservation.id} (trigger=${options.trigger || "default"}).`);
+      return {
+        success: false,
+        skipped: true,
+        reason: "invalid_vehicle_plate",
+        plate: cleanPlate
+      };
+    }
 
     // Regra de Ciclo de Vida: jamais enviar autorização de garagem para reserva já encerrada, cancelada ou no passado
     const resStatusLower = String(reservation.status || "").toLowerCase().trim();
@@ -26757,6 +26980,9 @@ app.post("/api/auth/login", (req, res) => {
   if (!found) {
     return res.status(401).json({ error: "Usuário não encontrado." });
   }
+  if (found.active === false) {
+    return res.status(403).json({ error: "Usuário inativo. Acesso bloqueado pela administração." });
+  }
 
   const isValid = verifyPassword(password, found.passwordHash);
   if (!isValid) {
@@ -26900,16 +27126,19 @@ app.post("/api/auth/change-password", (req, res) => {
 
 // ── Staff & User Management Endpoints ─────────────────────────────────────────
 app.get("/api/staff", (req, res) => {
-  const list = (db.users || []).map(u => ({
-    id: u.id,
-    username: u.username,
-    name: u.name || u.username,
-    role: u.role,
-    whatsapp: u.whatsapp || u.phone || "",
-    phone: u.phone || u.whatsapp || "",
-    pixKey: u.pixKey || "",
-    active: u.active !== false
-  }));
+  const includeInactive = String(req.query.includeInactive || "").toLowerCase() === "true";
+  const list = (db.users || [])
+    .filter(u => includeInactive || u.active !== false)
+    .map(u => ({
+      id: u.id,
+      username: u.username,
+      name: u.name || u.username,
+      role: u.role,
+      whatsapp: u.whatsapp || u.phone || "",
+      phone: u.phone || u.whatsapp || "",
+      pixKey: u.pixKey || "",
+      active: u.active !== false
+    }));
   res.json(list);
 });
 
@@ -27235,7 +27464,29 @@ app.patch("/api/admin/users/:id", (req, res) => {
   }
   if (pixKey !== undefined) user.pixKey = String(pixKey).trim();
   if (pin !== undefined) user.pin = String(pin).trim();
-  if (active !== undefined) user.active = Boolean(active);
+  if (active !== undefined) {
+    const nextActive = Boolean(active);
+    const wasActive = user.active !== false;
+    user.active = nextActive;
+    if (wasActive && !nextActive) {
+      const todayDeactStr = typeof getTodayStr === "function" ? getTodayStr() : getBrasiliaNow().date;
+      const nowDeactIso = new Date().toISOString();
+      for (const c of (db.cleaningRequests || [])) {
+        if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") continue;
+        if (Number(c.assignedUserId) !== Number(user.id)) continue;
+        const cDate = String(c.requestDate || c.effectiveDate || "");
+        if (c.status === "will_clean" && (!cDate || cDate >= todayDeactStr)) {
+          c.status = "dirty";
+          c.assignedUserId = null;
+          c.assignedUsername = null;
+          c.assignedUserName = null;
+          c.willCleanAt = null;
+          c.updatedAt = nowDeactIso;
+        }
+      }
+      if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
+    }
+  }
 
   saveDatabase();
   res.json({
@@ -30946,8 +31197,12 @@ app.patch("/api/cleaning/requests/:requestId/admin-instructions", (req, res) => 
 // ── Cleaners List Endpoint ──────────────────────────────────────────────────
 app.get("/api/cleaners", (req, res) => {
   sanitizeMaidUsers();
+  const includeInactive = String(req.query.includeInactive || "").toLowerCase() === "true";
   const cleaners = (db.users || [])
-    .filter(u => u.role === "camareira" || u.role === "cleaner" || u.role === "admin" || u.role === "dev")
+    .filter(u =>
+      (u.role === "camareira" || u.role === "cleaner" || u.role === "admin" || u.role === "dev") &&
+      (includeInactive || u.active !== false)
+    )
     .map(u => ({
       id: u.id,
       username: u.username,
@@ -31172,14 +31427,7 @@ function doesReservationNeedPrepInstruction(r) {
   if (!r || isNonConfirmedInstructionStatus(r.status)) return false;
   const isTwin = Boolean(r.twinBeds || r.bedType === "2 Solteiro" || r.bedType === "twin");
   const isMattress = Boolean(r.extraMattress);
-  const s = String(r.specialRequests || "").trim();
-  const hasCleanSpecial = Boolean(
-    s &&
-    !s.includes("Limpeza de check-out gerada automaticamente") &&
-    !s.includes("Pagamento integral") &&
-    !s.includes("Quitação de saldo") &&
-    s.toLowerCase() !== "teste"
-  );
+  const hasCleanSpecial = Boolean(sanitizeCardNote(r.specialRequests || ""));
   return isTwin || isMattress || hasCleanSpecial;
 }
 
@@ -31201,6 +31449,14 @@ export function isOrphanAutoInstructionCard(targetDb, c) {
 
   if (!linkedRes) return true;
   if (!doesReservationNeedPrepInstruction(linkedRes)) return true;
+
+  const hasValidCardPayload = Boolean(
+    c.twinBeds ||
+    c.twoSingleBeds ||
+    c.extraMattress ||
+    sanitizeCardNote(c.instructionText || c.adminNote || c.notes || "")
+  );
+  if (!hasValidCardPayload) return true;
 
   const resFlatNum = String(
     linkedRes.flatNumber || flatsList.find(f => f && Number(f.id) === Number(linkedRes.flatId))?.number || ""
@@ -31267,16 +31523,8 @@ export function syncCleaningCardsForConfirmedReservation(db, r, options = {}) {
   const isTwin = Boolean(r.twinBeds || r.bedType === "2 Solteiro" || r.bedType === "twin");
   const isMattress = Boolean(r.extraMattress);
 
-  const isIgnoredNote = (txt) => {
-    const s = String(txt || "").trim();
-    return !s ||
-      s.includes("Limpeza de check-out gerada automaticamente") ||
-      s.includes("Pagamento integral") ||
-      s.includes("Quitação de saldo") ||
-      s.toLowerCase() === "teste";
-  };
-  const cleanSpecial = isIgnoredNote(r.specialRequests) ? "" : String(r.specialRequests).trim();
-  const cleanNotes = isIgnoredNote(r.notes) ? "" : String(r.notes).trim();
+  const cleanSpecial = sanitizeCardNote(r.specialRequests || "") || "";
+  const cleanNotes = sanitizeCardNote(r.notes || "") || "";
   const autoParts = [];
   if (isTwin) autoParts.push("Separar as camas, colocar como 2 solteiras");
   if (isMattress) autoParts.push("Colocar 1 colchão extra");
@@ -31898,13 +32146,30 @@ function getRequestsForDate(dateStr, isNested = false) {
 
   const sanitizeCardNote = (note) => {
     if (!note || typeof note !== "string") return null;
-    let cleaned = note
-      .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
-      .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
-      .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
-      .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
-      .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
-      .trim();
+    const otaTechnicalLinePatterns = [
+      /^\s*(?:listing\s+(?:base\s+price|cancellation\s+payout|cancellation\s+host\s+fee|security\s+price|payout|host\s+fee|guest\s+fee|cleaning\s+fee|fee)|transient\s+occupancy\s+tax(?:\s+paid\s+amount)?|occupancy\s+tax(?:\s+amount\s+paid\s+to\s+host)?|extra\s+guest\s+fee|co-?host\s+payout|cleaning\s+fee|security\s+deposit|host\s+(?:payout|fee|service\s+fee)|guest\s+(?:fee|service\s+fee)|service\s+fee|expected\s+payout(?:\s+amount)?|payout\s+amount|channel\s+commission|ota\s+commission|commission\s+amount|pet\s+fee|resort\s+fee|linen\s+fee|management\s+fee|community\s+fee|taxes?\s+paid|tax\s+amount|number\s+of\s+pets|confirmation\s+code|thread\s+id|listing\s+id|reservation\s+id|booking\s+id|channel\s+id|rate\s+plan(?:\s+id)?|payment\s+collect|payment\s+type|currency|total\s+price|net\s+amount|gross\s+amount)\s*:/i,
+      /^\s*(?:you\s+have\s+received\s+a\s+virtual\s+credit\s+card|virtual\s+credit\s+card|vcc\s*:|this\s+booking\s+is\s+paid|booking\.com\s+pays|payment\s+charge|booker\s+is\s+a\s+genius|genius\s+booker|payment\s+will\s+be\s+processed|commission\s*:|cancellation\s+policy\s*:)/i,
+      /^\s*(?:reserva\s+b2b\s*#|h[óo]spede\s+corporativo\s+b2b|despesas\s+autorizadas\s+b2b\s*:|acordo\s+corporativo\s+escalonado\s*:)/i
+    ];
+    const filteredLines = note
+      .split(/\r?\n/)
+      .map(line =>
+        line
+          .replace(/(?:•\s*)?Check-out\s+confirmado[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Check-out\s+expresso[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Confirmado\s+na\s+Portaria[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Limpeza\s+de\s+check-out\s+gerada\s+automaticamente[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Quarto\s+desocupado[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Pagamento\s+integral[^\n•]*/gi, "")
+          .replace(/(?:•\s*)?Quita[çc][ãa]o\s+de\s+saldo[^\n•]*/gi, "")
+          .trim()
+      )
+      .filter(line => {
+        if (!line) return false;
+        if (line.toLowerCase() === "teste") return false;
+        return !otaTechnicalLinePatterns.some(rx => rx.test(line));
+      });
+    let cleaned = filteredLines.join("\n").trim();
     cleaned = cleaned.replace(/^[•\s\-,|]+|[•\s\-,|]+$/g, "").trim();
     return cleaned.length > 0 ? cleaned : null;
   };
@@ -32306,8 +32571,7 @@ function getRequestsForDate(dateStr, isNested = false) {
 
         const nextResHasTwin = Boolean(arrivingRes && (arrivingRes.twinBeds || arrivingRes.bedType === "2 Solteiro" || arrivingRes.bedType === "twin"));
         const nextResHasExtraMattress = Boolean(arrivingRes && arrivingRes.extraMattress);
-        let arrivingNote = arrivingRes ? ((arrivingRes.specialRequests || "").trim() || (arrivingRes.notes || "").trim() || null) : null;
-        if (arrivingNote && (arrivingNote.includes("Limpeza de check-out gerada automaticamente") || arrivingNote.toLowerCase() === "teste")) arrivingNote = null;
+        let arrivingNote = arrivingRes ? (sanitizeCardNote(arrivingRes.specialRequests || "") || sanitizeCardNote(arrivingRes.notes || "") || null) : null;
         if (!arrivingNote && (nextResHasTwin || nextResHasExtraMattress)) {
           const parts = [];
           if (nextResHasTwin) parts.push("Separar as camas, colocar como 2 solteiras");
@@ -32510,9 +32774,8 @@ function getRequestsForDate(dateStr, isNested = false) {
     }
 
     // Extrai nota da reserva que está chegando hoje + eventual observação manual pendente de dia anterior não limpo
-    const arrivingMaidNoteRaw = arrivingRes ? ((arrivingRes.specialRequests || "").trim() || (arrivingRes.notes || "").trim() || null) : null;
-    const validArrivingMaidNote = (arrivingMaidNoteRaw && !arrivingMaidNoteRaw.includes("Limpeza de check-out gerada automaticamente") && arrivingMaidNoteRaw.toLowerCase() !== "teste")
-      ? sanitizeCardNote(arrivingMaidNoteRaw)
+    const validArrivingMaidNote = arrivingRes
+      ? (sanitizeCardNote(arrivingRes.specialRequests || "") || sanitizeCardNote(arrivingRes.notes || "") || null)
       : null;
     const carriedPriorManualNote = (!isManualNote && resolvedStatus !== "clean")
       ? findUncleanedPriorManualNote(flatNumber, flat.id, dateStr)
@@ -32872,9 +33135,8 @@ function getRequestsForDate(dateStr, isNested = false) {
 
         const resolvedTwin = isManualTwin ? Boolean(prevReq.twinBeds) : Boolean(arrivingToday && (arrivingToday.twinBeds || arrivingToday.bedType === "2 Solteiro" || arrivingToday.bedType === "twin"));
         const resolvedMattress = isManualMattress ? Boolean(prevReq.extraMattress) : Boolean(arrivingToday && arrivingToday.extraMattress);
-        const arrNoteRaw = arrivingToday ? ((arrivingToday.specialRequests || "").trim() || (arrivingToday.notes || "").trim() || null) : null;
-        const validArrNote = (arrNoteRaw && !arrNoteRaw.includes("Limpeza de check-out gerada automaticamente") && arrNoteRaw.toLowerCase() !== "teste")
-          ? sanitizeCardNote(arrNoteRaw)
+        const validArrNote = arrivingToday
+          ? (sanitizeCardNote(arrivingToday.specialRequests || "") || sanitizeCardNote(arrivingToday.notes || "") || null)
           : null;
         let resolvedNote = prevReq.adminNote;
         if (isManualNote) {
@@ -33156,7 +33418,9 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const hasPrefersHighFloor = Boolean(arrivingTodayRes && arrivingTodayRes.prefersHighFloor);
 
     // Nota da camareira da reserva que chega hoje ou observação manual descartável do card
-    const resNoteForMaid = (arrivingTodayRes && ((arrivingTodayRes.specialRequests || "").trim() || (arrivingTodayRes.notes || "").trim())) || null;
+    const resNoteForMaid = arrivingTodayRes
+      ? (sanitizeCardNote(arrivingTodayRes.specialRequests || "") || sanitizeCardNote(arrivingTodayRes.notes || "") || null)
+      : null;
     let resolvedSpecialRequests = null;
     if (Boolean(req_.manualAdminNote)) {
       if (req_.adminNote) {
@@ -33200,7 +33464,7 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const instAutoParts = [];
     if (req_.twinBeds) instAutoParts.push("Separar as camas, colocar como 2 solteiras");
     if (req_.extraMattress) instAutoParts.push("Colocar 1 colchão extra");
-    const instText = req_.instructionText || req_.notes || sanitizeCardNote(req_.adminNote) || cleanPendingObs || (instAutoParts.length > 0 ? instAutoParts.join(" • ") : null);
+    const instText = sanitizeCardNote(req_.instructionText) || sanitizeCardNote(req_.notes) || sanitizeCardNote(req_.adminNote) || cleanPendingObs || (instAutoParts.length > 0 ? instAutoParts.join(" • ") : null);
 
     const resolvedTwoSingleBeds = isBreakfastDishes
       ? false
@@ -34383,6 +34647,9 @@ app.post("/api/cleaning/assignments/:requestId/release", (req, res) => {
   if (!item) return res.status(404).json({ error: "Solicitação não encontrada" });
 
   const userAuth = getAuthUser(req);
+  if (!userAuth) {
+    return res.status(401).json({ error: "Sessão expirada ou não autenticada. Faça login novamente para atualizar a limpeza." });
+  }
   const now = new Date().toISOString();
   const targetDate = date || item.requestDate || item.effectiveDate || getTodayStr();
 
@@ -34426,6 +34693,9 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
   if (!item) return res.status(404).json({ error: "Solicitação não encontrada" });
 
   const userAuth = getAuthUser(req);
+  if (!userAuth) {
+    return res.status(401).json({ error: "Sessão expirada ou não autenticada. Faça login novamente." });
+  }
   const isCallerAdmin = Boolean((userAuth && (userAuth.role === "admin" || userAuth.role === "dev")) || req.body?.markedByAdmin);
   const activeService = getFlatServiceInProgress(item.flatId, item.flatNumber);
   if (activeService && !activeService.allowSimultaneousCleaning && !isCallerAdmin) {
@@ -34451,7 +34721,12 @@ app.post("/api/cleaning/assignments/:requestId/resolve-issue", (req, res) => {
       delete r.priorityReason;
     }
   }
-  item.assignedUserId = userAuth ? userAuth.id : (item.assignedUserId || 2);
+  item.assignedUserId = userAuth.id;
+  const resolvedActorUser = db.users.find(u => u.id === item.assignedUserId);
+  if (resolvedActorUser) {
+    item.assignedUsername = resolvedActorUser.username;
+    item.assignedUserName = resolvedActorUser.name || resolvedActorUser.username;
+  }
   item.completedAt = now;
   item.pendingObservation = null;
   const isInstResolve = Boolean(
@@ -35048,6 +35323,9 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
   if (!item) return res.status(404).json({ error: "Solicitação não encontrada" });
 
   const userAuth = getAuthUser(req);
+  if (!userAuth) {
+    return res.status(401).json({ error: "Sessão expirada ou não autenticada. Faça login novamente para atualizar a limpeza." });
+  }
   const now = new Date().toISOString();
   const isStayover = Boolean(item.source === "stayover" || item.cleaningType === "stayover");
   const isBreakfastDishes = isBreakfastDishesRequest(item);
@@ -35305,9 +35583,13 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
 
   if (assignedUserId) {
     const targetUser = db.users.find(u => u.id === Number(assignedUserId));
-    if (targetUser) {
-      item.assignedUserId = targetUser.id;
+    if (!targetUser) {
+      return res.status(400).json({ error: "Colaborador(a) selecionado(a) não encontrado(a)." });
     }
+    if (targetUser.active === false && (status === "will_clean" || status === "cleaning_now")) {
+      return res.status(400).json({ error: `Colaborador(a) ${targetUser.name || targetUser.username} está inativo(a) e não pode assumir limpezas.` });
+    }
+    item.assignedUserId = targetUser.id;
   }
 
   if (status) {
@@ -35325,7 +35607,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
       if (assignedUserId) {
         item.assignedUserId = Number(assignedUserId);
       } else {
-        item.assignedUserId = userAuth ? userAuth.id : 2;
+        item.assignedUserId = userAuth.id;
       }
       const assignedU = db.users.find(u => u.id === item.assignedUserId);
       if (assignedU) {
@@ -35339,7 +35621,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
       if (assignedUserId) {
         item.assignedUserId = Number(assignedUserId);
       } else if (!item.assignedUserId) {
-        item.assignedUserId = userAuth ? userAuth.id : 2;
+        item.assignedUserId = userAuth.id;
       }
       const assignedU = db.users.find(u => u.id === item.assignedUserId);
       if (assignedU) {
@@ -35353,7 +35635,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
       if (assignedUserId) {
         item.assignedUserId = Number(assignedUserId);
       } else if (!item.assignedUserId) {
-        item.assignedUserId = userAuth ? userAuth.id : 2;
+        item.assignedUserId = userAuth.id;
       }
       const assignedU = db.users.find(u => u.id === item.assignedUserId);
       if (assignedU) {
@@ -35445,7 +35727,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
               date: execDate,
               beddingChanged: Boolean(item.beddingChanged),
               towelsChanged: Boolean(item.towelsChanged),
-              performedByUserId: item.assignedUserId || userAuth?.id || 2,
+              performedByUserId: item.assignedUserId || userAuth.id,
               performedByName: userAuth ? (userAuth.name || userAuth.username) : "Camareira",
               createdAt: now
             });
@@ -35490,7 +35772,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
           flatId: item.flatId,
           flatNumber: item.flatNumber,
           cleaningRequestId: item.id,
-          executedByUserId: item.assignedUserId ? Number(item.assignedUserId) : (userAuth ? Number(userAuth.id) : 2),
+          executedByUserId: item.assignedUserId ? Number(item.assignedUserId) : Number(userAuth.id),
           executedAt: item.completedAt || now,
           dateStr: date || item.requestDate || getTodayStr(),
           explicitTaskIds,
@@ -35542,7 +35824,7 @@ app.patch("/api/cleaning/assignments/:requestId/status", async (req, res) => {
             flatId: item.flatId,
             flatNumber: flat ? flat.number : String(item.flatId),
             cleaningRequestId: item.id,
-            answeredByUserId: item.assignedUserId || (userAuth ? userAuth.id : 2),
+            answeredByUserId: item.assignedUserId || userAuth.id,
             answeredByUsername: userAuth ? (userAuth.name || userAuth.username) : "Camareira",
             answeredAt: now,
             answers: parsedAnswers
@@ -35664,7 +35946,10 @@ app.patch("/api/cleaning/assignments/:requestId/smoking", async (req, res) => {
 app.post("/api/cleaning/assignments/batch-claim", (req, res) => {
   const { requestIds = [] } = req.body;
   const userAuth = getAuthUser(req);
-  const isAdminUser = userAuth?.role === "admin" || userAuth?.role === "dev";
+  if (!userAuth) {
+    return res.status(401).json({ error: "Sessão expirada ou não autenticada. Faça login novamente para assumir os quartos." });
+  }
+  const isAdminUser = userAuth.role === "admin" || userAuth.role === "dev";
   const now = new Date().toISOString();
   let claimed = 0;
 
@@ -35684,7 +35969,7 @@ app.post("/api/cleaning/assignments/batch-claim", (req, res) => {
         if (dishesDnd) continue;
       }
       item.status = "will_clean";
-      item.assignedUserId = userAuth ? userAuth.id : 2;
+      item.assignedUserId = userAuth.id;
       const assignedU = db.users.find(u => u.id === item.assignedUserId);
       if (assignedU) {
         item.assignedUsername = assignedU.username;
@@ -36356,6 +36641,9 @@ app.post("/api/periodic-tasks/:id/execute", (req, res) => {
   const id = Number(req.params.id);
   const { flatId, flatNumber, notes = "" } = req.body || {};
   const userAuth = getAuthUser(req);
+  if (!userAuth) {
+    return res.status(401).json({ error: "Sessão expirada ou não autenticada. Faça login novamente para atualizar a limpeza." });
+  }
   const now = new Date().toISOString();
 
   const canon = resolveCanonicalFlat(flatId, flatNumber);
@@ -42273,21 +42561,16 @@ export function calculateCanonicalDirectStayQuote({
   }));
 
   const resolveIndependentComCafeNight1H = (dateStr, semCafeNightRate) => {
+    const scopedPlanOv = findEffectiveTariffOverride(flatId || null, dateStr, channel, "com_cafe");
+    if (scopedPlanOv && Number.isFinite(Number(scopedPlanOv.rate)) && Number(scopedPlanOv.rate) > 0) {
+      const ovChan = String(scopedPlanOv.channel || "all").toLowerCase().trim();
+      const applyMarkup = ovChan === "all" && comCafeChanMarkupPct !== 0;
+      const rawOv = applyMarkup ? Number(scopedPlanOv.rate) * (1 + comCafeChanMarkupPct) : Number(scopedPlanOv.rate);
+      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
+    }
     const explicitOv = comCafeOverridesMap[dateStr];
     if (explicitOv !== undefined && explicitOv !== null && Number.isFinite(Number(explicitOv)) && Number(explicitOv) > 0) {
       const rawOv = Number(explicitOv) * (1 + comCafeChanMarkupPct);
-      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
-    }
-    const planOv = allTariffOverrides.find(
-      (o) =>
-        o &&
-        o.date === dateStr &&
-        o.planId === "com_cafe" &&
-        (!o.channel || String(o.channel).toLowerCase() === "all" || String(o.channel).toLowerCase() === normChanDirect) &&
-        Number(o.rate) > 0
-    );
-    if (planOv) {
-      const rawOv = Number(planOv.rate) * (1 + comCafeChanMarkupPct);
       return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
     }
     if (hasIndependentComCafeRate) {
@@ -49323,7 +49606,20 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
 
     // 2. Expiração definitiva quando expMs <= nowMs
     const prevStatusLabel = r.status === "pre_reserva" ? "Pré-Reserva" : "Pendente";
+    const prevPaymentStatusRaw = String(r.paymentStatus || "").toLowerCase().trim();
+    const hadAnyPaidAmount = Number(r.paidAmount || 0) > 0.01;
+    const transitionedPaymentToExpired = Boolean(
+      !hadAnyPaidAmount &&
+      (prevPaymentStatusRaw === "pendente" ||
+        prevPaymentStatusRaw === "pendente_pix" ||
+        prevPaymentStatusRaw === "pendente_cartao" ||
+        prevPaymentStatusRaw === "pending" ||
+        !prevPaymentStatusRaw)
+    );
     r.status = "expirada";
+    if (transitionedPaymentToExpired) {
+      r.paymentStatus = "expirado";
+    }
     r.checkoutDone = false;
     r.expiredAt = nowIso;
     r.updatedAt = nowIso;
@@ -56124,6 +56420,8 @@ app.post("/api/pms/reservations", async (req, res) => {
     voucherUrl: req.body.voucherUrl || req.body.b2bVoucherUrl || undefined,
     b2bVoucherUrl: req.body.b2bVoucherUrl || req.body.voucherUrl || undefined,
     b2bConciliationStatus: isB2b ? String(b2bConciliationStatus || "pendente") : undefined,
+    ...(req.body.isTest === true ? { isTest: true } : {}),
+    ...(req.body.testTag ? { testTag: String(req.body.testTag).trim() } : {}),
     b2bAuthorizedExpenses: isB2b ? String(b2bAuthorizedExpenses || "DEBITAR SOMENTE DIARIAS") : undefined,
     // Regras de Tomador e Envio de NFS-e
     invoiceRecipientType: resolvedInvRecipient,
@@ -59296,6 +59594,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
           r.reactivatedAt = new Date().toISOString();
           holdWasUpdatedOnPut = true;
           if (
+            String(r.paymentStatus || "").toLowerCase().trim() === "expirado" &&
+            Number(r.paidAmount || 0) <= 0.01
+          ) {
+            r.paymentStatus = (r.pixTxId || r.pixTxid) ? "pendente_pix" : "pendente";
+          }
+          if (
             prevExpiredAtForCleanup &&
             ((r.b2bCredentialWhatsappSentAt && r.b2bCredentialWhatsappSentAt >= prevExpiredAtForCleanup) ||
               (r.credentialFirstRequestSentAt && r.credentialFirstRequestSentAt >= prevExpiredAtForCleanup)) &&
@@ -61031,7 +61335,11 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     if (!oldStCancelledOnPut && newStCancelledOnPut) {
       let putCancelRefund = null;
       const paidAmtOnPutCancel = Math.max(0, Number(r.paidAmount || 0));
-      if (paidAmtOnPutCancel > 0.01 && !isExternalNonRefundableChannel(r)) {
+      const suppressTestRefundOnPut = isTestOrCertificationReservation(r) && !hasRealGatewayPayment(r);
+      if (suppressTestRefundOnPut) {
+        r.refundStatus = "teste_sem_estorno";
+        r.refundAmount = 0;
+      } else if (paidAmtOnPutCancel > 0.01 && !isExternalNonRefundableChannel(r)) {
         const putRefAction = String(req.body?.refundResolution || "").toLowerCase().trim() || "manual_pending";
         const putRefAmt = req.body?.refundAmount !== undefined && req.body?.refundAmount !== null && req.body?.refundAmount !== ""
           ? Math.min(paidAmtOnPutCancel, Math.max(0, round2Refund(Number(req.body.refundAmount))))
@@ -68572,7 +68880,7 @@ app.post("/api/pms/guest-portal/:code/modify-preview", (req, res) => {
     policyNotice = `Pré-reserva de pacote ainda não paga: ao confirmar, o período do Flat ${targetFlatNumber} será atualizado (R$ ${newTotalAmount.toFixed(2)}) e o PIX único do pacote será recalculado automaticamente para R$ ${projectedPackagePixTotal.toFixed(2)}.`;
   }
 
-  const additionalCardAmountToPay = computeCardAmountFromPix(additionalAmountToPay);
+  const additionalCardAmountToPay = computeAdditionalCardAmountForReservation(r, additionalAmountToPay, db);
   const datesChanged = r.checkinDate !== newCheckinDate || r.checkoutDate !== newCheckoutDate;
   const flatChanged = String(r.flatNumber || r.flatId) !== targetFlatNumber;
   const requiresReSignature = Boolean((datesChanged || flatChanged) && hasReservationCompletedAnyCheckin(r));
@@ -68616,6 +68924,30 @@ app.post("/api/pms/guest-portal/:code/modify-preview", (req, res) => {
     policyNotice
   });
 });
+
+// #INS-118: Calcula o valor adicional no cartão respeitando o modo de precificação da reserva (same_as_pix, custom ou padrão +5%)
+export function computeAdditionalCardAmountForReservation(reservation, additionalPixAmount, targetDb = db) {
+  const addPix = Math.round((Number(additionalPixAmount) || 0) * 100) / 100;
+  if (addPix <= 0) return 0;
+  const r = reservation && typeof reservation === "object" ? reservation : {};
+  const pricing = resolveReservationCardPricing(r, {
+    db: targetDb,
+    fallbackToTotalWhenZeroPending: true
+  });
+  if (pricing.cardPricingMode === "same_as_pix" || pricing.ignoreCardSurcharge) {
+    return addPix;
+  }
+  if (pricing.cardPricingMode === "custom" && pricing.cardTotalAmount > 0) {
+    const basePixRef = Number(r.basePixTotalAmount || r.totalAmount || r.totalPrice || 0);
+    if (basePixRef > 0) {
+      const ratio = pricing.cardTotalAmount / basePixRef;
+      if (Number.isFinite(ratio) && ratio >= 0.5 && ratio <= 1.5) {
+        return Math.round(addPix * ratio * 100) / 100;
+      }
+    }
+  }
+  return computeCardAmountFromPix(addPix);
+}
 
 // ── POST /api/pms/guest-portal/:code/modify-checkout (Etapa 2 - Hold Provisório de 30 Minutos) ──
 app.post("/api/pms/guest-portal/:code/modify-checkout", async (req, res) => {
@@ -68769,7 +69101,7 @@ app.post("/api/pms/guest-portal/:code/modify-checkout", async (req, res) => {
       });
     }
 
-    const additionalCardAmountToPay = computeCardAmountFromPix(additionalAmountToPay);
+    const additionalCardAmountToPay = computeAdditionalCardAmountForReservation(r, additionalAmountToPay, db);
 
     // 4. Parâmetros de Hold (30 minutos)
     const holdMinutes = 30;
@@ -71220,7 +71552,11 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
   if (manualCancelReason) r.cancellationReason = manualCancelReason;
 
   let manualRefundOutcome = null;
-  if (paidBeforeManualCancel > 0.01) {
+  const suppressTestRefundOnDelete = isTestOrCertificationReservation(r) && !hasRealGatewayPayment(r);
+  if (suppressTestRefundOnDelete) {
+    r.refundStatus = "teste_sem_estorno";
+    r.refundAmount = 0;
+  } else if (paidBeforeManualCancel > 0.01) {
     const resolvedAction = manualRefundResolutionRaw || (isExternalNonRefundableChannel(r) ? "no_refund" : "manual_pending");
     const requestedManualAmt =
       req.body?.refundAmount !== undefined && req.body?.refundAmount !== null && req.body?.refundAmount !== ""
@@ -76129,6 +76465,31 @@ app.delete("/api/pms/guests/:id", async (req, res) => {
 });
 
 // Saneia IDs nulos/NaN/duplicados e bloqueios órfãos em db.roomBlocks
+// #INS-120: Detecta reservas de teste/homologação e verifica presença de pagamento real de gateway (PIX/Mercado Pago)
+export function isTestOrCertificationReservation(r) {
+  if (!r || typeof r !== "object") return false;
+  if (r.isTest === true || r.isCertificationTest === true) return true;
+  if (r.testTag && String(r.testTag).trim() !== "") return true;
+  const name = String(r.guestName || r.guest?.name || "").trim();
+  const notes = String(r.notes || "").trim();
+  if (/^channex\s+(live\s+)?test\b/i.test(name)) return true;
+  if (/\bCHANNEX_CERT/i.test(name) || /\bCHANNEX_CERT/i.test(notes)) return true;
+  return false;
+}
+
+export function hasRealGatewayPayment(r) {
+  if (!r || typeof r !== "object") return false;
+  if (String(r.pixEndToEndId || "").trim()) return true;
+  if (String(r.mpPaymentId || "").trim()) return true;
+  if (Array.isArray(r.payments)) {
+    for (const p of r.payments) {
+      if (!p || typeof p !== "object") continue;
+      if (String(p.endToEndId || p.pixEndToEndId || p.mpPaymentId || "").trim()) return true;
+    }
+  }
+  return false;
+}
+
 export function sanitizeRoomBlocks(targetDb = db) {
   if (!targetDb) return false;
   if (!Array.isArray(targetDb.roomBlocks)) {
@@ -76176,6 +76537,15 @@ export function sanitizeRoomBlocks(targetDb = db) {
     if (String(b.flatNumber) === "502" || Number(b.flatId) === 9) {
       changed = true;
       continue;
+    }
+
+    // #INS-120: Auto-expurgo de bloqueios temporários/teste cujo TTL (expiresAt) já venceu
+    if (b.expiresAt) {
+      const expMs = Date.parse(String(b.expiresAt));
+      if (Number.isFinite(expMs) && expMs <= Date.now()) {
+        changed = true;
+        continue;
+      }
     }
 
     // Remove bloqueios órfãos de manutenção já resolvida ou dispensada manualmente
@@ -76261,7 +76631,17 @@ export function sanitizeRoomBlocks(targetDb = db) {
 
 // Room Blocks (Manutenção / Proprietário)
 app.post("/api/pms/blocks", (req, res) => {
-  const { flatId, startDate, endDate, reason = "manutencao", notes = "" } = req.body || {};
+  const {
+    flatId,
+    startDate,
+    endDate,
+    reason = "manutencao",
+    notes = "",
+    isTest = false,
+    testTag = "",
+    expiresAt = null,
+    ttlMinutes = null
+  } = req.body || {};
   if (!flatId || !startDate || !endDate) return res.status(400).json({ error: "Preencha quarto e período." });
   const flat = (db.flats || []).find(f => f.id === Number(flatId) || String(f.number) === String(flatId));
   if (!flat) return res.status(404).json({ error: "Quarto não encontrado." });
@@ -76274,6 +76654,15 @@ app.post("/api/pms/blocks", (req, res) => {
     ? Math.max(0, ...db.roomBlocks.map(b => { const n = Number(b?.id); return Number.isFinite(n) ? n : 0; })) + 1
     : 1;
 
+  let resolvedExpiresAt = null;
+  if (expiresAt && Number.isFinite(Date.parse(String(expiresAt)))) {
+    resolvedExpiresAt = new Date(String(expiresAt)).toISOString();
+  } else if (ttlMinutes !== null && ttlMinutes !== undefined && Number(ttlMinutes) > 0) {
+    resolvedExpiresAt = new Date(Date.now() + Number(ttlMinutes) * 60000).toISOString();
+  }
+  const cleanTestTag = String(testTag || "").trim();
+  const isTestBlock = Boolean(isTest === true || cleanTestTag || /\bCHANNEX_CERT\b|Teste\s+Certifica[cç][aã]o\s+Channex/i.test(String(notes || "")));
+
   const newBlock = {
     id: nextId,
     flatId: flat.id,
@@ -76282,6 +76671,9 @@ app.post("/api/pms/blocks", (req, res) => {
     endDate: normalizedEnd,
     reason,
     notes,
+    ...(isTestBlock ? { isTest: true } : {}),
+    ...(cleanTestTag ? { testTag: cleanTestTag } : {}),
+    ...(resolvedExpiresAt ? { expiresAt: resolvedExpiresAt } : {}),
     createdAt: new Date().toISOString()
   };
   db.roomBlocks.push(newBlock);
@@ -76295,6 +76687,80 @@ app.post("/api/pms/blocks", (req, res) => {
     });
   } catch (_) {}
   res.status(201).json(newBlock);
+});
+
+// #INS-120: Remoção em lote de bloqueios de teste/homologação (isTest, TTL expirado ou tag como CHANNEX_CERT)
+app.post("/api/pms/blocks/purge-test", requireAdminOrDevAuth, (req, res) => {
+  try {
+    if (!Array.isArray(db.roomBlocks)) db.roomBlocks = [];
+    const {
+      tag = "",
+      includeExpired = true,
+      includeChannexCert = true
+    } = req.body || {};
+    const cleanTag = String(tag || "").trim().toLowerCase();
+    const nowMs = Date.now();
+    const removed = [];
+    const kept = [];
+
+    for (const b of db.roomBlocks) {
+      if (!b || typeof b !== "object") continue;
+      const notesStr = String(b.notes || "");
+      const tagStr = String(b.testTag || "");
+      const matchesExplicitTag = Boolean(
+        cleanTag && (
+          notesStr.toLowerCase().includes(cleanTag) ||
+          tagStr.toLowerCase().includes(cleanTag)
+        )
+      );
+      const matchesChannexCert = Boolean(
+        includeChannexCert && (
+          /\bCHANNEX_CERT/i.test(notesStr) ||
+          /Teste\s+Certifica[cç][aã]o\s+Channex/i.test(notesStr) ||
+          /\bCHANNEX_CERT/i.test(tagStr)
+        )
+      );
+      const isExpiredTtl = Boolean(
+        includeExpired &&
+        b.expiresAt &&
+        Number.isFinite(Date.parse(String(b.expiresAt))) &&
+        Date.parse(String(b.expiresAt)) <= nowMs
+      );
+      const isMarkedTest = Boolean(b.isTest === true && (!cleanTag || matchesExplicitTag));
+
+      if (matchesExplicitTag || matchesChannexCert || isExpiredTtl || isMarkedTest) {
+        removed.push(b);
+      } else {
+        kept.push(b);
+      }
+    }
+
+    if (removed.length > 0) {
+      db.roomBlocks = kept;
+      bumpPmsStateVersion();
+      saveDatabase("purge_test_room_blocks");
+      try {
+        const ranges = removed
+          .filter(b => b.startDate && b.endDate)
+          .map(b => ({ checkinDate: b.startDate, checkoutDate: b.endDate }));
+        if (ranges.length > 0 && typeof notifyPmsMutation === "function") {
+          notifyPmsMutation(db, {
+            type: "block_deleted",
+            availabilityRanges: ranges
+          });
+        }
+      } catch (_) {}
+    }
+
+    return res.json({
+      success: true,
+      removedCount: removed.length,
+      removedIds: removed.map(b => b.id),
+      remainingBlocksCount: kept.length
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
 });
 
 const handleUpdateRoomBlock = (req, res) => {
@@ -82967,10 +83433,11 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       draft.vehicleColor = "";
       targetGuest.vehicle = null;
       if (isTitular) {
+        cancelPendingAutosaveGarageTimer(r.id ?? r.code);
         r.vehiclePlate = "";
         r.vehicle = null;
       }
-    } else if (hasVehicleField || (isVehicleTransport && (Number(body.step) >= 2 || body.step1Completed === true))) {
+    } else if (hasVehicleField || (isVehicleTransport && (Number(body.step) >= 2 || body.step1Completed === true || body.vehicleReadyForGarage === true))) {
       if (isVehicleTransport) {
         const vPlateRaw = String(hasOwn(body, "vehiclePlate") ? body.vehiclePlate : (draft.vehiclePlate ?? targetGuest.vehicle?.plate ?? "")).toUpperCase().trim();
         const vBrand = String(hasOwn(body, "vehicleBrand") ? body.vehicleBrand : (draft.vehicleBrand ?? targetGuest.vehicle?.brand ?? "")).trim();
@@ -82982,6 +83449,7 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           // Hóspede apagou a placa explicitamente: remove vínculo de veículo desta reserva/slot
           targetGuest.vehicle = null;
           if (isTitular) {
+            cancelPendingAutosaveGarageTimer(r.id ?? r.code);
             r.vehiclePlate = "";
             r.vehicle = null;
           }
@@ -83005,20 +83473,27 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
             r.vehiclePlate = mergedVeh.plate;
             r.vehicle = { ...(r.vehicle || {}), ...mergedVeh, updatedAt: now };
 
-            // Para check-in hoje / estadia ativa (não futura, não pré-reserva bloqueada),
-            // dispara autorização à PFB Estacionamentos assim que houver detalhes do veículo ou avanço de passo,
-            // mantendo desduplicação nativa por assinatura em triggerGarageEmailNotification.
-            const readyForAutosaveGarageDispatch = Boolean(
-              vBrand || vModel || Number(body.step) >= 2 || body.step1Completed === true
+            // #INS-117: Jamais dispara e-mail à garagem a cada 350ms de digitação no Passo 1 (causava rajadas parciais como "Fiat" -> "Fiat M" -> "Fiat Mob").
+            // Dispara imediatamente APENAS quando o hóspede conclui/avança do Passo 1 (step >= 2 / step1Completed) ou fecha a aba (vehicleReadyForGarage).
+            // Enquanto ainda digita no Passo 1, reagenda debounce de 15s (cancelado a cada nova tecla) para cobrir eventual abandono sem spam.
+            const isStepCompletedOrUnload = Boolean(
+              Number(body.step) >= 2 || body.step1Completed === true || body.vehicleReadyForGarage === true
             );
-            if (readyForAutosaveGarageDispatch && !isPreReservationBlocked(r) && typeof triggerGarageEmailNotification === "function") {
-              const garageRes = triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
-                trigger: "pre_checkin_autosave"
-              });
-              if (garageRes?.deferred) {
+            if (!isPreReservationBlocked(r) && typeof triggerGarageEmailNotification === "function") {
+              if (isStepCompletedOrUnload) {
+                cancelPendingAutosaveGarageTimer(r.id ?? r.code);
+                const garageRes = triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
+                  trigger: "pre_checkin_autosave"
+                });
+                if (garageRes?.deferred) {
+                  garageNotifyDeferred = true;
+                } else if (garageRes && !garageRes.skipped) {
+                  garageNotified = true;
+                }
+              } else {
+                const debounceMs = Number(body._garageDebounceMs) > 0 ? Number(body._garageDebounceMs) : 15000;
+                scheduleDeferredAutosaveGarageDispatch(db, saveDatabase, r, debounceMs);
                 garageNotifyDeferred = true;
-              } else if (garageRes && !garageRes.skipped) {
-                garageNotified = true;
               }
             }
           }
@@ -83699,6 +84174,16 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     });
   }
 
+  // #INS-117: Validação estrita da placa do veículo na submissão final do pré-check-in (impede persistir/enviar placas inválidas como "KKKK")
+  const rawSubmitVehiclePlate = String(req.body.vehiclePlate || "").trim();
+  const validSubmitVehiclePlate = rawSubmitVehiclePlate ? normalizeValidVehiclePlate(rawSubmitVehiclePlate) : "";
+  if (rawSubmitVehiclePlate && !validSubmitVehiclePlate) {
+    return res.status(400).json({
+      error: "Placa do veículo inválida. Informe uma placa válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).",
+      invalidVehiclePlate: true
+    });
+  }
+
   // Trava determinística contra preencher o mesmo hóspede em dois slots da reserva no Check-in Digital (ex: repetir Hóspede 1 no Hóspede 2)
   {
     const gIdxSubmit = Math.min(Math.max(Number(guestIndex) || 1, 1), 3);
@@ -84092,10 +84577,10 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   if (docPhotoUrl) guest.docPhotoUrl = docPhotoUrl;
   if (signatureUrl) guest.signatureUrl = signatureUrl;
   if (minorAuthDocUrl) guest.minorAuthDocUrl = minorAuthDocUrl;
-  if (req.body.vehiclePlate) {
+  if (validSubmitVehiclePlate) {
     const mergedGuestVehicle = mergeVehicleData(
       { plate: guest.vehiclePlate, brand: guest.vehicleBrand, model: guest.vehicleModel, color: guest.vehicleColor },
-      { plate: req.body.vehiclePlate, brand: req.body.vehicleBrand, model: req.body.vehicleModel, color: req.body.vehicleColor }
+      { plate: validSubmitVehiclePlate, brand: req.body.vehicleBrand, model: req.body.vehicleModel, color: req.body.vehicleColor }
     );
     if (mergedGuestVehicle) {
       guest.vehiclePlate = mergedGuestVehicle.plate;
@@ -84205,12 +84690,12 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   targetGuest.destinationState = destinationState || req.body.destinationState || targetGuest.destinationState || "RJ";
   targetGuest.travelReason = req.body.travelReason || travelReason || targetGuest.travelReason || "";
   targetGuest.transportMethod = req.body.transportMethod || transportMethod || targetGuest.transportMethod || "";
-  if (req.body.vehiclePlate) {
+  if (validSubmitVehiclePlate) {
     targetGuest.vehicle = {
-      plate: String(req.body.vehiclePlate).toUpperCase().trim(),
-      brand: req.body.vehicleBrand || "",
-      model: req.body.vehicleModel || "",
-      color: req.body.vehicleColor || ""
+      plate: validSubmitVehiclePlate,
+      brand: String(req.body.vehicleBrand || "").trim(),
+      model: String(req.body.vehicleModel || "").trim(),
+      color: String(req.body.vehicleColor || "").trim()
     };
   }
   // Preserva opt-in de marketing e impede sobrescrever URL R2/disco da assinatura por Base64 cru (#INS-105)
@@ -84353,12 +84838,12 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     r.riskAttentionReason = r.guests.find(g => g.riskAttentionAlert)?.riskAttentionReason || riskAssessment.reason || "";
   }
 
-  if (req.body.vehiclePlate) {
+  if (validSubmitVehiclePlate) {
     const isTitularGuest = Number(guestIndex) === 1;
     // O veículo principal da reserva (r.vehicle) é prioritariamente do titular, ou preenchido pelo acompanhante se a reserva não tinha carro cadastrado
     if (isTitularGuest || !r.vehicle || !r.vehicle.plate) {
       const mergedVehicle = mergeVehicleData(r.vehicle, {
-        plate: req.body.vehiclePlate,
+        plate: validSubmitVehiclePlate,
         brand: req.body.vehicleBrand,
         model: req.body.vehicleModel,
         color: req.body.vehicleColor
@@ -84370,6 +84855,7 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
           ...mergedVehicle,
           updatedAt: now
         };
+        r.vehiclePlate = mergedVehicle.plate;
       }
     }
   }
@@ -84418,7 +84904,8 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   });
 
   // Gatilho C: Envio Automático de Liberação à Garagem Soho se houver veículo cadastrado
-  if (r.vehicle && r.vehicle.plate) {
+  cancelPendingAutosaveGarageTimer(r.id ?? r.code);
+  if (r.vehicle && r.vehicle.plate && normalizeValidVehiclePlate(r.vehicle.plate)) {
     try {
       triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
         trigger: "pre_checkin_vehicle",
@@ -86172,7 +86659,146 @@ export function getTariffSettings() {
     runChannexNov2027CertCleanupV2(db);
   }
 
+  // Migração única (#INS-119 + #INS-120): limpeza de bloqueios CHANNEX_CERT_NOV2027, estorno fantasma RES-113-1166 e alertas críticos de quarentena já rejeitada (V3)
+  if (!isNodeTestRunner && (!pgPool || pgHydratedSuccessfully) && !db.tariffSettings.prodTestArtifactsCleanupV3) {
+    runProductionTestArtifactsCleanupV3(db);
+  }
+
   return db.tariffSettings;
+}
+
+export function runProductionTestArtifactsCleanupV3(targetDb = db, { skipSave = false } = {}) {
+  if (!targetDb || typeof targetDb !== "object") return false;
+  if (!targetDb.tariffSettings) targetDb.tariffSettings = {};
+  if (targetDb.tariffSettings.prodTestArtifactsCleanupV3) return false;
+
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  let removedCertBlocks = 0;
+  const freedRanges = [];
+
+  // 1. Remove bloqueios de certificação Channex (CHANNEX_CERT_NOV2027 / Teste Certificacao Channex) e TTLs expirados
+  if (Array.isArray(targetDb.roomBlocks)) {
+    const keptBlocks = [];
+    for (const b of targetDb.roomBlocks) {
+      if (!b || typeof b !== "object") continue;
+      const notesStr = String(b.notes || "");
+      const tagStr = String(b.testTag || "");
+      const isCertBlock =
+        /\bCHANNEX_CERT/i.test(notesStr) ||
+        /Teste\s+Certifica[cç][aã]o\s+Channex/i.test(notesStr) ||
+        /\bCHANNEX_CERT/i.test(tagStr);
+      const isExpiredTest =
+        Boolean(b.expiresAt) &&
+        Number.isFinite(Date.parse(String(b.expiresAt))) &&
+        Date.parse(String(b.expiresAt)) <= nowMs;
+      if (isCertBlock || isExpiredTest) {
+        removedCertBlocks += 1;
+        if (b.startDate && b.endDate) {
+          freedRanges.push({ checkinDate: b.startDate, checkoutDate: b.endDate });
+        }
+      } else {
+        keptBlocks.push(b);
+      }
+    }
+    targetDb.roomBlocks = keptBlocks;
+  }
+
+  // 2. Encerra estorno manual fantasma da reserva de teste RES-113-1166 ("Channex Live Test", REF-1796891527854-0B1C40)
+  let closedTestRefunds = 0;
+  const closedRefundIds = new Set(["REF-1796891527854-0B1C40"]);
+  const testResById = new Map();
+  if (Array.isArray(targetDb.reservations)) {
+    for (const resObj of targetDb.reservations) {
+      if (!resObj) continue;
+      if (
+        String(resObj.code || "").toUpperCase() === "RES-113-1166" ||
+        isTestOrCertificationReservation(resObj)
+      ) {
+        if (!hasRealGatewayPayment(resObj)) {
+          resObj.isTest = true;
+          testResById.set(String(resObj.id), resObj);
+          if (resObj.code) testResById.set(String(resObj.code).toUpperCase(), resObj);
+        }
+      }
+    }
+  }
+  if (Array.isArray(targetDb.reservationRefunds)) {
+    for (const ref of targetDb.reservationRefunds) {
+      if (!ref || typeof ref !== "object") continue;
+      const refIdStr = String(ref.id || "");
+      const refCodeUpper = String(ref.reservationCode || "").toUpperCase();
+      const refResIdStr = ref.reservationId != null ? String(ref.reservationId) : "";
+      const isTargetTestRefund =
+        refIdStr === "REF-1796891527854-0B1C40" ||
+        (
+          String(ref.status || "").toLowerCase() === "pendente_manual" &&
+          !String(ref.gatewayRefundId || ref.e2eId || ref.mpPaymentId || "").trim() &&
+          (testResById.has(refCodeUpper) || testResById.has(refResIdStr) || /^channex\s+(live\s+)?test\b/i.test(String(ref.guestName || "")))
+        );
+      if (isTargetTestRefund && String(ref.status || "").toLowerCase() !== "cancelado") {
+        ref.status = "cancelado";
+        ref.resolvedAt = nowIso;
+        ref.updatedAt = nowIso;
+        ref.resolutionNotes = "Cancelado automaticamente: reserva de teste/homologação sem pagamento real (#INS-120)";
+        closedRefundIds.add(refIdStr);
+        closedTestRefunds += 1;
+        const linkedRes = testResById.get(refCodeUpper) || testResById.get(refResIdStr);
+        if (linkedRes) {
+          linkedRes.refundStatus = "teste_sem_estorno";
+          linkedRes.refundAmount = 0;
+        }
+      }
+    }
+  }
+
+  // 3. Marca como lidas notificações do estorno fantasma e alertas críticos de quarentena já rejeitada/resolvida (#INS-119)
+  let readNotifsCount = 0;
+  if (Array.isArray(targetDb.wbpQuarantine)) {
+    for (const q of targetDb.wbpQuarantine) {
+      if (!q || !q.id) continue;
+      if (q.status === "rejected" || q.status === "resolved") {
+        readNotifsCount += markQuarantineNotificationsRead(targetDb, q.id);
+      }
+    }
+  }
+  if (Array.isArray(targetDb.notifications)) {
+    for (const n of targetDb.notifications) {
+      if (!n || n.read) continue;
+      const nRefundId = String(n.metadata?.refundId || "");
+      const nResCode = String(n.metadata?.reservationCode || "").toUpperCase();
+      if (
+        (nRefundId && closedRefundIds.has(nRefundId)) ||
+        (n.category === "financial" && nResCode === "RES-113-1166")
+      ) {
+        n.read = true;
+        n.readAt = nowIso;
+        readNotifsCount += 1;
+      }
+    }
+  }
+
+  targetDb.tariffSettings.prodTestArtifactsCleanupV3 = true;
+  if (!skipSave) {
+    try {
+      saveDatabase("prod_test_artifacts_cleanup_v3");
+    } catch (_) {}
+    try {
+      if (freedRanges.length > 0 && typeof notifyPmsMutation === "function") {
+        notifyPmsMutation(targetDb, {
+          type: "block_deleted",
+          availabilityRanges: freedRanges
+        });
+      }
+    } catch (_) {}
+  }
+  console.log(`[Cleanup V3 #INS-119/#INS-120] Removidos ${removedCertBlocks} bloqueio(s) de certificação, encerrados ${closedTestRefunds} estorno(s) de teste e marcadas ${readNotifsCount} notificação(ões) órfã(s) como lidas.`);
+  return {
+    executed: true,
+    removedCertBlocks,
+    closedTestRefunds,
+    readNotifsCount
+  };
 }
 
 export function runChannexNov2027CertCleanupV2(targetDb = db, { skipSave = false } = {}) {
@@ -86324,7 +86950,7 @@ export function calculateSebraeSustainableRate(customMonth = null) {
   return sebrae.tarifaMinima;
 }
 
-export function findEffectiveTariffOverride(flatId, date, channel = "direct") {
+export function findEffectiveTariffOverride(flatId, date, channel = "direct", planId = "sem_cafe") {
   const overrides = getTariffOverrides();
   let normChannel = String(channel || "direct").toLowerCase().trim();
   if (normChannel === "whatsapp" || normChannel === "site" || normChannel === "direta" || normChannel === "direto") {
@@ -86343,7 +86969,12 @@ export function findEffectiveTariffOverride(flatId, date, channel = "direct") {
   }
 
   const dateStr = String(date).substring(0, 10);
-  const eligibleOverrides = overrides.filter((o) => o && o.date === dateStr && o.planId !== "com_cafe");
+  const normPlan = String(planId || "sem_cafe").toLowerCase().trim();
+  const eligibleOverrides = overrides.filter((o) => {
+    if (!o || o.date !== dateStr) return false;
+    if (normPlan === "com_cafe") return String(o.planId || "").toLowerCase().trim() === "com_cafe";
+    return String(o.planId || "").toLowerCase().trim() !== "com_cafe";
+  });
   let matchedOverride = null;
 
   // 1. Resolução para Flat Específico (apenas se flatId foi fornecido e não é global/all)
@@ -86529,15 +87160,22 @@ app.get("/api/tariffs/calendar", (req, res) => {
     const rate = calculateDailyRate(flatId || null, dayStr, channel);
     const override = findEffectiveTariffOverride(flatId || null, dayStr, channel);
 
-    const comCafeOvVal = tarSettings.comCafeOverrides?.[dayStr];
-    const hasComCafeOverride = comCafeOvVal !== undefined && comCafeOvVal !== null && Number(comCafeOvVal) > 0;
+    const scopedComCafeOv = findEffectiveTariffOverride(flatId || null, dayStr, channel, "com_cafe");
+    const globalComCafeOvVal = tarSettings.comCafeOverrides?.[dayStr];
+    const hasScopedComCafeOv = Boolean(scopedComCafeOv && Number(scopedComCafeOv.rate) > 0);
+    const hasGlobalComCafeOv = globalComCafeOvVal !== undefined && globalComCafeOvVal !== null && Number(globalComCafeOvVal) > 0;
+    const hasComCafeOverride = hasScopedComCafeOv || hasGlobalComCafeOv;
+    const comCafeOverrideNumeric = hasScopedComCafeOv ? Number(scopedComCafeOv.rate) : (hasGlobalComCafeOv ? Number(globalComCafeOvVal) : null);
     const hasIndepComCafe = Number(tarSettings.comCafeBaseRate) > 0;
     const comCafeExtraChan = Math.round(Number(tarSettings.comCafeExtraGuestNet ?? bfSurchargeBase) * (1 + chanMarkupPct) * 100) / 100;
-    const rateComCafe1 = hasComCafeOverride
-      ? Math.round(Number(comCafeOvVal) * (1 + chanMarkupPct) * 100) / 100
-      : (hasIndepComCafe
-          ? Math.round(Number(tarSettings.comCafeBaseRate) * (1 + chanMarkupPct) * 100) / 100
-          : Math.round((rate + bfForChannel) * 100) / 100);
+    const scopedComCafeAppliesMarkup = hasScopedComCafeOv && String(scopedComCafeOv.channel || "all").toLowerCase().trim() === "all";
+    const rateComCafe1 = hasScopedComCafeOv
+      ? Math.round(Number(scopedComCafeOv.rate) * (scopedComCafeAppliesMarkup ? (1 + chanMarkupPct) : 1) * 100) / 100
+      : hasGlobalComCafeOv
+        ? Math.round(Number(globalComCafeOvVal) * (1 + chanMarkupPct) * 100) / 100
+        : (hasIndepComCafe
+            ? Math.round(Number(tarSettings.comCafeBaseRate) * (1 + chanMarkupPct) * 100) / 100
+            : Math.round((rate + bfForChannel) * 100) / 100);
     const rateComCafe2 = Math.round((rateComCafe1 + comCafeExtraChan) * 100) / 100;
     const rateComCafe3 = Math.round((rateComCafe2 + comCafeExtraChan + extraBedForChannel) * 100) / 100;
 
@@ -86554,7 +87192,7 @@ app.get("/api/tariffs/calendar", (req, res) => {
       hasOverride: Boolean(override),
       override: override || null,
       hasComCafeOverride,
-      comCafeOverride: hasComCafeOverride ? Number(comCafeOvVal) : null
+      comCafeOverride: hasComCafeOverride ? comCafeOverrideNumeric : null
     });
   }
 
@@ -86599,6 +87237,8 @@ export function calculatePmsTariffQuote({
   guests = 1,
   includeBreakfast = false,
   extraMattress = false,
+  bedType = "queen",
+  twoSingleBeds = false,
   flatId = null
 } = {}) {
   const cinStr = String(checkin || "").trim().slice(0, 10);
@@ -86643,6 +87283,12 @@ export function calculatePmsTariffQuote({
     extraMattress === true ||
     extraMattress === 1 ||
     ["true", "1", "yes", "sim"].includes(String(extraMattress || "").toLowerCase().trim());
+  const bedNorm = String(bedType || "queen").toLowerCase().trim();
+  const withTwinBeds =
+    twoSingleBeds === true ||
+    twoSingleBeds === 1 ||
+    ["true", "1", "yes", "sim"].includes(String(twoSingleBeds || "").toLowerCase().trim()) ||
+    ["twin", "two_single", "solteiro", "solteiro_duplo", "duas_solteiro"].includes(bedNorm);
 
   const cleanFlatId =
     flatId === null ||
@@ -86664,14 +87310,39 @@ export function calculatePmsTariffQuote({
     siteCfg.pricing?.breakfastSurchargePerGuest ??
     20
   );
+  const comCafeExtraGuestBase = Number(
+    tarSettings.comCafeExtraGuestNet ??
+    wbpState.settings?.comCafeExtraGuestNet ??
+    bfSurchargeBase ??
+    20
+  );
+  const comCafeBaseRateNet = Number(
+    tarSettings.comCafeBaseRate ??
+    wbpState.settings?.comCafeBaseRate ??
+    0
+  );
+  const hasIndependentComCafeBase = Number.isFinite(comCafeBaseRateNet) && comCafeBaseRateNet > 0;
+  const comCafeOverridesMap =
+    tarSettings.comCafeOverrides && typeof tarSettings.comCafeOverrides === "object"
+      ? tarSettings.comCafeOverrides
+      : {};
   const extraBedBase = Number(
     wbpState.settings?.extraBedFee ??
     tarSettings.extraBedFee ??
     siteCfg.extraBedConfig?.feeAmount ??
     60
   );
+  const hasCanonicalTwinPerNight =
+    tarSettings.twinSurchargePerNight !== undefined && Number.isFinite(Number(tarSettings.twinSurchargePerNight));
+  const twinSurchargeBase = hasCanonicalTwinPerNight
+    ? Math.max(0, Number(tarSettings.twinSurchargePerNight))
+    : Number(siteCfg.bedConfig?.twinFeeAmount ?? 20);
+  const twinSurchargeType = hasCanonicalTwinPerNight ? "per_night" : (siteCfg.bedConfig?.twinFeeType || "per_night");
+
   const bfForChannel = roundMoney(bfSurchargeBase * (1 + chanMarkupPct));
+  const comCafeExtraForChannel = roundMoney(comCafeExtraGuestBase * (1 + chanMarkupPct));
   const extraBedForChannel = roundMoney(extraBedBase * (1 + chanMarkupPct));
+  const twinSurchargeForChannel = roundMoney(twinSurchargeBase * (1 + chanMarkupPct));
 
   const stayDiscounts = tarSettings.stayDiscounts || { weeklyPct: 0.10, biweeklyPct: 0.15, monthlyPct: 0.25 };
   let stayDiscountPct = 0;
@@ -86680,12 +87351,51 @@ export function calculatePmsTariffQuote({
   else if (nights >= 7) stayDiscountPct = Number(stayDiscounts.weeklyPct ?? 0.10);
 
   const dailyRates = requestedNights.map((dayStr) => {
-    const override = findEffectiveTariffOverride(cleanFlatId, dayStr, normChan);
-    const baseChannelRate = calculateDailyRate(cleanFlatId, dayStr, normChan);
-    const roomRate = stayDiscountPct > 0 && !override
-      ? roundMoney(baseChannelRate * (1 - stayDiscountPct))
-      : baseChannelRate;
-    const breakfastAddon = withBreakfast ? roundMoney(bfForChannel * guestCount) : 0;
+    const semCafeOverride = findEffectiveTariffOverride(cleanFlatId, dayStr, normChan, "sem_cafe");
+    const scopedComCafeOverride = withBreakfast
+      ? findEffectiveTariffOverride(cleanFlatId, dayStr, normChan, "com_cafe")
+      : null;
+    const rawGlobalComCafeOv = withBreakfast ? comCafeOverridesMap[dayStr] : null;
+    const hasGlobalComCafeOv =
+      rawGlobalComCafeOv !== undefined &&
+      rawGlobalComCafeOv !== null &&
+      Number.isFinite(Number(rawGlobalComCafeOv)) &&
+      Number(rawGlobalComCafeOv) > 0;
+    const hasExplicitComCafeOv = Boolean(
+      (scopedComCafeOverride && Number(scopedComCafeOverride.rate) > 0) || hasGlobalComCafeOv
+    );
+    const useIndependentComCafeForDay = withBreakfast && (hasExplicitComCafeOv || hasIndependentComCafeBase);
+
+    let roomRate;
+    let breakfastAddon;
+    let hasOverride;
+
+    if (useIndependentComCafeForDay) {
+      let base1H;
+      if (scopedComCafeOverride && Number(scopedComCafeOverride.rate) > 0) {
+        const ovChan = String(scopedComCafeOverride.channel || "all").toLowerCase().trim();
+        base1H = ovChan === "all" && chanMarkupPct !== 0
+          ? roundMoney(Number(scopedComCafeOverride.rate) * (1 + chanMarkupPct))
+          : roundMoney(Number(scopedComCafeOverride.rate));
+      } else if (hasGlobalComCafeOv) {
+        base1H = roundMoney(Number(rawGlobalComCafeOv) * (1 + chanMarkupPct));
+      } else {
+        base1H = roundMoney(comCafeBaseRateNet * (1 + chanMarkupPct));
+      }
+      roomRate = stayDiscountPct > 0 && !hasExplicitComCafeOv
+        ? roundMoney(base1H * (1 - stayDiscountPct))
+        : base1H;
+      breakfastAddon = roundMoney(Math.max(0, guestCount - 1) * comCafeExtraForChannel);
+      hasOverride = hasExplicitComCafeOv;
+    } else {
+      const baseChannelRate = calculateDailyRate(cleanFlatId, dayStr, normChan);
+      roomRate = stayDiscountPct > 0 && !semCafeOverride
+        ? roundMoney(baseChannelRate * (1 - stayDiscountPct))
+        : baseChannelRate;
+      breakfastAddon = withBreakfast ? roundMoney(bfForChannel * guestCount) : 0;
+      hasOverride = Boolean(semCafeOverride);
+    }
+
     const extraBedAddon = withExtraMattress ? extraBedForChannel : 0;
     const rate = roundMoney(roomRate + breakfastAddon + extraBedAddon);
     return {
@@ -86695,21 +87405,25 @@ export function calculatePmsTariffQuote({
       baseRoomRate: roomRate,
       breakfastAddon,
       extraBedAddon,
-      hasOverride: Boolean(override)
+      hasOverride
     };
   });
 
   const rawWbCfg = siteCfg.ratePlans?.with_breakfast || DEFAULT_SITE_CONFIG.ratePlans.with_breakfast;
   const rawRoCfg = siteCfg.ratePlans?.room_only || DEFAULT_SITE_CONFIG.ratePlans.room_only;
+  const semCafeCleanDefault = Number(tarSettings.cleaningFeeNet ?? tarSettings.cleaningFeeSemCafe ?? rawRoCfg.cleaningFeeAmount ?? 50);
+  // #INS-122: Alinhamento V2.0 — plano Com Café independente SEMPRE isento de taxa de limpeza (R$ 0)
   const activePlanCfg = withBreakfast
-    ? {
-        cleaningFeeEnabled: Boolean(rawWbCfg.cleaningFeeEnabled),
-        cleaningFeeAmount: Math.max(0, Number(rawWbCfg.cleaningFeeAmount ?? 0)),
-        cleaningFeeType: rawWbCfg.cleaningFeeType || "per_stay"
-      }
+    ? (hasIndependentComCafeBase
+        ? { cleaningFeeEnabled: false, cleaningFeeAmount: 0, cleaningFeeType: "per_stay" }
+        : {
+            cleaningFeeEnabled: Boolean(rawWbCfg.cleaningFeeEnabled),
+            cleaningFeeAmount: Math.max(0, Number(rawWbCfg.cleaningFeeAmount ?? 0)),
+            cleaningFeeType: rawWbCfg.cleaningFeeType || "per_stay"
+          })
     : {
-        cleaningFeeEnabled: rawRoCfg.cleaningFeeEnabled !== false,
-        cleaningFeeAmount: Math.max(0, Number(rawRoCfg.cleaningFeeAmount ?? 50)),
+        cleaningFeeEnabled: rawRoCfg.cleaningFeeEnabled !== false && semCafeCleanDefault > 0,
+        cleaningFeeAmount: Math.max(0, semCafeCleanDefault),
         cleaningFeeType: rawRoCfg.cleaningFeeType || "per_stay"
       };
 
@@ -86719,7 +87433,11 @@ export function calculatePmsTariffQuote({
     : roundMoney(baseCleaningUnit);
   const cleaningFee = baseCleaningTotal > 0 ? roundMoney(baseCleaningTotal * (1 + chanMarkupPct)) : 0;
 
-  const fallbackRoCleanUnit = Math.max(0, Number(rawRoCfg.cleaningFeeAmount ?? 50)) || 50;
+  const twinFee = withTwinBeds && twinSurchargeForChannel > 0
+    ? roundMoney(twinSurchargeType === "per_night" ? twinSurchargeForChannel * nights : twinSurchargeForChannel)
+    : 0;
+
+  const fallbackRoCleanUnit = Math.max(0, Number(semCafeCleanDefault ?? rawRoCfg.cleaningFeeAmount ?? 50)) || 50;
   const fallbackRoCleanTotal = rawRoCfg.cleaningFeeType === "per_night"
     ? roundMoney(fallbackRoCleanUnit * nights)
     : roundMoney(fallbackRoCleanUnit);
@@ -86727,7 +87445,7 @@ export function calculatePmsTariffQuote({
 
   const nightsSubtotal = roundMoney(dailyRates.reduce((acc, item) => acc + (Number(item.rate) || 0), 0));
   const avgDailyRate = nights > 0 ? roundMoney(nightsSubtotal / nights) : 0;
-  const totalAmount = roundMoney(nightsSubtotal + cleaningFee);
+  const totalAmount = roundMoney(nightsSubtotal + cleaningFee + twinFee);
   const hasMixedNightRates = dailyRates.length > 1 && new Set(dailyRates.map((d) => d.rate)).size > 1;
 
   return {
@@ -86741,10 +87459,12 @@ export function calculatePmsTariffQuote({
     guests: guestCount,
     includeBreakfast: withBreakfast,
     extraMattress: withExtraMattress,
+    twoSingleBeds: withTwinBeds,
+    twinFee,
     channelMarkupPct: chanMarkupPct,
     stayDiscountPct,
-    breakfastSurchargePerGuest: bfForChannel,
-    breakfastSurchargeBase: bfSurchargeBase,
+    breakfastSurchargePerGuest: withBreakfast && hasIndependentComCafeBase ? comCafeExtraForChannel : bfForChannel,
+    breakfastSurchargeBase: withBreakfast && hasIndependentComCafeBase ? comCafeExtraGuestBase : bfSurchargeBase,
     extraBedFee: extraBedForChannel,
     cleaningFee,
     cleaningFeeEnabled: Boolean(activePlanCfg.cleaningFeeEnabled && cleaningFee > 0),
@@ -86761,7 +87481,7 @@ export function calculatePmsTariffQuote({
 
 app.get("/api/pms/tariff-quote", (req, res) => {
   res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-  const { checkin, checkout, channel = "booking", guests = "1", includeBreakfast = "false", extraMattress = "false", flatId = null } = req.query;
+  const { checkin, checkout, channel = "booking", guests = "1", includeBreakfast = "false", extraMattress = "false", bedType = "queen", twoSingleBeds = "false", flatId = null } = req.query;
   const quote = calculatePmsTariffQuote({
     checkin,
     checkout,
@@ -86769,6 +87489,8 @@ app.get("/api/pms/tariff-quote", (req, res) => {
     guests,
     includeBreakfast,
     extraMattress,
+    bedType,
+    twoSingleBeds,
     flatId
   });
   if (quote.error) {
@@ -87042,6 +87764,9 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
   const nowIso = new Date().toISOString();
   const applySemCafe = planScope === "sem_cafe" || planScope === "both";
   const applyComCafe = planScope === "com_cafe" || planScope === "both";
+  // #INS-122: Somente ajustes globais (todos os flats + todos os canais) gravam/limpam o mapa global comCafeOverrides.
+  // Ajustes para flat específico ou canal específico ficam isolados em targetDb.tariffOverrides (planId: "com_cafe").
+  const isGlobalComCafeScope = normFlatId === null && normChannel === "all";
 
   if (normAction === "clear") {
     if (applySemCafe || applyComCafe) {
@@ -87067,7 +87792,7 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
       targetDb.tariffOverrides = remaining;
     }
 
-    if (applyComCafe) {
+    if (applyComCafe && isGlobalComCafeScope) {
       for (const dStr of affectedDates) {
         let deletedForDay = false;
         if (Object.prototype.hasOwnProperty.call(tarSettings.comCafeOverrides, dStr)) {
@@ -87156,7 +87881,15 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
       if (applyComCafe) {
         let nextComRate = round2(numValue);
         if (mode === "percent") {
-          const curComOv = tarSettings.comCafeOverrides[dStr];
+          const scopedComExisting = targetDb.tariffOverrides.find(
+            (o) =>
+              o &&
+              o.date === dStr &&
+              o.planId === "com_cafe" &&
+              matchesTargetFlat(o) &&
+              matchesTargetChannel(o, { broadWhenAll: false })
+          );
+          const curComOv = scopedComExisting?.rate ?? tarSettings.comCafeOverrides[dStr];
           const curComBase =
             curComOv !== undefined && curComOv !== null && Number(curComOv) > 0
               ? Number(curComOv)
@@ -87167,18 +87900,46 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
           nextComRate = Math.max(1, round2(curComBase * (1 + numValue / 100)));
         }
 
-        tarSettings.comCafeOverrides[dStr] = nextComRate;
-        // Remove qualquer override legado de planId="com_cafe" em db.tariffOverrides nessa data para evitar duplicidade/precedência conflitante no ARI
-        targetDb.tariffOverrides = targetDb.tariffOverrides.filter(
-          (o) =>
-            !(
+        if (isGlobalComCafeScope) {
+          tarSettings.comCafeOverrides[dStr] = nextComRate;
+          // Remove apenas overrides globais legados (flat global + channel all/direct) para não sobrescrever exceções por flat/canal
+          targetDb.tariffOverrides = targetDb.tariffOverrides.filter(
+            (o) =>
+              !(
+                o &&
+                o.date === dStr &&
+                o.planId === "com_cafe" &&
+                matchesTargetFlat(o) &&
+                ["all", "direct"].includes(String(o.channel || "all").toLowerCase().trim())
+              )
+          );
+        } else {
+          const existingCom = targetDb.tariffOverrides.find(
+            (o) =>
               o &&
               o.date === dStr &&
               o.planId === "com_cafe" &&
               matchesTargetFlat(o) &&
-              matchesTargetChannel(o, { broadWhenAll: true })
-            )
-        );
+              matchesTargetChannel(o, { broadWhenAll: false })
+          );
+          if (existingCom) {
+            existingCom.rate = nextComRate;
+            existingCom.reason = defaultReason;
+            existingCom.updatedAt = nowIso;
+          } else {
+            targetDb.tariffOverrides.push({
+              id: `tov_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+              flatId: normFlatId ? (flatObj ? flatObj.id : normFlatId) : null,
+              flatNumber: flatObj ? String(flatObj.number) : null,
+              date: dStr,
+              channel: normChannel,
+              planId: "com_cafe",
+              rate: nextComRate,
+              reason: defaultReason,
+              updatedAt: nowIso
+            });
+          }
+        }
         upsertedCount++;
         dayEntry.comCafeRate = nextComRate;
       }
@@ -87187,8 +87948,8 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
     }
   }
 
-  // Sincroniza comCafeOverrides no WbpPricingManager
-  if (applyComCafe) {
+  // Sincroniza comCafeOverrides no WbpPricingManager quando o mapa global foi alterado
+  if (applyComCafe && isGlobalComCafeScope) {
     if (wbpState?.settings) {
       wbpState.settings.comCafeOverrides = { ...tarSettings.comCafeOverrides };
     }
@@ -112027,9 +112788,21 @@ async function confirmReservationPayment(r, {
       String(source || "").toLowerCase().includes("mercado pago")
     );
     const explicitAmt = amount !== undefined && amount !== null && amount !== "" ? Number(amount) : 0;
+    const expectedPkgCardPending = Number(pkgSumBefore.cardPendingAmount || 0);
+    const matchesCustomCardFullSettlement = Boolean(
+      isCardPkg &&
+      pkgSumBefore.isCustomCardPricing &&
+      expectedPkgCardPending > 0 &&
+      explicitAmt > 0 &&
+      Math.abs(explicitAmt - expectedPkgCardPending) <= 0.50
+    );
+    const effectivePkgPartialThreshold =
+      isCardPkg && pkgSumBefore.isCustomCardPricing && expectedPkgCardPending > 0
+        ? Math.min(Number(pkgSumBefore.pendingAmount || 0), expectedPkgCardPending)
+        : Number(pkgSumBefore.pendingAmount || 0);
 
-    // Se o valor recebido for comprovadamente parcial (não cobre o saldo pendente do pacote), registra rateio parcial sem quitar todos os flats!
-    if (explicitAmt > 0 && pkgSumBefore.pendingAmount > 0 && explicitAmt + 0.50 < pkgSumBefore.pendingAmount) {
+    // Se o valor recebido for comprovadamente parcial (não cobre o saldo pendente efetivo do pacote), registra rateio parcial sem quitar todos os flats!
+    if (!matchesCustomCardFullSettlement && explicitAmt > 0 && effectivePkgPartialThreshold > 0 && explicitAmt + 0.50 < effectivePkgPartialThreshold) {
       const unsettledSibs = getPackageReservations(db, pkgKey).filter(
         (sib) => isPackageItemActive(sib) && !isReservationSettledInPackage(sib)
       );
@@ -113830,7 +114603,7 @@ app.post("/api/pms/mercadopago/create-preference", async (req, res) => {
   }
 });
 
-// 7.2 Webhook Oficial do Mercado Pago — #INS-018: validação criptográfica HMAC-SHA256 (x-signature) + verificação obrigatória na API oficial
+// 7.2 Webhook Oficial do Mercado Pago — #INS-018 + #INS-121: validação criptográfica HMAC-SHA256 (x-signature) + verificação obrigatória na API oficial
 function verifyMercadoPagoWebhookSignature(req, secret) {
   const sigHeader = String(req.headers?.["x-signature"] || "").trim();
   if (!sigHeader) return { ok: false, reason: "missing_x_signature" };
@@ -113842,72 +114615,172 @@ function verifyMercadoPagoWebhookSignature(req, secret) {
   const ts = parts.ts || "";
   const v1 = parts.v1 || "";
   if (!ts || !v1) return { ok: false, reason: "malformed_x_signature" };
-  const rawDataId = String(req.query?.["data.id"] || req.query?.id || req.body?.data?.id || req.body?.id || "").trim();
-  const dataIdNorm = /^[A-Za-z0-9]+$/.test(rawDataId) ? rawDataId.toLowerCase() : rawDataId;
+
+  const queryDataId = String(req.query?.["data.id"] || req.query?.id || "").trim();
+  const bodyDataId = String(req.body?.data?.id || req.body?.id || "").trim();
+  const normId = (val) => (/^[A-Za-z0-9]+$/.test(val) ? val.toLowerCase() : val);
   const xRequestId = String(req.headers?.["x-request-id"] || "").trim();
-  const manifestParts = [];
-  if (dataIdNorm) manifestParts.push(`id:${dataIdNorm};`);
-  if (xRequestId) manifestParts.push(`request-id:${xRequestId};`);
-  if (ts) manifestParts.push(`ts:${ts};`);
-  const manifest = manifestParts.join("");
-  const expectedHex = crypto.createHmac("sha256", String(secret)).update(manifest).digest("hex");
+
+  const buildManifest = (idVal) => {
+    const manifestParts = [];
+    if (idVal) manifestParts.push(`id:${normId(idVal)};`);
+    if (xRequestId) manifestParts.push(`request-id:${xRequestId};`);
+    if (ts) manifestParts.push(`ts:${ts};`);
+    return manifestParts.join("");
+  };
+
+  // Documentação oficial MP: data.id vem da query string (se ausente na query, o MP pode omitir `id:...;` do manifest)
+  const candidateManifests = Array.from(
+    new Set(
+      [
+        buildManifest(queryDataId || bodyDataId),
+        queryDataId ? buildManifest(queryDataId) : null,
+        !queryDataId ? buildManifest("") : null,
+        bodyDataId && bodyDataId !== queryDataId ? buildManifest(bodyDataId) : null
+      ].filter(Boolean)
+    )
+  );
+
   try {
-    const a = Buffer.from(expectedHex, "utf-8");
     const b = Buffer.from(v1.toLowerCase(), "utf-8");
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-      return { ok: false, reason: "invalid_signature" };
+    for (const manifest of candidateManifests) {
+      const expectedHex = crypto.createHmac("sha256", String(secret)).update(manifest).digest("hex");
+      const a = Buffer.from(expectedHex, "utf-8");
+      if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+        return { ok: true, manifest };
+      }
     }
-    return { ok: true };
+    return { ok: false, reason: "invalid_signature" };
   } catch {
     return { ok: false, reason: "signature_compare_error" };
   }
 }
 
+let _lastMpSigMismatchNotifAtMs = 0;
+
 app.post("/api/pms/mercadopago/webhook", async (req, res) => {
   try {
     const cfg = db.settings?.mercadoPagoConfig || DEFAULT_MP_CONFIG;
-    const mpWebhookSecret = process.env.MERCADOPAGO_WEBHOOK_SECRET || cfg.webhookSecret || "";
+    const dbWebhookSecret = String(cfg.webhookSecret || "").trim();
+    const envWebhookSecret = String(process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim();
+    const candidateSecrets = Array.from(new Set([dbWebhookSecret, envWebhookSecret].filter(Boolean)));
+    const mpWebhookSecret = candidateSecrets[0] || "";
     const enforceMpSecurity = process.env.NODE_ENV !== "test" || req.headers["x-enforce-webhook-security"] === "true";
-
-    if (mpWebhookSecret) {
-      const sigCheck = verifyMercadoPagoWebhookSignature(req, mpWebhookSecret);
-      if (!sigCheck.ok) {
-        console.warn(`[Mercado Pago Webhook] Rejeitado por assinatura x-signature inválida (${sigCheck.reason}).`);
-        logAuditEvent({
-          level: "warn",
-          category: "financial",
-          action: "MERCADOPAGO_WEBHOOK_INVALID_SIGNATURE",
-          details: { reason: sigCheck.reason, hasSignature: Boolean(req.headers?.["x-signature"]) }
-        });
-        return res.status(401).json({ error: "Assinatura x-signature inválida ou ausente." });
-      }
-    }
 
     const { type, topic, data, id } = req.body || {};
     const queryId = req.query["data.id"] || req.query.id || (data && data.id) || id;
     const actionType = type || topic || req.query.type || req.query.topic;
+    const accessToken = cfg.accessToken || process.env.MERCADOPAGO_ACCESS_TOKEN;
+
+    const fetchMpPaymentFromOfficialApi = async (paymentId) => {
+      if (!accessToken || !paymentId) return null;
+      return await new Promise((resolve) => {
+        const reqMp = https.request(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(String(paymentId))}`, {
+          method: "GET",
+          headers: { "Authorization": `Bearer ${accessToken}` }
+        }, (resp) => {
+          let r = "";
+          resp.on("data", c => r += c);
+          resp.on("end", () => {
+            try {
+              const parsed = JSON.parse(r);
+              resolve(resp.statusCode >= 200 && resp.statusCode < 300 ? parsed : null);
+            } catch {
+              resolve(null);
+            }
+          });
+        });
+        reqMp.on("error", () => resolve(null));
+        reqMp.end();
+      });
+    };
+
+    let paymentRes = null;
+    let mpPaymentAlreadyFetched = false;
+
+    if (candidateSecrets.length > 0) {
+      let sigOk = false;
+      let lastReason = "invalid_signature";
+      for (const secretCandidate of candidateSecrets) {
+        const sigCheck = verifyMercadoPagoWebhookSignature(req, secretCandidate);
+        if (sigCheck.ok) {
+          sigOk = true;
+          break;
+        }
+        lastReason = sigCheck.reason || lastReason;
+      }
+
+      if (!sigOk) {
+        // #INS-121: Em produção, se o segredo de webhook foi rotacionado/divergente no painel MP,
+        // valida diretamente o payment ID na API oficial do Mercado Pago usando nosso accessToken privado.
+        // Pagamentos forjados/inexistentes continuam sendo rejeitados com HTTP 401 (#INS-018).
+        const canFallbackToOfficialApi = Boolean(
+          process.env.NODE_ENV !== "test" &&
+          actionType === "payment" &&
+          accessToken &&
+          queryId
+        );
+        let verifiedByOfficialApi = false;
+        if (canFallbackToOfficialApi) {
+          paymentRes = await fetchMpPaymentFromOfficialApi(queryId);
+          mpPaymentAlreadyFetched = true;
+          if (paymentRes && paymentRes.id && typeof paymentRes.status === "string" && paymentRes.external_reference) {
+            verifiedByOfficialApi = true;
+          }
+        }
+
+        if (!verifiedByOfficialApi) {
+          console.warn(`[Mercado Pago Webhook] Rejeitado por assinatura x-signature inválida (${lastReason}) [type=${actionType || "n/a"}, id=${queryId || "n/a"}].`);
+          logAuditEvent({
+            level: "warn",
+            category: "financial",
+            action: "MERCADOPAGO_WEBHOOK_INVALID_SIGNATURE",
+            details: {
+              reason: lastReason,
+              hasSignature: Boolean(req.headers?.["x-signature"]),
+              actionType: actionType || null,
+              queryId: queryId || null,
+              hasDbSecret: Boolean(dbWebhookSecret),
+              hasEnvSecret: Boolean(envWebhookSecret)
+            }
+          });
+          return res.status(401).json({ error: "Assinatura x-signature inválida ou ausente." });
+        }
+
+        console.warn(`[Mercado Pago Webhook] Assinatura x-signature divergiu (${lastReason}), porém pagamento #${paymentRes.id} (ref: ${paymentRes.external_reference}) foi validado diretamente na API oficial do Mercado Pago.`);
+        logAuditEvent({
+          level: "warn",
+          category: "financial",
+          action: "MERCADOPAGO_WEBHOOK_SIGNATURE_MISMATCH_API_VERIFIED",
+          details: {
+            reason: lastReason,
+            queryId: String(paymentRes.id),
+            externalReference: paymentRes.external_reference || null,
+            mpStatus: paymentRes.status || null,
+            hasDbSecret: Boolean(dbWebhookSecret),
+            hasEnvSecret: Boolean(envWebhookSecret)
+          }
+        });
+        const nowSigMs = Date.now();
+        if (typeof createNotification === "function" && (nowSigMs - _lastMpSigMismatchNotifAtMs) > 12 * 60 * 60 * 1000) {
+          _lastMpSigMismatchNotifAtMs = nowSigMs;
+          createNotification({
+            category: "financial",
+            title: "⚠️ Assinatura Webhook Mercado Pago Divergente",
+            message: `O pagamento #${paymentRes.id} (${paymentRes.external_reference}) foi validado direto na API oficial do Mercado Pago, mas a chave secreta x-signature está divergente. Atualize a Assinatura Secreta do Webhook em Configurações → Mercado Pago.`,
+            severity: "warning",
+            metadata: { paymentId: String(paymentRes.id), externalReference: paymentRes.external_reference || null },
+            targetUrl: "/configuracoes"
+          });
+        }
+      }
+    }
 
     console.log(`[Mercado Pago Webhook] Notificação recebida: ${actionType} ID: ${queryId}`);
 
     if (actionType === "payment" && (queryId || data?.external_reference || req.body?.external_reference)) {
-      const accessToken = cfg.accessToken || process.env.MERCADOPAGO_ACCESS_TOKEN;
-
-      let paymentRes = null;
-      if (accessToken && queryId) {
-        paymentRes = await new Promise((resolve) => {
-          const reqMp = https.request(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(String(queryId))}`, {
-            method: "GET",
-            headers: { "Authorization": `Bearer ${accessToken}` }
-          }, (resp) => {
-            let r = "";
-            resp.on("data", c => r += c);
-            resp.on("end", () => {
-              try { resolve(JSON.parse(r)); } catch { resolve(null); }
-            });
-          });
-          reqMp.on("error", () => resolve(null));
-          reqMp.end();
-        });
+      if (!mpPaymentAlreadyFetched && accessToken && queryId) {
+        paymentRes = await fetchMpPaymentFromOfficialApi(queryId);
       }
 
       const directExtRef = data?.external_reference || req.body?.external_reference || req.body?.payment?.external_reference;
@@ -114016,9 +114889,14 @@ app.post("/api/pms/mercadopago/webhook", async (req, res) => {
 // 7.3 Configurações do Mercado Pago
 app.get("/api/integrations/mercadopago/config", (req, res) => {
   const cfg = db.settings?.mercadoPagoConfig || DEFAULT_MP_CONFIG;
+  const hasWebhookSecretDb = Boolean(String(cfg.webhookSecret || "").trim());
+  const hasWebhookSecretEnv = Boolean(String(process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim());
   res.json({
     hasToken: Boolean(cfg.accessToken || process.env.MERCADOPAGO_ACCESS_TOKEN),
     publicKey: cfg.publicKey || "",
+    hasWebhookSecret: hasWebhookSecretDb || hasWebhookSecretEnv,
+    hasWebhookSecretDb,
+    hasWebhookSecretEnv,
     isConfigured: Boolean(cfg.accessToken || process.env.MERCADOPAGO_ACCESS_TOKEN),
     sandbox: Boolean(cfg.sandbox)
   });
@@ -114026,18 +114904,42 @@ app.get("/api/integrations/mercadopago/config", (req, res) => {
 
 app.post("/api/integrations/mercadopago/config", (req, res) => {
   try {
-    const { accessToken, publicKey, sandbox } = req.body;
+    const { accessToken, publicKey, webhookSecret, clearWebhookSecret, sandbox } = req.body || {};
     if (!db.settings) db.settings = {};
+    const prev = db.settings.mercadoPagoConfig || {};
+    const rawAccessToken = accessToken !== undefined ? String(accessToken).trim() : "";
+    const resolvedAccessToken =
+      rawAccessToken && !rawAccessToken.includes("••")
+        ? rawAccessToken
+        : String(prev.accessToken || "").trim();
+    const resolvedPublicKey =
+      publicKey !== undefined ? String(publicKey).trim() : String(prev.publicKey || "").trim();
+    const rawWebhookSecret = webhookSecret !== undefined ? String(webhookSecret).trim() : "";
+    const resolvedWebhookSecret = clearWebhookSecret
+      ? ""
+      : (rawWebhookSecret && !rawWebhookSecret.includes("••")
+          ? rawWebhookSecret
+          : String(prev.webhookSecret || "").trim());
+
     db.settings.mercadoPagoConfig = {
-      accessToken: (accessToken || "").trim(),
-      publicKey: (publicKey || "").trim(),
-      sandbox: Boolean(sandbox),
-      isConfigured: Boolean((accessToken || "").trim()),
+      ...prev,
+      accessToken: resolvedAccessToken,
+      publicKey: resolvedPublicKey,
+      webhookSecret: resolvedWebhookSecret,
+      sandbox: sandbox !== undefined ? Boolean(sandbox) : Boolean(prev.sandbox),
+      isConfigured: Boolean(resolvedAccessToken || process.env.MERCADOPAGO_ACCESS_TOKEN),
       updatedAt: new Date().toISOString()
     };
-    saveDatabase();
+    saveDatabase("mercadopago_config_updated");
+    const hasWebhookSecretDb = Boolean(resolvedWebhookSecret);
+    const hasWebhookSecretEnv = Boolean(String(process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim());
     res.json({
       success: true,
+      hasToken: Boolean(resolvedAccessToken || process.env.MERCADOPAGO_ACCESS_TOKEN),
+      hasWebhookSecret: hasWebhookSecretDb || hasWebhookSecretEnv,
+      hasWebhookSecretDb,
+      hasWebhookSecretEnv,
+      isConfigured: Boolean(resolvedAccessToken || process.env.MERCADOPAGO_ACCESS_TOKEN),
       message: "Credenciais do Mercado Pago salvas com sucesso!"
     });
   } catch (err) {
@@ -129367,18 +130269,28 @@ function settleMinibarOrder(order, paymentDetails = {}) {
   );
 
   // Se não há mais saldo nos lançamentos (ou se o pedido pago corresponde à cota daquele hóspede),
-  // limpa eventuais ordens auto-split pendentes daquele hóspede ou da reserva quitada
+  // limpa eventuais ordens auto-split e tentativas pendentes de pagamento (ex.: cartão MP abandonado após pagamento via PIX)
   for (const sOrd of db.minibarOrders || []) {
     if (
       sOrd &&
       sOrd.id !== order.id &&
-      sOrd.isAutoSplitCheckoutOrder &&
       sOrd.paymentStatus === "pendente" &&
       ((order.reservationCode && sOrd.reservationCode === order.reservationCode) ||
         (order.reservationId && String(sOrd.reservationId) === String(order.reservationId)))
     ) {
-      if (!hasAnyRemainingLaunch || Number(sOrd.guestIndex || 1) === Number(order.guestIndex || 1)) {
+      const sameGuestIdx = Number(sOrd.guestIndex || 1) === Number(order.guestIndex || 1);
+      if (sOrd.isAutoSplitCheckoutOrder) {
+        if (!hasAnyRemainingLaunch || sameGuestIdx) {
+          sOrd.paymentStatus = "cancelado";
+          sOrd.updatedAt = nowIso;
+        }
+      } else if (
+        !isMinibarLaunchOrderRecord(sOrd) &&
+        (!hasAnyRemainingLaunch ||
+          (sameGuestIdx && Math.abs(Number(sOrd.totalAmount || 0) - Number(order.totalAmount || 0)) <= 0.01))
+      ) {
         sOrd.paymentStatus = "cancelado";
+        sOrd.cancelledReason = `Substituído pelo pagamento confirmado (${order.id})`;
         sOrd.updatedAt = nowIso;
       }
     }
@@ -130694,6 +131606,10 @@ async function processDailyMinibarPaymentReminders({
       state.lastSentDate = todayStr;
       state.lastSentAt = sentIso;
       if (isFormalDay7) {
+        // #INS-124: Preserva o carimbo do primeiro aviso formal para não reiniciar o prazo de 48h da Etapa 1 em reenvios manuais
+        if (!state.formalNoticeFirstSentAt) {
+          state.formalNoticeFirstSentAt = state.formalNoticeSentAt || sentIso;
+        }
         state.formalNoticeSentAt = sentIso;
       }
       if (!Array.isArray(state.history)) state.history = [];
@@ -130886,10 +131802,14 @@ function applyMinibarRestrictionHoldIfNeeded(reservation, { source = "ota_b2b" }
   if (!restr.restricted) return null;
 
   const nowIso = new Date().toISOString();
+  const alreadyHeldActive = Boolean(reservation.minibarRestrictionHold?.active);
+  const existingHold = reservation.minibarRestrictionHold || {};
   reservation.minibarRestrictionHold = {
+    ...existingHold,
     active: true,
-    appliedAt: nowIso,
-    source,
+    appliedAt: existingHold.appliedAt || nowIso,
+    updatedAt: nowIso,
+    source: existingHold.source || source,
     totalPrincipal: restr.totalPrincipal,
     totalWithCharges: restr.totalWithCharges,
     originReservationCode: restr.primaryDebt?.reservationCode || "",
@@ -130899,6 +131819,11 @@ function applyMinibarRestrictionHoldIfNeeded(reservation, { source = "ota_b2b" }
   };
   if (!reservation.receptionAlert) {
     reservation.receptionAlert = `🔒 RESTRIÇÃO FRIGOBAR: R$ ${Number(restr.totalWithCharges || 0).toFixed(2)} em aberto (${restr.primaryDebt?.reservationCode || ""})`;
+  }
+
+  // #INS-124: Guarda de idempotência — evita notificações e alertas WhatsApp duplicados ao gestor quando a retenção já está ativa
+  if (alreadyHeldActive) {
+    return reservation.minibarRestrictionHold;
   }
 
   if (typeof createNotification === "function") {
@@ -131325,7 +132250,19 @@ async function processMinibarPostFormalEscalations({
       const currentStage = Number(esc.stage || 0);
 
       // Somente pendências que já receberam Notificação Formal (ou forçadas manualmente pelo Admin)
-      const formalIso = remState.formalNoticeSentAt || (Number(remState.reminderCount || 0) >= Number(target.maxDays || 7) ? remState.lastSentAt : null);
+      // #INS-124: Usa sempre a primeira notificação formal (formalNoticeFirstSentAt ou primeira ocorrência no histórico)
+      // para que reenvios manuais não reiniciem o contador de 48h da Etapa 1.
+      const firstHistoryFormalIso = Array.isArray(remState.history)
+        ? (remState.history.find(h => h && (h.type === "formal_notice" || h.formalNotice === true) && h.sentAt)?.sentAt || null)
+        : null;
+      if (!remState.formalNoticeFirstSentAt && (firstHistoryFormalIso || remState.formalNoticeSentAt)) {
+        remState.formalNoticeFirstSentAt = firstHistoryFormalIso || remState.formalNoticeSentAt;
+      }
+      const formalIso =
+        remState.formalNoticeFirstSentAt ||
+        firstHistoryFormalIso ||
+        remState.formalNoticeSentAt ||
+        (Number(remState.reminderCount || 0) >= Number(target.maxDays || 7) ? remState.lastSentAt : null);
       if (!force && !formalIso) continue;
       if (!force && remState.paused) continue;
       if (!force && esc.contestationHold?.active) continue;
@@ -137710,6 +138647,7 @@ const handleConsumptionCorrection = async (req, res) => {
           if (st && typeof st === "object") {
             st.paused = false;
             st.formalNoticeSentAt = null;
+            st.formalNoticeFirstSentAt = null;
           }
         }
       }

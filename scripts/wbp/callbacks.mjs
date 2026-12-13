@@ -382,8 +382,35 @@ export function createWbpCallbackRouter(options = {}) {
         }
       }
 
-      const eventType = String(body.event || "booking").toLowerCase().trim();
       const rawInner = body.payload || body.data || body;
+      const explicitEventRaw = String(body.event || "").toLowerCase().trim();
+      const hasAnyBookingIndicator = Boolean(
+        rawInner?.booking_id ||
+        rawInner?.revision_id ||
+        rawInner?.booking_revision_id ||
+        rawInner?.attributes?.booking_id ||
+        rawInner?.attributes?.arrival_date ||
+        rawInner?.arrival_date ||
+        rawInner?.rooms ||
+        rawInner?.attributes?.rooms ||
+        rawInner?.ota_reservation_code ||
+        body.booking_id ||
+        body.revision_id ||
+        body.booking_revision_id
+      );
+      const looksLikeAriOrEmptyEcho = Boolean(
+        !explicitEventRaw &&
+        !hasAnyBookingIndicator &&
+        (
+          Array.isArray(body.values) ||
+          Array.isArray(rawInner?.values) ||
+          rawInner?.restrictions ||
+          rawInner?.availability !== undefined ||
+          Object.keys(body || {}).length === 0 ||
+          (!rawInner?.customer && !rawInner?.guest && !rawInner?.checkinDate && !rawInner?.checkoutDate)
+        )
+      );
+      const eventType = explicitEventRaw || (looksLikeAriOrEmptyEcho ? "ari" : "booking");
       const sanitizedPayload = sanitizeCardDataInMemory(body);
 
       const revisionId = String(

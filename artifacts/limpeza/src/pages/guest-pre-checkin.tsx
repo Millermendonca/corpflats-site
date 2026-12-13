@@ -17,6 +17,7 @@ import { getCurrentSession, saveSessionLocally } from "@/lib/auth-client"
 import { compressImage } from "@/lib/image-compression"
 import { isValidBrazilianCpf } from "./agency-guest-credential"
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo"
+import { PortalHeroPicture } from "@/components/portal-hero-picture"
 import { formatSmartPhone, formatCpfOrPassport, formatPhoneForWhatsAppCheck, isPlausibleCpfOrPassport } from "@/lib/phone-mask"
 import {
   inspectSlotDuplicates,
@@ -37,6 +38,24 @@ const toDisplayDate = (val?: string | null): string => {
     }
   }
   return s
+}
+
+function formatChannelName(channel?: string): string {
+  const c = String(channel || "").toLowerCase()
+  if (c.includes("booking")) return "Booking.com"
+  if (c.includes("airbnb")) return "Airbnb"
+  if (c.includes("whatsapp")) return "WhatsApp"
+  if (c.includes("site") || c.includes("direto")) return "Canal Direto"
+  if (c.includes("b2b") || c.includes("corp")) return "Corporativo B2B"
+  return channel ? (channel.charAt(0).toUpperCase() + channel.slice(1)) : "Reserva Confirmada"
+}
+
+function WhatsAppIcon({ className = "w-4 h-4" }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z" />
+    </svg>
+  )
 }
 
 const toIsoDate = (val?: string | null): string => {
@@ -171,7 +190,7 @@ const OtpResendButton = memo(function OtpResendButton({
       onClick={onResend}
       className={
         otpSent
-          ? "text-xs font-bold text-slate-700 bg-white hover:bg-slate-50 border-slate-200 rounded-xl h-auto min-h-12 py-2 px-3 whitespace-normal leading-tight gap-1.5 flex-1 sm:flex-none"
+          ? "text-xs font-bold text-[#0F3D4C] bg-[#FAF7F2] hover:bg-[#F4EFE7] border-[#E7E0D5] hover:border-[#C5A059] rounded-xl h-auto min-h-12 py-2 px-3 whitespace-normal leading-tight gap-1.5 flex-1 sm:flex-none"
           : "text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 border-emerald-600 rounded-xl h-auto min-h-12 py-2 px-4 whitespace-normal leading-tight gap-1.5 flex-1 sm:flex-none shadow-sm"
       }
     >
@@ -544,7 +563,10 @@ export default function GuestPreCheckin() {
     const pendingServer = pendingServerPayloadRef.current
     if (pendingServer) {
       pendingServerPayloadRef.current = null
-      void sendAutosaveToServer(pendingServer.code, pendingServer.guestIndex, pendingServer.payload, {
+      const payloadToSend = opts?.keepalive
+        ? { ...pendingServer.payload, vehicleReadyForGarage: true }
+        : pendingServer.payload
+      void sendAutosaveToServer(pendingServer.code, pendingServer.guestIndex, payloadToSend, {
         keepalive: Boolean(opts?.keepalive)
       })
     }
@@ -2237,7 +2259,7 @@ export default function GuestPreCheckin() {
     const y = (e.clientY || e.touches?.[0]?.clientY) - rect.top
     ctx.lineWidth = 2.5
     ctx.lineCap = "round"
-    ctx.strokeStyle = "#0f172a"
+    ctx.strokeStyle = "#091E26"
     ctx.lineTo(x, y)
     ctx.stroke()
   }
@@ -2532,7 +2554,17 @@ export default function GuestPreCheckin() {
     const timeoutId = setTimeout(() => abortController.abort(), 45000)
 
     try {
-      const cleanPlate = isCarTransport ? vehiclePlate.trim().toUpperCase() : ""
+      const cleanPlateRaw = isCarTransport ? vehiclePlate.trim().toUpperCase() : ""
+      const cleanPlateAlnum = cleanPlateRaw.replace(/[^A-Z0-9]/g, "")
+      const isValidPlateFormat = /^[A-Z]{3}\d{4}$/.test(cleanPlateAlnum) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(cleanPlateAlnum)
+      if (isCarTransport && cleanPlateRaw && !isValidPlateFormat) {
+        alert("Placa do veículo inválida. Informe uma placa brasileira válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).")
+        submittingRef.current = false
+        setLoading(false)
+        clearTimeout(timeoutId)
+        return
+      }
+      const cleanPlate = isCarTransport ? cleanPlateAlnum : ""
       const cleanBrand = isCarTransport ? vehicleBrand.trim() : ""
       const cleanModel = isCarTransport ? vehicleModel.trim() : ""
       const cleanColor = isCarTransport ? vehicleColor.trim() : ""
@@ -2781,7 +2813,7 @@ export default function GuestPreCheckin() {
         title={savedTimeTitle}
         className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold border transition-colors shrink-0 ${
           autosaveStatus === "saving"
-            ? "bg-sky-50 text-sky-700 border-sky-200"
+            ? "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/50"
             : autosaveStatus === "offline"
             ? "bg-amber-50 text-amber-800 border-amber-200"
             : "bg-emerald-50 text-emerald-700 border-emerald-200"
@@ -2822,23 +2854,16 @@ export default function GuestPreCheckin() {
   // ══════════════════════════════════════════════════════════════════════════════
   if (!code && !reservation) {
     return (
-      <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white w-full max-w-full overflow-x-hidden">
-        {/* Top Navbar */}
-        <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-8 py-3 shadow-2xs w-full max-w-full">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+        {/* Top Navbar (Header Clean CorpFlats) */}
+        <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
             <div 
               onClick={() => setLocation("/reservar")}
-              className="flex items-center gap-2 sm:gap-3 cursor-pointer group min-w-0 flex-1"
+              className="flex items-center gap-2 sm:gap-2.5 cursor-pointer group min-w-0 flex-1"
+              translate="no"
             >
-              {siteConfig?.branding?.logoImage ? (
-                <img 
-                  src={siteConfig.branding.logoImage} 
-                  alt={brandName} 
-                  className="w-8 h-8 sm:w-9 sm:h-9 object-contain rounded-xl shrink-0"
-                />
-              ) : (
-                <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
-              )}
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
               <CorpFlatsWordmark className="text-base sm:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
             </div>
 
@@ -2846,95 +2871,101 @@ export default function GuestPreCheckin() {
               href={whatsappUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 py-1.5 sm:py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-50/90 hover:bg-emerald-100/90 text-emerald-700 font-semibold text-xs border border-emerald-200 transition-colors shrink-0"
+              className="inline-flex items-center gap-2 py-1.5 sm:py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs hover:shadow-sm active:scale-95 transition-all shrink-0"
             >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
               <span>WhatsApp</span>
             </a>
           </div>
         </nav>
 
-        {/* Hero Banner */}
-        <header className="relative min-h-[160px] sm:min-h-[190px] flex items-center justify-center px-4 sm:px-8 pt-5 pb-10 sm:pt-7 sm:pb-12 text-center overflow-hidden">
+        {/* Hero Editorial do Flat Soho (Harmonizado com Área do Hóspede) */}
+        <header className="relative min-h-[195px] sm:min-h-[240px] flex items-end justify-center px-4 sm:px-8 pt-6 pb-11 sm:pb-14 text-center overflow-hidden">
           <div className="absolute inset-0 z-0">
-            <img
-              src="https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=1920&q=80"
-              alt="Pré-Check-in CorpFlats"
-              className="w-full h-full object-cover object-center"
-            />
-            <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-black/50 to-black/60" />
+            <PortalHeroPicture />
+            <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/40 via-[#091E26]/58 to-[#091E26]/88" />
           </div>
 
-          <div className="relative z-10 max-w-xl mx-auto space-y-1.5 text-white">
-            <div className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded-full bg-slate-900/75 backdrop-blur-md border border-white/25 text-[11px] font-semibold tracking-wide text-white/95 mb-1 shadow-xs max-w-full">
-              <ShieldCheck className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-              <span className="leading-snug">Ficha Nacional de Registro de Hóspedes (FNRH)</span>
+          <div className="relative z-10 max-w-xl mx-auto space-y-2 text-white">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#091E26]/68 border border-[#C5A059]/55 backdrop-blur-sm text-[10px] font-bold uppercase tracking-[0.16em] text-[#E5C98B] max-w-full">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" aria-hidden="true" />
+              <span className="leading-snug">Ficha de Hospedagem (FNRH) • Soho Residence</span>
             </div>
-            <h1 className="text-xl sm:text-3xl md:text-4xl font-bold tracking-tight drop-shadow-md text-white">
+            <h1 className="text-[24px] sm:text-4xl font-extrabold tracking-tight drop-shadow-md text-white leading-tight">
               Check-in Digital
             </h1>
-            <p className="text-xs sm:text-sm font-normal text-white/90 drop-shadow-sm tracking-normal">
-              Localize sua reserva e confirme seus dados cadastrais para liberação de acesso
+            <p className="text-xs sm:text-sm font-medium text-white/90 drop-shadow-sm">
+              Localize sua reserva e confirme seus dados cadastrais para liberação do acesso
             </p>
           </div>
         </header>
 
         {/* Search Card */}
-        <main className="max-w-lg w-full mx-auto px-4 -mt-6 sm:-mt-8 z-20 space-y-4 pb-20">
-          <Card className="bg-white border border-slate-200/80 rounded-3xl p-6 sm:p-8 shadow-xl text-center space-y-5">
-            <div className="w-14 h-14 rounded-2xl bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center mx-auto shadow-2xs">
-              <FileText className="w-7 h-7" />
+        <main className="max-w-lg w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 pb-16 flex-1">
+          <Card className="bg-white border border-[#E7E0D5] rounded-[26px] p-6 sm:p-8 shadow-xl shadow-[#091E26]/8 text-center space-y-5">
+            <div className="w-14 h-14 rounded-2xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center mx-auto shadow-md">
+              <FileText className="w-7 h-7" aria-hidden="true" />
             </div>
 
             <div className="space-y-1.5">
-              <h2 className="text-xl font-bold text-slate-900 tracking-tight">Localizar Pré-Check-in</h2>
-              <p className="text-xs text-slate-500 leading-relaxed">
+              <span className="block text-[10px] font-bold uppercase tracking-[0.16em] text-[#8C6D32]">
+                Autoatendimento • Edifício Soho
+              </span>
+              <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight">Localizar Pré-Check-in</h2>
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
                 Informe o código da sua reserva, CPF ou WhatsApp cadastrado para iniciar seu pré-check-in digital.
               </p>
             </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault()
-                const q = searchCodeInput.trim()
-                if (!q) return
-                setLocation(`/pre-checkin/${encodeURIComponent(q)}`)
-              }}
-              className="space-y-4 text-left"
-            >
-              <div className="space-y-1.5">
-                <Label htmlFor="preCheckinSearch" className="text-xs font-bold text-slate-700">
-                  Localizador, CPF ou Telefone:
-                </Label>
-                <div className="relative">
-                  <Input
-                    id="preCheckinSearch"
-                    value={searchCodeInput}
-                    onChange={(e) => setSearchCodeInput(e.target.value)}
-                    placeholder="Ex: RES-211-0045, CPF ou 22997124021"
-                    className="pl-10 h-11 text-xs sm:text-sm rounded-xl border-slate-200 focus-visible:ring-sky-500"
-                    autoFocus
-                  />
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
-                </div>
-              </div>
-
-              <Button
-                type="submit"
-                disabled={!searchCodeInput.trim()}
-                className="w-full h-11 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm rounded-xl shadow-md gap-2"
+            <search>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const q = searchCodeInput.trim()
+                  if (!q) return
+                  setLocation(`/pre-checkin/${encodeURIComponent(q)}`)
+                }}
+                className="space-y-4 text-left"
               >
-                <ArrowRight className="w-4 h-4" />
-                <span>Acessar Pré-Check-in</span>
-              </Button>
-            </form>
+                <div className="space-y-1.5">
+                  <Label htmlFor="preCheckinSearch" className="text-xs font-bold text-[#091E26]">
+                    Localizador, CPF ou Telefone:
+                  </Label>
+                  <div className="relative">
+                    <Input
+                      id="preCheckinSearch"
+                      name="q"
+                      value={searchCodeInput}
+                      onChange={(e) => setSearchCodeInput(e.target.value)}
+                      placeholder="Ex: RES-211-0045, CPF ou 22997124021"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      enterKeyHint="search"
+                      className="pl-10 h-12 text-xs sm:text-sm rounded-xl bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] font-bold focus-visible:ring-[#0F3D4C]"
+                      autoFocus
+                    />
+                    <Search className="w-4 h-4 text-[#8C6D32] absolute left-3.5 top-4" aria-hidden="true" />
+                  </div>
+                </div>
 
-            <div className="pt-4 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+                <Button
+                  type="submit"
+                  disabled={!searchCodeInput.trim()}
+                  className="w-full h-12 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm rounded-xl shadow-md gap-2"
+                >
+                  <span>Acessar Pré-Check-in</span>
+                  <ArrowRight className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+                </Button>
+              </form>
+            </search>
+
+            <div className="pt-4 border-t border-[#EFEAE2] flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
               <Button
                 type="button"
                 variant="ghost"
                 onClick={() => setLocation("/reservar")}
-                className="text-slate-500 hover:text-slate-800 text-xs font-semibold p-0 h-auto"
+                className="text-[#5B6673] hover:text-[#091E26] text-xs font-semibold p-0 h-auto"
               >
                 ← Ir para Site de Reservas
               </Button>
@@ -2943,14 +2974,27 @@ export default function GuestPreCheckin() {
                 href={whatsappUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1 text-xs"
+                className="text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1.5 text-xs"
               >
-                <MessageCircle className="w-3.5 h-3.5" />
+                <WhatsAppIcon className="w-3.5 h-3.5" />
                 <span>Falar com a Administração</span>
               </a>
             </div>
           </Card>
         </main>
+
+        {/* Rodapé institucional CorpFlats */}
+        <footer className="bg-white border-t border-[#E7E0D5] py-6 px-4 text-center text-xs text-[#5B6673] space-y-1.5 mt-auto">
+          <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+            <CorpFlatsIcon className="w-6 h-6" />
+            <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+            <span className="text-[#D6CCBD]">•</span>
+            <span className="text-[#5B6673] font-semibold text-xs">Check-in Digital</span>
+          </div>
+          <p className="text-[10.5px] text-[#5B6673]/80">
+            Edifício Soho Residence Service • Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
+          </p>
+        </footer>
       </div>
     )
   }
@@ -2961,47 +3005,48 @@ export default function GuestPreCheckin() {
   if (reservation && isPreReservationBlocked) {
     const portalPath = `/minha-reserva/${encodeURIComponent(reservation.code || code)}`
     return (
-      <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white w-full max-w-full overflow-x-hidden">
-        <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-4 sm:px-8 py-3 shadow-2xs w-full max-w-full">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+        <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
             <div
               onClick={() => setLocation(portalPath)}
-              className="flex items-center gap-2 sm:gap-3 cursor-pointer group min-w-0 flex-1"
+              className="flex items-center gap-2 sm:gap-2.5 cursor-pointer group min-w-0 flex-1"
+              translate="no"
             >
-              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
-              <CorpFlatsWordmark className="text-base sm:text-lg text-[#0F3D4C] block leading-none truncate" />
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
+              <CorpFlatsWordmark className="text-base sm:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
             </div>
 
             <a
               href={whatsappUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 py-1.5 sm:py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-50/90 hover:bg-emerald-100/90 text-emerald-700 font-semibold text-xs border border-emerald-200 transition-colors shrink-0"
+              className="inline-flex items-center gap-2 py-1.5 sm:py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs hover:shadow-sm active:scale-95 transition-all shrink-0"
             >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
               <span>WhatsApp</span>
             </a>
           </div>
         </nav>
 
-        <main className="max-w-lg w-full mx-auto px-4 py-10 sm:py-16 space-y-4">
-          <Card className="bg-white border-2 border-amber-200 rounded-3xl p-6 sm:p-8 shadow-xl text-center space-y-5">
-            <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center mx-auto shadow-2xs">
-              <AlertTriangle className="w-8 h-8" />
+        <main className="max-w-lg w-full mx-auto px-4 py-10 sm:py-16 space-y-4 flex-1">
+          <Card className="bg-white border-2 border-amber-300 rounded-[26px] p-6 sm:p-8 shadow-xl shadow-[#091E26]/8 text-center space-y-5">
+            <div className="w-16 h-16 rounded-2xl bg-amber-50 text-amber-700 border border-amber-200 flex items-center justify-center mx-auto shadow-2xs">
+              <AlertTriangle className="w-8 h-8" aria-hidden="true" />
             </div>
 
             <div className="space-y-2">
-              <Badge className="bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs px-3 py-1">
+              <Badge className="bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs px-3 py-1 rounded-full">
                 ⏳ Pré-Reserva • Aguardando Pagamento
               </Badge>
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight">
+              <h1 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight">
                 Check-in Digital Aguardando Confirmação
               </h1>
-              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                Olá, <strong>{reservation.guestName || "Hóspede"}</strong>! Sua reserva <strong>{reservation.code}</strong> encontra-se atualmente como <strong>Pré-Reserva</strong>.
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
+                Olá, <strong className="text-[#091E26]">{reservation.guestName || "Hóspede"}</strong>! Sua reserva <strong className="text-[#091E26] font-mono">{reservation.code}</strong> encontra-se atualmente como <strong className="text-[#091E26]">Pré-Reserva</strong>.
               </p>
-              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                O preenchimento do <strong>Check-in Digital (FNRH)</strong> e o envio da autorização de entrada para a <strong>recepção/portaria 24h</strong> são liberados automaticamente assim que o pagamento for confirmado.
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
+                O preenchimento do <strong className="text-[#091E26]">Check-in Digital (FNRH)</strong> e o envio da autorização de entrada para a <strong className="text-[#091E26]">recepção/portaria 24h</strong> são liberados automaticamente assim que o pagamento for confirmado.
               </p>
             </div>
 
@@ -3016,24 +3061,37 @@ export default function GuestPreCheckin() {
               <Button
                 type="button"
                 onClick={() => setLocation(portalPath)}
-                className="w-full h-12 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs sm:text-sm rounded-2xl shadow-md gap-2"
+                className="w-full h-12 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm rounded-xl shadow-md gap-2"
               >
                 <span>Ir para Minha Reserva & Efetuar Pagamento</span>
-                <ArrowRight className="w-4 h-4 shrink-0" />
+                <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
               </Button>
 
               <a
                 href={whatsappUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="w-full h-10 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors"
+                className="w-full h-11 rounded-xl border border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs flex items-center justify-center gap-2 transition-colors"
               >
-                <MessageCircle className="w-4 h-4 text-emerald-600" />
+                <WhatsAppIcon className="w-4 h-4 text-emerald-600" />
                 <span>Já paguei / Falar com o Atendimento</span>
               </a>
             </div>
           </Card>
         </main>
+
+        {/* Rodapé institucional CorpFlats */}
+        <footer className="bg-white border-t border-[#E7E0D5] py-6 px-4 text-center text-xs text-[#5B6673] space-y-1.5 mt-auto">
+          <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+            <CorpFlatsIcon className="w-6 h-6" />
+            <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+            <span className="text-[#D6CCBD]">•</span>
+            <span className="text-[#5B6673] font-semibold text-xs">Check-in Digital</span>
+          </div>
+          <p className="text-[10.5px] text-[#5B6673]/80">
+            Edifício Soho Residence Service • Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
+          </p>
+        </footer>
       </div>
     )
   }
@@ -3068,27 +3126,23 @@ export default function GuestPreCheckin() {
     }
 
     return (
-      <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white w-full max-w-full overflow-x-hidden">
-        {/* Top Navigation Bar */}
-        <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full print:hidden">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+        {/* Top Navigation Bar (Header Clean CorpFlats) */}
+        <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full print:hidden">
           <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
             <div 
               onClick={navigateToPortal}
-              className="flex items-center gap-2 sm:gap-3 cursor-pointer group min-w-0 flex-1"
+              className="flex items-center gap-2 sm:gap-2.5 cursor-pointer group min-w-0 flex-1"
             >
-              {siteConfig?.branding?.logoImage ? (
-                <img 
-                  src={siteConfig.branding.logoImage} 
-                  alt={brandName} 
-                  className="w-8 h-8 sm:w-9 sm:h-9 object-contain rounded-xl shrink-0"
-                />
-              ) : (
+              <span translate="no" className="shrink-0">
                 <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
-              )}
+              </span>
               <div className="min-w-0">
-                <CorpFlatsWordmark className="text-sm sm:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
-                <span className="text-[10px] text-slate-500 font-medium block mt-0.5 leading-tight">
-                  Check-in Digital Registrado • <span className="whitespace-nowrap font-mono">Apt {reservation?.flatNumber}</span>
+                <span translate="no" className="block">
+                  <CorpFlatsWordmark className="text-sm sm:text-base md:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
+                </span>
+                <span className="text-[10.5px] sm:text-[11px] text-[#5B6673] font-medium block mt-0.5 leading-tight truncate">
+                  Check-in Digital Registrado • <strong className="whitespace-nowrap font-mono font-bold text-[#091E26]">Flat {reservation?.flatNumber}</strong>
                 </span>
               </div>
             </div>
@@ -3097,12 +3151,13 @@ export default function GuestPreCheckin() {
               {reservation?.code && (
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
                   onClick={navigateToPortal}
-                  className="h-8 sm:h-9 px-2 sm:px-3 text-slate-600 hover:text-slate-900 hover:bg-slate-100 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-colors shrink-0"
+                  className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors shrink-0"
+                  aria-label="Voltar para o Portal do Hóspede"
                 >
-                  <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                  <ArrowLeft className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span className="hidden sm:inline">Portal do Hóspede</span>
                 </Button>
               )}
@@ -3111,62 +3166,65 @@ export default function GuestPreCheckin() {
                 href={whatsappUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 py-1.5 sm:py-2 px-2.5 sm:px-3.5 rounded-xl bg-emerald-50/90 hover:bg-emerald-100/90 text-emerald-700 font-semibold text-xs border border-emerald-200 transition-colors shrink-0"
+                className="inline-flex items-center gap-2 py-1.5 sm:py-2 px-2.5 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs hover:shadow-sm active:scale-95 transition-all shrink-0"
               >
-                <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
                 <span>WhatsApp</span>
               </a>
             </div>
           </div>
         </nav>
 
-        {/* Hero Section */}
-        <header className="relative min-h-[140px] sm:min-h-[170px] flex items-center justify-center px-4 sm:px-8 pt-5 pb-10 sm:pt-7 sm:pb-12 text-center overflow-hidden print:hidden">
+        {/* Hero Editorial do Flat Soho (Harmonizado com Área do Hóspede) */}
+        <header className="relative min-h-[195px] sm:min-h-[240px] flex items-end justify-center px-4 sm:px-8 pt-6 pb-11 sm:pb-14 text-center overflow-hidden print:hidden">
           <div className="absolute inset-0 z-0">
-            <img
-              src="https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=1920&q=80"
-              alt="Pré-Check-in CorpFlats"
-              className="w-full h-full object-cover object-center"
-            />
-            <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-black/50 to-black/60" />
+            <PortalHeroPicture />
+            <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/40 via-[#091E26]/58 to-[#091E26]/88" />
           </div>
 
-          <div className="relative z-10 max-w-xl mx-auto space-y-1.5 text-white">
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-950/85 border border-emerald-400/50 text-[11px] font-semibold tracking-wide text-emerald-100 mb-1 shadow-xs max-w-full">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+          <div className="relative z-10 max-w-2xl mx-auto space-y-2 text-white">
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#091E26]/78 backdrop-blur-sm border border-emerald-400/55 text-[10px] font-bold uppercase tracking-[0.14em] text-emerald-200 max-w-full">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300 shrink-0" aria-hidden="true" />
               <span className="leading-snug">Check-in Digital Concluído & Autenticado</span>
             </div>
-            <h1 className="text-xl sm:text-3xl md:text-4xl font-bold tracking-tight drop-shadow-md text-white leading-tight">
-              Ficha de Hospedagem <span className="whitespace-nowrap">(Check-in Digital)</span>
+            <h1 className="text-[24px] sm:text-4xl font-extrabold tracking-tight drop-shadow-md text-white leading-tight">
+              Ficha de Hospedagem <span className="whitespace-nowrap">(FNRH)</span>
             </h1>
-            <p className="text-xs sm:text-sm font-normal text-white/95 drop-shadow-sm">
-              Apartamento {reservation?.flatNumber} • Edifício Soho Residence Service
-            </p>
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
+              {reservation?.flatNumber && (
+                <span className="px-2.5 py-1 rounded-full bg-[#091E26]/80 border border-[#C5A059]/60 text-[#E5C98B] text-[11px] font-extrabold">
+                  Flat {reservation.flatNumber}
+                </span>
+              )}
+              <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+                Edifício Soho Residence Service
+              </span>
+            </div>
           </div>
         </header>
 
         {/* Main Certificate Container */}
-        <main className="max-w-3xl w-full mx-auto px-4 -mt-6 sm:-mt-8 z-20 space-y-4 sm:space-y-5 pb-20">
+        <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-16 flex-1">
           {isGovTriagemMode && resolvedSerproUrl && (
-            <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-900 via-emerald-800 to-teal-900 text-white rounded-2xl border-2 border-emerald-400/60 shadow-lg space-y-3 print:hidden">
+            <div className="p-4 sm:p-5 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-emerald-900 text-white rounded-[22px] border border-[#C5A059]/55 shadow-lg space-y-3 print:hidden">
               <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div className="space-y-1">
                   <Badge className="bg-emerald-400/20 text-emerald-200 border border-emerald-400/40 text-[10px] font-bold">
                     ✓ Etapa 1 Concluída (Portaria Soho & Garagem)
                   </Badge>
-                  <h3 className="text-sm sm:text-base font-black text-white">
+                  <h3 className="text-sm sm:text-base font-extrabold text-white">
                     Etapa 2 Obrigatória: Finalizar FNRH Digital no Portal Gov.br
                   </h3>
-                  <p className="text-xs text-emerald-100/90 leading-relaxed">
+                  <p className="text-xs text-slate-200/90 leading-relaxed">
                     Seus dados de acesso ao condomínio e veículo já foram liberados para a recepção. Agora clique abaixo para assinar a Ficha Oficial do Ministério do Turismo com sua conta Gov.br:
                   </p>
                 </div>
                 <Button
                   type="button"
                   onClick={() => window.open(resolvedSerproUrl, "_blank")}
-                  className="w-full sm:w-auto bg-white hover:bg-emerald-50 text-emerald-950 font-black text-xs sm:text-sm h-11 px-5 rounded-xl shadow-md gap-2 shrink-0"
+                  className="w-full sm:w-auto bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs sm:text-sm h-11 px-5 rounded-xl shadow-md gap-2 shrink-0"
                 >
-                  <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-[#091E26] shrink-0" />
                   <span>Acessar FNRH Oficial no Gov.br</span>
                   <ArrowRight className="w-4 h-4 shrink-0" />
                 </Button>
@@ -3175,26 +3233,26 @@ export default function GuestPreCheckin() {
           )}
 
           {/* Top Actions Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white border border-slate-200/80 p-3 sm:p-4 rounded-2xl shadow-sm print:hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 bg-white border border-[#E7E0D5] p-3.5 sm:p-4 rounded-[22px] shadow-sm shadow-[#091E26]/5 print:hidden">
             <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-              <Badge className="bg-emerald-50 text-emerald-700 border-emerald-200 text-xs font-bold py-1 px-2.5 sm:px-3 flex items-center gap-1.5 shadow-none">
+              <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold py-1 px-2.5 sm:px-3 rounded-full flex items-center gap-1.5 shadow-none">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                 <span>Documento Registrado</span>
               </Badge>
               {(guestCode || reservation?.guestCode) && (
-                <Badge className="bg-sky-50 text-sky-800 border-sky-200 text-xs font-mono font-bold py-1 px-2.5 flex items-center gap-1 shadow-none">
-                  <Award className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                <Badge className="bg-[#F4EFE7] text-[#0F3D4C] border border-[#C5A059]/50 text-xs font-mono font-bold py-1 px-2.5 rounded-full flex items-center gap-1 shadow-none">
+                  <Award className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>{guestCode || reservation?.guestCode}</span>
                 </Badge>
               )}
               {isReadOnlyDocument && (
-                <Badge className="bg-slate-900 text-white border-slate-900 text-xs font-bold py-1 px-2.5 sm:px-3 flex items-center gap-1.5 shadow-xs whitespace-normal h-auto">
-                  <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-xs font-bold py-1 px-2.5 sm:px-3 rounded-full flex items-center gap-1.5 shadow-xs whitespace-normal h-auto">
+                  <Lock className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>Documento Oficial Imutável</span>
                 </Badge>
               )}
-              <span className="text-xs text-slate-500 font-medium hidden sm:inline">
-                Reserva <strong className="text-slate-900 font-mono">#{reservation?.code || code}</strong>
+              <span className="text-xs text-[#5B6673] font-medium hidden sm:inline">
+                Reserva <strong className="text-[#091E26] font-mono">#{reservation?.code || code}</strong>
               </span>
             </div>
 
@@ -3203,9 +3261,9 @@ export default function GuestPreCheckin() {
                 <Button
                   size="sm"
                   onClick={() => window.open(targetDownloadUrl, "_blank")}
-                  className="flex-1 basis-[130px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-slate-900 hover:bg-slate-800 text-white font-bold gap-1.5 rounded-xl shadow-2xs"
+                  className="flex-1 basis-[130px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3.5 whitespace-normal text-center leading-tight text-xs bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold gap-1.5 rounded-xl shadow-xs"
                 >
-                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <Download className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
                   <span>Baixar PDF Assinado</span>
                 </Button>
               )}
@@ -3215,9 +3273,9 @@ export default function GuestPreCheckin() {
                   variant="outline"
                   size="sm"
                   onClick={() => window.open(`/verificar-ficha/${targetUuid}`, "_blank")}
-                  className="flex-1 basis-[130px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-sky-50 text-sky-800 border-sky-200 hover:bg-sky-100 font-bold gap-1.5 rounded-xl shadow-2xs"
+                  className="flex-1 basis-[130px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-[#FAF7F2] text-[#0F3D4C] border-[#C5A059]/55 hover:bg-[#F4EFE7] font-bold gap-1.5 rounded-xl shadow-2xs"
                 >
-                  <ShieldCheck className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>Selo de Autenticidade (QR Code)</span>
                 </Button>
               )}
@@ -3226,9 +3284,9 @@ export default function GuestPreCheckin() {
                 variant="outline"
                 size="sm"
                 onClick={() => window.print()}
-                className="flex-1 basis-[110px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 text-xs bg-white border-slate-200 hover:bg-slate-50 text-slate-700 font-bold gap-1.5 rounded-xl shadow-2xs"
+                className="flex-1 basis-[110px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 text-xs bg-white border-[#E7E0D5] hover:bg-[#FAF7F2] hover:border-[#C5A059] text-[#0F3D4C] font-bold gap-1.5 rounded-xl shadow-2xs"
               >
-                <Printer className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <Printer className="w-3.5 h-3.5 text-[#5B6673] shrink-0" />
                 <span>Imprimir</span>
               </Button>
 
@@ -3237,9 +3295,9 @@ export default function GuestPreCheckin() {
                   variant="outline"
                   size="sm"
                   onClick={() => setIsEditing(true)}
-                  className="flex-1 basis-[120px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-amber-50/70 border-amber-200 hover:bg-amber-100/70 text-amber-800 font-bold gap-1.5 rounded-xl shadow-2xs"
+                  className="flex-1 basis-[120px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-amber-50/75 border-amber-200 hover:bg-amber-100/80 text-amber-900 font-bold gap-1.5 rounded-xl shadow-2xs"
                 >
-                  <Edit3 className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <Edit3 className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                   <span>Editar Dados</span>
                 </Button>
               )}
@@ -3256,7 +3314,7 @@ export default function GuestPreCheckin() {
                 }}
                 className="flex-1 basis-[130px] sm:basis-auto sm:flex-initial h-auto min-h-9 py-2 px-3 whitespace-normal text-center leading-tight text-xs bg-emerald-600 hover:bg-emerald-700 text-white font-bold gap-1.5 rounded-xl shadow-xs"
               >
-                <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                <WhatsAppIcon className="w-3.5 h-3.5 shrink-0" />
                 <span>Compartilhar WhatsApp</span>
               </Button>
             </div>
@@ -3264,8 +3322,8 @@ export default function GuestPreCheckin() {
 
           {/* Multi-Guest Selector (se houver mais de 1 pessoa) */}
           {guestList.length > 1 && (
-            <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-4 shadow-sm space-y-2 print:hidden">
-              <span className="text-[11px] uppercase font-bold text-slate-500 block tracking-wider">
+            <div className="bg-white border border-[#E7E0D5] rounded-[22px] p-3.5 sm:p-4 shadow-sm shadow-[#091E26]/5 space-y-2.5 print:hidden">
+              <span className="text-[10.5px] uppercase font-extrabold text-[#8C6D32] block tracking-[0.12em]">
                 Hóspedes Cadastrados na Reserva ({guestList.length} Pessoas):
               </span>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -3280,30 +3338,30 @@ export default function GuestPreCheckin() {
                       onClick={() => handleSwitchGuest(g.index)}
                       className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all text-left flex items-center justify-between gap-2 border cursor-pointer min-w-0 ${
                         isCurrent
-                          ? "bg-slate-900 text-white border-slate-900 shadow-sm"
+                          ? "bg-[#091E26] text-white border-[#091E26] ring-1 ring-[#C5A059]/50 shadow-sm"
                           : gNeedsReSign
                           ? "bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100"
                           : gDone
-                          ? "bg-emerald-50/80 border-emerald-200 text-emerald-800 hover:bg-emerald-100/80"
-                          : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                          ? "bg-emerald-50/75 border-emerald-200 text-emerald-900 hover:bg-emerald-100/75"
+                          : "bg-[#FAF7F2] border-[#E7E0D5] text-[#091E26] hover:bg-[#F4EFE7] hover:border-[#C5A059]/60"
                       }`}
                     >
                       <span className="break-words leading-tight min-w-0">{g.name || `Hóspede ${g.index}`}</span>
                       {gNeedsReSign ? (
-                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ml-1 ${
+                        <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ml-1 ${
                           isCurrent ? "bg-amber-400 text-amber-950 font-black" : "bg-amber-100 text-amber-900 border border-amber-300"
                         }`}>
                           ⚠️ Re-assinar
                         </span>
                       ) : gDone ? (
-                        <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ml-1 ${
-                          isCurrent ? "bg-emerald-500/30 text-emerald-100" : "bg-emerald-100 text-emerald-800"
+                        <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ml-1 ${
+                          isCurrent ? "bg-emerald-500/25 text-emerald-100 border border-emerald-400/30" : "bg-emerald-100 text-emerald-800"
                         }`}>
                           ✓ Assinado
                         </span>
                       ) : (
-                        <span className={`text-[9px] px-1 py-0.5 rounded shrink-0 ml-1 ${
-                          isCurrent ? "bg-slate-800 text-slate-300" : "bg-slate-200 text-slate-600"
+                        <span className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 ml-1 ${
+                          isCurrent ? "bg-white/12 text-[#E5C98B] border border-[#C5A059]/35" : "bg-white border border-[#E7E0D5] text-[#5B6673]"
                         }`}>
                           Pendente
                         </span>
@@ -3328,7 +3386,7 @@ export default function GuestPreCheckin() {
                         type="button"
                         size="sm"
                         onClick={() => handleSwitchGuest(pg.index)}
-                        className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3 text-left leading-snug bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs gap-1.5 rounded-xl shadow-xs cursor-pointer"
+                        className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3 text-left leading-snug bg-amber-700 hover:bg-amber-800 text-white font-bold text-xs gap-1.5 rounded-xl shadow-xs cursor-pointer"
                       >
                         <PenTool className="w-3.5 h-3.5 shrink-0" />
                         <span className="break-words">Assinar por {pg.name || `Hóspede ${pg.index}`}</span>
@@ -3338,12 +3396,12 @@ export default function GuestPreCheckin() {
                 </div>
               )}
               {!guestList.some((g: any) => Boolean(g.needsReSignature)) && guestList.some((g: any) => !g.hasCompletedCheckin) && (
-                <div className="p-3.5 rounded-xl bg-sky-50/90 border border-sky-200 space-y-1.5 print:hidden animate-in fade-in">
-                  <span className="text-xs font-bold text-sky-950 flex items-center gap-1.5">
+                <div className="p-3.5 rounded-xl bg-[#FAF7F2] border border-[#C5A059]/50 space-y-1.5 print:hidden animate-in fade-in">
+                  <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>O seu check-in já está concluído e assinado!</span>
                   </span>
-                  <p className="text-xs text-sky-900 leading-snug">
+                  <p className="text-xs text-[#5B6673] leading-snug">
                     Caso deseje preencher agora os dados do(s) acompanhante(s) pendente(s), selecione abaixo:
                   </p>
                   <div className="flex flex-wrap gap-2 pt-1">
@@ -3353,9 +3411,9 @@ export default function GuestPreCheckin() {
                         type="button"
                         size="sm"
                         onClick={() => handleSwitchGuest(pg.index)}
-                        className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3 text-left leading-snug bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs gap-1.5 rounded-xl shadow-xs cursor-pointer"
+                        className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3.5 text-left leading-snug bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold text-xs gap-1.5 rounded-xl shadow-xs cursor-pointer"
                       >
-                        <User className="w-3.5 h-3.5 shrink-0" />
+                        <User className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
                         <span className="break-words">Preencher Check-in de {pg.name || `Hóspede ${pg.index}`}</span>
                       </Button>
                     ))}
@@ -3367,18 +3425,18 @@ export default function GuestPreCheckin() {
 
           {/* Visualizador Oficial do PDF da Ficha Assinada */}
           {targetViewUrl && (
-            <Card className="bg-white border border-slate-200/80 text-slate-900 rounded-3xl p-4 sm:p-6 shadow-xl space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+            <Card className="bg-white border border-[#E7E0D5] text-[#091E26] rounded-[22px] p-4 sm:p-6 shadow-sm shadow-[#091E26]/5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EFEAE2] pb-4">
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="w-10 h-10 rounded-2xl bg-slate-900 text-white flex items-center justify-center font-black text-sm shadow-xs shrink-0">
+                  <div className="w-10 h-10 rounded-2xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center font-black text-xs shadow-xs shrink-0">
                     PDF
                   </div>
                   <div className="min-w-0">
-                    <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight leading-tight">
+                    <h2 className="text-base sm:text-lg font-extrabold text-[#091E26] tracking-tight leading-tight">
                       Ficha de Hospedagem <span className="whitespace-nowrap">(Check-in Digital)</span>
                     </h2>
-                    <span className="text-[11px] text-emerald-600 font-bold uppercase tracking-wider block">
-                      Documento Oficial Registrado • Studio Apt {reservation?.flatNumber}
+                    <span className="text-[10.5px] text-emerald-700 font-bold uppercase tracking-[0.1em] block">
+                      Documento Oficial Registrado • Studio Flat {reservation?.flatNumber}
                     </span>
                   </div>
                 </div>
@@ -3387,18 +3445,18 @@ export default function GuestPreCheckin() {
                   <Button
                     size="sm"
                     onClick={() => window.open(targetDownloadUrl, "_blank")}
-                    className="flex-1 sm:flex-initial h-9 text-xs bg-slate-900 hover:bg-slate-800 text-white font-bold gap-1.5 rounded-xl shadow-xs"
+                    className="flex-1 sm:flex-initial h-9 text-xs bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold gap-1.5 rounded-xl shadow-xs"
                   >
-                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <Download className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" />
                     <span>Baixar PDF</span>
                   </Button>
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={() => window.open(targetViewUrl, "_blank")}
-                    className="flex-1 sm:flex-initial h-9 text-xs bg-white border-slate-200 hover:bg-slate-50 text-slate-700 font-bold gap-1.5 rounded-xl shadow-xs"
+                    className="flex-1 sm:flex-initial h-9 text-xs bg-[#FAF7F2] border-[#E7E0D5] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold gap-1.5 rounded-xl shadow-2xs"
                   >
-                    <ExternalLink className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                    <ExternalLink className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                     <span>Nova Aba</span>
                   </Button>
                 </div>
@@ -3407,109 +3465,103 @@ export default function GuestPreCheckin() {
               {/* Preview do PDF renderizado via PDF.js (iframe de PDF não funciona em navegadores mobile) */}
               <PdfPreview url={targetViewUrl} title="Ficha de Hospedagem (Check-in Digital)" />
 
-              <div className="text-center pt-2 text-[11px] text-slate-400 border-t border-slate-100">
+              <div className="text-center pt-2 text-[11px] text-[#5B6673] border-t border-[#EFEAE2]">
                 {brandName} • Edifício Soho Residence Service • Centro, Campos dos Goytacazes - RJ
               </div>
             </Card>
           )}
 
           {/* Resumo Cadastral */}
-          <details className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-8 shadow-sm space-y-6 text-slate-900 group" open={!targetViewUrl}>
-            <summary className="font-bold text-slate-800 cursor-pointer list-none flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+          <details className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-7 shadow-sm shadow-[#091E26]/5 space-y-6 text-[#091E26] group" open={!targetViewUrl}>
+            <summary className="font-extrabold text-[#091E26] cursor-pointer list-none flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#EFEAE2]">
               <span className="flex items-center gap-2 text-sm sm:text-base">
-                <FileText className="w-4 h-4 text-sky-600 shrink-0" />
+                <FileText className="w-4 h-4 text-[#C5A059] shrink-0" />
                 <span>Resumo dos Dados Cadastrais Digitados</span>
               </span>
-              <span className="text-xs text-sky-600 font-bold bg-sky-50 px-2.5 py-1 rounded-lg">
+              <span className="text-xs text-[#0F3D4C] font-bold bg-[#FAF7F2] border border-[#E7E0D5] px-2.5 py-1 rounded-lg">
                 {targetViewUrl ? "Alternar Visualização" : "Dados Registrados"}
               </span>
             </summary>
             <div className="mt-4 space-y-6">
             {/* Cabeçalho da Ficha */}
-            <div className="border-b border-slate-100 pb-5 space-y-3">
+            <div className="border-b border-[#EFEAE2] pb-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  {siteConfig?.branding?.logoImage ? (
-                    <img 
-                      src={siteConfig.branding.logoImage} 
-                      alt={brandName} 
-                      className="w-11 h-11 rounded-2xl object-contain shadow-xs"
-                    />
-                  ) : (
+                  <span translate="no" className="shrink-0">
                     <CorpFlatsIcon className="w-11 h-11" />
-                  )}
+                  </span>
                   <div>
-                    <h2 className="text-base sm:text-lg font-bold text-slate-900 tracking-tight leading-tight">
+                    <h2 className="text-base sm:text-lg font-extrabold text-[#091E26] tracking-tight leading-tight">
                       Ficha Nacional de Registro de Hóspedes (FNHR)
                     </h2>
-                    <span className="text-[11px] text-[#0F3D4C] font-bold uppercase tracking-wider block">
+                    <span className="text-[10.5px] text-[#8C6D32] font-bold uppercase tracking-[0.12em] block">
                       {brandName} • Edifício Soho Residence Service
                     </span>
                   </div>
                 </div>
 
-                <Badge className="bg-emerald-50 hover:bg-emerald-50 text-emerald-700 border-emerald-200 text-xs font-bold py-1 px-3 flex items-center gap-1.5 shadow-none">
+                <Badge className="bg-emerald-50 hover:bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold py-1 px-3 rounded-full flex items-center gap-1.5 shadow-none">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                   <span>Check-in Digital Concluído</span>
                 </Badge>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between text-xs text-slate-500 pt-1 border-t border-slate-100 gap-y-1">
-                <span>Apartamento: <strong className="text-slate-900 font-bold">Studio Apt {reservation?.flatNumber}</strong></span>
-                <span>Localizador: <strong className="text-sky-600 font-mono font-bold">{reservation?.code || code}</strong></span>
+              <div className="flex flex-wrap items-center justify-between text-xs text-[#5B6673] pt-2 border-t border-[#EFEAE2] gap-y-1 gap-x-3">
+                <span>Apartamento: <strong className="text-[#091E26] font-bold">Studio Flat {reservation?.flatNumber}</strong></span>
+                <span>Localizador: <strong className="text-[#0F3D4C] font-mono font-bold">{reservation?.code || code}</strong></span>
                 {(guestCode || reservation?.guestCode) && (
                   <span>Cadastro CorpFlats: <strong className="text-emerald-700 font-mono font-bold">{guestCode || reservation?.guestCode}</strong></span>
                 )}
                 {completedTimestamp && (
-                  <span>Registro: <strong className="text-slate-700">{new Date(completedTimestamp).toLocaleString("pt-BR")}</strong></span>
+                  <span>Registro: <strong className="text-[#091E26]">{new Date(completedTimestamp).toLocaleString("pt-BR")}</strong></span>
                 )}
               </div>
             </div>
 
             {/* 1. Dados Pessoais do Hóspede */}
             <div className="space-y-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
-                <User className="w-3.5 h-3.5 text-sky-600" />
+              <div className="flex items-center gap-2 text-xs font-extrabold text-[#091E26] uppercase tracking-[0.1em]">
+                <User className="w-3.5 h-3.5 text-[#C5A059]" />
                 <span>1. Dados de Identificação do Hóspede</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/80 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+              <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Nome Completo</span>
-                  <span className="font-bold text-slate-900 text-sm">{fullName || "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Nome Completo</span>
+                  <span className="font-bold text-[#091E26] text-sm">{fullName || "Não informado"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">CPF / Documento</span>
-                  <span className="font-semibold text-slate-800 font-mono">{document || "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">CPF / Documento</span>
+                  <span className="font-semibold text-[#091E26] font-mono">{document || "Não informado"}</span>
                 </div>
                 {(guestCode || reservation?.guestCode) && (
                   <div>
-                    <span className="text-slate-400 block text-[10px] uppercase font-bold">Código do Hóspede</span>
-                    <span className="font-bold text-sky-700 font-mono text-sm">{guestCode || reservation?.guestCode}</span>
+                    <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Código do Hóspede</span>
+                    <span className="font-bold text-[#0F3D4C] font-mono text-sm">{guestCode || reservation?.guestCode}</span>
                   </div>
                 )}
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">WhatsApp / Telefone</span>
-                  <span className="font-semibold text-slate-800">{phone || "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">WhatsApp / Telefone</span>
+                  <span className="font-semibold text-[#091E26]">{phone || "Não informado"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">E-mail</span>
-                  <span className="font-medium text-slate-700 truncate block">{email || "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">E-mail</span>
+                  <span className="font-medium text-[#1E293B] truncate block">{email || "Não informado"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Data de Nascimento</span>
-                  <span className="font-medium text-slate-700">{toDisplayDate(birthDate) || "Não informada"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Data de Nascimento</span>
+                  <span className="font-medium text-[#1E293B]">{toDisplayDate(birthDate) || "Não informada"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Gênero</span>
-                  <span className="font-medium text-slate-700 capitalize">{gender || "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Gênero</span>
+                  <span className="font-medium text-[#1E293B] capitalize">{gender || "Não informado"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">CEP</span>
-                  <span className="font-semibold text-slate-800 font-mono">{cep ? formatCep(cep) : "Não informado"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">CEP</span>
+                  <span className="font-semibold text-[#091E26] font-mono">{cep ? formatCep(cep) : "Não informado"}</span>
                 </div>
-                <div className="sm:col-span-3 pt-2 border-t border-slate-200/60">
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Endereço Residencial</span>
-                  <span className="font-medium text-slate-800">
+                <div className="sm:col-span-3 pt-2 border-t border-[#E7E0D5]">
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Endereço Residencial</span>
+                  <span className="font-medium text-[#091E26]">
                     {(() => {
                       const cleanCity = String(city || "").replace(/\s*\/\s*[A-Za-z]{2}\s*$/, "").trim()
                       const cleanState = String(state || "RJ").trim().toUpperCase()
@@ -3524,26 +3576,26 @@ export default function GuestPreCheckin() {
 
             {/* 2. Dados da Estadia & Acomodação */}
             <div className="space-y-2">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
-                <Calendar className="w-3.5 h-3.5 text-sky-600" />
+              <div className="flex items-center gap-2 text-xs font-extrabold text-[#091E26] uppercase tracking-[0.1em]">
+                <Calendar className="w-3.5 h-3.5 text-[#C5A059]" />
                 <span>2. Dados da Hospedagem & Período</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/80 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Data de Check-in</span>
-                  <span className="font-bold text-slate-900">{reservation?.checkinDate}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Data de Check-in</span>
+                  <span className="font-bold text-[#091E26]">{toDisplayDate(reservation?.checkinDate) || "-"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Data de Check-out</span>
-                  <span className="font-bold text-slate-900">{reservation?.checkoutDate}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Data de Check-out</span>
+                  <span className="font-bold text-[#091E26]">{toDisplayDate(reservation?.checkoutDate) || "-"}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Canal de Origem</span>
-                  <span className="font-bold text-sky-600 capitalize">{reservation?.channel || "Site Oficial"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Canal de Origem</span>
+                  <span className="font-bold text-[#0F3D4C]">{formatChannelName(reservation?.channel)}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block text-[10px] uppercase font-bold">Motivo da Viagem</span>
-                  <span className="font-medium text-slate-800 capitalize">{travelReason || "Lazer / Turismo"}</span>
+                  <span className="text-[#8C6D32] block text-[10px] uppercase font-extrabold tracking-wider">Motivo da Viagem</span>
+                  <span className="font-medium text-[#1E293B] capitalize">{travelReason || "Lazer / Turismo"}</span>
                 </div>
               </div>
             </div>
@@ -3551,24 +3603,24 @@ export default function GuestPreCheckin() {
             {/* 3. Veículo & Garagem Soho (se cadastrado) */}
             {vehiclePlate && (
               <div className="space-y-2">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
-                  <Car className="w-3.5 h-3.5 text-sky-600" />
+                <div className="flex items-center gap-2 text-xs font-extrabold text-[#091E26] uppercase tracking-[0.1em]">
+                  <Car className="w-3.5 h-3.5 text-[#C5A059]" />
                   <span>3. Veículo Cadastrado para Garagem</span>
                 </div>
-                <div className="p-4 bg-sky-50/60 rounded-2xl border border-sky-200/80 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="p-4 bg-[#0F3D4C]/[0.04] rounded-2xl border border-[#0F3D4C]/20 flex flex-wrap items-center justify-between gap-3 text-xs">
                   <div className="flex items-center gap-3">
-                    <div className="px-3 py-1.5 bg-white border-2 border-slate-900 rounded-lg text-center font-mono shadow-xs">
-                      <span className="text-[8px] block text-sky-600 font-bold uppercase leading-none">BRASIL</span>
-                      <span className="text-sm font-black text-slate-900 tracking-widest leading-none">{vehiclePlate}</span>
+                    <div className="px-3 py-1.5 bg-white border-2 border-[#091E26] rounded-lg text-center font-mono shadow-xs">
+                      <span className="text-[8px] block text-[#0F3D4C] font-bold uppercase leading-none">BRASIL</span>
+                      <span className="text-sm font-black text-[#091E26] tracking-widest leading-none">{vehiclePlate}</span>
                     </div>
                     <div>
-                      <span className="font-bold text-slate-900 block">{vehicleBrand} {vehicleModel}</span>
-                      <span className="text-[11px] text-slate-600">
+                      <span className="font-bold text-[#091E26] block">{vehicleBrand} {vehicleModel}</span>
+                      <span className="text-[11px] text-[#5B6673]">
                         {vehicleColor ? `Cor: ${vehicleColor} • ` : ""}Estacionamento Rotativo no Soho (Gratuito)
                       </span>
                     </div>
                   </div>
-                  <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
+                  <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold rounded-full">
                     ✓ Garagem Autorizada na Portaria
                   </Badge>
                 </div>
@@ -3577,12 +3629,12 @@ export default function GuestPreCheckin() {
 
             {/* 4. Documentos & Biometria Anexados */}
             <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-1 text-xs font-bold text-slate-700 uppercase tracking-wider">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-xs font-extrabold text-[#091E26] uppercase tracking-[0.1em]">
                 <div className="flex items-center gap-2">
-                  <Camera className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <Camera className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                   <span>4. Documentação & Biometria Facial</span>
                 </div>
-                <span className="text-[11px] text-slate-400 font-normal lowercase">Toque na foto para ampliar</span>
+                <span className="text-[11px] text-[#5B6673] font-normal normal-case tracking-normal">Toque na foto para ampliar</span>
               </div>
 
               {/* Aviso de Menor de Idade se aplicável */}
@@ -3605,11 +3657,11 @@ export default function GuestPreCheckin() {
 
               <div className={`grid grid-cols-1 ${minorAuthDocPhoto ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
                 {/* Selfie do Hóspede */}
-                <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-2">
+                <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] uppercase font-bold text-slate-500">Selfie com Documento</span>
+                    <span className="text-[10px] uppercase font-extrabold tracking-wider text-[#8C6D32]">Selfie com Documento</span>
                     {selfiePhoto && (
-                      <span className="text-[10px] text-sky-600 font-bold flex items-center gap-0.5">
+                      <span className="text-[10px] text-[#0F3D4C] font-bold flex items-center gap-0.5">
                         <ZoomIn className="w-3 h-3" /> Ampliar
                       </span>
                     )}
@@ -3618,29 +3670,29 @@ export default function GuestPreCheckin() {
                     onClick={() => {
                       if (selfiePhoto) setZoomedPhoto({ url: selfiePhoto, title: `Selfie com Documento - ${fullName}` })
                     }}
-                    className={`h-40 bg-white rounded-xl border border-slate-200 flex items-center justify-center overflow-hidden relative group shadow-2xs ${
-                      selfiePhoto ? "cursor-pointer hover:border-sky-500" : ""
+                    className={`h-40 bg-white rounded-xl border border-[#E7E0D5] flex items-center justify-center overflow-hidden relative group shadow-2xs ${
+                      selfiePhoto ? "cursor-pointer hover:border-[#C5A059]" : ""
                     }`}
                   >
                     {selfiePhoto ? (
                       <>
                         <img src={selfiePhoto} alt="Selfie" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
-                          <ZoomIn className="w-4 h-4" /> <span>Ampliar Foto</span>
+                        <div className="absolute inset-0 bg-[#091E26]/55 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
+                          <ZoomIn className="w-4 h-4 text-[#E5C98B]" /> <span>Ampliar Foto</span>
                         </div>
                       </>
                     ) : (
-                      <span className="text-xs text-slate-400">Selfie não anexada</span>
+                      <span className="text-xs text-[#5B6673]">Selfie não anexada</span>
                     )}
                   </div>
                 </div>
 
                 {/* Foto do Documento */}
-                <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-2">
+                <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10px] uppercase font-bold text-slate-500">Foto do Documento (RG / CNH)</span>
+                    <span className="text-[10px] uppercase font-extrabold tracking-wider text-[#8C6D32]">Foto do Documento (RG / CNH)</span>
                     {docPhoto && (
-                      <span className="text-[10px] text-sky-600 font-bold flex items-center gap-0.5">
+                      <span className="text-[10px] text-[#0F3D4C] font-bold flex items-center gap-0.5">
                         <ZoomIn className="w-3 h-3" /> Ampliar
                       </span>
                     )}
@@ -3649,26 +3701,26 @@ export default function GuestPreCheckin() {
                     onClick={() => {
                       if (docPhoto) setZoomedPhoto({ url: docPhoto, title: `Documento de Identidade - ${fullName}` })
                     }}
-                    className={`h-40 bg-white rounded-xl border border-slate-200 flex items-center justify-center overflow-hidden relative group shadow-2xs ${
-                      docPhoto ? "cursor-pointer hover:border-sky-500" : ""
+                    className={`h-40 bg-white rounded-xl border border-[#E7E0D5] flex items-center justify-center overflow-hidden relative group shadow-2xs ${
+                      docPhoto ? "cursor-pointer hover:border-[#C5A059]" : ""
                     }`}
                   >
                     {docPhoto ? (
                       <>
                         <img src={docPhoto} alt="Documento" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
-                          <ZoomIn className="w-4 h-4" /> <span>Ampliar Foto</span>
+                        <div className="absolute inset-0 bg-[#091E26]/55 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
+                          <ZoomIn className="w-4 h-4 text-[#E5C98B]" /> <span>Ampliar Foto</span>
                         </div>
                       </>
                     ) : (
-                      <span className="text-xs text-slate-400">Documento não anexado</span>
+                      <span className="text-xs text-[#5B6673]">Documento não anexado</span>
                     )}
                   </div>
                 </div>
 
                 {/* Foto da Autorização de Cartório (se houver) */}
                 {minorAuthDocPhoto && (
-                  <div className="p-3.5 bg-slate-50/80 rounded-2xl border border-rose-200 space-y-2">
+                  <div className="p-3.5 bg-[#FAF7F2] rounded-2xl border border-rose-200 space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[10px] uppercase font-bold text-rose-800">Autorização Cartório (ECA)</span>
                       <span className="text-[10px] text-rose-600 font-bold flex items-center gap-0.5">
@@ -3682,8 +3734,8 @@ export default function GuestPreCheckin() {
                       className="h-40 bg-white rounded-xl border border-rose-200 flex items-center justify-center overflow-hidden relative group shadow-2xs cursor-pointer hover:border-rose-400"
                     >
                       <img src={minorAuthDocPhoto} alt="Autorização em Cartório" className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
-                      <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
-                        <ZoomIn className="w-4 h-4" /> <span>Ampliar Foto</span>
+                      <div className="absolute inset-0 bg-[#091E26]/55 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs font-bold gap-1 transition-opacity">
+                        <ZoomIn className="w-4 h-4 text-[#E5C98B]" /> <span>Ampliar Foto</span>
                       </div>
                     </div>
                   </div>
@@ -3692,29 +3744,29 @@ export default function GuestPreCheckin() {
             </div>
 
             {/* 5. Assinatura Digital & Termo de Aceite */}
-            <div className="space-y-2 pt-2 border-t border-slate-100">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
-                <PenTool className="w-3.5 h-3.5 text-sky-600" />
+            <div className="space-y-2 pt-2 border-t border-[#EFEAE2]">
+              <div className="flex items-center gap-2 text-xs font-extrabold text-[#091E26] uppercase tracking-[0.1em]">
+                <PenTool className="w-3.5 h-3.5 text-[#C5A059]" />
                 <span>5. Assinatura Digital & Termos Aceitos</span>
               </div>
-              <div className="p-4 bg-slate-50/80 rounded-2xl border border-slate-200/80 space-y-3">
+              <div className="p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5] space-y-3">
                 {signatureData ? (
                   <div 
                     onClick={() => setZoomedPhoto({ url: signatureData, title: `Assinatura Digital - ${fullName}` })}
-                    className="bg-white rounded-xl p-2 h-28 flex items-center justify-center overflow-hidden cursor-pointer hover:opacity-90 transition-opacity relative group border border-slate-200 shadow-2xs"
+                    className="bg-white rounded-xl p-2 h-28 flex items-center justify-center overflow-hidden cursor-pointer hover:border-[#C5A059] transition-colors relative group border border-[#E7E0D5] shadow-2xs"
                   >
                     <img src={signatureData} alt="Assinatura Digital" className="max-h-full object-contain" />
-                    <div className="absolute top-1.5 right-2 text-[9px] bg-slate-900 text-white px-2 py-0.5 rounded-full font-bold shadow-xs">
+                    <div className="absolute top-1.5 right-2 text-[9px] bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 px-2 py-0.5 rounded-full font-bold shadow-xs">
                       ✓ Assinado Eletronicamente
                     </div>
                   </div>
                 ) : (
-                  <div className="h-20 bg-white rounded-xl border border-slate-200 flex items-center justify-center text-slate-400 text-xs">
+                  <div className="h-20 bg-white rounded-xl border border-[#E7E0D5] flex items-center justify-center text-[#5B6673] text-xs">
                     Assinatura não registrada
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-slate-700">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-[#1E293B]">
                   <div className="flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>Regras do Imóvel & Conveniência Aceitas</span>
@@ -3728,7 +3780,7 @@ export default function GuestPreCheckin() {
                     <span>Flats 100% Não Fumantes (Ciente da Multa)</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                    <ShieldCheck className="w-4 h-4 text-[#0F3D4C] shrink-0" />
                     <span>Dados protegidos conforme LGPD (Lei 13.709)</span>
                   </div>
                 </div>
@@ -3736,34 +3788,47 @@ export default function GuestPreCheckin() {
             </div>
 
             {/* Rodapé Oficial da Ficha */}
-            <div className="text-center pt-3 text-[11px] text-slate-400 border-t border-slate-100">
+            <div className="text-center pt-3 text-[11px] text-[#5B6673] border-t border-[#EFEAE2]">
               {brandName} • Edifício Soho Residence Service • Centro, Campos dos Goytacazes - RJ
             </div>
             </div>
           </details>
         </main>
 
+        {/* Rodapé institucional CorpFlats */}
+        <footer className="bg-white border-t border-[#E7E0D5] py-6 px-4 text-center text-xs text-[#5B6673] space-y-1.5 mt-auto print:hidden">
+          <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+            <CorpFlatsIcon className="w-6 h-6" />
+            <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+            <span className="text-[#D6CCBD]">•</span>
+            <span className="text-[#5B6673] font-semibold text-xs">Check-in Digital</span>
+          </div>
+          <p className="text-[10.5px] text-[#5B6673]/80">
+            Edifício Soho Residence Service • Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
+          </p>
+        </footer>
+
         {/* Modal: Lightbox Zoom de Fotos */}
         <Dialog open={Boolean(zoomedPhoto)} onOpenChange={(open) => !open && setZoomedPhoto(null)}>
-          <DialogContent className="sm:max-w-2xl max-h-[92vh] p-4 bg-white border border-slate-200 text-slate-900 flex flex-col justify-between rounded-3xl shadow-2xl">
-            <DialogHeader className="pb-2 border-b border-slate-100">
-              <DialogTitle className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                <Eye className="w-4 h-4 text-sky-600" />
+          <DialogContent className="sm:max-w-2xl max-h-[92vh] p-4 sm:p-5 bg-white border border-[#E7E0D5] text-[#091E26] flex flex-col justify-between rounded-[26px] shadow-2xl">
+            <DialogHeader className="pb-2 border-b border-[#EFEAE2]">
+              <DialogTitle className="flex items-center gap-2 text-sm font-extrabold text-[#091E26]">
+                <Eye className="w-4 h-4 text-[#C5A059]" />
                 <span>{zoomedPhoto?.title || "Visualização da Foto"}</span>
               </DialogTitle>
             </DialogHeader>
 
             {zoomedPhoto?.url && (
-              <div className="flex-1 flex items-center justify-center p-2 min-h-[300px] max-h-[65vh] overflow-hidden bg-slate-50 rounded-2xl">
+              <div className="flex-1 flex items-center justify-center p-2 min-h-[300px] max-h-[65vh] overflow-hidden bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
                 <img 
                   src={zoomedPhoto.url} 
                   alt="Foto Ampliada" 
-                  className="max-w-full max-h-[60vh] object-contain rounded-xl shadow-md border border-slate-200" 
+                  className="max-w-full max-h-[60vh] object-contain rounded-xl shadow-md border border-[#E7E0D5]" 
                 />
               </div>
             )}
 
-            <DialogFooter className="gap-2 sm:justify-between flex-row pt-2 border-t border-slate-100">
+            <DialogFooter className="gap-2 sm:justify-between flex-row pt-2 border-t border-[#EFEAE2]">
               <Button
                 type="button"
                 variant="outline"
@@ -3771,16 +3836,16 @@ export default function GuestPreCheckin() {
                 onClick={() => {
                   if (zoomedPhoto?.url) window.open(zoomedPhoto.url, "_blank")
                 }}
-                className="text-xs bg-white hover:bg-slate-50 text-slate-700 border-slate-200 font-bold gap-1.5 rounded-xl"
+                className="text-xs bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] border-[#E7E0D5] hover:border-[#C5A059] font-bold gap-1.5 rounded-xl"
               >
-                <ExternalLink className="w-3.5 h-3.5" />
+                <ExternalLink className="w-3.5 h-3.5 text-[#C5A059]" />
                 <span>Abrir Original</span>
               </Button>
               <Button
                 type="button"
                 size="sm"
                 onClick={() => setZoomedPhoto(null)}
-                className="text-xs bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl"
+                className="text-xs bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/50 font-extrabold rounded-xl px-4"
               >
                 Fechar
               </Button>
@@ -3792,32 +3857,28 @@ export default function GuestPreCheckin() {
   }
 
   // ══════════════════════════════════════════════════════════════════════════════
-  // MODO 2: FORMULÁRIO DE PREENCHIMENTO PASSO-A-PASSO (PASSOS 1 A 4)
+  // MODO 2: FORMULÁRIO DE PREENCHIMENTO PASSO-A-PASSO (PASSOS 1 A 3)
   // ══════════════════════════════════════════════════════════════════════════════
   return (
-    <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans selection:bg-sky-500 selection:text-white w-full max-w-full overflow-x-hidden">
-      {/* Top Navigation Bar */}
-      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
+    <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+      {/* Top Navigation Bar (Header Clean CorpFlats) */}
+      <nav className="sticky top-0 z-40 bg-white/94 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
         <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
           <div 
             onClick={navigateToPortal}
-            className="flex items-center gap-2 sm:gap-3 cursor-pointer group min-w-0 flex-1"
+            className="flex items-center gap-2 sm:gap-2.5 cursor-pointer group min-w-0 flex-1"
           >
-            {siteConfig?.branding?.logoImage ? (
-              <img 
-                src={siteConfig.branding.logoImage} 
-                alt={brandName} 
-                className="w-8 h-8 sm:w-9 sm:h-9 object-contain rounded-xl shrink-0"
-              />
-            ) : (
+            <span translate="no" className="shrink-0">
               <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
-            )}
+            </span>
             <div className="min-w-0">
-              <CorpFlatsWordmark className="text-sm sm:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
-              <span className="text-[10px] text-slate-500 font-medium block mt-0.5 leading-tight">
+              <span translate="no" className="block">
+                <CorpFlatsWordmark className="text-sm sm:text-base md:text-lg text-[#0F3D4C] group-hover:text-[#091E26] transition-colors block leading-none truncate" />
+              </span>
+              <span className="text-[10.5px] sm:text-[11px] text-[#5B6673] font-medium block mt-0.5 leading-tight truncate">
                 {reservation?.flatNumber ? (
                   <>
-                    <span className="font-mono whitespace-nowrap">Flat {reservation.flatNumber}</span> • <span className="whitespace-nowrap">Pré-Check-in Digital</span>
+                    <strong className="font-mono font-bold text-[#091E26] whitespace-nowrap">Flat {reservation.flatNumber}</strong> • <span className="whitespace-nowrap">Pré-Check-in Digital</span>
                   </>
                 ) : (
                   "Pré-Check-in Digital"
@@ -3830,12 +3891,13 @@ export default function GuestPreCheckin() {
             {reservation?.code && (
               <Button
                 type="button"
-                variant="ghost"
+                variant="outline"
                 size="sm"
                 onClick={navigateToPortal}
-                className="h-8 sm:h-9 px-2 sm:px-3 text-slate-600 hover:text-slate-900 hover:bg-slate-100 font-semibold text-xs rounded-xl flex items-center gap-1.5 transition-colors shrink-0"
+                className="h-8 sm:h-9 px-2.5 sm:px-3 rounded-xl border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] text-[#0F3D4C] font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-colors shrink-0"
+                aria-label="Voltar para o Portal do Hóspede"
               >
-                <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                <ArrowLeft className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
                 <span className="hidden sm:inline">Portal do Hóspede</span>
               </Button>
             )}
@@ -3844,57 +3906,69 @@ export default function GuestPreCheckin() {
               href={whatsappUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 py-1.5 sm:py-2 px-2.5 sm:px-3.5 rounded-xl bg-emerald-50/90 hover:bg-emerald-100/90 text-emerald-700 font-semibold text-xs border border-emerald-200 transition-colors shrink-0"
+              className="inline-flex items-center gap-2 py-1.5 sm:py-2 px-2.5 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs hover:shadow-sm active:scale-95 transition-all shrink-0"
             >
-              <MessageCircle className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <WhatsAppIcon className="w-4 h-4 shrink-0" />
               <span>WhatsApp</span>
             </a>
           </div>
         </div>
       </nav>
 
-      {/* Hero Section */}
-      <header className="relative min-h-[160px] sm:min-h-[190px] flex items-center justify-center px-4 sm:px-8 pt-5 pb-10 sm:pt-7 sm:pb-12 text-center overflow-hidden">
+      {/* Hero Editorial do Flat Soho (Harmonizado com Área do Hóspede) */}
+      <header className="relative min-h-[205px] sm:min-h-[250px] flex items-end justify-center px-4 sm:px-8 pt-6 pb-11 sm:pb-14 text-center overflow-hidden">
         <div className="absolute inset-0 z-0">
-          <img
-            src="https://images.unsplash.com/photo-1566073771259-6a8506099945?auto=format&fit=crop&w=1920&q=80"
-            alt="Pré-Check-in CorpFlats"
-            className="w-full h-full object-cover object-center"
-          />
-          <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-black/50 to-black/60" />
+          <PortalHeroPicture />
+          <div className="absolute inset-0 bg-gradient-to-b from-[#091E26]/40 via-[#091E26]/58 to-[#091E26]/88" />
         </div>
 
-        <div className="relative z-10 max-w-xl mx-auto space-y-1.5 text-white">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-slate-900/75 backdrop-blur-md border border-white/25 text-[11px] font-semibold tracking-wide text-white/95 mb-1 shadow-xs max-w-full">
-            <ShieldCheck className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+        <div className="relative z-10 max-w-2xl mx-auto space-y-2 text-white">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#091E26]/68 border border-[#C5A059]/55 backdrop-blur-sm text-[10px] font-bold uppercase tracking-[0.16em] text-[#E5C98B] max-w-full">
+            <ShieldCheck className="w-3.5 h-3.5 text-[#E5C98B] shrink-0" aria-hidden="true" />
             <span className="leading-snug">Ficha de Hospedagem (FNRH)</span>
           </div>
-          <h1 className="text-xl sm:text-3xl md:text-4xl font-bold tracking-tight drop-shadow-md text-white">
+          <h1 className="text-[24px] sm:text-4xl font-extrabold tracking-tight drop-shadow-md text-white leading-tight">
             Check-in Digital
           </h1>
-          <p className="text-xs sm:text-sm font-normal text-white/95 drop-shadow-sm tracking-normal">
+          <p className="text-xs sm:text-sm font-medium text-white/90 drop-shadow-sm max-w-lg mx-auto">
             Confirme seus dados cadastrais e assine para liberação do acesso
           </p>
+          {reservation?.flatNumber && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5">
+              <span className="px-2.5 py-1 rounded-full bg-[#091E26]/80 border border-[#C5A059]/60 text-[#E5C98B] text-[11px] font-extrabold">
+                Flat {reservation.flatNumber}
+              </span>
+              <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+                Edifício Soho Residence • Campos - RJ
+              </span>
+            </div>
+          )}
         </div>
       </header>
 
       {/* Main Form Container */}
-      <main className="max-w-3xl w-full mx-auto px-4 -mt-6 sm:-mt-8 z-20 space-y-4 sm:space-y-5 pb-20">
+      <main className="max-w-3xl w-full mx-auto px-3.5 sm:px-5 -mt-6 sm:-mt-7 z-20 space-y-4 sm:space-y-5 pb-16 flex-1">
         
         {/* Card de Identificação da Estada */}
         {reservation && (
-          <Card className="bg-white border border-slate-100 rounded-2xl p-4 sm:p-6 shadow-md space-y-3">
+          <Card className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-6 shadow-sm shadow-[#091E26]/5 space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
-                Olá, {(fullName || reservation?.guestName || "Hóspede").trim().split(" ")[0]}! 👋
-              </h2>
+              <div className="space-y-0.5">
+                <span className="text-[10px] font-extrabold uppercase tracking-[0.14em] text-[#8C6D32] block">
+                  Resumo da Hospedagem
+                </span>
+                <h2 className="text-xl sm:text-2xl font-extrabold text-[#091E26] tracking-tight">
+                  Olá, {(fullName || reservation?.guestName || "Hóspede").trim().split(" ")[0]}!
+                </h2>
+              </div>
 
               {isCompleted && isEditing && (
                 <Button
+                  type="button"
                   variant="outline"
                   size="sm"
                   onClick={() => setIsEditing(false)}
-                  className="text-xs border-slate-200 bg-white text-slate-700 hover:bg-slate-50 font-bold rounded-xl"
+                  className="text-xs border-[#E7E0D5] bg-[#FAF7F2] text-[#0F3D4C] hover:bg-[#F4EFE7] hover:border-[#C5A059] font-bold rounded-xl"
                 >
                   ✕ Voltar à Ficha Concluída
                 </Button>
@@ -3902,30 +3976,30 @@ export default function GuestPreCheckin() {
             </div>
 
             {/* Dados da Reserva (Somente Leitura) */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
-              <div className="bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
-                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Acomodação</span>
-                <span className="text-xs sm:text-sm font-bold text-slate-900 block">Flat {reservation.flatNumber || reservation.flatId}</span>
-                <span className="text-[9px] text-slate-400">Soho Residence</span>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-0.5">
+              <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
+                <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Acomodação</span>
+                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">Flat {reservation.flatNumber || reservation.flatId}</span>
+                <span className="text-[10px] text-[#5B6673] font-medium block mt-0.5">Soho Residence</span>
               </div>
-              <div className="bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
-                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Check-in</span>
-                <span className="text-xs sm:text-sm font-bold text-slate-900 block">{reservation.checkinDate || "-"}</span>
-                <span className="text-[9px] text-emerald-600 font-medium">a partir das {reservation.checkinTime || "14:00"}</span>
+              <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
+                <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Check-in</span>
+                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">{toDisplayDate(reservation.checkinDate) || "-"}</span>
+                <span className="text-[10px] text-emerald-700 font-semibold block mt-0.5">a partir das {reservation.checkinTime || "14:00"}</span>
               </div>
-              <div className="bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
-                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Check-out</span>
-                <span className="text-xs sm:text-sm font-bold text-slate-900 block">{reservation.checkoutDate || "-"}</span>
-                <span className="text-[9px] text-amber-700 font-medium">até as {reservation.checkoutTime || "12:00"}</span>
+              <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
+                <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Check-out</span>
+                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">{toDisplayDate(reservation.checkoutDate) || "-"}</span>
+                <span className="text-[10px] text-amber-800 font-semibold block mt-0.5">até as {reservation.checkoutTime || "12:00"}</span>
               </div>
-              <div className="bg-slate-50 border border-slate-200/80 p-2.5 rounded-xl">
-                <span className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider block">Hóspedes</span>
-                <span className="text-xs sm:text-sm font-bold text-slate-900 block">{reservation.guestCount || reservation.adults || 1} Pessoa(s)</span>
-                <span className="text-[9px] text-sky-600 font-medium">{reservation.channel || "Reserva Confirmada"}</span>
+              <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
+                <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Hóspedes</span>
+                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">{reservation.guestCount || reservation.adults || 1} Pessoa(s)</span>
+                <span className="text-[10px] text-[#0F3D4C] font-semibold block mt-0.5">{formatChannelName(reservation.channel)}</span>
               </div>
             </div>
 
-            <p className="text-xs sm:text-sm text-slate-500 font-normal leading-relaxed">
+            <p className="text-xs sm:text-sm text-[#5B6673] font-normal leading-relaxed">
               Confirme seus dados cadastrais obrigatórios pela legislação brasileira para agilizar a liberação das chaves e autorização na portaria do condomínio.
             </p>
           </Card>
@@ -3956,7 +4030,7 @@ export default function GuestPreCheckin() {
 
           if (isCurrentPendingReSign) {
             return (
-              <div className="p-4 sm:p-5 bg-amber-50 border-2 border-amber-300 rounded-2xl space-y-2.5 shadow-sm animate-in fade-in">
+              <div className="p-4 sm:p-5 bg-amber-50 border-2 border-amber-300 rounded-[22px] space-y-2.5 shadow-sm animate-in fade-in">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-100 text-amber-900 rounded-2xl text-xs font-bold max-w-full">
                     <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
@@ -3985,7 +4059,7 @@ export default function GuestPreCheckin() {
 
           if (currentG?.hasCompletedCheckin && !isCurrentPendingReSign && otherPending.length > 0) {
             return (
-              <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-teal-50 to-emerald-50 border-2 border-emerald-300 rounded-2xl space-y-2 shadow-sm animate-in fade-in">
+              <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-[#FAF7F2] to-emerald-50 border-2 border-emerald-300 rounded-[22px] space-y-2 shadow-sm animate-in fade-in">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-emerald-100 text-emerald-800 rounded-2xl text-xs font-bold max-w-full">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -4003,7 +4077,7 @@ export default function GuestPreCheckin() {
                       type="button"
                       size="sm"
                       onClick={() => handleSwitchGuest(og.index)}
-                      className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3 text-left leading-snug bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold gap-1.5 rounded-xl shadow-xs cursor-pointer"
+                      className="w-full sm:w-auto max-w-full whitespace-normal h-auto min-h-9 py-2 px-3 text-left leading-snug bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold gap-1.5 rounded-xl shadow-xs cursor-pointer"
                     >
                       <PenTool className="w-3.5 h-3.5 shrink-0" />
                       <span className="break-words">Assinar por {og.name || `Hóspede ${og.index}`}</span>
@@ -4019,7 +4093,7 @@ export default function GuestPreCheckin() {
 
         {/* Alerta de Token Expirado (Link de 2 horas) com Botão de Renovação */}
         {tokenInfo && !tokenInfo.valid && (
-          <div className="p-4 sm:p-5 bg-rose-50 border-2 border-rose-300 rounded-2xl text-center space-y-2.5 shadow-sm">
+          <div className="p-4 sm:p-5 bg-rose-50 border-2 border-rose-300 rounded-[22px] text-center space-y-2.5 shadow-sm">
             <div className="inline-flex items-center gap-1.5 px-3 py-1 bg-rose-100 text-rose-800 rounded-full text-xs font-bold">
               <Clock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
               <span>Link Temporário de Assinatura Expirado</span>
@@ -4035,10 +4109,10 @@ export default function GuestPreCheckin() {
                 type="button"
                 onClick={() => ensureOrRefreshToken(true)}
                 disabled={isRefreshingToken}
-                className="bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold gap-1.5 rounded-xl h-auto min-h-10 py-2 px-4 whitespace-normal shadow-sm"
+                className="bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 text-xs font-extrabold gap-1.5 rounded-xl h-auto min-h-10 py-2 px-4 whitespace-normal shadow-sm"
               >
-                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isRefreshingToken ? 'animate-spin' : ''}`} />
-                <span>{isRefreshingToken ? "Renovando Sessão..." : "🔄 Renovar Link Agora (+2 Horas)"}</span>
+                <RefreshCw className={`w-3.5 h-3.5 text-[#E5C98B] shrink-0 ${isRefreshingToken ? 'animate-spin' : ''}`} />
+                <span>{isRefreshingToken ? "Renovando Sessão..." : "Renovar Link Agora (+2 Horas)"}</span>
               </Button>
               <a
                 href={whatsappUrl}
@@ -4046,7 +4120,7 @@ export default function GuestPreCheckin() {
                 rel="noreferrer"
                 className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs h-10"
               >
-                <MessageCircle className="w-4 h-4 shrink-0" />
+                <WhatsAppIcon className="w-4 h-4 shrink-0" />
                 <span>Falar no WhatsApp</span>
               </a>
             </div>
@@ -4055,8 +4129,8 @@ export default function GuestPreCheckin() {
 
         {/* Multi-Guest Selector (se a reserva for para mais de 1 pessoa) */}
         {guestList.length > 1 && (
-          <div className="bg-white border border-slate-200/80 rounded-2xl p-3 sm:p-4 shadow-xs space-y-2">
-            <span className="text-[11px] uppercase font-bold text-slate-500 block tracking-wider">
+          <div className="bg-white border border-[#E7E0D5] rounded-[22px] p-3.5 sm:p-4 shadow-sm shadow-[#091E26]/5 space-y-2.5">
+            <span className="text-[10.5px] uppercase font-extrabold text-[#8C6D32] block tracking-[0.12em]">
               Selecione o Hóspede para Preenchimento ({guestList.length} Pessoas):
             </span>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -4069,32 +4143,32 @@ export default function GuestPreCheckin() {
                     key={g.index}
                     type="button"
                     onClick={() => handleSwitchGuest(g.index)}
-                    className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all text-left flex items-center justify-between gap-2 border cursor-pointer min-w-0 ${
+                    className={`py-2.5 px-3.5 rounded-xl text-xs font-bold transition-all text-left flex items-center justify-between gap-2 border cursor-pointer min-w-0 min-h-[44px] ${
                       isCurrent
-                        ? "bg-slate-900 text-white border-slate-900 shadow-sm"
+                        ? "bg-[#091E26] text-white border-[#091E26] ring-1 ring-[#C5A059]/50 shadow-sm"
                         : gNeedsReSign
                         ? "bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100"
                         : gDone
-                        ? "bg-emerald-50/80 border-emerald-200 text-emerald-800 hover:bg-emerald-100/80"
-                        : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"
+                        ? "bg-emerald-50/75 border-emerald-200 text-emerald-900 hover:bg-emerald-100/75"
+                        : "bg-[#FAF7F2] border-[#E7E0D5] text-[#091E26] hover:bg-[#F4EFE7] hover:border-[#C5A059]/60"
                     }`}
                   >
                     <span className="break-words leading-tight min-w-0">{g.name || `Hóspede ${g.index}`}</span>
                     {gNeedsReSign ? (
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ml-1 ${
+                      <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ml-1 ${
                         isCurrent ? "bg-amber-400 text-amber-950 font-black" : "bg-amber-100 text-amber-900 border border-amber-300"
                       }`}>
                         ⚠️ Re-assinar
                       </span>
                     ) : gDone ? (
-                      <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0 ml-1 ${
-                        isCurrent ? "bg-emerald-500/30 text-emerald-100" : "bg-emerald-100 text-emerald-800"
+                      <span className={`text-[9.5px] font-bold px-1.5 py-0.5 rounded-md flex items-center gap-0.5 shrink-0 ml-1 ${
+                        isCurrent ? "bg-emerald-500/25 text-emerald-100 border border-emerald-400/30" : "bg-emerald-100 text-emerald-800"
                       }`}>
                         ✓ Assinado
                       </span>
                     ) : (
-                      <span className={`text-[9px] px-1 py-0.5 rounded shrink-0 ml-1 ${
-                        isCurrent ? "bg-slate-800 text-slate-300" : "bg-slate-200 text-slate-600"
+                      <span className={`text-[9.5px] font-semibold px-1.5 py-0.5 rounded-md shrink-0 ml-1 ${
+                        isCurrent ? "bg-white/12 text-[#E5C98B] border border-[#C5A059]/35" : "bg-white border border-[#E7E0D5] text-[#5B6673]"
                       }`}>
                         Pendente
                       </span>
@@ -4107,53 +4181,63 @@ export default function GuestPreCheckin() {
         )}
 
         {/* Stepper Progress Bar */}
-        <div className="bg-white border border-slate-200/80 rounded-2xl p-4 sm:p-5 shadow-xs">
-          <div className="flex items-center justify-between max-w-md mx-auto">
+        <nav aria-label="Progresso do check-in" className="bg-white border border-[#E7E0D5] rounded-[22px] p-4 sm:p-5 shadow-sm shadow-[#091E26]/5">
+          <ol className="flex items-center justify-between max-w-md mx-auto">
             {[
               { num: 1, label: "Dados" },
               { num: 2, label: "Documento" },
               { num: 3, label: "Assinatura" }
             ].map((s, idx) => (
-              <div key={s.num} className="flex items-center gap-2">
+              <li
+                key={s.num}
+                aria-current={step === s.num ? "step" : undefined}
+                className="flex items-center gap-2"
+              >
                 <div className="flex flex-col items-center">
-                  <div className={`w-8 h-8 rounded-full flex items-center justify-center font-bold text-xs transition-all ${
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center font-extrabold text-xs transition-all ${
                     step === s.num 
-                      ? "bg-slate-900 text-white ring-4 ring-slate-900/10 shadow-xs" 
+                      ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 ring-4 ring-[#C5A059]/20 shadow-xs" 
                       : step > s.num 
-                      ? "bg-emerald-600 text-white" 
-                      : "bg-slate-100 text-slate-400 border border-slate-200"
+                      ? "bg-emerald-600 text-white shadow-2xs" 
+                      : "bg-[#FAF7F2] text-[#8C6D32]/65 border border-[#E7E0D5]"
                   }`}>
                     {step > s.num ? "✓" : s.num}
                   </div>
-                  <span className={`text-[10px] mt-1 font-semibold ${step === s.num ? "text-slate-900 font-bold" : "text-slate-400"}`}>
+                  <span className={`text-[10.5px] mt-1.5 ${
+                    step === s.num
+                      ? "text-[#091E26] font-extrabold"
+                      : step > s.num
+                      ? "text-emerald-700 font-bold"
+                      : "text-[#5B6673]/75 font-semibold"
+                  }`}>
                     {s.label}
                   </span>
                 </div>
                 {idx < 2 && (
-                  <div className={`w-12 sm:w-24 h-1 rounded-full -mt-4 ${step > s.num ? "bg-emerald-600" : "bg-slate-100"}`} />
+                  <div className={`w-12 sm:w-24 h-1 rounded-full -mt-4 ${step > s.num ? "bg-emerald-600" : "bg-[#EFEAE2]"}`} />
                 )}
-              </div>
+              </li>
             ))}
-          </div>
-        </div>
+          </ol>
+        </nav>
 
         {/* Form Container */}
         <Card
           onBlurCapture={() => flushPendingTextDraft()}
-          className="bg-white border border-slate-200/80 rounded-3xl p-4 sm:p-7 shadow-xl"
+          className="bg-white border border-[#E7E0D5] rounded-[24px] p-4 sm:p-7 shadow-md shadow-[#091E26]/8"
         >
           {/* ── Passo 1: Dados Pessoais & Endereço ────────────────────────── */}
           {step === 1 && (
             <div className="space-y-4 sm:space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
-                  <User className="w-4 h-4 text-sky-600 shrink-0" />
+              <div className="border-b border-[#EFEAE2] pb-3 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="font-extrabold text-base text-[#091E26] flex items-center gap-2">
+                  <User className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span>{isGovTriagemMode ? "1. Triagem Rápida da Portaria Soho & Garagem" : "1. Dados Cadastrais do Hóspede"}</span>
                 </h3>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {renderAutosaveStatusBadge()}
                   {(guestCode || reservation?.guestCode) && (
-                    <Badge className="bg-slate-100 text-slate-800 border-slate-200 text-[10px] font-mono font-bold">
+                    <Badge className="bg-[#F4EFE7] text-[#0F3D4C] border border-[#C5A059]/45 text-[10px] font-mono font-bold rounded-full">
                       {guestCode || reservation?.guestCode}
                     </Badge>
                   )}
@@ -4211,7 +4295,7 @@ export default function GuestPreCheckin() {
                           setPhone("")
                           setEmail("")
                         }}
-                        className="h-8 px-3 text-xs font-bold border-slate-300 bg-white text-slate-800 hover:bg-slate-100 rounded-xl"
+                        className="h-8 px-3 text-xs font-bold border-[#E7E0D5] bg-white text-[#091E26] hover:bg-[#FAF7F2] rounded-xl"
                       >
                         Limpar campos para preencher outro hóspede
                       </Button>
@@ -4220,17 +4304,18 @@ export default function GuestPreCheckin() {
                 )}
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold text-slate-700">Nome Completo *</Label>
+                  <Label className="text-xs font-bold text-[#091E26]">Nome Completo *</Label>
                   <Input 
+                    autoComplete="name"
                     value={fullName} 
                     onChange={e => setFullName(e.target.value)} 
                     aria-invalid={preCheckinDuplicateCheck.byField.name ? "true" : undefined}
                     required 
                     placeholder="Seu nome completo como no documento" 
-                    className={`bg-white text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 ${
+                    className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 ${
                       preCheckinDuplicateCheck.byField.name
                         ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
-                        : "border-slate-200 focus-visible:ring-sky-500"
+                        : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                     }`} 
                   />
                   {preCheckinDuplicateCheck.byField.name && (
@@ -4242,17 +4327,17 @@ export default function GuestPreCheckin() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-bold text-slate-700">CPF ou Passaporte *</Label>
+                    <Label className="text-xs font-bold text-[#091E26]">CPF ou Passaporte *</Label>
                     <Input 
                       value={document} 
                       onChange={e => setDocument(formatCpfOrPassport(e.target.value))} 
                       aria-invalid={preCheckinDuplicateCheck.byField.document ? "true" : undefined}
                       required 
                       placeholder="000.000.000-00 ou Passaporte" 
-                      className={`bg-white text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-mono font-medium rounded-xl h-11 ${
+                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-mono font-medium rounded-xl h-11 ${
                         preCheckinDuplicateCheck.byField.document
                           ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
-                          : "border-slate-200 focus-visible:ring-sky-500"
+                          : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                       }`} 
                     />
                     {preCheckinDuplicateCheck.byField.document && (
@@ -4263,19 +4348,20 @@ export default function GuestPreCheckin() {
                   </div>
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-1">
-                      <Label className="text-xs font-bold text-slate-700">Data de Nascimento *</Label>
-                      <span className="text-[10px] text-slate-400 font-medium">Digite ou use o calendário</span>
+                      <Label className="text-xs font-bold text-[#091E26]">Data de Nascimento *</Label>
+                      <span className="text-[10px] text-[#5B6673] font-medium">Digite ou use o calendário</span>
                     </div>
                     <div className="relative flex items-center">
                       <Input 
                         type="text" 
                         inputMode="numeric"
+                        autoComplete="bday"
                         placeholder="DD/MM/AAAA"
                         value={birthDateInput} 
                         onChange={handleBirthDateInputChange} 
                         maxLength={10}
                         required 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-semibold rounded-xl h-11 pr-11 focus-visible:ring-sky-500 font-mono" 
+                        className="bg-[#FAF7F2]/60 focus:bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-semibold rounded-xl h-11 pr-11 focus-visible:ring-[#0F3D4C] font-mono" 
                       />
                       <div className="absolute right-1 top-1 bottom-1 flex items-center">
                         <button
@@ -4287,11 +4373,11 @@ export default function GuestPreCheckin() {
                               datePickerRef.current?.focus()
                             }
                           }}
-                          className="relative w-9 h-9 flex items-center justify-center rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 transition-colors"
+                          className="relative w-9 h-9 flex items-center justify-center rounded-lg text-[#0F3D4C] hover:bg-[#F4EFE7] transition-colors"
                           title="Abrir calendário"
                           aria-label="Abrir calendário"
                         >
-                          <Calendar className="w-4 h-4 pointer-events-none text-sky-600" />
+                          <Calendar className="w-4 h-4 pointer-events-none text-[#C5A059]" />
                           <input 
                             ref={datePickerRef}
                             type="date" 
@@ -4330,10 +4416,10 @@ export default function GuestPreCheckin() {
                         Qual o grau de parentesco com o responsável acompanhante? *
                       </Label>
                       <Select value={minorKinship} onValueChange={setMinorKinship}>
-                        <SelectTrigger className="bg-white border-rose-300 text-slate-900 text-xs sm:text-sm rounded-xl h-11 focus:ring-rose-500">
+                        <SelectTrigger className="bg-white border-rose-300 text-[#091E26] text-xs sm:text-sm rounded-xl h-11 focus:ring-rose-500">
                           <SelectValue />
                         </SelectTrigger>
-                        <SelectContent className="bg-white border-slate-200 text-slate-900 rounded-xl">
+                        <SelectContent className="bg-white border-[#E7E0D5] text-[#091E26] rounded-xl">
                           <SelectItem value="filho">Filho(a) do responsável acompanhante</SelectItem>
                           <SelectItem value="neto">Neto(a)</SelectItem>
                           <SelectItem value="sobrinho">Sobrinho(a)</SelectItem>
@@ -4348,7 +4434,7 @@ export default function GuestPreCheckin() {
                         <span className="font-bold text-xs text-rose-900 block">
                           📜 Autorização dos Pais com Firma Reconhecida em Cartório (Obrigatório) *
                         </span>
-                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                        <p className="text-[11px] text-[#5B6673] leading-relaxed">
                           Como o menor não está acompanhado diretamente de pai ou mãe, a legislação exige autorização por escrito dos pais com <strong>firma reconhecida em cartório</strong>. Por favor, anexe uma foto legível do documento.
                         </p>
 
@@ -4409,18 +4495,19 @@ export default function GuestPreCheckin() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-bold text-slate-700">WhatsApp / Celular</Label>
+                    <Label className="text-xs font-bold text-[#091E26]">WhatsApp / Celular</Label>
                     <Input 
                       type="tel"
                       inputMode="tel"
+                      autoComplete="tel"
                       value={phone} 
                       onChange={e => setPhone(formatSmartPhone(e.target.value))} 
                       aria-invalid={preCheckinDuplicateCheck.byField.phone ? "true" : undefined}
                       placeholder="(22) 99999-9999" 
-                      className={`bg-white text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 ${
+                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 ${
                         preCheckinDuplicateCheck.byField.phone
                           ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
-                          : "border-slate-200 focus-visible:ring-sky-500"
+                          : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                       }`} 
                     />
                     {preCheckinDuplicateCheck.byField.phone && (
@@ -4430,12 +4517,12 @@ export default function GuestPreCheckin() {
                     )}
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-bold text-slate-700">Gênero</Label>
+                    <Label className="text-xs font-bold text-[#091E26]">Gênero</Label>
                     <Select value={gender} onValueChange={setGender}>
-                      <SelectTrigger className="bg-white border-slate-200 text-slate-900 text-xs sm:text-sm rounded-xl h-11 focus:ring-sky-500">
+                      <SelectTrigger className="bg-[#FAF7F2]/60 focus:bg-white border-[#E7E0D5] text-[#091E26] text-xs sm:text-sm rounded-xl h-11 focus:ring-[#0F3D4C]">
                         <SelectValue />
                       </SelectTrigger>
-                      <SelectContent className="bg-white border-slate-200 text-slate-900 rounded-xl">
+                      <SelectContent className="bg-white border-[#E7E0D5] text-[#091E26] rounded-xl">
                         <SelectItem value="masculino">Masculino</SelectItem>
                         <SelectItem value="feminino">Feminino</SelectItem>
                         <SelectItem value="outro">Outro / Prefere não informar</SelectItem>
@@ -4445,22 +4532,23 @@ export default function GuestPreCheckin() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold text-slate-700">E-mail</Label>
+                  <Label className="text-xs font-bold text-[#091E26]">E-mail</Label>
                   <Input 
                     type="email"
+                    autoComplete="email"
                     value={email} 
                     onChange={e => setEmail(e.target.value)} 
                     placeholder="seuemail@exemplo.com" 
-                    className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-sky-500" 
+                    className="bg-[#FAF7F2]/60 focus:bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                   />
                 </div>
 
                 {/* Endereço Residencial com Auto-Preenchimento e Campos Estruturados */}
                 {!isGovTriagemMode && (
-                <div className="space-y-3 p-4 bg-slate-50/70 border border-slate-200/80 rounded-2xl">
+                <div className="space-y-3 p-4 bg-[#FAF7F2] border border-[#E7E0D5] rounded-2xl">
                   <div className="flex items-center justify-between flex-wrap gap-2">
-                    <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
-                      <MapPin className="w-4 h-4 text-sky-600" />
+                    <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-1.5">
+                      <MapPin className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
                       <span>Endereço Residencial *</span>
                     </span>
                     <div className="flex items-center gap-2">
@@ -4468,20 +4556,21 @@ export default function GuestPreCheckin() {
                         <button
                           type="button"
                           onClick={handleCopyTitularAddress}
-                          className="text-[11px] text-sky-700 hover:text-sky-900 font-bold bg-white hover:bg-sky-50 border border-sky-300 px-2 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-xs"
+                          className="text-[11px] text-[#0F3D4C] hover:text-[#091E26] font-bold bg-white hover:bg-[#F4EFE7] border border-[#C5A059]/55 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
                         >
-                          <Copy className="w-3 h-3 text-sky-600" />
+                          <Copy className="w-3 h-3 text-[#C5A059]" />
                           Copiar endereço do titular
                         </button>
                       )}
-                      {loadingCep && <span className="text-[10px] text-sky-600 animate-pulse font-bold">Buscando CEP...</span>}
+                      {loadingCep && <span className="text-[10px] text-[#0F3D4C] animate-pulse font-bold">Buscando CEP...</span>}
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-slate-700">CEP</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">CEP</Label>
                       <Input 
+                        autoComplete="postal-code"
                         value={cep} 
                         onChange={e => {
                           const v = formatCep(e.target.value)
@@ -4492,26 +4581,27 @@ export default function GuestPreCheckin() {
                         placeholder="00000-000" 
                         maxLength={9}
                         inputMode="numeric"
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-mono rounded-xl h-11 focus-visible:ring-sky-500" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-mono rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-3">
-                      <Label className="text-xs font-bold text-slate-700">Rua / Logradouro *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Rua / Logradouro *</Label>
                       <Input 
+                        autoComplete="street-address"
                         value={street} 
                         onChange={e => {
                           setStreet(e.target.value)
                           syncAddress(e.target.value, streetNumber, complement, neighborhood)
                         }} 
                         placeholder="Ex: Av. Pelinca" 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-sky-500" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-slate-700">Número *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Número *</Label>
                       <Input 
                         ref={numberInputRef}
                         value={streetNumber} 
@@ -4520,11 +4610,11 @@ export default function GuestPreCheckin() {
                           syncAddress(street, e.target.value, complement, neighborhood)
                         }} 
                         placeholder="Ex: 100 ou S/N" 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-bold rounded-xl h-11 focus-visible:ring-sky-500 font-mono" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-bold rounded-xl h-11 focus-visible:ring-[#0F3D4C] font-mono" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-slate-700">Complemento</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Complemento</Label>
                       <Input 
                         value={complement} 
                         onChange={e => {
@@ -4532,11 +4622,11 @@ export default function GuestPreCheckin() {
                           syncAddress(street, streetNumber, e.target.value, neighborhood)
                         }} 
                         placeholder="Ex: Apto 402, Bl. B" 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-sky-500" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-slate-700">Bairro</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Bairro</Label>
                       <Input 
                         value={neighborhood} 
                         onChange={e => {
@@ -4544,16 +4634,16 @@ export default function GuestPreCheckin() {
                           syncAddress(street, streetNumber, complement, e.target.value)
                         }} 
                         placeholder="Ex: Centro" 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-sky-500" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-slate-700">Cidade / Estado</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Cidade / Estado</Label>
                       <Input 
                         value={city} 
                         onChange={e => setCity(e.target.value)} 
                         placeholder="Ex: Campos / RJ" 
-                        className="bg-white border-slate-200 text-slate-900 placeholder:text-slate-400 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-sky-500" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                   </div>
@@ -4561,10 +4651,10 @@ export default function GuestPreCheckin() {
                 )}
 
                 {/* ── Seção Obrigatória MTur / Transporte & Chegada ── */}
-                <div className="p-4 sm:p-5 bg-gradient-to-br from-sky-50/80 via-slate-50 to-indigo-50/50 border border-sky-200/90 rounded-2xl space-y-3.5 shadow-xs">
+                <div className="p-4 sm:p-5 bg-gradient-to-br from-[#FAF7F2] via-white to-[#F4EFE7]/85 border border-[#C5A059]/45 rounded-2xl space-y-3.5 shadow-2xs">
                   <div className="flex items-center justify-between flex-wrap gap-2">
-                    <span className="text-xs font-bold text-slate-900 flex items-center gap-2">
-                      <MapPin className="w-4 h-4 text-sky-600 shrink-0" />
+                    <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-2">
+                      <MapPin className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
                       <span>{isGovTriagemMode ? "Transporte & Previsão de Chegada (Garagem Soho) *" : "Informações da Estadia Atual (Exigência MTur - Lei 11.771/2008) *"}</span>
                     </span>
                     <div className="flex flex-wrap items-center gap-2">
@@ -4572,16 +4662,16 @@ export default function GuestPreCheckin() {
                         <button
                           type="button"
                           onClick={handleCopyTitularVehicle}
-                          className="text-[11px] text-sky-700 hover:text-sky-900 font-bold bg-white hover:bg-sky-50 border border-sky-300 px-2 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-xs text-left"
+                          className="text-[11px] text-[#0F3D4C] hover:text-[#091E26] font-bold bg-white hover:bg-[#F4EFE7] border border-[#C5A059]/55 px-2.5 py-1 rounded-lg transition-colors flex items-center gap-1 shadow-2xs text-left"
                         >
-                          <Car className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                          <Car className="w-3.5 h-3.5 text-[#C5A059] shrink-0" />
                           <span>Viajando no mesmo veículo do titular</span>
                         </button>
                       )}
-                      <Badge className="bg-sky-100 text-sky-800 text-[10px] font-bold border-sky-200">Obrigatório</Badge>
+                      <Badge className="bg-[#091E26] text-[#E5C98B] text-[10px] font-bold border border-[#C5A059]/45 rounded-full">Obrigatório</Badge>
                     </div>
                   </div>
-                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                  <p className="text-[11px] text-[#5B6673] leading-relaxed">
                     {isGovTriagemMode
                       ? "Informe se você virá de veículo para cadastrarmos sua placa na portaria e garagem privativa do Edifício Soho:"
                       : "Por exigência do Ministério do Turismo, informe os dados específicos desta viagem para emissão da FNRH:"}
@@ -4590,12 +4680,12 @@ export default function GuestPreCheckin() {
                   <div className={`grid grid-cols-1 ${isGovTriagemMode ? "sm:grid-cols-2" : "sm:grid-cols-3"} gap-3`}>
                     {!isGovTriagemMode && (
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-slate-700">Motivo da Viagem *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Motivo da Viagem *</Label>
                       <Select value={travelReason} onValueChange={setTravelReason}>
-                        <SelectTrigger className="bg-white border-slate-200 text-slate-900 text-xs sm:text-sm rounded-xl h-11 focus:ring-sky-500">
+                        <SelectTrigger className="bg-white border-[#E7E0D5] text-[#091E26] text-xs sm:text-sm rounded-xl h-11 focus:ring-[#0F3D4C]">
                           <SelectValue placeholder="Selecione o motivo da viagem *" />
                         </SelectTrigger>
-                        <SelectContent className="bg-white border-slate-200 text-slate-900 rounded-xl">
+                        <SelectContent className="bg-white border-[#E7E0D5] text-[#091E26] rounded-xl">
                           <SelectItem value="Lazer / Férias">🏖️ Lazer / Férias</SelectItem>
                           <SelectItem value="Negócios / Trabalho">💼 Negócios / Trabalho</SelectItem>
                           <SelectItem value="Congresso / Feira">🏛️ Congresso / Feira</SelectItem>
@@ -4608,12 +4698,12 @@ export default function GuestPreCheckin() {
                     )}
 
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-slate-700">Meio de Transporte *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Meio de Transporte *</Label>
                       <Select value={transportMethod} onValueChange={setTransportMethod}>
-                        <SelectTrigger className="bg-white border-slate-200 text-slate-900 text-xs sm:text-sm rounded-xl h-11 focus:ring-sky-500">
+                        <SelectTrigger className="bg-white border-[#E7E0D5] text-[#091E26] text-xs sm:text-sm rounded-xl h-11 focus:ring-[#0F3D4C]">
                           <SelectValue placeholder="Selecione o meio de transporte *" />
                         </SelectTrigger>
-                        <SelectContent className="bg-white border-slate-200 text-slate-900 rounded-xl">
+                        <SelectContent className="bg-white border-[#E7E0D5] text-[#091E26] rounded-xl">
                           <SelectItem value="Carro próprio">🚗 Carro próprio</SelectItem>
                           <SelectItem value="Carro alugado">🚙 Carro alugado</SelectItem>
                           <SelectItem value="Moto">🏍️ Moto</SelectItem>
@@ -4626,12 +4716,12 @@ export default function GuestPreCheckin() {
                     </div>
 
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-slate-700">Previsão de Chegada (ETA)</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Previsão de Chegada (ETA)</Label>
                       <Select value={estimatedArrivalTime} onValueChange={setEstimatedArrivalTime}>
-                        <SelectTrigger className="bg-white border-slate-200 text-slate-900 text-xs sm:text-sm rounded-xl h-11 focus:ring-sky-500">
+                        <SelectTrigger className="bg-white border-[#E7E0D5] text-[#091E26] text-xs sm:text-sm rounded-xl h-11 focus:ring-[#0F3D4C]">
                           <SelectValue placeholder="Horário previsto (opcional)" />
                         </SelectTrigger>
-                        <SelectContent className="bg-white border-slate-200 text-slate-900 rounded-xl">
+                        <SelectContent className="bg-white border-[#E7E0D5] text-[#091E26] rounded-xl">
                           <SelectItem value="14:00">🕑 14:00 (Horário padrão de check-in)</SelectItem>
                           <SelectItem value="15:00">🕒 15:00 às 16:00</SelectItem>
                           <SelectItem value="16:00">🕓 16:00 às 18:00</SelectItem>
@@ -4647,39 +4737,39 @@ export default function GuestPreCheckin() {
                   {!isGovTriagemMode && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-slate-700">Última Procedência (De onde você veio?) *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Última Procedência (De onde você veio?) *</Label>
                       <div className="grid grid-cols-3 gap-1.5">
                         <Input
                           value={originCity}
                           onChange={e => setOriginCity(e.target.value)}
                           placeholder="Cidade (ex: Rio de Janeiro)"
-                          className="col-span-2 bg-white border-slate-200 text-xs sm:text-sm rounded-xl h-10"
+                          className="col-span-2 bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10"
                         />
                         <Input
                           value={originState}
                           onChange={e => setOriginState(e.target.value.toUpperCase())}
                           placeholder="UF"
                           maxLength={2}
-                          className="bg-white border-slate-200 text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
                         />
                       </div>
                     </div>
 
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-slate-700">Próximo Destino (Para onde você vai?) *</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">Próximo Destino (Para onde você vai?) *</Label>
                       <div className="grid grid-cols-3 gap-1.5">
                         <Input
                           value={destinationCity}
                           onChange={e => setDestinationCity(e.target.value)}
                           placeholder="Cidade (ex: Campos dos Goytacazes)"
-                          className="col-span-2 bg-white border-slate-200 text-xs sm:text-sm rounded-xl h-10"
+                          className="col-span-2 bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10"
                         />
                         <Input
                           value={destinationState}
                           onChange={e => setDestinationState(e.target.value.toUpperCase())}
                           placeholder="UF"
                           maxLength={2}
-                          className="bg-white border-slate-200 text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
                         />
                       </div>
                     </div>
@@ -4689,10 +4779,10 @@ export default function GuestPreCheckin() {
 
                 {/* 🚗 Garagem & Veículo Soho */}
                 {isCarTransport && (
-                  <div className="p-4 bg-sky-50/70 border border-sky-200/80 rounded-2xl space-y-3">
+                  <div className="p-4 bg-[#0F3D4C]/[0.04] border border-[#0F3D4C]/20 rounded-2xl space-y-3">
                     <div className="flex items-center justify-between flex-wrap gap-2">
-                      <span className="text-xs font-bold text-sky-900 flex items-center gap-1.5">
-                        <Car className="w-4 h-4 text-sky-600 shrink-0" />
+                      <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-1.5">
+                        <Car className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
                         <span>Estacionamento Privativo • Edifício Soho Residence</span>
                       </span>
                       <div className="flex flex-wrap items-center gap-2">
@@ -4700,59 +4790,65 @@ export default function GuestPreCheckin() {
                           <button
                             type="button"
                             onClick={handleCopyTitularVehicle}
-                            className="text-[10px] text-sky-700 hover:text-sky-900 font-bold bg-white hover:bg-sky-100/80 border border-sky-300 px-2 py-0.5 rounded-lg transition-colors flex items-center gap-1 shadow-xs"
+                            className="text-[10px] text-[#0F3D4C] hover:text-[#091E26] font-bold bg-white hover:bg-[#F4EFE7] border border-[#C5A059]/55 px-2 py-0.5 rounded-lg transition-colors flex items-center gap-1 shadow-2xs"
                           >
-                            <Copy className="w-3 h-3 text-sky-600 shrink-0" />
+                            <Copy className="w-3 h-3 text-[#C5A059] shrink-0" />
                             <span>Copiar veículo do titular</span>
                           </button>
                         )}
-                        <Badge className="bg-sky-100 text-sky-800 text-[10px] font-bold border-sky-200">1 Vaga Inclusa</Badge>
+                        <Badge className="bg-[#F4EFE7] text-[#0F3D4C] text-[10px] font-bold border border-[#C5A059]/50 rounded-full">1 Vaga Inclusa</Badge>
                       </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-slate-700 font-bold">Placa do Veículo *</Label>
+                        <Label className="text-[11px] text-[#091E26] font-bold">Placa do Veículo *</Label>
                         <Input 
                           value={vehiclePlate} 
-                          onChange={e => setVehiclePlate(e.target.value.toUpperCase())} 
+                          maxLength={8}
+                          onChange={e => setVehiclePlate(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 8))} 
                           placeholder="ABC1D23" 
-                          className="bg-white border-sky-200 text-slate-900 text-xs sm:text-sm font-mono font-bold uppercase rounded-xl h-10" 
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-mono font-bold uppercase rounded-xl h-10" 
                         />
+                        {vehiclePlate.trim().length > 0 && !(/^[A-Z]{3}\d{4}$/.test(vehiclePlate.replace(/[^A-Z0-9]/g, "")) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(vehiclePlate.replace(/[^A-Z0-9]/g, ""))) && (
+                          <p className="text-[10px] text-amber-700 font-medium leading-tight">
+                            Formato esperado: ABC1D23 (Mercosul) ou ABC-1234.
+                          </p>
+                        )}
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-slate-700">{isMotoTransport ? "Modelo da Moto" : "Modelo do Carro"}</Label>
+                        <Label className="text-[11px] text-[#091E26] font-medium">{isMotoTransport ? "Modelo da Moto" : "Modelo do Carro"}</Label>
                         <Input 
                           value={vehicleModel} 
                           onChange={e => setVehicleModel(e.target.value)} 
                           placeholder={isMotoTransport ? "Ex: CG 160, PCX, Fazer 250" : "Ex: Corolla, Civic, T-Cross"} 
-                          className="bg-white border-sky-200 text-slate-900 text-xs sm:text-sm rounded-xl h-10" 
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10" 
                         />
                       </div>
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-slate-700">Marca / Fabricante</Label>
+                        <Label className="text-[11px] text-[#091E26] font-medium">Marca / Fabricante</Label>
                         <Input 
                           value={vehicleBrand} 
                           onChange={e => setVehicleBrand(e.target.value)} 
                           placeholder={isMotoTransport ? "Ex: Honda, Yamaha, BMW" : "Ex: Toyota, Honda, VW"} 
-                          className="bg-white border-sky-200 text-slate-900 text-xs sm:text-sm rounded-xl h-10" 
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10" 
                         />
                       </div>
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-slate-700">Cor do Veículo</Label>
+                        <Label className="text-[11px] text-[#091E26] font-medium">Cor do Veículo</Label>
                         <Input 
                           value={vehicleColor} 
                           onChange={e => setVehicleColor(e.target.value)} 
                           placeholder="Ex: Prata, Preto, Branco" 
-                          className="bg-white border-sky-200 text-slate-900 text-xs sm:text-sm rounded-xl h-10" 
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10" 
                         />
                       </div>
                     </div>
 
-                    <span className="text-[11px] text-sky-700 block leading-tight">
+                    <span className="text-[11px] text-[#0F3D4C] font-medium block leading-tight">
                       Sua placa será cadastrada automaticamente no sistema da portaria para entrada liberada na garagem.
                     </span>
                   </div>
@@ -4819,6 +4915,13 @@ export default function GuestPreCheckin() {
                       alert("Por favor, informe a Placa do Veículo para liberarmos sua entrada na garagem.")
                       return
                     }
+                    if (isCarTransport) {
+                      const cleanStep1Plate = vehiclePlate.replace(/[^A-Z0-9]/g, "").toUpperCase()
+                      if (!(/^[A-Z]{3}\d{4}$/.test(cleanStep1Plate) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(cleanStep1Plate))) {
+                        alert("Placa do veículo inválida. Informe uma placa válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).")
+                        return
+                      }
+                    }
                     if (!isGovTriagemMode && (!originCity.trim() || !originState.trim())) {
                       alert("Por favor, informe a Última Procedência (Cidade e UF de onde veio).")
                       return
@@ -4878,10 +4981,10 @@ export default function GuestPreCheckin() {
                     }
                     setStep(2)
                   }}
-                  className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl mt-4 gap-2 shadow-md"
+                  className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl mt-4 gap-2 shadow-md"
                 >
                   <span>Avançar para Documento Pessoal (RG / CNH)</span>
-                  <ArrowRight className="w-4 h-4 shrink-0" />
+                  <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
                 </Button>
               </div>
             </div>
@@ -4890,15 +4993,15 @@ export default function GuestPreCheckin() {
           {/* ── Passo 2: Foto do Documento ─────────────────────────────────── */}
           {step === 2 && (
             <div className="space-y-4 sm:space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between gap-2 flex-wrap">
-                <h3 className="font-bold text-base sm:text-lg text-slate-900 flex items-center gap-2">
-                  <FileText className="w-5 h-5 text-sky-600 shrink-0" />
+              <div className="border-b border-[#EFEAE2] pb-3 flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="font-extrabold text-base sm:text-lg text-[#091E26] flex items-center gap-2">
+                  <FileText className="w-5 h-5 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span>2. Documento Pessoal de Identidade ou CNH</span>
                 </h3>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {renderAutosaveStatusBadge()}
                   {docPhoto && isSavedDocFromProfile && (
-                    <Badge className="bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-[10px] py-0.5 px-2.5 shadow-none">
+                    <Badge className="bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px] py-0.5 px-2.5 rounded-full shadow-none">
                       ✓ Recuperado do seu cadastro
                     </Badge>
                   )}
@@ -4906,26 +5009,26 @@ export default function GuestPreCheckin() {
               </div>
 
               {docPhoto && isSavedDocFromProfile ? (
-                <p className="text-xs sm:text-sm text-slate-500 leading-relaxed">
+                <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
                   Seu documento enviado anteriormente já foi recuperado automaticamente do seu cadastro. Confira abaixo ou substitua se desejar.
                 </p>
               ) : (
-                <div className="p-3.5 sm:p-4 rounded-2xl bg-sky-50/90 border border-sky-200 flex items-start gap-3">
-                  <div className="w-9 h-9 rounded-xl bg-sky-600 text-white flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
-                    <ShieldCheck className="w-5 h-5" />
+                <div className="p-3.5 sm:p-4 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/45 flex items-start gap-3">
+                  <div className="w-9 h-9 rounded-xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center shrink-0 mt-0.5 shadow-2xs">
+                    <ShieldCheck className="w-5 h-5" aria-hidden="true" />
                   </div>
                   <div className="space-y-0.5 text-left">
-                    <div className="font-bold text-xs sm:text-sm text-slate-900">
+                    <div className="font-extrabold text-xs sm:text-sm text-[#091E26]">
                       Envie seu documento pessoal: RG, CNH ou Passaporte
                     </div>
-                    <p className="text-xs text-slate-600 leading-relaxed">
-                      Tire uma foto agora pela câmera ou anexe uma foto/PDF do celular (como CNH Digital). <strong className="text-slate-800">Não envie documento do veículo (CRLV).</strong>
+                    <p className="text-xs text-[#5B6673] leading-relaxed">
+                      Tire uma foto agora pela câmera ou anexe uma foto/PDF do celular (como CNH Digital). <strong className="text-[#091E26]">Não envie documento do veículo (CRLV).</strong>
                     </p>
                   </div>
                 </div>
               )}
 
-              <div className="border-2 border-dashed border-slate-200 hover:border-sky-400 rounded-2xl p-4 sm:p-8 text-center bg-slate-50/50 relative overflow-hidden transition-colors">
+              <div className="border-2 border-dashed border-[#E7E0D5] hover:border-[#C5A059] rounded-2xl p-4 sm:p-8 text-center bg-[#FAF7F2]/60 relative overflow-hidden transition-colors">
                 {docPhoto ? (
                   <div className="space-y-3">
                     {isSavedDocFromProfile && (
@@ -4936,13 +5039,13 @@ export default function GuestPreCheckin() {
                     )}
 
                     {(docPhoto.startsWith("data:application/pdf") || docPhoto.toLowerCase().includes(".pdf")) ? (
-                      <div className="max-w-xs mx-auto p-4 rounded-xl border border-slate-200 bg-white shadow-sm flex items-center justify-between gap-3 text-left">
+                      <div className="max-w-xs mx-auto p-4 rounded-xl border border-[#E7E0D5] bg-white shadow-sm flex items-center justify-between gap-3 text-left">
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="w-11 h-11 rounded-xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
                             <FileText className="w-6 h-6" />
                           </div>
                           <div className="min-w-0">
-                            <div className="font-bold text-xs text-slate-900 truncate">CNH / Documento Oficial (PDF)</div>
+                            <div className="font-bold text-xs text-[#091E26] truncate">CNH / Documento Oficial (PDF)</div>
                             <div className="text-[11px] text-emerald-700 font-medium">✓ Arquivo digital anexado</div>
                           </div>
                         </div>
@@ -4951,14 +5054,14 @@ export default function GuestPreCheckin() {
                             href={docPhoto}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="shrink-0 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[11px] transition-colors"
+                            className="shrink-0 px-2.5 py-1.5 rounded-lg bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-[#E7E0D5] text-[#0F3D4C] font-bold text-[11px] transition-colors"
                           >
                             Ver PDF
                           </a>
                         )}
                       </div>
                     ) : (
-                      <img src={docPhoto} alt="Documento" className="max-h-52 mx-auto rounded-xl object-contain border border-slate-200 shadow-sm bg-white" />
+                      <img src={docPhoto} alt="Documento" className="max-h-52 mx-auto rounded-xl object-contain border border-[#E7E0D5] shadow-sm bg-white" />
                     )}
 
                     <div className="flex items-center justify-center gap-2">
@@ -4977,7 +5080,7 @@ export default function GuestPreCheckin() {
                             void sendAutosaveToServer(activeCode, selectedGuestIndex, { clearDocPhoto: true })
                           }
                         }}
-                        className="border-slate-200 text-xs font-bold text-slate-700 bg-white hover:bg-slate-50 rounded-xl"
+                        className="border-[#E7E0D5] text-xs font-bold text-[#0F3D4C] bg-white hover:bg-[#FAF7F2] hover:border-[#C5A059] rounded-xl"
                       >
                         Trocar Documento
                       </Button>
@@ -4987,9 +5090,9 @@ export default function GuestPreCheckin() {
                           variant="ghost"
                           size="sm"
                           onClick={() => runAiDocInspection(docPhoto, "documento_hospede")}
-                          className="text-xs font-semibold text-sky-700 hover:bg-sky-50 rounded-xl gap-1"
+                          className="text-xs font-bold text-[#0F3D4C] hover:bg-[#F4EFE7] rounded-xl gap-1"
                         >
-                          <RefreshCw className="w-3.5 h-3.5" />
+                          <RefreshCw className="w-3.5 h-3.5 text-[#C5A059]" />
                           <span>Revalidar</span>
                         </Button>
                       )}
@@ -4997,8 +5100,8 @@ export default function GuestPreCheckin() {
 
                     {/* Feedback e Análise por Inteligência Artificial (Robô Pericial) */}
                     {aiInspectingDoc && (
-                      <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl flex items-center justify-center gap-2 text-xs text-sky-800 animate-pulse">
-                        <RefreshCw className="w-4 h-4 animate-spin text-sky-600 shrink-0" />
+                      <div className="p-3 bg-[#F4EFE7] border border-[#C5A059]/50 rounded-xl flex items-center justify-center gap-2 text-xs text-[#091E26] animate-pulse">
+                        <RefreshCw className="w-4 h-4 animate-spin text-[#0F3D4C] shrink-0" />
                         <span className="font-semibold">Robô pericial CorpFlats conferindo titularidade (mesma pessoa), CPF, nascimento e cidade...</span>
                       </div>
                     )}
@@ -5102,14 +5205,14 @@ export default function GuestPreCheckin() {
                             )}
 
                             {/* Checklist Completo do Robô Pericial */}
-                            <div className="p-3 bg-white border border-slate-200 rounded-xl space-y-2 text-xs shadow-2xs">
-                              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-slate-100 pb-1.5">
-                                <span className="font-bold text-slate-800 flex items-center gap-1.5">
-                                  <ShieldCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                            <div className="p-3 bg-white border border-[#E7E0D5] rounded-xl space-y-2 text-xs shadow-2xs">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-[#EFEAE2] pb-1.5">
+                                <span className="font-extrabold text-[#091E26] flex items-center gap-1.5">
+                                  <ShieldCheck className="w-4 h-4 text-[#C5A059] shrink-0" />
                                   <span>Laudo do Robô Pericial CorpFlats</span>
                                 </span>
                                 {aiDocResult.documentType && aiDocResult.documentType !== "desconhecido" && (
-                                  <Badge variant="outline" className="text-[10px] uppercase font-bold border-slate-300 text-slate-700">
+                                  <Badge variant="outline" className="text-[10px] uppercase font-bold border-[#E7E0D5] bg-[#FAF7F2] text-[#0F3D4C]">
                                     {aiDocResult.documentType}
                                   </Badge>
                                 )}
@@ -5150,7 +5253,7 @@ export default function GuestPreCheckin() {
                                 <div className={`p-2 rounded-lg border ${
                                   aiDocResult.birthDateMatches === false
                                     ? "bg-amber-50 border-amber-200 text-amber-900"
-                                    : "bg-slate-50 border-slate-200 text-slate-800"
+                                    : "bg-[#FAF7F2] border-[#E7E0D5] text-[#091E26]"
                                 }`}>
                                   <div className="text-[10px] uppercase font-bold opacity-75">Nascimento / Faixa Etária</div>
                                   <div className="font-bold text-[11px] mt-0.5">
@@ -5165,8 +5268,8 @@ export default function GuestPreCheckin() {
                                 {/* 4. Cidade / Origem */}
                                 <div className={`p-2 rounded-lg border ${
                                   aiDocResult.isCamposResident
-                                    ? "bg-purple-50 border-purple-200 text-purple-900"
-                                    : "bg-slate-50 border-slate-200 text-slate-800"
+                                    ? "bg-[#F4EFE7] border-[#C5A059]/50 text-[#091E26]"
+                                    : "bg-[#FAF7F2] border-[#E7E0D5] text-[#091E26]"
                                 }`}>
                                   <div className="text-[10px] uppercase font-bold opacity-75">Cidade / Naturalidade</div>
                                   <div className="font-bold text-[11px] mt-0.5">
@@ -5179,15 +5282,15 @@ export default function GuestPreCheckin() {
                             </div>
 
                             {aiDocResult.isCamposResident && (
-                              <div className="p-3 bg-purple-50 border border-purple-200 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-purple-900 shadow-2xs">
+                              <div className="p-3 bg-[#F4EFE7] border border-[#C5A059]/50 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-[#091E26] shadow-2xs">
                                 <div className="flex items-center gap-2.5">
                                   <span className="text-base shrink-0">📍</span>
                                   <div>
                                     <div className="font-bold">Residência / Documento de Campos dos Goytacazes/RJ</div>
-                                    <div className="text-[11px] text-purple-700">Origem local confirmada e sincronizada com seu cadastro.</div>
+                                    <div className="text-[11px] text-[#5B6673]">Origem local confirmada e sincronizada com seu cadastro.</div>
                                   </div>
                                 </div>
-                                <Badge className="bg-purple-700 text-white font-bold text-[10px] shrink-0">Campos/RJ</Badge>
+                                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 font-bold text-[10px] shrink-0 rounded-full">Campos/RJ</Badge>
                               </div>
                             )}
 
@@ -5222,14 +5325,14 @@ export default function GuestPreCheckin() {
                   <div className="py-2">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-lg mx-auto">
                       {/* Opção 1: Galeria ou PDF (Sem capture para liberar seletor de arquivos/PDF e Galeria no celular) */}
-                      <label className="cursor-pointer flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-sky-300 bg-sky-50/70 hover:bg-sky-100/70 transition-colors">
-                        <div className="w-11 h-11 rounded-xl bg-white border border-sky-200 flex items-center justify-center text-sky-600 shadow-2xs">
-                          {compressing ? <RefreshCw className="w-5 h-5 animate-spin text-sky-600" /> : <Upload className="w-5 h-5" />}
+                      <label className="cursor-pointer flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-[#C5A059]/70 bg-white hover:bg-[#F4EFE7] transition-colors shadow-2xs">
+                        <div className="w-11 h-11 rounded-xl bg-[#091E26] border border-[#C5A059]/50 flex items-center justify-center text-[#E5C98B] shadow-2xs">
+                          {compressing ? <RefreshCw className="w-5 h-5 animate-spin text-[#E5C98B]" /> : <Upload className="w-5 h-5" />}
                         </div>
-                        <span className="font-bold text-xs sm:text-sm text-slate-900">
+                        <span className="font-extrabold text-xs sm:text-sm text-[#091E26]">
                           📁 Anexar Foto ou PDF
                         </span>
-                        <span className="text-[11px] text-slate-500">
+                        <span className="text-[11px] text-[#5B6673]">
                           RG / CNH da galeria ou PDF digital
                         </span>
                         <input
@@ -5242,14 +5345,14 @@ export default function GuestPreCheckin() {
                       </label>
 
                       {/* Opção 2: Tirar Foto com a Câmera */}
-                      <label className="cursor-pointer flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-slate-300 bg-white hover:bg-slate-50 transition-colors">
-                        <div className="w-11 h-11 rounded-xl bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700 shadow-2xs">
-                          {compressing ? <RefreshCw className="w-5 h-5 animate-spin text-slate-700" /> : <Camera className="w-5 h-5" />}
+                      <label className="cursor-pointer flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-[#0F3D4C]/35 bg-white hover:bg-[#FAF7F2] transition-colors shadow-2xs">
+                        <div className="w-11 h-11 rounded-xl bg-[#F4EFE7] border border-[#E7E0D5] flex items-center justify-center text-[#0F3D4C] shadow-2xs">
+                          {compressing ? <RefreshCw className="w-5 h-5 animate-spin text-[#0F3D4C]" /> : <Camera className="w-5 h-5" />}
                         </div>
-                        <span className="font-bold text-xs sm:text-sm text-slate-900">
+                        <span className="font-extrabold text-xs sm:text-sm text-[#091E26]">
                           📷 Tirar Foto com a Câmera
                         </span>
-                        <span className="text-[11px] text-slate-500">
+                        <span className="text-[11px] text-[#5B6673]">
                           Fotografar seu RG ou CNH agora
                         </span>
                         <input
@@ -5268,11 +5371,12 @@ export default function GuestPreCheckin() {
 
               <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-2">
                 <Button 
+                  type="button"
                   variant="outline" 
                   onClick={() => setStep(1)} 
-                  className="border-slate-200 text-slate-700 font-bold text-xs h-11 rounded-xl bg-white hover:bg-slate-50 w-full sm:w-auto"
+                  className="border-[#E7E0D5] text-[#0F3D4C] font-bold text-xs h-11 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] w-full sm:w-auto"
                 >
-                  <ArrowLeft className="w-4 h-4 mr-1 shrink-0" /> Voltar
+                  <ArrowLeft className="w-4 h-4 mr-1 text-[#C5A059] shrink-0" /> Voltar
                 </Button>
                 <Button 
                   onClick={async () => {
@@ -5317,7 +5421,7 @@ export default function GuestPreCheckin() {
                     await ensureOrRefreshToken()
                   }} 
                   disabled={isRefreshingToken || aiInspectingDoc}
-                  className="w-full sm:w-auto sm:flex-1 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm h-auto min-h-11 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md"
+                  className="w-full sm:w-auto sm:flex-1 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-11 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md"
                 >
                   <span>
                     {isRefreshingToken
@@ -5326,7 +5430,7 @@ export default function GuestPreCheckin() {
                       ? "Avançar para Aceite das Regras & Gov.br"
                       : "Avançar para Assinatura Eletrônica"}
                   </span>
-                  <ArrowRight className="w-4 h-4 shrink-0" />
+                  <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
                 </Button>
               </div>
             </div>
@@ -5335,21 +5439,21 @@ export default function GuestPreCheckin() {
           {/* ── Passo 3: Assinatura Digital & Validade Jurídica de 2 Horas ── */}
           {step === 3 && (
             <div className="space-y-4 sm:space-y-5">
-              <div className="border-b border-slate-100 pb-3 flex items-center justify-between gap-2 flex-wrap">
-                <h3 className="font-bold text-base text-slate-900 flex items-center gap-2">
-                  <PenTool className="w-4 h-4 text-sky-600 shrink-0" />
+              <div className="border-b border-[#EFEAE2] pb-3 flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="font-extrabold text-base text-[#091E26] flex items-center gap-2">
+                  <PenTool className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span>{isGovTriagemMode ? "3. Regras do Condomínio Soho & Prosseguir para o Gov.br" : "3. Assinatura Digital com Validade Jurídica"}</span>
                 </h3>
                 {renderAutosaveStatusBadge()}
               </div>
 
               {isGovTriagemMode ? (
-                <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-teal-50/70 to-sky-50 border-2 border-emerald-300 rounded-2xl space-y-2.5 shadow-xs">
-                  <div className="flex items-center gap-2 text-emerald-900 font-bold text-xs sm:text-sm">
+                <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50 via-[#FAF7F2] to-emerald-50/70 border-2 border-emerald-300 rounded-2xl space-y-2.5 shadow-2xs">
+                  <div className="flex items-center gap-2 text-emerald-900 font-extrabold text-xs sm:text-sm">
                     <ShieldCheck className="w-5 h-5 text-emerald-600 shrink-0" />
                     <span>Assinatura Oficial via Gov.br (Sem Dupla Assinatura)</span>
                   </div>
-                  <p className="text-xs text-slate-700 leading-relaxed">
+                  <p className="text-xs text-[#1E293B] leading-relaxed">
                     Como o modo <strong>FNRH Digital Oficial (Gov.br)</strong> está ativo, você <strong>não precisa desenhar assinatura na tela nem aguardar código no WhatsApp</strong> nesta etapa.
                   </p>
                   <p className="text-xs text-emerald-900 font-medium leading-relaxed">
@@ -5373,8 +5477,8 @@ export default function GuestPreCheckin() {
                   <p className="text-xs text-rose-900 leading-relaxed">
                     Por exigência jurídica da <strong>MP nº 2.200-2/2001</strong> e <strong>Lei 14.063/2020</strong>, esta sessão de assinatura expirou após 2 horas para garantir que é você mesmo no seu dispositivo.
                   </p>
-                  <div className="p-3 bg-white/90 rounded-xl border border-rose-200 text-xs text-slate-700 flex items-center justify-between gap-3">
-                    <span className="font-medium text-slate-800">
+                  <div className="p-3 bg-white/90 rounded-xl border border-rose-200 text-xs text-[#1E293B] flex items-center justify-between gap-3">
+                    <span className="font-medium text-[#091E26]">
                       💡 <strong>Fique tranquilo!</strong> Seus dados cadastrais e o documento anexado continuam 100% salvos. Basta renovar por mais 2 horas abaixo:
                     </span>
                   </div>
@@ -5382,18 +5486,18 @@ export default function GuestPreCheckin() {
                     type="button"
                     onClick={() => ensureOrRefreshToken(true)}
                     disabled={isRefreshingToken}
-                    className="w-full h-auto min-h-11 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs sm:text-sm rounded-xl gap-2 shadow-md"
+                    className="w-full h-auto min-h-11 py-2.5 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm rounded-xl gap-2 shadow-md"
                   >
-                    <RefreshCw className={`w-4 h-4 shrink-0 ${isRefreshingToken ? 'animate-spin' : ''}`} />
-                    <span>{isRefreshingToken ? "Gerando Novo Link..." : "🔄 Renovar Sessão / Gerar Mais 2 Horas"}</span>
+                    <RefreshCw className={`w-4 h-4 text-[#E5C98B] shrink-0 ${isRefreshingToken ? 'animate-spin' : ''}`} />
+                    <span>{isRefreshingToken ? "Gerando Novo Link..." : "Renovar Sessão / Gerar Mais 2 Horas"}</span>
                   </Button>
                 </div>
               ) : (
-                <div className="p-4 bg-gradient-to-r from-sky-50 via-indigo-50/40 to-emerald-50/50 border border-sky-200/90 rounded-2xl space-y-3 shadow-xs">
+                <div className="p-4 bg-gradient-to-r from-[#FAF7F2] via-white to-[#F4EFE7] border border-[#C5A059]/45 rounded-2xl space-y-3 shadow-2xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      <ShieldCheck className="w-4 h-4 text-sky-700" />
-                      <span className="font-bold text-xs sm:text-sm text-slate-900">
+                      <ShieldCheck className="w-4 h-4 text-[#0F3D4C]" />
+                      <span className="font-extrabold text-xs sm:text-sm text-[#091E26]">
                         Sessão de Assinatura Eletrônica Ativa
                       </span>
                     </div>
@@ -5406,17 +5510,17 @@ export default function GuestPreCheckin() {
                     </div>
                   </div>
 
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    Esta sessão possui <strong>validade máxima de 2 horas</strong> nos termos da <strong>MP nº 2.200-2/2001</strong> e <strong>Lei nº 14.063/2020</strong>. Seus metadados forenses de IP, dispositivo e carimbo de tempo serão vinculados ao hash criptográfico SHA-256 da FNRH.
+                  <p className="text-xs text-[#5B6673] leading-relaxed">
+                    Esta sessão possui <strong className="text-[#091E26]">validade máxima de 2 horas</strong> nos termos da <strong className="text-[#091E26]">MP nº 2.200-2/2001</strong> e <strong className="text-[#091E26]">Lei nº 14.063/2020</strong>. Seus metadados forenses de IP, dispositivo e carimbo de tempo serão vinculados ao hash criptográfico SHA-256 da FNRH.
                   </p>
 
-                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-sky-200/60 text-xs">
+                  <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E0D5] text-xs">
                     <button
                       type="button"
                       onClick={handleCopyLink}
-                      className="inline-flex items-center gap-1.5 text-[11px] font-bold text-sky-700 hover:text-sky-900 bg-white/80 hover:bg-white px-3 py-1.5 rounded-lg border border-sky-200 transition-colors shadow-2xs"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#0F3D4C] hover:text-[#091E26] bg-white hover:bg-[#FAF7F2] px-3 py-1.5 rounded-lg border border-[#C5A059]/50 transition-colors shadow-2xs"
                     >
-                      <Copy className="w-3.5 h-3.5" />
+                      <Copy className="w-3.5 h-3.5 text-[#C5A059]" />
                       <span>{copiedLink ? "✓ Link Copiado!" : "Copiar Link para Celular"}</span>
                     </button>
 
@@ -5424,7 +5528,7 @@ export default function GuestPreCheckin() {
                       type="button"
                       onClick={() => ensureOrRefreshToken(true)}
                       disabled={isRefreshingToken}
-                      className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 hover:text-slate-900 hover:bg-slate-100 px-2.5 py-1.5 rounded-lg transition-colors"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#5B6673] hover:text-[#091E26] hover:bg-[#F4EFE7] px-2.5 py-1.5 rounded-lg transition-colors"
                     >
                       <RefreshCw className={`w-3 h-3 ${isRefreshingToken ? 'animate-spin' : ''}`} />
                       <span>Reiniciar 2 Horas</span>
@@ -5433,15 +5537,15 @@ export default function GuestPreCheckin() {
                 </div>
               )}
 
-              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
                 Assine com o dedo ou mouse na área abaixo confirmando a exatidão dos seus dados:
               </p>
 
               {/* CANVAS DE ASSINATURA */}
-              <div className="bg-white rounded-2xl p-2 border-2 border-slate-200 overflow-hidden relative touch-none shadow-inner">
+              <div className="bg-white rounded-2xl p-2 border-2 border-[#E7E0D5] focus-within:border-[#C5A059] overflow-hidden relative touch-none shadow-inner">
                 {isTokenSessionExpired && (
-                  <div className="absolute inset-0 bg-slate-900/60 backdrop-blur-2xs z-10 flex flex-col items-center justify-center text-center p-4 space-y-2">
-                    <Clock className="w-6 h-6 text-amber-300" />
+                  <div className="absolute inset-0 bg-[#091E26]/75 backdrop-blur-2xs z-10 flex flex-col items-center justify-center text-center p-4 space-y-2">
+                    <Clock className="w-6 h-6 text-[#E5C98B]" />
                     <span className="text-xs font-bold text-white max-w-xs">
                       Sessão de assinatura de 2 horas expirada.
                     </span>
@@ -5450,7 +5554,7 @@ export default function GuestPreCheckin() {
                       size="sm"
                       onClick={() => ensureOrRefreshToken(true)}
                       disabled={isRefreshingToken}
-                      className="bg-white text-slate-900 hover:bg-slate-100 text-xs font-bold rounded-xl h-8 px-3"
+                      className="bg-[#C5A059] text-[#091E26] hover:bg-[#b58e45] text-xs font-extrabold rounded-xl h-8 px-3"
                     >
                       <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingToken ? 'animate-spin' : ''}`} />
                       <span>Renovar Sessão (+2h)</span>
@@ -5475,24 +5579,24 @@ export default function GuestPreCheckin() {
                   type="button"
                   onClick={clearCanvas}
                   disabled={isTokenSessionExpired}
-                  className="absolute bottom-2 right-2 text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold px-2.5 py-1 rounded-lg transition-colors disabled:opacity-30"
+                  className="absolute bottom-2 right-2 text-[10px] bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-[#E7E0D5] text-[#0F3D4C] font-bold px-2.5 py-1 rounded-lg transition-colors disabled:opacity-30"
                 >
                   Limpar Assinatura
                 </button>
               </div>
 
               {/* 📱 Autenticação de Posse via WhatsApp (2FA) */}
-              <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50/80 via-teal-50/50 to-sky-50/80 border border-emerald-300 rounded-2xl space-y-3.5 shadow-xs">
+              <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50/85 via-[#FAF7F2] to-emerald-50/50 border border-emerald-300/80 rounded-2xl space-y-3.5 shadow-2xs">
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs shrink-0">
-                      <MessageCircle className="w-4 h-4" />
+                      <WhatsAppIcon className="w-4 h-4" />
                     </div>
                     <div>
-                      <span className="font-bold text-xs sm:text-sm text-slate-900 block leading-tight">
+                      <span className="font-extrabold text-xs sm:text-sm text-[#091E26] block leading-tight">
                         Código de Segurança no WhatsApp (2FA)
                       </span>
-                      <span className="text-[11px] text-slate-600 block mt-0.5">
+                      <span className="text-[11px] text-[#5B6673] block mt-0.5">
                         {otpSent
                           ? (otpChannel === "whatsapp" 
                               ? `Enviado para o WhatsApp de ${fullName ? fullName.split(" ")[0] : `Hóspede ${selectedGuestIndex}`}: ${otpMaskedPhone || phone || ""}` 
@@ -5510,28 +5614,28 @@ export default function GuestPreCheckin() {
                     </div>
                   </div>
                   {otpVerified && whatsappOtpInput.length === 6 ? (
-                    <Badge className="bg-emerald-600 text-white border-emerald-600 text-[10px] font-bold py-0.5 px-2.5 flex items-center gap-1 shadow-2xs">
+                    <Badge className="bg-emerald-600 text-white border-emerald-600 text-[10px] font-bold py-0.5 px-2.5 rounded-full flex items-center gap-1 shadow-2xs">
                       <CheckCircle2 className="w-3 h-3 text-white" />
                       ✓ Código Autenticado
                     </Badge>
                   ) : whatsappOtpInput.length === 6 ? (
-                    <Badge className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px] font-bold py-0.5 px-2 flex items-center gap-1">
+                    <Badge className="bg-emerald-100 text-emerald-800 border-emerald-300 text-[10px] font-bold py-0.5 px-2 rounded-full flex items-center gap-1">
                       <CheckCircle2 className="w-3 h-3 text-emerald-600" />
                       Código Preenchido
                     </Badge>
                   ) : otpSent ? (
-                    <Badge className="bg-amber-100 text-amber-800 border-amber-300 text-[10px] font-bold py-0.5 px-2 flex items-center gap-1">
+                    <Badge className="bg-amber-100 text-amber-800 border-amber-300 text-[10px] font-bold py-0.5 px-2 rounded-full flex items-center gap-1">
                       <Clock className="w-3 h-3 text-amber-600" />
                       Aguardando Código
                     </Badge>
                   ) : (
-                    <Badge className="bg-slate-100 text-slate-700 border-slate-300 text-[10px] font-bold py-0.5 px-2">
+                    <Badge className="bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5] text-[10px] font-bold py-0.5 px-2 rounded-full">
                       Validação Pendente
                     </Badge>
                   )}
                 </div>
 
-                <p className="text-xs text-slate-600 leading-relaxed">
+                <p className="text-xs text-[#5B6673] leading-relaxed">
                   {otpSent
                     ? "Para conferir validade jurídica à sua assinatura (Lei 14.063/2020), enviamos um código de 6 dígitos. Toque em 'Preencher na Tela' no seu WhatsApp (ou responda a mensagem com o código) para preenchimento automático, ou digite abaixo:"
                     : "Para conferir validade jurídica à sua assinatura (Lei 14.063/2020), clique em 'Enviar Código no WhatsApp' abaixo (ou digite o código caso já tenha recebido nos últimos 10 minutos):"}
@@ -5568,7 +5672,7 @@ export default function GuestPreCheckin() {
                         setOtpError(null)
                       }}
                       placeholder="000000"
-                      className="text-center font-mono text-xl sm:text-2xl tracking-[0.4em] font-black h-12 bg-white border-2 border-emerald-300 focus:border-emerald-600 focus:ring-emerald-500 rounded-xl shadow-inner text-slate-900"
+                      className="text-center font-mono text-xl sm:text-2xl tracking-[0.4em] font-black h-12 bg-white border-2 border-emerald-300 focus:border-emerald-600 focus:ring-emerald-500 rounded-xl shadow-inner text-[#091E26]"
                     />
                     {whatsappOtpInput.length === 6 && (
                       <CheckCircle2 className="w-5 h-5 text-emerald-600 absolute right-3 top-3.5" />
@@ -5610,13 +5714,13 @@ export default function GuestPreCheckin() {
                 </div>
 
                 {/* Link de Contingência: Receber por E-mail */}
-                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] pt-1 border-t border-emerald-200/60 text-slate-500">
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] pt-2 border-t border-emerald-200/60 text-[#5B6673]">
                   <span>Não recebeu o código no WhatsApp?</span>
                   <button
                     type="button"
                     onClick={() => handleSendOtp("email", true)}
                     disabled={otpLoading}
-                    className="text-sky-700 hover:text-sky-900 font-bold hover:underline"
+                    className="text-[#0F3D4C] hover:text-[#091E26] font-bold hover:underline"
                   >
                     Receber código por E-mail →
                   </button>
@@ -5626,42 +5730,43 @@ export default function GuestPreCheckin() {
               )}
 
               {/* 🔒 Card de Segurança da Informação & Conformidade LGPD */}
-              <div className="p-4 sm:p-5 bg-slate-900 border border-sky-500/40 rounded-2xl text-slate-200 space-y-3 shadow-lg">
-                <div className="flex items-center gap-2 text-sky-400 font-bold text-sm">
-                  <Lock className="w-5 h-5 text-sky-400 shrink-0" />
+              <div className="p-4 sm:p-5 bg-gradient-to-br from-[#091E26] via-[#0D2B36] to-[#091E26] border border-[#C5A059]/45 rounded-2xl text-slate-200 space-y-3 shadow-lg">
+                <div className="flex items-center gap-2 text-[#E5C98B] font-extrabold text-sm">
+                  <Lock className="w-5 h-5 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span>Seus dados e documentos estão protegidos</span>
                 </div>
-                <p className="text-xs text-slate-300 leading-relaxed">
+                <p className="text-xs text-slate-200/90 leading-relaxed">
                   Suas informações são coletadas para cumprimento de obrigação legal regulatória (FNRH - Lei Geral do Turismo nº 11.771/2008 e Decreto nº 7.381/2010) e execução do contrato de hospedagem (Art. 7º, II e V da LGPD).
                 </p>
-                <div className="space-y-1.5 text-[11px] text-slate-300 bg-slate-950/70 p-3 rounded-xl border border-slate-800">
+                <div className="space-y-1.5 text-[11px] text-slate-200/90 bg-[#07161D]/75 p-3 rounded-xl border border-[#C5A059]/25">
                   <div className="flex items-start gap-1.5">
-                    <span className="font-bold text-sky-300">• Segurança:</span>
+                    <span className="font-bold text-[#E5C98B]">• Segurança:</span>
                     <span>O tráfego e o armazenamento são protegidos por criptografia de ponta a ponta.</span>
                   </div>
                   <div className="flex items-start gap-1.5">
-                    <span className="font-bold text-sky-300">• Uso restrito:</span>
+                    <span className="font-bold text-[#E5C98B]">• Uso restrito:</span>
                     <span>Acesso limitado exclusivamente à gestão da hospedagem e autoridades competentes conforme exigido em lei. Seus dados nunca são comercializados.</span>
                   </div>
                   <div className="flex items-start gap-1.5">
-                    <span className="font-bold text-sky-300">• Seus direitos:</span>
+                    <span className="font-bold text-[#E5C98B]">• Seus direitos:</span>
                     <span>Você pode revisar ou atualizar seus dados cadastrais a qualquer momento.</span>
                   </div>
                 </div>
-                <div 
-                  className="text-[11px] text-sky-400 cursor-pointer hover:underline flex items-center gap-1 font-medium"
+                <button
+                  type="button"
+                  className="text-[11px] text-[#E5C98B] hover:text-white cursor-pointer hover:underline flex items-center gap-1.5 font-semibold"
                   onClick={() => { setTermsModalTab("rules"); setTermsModalOpen(true); }}
                 >
-                  <FileText className="w-3.5 h-3.5 shrink-0" />
+                  <FileText className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
                   <span>Acesse nossa Política de Privacidade para mais detalhes</span>
-                </div>
+                </button>
               </div>
 
               {/* 📜 Checkboxes Regulatórios e LGPD */}
-              <div className="space-y-2.5 p-4 bg-slate-50/90 rounded-2xl border border-slate-200">
+              <div className="space-y-2.5 p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
                 {/* Checkbox 1: Obrigatório */}
                 <label className={`flex items-start gap-3 p-3.5 rounded-xl border transition-all cursor-pointer select-none ${
-                  legalDeclarationAccepted ? "bg-emerald-50/80 border-emerald-300 text-emerald-950 ring-2 ring-emerald-500/20" : "bg-white border-slate-200 hover:border-slate-300"
+                  legalDeclarationAccepted ? "bg-emerald-50/85 border-emerald-300 text-emerald-950 ring-2 ring-emerald-500/20" : "bg-white border-[#E7E0D5] hover:border-[#C5A059]/70"
                 }`}>
                   <input 
                     type="checkbox" 
@@ -5672,27 +5777,27 @@ export default function GuestPreCheckin() {
                       setAcceptedContract(e.target.checked)
                     }}
                     required
-                    className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 mt-0.5 shrink-0"
+                    className="w-4 h-4 rounded border-[#C5A059] accent-emerald-600 text-emerald-600 focus:ring-emerald-500 mt-0.5 shrink-0"
                   />
-                  <div className="text-xs text-slate-700 leading-relaxed">
-                    <span className="font-bold text-slate-900 block mb-0.5">
+                  <div className="text-xs text-[#1E293B] leading-relaxed">
+                    <span className="font-extrabold text-[#091E26] block mb-0.5">
                       Declaração Obrigatória de Veracidade e LGPD *
                     </span>
-                    <p className="text-slate-800 font-medium">
+                    <p className="text-[#1E293B] font-medium">
                       Declaro que as informações prestadas são verdadeiras e estou ciente dos termos de hospedagem e política de privacidade/LGPD.
                     </p>
-                    <div className="mt-1.5 flex flex-wrap gap-2 text-[11px]">
+                    <div className="mt-1.5 flex flex-wrap gap-3 text-[11px]">
                       <button 
                         type="button" 
                         onClick={(e) => { e.preventDefault(); setTermsModalTab("rules"); setTermsModalOpen(true); }}
-                        className="text-sky-600 hover:underline font-bold inline"
+                        className="text-[#0F3D4C] hover:text-[#091E26] underline decoration-[#C5A059] underline-offset-2 font-bold inline cursor-pointer"
                       >
                         [Regras do Edifício]
                       </button>
                       <button 
                         type="button" 
                         onClick={(e) => { e.preventDefault(); setTermsModalTab("contract"); setTermsModalOpen(true); }}
-                        className="text-indigo-600 hover:underline font-bold inline"
+                        className="text-[#0F3D4C] hover:text-[#091E26] underline decoration-[#C5A059] underline-offset-2 font-bold inline cursor-pointer"
                       >
                         [Termos de Hospedagem]
                       </button>
@@ -5702,19 +5807,19 @@ export default function GuestPreCheckin() {
 
                 {/* Checkbox 2: Opcional (Opt-in Marketing) */}
                 <label className={`flex items-start gap-3 p-3.5 rounded-xl border transition-all cursor-pointer select-none ${
-                  optInMarketing ? "bg-sky-50/80 border-sky-300 text-sky-950 ring-2 ring-sky-500/20" : "bg-white border-slate-200 hover:border-slate-300"
+                  optInMarketing ? "bg-[#F4EFE7] border-[#C5A059]/70 text-[#091E26] ring-2 ring-[#C5A059]/20" : "bg-white border-[#E7E0D5] hover:border-[#C5A059]/70"
                 }`}>
                   <input 
                     type="checkbox" 
                     checked={optInMarketing} 
                     onChange={e => setOptInMarketing(e.target.checked)}
-                    className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500 mt-0.5 shrink-0"
+                    className="w-4 h-4 rounded border-[#C5A059] accent-[#0F3D4C] text-[#0F3D4C] focus:ring-[#0F3D4C] mt-0.5 shrink-0"
                   />
-                  <div className="text-xs text-slate-700 leading-relaxed">
-                    <span className="font-bold text-slate-900 block mb-0.5">
+                  <div className="text-xs text-[#1E293B] leading-relaxed">
+                    <span className="font-extrabold text-[#091E26] block mb-0.5">
                       Comunicações e Benefícios Exclusivos (Opcional)
                     </span>
-                    <p className="text-slate-600">
+                    <p className="text-[#5B6673]">
                       Aceito receber novidades, benefícios e comunicações sobre futuras estadias via WhatsApp ou E-mail.
                     </p>
                   </div>
@@ -5723,16 +5828,18 @@ export default function GuestPreCheckin() {
 
               <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-2">
                 <Button 
+                  type="button"
                   variant="outline" 
                   onClick={() => setStep(2)} 
-                  className="border-slate-200 text-slate-700 font-bold text-xs h-11 sm:h-12 rounded-xl bg-white hover:bg-slate-50 w-full sm:w-auto"
+                  className="border-[#E7E0D5] text-[#0F3D4C] font-bold text-xs h-11 sm:h-12 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] w-full sm:w-auto"
                 >
-                  <ArrowLeft className="w-4 h-4 mr-1 shrink-0" /> Voltar
+                  <ArrowLeft className="w-4 h-4 mr-1 text-[#C5A059] shrink-0" /> Voltar
                 </Button>
                 <Button 
+                  type="button"
                   disabled={loading || !legalDeclarationAccepted || (!isGovTriagemMode && (!signatureData || isTokenSessionExpired || whatsappOtpInput.trim().length !== 6))}
                   onClick={handleSubmit} 
-                  className="w-full sm:w-auto sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md shadow-emerald-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="w-full sm:w-auto sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md shadow-emerald-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <ShieldCheck className="w-4 h-4 shrink-0" />
                   <span>
@@ -5751,28 +5858,41 @@ export default function GuestPreCheckin() {
         </Card>
       </main>
 
-      {/* Modal: Regras da Casa & Termos Contratuais (Com Abas) */}
+      {/* Rodapé institucional CorpFlats */}
+      <footer className="bg-white border-t border-[#E7E0D5] py-6 px-4 text-center text-xs text-[#5B6673] space-y-1.5 mt-auto">
+        <div className="flex items-center justify-center gap-2 font-bold text-sm text-[#091E26]" translate="no">
+          <CorpFlatsIcon className="w-6 h-6" />
+          <CorpFlatsWordmark className="text-xs text-[#0F3D4C]" />
+          <span className="text-[#D6CCBD]">•</span>
+          <span className="text-[#5B6673] font-semibold text-xs">Check-in Digital</span>
+        </div>
+        <p className="text-[10.5px] text-[#5B6673]/80">
+          Edifício Soho Residence Service • Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ • Portaria 24 horas
+        </p>
+      </footer>
+
+      {/* Modal: Regras da Casa & Termos Contratuais (Com Abas — Harmonizado com Área do Hóspede) */}
       <Dialog open={termsModalOpen} onOpenChange={setTermsModalOpen}>
-        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-white border border-slate-200 text-slate-900 rounded-3xl shadow-2xl">
+        <DialogContent className="sm:max-w-2xl max-h-[85vh] overflow-y-auto bg-white border border-[#E7E0D5] text-[#091E26] rounded-[26px] p-5 sm:p-6 shadow-2xl">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-lg font-bold text-slate-900">
-              <ShieldCheck className="w-5 h-5 text-sky-600 shrink-0" />
+            <DialogTitle className="flex items-center gap-2 text-lg font-extrabold text-[#091E26]">
+              <ShieldCheck className="w-5 h-5 text-[#0F3D4C] shrink-0" />
               Regras da Casa & Termos Contratuais
             </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
+            <DialogDescription className="text-xs text-[#5B6673]">
               Consulte as regras de convivência do imóvel e as cláusulas contratuais da sua estadia na {brandName}.
             </DialogDescription>
           </DialogHeader>
 
           {/* Abas de Navegação */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 border-b border-slate-100 pb-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 p-1.5 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
             <button
               type="button"
               onClick={() => setTermsModalTab("rules")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors leading-snug ${
+              className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-colors leading-snug ${
                 termsModalTab === "rules"
-                  ? "bg-slate-900 text-white shadow-xs"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                  : "text-[#5B6673] hover:text-[#091E26]"
               }`}
             >
               🏡 1. Regras do Imóvel e Convivência
@@ -5780,17 +5900,17 @@ export default function GuestPreCheckin() {
             <button
               type="button"
               onClick={() => setTermsModalTab("contract")}
-              className={`px-3 py-2 rounded-xl text-xs font-bold transition-colors leading-snug ${
+              className={`px-3 py-2 rounded-xl text-xs font-extrabold transition-colors leading-snug ${
                 termsModalTab === "contract"
-                  ? "bg-indigo-600 text-white shadow-xs"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  ? "bg-[#091E26] text-[#E5C98B] shadow-2xs"
+                  : "text-[#5B6673] hover:text-[#091E26]"
               }`}
             >
               📜 2. Termos e Condições Contratuais
             </button>
           </div>
 
-          <div className="py-3 text-xs leading-relaxed text-slate-700 whitespace-pre-line bg-slate-50 p-4 rounded-2xl border border-slate-200/80 font-sans max-h-96 overflow-y-auto">
+          <div className="py-3 text-xs leading-relaxed text-[#1E293B] whitespace-pre-line bg-[#FAF7F2] p-4 rounded-2xl border border-[#E7E0D5] font-sans max-h-96 overflow-y-auto">
             {termsModalTab === "rules" ? (
               settings?.houseRules || "Regras de Convivência:\n• Check-in a partir das 14h / Check-out até 12h.\n• Acesso da Equipe & Não Perturbe: Nossa equipe pode entrar (com anúncio na porta) para conferência de frigobar, limpeza (quando contratada) e remoção de louças do café (a partir das 10h). Caso não deseje a entrada, ative o Modo Não Perturbe no Portal do Hóspede ou na TV do flat — se desativado, entendemos que está autorizado.\n• Silêncio após às 22h.\n• Proibido fumar dentro dos apartamentos e nas áreas comuns fechadas.\n• Utilização do estacionamento rotativo em vagas disponíveis."
             ) : (
@@ -5806,7 +5926,7 @@ export default function GuestPreCheckin() {
                 setAcceptedContract(true)
                 setTermsModalOpen(false)
               }} 
-              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-11 rounded-xl shadow-md"
+              className="w-full bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs h-11 rounded-xl shadow-md"
             >
               ✓ Li e Aceito Ambos os Termos
             </Button>

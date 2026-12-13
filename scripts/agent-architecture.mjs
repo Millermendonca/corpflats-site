@@ -1887,8 +1887,14 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     prefNorm.includes('solteiro') ||
     prefNorm.includes('twin') ||
     prefNorm.includes('duas');
-  const twinFeeUnit = Number(bedCfg.twinFeeAmount ?? bedCfg.twinPreparationFeeAmount ?? 30);
-  const twinFeeType = bedCfg.twinFeeType || bedCfg.twinPreparationFeeType || 'per_stay';
+  const hasCanonicalTwinPerNight =
+    tarSettings.twinSurchargePerNight !== undefined && Number.isFinite(Number(tarSettings.twinSurchargePerNight));
+  const twinFeeUnit = hasCanonicalTwinPerNight
+    ? Math.max(0, Number(tarSettings.twinSurchargePerNight))
+    : Number(bedCfg.twinFeeAmount ?? bedCfg.twinPreparationFeeAmount ?? 20);
+  const twinFeeType = hasCanonicalTwinPerNight
+    ? 'per_night'
+    : (bedCfg.twinFeeType || bedCfg.twinPreparationFeeType || 'per_night');
   const twinFee =
     wantsTwin && twinFeeUnit > 0
       ? Number((twinFeeType === 'per_night' ? twinFeeUnit * diarias : twinFeeUnit).toFixed(2))
@@ -1900,6 +1906,22 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     siteCfg.pricing?.breakfastSurchargePerGuest ??
     20.0
   );
+  const comCafeExtraGuestNet = Number(
+    tarSettings.comCafeExtraGuestNet ??
+    wbpSettings.comCafeExtraGuestNet ??
+    valorCafeInternoPorPessoaDia ??
+    20.0
+  );
+  const independentComCafeBase = Number(
+    tarSettings.comCafeBaseRate ??
+    wbpSettings.comCafeBaseRate ??
+    0
+  );
+  const hasIndependentComCafeRate = Number.isFinite(independentComCafeBase) && independentComCafeBase > 0;
+  const comCafeOverridesMap =
+    tarSettings.comCafeOverrides && typeof tarSettings.comCafeOverrides === 'object'
+      ? tarSettings.comCafeOverrides
+      : {};
   const extraBedUnit = Number(
     wbpSettings.extraBedFee ??
     siteCfg.extraBedConfig?.feeAmount ??
@@ -1945,6 +1967,7 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
   const weekendPct = Number(tarSettings.weekendMarkupPct ?? wbpSettings.weekendMarkupPct ?? 0.15);
 
   const baseNightlyRates = [];
+  const baseComCafe1HNightlyRates = [];
   const startObj = new Date(`${checkin}T12:00:00Z`);
   for (let i = 0; i < diarias; i++) {
     const curObj = new Date(startObj.getTime() + i * 86400000);
@@ -1954,31 +1977,64 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
       (o) =>
         o &&
         o.date === dStr &&
+        String(o.planId || '').toLowerCase().trim() !== 'com_cafe' &&
         (!o.flatId || String(o.flatId).toLowerCase() === 'all') &&
         (!o.channel || ['all', 'direct', 'whatsapp', 'site'].includes(String(o.channel).toLowerCase()))
     );
 
+    let semCafeNight;
     if (matchedOverride && matchedOverride.rate != null) {
-      baseNightlyRates.push(Number(Number(matchedOverride.rate).toFixed(2)));
-      continue;
-    }
+      semCafeNight = Number(Number(matchedOverride.rate).toFixed(2));
+    } else {
+      let baseNight = 216.49;
+      if (tarSettings.mode === 'manual' && tarSettings.baseDailyRate != null) {
+        baseNight = Number(tarSettings.baseDailyRate);
+      } else if (wbpState) {
+        const mIdx = curObj.getUTCMonth();
+        const customSeason = wbpState.seasonalityOverrides?.[mIdx] ?? wbpState.seasonalityOverrides?.[String(mIdx)];
+        const factor = typeof customSeason === 'number'
+          ? customSeason
+          : (customSeason?.factor != null ? Number(customSeason.factor) : (STANDARD_SEBRAE_SEASONALITY_FACTORS[mIdx]?.factor ?? 1.0));
+        baseNight = Number((sebraeCalc.tarifaMinima * factor).toFixed(2));
+      }
 
-    let baseNight = 216.49;
-    if (tarSettings.mode === 'manual' && tarSettings.baseDailyRate != null) {
-      baseNight = Number(tarSettings.baseDailyRate);
-    } else if (wbpState) {
-      const mIdx = curObj.getUTCMonth();
-      const customSeason = wbpState.seasonalityOverrides?.[mIdx] ?? wbpState.seasonalityOverrides?.[String(mIdx)];
-      const factor = typeof customSeason === 'number'
-        ? customSeason
-        : (customSeason?.factor != null ? Number(customSeason.factor) : (STANDARD_SEBRAE_SEASONALITY_FACTORS[mIdx]?.factor ?? 1.0));
-      baseNight = Number((sebraeCalc.tarifaMinima * factor).toFixed(2));
+      const dow = curObj.getUTCDay();
+      const isWeekend = dow === 5 || dow === 6;
+      const withWeekend = isWeekend ? baseNight * (1 + weekendPct) : baseNight;
+      semCafeNight = Number(withWeekend.toFixed(2));
     }
+    baseNightlyRates.push(semCafeNight);
 
-    const dow = curObj.getUTCDay();
-    const isWeekend = dow === 5 || dow === 6;
-    const withWeekend = isWeekend ? baseNight * (1 + weekendPct) : baseNight;
-    baseNightlyRates.push(Number(withWeekend.toFixed(2)));
+    // #INS-122: Tarifário V2.0 Com Café independente (espelha calculateCanonicalDirectStayQuote)
+    const directComCafeOv =
+      overrides.find(
+        (o) =>
+          o &&
+          o.date === dStr &&
+          String(o.planId || '').toLowerCase().trim() === 'com_cafe' &&
+          (!o.flatId || String(o.flatId).toLowerCase() === 'all') &&
+          ['direct', 'whatsapp', 'site'].includes(String(o.channel || '').toLowerCase()) &&
+          Number(o.rate) > 0
+      ) ||
+      overrides.find(
+        (o) =>
+          o &&
+          o.date === dStr &&
+          String(o.planId || '').toLowerCase().trim() === 'com_cafe' &&
+          (!o.flatId || String(o.flatId).toLowerCase() === 'all') &&
+          (!o.channel || String(o.channel).toLowerCase() === 'all') &&
+          Number(o.rate) > 0
+      );
+    const globalComCafeOv = comCafeOverridesMap[dStr];
+    if (directComCafeOv && Number(directComCafeOv.rate) > 0) {
+      baseComCafe1HNightlyRates.push({ rate1H: Number(Number(directComCafeOv.rate).toFixed(2)), independent: true });
+    } else if (globalComCafeOv !== undefined && globalComCafeOv !== null && Number(globalComCafeOv) > 0) {
+      baseComCafe1HNightlyRates.push({ rate1H: Number(Number(globalComCafeOv).toFixed(2)), independent: true });
+    } else if (hasIndependentComCafeRate) {
+      baseComCafe1HNightlyRates.push({ rate1H: Number(independentComCafeBase.toFixed(2)), independent: true });
+    } else {
+      baseComCafe1HNightlyRates.push({ rate1H: null, independent: false });
+    }
   }
 
   const somaBrutaSemCafe = Number(baseNightlyRates.reduce((acc, r) => acc + r, 0).toFixed(2));
@@ -1988,9 +2044,16 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
   const somaHospedagemSemCafe = Number(discountedNightlyRates.reduce((acc, r) => acc + r, 0).toFixed(2));
   const diariaMediaSemCafe = Number((somaHospedagemSemCafe / diarias).toFixed(2));
 
-  const comCafeNightlyRates = discountedNightlyRates.map((r) =>
-    Number((r + hospedes * valorCafeInternoPorPessoaDia).toFixed(2))
-  );
+  const comCafeNightlyRates = discountedNightlyRates.map((r, idx) => {
+    const ccMeta = baseComCafe1HNightlyRates[idx];
+    if (ccMeta?.independent && ccMeta.rate1H != null) {
+      const rate1HDiscounted =
+        descontoDuracaoPct > 0 ? Number((ccMeta.rate1H * (1 - descontoDuracaoPct)).toFixed(2)) : ccMeta.rate1H;
+      const extraGuestsAdd = Math.max(0, hospedes - 1) * comCafeExtraGuestNet;
+      return Number((rate1HDiscounted + extraGuestsAdd).toFixed(2));
+    }
+    return Number((r + hospedes * valorCafeInternoPorPessoaDia).toFixed(2));
+  });
   const somaHospedagemComCafe = Number(comCafeNightlyRates.reduce((acc, r) => acc + r, 0).toFixed(2));
   const diariaMediaComCafe = Number((somaHospedagemComCafe / diarias).toFixed(2));
 
@@ -8968,10 +9031,466 @@ export const ofertarDomingoSemPressaTool = {
   },
 };
 
+function normalizeOtaCodeForLookup(raw) {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^#+/, '')
+    .replace(/[^A-Z0-9_-]/g, '');
+}
+
+function stripOtaCodePrefix(code) {
+  return normalizeOtaCodeForLookup(code).replace(/^(?:ABB|BDC|AIRBNB|BOOKING|CHX)[-_:]?/, '');
+}
+
+function formatIsoDateBrShort(isoDate) {
+  const s = String(isoDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const [y, m, d] = s.split('-');
+  return `${d}/${m}/${y}`;
+}
+
+export const vincularReservaPorCodigoTool = {
+  name: 'vincular_reserva_por_codigo',
+  description:
+    'Localiza uma reserva existente (Airbnb, Booking.com ou direta) pelo código da reserva (ex: HMJ3DTXN39, 6021533858, RES-511-7790) ' +
+    'ou por canal + nome do titular + data de check-in, cadastra/vincula o WhatsApp atual do hóspede na reserva ' +
+    'e dispara imediatamente as mensagens oficiais da régua (boas-vindas, Manual do Hóspede em PDF e link do Pré-Check-in Digital). ' +
+    'Chame IMEDIATAMENTE sempre que um cliente enviar um código de reserva (ex: "Airbnb HMJ3DTXN39") ou avisar que acabou de reservar pela OTA.',
+  allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN', 'IN_STAY_CONCIERGE', 'POS_CHECKOUT'],
+  parametersSchema: {
+    type: 'OBJECT',
+    properties: {
+      codigo_reserva: {
+        type: 'STRING',
+        description:
+          'Código da reserva informado pelo hóspede (ex: HMJ3DTXN39 do Airbnb, número de confirmação da Booking.com como 6021533858, ou código interno RES-511-7790). Remova prefixos como # ou o nome da plataforma.',
+      },
+      canal: {
+        type: 'STRING',
+        description: 'Canal/plataforma mencionado pelo hóspede, se houver (ex: airbnb, booking, site, whatsapp).',
+      },
+      nome_titular: {
+        type: 'STRING',
+        description: 'Nome completo ou parcial do titular da reserva, se informado.',
+      },
+      data_checkin: {
+        type: 'STRING',
+        description: 'Data de check-in mencionada (YYYY-MM-DD ou natural, ex: hoje, amanhã, 12/12), caso o hóspede não tenha o código.',
+      },
+    },
+    required: [],
+  },
+  async execute(args, context) {
+    try {
+      const db = context.runtime?.db;
+      const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
+      const senderDigits = normalizePhoneDigits(context.telefone_remetente || '');
+      const todayIso = String(context.data_hora_atual || getBrasiliaIsoAndDate().isoNow).slice(0, 10);
+      const nowMs = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+      const baseUrl = String(
+        db?.settings?.baseUrl ||
+        (typeof process !== 'undefined' && (process.env?.APP_BASE_URL || process.env?.SERVER_BASE_URL)) ||
+        'https://corpflats.com.br'
+      ).replace(/\/+$/, '');
+
+      const rawCodeInput = String(args?.codigo_reserva || '').trim();
+      const normalizedCode = normalizeOtaCodeForLookup(rawCodeInput);
+      const strippedCode = stripOtaCodePrefix(normalizedCode);
+      const channelHint = String(args?.canal || '').toLowerCase().trim();
+      const guestNameHint = String(args?.nome_titular || '').trim();
+      const resolvedCheckinHint = args?.data_checkin
+        ? resolveNaturalDateInput(String(args.data_checkin), context.data_hora_atual)
+        : '';
+
+      if (!normalizedCode && !guestNameHint && !resolvedCheckinHint) {
+        const msgInsuf =
+          'Peça com cordialidade ao hóspede o código da reserva (ex.: código do Airbnb começando com HM, número da Booking.com ou código RES-) — ou o nome do titular junto com a data de check-in — para localizar a reserva e enviar o link do Pré-Check-in Digital agora mesmo.';
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'DADOS_INSUFICIENTES_VINCULO',
+          instrucao_para_ia: msgInsuf,
+          instrucao_resposta_ia: msgInsuf,
+        };
+      }
+
+      if (!senderDigits || senderDigits.length < 10) {
+        const msgNoPhone =
+          'Peça educadamente ao hóspede para confirmar o número de WhatsApp com DDD para vincularmos a reserva.';
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'TELEFONE_REMETENTE_INVALIDO',
+          instrucao_para_ia: msgNoPhone,
+          instrucao_resposta_ia: msgNoPhone,
+        };
+      }
+
+      const reservationMatchesCode = (r) => {
+        if (!r || !normalizedCode) return false;
+        const cands = [
+          r.otaReservationCode,
+          r.ota_reservation_code,
+          r.externalOrderId,
+          r.wbpBookingId,
+          r.channexUniqueId,
+          r.code,
+          r.reservationCode,
+        ]
+          .filter(Boolean)
+          .map((v) => normalizeOtaCodeForLookup(String(v)));
+        return cands.some(
+          (c) =>
+            c === normalizedCode ||
+            (strippedCode.length >= 6 && stripOtaCodePrefix(c) === strippedCode)
+        );
+      };
+
+      const normSimple = (s) =>
+        String(s || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .trim();
+
+      let targetRes = null;
+      let matchedBy = null;
+
+      // 1. Busca exata por código (OTA ou PMS), priorizando reservas ativas/futuras
+      if (normalizedCode) {
+        const codeMatches = reservations.filter(reservationMatchesCode);
+        const activeCodeMatches = codeMatches.filter((r) => isReservationActiveOrFuture(r, todayIso, nowMs));
+        if (activeCodeMatches.length > 0) {
+          targetRes = activeCodeMatches[0];
+          matchedBy = 'codigo';
+        } else if (codeMatches.length > 0) {
+          const endedRes = codeMatches[0];
+          const endedSt = String(endedRes.status || '').toLowerCase().trim();
+          const msgEnded =
+            `Explique com cordialidade ao hóspede que localizamos a reserva com o código *${rawCodeInput || normalizedCode}*, ` +
+            `mas ela consta como encerrada/cancelada no sistema (status: ${endedSt || 'encerrada'}, check-out ${formatIsoDateBrShort(endedRes.checkoutDate)}). ` +
+            `Caso ele tenha uma nova reserva ativa, peça o novo código para vincularmos agora mesmo.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'RESERVA_ENCERRADA_OU_CANCELADA',
+            dados: {
+              codigo_informado: normalizedCode,
+              reserva_id: endedRes.code || String(endedRes.id),
+              status_reserva: endedSt || 'encerrada',
+            },
+            instrucao_para_ia: msgEnded,
+            instrucao_resposta_ia: msgEnded,
+          };
+        }
+      }
+
+      // 2. Fallback seguro sem código: SOMENTE quando houver match único e inequívoco em reserva ativa/futura SEM telefone cadastrado
+      if (!targetRes && (guestNameHint || resolvedCheckinHint)) {
+        const nameToUse = guestNameHint || context.runtime?.conversation?.name || '';
+        const nameTokens = normSimple(nameToUse)
+          .split(/\s+/)
+          .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t));
+
+        const activePool = reservations.filter((r) => {
+          if (!isReservationActiveOrFuture(r, todayIso, nowMs)) return false;
+          const existingPh = normalizePhoneDigits(
+            r.guestPhone || r.whatsappPhone || r.phone || r.guests?.[0]?.phone || ''
+          );
+          if (existingPh.length >= 8 && !phonesMatch(existingPh, senderDigits)) return false;
+          if (channelHint) {
+            const rc = String(r.channel || r.source || '').toLowerCase();
+            if (channelHint.includes('airbnb') && !rc.includes('airbnb')) return false;
+            if (channelHint.includes('booking') && !rc.includes('booking')) return false;
+          }
+          if (resolvedCheckinHint && String(r.checkinDate || '').slice(0, 10) !== resolvedCheckinHint) {
+            return false;
+          }
+          if (nameTokens.length > 0) {
+            const resNameNorm = normSimple(r.guestName || '');
+            const resTokens = resNameNorm.split(/\s+/).filter(Boolean);
+            const matchedTokCount = nameTokens.filter((tk) => resTokens.includes(tk)).length;
+            if (matchedTokCount === 0) return false;
+          } else {
+            return false;
+          }
+          return true;
+        });
+
+        if (activePool.length === 1) {
+          targetRes = activePool[0];
+          matchedBy = 'nome_e_data';
+        } else if (activePool.length > 1) {
+          const msgAmbig =
+            'Informe com cordialidade que há mais de uma reserva compatível no sistema para estes dados e peça o código da reserva (ex.: código do Airbnb começando com HM ou número da Booking.com) para vincular corretamente o seu WhatsApp.';
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'AMBIGUIDADE_VINCULO_OTA',
+            instrucao_para_ia: msgAmbig,
+            instrucao_resposta_ia: msgAmbig,
+          };
+        }
+      }
+
+      if (!targetRes) {
+        await notifyAdminWhatsApp({
+          nivel_urgencia: 'BAIXA',
+          categoria: 'VINCULO_CODIGO_NAO_ENCONTRADO',
+          hospede_nome: guestNameHint || context.hospede?.nome || context.runtime?.conversation?.name || 'Hóspede',
+          telefone: context.telefone_remetente,
+          resumo:
+            `Hóspede tentou vincular reserva OTA/PMS via WhatsApp (${normalizedCode || 'sem código'}` +
+            `${channelHint ? `, canal=${channelHint}` : ''}${guestNameHint ? `, nome=${guestNameHint}` : ''}` +
+            `${resolvedCheckinHint ? `, check-in=${resolvedCheckinHint}` : ''}), mas nenhuma reserva ativa compatível foi encontrada no sistema.`,
+          context,
+        });
+        const msgNotFound =
+          `Explique com cordialidade que ainda não localizamos uma reserva ativa com ` +
+          `${normalizedCode ? `o código *${normalizedCode}*` : 'os dados informados'} no sistema. ` +
+          `Caso a reserva tenha acabado de ser concluída na plataforma, ela pode levar alguns instantes para sincronizar; peça gentilmente que confirme o código da reserva (ou o nome completo do titular e a data de check-in) e avise que nossa equipe já foi notificada para conferir.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'CODIGO_RESERVA_NAO_ENCONTRADO',
+          dados: {
+            codigo_informado: normalizedCode || null,
+            canal: channelHint || null,
+          },
+          instrucao_para_ia: msgNotFound,
+          instrucao_resposta_ia: msgNotFound,
+        };
+      }
+
+      const resCode = String(targetRes.code || targetRes.reservationCode || `RES-${targetRes.flatNumber || 'SN'}-${targetRes.id}`);
+      const otaCode = String(targetRes.otaReservationCode || targetRes.ota_reservation_code || '').trim();
+      const canalLabel = formatReservationChannelLabel(targetRes);
+      const checkinBr = formatIsoDateBrShort(targetRes.checkinDate);
+      const checkoutBr = formatIsoDateBrShort(targetRes.checkoutDate);
+      const linkPreCheckin = `${baseUrl}/pre-checkin/${resCode}`;
+
+      const existingPhone = normalizePhoneDigits(
+        targetRes.guestPhone || targetRes.whatsappPhone || targetRes.phone || targetRes.guests?.[0]?.phone || ''
+      );
+
+      // Trava de segurança: nunca sobrescrever silenciosamente uma reserva que já possui OUTRO telefone cadastrado
+      if (existingPhone && existingPhone.length >= 8 && !phonesMatch(existingPhone, senderDigits)) {
+        await notifyAdminWhatsApp({
+          nivel_urgencia: 'MEDIA',
+          categoria: 'VINCULO_RESERVA_TELEFONE_DIVERGENTE',
+          hospede_nome: targetRes.guestName || 'Hóspede',
+          telefone: context.telefone_remetente,
+          imovel: targetRes.flatNumber ? `Flat ${targetRes.flatNumber}` : undefined,
+          resumo:
+            `O WhatsApp +${senderDigits} informou o código ${otaCode || resCode} (reserva ${resCode}, titular ${targetRes.guestName || 'N/D'}), ` +
+            `mas a reserva já possui outro telefone cadastrado (${existingPhone}). Verificar se é o titular usando outro número ou acompanhante.`,
+          context,
+        });
+
+        const msgConflict =
+          `Informe com cordialidade ao hóspede que localizamos a reserva *${otaCode || resCode}* (${canalLabel}), ` +
+          `porém ela já consta vinculada a outro número de WhatsApp no sistema. ` +
+          `Por segurança, não alteramos o cadastro automaticamente e já avisamos nossa recepção/gerência para confirmar e liberar seu atendimento em instantes. ` +
+          `Pergunte gentilmente se ele é o titular usando outro WhatsApp ou acompanhante da hospedagem.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'RESERVA_JA_POSSUI_OUTRO_TELEFONE',
+          dados: {
+            reserva_id: resCode,
+            codigo_ota: otaCode || null,
+            canal: canalLabel,
+          },
+          instrucao_para_ia: msgConflict,
+          instrucao_resposta_ia: msgConflict,
+        };
+      }
+
+      const rawRtSend = context.runtime?.sendZapiMessage;
+      const sendZapiAdapter = typeof rawRtSend === 'function'
+        ? (rawRtSend === sendZapiMessage
+            ? sendZapiMessage
+            : async (cfg, payload) => {
+                if (rawRtSend.length >= 3 && payload && typeof payload === 'object') {
+                  return await rawRtSend(payload.phone, payload.message, payload);
+                }
+                return await rawRtSend(cfg, payload);
+              })
+        : sendZapiMessage;
+
+      const alreadySamePhone = Boolean(existingPhone && phonesMatch(existingPhone, senderDigits));
+      let rulerDispatched = false;
+      let dispatchedStages = [];
+
+      if (!alreadySamePhone) {
+        const updateRes = await updateGuestPhoneAndResendInstructions(
+          db,
+          {
+            reservation: targetRes,
+            guestIndex: 1,
+            guestName: targetRes.guestName || undefined,
+            newPhone: senderDigits,
+            baseUrl,
+            skipWhatsAppValidation: true,
+            actor: { name: 'Sofia IA', role: 'system', type: 'ai' },
+            source: `WhatsApp Sofia IA (Vínculo ${matchedBy === 'codigo' ? 'por Código OTA' : 'por Nome e Check-in'})`,
+          },
+          {
+            saveDatabase: context.runtime?.saveDatabase,
+            sendZapiMessage: sendZapiAdapter,
+            ...(rawRtSend === sendZapiMessage || !rawRtSend ? { sendZapiDocument } : {}),
+            hasPdfAlreadyBeenSentOrInFlight,
+            evaluateSelfCheckinEligibility,
+            checkZapiPhoneExists: context.runtime?.checkZapiPhoneExists || globalThis.__corpflatsCheckZapiPhoneExists || checkZapiPhoneExists,
+            appendMessageToConversation: context.runtime?.appendMessageToConversation || appendMessageToConversation,
+            createNotification: context.runtime?.createNotification || globalThis.__corpflatsCreateNotification,
+            dispatchCatchUpGuestRulerMessages,
+            scheduleUpcomingReservationTriggers,
+            suppressExternalSend: Boolean(context.runtime?.suppressExternalSend),
+          }
+        );
+
+        if (!updateRes.ok) {
+          const msgErr =
+            `Explique educadamente que localizamos a reserva *${otaCode || resCode}*, mas ocorreu um bloqueio ao cadastrar seu telefone (${updateRes.error || 'erro de validação'}) e nossa recepção já foi notificada.`;
+          await notifyAdminWhatsApp({
+            nivel_urgencia: 'MEDIA',
+            categoria: 'ERRO_VINCULO_RESERVA_OTA',
+            hospede_nome: targetRes.guestName || 'Hóspede',
+            telefone: context.telefone_remetente,
+            imovel: targetRes.flatNumber ? `Flat ${targetRes.flatNumber}` : undefined,
+            resumo: `Falha ao vincular WhatsApp +${senderDigits} à reserva ${resCode} (${otaCode || 'sem código OTA'}): ${updateRes.error || updateRes.code}`,
+            context,
+          });
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: updateRes.code || 'FALHA_ATUALIZACAO_TELEFONE',
+            instrucao_para_ia: msgErr,
+            instrucao_resposta_ia: msgErr,
+          };
+        }
+
+        rulerDispatched = Boolean(updateRes.whatsappDispatched);
+        dispatchedStages = Array.isArray(updateRes.resendResult?.dispatchedStages)
+          ? updateRes.resendResult.dispatchedStages
+          : [];
+      } else {
+        // Telefone já estava na reserva — garante que a régua inicial seja disparada caso ainda não tenha saído
+        if (!context.runtime?.suppressExternalSend && typeof dispatchCatchUpGuestRulerMessages === 'function') {
+          const catchUp = await dispatchCatchUpGuestRulerMessages(
+            db,
+            context.runtime?.saveDatabase,
+            targetRes,
+            {
+              baseUrl,
+              onlyGuestIndices: [1],
+              forceResendInstructions: false,
+            }
+          );
+          dispatchedStages = Array.isArray(catchUp?.dispatchedStages) ? catchUp.dispatchedStages : [];
+          rulerDispatched = dispatchedStages.length > 0;
+          if (typeof scheduleUpcomingReservationTriggers === 'function') {
+            try {
+              scheduleUpcomingReservationTriggers(db, context.runtime?.saveDatabase);
+            } catch (_) {}
+          }
+        }
+      }
+
+      // Garante vínculo no CRM caso a reserva tenha vindo da OTA com guest sem telefone
+      if (Array.isArray(db?.guests) && targetRes.guestId) {
+        const crmG = db.guests.find((g) => g && String(g.id) === String(targetRes.guestId));
+        if (crmG && !normalizePhoneDigits(crmG.whatsapp || crmG.phone || '')) {
+          crmG.phone = senderDigits;
+          crmG.whatsapp = senderDigits;
+          crmG.updatedAt = new Date().toISOString();
+        }
+      }
+
+      // Consome eventual veículo pré-capturado nesta conversa antes do vínculo da reserva
+      let consumedVehiclePlate = null;
+      if (typeof globalThis.consumePendingVehicleForPhone === 'function' && !targetRes.vehiclePlate) {
+        try {
+          const pendingVeh = globalThis.consumePendingVehicleForPhone(db, senderDigits, {
+            guestId: targetRes.guestId || null,
+            guestName: targetRes.guestName || '',
+          });
+          if (pendingVeh?.plate) {
+            targetRes.vehicle = { ...pendingVeh, updatedAt: new Date().toISOString() };
+            targetRes.vehiclePlate = pendingVeh.plate;
+            targetRes.vehicleBrand = pendingVeh.brand || '';
+            targetRes.vehicleModel = pendingVeh.model || '';
+            targetRes.vehicleColor = pendingVeh.color || '';
+            consumedVehiclePlate = pendingVeh.plate;
+            if (typeof globalThis.triggerGarageEmailNotification === 'function') {
+              globalThis.triggerGarageEmailNotification(db, null, targetRes, targetRes.vehicle, {
+                trigger: 'ota_link_pending_vehicle',
+                source: 'Sofia IA (Veículo Pré-Capturado após Vínculo OTA)',
+              });
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (typeof context.runtime?.saveDatabase === 'function') {
+        try {
+          await Promise.resolve(context.runtime.saveDatabase('sofia_ota_reservation_linked'));
+        } catch (_) {}
+      }
+
+      const firstNameGuest = String(targetRes.guestName || 'Hóspede').trim().split(/\s+/)[0] || 'Hóspede';
+      const displayCode = otaCode ? `${otaCode} (${resCode})` : resCode;
+      const msgOk =
+        `Confirme com cordialidade ao hóspede *${firstNameGuest}* que você localizou a reserva *${displayCode}* via *${canalLabel}* ` +
+        `(check-in em ${checkinBr} e check-out em ${checkoutBr}) e vinculou este WhatsApp ao cadastro da hospedagem. ` +
+        (rulerDispatched
+          ? `Avise que as mensagens oficiais de boas-vindas com o Manual do Hóspede e o link seguro do Pré-Check-in Digital (${linkPreCheckin}) já foram disparadas aqui no WhatsApp e todas as próximas orientações da estadia seguirão automaticamente por aqui.`
+          : `Envie diretamente o link seguro do Pré-Check-in Digital (${linkPreCheckin}) e avise que todas as orientações da sua estadia passarão a chegar automaticamente neste WhatsApp.`) +
+        (consumedVehiclePlate ? ` Mencione também que o veículo placa *${consumedVehiclePlate}* que ele havia informado já foi vinculado à reserva.` : '');
+
+      return {
+        status: 'SUCESSO_EXECUTADO',
+        dados: {
+          reserva_id: resCode,
+          raw_id: targetRes.id ?? null,
+          codigo_ota: otaCode || null,
+          canal_reserva: canalLabel,
+          nome_titular: targetRes.guestName || '',
+          flat_numero: String(targetRes.flatNumber || ''),
+          data_checkin: String(targetRes.checkinDate || '').slice(0, 10),
+          data_checkout: String(targetRes.checkoutDate || '').slice(0, 10),
+          telefone_vinculado: senderDigits,
+          ja_vinculado_anteriormente: alreadySamePhone,
+          whatsapp_regua_disparada: rulerDispatched,
+          etapas_regua_disparadas: dispatchedStages,
+          link_pre_checkin: linkPreCheckin,
+          matched_by: matchedBy,
+          ...(consumedVehiclePlate ? { placa_veiculo_vinculada: consumedVehiclePlate } : {}),
+        },
+        instrucao_para_ia: msgOk,
+        instrucao_resposta_ia: msgOk,
+      };
+    } catch (error) {
+      await notifyAdminWhatsApp({
+        nivel_urgencia: 'MEDIA',
+        categoria: 'ERRO_SISTEMA_TOOL',
+        hospede_nome: context.hospede?.nome || 'Hóspede',
+        telefone: context.telefone_remetente,
+        resumo: `Falha técnica ao executar vincular_reserva_por_codigo: ${error?.message || error}`,
+        context,
+      });
+      const msgErro =
+        'Peça desculpas ao hóspede informando uma instabilidade momentânea ao localizar e vincular a reserva e avise que nossa recepção já foi notificada para enviar seu link de Pré-Check-in em instantes.';
+      return {
+        status: 'ERRO_REQUER_HUMANO',
+        instrucao_para_ia: msgErro,
+        instrucao_resposta_ia: msgErro,
+      };
+    }
+  },
+};
+
 export const ALL_AGENT_TOOLS = [
   consultarDisponibilidadeTool,
   calcularOrcamentoTool,
   gerarLinkReservaTool,
+  vincularReservaPorCodigoTool,
   consultarDetalhesReservaTool,
   atualizarDadosHospedeTool,
   solicitarEarlyCheckinTool,
@@ -9119,7 +9638,7 @@ export function ensureInstructionalToolResponse(actionName, rawResult) {
 export function buildStaticToolGuidelinesBlock() {
   return [
     `# DIRETRIZES OBRIGATÓRIAS DE TOOL CALLING`,
-    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
+    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para vincular reserva OTA/código enviado pelo hóspede (\`vincular_reserva_por_codigo\`), veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
     `2. Continuidade Multi-Turn: Em respostas curtas a uma pergunta anterior (datas, placa/cor/flat do carro, confirmação de \`alerta_email_incorreto\` ou correção em \`alertas_telefone_hospede_invalido\`), acione imediatamente a tool correspondente.`,
     `3. Sem saudação repetida: Em conversa em andamento, não repita "Olá, [Nome]!" nem se reapresente.`,
     `4. Acesso: Exclusivamente por Cartão NFC na recepção 24h (nunca mencione senha de porta).`,
@@ -9162,6 +9681,7 @@ export function buildDynamicSessionStateBlock(context, manualImovel = '') {
         `# TRAVA DE VERACIDADE (SEM RESERVA ATIVA OU FUTURA NO SISTEMA):`,
         `- \`possui_reserva_ativa_ou_futura: false\` e \`reserva_atual: null\`.`,
         `- PROIBIDO confirmar reserva atual/futura ou tratar \`ultima_reserva_encerrada\` como reserva vigente!`,
+        `- Se o cliente enviar um código de reserva (Airbnb \`HM...\`, Booking.com ou \`RES-...\`) ou informar que acabou de reservar pela OTA, chame IMEDIATAMENTE \`vincular_reserva_por_codigo\` para localizar a reserva, vincular este WhatsApp e disparar a régua oficial (Pré-Check-in Digital + Manual).`,
         `- Se o cliente enviar placa/veículo, chame \`atualizar_dados_hospede\` para salvar no cadastro dele (pré-captura) e informe claramente que ainda não há reserva ativa/futura cadastrada no sistema para este número.`,
       ].join('\n')
     : '';

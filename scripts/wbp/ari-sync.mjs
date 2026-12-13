@@ -595,7 +595,12 @@ export function buildOtaFeeSyncSchedule(db) {
       siteCfg.extraBedConfig?.feeAmount ??
       60
     ),
-    twinFee: Number(siteCfg.bedConfig?.twinFeeAmount ?? 30),
+    twinFee: Number(
+      tarSettings.twinSurchargePerNight ??
+      settings.twinSurchargePerNight ??
+      siteCfg.bedConfig?.twinFeeAmount ??
+      20
+    ),
     lateCheckoutFee: 50
   };
   return calculateChannelAdjustedFees(baseFees, tarSettings.channelMarkups || {});
@@ -704,6 +709,11 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
     db?.tariffSettings?.airbnbComCafeStopSellThreshold ??
     2
   );
+  const airbnbComCafeStopSellScope = String(
+    options.airbnbComCafeStopSellScope ||
+    db?.tariffSettings?.airbnbComCafeStopSellScope ||
+    "category"
+  ).toLowerCase().trim();
 
   let maxAdults;
   if (options.maxAdults != null) {
@@ -856,11 +866,15 @@ export function buildChannexRestrictionsValues(startDate, endDate, db, options =
           entry.stop_sell = Boolean(restrictions.close);
         }
 
-        // V2.0 Category guards: Airbnb Com Café stop_sell when category avail <= threshold + Twin 11h cutoff
+        // V2.0 Category guards: Airbnb Com Café stop_sell when avail <= threshold + Twin 11h cutoff
         if (isAirbnbComCafePlan || isTwinPlan) {
           const catAvail = getCatAvail(night);
           const categoryFree = isTwinPlan ? catAvail.twin : catAvail.queen;
-          if (isAirbnbComCafePlan && wantsField("stop_sell") && categoryFree <= airbnbComCafeStopSellThreshold) {
+          const airbnbGuardFree =
+            airbnbComCafeStopSellScope === "total"
+              ? Number(catAvail.totalFree ?? 0)
+              : categoryFree;
+          if (isAirbnbComCafePlan && wantsField("stop_sell") && airbnbComCafeStopSellThreshold > 0 && airbnbGuardFree <= airbnbComCafeStopSellThreshold) {
             entry.stop_sell = true;
           }
           if (isTwinPlan && catAvail.twinClosed) {
@@ -1957,18 +1971,78 @@ export class WbpAriSynchronizer {
 
     if (wantsAvail) {
       this.pendingNeedsAvailability = true;
+      const addedAvailRanges = [];
       if (Array.isArray(metaObj?.availabilityRanges) && metaObj.availabilityRanges.length > 0) {
         for (const r of metaObj.availabilityRanges) {
           if (r?.checkinDate && r?.checkoutDate) {
             const s = String(r.checkinDate).substring(0, 10);
             const lastStay = addDays(String(r.checkoutDate).substring(0, 10), -1);
-            this.pendingAvailabilityRanges.push({ startDate: s, endDate: lastStay < s ? s : lastStay });
+            const rangeObj = { startDate: s, endDate: lastStay < s ? s : lastStay };
+            this.pendingAvailabilityRanges.push(rangeObj);
+            addedAvailRanges.push(rangeObj);
           } else if (r?.startDate && r?.endDate) {
-            this.pendingAvailabilityRanges.push({ startDate: r.startDate, endDate: r.endDate });
+            const rangeObj = { startDate: r.startDate, endDate: r.endDate };
+            this.pendingAvailabilityRanges.push(rangeObj);
+            addedAvailRanges.push(rangeObj);
           }
         }
       } else {
-        this.pendingAvailabilityRanges.push({ startDate: minDate, endDate: maxDate });
+        const rangeObj = { startDate: minDate, endDate: maxDate };
+        this.pendingAvailabilityRanges.push(rangeObj);
+        addedAvailRanges.push(rangeObj);
+      }
+
+      // #INS-123: Em modo V2.0 (2 Room Types), deltas de reserva/cancelamento/bloqueio precisam atualizar
+      // stop_sell nos planos *_airbnb_com_cafe quando a disponibilidade cruza airbnbComCafeStopSellThreshold.
+      if (!wantsRest && this.db && metaObj?.includeRestrictions !== false) {
+        const chxIds = resolveChannexEntityIds(this.db);
+        const airbnbThreshold = Number(this.db?.tariffSettings?.airbnbComCafeStopSellThreshold ?? 2);
+        const airbnbScope = String(this.db?.tariffSettings?.airbnbComCafeStopSellScope || "category").toLowerCase().trim();
+        const airbnbGuardPlans = ["queen_airbnb_com_cafe", "twin_airbnb_com_cafe"].filter((k) =>
+          Boolean(chxIds.ratePlanIds?.[k])
+        );
+        if (chxIds.isTwoRoomTypes && airbnbGuardPlans.length > 0 && Number.isFinite(airbnbThreshold) && airbnbThreshold > 0) {
+          if (!this._lastAirbnbStopSellState) {
+            this._lastAirbnbStopSellState = new Map();
+          }
+          for (const rng of addedAvailRanges) {
+            const nightsInRange = getNightsList(rng.startDate, rng.endDate);
+            for (const night of nightsInRange) {
+              const catAvail = calculateCanonicalAvailabilityByCategory(this.db, night);
+              const plansToPush = [];
+              for (const planKey of airbnbGuardPlans) {
+                const isTwin = planKey.startsWith("twin_");
+                const freeCount =
+                  airbnbScope === "total"
+                    ? Number(catAvail.totalFree ?? 0)
+                    : (isTwin ? Number(catAvail.twin ?? 0) : Number(catAvail.queen ?? 0));
+                const nextStopSell = freeCount <= airbnbThreshold || (isTwin && Boolean(catAvail.twinClosed));
+                const stateKey = `${planKey}|${night}`;
+                const prevStopSell = this._lastAirbnbStopSellState.get(stateKey);
+                // Empurra stop_sell quando: fecha (<= threshold), cruza zona de fronteira (threshold + 1 -> reabertura),
+                // ou muda em relação ao último estado conhecido em memória.
+                const crossedBoundary =
+                  nextStopSell ||
+                  prevStopSell === true ||
+                  (prevStopSell !== undefined && prevStopSell !== nextStopSell) ||
+                  freeCount === airbnbThreshold + 1;
+                this._lastAirbnbStopSellState.set(stateKey, nextStopSell);
+                if (crossedBoundary) {
+                  plansToPush.push(planKey);
+                }
+              }
+              if (plansToPush.length > 0) {
+                this.pendingNeedsRestrictions = true;
+                this.pendingRestrictionSegments.push({
+                  startDate: night,
+                  endDate: night,
+                  planIds: plansToPush,
+                  fields: ["stop_sell"]
+                });
+              }
+            }
+          }
+        }
       }
     }
 

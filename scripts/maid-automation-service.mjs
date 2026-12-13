@@ -1494,7 +1494,8 @@ export function resolveMaidCleaningForReservation(db, reservation, options = {})
       phone: rawPhone,
       whatsapp: cleanWpp,
       pixKey: rawUser.pixKey || (isCris ? "22988486446" : isGrazi ? "12977795766" : ""),
-      role: rawUser.role || "camareira"
+      role: rawUser.role || "camareira",
+      active: rawUser.active !== false
     };
   }
 
@@ -1972,6 +1973,12 @@ export async function dispatchRealtimeMaidReviewAlerts(db, {
 } = {}) {
   if (!db || !review || !maidUser) {
     return { success: false, messagesSent: 0, error: "Parâmetros obrigatórios ausentes (db, review, maidUser)" };
+  }
+  const dbMaidRecord = Array.isArray(db.users)
+    ? db.users.find(u => Number(u.id) === Number(maidUser.id))
+    : null;
+  if (maidUser.active === false || dbMaidRecord?.active === false) {
+    return { success: false, skipped: true, messagesSent: 0, error: `Camareira ID ${maidUser.id} (${maidUser.name}) está inativa` };
   }
 
   const rawPhone = maidUser.whatsapp || maidUser.phone || "";
@@ -3094,11 +3101,11 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
     const db = getDb();
 
     const trigger = config.triggers.find(t => t.id === triggerId) || config.triggers[0];
-    const maidUser = (db.users || []).find(u => u.id === Number(maidUserId)) || 
-                     (db.users || []).find(u => u.role === "camareira") ||
-                     { id: 2, username: "Cris", name: "Cris", whatsapp: "22988486446", pixKey: "22988486446" };
+    const maidUser = (db.users || []).find(u => u.id === Number(maidUserId)) ||
+                     (db.users || []).find(u => (u.role === "camareira" || u.role === "cleaner") && u.active !== false) ||
+                     { id: 0, username: "Camareira", name: "Camareira", whatsapp: "", pixKey: "" };
 
-    const targetPhone = customPhone || maidUser.whatsapp || maidUser.phone || "5522988486446";
+    const targetPhone = customPhone || maidUser.whatsapp || maidUser.phone || "";
     const cleanPh = cleanWhatsAppPhone(targetPhone);
 
     const stats = getMaidStats(db, maidUser.id);
@@ -3321,7 +3328,7 @@ export function initMaidAutomationEngine(app, getDb, saveDatabase) {
 
           if (elapsedMins >= thresholdMins) {
             const assignedUser = (db.users || []).find(u => u.id === reqItem.assignedUserId);
-            if (assignedUser && (assignedUser.whatsapp || assignedUser.phone)) {
+            if (assignedUser && assignedUser.active !== false && (assignedUser.whatsapp || assignedUser.phone)) {
               const cleanPh = cleanWhatsAppPhone(assignedUser.whatsapp || assignedUser.phone);
               const flat = (db.flats || []).find(f => f.id === reqItem.flatId);
               const roomNumber = flat ? flat.number : (reqItem.flatNumber || String(reqItem.flatId));

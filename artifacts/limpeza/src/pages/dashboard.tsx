@@ -219,6 +219,13 @@ export default function Dashboard() {
         setSelectedRequestIds([])
         queryClient.invalidateQueries({ queryKey: getListCheckoutsQueryKey({ date: selectedDateStr }) })
         queryClient.invalidateQueries({ queryKey: getGetDashboardSummaryQueryKey({ date: selectedDateStr }) })
+      },
+      onError: (err: any) => {
+        toast({
+          title: "Não foi possível assumir os quartos",
+          description: err?.data?.error || err?.message || "Sessão expirada ou sem permissão. Faça login novamente.",
+          variant: "destructive"
+        })
       }
     }
   })
@@ -1011,8 +1018,8 @@ export default function Dashboard() {
                             <SelectValue placeholder="Selecione a camareira responsável..." />
                           </SelectTrigger>
                           <SelectContent>
-                            {cleanersList.length > 0 ? (
-                              [...cleanersList]
+                            {cleanersList.filter(c => c.active !== false).length > 0 ? (
+                              [...cleanersList.filter(c => c.active !== false)]
                                 .sort((a, b) => (a.role === "camareira" || a.role === "cleaner" ? -1 : 1))
                                 .map(c => (
                                   <SelectItem key={c.id} value={String(c.id)} className="text-xs font-semibold">
@@ -1020,11 +1027,7 @@ export default function Dashboard() {
                                   </SelectItem>
                                 ))
                             ) : (
-                              <>
-                                <SelectItem value="2" className="text-xs font-semibold">🧹 Cris (Camareira)</SelectItem>
-                                <SelectItem value="3" className="text-xs font-semibold">🧹 Grazi (Camareira)</SelectItem>
-                                <SelectItem value="1" className="text-xs font-semibold">👤 Admin</SelectItem>
-                              </>
+                              <SelectItem value="1" className="text-xs font-semibold">👤 Admin</SelectItem>
                             )}
                           </SelectContent>
                         </Select>

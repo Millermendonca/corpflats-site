@@ -237,6 +237,11 @@ export class WbpAlertsManager {
       evt === "non_acked_booking";
     const severity = alertPayload.severity || (isCritical ? "critical" : "warning");
 
+    const defaultOpTargetUrl =
+      evt.includes("unmapped") || evt === "non_acked_booking"
+        ? "/quarentena"
+        : "/caixa-entrada-ota";
+
     const record = {
       category: alertPayload.category || "channex_webhook",
       type: `CHANNEX_EVENT_${evt.toUpperCase()}`,
@@ -246,7 +251,8 @@ export class WbpAlertsManager {
       message:
         alertPayload.message ||
         `Evento operacional recebido da Channex.io: ${evt}. Verifique o painel de canais.`,
-      details: alertPayload.details || null
+      details: alertPayload.details || null,
+      targetUrl: alertPayload.targetUrl || defaultOpTargetUrl
     };
 
     if (targetDb) {
@@ -319,7 +325,14 @@ export class WbpAlertsManager {
       severity: "critical",
       title: `Reserva em Quarentena (${reason})`,
       message: `${channel} #${bookingId} de ${guestName} (${checkin} a ${checkout}) necessita de atenção manual.`,
-      quarantineId: quarantineRecord.id
+      quarantineId: quarantineRecord.id,
+      targetUrl: `/quarentena?id=${encodeURIComponent(quarantineRecord.id)}`,
+      metadata: {
+        quarantineId: quarantineRecord.id,
+        reason,
+        channel,
+        bookingId
+      }
     });
 
     const results = {};
@@ -363,7 +376,8 @@ Por favor, verifique a conexão do servidor e os logs de auditoria.`;
       category: "wbp_sync",
       severity: "critical",
       title: "Falha Crítica de Sincronização ARI",
-      message: `Sync ARI falhando há ${elapsed} minutos: ${errorMsg}`
+      message: `Sync ARI falhando há ${elapsed} minutos: ${errorMsg}`,
+      targetUrl: "/caixa-entrada-ota"
     });
 
     const results = {};
@@ -392,7 +406,8 @@ A comunicação e o envio de disponibilidade/tarifas com a Channex.io (Channel M
       category: "wbp_sync",
       severity: "info",
       title: "Sincronização ARI Restabelecida",
-      message: "Envio de ARI para Channex.io (Channel Manager) normalizado."
+      message: "Envio de ARI para Channex.io (Channel Manager) normalizado.",
+      targetUrl: "/caixa-entrada-ota"
     });
 
     if (settings.channels.whatsapp && settings.recipients.adminWhatsApp) {
@@ -424,7 +439,8 @@ A alteração de preço para o plano *${planId}* na data *${date}* foi retida pe
       category: "pricing",
       severity: "warning",
       title: "Tarifa Retida por Trava",
-      message: `Plano ${planId} em ${date} retido (${lockedReason}).`
+      message: `Plano ${planId} em ${date} retido (${lockedReason}).`,
+      targetUrl: "/tarifas"
     });
 
     const results = {};
@@ -455,7 +471,8 @@ A alteração de preço para o plano *${planId}* na data *${date}* foi retida pe
       category: "payment",
       severity: "warning",
       title: "Cobrança Obrigatória no Check-in",
-      message: `${channel} #${reservation.code || reservation.externalOrderId}: R$ ${amount} pendente a cobrar na recepção para Flat ${flat} (${guest}).`
+      message: `${channel} #${reservation.code || reservation.externalOrderId}: R$ ${amount} pendente a cobrar na recepção para Flat ${flat} (${guest}).`,
+      targetUrl: reservation.code ? `/reservas?code=${encodeURIComponent(reservation.code)}` : "/reservas"
     });
 
     return { sent: true };
@@ -580,7 +597,8 @@ A alteração de preço para o plano *${planId}* na data *${date}* foi retida pe
       category: "daily_summary",
       severity: "info",
       title: `Resumo Diário OTA (${todayStr})`,
-      message: `${count24h} recebidas, ${cancelled24h} canceladas nas últimas 24h, ${pendingQuarantine.length} pendências em quarentena.`
+      message: `${count24h} recebidas, ${cancelled24h} canceladas nas últimas 24h, ${pendingQuarantine.length} pendências em quarentena.`,
+      targetUrl: "/caixa-entrada-ota"
     });
 
     const results = {};

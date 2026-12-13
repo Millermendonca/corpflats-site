@@ -29,6 +29,222 @@ import { findBestManualMatch, applySafeReconciliationLink } from "./reconciler.m
 import { getAlertsManager } from "./alerts.mjs";
 import { isWbpAutoMode, isWbpEnabled, WBP_MODES, getIntegrationMode, getChannexConfig, DEFAULT_CHANNEX_CONFIG } from "./config.mjs";
 import { getCardVault } from "./vault.mjs";
+import { ChannexClient } from "./client.mjs";
+
+const CHANNEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function formatIsoDateBrOta(isoStr) {
+  const s = String(isoStr || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  const [y, m, d] = s.split("-");
+  return `${d}/${m}/${y}`;
+}
+
+/**
+ * Monta a mensagem oficial de boas-vindas pós-reserva para envio automático no chat da OTA
+ * (Airbnb / Booking.com) via Channex Messages API, já contendo o link exclusivo do Pré-Check-in Digital.
+ *
+ * @param {object|object[]} reservationsOrSingle
+ * @param {{ baseUrl?: string, officialWhatsApp?: string }} [opts]
+ * @returns {string}
+ */
+export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
+  const list = Array.isArray(reservationsOrSingle)
+    ? reservationsOrSingle.filter(Boolean)
+    : (reservationsOrSingle ? [reservationsOrSingle] : []);
+  const primary = list[0];
+  if (!primary) return "";
+
+  const baseUrl = String(
+    opts.baseUrl ||
+      (typeof process !== "undefined" && (process.env?.SERVER_BASE_URL || process.env?.APP_BASE_URL)) ||
+      "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+  const officialWa = String(opts.officialWhatsApp || "(22) 99712-4021").trim();
+
+  const rawName = String(primary.guestName || "").trim();
+  const firstName = rawName && !/^h[oó]spede\s*ota$/i.test(rawName)
+    ? rawName.split(/\s+/)[0]
+    : "";
+  const greeting = firstName ? `Olá, ${firstName}!` : "Olá!";
+
+  const chRaw = String(primary.channel || "").toLowerCase();
+  const channelLabel = chRaw.includes("airbnb")
+    ? "Airbnb"
+    : (chRaw.includes("booking") ? "Booking.com" : "OTA");
+  const otaCode = String(primary.otaReservationCode || primary.ota_reservation_code || "").trim();
+  const displayCode = otaCode || primary.code || "";
+  const checkinBr = formatIsoDateBrOta(primary.checkinDate);
+  const checkoutBr = formatIsoDateBrOta(primary.checkoutDate);
+
+  const linkBlock =
+    list.length > 1
+      ? list
+          .map((r, idx) => `• Unidade ${idx + 1} (${r.code}): ${baseUrl}/pre-checkin/${r.code}`)
+          .join("\n")
+      : `🔗 ${baseUrl}/pre-checkin/${primary.code}`;
+
+  return [
+    `${greeting}`,
+    `Obrigado por sua reserva na CorpFlats (Edifício Soho Residence Service)! Será um prazer receber você.`,
+    ``,
+    `📋 Reserva ${channelLabel}${displayCode ? ` #${displayCode}` : ""}${checkinBr && checkoutBr ? ` | ${checkinBr} a ${checkoutBr}` : ""}`,
+    ``,
+    `📲 Passo importante — Pré-Check-in Digital (agiliza sua entrada na portaria 24h, sem fila no balcão):`,
+    linkBlock,
+    ``,
+    `Pelo link seguro acima você:`,
+    `• Preenche os dados obrigatórios dos hóspedes (FNRH) com privacidade — não é necessário enviar fotos de documentos no chat;`,
+    `• Informa seu WhatsApp para receber automaticamente o Manual do Hóspede e a liberação do seu flat no dia da chegada;`,
+    `• Cadastra seu veículo (1 vaga gratuita de estacionamento rotativo), caso venha de carro, e solicita Nota Fiscal (NFS-e) se precisar.`,
+    ``,
+    `💬 Se preferir receber o Manual do Hóspede e todas as orientações diretamente no WhatsApp agora, basta enviar "${channelLabel}${displayCode ? ` ${displayCode}` : ""}" para nosso WhatsApp oficial ${officialWa}.`,
+    ``,
+    `🏨 Chegada no Edifício Soho Residence Service:`,
+    `• Check-in: a partir das 14:00 | Check-out: até às 12:00.`,
+    `• O número do seu flat será enviado no dia da chegada assim que estiver higienizado.`,
+    `• Ao chegar à recepção 24h, informe que já concluiu o Pré-Check-in Online pela CorpFlats para retirar seu cartão de acesso.`,
+    ``,
+    `Qualquer dúvida, estamos à disposição! Desejamos uma excelente estadia.`
+  ].join("\n");
+}
+
+/**
+ * Envia a mensagem oficial de boas-vindas com link do Pré-Check-in Digital direto no chat
+ * da OTA (Airbnb / Booking.com) via Channex Messages API (`POST /bookings/:id/messages`),
+ * com idempotência rigorosa por `channexBookingId`.
+ */
+export async function sendOtaWelcomeMessageViaChannex({
+  db,
+  reservations,
+  channexBookingId,
+  channexClient = null,
+  saveDatabase = null,
+  baseUrl = "",
+  bypassEnvGuard = false
+} = {}) {
+  const list = Array.isArray(reservations) ? reservations.filter(Boolean) : (reservations ? [reservations] : []);
+  const primary = list[0];
+  const bookingId = String(channexBookingId || primary?.channexBookingId || "").trim();
+
+  if (!primary || !bookingId) {
+    return { sent: false, skipped: true, reason: "missing_booking_id" };
+  }
+
+  if (db?.settings?.channexAutoWelcomeChatEnabled === false) {
+    return { sent: false, skipped: true, reason: "feature_disabled" };
+  }
+
+  // Idempotência: nunca envia 2x para a mesma reserva ou mesmo channexBookingId
+  const alreadySentLocal = list.some((r) => Boolean(r.otaWelcomeMessageSentAt));
+  const alreadySentInDb = Array.isArray(db?.reservations) && db.reservations.some(
+    (r) => r && String(r.channexBookingId || "") === bookingId && Boolean(r.otaWelcomeMessageSentAt)
+  );
+  if (alreadySentLocal || alreadySentInDb) {
+    return { sent: false, skipped: true, reason: "already_sent" };
+  }
+
+  // Nunca envia para reservas cuja estadia já terminou
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const maxCheckout = list.reduce(
+    (acc, r) => (r.checkoutDate && r.checkoutDate > acc ? r.checkoutDate : acc),
+    String(primary.checkoutDate || "").slice(0, 10)
+  );
+  if (maxCheckout && maxCheckout < todayIso) {
+    return { sent: false, skipped: true, reason: "past_checkout" };
+  }
+
+  // Em testes sem channexClient mockado, evita tentar chamada HTTP externa real
+  const isExplicitClient = Boolean(channexClient && typeof channexClient.sendBookingMessage === "function");
+  if (!isExplicitClient) {
+    if (!bypassEnvGuard && process.env.NODE_ENV === "test") {
+      return { sent: false, skipped: true, reason: "test_env_no_mock_client" };
+    }
+    if (!CHANNEX_UUID_RE.test(bookingId)) {
+      return { sent: false, skipped: true, reason: "non_uuid_booking_id" };
+    }
+    const chxCfg = getChannexConfig(db);
+    if (!chxCfg?.apiKey) {
+      return { sent: false, skipped: true, reason: "missing_channex_api_key" };
+    }
+  }
+
+  const resolvedBaseUrl = String(
+    baseUrl ||
+      db?.settings?.baseUrl ||
+      (typeof process !== "undefined" && (process.env?.SERVER_BASE_URL || process.env?.APP_BASE_URL)) ||
+      "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+
+  const messageText = buildOtaWelcomeChatMessage(list, {
+    baseUrl: resolvedBaseUrl,
+    officialWhatsApp: db?.settings?.hotelWhatsappDisplay || "(22) 99712-4021"
+  });
+  if (!messageText) {
+    return { sent: false, skipped: true, reason: "empty_message" };
+  }
+
+  // Marca in-flight imediatamente para prevenir corrida entre webhook e polling simultâneos
+  const attemptIso = new Date().toISOString();
+  for (const r of list) {
+    r.otaWelcomeMessageAttemptedAt = attemptIso;
+  }
+
+  const client = isExplicitClient ? channexClient : new ChannexClient({ db });
+  try {
+    const apiRes = await client.sendBookingMessage(bookingId, messageText);
+    const sentAt = new Date().toISOString();
+    const msgId = apiRes?.data?.id || apiRes?.id || null;
+
+    for (const r of list) {
+      r.otaWelcomeMessageSentAt = sentAt;
+      r.otaWelcomeMessageId = msgId;
+      r.otaWelcomeMessageChannel = primary.channel || "ota";
+      delete r.otaWelcomeMessageError;
+      if (!Array.isArray(r.auditLogs)) r.auditLogs = [];
+      r.auditLogs.unshift({
+        id: `log_ota_msg_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: "OTA_WELCOME_CHAT_SENT",
+        timestamp: sentAt,
+        actor: { name: "Sistema Channex Messages", role: "system", type: "automation" },
+        source: "Channex Messages API",
+        description: `Mensagem de boas-vindas com link do Pré-Check-in Digital enviada automaticamente no chat do canal (${String(primary.channel || "OTA").toUpperCase()}).`
+      });
+    }
+
+    if (typeof saveDatabase === "function") {
+      try {
+        await Promise.resolve(saveDatabase("channex_ota_welcome_message_sent"));
+      } catch (_) {}
+    }
+
+    return {
+      sent: true,
+      bookingId,
+      messageId: msgId,
+      channel: primary.channel || "ota",
+      sentAt,
+      messageText
+    };
+  } catch (err) {
+    const errMsg = err?.message || String(err);
+    const failIso = new Date().toISOString();
+    for (const r of list) {
+      r.otaWelcomeMessageError = errMsg;
+      if (!Array.isArray(r.auditLogs)) r.auditLogs = [];
+      r.auditLogs.unshift({
+        id: `log_ota_msg_err_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: "OTA_WELCOME_CHAT_FAILED",
+        timestamp: failIso,
+        actor: { name: "Sistema Channex Messages", role: "system", type: "automation" },
+        source: "Channex Messages API",
+        description: `Falha ao enviar boas-vindas automática no chat da OTA: ${errMsg}`
+      });
+    }
+    console.warn(`[Channex Messages] Falha ao enviar boas-vindas para booking ${bookingId}:`, errMsg);
+    return { sent: false, bookingId, error: errMsg };
+  }
+}
 
 /**
  * Adds integer days to a YYYY-MM-DD date string.
@@ -852,6 +1068,19 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
  * @param {object} [db]
  * @returns {object}
  */
+export function extractGuestSpecialRequestsFromOtaNotes(rawNotes) {
+  if (!rawNotes || typeof rawNotes !== "string") return "";
+  const technicalLinePatterns = [
+    /^\s*(?:listing\s+(?:base\s+price|cancellation\s+payout|cancellation\s+host\s+fee|security\s+price|payout|host\s+fee|guest\s+fee|cleaning\s+fee|fee)|transient\s+occupancy\s+tax(?:\s+paid\s+amount)?|occupancy\s+tax(?:\s+amount\s+paid\s+to\s+host)?|extra\s+guest\s+fee|co-?host\s+payout|cleaning\s+fee|security\s+deposit|host\s+(?:payout|fee|service\s+fee)|guest\s+(?:fee|service\s+fee)|service\s+fee|expected\s+payout(?:\s+amount)?|payout\s+amount|channel\s+commission|ota\s+commission|commission\s+amount|pet\s+fee|resort\s+fee|linen\s+fee|management\s+fee|community\s+fee|taxes?\s+paid|tax\s+amount|number\s+of\s+pets|confirmation\s+code|thread\s+id|listing\s+id|reservation\s+id|booking\s+id|channel\s+id|rate\s+plan(?:\s+id)?|payment\s+collect|payment\s+type|currency|total\s+price|net\s+amount|gross\s+amount)\s*:/i,
+    /^\s*(?:you\s+have\s+received\s+a\s+virtual\s+credit\s+card|virtual\s+credit\s+card|vcc\s*:|this\s+booking\s+is\s+paid|booking\.com\s+pays|payment\s+charge|booker\s+is\s+a\s+genius|genius\s+booker|payment\s+will\s+be\s+processed|commission\s*:|cancellation\s+policy\s*:)/i
+  ];
+  const kept = rawNotes
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(l => l && !technicalLinePatterns.some(rx => rx.test(l)));
+  return kept.join("\n").trim();
+}
+
 export function normalizeOtaBooking(rawPayload, db = null) {
   if (!rawPayload || typeof rawPayload !== "object") {
     throw new Error("Payload de reserva inválido ou ausente.");
@@ -1588,7 +1817,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
         }
         if (normalized.notes) {
           r.notes = normalized.notes;
-          r.specialRequests = normalized.notes;
+          r.specialRequests = extractGuestSpecialRequestsFromOtaNotes(normalized.notes);
         }
         if (spec.roomCategory !== undefined && spec.roomCategory !== null) {
           r.requestedRoomCategory = spec.roomCategory;
@@ -1696,7 +1925,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
           extraChargesAtProperty: Number(spec.cleaningFeeExclusive || 0),
           otaCharges: Array.isArray(spec.otaCharges) ? spec.otaCharges : [],
           notes: normalized.notes || "",
-          specialRequests: normalized.notes || "",
+          specialRequests: extractGuestSpecialRequestsFromOtaNotes(normalized.notes),
           status: "ativa",
           createdAt: new Date().toISOString(),
           pixTxId: null,
@@ -1890,7 +2119,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     }
     if (normalized.notes) {
       existing.notes = normalized.notes;
-      existing.specialRequests = normalized.notes;
+      existing.specialRequests = extractGuestSpecialRequestsFromOtaNotes(normalized.notes);
     }
     if (normalized.roomCategory !== undefined && normalized.roomCategory !== null) {
       existing.requestedRoomCategory = normalized.roomCategory;
@@ -1993,7 +2222,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     }
     if (normalized.notes) {
       existing.notes = normalized.notes;
-      existing.specialRequests = normalized.notes;
+      existing.specialRequests = extractGuestSpecialRequestsFromOtaNotes(normalized.notes);
     }
     if (normalized.roomCategory !== undefined && normalized.roomCategory !== null) {
       existing.requestedRoomCategory = normalized.roomCategory;
@@ -2101,6 +2330,29 @@ export async function processIncomingOTA(rawPayload, options = {}) {
   // Validate critical stay dates on non-cancellation bookings
   if (!normalized.isCancellation) {
     if (!normalized.checkinDate || !normalized.checkoutDate || normalized.checkinDate >= normalized.checkoutDate) {
+      // #INS-119: Descarta ecos ARI / webhooks vazios sem identificador real de reserva, sem datas, sem hóspede e sem valor
+      // antes de poluir a quarentena e disparar alertas críticos falsos no sininho/WhatsApp.
+      const extOrderClean = String(normalized.externalOrderId || "").trim();
+      const guestNameClean = String(normalized.guestName || "").trim();
+      const isEmptyNonBookingEcho = Boolean(
+        !normalized.checkinDate &&
+        !normalized.checkoutDate &&
+        !normalized.channexBookingId &&
+        !normalized.channexRevisionId &&
+        !normalized.otaReservationCode &&
+        (!extOrderClean || extOrderClean.toUpperCase() === "N/A") &&
+        (!guestNameClean || guestNameClean === "Hóspede OTA") &&
+        !(Number(normalized.totalPrice || 0) > 0)
+      );
+      if (isEmptyNonBookingEcho) {
+        return {
+          success: false,
+          ignored: true,
+          quarantined: false,
+          reason: "EMPTY_NON_BOOKING_PAYLOAD"
+        };
+      }
+
       return routeToQuarantine({
         db,
         booking: normalized,
@@ -2487,7 +2739,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       extraChargesAtProperty: rCleaningFeeExclusive,
       otaCharges: rOtaCharges,
       notes: normalized.notes || "",
-      specialRequests: normalized.notes || "",
+      specialRequests: extractGuestSpecialRequestsFromOtaNotes(normalized.notes),
       requestedRoomCategory: roomSpec.requestedRoomCategory || roomSpec.roomCategory || null,
       bedPreference: rBedPreference,
       twoSingleBeds: rTwoSingleBeds,
@@ -2653,6 +2905,31 @@ export async function processIncomingOTA(rawPayload, options = {}) {
           );
         });
       }
+    }
+
+    // Disparo automático no chat oficial da OTA (Airbnb / Booking.com) via Channex Messages API
+    // enviando o link exclusivo do Pré-Check-in Digital imediatamente após a importação da reserva.
+    if (
+      options?.skipOtaChatWelcome !== true &&
+      normalized.provider === "channex" &&
+      normalized.channexBookingId &&
+      createdReservations.length > 0
+    ) {
+      Promise.resolve(
+        sendOtaWelcomeMessageViaChannex({
+          db,
+          reservations: createdReservations,
+          channexBookingId: normalized.channexBookingId,
+          channexClient: options?.channexClient || null,
+          saveDatabase: saveDbFn,
+          baseUrl: options?.baseUrl || db?.settings?.baseUrl || ""
+        })
+      ).catch((err) => {
+        console.warn(
+          `[WBP Inbox] Aviso ao enviar boas-vindas no chat OTA (${normalized.channexBookingId}):`,
+          err?.message || err
+        );
+      });
     }
 
     if (!Array.isArray(db.serproQueue)) db.serproQueue = [];

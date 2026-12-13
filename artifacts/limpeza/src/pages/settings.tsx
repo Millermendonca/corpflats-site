@@ -168,6 +168,7 @@ export default function SystemSettings() {
   const [mpConfig, setMpConfig] = useState<any | null>(null)
   const [mpAccessToken, setMpAccessToken] = useState("")
   const [mpPublicKey, setMpPublicKey] = useState("")
+  const [mpWebhookSecret, setMpWebhookSecret] = useState("")
   const [mpClientId, setMpClientId] = useState("")
   const [mpClientSecret, setMpClientSecret] = useState("")
   const [mpSandbox, setMpSandbox] = useState(false)
@@ -496,20 +497,24 @@ export default function SystemSettings() {
     e.preventDefault()
     setSavingMp(true)
     try {
+      const payload: Record<string, any> = {
+        publicKey: mpPublicKey,
+        clientId: mpClientId,
+        clientSecret: mpClientSecret,
+        sandbox: mpSandbox
+      }
+      if (mpAccessToken.trim()) payload.accessToken = mpAccessToken.trim()
+      if (mpWebhookSecret.trim()) payload.webhookSecret = mpWebhookSecret.trim()
       const res = await fetch("/api/integrations/mercadopago/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          accessToken: mpAccessToken,
-          publicKey: mpPublicKey,
-          clientId: mpClientId,
-          clientSecret: mpClientSecret,
-          sandbox: mpSandbox
-        })
+        body: JSON.stringify(payload)
       })
       if (res.ok) {
+        setMpAccessToken("")
+        setMpWebhookSecret("")
         setMpSuccessMsg("Credenciais do Mercado Pago salvas com sucesso!")
-        setTimeout(() => setMpSuccessMsg(null), 3000)
+        setTimeout(() => setMpSuccessMsg(null), 4000)
         fetchMpConfig()
       }
     } finally {
@@ -1281,16 +1286,19 @@ export default function SystemSettings() {
           {/* Mercado Pago */}
           <Card className="rounded-3xl border border-border shadow-sm flex flex-col justify-between">
             <CardHeader className="p-5 border-b border-border pb-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <CardTitle className="text-sm font-black text-foreground flex items-center gap-2">
-                  <CreditCard className="w-4 h-4 text-blue-500" />
+                  <CreditCard className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
                   <span>Mercado Pago (Cartão & Links)</span>
                 </CardTitle>
-                <Badge variant={mpConfig?.accessToken ? "default" : "outline"} className="text-[10px]">
-                  {mpConfig?.accessToken ? "✓ Configurado" : "Pendente"}
+                <Badge
+                  variant={mpConfig?.isConfigured || mpConfig?.hasToken || mpConfig?.accessToken ? "default" : "outline"}
+                  className={mpConfig?.isConfigured || mpConfig?.hasToken || mpConfig?.accessToken ? "text-[10px] bg-emerald-600 text-white border-0" : "text-[10px]"}
+                >
+                  {mpConfig?.isConfigured || mpConfig?.hasToken || mpConfig?.accessToken ? "✓ Configurado" : "Pendente"}
                 </Badge>
               </div>
-              <CardDescription className="text-xs">Processamento de cartões de crédito e links de pagamento</CardDescription>
+              <CardDescription className="text-xs">Processamento de cartões de crédito, links de pagamento e validação de webhooks</CardDescription>
             </CardHeader>
 
             <CardContent className="p-5 space-y-3 text-xs">
@@ -1300,7 +1308,7 @@ export default function SystemSettings() {
                   type="password"
                   value={mpAccessToken}
                   onChange={e => setMpAccessToken(e.target.value)}
-                  placeholder="APP_USR-..."
+                  placeholder={mpConfig?.hasToken ? "•••••••• (Token salvo — deixe em branco para manter)" : "APP_USR-..."}
                   className="text-xs h-8.5 rounded-xl font-mono"
                 />
               </div>
@@ -1314,16 +1322,51 @@ export default function SystemSettings() {
                   className="text-xs h-8.5 rounded-xl font-mono"
                 />
               </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="text-[11px] font-bold">Assinatura Secreta do Webhook (x-signature)</Label>
+                  <Badge
+                    variant="outline"
+                    className={
+                      mpConfig?.hasWebhookSecret
+                        ? "text-[9.5px] border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "text-[9.5px] border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                    }
+                  >
+                    {mpConfig?.hasWebhookSecret
+                      ? (mpConfig?.hasWebhookSecretDb ? "✓ Salva no Painel" : "✓ Via Variável Env")
+                      : "⚠️ Não configurada"}
+                  </Badge>
+                </div>
+                <Input
+                  type="password"
+                  value={mpWebhookSecret}
+                  onChange={e => setMpWebhookSecret(e.target.value)}
+                  placeholder={mpConfig?.hasWebhookSecret ? "•••••••• (Chave salva — preencha apenas para atualizar)" : "Cole a assinatura secreta de Webhooks do Mercado Pago"}
+                  className="text-xs h-8.5 rounded-xl font-mono"
+                />
+                <p className="text-[10px] text-muted-foreground leading-snug">
+                  Obtida em Mercado Pago Developers → Suas integrações → Webhooks. Garante validação criptográfica instantânea das baixas por cartão.
+                </p>
+              </div>
+
+              {mpSuccessMsg && (
+                <div className="p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  <span>{mpSuccessMsg}</span>
+                </div>
+              )}
             </CardContent>
 
             <div className="p-4 border-t border-border bg-muted/20 rounded-b-3xl">
               <Button 
                 onClick={handleSaveMp}
                 disabled={savingMp}
-                className="w-full text-xs font-bold rounded-xl h-9.5 bg-primary text-primary-foreground gap-1.5"
+                className="w-full text-xs font-bold rounded-xl h-9.5 bg-[#0F3D4C] hover:bg-[#091E26] text-white gap-1.5"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>Salvar Credenciais Mercado Pago</span>
+                <span>{savingMp ? "Salvando..." : "Salvar Credenciais Mercado Pago"}</span>
               </Button>
             </div>
           </Card>
