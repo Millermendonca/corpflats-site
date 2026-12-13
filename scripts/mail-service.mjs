@@ -1394,6 +1394,100 @@ export function whatsAppTextToEmailHtml(text = "") {
  * (enviado ao hóspede principal, acompanhantes e solicitante que possuam e-mail).
  * Botões do WhatsApp viram links clicáveis; respostas rápidas (REPLY) são omitidas.
  */
+const OTA_RELAY_EMAIL_DOMAIN_RE = /@(?:guest\.booking\.com|guest\.airbnb\.com|reply\.airbnb\.com|mchat\.expediapartnercentral\.com|messages\.homeaway\.com|airbnb\.com)$/i;
+
+/**
+ * Identifica endereços de e-mail relay/proxy de OTAs (ex.: @guest.booking.com, @guest.airbnb.com),
+ * nos quais a OTA converte qualquer HTML enviado em texto puro direto no chat do aplicativo.
+ */
+export function isOtaRelayEmailAddress(email = "") {
+  const list = parseEmailList(email);
+  const candidates = list.length > 0 ? list : [String(email || "").trim().toLowerCase()].filter(Boolean);
+  if (candidates.length === 0) return false;
+  return candidates.every((addr) => OTA_RELAY_EMAIL_DOMAIN_RE.test(addr));
+}
+
+/**
+ * Renderiza versão texto puro (sem HTML, sem cabeçalho institucional repetido e sem rodapé de e-mail)
+ * própria para endereços relay de OTAs (ex.: @guest.booking.com), evitando que a Booking/Airbnb
+ * converta HTML em texto quebrado dentro do chat do hóspede.
+ */
+export function renderOtaRelayPlainTextEmail({
+  message = "",
+  buttons = [],
+  subject = "",
+  documentUrl = "",
+  documentName = "",
+  appOrigin = ""
+} = {}) {
+  const origin = String(
+    appOrigin || (typeof process !== "undefined" && process.env?.SERVER_BASE_URL) || "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+  const absolutize = (url) => {
+    const raw = String(url || "").trim();
+    if (!raw) return "";
+    if (/^(https?:|mailto:|tel:)/i.test(raw)) return raw;
+    return `${origin}${raw.startsWith("/") ? "" : "/"}${raw}`;
+  };
+
+  const finalSubject = String(subject || "Informações da sua reserva").trim();
+  const cleanMessage = String(message || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/\*\*/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  const linkLines = [];
+  const seenUrls = new Set();
+  for (const b of Array.isArray(buttons) ? buttons : []) {
+    if (!b) continue;
+    const type = String(b.type || "").toUpperCase();
+    if (type === "REPLY") continue;
+    const label = String(b.label || b.text || "Acessar").trim();
+    if (type === "COPY" || b.copyCode) {
+      const code = String(b.copyCode || "").trim();
+      const link = absolutize(b.url);
+      if (code) linkLines.push(`${label}: ${code}`);
+      if (link && !seenUrls.has(link)) {
+        seenUrls.add(link);
+        linkLines.push(link);
+      }
+      continue;
+    }
+    if (type === "CALL" || (b.phone && !b.url)) {
+      const digits = String(b.phone || "").replace(/\D/g, "");
+      if (digits) linkLines.push(`${label}: https://wa.me/${digits}`);
+      continue;
+    }
+    const link = absolutize(b.url);
+    if (!link || seenUrls.has(link)) continue;
+    seenUrls.add(link);
+    linkLines.push(`${label}:\n${link}`);
+  }
+
+  const docLink = documentUrl ? absolutize(documentUrl) : "";
+  if (docLink && !seenUrls.has(docLink)) {
+    seenUrls.add(docLink);
+    linkLines.push(`📄 ${documentName || "Manual do Hóspede"}:\n${docLink}`);
+  }
+
+  const bodyText = [cleanMessage, linkLines.join("\n\n")]
+    .filter(Boolean)
+    .join("\n\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return {
+    subject: finalSubject,
+    bodyHtml: "",
+    html: "",
+    bodyText,
+    plainTextOnly: true
+  };
+}
+
 export function renderWhatsAppMirrorEmail({
   message = "",
   buttons = [],
@@ -2470,6 +2564,7 @@ export function sendEmailAsync({
   bodyHtml,
   html,
   bodyText = "",
+  plainTextOnly = false,
   type = "email",
   direction = "outbound",
   metadata = {},
@@ -2506,7 +2601,12 @@ export function sendEmailAsync({
     return null;
   }
 
-  const finalHtml = bodyHtml || html || "";
+  const usePlainTextOnly = Boolean(
+    plainTextOnly ||
+    metadata?.plainTextOnly === true ||
+    (isOtaRelayEmailAddress(recipientFormatted) && !(bodyHtml || html))
+  );
+  const finalHtml = usePlainTextOnly ? "" : (bodyHtml || html || "");
   const preExtractedCleanBody = htmlToStructuredReceptionWhatsAppBody(finalHtml, bodyText);
   const commId = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -2588,7 +2688,7 @@ export function sendEmailAsync({
         ...(ccFormatted ? { cc: ccFormatted } : {}),
         ...(bccFormatted ? { bcc: bccFormatted } : {}),
         subject: subject.trim(),
-        html: finalHtml || `<p>${bodyText}</p>`,
+        ...(usePlainTextOnly ? {} : { html: finalHtml || `<p>${bodyText}</p>` }),
         text: bodyText || subject,
         ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {})
       };

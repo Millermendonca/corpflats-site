@@ -90,22 +90,26 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
     ``,
     `📋 Reserva ${channelLabel}${displayCode ? ` #${displayCode}` : ""}${checkinBr && checkoutBr ? ` | ${checkinBr} a ${checkoutBr}` : ""}`,
     ``,
-    `📲 Passo importante — Pré-Check-in Digital (agiliza sua entrada na portaria 24h, sem fila no balcão):`,
+    `⚠️ AÇÃO OBRIGATÓRIA — PRÉ-CHECK-IN DIGITAL`,
+    `O preenchimento do Pré-Check-in Digital abaixo é OBRIGATÓRIO para liberar sua entrada na portaria 24h do condomínio.`,
+    `Todas as instruções de chegada (número do seu flat, liberação de acesso, senha do Wi-Fi e Manual do Hóspede) são enviadas automaticamente SOMENTE após a conclusão do preenchimento:`,
+    ``,
     linkBlock,
     ``,
-    `Pelo link seguro acima você:`,
-    `• Preenche os dados obrigatórios dos hóspedes (FNRH) com privacidade — não é necessário enviar fotos de documentos no chat;`,
-    `• Informa seu WhatsApp para receber automaticamente o Manual do Hóspede e a liberação do seu flat no dia da chegada;`,
-    `• Cadastra seu veículo (1 vaga gratuita de estacionamento rotativo), caso venha de carro, e solicita Nota Fiscal (NFS-e) se precisar.`,
+    `Pelo link seguro acima (leva menos de 2 minutos):`,
+    `• Você preenche os dados obrigatórios dos hóspedes (FNRH) com privacidade — não é necessário enviar fotos de documentos no chat;`,
+    `• Cadastra seu WhatsApp para receber automaticamente a liberação do flat, Wi-Fi e Manual do Hóspede;`,
+    `• Informa seu veículo (1 vaga gratuita de estacionamento rotativo), caso venha de carro, e solicita Nota Fiscal (NFS-e) se precisar.`,
     ``,
-    `💬 Se preferir receber o Manual do Hóspede e todas as orientações diretamente no WhatsApp agora, basta enviar "${channelLabel}${displayCode ? ` ${displayCode}` : ""}" para nosso WhatsApp oficial ${officialWa}.`,
+    `📱 Telefone / WhatsApp para contato:`,
+    `Se ainda não puder preencher o link agora, por favor responda esta mensagem informando um número de telefone/WhatsApp válido (com DDD). Assim já cadastramos na sua reserva e enviamos o link e suas orientações por lá também.`,
+    `Você também pode enviar "${channelLabel}${displayCode ? ` ${displayCode}` : ""}" para nosso WhatsApp oficial ${officialWa}.`,
     ``,
-    `🏨 Chegada no Edifício Soho Residence Service:`,
+    `🏨 Edifício Soho Residence Service:`,
     `• Check-in: a partir das 14:00 | Check-out: até às 12:00.`,
-    `• O número do seu flat será enviado no dia da chegada assim que estiver higienizado.`,
-    `• Ao chegar à recepção 24h, informe que já concluiu o Pré-Check-in Online pela CorpFlats para retirar seu cartão de acesso.`,
+    `• A liberação na portaria 24h ocorre após o envio do Pré-Check-in Digital.`,
     ``,
-    `Qualquer dúvida, estamos à disposição! Desejamos uma excelente estadia.`
+    `Qualquer dúvida, estamos à disposição!`
   ].join("\n");
 }
 
@@ -244,6 +248,389 @@ export async function sendOtaWelcomeMessageViaChannex({
     console.warn(`[Channex Messages] Falha ao enviar boas-vindas para booking ${bookingId}:`, errMsg);
     return { sent: false, bookingId, error: errMsg };
   }
+}
+
+function formatBrPhoneForDisplay(digitsOrPhone) {
+  const raw = String(digitsOrPhone || "").trim();
+  if (raw.startsWith("+") && !raw.startsWith("+55")) return raw;
+  const d = raw.replace(/\D/g, "");
+  const local = d.startsWith("55") && (d.length === 12 || d.length === 13) ? d.slice(2) : d;
+  if (local.length === 11) {
+    return `(${local.slice(0, 2)}) ${local.slice(2, 7)}-${local.slice(7)}`;
+  }
+  if (local.length === 10) {
+    return `(${local.slice(0, 2)}) ${local.slice(2, 6)}-${local.slice(6)}`;
+  }
+  return raw;
+}
+
+/**
+ * Extrai e valida um número de telefone/WhatsApp enviado pelo hóspede no chat da OTA
+ * (Booking.com / Airbnb), filtrando códigos de reserva, datas, CPFs, CEPs, URLs e
+ * o telefone oficial do próprio hotel para evitar falsos positivos.
+ *
+ * @param {string} messageText
+ * @param {{ excludePhones?: string[], reservationCodes?: string[] }} [options]
+ * @returns {{ normalized: string, display: string, isBrazilian: boolean }|null}
+ */
+export function extractValidPhoneFromOtaChatMessage(messageText, options = {}) {
+  const rawText = String(messageText || "").trim();
+  if (!rawText) return null;
+
+  const excludedTails = new Set(["997124021", "97124021"]);
+  for (const ex of Array.isArray(options.excludePhones) ? options.excludePhones : []) {
+    const d = String(ex || "").replace(/\D/g, "");
+    if (d.length >= 8) {
+      excludedTails.add(d.slice(-8));
+      if (d.length >= 9) excludedTails.add(d.slice(-9));
+    }
+  }
+
+  const excludedCodes = new Set();
+  for (const rc of Array.isArray(options.reservationCodes) ? options.reservationCodes : []) {
+    const d = String(rc || "").replace(/\D/g, "");
+    if (d.length >= 8) excludedCodes.add(d);
+  }
+
+  // Higieniza ruídos que contêm sequências numéricas não-telefônicas
+  let cleaned = rawText
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, " ")
+    .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, " ") // CPF formatado
+    .replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, " ") // CNPJ formatado
+    .replace(/\b\d{5}-\d{3}\b/g, " ") // CEP formatado
+    .replace(/\b\d{2}\/\d{2}\/\d{2,4}\b/g, " ") // Datas BR
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ") // Datas ISO
+    .replace(/\bRES-[A-Z0-9-]+\b/gi, " ");
+
+  // Remove eventuais menções explícitas de CPF/RG/Reserva seguidos de dígitos puros
+  cleaned = cleaned.replace(/\b(?:cpf|cnpj|rg|cep|reserva|c[oó]digo|protocolo)\s*[:#-]?\s*[\d.\-\/]{8,18}\b/gi, " ");
+
+  const candidateRe = /(?:\+\d{1,3}[\s.-]?)?(?:\(?0?[1-9]{2}\)?[\s.-]?)?(?:9[\s.-]?\d{4}|\d{4,5})[\s.-]?\d{4}\b|\+\d[\d\s().-]{9,18}\d/g;
+  const matches = cleaned.match(candidateRe) || [];
+
+  const isJunkDigits = (d) => {
+    if (/^(\d)\1+$/.test(d)) return true;
+    const body = d.length > 10 ? d.slice(-9) : d.slice(-8);
+    if (/^(\d)\1+$/.test(body)) return true;
+    return (
+      body === "123456789" ||
+      body === "987654321" ||
+      body === "012345678" ||
+      body === "12345678" ||
+      body === "87654321"
+    );
+  };
+
+  for (const rawMatch of matches) {
+    const trimmed = String(rawMatch || "").trim();
+    const hasPlus = trimmed.startsWith("+");
+    let digits = trimmed.replace(/\D/g, "");
+    if (!digits || digits.length < 10 || digits.length > 15) continue;
+    if (excludedCodes.has(digits)) continue;
+    if (isJunkDigits(digits)) continue;
+
+    const tail8 = digits.slice(-8);
+    const tail9 = digits.slice(-9);
+    if (excludedTails.has(tail8) || excludedTails.has(tail9)) continue;
+
+    // Número brasileiro explícito (+55 ou 55 + 10/11 dígitos) ou nacional (0?DDD + 8/9 dígitos)
+    if (digits.startsWith("55") && (digits.length === 12 || digits.length === 13)) {
+      const local = digits.slice(2);
+      const ddd = local.slice(0, 2);
+      if (/^[1-9]{2}$/.test(ddd)) {
+        if (local.length === 11 && local[2] === "9") {
+          return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+        }
+        if (local.length === 10 && /^[2-9]$/.test(local[2])) {
+          return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+        }
+      }
+      continue;
+    }
+
+    if (!hasPlus) {
+      let local = digits;
+      if (local.startsWith("0") && (local.length === 11 || local.length === 12)) {
+        local = local.slice(1);
+      }
+      if (local.length === 11 && /^[1-9]{2}9\d{8}$/.test(local)) {
+        return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+      }
+      if (local.length === 10 && /^[1-9]{2}[2-9]\d{7}$/.test(local)) {
+        return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+      }
+      continue;
+    }
+
+    // Internacional (+CC...) com 10 a 15 dígitos
+    if (hasPlus && digits.length >= 10 && digits.length <= 15) {
+      return { normalized: `+${digits}`, display: `+${digits}`, isBrazilian: false };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Processa mensagem recebida do hóspede no chat da OTA (Airbnb / Booking.com) via webhook
+ * Channex (`event: "message"`): se contiver um telefone/WhatsApp válido, cadastra automaticamente
+ * na reserva + CRM, aciona o envio de instruções/Pré-Check-in no WhatsApp e confirma no chat OTA.
+ */
+export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
+  const db = deps.db || (typeof global !== "undefined" && global.db ? global.db : null);
+  if (!db || !rawPayload) {
+    return { handled: false, reason: "missing_db_or_payload" };
+  }
+
+  const inner =
+    rawPayload?.payload ||
+    rawPayload?.data?.attributes ||
+    rawPayload?.attributes ||
+    rawPayload ||
+    {};
+
+  const sender = String(inner.sender || rawPayload?.sender || "").toLowerCase().trim();
+  if (sender && sender !== "guest") {
+    return { handled: false, reason: "non_guest_sender", sender };
+  }
+  if (!sender) {
+    return { handled: false, reason: "missing_sender" };
+  }
+
+  const bookingId = String(
+    inner.booking_id ||
+    rawPayload?.booking_id ||
+    inner.relationships?.booking?.data?.id ||
+    ""
+  ).trim();
+  const messageText = String(inner.message || inner.body || inner.text || "").trim();
+  if (!bookingId || !messageText) {
+    return { handled: false, reason: "missing_booking_or_message", bookingId: bookingId || null };
+  }
+
+  const reservations = Array.isArray(db.reservations) ? db.reservations : [];
+  const cancelledSet = new Set(["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"]);
+  const matchedReservations = reservations.filter((r) => {
+    if (!r) return false;
+    const st = String(r.status || "").toLowerCase().trim();
+    if (cancelledSet.has(st)) return false;
+    return (
+      (r.channexBookingId && String(r.channexBookingId).trim() === bookingId) ||
+      (r.wbpBookingId && String(r.wbpBookingId).trim() === bookingId) ||
+      (r.otaReservationCode && String(r.otaReservationCode).trim() === bookingId)
+    );
+  });
+
+  if (matchedReservations.length === 0) {
+    return { handled: false, reason: "reservation_not_found", bookingId };
+  }
+
+  const primary = matchedReservations[0];
+  const excludePhones = [
+    db?.settings?.hotelWhatsappDisplay,
+    db?.settings?.hotelPhone,
+    db?.settings?.adminPhone,
+    db?.zapiConfig?.adminPhone,
+    "(22) 99712-4021"
+  ].filter(Boolean);
+  const reservationCodes = matchedReservations.flatMap((r) => [
+    r.code,
+    r.reservationCode,
+    r.otaReservationCode,
+    r.ota_reservation_code,
+    r.externalOrderId,
+    r.parentExternalOrderId
+  ]).filter(Boolean);
+
+  const extracted = extractValidPhoneFromOtaChatMessage(messageText, {
+    excludePhones,
+    reservationCodes
+  });
+  if (!extracted) {
+    return { handled: false, reason: "no_phone_in_message", bookingId, reservationCode: primary.code };
+  }
+
+  const newDigits = extracted.normalized.replace(/\D/g, "");
+  const existingDigits = String(primary.guestPhone || "").replace(/\D/g, "");
+  const samePhoneAlreadySaved = Boolean(
+    existingDigits.length >= 8 &&
+    newDigits.length >= 8 &&
+    existingDigits.slice(-8) === newDigits.slice(-8)
+  );
+  if (samePhoneAlreadySaved && primary.otaChatPhoneConfirmedPhone === extracted.normalized) {
+    return {
+      handled: true,
+      updated: false,
+      reason: "phone_already_registered",
+      bookingId,
+      reservationCode: primary.code,
+      phone: extracted.normalized
+    };
+  }
+
+  const saveDbFn =
+    typeof deps.saveDatabase === "function"
+      ? deps.saveDatabase
+      : (typeof globalThis.saveDatabase === "function" ? globalThis.saveDatabase : null);
+  const updatePhoneFn =
+    typeof deps.updateGuestPhoneAndResendInstructions === "function"
+      ? deps.updateGuestPhoneAndResendInstructions
+      : (typeof globalThis.updateGuestPhoneAndResendInstructions === "function"
+          ? globalThis.updateGuestPhoneAndResendInstructions
+          : null);
+  const triggerImmediateFn =
+    typeof deps.triggerImmediateWhatsApp === "function"
+      ? deps.triggerImmediateWhatsApp
+      : (typeof globalThis.triggerImmediateWhatsApp === "function" ? globalThis.triggerImmediateWhatsApp : null);
+
+  const resolvedBaseUrl = String(
+    deps.baseUrl ||
+    db?.settings?.baseUrl ||
+    (typeof process !== "undefined" && (process.env?.SERVER_BASE_URL || process.env?.APP_BASE_URL)) ||
+    "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+
+  const nowIso = new Date().toISOString();
+  let whatsappDispatched = false;
+  let registeredWithoutWhatsApp = false;
+  const updatedCodes = [];
+
+  for (const resItem of matchedReservations) {
+    const chLabel = String(resItem.channel || "OTA").toUpperCase();
+    let handledViaOfficialUpdater = false;
+
+    if (updatePhoneFn) {
+      try {
+        const updRes = await updatePhoneFn({
+          reservation: resItem,
+          guestIndex: 1,
+          guestName: resItem.guestName,
+          newPhone: extracted.normalized,
+          baseUrl: resolvedBaseUrl,
+          actor: { name: `Chat ${chLabel} (Channex)`, role: "system", type: "automation" },
+          source: `Chat OTA ${chLabel} (Captura Automática)`
+        });
+        if (updRes?.ok) {
+          handledViaOfficialUpdater = true;
+          if (updRes.whatsappDispatched) whatsappDispatched = true;
+        } else if (updRes?.code === "TELEFONE_SEM_WHATSAPP") {
+          registeredWithoutWhatsApp = true;
+        }
+      } catch (updErr) {
+        console.warn(`[Channex Chat Phone] Erro no updateGuestPhoneAndResendInstructions (${resItem.code}):`, updErr?.message || updErr);
+      }
+    }
+
+    if (!handledViaOfficialUpdater) {
+      const oldPhone = String(resItem.guestPhone || "").trim();
+      resItem.guestPhone = extracted.normalized;
+      resItem.whatsappPhone = extracted.normalized;
+      resItem.guestPhoneUpdatedAt = nowIso;
+      resItem.updatedAt = nowIso;
+      if (!Array.isArray(resItem.guests)) resItem.guests = [];
+      const prevG0 = resItem.guests[0] || {};
+      resItem.guests[0] = {
+        ...prevG0,
+        index: 1,
+        isMain: true,
+        name: prevG0.name || resItem.guestName || "Hóspede",
+        phone: extracted.normalized,
+        whatsapp: extracted.normalized
+      };
+
+      if (Array.isArray(db.guests) && resItem.guestId != null) {
+        const crmG = db.guests.find((g) => g && String(g.id) === String(resItem.guestId));
+        if (crmG) {
+          crmG.phone = extracted.normalized;
+          crmG.whatsapp = extracted.normalized;
+          crmG.updatedAt = nowIso;
+        }
+      }
+
+      if (!Array.isArray(resItem.auditLogs)) resItem.auditLogs = [];
+      resItem.auditLogs.unshift({
+        id: `log_ota_phone_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: "OTA_CHAT_PHONE_CAPTURED",
+        timestamp: nowIso,
+        actor: { name: `Chat ${chLabel} (Channex)`, role: "system", type: "automation" },
+        source: `Chat OTA ${chLabel}`,
+        description: registeredWithoutWhatsApp
+          ? `Telefone de contato (${extracted.display}) capturado automaticamente no chat ${chLabel} e salvo na reserva (sem conta WhatsApp ativa identificada).`
+          : `Telefone/WhatsApp (${extracted.display}) capturado automaticamente no chat ${chLabel} (anterior: ${oldPhone || "vazio"}).`
+      });
+
+      if (!registeredWithoutWhatsApp && triggerImmediateFn) {
+        try {
+          await Promise.resolve(
+            triggerImmediateFn(db, saveDbFn, "reservation_created", { ...resItem, _forceInitialWelcome: true }, resolvedBaseUrl)
+          );
+          whatsappDispatched = true;
+        } catch (waErr) {
+          console.warn(`[Channex Chat Phone] Aviso ao disparar régua WhatsApp (${resItem.code}):`, waErr?.message || waErr);
+        }
+      }
+    }
+
+    resItem.otaChatPhoneCapturedAt = nowIso;
+    resItem.otaChatPhoneConfirmedPhone = extracted.normalized;
+    updatedCodes.push(resItem.code);
+  }
+
+  if (typeof saveDbFn === "function") {
+    try {
+      await Promise.resolve(saveDbFn("ota_chat_phone_captured"));
+    } catch (_) {}
+  }
+
+  // Envia confirmação educada no chat da OTA (idempotente por telefone + reserva)
+  let otaReplySent = false;
+  const hasExplicitMockSend = Boolean(
+    deps.channexClient &&
+    typeof deps.channexClient.sendBookingMessage === "function" &&
+    !(deps.channexClient instanceof ChannexClient)
+  );
+  const clientHasLiveOrLocalEndpoint = Boolean(
+    deps.channexClient instanceof ChannexClient &&
+    (deps.channexClient.apiKey || getChannexConfig(db)?.apiKey) &&
+    (process.env.NODE_ENV !== "test" || String(deps.channexClient.baseUrl || "").includes("127.0.0.1"))
+  );
+  const canUseDefaultClient = Boolean(
+    !deps.channexClient &&
+    process.env.NODE_ENV !== "test" &&
+    CHANNEX_UUID_RE.test(bookingId) &&
+    Boolean(getChannexConfig(db)?.apiKey)
+  );
+
+  if (deps.skipOtaChatReply !== true && (hasExplicitMockSend || clientHasLiveOrLocalEndpoint || canUseDefaultClient)) {
+    const client = (hasExplicitMockSend || clientHasLiveOrLocalEndpoint) ? deps.channexClient : new ChannexClient({ db });
+    const preCheckinUrl = `${resolvedBaseUrl}/pre-checkin/${primary.code}`;
+    const replyLines = [
+      `✅ Obrigado! Cadastramos seu telefone (${extracted.display}) na reserva ${primary.code}${whatsappDispatched ? " e enviamos o link do Pré-Check-in Digital pelo WhatsApp" : ""}.`,
+      ``,
+      `⚠️ Lembrando: o preenchimento do Pré-Check-in Digital é obrigatório para liberar sua entrada na portaria 24h e receber todas as instruções de chegada (flat, acesso e Wi-Fi):`,
+      `🔗 ${preCheckinUrl}`
+    ];
+    try {
+      await client.sendBookingMessage(bookingId, replyLines.join("\n"));
+      otaReplySent = true;
+    } catch (replyErr) {
+      console.warn(`[Channex Chat Phone] Aviso ao responder confirmação no chat OTA (${bookingId}):`, replyErr?.message || replyErr);
+    }
+  }
+
+  return {
+    handled: true,
+    updated: true,
+    bookingId,
+    reservationCode: primary.code,
+    updatedCodes,
+    phone: extracted.normalized,
+    displayPhone: extracted.display,
+    whatsappDispatched,
+    registeredWithoutWhatsApp,
+    otaReplySent
+  };
 }
 
 /**

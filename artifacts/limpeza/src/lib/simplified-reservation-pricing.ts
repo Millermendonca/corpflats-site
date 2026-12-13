@@ -31,6 +31,9 @@ export interface PmsTariffQuoteResponse {
   stayDiscountPct: number;
   breakfastSurchargePerGuest: number;
   breakfastSurchargeBase: number;
+  hasIndependentComCafeBase?: boolean;
+  comCafeExtraGuestPerChannel?: number;
+  semCafeCleaningFee?: number;
   extraBedFee: number;
   cleaningFee: number;
   cleaningFeeEnabled: boolean;
@@ -46,6 +49,8 @@ export interface PmsTariffQuoteResponse {
     rate: number;
     channel: string;
     baseRoomRate?: number;
+    semCafeRate?: number;
+    comCafe1HRate?: number | null;
     breakfastAddon?: number;
     extraBedAddon?: number;
     hasOverride?: boolean;
@@ -276,25 +281,44 @@ export function deriveFlatTariffQuoteForOccupancy(
     return quote;
   }
   const bfPerGuest = Number(quote.breakfastSurchargePerGuest) || 0;
+  const comCafeExtra = Number(quote.comCafeExtraGuestPerChannel ?? quote.breakfastSurchargePerGuest) || 0;
+  const hasIndepComCafe = Boolean(
+    quote.hasIndependentComCafeBase ||
+    (quote.dailyRates || []).some((d) => d.comCafe1HRate !== undefined && d.comCafe1HRate !== null && Number(d.comCafe1HRate) > 0)
+  );
   const extraBedFee = Number(quote.extraBedFee) || 0;
   const adjustedDailyRates = (quote.dailyRates || []).map((item) => {
-    const baseRoom =
-      item.baseRoomRate !== undefined && item.baseRoomRate !== null
-        ? Number(item.baseRoomRate)
-        : Math.max(
-            0,
-            round2Money(
-              Number(item.rate || 0) -
-                Number(item.breakfastAddon || 0) -
-                Number(item.extraBedAddon || 0)
-            )
-          );
-    const breakfastAddon = targetBreakfast ? round2Money(bfPerGuest * targetGuests) : 0;
+    const semCafeBase =
+      item.semCafeRate !== undefined && item.semCafeRate !== null
+        ? Number(item.semCafeRate)
+        : item.baseRoomRate !== undefined && item.baseRoomRate !== null
+          ? Number(item.baseRoomRate)
+          : Math.max(
+              0,
+              round2Money(
+                Number(item.rate || 0) -
+                  Number(item.breakfastAddon || 0) -
+                  Number(item.extraBedAddon || 0)
+              )
+            );
+    const hasItemComCafe1H =
+      item.comCafe1HRate !== undefined && item.comCafe1HRate !== null && Number(item.comCafe1HRate) > 0;
+    const useIndepForItem = targetBreakfast && (hasItemComCafe1H || (hasIndepComCafe && Boolean(quote.includeBreakfast)));
+    let baseRoom: number;
+    let breakfastAddon: number;
+    if (useIndepForItem) {
+      baseRoom = hasItemComCafe1H ? Number(item.comCafe1HRate) : semCafeBase;
+      breakfastAddon = round2Money(Math.max(0, targetGuests - 1) * comCafeExtra);
+    } else {
+      baseRoom = semCafeBase;
+      breakfastAddon = targetBreakfast ? round2Money(bfPerGuest * targetGuests) : 0;
+    }
     const extraBedAddon = targetExtraMattress ? extraBedFee : 0;
     const rate = round2Money(baseRoom + breakfastAddon + extraBedAddon);
     return {
       ...item,
       baseRoomRate: baseRoom,
+      semCafeRate: semCafeBase,
       breakfastAddon,
       extraBedAddon,
       rate,
@@ -305,12 +329,19 @@ export function deriveFlatTariffQuoteForOccupancy(
   );
   const avgDailyRate =
     adjustedDailyRates.length > 0 ? round2Money(nightsSubtotal / adjustedDailyRates.length) : 0;
-  const totalAmount = round2Money(nightsSubtotal + (Number(quote.cleaningFee) || 0));
+  const nextCleaningFee = targetBreakfast && hasIndepComCafe
+    ? 0
+    : !targetBreakfast
+      ? Number(quote.semCafeCleaningFee ?? quote.defaultCleaningFeeForChannel ?? quote.cleaningFee ?? 0)
+      : Number(quote.cleaningFee || 0);
+  const totalAmount = round2Money(nightsSubtotal + nextCleaningFee);
   return {
     ...quote,
     guests: targetGuests,
     includeBreakfast: targetBreakfast,
     extraMattress: targetExtraMattress,
+    cleaningFee: nextCleaningFee,
+    cleaningFeeEnabled: nextCleaningFee > 0,
     dailyRates: adjustedDailyRates,
     nightsSubtotal,
     avgDailyRate,

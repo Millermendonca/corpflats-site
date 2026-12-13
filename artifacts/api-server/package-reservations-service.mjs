@@ -1751,7 +1751,12 @@ export async function updateGuestPhoneAndResendInstructions(db, params = {}, dep
 
   const effectiveBaseUrl = String(params.baseUrl || deps.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
   const stLower = String(r.status || "").toLowerCase().trim();
-  const isConfirmedOrActive = stLower === "confirmada" || stLower === "checkin" || stLower === "checked_in" || stLower === "in_house";
+  const isConfirmedOrActive =
+    stLower === "confirmada" ||
+    stLower === "ativa" ||
+    stLower === "checkin" ||
+    stLower === "checked_in" ||
+    stLower === "in_house";
   let whatsappDispatched = false;
   let resendResult = null;
 

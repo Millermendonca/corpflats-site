@@ -1852,10 +1852,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
 
   return (
     <Shell>
-      <div className="px-3 py-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 pb-[max(6.5rem,calc(4.5rem+env(safe-area-inset-bottom,0px)))]">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 lg:p-8 max-w-7xl mx-auto space-y-4 sm:space-y-6 pb-[max(6.5rem,calc(4.5rem+env(safe-area-inset-bottom,0px)))]">
         {/* Header Executivo CorpFlats — Limpo e Mobile-First */}
-        <div className="rounded-2xl bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white p-4 sm:p-5 border border-[#C5A059]/45 shadow-md">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">
+        <div className="w-full min-w-0 rounded-2xl bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white p-4 sm:p-5 border border-[#C5A059]/45 shadow-md">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 min-w-0">
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <div className="w-9 h-9 rounded-xl bg-[#C5A059]/20 border border-[#C5A059]/45 text-[#E5C98B] flex items-center justify-center shrink-0">
@@ -1868,12 +1868,12 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                   ● Channex Ativa
                 </Badge>
               </div>
-              <p className="text-xs sm:text-sm text-[#CBD5E1] [text-wrap:pretty]">
+              <p className="text-xs sm:text-sm text-[#CBD5E1] [text-wrap:pretty] break-words">
                 Edite o valor líquido (Base PIX) por dia ou período — o sistema aplica automaticamente o gross-up e sincroniza na Channex (Booking #1, Booking #2 e Airbnb).
               </p>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
               <Button
                 type="button"
                 variant="outline"
@@ -1929,10 +1929,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" })
             }
           }}
-          className="space-y-4 sm:space-y-5"
+          className="w-full min-w-0 space-y-4 sm:space-y-5"
         >
-          <div className="overflow-x-auto pb-1 -mx-3 px-3 sm:mx-0 sm:px-0 [scroll-snap-type:x_proximity] scrollbar-none">
-            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl h-auto flex flex-nowrap gap-1 min-w-max border border-slate-200/80 dark:border-slate-700/60">
+          <div className="w-full max-w-full overflow-x-auto pb-1 [scroll-snap-type:x_proximity] scrollbar-none">
+            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-xl h-auto inline-flex flex-nowrap gap-1 w-max border border-slate-200/80 dark:border-slate-700/60">
               <TabsTrigger
                 value="calendar"
                 data-tarifas-tab="calendar"
@@ -1982,17 +1982,17 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           {/* ═══════════════════════════════════════════════════════════════════
               ABA 1: MAPA DE TARIFAS MOBILE-FIRST + EDIÇÃO RÁPIDA + SIMULADOR
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="calendar" className="space-y-4">
+          <TabsContent value="calendar" className="w-full min-w-0 space-y-4">
             {/* 4 Cards Resumo Compactos & Clicáveis (Base Atual em 1 Olhar) */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 sm:gap-3 w-full min-w-0">
               <button
                 type="button"
                 onClick={() => setActiveTab("canais-regras")}
-                className="text-left p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
+                className="min-w-0 text-left p-2.5 sm:p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
               >
-                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">Base Sem Café (PIX)</span>
-                <div className="flex items-baseline justify-between gap-1 mt-0.5">
-                  <span className="text-lg sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block truncate">Base Sem Café (PIX)</span>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-1 gap-y-0.5 mt-0.5">
+                  <span className="text-base sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
                     R$ {effectiveBaseRate.toFixed(0)}
                   </span>
                   <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
@@ -2004,11 +2004,11 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               <button
                 type="button"
                 onClick={() => setActiveTab("canais-regras")}
-                className="text-left p-3 bg-white dark:bg-slate-900 border border-[#C5A059]/45 hover:border-[#C5A059] rounded-2xl transition-colors cursor-pointer"
+                className="min-w-0 text-left p-2.5 sm:p-3 bg-white dark:bg-slate-900 border border-[#C5A059]/45 hover:border-[#C5A059] rounded-2xl transition-colors cursor-pointer"
               >
-                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">☕ Base Com Café (1H)</span>
-                <div className="flex items-baseline justify-between gap-1 mt-0.5">
-                  <span className="text-lg sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block truncate">☕ Base Com Café (1H)</span>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-1 gap-y-0.5 mt-0.5">
+                  <span className="text-base sm:text-xl font-black text-[#091E26] dark:text-white font-mono">
                     R$ {comCafeBaseRateVal.toFixed(0)}
                   </span>
                   <span className="text-[10px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B]">
@@ -2020,10 +2020,10 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               <button
                 type="button"
                 onClick={() => setActiveTab("canais-regras")}
-                className="text-left p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
+                className="min-w-0 text-left p-2.5 sm:p-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-[#0F3D4C] rounded-2xl transition-colors cursor-pointer"
               >
-                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block">🛏️ 2 Solteiro &amp; FDS</span>
-                <div className="flex items-baseline justify-between gap-1 mt-0.5">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 block truncate">🛏️ 2 Solteiro &amp; FDS</span>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-1 gap-y-0.5 mt-0.5">
                   <span className="text-base sm:text-lg font-black text-[#091E26] dark:text-white font-mono">
                     +R$ {twinSurchargePerNightVal}/n
                   </span>
@@ -2036,35 +2036,35 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               <button
                 type="button"
                 onClick={() => setActiveTab("canais-regras")}
-                className="text-left p-3 bg-[#091E26] border border-[#C5A059]/45 hover:border-[#E5C98B] rounded-2xl text-white transition-colors cursor-pointer"
+                className="min-w-0 text-left p-2.5 sm:p-3 bg-[#091E26] border border-[#C5A059]/45 hover:border-[#E5C98B] rounded-2xl text-white transition-colors cursor-pointer"
               >
-                <span className="text-[11px] font-bold text-[#E5C98B] block">Gross-Up Channex →</span>
-                <div className="text-[11px] font-mono text-white font-bold mt-1 leading-snug">
+                <span className="text-[11px] font-bold text-[#E5C98B] block truncate">Gross-Up Channex →</span>
+                <div className="text-[10.5px] sm:text-[11px] font-mono text-white font-bold mt-1 leading-snug break-words">
                   B1 {bookingSemCafeCommPct}%+Gen • B2 {bookingComCafeCommPct}% • Air {airbnbChannelCommPct}%
                 </div>
               </button>
             </div>
 
             {/* Barra Única de Controle do Mapa (Mês + Canal Visualizado + Grade/Lista + Botão Lote) */}
-            <div className="bg-white dark:bg-slate-900 p-3 sm:p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
+            <div className="w-full min-w-0 bg-white dark:bg-slate-900 p-3 sm:p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs space-y-3">
               {/* Linha 1: Navegação de Mês + Modo Grade/Lista + Lote */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5">
+                <div className="flex items-center justify-between sm:justify-start gap-1.5 w-full sm:w-auto min-w-0">
                   <Button
                     type="button"
                     variant="outline"
                     size="sm"
                     aria-label="Mês anterior"
                     onClick={handlePrevMonth}
-                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl"
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl shrink-0"
                   >
                     <ChevronLeft className="w-4 h-4" aria-hidden="true" />
                   </Button>
-                  <div className="px-2 sm:px-3 text-center min-w-[140px]">
-                    <div className="text-sm sm:text-base font-black text-[#091E26] dark:text-white leading-tight">
+                  <div className="px-1.5 sm:px-3 text-center min-w-0 flex-1 sm:flex-none sm:min-w-[140px]">
+                    <div className="text-sm sm:text-base font-black text-[#091E26] dark:text-white leading-tight truncate">
                       {selectedMonthLabel}
                     </div>
-                    <div className="text-[10px] font-semibold text-slate-500">
+                    <div className="text-[10px] font-semibold text-slate-500 truncate">
                       {calendarData?.seasonName || "Média"} ({Number(calendarData?.seasonalityFactor ?? 1.0).toFixed(2)}x)
                     </div>
                   </div>
@@ -2074,7 +2074,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     size="sm"
                     aria-label="Próximo mês"
                     onClick={handleNextMonth}
-                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl"
+                    className="min-h-[44px] min-w-[44px] sm:min-h-[38px] sm:min-w-[38px] p-0 rounded-xl shrink-0"
                   >
                     <ChevronRight className="w-4 h-4" aria-hidden="true" />
                   </Button>
@@ -2083,13 +2083,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     variant="ghost"
                     size="sm"
                     onClick={handleJumpTodayMonth}
-                    className="min-h-[44px] sm:min-h-[38px] px-2.5 text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] rounded-xl"
+                    className="min-h-[44px] sm:min-h-[38px] px-2.5 text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] rounded-xl shrink-0"
                   >
                     Hoje
                   </Button>
                 </div>
 
-                <div className="flex items-center gap-2 ml-auto">
+                <div className="flex items-center justify-between sm:justify-end gap-2 w-full sm:w-auto sm:ml-auto">
                   {/* Alternador Calendário / Lista (ótimo no mobile) */}
                   <div className="flex items-center bg-slate-100 dark:bg-slate-800 p-1 rounded-xl" role="group" aria-label="Formato de exibição">
                     <button
@@ -2141,9 +2141,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               </div>
 
               {/* Linha 2: O que visualizar nos preços do calendário (4 visões claras — toque >=44px) */}
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 min-w-0">
                 <span className="text-[11px] font-bold text-slate-500 shrink-0">Visualizar preços de:</span>
-                <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 flex-1">
+                <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 flex-1 min-w-0">
                   {([
                     { id: "direct", icon: "🌐", label: "Base PIX", sub: "Líquido" },
                     { id: "booking", icon: "🏨", label: "Booking #1", sub: "S/C · Genius" },
@@ -2157,14 +2157,14 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                         type="button"
                         onClick={() => setSelectedChannel(ch.id)}
                         aria-pressed={active}
-                        className={`min-h-[44px] sm:min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center justify-between sm:justify-start gap-1.5 cursor-pointer ${
+                        className={`min-w-0 min-h-[44px] sm:min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex flex-col sm:flex-row items-start sm:items-center justify-center sm:justify-start gap-0.5 sm:gap-1.5 cursor-pointer ${
                           active
                             ? "bg-[#0F3D4C] text-white border-[#0F3D4C] ring-2 ring-[#C5A059]/40 shadow-2xs"
                             : "bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-[#C5A059]"
                         }`}
                       >
-                        <span className="truncate">{ch.icon} {ch.label}</span>
-                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md ${active ? "bg-[#091E26] text-[#E5C98B]" : "bg-white dark:bg-slate-900 text-slate-500"}`}>
+                        <span className="truncate max-w-full">{ch.icon} {ch.label}</span>
+                        <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-md truncate max-w-full ${active ? "bg-[#091E26] text-[#E5C98B]" : "bg-white dark:bg-slate-900 text-slate-500"}`}>
                           {ch.sub}
                         </span>
                       </button>
@@ -2495,13 +2495,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
 
             {/* VISÃO 1: CALENDÁRIO MENSAL VISUAL (7 COLUNAS SEG–DOM, PERFEITO NO CELULAR E DESKTOP!) */}
             {calendarDisplayMode === "grid" ? (
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
+              <div className="w-full min-w-0 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-xs">
                 {/* Cabeçalho Dias da Semana Seg..Dom */}
-                <div className="grid grid-cols-7 bg-[#091E26] text-white text-center border-b border-[#C5A059]/35">
+                <div className="grid grid-cols-7 w-full bg-[#091E26] text-white text-center border-b border-[#C5A059]/35">
                   {["Seg", "Ter", "Qua", "Qui", "Sex", "Sáb", "Dom"].map((lbl, idx) => (
                     <div
                       key={lbl}
-                      className={`py-2 text-[11px] font-extrabold uppercase tracking-wider ${
+                      className={`py-2 text-[10px] sm:text-[11px] font-extrabold uppercase tracking-wider min-w-0 ${
                         idx === 4 || idx === 5 ? "text-[#E5C98B] bg-[#0F3D4C]/60" : "text-slate-200"
                       }`}
                     >
@@ -2516,9 +2516,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                     Atualizando tarifas do mês...
                   </div>
                 ) : (
-                  <div className="grid grid-cols-7 divide-x divide-y divide-slate-100 dark:divide-slate-800">
+                  <div className="grid grid-cols-7 w-full divide-x divide-y divide-slate-100 dark:divide-slate-800">
                     {Array.from({ length: calendarLeadingEmptySlots }).map((_, i) => (
-                      <div key={`empty-${i}`} className="bg-slate-50/70 dark:bg-slate-950/40 min-h-[72px] sm:min-h-[104px]" aria-hidden="true" />
+                      <div key={`empty-${i}`} className="bg-slate-50/70 dark:bg-slate-950/40 min-h-[72px] sm:min-h-[104px] min-w-0" aria-hidden="true" />
                     ))}
 
                     {(calendarData?.days || []).map((d: any) => {
@@ -2539,19 +2539,23 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
 
                       let primaryPrice = Math.round(p.pixSem)
                       let primaryTag = "S/C"
-                      let secondaryLine = `☕ R$ ${Math.round(p.pixCom1)}`
+                      let secondaryMobile = `☕${Math.round(p.pixCom1)}`
+                      let secondaryDesktop = `☕ R$ ${Math.round(p.pixCom1)}`
                       if (selectedChannel === "booking") {
                         primaryPrice = Math.round(p.b1Gen15)
                         primaryTag = "Gen"
-                        secondaryLine = `Cheio ${Math.round(p.b1Rack)}`
+                        secondaryMobile = `Ch ${Math.round(p.b1Rack)}`
+                        secondaryDesktop = `Cheio ${Math.round(p.b1Rack)}`
                       } else if (selectedChannel === "booking_com_cafe") {
                         primaryPrice = Math.round(p.b2Com1)
                         primaryTag = "1H"
-                        secondaryLine = `2H ${Math.round(p.b2Com2)}`
+                        secondaryMobile = `2H ${Math.round(p.b2Com2)}`
+                        secondaryDesktop = `2H ${Math.round(p.b2Com2)}`
                       } else if (selectedChannel === "airbnb") {
                         primaryPrice = Math.round(p.airSem)
                         primaryTag = "S/C"
-                        secondaryLine = `☕ ${Math.round(p.airCom1)}`
+                        secondaryMobile = `☕${Math.round(p.airCom1)}`
+                        secondaryDesktop = `☕ ${Math.round(p.airCom1)}`
                       }
 
                       return (
@@ -2560,7 +2564,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           type="button"
                           onClick={() => handleOpenCellEditor(d, null)}
                           aria-label={`Editar tarifas de ${formatBrDayLabel(d.date)}: Sem Café R$ ${Math.round(p.pixSem)}, Com Café R$ ${Math.round(p.pixCom1)}`}
-                          className={`group relative text-left p-1.5 sm:p-2.5 min-h-[76px] sm:min-h-[108px] flex flex-col justify-between transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0F3D4C] ${
+                          className={`group relative min-w-0 overflow-hidden text-left p-1 sm:p-2.5 min-h-[74px] sm:min-h-[108px] flex flex-col justify-between transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#0F3D4C] ${
                             isCustom
                               ? "bg-amber-50/90 dark:bg-amber-950/35 hover:bg-amber-100/80"
                               : d.isWeekend
@@ -2571,15 +2575,15 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           {isCellSyncing && (
                             <span
                               title="Sincronizando com a Channex..."
-                              className="w-2 h-2 rounded-full bg-[#C5A059] animate-ping absolute top-1.5 right-1.5"
+                              className="w-2 h-2 rounded-full bg-[#C5A059] animate-ping absolute top-1 right-1"
                             />
                           )}
 
                           {/* Topo: Número do Dia + Disponibilidade */}
-                          <div className="flex items-center justify-between gap-0.5 w-full">
-                            <span className={`text-xs sm:text-sm font-black leading-none ${
+                          <div className="flex items-center justify-between gap-0.5 w-full min-w-0">
+                            <span className={`text-[11px] sm:text-sm font-black leading-none ${
                               isToday
-                                ? "bg-[#0F3D4C] text-[#E5C98B] px-1.5 py-0.5 rounded-md"
+                                ? "bg-[#0F3D4C] text-[#E5C98B] px-1 sm:px-1.5 py-0.5 rounded-md"
                                 : d.isWeekend
                                   ? "text-[#0F3D4C] dark:text-[#E5C98B]"
                                   : "text-slate-700 dark:text-slate-200"
@@ -2589,7 +2593,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                             {freeTotal !== null && (
                               <span
                                 title={`${freeTotal} de ${totalUnits} flats livres`}
-                                className={`text-[9px] sm:text-[10px] font-extrabold font-mono px-1 sm:px-1.5 py-0.5 rounded-md leading-none ${availTone}`}
+                                className={`text-[8.5px] sm:text-[10px] font-extrabold font-mono px-1 sm:px-1.5 py-0.5 rounded-md leading-none shrink-0 ${availTone}`}
                               >
                                 <span className="sm:hidden">{freeTotal}</span>
                                 <span className="hidden sm:inline">{freeTotal}/{totalUnits}</span>
@@ -2598,25 +2602,27 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
                           </div>
 
                           {/* Preço Principal + Secundário */}
-                          <div className="mt-1 sm:mt-2 space-y-0.5 w-full">
-                            <div className="flex items-baseline gap-1 flex-wrap">
-                              <span className="text-[11px] sm:text-sm font-black font-mono text-[#091E26] dark:text-white leading-none">
+                          <div className="mt-1 sm:mt-2 space-y-0.5 w-full min-w-0">
+                            <div className="flex items-baseline gap-1 flex-wrap min-w-0">
+                              <span className="text-[10.5px] sm:text-sm font-black font-mono text-[#091E26] dark:text-white leading-none">
                                 <span className="hidden sm:inline">R$ </span>{primaryPrice}
                               </span>
                               <span className="hidden sm:inline text-[9px] font-bold text-slate-400 uppercase">
                                 {primaryTag}
                               </span>
                             </div>
-                            <div className="text-[9px] sm:text-[10.5px] font-mono font-semibold text-[#0F3D4C] dark:text-[#E5C98B] truncate leading-tight">
-                              {secondaryLine}
+                            <div className="text-[8.5px] sm:text-[10.5px] font-mono font-semibold text-[#0F3D4C] dark:text-[#E5C98B] truncate leading-tight">
+                              <span className="sm:hidden">{secondaryMobile}</span>
+                              <span className="hidden sm:inline">{secondaryDesktop}</span>
                             </div>
                           </div>
 
                           {/* Rodapé sutil: badge Custom */}
-                          <div className="flex items-center justify-between w-full mt-0.5 min-h-[12px]">
+                          <div className="flex items-center justify-between w-full min-w-0 mt-0.5 min-h-[11px]">
                             {isCustom ? (
-                              <span className="text-[8.5px] sm:text-[9.5px] font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-tight truncate">
-                                {d.hasOverride && d.hasComCafeOverride ? "Custom 2x" : d.hasComCafeOverride ? "Custom ☕" : "Custom"}
+                              <span className="text-[7.5px] sm:text-[9.5px] font-extrabold text-amber-800 dark:text-amber-300 uppercase tracking-tight truncate">
+                                <span className="sm:hidden">★</span>
+                                <span className="hidden sm:inline">{d.hasOverride && d.hasComCafeOverride ? "Custom 2x" : d.hasComCafeOverride ? "Custom ☕" : "Custom"}</span>
                               </span>
                             ) : (
                               <span className="text-[8.5px] text-slate-400 opacity-0 group-hover:opacity-100 transition-opacity hidden sm:inline">
@@ -2988,7 +2994,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           {/* ═══════════════════════════════════════════════════════════════════
               ABA 2: ENGENHARIA DE PREÇOS SEBRAE, CUSTOS & ANÁLISES
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="sebrae" className="space-y-6">
+          <TabsContent value="sebrae" className="w-full min-w-0 space-y-6">
             {/* Sub-barra rápida para alternar visão completa ou focada */}
             <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
@@ -3062,7 +3068,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           {/* ═══════════════════════════════════════════════════════════════════
               ABA 3: SAZONALIDADE ANUAL (12 MESES)
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="sazonalidade" className="space-y-6">
+          <TabsContent value="sazonalidade" className="w-full min-w-0 space-y-6">
             <SeasonalityTab
               settings={sebraeSettings}
               baseRate={calculation.tarifaMinima || 276.63}
@@ -3081,7 +3087,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           {/* ═══════════════════════════════════════════════════════════════════
               ABA 4: CANAIS, DESCONTOS, RESTRIÇÕES & POLÍTICAS
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="canais-regras" className="space-y-6">
+          <TabsContent value="canais-regras" className="w-full min-w-0 space-y-6">
             {/* BLOCO EXECUTIVO CORPFLATS: Regras Comerciais, Tarifas Independentes & Gross-Up Channex */}
             <Card className="rounded-3xl border-[#C5A059]/50 dark:border-[#C5A059]/40 shadow-md overflow-hidden">
               <CardHeader className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border-b border-[#C5A059]/40 pb-4">
@@ -5098,7 +5104,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           {/* ═══════════════════════════════════════════════════════════════════
               ABA 5: PUBLICAÇÃO EM LOTE & TRAVAS DE SEGURANÇA (WBP)
               ═══════════════════════════════════════════════════════════════════ */}
-          <TabsContent value="previsualizacao" className="space-y-6">
+          <TabsContent value="previsualizacao" className="w-full min-w-0 space-y-6">
             <PublishPreviewTab
               summary={preview}
               onConfirmVariation={handleConfirmVariation}

@@ -1933,9 +1933,10 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     : 0.0;
 
   const roomOnlyPlanCfg = siteCfg.ratePlans?.room_only || {};
+  const semCafeCleanNet = Number(tarSettings.cleaningFeeNet ?? roomOnlyPlanCfg.cleaningFeeAmount ?? 50.0);
   const taxaLimpezaSemCafe = roomOnlyPlanCfg.cleaningFeeEnabled === false
     ? 0.0
-    : Number(roomOnlyPlanCfg.cleaningFeeAmount ?? 50.0);
+    : Math.max(0, semCafeCleanNet);
 
   const cardMarkupPercent = Number(
     siteCfg.pricing?.cardMarkupPercent ??
@@ -2031,7 +2032,10 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     } else if (globalComCafeOv !== undefined && globalComCafeOv !== null && Number(globalComCafeOv) > 0) {
       baseComCafe1HNightlyRates.push({ rate1H: Number(Number(globalComCafeOv).toFixed(2)), independent: true });
     } else if (hasIndependentComCafeRate) {
-      baseComCafe1HNightlyRates.push({ rate1H: Number(independentComCafeBase.toFixed(2)), independent: true });
+      const dowCc = curObj.getUTCDay();
+      const wkndFracCc = Number.isFinite(weekendPct) && weekendPct > 0 ? (weekendPct > 1 ? weekendPct / 100 : weekendPct) : 0;
+      const ccWithWknd = (dowCc === 5 || dowCc === 6) ? independentComCafeBase * (1 + wkndFracCc) : independentComCafeBase;
+      baseComCafe1HNightlyRates.push({ rate1H: Number(ccWithWknd.toFixed(2)), independent: true });
     } else {
       baseComCafe1HNightlyRates.push({ rate1H: null, independent: false });
     }

@@ -61,8 +61,19 @@ import {
 import {
   processIncomingOTA,
   normalizeChannexBookingRevision,
-  resolveOtaDefaultCommissionPct
+  resolveOtaDefaultCommissionPct,
+  buildOtaWelcomeChatMessage,
+  extractValidPhoneFromOtaChatMessage,
+  processIncomingOtaChatMessage
 } from "../../artifacts/api-server/wbp/inbox.mjs";
+import {
+  isOtaRelayEmailAddress,
+  renderOtaRelayPlainTextEmail
+} from "../../artifacts/api-server/mail-service.mjs";
+import {
+  sendMirrorEmail,
+  resolveWhatsAppTags
+} from "../../artifacts/api-server/zapi-service.mjs";
 import {
   WbpBackgroundWorker,
   createWbpCallbackRouter
@@ -2786,6 +2797,389 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       else globalThis.triggerImmediateWhatsApp = prevGlobalTrigger;
       if (prevGlobalSaveDb === undefined) delete globalThis.saveDatabase;
       else globalThis.saveDatabase = prevGlobalSaveDb;
+    }
+  });
+
+  // ── SCENARIO 13 ─────────────────────────────────────────────────────────────
+  test("13. Booking/Airbnb Chat Fixes: Incisive Welcome + Phone Request, Relay Email Guard & Plain-Text, Pagamento:** Fix & Channex Message Phone Auto-Capture", async () => {
+    const db = createTwoRoomTypeDb();
+    db.settings = {
+      ...(db.settings || {}),
+      baseUrl: "https://corpflats.com.br",
+      hotelWhatsappDisplay: "(22) 99712-4021",
+      emailSettings: { enabled: true }
+    };
+    db.reservationCommunications = [];
+    db.guests = [
+      { id: 501, guestCode: "HOSP-00501", name: "Thiago Queiroz", fullName: "Thiago Queiroz", phone: "", email: "" }
+    ];
+
+    // 13A. Incisive OTA welcome message (Booking + Airbnb) requests mandatory pre-check-in & valid phone without leaking flat/Wi-Fi
+    const bookingRes = {
+      id: 701,
+      code: "RES-408-3290",
+      flatNumber: "408",
+      guestId: 501,
+      guestName: "Thiago Queiroz",
+      guestEmail: "tqueiroz.12345@guest.booking.com",
+      guestPhone: "",
+      channel: "booking",
+      status: "ativa",
+      checkinDate: "2026-12-12",
+      checkoutDate: "2026-12-13",
+      channexBookingId: "bk-chx-thiago-408",
+      otaReservationCode: "6193553488",
+      breakfastIncluded: false,
+      paymentStatus: "pago_total"
+    };
+    db.reservations.push(bookingRes);
+
+    const welcomeBooking = buildOtaWelcomeChatMessage(bookingRes);
+    assert.ok(welcomeBooking.includes("AÇÃO OBRIGATÓRIA — PRÉ-CHECK-IN DIGITAL"));
+    assert.ok(welcomeBooking.includes("OBRIGATÓRIO"));
+    assert.ok(welcomeBooking.includes("SOMENTE após a conclusão do preenchimento"));
+    assert.ok(welcomeBooking.includes("número de telefone/WhatsApp válido"));
+    assert.ok(welcomeBooking.includes("https://corpflats.com.br/pre-checkin/RES-408-3290"));
+    assert.equal(welcomeBooking.includes("Flat 408"), false, "Welcome must NOT leak flat number before pre-check-in");
+    assert.equal(welcomeBooking.includes("1234567890123"), false, "Welcome must NOT leak Wi-Fi password");
+
+    const airbnbRes = {
+      ...bookingRes,
+      id: 702,
+      code: "RES-512-9001",
+      flatNumber: "512",
+      channel: "airbnb",
+      guestEmail: "",
+      channexBookingId: "bk-chx-airbnb-512",
+      otaReservationCode: "HMXYZ99881"
+    };
+    db.reservations.push(airbnbRes);
+    const welcomeAirbnb = buildOtaWelcomeChatMessage(airbnbRes);
+    assert.ok(welcomeAirbnb.includes("Reserva Airbnb #HMXYZ99881"));
+    assert.ok(welcomeAirbnb.includes("número de telefone/WhatsApp válido"));
+
+    // 13B. Pagamento: ** bug fixed when hideFinancialForGuest=true (e.g., sameday_reservation for companion/requester-different/OTA)
+    const samedayTplText =
+      "• Entrada: *Hoje* (14:00) • Saída: *13/12/2026* (12:00)\n" +
+      "• Café: *{{status_cafe}}* • Pagamento: *{{status_pagamento}}*\n";
+    const resolvedHidden = resolveWhatsAppTags(
+      samedayTplText,
+      { ...bookingRes, requesterIsGuest1: false, requesterInfo: { name: "Agencia", phone: "5522991111111", email: "ag@corp.com" } },
+      db,
+      "https://corpflats.com.br",
+      "guest"
+    );
+    assert.equal(resolvedHidden.includes("**"), false, "Must NEVER leave dangling '**' when payment status is hidden");
+    assert.equal(resolvedHidden.includes("Pagamento:"), false, "Must strip inline '• Pagamento:' segment when hidden");
+    assert.ok(resolvedHidden.includes("• Café: *Não incluso*"), "Must keep breakfast status cleanly intact");
+
+    // 13C. OTA Relay Email Guard + Plain-Text-Only rendering
+    assert.equal(isOtaRelayEmailAddress("tqueiroz.12345@guest.booking.com"), true);
+    assert.equal(isOtaRelayEmailAddress("abc@guest.airbnb.com"), true);
+    assert.equal(isOtaRelayEmailAddress("thiago.pessoal@gmail.com"), false);
+
+    // Initial sameday_reservation to @guest.booking.com for Channex booking MUST be suppressed (zero ugly duplicate in Booking chat!)
+    const suppressedSameday = sendMirrorEmail(db, () => {}, {
+      reservation: bookingRes,
+      email: bookingRes.guestEmail,
+      recipientName: bookingRes.guestName,
+      triggerEvent: "sameday_reservation",
+      subject: "CorpFlats • Sua reserva para hoje",
+      message: "Olá, *Thiago*! Flat 408 liberado!"
+    });
+    assert.equal(suppressedSameday, null, "Must suppress duplicate initial sameday_reservation mirror email to @guest.booking.com");
+
+    // Premature room_ready_ota to @guest.booking.com BEFORE pre-check-in MUST be suppressed
+    const suppressedRoomReady = sendMirrorEmail(db, () => {}, {
+      reservation: bookingRes,
+      email: bookingRes.guestEmail,
+      recipientName: bookingRes.guestName,
+      triggerEvent: "room_ready_ota",
+      subject: "Seu flat está pronto",
+      message: "Flat 408 Wi-Fi 123456"
+    });
+    assert.equal(suppressedRoomReady, null, "Must suppress room_ready_ota relay email before mandatory pre-check-in");
+
+    // Legitimate non-welcome relay email (e.g. pre_checkin_reminder) renders CLEAN plain-text only (zero HTML boilerplate)
+    const relayPlain = renderOtaRelayPlainTextEmail({
+      subject: "Lembrete Pré-Check-in",
+      message: "Olá, *Thiago*! Preencha seu *Pré-Check-in*:",
+      buttons: [
+        { type: "URL", label: "📝 Fazer Check-in Online", url: "https://corpflats.com.br/pre-checkin/RES-408-3290" },
+        { type: "URL", label: "🏨 Portal da Reserva", url: "https://corpflats.com.br/minha-reserva/RES-408-3290" }
+      ],
+      documentUrl: "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf",
+      documentName: "Manual_do_Hospede_CorpFlats.pdf"
+    });
+    assert.equal(relayPlain.plainTextOnly, true);
+    assert.equal(relayPlain.bodyHtml, "");
+    assert.equal(relayPlain.bodyText.includes("Gestão de Hospedagem"), false);
+    assert.equal(relayPlain.bodyText.includes("Você recebeu este e-mail"), false);
+    assert.equal(relayPlain.bodyText.includes("*"), false);
+    assert.ok(relayPlain.bodyText.includes("📝 Fazer Check-in Online:\nhttps://corpflats.com.br/pre-checkin/RES-408-3290"));
+    assert.ok(relayPlain.bodyText.includes("🏨 Portal da Reserva:\nhttps://corpflats.com.br/minha-reserva/RES-408-3290"));
+
+    // 13D. Phone extraction guards (zero false positives on reservation code, CPF, hotel phone)
+    assert.equal(
+      extractValidPhoneFromOtaChatMessage("Reserva 6193553488, CPF 123.456.789-01, hotel (22) 99712-4021", {
+        reservationCodes: ["6193553488", "RES-408-3290"]
+      }),
+      null,
+      "Must reject booking code, CPF, and hotel's own phone"
+    );
+    const extractedBr = extractValidPhoneFromOtaChatMessage("Oi! Reserva 6193553488, meu zap é (22) 99876-5432, obrigado!", {
+      reservationCodes: ["6193553488"]
+    });
+    assert.equal(extractedBr?.normalized, "5522998765432");
+    assert.equal(extractedBr?.display, "(22) 99876-5432");
+
+    // 13E. End-to-end Channex webhook POST /channex (event: "message") auto-captures phone, triggers WhatsApp ruler & confirms once
+    const chatStorage = new WbpStorage({
+      rawFile: path.join(tmpDir, "s13-raw.jsonl"),
+      idempotencyFile: path.join(tmpDir, "s13-idem.json")
+    });
+    const waTriggers = [];
+    const otaReplies = [];
+    const mockChatClient = {
+      sendBookingMessage: async (bId, text) => {
+        otaReplies.push({ bookingId: bId, text });
+        return { data: { id: `reply-${otaReplies.length}` } };
+      }
+    };
+    const app = express();
+    app.use(
+      "/wbp",
+      createWbpCallbackRouter({
+        db,
+        storage: chatStorage,
+        channexClient: mockChatClient,
+        webhookSecret: WEBHOOK_SECRET,
+        saveDatabase: () => {},
+        triggerImmediateWhatsApp: async (_d, _s, ev, resObj) => {
+          waTriggers.push({ ev, code: resObj.code, phone: resObj.guestPhone });
+        },
+        updateGuestPhoneAndResendInstructions: null
+      })
+    );
+    const srv = await new Promise((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    try {
+      const port = srv.address().port;
+      const postWebhook = async (payload) => {
+        const raw = JSON.stringify(payload);
+        const ts = String(Math.floor(Date.now() / 1000));
+        const sig = crypto
+          .createHmac("sha256", WEBHOOK_SECRET)
+          .update(`${ts}.${raw}`)
+          .digest("hex");
+        const resp = await fetch(`http://127.0.0.1:${port}/wbp/channex`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-hmac-timestamp": ts,
+            "x-hmac-signature-256": sig
+          },
+          body: raw
+        });
+        return { status: resp.status, body: await resp.json() };
+      };
+
+      // Host echo ("sender": "property") MUST be ignored
+      const echoRes = await postWebhook({
+        event: "message",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          id: "msg-prop-1",
+          booking_id: "bk-chx-thiago-408",
+          sender: "property",
+          message: "Nosso WhatsApp é (22) 99876-5432"
+        }
+      });
+      assert.equal(echoRes.status, 200);
+      assert.equal(echoRes.body.chatResult?.handled, false);
+      assert.equal(echoRes.body.chatResult?.reason, "non_guest_sender");
+      assert.equal(bookingRes.guestPhone, "");
+
+      // Guest sends valid phone in Booking chat -> saved on reservation + CRM + triggers WhatsApp + sends OTA confirmation
+      const guestRes = await postWebhook({
+        event: "message",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          id: "msg-guest-1",
+          booking_id: "bk-chx-thiago-408",
+          sender: "guest",
+          message: "Boa noite! Segue meu WhatsApp (22) 99876-5432. Preencho o check-in já já."
+        }
+      });
+      assert.equal(guestRes.status, 200);
+      assert.equal(guestRes.body.chatResult?.handled, true);
+      assert.equal(guestRes.body.chatResult?.updated, true);
+      assert.equal(guestRes.body.chatResult?.phone, "5522998765432");
+      assert.equal(bookingRes.guestPhone, "5522998765432");
+      assert.equal(db.guests[0].phone, "5522998765432", "Must sync phone to CRM guest");
+      assert.equal(waTriggers.length, 1);
+      assert.equal(waTriggers[0].code, "RES-408-3290");
+      assert.equal(waTriggers[0].phone, "5522998765432");
+      assert.equal(otaReplies.length, 1);
+      assert.ok(otaReplies[0].text.includes("(22) 99876-5432"));
+      assert.ok(otaReplies[0].text.includes("https://corpflats.com.br/pre-checkin/RES-408-3290"));
+
+      // Duplicate webhook delivery MUST be idempotent (zero duplicate replies or triggers)
+      const dupRes = await postWebhook({
+        event: "message",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          id: "msg-guest-1",
+          booking_id: "bk-chx-thiago-408",
+          sender: "guest",
+          message: "Boa noite! Segue meu WhatsApp (22) 99876-5432. Preencho o check-in já já."
+        }
+      });
+      assert.equal(dupRes.status, 200);
+      assert.equal(dupRes.body.status, "already_processed");
+      assert.equal(otaReplies.length, 1);
+      assert.equal(waTriggers.length, 1);
+
+      // Airbnb guest sends phone with +55 -> also captured cleanly!
+      const airGuestRes = await postWebhook({
+        event: "message",
+        property_id: TEST_IDS.propertyId,
+        payload: {
+          id: "msg-airbnb-guest-1",
+          booking_id: "bk-chx-airbnb-512",
+          sender: "guest",
+          message: "Meu celular para contato é +55 21 98123-4567"
+        }
+      });
+      assert.equal(airGuestRes.status, 200);
+      assert.equal(airGuestRes.body.chatResult?.phone, "5521981234567");
+      assert.equal(airbnbRes.guestPhone, "5521981234567");
+      assert.equal(waTriggers.length, 2);
+      assert.equal(otaReplies.length, 2);
+    } finally {
+      await new Promise((resolve) => srv.close(resolve));
+    }
+  });
+
+  // ── SCENARIO 14 ─────────────────────────────────────────────────────────────
+  test("14. End-to-End Pricing Parity: Independent Com Café (R$ 260) vs Custom Sem Café (R$ 140) across Site Engine, Availability, PMS Quote & Calendar", async () => {
+    const s14DataFile = path.join(tmpDir, "s14-pricing-db.json");
+    const s14AuditFile = path.join(tmpDir, "s14-pricing-audit.jsonl");
+    const srv14 = await startIsolatedDemoServer({
+      dataFile: s14DataFile,
+      auditFile: s14AuditFile,
+      channexBaseUrl: mockChannelApi.baseUrl,
+      channexOrigin: mockChannelApi.origin,
+      apiKey: API_KEY
+    });
+
+    try {
+      const loginRes = await fetch(`${srv14.baseUrl}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: "admin", password: "admin123" })
+      });
+      assert.equal(loginRes.status, 200);
+      const cookieHeader = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+
+      // Configure exact user scenario: Sem Café base = 216, Com Café 1H base = 260, +20 extra guest, cleaning 50, twin 20/night, FDS 0%
+      const setRes = await fetch(`${srv14.baseUrl}/api/tariffs/settings`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({
+          mode: "manual",
+          baseDailyRate: 216,
+          comCafeBaseRate: 260,
+          comCafeExtraGuestNet: 20,
+          cleaningFeeNet: 50,
+          petFeeNet: 40,
+          twinSurchargePerNight: 20,
+          weekendMarkupPct: 0,
+          bookingSemCafeCommissionPct: 15,
+          bookingComCafeCommissionPct: 18,
+          airbnbCommissionPct: 18.21
+        })
+      });
+      assert.equal(setRes.status, 200);
+
+      // Set custom Sem Café override R$ 140 ONLY for sem_cafe on 2026-12-13 (Sunday) — Com Café remains R$ 260!
+      const ovRes = await fetch(`${srv14.baseUrl}/api/tariffs/overrides/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: cookieHeader },
+        body: JSON.stringify({
+          dateFrom: "2026-12-13",
+          dateTo: "2026-12-13",
+          planScope: "sem_cafe",
+          action: "set",
+          mode: "fixed",
+          value: 140,
+          channel: "all",
+          flatId: "all",
+          reason: "Teste paridade R$ 140 Sem Café vs R$ 260 Com Café"
+        })
+      });
+      assert.equal(ovRes.status, 200);
+
+      // 14A. GET /api/reservations/availability for 2026-12-13 -> 2026-12-14 MUST return 260 (1H) / 280 (2H) Com Café (NEVER 180!)
+      const availRes = await fetch(`${srv14.baseUrl}/api/reservations/availability?checkin=2026-12-13&checkout=2026-12-14&guests=2`);
+      assert.equal(availRes.status, 200);
+      const avail = await availRes.json();
+      assert.equal(avail.dynamicPricing.hasIndependentComCafeRate, true);
+      assert.equal(avail.dynamicPricing.comCafeBaseRate, 260);
+      assert.equal(avail.dynamicPricing.comCafeExtraGuestNet, 20);
+      assert.equal(avail.dynamicPricing.discountedSemCafeRates[0].rate, 140);
+      assert.equal(avail.dynamicPricing.discountedComCafe1HRates[0].rate, 260, "Com Café 1H must stay R$ 260 even when Sem Café is R$ 140!");
+      assert.equal(avail.dynamicPricing.avgRoomOnlyRate, 140);
+      assert.equal(avail.dynamicPricing.avgWithBreakfast1GuestRate, 260);
+      assert.equal(avail.dynamicPricing.avgWithBreakfast2GuestsRate, 280);
+      assert.equal(avail.ratePlans.with_breakfast.cleaningFeeAmount, 0);
+      assert.equal(avail.ratePlans.room_only.cleaningFeeAmount, 50);
+      assert.equal(avail.bedConfig.twinFeeAmount, 20);
+      assert.equal(avail.bedConfig.twinFeeType, "per_night");
+      // Real Channex gross-up multiplier for Com Café (~1.2211 for 18% / 18.21%, NOT old 1.15)
+      assert.ok(avail.dynamicPricing.otaComparison.comCafeReferenceMultiplier > 1.21, "Must use real Channex gross-up ÷ (1 - comm)");
+
+      // 14B. GET /api/site-content MUST return independent Com Café (260/280, cleaning 0) & canonical twin/pet/cleaning fees
+      const cfgRes = await fetch(`${srv14.baseUrl}/api/site-content`);
+      assert.equal(cfgRes.status, 200);
+      const cfg = await cfgRes.json();
+      assert.equal(cfg.pricing.hasIndependentComCafeRate, true);
+      assert.equal(cfg.pricing.comCafeBaseRate, 260);
+      assert.equal(cfg.ratePlans.with_breakfast.dailyRate1Guest, 260);
+      assert.equal(cfg.ratePlans.with_breakfast.dailyRate2Guests, 280);
+      assert.equal(cfg.ratePlans.with_breakfast.cleaningFeeAmount, 0);
+      assert.equal(cfg.ratePlans.room_only.cleaningFeeAmount, 50);
+      assert.equal(cfg.bedConfig.twinFeeAmount, 20);
+      assert.equal(cfg.bedConfig.twinFeeType, "per_night");
+
+      // 14C. GET /api/pms/tariff-quote MUST return 280 for 2H Com Café (0 cleaning) & expose both semCafeRate=140 and comCafe1HRate=260
+      const pmsQuoteRes = await fetch(
+        `${srv14.baseUrl}/api/pms/tariff-quote?checkin=2026-12-13&checkout=2026-12-14&channel=direta&guests=2&includeBreakfast=true`,
+        { headers: { Cookie: cookieHeader } }
+      );
+      assert.equal(pmsQuoteRes.status, 200);
+      const pmsQuote = await pmsQuoteRes.json();
+      assert.equal(pmsQuote.avgDailyRate, 280);
+      assert.equal(pmsQuote.cleaningFee, 0);
+      assert.equal(pmsQuote.totalAmount, 280);
+      assert.equal(pmsQuote.dailyRates[0].semCafeRate, 140);
+      assert.equal(pmsQuote.dailyRates[0].comCafe1HRate, 260);
+      assert.equal(pmsQuote.hasIndependentComCafeBase, true);
+      assert.equal(pmsQuote.semCafeCleaningFee, 50);
+
+      // 14D. GET /api/tariffs/calendar MUST show exact parity for 2026-12-13
+      const calRes = await fetch(`${srv14.baseUrl}/api/tariffs/calendar?month=2026-12&channel=direct`, {
+        headers: { Cookie: cookieHeader }
+      });
+      assert.equal(calRes.status, 200);
+      const cal = await calRes.json();
+      const day13 = cal.days.find((d) => d.date === "2026-12-13");
+      assert.equal(day13.ratePixSemCafe, 140);
+      assert.equal(day13.ratePixComCafe1, 260);
+      assert.equal(day13.ratePixComCafe2, 280);
+    } finally {
+      await srv14.stop();
     }
   });
 });

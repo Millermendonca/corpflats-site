@@ -862,11 +862,17 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       maximumFractionDigits: 2,
     })
 
-  // Precificação dinâmica sincronizada com SEBRAE / Calendário / Preços
+  // Precificação dinâmica sincronizada com SEBRAE / Calendário / Preços (Tarifário Independente V2.0)
   const dynPricing = availabilityData?.dynamicPricing
   const breakfastSurchargePerGuest = Number(
     dynPricing?.breakfastSurchargePerGuest ??
     siteConfig?.pricing?.breakfastSurchargePerGuest ??
+    20
+  )
+  const comCafeExtraGuestNet = Number(
+    dynPricing?.comCafeExtraGuestNet ??
+    siteConfig?.pricing?.comCafeExtraGuestNet ??
+    breakfastSurchargePerGuest ??
     20
   )
   const cardMarkupPercent = Number(
@@ -885,17 +891,39 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
       ? dynPricing.discountedSemCafeRates.map((d: any) => Number(d.rate) || fallbackBaseSemCafe)
       : Array.from({ length: nights }, () => fallbackBaseSemCafe)
 
+  const hasIndependentComCafeRate = Boolean(
+    dynPricing?.hasIndependentComCafeRate ??
+    siteConfig?.pricing?.hasIndependentComCafeRate ??
+    (Array.isArray(dynPricing?.discountedComCafe1HRates) && dynPricing.discountedComCafe1HRates.length > 0) ??
+    (Number(siteConfig?.pricing?.comCafeBaseRate ?? 0) > 0)
+  )
+  const fallbackComCafe1H = Number(
+    dynPricing?.avgWithBreakfast1GuestRate ??
+    siteConfig?.ratePlans?.with_breakfast?.dailyRate1Guest ??
+    dynPricing?.comCafeBaseRate ??
+    siteConfig?.pricing?.comCafeBaseRate ??
+    siteConfig?.ratePlans?.with_breakfast?.dailyRate ??
+    (fallbackBaseSemCafe + breakfastSurchargePerGuest)
+  )
+  const perNightComCafe1H: number[] =
+    Array.isArray(dynPricing?.discountedComCafe1HRates) && dynPricing.discountedComCafe1HRates.length === nights
+      ? dynPricing.discountedComCafe1HRates.map((d: any) => Number(d.rate) || fallbackComCafe1H)
+      : Array.from({ length: nights }, () => fallbackComCafe1H)
+
   const roomOnlyPixSubtotal = Math.round(
     perNightBaseSemCafe.reduce((acc, r) => acc + r * flatsCount, 0) * 100
   ) / 100
   const withBreakfastPixSubtotal = Math.round(
     perNightBaseSemCafe.reduce(
-      (acc, r) =>
+      (acc, r, nightIdx) =>
         acc +
-        rooms.reduce(
-          (s, rm) => s + Math.round((r + Math.min(3, Math.max(1, Number(rm.adults) || 1)) * breakfastSurchargePerGuest) * 100) / 100,
-          0
-        ),
+        rooms.reduce((s, rm) => {
+          const pax = Math.min(3, Math.max(1, Number(rm.adults) || 1))
+          const nightRate = hasIndependentComCafeRate
+            ? (perNightComCafe1H[nightIdx] ?? fallbackComCafe1H) + Math.max(0, pax - 1) * comCafeExtraGuestNet
+            : r + pax * breakfastSurchargePerGuest
+          return s + Math.round(nightRate * 100) / 100
+        }, 0),
       0
     ) * 100
   ) / 100
@@ -910,12 +938,12 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
     description: "Diária com Café da Manhã servido exclusivamente no flat",
     ...rawWithBreakfast,
     dailyRateComputed: withBreakfastAvgRate,
-    cleaningFeeEnabled: Boolean(rawWithBreakfast.cleaningFeeEnabled),
-    cleaningFeeAmount: Number(rawWithBreakfast.cleaningFeeAmount ?? 0)
+    cleaningFeeEnabled: hasIndependentComCafeRate ? false : Boolean(rawWithBreakfast.cleaningFeeEnabled),
+    cleaningFeeAmount: hasIndependentComCafeRate ? 0 : Number(rawWithBreakfast.cleaningFeeAmount ?? 0)
   }
   withBreakfastConfig.dailyRate = withBreakfastAvgRate
 
-  const rawRoomOnly = siteConfig?.ratePlans?.room_only || {}
+  const rawRoomOnly = availabilityData?.ratePlans?.room_only || siteConfig?.ratePlans?.room_only || {}
   const roomOnlyConfig = {
     dailyRate: roomOnlyAvgRate,
     cleaningFeeType: "per_stay",
@@ -923,7 +951,7 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
     ...rawRoomOnly,
     dailyRateComputed: roomOnlyAvgRate,
     cleaningFeeEnabled: rawRoomOnly.cleaningFeeEnabled !== false,
-    cleaningFeeAmount: Number(rawRoomOnly.cleaningFeeAmount ?? 50)
+    cleaningFeeAmount: Number(availabilityData?.ratePlans?.room_only?.cleaningFeeAmount ?? rawRoomOnly.cleaningFeeAmount ?? 50)
   }
   roomOnlyConfig.dailyRate = roomOnlyAvgRate
 
@@ -936,14 +964,15 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
     : 0
   const cleaningFee = Math.round(cleaningFeePerFlat * flatsCount * 100) / 100
 
-  const petFeePerUnit = siteConfig?.petPolicy?.feeAmount ?? 40
+  const petFeePerUnit = Number(availabilityData?.petPolicy?.feeAmount ?? siteConfig?.petPolicy?.feeAmount ?? 40)
   const petFee = bringingPet
     ? (siteConfig?.petPolicy?.feeType === "per_night" ? petFeePerUnit * nights * petCount : petFeePerUnit * petCount)
     : 0
 
   const twinCount = rooms.filter(r => r.bedType === "twin").length
-  const twinFeeUnit = siteConfig?.bedConfig?.twinFeeAmount ?? 30
-  const twinFee = twinCount * (siteConfig?.bedConfig?.twinFeeType === "per_night" ? twinFeeUnit * nights : twinFeeUnit)
+  const twinFeeUnit = Number(availabilityData?.bedConfig?.twinFeeAmount ?? siteConfig?.bedConfig?.twinFeeAmount ?? 20)
+  const twinFeeTypeResolved = availabilityData?.bedConfig?.twinFeeType || siteConfig?.bedConfig?.twinFeeType || "per_night"
+  const twinFee = twinCount * (twinFeeTypeResolved === "per_night" ? twinFeeUnit * nights : twinFeeUnit)
 
   const extraBedCount = rooms.filter(r => r.adults === 3).length
   const extraBedFeeUnit = siteConfig?.extraBedConfig?.feeAmount ?? 60
@@ -959,15 +988,21 @@ export default function BookingEngine({ landingSlug }: BookingEngineProps = {}) 
   const totalAmount = paymentMethod === "pix" ? pixTotalAmount : cardTotalAmount
   const currentTotalDiscount = paymentMethod === "pix" ? pixDiscountAmount : 0
 
-  // Referência comparativa contra plataformas (Booking / Airbnb)
-  const otaReferenceMarkupPercent = Number(
-    dynPricing?.otaComparison?.referenceMarkupPercent ??
-    siteConfig?.pricing?.otaComparison?.referenceMarkupPercent ??
-    15
+  // Referência comparativa real contra plataformas (Gross-Up Channex: Base ÷ (1 - comissão))
+  const otaSemCafeFactor = Number(
+    dynPricing?.otaComparison?.referenceMultiplier ??
+    siteConfig?.pricing?.otaComparison?.referenceMultiplier ??
+    (1 + Math.max(0, Number(dynPricing?.otaComparison?.referenceMarkupPercent ?? siteConfig?.pricing?.otaComparison?.referenceMarkupPercent ?? 19.95)) / 100)
   )
-  const otaFactor = 1 + Math.max(0, otaReferenceMarkupPercent) / 100
-  const otaWithBreakfastDailyRate = Math.round(withBreakfastConfig.dailyRate * otaFactor * 100) / 100
-  const otaRoomOnlyDailyRate = Math.round(roomOnlyConfig.dailyRate * otaFactor * 100) / 100
+  const otaComCafeFactor = Number(
+    dynPricing?.otaComparison?.comCafeReferenceMultiplier ??
+    siteConfig?.pricing?.otaComparison?.comCafeReferenceMultiplier ??
+    1.2211
+  )
+  const otaFactor = ratePlan === "with_breakfast" ? otaComCafeFactor : otaSemCafeFactor
+  const otaReferenceMarkupPercent = Math.round(Math.max(0, otaFactor - 1) * 10000) / 100
+  const otaWithBreakfastDailyRate = Math.round(withBreakfastConfig.dailyRate * otaComCafeFactor * 100) / 100
+  const otaRoomOnlyDailyRate = Math.round(roomOnlyConfig.dailyRate * otaSemCafeFactor * 100) / 100
   const otaTotalAmount = Math.round(pixTotalAmount * otaFactor * 100) / 100
   const otaSavingsAmount = Math.max(0, Math.round((otaTotalAmount - pixTotalAmount) * 100) / 100)
 

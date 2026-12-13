@@ -1435,6 +1435,12 @@ export function BookingFunnelModal({
     siteConfig?.pricing?.breakfastSurchargePerGuest ??
     20
   )
+  const comCafeExtraGuestNet = Number(
+    dynPricing?.comCafeExtraGuestNet ??
+    siteConfig?.pricing?.comCafeExtraGuestNet ??
+    breakfastSurchargePerGuest ??
+    20
+  )
   const cardMarkupPercent = Number(
     dynPricing?.cardMarkupPercent ??
     siteConfig?.pricing?.cardMarkupPercent ??
@@ -1451,17 +1457,39 @@ export function BookingFunnelModal({
       ? dynPricing.discountedSemCafeRates.map((d: any) => Number(d.rate) || fallbackBaseSemCafe)
       : Array.from({ length: nights }, () => fallbackBaseSemCafe)
 
+  const hasIndependentComCafeRate = Boolean(
+    dynPricing?.hasIndependentComCafeRate ??
+    siteConfig?.pricing?.hasIndependentComCafeRate ??
+    (Array.isArray(dynPricing?.discountedComCafe1HRates) && dynPricing.discountedComCafe1HRates.length > 0) ??
+    (Number(siteConfig?.pricing?.comCafeBaseRate ?? 0) > 0)
+  )
+  const fallbackComCafe1H = Number(
+    dynPricing?.avgWithBreakfast1GuestRate ??
+    siteConfig?.ratePlans?.with_breakfast?.dailyRate1Guest ??
+    dynPricing?.comCafeBaseRate ??
+    siteConfig?.pricing?.comCafeBaseRate ??
+    siteConfig?.ratePlans?.with_breakfast?.dailyRate ??
+    (fallbackBaseSemCafe + breakfastSurchargePerGuest)
+  )
+  const perNightComCafe1H: number[] =
+    Array.isArray(dynPricing?.discountedComCafe1HRates) && dynPricing.discountedComCafe1HRates.length === nights
+      ? dynPricing.discountedComCafe1HRates.map((d: any) => Number(d.rate) || fallbackComCafe1H)
+      : Array.from({ length: nights }, () => fallbackComCafe1H)
+
   const roomOnlyPixSubtotal = Math.round(
     perNightBaseSemCafe.reduce((acc, r) => acc + r * flatsCount, 0) * 100
   ) / 100
   const withBreakfastPixSubtotal = Math.round(
     perNightBaseSemCafe.reduce(
-      (acc, r) =>
+      (acc, r, nightIdx) =>
         acc +
-        rooms.reduce(
-          (s, rm) => s + Math.round((r + Math.min(3, Math.max(1, Number(rm.adults) || 1)) * breakfastSurchargePerGuest) * 100) / 100,
-          0
-        ),
+        rooms.reduce((s, rm) => {
+          const pax = Math.min(3, Math.max(1, Number(rm.adults) || 1))
+          const nightRate = hasIndependentComCafeRate
+            ? (perNightComCafe1H[nightIdx] ?? fallbackComCafe1H) + Math.max(0, pax - 1) * comCafeExtraGuestNet
+            : r + pax * breakfastSurchargePerGuest
+          return s + Math.round(nightRate * 100) / 100
+        }, 0),
       0
     ) * 100
   ) / 100
@@ -1475,19 +1503,19 @@ export function BookingFunnelModal({
     cleaningFeeType: "per_stay",
     description: "Diária com Café da Manhã servido exclusivamente no flat",
     ...rawWithBreakfast,
-    cleaningFeeEnabled: Boolean(rawWithBreakfast.cleaningFeeEnabled),
-    cleaningFeeAmount: Number(rawWithBreakfast.cleaningFeeAmount ?? 0)
+    cleaningFeeEnabled: hasIndependentComCafeRate ? false : Boolean(rawWithBreakfast.cleaningFeeEnabled),
+    cleaningFeeAmount: hasIndependentComCafeRate ? 0 : Number(rawWithBreakfast.cleaningFeeAmount ?? 0)
   }
   withBreakfastConfig.dailyRate = withBreakfastAvgRate
 
-  const rawRoomOnly = siteConfig?.ratePlans?.room_only || {}
+  const rawRoomOnly = activeAvailability?.ratePlans?.room_only || siteConfig?.ratePlans?.room_only || {}
   const roomOnlyConfig = {
     dailyRate: roomOnlyAvgRate,
     cleaningFeeType: "per_stay",
     description: "Hospedagem em flat completo sem café da manhã",
     ...rawRoomOnly,
     cleaningFeeEnabled: rawRoomOnly.cleaningFeeEnabled !== false,
-    cleaningFeeAmount: Number(rawRoomOnly.cleaningFeeAmount ?? 50)
+    cleaningFeeAmount: Number(activeAvailability?.ratePlans?.room_only?.cleaningFeeAmount ?? rawRoomOnly.cleaningFeeAmount ?? 50)
   }
   roomOnlyConfig.dailyRate = roomOnlyAvgRate
 
@@ -1516,11 +1544,30 @@ export function BookingFunnelModal({
         if (item?.date && Number(item?.rate) > 0) discountedDateRateLookup.set(String(item.date), Number(item.rate))
       }
     }
+    const baseComCafeDateLookup = new Map<string, number>()
+    if (Array.isArray(dynPricing?.baseComCafe1HRates)) {
+      for (const item of dynPricing.baseComCafe1HRates) {
+        if (item?.date && Number(item?.rate) > 0) baseComCafeDateLookup.set(String(item.date), Number(item.rate))
+      }
+    }
+    const discountedComCafeDateLookup = new Map<string, number>()
+    if (Array.isArray(dynPricing?.discountedComCafe1HRates)) {
+      for (const item of dynPricing.discountedComCafe1HRates) {
+        if (item?.date && Number(item?.rate) > 0) discountedComCafeDateLookup.set(String(item.date), Number(item.rate))
+      }
+    }
     for (const winDyn of Object.values(customWindowPricingMap)) {
       if (Array.isArray(winDyn?.baseSemCafeRates)) {
         for (const item of winDyn.baseSemCafeRates) {
           if (item?.date && Number(item?.rate) > 0 && !baseDateRateLookup.has(String(item.date))) {
             baseDateRateLookup.set(String(item.date), Number(item.rate))
+          }
+        }
+      }
+      if (Array.isArray(winDyn?.baseComCafe1HRates)) {
+        for (const item of winDyn.baseComCafe1HRates) {
+          if (item?.date && Number(item?.rate) > 0 && !baseComCafeDateLookup.has(String(item.date))) {
+            baseComCafeDateLookup.set(String(item.date), Number(item.rate))
           }
         }
       }
@@ -1538,7 +1585,7 @@ export function BookingFunnelModal({
       const effPlan = rm.ratePlan || ratePlan
       planSet.add(effPlan)
       const pax = Math.min(3, Math.max(1, Number(rm.adults) || 1))
-      const bfAdd = effPlan === "with_breakfast" ? pax * breakfastSurchargePerGuest : 0
+      const isRmBf = effPlan === "with_breakfast"
 
       let rmNights = nights
       const rmDates: string[] = []
@@ -1556,7 +1603,17 @@ export function BookingFunnelModal({
       sumNights += rmNights
 
       const rmDyn = rIn === checkin && rOut === checkout ? dynPricing : customWindowPricingMap[`${rIn}|${rOut}`]
-      if (Array.isArray(rmDyn?.discountedSemCafeRates) && rmDyn.discountedSemCafeRates.length === rmNights) {
+      const rmUseIndepBf = Boolean(
+        isRmBf && (hasIndependentComCafeRate || (Array.isArray(rmDyn?.discountedComCafe1HRates) && rmDyn.discountedComCafe1HRates.length === rmNights))
+      )
+      if (rmUseIndepBf && Array.isArray(rmDyn?.discountedComCafe1HRates) && rmDyn.discountedComCafe1HRates.length === rmNights) {
+        const extraPaxAdd = Math.max(0, pax - 1) * comCafeExtraGuestNet
+        for (const dItem of rmDyn.discountedComCafe1HRates) {
+          const base1H = Number(dItem?.rate) || fallbackComCafe1H
+          totalSub += Math.round((base1H + extraPaxAdd) * 100) / 100
+        }
+      } else if (!rmUseIndepBf && Array.isArray(rmDyn?.discountedSemCafeRates) && rmDyn.discountedSemCafeRates.length === rmNights) {
+        const bfAdd = isRmBf ? pax * breakfastSurchargePerGuest : 0
         for (const dItem of rmDyn.discountedSemCafeRates) {
           const baseNight = Number(dItem?.rate) || fallbackBaseSemCafe
           totalSub += Math.round((baseNight + bfAdd) * 100) / 100
@@ -1567,14 +1624,26 @@ export function BookingFunnelModal({
         else if (rmNights >= 15) stayDisc = 0.15
         else if (rmNights >= 7) stayDisc = 0.10
         for (const dStr of rmDates) {
-          const rawNight = baseDateRateLookup.get(dStr)
-          const discNight = rawNight !== undefined
-            ? (stayDisc > 0 ? Math.round(rawNight * (1 - stayDisc) * 100) / 100 : rawNight)
-            : (discountedDateRateLookup.get(dStr) ?? fallbackBaseSemCafe)
-          totalSub += Math.round((discNight + bfAdd) * 100) / 100
+          if (rmUseIndepBf) {
+            const rawCc = baseComCafeDateLookup.get(dStr)
+            const discCc = rawCc !== undefined
+              ? (stayDisc > 0 ? Math.round(rawCc * (1 - stayDisc) * 100) / 100 : rawCc)
+              : (discountedComCafeDateLookup.get(dStr) ?? fallbackComCafe1H)
+            totalSub += Math.round((discCc + Math.max(0, pax - 1) * comCafeExtraGuestNet) * 100) / 100
+          } else {
+            const rawNight = baseDateRateLookup.get(dStr)
+            const discNight = rawNight !== undefined
+              ? (stayDisc > 0 ? Math.round(rawNight * (1 - stayDisc) * 100) / 100 : rawNight)
+              : (discountedDateRateLookup.get(dStr) ?? fallbackBaseSemCafe)
+            const bfAdd = isRmBf ? pax * breakfastSurchargePerGuest : 0
+            totalSub += Math.round((discNight + bfAdd) * 100) / 100
+          }
         }
       } else {
-        totalSub += Math.round((fallbackBaseSemCafe + bfAdd) * 100) / 100 * rmNights
+        const fallbackNight = rmUseIndepBf
+          ? fallbackComCafe1H + Math.max(0, pax - 1) * comCafeExtraGuestNet
+          : fallbackBaseSemCafe + (isRmBf ? pax * breakfastSurchargePerGuest : 0)
+        totalSub += Math.round(fallbackNight * 100) / 100 * rmNights
       }
     }
 
@@ -1595,6 +1664,9 @@ export function BookingFunnelModal({
     dynPricing,
     customWindowPricingMap,
     fallbackBaseSemCafe,
+    fallbackComCafe1H,
+    hasIndependentComCafeRate,
+    comCafeExtraGuestNet,
     breakfastSurchargePerGuest,
   ])
 
@@ -1627,9 +1699,9 @@ export function BookingFunnelModal({
 
   // Taxa de Camas Solteiro (Twin) — respeita diárias individuais por flat quando customDates está ativo
   const twinCount = useMemo(() => rooms.filter(r => r.bedType === "twin").length, [rooms])
-  const twinFeeUnit = siteConfig?.bedConfig?.twinFeeAmount ?? 30
+  const twinFeeUnit = Number(activeAvailability?.bedConfig?.twinFeeAmount ?? siteConfig?.bedConfig?.twinFeeAmount ?? 20)
   const twinFee = useMemo(() => {
-    const isPerNight = siteConfig?.bedConfig?.twinFeeType === "per_night"
+    const isPerNight = (activeAvailability?.bedConfig?.twinFeeType || siteConfig?.bedConfig?.twinFeeType || "per_night") === "per_night"
     if (!isPerNight) return twinCount * twinFeeUnit
     return rooms.reduce((acc, rm) => {
       if (rm.bedType !== "twin") return acc
@@ -1660,7 +1732,7 @@ export function BookingFunnelModal({
   }, [rooms, extraBedCount, extraBedFeeUnit, siteConfig?.extraBedConfig?.feeType, checkin, checkout, nights])
 
   // Taxa Pet
-  const petFeePerUnit = siteConfig?.petPolicy?.feeAmount ?? 40
+  const petFeePerUnit = Number(activeAvailability?.petPolicy?.feeAmount ?? siteConfig?.petPolicy?.feeAmount ?? 40)
   const petFee = bringingPet
     ? (siteConfig?.petPolicy?.feeType === "per_night" ? petFeePerUnit * nights * petCount : petFeePerUnit * petCount)
     : 0
@@ -1714,13 +1786,18 @@ export function BookingFunnelModal({
   const totalAmount = paymentMethod === "pix" ? pixTotalAmount : baseTotalAmount
   const currentTotalDiscount = paymentMethod === "pix" ? pixDiscountAmount : 0
 
-  // Referência comparativa contra plataformas (Booking / Airbnb = Preço Base + Comissão da Plataforma em diárias e taxas)
-  const otaReferenceMarkupPercent = Number(
-    dynPricing?.otaComparison?.referenceMarkupPercent ??
-    siteConfig?.pricing?.otaComparison?.referenceMarkupPercent ??
-    15
+  // Referência comparativa real contra plataformas (Gross-Up Channex: Preço Base ÷ (1 - comissão))
+  const otaSemCafeFactor = Number(
+    dynPricing?.otaComparison?.referenceMultiplier ??
+    siteConfig?.pricing?.otaComparison?.referenceMultiplier ??
+    (1 + Math.max(0, Number(dynPricing?.otaComparison?.referenceMarkupPercent ?? siteConfig?.pricing?.otaComparison?.referenceMarkupPercent ?? 19.95)) / 100)
   )
-  const otaFactor = 1 + Math.max(0, otaReferenceMarkupPercent) / 100
+  const otaComCafeFactor = Number(
+    dynPricing?.otaComparison?.comCafeReferenceMultiplier ??
+    siteConfig?.pricing?.otaComparison?.comCafeReferenceMultiplier ??
+    1.2211
+  )
+  const otaFactor = ratePlan === "with_breakfast" ? otaComCafeFactor : otaSemCafeFactor
   const otaSelectedDailyRate = Math.round(selectedDailyRate * otaFactor * 100) / 100
   const otaCleaningFee = Math.round(cleaningFee * otaFactor * 100) / 100
   const otaTwinFeeUnit = Math.round(twinFeeUnit * otaFactor * 100) / 100

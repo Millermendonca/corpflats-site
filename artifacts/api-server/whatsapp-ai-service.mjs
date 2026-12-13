@@ -3008,40 +3008,80 @@ function handleCalculateQuote(db, args = {}) {
   const roomTotal = Math.round(dailyRates.reduce((acc, n) => acc + n.rate, 0) * 100) / 100;
 
   const siteCfg = db?.siteConfig || {};
+  const tarSettings = db?.tariffSettings || {};
+  const wbpCfg = db?.wbpPricing?.settings || {};
   const plans = siteCfg.ratePlans || {};
   const selectedPlan = plans[ratePlan] || plans["room_only"] || { cleaningFeeAmount: 50 };
 
+  const isWithBf = ratePlan === "with_breakfast" || ratePlan === "com_cafe";
+  const independentComCafeBase = Number(tarSettings.comCafeBaseRate ?? wbpCfg.comCafeBaseRate ?? 0);
+  const hasIndependentComCafe = Number.isFinite(independentComCafeBase) && independentComCafeBase > 0;
+  const comCafeOverridesMap = tarSettings.comCafeOverrides && typeof tarSettings.comCafeOverrides === "object" ? tarSettings.comCafeOverrides : {};
+  const bSurchargePerGuest = Number(wbpCfg.breakfastSurchargePerGuest ?? tarSettings.breakfastSurchargePerGuest ?? 20);
+  const comCafeExtraGuestNet = Number(tarSettings.comCafeExtraGuestNet ?? wbpCfg.comCafeExtraGuestNet ?? bSurchargePerGuest ?? 20);
+  const rawWkndPctAi = Number(tarSettings.weekendMarkupPct ?? wbpCfg.weekendMarkupPct ?? 0.15);
+  const wkndFracAi = Number.isFinite(rawWkndPctAi) && rawWkndPctAi > 0 ? (rawWkndPctAi > 1 ? rawWkndPctAi / 100 : rawWkndPctAi) : 0;
+  const overridesArr = Array.isArray(db?.tariffOverrides) ? db.tariffOverrides : [];
+
+  const effectiveDailyRates = dailyRates.map((d) => {
+    if (!isWithBf) return d;
+    const directComCafeOv = overridesArr.find(
+      (o) =>
+        o &&
+        o.date === d.date &&
+        String(o.planId || "").toLowerCase().trim() === "com_cafe" &&
+        (!o.flatId || String(o.flatId).toLowerCase() === "all" || String(o.flatId) === String(flatId)) &&
+        Number(o.rate) > 0
+    );
+    const globalComCafeOv = comCafeOverridesMap[d.date];
+    let rate1H = null;
+    if (directComCafeOv && Number(directComCafeOv.rate) > 0) {
+      rate1H = Number(directComCafeOv.rate);
+    } else if (globalComCafeOv !== undefined && globalComCafeOv !== null && Number(globalComCafeOv) > 0) {
+      rate1H = Number(globalComCafeOv);
+    } else if (hasIndependentComCafe) {
+      const dowAi = new Date(`${d.date}T12:00:00Z`).getUTCDay();
+      rate1H = (dowAi === 5 || dowAi === 6) ? independentComCafeBase * (1 + wkndFracAi) : independentComCafeBase;
+    }
+    if (rate1H !== null) {
+      const extraGuestsAdd = Math.max(0, Math.max(1, guests) - 1) * comCafeExtraGuestNet;
+      return { ...d, rate: Math.round((rate1H + extraGuestsAdd) * 100) / 100 };
+    }
+    return { ...d, rate: Math.round((d.rate + bSurchargePerGuest * Math.max(1, guests)) * 100) / 100 };
+  });
+
+  const effectiveRoomTotal = Math.round(effectiveDailyRates.reduce((acc, n) => acc + n.rate, 0) * 100) / 100;
+
   let cleaningFee = 0;
-  if (ratePlan !== "with_breakfast" && selectedPlan.cleaningFeeEnabled !== false) {
-    cleaningFee = Number(selectedPlan.cleaningFeeAmount != null ? selectedPlan.cleaningFeeAmount : 50);
+  if (!isWithBf && selectedPlan.cleaningFeeEnabled !== false) {
+    const cleanNet = Number(tarSettings.cleaningFeeNet ?? selectedPlan.cleaningFeeAmount ?? 50);
+    cleaningFee = Number.isFinite(cleanNet) && cleanNet > 0 ? cleanNet : 0;
   }
 
   let extraBedFee = 0;
-  const wbpCfg = db?.wbpPricing?.settings || {};
   const extraBedCfg = siteCfg.extraBedConfig || { enabled: true, feeAmount: 60 };
   if (guests > 2 && extraBedCfg.enabled) {
     const ebUnit = Number(wbpCfg.extraBedFee ?? extraBedCfg.feeAmount ?? 60);
     extraBedFee = extraBedCfg.feeType === "per_night" ? ebUnit * nights : ebUnit;
   }
 
-  let breakfastFee = 0;
-  if (ratePlan === "with_breakfast") {
-    const bSurchargePerGuest = Number(wbpCfg.breakfastSurchargePerGuest ?? db?.tariffSettings?.breakfastSurchargePerGuest ?? 20);
-    breakfastFee = Math.round(bSurchargePerGuest * Math.max(1, guests) * nights * 100) / 100;
-  }
+  const breakfastFee = 0;
 
   let twinFee = 0;
   const bedPrefRaw = String(args.bedPreference || args.preferencia_cama || args.bedType || "").toLowerCase().trim();
   const wantsTwin = Boolean(args.twinBeds) || bedPrefRaw === "solteiro" || bedPrefRaw.includes("solteiro") || bedPrefRaw.includes("twin") || bedPrefRaw.includes("duas");
   const bedCfg = siteCfg.bedConfig || {};
   if (wantsTwin && bedCfg.twinFeeEnabled !== false) {
-    const rawTwinUnit = Math.max(0, Number(bedCfg.twinFeeAmount ?? bedCfg.twinPreparationFeeAmount ?? 30));
-    const twinType = bedCfg.twinFeeType || bedCfg.twinPreparationFeeType || "per_stay";
+    const hasCanonTwin = tarSettings.twinSurchargePerNight !== undefined && Number.isFinite(Number(tarSettings.twinSurchargePerNight));
+    const rawTwinUnit = hasCanonTwin
+      ? Math.max(0, Number(tarSettings.twinSurchargePerNight))
+      : Math.max(0, Number(bedCfg.twinFeeAmount ?? bedCfg.twinPreparationFeeAmount ?? 20));
+    const twinType = hasCanonTwin ? "per_night" : (bedCfg.twinFeeType || bedCfg.twinPreparationFeeType || "per_night");
     twinFee = Math.round((twinType === "per_night" ? rawTwinUnit * nights : rawTwinUnit) * 100) / 100;
   }
 
-  const pixTotal = Math.round((roomTotal + cleaningFee + extraBedFee + breakfastFee + twinFee) * 100) / 100;
-  const cardMarkupPct = Number(db?.tariffSettings?.cardMarkupPercent ?? siteCfg.pricing?.cardMarkupPercent ?? siteCfg.pricing?.pixDiscountPercent ?? 5);
+  const pixTotal = Math.round((effectiveRoomTotal + cleaningFee + extraBedFee + breakfastFee + twinFee) * 100) / 100;
+  const cardMarkupPct = Number(tarSettings.cardMarkupPercent ?? siteCfg.pricing?.cardMarkupPercent ?? siteCfg.pricing?.pixDiscountPercent ?? 5);
   const cardTotal = computeCardAmountFromPix(pixTotal, cardMarkupPct);
   const total = pixTotal;
   const expiresAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
@@ -3056,7 +3096,7 @@ function handleCalculateQuote(db, args = {}) {
     flatId,
     channel,
     ratePlan,
-    roomTotal: ratePlan === "with_breakfast" ? Math.round((roomTotal + breakfastFee) * 100) / 100 : roomTotal,
+    roomTotal: effectiveRoomTotal,
     cleaningFee,
     extraBedFee,
     twinFee,
@@ -3064,12 +3104,7 @@ function handleCalculateQuote(db, args = {}) {
     total,
     pixTotalAmount: pixTotal,
     cardTotalAmount: cardTotal,
-    dailyRates: dailyRates.map(d => ({
-      ...d,
-      rate: ratePlan === "with_breakfast"
-        ? Math.round((d.rate + Number(wbpCfg.breakfastSurchargePerGuest ?? db?.tariffSettings?.breakfastSurchargePerGuest ?? 20) * Math.max(1, guests)) * 100) / 100
-        : d.rate
-    })),
+    dailyRates: effectiveDailyRates,
     expiresAt
   };
 }

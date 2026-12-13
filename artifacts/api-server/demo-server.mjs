@@ -42560,32 +42560,59 @@ export function calculateCanonicalDirectStayQuote({
       : item.rate
   }));
 
-  const resolveIndependentComCafeNight1H = (dateStr, semCafeNightRate) => {
+  const rawWkndPctQuote = tarSettings.weekendMarkupPct ?? wbpState.settings?.weekendMarkupPct ?? 0.15;
+  const wkndNumQuote = Number(rawWkndPctQuote);
+  const wkndFracQuote = Number.isFinite(wkndNumQuote) && wkndNumQuote > 0
+    ? (wkndNumQuote > 1 ? wkndNumQuote / 100 : wkndNumQuote)
+    : 0;
+  const isWeekendDateStr = (dStr) => {
+    const dt = new Date(`${String(dStr).slice(0, 10)}T12:00:00Z`);
+    const dow = dt.getUTCDay();
+    return dow === 5 || dow === 6;
+  };
+
+  const resolveIndependentComCafeNight1H = (dateStr, semCafeNightRate, applyStayDiscount = true) => {
     const scopedPlanOv = findEffectiveTariffOverride(flatId || null, dateStr, channel, "com_cafe");
     if (scopedPlanOv && Number.isFinite(Number(scopedPlanOv.rate)) && Number(scopedPlanOv.rate) > 0) {
       const ovChan = String(scopedPlanOv.channel || "all").toLowerCase().trim();
       const applyMarkup = ovChan === "all" && comCafeChanMarkupPct !== 0;
       const rawOv = applyMarkup ? Number(scopedPlanOv.rate) * (1 + comCafeChanMarkupPct) : Number(scopedPlanOv.rate);
-      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
+      return applyStayDiscount && stayDiscountPct > 0
+        ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100
+        : Math.round(rawOv * 100) / 100;
     }
     const explicitOv = comCafeOverridesMap[dateStr];
     if (explicitOv !== undefined && explicitOv !== null && Number.isFinite(Number(explicitOv)) && Number(explicitOv) > 0) {
       const rawOv = Number(explicitOv) * (1 + comCafeChanMarkupPct);
-      return stayDiscountPct > 0 ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawOv * 100) / 100;
+      return applyStayDiscount && stayDiscountPct > 0
+        ? Math.round(rawOv * (1 - stayDiscountPct) * 100) / 100
+        : Math.round(rawOv * 100) / 100;
     }
     if (hasIndependentComCafeRate) {
-      const rawBase = independentComCafeBase * (1 + comCafeChanMarkupPct);
-      return stayDiscountPct > 0 ? Math.round(rawBase * (1 - stayDiscountPct) * 100) / 100 : Math.round(rawBase * 100) / 100;
+      const wkndMult = isWeekendDateStr(dateStr) ? (1 + wkndFracQuote) : 1.0;
+      const rawBase = independentComCafeBase * wkndMult * (1 + comCafeChanMarkupPct);
+      return applyStayDiscount && stayDiscountPct > 0
+        ? Math.round(rawBase * (1 - stayDiscountPct) * 100) / 100
+        : Math.round(rawBase * 100) / 100;
     }
     return Math.round((semCafeNightRate + breakfastSurchargePerGuest) * 100) / 100;
   };
 
+  const baseComCafe1HRates = baseSemCafeRates.map(item => ({
+    date: item.date,
+    rate: resolveIndependentComCafeNight1H(item.date, item.rate, false)
+  }));
+  const discountedComCafe1HRates = discountedSemCafeRates.map(item => ({
+    date: item.date,
+    rate: resolveIndependentComCafeNight1H(item.date, item.rate, true)
+  }));
+
   const isWithBf = ratePlan === "with_breakfast";
-  const perNightCombinedRates = discountedSemCafeRates.map(item => {
+  const perNightCombinedRates = discountedSemCafeRates.map((item, idx) => {
     let nightSumAcrossFlats = 0;
+    const rate1H = discountedComCafe1HRates[idx]?.rate ?? resolveIndependentComCafeNight1H(item.date, item.rate, true);
     for (const rm of roomsList) {
       if (isWithBf) {
-        const rate1H = resolveIndependentComCafeNight1H(item.date, item.rate);
         const extraGuestsAdd = Math.max(0, rm.adults - 1) * comCafeExtraGuestNet * (1 + comCafeChanMarkupPct);
         nightSumAcrossFlats += Math.round((rate1H + extraGuestsAdd) * 100) / 100;
       } else {
@@ -42636,8 +42663,8 @@ export function calculateCanonicalDirectStayQuote({
     ? Math.round(extraBedCount * (siteCfg.extraBedConfig?.feeType === "per_night" ? extraBedFeeUnit * nights : extraBedFeeUnit) * 100) / 100
     : 0;
 
-  // Taxa Pet
-  const petFeeUnit = Number(siteCfg.petPolicy?.feeAmount ?? 40);
+  // Taxa Pet (prioriza petFeeNet canônico de tariffSettings)
+  const petFeeUnit = Number(tarSettings.petFeeNet ?? siteCfg.petPolicy?.feeAmount ?? 40);
   const cleanPetCount = hasPet ? Math.max(1, Number(petCount) || 1) : 0;
   const petFee = hasPet
     ? Math.round((siteCfg.petPolicy?.feeType === "per_night" ? petFeeUnit * nights * cleanPetCount : petFeeUnit * cleanPetCount) * 100) / 100
@@ -42665,23 +42692,31 @@ export function calculateCanonicalDirectStayQuote({
   const pixDiscountAmount = Math.round((cardTotalAmount - pixTotalAmount) * 100) / 100;
   const cardDisplaySubtotal = Math.round((cardTotalAmount - extrasTotal) * 100) / 100;
 
-  // Comparativo real contra plataformas (Booking / Airbnb = Preço Base + Comissão de cada plataforma em diárias e todas as taxas)
-  const bookingMarkupDec = resolveChannelEffectiveMarkupPct(tarSettings.channelMarkups, "booking");
-  const airbnbMarkupDec = resolveChannelEffectiveMarkupPct(tarSettings.channelMarkups, "airbnb");
-  const referenceOtaMarkupDec =
-    bookingMarkupDec > 0 && airbnbMarkupDec > 0
-      ? Math.round(((bookingMarkupDec + airbnbMarkupDec) / 2) * 10000) / 10000
-      : Math.max(bookingMarkupDec, airbnbMarkupDec);
-  const otaMultRef = 1 + referenceOtaMarkupDec;
-  const otaTotalBooking = Math.round(pixTotalAmount * (1 + bookingMarkupDec) * 100) / 100;
-  const otaTotalAirbnb = Math.round(pixTotalAmount * (1 + airbnbMarkupDec) * 100) / 100;
+  // Comparativo real contra plataformas usando Gross-Up exato da Channex: Preço Base ÷ (1 - comissão)
+  const toCommFracQuote = (v, fb) => {
+    const n = Number(v);
+    if (!Number.isFinite(n) || n <= 0) return fb;
+    return n > 1 ? Math.min(0.95, n / 100) : Math.min(0.95, n);
+  };
+  const bookingCommDec = isWithBf
+    ? toCommFracQuote(tarSettings.bookingComCafeCommissionPct ?? tarSettings.channelMarkups?.bookingComCafe?.commissionPct, 0.18)
+    : toCommFracQuote(tarSettings.bookingSemCafeCommissionPct ?? tarSettings.channelMarkups?.booking?.commissionPct, 0.15);
+  const airbnbCommDec = toCommFracQuote(tarSettings.airbnbCommissionPct ?? tarSettings.channelMarkups?.airbnb?.commissionPct, 0.1821);
+  const bookingGrossMult = 1 / (1 - bookingCommDec);
+  const airbnbGrossMult = 1 / (1 - airbnbCommDec);
+  const otaMultRef = (bookingGrossMult + airbnbGrossMult) / 2;
+  const bookingMarkupDec = bookingGrossMult - 1;
+  const airbnbMarkupDec = airbnbGrossMult - 1;
+  const referenceOtaMarkupDec = Math.round((otaMultRef - 1) * 10000) / 10000;
+  const otaTotalBooking = Math.round(pixTotalAmount * bookingGrossMult * 100) / 100;
+  const otaTotalAirbnb = Math.round(pixTotalAmount * airbnbGrossMult * 100) / 100;
   const otaReferenceTotal = Math.round(pixTotalAmount * otaMultRef * 100) / 100;
   const otaAvgDailyRatePerFlat = Math.round(avgDailyRatePerFlat * otaMultRef * 100) / 100;
   const otaSavingsAmount = Math.max(0, Math.round((otaReferenceTotal - pixTotalAmount) * 100) / 100);
   const otaChannelFees = calculateChannelAdjustedFees(
     {
       breakfastSurchargePerGuest,
-      cleaningFee: Number(rawRoCfg.cleaningFeeAmount ?? 50),
+      cleaningFee: Number(tarSettings.cleaningFeeNet ?? rawRoCfg.cleaningFeeAmount ?? 50),
       petFee: petFeeUnit,
       extraBedFee: extraBedFeeUnit,
       twinFee: twinFeeUnit,
@@ -42694,11 +42729,16 @@ export function calculateCanonicalDirectStayQuote({
     nights,
     flatsCount,
     ratePlan: isWithBf ? "with_breakfast" : "room_only",
+    hasIndependentComCafeRate,
+    comCafeBaseRate: hasIndependentComCafeRate ? independentComCafeBase : null,
+    comCafeExtraGuestNet,
     breakfastSurchargePerGuest,
     cardMarkupPercent,
     stayDiscountPct,
     baseSemCafeRates,
     discountedSemCafeRates,
+    baseComCafe1HRates,
+    discountedComCafe1HRates,
     perNightCombinedRates,
     avgDailyRatePerFlat,
     pixAccommodationSubtotal,
@@ -42717,6 +42757,7 @@ export function calculateCanonicalDirectStayQuote({
       bookingMarkupPercent: Math.round(bookingMarkupDec * 10000) / 100,
       airbnbMarkupPercent: Math.round(airbnbMarkupDec * 10000) / 100,
       referenceMarkupPercent: Math.round(referenceOtaMarkupDec * 10000) / 100,
+      referenceMultiplier: Math.round(otaMultRef * 10000) / 10000,
       otaAvgDailyRatePerFlat,
       otaAccommodationSubtotal: Math.round(pixAccommodationSubtotal * otaMultRef * 100) / 100,
       otaCleaningFee: Math.round(cleaningFee * otaMultRef * 100) / 100,
@@ -42776,25 +42817,39 @@ app.get("/api/site-content", (req, res) => {
     saveDatabase();
   }
 
-  const todayBaseRate = calculateDailyRate(null, getTodayStr(), "direct");
-  const bfSurcharge = Number(
-    wbpState.settings?.breakfastSurchargePerGuest ??
-    tarSettings.breakfastSurchargePerGuest ??
-    current.pricing?.breakfastSurchargePerGuest ??
-    20
-  );
-  const cardMarkupPct = Number(
-    current.pricing?.cardMarkupPercent ??
-    tarSettings.cardMarkupPercent ??
-    current.pricing?.pixDiscountPercent ??
-    5
-  );
+  const todayStrCfg = getTodayStr();
+  const tomorrowDateCfg = new Date(`${todayStrCfg}T12:00:00Z`);
+  tomorrowDateCfg.setUTCDate(tomorrowDateCfg.getUTCDate() + 1);
+  const tomorrowStrCfg = tomorrowDateCfg.toISOString().slice(0, 10);
+  const todayRoomOnlyQuote = calculateCanonicalDirectStayQuote({
+    checkinDate: todayStrCfg,
+    checkoutDate: tomorrowStrCfg,
+    ratePlan: "room_only",
+    rooms: [{ id: 1, bedType: "queen", adults: 2 }]
+  });
+  const todayWithBf1Quote = calculateCanonicalDirectStayQuote({
+    checkinDate: todayStrCfg,
+    checkoutDate: tomorrowStrCfg,
+    ratePlan: "with_breakfast",
+    rooms: [{ id: 1, bedType: "queen", adults: 1 }]
+  });
+  const todayWithBf2Quote = calculateCanonicalDirectStayQuote({
+    checkinDate: todayStrCfg,
+    checkoutDate: tomorrowStrCfg,
+    ratePlan: "with_breakfast",
+    rooms: [{ id: 1, bedType: "queen", adults: 2 }]
+  });
+  const bfSurcharge = todayRoomOnlyQuote.breakfastSurchargePerGuest;
+  const cardMarkupPct = todayRoomOnlyQuote.cardMarkupPercent;
   const extraBedUnit = Number(
     wbpState.settings?.extraBedFee ??
     current.extraBedConfig?.feeAmount ??
     DEFAULT_SITE_CONFIG.extraBedConfig.feeAmount ??
     60
   );
+  const canonicalCleaningSemCafe = Number(tarSettings.cleaningFeeNet ?? current.ratePlans?.room_only?.cleaningFeeAmount ?? 50);
+  const canonicalPetFeeNet = Number(tarSettings.petFeeNet ?? current.petPolicy?.feeAmount ?? DEFAULT_SITE_CONFIG.petPolicy.feeAmount ?? 40);
+  const canonicalTwinFeeUnit = Number(tarSettings.twinSurchargePerNight ?? current.bedConfig?.twinFeeAmount ?? 20);
 
   const cleanWbDesc = String(current.ratePlans?.with_breakfast?.description || DEFAULT_SITE_CONFIG.ratePlans.with_breakfast.description)
     .replace(/\s*\(?isent[oa][^)]*\)?/gi, "")
@@ -42811,27 +42866,36 @@ app.get("/api/site-content", (req, res) => {
       with_breakfast: {
         ...DEFAULT_SITE_CONFIG.ratePlans.with_breakfast,
         ...(current.ratePlans?.with_breakfast || {}),
-        dailyRate: Math.round((todayBaseRate + bfSurcharge) * 100) / 100,
-        dailyRate1Guest: Math.round((todayBaseRate + bfSurcharge) * 100) / 100,
-        dailyRate2Guests: Math.round((todayBaseRate + bfSurcharge * 2) * 100) / 100,
-        cleaningFeeEnabled: Boolean(current.ratePlans?.with_breakfast?.cleaningFeeEnabled),
-        cleaningFeeAmount: Number(current.ratePlans?.with_breakfast?.cleaningFeeAmount ?? 0),
+        dailyRate: todayWithBf1Quote.avgDailyRatePerFlat,
+        dailyRate1Guest: todayWithBf1Quote.avgDailyRatePerFlat,
+        dailyRate2Guests: todayWithBf2Quote.avgDailyRatePerFlat,
+        cleaningFeeEnabled: false,
+        cleaningFeeAmount: 0,
         description: cleanWbDesc
       },
       room_only: {
         ...DEFAULT_SITE_CONFIG.ratePlans.room_only,
         ...(current.ratePlans?.room_only || {}),
-        dailyRate: Math.round(todayBaseRate * 100) / 100,
-        cleaningFeeEnabled: current.ratePlans?.room_only?.cleaningFeeEnabled !== false,
-        cleaningFeeAmount: Number(current.ratePlans?.room_only?.cleaningFeeAmount ?? 50)
+        dailyRate: todayRoomOnlyQuote.avgDailyRatePerFlat,
+        cleaningFeeEnabled: current.ratePlans?.room_only?.cleaningFeeEnabled !== false && canonicalCleaningSemCafe > 0,
+        cleaningFeeAmount: canonicalCleaningSemCafe
       }
     },
-    bedConfig: current.bedConfig || DEFAULT_SITE_CONFIG.bedConfig,
+    bedConfig: {
+      ...(DEFAULT_SITE_CONFIG.bedConfig || {}),
+      ...(current.bedConfig || {}),
+      twinFeeAmount: canonicalTwinFeeUnit,
+      twinFeeType: "per_night"
+    },
     extraBedConfig: {
       ...(current.extraBedConfig || DEFAULT_SITE_CONFIG.extraBedConfig),
       feeAmount: extraBedUnit
     },
-    petPolicy: current.petPolicy || db.settings?.petPolicy || DEFAULT_SITE_CONFIG.petPolicy,
+    petPolicy: {
+      ...(DEFAULT_SITE_CONFIG.petPolicy || {}),
+      ...(current.petPolicy || db.settings?.petPolicy || {}),
+      feeAmount: canonicalPetFeeNet
+    },
     childPolicy: current.childPolicy || db.settings?.childPolicy || {
       freeUpToAge: 5,
       maxFreeChildren: 1,
@@ -42851,18 +42915,16 @@ app.get("/api/site-content", (req, res) => {
       cardMarkupPercent: cardMarkupPct,
       pixDiscountPercent: cardMarkupPct,
       breakfastSurchargePerGuest: bfSurcharge,
+      hasIndependentComCafeRate: todayWithBf1Quote.hasIndependentComCafeRate,
+      comCafeBaseRate: todayWithBf1Quote.comCafeBaseRate,
+      comCafeExtraGuestNet: todayWithBf1Quote.comCafeExtraGuestNet,
       stayDiscounts: tarSettings.stayDiscounts || { weeklyPct: 0.10, biweeklyPct: 0.15, monthlyPct: 0.25 },
-      otaComparison: (() => {
-        const bDec = resolveChannelEffectiveMarkupPct(tarSettings.channelMarkups, "booking");
-        const aDec = resolveChannelEffectiveMarkupPct(tarSettings.channelMarkups, "airbnb");
-        const refDec = bDec > 0 && aDec > 0 ? Math.round(((bDec + aDec) / 2) * 10000) / 10000 : Math.max(bDec, aDec);
-        return {
-          bookingMarkupPercent: Math.round(bDec * 10000) / 100,
-          airbnbMarkupPercent: Math.round(aDec * 10000) / 100,
-          referenceMarkupPercent: Math.round(refDec * 10000) / 100,
-          channelFees: buildOtaFeeSyncSchedule(db)
-        };
-      })()
+      otaComparison: {
+        ...todayRoomOnlyQuote.otaComparison,
+        comCafeReferenceMarkupPercent: todayWithBf1Quote.otaComparison.referenceMarkupPercent,
+        comCafeReferenceMultiplier: todayWithBf1Quote.otaComparison.referenceMultiplier,
+        channelFees: buildOtaFeeSyncSchedule(db)
+      }
     },
     about: { ...DEFAULT_SITE_CONFIG.about, ...(current.about || {}) },
     amenities: Array.isArray(current.amenities) && current.amenities.length > 0 ? current.amenities : DEFAULT_SITE_CONFIG.amenities,
@@ -43596,7 +43658,8 @@ app.get("/api/reservations/availability", (req, res) => {
       })(),
       petPolicy: {
         ...(DEFAULT_SITE_CONFIG.petPolicy),
-        ...(siteCfg.petPolicy || {})
+        ...(siteCfg.petPolicy || {}),
+        feeAmount: Number(tarSettingsAvail.petFeeNet ?? siteCfg.petPolicy?.feeAmount ?? DEFAULT_SITE_CONFIG.petPolicy.feeAmount ?? 40)
       },
       ratePlans: {
         ...(siteCfg.ratePlans || DEFAULT_SITE_CONFIG.ratePlans),
@@ -43613,8 +43676,8 @@ app.get("/api/reservations/availability", (req, res) => {
           ...DEFAULT_SITE_CONFIG.ratePlans.room_only,
           ...(siteCfg.ratePlans?.room_only || {}),
           dailyRate: quoteSampleRoomOnly.avgDailyRatePerFlat,
-          cleaningFeeEnabled: siteCfg.ratePlans?.room_only?.cleaningFeeEnabled !== false,
-          cleaningFeeAmount: Number(siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50)
+          cleaningFeeEnabled: siteCfg.ratePlans?.room_only?.cleaningFeeEnabled !== false && Number(tarSettingsAvail.cleaningFeeNet ?? siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50) > 0,
+          cleaningFeeAmount: Number(tarSettingsAvail.cleaningFeeNet ?? siteCfg.ratePlans?.room_only?.cleaningFeeAmount ?? 50)
         }
       },
       pricing: {
@@ -43624,12 +43687,24 @@ app.get("/api/reservations/availability", (req, res) => {
         cardMarkupPercent: quoteSampleRoomOnly.cardMarkupPercent,
         pixDiscountPercent: quoteSampleRoomOnly.cardMarkupPercent,
         breakfastSurchargePerGuest: quoteSampleRoomOnly.breakfastSurchargePerGuest,
-        otaComparison: quoteSampleRoomOnly.otaComparison
+        hasIndependentComCafeRate: quoteSampleWithBf1.hasIndependentComCafeRate,
+        comCafeBaseRate: quoteSampleWithBf1.comCafeBaseRate,
+        comCafeExtraGuestNet: quoteSampleWithBf1.comCafeExtraGuestNet,
+        otaComparison: {
+          ...quoteSampleRoomOnly.otaComparison,
+          comCafeReferenceMarkupPercent: quoteSampleWithBf1.otaComparison.referenceMarkupPercent,
+          comCafeReferenceMultiplier: quoteSampleWithBf1.otaComparison.referenceMultiplier
+        }
       },
       dynamicPricing: {
         nights: quoteSampleRoomOnly.nights,
+        hasIndependentComCafeRate: quoteSampleWithBf1.hasIndependentComCafeRate,
+        comCafeBaseRate: quoteSampleWithBf1.comCafeBaseRate,
+        comCafeExtraGuestNet: quoteSampleWithBf1.comCafeExtraGuestNet,
         baseSemCafeRates: quoteSampleRoomOnly.baseSemCafeRates,
         discountedSemCafeRates: quoteSampleRoomOnly.discountedSemCafeRates,
+        baseComCafe1HRates: quoteSampleWithBf1.baseComCafe1HRates,
+        discountedComCafe1HRates: quoteSampleWithBf1.discountedComCafe1HRates,
         stayDiscountPct: quoteSampleRoomOnly.stayDiscountPct,
         breakfastSurchargePerGuest: quoteSampleRoomOnly.breakfastSurchargePerGuest,
         cardMarkupPercent: quoteSampleRoomOnly.cardMarkupPercent,
@@ -43638,6 +43713,8 @@ app.get("/api/reservations/availability", (req, res) => {
         avgWithBreakfast2GuestsRate: quoteSampleWithBf2.avgDailyRatePerFlat,
         otaComparison: {
           ...quoteSampleRoomOnly.otaComparison,
+          comCafeReferenceMarkupPercent: quoteSampleWithBf1.otaComparison.referenceMarkupPercent,
+          comCafeReferenceMultiplier: quoteSampleWithBf1.otaComparison.referenceMultiplier,
           otaAvgRoomOnlyRate: quoteSampleRoomOnly.otaComparison.otaAvgDailyRatePerFlat,
           otaAvgWithBreakfast1GuestRate: quoteSampleWithBf1.otaComparison.otaAvgDailyRatePerFlat,
           otaAvgWithBreakfast2GuestsRate: quoteSampleWithBf2.otaComparison.otaAvgDailyRatePerFlat
@@ -87427,12 +87504,16 @@ export function calculatePmsTariffQuote({
   else if (nights >= 15) stayDiscountPct = Number(stayDiscounts.biweeklyPct ?? 0.15);
   else if (nights >= 7) stayDiscountPct = Number(stayDiscounts.weeklyPct ?? 0.10);
 
+  const rawWkndPctPms = tarSettings.weekendMarkupPct ?? wbpState.settings?.weekendMarkupPct ?? 0.15;
+  const wkndNumPms = Number(rawWkndPctPms);
+  const wkndFracPms = Number.isFinite(wkndNumPms) && wkndNumPms > 0
+    ? (wkndNumPms > 1 ? wkndNumPms / 100 : wkndNumPms)
+    : 0;
+
   const dailyRates = requestedNights.map((dayStr) => {
     const semCafeOverride = findEffectiveTariffOverride(cleanFlatId, dayStr, normChan, "sem_cafe");
-    const scopedComCafeOverride = withBreakfast
-      ? findEffectiveTariffOverride(cleanFlatId, dayStr, normChan, "com_cafe")
-      : null;
-    const rawGlobalComCafeOv = withBreakfast ? comCafeOverridesMap[dayStr] : null;
+    const scopedComCafeOverride = findEffectiveTariffOverride(cleanFlatId, dayStr, normChan, "com_cafe");
+    const rawGlobalComCafeOv = comCafeOverridesMap[dayStr] ?? null;
     const hasGlobalComCafeOv =
       rawGlobalComCafeOv !== undefined &&
       rawGlobalComCafeOv !== null &&
@@ -87441,13 +87522,17 @@ export function calculatePmsTariffQuote({
     const hasExplicitComCafeOv = Boolean(
       (scopedComCafeOverride && Number(scopedComCafeOverride.rate) > 0) || hasGlobalComCafeOv
     );
-    const useIndependentComCafeForDay = withBreakfast && (hasExplicitComCafeOv || hasIndependentComCafeBase);
+    const hasIndepComCafeForDay = hasExplicitComCafeOv || hasIndependentComCafeBase;
+    const useIndependentComCafeForDay = withBreakfast && hasIndepComCafeForDay;
 
-    let roomRate;
-    let breakfastAddon;
-    let hasOverride;
+    // Calcula ambas as referências da noite (Sem Café e Com Café 1H) para alternância 100% fiel no modal PMS
+    const baseChannelRateSem = calculateDailyRate(cleanFlatId, dayStr, normChan);
+    const semCafeRoomRate = stayDiscountPct > 0 && !semCafeOverride
+      ? roundMoney(baseChannelRateSem * (1 - stayDiscountPct))
+      : baseChannelRateSem;
 
-    if (useIndependentComCafeForDay) {
+    let comCafe1HRateForDay = null;
+    if (hasIndepComCafeForDay) {
       let base1H;
       if (scopedComCafeOverride && Number(scopedComCafeOverride.rate) > 0) {
         const ovChan = String(scopedComCafeOverride.channel || "all").toLowerCase().trim();
@@ -87457,18 +87542,25 @@ export function calculatePmsTariffQuote({
       } else if (hasGlobalComCafeOv) {
         base1H = roundMoney(Number(rawGlobalComCafeOv) * (1 + chanMarkupPct));
       } else {
-        base1H = roundMoney(comCafeBaseRateNet * (1 + chanMarkupPct));
+        const dowPms = new Date(`${dayStr}T12:00:00Z`).getUTCDay();
+        const wkndMultPms = (dowPms === 5 || dowPms === 6) ? (1 + wkndFracPms) : 1.0;
+        base1H = roundMoney(comCafeBaseRateNet * wkndMultPms * (1 + chanMarkupPct));
       }
-      roomRate = stayDiscountPct > 0 && !hasExplicitComCafeOv
+      comCafe1HRateForDay = stayDiscountPct > 0 && !hasExplicitComCafeOv
         ? roundMoney(base1H * (1 - stayDiscountPct))
         : base1H;
+    }
+
+    let roomRate;
+    let breakfastAddon;
+    let hasOverride;
+
+    if (useIndependentComCafeForDay) {
+      roomRate = comCafe1HRateForDay;
       breakfastAddon = roundMoney(Math.max(0, guestCount - 1) * comCafeExtraForChannel);
       hasOverride = hasExplicitComCafeOv;
     } else {
-      const baseChannelRate = calculateDailyRate(cleanFlatId, dayStr, normChan);
-      roomRate = stayDiscountPct > 0 && !semCafeOverride
-        ? roundMoney(baseChannelRate * (1 - stayDiscountPct))
-        : baseChannelRate;
+      roomRate = semCafeRoomRate;
       breakfastAddon = withBreakfast ? roundMoney(bfForChannel * guestCount) : 0;
       hasOverride = Boolean(semCafeOverride);
     }
@@ -87480,6 +87572,8 @@ export function calculatePmsTariffQuote({
       rate,
       channel: reservationChan,
       baseRoomRate: roomRate,
+      semCafeRate: semCafeRoomRate,
+      comCafe1HRate: comCafe1HRateForDay,
       breakfastAddon,
       extraBedAddon,
       hasOverride
@@ -87542,6 +87636,9 @@ export function calculatePmsTariffQuote({
     stayDiscountPct,
     breakfastSurchargePerGuest: withBreakfast && hasIndependentComCafeBase ? comCafeExtraForChannel : bfForChannel,
     breakfastSurchargeBase: withBreakfast && hasIndependentComCafeBase ? comCafeExtraGuestBase : bfSurchargeBase,
+    hasIndependentComCafeBase,
+    comCafeExtraGuestPerChannel: comCafeExtraForChannel,
+    semCafeCleaningFee: defaultCleaningFeeForChannel,
     extraBedFee: extraBedForChannel,
     cleaningFee,
     cleaningFeeEnabled: Boolean(activePlanCfg.cleaningFeeEnabled && cleaningFee > 0),

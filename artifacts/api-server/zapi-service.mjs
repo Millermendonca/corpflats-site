@@ -14,7 +14,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { getSmtpConfig, createTransporter, sendEmailAsync, renderWhatsAppMirrorEmail, parseEmailList, formatEmailList, getPrimaryEmail } from "./mail-service.mjs";
+import { getSmtpConfig, createTransporter, sendEmailAsync, renderWhatsAppMirrorEmail, renderOtaRelayPlainTextEmail, isOtaRelayEmailAddress, parseEmailList, formatEmailList, getPrimaryEmail } from "./mail-service.mjs";
 import { getKnownGoogleReviewAuthors } from "./google-places-reviews-service.mjs";
 import {
   normalizeGeminiModel,
@@ -5547,20 +5547,57 @@ export function sendMirrorEmail(db, saveDatabase, {
 }) {
   try {
     if (!db || !email || !message) return null;
+    const effectiveResForEmail = reservation || (
+      Array.isArray(db?.reservations) && (reservationCode || reservationId)
+        ? db.reservations.find(rv =>
+            rv &&
+            ((reservationCode && String(rv.code || "").toUpperCase() === String(reservationCode).trim().toUpperCase()) ||
+             (reservationId && String(rv.id) === String(reservationId)))
+          ) || null
+        : null
+    );
+    const isRelayRecipient = isOtaRelayEmailAddress(email);
+    const normTriggerForRelay = String(triggerEvent || "").toLowerCase().trim();
+    if (isRelayRecipient && effectiveResForEmail) {
+      const hasChannexChatWelcome = Boolean(
+        effectiveResForEmail.channexBookingId ||
+        effectiveResForEmail.otaWelcomeMessageSentAt ||
+        effectiveResForEmail.otaWelcomeMessageAttemptedAt
+      );
+      const isInitialWelcomeTrigger =
+        normTriggerForRelay === "corpflats_intro" ||
+        normTriggerForRelay === "reservation_created" ||
+        normTriggerForRelay === "sameday_reservation" ||
+        normTriggerForRelay === "payment_confirmed";
+      if (hasChannexChatWelcome && isInitialWelcomeTrigger) {
+        console.log(`[EMAIL GUARD] Espelho inicial (${normTriggerForRelay || templateId}) suprimido para relay OTA (${email}) — boas-vindas oficial já gerenciada via Channex Messages API.`);
+        return null;
+      }
+
+      const isPreCheckinDoneForRelay = Boolean(
+        effectiveResForEmail.preCheckinCompleted ||
+        effectiveResForEmail.preCheckinSignedAt ||
+        effectiveResForEmail.fnrhSignedAt ||
+        effectiveResForEmail.checkedInAt ||
+        (Array.isArray(effectiveResForEmail.guests) && effectiveResForEmail.guests.some(g => g && (g.completed || g.signedAt || g.fnrhSignedAt)))
+      );
+      const revealsArrivalCredentials =
+        normTriggerForRelay === "sameday_reservation" ||
+        normTriggerForRelay === "checkin_day_instructions" ||
+        normTriggerForRelay === "room_ready" ||
+        normTriggerForRelay === "room_ready_ota" ||
+        normTriggerForRelay === "room_ready_regular" ||
+        normTriggerForRelay === "flat_ready";
+      if (!isPreCheckinDoneForRelay && revealsArrivalCredentials) {
+        console.log(`[EMAIL GUARD] Espelho (${normTriggerForRelay || templateId}) retido para relay OTA (${email}) — Pré-Check-in Digital obrigatório ainda não concluído.`);
+        return null;
+      }
+    }
     if (isGuestOnlyStayOrPostTemplateOrEvent(triggerEvent || templateId)) {
       if (recipientType === "requester") {
         console.log(`[EMAIL GUARD] Espelho de estadia (${triggerEvent || templateId}) bloqueado para solicitante (${email}).`);
         return null;
       }
-      const effectiveResForEmail = reservation || (
-        Array.isArray(db?.reservations) && (reservationCode || reservationId)
-          ? db.reservations.find(rv =>
-              rv &&
-              ((reservationCode && String(rv.code || "").toUpperCase() === String(reservationCode).trim().toUpperCase()) ||
-               (reservationId && String(rv.id) === String(reservationId)))
-            ) || null
-          : null
-      );
       if (effectiveResForEmail) {
         const emailElig = evaluateStayContactEligibility(effectiveResForEmail, db, {
           targetType: recipientType || "guest",
@@ -5574,16 +5611,25 @@ export function sendMirrorEmail(db, saveDatabase, {
     }
     const rawOrigin = baseUrl || (typeof process !== "undefined" && process.env?.APP_BASE_URL) || "https://corpflats.com.br";
     const appOrigin = String(rawOrigin).replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
-    const rendered = renderWhatsAppMirrorEmail({
-      message,
-      buttons,
-      footer,
-      subject,
-      documentUrl,
-      documentName,
-      appOrigin,
-      settings: { hotelName: db?.siteConfig?.branding?.brandName || "CorpFlats" }
-    });
+    const rendered = isRelayRecipient
+      ? renderOtaRelayPlainTextEmail({
+          message,
+          buttons,
+          subject,
+          documentUrl,
+          documentName,
+          appOrigin
+        })
+      : renderWhatsAppMirrorEmail({
+          message,
+          buttons,
+          footer,
+          subject,
+          documentUrl,
+          documentName,
+          appOrigin,
+          settings: { hotelName: db?.siteConfig?.branding?.brandName || "CorpFlats" }
+        });
     const resRef = reservationCode || reservation?.code || reservation?.reservationCode || reservationId || reservation?.id || "0";
     const normRecipientEmail = String(email || "").trim().toLowerCase();
     const isKnownInvalidGuestEmail = Boolean(
@@ -5605,6 +5651,7 @@ export function sendMirrorEmail(db, saveDatabase, {
       subject: rendered.subject,
       bodyHtml: rendered.bodyHtml,
       bodyText: rendered.bodyText,
+      plainTextOnly: Boolean(rendered.plainTextOnly),
       type: "email",
       direction: "outbound",
       metadata: {
@@ -6814,7 +6861,8 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       .replace(/💰\s*\*Saldo Pendente da Alteração:\*[\s\S]*?(?=\n\n|$)/gi, "")
       .replace(/💳\s*\*Dados para Pagamento[\s\S]*?(?=\n\n|$)/gi, "")
       .replace(/📋\s*\*PIX Copia e Cola[\s\S]*?(?=\n\n|$)/gi, "")
-      .replace(/^[ \t]*•[ \t]*\*?(Pagamento|Valor Total[^\n:]*|Valor Adicional[^\n:]*|Valor no Cartão[^\n:]*|Valor com Desconto[^\n:]*|Quanto foi Pago|Valor Pago|Saldo a Quitar|Saldo Restante|Quanto Falta[^\n:]*|Situação do Pagamento|Chave PIX|Favorecido|Forma de Pagamento)\*?:[^\n]*\n?/gim, "");
+      .replace(/^[ \t]*•[ \t]*\*?(Pagamento|Valor Total[^\n:]*|Valor Adicional[^\n:]*|Valor no Cartão[^\n:]*|Valor com Desconto[^\n:]*|Quanto foi Pago|Valor Pago|Saldo a Quitar|Saldo Restante|Quanto Falta[^\n:]*|Situação do Pagamento|Chave PIX|Favorecido|Forma de Pagamento)\*?:[^\n]*\n?/gim, "")
+      .replace(/[ \t]*•[ \t]*\*?(?:Pagamento|Situação do Pagamento|Forma de Pagamento)\*?:[ \t]*\*?\{\{status_pagamento\}\}\*?/gi, "");
   }
 
   if (
@@ -6844,7 +6892,9 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   }
 
   if (hideFinancialForGuest) {
-    rendered = rendered.replace(/^[ \t]*•[^:\n]+:[ \t]*(?:\*\*[ \t]*)?(?:\([ \t]*\))?[ \t]*$(?:\r?\n)?/gm, "");
+    rendered = rendered
+      .replace(/[ \t]*•[ \t]*\*?(?:Pagamento|Situação do Pagamento|Forma de Pagamento)\*?:[ \t]*(?:\*\*[ \t]*)?(?:\([ \t]*\))?/gi, "")
+      .replace(/^[ \t]*•[^:\n]+:[ \t]*(?:\*\*[ \t]*)?(?:\([ \t]*\))?[ \t]*$(?:\r?\n)?/gm, "");
   }
 
   const stayClosedForTags = Boolean(

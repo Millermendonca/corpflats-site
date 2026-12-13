@@ -14,7 +14,7 @@ import { getIntegrationMode, getActiveProvider, getChannexConfig, isWbpEnabled, 
 import { defaultStorage } from "./storage.mjs";
 import { WBPClient, ChannexClient } from "./client.mjs";
 import { getAriSynchronizer } from "./ari-sync.mjs";
-import { processIncomingOTA, routeToQuarantine, stripCvvDeep, maskPan, detectCardBrand } from "./inbox.mjs";
+import { processIncomingOTA, processIncomingOtaChatMessage, routeToQuarantine, stripCvvDeep, maskPan, detectCardBrand } from "./inbox.mjs";
 import { getAlertsManager } from "./alerts.mjs";
 import { getCardVault } from "./vault.mjs";
 
@@ -429,10 +429,18 @@ export function createWbpCallbackRouter(options = {}) {
         crypto.randomUUID()
       ).trim();
 
+      const msgPayloadId = String(
+        rawInner?.id ||
+        rawInner?.message_id ||
+        rawInner?.attributes?.id ||
+        ""
+      ).trim();
       const idempotencyKey =
         CHANNEX_BOOKING_EVENTS.has(eventType) && revisionId
           ? `chx_rev_${revisionId}`
-          : `chx_evt_${eventType}_${bookingId}_${Date.now()}`;
+          : eventType === "message"
+            ? `chx_msg_${bookingId}_${msgPayloadId || crypto.createHash("sha1").update(String(rawInner?.message || rawInner?.body || rawInner?.inserted_at || Date.now())).digest("hex").slice(0, 12)}`
+            : `chx_evt_${eventType}_${bookingId}_${Date.now()}`;
 
       // Record raw payload durably BEFORE processing
       const payloadId = await storage.recordRawPayload({
@@ -469,7 +477,36 @@ export function createWbpCallbackRouter(options = {}) {
         }
       }
 
-      // Filter non-booking events (21 operational/channel/review/message/ari/test events)
+      // Process incoming OTA chat messages (event === "message") to auto-capture guest phone/WhatsApp
+      if (eventType === "message") {
+        const msgClaim = await storage.claimForProcessing(idempotencyKey, payloadId, bookingId);
+        if (!msgClaim.shouldProcess) {
+          return res.status(200).json({ status: "already_processed", event: eventType, payloadId });
+        }
+        let chatResult = null;
+        try {
+          chatResult = await processIncomingOtaChatMessage(sanitizedPayload, {
+            db,
+            channexClient,
+            saveDatabase,
+            triggerImmediateWhatsApp: options.triggerImmediateWhatsApp,
+            updateGuestPhoneAndResendInstructions: options.updateGuestPhoneAndResendInstructions,
+            baseUrl: options.baseUrl || db?.settings?.baseUrl || ""
+          });
+          await msgClaim.release({ status: "processed_message", event: eventType, payloadId, chatResult });
+        } catch (msgErr) {
+          console.warn("[Channex Webhook] Erro ao processar mensagem de chat OTA:", msgErr?.message || msgErr);
+          await msgClaim.release(null, msgErr?.message || String(msgErr));
+        }
+        return res.status(200).json({
+          status: "acknowledged",
+          event: eventType,
+          payloadId,
+          chatResult
+        });
+      }
+
+      // Filter non-booking events (operational/channel/review/ari/test events)
       // Mark idempotencyKey as processed so 15-min crash-recovery polling never feeds them to processIncomingOTA
       if (!CHANNEX_BOOKING_EVENTS.has(eventType)) {
         try {
@@ -594,7 +631,9 @@ export function createWbpCallbackRouter(options = {}) {
           db,
           storage,
           alertsManager,
-          saveDatabase
+          saveDatabase,
+          channexClient,
+          triggerImmediateWhatsApp: options.triggerImmediateWhatsApp
         });
 
         if (typeof saveDatabase === "function") {
