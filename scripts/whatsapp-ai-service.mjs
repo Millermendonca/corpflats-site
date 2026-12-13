@@ -16348,7 +16348,9 @@ async function tryAutoLinkOtaReservationInPausedConversation({
   sendZapiMessage,
   appendMessageFn,
   aiClientMock = null,
-  allowAutonomousReply = true
+  allowAutonomousReply = false,
+  allowLlmWhenPaused = false,
+  requireExplicitDbCode = true
 }) {
   try {
     const botSettings = getBotActionsSettings(db);
@@ -16382,6 +16384,13 @@ async function tryAutoLinkOtaReservationInPausedConversation({
       return { handled: false, skippedReason: `paused_ota_link_pre_gate:${gate.reason}` };
     }
 
+    // #INS-127: Em conversas com Sofia desligada, pausada, modo teste ou com operador humano ativo,
+    // exige código explícito localizado no banco (jamais aciona Gemini ou tenta adivinhar reserva por texto livre).
+    const fallbackHint = gate.hint || extractOtaReservationCodeHint(effectiveMsgText, db);
+    if (requireExplicitDbCode && !(fallbackHint?.code && fallbackHint.matchedInDb)) {
+      return { handled: false, skippedReason: "paused_ota_link_requires_explicit_db_code" };
+    }
+
     if (guestContext?.contextoSessao) {
       const mergedRuntime = {
         ...(guestContext.contextoSessao.runtime || {}),
@@ -16391,7 +16400,10 @@ async function tryAutoLinkOtaReservationInPausedConversation({
         createNotification,
         conversation: conv,
         selectFairShareFlat,
-        triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification
+        triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification,
+        // Quando resposta autônoma está bloqueada (operador ativo / conversa pausada / modo teste),
+        // jamais dispara mensagens WhatsApp externas pela régua — apenas vincula silenciosamente e sugere no copiloto.
+        ...(!allowAutonomousReply ? { suppressExternalSend: true } : {})
       };
       Object.defineProperty(guestContext.contextoSessao, "runtime", {
         value: mergedRuntime,
@@ -16402,9 +16414,11 @@ async function tryAutoLinkOtaReservationInPausedConversation({
     }
 
     const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
-    const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
-      ? aiClientMock.callGeminiAi
-      : (apiKey ? callGeminiAi : null);
+    const invokeGemini = allowLlmWhenPaused
+      ? (typeof aiClientMock?.callGeminiAi === "function"
+          ? aiClientMock.callGeminiAi
+          : (apiKey ? callGeminiAi : null))
+      : null;
 
     let geminiRes = null;
     let calledOtaTool = false;
@@ -16447,9 +16461,8 @@ async function tryAutoLinkOtaReservationInPausedConversation({
       fnResult = geminiRes?.functionResult || null;
     }
 
-    // Safety-net determinístico: se há código OTA/PMS explícito na mensagem e a LLM não acionou a tool (ou API indisponível), executa a tool de verdade!
-    const fallbackHint = gate.hint || extractOtaReservationCodeHint(effectiveMsgText, db);
-    if (!calledOtaTool && fallbackHint?.code && (fallbackHint.matchedInDb || fallbackHint.isExplicitFormat)) {
+    // Caminho determinístico (0 tokens Gemini): quando há código OTA/PMS explícito localizado no banco, executa a tool diretamente
+    if (!calledOtaTool && fallbackHint?.code && (fallbackHint.matchedInDb || (!requireExplicitDbCode && fallbackHint.isExplicitFormat))) {
       const fallbackArgs = {
         codigo_reserva: fallbackHint.code,
         ...(fallbackHint.channel ? { canal: fallbackHint.channel } : {})
@@ -18298,6 +18311,15 @@ export async function processAiInboundMessage({
       }
     }
 
+    const operatorActiveWhenDisabled = Boolean(
+      conv?.aiPaused === true ||
+      (conv && hasHumanOperatorMessagesInConversation(conv, db))
+    );
+    const guestScheduleActiveForCodeLink = Boolean(
+      db?.zapiConfig?.enabled !== false &&
+      db?.zapiConfig?.channels?.guest_schedule?.enabled !== false &&
+      db?.whatsappAiSettings?.autoOtaLinkWhenAiDisabled !== false
+    );
     const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
       db,
       conv,
@@ -18309,7 +18331,9 @@ export async function processAiInboundMessage({
       sendZapiMessage,
       appendMessageFn,
       aiClientMock,
-      allowAutonomousReply: true
+      allowAutonomousReply: !operatorActiveWhenDisabled && guestScheduleActiveForCodeLink,
+      allowLlmWhenPaused: false,
+      requireExplicitDbCode: true
     });
     if (disabledOtaRes?.handled) {
       return disabledOtaRes;
@@ -18429,7 +18453,9 @@ export async function processAiInboundMessage({
         sendZapiMessage,
         appendMessageFn,
         aiClientMock,
-        allowAutonomousReply: true
+        allowAutonomousReply: false,
+        allowLlmWhenPaused: false,
+        requireExplicitDbCode: true
       });
       if (testModeOtaRes?.handled) {
         return testModeOtaRes;
@@ -18617,7 +18643,10 @@ export async function processAiInboundMessage({
         createNotification,
         sendZapiMessage,
         appendMessageFn,
-        aiClientMock
+        aiClientMock,
+        allowAutonomousReply: false,
+        allowLlmWhenPaused: false,
+        requireExplicitDbCode: true
       });
       if (pausedOtaRes?.handled) {
         return pausedOtaRes;
@@ -18675,7 +18704,10 @@ export async function processAiInboundMessage({
       createNotification,
       sendZapiMessage,
       appendMessageFn,
-      aiClientMock
+      aiClientMock,
+      allowAutonomousReply: false,
+      allowLlmWhenPaused: false,
+      requireExplicitDbCode: true
     });
     if (operatorOtaRes?.handled) {
       return operatorOtaRes;

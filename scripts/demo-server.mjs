@@ -4092,7 +4092,7 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
         twinBeds: itemIsTwoSingle,
         bedPreference: itemIsTwoSingle ? "two_single" : (item.bedPreference || "queen"),
         bedType: itemIsTwoSingle ? "solteiro_duplo" : (item.bedType || "casal"),
-        status: "ativa",
+        status: "confirmada",
         pixTxId: null,
         pixCopiaECola: null,
         wbpSynced: true,
@@ -87299,7 +87299,14 @@ app.get("/api/tariffs/calendar", (req, res) => {
         : normChan === "airbnb"
           ? airbnbComCafe2
           : ratePixComCafe2;
-    const rateComCafe3 = round2(rateComCafe2 + comCafeExtraNetVal + extraBedForChannel);
+    // #INS-128: Nunca somar adicional líquido direto sobre diária bruta gross-up de Booking/Airbnb
+    const ratePixComCafe3 = round2(ratePixComCafe2 + comCafeExtraNetVal + extraBedBase);
+    const rateComCafe3 =
+      normChan === "booking" || normChan === "booking_com_cafe"
+        ? round2(ratePixComCafe3 / (1 - b2CommFrac))
+        : normChan === "airbnb"
+          ? round2(airbnbComCafe2 + airbnbExtraGuestGross + round2(extraBedBase / (1 - airCommFrac)))
+          : ratePixComCafe3;
 
     let freeTotal = canonicalTotalUnits;
     let freeQueen = canonicalTotalUnits;
@@ -87813,6 +87820,8 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
     channel: rawChannel = "all",
     mode: rawMode = "fixed",
     value,
+    semCafeValue,
+    comCafeValue,
     reason
   } = payload || {};
 
@@ -87860,20 +87869,43 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
   }
 
   const mode = String(rawMode || "fixed").toLowerCase().trim();
+  const hasSplitPlanValues =
+    normAction === "set" &&
+    mode === "fixed" &&
+    planScope === "both" &&
+    semCafeValue !== undefined &&
+    semCafeValue !== null &&
+    semCafeValue !== "" &&
+    comCafeValue !== undefined &&
+    comCafeValue !== null &&
+    comCafeValue !== "";
   let numValue = null;
+  let numSemCafeValue = null;
+  let numComCafeValue = null;
   if (normAction === "set") {
     if (mode !== "fixed" && mode !== "percent") {
       return { statusCode: 400, error: "INVALID_MODE", message: "mode deve ser 'fixed' ou 'percent'." };
     }
-    numValue = Number(value);
-    if (value === undefined || value === null || value === "" || !Number.isFinite(numValue)) {
-      return { statusCode: 400, error: "INVALID_VALUE", message: "value deve ser um número válido quando action='set'." };
-    }
-    if (mode === "fixed" && numValue <= 0) {
-      return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'fixed', value deve ser maior que zero." };
-    }
-    if (mode === "percent" && numValue <= -100) {
-      return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'percent', value deve ser maior que -100." };
+    if (hasSplitPlanValues) {
+      numSemCafeValue = Number(semCafeValue);
+      numComCafeValue = Number(comCafeValue);
+      if (!Number.isFinite(numSemCafeValue) || numSemCafeValue <= 0 || !Number.isFinite(numComCafeValue) || numComCafeValue <= 0) {
+        return { statusCode: 400, error: "INVALID_VALUE", message: "semCafeValue e comCafeValue devem ser números maiores que zero." };
+      }
+      numValue = numSemCafeValue;
+    } else {
+      numValue = Number(value);
+      if (value === undefined || value === null || value === "" || !Number.isFinite(numValue)) {
+        return { statusCode: 400, error: "INVALID_VALUE", message: "value deve ser um número válido quando action='set'." };
+      }
+      if (mode === "fixed" && numValue <= 0) {
+        return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'fixed', value deve ser maior que zero." };
+      }
+      if (mode === "percent" && numValue <= -100) {
+        return { statusCode: 400, error: "INVALID_VALUE", message: "No modo 'percent', value deve ser maior que -100." };
+      }
+      numSemCafeValue = numValue;
+      numComCafeValue = numValue;
     }
   }
 
@@ -87992,7 +88024,9 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
       ? String(reason).trim()
       : (mode === "percent"
           ? `Ajuste em lote (${numValue >= 0 ? "+" : ""}${numValue}%)`
-          : `Tarifa fixa em lote (R$ ${round2(numValue)})`);
+          : (hasSplitPlanValues
+              ? `Tarifa fixa (Sem Café R$ ${round2(numSemCafeValue)} / Com Café R$ ${round2(numComCafeValue)})`
+              : `Tarifa fixa em lote (R$ ${round2(numValue)})`));
 
     const quoteChannelForPercent = normChannel === "all" ? "direct" : normChannel;
 
@@ -88000,7 +88034,7 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
       const dayEntry = { date: dStr };
 
       if (applySemCafe) {
-        let nextSemRate = round2(numValue);
+        let nextSemRate = round2(numSemCafeValue);
         if (mode === "percent") {
           const baseSemCurrent = targetDb === db
             ? calculateDailyRate(normFlatId, dStr, quoteChannelForPercent)
@@ -88053,7 +88087,7 @@ export function applyTariffOverridesBatch(targetDb = db, payload = {}, options =
       }
 
       if (applyComCafe) {
-        let nextComRate = round2(numValue);
+        let nextComRate = round2(numComCafeValue);
         if (mode === "percent") {
           const scopedComExisting = targetDb.tariffOverrides.find(
             (o) =>
@@ -107237,8 +107271,55 @@ app.get("/api/live-ops/metrics", (req, res) => {
       });
     }
 
-    // 2. Check-ins e Check-outs de Hoje + Limpezas de Hoje
-    const todayCleanings = (db.cleaningRequests || []).filter(r => r && r.requestDate === todayStr);
+    // 2. Check-ins e Check-outs de Hoje + Limpezas Canônicas (#INS-129)
+    const isCanonicalCleaningRequest = (r) => Boolean(
+      r &&
+      !r.isDeleted &&
+      r.status !== "deleted" &&
+      r.status !== "cancelled" &&
+      !r.isInstructionOnly &&
+      r.source !== "manual_instruction" &&
+      r.type !== "instruction" &&
+      r.type !== "instrucao"
+    );
+    const normalizeGovCleanStatus = (rawStatus) => {
+      const st = String(rawStatus || "").toLowerCase().trim();
+      if (st === "clean" || st === "inspected" || st === "no_show" || st === "done" || st === "completed" || st === "limpo") {
+        return "clean";
+      }
+      if (st === "cleaning_now" || st === "will_clean" || st === "in_progress" || st === "assigned" || st === "em_andamento") {
+        return "in_progress";
+      }
+      return "dirty";
+    };
+    const resolveGovMaidName = (req) => req?.assignedUserName || req?.assignedUsername || req?.assignedToName || null;
+
+    const canonicalCleaningsAll = (db.cleaningRequests || []).filter(isCanonicalCleaningRequest);
+    const todayCleanings = canonicalCleaningsAll.filter(
+      r => r.requestDate === todayStr || r.scheduledDate === todayStr
+    );
+    const unresolvedPriorCleanings = canonicalCleaningsAll.filter(r => {
+      const dStr = String(r.requestDate || r.scheduledDate || "").slice(0, 10);
+      return dStr && dStr < todayStr && normalizeGovCleanStatus(r.status) !== "clean";
+    });
+    const pickBestCleaningReq = (flatNum, flatId) => {
+      const matchesFlat = (c) =>
+        (flatNum && String(c.flatNumber || "") === String(flatNum)) ||
+        (flatId !== undefined && flatId !== null && String(c.flatId || "") === String(flatId));
+      const todayMatches = todayCleanings.filter(matchesFlat);
+      const pool = todayMatches.length > 0 ? todayMatches : unresolvedPriorCleanings.filter(matchesFlat);
+      if (pool.length === 0) return null;
+      const priority = (st) => {
+        const norm = normalizeGovCleanStatus(st);
+        return norm === "in_progress" ? 0 : norm === "dirty" ? 1 : 2;
+      };
+      return [...pool].sort((a, b) => {
+        const diff = priority(a.status) - priority(b.status);
+        if (diff !== 0) return diff;
+        return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
+      })[0];
+    };
+
     const checkinsTodayRaw = allValidReservations.filter(r => r.checkinDate === todayStr);
     const checkoutsTodayRaw = allValidReservations.filter(r => r.checkoutDate === todayStr && r.status !== "pre_reserva");
 
@@ -107263,16 +107344,22 @@ app.get("/api/live-ops/metrics", (req, res) => {
       return match || null;
     };
 
-    // Ordens de Serviço (OS) e Ocorrências (Observations) ativas
+    // Ordens de Serviço (OS) e Ocorrências (Observations) ativas (#INS-129: inclui aberta / em_andamento / sugestao_ia)
     const activeServiceOrders = (db.serviceOrders || []).filter(o => o && o.status === "active");
-    const pendingObservations = (db.observations || []).filter(o => o && o.status === "pendente");
+    const OPEN_OBSERVATION_STATUSES = new Set(["pendente", "aberta", "open", "em_andamento", "sugestao_ia"]);
+    const pendingObservations = (db.observations || []).filter(
+      o => o && !o.isDeleted && OPEN_OBSERVATION_STATUSES.has(String(o.status || "").toLowerCase().trim())
+    );
 
     // Check-ins enriquecidos
     const checkinsEnriched = checkinsTodayRaw.map(r => {
       const flatNum = String(r.flatNumber || r.flatId || "");
-      const cleanReq = todayCleanings.find(c => String(c.flatNumber) === flatNum || Number(c.flatId) === Number(r.flatId));
-      const cleanSt = cleanReq ? (cleanReq.status || "pending") : "clean";
-      const isRoomReady = cleanSt === "clean" || cleanSt === "inspected" || cleanSt === "no_show";
+      const cleanReq = pickBestCleaningReq(flatNum, r.flatId);
+      const flatObj = activeFlatsList.find(f => String(f.number) === flatNum || String(f.id) === String(r.flatId));
+      const normCleanSt = cleanReq
+        ? normalizeGovCleanStatus(cleanReq.status)
+        : (flatObj && ["dirty", "sujo"].includes(String(flatObj.status || "").toLowerCase().trim()) ? "dirty" : "clean");
+      const isRoomReady = normCleanSt === "clean";
       const isDone = r.status === "checked_in" || Boolean(r.checkinDone);
       const isFnrhDone = isResFnrhDoneHelper(r);
       const isPaid = isResPaidHelper(r);
@@ -107299,8 +107386,8 @@ app.get("/api/live-ops/metrics", (req, res) => {
         isFnrhDone,
         isPaid,
         isPasswordSent,
-        cleanStatus: isRoomReady ? "clean" : (cleanSt === "in_progress" || cleanSt === "assigned" ? "in_progress" : "dirty"),
-        maidName: cleanReq?.assignedToName || null,
+        cleanStatus: normCleanSt,
+        maidName: resolveGovMaidName(cleanReq),
         whatsappTone: sent?.overallTone || null,
         whatsappScore: sent?.overallScore ?? null,
         isSmoker,
@@ -107316,9 +107403,14 @@ app.get("/api/live-ops/metrics", (req, res) => {
     // Check-outs enriquecidos
     const checkoutsEnriched = checkoutsTodayRaw.map(r => {
       const flatNum = String(r.flatNumber || r.flatId || "");
-      const cleanReq = todayCleanings.find(c => String(c.flatNumber) === flatNum || Number(c.flatId) === Number(r.flatId));
+      const cleanReq = pickBestCleaningReq(flatNum, r.flatId);
       const hasSameDayCheckin = checkinsEnriched.some(ci => String(ci.flatNumber) === flatNum);
-      const isDone = r.status === "checked_out" || Boolean(r.checkoutDone) || Boolean(cleanReq && (cleanReq.status === "in_progress" || cleanReq.status === "clean" || cleanReq.status === "inspected"));
+      const normCleanSt = cleanReq ? normalizeGovCleanStatus(cleanReq.status) : "dirty";
+      const isDone =
+        r.status === "checked_out" ||
+        r.status === "completed" ||
+        Boolean(r.checkoutDone) ||
+        Boolean(cleanReq && (normCleanSt === "in_progress" || normCleanSt === "clean"));
       return {
         id: r.id,
         code: r.code,
@@ -107328,8 +107420,8 @@ app.get("/api/live-ops/metrics", (req, res) => {
         checkoutTime: r.checkoutTime || "12:00",
         isDone,
         hasTurnaround: hasSameDayCheckin,
-        cleanStatus: cleanReq ? (cleanReq.status || "pending") : "pending",
-        maidName: cleanReq?.assignedToName || null
+        cleanStatus: normCleanSt,
+        maidName: resolveGovMaidName(cleanReq)
       };
     });
 
@@ -107341,13 +107433,13 @@ app.get("/api/live-ops/metrics", (req, res) => {
     checkinsEnriched.forEach(ci => {
       const co = checkoutsEnriched.find(o => String(o.flatNumber) === String(ci.flatNumber));
       if (co) {
-        const cleanReq = todayCleanings.find(c => String(c.flatNumber) === String(ci.flatNumber));
+        const cleanReq = pickBestCleaningReq(ci.flatNumber, null);
         turnarounds.push({
           flatNumber: ci.flatNumber,
           leavingGuest: co.guestName,
           checkoutDone: co.isDone,
           cleanStatus: ci.cleanStatus,
-          maidName: cleanReq?.assignedToName || ci.maidName || null,
+          maidName: resolveGovMaidName(cleanReq) || ci.maidName || null,
           arrivingGuest: ci.guestName,
           arrivingChannel: ci.channel,
           checkinTime: ci.checkinTime || "14:00",
@@ -107361,14 +107453,9 @@ app.get("/api/live-ops/metrics", (req, res) => {
     });
 
     // 4. Governança & Mapa Completo dos 19 Flats (Zona B)
-    const cleanCount = todayCleanings.filter(r => r.status === "clean" || r.status === "inspected" || r.status === "no_show").length;
-    const inProgressCount = todayCleanings.filter(r => r.status === "in_progress" || r.status === "assigned").length;
-    const dirtyCount = todayCleanings.filter(r => r.status === "pending" || !r.status).length;
-    const maintenanceCount = pendingObservations.length;
-
     const flatsGrid = activeFlatsList.map(f => {
       const fNum = String(f.number);
-      const req = todayCleanings.find(c => String(c.flatNumber) === fNum || Number(c.flatId) === Number(f.id));
+      const req = pickBestCleaningReq(fNum, f.id);
       const resCurrent = occupiedReservationsToday.find(r => String(r.flatNumber || r.flatId) === fNum);
       const ciToday = checkinsEnriched.find(c => String(c.flatNumber) === fNum) || null;
       const coToday = checkoutsEnriched.find(c => String(c.flatNumber) === fNum) || null;
@@ -107387,14 +107474,17 @@ app.get("/api/live-ops/metrics", (req, res) => {
       }
       const obsMatches = pendingObservations.filter(o => String(o.flatNumber) === fNum);
 
-      // Status de limpeza normalizado
+      // Status de limpeza normalizado (suporta status canônicos cleaning_now/will_clean/dirty e legado)
+      const flatRawSt = String(f.status || "").toLowerCase().trim();
       let cleanSt = "clean";
       if (req) {
-        if (req.status === "clean" || req.status === "inspected" || req.status === "no_show") cleanSt = "clean";
-        else if (req.status === "in_progress" || req.status === "assigned") cleanSt = "in_progress";
-        else cleanSt = "dirty";
+        cleanSt = normalizeGovCleanStatus(req.status);
       } else if (coToday && !coToday.isDone) {
         cleanSt = "dirty";
+      } else if (flatRawSt === "dirty" || flatRawSt === "sujo") {
+        cleanSt = "dirty";
+      } else if (flatRawSt === "cleaning" || flatRawSt === "cleaning_now" || flatRawSt === "in_progress") {
+        cleanSt = "in_progress";
       }
 
       // Determina visualState principal do Card do Flat
@@ -107437,7 +107527,7 @@ app.get("/api/live-ops/metrics", (req, res) => {
         shortType,
         visualState,
         cleanStatus: cleanSt,
-        maidName: req?.assignedToName || null,
+        maidName: resolveGovMaidName(req),
         cleanCompletedAt: req?.completedAt || null,
         isOccupied: Boolean(resCurrent),
         isTurnaround,
@@ -107474,6 +107564,19 @@ app.get("/api/live-ops/metrics", (req, res) => {
         }
       };
     });
+
+    // Contadores de Governança sincronizados 100% com o grid real dos 19 flats + OS/Ocorrências abertas
+    const inProgressCount = flatsGrid.filter(f => f.cleanStatus === "in_progress").length;
+    const dirtyCount = flatsGrid.filter(f => f.cleanStatus === "dirty").length;
+    const cleanCount = flatsGrid.filter(f =>
+      f.cleanStatus === "clean" &&
+      (
+        !f.isOccupied ||
+        Boolean(f.arrivingToday) ||
+        todayCleanings.some(c => (String(c.flatNumber) === f.number || String(c.flatId) === String(f.id)) && normalizeGovCleanStatus(c.status) === "clean")
+      )
+    ).length;
+    const maintenanceCount = pendingObservations.length + activeServiceOrders.length;
 
     // 5. Cafés da Manhã de Hoje (Sem dados de garagem)
     const breakfastOrdersToday = (db.breakfastOrders || [])
@@ -107641,6 +107744,11 @@ app.get("/api/live-ops/metrics", (req, res) => {
     const quarantinePendingCount = quarantineList.filter(q => q && q.status === "pending").length;
     const memUsage = process.memoryUsage();
     const zapiConnected = db.zapiConfig?.connectionState !== "disconnected" && db.zapiConfig?.enabled !== false;
+    const sofiaAiChannelCfg = db.zapiConfig?.channels?.ai_agent;
+    const sofiaAiActive = Boolean(
+      db.whatsappAiSettings?.enabled !== false &&
+      (sofiaAiChannelCfg ? sofiaAiChannelCfg.enabled !== false : true)
+    );
 
     const systemHealth = {
       zapi: {
@@ -107649,7 +107757,7 @@ app.get("/api/live-ops/metrics", (req, res) => {
         label: zapiConnected ? "Z-API Online" : "Z-API Alerta"
       },
       sofiaAi: {
-        active: true,
+        active: sofiaAiActive,
         activePreReservationsCount: activePreReservations.length,
         unmetDemandsCount: unmetDemands.length
       },
@@ -107732,14 +107840,29 @@ app.get("/api/live-ops/metrics", (req, res) => {
       }
     });
 
-    if (wppNegative > 0) {
-      const negGuest = attentionQueue.find(a => a.tone === "negative");
+    // #INS-129: Só dispara alerta crítico sonoro para sentimento negativo NÃO resolvido nas últimas 24h
+    const nowAlertMs = Date.now();
+    const recentUnresolvedNegatives = wppAnalyzed
+      .filter(s => {
+        if (!s || s.overallTone !== "negative" || s.resolvedAt) return false;
+        const tsRef = s.lastNegativeAt || s.analyzedAt || s.updatedAt;
+        if (!tsRef) return true;
+        const tsMs = new Date(tsRef).getTime();
+        return !Number.isFinite(tsMs) || (nowAlertMs - tsMs) <= 24 * 3600 * 1000;
+      })
+      .sort((a, b) => new Date(b.lastNegativeAt || b.analyzedAt || b.updatedAt || 0).getTime() - new Date(a.lastNegativeAt || a.analyzedAt || a.updatedAt || 0).getTime());
+
+    if (recentUnresolvedNegatives.length > 0) {
+      const topNeg = recentUnresolvedNegatives[0];
+      const negGuestLabel = topNeg.guestName || "Hóspede";
+      const negFlatLabel = topNeg.flatNumber || "--";
+      const negSummary = topNeg.summary || "Conversa com tom negativo detectado";
       criticalAlerts.push({
-        id: `wpp_neg_${negGuest?.flatNumber || "alert"}`,
+        id: `wpp_neg_${negFlatLabel}`,
         severity: "critical",
         category: "whatsapp",
-        title: `CLIMA CRÍTICO WHATSAPP: ${negGuest ? `${negGuest.guestName} (Flat ${negGuest.flatNumber}) — ${negGuest.summary}` : `${wppNegative} conversa(s) com tom negativo detectado`}`,
-        flatNumber: negGuest?.flatNumber || null
+        title: `CLIMA CRÍTICO WHATSAPP: ${negGuestLabel} (Flat ${negFlatLabel}) — ${negSummary}`,
+        flatNumber: topNeg.flatNumber || null
       });
     }
 

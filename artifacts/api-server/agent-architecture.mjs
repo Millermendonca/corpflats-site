@@ -9188,12 +9188,33 @@ export const vincularReservaPorCodigoTool = {
         }
       }
 
-      // 2. Fallback seguro sem código: SOMENTE quando houver match único e inequívoco em reserva ativa/futura SEM telefone cadastrado
+      // 2. Fallback seguro sem código (#INS-127 / LGPD): SOMENTE quando houver data de check-in explícita
+      // E nome completo compatível (>= 2 tokens distintos ou nome único exato), em match único de reserva ativa/futura SEM telefone cadastrado.
       if (!targetRes && (guestNameHint || resolvedCheckinHint)) {
         const nameToUse = guestNameHint || context.runtime?.conversation?.name || '';
-        const nameTokens = normSimple(nameToUse)
-          .split(/\s+/)
-          .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t));
+        const nameTokens = Array.from(
+          new Set(
+            normSimple(nameToUse)
+              .split(/\s+/)
+              .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t))
+          )
+        );
+
+        if (!resolvedCheckinHint || nameTokens.length === 0) {
+          const msgNeedSecondFactor =
+            'Para segurança dos dados da reserva (LGPD), explique com cordialidade que sem o código da reserva precisamos confirmar o *nome completo do titular (nome e sobrenome)* e a *data de check-in* — ou, de forma ainda mais rápida, o *código da reserva* (ex.: código do Airbnb começando com HM, número da Booking.com ou código RES-).';
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO',
+            dados: {
+              canal: channelHint || null,
+              possui_data_checkin: Boolean(resolvedCheckinHint),
+              tokens_nome: nameTokens.length,
+            },
+            instrucao_para_ia: msgNeedSecondFactor,
+            instrucao_resposta_ia: msgNeedSecondFactor,
+          };
+        }
 
         const activePool = reservations.filter((r) => {
           if (!isReservationActiveOrFuture(r, todayIso, nowMs)) return false;
@@ -9206,17 +9227,20 @@ export const vincularReservaPorCodigoTool = {
             if (channelHint.includes('airbnb') && !rc.includes('airbnb')) return false;
             if (channelHint.includes('booking') && !rc.includes('booking')) return false;
           }
-          if (resolvedCheckinHint && String(r.checkinDate || '').slice(0, 10) !== resolvedCheckinHint) {
+          if (String(r.checkinDate || '').slice(0, 10) !== resolvedCheckinHint) {
             return false;
           }
-          if (nameTokens.length > 0) {
-            const resNameNorm = normSimple(r.guestName || '');
-            const resTokens = resNameNorm.split(/\s+/).filter(Boolean);
-            const matchedTokCount = nameTokens.filter((tk) => resTokens.includes(tk)).length;
-            if (matchedTokCount === 0) return false;
-          } else {
-            return false;
-          }
+          const resTokens = Array.from(
+            new Set(
+              normSimple(r.guestName || '')
+                .split(/\s+/)
+                .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t))
+            )
+          );
+          if (resTokens.length === 0) return false;
+          const matchedTokCount = nameTokens.filter((tk) => resTokens.includes(tk)).length;
+          const requiredMatches = resTokens.length >= 2 ? 2 : 1;
+          if (matchedTokCount < requiredMatches) return false;
           return true;
         });
 
@@ -9231,6 +9255,20 @@ export const vincularReservaPorCodigoTool = {
             codigo_regra_bloqueio: 'AMBIGUIDADE_VINCULO_OTA',
             instrucao_para_ia: msgAmbig,
             instrucao_resposta_ia: msgAmbig,
+          };
+        } else if (nameTokens.length < 2) {
+          const msgNeedFullName =
+            'Para segurança dos dados (LGPD), peça gentilmente o *nome completo (nome e sobrenome)* do titular ou o *código da reserva* (ex.: código do Airbnb começando com HM ou número da Booking.com) para concluir o vínculo.';
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO',
+            dados: {
+              canal: channelHint || null,
+              possui_data_checkin: true,
+              tokens_nome: nameTokens.length,
+            },
+            instrucao_para_ia: msgNeedFullName,
+            instrucao_resposta_ia: msgNeedFullName,
           };
         }
       }

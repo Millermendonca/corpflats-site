@@ -20591,11 +20591,19 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
           : (db?._nowOverride ? new Date(db._nowOverride) : new Date())));
     const { todayStr, hour: brHour, minute: brMinute } = getBrasiliaDateParts(now);
 
-    // Se a reserva for para HOJE (em qualquer horário do dia), converte automaticamente reservation_created em sameday_reservation
-    // para enviar a mensagem única consolidada de entrada no mesmo dia sem colidir depois com checkin_day_instructions (08:30).
+    // Se a reserva for para HOJE (em qualquer horário do dia) — ou chegada ativa após meia-noite sem check-in físico ainda —
+    // converte automaticamente reservation_created em sameday_reservation para enviar a mensagem única consolidada de entrada.
+    const isActiveOvernightArrival = Boolean(
+      reservation.checkinDate &&
+      reservation.checkoutDate &&
+      reservation.checkinDate < todayStr &&
+      reservation.checkoutDate >= todayStr &&
+      !hasGuestPhysicallyCheckedIn(db, reservation) &&
+      (reservation._forceInitialWelcome || reservation.guestPhoneUpdatedAt)
+    );
     if (
       eventName === "reservation_created" &&
-      reservation.checkinDate === todayStr
+      (reservation.checkinDate === todayStr || isActiveOvernightArrival)
     ) {
       eventName = "sameday_reservation";
     }
@@ -20913,51 +20921,28 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
       });
     }
 
-    // Se o evento for reserva para HOJE (sameday_reservation):
-    // 1. Cancela agendamentos redundantes do dia do check-in (checkin_day_instructions e pre_checkin_reminder) na fila.
-    // 2. Avalia se o flat já está limpo e liberado neste momento (isFlatReadyNow). Se SIM, já marca roomReadySentDate = todayStr
-    //    (pois a própria mensagem consolidada sameday_reservation já informa que o flat está limpo e liberado para entrada imediata)
-    //    e cancela qualquer agendamento de room_ready* na fila — evitando o disparo de uma 2ª mensagem repetida de 'Quarto Pronto'.
-    //    Se NÃO estiver pronto (em limpeza ou antes do horário de liberação), mantém roomReadySentDate em branco para que a 2ª mensagem
-    //    seja disparada assim que a governança concluir a limpeza ou atingir o horário de liberação.
-    if (eventName === "sameday_reservation" && reservation.checkinDate === todayStr) {
-      const releaseState = getSameDayFlatReleaseState(db, reservation, now);
-      const nowIso = now.toISOString();
-      const targetOnlyGuestIdx = Number(reservation._onlyGuestIndex) || 0;
-      if (releaseState.isFlatReadyNow && targetOnlyGuestIdx <= 1) {
-        markReservationRoomReadySent(
-          db,
-          reservation,
-          todayStr,
-          nowIso,
-          "sameday_reservation",
-          targetOnlyGuestIdx === 1
-            ? { recipientType: "guest", phone: reservation.guestPhone || "", email: reservation.guestEmail || "" }
-            : null
-        );
-      }
-      if (Array.isArray(db?.whatsappQueue)) {
-        for (const qItem of db.whatsappQueue) {
-          if (qItem.status !== "pending" && qItem.status !== "scheduled") continue;
-          const isSameRes = (reservation.code && qItem.reservationCode === reservation.code) ||
-                            (reservation.id && qItem.reservationId === reservation.id);
-          if (!isSameRes) continue;
-          if (targetOnlyGuestIdx > 1 && (qItem.recipientType || "guest") !== `guest_${targetOnlyGuestIdx}`) continue;
-          if (targetOnlyGuestIdx === 1 && (qItem.recipientType || "guest") !== "guest") continue;
-          if (
-            qItem.triggerEvent === "checkin_day_instructions" ||
-            qItem.triggerEvent === "pre_checkin_reminder" ||
-            (releaseState.isFlatReadyNow && ROOM_READY_GROUP_EVENTS.has(qItem.triggerEvent))
-          ) {
-            qItem.status = "cancelled";
-            qItem.error = releaseState.isFlatReadyNow
-              ? "Cancelado: consolidado na mensagem única de reserva para hoje (flat já liberado)"
-              : "Cancelado: consolidado na mensagem de reserva para hoje";
-            qItem.updatedAt = nowIso;
-          }
-        }
-      }
-    }
+    // #INS-126: Para evento sameday_reservation, calcula apenas o estado de liberação antes do disparo.
+    // A marcação de roomReadySentDate, auditoria WHATSAPP_ROOM_READY_SENT e cancelamento de itens da fila
+    // só acontecem APÓS confirmação de entrega real no WhatsApp (deliveredGuestWaTargets.length > 0),
+    // impedindo carimbo fantasma com guestPhone: null em reservas OTA sem telefone.
+    const isSameDayOrOvernightEvent = Boolean(
+      eventName === "sameday_reservation" &&
+      (
+        reservation.checkinDate === todayStr ||
+        (
+          reservation.checkinDate &&
+          reservation.checkoutDate &&
+          reservation.checkinDate < todayStr &&
+          reservation.checkoutDate >= todayStr &&
+          !hasGuestPhysicallyCheckedIn(db, reservation)
+        )
+      )
+    );
+    const sameDayReleaseState = isSameDayOrOvernightEvent
+      ? getSameDayFlatReleaseState(db, reservation, now)
+      : null;
+    const targetOnlyGuestIdxForSameDay = Number(reservation._onlyGuestIndex) || 0;
+    const deliveredGuestWaTargets = [];
 
     const recipients = getReservationRecipients(reservation, db);
     const rCode = String(reservation.code || reservation.reservationCode || "").trim().toUpperCase();
@@ -21245,8 +21230,18 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
         const dispatchRes = await dispatchTemplateToTarget(db, saveDatabase, { tpl: effectiveDispatchTpl, eventName, reservation, target, baseUrl });
         if (target.phone) {
           attemptedWaCount++;
-          if (dispatchRes?.waResult?.success) deliveredWaCount++;
-          else failedWaCount++;
+          if (dispatchRes?.waResult?.success) {
+            deliveredWaCount++;
+            if (target.type !== "requester") {
+              deliveredGuestWaTargets.push({
+                recipientType: target.type || "guest",
+                phone: target.phone,
+                email: target.email || ""
+              });
+            }
+          } else {
+            failedWaCount++;
+          }
         }
         if (dispatchRes?.emailLog) deliveredEmailCount++;
 
@@ -21265,6 +21260,51 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
         }
       }
 
+      if (typeof saveDatabase === "function") {
+        saveDatabase();
+      }
+    }
+
+    // #INS-126: Pós-entrega real de sameday_reservation — somente carimba roomReadySentDate e cancela fila
+    // se ao menos 1 WhatsApp de hóspede foi efetivamente entregue com telefone válido.
+    if (isSameDayOrOvernightEvent && sameDayReleaseState && deliveredGuestWaTargets.length > 0) {
+      const postNowIso = now.toISOString();
+      const deliveredRecipientTypes = new Set(deliveredGuestWaTargets.map(dt => dt.recipientType || "guest"));
+      if (sameDayReleaseState.isFlatReadyNow && targetOnlyGuestIdxForSameDay <= 1) {
+        for (const dt of deliveredGuestWaTargets) {
+          if (dt.recipientType === "guest" || !dt.recipientType) {
+            markReservationRoomReadySent(
+              db,
+              reservation,
+              todayStr,
+              postNowIso,
+              "sameday_reservation",
+              { recipientType: "guest", phone: dt.phone, email: dt.email || "" }
+            );
+          }
+        }
+      }
+      if (Array.isArray(db?.whatsappQueue)) {
+        for (const qItem of db.whatsappQueue) {
+          if (qItem.status !== "pending" && qItem.status !== "scheduled") continue;
+          const isSameRes = (reservation.code && qItem.reservationCode === reservation.code) ||
+                            (reservation.id && qItem.reservationId === reservation.id);
+          if (!isSameRes) continue;
+          const qRecType = qItem.recipientType || "guest";
+          if (!deliveredRecipientTypes.has(qRecType)) continue;
+          if (
+            qItem.triggerEvent === "checkin_day_instructions" ||
+            qItem.triggerEvent === "pre_checkin_reminder" ||
+            (sameDayReleaseState.isFlatReadyNow && ROOM_READY_GROUP_EVENTS.has(qItem.triggerEvent))
+          ) {
+            qItem.status = "cancelled";
+            qItem.error = sameDayReleaseState.isFlatReadyNow
+              ? "Cancelado: consolidado na mensagem única de reserva para hoje (flat já liberado)"
+              : "Cancelado: consolidado na mensagem de reserva para hoje";
+            qItem.updatedAt = postNowIso;
+          }
+        }
+      }
       if (typeof saveDatabase === "function") {
         saveDatabase();
       }
@@ -23499,7 +23539,14 @@ export async function dispatchCatchUpGuestRulerMessages(dbOrGetter, saveDatabase
       }
     };
 
-    const isSameDayCheckin = todayStr === reservation.checkinDate;
+    const isActiveOvernightArrival = Boolean(
+      reservation.checkinDate &&
+      reservation.checkoutDate &&
+      reservation.checkinDate < todayStr &&
+      reservation.checkoutDate >= todayStr &&
+      !hasGuestPhysicallyCheckedIn(db, reservation)
+    );
+    const isSameDayCheckin = todayStr === reservation.checkinDate || isActiveOvernightArrival;
     const hasBreakfast = hasReservationBreakfast(reservation);
 
     if (shouldRunTitular && hasTitularStayContact) {
@@ -23822,12 +23869,23 @@ export function hasGuestPhysicallyCheckedIn(db, resv) {
  */
 export function markReservationRoomReadySent(db, reservation, todayStr, nowIso = new Date().toISOString(), triggerEvent = "room_ready", recipientInfo = null) {
   if (!reservation || !todayStr) return;
-  reservation.roomReadySentDate = todayStr;
-  reservation.roomReadySentAt = nowIso;
-
   const recType = recipientInfo?.recipientType ? String(recipientInfo.recipientType).trim() : "";
   const recNormPhone = recipientInfo?.phone ? normalizePhoneForDedup(recipientInfo.phone) : "";
   const recNormEmail = recipientInfo?.email ? String(recipientInfo.email).trim().toLowerCase() : "";
+
+  // #INS-126: Nunca carimbar roomReadySentDate nem logar WHATSAPP_ROOM_READY_SENT em sameday_reservation
+  // quando não há nenhum telefone WhatsApp válido do destinatário ou titular.
+  if (triggerEvent === "sameday_reservation") {
+    const fallbackGuestPhone = normalizePhoneForDedup(
+      reservation.guestPhone || reservation.whatsappPhone || reservation.guests?.[0]?.phone || ""
+    );
+    if (!recNormPhone && !fallbackGuestPhone) {
+      return;
+    }
+  }
+
+  reservation.roomReadySentDate = todayStr;
+  reservation.roomReadySentAt = nowIso;
 
   const applyRecipientStamp = (targetObj) => {
     if (!targetObj || (!recType && !recNormPhone && !recNormEmail)) return;
@@ -23907,7 +23965,17 @@ export function markReservationRoomReadySent(db, reservation, todayStr, nowIso =
  */
 export function hasAnyRoomReadyBeenSentOrScheduled(db, resv, todayStr = "", { includeScheduled = true } = {}) {
   if (!resv) return false;
-  if (todayStr && resv.roomReadySentDate === todayStr) return true;
+  if (todayStr && resv.roomReadySentDate === todayStr) {
+    const recTracker = resv.roomReadySentByRecipient;
+    const isEmptyGhostStamp = Boolean(
+      recTracker &&
+      recTracker.date === todayStr &&
+      Array.isArray(recTracker.phones) &&
+      recTracker.phones.length === 0 &&
+      (!Array.isArray(recTracker.emails) || recTracker.emails.length === 0)
+    );
+    if (!isEmptyGhostStamp) return true;
+  }
 
   const rCode = String(resv.code || resv.reservationCode || "").trim().toUpperCase();
   const rId = resv.id !== undefined && resv.id !== null ? String(resv.id) : "";
@@ -24597,9 +24665,17 @@ export function getSameDayFlatReleaseState(db, reservation, nowOverride = null) 
 
   const releaseTimeStr = `${String(releaseHour).padStart(2, "0")}:${String(releaseMin).padStart(2, "0")}`;
   const isSameDay = reservation.checkinDate === todayStr;
+  const isActiveOvernightArrival = Boolean(
+    !isSameDay &&
+    reservation.checkinDate &&
+    reservation.checkoutDate &&
+    reservation.checkinDate < todayStr &&
+    reservation.checkoutDate >= todayStr &&
+    !hasGuestPhysicallyCheckedIn(db, reservation)
+  );
   const readiness = evaluateFlatCheckinReadiness(db, reservation, now);
-  const isAtOrAfterRelease = brHour > releaseHour || (brHour === releaseHour && brMinute >= releaseMin);
-  const isFlatReadyNow = Boolean(isSameDay && readiness.isFlatReady && isAtOrAfterRelease);
+  const isAtOrAfterRelease = isActiveOvernightArrival || brHour > releaseHour || (brHour === releaseHour && brMinute >= releaseMin);
+  const isFlatReadyNow = Boolean((isSameDay || isActiveOvernightArrival) && readiness.isFlatReady && isAtOrAfterRelease);
 
   return {
     todayStr,
@@ -27072,10 +27148,20 @@ export async function processInboundNpsAndSentiment({
     sendZapiFn
   });
 
-  // 4. Análise de Sentimento em Tempo Real e Detecção de Defeitos / Críticas
-  const isNegative = /ruim|péssimo|pessimo|terrível|terrivel|horrível|horrivel|problema|problemas|defeito|defeitos|falha|quebrado|sujo|barulho|barulhento|gotejando|pingando|vazamento|frio|calor|demora|demorado|atraso|descaso|decepção|decepcionado|chateado|vergonha|absurdo|não funciona|nao funciona|estragado|estragou|goteira|cheiro|mofo/i.test(cleanText);
-  const isPositive = /excelente|ótimo|otimo|maravilhoso|perfeito|adorei|parabéns|parabens|impecável|impecavel|muito bom|gostei muito|recomendo|nota 10/i.test(cleanText);
+  // 4. Análise de Sentimento em Tempo Real e Detecção de Defeitos / Críticas (#INS-129)
+  // Neutraliza usos hipotéticos/educados/negados (ex.: "tem algum problema cancelar?", "sem problemas", "desculpa a demora")
+  const textForNegativeCheck = cleanText
+    .replace(/\b(?:sem|nenhum|n[aã]o\s+(?:h[aá]|tem|teve|houve|ser[aá]|vai\s+ter|ter[aá])|zero)\s+problemas?\b/gi, " ")
+    .replace(/\b(?:tem|teria|h[aá]|haveria|existe|d[aá])\s+algum\s+problema\b/gi, " ")
+    .replace(/\balgum\s+problema\s+(?:se|em|caso|para|pra|cancelar|alterar|chegar|sair|pagar|trocar)\b/gi, " ")
+    .replace(/\b(?:desculp[ae]|perd[aã]o)\s+(?:pela\s+|a\s+)?(?:demora|atraso)\b/gi, " ")
+    .replace(/\b(?:chegar|chegando|vou\s+chegar|irei\s+chegar)\s+(?:com\s+)?(?:um\s+pouco\s+de\s+)?(?:atraso|atrasad[oa])\b/gi, " ");
+  const isNegative = /\b(?:ruim|p[eé]ssimo|terr[ií]vel|horr[ií]vel|problema|problemas|defeito|defeitos|falha|quebrado|sujo|barulho|barulhento|gotejando|pingando|vazamento|frio|calor|demora|demorado|atraso|descaso|decep[cç][aã]o|decepcionado|chateado|vergonha|absurdo|n[aã]o\s+funciona|estragado|estragou|goteira|cheiro|mofo)\b/i.test(textForNegativeCheck);
+  const isPositive = /\b(?:excelente|[oó]timo|maravilhoso|perfeito|adorei|parab[eé]ns|impec[aá]vel|muito\s+bom|gostei\s+muito|recomendo|nota\s*10|sensacional|incr[ií]vel|show\s+de\s+bola)\b/i.test(cleanText);
+  const isGratitudeOrResolved = /\b(?:muito\s+obrigad[oa]|obrigad[oa]|agrade[cç]o|valeu|resolvido|tudo\s+certo|tudo\s+resolvido|combinado|grato|grata|maravilha)\b/i.test(cleanText);
   const isMaintenanceIssue = /ar[- ]condicionado|chuveiro|água|agua|aquecedor|fechadura|porta|chave|tranca|lâmpada|lampada|luz|tomada|tv|televisão|televisao|frigobar|geladeira|wi-fi|wifi|internet|vazamento|pia|vaso|dreno|colchão|colchao|travesseiro/i.test(cleanText);
+
+  const canonicalGuestDisplayName = String(reservation?.guestName || "").trim() || senderName || "Hóspede";
 
   if (!db.guestSentiment) db.guestSentiment = [];
   let sentEntry = db.guestSentiment.find(s => s.guestPhone === phone);
@@ -27083,7 +27169,7 @@ export async function processInboundNpsAndSentiment({
     sentEntry = {
       id: `sent_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
       guestPhone: phone,
-      guestName: senderName || reservation?.guestName || "Hóspede",
+      guestName: canonicalGuestDisplayName,
       reservationId: reservation?.id,
       flatNumber: flatNumber,
       messageCount: 0,
@@ -27094,6 +27180,8 @@ export async function processInboundNpsAndSentiment({
       suggestions: []
     };
     db.guestSentiment.unshift(sentEntry);
+  } else if (reservation?.guestName && String(reservation.guestName).trim()) {
+    sentEntry.guestName = String(reservation.guestName).trim();
   }
 
   sentEntry.messageCount = (sentEntry.messageCount || 0) + 1;
@@ -27104,9 +27192,11 @@ export async function processInboundNpsAndSentiment({
   if (isNegative) {
     sentEntry.overallTone = "negative";
     sentEntry.overallScore = Math.min(sentEntry.overallScore || 50, 25);
+    sentEntry.lastNegativeAt = new Date().toISOString();
+    delete sentEntry.resolvedAt;
     sentEntry.summary = `Crítica/problema relatado via WhatsApp: "${cleanText.substring(0, 110)}"`;
 
-    const words = cleanText.toLowerCase().split(/\s+/).filter(w => w.length > 3);
+    const words = textForNegativeCheck.toLowerCase().split(/\s+/).filter(w => w.length > 3);
     const foundNeg = words.filter(w => /ruim|péssimo|pessimo|terrível|problema|problemas|defeito|defeitos|falha|quebrado|sujo|barulho|barulhento|gotejando|pingando|vazamento|frio|calor|demora|demorado/i.test(w));
     if (foundNeg.length > 0) {
       sentEntry.negativeKeywords = Array.from(new Set([...(sentEntry.negativeKeywords || []), ...foundNeg]));
@@ -27126,7 +27216,7 @@ export async function processInboundNpsAndSentiment({
         flatNumber: flatNumber || "N/A",
         guestPhone: phone,
         type: "reclamacao",
-        description: `${ticketTitle} Hóspede ${senderName || phone}${flatNumber ? ` (Flat ${flatNumber})` : ""}: "${cleanText.substring(0, 140)}"`,
+        description: `${ticketTitle} Hóspede ${canonicalGuestDisplayName || phone}${flatNumber ? ` (Flat ${flatNumber})` : ""}: "${cleanText.substring(0, 140)}"`,
         severity: "alta",
         status: "pendente",
         createdAt: new Date().toISOString(),
@@ -27135,21 +27225,33 @@ export async function processInboundNpsAndSentiment({
     }
 
     if (typeof createNotification === "function" && !npsFlowResult?.npsHandled) {
+      const chatUrl = `/whatsapp-chat?phone=${encodeURIComponent(cleanP || phone)}`;
       createNotification({
         category: "whatsapp",
-        title: `⚠️ WhatsApp Alerta: ${senderName || phone}`,
+        title: `⚠️ WhatsApp Alerta: ${canonicalGuestDisplayName || phone}`,
         message: cleanText.substring(0, 120),
         type: "guest_negative_sentiment",
-        targetUrl: `/avaliacoes-ia`,
-        link: `/avaliacoes-ia`
+        targetUrl: chatUrl,
+        link: chatUrl
       });
     }
-  } else if (isPositive) {
-    sentEntry.overallTone = "positive";
-    sentEntry.overallScore = Math.max(sentEntry.overallScore || 70, 85);
-    sentEntry.summary = `Elogio recebido via WhatsApp: "${cleanText.substring(0, 110)}"`;
+  } else if (isPositive || isGratitudeOrResolved) {
+    const isStrongGratitude = /\b(?:muito\s+obrigad[oa]|resolvido|tudo\s+resolvido|agrade[cç]o)\b/i.test(cleanText);
+    const wasNegative = sentEntry.overallTone === "negative";
+    if (isPositive || isStrongGratitude || !wasNegative) {
+      sentEntry.overallTone = (isPositive || isStrongGratitude || sentEntry.overallTone === "positive") ? "positive" : "neutral";
+    } else {
+      sentEntry.overallTone = "neutral";
+    }
+    sentEntry.overallScore = Math.max(sentEntry.overallScore || 70, isPositive ? 85 : 78);
+    if (wasNegative) {
+      sentEntry.resolvedAt = new Date().toISOString();
+    }
+    sentEntry.summary = isPositive
+      ? `Elogio recebido via WhatsApp: "${cleanText.substring(0, 110)}"`
+      : `Agradecimento/resolução via WhatsApp: "${cleanText.substring(0, 110)}"`;
     const words = cleanText.toLowerCase().split(/\s+/).filter(w => w.length > 3);
-    const foundPos = words.filter(w => /excelente|ótimo|otimo|maravilhoso|perfeito|adorei|parabéns|parabens|impecável|impecavel|muito bom|recomendo/i.test(w));
+    const foundPos = words.filter(w => /excelente|ótimo|otimo|maravilhoso|perfeito|adorei|parabéns|parabens|impecável|impecavel|muito|obrigad|agrade|resolvido|recomendo/i.test(w));
     if (foundPos.length > 0) {
       sentEntry.positiveKeywords = Array.from(new Set([...(sentEntry.positiveKeywords || []), ...foundPos]));
     }

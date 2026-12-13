@@ -253,7 +253,8 @@ test("4. Segurança: se reserva já possui OUTRO telefone cadastrado, bloqueia s
   );
 });
 
-test("5. Fallback seguro sem código: nome + canal Airbnb vincula quando existe match único sem telefone", async () => {
+test("5. Segurança LGPD sem código (#INS-127): primeiro nome isolado bloqueia; nome completo + data de check-in + canal Airbnb vincula match único", async () => {
+  const checkinDate = new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10);
   const db = makeBaseDb([
     {
       id: 9227,
@@ -267,7 +268,7 @@ test("5. Fallback seguro sem código: nome + canal Airbnb vincula quando existe 
       guestName: "Gabriel Gomes Botelho Freitas",
       guestPhone: "",
       whatsappPhone: "",
-      checkinDate: new Date(Date.now() + 2 * 86400000).toISOString().slice(0, 10),
+      checkinDate,
       checkoutDate: new Date(Date.now() + 9 * 86400000).toISOString().slice(0, 10),
       totalAmount: 2147,
       guests: [{ index: 1, isMain: true, name: "Gabriel Gomes Botelho Freitas", phone: "" }],
@@ -282,9 +283,30 @@ test("5. Fallback seguro sem código: nome + canal Airbnb vincula quando existe 
     runtime: { db, suppressExternalSend: true },
   });
 
-  const res = await executeRegisteredAgentTool(
+  // 5A. Primeiro nome isolado sem data de check-in deve ser BLOQUEADO (evita vazamento LGPD para homônimo/acompanhante)
+  const blockedWeak = await executeRegisteredAgentTool(
     "vincular_reserva_por_codigo",
     { canal: "airbnb", nome_titular: "Gabriel" },
+    ctx
+  );
+  assert.equal(blockedWeak.status, "BLOQUEADO_PELA_REGRA");
+  assert.equal(blockedWeak.codigo_regra_bloqueio, "DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO");
+  assert.equal(db.reservations[1].guestPhone, "");
+
+  // 5B. Primeiro nome isolado mesmo com data de check-in (sem sobrenome) também deve bloquear
+  const blockedSingleWord = await executeRegisteredAgentTool(
+    "vincular_reserva_por_codigo",
+    { canal: "airbnb", nome_titular: "Gabriel", data_checkin: checkinDate },
+    ctx
+  );
+  assert.equal(blockedSingleWord.status, "BLOQUEADO_PELA_REGRA");
+  assert.equal(blockedSingleWord.codigo_regra_bloqueio, "DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO");
+  assert.equal(db.reservations[1].guestPhone, "");
+
+  // 5C. Nome completo (>= 2 tokens) + data de check-in + canal Airbnb vincula com segurança
+  const res = await executeRegisteredAgentTool(
+    "vincular_reserva_por_codigo",
+    { canal: "airbnb", nome_titular: "Gabriel Freitas", data_checkin: checkinDate },
     ctx
   );
 

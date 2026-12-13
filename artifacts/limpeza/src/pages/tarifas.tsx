@@ -721,6 +721,8 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     channel?: string;
     mode?: "fixed" | "percent";
     value?: number;
+    semCafeValue?: number;
+    comCafeValue?: number;
     reason?: string;
     closeOnStart?: () => void;
   }) => {
@@ -734,9 +736,18 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       channel = "all",
       mode = "fixed",
       value,
+      semCafeValue,
+      comCafeValue,
       reason,
       closeOnStart,
     } = params
+
+    const hasSplitPlanValues =
+      action === "set" &&
+      mode === "fixed" &&
+      planScope === "both" &&
+      semCafeValue !== undefined &&
+      comCafeValue !== undefined
 
     if (!dateFrom || !dateTo) {
       toast({ title: "Período obrigatório", description: "Informe as datas De e Até.", variant: "destructive" })
@@ -747,13 +758,20 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       return false
     }
     if (action === "set") {
-      if (mode === "fixed" && (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
-        toast({ title: "Valor inválido", description: "Informe um valor fixo em R$ maior que zero.", variant: "destructive" })
-        return false
-      }
-      if (mode === "percent" && (!Number.isFinite(Number(value)) || Number(value) <= -100)) {
-        toast({ title: "Percentual inválido", description: "Informe um percentual maior que -100%.", variant: "destructive" })
-        return false
+      if (hasSplitPlanValues) {
+        if (!Number.isFinite(Number(semCafeValue)) || Number(semCafeValue) <= 0 || !Number.isFinite(Number(comCafeValue)) || Number(comCafeValue) <= 0) {
+          toast({ title: "Valor inválido", description: "Informe valores líquidos Sem Café e Com Café em R$ maiores que zero.", variant: "destructive" })
+          return false
+        }
+      } else {
+        if (mode === "fixed" && (!Number.isFinite(Number(value)) || Number(value) <= 0)) {
+          toast({ title: "Valor inválido", description: "Informe um valor fixo em R$ maior que zero.", variant: "destructive" })
+          return false
+        }
+        if (mode === "percent" && (!Number.isFinite(Number(value)) || Number(value) <= -100)) {
+          toast({ title: "Percentual inválido", description: "Informe um percentual maior que -100%.", variant: "destructive" })
+          return false
+        }
       }
     }
 
@@ -763,9 +781,84 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     const isGlobal = flatId === null || flatId === undefined
     const affectsSemCafe = planScope === "sem_cafe" || planScope === "both"
     const affectsComCafe = planScope === "com_cafe" || planScope === "both"
-    const numericVal = Number(value ?? 0)
+    const numericVal = Number(value ?? semCafeValue ?? 0)
+    const numericSemVal = Number(hasSplitPlanValues ? semCafeValue : value ?? 0)
+    const numericComVal = Number(hasSplitPlanValues ? comCafeValue : value ?? 0)
     const fallbackComCafeBase = Number(tariffSettings?.comCafeBaseRate ?? siteConfig?.ratePlans?.with_breakfast?.dailyRate ?? 260)
     const fallbackSemCafeBase = Number(tariffSettings?.mode === "manual" ? (tariffSettings?.baseDailyRate || 216.49) : (calculation.tarifaMinima || 216.49))
+    const rawWkndPctLocal = Number(tariffSettings?.weekendMarkupPct ?? 0.15)
+    const wkndFracLocal = Number.isFinite(rawWkndPctLocal) && rawWkndPctLocal > 0 ? (rawWkndPctLocal > 1 ? rawWkndPctLocal / 100 : rawWkndPctLocal) : 0
+    const toDecComm = (v: any, fb: number) => {
+      const n = Number(v)
+      if (!Number.isFinite(n) || n <= 0) return fb
+      return n > 1 ? Math.min(0.95, n / 100) : Math.min(0.95, n)
+    }
+    const b1FracLocal = toDecComm(tariffSettings?.bookingSemCafeCommissionPct ?? tariffSettings?.channelMarkups?.booking?.commissionPct, 0.15)
+    const b2FracLocal = toDecComm(tariffSettings?.bookingComCafeCommissionPct ?? tariffSettings?.channelMarkups?.bookingComCafe?.commissionPct, 0.18)
+    const airFracLocal = toDecComm(tariffSettings?.airbnbCommissionPct ?? tariffSettings?.channelMarkups?.airbnb?.commissionPct, 0.1821)
+    const geniusPctLocal = Math.max(0, Number(tariffSettings?.bookingGeniusMarkupPct ?? 17.65))
+    const comExtraNetLocal = Math.max(0, Number(tariffSettings?.comCafeExtraGuestNet ?? tariffSettings?.breakfastSurchargePerGuest ?? 20))
+    const airExtraGrossLocal = comExtraNetLocal > 0 ? Math.max(30, Math.ceil(comExtraNetLocal / (1 - airFracLocal))) : 0
+
+    // #INS-128: Recomputa cotações otimistas/reconciliadas para TODOS os canais (Direto, Booking #1/#2 e Airbnb)
+    const buildChannelFieldsForDay = (baseDay: any, nextPixSem: number, nextPixCom1: number) => {
+      const r2 = (n: number) => Math.round(n * 100) / 100
+      const pixSem = r2(nextPixSem)
+      const pixCom1 = r2(nextPixCom1)
+      const pixCom2 = r2(pixCom1 + comExtraNetLocal)
+      const booking1NoGenius = r2(pixSem / (1 - b1FracLocal))
+      const booking1Rack = r2(booking1NoGenius * (1 + geniusPctLocal / 100))
+      const booking1Genius15 = r2(booking1Rack * 0.85)
+      const booking2ComCafe1 = r2(pixCom1 / (1 - b2FracLocal))
+      const booking2ComCafe2 = r2(pixCom2 / (1 - b2FracLocal))
+      const airbnbSemCafe = r2(pixSem / (1 - airFracLocal))
+      const airbnbComCafe1 = r2(pixCom1 / (1 - airFracLocal))
+      const airbnbComCafe2 = r2(airbnbComCafe1 + airExtraGrossLocal)
+      const normSel = ["whatsapp", "site", "direta", "direto"].includes(selectedChannel) ? "direct" : selectedChannel
+      const displayRate =
+        normSel === "booking"
+          ? booking1Rack
+          : normSel === "booking_com_cafe"
+            ? booking2ComCafe1
+            : normSel === "airbnb"
+              ? airbnbSemCafe
+              : pixSem
+      const displayCom1 =
+        normSel === "booking" || normSel === "booking_com_cafe"
+          ? booking2ComCafe1
+          : normSel === "airbnb"
+            ? airbnbComCafe1
+            : pixCom1
+      const displayCom2 =
+        normSel === "booking" || normSel === "booking_com_cafe"
+          ? booking2ComCafe2
+          : normSel === "airbnb"
+            ? airbnbComCafe2
+            : pixCom2
+      return {
+        rate: displayRate,
+        rateSemCafe: displayRate,
+        ratePixSemCafe: pixSem,
+        ratePixComCafe1: pixCom1,
+        ratePixComCafe2: pixCom2,
+        rateComCafe1: displayCom1,
+        rateComCafe2: displayCom2,
+        channelQuotes: {
+          ...(baseDay.channelQuotes || {}),
+          directSemCafe: pixSem,
+          directComCafe1: pixCom1,
+          directComCafe2: pixCom2,
+          booking1Rack,
+          booking1Genius15,
+          booking1NoGenius,
+          booking2ComCafe1,
+          booking2ComCafe2,
+          airbnbSemCafe,
+          airbnbComCafe1,
+          airbnbComCafe2,
+        },
+      }
+    }
 
     // 1. Atualização OTIMISTA imediata na célula/grade (<16ms)
     if (calendarData && matchingDates.length > 0) {
@@ -773,48 +866,62 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         if (!prev) return prev
         const nextComCafeOverrides: Record<string, number> = { ...(prev.comCafeOverrides || {}) }
         let nextOverrides = Array.isArray(prev.overrides) ? [...prev.overrides] : []
+        const normSelForOpt = ["whatsapp", "site", "direta", "direto"].includes(selectedChannel) ? "direct" : selectedChannel
+        const appliesToSelectedView = channel === "all" || channel === normSelForOpt
 
         const nextDays = Array.isArray(prev.days)
           ? prev.days.map((d: any) => {
               if (!matchingSet.has(d.date)) return d
               const updatedDay = { ...d }
+              const curPixSem = Number(d.ratePixSemCafe ?? (normSelForOpt === "direct" ? d.rate : fallbackSemCafeBase))
+              const curPixCom1 = Number(d.ratePixComCafe1 ?? d.comCafeOverride ?? nextComCafeOverrides[d.date] ?? fallbackComCafeBase)
+              let nextPixSem = curPixSem
+              let nextPixCom1 = curPixCom1
+
               if (action === "set") {
-                if (isGlobal && affectsSemCafe) {
-                  const nextRate = mode === "fixed"
-                    ? numericVal
-                    : Math.round(Number(d.rate || fallbackSemCafeBase) * (1 + numericVal / 100) * 100) / 100
-                  updatedDay.rate = nextRate
+                if (isGlobal && affectsSemCafe && appliesToSelectedView) {
+                  nextPixSem = mode === "fixed"
+                    ? numericSemVal
+                    : Math.round(curPixSem * (1 + numericVal / 100) * 100) / 100
                   updatedDay.hasOverride = true
                   updatedDay.override = {
                     ...(d.override || {}),
                     id: d.override?.id || `opt-${d.date}`,
                     date: d.date,
-                    rate: nextRate,
+                    rate: nextPixSem,
                     channel,
-                    reason: reason || (mode === "percent" ? `Ajuste ${numericVal}%` : `R$ ${nextRate}`),
+                    reason: reason || (mode === "percent" ? `Ajuste ${numericVal}%` : `R$ ${nextPixSem}`),
                   }
                 }
-                if (isGlobal && affectsComCafe) {
-                  const baseCf = Number(d.comCafeOverride ?? nextComCafeOverrides[d.date] ?? fallbackComCafeBase)
-                  const nextCfRate = mode === "fixed"
-                    ? numericVal
-                    : Math.round(baseCf * (1 + numericVal / 100) * 100) / 100
+                if (isGlobal && affectsComCafe && appliesToSelectedView) {
+                  nextPixCom1 = mode === "fixed"
+                    ? numericComVal
+                    : Math.round(curPixCom1 * (1 + numericVal / 100) * 100) / 100
                   updatedDay.hasComCafeOverride = true
-                  updatedDay.comCafeOverride = nextCfRate
-                  nextComCafeOverrides[d.date] = nextCfRate
+                  updatedDay.comCafeOverride = nextPixCom1
+                  if (channel === "all") {
+                    nextComCafeOverrides[d.date] = nextPixCom1
+                  }
                 }
               } else {
-                if (isGlobal && affectsSemCafe) {
-                  const restoredRate = Number(d.sebraeRate ?? d.baseRate ?? fallbackSemCafeBase)
-                  updatedDay.rate = restoredRate
+                const wkndMult = d.isWeekend ? (1 + wkndFracLocal) : 1
+                if (isGlobal && affectsSemCafe && appliesToSelectedView) {
+                  nextPixSem = Number(d.sebraeRate ?? d.baseRate ?? Math.round(fallbackSemCafeBase * wkndMult * 100) / 100)
                   updatedDay.hasOverride = false
                   updatedDay.override = null
                 }
-                if (isGlobal && affectsComCafe) {
+                if (isGlobal && affectsComCafe && appliesToSelectedView) {
+                  nextPixCom1 = Math.round(fallbackComCafeBase * wkndMult * 100) / 100
                   updatedDay.hasComCafeOverride = false
                   updatedDay.comCafeOverride = null
-                  delete nextComCafeOverrides[d.date]
+                  if (channel === "all") {
+                    delete nextComCafeOverrides[d.date]
+                  }
                 }
+              }
+
+              if (isGlobal && appliesToSelectedView) {
+                Object.assign(updatedDay, buildChannelFieldsForDay(d, nextPixSem, nextPixCom1))
               }
               return updatedDay
             })
@@ -832,9 +939,9 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
               const existingIdx = nextOverrides.findIndex(
                 (o: any) => o.date === dt && String(o.flatId) === targetFlatIdStr && (channel === "all" || o.channel === channel || o.channel === "all")
               )
-              const prevFlatRate = existingIdx >= 0 ? Number(nextOverrides[existingIdx].rate) : Number(dayObj?.rate ?? fallbackSemCafeBase)
+              const prevFlatRate = existingIdx >= 0 ? Number(nextOverrides[existingIdx].rate) : Number(dayObj?.ratePixSemCafe ?? dayObj?.rate ?? fallbackSemCafeBase)
               const nextRate = mode === "fixed"
-                ? numericVal
+                ? numericSemVal
                 : Math.round(prevFlatRate * (1 + numericVal / 100) * 100) / 100
               const entry = {
                 ...(existingIdx >= 0 ? nextOverrides[existingIdx] : {}),
@@ -878,7 +985,13 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
       }
       if (action === "set") {
         payload.mode = mode
-        payload.value = numericVal
+        if (hasSplitPlanValues) {
+          payload.semCafeValue = numericSemVal
+          payload.comCafeValue = numericComVal
+          payload.value = numericSemVal
+        } else {
+          payload.value = numericVal
+        }
         if (reason) payload.reason = reason
       }
 
@@ -893,7 +1006,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         throw new Error(data?.message || data?.error || "Falha ao processar lote de overrides")
       }
 
-      // 2. Reconciliação imediata com retorno autoritativo do backend
+      // 2. Reconciliação imediata com retorno autoritativo do backend (todos os canais + set/clear)
       setCalendarData((prev: any) => {
         if (!prev) return prev
         const entriesByDate = new Map<string, any>()
@@ -906,19 +1019,46 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           ? data.comCafeOverrides
           : prev.comCafeOverrides
         const affectedSet = new Set<string>(Array.isArray(data.affectedDates) ? data.affectedDates : matchingDates)
+        const normSelForRec = ["whatsapp", "site", "direta", "direto"].includes(selectedChannel) ? "direct" : selectedChannel
+        const appliesToSelectedView = channel === "all" || channel === normSelForRec
         const nextDays = Array.isArray(prev.days)
           ? prev.days.map((d: any) => {
               if (!affectedSet.has(d.date)) return d
               const entry = entriesByDate.get(d.date)
-              const hasCf = serverComCafe && serverComCafe[d.date] !== undefined
+              const hasGlobalCf = serverComCafe && serverComCafe[d.date] !== undefined
+              const hasScopedCf = action === "set" && entry?.comCafeRate != null
+              const hasCf = hasScopedCf || hasGlobalCf
+              const wkndMult = d.isWeekend ? (1 + wkndFracLocal) : 1
+              const nextPixSem = isGlobal && appliesToSelectedView
+                ? (action === "set" && entry?.semCafeRate != null
+                    ? Number(entry.semCafeRate)
+                    : (action === "clear" && affectsSemCafe
+                        ? Number(d.sebraeRate ?? d.baseRate ?? Math.round(fallbackSemCafeBase * wkndMult * 100) / 100)
+                        : Number(d.ratePixSemCafe ?? d.rate ?? fallbackSemCafeBase)))
+                : Number(d.ratePixSemCafe ?? d.rate ?? fallbackSemCafeBase)
+              const nextPixCom1 = isGlobal && appliesToSelectedView
+                ? (action === "set" && entry?.comCafeRate != null
+                    ? Number(entry.comCafeRate)
+                    : (hasGlobalCf
+                        ? Number(serverComCafe[d.date])
+                        : (action === "clear" && affectsComCafe
+                            ? Math.round(fallbackComCafeBase * wkndMult * 100) / 100
+                            : Number(d.ratePixComCafe1 ?? d.comCafeOverride ?? fallbackComCafeBase))))
+                : Number(d.ratePixComCafe1 ?? d.comCafeOverride ?? fallbackComCafeBase)
+
               const nextDay = {
                 ...d,
                 hasComCafeOverride: Boolean(hasCf),
-                comCafeOverride: hasCf ? Number(serverComCafe[d.date]) : null,
+                comCafeOverride: hasScopedCf ? Number(entry.comCafeRate) : (hasGlobalCf ? Number(serverComCafe[d.date]) : null),
               }
-              if (isGlobal && entry?.semCafeRate != null && action === "set" && selectedChannel === "direct") {
-                nextDay.rate = Number(entry.semCafeRate)
-                nextDay.hasOverride = true
+              if (isGlobal && appliesToSelectedView) {
+                if (action === "set" && entry?.semCafeRate != null) {
+                  nextDay.hasOverride = true
+                } else if (action === "clear" && affectsSemCafe) {
+                  nextDay.hasOverride = false
+                  nextDay.override = null
+                }
+                Object.assign(nextDay, buildChannelFieldsForDay(d, nextPixSem, nextPixCom1))
               }
               return nextDay
             })
@@ -991,52 +1131,49 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
     setSingleApplyAllChannels(!flat)
   }
 
-  // Salvamento Seguro de Override Individual (edita Sem Café e/ou Com Café independentemente sem nunca sobrescrever o outro por acidente!)
+  // Salvamento Seguro de Override Individual (#INS-128: atômico, respeita canal em ambos os planos e preserva Com Café)
   const handleSaveSingleOverride = async () => {
     if (!editingCell) return
     const targetCell = editingCell
     const parsedSem = Number(String(singleSemCafeInput).replace(",", "."))
     const parsedCom = Number(String(singleComCafeInput).replace(",", "."))
-    const semChanged = Number.isFinite(parsedSem) && parsedSem > 0 && Math.abs(parsedSem - targetCell.semCafePixBase) >= 0.01
-    const comChanged = !targetCell.flatId && Number.isFinite(parsedCom) && parsedCom > 0 && Math.abs(parsedCom - targetCell.comCafePixBase) >= 0.01
+    const targetChannel = singleApplyAllChannels ? "all" : "direct"
+    const isGlobalCell = !targetCell.flatId
 
-    if (!semChanged && !comChanged) {
-      if (!Number.isFinite(parsedSem) || parsedSem <= 0) {
-        toast({ title: "Valor inválido", description: "Informe um valor líquido em R$ maior que zero.", variant: "destructive" })
-        return
-      }
+    if (!Number.isFinite(parsedSem) || parsedSem <= 0) {
+      toast({ title: "Valor inválido", description: "Informe um valor líquido Sem Café em R$ maior que zero.", variant: "destructive" })
+      return
+    }
+    if (isGlobalCell && (!Number.isFinite(parsedCom) || parsedCom <= 0)) {
+      toast({ title: "Valor inválido", description: "Informe um valor líquido Com Café em R$ maior que zero.", variant: "destructive" })
+      return
+    }
+
+    const semChanged = Math.abs(parsedSem - targetCell.semCafePixBase) >= 0.01
+    const comChanged = isGlobalCell && Math.abs(parsedCom - targetCell.comCafePixBase) >= 0.01
+    const reasonText = singleReasonInput.trim()
+
+    // Se ambos mudaram OU se apenas motivo/canal mudaram em célula global, envia 1 única chamada atômica (1 toast, 1 ARI sync)
+    if (isGlobalCell && ((semChanged && comChanged) || (!semChanged && !comChanged))) {
       await runOverridesBatch({
         action: "set",
         dateFrom: targetCell.date,
         dateTo: targetCell.date,
         weekdays: [],
-        planScope: "sem_cafe",
-        flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
-        channel: singleApplyAllChannels ? "all" : "direct",
+        planScope: "both",
+        flatId: null,
+        channel: targetChannel,
         mode: "fixed",
         value: parsedSem,
-        reason: singleReasonInput.trim() || "Ajuste manual individual",
+        semCafeValue: parsedSem,
+        comCafeValue: parsedCom,
+        reason: reasonText || "Ajuste manual individual",
         closeOnStart: () => setEditingCell(null),
       })
       return
     }
 
-    setEditingCell(null)
-    if (semChanged) {
-      await runOverridesBatch({
-        action: "set",
-        dateFrom: targetCell.date,
-        dateTo: targetCell.date,
-        weekdays: [],
-        planScope: "sem_cafe",
-        flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
-        channel: singleApplyAllChannels ? "all" : "direct",
-        mode: "fixed",
-        value: parsedSem,
-        reason: singleReasonInput.trim() || "Ajuste manual Sem Café",
-      })
-    }
-    if (comChanged) {
+    if (comChanged && !semChanged) {
       await runOverridesBatch({
         action: "set",
         dateFrom: targetCell.date,
@@ -1044,12 +1181,28 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
         weekdays: [],
         planScope: "com_cafe",
         flatId: null,
-        channel: "all",
+        channel: targetChannel,
         mode: "fixed",
         value: parsedCom,
-        reason: singleReasonInput.trim() || "Ajuste manual Com Café",
+        reason: reasonText || "Ajuste manual Com Café",
+        closeOnStart: () => setEditingCell(null),
       })
+      return
     }
+
+    await runOverridesBatch({
+      action: "set",
+      dateFrom: targetCell.date,
+      dateTo: targetCell.date,
+      weekdays: [],
+      planScope: "sem_cafe",
+      flatId: targetCell.flatId ? Number(targetCell.flatId) : null,
+      channel: targetChannel,
+      mode: "fixed",
+      value: parsedSem,
+      reason: reasonText || "Ajuste manual Sem Café",
+      closeOnStart: () => setEditingCell(null),
+    })
   }
 
   // Limpeza Otimista de Override Individual (Restaurar Base) — aceita escopo específico ("sem_cafe" | "com_cafe" | "both")

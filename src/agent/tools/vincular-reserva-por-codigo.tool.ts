@@ -102,7 +102,7 @@ export const vincularReservaPorCodigoTool: AgentToolDefinition<VincularReservaPo
         };
       }
 
-      const targetRes = rawCode
+      let targetRes = rawCode
         ? reservations.find((r) => {
             if (!r) return false;
             const cands = [
@@ -123,6 +123,63 @@ export const vincularReservaPorCodigoTool: AgentToolDefinition<VincularReservaPo
             );
           }) || null
         : null;
+
+      // Fallback seguro sem código (#INS-127 / LGPD): exige data de check-in + >= 2 tokens de nome (nome e sobrenome)
+      if (!targetRes && !rawCode) {
+        const normName = (s: string) =>
+          String(s || '')
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '')
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .trim();
+        const nameTokens = Array.from(
+          new Set(
+            normName(args.nome_titular || '')
+              .split(/\s+/)
+              .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t))
+          )
+        );
+        const checkinIso = /^\d{4}-\d{2}-\d{2}$/.test(String(args.data_checkin || '').trim())
+          ? String(args.data_checkin || '').trim()
+          : '';
+        if (!checkinIso || nameTokens.length === 0) {
+          const msg =
+            'Para segurança dos dados (LGPD), explique com cordialidade que sem o código da reserva precisamos confirmar o *nome completo (nome e sobrenome)* e a *data de check-in* — ou o *código da reserva* (Airbnb HM..., Booking.com ou RES-).';
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO',
+            instrucao_para_ia: msg,
+            instrucao_resposta_ia: msg,
+          };
+        }
+        const matches = reservations.filter((r) => {
+          if (!r || String(r.checkinDate || '').slice(0, 10) !== checkinIso) return false;
+          const existingPh = normalizeDigits(r.guestPhone || r.whatsappPhone || r.phone || '');
+          if (existingPh.length >= 8 && !phonesMatchSimple(existingPh, senderDigits)) return false;
+          const resTokens = Array.from(
+            new Set(
+              normName(r.guestName || '')
+                .split(/\s+/)
+                .filter((t) => t.length >= 3 && !['de', 'da', 'do', 'dos', 'das', 'para', 'com'].includes(t))
+            )
+          );
+          const matchedCount = nameTokens.filter((tk) => resTokens.includes(tk)).length;
+          return resTokens.length > 0 && matchedCount >= (resTokens.length >= 2 ? 2 : 1);
+        });
+        if (matches.length === 1) {
+          targetRes = matches[0];
+        } else if (matches.length === 0 && nameTokens.length < 2) {
+          const msg =
+            'Para segurança dos dados (LGPD), peça gentilmente o *nome completo (nome e sobrenome)* do titular ou o *código da reserva* para concluir o vínculo.';
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'DADOS_INSUFICIENTES_VINCULO_SEM_CODIGO',
+            instrucao_para_ia: msg,
+            instrucao_resposta_ia: msg,
+          };
+        }
+      }
 
       if (!targetRes) {
         await notifyAdminWhatsApp({

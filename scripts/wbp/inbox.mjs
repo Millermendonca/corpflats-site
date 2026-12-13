@@ -118,6 +118,21 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
  * da OTA (Airbnb / Booking.com) via Channex Messages API (`POST /bookings/:id/messages`),
  * com idempotência rigorosa por `channexBookingId`.
  */
+const inFlightOtaWelcomeBookings = new Set();
+
+function getBrasiliaTodayIso(now = new Date()) {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Sao_Paulo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(now);
+  } catch (_) {
+    return new Date(now.getTime() - 3 * 3600000).toISOString().slice(0, 10);
+  }
+}
+
 export async function sendOtaWelcomeMessageViaChannex({
   db,
   reservations,
@@ -139,7 +154,10 @@ export async function sendOtaWelcomeMessageViaChannex({
     return { sent: false, skipped: true, reason: "feature_disabled" };
   }
 
-  // Idempotência: nunca envia 2x para a mesma reserva ou mesmo channexBookingId
+  // Idempotência + trava in-flight (#INS-130): nunca envia 2x para a mesma reserva ou mesmo channexBookingId
+  if (inFlightOtaWelcomeBookings.has(bookingId)) {
+    return { sent: false, skipped: true, reason: "in_flight" };
+  }
   const alreadySentLocal = list.some((r) => Boolean(r.otaWelcomeMessageSentAt));
   const alreadySentInDb = Array.isArray(db?.reservations) && db.reservations.some(
     (r) => r && String(r.channexBookingId || "") === bookingId && Boolean(r.otaWelcomeMessageSentAt)
@@ -147,9 +165,22 @@ export async function sendOtaWelcomeMessageViaChannex({
   if (alreadySentLocal || alreadySentInDb) {
     return { sent: false, skipped: true, reason: "already_sent" };
   }
+  const nowMs = Date.now();
+  const hasRecentActiveAttempt = (r) => {
+    if (!r?.otaWelcomeMessageAttemptedAt || r.otaWelcomeMessageError || r.otaWelcomeMessageSentAt) return false;
+    const t = new Date(r.otaWelcomeMessageAttemptedAt).getTime();
+    return Number.isFinite(t) && (nowMs - t) >= 0 && (nowMs - t) < 30000;
+  };
+  const alreadyInFlightLocal = list.some(hasRecentActiveAttempt);
+  const alreadyInFlightDb = Array.isArray(db?.reservations) && db.reservations.some(
+    (r) => r && String(r.channexBookingId || "") === bookingId && hasRecentActiveAttempt(r)
+  );
+  if (alreadyInFlightLocal || alreadyInFlightDb) {
+    return { sent: false, skipped: true, reason: "in_flight" };
+  }
 
-  // Nunca envia para reservas cuja estadia já terminou
-  const todayIso = new Date().toISOString().slice(0, 10);
+  // Nunca envia para reservas cuja estadia já terminou (sempre em horário de Brasília — America/Sao_Paulo)
+  const todayIso = getBrasiliaTodayIso();
   const maxCheckout = list.reduce(
     (acc, r) => (r.checkoutDate && r.checkoutDate > acc ? r.checkoutDate : acc),
     String(primary.checkoutDate || "").slice(0, 10)
@@ -190,8 +221,10 @@ export async function sendOtaWelcomeMessageViaChannex({
 
   // Marca in-flight imediatamente para prevenir corrida entre webhook e polling simultâneos
   const attemptIso = new Date().toISOString();
+  inFlightOtaWelcomeBookings.add(bookingId);
   for (const r of list) {
     r.otaWelcomeMessageAttemptedAt = attemptIso;
+    delete r.otaWelcomeMessageError;
   }
 
   const client = isExplicitClient ? channexClient : new ChannexClient({ db });
@@ -247,6 +280,8 @@ export async function sendOtaWelcomeMessageViaChannex({
     }
     console.warn(`[Channex Messages] Falha ao enviar boas-vindas para booking ${bookingId}:`, errMsg);
     return { sent: false, bookingId, error: errMsg };
+  } finally {
+    inFlightOtaWelcomeBookings.delete(bookingId);
   }
 }
 
@@ -2313,7 +2348,7 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
           otaCharges: Array.isArray(spec.otaCharges) ? spec.otaCharges : [],
           notes: normalized.notes || "",
           specialRequests: extractGuestSpecialRequestsFromOtaNotes(normalized.notes),
-          status: "ativa",
+          status: "confirmada",
           createdAt: new Date().toISOString(),
           pixTxId: null,
           pixCopiaECola: null,
@@ -3156,7 +3191,7 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       breakfastIncluded: Boolean(roomSpec.includeBreakfast),
       ratePlanId: roomSpec.ratePlanId || normalized.ratePlanId,
       parentRatePlanId: roomSpec.parentRatePlanId || normalized.parentRatePlanId || null,
-      status: "ativa",
+      status: "confirmada",
       createdAt: new Date().toISOString(),
       pixTxId: null,
       pixCopiaECola: null,
