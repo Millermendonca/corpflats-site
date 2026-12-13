@@ -295,6 +295,28 @@ export function isPackageItemExpired(r) {
   return String(r?.status || "").toLowerCase().trim() === "expirada";
 }
 
+export function isOtaPackageReservation(r) {
+  if (!r) return false;
+  const ch = String(r.channel || r.source || r.paymentMethod || "").toLowerCase().trim();
+  return Boolean(
+    ch.includes("booking") ||
+    ch.includes("airbnb") ||
+    ch.includes("expedia") ||
+    ch.includes("vrbo") ||
+    ch === "ota" ||
+    r.channexBookingId ||
+    r.wbpBookingId ||
+    r.otaReservationCode ||
+    r.ota_reservation_code
+  );
+}
+
+export function isOtaRelayEmailAddress(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean || !clean.includes("@")) return false;
+  return /@(?:guest\.booking\.com|(?:[a-z0-9-]+\.)?airbnb\.com|expedia\.com|expediapartnercentral\.com)$/i.test(clean);
+}
+
 export function isPackageItemActive(r) {
   return Boolean(r) && !isPackageItemCancelled(r) && !isPackageItemExpired(r);
 }
@@ -688,6 +710,12 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
   const isAllExpired = activeItems.length === 0 && expiredItems.length > 0;
 
   const primaryPm = String(primary?.paymentMethod || "").toLowerCase().trim();
+  const isOtaPkg = isOtaPackageReservation(primary);
+  const isOtaPayAtProperty = Boolean(
+    isOtaPkg &&
+    !isAllPaid &&
+    (primary?.collectAtCheckin === true || String(primary?.paymentCollect || "").toLowerCase().trim() === "property")
+  );
   const isFaturadoPkg = Boolean(
     primary?.isFaturadoBoleto ||
     primaryPm === "boleto_faturado" ||
@@ -697,7 +725,7 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
     primaryPm === "faturado_b2b" ||
     String(primary?.b2bPaymentType || "").toUpperCase() === "FATURADO"
   );
-  const canExposePkgPay = !isAllPaid && !isFaturadoPkg && activeItems.length > 0;
+  const canExposePkgPay = !isAllPaid && !isFaturadoPkg && !isOtaPkg && activeItems.length > 0;
 
   const sharedPixCopiaECola = canExposePkgPay
     ? primary.packagePixCopiaECola || primary.pixCopiaECola || activeItems.find((x) => x.pixCopiaECola)?.pixCopiaECola || null
@@ -751,6 +779,11 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
       primary?.guestDocument ||
       "",
     requesterType: primary?.requesterType || "other_person",
+    channel: primary?.channel || "site",
+    otaReservationCode: primary?.otaReservationCode || primary?.ota_reservation_code || null,
+    paymentCollect: primary?.paymentCollect || null,
+    isOtaPackage: isOtaPkg,
+    isOtaPayAtProperty,
     isFaturadoBoleto: Boolean(primary?.isFaturadoBoleto),
     paymentMethod: primary?.paymentMethod || "pix",
     packagePricingMode: primary?.packagePricingMode || "sum",
@@ -1055,8 +1088,9 @@ export async function syncPackagePixAndPaymentLinks(db, packageIdOrRes, deps = {
   const pendingAmt = summaryBefore.pendingAmount;
   const isB2b = Boolean(primary?.agencyId || primary?.b2bReservationNumber || String(primary?.channel || "").toLowerCase().includes("b2b"));
   const isFaturado = Boolean(primary?.isFaturadoBoleto);
+  const isOta = isOtaPackageReservation(primary);
 
-  if (activeItems.length === 0 || pendingAmt <= 0.01 || isB2b || isFaturado) {
+  if (activeItems.length === 0 || pendingAmt <= 0.01 || isB2b || isFaturado || isOta) {
     if (pendingAmt <= 0.01) {
       for (const r of activeItems) {
         r.packagePixChargedAmount = 0;
@@ -1876,19 +1910,23 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
   const allConfirmed = activeItems.length > 0 && activeItems.every((r) => String(r.status || "").toLowerCase().trim() === "confirmada");
   const isFaturado = summary.isFaturadoBoleto;
   const isPaid = summary.isPaid;
+  const isOtaPkg = Boolean(summary.isOtaPackage || isOtaPackageReservation(activeItems[0]));
+  const isOtaPayAtProperty = Boolean(summary.isOtaPayAtProperty || (isOtaPkg && !isPaid && (activeItems[0]?.collectAtCheckin || String(activeItems[0]?.paymentCollect || "").toLowerCase() === "property")));
   const paidAmt = round2(Number(summary.paidAmount) || 0);
   const pendingAmt = round2(Number(summary.pendingAmount) || 0);
-  const hasPartialPayment = !isPaid && !isFaturado && paidAmt > 0.01 && pendingAmt > 0.01;
-  const isUnpaidPreReservaPkg = !allConfirmed && !isPaid && !isFaturado;
+  const hasPartialPayment = !isPaid && !isFaturado && !isOtaPayAtProperty && paidAmt > 0.01 && pendingAmt > 0.01;
+  const isUnpaidPreReservaPkg = !allConfirmed && !isPaid && !isFaturado && !isOtaPayAtProperty;
 
   const statusLabel = allConfirmed ? "Confirmada" : "Pré-Reserva";
   const paymentStatusLabel = isPaid
     ? "Pago integralmente"
-    : isFaturado
-      ? "Faturado"
-      : hasPartialPayment
-        ? `Pagamento parcial de R$ ${formatMoneyBr(paidAmt)} • Pendente R$ ${formatMoneyBr(pendingAmt)}`
-        : "Pendente";
+    : isOtaPayAtProperty
+      ? "Pagamento no check-in (Propriedade)"
+      : isFaturado
+        ? "Faturado"
+        : hasPartialPayment
+          ? `Pagamento parcial de R$ ${formatMoneyBr(paidAmt)} • Pendente R$ ${formatMoneyBr(pendingAmt)}`
+          : "Pendente";
 
   // Marca flags nas reservas filhas para evitar disparos duplicados avulsos da régua ou dos timers de 20s/60s
   for (const r of activeItems) {
@@ -1948,7 +1986,10 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
   })();
   const pkgPaymentMethodLabel = (() => {
     if (isFaturado) return "Faturado (Boleto Bancário)";
-    const rm = String(firstActiveItem.paymentMethod || "").toLowerCase().trim();
+    const rm = String(firstActiveItem.paymentMethod || firstActiveItem.channel || "").toLowerCase().trim();
+    if (rm.includes("booking")) return isOtaPayAtProperty ? "Booking.com (Pagamento no Check-in)" : "Booking.com";
+    if (rm.includes("airbnb")) return "Airbnb";
+    if (rm.includes("expedia")) return "Expedia";
     if (rm.includes("debito") || rm.includes("débito")) return "Cartão de Débito";
     if (rm.includes("cart") || rm.includes("card") || rm.includes("credit") || rm.includes("mercadopago")) return "Cartão de Crédito";
     if (rm.includes("transf") || rm.includes("ted")) return "Transferência Bancária";
@@ -2024,15 +2065,17 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     const pixLabelPkg2 = summary.isStandardMarkup !== false ? "PIX (-5%)" : "PIX";
     const financialLines = isPaid
       ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
-      : isFaturado
-        ? `💰 *Total faturado:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
-        : hasPartialPayment
-          ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} • *Pago:* R$ ${formatMoneyBr(paidAmt)}\n` +
-            `• Saldo ${pixLabelPkg2}: *R$ ${formatMoneyBr(pendingAmt)}* • Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
-          : `💰 *${pixLabelPkg2}:* *R$ ${formatMoneyBr(pendingAmt)}*\n` +
-            `• *Cartão de Crédito:* *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
+      : isOtaPayAtProperty
+        ? `💰 *Total a pagar no check-in:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
+        : isFaturado
+          ? `💰 *Total faturado:* R$ ${formatMoneyBr(summary.totalAmount)} (${pkgPaymentMethodLabel})${pkgBillingExtraLines}`
+          : hasPartialPayment
+            ? `💰 *Total:* R$ ${formatMoneyBr(summary.totalAmount)} • *Pago:* R$ ${formatMoneyBr(paidAmt)}\n` +
+              `• Saldo ${pixLabelPkg2}: *R$ ${formatMoneyBr(pendingAmt)}* • Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
+            : `💰 *${pixLabelPkg2}:* *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+              `• *Cartão de Crédito:* *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
 
-    const footerGuidance = !isPaid && !isFaturado
+    const footerGuidance = !isPaid && !isFaturado && !isOtaPayAtProperty
       ? `Toque nos botões abaixo para pagar ou copiar o PIX:`
       : sendSecondCredentialMessageForPkg
         ? `Acompanhe o pacote e notas pelo botão abaixo:`
@@ -2077,7 +2120,7 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
       );
 
       const buttons = [];
-      if (!isPaid && !isFaturado) {
+      if (!isPaid && !isFaturado && !isOtaPayAtProperty) {
         buttons.push({
           id: "btn_portal",
           type: "URL",
@@ -2267,7 +2310,7 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     }
   }
 
-  const requesterEmailList = parseEmailList(summary.requesterEmail);
+  const requesterEmailList = parseEmailList(summary.requesterEmail).filter((em) => !isOtaRelayEmailAddress(em));
   if (requesterEmailList.length > 0 && typeof deps.sendEmailAsync === "function" && !deps.suppressExternalSend) {
     try {
       const subject = allConfirmed
@@ -3190,7 +3233,7 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
       }
     }
 
-    const settleRequesterEmails = parseEmailList(summary.requesterEmail);
+    const settleRequesterEmails = parseEmailList(summary.requesterEmail).filter((em) => !isOtaRelayEmailAddress(em));
     if (settleRequesterEmails.length > 0 && typeof deps.sendEmailAsync === "function" && !suppressSend) {
       try {
         const subject = `Pagamento Confirmado — Pacote ${pkgCode} (${summary.activeFlatsCount} Flats) — CorpFlats`;

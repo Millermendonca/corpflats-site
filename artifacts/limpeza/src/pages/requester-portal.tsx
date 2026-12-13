@@ -705,10 +705,13 @@ export default function RequesterPortal() {
     summary?.isAllExpired || (items.length > 0 && items.every((it) => it.isExpired || it.status === "expirada"))
   )
   const isFaturadoBoleto = Boolean(summary?.isFaturadoBoleto)
+  const isOtaPackage = Boolean(summary?.isOtaPackage)
+  const isOtaPayAtProperty = Boolean(summary?.isOtaPayAtProperty)
   const isPaid = Boolean(!isAllCancelled && !isAllExpired && (summary?.isPaid || (totalAmount > 0 && pendingAmount <= 0.01)))
   const hasUnpaidPreReservation = Boolean(
     !isPaid &&
       !isFaturadoBoleto &&
+      !isOtaPayAtProperty &&
       !isAllCancelled &&
       !isAllExpired &&
       activeItems.some((it) => String(it.status || "").toLowerCase() === "pre_reserva" || it.operationalStatus === "aguardando_pagamento")
@@ -768,9 +771,21 @@ export default function RequesterPortal() {
     }
   }, [accessRestricted, data, locatorCode, code])
 
+  // Auto scroll para a seção de identificação de hóspedes quando aberto com #hospedes
+  useEffect(() => {
+    if (typeof window === "undefined" || !data) return
+    if (window.location.hash === "#hospedes") {
+      const timer = setTimeout(() => {
+        const el = document.getElementById("hospedes")
+        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" })
+      }, 220)
+      return () => clearTimeout(timer)
+    }
+  }, [data])
+
   // Auto polling for pending payment
   useEffect(() => {
-    if (!locatorCode || isPaid || isFaturadoBoleto || isAllCancelled || isAllExpired) return
+    if (!locatorCode || isPaid || isFaturadoBoleto || isOtaPayAtProperty || isAllCancelled || isAllExpired) return
     const timer = setInterval(async () => {
       try {
         const qs = buildAuthQueryString()
@@ -807,7 +822,7 @@ export default function RequesterPortal() {
     }, 6000)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locatorCode, effectiveToken, isPaid, isFaturadoBoleto, isAllCancelled, isAllExpired])
+  }, [locatorCode, effectiveToken, isPaid, isFaturadoBoleto, isOtaPayAtProperty, isAllCancelled, isAllExpired])
 
   // Modify Checkout Status Polling
   useEffect(() => {
@@ -2273,8 +2288,23 @@ export default function RequesterPortal() {
               </div>
             )}
 
+            {/* Status Reserva OTA com Pagamento na Propriedade */}
+            {!isPaid && isOtaPayAtProperty && (
+              <div className="p-4 rounded-2xl bg-[#091E26] border border-[#C5A059]/45 text-xs text-slate-100 space-y-1.5">
+                <div className="font-bold text-sm flex items-center gap-2 text-[#E5C98B]">
+                  <Building2 className="w-4 h-4 text-[#C5A059]" />
+                  <span>
+                    Reserva Confirmada ({String(summary?.channel || "").toLowerCase().includes("airbnb") ? "Airbnb" : "Booking.com"}) • Pagamento no Check-in
+                  </span>
+                </div>
+                <p className="text-slate-200 leading-relaxed">
+                  Valor total da reserva: <strong className="text-white">R$ {formatMoney(totalAmount)}</strong> (acerto diretamente na hospedagem conforme condições da plataforma). Identifique os hóspedes de cada flat abaixo para liberar o acesso na portaria 24h.
+                </p>
+              </div>
+            )}
+
             {/* Painel de Pagamento Pendente (PIX + Cartão) */}
-            {!isPaid && !isFaturadoBoleto && (
+            {!isPaid && !isFaturadoBoleto && !isOtaPayAtProperty && (
               <div className="space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <button
@@ -2563,7 +2593,7 @@ export default function RequesterPortal() {
         )}
 
         {/* ── 3. Lista Completa de Flats & Hóspedes ── */}
-        <section className="space-y-4">
+        <section id="hospedes" className="space-y-4 scroll-mt-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">

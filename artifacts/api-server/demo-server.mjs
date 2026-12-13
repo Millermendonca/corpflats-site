@@ -3932,7 +3932,7 @@ app.get("/api/wbp/quarantine/:id", (req, res) => {
   }
 });
 
-app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
+app.post("/api/wbp/quarantine/:id/resolve", async (req, res) => {
   try {
     const quarantine = Array.isArray(db.wbpQuarantine) ? db.wbpQuarantine : [];
     const item = quarantine.find(q => q.id === req.params.id);
@@ -3953,7 +3953,57 @@ app.post("/api/wbp/quarantine/:id/resolve", (req, res) => {
       user = "admin"
     } = req.body || {};
 
-    if (action === "assign_flat" || action === "force_accept") {
+    if (action === "assign_flat" || action === "force_accept" || action === "import_as_package") {
+      // Reservas OTA multi-flat em quarentena (ex.: quartos legados unmapped ou multi-quarto): importa como Pacote Multi-Flat PKG-XXXXXX oficial
+      const isMultiFlatQuarantine = Boolean(
+        (Number(item.roomsCount) > 1 || (Array.isArray(item.channexRooms) && item.channexRooms.length > 1)) &&
+        item.rawPayload &&
+        typeof item.rawPayload === "object"
+      );
+      if (isMultiFlatQuarantine) {
+        const pkgImportRes = await processIncomingOTA(item.rawPayload, {
+          db,
+          storage: wbpStorage,
+          alertsManager: wbpAlertsManager,
+          channexClient,
+          saveDatabase,
+          triggerImmediateWhatsApp,
+          dispatchPackagePreReservationCreated: globalThis.dispatchPackagePreReservationCreated,
+          forceAcceptUnmapped: true,
+          skipManualReconcile: true,
+          skipOtaChatWelcome: req.body?.skipOtaChatWelcome === true,
+          baseUrl: "https://corpflats.com.br"
+        });
+        if (!pkgImportRes?.success) {
+          return res.status(400).json({
+            success: false,
+            error: pkgImportRes?.reasonDetails?.message || pkgImportRes?.error || "Não foi possível importar o pacote multi-flat da quarentena.",
+            details: pkgImportRes
+          });
+        }
+        item.status = "resolved";
+        item.resolvedAt = new Date().toISOString();
+        item.resolvedBy = user;
+        item.resolutionAction = action === "force_accept" ? "force_accepted_package" : "manual_package_imported";
+        item.resolutionNotes = notes || null;
+        item.assignedFlatNumber = Array.isArray(pkgImportRes.createdFlatNumbers) ? pkgImportRes.createdFlatNumbers.join(", ") : (pkgImportRes.flatNumber || null);
+        item.createdReservationId = pkgImportRes.reservationId || null;
+        item.createdReservationCode = pkgImportRes.packageCode || pkgImportRes.code || null;
+        item.packageCode = pkgImportRes.packageCode || null;
+        markQuarantineNotificationsRead(db, item.id);
+        saveDatabase("wbp_quarantine_package_resolved");
+        return res.json({
+          success: true,
+          resolved: true,
+          isPackage: true,
+          packageCode: pkgImportRes.packageCode || null,
+          packagePortalUrl: pkgImportRes.packagePortalUrl || null,
+          createdReservationsCount: pkgImportRes.createdReservationsCount || 0,
+          createdFlatNumbers: pkgImportRes.createdFlatNumbers || [],
+          quarantineItem: item
+        });
+      }
+
       let resolvedFlatNumber = flatNumber || item.assignedFlatNumber || null;
       const effectiveForceOverride = Boolean(forceOverride || action === "force_accept");
 
@@ -24844,6 +24894,23 @@ globalThis.updateGuestPhoneAndResendInstructions = (params = {}) =>
     scheduleUpcomingReservationTriggers: (d) => scheduleUpcomingReservationTriggers(d, saveDatabase),
     saveDatabase,
     baseUrl: "https://corpflats.com.br"
+  });
+globalThis.dispatchPackagePreReservationCreated = (targetDb, packageIdOrRes, baseUrl = "https://corpflats.com.br", extraDeps = {}) =>
+  dispatchPackagePreReservationCreated(targetDb || db, packageIdOrRes, baseUrl || "https://corpflats.com.br", {
+    computeCardAmountFromPix,
+    cleanWhatsAppPhone,
+    sendZapiMessage,
+    sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+    sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+    hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+    checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+    createNotification: typeof createNotification === "function" ? createNotification : undefined,
+    scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((d) => scheduleUpcomingReservationTriggers(d, saveDatabase)) : undefined,
+    appendMessageToConversation,
+    sendEmailAsync,
+    wrapEmailTemplate,
+    saveDatabase,
+    ...extraDeps
   });
 globalThis.__corpflatsSyncBidirectionalGuestProfile = (opts = {}) => {
   if (typeof syncBidirectionalGuestProfile === "function") {
@@ -50968,7 +51035,7 @@ app.get("/api/pms/reservations/central", (req, res) => {
       flats,
       items: allRows,
       wbpTelemetry: {
-        mode: db.wbpSettings?.mode || "observe",
+        mode: getIntegrationMode(db),
         pendingQuarantineCount: quarantineRows.length
       }
     });

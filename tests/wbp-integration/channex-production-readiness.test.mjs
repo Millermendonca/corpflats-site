@@ -3182,4 +3182,274 @@ describe("Channex V2.0 Production Readiness — 8 Verification Scenarios", () =>
       await srv14.stop();
     }
   });
+
+  // ── SCENARIO 15 ─────────────────────────────────────────────────────────────
+  test("15. Multi-Flat OTA Package (4 flats Booking.com): PKG-XXXXXX creation, Solicitante Portal link, consolidated phone capture, zero PIX for Property Collect & modification", async () => {
+    const pkgSvc = await import("../../artifacts/api-server/package-reservations-service.mjs");
+    const db = createTwoRoomTypeDb();
+    const storage = new WbpStorage({
+      storageFilePath: path.join(tmpDir, "s15_raw.jsonl"),
+      idempotencyFilePath: path.join(tmpDir, "s15_idem.json")
+    });
+
+    const sentOtaMessages = [];
+    const mockChannex = {
+      async sendBookingMessage(bookingId, text) {
+        sentOtaMessages.push({ bookingId, text });
+        return { data: { id: `msg-${sentOtaMessages.length}` } };
+      }
+    };
+    const sentZapiCalls = [];
+    const sentEmails = [];
+    const dispatchPackageMock = (targetDb, pkgCode, baseUrl) =>
+      pkgSvc.dispatchPackagePreReservationCreated(targetDb, pkgCode, baseUrl, {
+        sendZapiMessage: async (_cfg, payload) => {
+          sentZapiCalls.push(payload);
+          return { success: true, messageId: `wa-${sentZapiCalls.length}` };
+        },
+        sendEmailAsync: async (payload) => {
+          sentEmails.push(payload);
+          return { ok: true };
+        }
+      });
+
+    // 15A. Import 4-flat Booking.com reservation (Property Collect, same booker name repeated on all 4 rooms, no phone yet)
+    const fourFlatPayload = {
+      type: "booking_revision",
+      id: "rev-4flats-dec16",
+      attributes: {
+        booking_id: "bk-4flats-dec16-uuid",
+        ota_reservation_code: "6199004416",
+        ota_name: "BookingCom",
+        status: "new",
+        arrival_date: "2026-12-16",
+        departure_date: "2026-12-17",
+        amount: "1120.00",
+        ota_commission: "168.00",
+        payment_collect: "property",
+        meta: { hotel_id: "13017905" },
+        customer: {
+          name: "Fernanda",
+          surname: "Almeida",
+          mail: "fernanda.12345@guest.booking.com",
+          phone: ""
+        },
+        rooms: [0, 1, 2, 3].map(() => ({
+          room_type_id: TEST_IDS.roomTypeQueenId,
+          rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+          checkin_date: "2026-12-16",
+          checkout_date: "2026-12-17",
+          amount: "280.00",
+          occupancy: { adults: 2, children: 0, infants: 0 },
+          guests: [{ name: "Fernanda", surname: "Almeida" }]
+        }))
+      }
+    };
+
+    const singleWaCalls = [];
+    const importRes = await processIncomingOTA(fourFlatPayload, {
+      db,
+      storage,
+      channexClient: mockChannex,
+      dispatchPackagePreReservationCreated: dispatchPackageMock,
+      triggerImmediateWhatsApp: async (_d, _s, ev, resObj) => {
+        singleWaCalls.push({ ev, code: resObj?.code });
+      },
+      baseUrl: "https://corpflats.com.br"
+    });
+
+    assert.equal(importRes.success, true);
+    assert.equal(importRes.action, "created");
+    assert.equal(importRes.createdReservationsCount, 4);
+    assert.match(String(importRes.packageCode || ""), /^PKG-/);
+    assert.ok(importRes.requesterPortalToken && importRes.requesterPortalToken.length >= 16);
+    assert.ok(importRes.packagePortalUrl.includes(`/solicitante/${importRes.packageCode}?t=${importRes.requesterPortalToken}#hospedes`));
+
+    const pkgFlats = db.reservations.filter((r) => r.packageCode === importRes.packageCode);
+    assert.equal(pkgFlats.length, 4);
+    assert.equal(new Set(pkgFlats.map((r) => r.flatNumber)).size, 4, "4 distinct flats must be allocated");
+    assert.equal(pkgFlats.filter((r) => r.isPackagePrimary).length, 1);
+    for (let idx = 0; idx < 4; idx++) {
+      assert.equal(pkgFlats[idx].packageIndex, idx + 1);
+      assert.equal(pkgFlats[idx].packageTotalFlats, 4);
+      assert.equal(pkgFlats[idx].informGuestsLater, true, "Repeated booker name across 4 flats must mark guests as pending identification");
+      assert.equal(pkgFlats[idx].guestPending, true);
+      assert.equal(pkgFlats[idx].guestName, "A Definir (Aguardando Solicitante)");
+      assert.equal(pkgFlats[idx].requesterName, "Fernanda Almeida");
+      assert.equal(pkgFlats[idx].requesterEmail, "", "Booking relay email must not be saved as requesterEmail");
+      assert.equal(pkgFlats[idx].hideFinancialForGuest, true);
+      assert.equal(pkgFlats[idx].pixCopiaECola, null);
+    }
+
+    // Must NEVER spam 4 individual WhatsApps!
+    assert.equal(singleWaCalls.length, 0, "Multi-flat OTA must NOT fire 4 individual triggerImmediateWhatsApp calls");
+
+    // OTA Chat welcome MUST send 1 message containing /solicitante/PKG-...?t=...#hospedes
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentOtaMessages.length, 1);
+    assert.ok(sentOtaMessages[0].text.includes(`/solicitante/${importRes.packageCode}?t=${importRes.requesterPortalToken}#hospedes`));
+    assert.ok(/OBRIGAT[ÓO]RIO/i.test(sentOtaMessages[0].text));
+    assert.ok(/4 flats/i.test(sentOtaMessages[0].text));
+
+    // 15B. Zero PIX even for Property Collect OTA package + computePackageSummary flags
+    const pixSyncOut = await pkgSvc.syncPackagePixAndPaymentLinks(db, importRes.packageCode, {
+      baseUrl: "https://corpflats.com.br",
+      generateStaticPixPayload: () => {
+        throw new Error("MUST NOT generate PIX for OTA package!");
+      }
+    });
+    assert.equal(pixSyncOut.isOtaPackage, true);
+    assert.equal(pixSyncOut.isOtaPayAtProperty, true);
+    assert.equal(pixSyncOut.pixCopiaECola, null);
+    assert.equal(pixSyncOut.needsGuestCredentials, true);
+
+    // 15C. Booker sends WhatsApp phone in Booking chat -> saved as requesterPhone across package, 1 consolidated WhatsApp + credential button, 0 relay emails!
+    const chatRes = await processIncomingOtaChatMessage(
+      {
+        event: "message",
+        payload: {
+          booking_id: "bk-4flats-dec16-uuid",
+          sender: "guest",
+          message: "Oi! Meu WhatsApp é (22) 99812-3456, vou cadastrar os nomes já"
+        }
+      },
+      {
+        db,
+        channexClient: mockChannex,
+        dispatchPackagePreReservationCreated: dispatchPackageMock,
+        baseUrl: "https://corpflats.com.br"
+      }
+    );
+    assert.equal(chatRes.handled, true);
+    assert.equal(chatRes.updated, true);
+    assert.equal(chatRes.packageCode, importRes.packageCode);
+    assert.equal(chatRes.phone, "5522998123456");
+    assert.equal(chatRes.whatsappDispatched, true);
+    assert.equal(chatRes.otaReplySent, true);
+    assert.ok(pkgFlats.every((r) => r.requesterPhone === "5522998123456"));
+    assert.ok(pkgFlats.every((r) => r.guestPhone === ""), "Requester phone must not pollute non-self guest slots");
+    assert.equal(sentEmails.length, 0, "Must NEVER send HTML package email to @guest.booking.com relay");
+    // Consolidated WhatsApp: 1 confirmation (Booking.com — Pagamento no Check-in, NO PIX buttons) + 1 credential button
+    assert.ok(sentZapiCalls.length >= 1 && sentZapiCalls.length <= 2);
+    assert.ok(sentZapiCalls[0].message.includes("Booking.com"));
+    assert.ok(!sentZapiCalls[0].message.includes("copiar o PIX"));
+    assert.ok(sentZapiCalls.some((c) => JSON.stringify(c.buttons || []).includes("#hospedes")));
+    // OTA chat reply includes the package portal link
+    assert.equal(sentOtaMessages.length, 2);
+    assert.ok(sentOtaMessages[1].text.includes(`/solicitante/${importRes.packageCode}?t=${importRes.requesterPortalToken}#hospedes`));
+
+    // 15D. Modification adding 5th flat must join the same PKG-XXXXXX with same requesterPortalToken
+    const mod5Res = await processIncomingOTA(
+      {
+        ...fourFlatPayload,
+        id: "rev-5flats-dec16",
+        attributes: {
+          ...fourFlatPayload.attributes,
+          status: "modified",
+          amount: "1400.00",
+          rooms: [0, 1, 2, 3, 4].map(() => ({
+            room_type_id: TEST_IDS.roomTypeQueenId,
+            rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+            checkin_date: "2026-12-16",
+            checkout_date: "2026-12-17",
+            amount: "280.00",
+            occupancy: { adults: 2, children: 0, infants: 0 }
+          }))
+        }
+      },
+      { db, storage, channexClient: mockChannex }
+    );
+    assert.equal(mod5Res.success, true);
+    const pkgFlatsAfterMod = db.reservations.filter((r) => r.packageCode === importRes.packageCode);
+    assert.equal(pkgFlatsAfterMod.length, 5);
+    assert.ok(pkgFlatsAfterMod.every((r) => r.requesterPortalToken === importRes.requesterPortalToken));
+    assert.ok(pkgFlatsAfterMod.every((r) => r.packageTotalFlats === 5));
+
+    // 15E. Partial manual reconciliation guard: 3-flat OTA booking matching 1 manual PMS reservation routes to Quarantine (AMBIGUOUS_MATCH) instead of dropping 2 flats
+    db.reservations.push({
+      id: 99901,
+      code: "RES-113-9991",
+      flatId: db.flats[0].id,
+      flatNumber: String(db.flats[0].number),
+      guestName: "Marcos Vinicius Teste",
+      channel: "booking",
+      checkinDate: "2026-12-28",
+      checkoutDate: "2026-12-29",
+      totalAmount: 250,
+      status: "confirmada"
+    });
+    const partialMatchOut = await processIncomingOTA(
+      {
+        type: "booking_revision",
+        id: "rev-partial-3flats",
+        attributes: {
+          booking_id: "bk-partial-3flats",
+          ota_reservation_code: "6199009999",
+          ota_name: "BookingCom",
+          status: "new",
+          arrival_date: "2026-12-28",
+          departure_date: "2026-12-29",
+          amount: "750.00",
+          payment_collect: "ota",
+          customer: { name: "Marcos Vinicius", surname: "Teste" },
+          rooms: [0, 1, 2].map(() => ({
+            room_type_id: TEST_IDS.roomTypeQueenId,
+            rate_plan_id: TEST_IDS.ratePlans.queen_sem_cafe,
+            checkin_date: "2026-12-28",
+            checkout_date: "2026-12-29",
+            amount: "250.00",
+            occupancy: { adults: 2, children: 0, infants: 0 }
+          }))
+        }
+      },
+      { db, storage, channexClient: mockChannex }
+    );
+    assert.match(String(partialMatchOut.id || ""), /^quar_/);
+    assert.equal(partialMatchOut.status, "pending");
+    assert.equal(partialMatchOut.reason, "AMBIGUOUS_MATCH");
+
+    // 15F. Unmapped legacy 4-flat booking -> Quarantine preserves roomsCount=4 & rawPayload -> forceAcceptUnmapped creates full 4-flat PKG-XXXXXX
+    const unmapped4Payload = {
+      type: "booking_revision",
+      id: "rev-unmapped-4flats",
+      attributes: {
+        booking_id: "bk-unmapped-4flats",
+        ota_reservation_code: "5176684078",
+        ota_name: "BookingCom",
+        status: "new",
+        arrival_date: "2027-01-10",
+        departure_date: "2027-01-14",
+        amount: "2734.40",
+        ota_commission: "355.47",
+        payment_collect: "ota",
+        meta: { hotel_id: "13017905" },
+        customer: { name: "Tayla", surname: "Medeiros", phone: "+55 32 99815 1565", mail: "tmedei.637953@guest.booking.com" },
+        rooms: [0, 1, 2, 3].map(() => ({
+          room_type_id: null,
+          rate_plan_id: null,
+          checkin_date: "2027-01-10",
+          checkout_date: "2027-01-14",
+          amount: "683.60",
+          occupancy: { adults: 2, children: 0, infants: 0 }
+        }))
+      }
+    };
+    const quarUnmapped = await processIncomingOTA(unmapped4Payload, { db, storage });
+    assert.equal(quarUnmapped.reason, "UNMAPPED_ROOM_OR_RATE");
+    assert.equal(quarUnmapped.roomsCount, 4);
+    assert.ok(quarUnmapped.rawPayload);
+
+    const forcedPkgRes = await processIncomingOTA(quarUnmapped.rawPayload, {
+      db,
+      storage,
+      channexClient: mockChannex,
+      dispatchPackagePreReservationCreated: dispatchPackageMock,
+      forceAcceptUnmapped: true,
+      skipManualReconcile: true,
+      baseUrl: "https://corpflats.com.br"
+    });
+    assert.equal(forcedPkgRes.success, true);
+    assert.equal(forcedPkgRes.createdReservationsCount, 4);
+    assert.match(String(forcedPkgRes.packageCode || ""), /^PKG-/);
+  });
 });
