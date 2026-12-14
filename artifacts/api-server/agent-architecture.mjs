@@ -8911,8 +8911,10 @@ export const ofertarDomingoSemPressaTool = {
         };
       }
 
-      let txid = `UPSELL_SUN_${reserva.id || 'RES'}_${Date.now()}`.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 35);
+      const cleanResIdTx = String(reserva.id || 'RES').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      let txid = `UPSELLSUN${cleanResIdTx}${String(Date.now()).slice(-6)}`.slice(0, 25);
       let pixPayload = '';
+      let pixIsDynamic = false;
       if (typeof globalThis.createInterPixCob === 'function') {
         try {
           const interRes = await globalThis.createInterPixCob({
@@ -8926,6 +8928,7 @@ export const ofertarDomingoSemPressaTool = {
           if (interRes?.pixCopiaECola) {
             pixPayload = interRes.pixCopiaECola;
             txid = interRes.txid || txid;
+            pixIsDynamic = true;
           }
         } catch (_) {}
       }
@@ -8956,9 +8959,18 @@ export const ofertarDomingoSemPressaTool = {
       const holdExpiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
 
       if (targetRes) {
+        const prevTxHistory = [
+          ...(Array.isArray(targetRes.pendingSundayUpsell?.txidHistory) ? targetRes.pendingSundayUpsell.txidHistory : []),
+          targetRes.pendingSundayUpsell?.txid,
+        ].filter(Boolean);
+        const txidHistory = Array.from(new Set([...prevTxHistory, txid]));
+        const originalCreatedAt = targetRes.pendingSundayUpsell?.createdAt || now.toISOString();
         targetRes.pendingSundayUpsell = {
           txid,
+          txidHistory,
+          pixIsDynamic,
           pixCopiaECola: pixPayload,
+          discountPercent,
           promotionalPrice,
           normalDailyRate: normalRate,
           originalCheckoutDate: checkoutDateStr,
@@ -8966,7 +8978,8 @@ export const ofertarDomingoSemPressaTool = {
           originalCheckoutTime: '12:00',
           targetCheckoutTime: '12:00',
           expiresAt: holdExpiresAt,
-          createdAt: now.toISOString(),
+          createdAt: originalCreatedAt,
+          reactivatedAt: targetRes.pendingSundayUpsell ? now.toISOString() : undefined,
           status: 'pending_payment',
           isSilentUpsellHold: true,
           incomingReservationId: incomingSameDayRes ? (incomingSameDayRes.code || incomingSameDayRes.id) : null,

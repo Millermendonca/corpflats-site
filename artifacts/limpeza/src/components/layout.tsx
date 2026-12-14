@@ -622,47 +622,48 @@ export function Shell({ children }: { children: React.ReactNode }) {
   })).filter(cat => cat.items.length > 0)
 
   return (
-    <div className="min-h-[100dvh] bg-background flex flex-col md:flex-row">
+    <div className="min-h-[100dvh] w-full max-w-full overflow-x-clip bg-background flex flex-col md:flex-row">
       {/* Alert banner */}
       {alertCount > 0 && (
-        <div className="fixed top-0 left-0 right-0 z-50 bg-destructive text-destructive-foreground px-4 py-2 flex items-center gap-2 text-sm shadow-md">
+        <div className="fixed top-0 left-0 right-0 z-50 bg-destructive text-destructive-foreground px-4 py-2 flex items-center gap-2 text-xs sm:text-sm shadow-md">
           <Bell className="w-4 h-4 shrink-0" />
-          <span className="font-medium">{alertCount} flat{alertCount > 1 ? "s" : ""} com checkout pendente após o horário limite</span>
+          <span className="font-medium truncate">{alertCount} flat{alertCount > 1 ? "s" : ""} com checkout pendente após o horário limite</span>
         </div>
       )}
 
       {/* Header Fixo Mobile (Celular) */}
-      <header className="md:hidden sticky top-0 z-40 bg-card border-b border-border px-4 py-3 flex items-center justify-between shadow-xs print:hidden">
-        <div className="flex items-center gap-2.5">
-          <CorpFlatsIcon className="w-8 h-8" />
-          <div>
-            <CorpFlatsWordmark className="text-sm block leading-tight" />
-            <span className="text-[10px] text-[#C5A059] font-semibold uppercase tracking-wider">
+      <header className="md:hidden sticky top-0 z-40 w-full bg-card/95 backdrop-blur-md border-b border-border px-3 pt-[max(0.625rem,env(safe-area-inset-top,0px))] pb-2.5 flex items-center justify-between gap-2 shadow-xs print:hidden">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <CorpFlatsIcon className="w-8 h-8 shrink-0" />
+          <div className="flex flex-col min-w-0">
+            <CorpFlatsWordmark className="text-[13px] leading-none whitespace-nowrap" />
+            <span className="text-[9.5px] text-[#C5A059] font-semibold uppercase tracking-wider truncate leading-tight mt-0.5">
               {isDev ? "Dev / Engenharia" : isAdmin ? "Administração" : isAnserveGestor ? "Gestor Anserve" : isAnserveRepositora ? "Repositora Anserve" : isRecepcao ? "Recepção" : "Camareira"}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           {canAccessNotifications && (
             <div className="relative">
               <Button 
                 variant="ghost" 
                 size="icon" 
                 onClick={() => setNotifDropdownOpen(!notifDropdownOpen)}
-                className="h-9 w-9 relative text-muted-foreground hover:text-foreground"
+                aria-label={`Notificações${unreadNotifications > 0 ? ` (${unreadNotifications} não lidas)` : ""}`}
+                className="h-9 w-9 relative text-muted-foreground hover:text-foreground rounded-xl"
               >
-                <Bell className="w-5 h-5" />
+                <Bell className="w-5 h-5" aria-hidden="true" />
                 {unreadNotifications > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 bg-rose-600 text-white font-black text-[9px] rounded-full flex items-center justify-center animate-bounce shadow-xs">
-                    {unreadNotifications}
+                  <span className="absolute -top-0.5 -right-0.5 min-w-4 h-4 px-1 bg-rose-600 text-white font-black text-[9px] rounded-full flex items-center justify-center shadow-xs">
+                    {unreadNotifications > 99 ? "99+" : unreadNotifications}
                   </span>
                 )}
               </Button>
 
               {/* Dropdown Flutuante de Notificações Recentes */}
               {notifDropdownOpen && (
-                <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-card border border-border rounded-3xl shadow-2xl z-50 p-4 space-y-3 animate-in fade-in zoom-in-95">
+                <div className="fixed inset-x-3 top-[calc(3.75rem+env(safe-area-inset-top,0px))] sm:absolute sm:inset-x-auto sm:right-0 sm:top-auto sm:mt-2 w-auto sm:w-96 max-h-[75dvh] overflow-y-auto bg-card border border-border rounded-3xl shadow-2xl z-50 p-4 space-y-3 animate-in fade-in zoom-in-95">
                   <div className="flex items-center justify-between border-b border-border pb-2">
                     <div className="flex items-center gap-2">
                       <Bell className="w-4 h-4 text-primary" />
@@ -751,20 +752,22 @@ export function Shell({ children }: { children: React.ReactNode }) {
               variant="outline"
               size="sm"
               onClick={() => window.dispatchEvent(new CustomEvent("toggle-sofia-copilot"))}
-              className="h-9 px-2.5 gap-1.5 font-bold text-xs rounded-xl bg-indigo-600/10 hover:bg-indigo-600/20 text-indigo-600 dark:text-indigo-400 border-indigo-500/30"
+              aria-label="Abrir Sofia Copiloto IA"
+              className="h-9 w-9 min-[420px]:w-auto min-[420px]:px-2.5 p-0 gap-1.5 font-bold text-xs rounded-xl bg-[#0F3D4C]/10 hover:bg-[#0F3D4C]/20 text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/45 shrink-0"
               title="Abrir Sofia Copiloto IA (Ctrl+J)"
             >
-              <Bot className="w-4 h-4" />
-              <span className="hidden xs:inline">Sofia IA</span>
+              <Bot className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span className="hidden min-[420px]:inline">Sofia IA</span>
             </Button>
           )}
           <Button 
             variant="outline" 
             size="sm" 
             onClick={() => setMobileMenuOpen(true)}
-            className="h-9 px-3 gap-1.5 font-bold text-xs rounded-xl border-border"
+            aria-label="Abrir menu de navegação"
+            className="h-9 px-2.5 gap-1.5 font-bold text-xs rounded-xl border-border shrink-0"
           >
-            <Menu className="w-4 h-4" />
+            <Menu className="w-4 h-4 shrink-0" aria-hidden="true" />
             <span>Menu</span>
           </Button>
         </div>
@@ -814,11 +817,11 @@ export function Shell({ children }: { children: React.ReactNode }) {
       >
         {/* Brand Header */}
         <div className="p-3.5 flex items-center justify-between border-b border-border">
-          <div className="flex items-center gap-2.5">
-            <CorpFlatsIcon className="w-8 h-8" />
-            <div>
-              <CorpFlatsWordmark className="text-sm block leading-tight" />
-              <span className="text-[10px] text-[#C5A059] font-semibold uppercase tracking-wider">Gestão Hoteleira</span>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <CorpFlatsIcon className="w-8 h-8 shrink-0" />
+            <div className="flex flex-col min-w-0">
+              <CorpFlatsWordmark className="text-sm leading-none whitespace-nowrap" />
+              <span className="text-[10px] text-[#C5A059] font-semibold uppercase tracking-wider truncate mt-0.5">Gestão Hoteleira</span>
             </div>
           </div>
 
@@ -1040,8 +1043,9 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
         {/* Conteúdo Principal */}
         <main
-          className={`flex-1 flex flex-col w-full min-w-0 min-h-0 max-w-full overflow-x-hidden overflow-y-auto ${
-            quickMenu.state.mobileMode === "pill" ? "pb-14" : "pb-24"
+          data-shell-main
+          className={`flex-1 flex flex-col w-full min-w-0 min-h-0 max-w-full overflow-x-clip overflow-y-auto ${
+            quickMenu.state.mobileMode === "pill" ? "pb-16" : "pb-24"
           } md:pb-0 print:max-h-none print:h-auto print:overflow-visible print:pb-0 print:m-0 print:p-0`}
         >
           {children}
@@ -1068,12 +1072,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
           {/* Painel lateral deslizante */}
           <div className="relative w-4/5 max-w-sm bg-card border-r border-border flex flex-col h-full z-10 shadow-2xl animate-in slide-in-from-left duration-200">
             {/* Drawer Header */}
-            <div className="p-4 border-b border-border flex items-center justify-between bg-muted/20">
-              <div className="flex items-center gap-2.5">
-                <CorpFlatsIcon className="w-8 h-8" />
-                <div>
-                  <CorpFlatsWordmark className="text-sm block leading-tight" />
-                  <span className="text-[10px] text-[#C5A059] font-semibold uppercase tracking-wider">Menu do Sistema</span>
+            <div className="p-4 border-b border-border flex items-center justify-between gap-2 bg-muted/20">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CorpFlatsIcon className="w-8 h-8 shrink-0" />
+                <div className="flex flex-col min-w-0">
+                  <CorpFlatsWordmark className="text-sm leading-none whitespace-nowrap" />
+                  <span className="text-[10px] text-[#C5A059] font-semibold uppercase tracking-wider truncate mt-0.5">Menu do Sistema</span>
                 </div>
               </div>
 

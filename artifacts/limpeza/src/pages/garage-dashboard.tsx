@@ -165,7 +165,7 @@ export default function GarageDashboard() {
   const todayStr = data?.date || new Date().toISOString().substring(0, 10)
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-8 font-sans space-y-6">
+    <div className="w-full min-w-0 min-h-[100dvh] overflow-x-clip bg-slate-950 text-slate-100 p-3 sm:p-8 font-sans space-y-5 sm:space-y-6">
       {/* ── Top Header ─────────────────────────────────────────────────── */}
       <header className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>
@@ -181,7 +181,7 @@ export default function GarageDashboard() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
           {/* Indicador de Polling Ao Vivo */}
           <div className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-[11px] font-bold text-slate-300">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -256,8 +256,8 @@ export default function GarageDashboard() {
       </div>
 
       {/* ── Tabela de Veículos Autorizados ──────────────────────────────── */}
-      <Card className="bg-slate-900 border-slate-800 rounded-3xl p-6 space-y-4 shadow-xl">
-        <div className="flex items-center justify-between">
+      <Card className="bg-slate-900 border-slate-800 rounded-3xl p-4 sm:p-6 space-y-4 shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Car className="w-5 h-5 text-blue-400" />
             <h2 className="text-lg font-black text-white">Relação de Veículos Autorizados ({vehicles.length})</h2>
@@ -286,7 +286,7 @@ export default function GarageDashboard() {
               return (
                 <div key={idx} className="p-4 bg-slate-950 rounded-2xl border border-slate-800/80 space-y-3 flex flex-col justify-between">
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-mono text-lg font-black text-white tracking-widest bg-slate-900 px-3 py-1 rounded-xl border border-slate-700">
                         {v.plate}
                       </span>

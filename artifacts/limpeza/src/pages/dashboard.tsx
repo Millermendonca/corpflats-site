@@ -362,7 +362,7 @@ export default function Dashboard() {
 
   return (
     <Shell>
-      <div className="flex-1 p-4 md:p-8 max-w-7xl mx-auto w-full">
+      <div className="flex-1 w-full min-w-0 px-3 py-4 sm:p-4 md:p-8 max-w-7xl mx-auto">
         {/* Header & Date Navigation */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
           <div>

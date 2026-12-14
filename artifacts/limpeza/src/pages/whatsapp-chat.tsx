@@ -1998,7 +1998,7 @@ export default function WhatsappChat() {
       </div>
 
       {/* COLUNA 2: ÁREA DE MENSAGENS, SOFIA ASSISTENTE ATIVA E COMPOSITOR */}
-      <div className={`${!isMobileListOpen ? 'flex' : 'hidden md:flex'} flex-col flex-1 h-full min-w-[320px] sm:min-w-[360px] bg-[#efeae2] dark:bg-slate-950 relative overflow-hidden`}>
+      <div className={`${!isMobileListOpen ? 'flex' : 'hidden md:flex'} flex-col flex-1 h-full min-w-0 md:min-w-[320px] lg:min-w-[360px] bg-[#efeae2] dark:bg-slate-950 relative overflow-hidden`}>
         {activeConversation ? (
           <>
             <FrozenSlot

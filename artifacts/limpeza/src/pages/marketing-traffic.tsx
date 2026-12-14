@@ -322,14 +322,14 @@ export default function MarketingTraffic() {
 
   return (
     <Shell>
-      <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto w-full">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 max-w-7xl mx-auto">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Bot className="w-6 h-6 text-indigo-600" />
-                Tráfego Autônomo & Resgate de Carrinho com IA
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2 leading-tight">
+                <Bot className="w-5 h-5 sm:w-6 sm:h-6 text-primary shrink-0" />
+                <span>Tráfego Autônomo & Resgate de Carrinho com IA</span>
               </h1>
               <Badge className={`text-[10px] font-bold ${adSettings.autoPilotEnabled ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300" : "bg-slate-200 text-slate-700"}`}>
                 {adSettings.autoPilotEnabled ? "Piloto Automático Ativo" : "Piloto Automático Pausado"}

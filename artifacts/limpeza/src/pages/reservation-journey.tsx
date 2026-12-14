@@ -1426,22 +1426,22 @@ export default function ReservationJourney() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-16 max-w-7xl mx-auto">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-7xl mx-auto">
         {/* ── Cabeçalho Principal ─────────────────────────────────────────── */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-slate-800 to-slate-900 text-white p-6 rounded-2xl shadow-xl border border-slate-700/60">
-          <div>
-            <div className="flex items-center gap-2 mb-2">
-              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-amber-500/20 text-amber-400 border border-amber-500/30">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white p-4 sm:p-6 rounded-2xl shadow-xl border border-[#C5A059]/35 min-w-0">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 mb-2">
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase tracking-wider bg-[#C5A059]/20 text-[#E5C98B] border border-[#C5A059]/40">
                 Auditoria & Governança 360°
               </span>
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
                 Z-API & SMTP Integrados
               </span>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-black tracking-tight flex items-center gap-3">
-              <Workflow className="w-7 h-7 text-amber-400" />
-              Mapa da Jornada de Comunicação das Reservas
+            <h1 className="text-lg sm:text-2xl md:text-3xl font-black tracking-tight flex items-center gap-2.5 flex-wrap leading-tight">
+              <Workflow className="w-6 h-6 sm:w-7 sm:h-7 text-[#C5A059] shrink-0" />
+              <span>Mapa da Jornada de Comunicação das Reservas</span>
             </h1>
             <p className="text-slate-300 text-sm mt-1 max-w-3xl">
               Visualize, confira e audite todas as mensagens e e-mails disparados em cada etapa da estadia — abrangendo o Hóspede, a Recepção/Portaria, a Garagem e a Governança.
@@ -1543,32 +1543,34 @@ export default function ReservationJourney() {
         </div>
 
         {/* ── Navegação por Abas (Para não embolar) ────────────────────────── */}
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b pb-3">
-            <TabsList className="bg-slate-100 dark:bg-slate-900 p-1 rounded-xl h-auto flex flex-wrap">
-              <TabsTrigger value="timeline" className="data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold px-4 py-2 rounded-lg">
-                <Clock className="w-4 h-4 mr-2 text-blue-500" />
-                Linha do Tempo Cronológica
-              </TabsTrigger>
-              <TabsTrigger value="sectors" className="data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold px-4 py-2 rounded-lg">
-                <Building2 className="w-4 h-4 mr-2 text-purple-500" />
-                Por Destinatário (Setores)
-              </TabsTrigger>
-              <TabsTrigger value="channels" className="data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold px-4 py-2 rounded-lg">
-                <Globe className="w-4 h-4 mr-2 text-emerald-500" />
-                Comparativo por Canais
-              </TabsTrigger>
-              <TabsTrigger value="simulator" className="data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold px-4 py-2 rounded-lg text-amber-600 dark:text-amber-400">
-                <Zap className="w-4 h-4 mr-2 text-amber-500" />
-                Simulador & Auditor de Cenários
-              </TabsTrigger>
-            </TabsList>
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full min-w-0 space-y-5 sm:space-y-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3 min-w-0">
+            <div className="w-full sm:w-auto max-w-full overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity">
+              <TabsList className="bg-slate-100 dark:bg-slate-900 p-1 rounded-xl h-auto inline-flex flex-nowrap w-max sm:w-auto gap-1">
+                <TabsTrigger value="timeline" className="shrink-0 snap-start data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold text-xs px-3 py-2 rounded-lg">
+                  <Clock className="w-3.5 h-3.5 mr-1.5 text-blue-500 shrink-0" />
+                  Linha do Tempo
+                </TabsTrigger>
+                <TabsTrigger value="sectors" className="shrink-0 snap-start data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold text-xs px-3 py-2 rounded-lg">
+                  <Building2 className="w-3.5 h-3.5 mr-1.5 text-purple-500 shrink-0" />
+                  Por Setores
+                </TabsTrigger>
+                <TabsTrigger value="channels" className="shrink-0 snap-start data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold text-xs px-3 py-2 rounded-lg">
+                  <Globe className="w-3.5 h-3.5 mr-1.5 text-emerald-500 shrink-0" />
+                  Por Canais
+                </TabsTrigger>
+                <TabsTrigger value="simulator" className="shrink-0 snap-start data-[state=active]:bg-white dark:data-[state=active]:bg-slate-800 font-semibold text-xs px-3 py-2 rounded-lg text-amber-600 dark:text-amber-400">
+                  <Zap className="w-3.5 h-3.5 mr-1.5 text-amber-500 shrink-0" />
+                  Simulador
+                </TabsTrigger>
+              </TabsList>
+            </div>
 
             {/* Filtros Rápidos (quando estiver na timeline) */}
             {activeTab === "timeline" && (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                 <Select value={recipientFilter} onValueChange={setRecipientFilter}>
-                  <SelectTrigger className="w-[170px] h-9 text-xs">
+                  <SelectTrigger className="w-full sm:w-[170px] h-9 text-xs">
                     <SelectValue placeholder="Destinatário" />
                   </SelectTrigger>
                   <SelectContent>

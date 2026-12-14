@@ -1180,22 +1180,22 @@ export default function HrDashboardPage() {
 
   return (
     <Shell>
-      <div className="flex-1 space-y-6 p-4 sm:p-8 max-w-7xl mx-auto">
+      <div className="flex-1 w-full min-w-0 space-y-5 sm:space-y-6 px-3 py-4 sm:p-8 max-w-7xl mx-auto">
         {/* ── HEADER SUPERIOR COM KPIS E AÇÕES RÁPIDAS ── */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-6">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="p-2 rounded-xl bg-primary/10 text-primary">
-                <Users className="w-6 h-6" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-5 min-w-0">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="p-2 rounded-xl bg-primary/10 text-primary shrink-0">
+                <Users className="w-5 h-5 sm:w-6 sm:h-6" />
               </span>
-              <h1 className="text-2xl font-black tracking-tight text-foreground">
+              <h1 className="text-lg sm:text-2xl font-black tracking-tight text-foreground leading-tight">
                 Recursos Humanos & Colaboradores CLT
               </h1>
-              <Badge variant="outline" className="text-xs bg-primary/5 text-primary border-primary/20 font-bold">
+              <Badge variant="outline" className="text-xs bg-primary/5 text-primary border-primary/20 font-bold shrink-0">
                 CorpFlats Soho
               </Badge>
             </div>
-            <p className="text-sm text-muted-foreground mt-1">
+            <p className="text-xs sm:text-sm text-muted-foreground mt-1">
               Escala 6x1 (44h Semanais) • Ponto com Selfie & GPS (Portaria 671 MTE) • Folha de Pagamento, Contratos & ASO (NR-7)
             </p>
           </div>
@@ -1312,31 +1312,31 @@ export default function HrDashboardPage() {
         </div>
 
         {/* ── NAVEGAÇÃO POR ABAS RADIX TABS ── */}
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
-          <TabsList className="grid grid-cols-2 md:grid-cols-6 h-auto p-1.5 rounded-2xl bg-muted/60 border border-border">
-            <TabsTrigger value="funcionarios" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <Users className="w-4 h-4" />
-              <span>Funcionários</span>
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full min-w-0 space-y-5 sm:space-y-6">
+          <TabsList className="w-full grid grid-cols-2 md:grid-cols-6 h-auto p-1.5 rounded-2xl bg-muted/60 border border-border gap-1">
+            <TabsTrigger value="funcionarios" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <Users className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Funcionários</span>
             </TabsTrigger>
-            <TabsTrigger value="escalas_ponto" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <Clock className="w-4 h-4" />
-              <span>Escalas & Ponto</span>
+            <TabsTrigger value="escalas_ponto" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <Clock className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Escalas & Ponto</span>
             </TabsTrigger>
-            <TabsTrigger value="conformidade" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <ShieldAlert className="w-4 h-4" />
-              <span>Conformidade</span>
+            <TabsTrigger value="conformidade" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <ShieldAlert className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Conformidade</span>
             </TabsTrigger>
-            <TabsTrigger value="folha" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <DollarSign className="w-4 h-4" />
-              <span>Folha & Holerite</span>
+            <TabsTrigger value="folha" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <DollarSign className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Folha & Holerite</span>
             </TabsTrigger>
-            <TabsTrigger value="contratos" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <FileText className="w-4 h-4" />
-              <span>Contratos & Assinatura</span>
+            <TabsTrigger value="contratos" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <FileText className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Contratos</span>
             </TabsTrigger>
-            <TabsTrigger value="aso" className="rounded-xl py-2 font-bold text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
-              <HeartPulse className="w-4 h-4" />
-              <span>Saúde Ocupacional</span>
+            <TabsTrigger value="aso" className="min-w-0 rounded-xl py-2 px-2 font-bold text-[11px] sm:text-xs gap-1.5 data-[state=active]:bg-card data-[state=active]:shadow-sm">
+              <HeartPulse className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+              <span className="truncate">Saúde / ASO</span>
             </TabsTrigger>
           </TabsList>
 

@@ -270,18 +270,18 @@ export default function ServerMonitorPage() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-12 max-w-7xl mx-auto">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-7xl mx-auto">
         {/* Top Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border/60 pb-5">
-          <div>
-            <div className="flex items-center gap-3">
-              <div className="p-2.5 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-500">
-                <Activity className="w-6 h-6 animate-pulse" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border/60 pb-5 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className="p-2.5 rounded-2xl bg-[#0F3D4C]/10 border border-[#C5A059]/30 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0">
+                <Activity className="w-5 h-5 sm:w-6 sm:h-6 animate-pulse" />
               </div>
-              <div>
-                <h1 className="text-2xl font-black tracking-tight text-foreground flex items-center gap-2">
-                  Monitor do Servidor & IA
-                  <Badge variant="outline" className="text-[11px] font-bold uppercase tracking-wider bg-primary/5 text-primary border-primary/20">
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-2xl font-black tracking-tight text-foreground flex flex-wrap items-center gap-2 leading-tight">
+                  <span>Monitor do Servidor & IA</span>
+                  <Badge variant="outline" className="text-[10.5px] font-bold uppercase tracking-wider bg-primary/5 text-primary border-primary/20">
                     Tempo Real (RCA)
                   </Badge>
                 </h1>

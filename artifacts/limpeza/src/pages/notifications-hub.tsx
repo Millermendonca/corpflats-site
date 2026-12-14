@@ -521,16 +521,16 @@ export default function NotificationsHub() {
 
   return (
     <Shell>
-      <div className="flex-1 p-4 md:p-8 max-w-7xl mx-auto w-full space-y-6">
+      <div className="flex-1 w-full min-w-0 px-3 py-4 sm:p-4 md:p-8 max-w-7xl mx-auto space-y-5 sm:space-y-6">
         {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 min-w-0">
+          <div className="min-w-0">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
                 <BellRing className="w-5 h-5" />
               </div>
-              <div>
-                <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-2xl md:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-2 leading-tight">
                   <span>Central de Alertas & Notificações</span>
                   {unreadCount > 0 && (
                     <Badge className="bg-rose-600 text-white font-bold text-xs">

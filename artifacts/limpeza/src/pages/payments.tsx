@@ -814,75 +814,75 @@ export default function Payments() {
 
   return (
     <Shell>
-      <div className="p-4 md:p-6 max-w-[1600px] mx-auto space-y-5 pb-16">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-4 md:p-6 max-w-[1600px] mx-auto space-y-4 sm:space-y-5 pb-20">
         {/* ── CABEÇALHO PRINCIPAL (COM RECUO SEGURO QUANDO SIDEBAR DESFIXADA) ── */}
-        <div className={`flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border/50 pb-4 transition-all ${!isSidebarPinned ? "md:pl-24" : ""}`}>
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+        <div className={`flex flex-col md:flex-row md:items-center justify-between gap-3.5 border-b border-border/50 pb-4 transition-all min-w-0 ${!isSidebarPinned ? "md:pl-24" : ""}`}>
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-2xl bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B] border border-[#C5A059]/30 flex items-center justify-center shrink-0">
               <Wallet className="w-5 h-5" />
             </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-black text-foreground tracking-tight flex items-center gap-2 flex-wrap">
+            <div className="min-w-0 flex-1">
+              <h1 className="text-lg sm:text-2xl font-black text-foreground tracking-tight flex items-center gap-2 flex-wrap leading-tight">
                 <span>Pagamentos, PIX & Boletos</span>
-                <Badge variant="outline" className="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30 text-[10px] font-bold">
+                <Badge variant="outline" className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border-emerald-500/30 text-[10px] font-bold">
                   Banco Inter mTLS + Gateways
                 </Badge>
               </h1>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground mt-0.5 leading-snug">
                 Recebimentos liquidados, conciliação PIX, carteira completa de boletos faturados a prazo e taxas por canal.
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
+          <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:flex-wrap w-full md:w-auto shrink-0">
             <Button
               variant="outline"
               size="sm"
               onClick={() => setLocation("/notas")}
-              className="text-xs font-bold h-9 gap-1.5 rounded-xl"
+              className="col-span-2 sm:col-span-1 text-xs font-bold h-9 gap-1.5 rounded-xl justify-center"
             >
-              <FileText className="w-3.5 h-3.5 text-primary" />
-              <span>Ir para Notas Fiscais (NFS-e)</span>
+              <FileText className="w-3.5 h-3.5 text-primary shrink-0" />
+              <span className="truncate">Notas Fiscais (NFS-e)</span>
             </Button>
 
             <Button
               variant="outline"
               size="sm"
               onClick={handleExportCSV}
-              className="text-xs font-semibold h-9 gap-1.5 rounded-xl"
+              className="text-xs font-semibold h-9 gap-1.5 rounded-xl justify-center"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Exportar CSV</span>
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Exportar CSV</span>
             </Button>
 
             <Button
               size="sm"
               onClick={() => { setSyncing(true); fetchPayments().then(() => setSyncing(false)) }}
               disabled={syncing || loading}
-              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-9 gap-1.5 rounded-xl shadow-xs"
+              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs h-9 gap-1.5 rounded-xl shadow-xs justify-center border border-[#C5A059]/35"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${syncing ? "animate-spin" : ""}`} />
               <span>{syncing ? "Sincronizando..." : "Atualizar"}</span>
             </Button>
           </div>
         </div>
 
         {/* ── 4 CARDS EXECUTIVOS SEM REDUNDÂNCIA ── */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 min-w-0">
           {/* 1. Bruto Recebido */}
-          <Card className="border-border/60 shadow-xs bg-card rounded-2xl">
-            <CardContent className="p-4 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-muted-foreground">Total Bruto Liquidado</span>
-                <div className="w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center">
+          <Card className="border-border/60 shadow-xs bg-card rounded-2xl min-w-0">
+            <CardContent className="p-3 sm:p-4 space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] sm:text-xs font-semibold text-muted-foreground truncate">Total Bruto Liquidado</span>
+                <div className="w-7 h-7 rounded-lg bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
                   <DollarSign className="w-4 h-4" />
                 </div>
               </div>
-              <div className="text-2xl font-black text-foreground">
+              <div className="text-base sm:text-2xl font-black text-foreground font-mono truncate">
                 R$ {summary.totalGross.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
               </div>
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t border-border/40">
-                <span>{summary.totalPaidCount} recebimentos pagos</span>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground pt-1 border-t border-border/40">
+                <span className="truncate">{summary.totalPaidCount} pagos</span>
                 <span className="font-semibold text-emerald-600 dark:text-emerald-400">Compensado</span>
               </div>
             </CardContent>
@@ -891,21 +891,21 @@ export default function Payments() {
           {/* 2. Carteira a Receber (Boletos + Pré-Boletos) */}
           <Card
             onClick={() => handleTabChange("boletos")}
-            className="border-indigo-500/30 shadow-xs bg-indigo-500/5 hover:bg-indigo-500/10 transition-colors cursor-pointer rounded-2xl"
+            className="border-[#C5A059]/40 shadow-xs bg-[#0F3D4C]/[0.04] dark:bg-[#0F3D4C]/25 hover:bg-[#0F3D4C]/[0.08] transition-colors cursor-pointer rounded-2xl min-w-0"
           >
-            <CardContent className="p-4 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-indigo-900 dark:text-indigo-300">Carteira de Boletos / Faturado</span>
-                <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center">
+            <CardContent className="p-3 sm:p-4 space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] sm:text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] truncate">Boletos / Faturado</span>
+                <div className="w-7 h-7 rounded-lg bg-[#0F3D4C] text-[#E5C98B] flex items-center justify-center shrink-0">
                   <Building2 className="w-4 h-4" />
                 </div>
               </div>
-              <div className="text-2xl font-black text-indigo-600 dark:text-indigo-400">
+              <div className="text-base sm:text-2xl font-black text-[#0F3D4C] dark:text-[#E5C98B] font-mono truncate">
                 R$ {totalBoletosReceivable.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
               </div>
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t border-indigo-500/20">
-                <span>{boletosSummary.awaitingCount || 0} aguard. emissão • {(boletosSummary.openCount || 0) + (boletosSummary.overdueCount || 0)} emitidos</span>
-                <span className="font-bold text-indigo-600 flex items-center gap-0.5">Abrir <ArrowRight className="w-3 h-3" /></span>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground pt-1 border-t border-[#C5A059]/25">
+                <span className="truncate">{boletosSummary.awaitingCount || 0} pré • {(boletosSummary.openCount || 0) + (boletosSummary.overdueCount || 0)} emit.</span>
+                <span className="font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-0.5 shrink-0">Abrir <ArrowRight className="w-3 h-3" /></span>
               </div>
             </CardContent>
           </Card>
@@ -913,83 +913,91 @@ export default function Payments() {
           {/* 3. Taxas + Comissões Unificadas */}
           <Card
             onClick={() => handleTabChange("methods")}
-            className="border-border/60 shadow-xs bg-card hover:bg-muted/20 transition-colors cursor-pointer rounded-2xl"
+            className="border-border/60 shadow-xs bg-card hover:bg-muted/20 transition-colors cursor-pointer rounded-2xl min-w-0"
           >
-            <CardContent className="p-4 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-muted-foreground">Taxas & Comissões Retidas</span>
-                <div className="w-7 h-7 rounded-lg bg-amber-500/10 text-amber-600 flex items-center justify-center">
+            <CardContent className="p-3 sm:p-4 space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] sm:text-xs font-semibold text-muted-foreground truncate">Taxas & Comissões</span>
+                <div className="w-7 h-7 rounded-lg bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
                   <TrendingDown className="w-4 h-4" />
                 </div>
               </div>
-              <div className="text-2xl font-black text-amber-600 dark:text-amber-400">
+              <div className="text-base sm:text-2xl font-black text-amber-600 dark:text-amber-400 font-mono truncate">
                 - R$ {summary.totalDeductions.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
               </div>
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1 border-t border-border/40">
-                <span>Gateways: -R$ {summary.totalFees.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</span>
-                <span>OTAs: -R$ {summary.totalCommissions.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</span>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-muted-foreground pt-1 border-t border-border/40">
+                <span className="truncate">GW: -R$ {summary.totalFees.toLocaleString("pt-BR", { minimumFractionDigits: 0 })}</span>
+                <span className="truncate">OTAs: -R$ {summary.totalCommissions.toLocaleString("pt-BR", { minimumFractionDigits: 0 })}</span>
               </div>
             </CardContent>
           </Card>
 
           {/* 4. Receita Líquida Real */}
-          <Card className="border-emerald-300 dark:border-emerald-800 shadow-xs bg-emerald-50/50 dark:bg-emerald-950/20 rounded-2xl">
-            <CardContent className="p-4 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-bold text-emerald-900 dark:text-emerald-300">Receita Líquida no Caixa</span>
-                <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center">
+          <Card className="border-emerald-300 dark:border-emerald-800 shadow-xs bg-emerald-50/50 dark:bg-emerald-950/20 rounded-2xl min-w-0">
+            <CardContent className="p-3 sm:p-4 space-y-1.5 min-w-0">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="text-[11px] sm:text-xs font-bold text-emerald-900 dark:text-emerald-300 truncate">Receita Líquida</span>
+                <div className="w-7 h-7 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
                   <Wallet className="w-4 h-4" />
                 </div>
               </div>
-              <div className="text-2xl font-black text-emerald-600 dark:text-emerald-400">
+              <div className="text-base sm:text-2xl font-black text-emerald-600 dark:text-emerald-400 font-mono truncate">
                 R$ {summary.totalNet.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
               </div>
-              <div className="flex items-center justify-between text-[11px] text-emerald-800 dark:text-emerald-300 pt-1 border-t border-emerald-200 dark:border-emerald-800/60">
-                <span>Ticket Médio: R$ {summary.averageTicket.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</span>
-                <span className="font-bold">Caixa Efetivo</span>
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] sm:text-[11px] text-emerald-800 dark:text-emerald-300 pt-1 border-t border-emerald-200 dark:border-emerald-800/60">
+                <span className="truncate">Ticket: R$ {summary.averageTicket.toLocaleString("pt-BR", { minimumFractionDigits: 0 })}</span>
+                <span className="font-bold">Efetivo</span>
               </div>
             </CardContent>
           </Card>
         </div>
 
         {/* ── NAVEGAÇÃO EM 4 ABAS DIRETAS (ÍCONES LIMPOS, SEM DUPLICIDADE) ── */}
-        <div className="bg-card border border-border p-1.5 rounded-2xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 shadow-2xs">
+        <div
+          role="tablist"
+          aria-label="Seções de pagamentos"
+          className="bg-card border border-border p-1.5 rounded-2xl grid grid-cols-2 lg:grid-cols-4 gap-1.5 shadow-2xs min-w-0"
+        >
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "history"}
             onClick={() => handleTabChange("history")}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+            className={`min-h-[42px] px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 min-w-0 ${
               activeTab === "history"
-                ? "bg-primary text-primary-foreground shadow-xs"
+                ? "bg-[#0F3D4C] text-white shadow-xs"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
             }`}
           >
-            <CreditCard className="w-4 h-4 shrink-0" />
-            <span>Recebimentos & Conciliação</span>
+            <CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Recebimentos</span>
             {txCounts.pendingPix > 0 && (
-              <Badge className={`text-[10px] px-1.5 py-0 h-4 ${activeTab === "history" ? "bg-white/20 text-white" : "bg-amber-500 text-white"}`}>
-                {txCounts.pendingPix} pend.
+              <Badge className={`text-[9px] sm:text-[10px] px-1.5 py-0 h-4 shrink-0 ${activeTab === "history" ? "bg-white/20 text-white" : "bg-amber-500 text-white"}`}>
+                {txCounts.pendingPix}
               </Badge>
             )}
           </button>
 
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "boletos"}
             onClick={() => handleTabChange("boletos")}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+            className={`min-h-[42px] px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 min-w-0 ${
               activeTab === "boletos"
-                ? "bg-indigo-600 text-white shadow-xs"
+                ? "bg-[#0F3D4C] text-white shadow-xs"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
             }`}
           >
-            <Building2 className="w-4 h-4 shrink-0" />
-            <span>Boletos & Faturado a Prazo</span>
+            <Building2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Boletos & Prazo</span>
             {totalBoletosBadgeCount > 0 && (
-              <Badge className={`text-[10px] px-1.5 py-0 h-4 text-white ${
+              <Badge className={`text-[9px] sm:text-[10px] px-1.5 py-0 h-4 text-white shrink-0 ${
                 (boletosSummary.overdueCount || 0) > 0
                   ? "bg-rose-600"
                   : activeTab === "boletos"
-                    ? "bg-white/20"
-                    : "bg-indigo-600"
+                    ? "bg-[#C5A059] text-[#091E26]"
+                    : "bg-[#0F3D4C]"
               }`}>
                 {totalBoletosBadgeCount}
               </Badge>
@@ -998,35 +1006,39 @@ export default function Payments() {
 
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "refunds"}
             onClick={() => handleTabChange("refunds")}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+            className={`min-h-[42px] px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 min-w-0 ${
               activeTab === "refunds"
                 ? "bg-rose-600 text-white shadow-xs"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
             }`}
           >
-            <RotateCcw className="w-4 h-4 shrink-0" />
-            <span>Estornos</span>
+            <RotateCcw className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Estornos</span>
             {pendingRefundsCount > 0 && (
-              <Badge className={`text-[10px] px-1.5 py-0 h-4 text-white ${
+              <Badge className={`text-[9px] sm:text-[10px] px-1.5 py-0 h-4 text-white shrink-0 ${
                 activeTab === "refunds" ? "bg-white/20" : "bg-rose-600"
               }`}>
-                {pendingRefundsCount} pend.
+                {pendingRefundsCount}
               </Badge>
             )}
           </button>
 
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === "methods"}
             onClick={() => handleTabChange("methods")}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 ${
+            className={`min-h-[42px] px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 min-w-0 ${
               activeTab === "methods"
-                ? "bg-primary text-primary-foreground shadow-xs"
+                ? "bg-[#0F3D4C] text-white shadow-xs"
                 : "text-muted-foreground hover:text-foreground hover:bg-muted/60"
             }`}
           >
-            <Sliders className="w-4 h-4 shrink-0" />
-            <span>Taxas, Meios & Canais</span>
+            <Sliders className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Taxas & Canais</span>
           </button>
         </div>
 
@@ -1034,28 +1046,29 @@ export default function Payments() {
         {/* ABA 1: RECEBIMENTOS & CONCILIAÇÃO UNIFICADA                          */}
         {/* ══════════════════════════════════════════════════════════════════════ */}
         {activeTab === "history" && (
-          <div className="space-y-4">
+          <div className="space-y-4 min-w-0">
             {/* Pílulas Rápidas de Visão + Filtros Compactos */}
-            <Card className="border-border/60 bg-card rounded-2xl p-4 space-y-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-3">
-                <div className="flex flex-wrap items-center gap-1.5">
+            <Card className="border-border/60 bg-card rounded-2xl p-3 sm:p-4 space-y-3.5 min-w-0">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2 border-b border-border/50 pb-3 min-w-0">
+                <div className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity pb-0.5 max-w-full">
                   {([
-                    { id: "all", label: `Todos os Lançamentos (${txCounts.all})` },
-                    { id: "paid", label: `Pagos / Compensados (${txCounts.paid})` },
-                    { id: "pending_pix", label: `Pendentes / Conciliação PIX (${txCounts.pendingPix})` },
-                    { id: "faturado", label: `Reservas Faturadas / Boleto (${txCounts.faturado})` }
+                    { id: "all", label: `Todos (${txCounts.all})`, fullLabel: `Todos os Lançamentos (${txCounts.all})` },
+                    { id: "paid", label: `Pagos (${txCounts.paid})`, fullLabel: `Pagos / Compensados (${txCounts.paid})` },
+                    { id: "pending_pix", label: `Pendentes PIX (${txCounts.pendingPix})`, fullLabel: `Pendentes / Conciliação PIX (${txCounts.pendingPix})` },
+                    { id: "faturado", label: `Faturados (${txCounts.faturado})`, fullLabel: `Reservas Faturadas / Boleto (${txCounts.faturado})` }
                   ] as const).map(pill => (
                     <button
                       key={pill.id}
                       type="button"
                       onClick={() => setQuickViewFilter(pill.id)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                      className={`shrink-0 snap-start px-3 py-1.5 rounded-xl text-xs font-bold border transition-all whitespace-nowrap ${
                         quickViewFilter === pill.id
-                          ? "bg-primary text-primary-foreground border-primary shadow-2xs"
+                          ? "bg-[#0F3D4C] text-white border-[#0F3D4C] shadow-2xs"
                           : "bg-background text-muted-foreground border-border hover:text-foreground"
                       }`}
                     >
-                      {pill.label}
+                      <span className="sm:hidden">{pill.label}</span>
+                      <span className="hidden sm:inline">{pill.fullLabel}</span>
                     </button>
                   ))}
                 </div>
@@ -1165,9 +1178,137 @@ export default function Payments() {
               </div>
             </Card>
 
-            {/* Tabela de Recebimentos */}
-            <Card className="border-border/60 bg-card rounded-2xl overflow-hidden">
-              <div className="overflow-x-auto">
+            {/* Lista Mobile em Cards Executivos (< md) + Tabela Desktop (md+) */}
+            <div className="md:hidden space-y-2.5 min-w-0">
+              {loading ? (
+                <Card className="border-border/60 bg-card rounded-2xl p-8 text-center text-xs text-muted-foreground">
+                  <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-primary" />
+                  <span>Carregando recebimentos...</span>
+                </Card>
+              ) : filteredTransactions.length === 0 ? (
+                <Card className="border-border/60 bg-card rounded-2xl p-8 text-center text-xs text-muted-foreground">
+                  Nenhum lançamento encontrado para o filtro selecionado.
+                </Card>
+              ) : (
+                filteredTransactions.map((p: any) => {
+                  const faturado = isFaturadoRow(p)
+                  const pmObj = (paymentsData?.paymentMethods || []).find((m: any) => m.id === p.paymentMethod)
+                  const methodLabel = faturado
+                    ? "Boleto / Faturado"
+                    : pmObj?.name || (p.paymentMethod?.includes("pix") ? "PIX Banco Inter" : p.paymentMethod?.includes("cartao") ? "Cartão de Crédito" : p.paymentMethod || "Direto")
+                  const dateStr = p.paidAt
+                    ? format(parseISO(p.paidAt), "dd/MM/yyyy", { locale: ptBR })
+                    : (p.date ? format(parseISO(p.date), "dd/MM/yyyy", { locale: ptBR }) : "—")
+                  const timeStr = p.paidAt
+                    ? format(parseISO(p.paidAt), "HH:mm", { locale: ptBR })
+                    : (p.isPaid ? "Liquidado" : "Aguardando")
+
+                  return (
+                    <Card key={p.id} className="border-border/60 bg-card rounded-2xl p-3.5 space-y-2.5 shadow-2xs min-w-0">
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <div className="min-w-0 flex-1">
+                          <div className="font-bold text-sm text-foreground leading-snug break-words">
+                            {p.guestName || "Cliente"}
+                          </div>
+                          {(p.companyName || p.agencyName) && (
+                            <div className="text-[11px] font-semibold text-[#0F3D4C] dark:text-[#E5C98B] truncate">
+                              {p.companyName || p.agencyName}
+                            </div>
+                          )}
+                          <div className="flex items-center gap-1.5 flex-wrap mt-1">
+                            <span className="text-[10px] font-mono text-muted-foreground">{p.code}</span>
+                            <Badge variant="outline" className="text-[10px] font-bold px-1.5 py-0 h-4">
+                              Apt {p.flatNumber}
+                            </Badge>
+                            <Badge variant="outline" className="text-[9px] px-1.5 py-0 h-4 capitalize">
+                              {p.channel || "direta"}
+                            </Badge>
+                          </div>
+                        </div>
+
+                        <Badge className={`shrink-0 text-[10px] font-bold ${
+                          p.isPaid
+                            ? "bg-emerald-600 text-white"
+                            : faturado
+                              ? "bg-[#0F3D4C] text-[#E5C98B]"
+                              : "bg-amber-600 text-white"
+                        }`}>
+                          {p.isPaid ? "Pago" : faturado ? "Faturado" : "Pendente"}
+                        </Badge>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground border-y border-border/40 py-2">
+                        <span className="truncate font-medium text-foreground/90">{methodLabel}</span>
+                        <span className="shrink-0 font-mono text-[10.5px]">{dateStr} • {timeStr}</span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="min-w-0">
+                          <div className="text-[10px] text-muted-foreground">
+                            Bruto: <span className="font-mono font-semibold text-foreground">R$ {p.grossAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}</span>
+                            {(p.gatewayFeeAmount > 0 || p.channelCommissionAmount > 0) && (
+                              <span className="text-amber-600 ml-1.5 font-mono">
+                                (−R$ {(p.gatewayFeeAmount + p.channelCommissionAmount).toLocaleString("pt-BR", { minimumFractionDigits: 2 })})
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-sm font-black font-mono text-emerald-600 dark:text-emerald-400">
+                            Líq. R$ {p.netAmount.toLocaleString("pt-BR", { minimumFractionDigits: 2 })}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {faturado && !p.isPaid && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setBoletoSearch(p.code || "")
+                                handleTabChange("boletos")
+                              }}
+                              className="h-8 px-2.5 text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B] border-[#C5A059]/40 rounded-lg"
+                            >
+                              Ver Boleto
+                            </Button>
+                          )}
+
+                          {!p.isPaid && p.pixTxId && !faturado && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleReconcile(p.code)}
+                              disabled={reconcilingCode === p.code}
+                              className="h-8 px-2.5 text-[11px] font-bold text-emerald-600 border-emerald-500/40 rounded-lg"
+                            >
+                              {reconcilingCode === p.code ? "Checando..." : "Conciliar"}
+                            </Button>
+                          )}
+
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => { setSelectedPayment(p); setReceiptModalOpen(true) }}
+                            className="h-8 px-2.5 text-[11px] font-bold text-primary border-primary/25 rounded-lg gap-1"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>{p.isPaid ? "Recibo" : "Detalhes"}</span>
+                          </Button>
+                        </div>
+                      </div>
+                    </Card>
+                  )
+                })
+              )}
+            </div>
+
+            {/* Tabela de Recebimentos (Desktop md+) */}
+            <Card className="hidden md:block border-border/60 bg-card rounded-2xl overflow-hidden min-w-0">
+              <div
+                tabIndex={0}
+                role="region"
+                aria-label="Tabela de recebimentos"
+                className="overflow-x-auto max-w-full overscroll-x-contain"
+              >
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="bg-muted/50 border-b border-border/60 text-muted-foreground font-semibold">
@@ -1343,7 +1484,7 @@ export default function Payments() {
         {activeTab === "boletos" && (
           <div className="space-y-4">
             {/* 5 KPIs do Ciclo Completo de Boletos (incluindo Aguardando Emissão!) */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-3 min-w-0">
               <Card
                 onClick={() => setBoletoStatusFilter(boletoStatusFilter === "aguardando_emissao" ? "all" : "aguardando_emissao")}
                 className={`p-3.5 rounded-2xl cursor-pointer transition-all border ${
@@ -1472,7 +1613,7 @@ export default function Payments() {
                     />
                   </div>
 
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-nowrap sm:flex-wrap gap-1.5 overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity pb-0.5 max-w-full">
                     {([
                       { id: "all", label: `Todos (${preBoletosList.length + boletosList.length})` },
                       { id: "aguardando_emissao", label: `Aguardando Emissão (${boletosSummary.awaitingCount || 0})` },
@@ -1485,10 +1626,10 @@ export default function Payments() {
                         key={st.id}
                         type="button"
                         onClick={() => setBoletoStatusFilter(st.id)}
-                        className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        className={`shrink-0 snap-start whitespace-nowrap px-2.5 py-1.5 rounded-xl text-xs font-bold border transition-all ${
                           boletoStatusFilter === st.id
-                            ? "bg-indigo-600 text-white border-indigo-600"
-                            : "bg-background text-muted-foreground border-border hover:border-indigo-500/40"
+                            ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                            : "bg-background text-muted-foreground border-border hover:border-[#0F3D4C]/40"
                         }`}
                       >
                         {st.label}
@@ -1497,7 +1638,158 @@ export default function Payments() {
                   </div>
                 </div>
 
-                <div className="overflow-x-auto rounded-2xl border border-border">
+                {/* Cards Mobile da Carteira de Boletos (< md) */}
+                <div className="md:hidden space-y-2.5 min-w-0">
+                  {combinedBoletosRows.length === 0 ? (
+                    <div className="p-6 text-center text-xs text-muted-foreground border border-border rounded-2xl space-y-1">
+                      <div className="font-bold text-foreground">Nenhum boleto ou pré-boleto encontrado.</div>
+                      <div className="text-[11px]">
+                        Reservas marcadas como <strong>Boleto / Faturado PJ / B2B</strong> aparecem aqui automaticamente.
+                      </div>
+                    </div>
+                  ) : (
+                    combinedBoletosRows.map((item: any) => {
+                      if (item.isPreBoleto) {
+                        return (
+                          <div key={item.id} className="p-3.5 rounded-2xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.03] space-y-2.5 text-xs">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="font-bold text-foreground break-words">{item.payerName || "Pagador a definir"}</div>
+                                <div className="text-[10.5px] font-mono text-muted-foreground">
+                                  {item.reservationCode || `#${item.reservationId}`} • Flat {item.flatNumber}
+                                </div>
+                              </div>
+                              <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold shrink-0">
+                                Aguard. Emissão
+                              </Badge>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px] border-y border-border/50 py-1.5">
+                              <span className="text-muted-foreground">
+                                Previsto: <strong className="font-mono text-foreground">{formatBrDateStr(item.dueDate)}</strong>
+                              </span>
+                              <span className="font-black font-mono text-sm text-foreground">
+                                R$ {Number(item.amount || 0).toFixed(2)}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => handleOpenPreBoletoModal(item)}
+                                className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1 flex-1"
+                              >
+                                <Edit3 className="w-3 h-3" />
+                                <span>Editar Dados</span>
+                              </Button>
+                              <Button
+                                size="sm"
+                                onClick={() => handleOpenEmitFromPre(item)}
+                                className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1 bg-[#0F3D4C] hover:bg-[#091E26] text-white flex-1"
+                              >
+                                <Zap className="w-3 h-3 text-[#E5C98B]" />
+                                <span>Emitir Agora</span>
+                              </Button>
+                            </div>
+                          </div>
+                        )
+                      }
+                      const b = item
+                      const todayIso = new Date().toISOString().slice(0, 10)
+                      const isOverdue = b.status === "vencido" || ((b.status === "aberto" || b.status === "em_aberto") && Boolean(b.dueDate && b.dueDate < todayIso))
+                      const isUnpaid = b.status !== "pago" && b.status !== "cancelado"
+                      return (
+                        <div key={b.id} className="p-3.5 rounded-2xl border border-border bg-card space-y-2.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="font-bold text-foreground break-words">{b.payerName}</div>
+                              <div className="text-[10.5px] font-mono text-muted-foreground">
+                                {b.reservationCode || `#${b.reservationId}`} • Flat {b.flatNumber || "—"}
+                              </div>
+                            </div>
+                            {b.status === "pago" ? (
+                              <Badge className="bg-emerald-600 text-white text-[10px] shrink-0">Pago</Badge>
+                            ) : b.status === "cancelado" ? (
+                              <Badge variant="outline" className="text-muted-foreground text-[10px] shrink-0">Cancelado</Badge>
+                            ) : isOverdue ? (
+                              <Badge className="bg-rose-600 text-white text-[10px] shrink-0">Vencido</Badge>
+                            ) : (
+                              <Badge className="bg-[#0F3D4C] text-white text-[10px] shrink-0">Em Aberto</Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[11px] border-y border-border/50 py-1.5">
+                            <span className="text-muted-foreground">
+                              Venc: <strong className="font-mono text-foreground">{formatBrDateStr(b.dueDate)}</strong>
+                            </span>
+                            <span className="font-black font-mono text-sm text-foreground">
+                              R$ {Number(b.amount || 0).toFixed(2)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => window.open(`/api/boletos/${b.id}/pdf`, "_blank")}
+                              className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1"
+                            >
+                              <FileText className="w-3 h-3" />
+                              <span>PDF</span>
+                            </Button>
+                            {b.pixCopiaECola && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => {
+                                  navigator.clipboard.writeText(b.pixCopiaECola)
+                                  toast({ title: "PIX Copia e Cola copiado!" })
+                                }}
+                                className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1 text-emerald-600 border-emerald-500/30"
+                              >
+                                <QrCode className="w-3 h-3" />
+                                <span>PIX</span>
+                              </Button>
+                            )}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => handleOpenEditBoleto(b)}
+                              className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1"
+                            >
+                              <Sliders className="w-3 h-3" />
+                              <span>Editar</span>
+                            </Button>
+                            {isUnpaid && (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleDispatchBoleto(b)}
+                                  className="h-8 px-2.5 text-[11px] font-bold rounded-lg gap-1"
+                                >
+                                  <Send className="w-3 h-3" />
+                                  <span>Enviar</span>
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  onClick={() => handleMarkBoletoPaid(b)}
+                                  className="h-8 px-2.5 text-[11px] font-bold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
+                                >
+                                  Quitar
+                                </Button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+
+                <div
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Tabela de boletos"
+                  className="hidden md:block overflow-x-auto max-w-full overscroll-x-contain rounded-2xl border border-border"
+                >
                   <table className="w-full text-left text-xs border-collapse">
                     <thead>
                       <tr className="bg-muted/50 border-b border-border text-muted-foreground font-bold">
@@ -2087,7 +2379,7 @@ export default function Payments() {
       {/* MODAL 1: CONFIGURAR / EDITAR PRÉ-BOLETO ("AGUARDANDO EMISSÃO")         */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       <Dialog open={preBoletoModalOpen} onOpenChange={setPreBoletoModalOpen}>
-        <DialogContent className="sm:max-w-2xl bg-card border border-border rounded-3xl max-h-[92vh] overflow-y-auto p-6 shadow-2xl">
+        <DialogContent className="sm:max-w-2xl bg-card border border-border rounded-t-3xl sm:rounded-3xl max-h-[92dvh] overflow-y-auto p-4 sm:p-6 shadow-2xl">
           <DialogHeader>
             <DialogTitle className="text-base font-black flex items-center gap-2">
               <Edit3 className="w-5 h-5 text-violet-600" />
@@ -2442,7 +2734,7 @@ export default function Payments() {
       {/* MODAL 2: EMITIR AGORA (BOLETO BANCO INTER + NFS-E OPCIONAL)           */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       <Dialog open={emitBoletoModalOpen} onOpenChange={setEmitBoletoModalOpen}>
-        <DialogContent className="sm:max-w-lg bg-card border border-border rounded-3xl p-6 shadow-2xl">
+        <DialogContent className="sm:max-w-lg bg-card border border-border rounded-t-3xl sm:rounded-3xl p-4 sm:p-6 shadow-2xl">
           <DialogHeader>
             <DialogTitle className="text-base font-black flex items-center gap-2">
               <Zap className="w-5 h-5 text-indigo-600" />
@@ -2512,7 +2804,7 @@ export default function Payments() {
       {/* MODAL 3: EDITAR BOLETO JÁ EMITIDO (SINCRONIZADO COM BANCO INTER)       */}
       {/* ══════════════════════════════════════════════════════════════════════ */}
       <Dialog open={editBoletoModalOpen} onOpenChange={setEditBoletoModalOpen}>
-        <DialogContent className="sm:max-w-lg bg-card border border-border rounded-3xl p-6 shadow-2xl">
+        <DialogContent className="sm:max-w-lg bg-card border border-border rounded-t-3xl sm:rounded-3xl p-4 sm:p-6 shadow-2xl">
           <DialogHeader>
             <DialogTitle className="text-base font-black flex items-center gap-2">
               <Sliders className="w-4 h-4 text-indigo-600" />
@@ -2525,7 +2817,7 @@ export default function Payments() {
 
           {editingBoleto && (
             <form onSubmit={handleSaveEditBoleto} className="space-y-3 text-xs pt-2">
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <Label className="font-bold">Data de Vencimento</Label>
                   <Input
@@ -2549,7 +2841,7 @@ export default function Payments() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div className="space-y-1">
                   <Label className="font-bold">Nome / Razão Social do Pagador</Label>
                   <Input

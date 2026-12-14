@@ -212,15 +212,15 @@ export default function PropertySettings() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-20 max-w-6xl mx-auto">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-6xl mx-auto">
         {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-5 rounded-3xl shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center">
-              <Building2 className="w-6 h-6" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-4 sm:p-5 rounded-3xl shadow-sm min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
+              <Building2 className="w-5 h-5 sm:w-6 sm:h-6" />
             </div>
-            <div>
-              <h1 className="text-xl font-black text-foreground">Gestão da Propriedade & Regras</h1>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-foreground leading-tight">Gestão da Propriedade & Regras</h1>
               <p className="text-xs text-muted-foreground">Flats, horários de check-in/out, regras da casa e termos contratuais</p>
             </div>
           </div>
@@ -234,7 +234,7 @@ export default function PropertySettings() {
 
         {/* ── CARD 1: CADASTRO E GESTÃO DE FLATS ── */}
         <Card className="rounded-3xl border border-border shadow-sm">
-          <CardHeader className="p-5 border-b border-border flex flex-row items-center justify-between">
+          <CardHeader className="p-4 sm:p-5 border-b border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="text-base font-black text-foreground flex items-center gap-2">
                 <Home className="w-4 h-4 text-amber-500" />

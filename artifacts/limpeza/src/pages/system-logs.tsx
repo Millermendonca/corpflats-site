@@ -174,19 +174,19 @@ export default function SystemLogsPage() {
 
   return (
     <Shell>
-      <div className="p-4 sm:p-8 max-w-7xl mx-auto space-y-6 pb-28">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-8 max-w-7xl mx-auto space-y-5 sm:space-y-6 pb-28">
         {/* Cabeçalho Principal */}
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xs">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2.5">
-              <div className="w-10 h-10 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white flex items-center justify-center font-bold shadow-xs">
-                <ScrollText className="w-5 h-5 text-sky-400" />
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-xs min-w-0">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-[#091E26] text-[#E5C98B] flex items-center justify-center font-bold shadow-xs shrink-0">
+                <ScrollText className="w-5 h-5" />
               </div>
-              <div>
-                <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight leading-tight">
                   Logs & Auditoria do Sistema
                 </h1>
-                <div className="flex items-center gap-2 mt-0.5">
+                <div className="flex flex-wrap items-center gap-2 mt-1">
                   <Badge className="bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800 font-bold text-[10px]">
                     🛡️ Fail-Safe Audit Trail (PostgreSQL + JSONL)
                   </Badge>

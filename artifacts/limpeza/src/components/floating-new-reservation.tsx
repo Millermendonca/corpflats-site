@@ -7,6 +7,7 @@ import { hasModuleAccess } from '@/lib/permissions';
 const PmsCalendarLazy = lazy(() => import('@/pages/pms-calendar'));
 
 const POS_STORAGE_KEY = 'corpflats_floating_new_res_pos_v1';
+const POS_STORAGE_KEY_MOBILE = 'corpflats_floating_new_res_pos_mobile_v1';
 const COMPACT_STORAGE_KEY = 'corpflats_floating_new_res_compact_v1';
 
 interface StoredRatio {
@@ -14,22 +15,33 @@ interface StoredRatio {
   yRatio: number;
 }
 
-function getDefaultPosition(compact: boolean): { x: number; y: number } {
-  if (typeof window === 'undefined') {
-    return { x: 20, y: 20 };
-  }
+function getSafeBounds(elWidth: number, elHeight: number) {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const isMobile = vw < 768;
-  const approxWidth = compact ? 52 : 168;
-  const approxHeight = 46;
+  const minX = 8;
+  const maxX = Math.max(8, vw - elWidth - 8);
+  // No mobile, nunca sobrepor o header fixo (~62px) nem a barra de navegação inferior (~72px)
+  const minY = isMobile ? 64 : 8;
+  const maxY = Math.max(minY, vh - elHeight - (isMobile ? 76 : 12));
+  return { vw, vh, isMobile, minX, maxX, minY, maxY };
+}
+
+function getDefaultPosition(compact: boolean): { x: number; y: number } {
+  if (typeof window === 'undefined') {
+    return { x: 20, y: 72 };
+  }
+  const approxWidth = compact ? 64 : 168;
+  const approxHeight = 44;
+  const { vw, vh, isMobile, minX, maxX, minY, maxY } = getSafeBounds(approxWidth, approxHeight);
 
   // Posição inicial padrão: canto inferior direito (acima da barra inferior no mobile)
-  const defaultX = Math.max(12, vw - approxWidth - (isMobile ? 14 : 24));
-  const defaultY = Math.max(12, vh - approxHeight - (isMobile ? 76 : 24));
+  const defaultX = Math.max(minX, vw - approxWidth - (isMobile ? 12 : 24));
+  const defaultY = Math.min(maxY, Math.max(minY, vh - approxHeight - (isMobile ? 80 : 24)));
 
   try {
-    const raw = localStorage.getItem(POS_STORAGE_KEY);
+    const storageKey = isMobile ? POS_STORAGE_KEY_MOBILE : POS_STORAGE_KEY;
+    const raw = localStorage.getItem(storageKey);
     if (raw) {
       const parsed: StoredRatio = JSON.parse(raw);
       if (
@@ -38,8 +50,8 @@ function getDefaultPosition(compact: boolean): { x: number; y: number } {
         !isNaN(parsed.xRatio) &&
         !isNaN(parsed.yRatio)
       ) {
-        const x = Math.min(Math.max(8, Math.round(parsed.xRatio * vw)), Math.max(8, vw - approxWidth - 8));
-        const y = Math.min(Math.max(8, Math.round(parsed.yRatio * vh)), Math.max(8, vh - approxHeight - 8));
+        const x = Math.min(Math.max(minX, Math.round(parsed.xRatio * vw)), maxX);
+        const y = Math.min(Math.max(minY, Math.round(parsed.yRatio * vh)), maxY);
         return { x, y };
       }
     }
@@ -56,9 +68,12 @@ export function FloatingNewReservationButton() {
 
   const [isCompact, setIsCompact] = useState<boolean>(() => {
     try {
-      return localStorage.getItem(COMPACT_STORAGE_KEY) === 'true';
+      const saved = localStorage.getItem(COMPACT_STORAGE_KEY);
+      if (saved !== null) return saved === 'true';
+      // No celular, inicia compacto por padrão para não obstruir cards e valores
+      return typeof window !== 'undefined' && window.innerWidth < 768;
     } catch {
-      return false;
+      return typeof window !== 'undefined' && window.innerWidth < 768;
     }
   });
 
@@ -80,16 +95,15 @@ export function FloatingNewReservationButton() {
     startTop: 0,
   });
 
-  // Mantém o botão sempre dentro dos limites visíveis da tela ao redimensionar ou girar o aparelho
+  // Mantém o botão sempre dentro dos limites visíveis da tela (sem sobrepor header/barra inferior no mobile)
   const clampToViewport = useCallback(() => {
     if (typeof window === 'undefined') return;
-    const elWidth = containerRef.current?.offsetWidth || (isCompact ? 52 : 168);
-    const elHeight = containerRef.current?.offsetHeight || 46;
-    const maxX = Math.max(8, window.innerWidth - elWidth - 8);
-    const maxY = Math.max(8, window.innerHeight - elHeight - 8);
+    const elWidth = containerRef.current?.offsetWidth || (isCompact ? 64 : 168);
+    const elHeight = containerRef.current?.offsetHeight || 44;
+    const { minX, maxX, minY, maxY } = getSafeBounds(elWidth, elHeight);
     setPos(prev => ({
-      x: Math.min(maxX, Math.max(8, prev.x)),
-      y: Math.min(maxY, Math.max(8, prev.y)),
+      x: Math.min(maxX, Math.max(minX, prev.x)),
+      y: Math.min(maxY, Math.max(minY, prev.y)),
     }));
   }, [isCompact]);
 
@@ -200,12 +214,11 @@ export function FloatingNewReservationButton() {
     }
 
     if (hasMovedRef.current) {
-      const elWidth = containerRef.current?.offsetWidth || (isCompact ? 52 : 168);
-      const elHeight = containerRef.current?.offsetHeight || 46;
-      const maxX = Math.max(8, window.innerWidth - elWidth - 8);
-      const maxY = Math.max(8, window.innerHeight - elHeight - 8);
-      const nextX = Math.min(maxX, Math.max(8, dragStartRef.current.startLeft + dx));
-      const nextY = Math.min(maxY, Math.max(8, dragStartRef.current.startTop + dy));
+      const elWidth = containerRef.current?.offsetWidth || (isCompact ? 64 : 168);
+      const elHeight = containerRef.current?.offsetHeight || 44;
+      const { minX, maxX, minY, maxY } = getSafeBounds(elWidth, elHeight);
+      const nextX = Math.min(maxX, Math.max(minX, dragStartRef.current.startLeft + dx));
+      const nextY = Math.min(maxY, Math.max(minY, dragStartRef.current.startTop + dy));
       setPos({ x: nextX, y: nextY });
     }
   };
@@ -223,8 +236,9 @@ export function FloatingNewReservationButton() {
       try {
         const rect = containerRef.current?.getBoundingClientRect();
         if (rect && window.innerWidth > 0 && window.innerHeight > 0) {
+          const storageKey = window.innerWidth < 768 ? POS_STORAGE_KEY_MOBILE : POS_STORAGE_KEY;
           localStorage.setItem(
-            POS_STORAGE_KEY,
+            storageKey,
             JSON.stringify({
               xRatio: rect.left / window.innerWidth,
               yRatio: rect.top / window.innerHeight,

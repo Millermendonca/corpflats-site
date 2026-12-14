@@ -71,7 +71,7 @@ export function MinibarEcosystemNav({
       aria-label="Navegação do Ecossistema de Frigobar"
       className="w-full bg-card/90 backdrop-blur-sm border border-border rounded-2xl p-2 shadow-xs print:hidden"
     >
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
         <div className="flex items-center gap-1.5 px-2 py-0.5">
           <span className="text-[10px] font-black uppercase tracking-wider text-muted-foreground">
             🧊 Ecossistema Frigobar:

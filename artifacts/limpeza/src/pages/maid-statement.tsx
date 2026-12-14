@@ -382,7 +382,7 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
 
   return (
     <Shell>
-      <div className="space-y-4 sm:space-y-6 max-w-5xl mx-auto px-3 sm:px-6 pt-2 sm:pt-4 pb-32 sm:pb-20">
+      <div className="w-full min-w-0 space-y-4 sm:space-y-6 max-w-5xl mx-auto px-3 sm:px-6 pt-3 sm:pt-4 pb-32 sm:pb-20">
         
         {/* Header Superior Mobile-Friendly */}
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-border/70">

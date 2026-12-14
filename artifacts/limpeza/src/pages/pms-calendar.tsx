@@ -256,8 +256,20 @@ function writePmsAuxCacheImmediate(next: { companies?: any[]; agencies?: any[]; 
   }
   try {
     const prev = readCachedPmsAuxState();
-    const slimGuests = Array.isArray(next.crmGuests)
-      ? next.crmGuests.slice(0, 1200).map((g: any) => ({
+    const isPriorityCrmGuest = (g: any) =>
+      Boolean(
+        g &&
+          (g.createdManually ||
+            (Array.isArray(g.tags) && (g.tags.includes("solicitante_terceiro") || g.tags.includes("Solicitante"))))
+      );
+    const orderedGuests = Array.isArray(next.crmGuests)
+      ? [
+          ...next.crmGuests.filter(isPriorityCrmGuest),
+          ...next.crmGuests.filter((g: any) => g && !isPriorityCrmGuest(g)),
+        ]
+      : null;
+    const slimGuests = orderedGuests
+      ? orderedGuests.slice(0, 2500).map((g: any) => ({
           id: g.id,
           guestCode: g.guestCode,
           name: g.name,
@@ -6454,8 +6466,15 @@ export default function PmsCalendar(props?: {
           });
           if (Array.isArray(json.agencies)) setAgencies(json.agencies);
           if (Array.isArray(json.companies)) setCompanies(json.companies);
-          if (Array.isArray(json.guests)) {
-            setCrmGuests(prev => (prev.length > 0 ? prev : json.guests));
+          if (Array.isArray(json.guests) && json.guests.length > 0) {
+            setCrmGuests(prev => {
+              if (prev.length === 0) return json.guests;
+              const prevById = new Map(prev.map(g => [Number(g?.id), g]));
+              return json.guests.map((sg: any) => {
+                const existing = sg?.id != null ? prevById.get(Number(sg.id)) : null;
+                return existing ? { ...existing, ...sg } : sg;
+              });
+            });
             lastModalAuxFetchRef.current = Date.now();
           }
           if (Array.isArray(json.agencies) || Array.isArray(json.companies) || Array.isArray(json.guests)) {
@@ -9445,7 +9464,9 @@ export default function PmsCalendar(props?: {
         throw new Error(err.error || "Erro ao cadastrar hóspede no CRM.")
       }
       const newGuest = await res.json()
-      setCrmGuests(prev => [newGuest, ...prev.filter(g => g.id !== newGuest.id)])
+      const nextCrmList = [newGuest, ...crmGuests.filter(g => Number(g?.id) !== Number(newGuest.id))]
+      setCrmGuests(nextCrmList)
+      writePmsAuxCacheImmediate({ crmGuests: nextCrmList })
       setFormFlats(prev =>
         prev.map(item => {
           if (item.uid !== flatUid) return item
@@ -9506,8 +9527,8 @@ export default function PmsCalendar(props?: {
   )
 
   const searchIndexedCrm = useCallback(
-    (rawQuery: string, includeCompany: boolean, limit?: number) =>
-      searchIndexedCrmList(indexedCrmGuests, rawQuery, includeCompany, limit, true),
+    (rawQuery: string, includeCompany: boolean, limit?: number, preferRequesters = false) =>
+      searchIndexedCrmList(indexedCrmGuests, rawQuery, includeCompany, limit, true, preferRequesters),
     [indexedCrmGuests]
   )
 
@@ -9543,12 +9564,12 @@ export default function PmsCalendar(props?: {
   }
 
   const filteredRequesters = useMemo(
-    () => searchIndexedCrm(requesterSearchFilter, false),
+    () => searchIndexedCrm(requesterSearchFilter, false, undefined, true),
     [requesterSearchFilter, searchIndexedCrm]
   )
 
   const liveRequesterMatches = useMemo(
-    () => searchIndexedCrm(formRequesterName, true, 8),
+    () => searchIndexedCrm(formRequesterName, true, 12, true),
     [formRequesterName, searchIndexedCrm]
   )
 
@@ -9593,7 +9614,9 @@ export default function PmsCalendar(props?: {
         throw new Error(err.error || "Erro ao cadastrar cliente no CRM.")
       }
       const newGuest = await res.json()
-      setCrmGuests(prev => [newGuest, ...prev.filter(g => g.id !== newGuest.id)])
+      const nextCrmList = [newGuest, ...crmGuests.filter(g => Number(g?.id) !== Number(newGuest.id))]
+      setCrmGuests(nextCrmList)
+      writePmsAuxCacheImmediate({ crmGuests: nextCrmList })
       setFormRequesterId(String(newGuest.id))
       toast({
         title: "Cliente Cadastrado no CRM!",
@@ -14174,19 +14197,42 @@ export default function PmsCalendar(props?: {
       }
 
       const savedRes = await resp.json().catch(() => null)
-      if (savedRes?.syncedCompany?.id || savedRes?.syncedGuest?.id) {
+      const incomingSyncedGuests: any[] = []
+      if (savedRes?.syncedGuest?.id) incomingSyncedGuests.push(savedRes.syncedGuest)
+      if (savedRes?.syncedRequesterGuest?.id) incomingSyncedGuests.push(savedRes.syncedRequesterGuest)
+      if (Array.isArray(savedRes?.syncedGuests)) {
+        for (const sg of savedRes.syncedGuests) {
+          if (sg?.id) incomingSyncedGuests.push(sg)
+        }
+      }
+      if (savedRes?.syncedCompany?.id || incomingSyncedGuests.length > 0) {
         const syncedComp = savedRes?.syncedCompany?.id ? savedRes.syncedCompany : null
-        const syncedGst = savedRes?.syncedGuest?.id ? savedRes.syncedGuest : null
         const nextCompanies = syncedComp
           ? (companies.some((c: any) => Number(c.id) === Number(syncedComp.id))
               ? companies.map((c: any) => (Number(c.id) === Number(syncedComp.id) ? { ...c, ...syncedComp } : c))
               : [...companies, syncedComp])
           : undefined
-        const nextGuests = syncedGst
-          ? (crmGuests.some((g: any) => Number(g.id) === Number(syncedGst.id))
-              ? crmGuests.map((g: any) => (Number(g.id) === Number(syncedGst.id) ? { ...g, ...syncedGst } : g))
-              : [...crmGuests, syncedGst])
-          : undefined
+        let nextGuests: any[] | undefined = undefined
+        if (incomingSyncedGuests.length > 0) {
+          const mergedMap = new Map<number, any>()
+          for (const g of crmGuests) {
+            if (g?.id != null) mergedMap.set(Number(g.id), g)
+          }
+          const newlyAdded: any[] = []
+          for (const sg of incomingSyncedGuests) {
+            const sgId = Number(sg.id)
+            if (mergedMap.has(sgId)) {
+              mergedMap.set(sgId, { ...mergedMap.get(sgId), ...sg })
+            } else {
+              mergedMap.set(sgId, sg)
+              newlyAdded.push(sg)
+            }
+          }
+          nextGuests = [
+            ...newlyAdded,
+            ...crmGuests.map((g: any) => (g?.id != null && mergedMap.has(Number(g.id)) ? mergedMap.get(Number(g.id)) : g)),
+          ].filter((g, idx, arr) => g?.id == null || arr.findIndex(x => Number(x?.id) === Number(g.id)) === idx)
+        }
         if (nextCompanies) setCompanies(nextCompanies)
         if (nextGuests) setCrmGuests(nextGuests)
         writePmsAuxCacheImmediate({
@@ -15731,7 +15777,7 @@ export default function PmsCalendar(props?: {
 
   return (
     <MaybeShell>
-      <div className={modalOnly ? "" : "p-4 sm:p-6 space-y-6 max-w-[100vw] overflow-x-hidden"}>
+      <div className={modalOnly ? "" : "w-full min-w-0 max-w-full px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 overflow-x-clip"}>
         {!modalOnly && (
           <MemoizedSlot
             node={(() => {
@@ -17483,7 +17529,7 @@ export default function PmsCalendar(props?: {
             if (!open) setCreatedPackageSuccess(null)
           }}
         >
-          <DialogContent className="w-full max-w-[100vw] sm:max-w-2xl max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto overflow-x-hidden p-3.5 sm:p-6">
+          <DialogContent className="w-full max-w-full sm:max-w-2xl max-h-[92dvh] sm:max-h-[90vh] overflow-y-auto overflow-x-hidden p-3.5 sm:p-6">
             <FrozenSlot
               freeze={newCompanyModalOpen}
               deps={[companies, formCompanyId, formCompanyName, formRequesterType, formCompanyRequesterId, selectedRes?.id, createdPackageSuccess?.packageCode]}
@@ -17751,7 +17797,7 @@ export default function PmsCalendar(props?: {
                   })()}
               </Tabs>
             ) : resCreateMode === "advanced" ? (
-              <div className="w-full p-1 bg-muted/60 rounded-xl grid grid-cols-4 gap-1 mt-1 mb-2 text-[10.5px] sm:text-xs">
+              <div className="w-full p-1 bg-muted/60 rounded-xl grid grid-cols-2 sm:grid-cols-4 gap-1 mt-1 mb-2 text-[10.5px] sm:text-xs">
                 {[
                   { id: "sec-1-solicitante", label: "1. Solicitante" },
                   { id: "sec-2-qtd-flats", label: `2. Flats (${formFlats.length})` },
@@ -19545,7 +19591,7 @@ export default function PmsCalendar(props?: {
 
                             {filteredRequesters.length > 0 ? (
                               <div className="divide-y divide-border/40">
-                                {filteredRequesters.slice(0, 10).map((g: any) => (
+                                {filteredRequesters.slice(0, 25).map((g: any) => (
                                   <button
                                     key={g.id}
                                     type="button"
@@ -19560,7 +19606,7 @@ export default function PmsCalendar(props?: {
                                     </div>
                                     <div className="flex-1 min-w-0">
                                       <div className="text-xs font-bold text-foreground truncate">
-                                        {g.name || g.fullName}
+                                        {getBestCrmGuestDisplayName(g)}
                                       </div>
                                       <div className="text-[10px] text-muted-foreground flex items-center gap-1.5 flex-wrap">
                                         {g.documentNumber || g.document ? (

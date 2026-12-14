@@ -2463,7 +2463,7 @@ export default function AnserveRestockPage() {
   }
 
   const pageMainContent = (
-    <div className={`max-w-6xl mx-auto px-4 py-4 md:py-6 space-y-5 ${isDedicatedScreen ? "pb-10" : "pb-24"}`}>
+    <div className={`w-full min-w-0 max-w-6xl mx-auto px-3 sm:px-4 py-4 md:py-6 space-y-5 ${isDedicatedScreen ? "pb-10" : "pb-24"}`}>
       {!isDedicatedScreen && <MinibarEcosystemNav currentScreen="reposicao" />}
 
       {/* Top Header */}
@@ -2750,9 +2750,9 @@ export default function AnserveRestockPage() {
             </Button>
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 min-w-0">
             {/* Seletor de Ordenamento combinável com qualquer filtro (salvo no aparelho) */}
-            <div className="flex items-center gap-2 bg-card border border-border rounded-xl px-3 py-1.5 w-full sm:w-auto">
+            <div className="flex items-center gap-2 bg-card border border-border rounded-xl px-3 py-1.5 w-full sm:w-auto min-w-0 max-w-full">
               <ArrowUpDown className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" aria-hidden="true" />
               <label htmlFor="anserve-sort-select" className="text-[11px] font-black text-muted-foreground shrink-0">
                 Ordenar:
@@ -2761,7 +2761,7 @@ export default function AnserveRestockPage() {
                 id="anserve-sort-select"
                 value={sortMode}
                 onChange={(e) => handleChangeSortMode(e.target.value as RestockerSortMode)}
-                className="bg-transparent text-xs font-bold text-foreground outline-none flex-1 sm:flex-initial cursor-pointer"
+                className="bg-transparent text-xs font-bold text-foreground outline-none flex-1 min-w-0 w-full max-w-full sm:w-auto sm:flex-initial cursor-pointer truncate"
               >
                 <option value="prioridade">⚡ Prioridade Operacional (Saídas no topo)</option>
                 <option value="menor_maior">⬆️ Menor → Maior (101 → 1304 • Subindo)</option>

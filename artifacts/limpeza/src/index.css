@@ -213,13 +213,53 @@
   --chart-5: 340 75% 55%;
 }
 
+@property --cf-fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --cf-fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes cf-reveal-fade-start {
+  to {
+    --cf-fade-start: var(--cf-fade-size, 1.5rem);
+  }
+}
+
+@keyframes cf-hide-fade-end {
+  from {
+    --cf-fade-end: var(--cf-fade-size, 1.5rem);
+  }
+}
+
 @layer base {
   * {
     @apply border-border;
   }
+  html {
+    scroll-padding-top: calc(4rem + env(safe-area-inset-top, 0px));
+    scroll-padding-bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+  }
   body {
     @apply font-sans antialiased bg-background text-foreground;
     font-size-adjust: from-font;
+    overflow-wrap: break-word;
+  }
+  :where(a, code) {
+    overflow-wrap: anywhere;
+  }
+  img, video {
+    max-inline-size: 100%;
+  }
+  /* Garante que qualquer página filha de <Shell><main> respeite 100% da viewport em mobile (evita flex-col + mx-auto expandir pela largura intrínseca de tabelas) */
+  main[data-shell-main] > :where(div, section, article) {
+    inline-size: 100%;
+    min-inline-size: 0;
   }
   dialog:modal {
     overscroll-behavior: contain;
@@ -234,6 +274,31 @@
 }
 
 @layer utilities {
+  .no-scrollbar,
+  .scrollbar-none {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+  .no-scrollbar::-webkit-scrollbar,
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
+  }
+  /* Fade discreto nas extremidades de barras/abas roláveis horizontalmente (modern-web-guidance: tabs) */
+  .scroll-fade-x {
+    --cf-fade-size: 1.5rem;
+    scroll-padding-inline: var(--cf-fade-size);
+  }
+  @supports (animation-timeline: scroll(self inline)) {
+    .scroll-fade-x {
+      mask:
+        linear-gradient(black, black) no-clip subtract,
+        linear-gradient(to right, black, transparent) 0 0 / var(--cf-fade-start) 100% no-repeat no-clip,
+        linear-gradient(to right, transparent, black) 100% 0 / var(--cf-fade-end) 100% no-repeat no-clip;
+      animation: cf-reveal-fade-start linear both, cf-hide-fade-end linear both;
+      animation-timeline: scroll(self inline);
+      animation-range: 0 var(--cf-fade-size), calc(100% - var(--cf-fade-size)) 100%;
+    }
+  }
   .cv-auto-section {
     content-visibility: auto;
     contain-intrinsic-size: auto 640px;

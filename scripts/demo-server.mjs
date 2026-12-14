@@ -6089,10 +6089,10 @@ const DEFAULT_SITE_CONFIG = {
   ],
   gbpPlaceId: DEFAULT_CORPFLATS_PLACE_ID,
   gbpRatingValue: 4.9,
-  gbpReviewCount: 58,
+  gbpReviewCount: 60,
   gbpReviewsUrl: "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR",
-  gbpLastSyncedAt: "2026-12-10T05:32:45.640Z",
-  gbpSyncVersion: "2026-12-10-58-19",
+  gbpLastSyncedAt: "2026-12-14T04:30:27.106Z",
+  gbpSyncVersion: "2026-12-14-60-20",
   testimonials: [
     {
       id: 1,
@@ -6244,6 +6244,14 @@ const DEFAULT_SITE_CONFIG = {
       city: "Avaliação 5★ no Google",
       rating: 5,
       comment: "Finalizei minha estadia! Uma experiência verdadeiramente incrível. Flat super aconchegante, muito agradável, sem contar a praticidade da reserva e de todo processo. Com certeza, voltarei outras muitas vezes! (Translated by Google) I've finished my stay! A truly incredible experience. The apartment was super cozy and very pleasant, not to mention the ease of booking and the whole process. I will definitely be back many more times!",
+      avatar: ""
+    },
+    {
+      id: 20,
+      name: "JANCER CARLOS DE OLIVEIRA CANECA",
+      city: "Avaliação 5★ no Google",
+      rating: 5,
+      comment: "Excelente (Translated by Google) Excellent",
       avatar: ""
     }
   ],
@@ -18100,6 +18108,9 @@ export function mergeGuestRecords(target, source, database) {
   if (Array.isArray(source.tags)) {
     target.tags = Array.from(new Set([...(target.tags || []), ...source.tags]));
   }
+  if (source.createdManually) {
+    target.createdManually = true;
+  }
   if (source.preferences) {
     target.preferences = { ...(target.preferences || {}), ...source.preferences };
   }
@@ -20594,16 +20605,98 @@ export function reconcileAndMergeGuests(database, force = false) {
   };
 
   // 3.5a. Solicitantes e Agentes B2B nas reservas
+  let restoredThirdPartyRequesters = false;
   for (const r of (currentDb.reservations || [])) {
+    if (!r) continue;
     const reqInfo = r.requesterInfo || {};
-    const reqPhone = reqInfo.phone || r.requesterPhone || "";
-    const reqName = reqInfo.name || r.requesterName || "";
-    if (reqPhone && isValidPersonName(reqName)) {
+    const reqPhone = String(reqInfo.phone || reqInfo.whatsapp || r.requesterPhone || "").trim();
+    const reqName = String(reqInfo.name || r.requesterName || "").trim();
+    const reqDoc = String(reqInfo.cpf || reqInfo.document || r.requesterDocument || "").trim();
+    const reqEmail = String(reqInfo.email || r.requesterEmail || "").trim();
+    const isThirdPartyPersonRequester = Boolean(
+      r.requesterType === "other_person" &&
+      !r._deletedRequesterUnlinked &&
+      !r.agencyId &&
+      String(r.channel || "").toLowerCase() !== "b2b"
+    );
+
+    if (
+      isThirdPartyPersonRequester &&
+      isValidPersonName(reqName) &&
+      !isPlaceholderOrEmptyGuestName(reqName) &&
+      !isInternalOrForbiddenGuestPhone(reqPhone)
+    ) {
+      const reqCand = {
+        guestId: reqInfo.guestId ? Number(reqInfo.guestId) : null,
+        name: reqName,
+        fullName: reqName,
+        phone: reqPhone,
+        document: reqDoc,
+        email: reqEmail,
+        tags: ["solicitante_terceiro", "Solicitante"]
+      };
+      const isFormerDeletedReq = Boolean(r._formerRequesterGuestId && deletedIdsSet.has(Number(r._formerRequesterGuestId)));
+      if (!isFormerDeletedReq && !isDeleted(reqCand)) {
+        let matchedReq = findMatchingGuest(reqCand, deduplicated);
+        if (!matchedReq) {
+          const normReqNm = normalizeName(reqName);
+          const normReqDoc = normalizeDoc(reqDoc);
+          const normReqPh = normalizePhone(reqPhone);
+          matchedReq = deduplicated.find(g => {
+            if (!g || isDeleted(g)) return false;
+            const isReqTagged = Array.isArray(g.tags) && (g.tags.includes("solicitante_terceiro") || g.tags.includes("Solicitante"));
+            if (!isReqTagged) return false;
+            if (normalizeName(g.fullName || g.name || "") !== normReqNm) return false;
+            const gDoc = normalizeDoc(g.document || g.documentNumber || g.cpf);
+            if (normReqDoc && gDoc && normReqDoc !== gDoc) return false;
+            const gPh = normalizePhone(g.phone || g.whatsapp || g.phoneNumber);
+            if (normReqPh && normReqPh.length >= 8 && gPh && gPh.length >= 8 && !phonesMatch(normReqPh, gPh)) return false;
+            return true;
+          });
+        }
+        if (!matchedReq) {
+          const preferredId = Number(reqInfo.guestId);
+          let assignedId;
+          if (preferredId > 0 && !isNaN(preferredId) && !dedupById.has(preferredId) && !deletedIdsSet.has(preferredId)) {
+            assignedId = preferredId;
+            if (assignedId > runningSeedMaxId) runningSeedMaxId = assignedId;
+          } else {
+            assignedId = allocateNextGuestId();
+          }
+          matchedReq = {
+            id: assignedId,
+            guestCode: `HOSP-${String(assignedId).padStart(5, "0")}`,
+            name: reqName,
+            fullName: reqName,
+            phone: reqPhone,
+            email: reqEmail,
+            document: reqDoc,
+            documentNumber: reqDoc,
+            notes: "Cadastrado como solicitante da reserva",
+            tags: ["solicitante_terceiro", "Solicitante"],
+            createdAt: r.createdAt || new Date().toISOString()
+          };
+          deduplicated.push(matchedReq);
+          indexDedupGuest(matchedReq);
+          restoredThirdPartyRequesters = true;
+        } else {
+          mergeGuestRecords(matchedReq, reqCand);
+          indexDedupGuest(matchedReq);
+        }
+        if (!r.requesterInfo) {
+          r.requesterInfo = { name: reqName, phone: reqPhone, email: reqEmail, cpf: reqDoc };
+        }
+        if (Number(r.requesterInfo.guestId) !== Number(matchedReq.id)) {
+          r.requesterInfo.guestId = matchedReq.id;
+          restoredThirdPartyRequesters = true;
+        }
+      }
+    } else if (reqPhone && isValidPersonName(reqName)) {
       linkPhoneToReservationOrGuest({
         phone: reqPhone,
         name: reqName,
-        document: reqInfo.cpf || reqInfo.document,
-        email: reqInfo.email || r.requesterEmail,
+        document: reqDoc,
+        email: reqEmail,
         companyName: r.companyName || r.agencyTradeName || r.agencyName,
         createIfMissing: false,
         tags: ["Solicitante"]
@@ -20686,6 +20779,7 @@ export function reconcileAndMergeGuests(database, force = false) {
     if (r.guestId) activeLinkedGuestIds.add(Number(r.guestId));
     if (r.guest2Id) activeLinkedGuestIds.add(Number(r.guest2Id));
     if (r.guest3Id) activeLinkedGuestIds.add(Number(r.guest3Id));
+    if (r.requesterInfo?.guestId) activeLinkedGuestIds.add(Number(r.requesterInfo.guestId));
     if (Array.isArray(r.compositeGuestIds)) {
       for (const cid of r.compositeGuestIds) {
         if (cid) activeLinkedGuestIds.add(Number(cid));
@@ -20714,10 +20808,17 @@ export function reconcileAndMergeGuests(database, force = false) {
   const filteredDeduplicated = deduplicated.filter(g => {
     if (!g) return false;
     const gId = Number(g.id);
-    if (activeLinkedGuestIds.has(gId) || g.createdManually) return true;
     const gDoc = normalizeDoc(g.document || g.documentNumber);
     const gPhone = normalizePhone(g.phone || g.phoneNumber);
     const gEmail = String(g.email || "").trim();
+    const isProtectedThirdPartyRequester = Boolean(
+      Array.isArray(g.tags) &&
+      g.tags.includes("solicitante_terceiro") &&
+      !isPlaceholderOrEmptyGuestName(g.fullName || g.name || "") &&
+      !isForbiddenTestOrInternalGuestName(g.fullName || g.name || "") &&
+      (gDoc || gPhone || gEmail || activeLinkedGuestIds.has(gId))
+    );
+    if (activeLinkedGuestIds.has(gId) || g.createdManually || isProtectedThirdPartyRequester) return true;
     if (!gDoc && !gPhone && !gEmail) return false;
     if (isFullDatabase) return false;
     return true;
@@ -20874,7 +20975,7 @@ export function reconcileAndMergeGuests(database, force = false) {
     cachedEnrichedGuestsLength = -1;
     cachedEnrichedGuestsTimestamp = 0;
   }
-  return didHeal;
+  return Boolean(didHeal || restoredThirdPartyRequesters);
 }
 
 
@@ -52301,10 +52402,10 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
 
   // Upsert do Solicitante Terceiro no CRM quando aplicável (sem criar fantasma para nome pendente)
   let resolvedRequesterGuestId = requesterInfo?.guestId ? Number(requesterInfo.guestId) : null;
+  let syncedPkgRequesterGuest = null;
   const shouldUpsertThirdPartyReq = Boolean(
     requesterType === "other_person" &&
     !isB2b &&
-    !resolvedCompany &&
     solName &&
     !safeIsPlaceholderGuest(solName)
   );
@@ -52322,7 +52423,10 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
         notes: "Cadastrado como solicitante do pacote multi-flat",
         tags: ["solicitante_terceiro"]
       }, { isB2b });
-      if (reqUpserted?.guest?.id) resolvedRequesterGuestId = reqUpserted.guest.id;
+      if (reqUpserted?.guest?.id) {
+        resolvedRequesterGuestId = reqUpserted.guest.id;
+        syncedPkgRequesterGuest = reqUpserted.guest;
+      }
     } else {
       let reqGuest = db.guests.find((g) =>
         g && (
@@ -52349,6 +52453,7 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
         db.guests.push(reqGuest);
       }
       resolvedRequesterGuestId = reqGuest.id;
+      syncedPkgRequesterGuest = reqGuest;
     }
   }
 
@@ -53180,12 +53285,29 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
 
   saveDatabase("pms_package_created");
 
+  const finalSyncedPkgReqGuest = resolvedRequesterGuestId
+    ? ((db.guests || []).find((g) => g && Number(g.id) === Number(resolvedRequesterGuestId)) || syncedPkgRequesterGuest || null)
+    : (syncedPkgRequesterGuest || null);
+  const pkgSyncedGuestIds = new Set();
+  if (finalSyncedPkgReqGuest?.id) pkgSyncedGuestIds.add(Number(finalSyncedPkgReqGuest.id));
+  for (const cr of createdReservations) {
+    if (cr?.guestId) pkgSyncedGuestIds.add(Number(cr.guestId));
+    if (Array.isArray(cr?.guests)) {
+      for (const rg of cr.guests) {
+        if (rg?.guestId) pkgSyncedGuestIds.add(Number(rg.guestId));
+      }
+    }
+  }
+  const syncedPkgGuests = (db.guests || []).filter((g) => g && pkgSyncedGuestIds.has(Number(g.id)));
+
   return {
     packageCode: pkgCode,
     reservations: createdReservations,
     summary: computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix }),
     faturadoPackage: faturadoPackageResult,
-    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null
+    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null,
+    syncedRequesterGuest: finalSyncedPkgReqGuest,
+    syncedGuests: syncedPkgGuests
   };
 }
 
@@ -53268,7 +53390,9 @@ app.post("/api/pms/reservations/package", async (req, res) => {
       reservations: result.reservations,
       reservation: result.reservations[0],
       faturadoPackage: result.faturadoPackage || null,
-      syncedCompany: result.syncedCompany || null
+      syncedCompany: result.syncedCompany || null,
+      syncedRequesterGuest: result.syncedRequesterGuest || null,
+      syncedGuests: Array.isArray(result.syncedGuests) ? result.syncedGuests : []
     });
   } catch (err) {
     return res.status(err.statusCode || 500).json({
@@ -54010,7 +54134,8 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     : null;
 
   let resolvedRequesterGuestId = requesterInfo?.guestId ? Number(requesterInfo.guestId) : (primaryExisting?.requesterInfo?.guestId || null);
-  if (requesterType === "other_person" && !isB2b && !resolvedCompany && solName && !safeIsPlaceholderGuest(solName) && typeof upsertCrmGuestProfile === "function") {
+  let syncedUpdatedPkgRequesterGuest = null;
+  if (requesterType === "other_person" && !isB2b && solName && !safeIsPlaceholderGuest(solName) && typeof upsertCrmGuestProfile === "function") {
     const reqUpserted = upsertCrmGuestProfile(db, {
       guestId: resolvedRequesterGuestId,
       name: solName,
@@ -54019,9 +54144,14 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       document: solDoc,
       companyId: resolvedCompany?.id || null,
       companyName: resolvedCompany?.corporateName || companyName || "",
-      companyCnpj: resolvedCompany?.cnpj || companyCnpj || ""
+      companyCnpj: resolvedCompany?.cnpj || companyCnpj || "",
+      notes: "Cadastrado como solicitante do pacote multi-flat",
+      tags: ["solicitante_terceiro"]
     }, { isB2b });
-    if (reqUpserted?.guest?.id) resolvedRequesterGuestId = reqUpserted.guest.id;
+    if (reqUpserted?.guest?.id) {
+      resolvedRequesterGuestId = reqUpserted.guest.id;
+      syncedUpdatedPkgRequesterGuest = reqUpserted.guest;
+    }
   }
 
   let resolvedPkgCompanyRequesterId = String(payload.companyRequesterId || requesterInfo?.companyRequesterId || primaryExisting?.companyRequesterId || "").trim() || null;
@@ -54062,12 +54192,50 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
 
   let nextResId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
   const touchedReservations = [];
+  const pkgGuestDiffMetaByResId = new Map();
 
   for (let idx = 0; idx < rateioResult.items.length; idx++) {
     const draft = rateioResult.items[idx];
     const item = draft.rawItem || {};
     const flat = draft.flat;
     const existingRes = draft.existingRes || null;
+
+    if (existingRes) {
+      const prevCompPhones = new Map();
+      const prevCompLater = new Map();
+      if (Array.isArray(existingRes.guests)) {
+        existingRes.guests.forEach((pg, pgi) => {
+          if (!pg || pgi === 0) return;
+          const pIdx = Number(pg.index) > 1 ? Number(pg.index) : pgi + 1;
+          prevCompPhones.set(pIdx, String(pg.phone || pg.whatsapp || "").trim());
+          prevCompLater.set(
+            pIdx,
+            Boolean(
+              pg.informLater ||
+              (pIdx === 2 && existingRes.guest2InformLater) ||
+              (pIdx === 3 && existingRes.guest3InformLater) ||
+              !String(pg.name || "").trim() ||
+              safeIsPlaceholderGuest(pg.name)
+            )
+          );
+        });
+      }
+      pkgGuestDiffMetaByResId.set(String(existingRes.id), {
+        isNewSibling: false,
+        oldStatus: String(existingRes.status || "").toLowerCase().trim(),
+        oldGuestPending: Boolean(
+          existingRes.guestPending ||
+          existingRes.informGuestsLater ||
+          !String(existingRes.guestName || "").trim() ||
+          isPendingGuestName(existingRes.guestName)
+        ),
+        oldGuest1PhoneRaw: String(
+          existingRes.guestPhone || existingRes.guests?.[0]?.phone || existingRes.guests?.[0]?.whatsapp || ""
+        ).trim(),
+        oldCompanionPhones: prevCompPhones,
+        oldCompanionInformLater: prevCompLater
+      });
+    }
 
     const reqIsGuest1 = Boolean(
       idx === 0 &&
@@ -54637,6 +54805,14 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
         description: `Novo flat (Flat ${flat.number}) adicionado ao pacote ${pkgCode}`
       });
       db.reservations.unshift(newSibling);
+      pkgGuestDiffMetaByResId.set(String(newSibling.id), {
+        isNewSibling: true,
+        oldStatus: "",
+        oldGuestPending: true,
+        oldGuest1PhoneRaw: "",
+        oldCompanionPhones: new Map(),
+        oldCompanionInformLater: new Map()
+      });
       if (typeof syncCleaningCardsForConfirmedReservation === "function") {
         syncCleaningCardsForConfirmedReservation(db, newSibling);
       }
@@ -54807,16 +54983,203 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
     }
   }
 
+  // Disparo automático da régua individual para hóspedes recém-cadastrados / atualizados em pacotes confirmados
+  // (ex.: pacotes OTA/PMS em que o gestor preenche nome e telefone de um flat ou acompanhante via edição do pacote)
+  if (!isActiveUnpaidPreResPkg && payload.sendWhatsapp !== false) {
+    const hasPhoneReceivedPkgInitialInstructions = (resItem, rawPhone, guestIdx) => {
+      if (!resItem || !rawPhone) return false;
+      const cleanDigits = cleanWhatsAppPhone(rawPhone);
+      if (cleanDigits && resItem[`pkgGuestInstrSent_${guestIdx}_${cleanDigits}`]) {
+        return true;
+      }
+      const rawDigits = String(rawPhone).replace(/\D/g, "");
+      if (rawDigits && resItem[`pkgGuestInstrSent_${guestIdx}_${rawDigits}`]) {
+        return true;
+      }
+      const rCodeUp = String(resItem.code || "").trim().toUpperCase();
+      const rIdStr = resItem.id !== undefined && resItem.id !== null ? String(resItem.id) : "";
+      return (db.whatsappHistory || []).some((h) => {
+        if (!h || !isWaHistoryStatusDispatched(h.status)) return false;
+        const hCode = String(h.reservationCode || "").trim().toUpperCase();
+        const hId = h.reservationId !== undefined && h.reservationId !== null ? String(h.reservationId) : "";
+        const isSameRes = (rCodeUp && hCode === rCodeUp) || (rIdStr && (hId === rIdStr || hCode === rIdStr));
+        if (!isSameRes) return false;
+        if ((h.recipientType || "") === "requester" || h.recipientRole === "solicitante") return false;
+        if (
+          h.triggerEvent !== "reservation_created" &&
+          h.triggerEvent !== "payment_confirmed" &&
+          h.triggerEvent !== "sameday_reservation"
+        ) {
+          return false;
+        }
+        return Boolean(h.guestPhone || h.phone) && matchClientPhone(h.guestPhone || h.phone, rawPhone);
+      });
+    };
+
+    for (const pkgRes of touchedReservations) {
+      if (!pkgRes || !isPackageItemActive(pkgRes) || isPreReservationBlocked(pkgRes)) continue;
+      const stLowerPkg = String(pkgRes.status || "").toLowerCase().trim();
+      if (
+        stLowerPkg === "pre_reserva" ||
+        stLowerPkg === "pendente" ||
+        stLowerPkg === "pending_payment" ||
+        stLowerPkg === "cancelada" ||
+        stLowerPkg === "cancelled" ||
+        stLowerPkg === "cancelado" ||
+        stLowerPkg === "expirada" ||
+        stLowerPkg === "expired" ||
+        stLowerPkg === "no_show"
+      ) {
+        continue;
+      }
+
+      const meta = pkgGuestDiffMetaByResId.get(String(pkgRes.id)) || {
+        isNewSibling: false,
+        oldStatus: "",
+        oldGuestPending: false,
+        oldGuest1PhoneRaw: "",
+        oldCompanionPhones: new Map(),
+        oldCompanionInformLater: new Map()
+      };
+      const wasPreResOrExpired =
+        meta.oldStatus === "pre_reserva" ||
+        meta.oldStatus === "pendente" ||
+        meta.oldStatus === "pending_payment" ||
+        meta.oldStatus === "expirada" ||
+        meta.oldStatus === "expired";
+
+      const indicesToDispatch = [];
+      const newG1PhoneRaw = String(pkgRes.guestPhone || pkgRes.guests?.[0]?.phone || pkgRes.guests?.[0]?.whatsapp || "").trim();
+      const newG1PhoneDigits = newG1PhoneRaw.replace(/\D/g, "");
+      const g1IsNamedAndReady = Boolean(
+        !pkgRes.guestPending &&
+        !pkgRes.informGuestsLater &&
+        String(pkgRes.guestName || "").trim() &&
+        !isPendingGuestName(pkgRes.guestName)
+      );
+      const oldG1HasDigits = meta.oldGuest1PhoneRaw.replace(/\D/g, "").length >= 8;
+      const g1PhoneChanged = Boolean(
+        newG1PhoneDigits.length >= 10 &&
+        (!oldG1HasDigits || !matchClientPhone(newG1PhoneRaw, meta.oldGuest1PhoneRaw))
+      );
+
+      if (
+        g1IsNamedAndReady &&
+        newG1PhoneDigits.length >= 10 &&
+        (meta.isNewSibling || wasPreResOrExpired || meta.oldGuestPending || g1PhoneChanged) &&
+        !hasPhoneReceivedPkgInitialInstructions(pkgRes, newG1PhoneRaw, 1)
+      ) {
+        indicesToDispatch.push(1);
+      }
+
+      if (Array.isArray(pkgRes.guests)) {
+        const maxOccPkg = Math.max(1, Math.min(3, Number(pkgRes.guestCount || pkgRes.adults) || 1));
+        for (let gi = 1; gi < Math.min(maxOccPkg, pkgRes.guests.length); gi++) {
+          const gComp = pkgRes.guests[gi];
+          if (!gComp) continue;
+          const gIdx = Number(gComp.index) > 1 ? Number(gComp.index) : gi + 1;
+          const compLaterNow = Boolean(
+            gComp.informLater ||
+            (gIdx === 2 && pkgRes.guest2InformLater) ||
+            (gIdx === 3 && pkgRes.guest3InformLater)
+          );
+          const compNameNow = String(gComp.name || "").trim();
+          const compPhoneNow = String(gComp.phone || gComp.whatsapp || "").trim();
+          const compDigitsNow = compPhoneNow.replace(/\D/g, "");
+          if (compLaterNow || !compNameNow || safeIsPlaceholderGuest(compNameNow) || compDigitsNow.length < 10) continue;
+          const isSameAsG1 = Boolean(newG1PhoneRaw && matchClientPhone(compPhoneNow, newG1PhoneRaw));
+          if (isSameAsG1) continue;
+
+          const oldCompPhoneRaw = meta.oldCompanionPhones.get(gIdx) || "";
+          const oldCompHasDigits = oldCompPhoneRaw.replace(/\D/g, "").length >= 8;
+          const oldCompWasLater = Boolean(meta.oldCompanionInformLater.get(gIdx));
+          const compPhoneChanged = !oldCompHasDigits || !matchClientPhone(compPhoneNow, oldCompPhoneRaw);
+
+          if (
+            (meta.isNewSibling || wasPreResOrExpired || oldCompWasLater || compPhoneChanged) &&
+            !hasPhoneReceivedPkgInitialInstructions(pkgRes, compPhoneNow, gIdx)
+          ) {
+            indicesToDispatch.push(gIdx);
+          }
+        }
+      }
+
+      if (g1IsNamedAndReady && (meta.isNewSibling || wasPreResOrExpired || meta.oldGuestPending) && !ctx.suppressExternalSend) {
+        dispatchConfirmedReservationToReceptionAndGarage(pkgRes, "pms_package_guest_registered").catch(() => {});
+      }
+
+      if (indicesToDispatch.length > 0) {
+        pkgRes.guestPhoneUpdatedAt = nowIso;
+        if (Array.isArray(pkgRes.guestPhoneCorrectionRequests)) {
+          const idxSet = new Set(indicesToDispatch);
+          for (const corrReq of pkgRes.guestPhoneCorrectionRequests) {
+            if (!corrReq || corrReq.status === "resolved") continue;
+            const gIdxMatch = Number(corrReq.guestIndex) || 1;
+            if (idxSet.has(gIdxMatch)) {
+              corrReq.status = "resolved";
+              corrReq.resolvedAt = nowIso;
+              corrReq.resolvedSource = "pms_package_edit";
+            }
+          }
+          if (!pkgRes.guestPhoneCorrectionRequests.some((c) => c && (c.status === "awaiting_reply" || c.status === "pending"))) {
+            pkgRes.guestPhoneInvalid = false;
+          }
+        }
+        console.log(`[WhatsApp Package Edit] Hóspede(s) [${indicesToDispatch.join(", ")}] cadastrado(s)/atualizado(s) no pacote ${pkgCode} (${pkgRes.code} • Flat ${pkgRes.flatNumber}). Disparando régua inicial.`);
+        try {
+          await dispatchIndividualFlatGuestInstructions(db, [pkgRes], baseUrl, {
+            onlyGuestIndices: indicesToDispatch,
+            cleanWhatsAppPhone,
+            sendZapiMessage,
+            sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+            sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+            hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+            checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+            createNotification: typeof createNotification === "function" ? createNotification : undefined,
+            scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((targetDb) => scheduleUpcomingReservationTriggers(targetDb, saveDatabase)) : undefined,
+            appendMessageToConversation,
+            saveDatabase,
+            suppressExternalSend: Boolean(ctx.suppressExternalSend)
+          });
+        } catch (pkgGuestErr) {
+          console.warn(`[WhatsApp Package Edit] Erro ao enviar régua inicial para ${pkgRes.code}:`, pkgGuestErr?.message || pkgGuestErr);
+        }
+      }
+    }
+  }
+
   try {
     scheduleUpcomingReservationTriggers(db, saveDatabase);
   } catch (_) {}
+  try {
+    if (typeof invalidateGuestCache === "function") invalidateGuestCache();
+    if (typeof markGuestReconciliationDirty === "function") markGuestReconciliationDirty();
+    if (typeof reconcileAndMergeGuests === "function") reconcileAndMergeGuests(db);
+  } catch (_) {}
   saveDatabase("package_updated");
+
+  const finalSyncedUpdatedPkgReqGuest = resolvedRequesterGuestId
+    ? ((db.guests || []).find((g) => g && Number(g.id) === Number(resolvedRequesterGuestId)) || syncedUpdatedPkgRequesterGuest || null)
+    : (syncedUpdatedPkgRequesterGuest || null);
+  const updatedPkgSyncedIds = new Set();
+  if (finalSyncedUpdatedPkgReqGuest?.id) updatedPkgSyncedIds.add(Number(finalSyncedUpdatedPkgReqGuest.id));
+  for (const fr of finalList) {
+    if (fr?.guestId) updatedPkgSyncedIds.add(Number(fr.guestId));
+    if (Array.isArray(fr?.guests)) {
+      for (const rg of fr.guests) {
+        if (rg?.guestId) updatedPkgSyncedIds.add(Number(rg.guestId));
+      }
+    }
+  }
+  const syncedUpdatedPkgGuests = (db.guests || []).filter((g) => g && updatedPkgSyncedIds.has(Number(g.id)));
 
   return {
     packageCode: pkgCode,
     reservations: finalList,
     summary: computePackageSummary(db, pkgCode, { baseUrl, computeCardAmountFromPix }),
-    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null
+    syncedCompany: pkgCrmSyncResult?.company || resolvedCompany || null,
+    syncedRequesterGuest: finalSyncedUpdatedPkgReqGuest,
+    syncedGuests: syncedUpdatedPkgGuests
   };
 }
 
@@ -54837,7 +55200,9 @@ app.put("/api/pms/packages/:packageId", async (req, res) => {
       packageSummary: result.summary,
       reservations: result.reservations,
       reservation: result.reservations.find((r) => isPackageItemActive(r)) || result.reservations[0],
-      syncedCompany: result.syncedCompany || null
+      syncedCompany: result.syncedCompany || null,
+      syncedRequesterGuest: result.syncedRequesterGuest || null,
+      syncedGuests: Array.isArray(result.syncedGuests) ? result.syncedGuests : []
     });
   } catch (err) {
     return res.status(err.statusCode || 500).json({
@@ -56271,13 +56636,26 @@ app.post("/api/pms/reservations", async (req, res) => {
   const reqSource = req.body.source || "PMS Calendário";
 
   // Upsert do Solicitante Terceiro no CRM caso aplicável
-  let finalRequesterInfo = requesterInfo ? { ...requesterInfo } : null;
+  let finalRequesterInfo = requesterInfo
+    ? { ...requesterInfo }
+    : (requesterType === "other_person" && String(req.body.requesterName || "").trim()
+        ? {
+            name: String(req.body.requesterName || "").trim(),
+            phone: String(req.body.requesterPhone || "").trim(),
+            email: String(req.body.requesterEmail || "").trim(),
+            cpf: String(req.body.requesterDocument || "").trim()
+          }
+        : null);
+  let syncedRequesterGuestOnCreate = null;
   if (requesterType === "other_person" && finalRequesterInfo && finalRequesterInfo.name) {
     const reqName = (finalRequesterInfo.name || "").trim();
-    const reqPhone = (finalRequesterInfo.phone || finalRequesterInfo.whatsapp || "").trim();
-    const reqEmail = formatEmailList(finalRequesterInfo.email || "") || (finalRequesterInfo.email || "").trim();
-    const reqDoc = (finalRequesterInfo.cpf || finalRequesterInfo.document || "").trim();
+    const reqPhone = (finalRequesterInfo.phone || finalRequesterInfo.whatsapp || req.body.requesterPhone || "").trim();
+    const reqEmail = formatEmailList(finalRequesterInfo.email || req.body.requesterEmail || "") || (finalRequesterInfo.email || req.body.requesterEmail || "").trim();
+    const reqDoc = (finalRequesterInfo.cpf || finalRequesterInfo.document || req.body.requesterDocument || "").trim();
+    finalRequesterInfo.name = reqName;
+    finalRequesterInfo.phone = reqPhone;
     finalRequesterInfo.email = reqEmail;
+    finalRequesterInfo.cpf = reqDoc;
 
     const reqUpserted = upsertCrmGuestProfile(db, {
       guestId: finalRequesterInfo.guestId,
@@ -56292,6 +56670,7 @@ app.post("/api/pms/reservations", async (req, res) => {
     }, { isB2b });
     if (reqUpserted?.guest?.id) {
       finalRequesterInfo.guestId = reqUpserted.guest.id;
+      syncedRequesterGuestOnCreate = reqUpserted.guest;
     }
   }
 
@@ -57110,7 +57489,8 @@ app.post("/api/pms/reservations", async (req, res) => {
   const createResponsePayload = {
     ...newReservation,
     syncedCompany: crmSyncOnCreate?.company || resolvedCompany || null,
-    syncedGuest: crmSyncOnCreate?.guest || guest || null
+    syncedGuest: crmSyncOnCreate?.guest || guest || null,
+    syncedRequesterGuest: syncedRequesterGuestOnCreate || (newReservation.requesterInfo?.guestId && db.guests ? db.guests.find(g => g && Number(g.id) === Number(newReservation.requesterInfo.guestId)) || null : null)
   };
 
   if (process.env.NODE_ENV === "test") {
@@ -58415,10 +58795,20 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const oldGuestId = r.guestId;
   const oldGuestObj = oldGuestId ? (db.guests || []).find(g => g && Number(g.id) === Number(oldGuestId)) : null;
   const oldGuestName = r.guestName;
+  const oldWasGuestPendingOrLater = Boolean(
+    r.guestPending ||
+    r.informGuestsLater ||
+    !String(r.guestName || "").trim() ||
+    isPendingGuestName(r.guestName)
+  );
   const oldGuestPhoneTopRaw = String(r.guestPhone || "").trim();
   const oldGuestPhoneSlot1Raw = String(r.guests?.[0]?.phone || r.guests?.[0]?.whatsapp || "").trim();
   const oldGuestPhone = oldGuestPhoneTopRaw.replace(/\D/g, "");
   const oldRecipientsBeforePut = getReservationRecipients(r, db);
+  const oldStayPhoneEligibleBeforePut = Boolean(
+    oldRecipientsBeforePut.guest?.stayCleanDigits &&
+    oldRecipientsBeforePut.guest.stayCleanDigits.length >= 10
+  );
   const oldRequesterPhoneRaw = String(oldRecipientsBeforePut.requester?.phone || "").trim();
   const oldRequesterPhoneDigits = oldRequesterPhoneRaw.replace(/\D/g, "");
   const oldRequesterEmailNorm = String(oldRecipientsBeforePut.requester?.email || "").trim().toLowerCase();
@@ -58427,12 +58817,23 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   const oldRequesterCompanyId = r.companyId ? Number(r.companyId) : null;
   const oldCompanyRequesterId = String(r.companyRequesterId || r.requesterInfo?.companyRequesterId || "").trim();
   const oldCompanionPhonesByIndex = new Map();
+  const oldCompanionInformLaterByIndex = new Map();
   if (Array.isArray(r.guests)) {
     r.guests.forEach((g, idx) => {
       if (!g || idx === 0) return;
       const gIdx = Number(g.index) > 1 ? Number(g.index) : idx + 1;
       const rawCompP = String(g.phone || g.whatsapp || "").trim();
       oldCompanionPhonesByIndex.set(gIdx, rawCompP);
+      oldCompanionInformLaterByIndex.set(
+        gIdx,
+        Boolean(
+          g.informLater ||
+          (gIdx === 2 && r.guest2InformLater) ||
+          (gIdx === 3 && r.guest3InformLater) ||
+          !String(g.name || "").trim() ||
+          isPendingGuestName(g.name)
+        )
+      );
     });
   }
   const oldTotalAmount = Number(r.totalAmount) || 0;
@@ -58621,7 +59022,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     "adults", "children", "notes", "prefersHighFloor", "twinBeds",
     "extraMattress", "specialRequests", "isMonthlyGuest", "clientType", "includeBreakfast",
     "autoEmitInvoice", "earlyCheckinAuthorized", "receptionNotes",
-    "guestCount", "guests", "guestDocument", "guestPhone", "guestEmail", "requesterType", "requesterName", "requesterPhone", "requesterEmail", "requesterDocument", "requesterInfo", "requesterIsGuest1", "companyRequesterId", "hideFinancialForGuest",
+    "guestCount", "guests", "guestDocument", "guestPhone", "guestEmail", "informGuestsLater", "guest2InformLater", "guest3InformLater", "requesterType", "requesterName", "requesterPhone", "requesterEmail", "requesterDocument", "requesterInfo", "requesterIsGuest1", "companyRequesterId", "hideFinancialForGuest",
     "companyId", "companyName", "companyCnpj", "companyAddress", "companyNumber", "companyComplement", "companyNeighborhood", "companyCep", "companyCity", "companyState", "companyIbgeCode", "costCenter",
     "agencyId", "agencyName", "agencyTradeName", "agencyCorporateName", "agencyCnpj", "agencyPosUnit", "agencyAgentName", "agencyAgentEmail", "agencyAgentPhone",
     "b2bReservationNumber", "externalReservationNumber", "b2bLocatorRloc", "b2bOriginType",
@@ -59201,52 +59602,35 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
 
   // Upsert do Solicitante Terceiro no CRM ao atualizar reserva
-  if (r.requesterType === "other_person" && r.requesterInfo && r.requesterInfo.name) {
-    const reqName = (r.requesterInfo.name || "").trim();
-    const reqPhone = (r.requesterInfo.phone || "").trim();
-    const reqEmail = (r.requesterInfo.email || "").trim();
-    const reqDoc = (r.requesterInfo.cpf || r.requesterInfo.document || "").trim();
-
-    if (!db.guests) db.guests = [];
-
-    let reqGuest = db.guests.find(g =>
-      (r.requesterInfo.guestId && g.id === Number(r.requesterInfo.guestId)) ||
-      (reqDoc && (g.document === reqDoc || g.documentNumber === reqDoc)) ||
-      (reqPhone && g.phone === reqPhone) ||
-      (reqName && g.name && g.name.toLowerCase() === reqName.toLowerCase())
-    );
-
-    if (!reqGuest) {
-      reqGuest = {
-        id: db.guests.length > 0 ? Math.max(...db.guests.map(g => g.id)) + 1 : 1,
-        name: reqName,
-        fullName: reqName,
-        phone: reqPhone,
-        email: reqEmail,
-        document: reqDoc,
-        documentNumber: reqDoc,
-        city: "",
+  let syncedRequesterGuestOnPut = null;
+  if (r.requesterType === "other_person") {
+    const putReqName = String(r.requesterInfo?.name || r.requesterName || "").trim();
+    const putReqPhone = String(r.requesterInfo?.phone || r.requesterInfo?.whatsapp || r.requesterPhone || "").trim();
+    const putReqEmail = formatEmailList(r.requesterInfo?.email || r.requesterEmail || "") || String(r.requesterInfo?.email || r.requesterEmail || "").trim();
+    const putReqDoc = String(r.requesterInfo?.cpf || r.requesterInfo?.document || r.requesterDocument || "").trim();
+    if (putReqName && !isPlaceholderOrEmptyGuestName(putReqName)) {
+      if (!db.guests) db.guests = [];
+      if (!r.requesterInfo) r.requesterInfo = {};
+      r.requesterInfo.name = putReqName;
+      r.requesterInfo.phone = putReqPhone;
+      r.requesterInfo.email = putReqEmail;
+      r.requesterInfo.cpf = putReqDoc;
+      const reqUpsertedPut = upsertCrmGuestProfile(db, {
+        guestId: r.requesterInfo.guestId,
+        name: putReqName,
+        phone: putReqPhone,
+        email: getPrimaryEmail(putReqEmail) || putReqEmail,
+        document: putReqDoc,
+        companyId: r.companyId ? Number(r.companyId) : null,
         companyName: r.companyName || "",
         notes: "Cadastrado como solicitante da reserva",
-        tags: ["solicitante_terceiro"],
-        isMonthlyGuest: false,
-        clientType: "avulso",
-        autoEmitInvoice: false,
-        createdAt: new Date().toISOString()
-      };
-      db.guests.push(reqGuest);
-    } else {
-      if (reqPhone && !reqGuest.phone) reqGuest.phone = reqPhone;
-      if (reqEmail && !reqGuest.email) reqGuest.email = reqEmail;
-      if (reqDoc && !reqGuest.document) {
-        reqGuest.document = reqDoc;
-        reqGuest.documentNumber = reqDoc;
-      }
-      if (Array.isArray(reqGuest.tags) && !reqGuest.tags.includes("solicitante_terceiro")) {
-        reqGuest.tags.push("solicitante_terceiro");
+        tags: ["solicitante_terceiro"]
+      }, { isB2b: String(r.channel || "").toLowerCase() === "b2b" });
+      if (reqUpsertedPut?.guest?.id) {
+        r.requesterInfo.guestId = reqUpsertedPut.guest.id;
+        syncedRequesterGuestOnPut = reqUpsertedPut.guest;
       }
     }
-    r.requesterInfo.guestId = reqGuest.id;
   }
 
   // Upsert dos hóspedes acompanhantes (2º e 3º hóspedes) no CRM ao atualizar reserva
@@ -60160,15 +60544,30 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
   if (req.body.guestName !== undefined) {
     const cleanInputName = String(req.body.guestName || "").trim();
-    if (!cleanInputName || isPendingGuestName(cleanInputName)) {
+    if (req.body.informGuestsLater === true || !cleanInputName || isPendingGuestName(cleanInputName)) {
       r.guestName = "A Definir (Aguardando Solicitante)";
       r.guestPending = true;
+      if (req.body.informGuestsLater === true) {
+        r.informGuestsLater = true;
+      }
     } else {
       r.guestName = cleanInputName;
       r.guestPending = false;
+      r.informGuestsLater = false;
     }
-  } else if (!isPendingGuestName(r.guestName)) {
-    r.guestPending = false;
+  } else if (req.body.informGuestsLater === true) {
+    r.guestPending = true;
+    r.informGuestsLater = true;
+  } else {
+    const fallbackSlot0Name = String(req.body.guests?.[0]?.name || "").trim();
+    if ((!r.guestName || isPendingGuestName(r.guestName)) && fallbackSlot0Name && !isPendingGuestName(fallbackSlot0Name)) {
+      r.guestName = fallbackSlot0Name;
+      r.guestPending = false;
+      r.informGuestsLater = false;
+    } else if (!isPendingGuestName(r.guestName)) {
+      r.guestPending = false;
+      r.informGuestsLater = false;
+    }
   }
 
   // Sincroniza com o hóspede no CRM somente se o nome for compatível com a pessoa da reserva (sem colisão por primeiro nome isolado)
@@ -60245,6 +60644,35 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     r.guests[0].phone = r.guestPhone || "";
     r.guests[0].cpf = r.guestDocument || "";
     r.guests[0].email = r.guestEmail || "";
+    if (!r.guestPending && !r.informGuestsLater) {
+      r.guests[0].informLater = false;
+    } else if (r.informGuestsLater) {
+      r.guests[0].informLater = true;
+    }
+    for (let gi = 1; gi < r.guests.length; gi++) {
+      const compSlot = r.guests[gi];
+      if (!compSlot || typeof compSlot !== "object") continue;
+      const gIdx = Number(compSlot.index) > 1 ? Number(compSlot.index) : gi + 1;
+      const rawInComp = Array.isArray(req.body.guests)
+        ? (req.body.guests.find((ig, ii) => ig && Number(ig.index || ig.order || ii + 1) === gIdx) || req.body.guests[gi])
+        : null;
+      const explicitLaterFlag = Boolean(
+        (gIdx === 2 && req.body.guest2InformLater === true) ||
+        (gIdx === 3 && req.body.guest3InformLater === true) ||
+        rawInComp?.informLater === true
+      );
+      const compSlotName = String(compSlot.name || "").trim();
+      const hasValidCompName = Boolean(compSlotName && !isPendingGuestName(compSlotName));
+      if (!explicitLaterFlag && hasValidCompName) {
+        compSlot.informLater = false;
+        if (gIdx === 2) r.guest2InformLater = false;
+        if (gIdx === 3) r.guest3InformLater = false;
+      } else if (explicitLaterFlag) {
+        compSlot.informLater = true;
+        if (gIdx === 2) r.guest2InformLater = true;
+        if (gIdx === 3) r.guest3InformLater = true;
+      }
+    }
   }
 
   if (req.body.invoiceRecipientType !== undefined && req.body.nfRecipientType === undefined) {
@@ -60945,9 +61373,18 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       const compDigits = rawCompPhone.replace(/\D/g, "").replace(/^55/, "");
       const oldCompPhoneRaw = oldCompanionPhonesByIndex.get(gIdx) || "";
       const oldCompHasDigits = oldCompPhoneRaw.replace(/\D/g, "").length >= 8;
+      const oldCompWasLater = Boolean(oldCompanionInformLaterByIndex.get(gIdx));
+      const compIsReadyNow = Boolean(
+        !g.informLater &&
+        !(gIdx === 2 && r.guest2InformLater) &&
+        !(gIdx === 3 && r.guest3InformLater) &&
+        String(g.name || "").trim() &&
+        !isPendingGuestName(g.name)
+      );
       const didCompPhoneChange = compDigits.length >= 10 && (!oldCompHasDigits || !matchClientPhone(rawCompPhone, oldCompPhoneRaw));
+      const didCompUnlockNow = compDigits.length >= 10 && compIsReadyNow && oldCompWasLater;
       const isSameAsPrimary = Boolean(newGuestPhoneRaw && matchClientPhone(rawCompPhone, newGuestPhoneRaw));
-      if (didCompPhoneChange && !isSameAsPrimary) {
+      if ((didCompPhoneChange || didCompUnlockNow) && !isSameAsPrimary) {
         const alreadyReceivedConf = (db.whatsappHistory || []).some(h => {
           if (!h) return false;
           const hCode = String(h.reservationCode || "").toUpperCase();
@@ -60992,6 +61429,24 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
 
   const newRecipientsAfterPut = getReservationRecipients(r, db);
+  const newStayPhoneEligibleAfterPut = Boolean(
+    newRecipientsAfterPut.guest?.stayCleanDigits &&
+    newRecipientsAfterPut.guest.stayCleanDigits.length >= 10
+  );
+  const wasGuestStayUnlockedOnPut = Boolean(
+    newGuestPhone.length >= 10 &&
+    !r.guestPending &&
+    !r.informGuestsLater &&
+    !isPendingGuestName(r.guestName) &&
+    (
+      wasGuestPhoneJustAdded ||
+      oldWasGuestPendingOrLater ||
+      (!oldStayPhoneEligibleBeforePut && newStayPhoneEligibleAfterPut)
+    )
+  );
+  if (wasGuestStayUnlockedOnPut) {
+    r.guestPhoneUpdatedAt = new Date().toISOString();
+  }
   const newRequesterPhoneRaw = String(newRecipientsAfterPut.requester?.phone || "").trim();
   const newRequesterPhoneDigits = newRequesterPhoneRaw.replace(/\D/g, "");
   const newRequesterEmailNorm = String(newRecipientsAfterPut.requester?.email || "").trim().toLowerCase();
@@ -61724,7 +62179,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
           });
         }
       }
-    } else if (wasGuestPhoneJustAdded && !hasGuestPhoneReceivedConfirmation && !isPreReservationBlocked(r)) {
+    } else if (wasGuestStayUnlockedOnPut && !hasGuestPhoneReceivedConfirmation && !isPreReservationBlocked(r)) {
+      if (oldWasGuestPendingOrLater && !r.guestPending && !r.informGuestsLater) {
+        dispatchConfirmedReservationToReceptionAndGarage(r, "pms_guest_registered").catch(() => {});
+      }
       const catchUpGuestIndices = newlyAddedCompanionIndices.length > 0 ? [1, ...newlyAddedCompanionIndices] : [1];
       if (r.packageId || r.packageCode) {
         console.log(`[WhatsApp Package Guest] Telefone inserido/alterado no item de pacote ${r.code} (${r.guestName}). Enviando 3 mensagens iniciais sem valores para [${catchUpGuestIndices.join(", ")}].`);
@@ -62182,7 +62640,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
     if (
       newlyAddedCompanionIndices.length > 0 &&
-      !(wasGuestPhoneJustAdded && !hasGuestPhoneReceivedConfirmation) &&
+      !(wasGuestStayUnlockedOnPut && !hasGuestPhoneReceivedConfirmation) &&
       !isPreReservationBlocked(r) &&
       r.status !== "cancelada" &&
       r.status !== "cancelled" &&
@@ -62254,6 +62712,8 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     }
   } catch (_) {}
 
+  invalidateGuestCache();
+
   const shouldSyncSchedulers = !isPreReservationBlocked(r);
   const runDeferredPostUpdateHousekeeping = () => {
     if (shouldSyncSchedulers || r.status === "pre_reserva") {
@@ -62279,7 +62739,8 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     ...r,
     minibarOrders: getVisibleReservationMinibarOrders(r),
     syncedCompany: crmSyncOnPut?.company || (r.companyId && db.companies ? db.companies.find(c => c && Number(c.id) === Number(r.companyId)) || null : null),
-    syncedGuest: crmSyncOnPut?.guest || (r.guestId && db.guests ? db.guests.find(g => g && Number(g.id) === Number(r.guestId)) || null : null)
+    syncedGuest: crmSyncOnPut?.guest || (r.guestId && db.guests ? db.guests.find(g => g && Number(g.id) === Number(r.guestId)) || null : null),
+    syncedRequesterGuest: syncedRequesterGuestOnPut || (r.requesterInfo?.guestId && db.guests ? db.guests.find(g => g && Number(g.id) === Number(r.requesterInfo.guestId)) || null : null)
   };
 
   if (process.env.NODE_ENV === "test") {
@@ -63581,6 +64042,20 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const expectedPendingForPoll = hasRoomMoveGroup
     ? Number(rmSummary.pendingAmount || 0)
     : (Math.max(0, Math.round((expectedTotalForPoll - (Number(r.paidAmount) || 0)) * 100) / 100) || expectedTotalForPoll);
+  // Reconciliação ativa da Oferta Domingo Sem Pressa mesmo quando a reserva principal já está quitada ou é OTA
+  if (
+    !isCancelledRes &&
+    r.pendingSundayUpsell &&
+    !r.hasSundayUpsell &&
+    r.pendingSundayUpsell.status !== "paid"
+  ) {
+    try {
+      await reconcilePendingSundayUpsellPayment(r, { source: "Portal do Hóspede" });
+    } catch (errSunPortal) {
+      console.warn("[Guest Portal] Erro ao reconciliar Domingo Sem Pressa:", errSunPortal?.message || errSunPortal);
+    }
+  }
+
   if (!isCancelledRes && !isExpiredPreRes && !isPaid && !isB2b && !isFaturadoPortal && expectedTotalForPoll > 0) {
     const portalPkgSumPre = ((r.packageId || r.packageCode) && !r.pendingStayExtension) ? computePackageSummary(db, r.packageId || r.packageCode, { computeCardAmountFromPix }) : null;
     const mpRefCode = portalPkgSumPre ? (r.packageCode || r.code) : (r.mpExternalReference || r.code);
@@ -71999,18 +72474,54 @@ app.get("/api/pms/guests", (req, res) => {
   // evitando invalidação permanente do cache de 15s e travamento do Event Loop em GET /api/pms/guests.
   const deletedDocsSet = new Set((db.deletedGuestDocs || []).map(d => String(d || "").replace(/\D/g, "")).filter(Boolean));
   const deletedIdsSet = new Set((db.deletedGuestIds || []).map(id => Number(id)).filter(Boolean));
+  const existingGuestIdsSet = shouldCheckUnlinked ? new Set((db.guests || []).map(g => Number(g?.id)).filter(Boolean)) : null;
   const hasUnlinkedResGuest = shouldCheckUnlinked && Array.isArray(db.reservations) && db.reservations.some(r => {
-    if (!r || r.guestId || !r.guestName) return false;
-    if (r._deletedGuestUnlinked) return false;
-    if (isPlaceholderOrEmptyGuestName(r.guestName) || isForbiddenTestOrInternalGuestName(r.guestName)) return false;
-    const rDocDigits = String(r.guestDocument || r.document || "").replace(/\D/g, "");
-    if (rDocDigits && deletedDocsSet.has(rDocDigits)) return false;
-    if (r._formerGuestId && deletedIdsSet.has(Number(r._formerGuestId))) return false;
-    return true;
+    if (!r) return false;
+    // 1. Titular sem guestId vinculado
+    if (!r.guestId && r.guestName && !r._deletedGuestUnlinked && !isPlaceholderOrEmptyGuestName(r.guestName) && !isForbiddenTestOrInternalGuestName(r.guestName)) {
+      const rDocDigits = String(r.guestDocument || r.document || "").replace(/\D/g, "");
+      if (!(rDocDigits && deletedDocsSet.has(rDocDigits)) && !(r._formerGuestId && deletedIdsSet.has(Number(r._formerGuestId)))) {
+        return true;
+      }
+    }
+    // 2. Solicitante PF (Terceiro) cujo cadastro foi expurgado ou ainda não vinculado em db.guests
+    if (
+      r.requesterType === "other_person" &&
+      !r._deletedRequesterUnlinked &&
+      !r.agencyId &&
+      String(r.channel || "").toLowerCase() !== "b2b"
+    ) {
+      const reqInfo = r.requesterInfo || {};
+      const reqName = String(reqInfo.name || r.requesterName || "").trim();
+      const reqPhone = String(reqInfo.phone || reqInfo.whatsapp || r.requesterPhone || "").trim();
+      const reqDocDigits = String(reqInfo.cpf || reqInfo.document || r.requesterDocument || "").replace(/\D/g, "");
+      const reqGId = reqInfo.guestId ? Number(reqInfo.guestId) : null;
+      const missingInDb = !reqGId || !existingGuestIdsSet.has(reqGId);
+      if (
+        missingInDb &&
+        reqName &&
+        !isPlaceholderOrEmptyGuestName(reqName) &&
+        !isForbiddenTestOrInternalGuestName(reqName) &&
+        !isInternalOrForbiddenGuestPhone(reqPhone) &&
+        !(reqDocDigits && deletedDocsSet.has(reqDocDigits)) &&
+        !(reqGId && deletedIdsSet.has(reqGId)) &&
+        !(r._formerRequesterGuestId && deletedIdsSet.has(Number(r._formerRequesterGuestId)))
+      ) {
+        return true;
+      }
+    }
+    return false;
   });
   if (shouldCheckUnlinked) lastUnlinkedResGuestCheckTs = now;
   if (isGuestReconciliationDirty || db._guestReconcileNeeded || hasUnlinkedResGuest) {
-    try { reconcileAndMergeGuests(db, Boolean(process.env.NODE_ENV === "test" || db._guestReconcileNeeded || hasUnlinkedResGuest)); } catch (_) {}
+    try {
+      const didReconcileChange = reconcileAndMergeGuests(db, Boolean(process.env.NODE_ENV === "test" || db._guestReconcileNeeded || hasUnlinkedResGuest));
+      if (didReconcileChange && process.env.NODE_ENV !== "test") {
+        setImmediate(() => {
+          try { saveDatabase("guest_reconcile_backfill"); } catch (_) {}
+        });
+      }
+    } catch (_) {}
   }
   if (
     cachedEnrichedGuests &&
@@ -76552,6 +77063,13 @@ app.delete("/api/pms/guests/:id", async (req, res) => {
         r._deletedGuestUnlinked = true;
         r.guestId = null;
         unlinkedReservationsCount++;
+      }
+    }
+    for (const r of (db.reservations || [])) {
+      if (r && r.requesterInfo && Number(r.requesterInfo.guestId) === Number(guestId)) {
+        r._formerRequesterGuestId = guestId;
+        r._deletedRequesterUnlinked = true;
+        r.requesterInfo.guestId = null;
       }
     }
 
@@ -110178,7 +110696,22 @@ app.post("/api/pms/reservations/:code/guest-data", (req, res) => {
       }
     }
 
-    if (name) reservation.guestName = name.trim();
+    const prevGuestPhoneRawGD = String(reservation.guestPhone || reservation.guests?.[0]?.phone || "").trim();
+    const prevWasGuestPendingGD = Boolean(
+      reservation.guestPending ||
+      reservation.informGuestsLater ||
+      !String(reservation.guestName || "").trim() ||
+      isPendingGuestName(reservation.guestName)
+    );
+
+    if (name) {
+      const cleanNameGD = name.trim();
+      reservation.guestName = cleanNameGD;
+      if (cleanNameGD && !isPendingGuestName(cleanNameGD)) {
+        reservation.guestPending = false;
+        reservation.informGuestsLater = false;
+      }
+    }
     if (phone) reservation.guestPhone = phone.trim();
     if (email) reservation.guestEmail = email.trim().toLowerCase();
     if (document) reservation.guestDocument = document.trim();
@@ -110199,6 +110732,9 @@ app.post("/api/pms/reservations/:code/guest-data", (req, res) => {
       if (city) g0.city = city.trim();
       if (state) g0.state = state.trim();
       if (cep) g0.cep = cep.trim();
+      if (!reservation.guestPending && !reservation.informGuestsLater) {
+        g0.informLater = false;
+      }
     }
 
     // Sincroniza com db.guests
@@ -110240,6 +110776,72 @@ app.post("/api/pms/reservations/:code/guest-data", (req, res) => {
     invalidateGuestCache();
     try { reconcileAndMergeGuests(db, true); } catch (_) {}
     saveDatabase();
+
+    // Dispara a régua inicial se o telefone do hóspede acabou de ser cadastrado/atualizado em reserva confirmada
+    const newPhoneRawGD = String(reservation.guestPhone || reservation.guests?.[0]?.phone || "").trim();
+    const newPhoneDigitsGD = newPhoneRawGD.replace(/\D/g, "");
+    const oldPhoneHasDigitsGD = prevGuestPhoneRawGD.replace(/\D/g, "").length >= 8;
+    const phoneJustAddedGD = Boolean(
+      newPhoneDigitsGD.length >= 10 &&
+      (!oldPhoneHasDigitsGD || !matchClientPhone(newPhoneRawGD, prevGuestPhoneRawGD))
+    );
+    const guestNowNamedGD = Boolean(
+      !reservation.guestPending &&
+      !reservation.informGuestsLater &&
+      String(reservation.guestName || "").trim() &&
+      !isPendingGuestName(reservation.guestName)
+    );
+    const stLowerGD = String(reservation.status || "").toLowerCase().trim();
+    const isActiveConfirmedGD = Boolean(
+      !isPreReservationBlocked(reservation) &&
+      stLowerGD !== "cancelada" &&
+      stLowerGD !== "cancelled" &&
+      stLowerGD !== "cancelado" &&
+      stLowerGD !== "expirada" &&
+      stLowerGD !== "expired" &&
+      stLowerGD !== "no_show"
+    );
+    if (isActiveConfirmedGD && guestNowNamedGD && newPhoneDigitsGD.length >= 10 && (phoneJustAddedGD || prevWasGuestPendingGD)) {
+      const alreadySentGD = (db.whatsappHistory || []).some(h =>
+        h &&
+        (String(h.reservationCode || "").toUpperCase() === String(reservation.code || "").toUpperCase() ||
+          (reservation.id && String(h.reservationId || "") === String(reservation.id))) &&
+        (h.recipientType || "guest") === "guest" &&
+        (h.triggerEvent === "reservation_created" || h.triggerEvent === "payment_confirmed" || h.triggerEvent === "sameday_reservation") &&
+        isWaHistoryStatusDispatched(h.status) &&
+        Boolean(h.guestPhone || h.phone) &&
+        matchClientPhone(h.guestPhone || h.phone, newPhoneRawGD)
+      );
+      if (!alreadySentGD) {
+        reservation.guestPhoneUpdatedAt = new Date().toISOString();
+        saveDatabase();
+        const gdBaseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+        if (reservation.packageId || reservation.packageCode) {
+          dispatchIndividualFlatGuestInstructions(db, [reservation], gdBaseUrl, {
+            onlyGuestIndices: [1],
+            cleanWhatsAppPhone,
+            sendZapiMessage,
+            sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+            sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+            hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+            checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+            createNotification: typeof createNotification === "function" ? createNotification : undefined,
+            scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((d) => scheduleUpcomingReservationTriggers(d, saveDatabase)) : undefined,
+            appendMessageToConversation,
+            saveDatabase
+          }).catch(err => {
+            console.warn(`[Guest-Data Package Catch-Up] Erro ao disparar régua para ${reservation.code}:`, err?.message || err);
+          });
+        } else {
+          dispatchCatchUpGuestRulerMessages(db, saveDatabase, reservation, {
+            baseUrl: gdBaseUrl,
+            onlyGuestIndices: [1]
+          }).catch(err => {
+            console.warn(`[Guest-Data Catch-Up] Erro ao disparar régua para ${reservation.code}:`, err?.message || err);
+          });
+        }
+      }
+    }
 
     res.json({
       success: true,
@@ -110592,10 +111194,37 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
           } catch (_) {
             verifiedCob = null;
           }
-          const verifiedPaid = Boolean(
+          let verifiedPaid = Boolean(
             verifiedCob &&
             (verifiedCob.status === "CONCLUIDA" || (Array.isArray(verifiedCob.pix) && verifiedCob.pix.length > 0))
           );
+          let verifiedFromExtrato = null;
+          if (!verifiedPaid && !verifiedCob) {
+            // Para PIX estático (sem cobrança /pix/v2/cob correspondente), valida contra o Extrato oficial do Banco Inter
+            try {
+              const extratoData = await getCachedInterExtratoCompleto();
+              const transacoes = Array.isArray(extratoData?.transacoes) ? extratoData.transacoes : [];
+              const cleanWhTx = String(txid || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+              const cleanWhE2e = String(item.endToEndId || "").trim();
+              verifiedFromExtrato = transacoes.find((t) => {
+                if (!t || t.tipoTransacao !== "PIX" || t.tipoOperacao !== "C") return false;
+                const tVal = Number(t.valor || 0);
+                if (tVal <= 0) return false;
+                const tE2e = String(t.detalhes?.endToEndId || t.idTransacao || "").trim();
+                const tTx = String(t.detalhes?.txId || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+                if (cleanWhE2e && tE2e && cleanWhE2e === tE2e) return true;
+                if (cleanWhTx.length >= 6 && tTx && (tTx === cleanWhTx || tTx.slice(0, 25) === cleanWhTx.slice(0, 25))) {
+                  return valorPago <= 0 || Math.abs(tVal - valorPago) < 0.05;
+                }
+                return false;
+              }) || null;
+              if (verifiedFromExtrato) {
+                verifiedPaid = true;
+              }
+            } catch (_) {
+              verifiedFromExtrato = null;
+            }
+          }
           if (!verifiedPaid) {
             // Se não existe segredo validado OU a API do Inter respondeu diferente de CONCLUIDA, rejeita o item
             if (!webhookSecretVerified || verifiedCob) {
@@ -110608,7 +111237,7 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               });
               continue;
             }
-          } else {
+          } else if (verifiedCob) {
             const remotePix = Array.isArray(verifiedCob.pix) && verifiedCob.pix.length > 0 ? verifiedCob.pix[0] : null;
             const verifiedAmt = Number(remotePix?.valor || verifiedCob.valor?.original || 0);
             if (verifiedAmt > 0) valorPago = verifiedAmt;
@@ -110617,6 +111246,15 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
               valor: valorPago,
               endToEndId: remotePix?.endToEndId || item.endToEndId,
               horario: remotePix?.horario || item.horario
+            };
+          } else if (verifiedFromExtrato) {
+            const verifiedAmt = Number(verifiedFromExtrato.valor || 0);
+            if (verifiedAmt > 0) valorPago = verifiedAmt;
+            item = {
+              ...item,
+              valor: valorPago,
+              endToEndId: verifiedFromExtrato.detalhes?.endToEndId || verifiedFromExtrato.idTransacao || item.endToEndId,
+              horario: verifiedFromExtrato.dataInclusao || verifiedFromExtrato.dataTransacao || item.horario
             };
           }
         } else if (enforceWebhookVerification && !txid && !webhookSecretVerified) {
@@ -110635,8 +111273,7 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
             resItem.pendingModification?.pixTxId === txid ||
             (cleanModWebhookTx.length >= 5 && resItem.pendingModification?.pixTxId && String(resItem.pendingModification.pixTxId).replace(/[^a-zA-Z0-9]/g, "").toUpperCase() === cleanModWebhookTx) ||
             resItem.pendingStayExtension?.txid === txid ||
-            resItem.pendingSundayUpsell?.txid === txid ||
-            (resItem.pendingSundayUpsell && txid && String(txid).includes("UPSELL_SUN") && String(txid).includes(String(resItem.code || resItem.id)))
+            matchesSundayUpsellTxId(resItem, txid)
           );
 
           if (resServiceOrder) {
@@ -110986,143 +111623,17 @@ app.post("/api/pms/inter/webhook", async (req, res) => {
 
             if (
               resServiceOrder.pendingSundayUpsell &&
-              (resServiceOrder.pendingSundayUpsell.txid === txid || (txid && String(txid).includes("UPSELL_SUN") && String(txid).includes(String(resServiceOrder.code || resServiceOrder.id)))) &&
-              resServiceOrder.pendingSundayUpsell.status !== "paid"
+              matchesSundayUpsellTxId(resServiceOrder, txid) &&
+              resServiceOrder.pendingSundayUpsell.status !== "paid" &&
+              !resServiceOrder.hasSundayUpsell
             ) {
-              const upsellMeta = resServiceOrder.pendingSundayUpsell;
-              const fallbackPricing = calculateSundayUpsellOfferPrices(
-                resServiceOrder,
-                Number(upsellMeta.discountPercent ?? db?.sundayUpsellConfig?.sundayUpsellDiscountPercent ?? 50)
-              );
-              const upsellAmt = valorPago > 0 ? valorPago : (Number(upsellMeta.promotionalPrice) || fallbackPricing.promotionalPrice || 100.0);
-              upsellMeta.status = "paid";
-              upsellMeta.paidAt = paidIso;
-              upsellMeta.pixEndToEndId = item.endToEndId || `E2E_INTER_${Date.now()}`;
-
-              // 1. Extensão do check-out para Segunda-feira às 12:00h
-              const targetCheckout = upsellMeta.targetCheckoutDate || "2026-11-09";
-              resServiceOrder.checkoutDate = targetCheckout;
-              resServiceOrder.checkoutTime = "12:00";
-              resServiceOrder.hasSundayUpsell = true;
-              resServiceOrder.sundayUpsellPaidAt = paidIso;
-              if (resServiceOrder.pendingModification?.isSilentUpsellHold) {
-                delete resServiceOrder.pendingModification;
-              }
-
-              // 2. Registro em charges e payments
-              if (!Array.isArray(resServiceOrder.charges)) resServiceOrder.charges = [];
-              resServiceOrder.charges.push({
-                id: `chg_upsell_${Date.now()}`,
-                description: `Oferta Domingo Sem Pressa (Check-out Livre Domingo + Bônus Segunda 12h: ${upsellMeta.originalCheckoutDate || ""} -> ${resServiceOrder.checkoutDate})`,
-                amount: upsellAmt,
-                category: "sunday_upsell",
-                date: paidIso
+              await confirmSundayUpsellPayment(resServiceOrder, {
+                amount: valorPago,
+                paidAt: paidIso,
+                endToEndId: item.endToEndId || `E2E_INTER_${Date.now()}`,
+                txId: txid,
+                source: "Banco Inter (PIX Webhook)"
               });
-              if (!Array.isArray(resServiceOrder.payments)) resServiceOrder.payments = [];
-              resServiceOrder.payments.push({
-                id: `pay_upsell_${Date.now()}`,
-                amount: upsellAmt,
-                method: "pix",
-                date: paidIso,
-                notes: `PIX Domingo Sem Pressa (${txid})`
-              });
-              resServiceOrder.totalAmount = Math.round(((Number(resServiceOrder.totalAmount) || 0) + upsellAmt) * 100) / 100;
-              resServiceOrder.paidAmount = Math.round(((Number(resServiceOrder.paidAmount) || 0) + upsellAmt) * 100) / 100;
-
-              // 3. Reagendamento da governança/limpeza em db.cleaningRequests para segunda-feira
-              if (Array.isArray(db.cleaningRequests)) {
-                const oldCheckout = upsellMeta.originalCheckoutDate;
-                const flatNum = String(resServiceOrder.flatNumber || "");
-                const cReq = db.cleaningRequests.find(c => 
-                  c && !c.isDeleted &&
-                  (String(c.flatNumber) === flatNum || Number(c.flatId) === Number(resServiceOrder.flatId)) &&
-                  (c.requestDate === oldCheckout || c.targetDate === oldCheckout || c.reservationCode === resServiceOrder.code || c.reservationId === resServiceOrder.id)
-                );
-                if (cReq) {
-                  cReq.requestDate = targetCheckout;
-                  cReq.targetDate = targetCheckout;
-                  cReq.notes = `${cReq.notes || ""}\n[Reagendamento Domingo Sem Pressa] Check-out prorrogado para segunda-feira ${targetCheckout}.`.trim();
-                  cReq.updatedAt = paidIso;
-                }
-              }
-
-              // 4. Executa remanejamento FairShare da reserva entrante, se houver
-              if (upsellMeta.incomingReservationId && upsellMeta.alternateFlatNumber) {
-                const incomingRes = (db.reservations || []).find(r => 
-                  String(r.id) === String(upsellMeta.incomingReservationId) || 
-                  String(r.code) === String(upsellMeta.incomingReservationId)
-                );
-                if (incomingRes) {
-                  const oldFlat = incomingRes.flatNumber;
-                  const newFlatNum = String(upsellMeta.alternateFlatNumber);
-                  const targetFlatObj = (db.flats || []).find(f => String(f.number) === newFlatNum);
-                  
-                  incomingRes.flatNumber = newFlatNum;
-                  if (targetFlatObj) incomingRes.flatId = targetFlatObj.id;
-                  incomingRes.updatedAt = paidIso;
-
-                  try {
-                    if (typeof addReservationAuditLog === "function") {
-                      addReservationAuditLog(incomingRes, {
-                        action: "fairshare_reallocation_sunday_upsell",
-                        actor: { id: null, name: "Motor FairShare (Upsell)", role: "system", type: "system" },
-                        source: "Motor de Upsell Domingo Sem Pressa",
-                        description: `Reserva remanejada do Flat ${oldFlat} para o Flat ${newFlatNum} para viabilizar Domingo Sem Pressa da reserva ${resServiceOrder.code || resServiceOrder.id}.`,
-                        changes: [
-                          { field: "flatNumber", label: "Flat", oldValue: oldFlat, newValue: newFlatNum }
-                        ]
-                      });
-                    }
-                  } catch (_) {}
-
-                  createNotification({
-                    category: "reservation",
-                    title: `🔄 Remanejamento FairShare: Flat ${oldFlat} -> ${newFlatNum}`,
-                    message: `Reserva ${incomingRes.code || incomingRes.id} (${incomingRes.guestName}) transferida para Flat ${newFlatNum} devido ao Domingo Sem Pressa de ${resServiceOrder.guestName}.`,
-                    severity: "info",
-                    metadata: { reservationCode: incomingRes.code, flatNumber: newFlatNum },
-                    targetUrl: `/reservas`
-                  });
-                }
-              }
-
-              // 5. Audit Log da reserva beneficiada
-              try {
-                if (typeof addReservationAuditLog === "function") {
-                  addReservationAuditLog(resServiceOrder, {
-                    action: "sunday_upsell_confirmed",
-                    actor: { id: null, name: "Banco Inter (PIX Webhook)", role: "system", type: "system" },
-                    source: "Motor de Upsell Domingo Sem Pressa",
-                    description: `Pagamento PIX de R$ ${upsellAmt.toFixed(2)} confirmado. Check-out livre de domingo e permanência até segunda 12h garantidos!`,
-                    changes: [
-                      { field: "checkoutDate", label: "Data de Check-out", oldValue: upsellMeta.originalCheckoutDate, newValue: targetCheckout },
-                      { field: "hasSundayUpsell", label: "Domingo Sem Pressa", oldValue: false, newValue: true }
-                    ]
-                  });
-                }
-              } catch (_) {}
-
-              // 6. Notificação no Painel
-              createNotification({
-                category: "reservation",
-                title: `☀️ Domingo Sem Pressa Confirmado: Flat ${resServiceOrder.flatNumber}`,
-                message: `PIX de R$ ${upsellAmt.toFixed(2)} confirmado para ${resServiceOrder.guestName}. Check-out estendido até segunda 12h!`,
-                severity: "success",
-                metadata: { reservationCode: resServiceOrder.code, txid, flatNumber: resServiceOrder.flatNumber },
-                targetUrl: `/reservas`
-              });
-
-              // 7. Envio da mensagem de confirmação via WhatsApp
-              if (resServiceOrder.guestPhone && typeof sendZapiMessage === "function") {
-                sendZapiMessage(db.zapiConfig || {}, {
-                  phone: resServiceOrder.guestPhone,
-                  message: `Pagamento confirmado! 🎉 Seu check-out livre de domingo (com direito a ficar até segunda às 12h se desejar) já está garantido no sistema. Aproveite seu descanso!`,
-                  channelId: "stay_operations",
-                  recipientRole: "guest",
-                  triggerEvent: "sunday_upsell_paid",
-                  db
-                }).catch(() => {});
-              }
               continue;
             }
           }
@@ -111381,13 +111892,15 @@ async function checkInterPixCobStatus(txid) {
     if (!txid) return null;
     const cleanTx = String(txid).trim();
     // Cobranças dinâmicas do Banco Inter possuem txid alfanumérico de 26 a 35 caracteres.
-    // TxIDs curtos ou estáticos (ex: RES1130468, PKG..., TXMB... ou STAT_...) não são cobranças dinâmicas /pix/v2/cob.
+    // TxIDs curtos ou estáticos (ex: RES1130468, PKG..., TXMB..., UPSELL... ou STAT_...) não são cobranças dinâmicas /pix/v2/cob.
     if (
       cleanTx.length < 26 ||
+      !/^[a-zA-Z0-9]{26,35}$/.test(cleanTx) ||
       cleanTx.startsWith("STAT_") ||
       cleanTx.startsWith("TXMB") ||
       cleanTx.startsWith("RES") ||
-      cleanTx.startsWith("PKG")
+      cleanTx.startsWith("PKG") ||
+      cleanTx.toUpperCase().startsWith("UPSELL")
     ) {
       return null;
     }
@@ -112150,6 +112663,1185 @@ async function checkInterBankingExtratoPixForPending(r, pending) {
     return null;
   }
 }
+
+// ── 6.2.5 Motor Unificado de Reconciliação e Confirmação: Oferta "Domingo Sem Pressa" ──
+const activeSundayUpsellCommits = new Map();
+
+function normalizeSundayUpsellTxToken(val) {
+  return String(val || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+}
+
+function addOneIsoDay(isoDate) {
+  const s = String(isoDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return "";
+  const dt = new Date(`${s}T12:00:00Z`);
+  if (isNaN(dt.getTime())) return "";
+  return new Date(dt.getTime() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+export function collectSundayUpsellTxCandidates(resItem) {
+  const upsell = resItem?.pendingSundayUpsell;
+  if (!upsell) return [];
+  const list = [
+    upsell.txid,
+    upsell.staticTxid,
+    ...(Array.isArray(upsell.txidHistory) ? upsell.txidHistory : [])
+  ]
+    .map((t) => String(t || "").trim())
+    .filter(Boolean);
+  return Array.from(new Set(list));
+}
+
+export function matchesSundayUpsellTxId(resItem, txid) {
+  if (!resItem?.pendingSundayUpsell || !txid) return false;
+  const rawIncoming = String(txid).trim();
+  if (!rawIncoming) return false;
+
+  const candidates = collectSundayUpsellTxCandidates(resItem);
+  if (candidates.some((c) => c === rawIncoming)) return true;
+
+  const cleanIncoming = normalizeSundayUpsellTxToken(rawIncoming);
+  if (cleanIncoming.length < 6 || EXTRATO_GENERIC_TXID_BLOCKLIST.has(cleanIncoming)) {
+    return false;
+  }
+
+  for (const cand of candidates) {
+    const cleanCand = normalizeSundayUpsellTxToken(cand);
+    if (cleanCand.length < 6) continue;
+    if (cleanCand === cleanIncoming) return true;
+    // PIX estático (BR Code tag 62.05) trunca txid para 25 caracteres alfanuméricos sem underscore/hífen
+    if (cleanCand.length >= 15 && cleanIncoming.length >= 15 && cleanCand.slice(0, 25) === cleanIncoming.slice(0, 25)) {
+      return true;
+    }
+  }
+
+  const cleanResCode = normalizeSundayUpsellTxToken(resItem.code || "");
+  const cleanResId = normalizeSundayUpsellTxToken(resItem.id != null ? String(resItem.id) : "");
+  if (cleanIncoming.includes("UPSELLSUN")) {
+    if (cleanResCode.length >= 4 && cleanIncoming.includes(cleanResCode)) return true;
+    if (!cleanResCode && cleanResId.length >= 2 && cleanIncoming.includes(cleanResId)) return true;
+    if (rawIncoming.includes("UPSELL_SUN") && String(resItem.code || resItem.id || "").length >= 2 && rawIncoming.includes(String(resItem.code || resItem.id))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function matchInterExtratoPixForSundayUpsell(r, upsell, transacoes = [], targetDb = db) {
+  if (!r || !upsell || !Array.isArray(transacoes) || transacoes.length === 0) {
+    return null;
+  }
+
+  const fallbackPricing = calculateSundayUpsellOfferPrices(
+    r,
+    Number(upsell.discountPercent ?? targetDb?.sundayUpsellConfig?.sundayUpsellDiscountPercent ?? 35)
+  );
+  const expectedAmount = Number(upsell.promotionalPrice) || Number(fallbackPricing?.promotionalPrice) || 0;
+  const cleanResCode = normalizeSundayUpsellTxToken(r.code || "");
+  const flatNumStr = String(r.flatNumber || "").replace(/\D/g, "");
+
+  const rejectedE2eSet = new Set(
+    (Array.isArray(r.rejectedPixEndToEndIds) ? r.rejectedPixEndToEndIds : [])
+      .map((v) => String(v || "").trim())
+      .filter(Boolean)
+  );
+
+  // Piso temporal: usa a criação mais antiga da oferta (createdAt) para nunca perder pagamento feito sobre o 1º link antes de eventual reativação
+  const refCandidates = [upsell.createdAt, upsell.reactivatedAt]
+    .map((iso) => (iso ? new Date(iso).getTime() : NaN))
+    .filter((ms) => Number.isFinite(ms));
+  const refStartMs = refCandidates.length > 0 ? Math.min(...refCandidates) : NaN;
+  const refStartDateBr = Number.isFinite(refStartMs)
+    ? new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(refStartMs))
+    : "";
+
+  const rawCandidateNames = [
+    r.guestPending || r.informGuestsLater ? "" : (r.guestName || ""),
+    r.requesterInfo?.name || "",
+    r.requesterName || "",
+    r.companyName || "",
+    r.agencyName || "",
+    r.agencyTradeName || "",
+    ...((Array.isArray(r.guests) ? r.guests : []).map((g) => (g?.informLater ? "" : (g?.name || ""))))
+  ].filter(Boolean);
+
+  const allGuestDocs = [
+    r.guestDocument || r.guestDoc || r.guestCpf || r.cpf || r.document || "",
+    r.requesterInfo?.cpf || "",
+    r.requesterInfo?.document || "",
+    r.companyCnpj || "",
+    r.agencyCnpj || "",
+    ...((Array.isArray(r.guests) ? r.guests : []).map((g) => g?.cpf || g?.document || ""))
+  ]
+    .map((d) => String(d).replace(/\D/g, ""))
+    .filter((d) => d.length >= 11);
+
+  const otherUpsellReservations = (targetDb?.reservations || []).filter(
+    (other) => other && other.id !== r.id && other.pendingSundayUpsell && !other.hasSundayUpsell && other.pendingSundayUpsell.status !== "paid"
+  );
+
+  for (const t of transacoes) {
+    if (!t || t.tipoTransacao !== "PIX" || t.tipoOperacao !== "C") continue;
+
+    const txValor = Number(t.valor || 0);
+    if (txValor <= 0) continue;
+
+    const rawTxId = String(t.detalhes?.txId || "").trim();
+    const txIdFromDetails = normalizeSundayUpsellTxToken(rawTxId);
+    const endToEndId = String(t.detalhes?.endToEndId || t.idTransacao || "").trim();
+
+    if (endToEndId && rejectedE2eSet.has(endToEndId)) continue;
+
+    // Bloqueio temporal: descarta transações PIX anteriores à emissão da oferta de Domingo Sem Pressa (tolerância 2 min)
+    if (refStartDateBr) {
+      const rawTxTimeStr = String(t.dataInclusao || t.dataEntrada || t.dataTransacao || "").trim();
+      const txDateIsoOnly = rawTxTimeStr.slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(txDateIsoOnly) && txDateIsoOnly < refStartDateBr) {
+        continue;
+      }
+      if (rawTxTimeStr.includes("T") && Number.isFinite(refStartMs)) {
+        const parsedTxMs = new Date(rawTxTimeStr).getTime();
+        if (Number.isFinite(parsedTxMs) && parsedTxMs < refStartMs - 120000) {
+          continue;
+        }
+      }
+    }
+
+    // Impede re-vincular transação já contabilizada na própria reserva
+    const alreadyClaimedBySelf = Boolean(
+      (endToEndId && (r.pixEndToEndId === endToEndId || upsell.pixEndToEndId === endToEndId)) ||
+      (Array.isArray(r.payments) &&
+        r.payments.some(
+          (p) =>
+            p &&
+            ((endToEndId && p.endToEndId === endToEndId) ||
+              (txIdFromDetails.length >= 6 && p.txId && normalizeSundayUpsellTxToken(p.txId) === txIdFromDetails))
+        ))
+    );
+    if (alreadyClaimedBySelf) continue;
+
+    // Impede re-vincular transação já vinculada a outra reserva, boleto ou pedido de frigobar
+    const alreadyClaimedByOther = Boolean(
+      endToEndId &&
+        ((targetDb?.reservations || []).some(
+          (other) =>
+            other &&
+            other.id !== r.id &&
+            (other.pixEndToEndId === endToEndId ||
+              other.pendingSundayUpsell?.pixEndToEndId === endToEndId ||
+              (Array.isArray(other.payments) && other.payments.some((p) => p && p.endToEndId === endToEndId)))
+        ) ||
+          (targetDb?.boletos || []).some((b) => b && b.pixEndToEndId === endToEndId) ||
+          (targetDb?.minibarOrders || []).some((o) => o && o.pixEndToEndId === endToEndId) ||
+          (targetDb?.frigobarOrders || []).some((o) => o && o.pixEndToEndId === endToEndId))
+    );
+    if (alreadyClaimedByOther) continue;
+
+    // Critério 1: TXID do Domingo Sem Pressa bate diretamente (inclusive pago por cônjuge/terceiro)
+    const txIdMatched = Boolean(rawTxId && matchesSundayUpsellTxId(r, rawTxId));
+    if (txIdMatched) {
+      if (expectedAmount > 0 && txValor < expectedAmount - 0.50) {
+        continue;
+      }
+      console.log(
+        `[Banco Inter Extrato] MATCH Domingo Sem Pressa via TxID para ${r.code || r.id} (Flat ${r.flatNumber})! TxID: ${rawTxId}, Valor: ${txValor}`
+      );
+      return {
+        found: true,
+        amount: txValor,
+        paidAt: t.dataInclusao || t.dataTransacao || new Date().toISOString(),
+        endToEndId,
+        txId: rawTxId || upsell.txid,
+        pagador: t.detalhes?.nomePagador || t.descricao,
+        source: "Banco Inter Extrato (Domingo Sem Pressa)"
+      };
+    }
+
+    // Descarta se o txId explícito pertencer a outra reserva/pacote/frigobar/upsell
+    if (
+      txIdFromDetails.length >= 6 &&
+      (txIdFromDetails.startsWith("RES") ||
+        txIdFromDetails.startsWith("PKG") ||
+        txIdFromDetails.startsWith("TXMB") ||
+        txIdFromDetails.startsWith("UPSELLSUN") ||
+        otherUpsellReservations.some((other) => matchesSundayUpsellTxId(other, rawTxId)))
+    ) {
+      continue;
+    }
+
+    // Critério 2: Valor exato da oferta promocional + identidade do pagador (CPF, descrição ou nome — incluindo nomes curtos únicos >= 4 letras como "Zean")
+    const amountMatched = expectedAmount > 0 && Math.abs(txValor - expectedAmount) < 0.05;
+    if (!amountMatched) continue;
+
+    const cpfPagador = String(t.detalhes?.cpfCnpjPagador || "").replace(/\D/g, "");
+    const cpfMatched = Boolean(cpfPagador.length >= 11 && allGuestDocs.includes(cpfPagador));
+
+    const descPixUpper = normalizeSundayUpsellTxToken(t.detalhes?.descricaoPix || t.descricao || "");
+    const descMatched = Boolean(
+      (cleanResCode.length >= 5 && descPixUpper.includes(cleanResCode)) ||
+        (flatNumStr.length >= 3 && descPixUpper.includes("DOMINGO") && descPixUpper.includes(flatNumStr)) ||
+        (flatNumStr.length >= 3 && descPixUpper.includes("UPSELL") && descPixUpper.includes(flatNumStr))
+    );
+
+    const pagadorRaw = `${t.detalhes?.nomePagador || ""} ${t.descricao || ""}`.trim();
+    const pagadorTokens = new Set(normalizeExtratoNameTokens(pagadorRaw));
+    const pagadorNormalized = pagadorRaw
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
+
+    const nameMatched =
+      pagadorTokens.size > 0 &&
+      rawCandidateNames.some((candName) => {
+        const candTokens = normalizeExtratoNameTokens(candName);
+        if (candTokens.length >= 2) {
+          const hitCount = candTokens.filter((tok) => pagadorTokens.has(tok)).length;
+          if (hitCount >= 2) return true;
+        }
+        // Para nomes de token único (comum em OTAs, ex: "Zean") ou primeiro nome distintivo >= 4 letras:
+        // exige unicidade entre as ofertas de Domingo Sem Pressa com o mesmo valor promocional
+        const firstToken = candTokens[0] || "";
+        if (candTokens.length === 1 && firstToken.length >= 4 && pagadorTokens.has(firstToken) && pagadorNormalized.includes(firstToken)) {
+          const hasAmbiguousOther = otherUpsellReservations.some((other) => {
+            const oAmt = Number(other.pendingSundayUpsell?.promotionalPrice || 0);
+            if (Math.abs(oAmt - expectedAmount) >= 0.05) return false;
+            const oTokens = normalizeExtratoNameTokens(other.guestName || "");
+            return oTokens.includes(firstToken);
+          });
+          return !hasAmbiguousOther;
+        }
+        return false;
+      });
+
+    if (cpfMatched || descMatched || nameMatched) {
+      console.log(
+        `[Banco Inter Extrato] MATCH Domingo Sem Pressa via Valor+Identidade para ${r.code || r.id} (Flat ${r.flatNumber})! Valor: ${txValor}, Pagador: ${t.detalhes?.nomePagador || t.descricao}`
+      );
+      return {
+        found: true,
+        amount: txValor,
+        paidAt: t.dataInclusao || t.dataTransacao || new Date().toISOString(),
+        endToEndId,
+        txId: rawTxId || upsell.txid,
+        pagador: t.detalhes?.nomePagador || t.descricao,
+        source: "Banco Inter Extrato (Domingo Sem Pressa)"
+      };
+    }
+  }
+
+  return null;
+}
+
+async function dispatchSundayUpsellConfirmationWhatsApp(r, {
+  upsellAmt = 0,
+  targetCheckout = "",
+  paidIso = new Date().toISOString(),
+  targetDb = db,
+  saveFn = saveDatabase,
+  sendZapiFn = sendZapiMessage
+} = {}) {
+  if (!r) return { sent: false, reason: "missing_reservation" };
+  const upsellMeta = r.pendingSundayUpsell;
+  if (r.sundayUpsellConfirmationSentAt || upsellMeta?.confirmationSentAt) {
+    return { sent: false, alreadySent: true };
+  }
+
+  const recips = typeof getReservationRecipients === "function" ? getReservationRecipients(r, targetDb) : null;
+  const guestPhone = String(
+    recips?.guest?.stayPhone ||
+    recips?.guest?.phone ||
+    r.guestPhone ||
+    r.phone ||
+    (Array.isArray(r.guests) && r.guests[0]?.phone) ||
+    ""
+  ).trim();
+  if (!guestPhone || typeof sendZapiFn !== "function") {
+    return { sent: false, reason: "missing_phone_or_sender" };
+  }
+
+  const guestFirstName = String(r.guestName || "").trim().split(/\s+/)[0] || "Hóspede";
+  const flatNum = String(r.flatNumber || r.flatId || "").trim();
+  const formattedAmt = Number(upsellAmt || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const targetCheckoutBr = targetCheckout ? formatDateBr(targetCheckout) : "segunda-feira";
+  const confirmMessage =
+    `Olá, ${guestFirstName}! Pagamento confirmado! 🎉\n\n` +
+    `Recebemos o seu PIX de R$ ${formattedAmt} referente à extensão *Domingo Sem Pressa* no *Flat ${flatNum}*.\n\n` +
+    `✅ Sua reserva já foi atualizada automaticamente no sistema: você tem check-out livre hoje (domingo) com bônus garantido até *segunda-feira (${targetCheckoutBr}) às 12h*, e nossa governança já foi ajustada para não incomodá-lo hoje. Aproveite seu descanso!`;
+
+  try {
+    const sendRes = await sendZapiFn(targetDb.zapiConfig || {}, {
+      phone: guestPhone,
+      message: confirmMessage,
+      channelId: "stay_operations",
+      recipientRole: "guest",
+      triggerEvent: "sunday_upsell_paid",
+      db: targetDb
+    });
+
+    const deliveredOrSent = Boolean(sendRes?.success || sendRes?.simulated || process.env.NODE_ENV === "test");
+    if (deliveredOrSent) {
+      r.sundayUpsellConfirmationSentAt = paidIso;
+      if (upsellMeta) upsellMeta.confirmationSentAt = paidIso;
+
+      if (typeof appendMessageToConversation === "function") {
+        try {
+          appendMessageToConversation(targetDb, {
+            phone: guestPhone,
+            senderName: "CorpFlats (Automação)",
+            fromMe: true,
+            text: confirmMessage,
+            type: "text",
+            status: "delivered",
+            triggerEvent: "sunday_upsell_paid",
+            reservationCode: r.code || r.id
+          });
+        } catch (_) {}
+      }
+
+      if (!Array.isArray(targetDb.whatsappHistory)) targetDb.whatsappHistory = [];
+      targetDb.whatsappHistory.push({
+        id: `sun_paid_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+        reservationCode: r.code || String(r.id || ""),
+        reservationId: r.id || null,
+        title: "Domingo Sem Pressa • Pagamento e Extensão Confirmados",
+        guestName: r.guestName,
+        guestPhone,
+        recipientType: "guest",
+        recipientName: r.guestName,
+        triggerEvent: "sunday_upsell_paid",
+        status: sendRes?.success ? "sent" : "delivered",
+        method: sendRes?.method || "text",
+        sentAt: paidIso
+      });
+
+      if (typeof saveFn === "function") saveFn("sunday_upsell_confirmation_sent");
+    }
+    return { sent: deliveredOrSent, result: sendRes };
+  } catch (err) {
+    console.warn(`[Sunday Upsell Confirmation WhatsApp Error] ${r.code || r.id}:`, err?.message || err);
+    return { sent: false, error: err?.message || String(err) };
+  }
+}
+
+export async function confirmSundayUpsellPayment(r, paymentDetails = {}, options = {}) {
+  const targetDb = options.targetDb || db;
+  const saveFn = options.saveFn !== undefined ? options.saveFn : saveDatabase;
+  const sendZapiFn = options.sendZapiFn || sendZapiMessage;
+  if (!r || !r.pendingSundayUpsell) {
+    return { success: false, error: "Reserva ou oferta Domingo Sem Pressa ausente." };
+  }
+
+  const commitKey = String(r.code || r.id || "");
+  if (commitKey && activeSundayUpsellCommits.has(commitKey)) {
+    try {
+      await activeSundayUpsellCommits.get(commitKey);
+    } catch (_) {}
+    if (r.hasSundayUpsell || r.pendingSundayUpsell?.status === "paid") {
+      return { success: true, alreadyConfirmed: true, reservation: r };
+    }
+  }
+
+  const runCommit = async () => {
+    const upsellMeta = r.pendingSundayUpsell;
+    const paidIso = paymentDetails.paidAt || new Date().toISOString();
+    const source = paymentDetails.source || "Banco Inter (PIX)";
+    const txid = String(paymentDetails.txId || paymentDetails.txid || upsellMeta.txid || "").trim();
+    const resolvedEndToEndId = String(paymentDetails.endToEndId || `E2E_INTER_${Date.now()}`).trim();
+
+    const fallbackPricing = calculateSundayUpsellOfferPrices(
+      r,
+      Number(upsellMeta.discountPercent ?? targetDb?.sundayUpsellConfig?.sundayUpsellDiscountPercent ?? 35)
+    );
+    const upsellAmt =
+      Number(paymentDetails.amount) > 0
+        ? Math.round(Number(paymentDetails.amount) * 100) / 100
+        : (Number(upsellMeta.promotionalPrice) || fallbackPricing.promotionalPrice || 100.0);
+
+    // Idempotência: se já foi efetivada, apenas garante envio da confirmação no WhatsApp se faltou
+    if (r.hasSundayUpsell || upsellMeta.status === "paid" || upsellMeta._committed) {
+      if (!options.skipSideEffects && !r.sundayUpsellConfirmationSentAt && !upsellMeta.confirmationSentAt) {
+        await dispatchSundayUpsellConfirmationWhatsApp(r, {
+          upsellAmt,
+          targetCheckout: upsellMeta.targetCheckoutDate || r.checkoutDate,
+          paidIso,
+          targetDb,
+          saveFn,
+          sendZapiFn
+        });
+      }
+      return { success: true, alreadyConfirmed: true, reservation: r };
+    }
+
+    const oldCheckout = String(upsellMeta.originalCheckoutDate || r.checkoutDate || "").slice(0, 10);
+    const computedMonday = addOneIsoDay(oldCheckout);
+    const targetCheckout =
+      upsellMeta.targetCheckoutDate && /^\d{4}-\d{2}-\d{2}$/.test(String(upsellMeta.targetCheckoutDate)) && String(upsellMeta.targetCheckoutDate) > oldCheckout
+        ? String(upsellMeta.targetCheckoutDate)
+        : computedMonday || String(upsellMeta.targetCheckoutDate || r.checkoutDate || "");
+
+    const currentFlatNum = String(r.flatNumber || "").trim();
+    const currentFlatId = r.flatId;
+    const inactiveStatuses = new Set(["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show", "noshow"]);
+
+    const isFlatFreeForRange = (flatNumCandidate, startDate, endDate, ignoreIds = []) => {
+      const ignoreSet = new Set(ignoreIds.map((v) => String(v)));
+      return !(targetDb.reservations || []).some((other) => {
+        if (!other) return false;
+        if (ignoreSet.has(String(other.id)) || (other.code && ignoreSet.has(String(other.code)))) return false;
+        const st = String(other.status || "").toLowerCase().trim();
+        if (inactiveStatuses.has(st)) return false;
+        if (other.checkoutDone || st === "completed" || st === "checked_out") return false;
+        if (String(other.flatNumber || "").trim() !== String(flatNumCandidate).trim()) return false;
+        const oIn = String(other.checkinDate || "").slice(0, 10);
+        const oOut = String(other.checkoutDate || "").slice(0, 10);
+        return Boolean(oIn && oOut && oIn < endDate && oOut > startDate);
+      });
+    };
+
+    // 1. Verifica conflito real na noite de domingo -> segunda e executa remanejamento FairShare se necessário
+    let incomingRes = null;
+    if (upsellMeta.incomingReservationId) {
+      const candidateInc = (targetDb.reservations || []).find(
+        (other) =>
+          other &&
+          other.id !== r.id &&
+          (String(other.id) === String(upsellMeta.incomingReservationId) ||
+            String(other.code) === String(upsellMeta.incomingReservationId)) &&
+          !inactiveStatuses.has(String(other.status || "").toLowerCase().trim())
+      );
+      if (candidateInc && String(candidateInc.flatNumber || "").trim() === currentFlatNum) {
+        incomingRes = candidateInc;
+      }
+    }
+    if (!incomingRes && oldCheckout && targetCheckout) {
+      incomingRes = (targetDb.reservations || []).find((other) => {
+        if (!other || other.id === r.id || (r.code && other.code === r.code)) return false;
+        const st = String(other.status || "").toLowerCase().trim();
+        if (inactiveStatuses.has(st) || other.checkoutDone || st === "completed" || st === "checked_out") return false;
+        const sameFlat =
+          (currentFlatNum && String(other.flatNumber || "").trim() === currentFlatNum) ||
+          (currentFlatId != null && other.flatId != null && Number(other.flatId) === Number(currentFlatId));
+        if (!sameFlat) return false;
+        const oIn = String(other.checkinDate || "").slice(0, 10);
+        const oOut = String(other.checkoutDate || "").slice(0, 10);
+        return Boolean(oIn && oOut && oIn < targetCheckout && oOut > oldCheckout);
+      }) || null;
+    }
+
+    let reallocatedIncomingInfo = null;
+    if (incomingRes) {
+      const incStart = String(incomingRes.checkinDate || oldCheckout).slice(0, 10);
+      const incEnd = String(incomingRes.checkoutDate || targetCheckout).slice(0, 10);
+      let chosenAltFlat = null;
+
+      if (upsellMeta.alternateFlatNumber && String(upsellMeta.alternateFlatNumber) !== currentFlatNum) {
+        const preFlat = (targetDb.flats || []).find((f) => f && String(f.number) === String(upsellMeta.alternateFlatNumber));
+        const preFlatNum = String(preFlat?.number || upsellMeta.alternateFlatNumber);
+        if (isFlatFreeForRange(preFlatNum, incStart, incEnd, [incomingRes.id, incomingRes.code])) {
+          chosenAltFlat = preFlat || { id: upsellMeta.alternateFlatId || null, number: preFlatNum };
+        }
+      }
+      if (!chosenAltFlat && typeof globalThis.selectFairShareFlat === "function") {
+        try {
+          const fsRes = globalThis.selectFairShareFlat(targetDb, incStart, incEnd, incomingRes.id);
+          if (fsRes?.recommendedFlat && String(fsRes.recommendedFlat.number) !== currentFlatNum) {
+            chosenAltFlat = fsRes.recommendedFlat;
+          } else if (Array.isArray(fsRes?.availableFlats)) {
+            chosenAltFlat = fsRes.availableFlats.find((f) => f && String(f.number) !== currentFlatNum) || null;
+          }
+        } catch (_) {}
+      }
+      if (!chosenAltFlat) {
+        chosenAltFlat =
+          (targetDb.flats || []).find((f) => {
+            if (!f || f.isActive === false || String(f.status || "").toLowerCase() === "manutencao") return false;
+            const fNum = String(f.number || "").trim();
+            if (!fNum || fNum === currentFlatNum) return false;
+            return isFlatFreeForRange(fNum, incStart, incEnd, [incomingRes.id, incomingRes.code]);
+          }) || null;
+      }
+
+      if (!chosenAltFlat) {
+        // Condomínio 100% lotado após pagamento (ex.: pagamento tardio após nova reserva entrar) — registra evidência e aciona gestor
+        upsellMeta.status = "paid_conflict_needs_admin";
+        upsellMeta.paidAt = paidIso;
+        upsellMeta.paidAmount = upsellAmt;
+        upsellMeta.paidSource = source;
+        upsellMeta.pixEndToEndId = resolvedEndToEndId;
+        if (txid) upsellMeta.paidTxid = txid;
+        r.updatedAt = paidIso;
+
+        try {
+          if (typeof addReservationAuditLog === "function") {
+            addReservationAuditLog(r, {
+              action: "sunday_upsell_paid_conflict",
+              actor: { id: null, name: source, role: "system", type: "system" },
+              source: "Motor de Upsell Domingo Sem Pressa",
+              description: `PIX de R$ ${upsellAmt.toFixed(2)} do Domingo Sem Pressa confirmado, mas o Flat ${currentFlatNum} possui reserva entrante (${incomingRes.code || incomingRes.id}) sem flat alternativo livre. Requer ação administrativa imediata.`
+            });
+          }
+        } catch (_) {}
+
+        try {
+          createNotification({
+            category: "reservation",
+            title: `🚨 Domingo Sem Pressa Pago com Conflito: Flat ${currentFlatNum}`,
+            message: `${r.guestName} pagou R$ ${upsellAmt.toFixed(2)} via ${source}, mas o Flat ${currentFlatNum} já possui nova entrada (${incomingRes.guestName}) sem vaga livre para remanejamento.`,
+            severity: "error",
+            metadata: { reservationCode: r.code, flatNumber: currentFlatNum, txid, amount: upsellAmt, incomingCode: incomingRes.code },
+            targetUrl: `/reservas`
+          });
+        } catch (_) {}
+
+        if (typeof saveFn === "function") saveFn("sunday_upsell_paid_conflict");
+        return { success: false, paid: true, conflict: true, status: "paid_conflict_needs_admin", reservation: r };
+      }
+
+      const oldIncomingFlat = String(incomingRes.flatNumber || "");
+      const newIncomingFlatNum = String(chosenAltFlat.number);
+      incomingRes.flatNumber = newIncomingFlatNum;
+      if (chosenAltFlat.id != null) incomingRes.flatId = chosenAltFlat.id;
+      incomingRes.updatedAt = paidIso;
+      reallocatedIncomingInfo = {
+        incomingRes,
+        oldFlat: oldIncomingFlat,
+        newFlatNum: newIncomingFlatNum
+      };
+
+      try {
+        if (typeof addReservationAuditLog === "function") {
+          addReservationAuditLog(incomingRes, {
+            action: "fairshare_reallocation_sunday_upsell",
+            actor: { id: null, name: "Motor FairShare (Upsell)", role: "system", type: "system" },
+            source: "Motor de Upsell Domingo Sem Pressa",
+            description: `Reserva remanejada do Flat ${oldIncomingFlat} para o Flat ${newIncomingFlatNum} para viabilizar Domingo Sem Pressa da reserva ${r.code || r.id}.`,
+            changes: [{ field: "flatNumber", label: "Flat", oldValue: oldIncomingFlat, newValue: newIncomingFlatNum }]
+          });
+        }
+      } catch (_) {}
+
+      try {
+        createNotification({
+          category: "reservation",
+          title: `🔄 Remanejamento FairShare: Flat ${oldIncomingFlat} -> ${newIncomingFlatNum}`,
+          message: `Reserva ${incomingRes.code || incomingRes.id} (${incomingRes.guestName}) transferida para Flat ${newIncomingFlatNum} devido ao Domingo Sem Pressa de ${r.guestName}.`,
+          severity: "info",
+          metadata: { reservationCode: incomingRes.code, flatNumber: newIncomingFlatNum },
+          targetUrl: `/reservas`
+        });
+      } catch (_) {}
+    }
+
+    // 2. Marca upsell como pago e atualiza completamente a reserva (datas, noites, dailyRates, desfazer eventual check-out prematuro)
+    const hadReceptionNotifiedBefore =
+      typeof hasReceptionReceivedReservation === "function" ? hasReceptionReceivedReservation(r, targetDb) : false;
+
+    upsellMeta.status = "paid";
+    upsellMeta._committed = true;
+    upsellMeta.paidAt = paidIso;
+    upsellMeta.paidAmount = upsellAmt;
+    upsellMeta.paidSource = source;
+    upsellMeta.pixEndToEndId = resolvedEndToEndId;
+    if (txid) upsellMeta.paidTxid = txid;
+
+    const prevCheckoutBeforeUpsell = String(r.checkoutDate || oldCheckout || "").slice(0, 10);
+    if (targetCheckout && (!prevCheckoutBeforeUpsell || prevCheckoutBeforeUpsell < targetCheckout)) {
+      if (prevCheckoutBeforeUpsell) r.previousCheckoutDate = prevCheckoutBeforeUpsell;
+      r.checkoutDate = targetCheckout;
+      r.checkoutTime = upsellMeta.targetCheckoutTime || "12:00";
+    }
+    if (r.checkinDate && r.checkoutDate) {
+      const calcNights = Math.max(
+        1,
+        Math.round(
+          (new Date(`${String(r.checkoutDate).slice(0, 10)}T12:00:00Z`).getTime() -
+            new Date(`${String(r.checkinDate).slice(0, 10)}T12:00:00Z`).getTime()) /
+            86400000
+        )
+      );
+      r.nights = calcNights;
+      r.numNights = calcNights;
+    }
+    if (Array.isArray(r.dailyRates) && oldCheckout) {
+      const hasSundayNight = r.dailyRates.some((d) => d && String(d.date || "").slice(0, 10) === oldCheckout);
+      if (!hasSundayNight) {
+        r.dailyRates.push({
+          date: oldCheckout,
+          rate: upsellAmt,
+          channel: String(r.channel || "whatsapp").toLowerCase(),
+          isSundayUpsell: true
+        });
+      }
+    }
+
+    // Se o sistema ou recepção tiver marcado check-out prematuramente no domingo antes de detectar o PIX, reabre a estadia ativa!
+    const actualOutDate = r.actualCheckoutAt ? String(r.actualCheckoutAt).slice(0, 10) : "";
+    const wasPrematureSundayCheckout = Boolean(
+      (r.checkoutDone || r.status === "completed" || r.status === "checked_out") &&
+      (!actualOutDate || actualOutDate < targetCheckout)
+    );
+    if (wasPrematureSundayCheckout) {
+      r.checkoutDone = false;
+      delete r.actualCheckoutAt;
+      delete r.actualCheckoutTime;
+      delete r.checkoutMethod;
+      delete r.checkoutReportedBy;
+      delete r.checkoutReportedAt;
+      if (r.status === "completed" || r.status === "checked_out") {
+        const prevSt = String(r.previousStatus || "").toLowerCase();
+        r.status =
+          prevSt && !["completed", "checked_out", "cancelada", "cancelled", "expirada", "no_show"].includes(prevSt)
+            ? r.previousStatus
+            : "confirmada";
+      }
+    }
+
+    r.hasSundayUpsell = true;
+    r.sundayUpsellPaidAt = paidIso;
+    r.sundayUpsellAmount = upsellAmt;
+    if (r.pendingModification?.isSilentUpsellHold || r.pendingModification?.type === "sunday_upsell") {
+      delete r.pendingModification;
+    }
+    if (r.isSilentUpsellHold) {
+      delete r.isSilentUpsellHold;
+    }
+    r.calendarSequence = (Number(r.calendarSequence) || 0) + 1;
+    r.updatedAt = paidIso;
+
+    // 3. Registro financeiro deduplicado em charges, payments e processedPaymentRefs
+    if (!Array.isArray(r.charges)) r.charges = [];
+    if (!Array.isArray(r.payments)) r.payments = [];
+    const upsellCreatedMs = upsellMeta.createdAt ? new Date(upsellMeta.createdAt).getTime() : 0;
+    const alreadyHasUpsellPayment = r.payments.some((p) => {
+      if (!p) return false;
+      if (resolvedEndToEndId && p.endToEndId === resolvedEndToEndId) return true;
+      if (txid && p.txId && normalizeSundayUpsellTxToken(p.txId) === normalizeSundayUpsellTxToken(txid)) return true;
+      if (p.category === "sunday_upsell" || /domingo\s+sem\s+pressa/i.test(String(p.notes || ""))) return true;
+      if (prevCheckoutBeforeUpsell >= targetCheckout && upsellCreatedMs > 0) {
+        const pMs = p.date ? new Date(p.date).getTime() : 0;
+        if (pMs >= upsellCreatedMs - 120000 && Math.abs(Number(p.amount || 0) - upsellAmt) < 0.05) return true;
+      }
+      return false;
+    });
+
+    if (!alreadyHasUpsellPayment) {
+      if (!r.charges.some((c) => c && c.category === "sunday_upsell" && String(c.description || "").includes(targetCheckout))) {
+        r.charges.push({
+          id: `chg_upsell_${Date.now()}`,
+          description: `Oferta Domingo Sem Pressa (Check-out Livre Domingo + Bônus Segunda 12h: ${oldCheckout || ""} -> ${r.checkoutDate})`,
+          amount: upsellAmt,
+          category: "sunday_upsell",
+          date: paidIso
+        });
+      }
+      r.payments.push({
+        id: `pay_upsell_${Date.now()}`,
+        amount: upsellAmt,
+        method: "pix",
+        category: "sunday_upsell",
+        txId: txid || upsellMeta.txid || null,
+        endToEndId: resolvedEndToEndId,
+        date: paidIso,
+        notes: `PIX Domingo Sem Pressa (${txid || resolvedEndToEndId}) via ${source}`
+      });
+      r.totalAmount = Math.round(((Number(r.totalAmount) || 0) + upsellAmt) * 100) / 100;
+      r.paidAmount = Math.round(((Number(r.paidAmount) || 0) + upsellAmt) * 100) / 100;
+      if (r.cardTotalAmount !== undefined && typeof computeCardAmountFromPix === "function") {
+        r.cardTotalAmount = computeCardAmountFromPix(r.totalAmount);
+      }
+      if (Number(r.totalAmount) > 0 && Number(r.paidAmount) >= Number(r.totalAmount) - 0.01) {
+        r.paymentStatus = "pago_total";
+      }
+    }
+
+    if (!Array.isArray(r.processedPaymentRefs)) r.processedPaymentRefs = [];
+    if (resolvedEndToEndId && !r.processedPaymentRefs.includes(`e2e:${resolvedEndToEndId}`)) {
+      r.processedPaymentRefs.push(`e2e:${resolvedEndToEndId}`);
+    }
+    if (txid && !r.processedPaymentRefs.includes(`tx:${txid}`)) {
+      r.processedPaymentRefs.push(`tx:${txid}`);
+    }
+
+    // 4. Reagendamento completo da Governança / Limpeza pós-check-out para segunda-feira (impede solicitação de limpeza no domingo!)
+    if (Array.isArray(targetDb.cleaningRequests) && oldCheckout && targetCheckout && oldCheckout !== targetCheckout) {
+      const matchingSundayCleanings = targetDb.cleaningRequests.filter((c) => {
+        if (!c || c.isDeleted || c.status === "deleted" || c.status === "clean") return false;
+        if (
+          c.isInstructionOnly ||
+          c.source === "manual_instruction" ||
+          c.source === "stayover" ||
+          c.cleaningType === "stayover" ||
+          c.type === "stayover_cleaning" ||
+          c.type === "bed_adjustment_only" ||
+          c.type === "instruction"
+        ) {
+          return false;
+        }
+        const sameFlat =
+          (currentFlatNum && String(c.flatNumber || "").trim() === currentFlatNum) ||
+          (currentFlatId != null && c.flatId != null && Number(c.flatId) === Number(currentFlatId));
+        if (!sameFlat) return false;
+        const cDate = String(c.requestDate || "").slice(0, 10);
+        const cEff = String(c.effectiveDate || "").slice(0, 10);
+        const cTarget = String(c.targetDate || "").slice(0, 10);
+        const matchesOldDate = cDate === oldCheckout || cEff === oldCheckout || cTarget === oldCheckout;
+        const matchesRes =
+          (r.code && (c.reservationCode === r.code || c.checkoutReservationCode === r.code)) ||
+          (r.id != null && (c.reservationId === r.id || c.checkoutReservationId === r.id));
+        return matchesOldDate || (matchesRes && (!cDate || cDate === oldCheckout));
+      });
+
+      let primaryMoved = false;
+      for (const cReq of matchingSundayCleanings) {
+        const maidAlreadyDispatched = Boolean(
+          cReq.assignedUserId || cReq.status === "cleaning_now" || cReq.status === "in_progress" || cReq.status === "will_clean"
+        );
+        if (!primaryMoved) {
+          primaryMoved = true;
+          cReq.requestDate = targetCheckout;
+          cReq.targetDate = targetCheckout;
+          delete cReq.effectiveDate;
+          cReq.isVacant = false;
+          cReq.isVacantExplicitlySet = false;
+          cReq.vacantSource = null;
+          cReq.vacantSetAt = null;
+          cReq.willCleanAt = null;
+          if (cReq.status === "will_clean") {
+            cReq.status = "dirty";
+            cReq.assignedUserId = null;
+            cReq.assignedUsername = null;
+            cReq.assignedUserName = null;
+          }
+          if (reallocatedIncomingInfo) {
+            cReq.arrivingGuest = null;
+            cReq.autoReservationCode = null;
+            cReq.autoReservationId = null;
+          }
+          const upsellNoteTag = `[Reagendamento Domingo Sem Pressa] Check-out prorrogado para segunda-feira ${targetCheckout}.`;
+          if (!String(cReq.notes || "").includes("Reagendamento Domingo Sem Pressa")) {
+            cReq.notes = `${cReq.notes || ""}\n${upsellNoteTag}`.trim();
+          }
+          cReq.updatedAt = paidIso;
+
+          if (maidAlreadyDispatched) {
+            try {
+              createNotification({
+                category: "cleaning",
+                title: `⚠️ Cancelar Limpeza Hoje — Flat ${currentFlatNum} Estendido (Domingo Sem Pressa)`,
+                message: `O hóspede ${r.guestName} pagou a extensão Domingo Sem Pressa até segunda (${formatDateBr(targetCheckout)}). A limpeza do Flat ${currentFlatNum} foi reagendada para segunda — avise a camareira para NÃO entrar hoje!`,
+                severity: "warning",
+                metadata: { reservationCode: r.code, flatNumber: currentFlatNum, cleaningRequestId: cReq.id },
+                targetUrl: `/tarefas`
+              });
+            } catch (_) {}
+          }
+        } else {
+          // Descarta eventual card duplicado de domingo no mesmo flat
+          cReq.isDeleted = true;
+          cReq.status = "deleted";
+          cReq.deletedAt = paidIso;
+          cReq.deletedBy = "sunday_upsell_rescheduled";
+          cReq.updatedAt = paidIso;
+        }
+      }
+    }
+
+    // 5. Reagenda imediatamente lembretes de Check-out na fila (impede cobrar check-out no domingo!)
+    const rCodeUpper = String(r.code || "").trim().toUpperCase();
+    const rIdStr = r.id != null ? String(r.id) : "";
+    const isSameResItem = (q) =>
+      Boolean(
+        q &&
+          ((rCodeUpper && String(q.reservationCode || "").trim().toUpperCase() === rCodeUpper) ||
+            (rIdStr && (String(q.reservationId || "") === rIdStr || String(q.reservationCode || "") === rIdStr)))
+      );
+
+    if (Array.isArray(targetDb.whatsappQueue)) {
+      for (const qItem of targetDb.whatsappQueue) {
+        if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
+        if (!isSameResItem(qItem)) continue;
+        const ev = String(qItem.triggerEvent || "");
+        const tplId = String(qItem.templateId || "");
+        if (ev === "sunday_upsell_reminder" || tplId === "tpl_sunday_upsell_reminder") {
+          qItem.status = "cancelled";
+          qItem.error = "Cancelado: Oferta Domingo Sem Pressa já paga";
+          qItem.updatedAt = paidIso;
+        } else if (
+          ev === "checkout_reminder" ||
+          tplId === "tpl_checkout_reminder" ||
+          ev === "checkout_not_detected" ||
+          tplId === "tpl_checkout_not_detected" ||
+          ev === "post_checkout_review" ||
+          tplId === "tpl_nps_satisfaction_check" ||
+          tplId === "tpl_nps_satisfaction_check_returning"
+        ) {
+          const liveTpl =
+            (targetDb.whatsappTemplates || []).find((t) => t && (t.id === tplId || t.triggerEvent === ev)) ||
+            (Array.isArray(DEFAULT_WHATSAPP_TEMPLATES)
+              ? DEFAULT_WHATSAPP_TEMPLATES.find((t) => t && (t.id === tplId || t.triggerEvent === ev))
+              : null);
+          if (liveTpl && targetCheckout) {
+            const fixedClock = ev === "checkout_reminder" || tplId === "tpl_checkout_reminder"
+              ? (liveTpl.fixedTime || "09:30")
+              : ev === "checkout_not_detected" || tplId === "tpl_checkout_not_detected"
+              ? (r.checkoutTime || liveTpl.fixedTime || "12:00")
+              : null;
+            if (fixedClock) {
+              const nextDt = new Date(`${targetCheckout}T${fixedClock}:00-03:00`);
+              if (!isNaN(nextDt.getTime())) {
+                qItem.scheduledFor = nextDt.toISOString();
+                qItem.updatedAt = paidIso;
+                continue;
+              }
+            }
+          }
+          qItem.status = "cancelled";
+          qItem.error = `Reagendado: check-out estendido para ${targetCheckout} (Domingo Sem Pressa)`;
+          qItem.updatedAt = paidIso;
+        }
+      }
+    }
+
+    if (Array.isArray(targetDb.emailQueue)) {
+      for (const eItem of targetDb.emailQueue) {
+        if (!eItem || (eItem.status !== "scheduled" && eItem.status !== "pending")) continue;
+        if (!isSameResItem(eItem)) continue;
+        const ev = String(eItem.triggerEvent || "");
+        if (ev === "checkout_reminder" || ev === "checkout_not_detected" || ev === "post_checkout_review") {
+          eItem.status = "cancelled";
+          eItem.error = `Reagendado: check-out estendido para ${targetCheckout} (Domingo Sem Pressa)`;
+          eItem.updatedAt = paidIso;
+        }
+      }
+    }
+
+    // 6. Audit Log da reserva beneficiada
+    try {
+      if (typeof addReservationAuditLog === "function") {
+        addReservationAuditLog(r, {
+          action: "sunday_upsell_confirmed",
+          actor: { id: null, name: source, role: "system", type: "system" },
+          source: "Motor de Upsell Domingo Sem Pressa",
+          description: `Pagamento PIX de R$ ${upsellAmt.toFixed(2)} confirmado via ${source}. Check-out livre de domingo e permanência até segunda (${formatDateBr(targetCheckout)}) às 12h garantidos!`,
+          changes: [
+            { field: "checkoutDate", label: "Data de Check-out", oldValue: oldCheckout, newValue: targetCheckout },
+            { field: "hasSundayUpsell", label: "Domingo Sem Pressa", oldValue: false, newValue: true }
+          ]
+        });
+      }
+    } catch (_) {}
+
+    // 7. Notificação no Painel
+    try {
+      createNotification({
+        category: "reservation",
+        title: `☀️ Domingo Sem Pressa Confirmado: Flat ${r.flatNumber}`,
+        message: `PIX de R$ ${upsellAmt.toFixed(2)} confirmado via ${source} para ${r.guestName}. Check-out estendido até segunda (${formatDateBr(targetCheckout)}) às 12h!`,
+        severity: "success",
+        metadata: { reservationCode: r.code, txid, flatNumber: r.flatNumber, amount: upsellAmt, source },
+        targetUrl: `/reservas`
+      });
+    } catch (_) {}
+
+    // 8. Sincroniza Channel Manager (Channex/OTAs) para bloquear a noite de domingo -> segunda
+    try {
+      if (!options.skipSideEffects && typeof notifyPmsMutation === "function" && oldCheckout && targetCheckout) {
+        notifyPmsMutation(targetDb, {
+          type: "sunday_upsell_confirmed",
+          minDate: oldCheckout,
+          maxDate: targetCheckout
+        });
+        if (reallocatedIncomingInfo?.incomingRes?.checkinDate && reallocatedIncomingInfo?.incomingRes?.checkoutDate) {
+          notifyPmsMutation(targetDb, {
+            type: "fairshare_reallocation_sunday_upsell",
+            minDate: reallocatedIncomingInfo.incomingRes.checkinDate,
+            maxDate: reallocatedIncomingInfo.incomingRes.checkoutDate
+          });
+        }
+      }
+    } catch (_) {}
+
+    // 9. Reagenda gatilhos de WhatsApp e E-mail para o novo check-out (segunda-feira)
+    if (!options.skipSideEffects) {
+      try {
+        if (typeof scheduleUpcomingReservationTriggers === "function") {
+          scheduleUpcomingReservationTriggers(targetDb, saveFn);
+        }
+      } catch (_) {}
+      try {
+        if (typeof ensureReservationScheduledEmails === "function") {
+          ensureReservationScheduledEmails(targetDb, saveFn, r);
+        }
+      } catch (_) {}
+    }
+
+    // 10. Avisa a Recepção/Portaria por e-mail sobre a prorrogação (para não cobrar check-out nem bloquear cartão)
+    if (!options.skipSideEffects && hadReceptionNotifiedBefore && typeof renderReservationUpdateEmail === "function") {
+      try {
+        const flatObj = (targetDb.flats || []).find((f) => f.id === r.flatId || String(f.number) === currentFlatNum);
+        const receptionEmail =
+          flatObj?.receptionEmail ||
+          targetDb.settings?.receptionEmail ||
+          targetDb.settings?.buildingEmail ||
+          process.env.RECEPTION_EMAIL ||
+          "soho@promenade.com.br";
+        const garageEmail = targetDb.settings?.garageEmail || process.env.GARAGE_EMAIL || receptionEmail;
+        const receptionChanges = [
+          {
+            field: "dates",
+            label: "Prorrogação Domingo Sem Pressa (Novo Período)",
+            oldValue: `${formatDateBr(r.checkinDate)} a ${formatDateBr(oldCheckout)}`,
+            newValue: `${formatDateBr(r.checkinDate)} a ${formatDateBr(targetCheckout)} (até 12:00h)`
+          }
+        ];
+        const { subject, bodyHtml } = renderReservationUpdateEmail({
+          reservation: r,
+          flat: flatObj,
+          changes: receptionChanges,
+          settings: targetDb.settings
+        });
+        sendEmailAsync({
+          db: targetDb,
+          saveDatabase: saveFn,
+          reservationId: r.code || r.id,
+          recipient: receptionEmail,
+          cc: garageEmail !== receptionEmail ? garageEmail : undefined,
+          subject,
+          bodyHtml,
+          type: "email",
+          direction: "outbound",
+          metadata: {
+            trigger: "sunday_upsell_confirmed",
+            flatNumber: currentFlatNum,
+            guestName: r.guestName,
+            changes: receptionChanges
+          }
+        });
+      } catch (_) {}
+    }
+
+    if (typeof saveFn === "function") {
+      saveFn("sunday_upsell_confirmed");
+    }
+
+    // 11. Envia confirmação de recebimento e extensão para o hóspede no WhatsApp (com registro no Chat e Histórico)
+    if (!options.skipSideEffects) {
+      await dispatchSundayUpsellConfirmationWhatsApp(r, {
+        upsellAmt,
+        targetCheckout,
+        paidIso,
+        targetDb,
+        saveFn,
+        sendZapiFn
+      });
+    }
+
+    return {
+      success: true,
+      confirmed: true,
+      reservation: r,
+      amount: upsellAmt,
+      targetCheckout,
+      reallocatedIncoming: reallocatedIncomingInfo ? reallocatedIncomingInfo.newFlatNum : null
+    };
+  };
+
+  const commitPromise = runCommit();
+  if (commitKey) activeSundayUpsellCommits.set(commitKey, commitPromise);
+  try {
+    return await commitPromise;
+  } finally {
+    if (commitKey) activeSundayUpsellCommits.delete(commitKey);
+  }
+}
+
+export async function reconcilePendingSundayUpsellPayment(r, options = {}) {
+  const targetDb = options.targetDb || db;
+  const nowMs = options.nowMs || Date.now();
+  const source = options.source || "Banco Inter (Auto-Sync)";
+  const deps = options.deps || {};
+  const cobCheck = deps.checkInterPixCobStatus || checkInterPixCobStatus;
+  const extratoFetch = deps.getCachedInterExtratoCompleto || getCachedInterExtratoCompleto;
+  const saveFn = options.saveFn !== undefined ? options.saveFn : saveDatabase;
+  const sendZapiFn = deps.sendZapiMessage || sendZapiMessage;
+
+  if (!r || !r.pendingSundayUpsell) {
+    return { paid: false, confirmed: false };
+  }
+  const stRes = String(r.status || "").toLowerCase().trim();
+  if (["cancelada", "cancelado", "cancelled", "expirada", "no_show"].includes(stRes)) {
+    return { paid: false, confirmed: false };
+  }
+
+  const upsell = r.pendingSundayUpsell;
+  if (r.hasSundayUpsell || upsell.status === "paid" || upsell._committed) {
+    if (!options.skipSideEffects && !r.sundayUpsellConfirmationSentAt && !upsell.confirmationSentAt) {
+      await confirmSundayUpsellPayment(r, {
+        amount: upsell.paidAmount || upsell.promotionalPrice,
+        paidAt: upsell.paidAt || r.sundayUpsellPaidAt,
+        endToEndId: upsell.pixEndToEndId,
+        txId: upsell.paidTxid || upsell.txid,
+        source
+      }, { targetDb, saveFn, sendZapiFn });
+    }
+    return { paid: true, confirmed: true, alreadyConfirmed: true, reservation: r };
+  }
+  if (upsell.status === "paid_conflict_needs_admin") {
+    return { paid: true, confirmed: false, conflict: true, reservation: r };
+  }
+
+  // Janela de elegibilidade: ativa (pending_payment / awaiting_payment / pending) OU expirada há menos de 24h (recuperação segura de pagamentos)
+  const isAwaiting = ["pending_payment", "awaiting_payment", "pending"].includes(String(upsell.status || ""));
+  const expiredAtMs = upsell.expiredAt ? new Date(upsell.expiredAt).getTime() : NaN;
+  const expiresAtMs = upsell.expiresAt ? new Date(upsell.expiresAt).getTime() : NaN;
+  const refExpMs = Number.isFinite(expiredAtMs) ? expiredAtMs : expiresAtMs;
+  const isRecentlyExpired =
+    upsell.status === "expired" && Number.isFinite(refExpMs) && nowMs - refExpMs < 24 * 3600 * 1000;
+
+  if (!isAwaiting && !isRecentlyExpired) {
+    return { paid: false, confirmed: false };
+  }
+
+  // Throttle para ofertas expiradas há mais de 3h (consulta a cada 2 minutos em vez de 20s, salvo forceCheck)
+  if (!options.forceCheck && isRecentlyExpired && Number.isFinite(refExpMs) && nowMs - refExpMs > 3 * 3600 * 1000) {
+    const lastChkMs = upsell._lastPaymentCheckedAt ? new Date(upsell._lastPaymentCheckedAt).getTime() : 0;
+    if (lastChkMs > 0 && nowMs - lastChkMs < 120000) {
+      return { paid: false, confirmed: false, throttled: true };
+    }
+  }
+
+  const checkIso = new Date(nowMs).toISOString();
+  upsell._lastPaymentCheckedAt = checkIso;
+
+  // 1. Consulta direta na API de Cobrança PIX (/pix/v2/cob/{txid}) para TODOS os txids (atual e histórico de reativações)
+  const candidateTxIds = collectSundayUpsellTxCandidates(r);
+  if (typeof cobCheck === "function") {
+    for (const candidateTxId of candidateTxIds) {
+      try {
+        const cobData = await cobCheck(candidateTxId);
+        const cobPaid = Boolean(
+          cobData && (cobData.status === "CONCLUIDA" || (Array.isArray(cobData.pix) && cobData.pix.length > 0))
+        );
+        if (!cobPaid) continue;
+        const remotePix = Array.isArray(cobData.pix) && cobData.pix.length > 0 ? cobData.pix[0] : null;
+        const paidAmt = Number(remotePix?.valor || cobData.valor?.original || upsell.promotionalPrice || 0);
+        const expectedAmt = Number(upsell.promotionalPrice || 0);
+        if (expectedAmt > 0 && paidAmt > 0 && paidAmt < expectedAmt - 0.50) {
+          continue;
+        }
+        const confirmRes = await confirmSundayUpsellPayment(
+          r,
+          {
+            amount: paidAmt,
+            paidAt: remotePix?.horario || checkIso,
+            endToEndId: remotePix?.endToEndId || `E2E_INTER_COB_${Date.now()}`,
+            txId: candidateTxId,
+            source: `${source} (Cobrança PIX)`
+          },
+          { targetDb, saveFn, sendZapiFn, skipSideEffects: options.skipSideEffects }
+        );
+        return { paid: true, ...confirmRes };
+      } catch (cobErr) {
+        console.warn(`[Sunday Upsell Reconcile] Erro COB (${candidateTxId}):`, cobErr?.message || cobErr);
+      }
+    }
+  }
+
+  // 2. Fallback no Extrato Bancário Completo do Banco Inter (cobre PIX estático, fallback EMV ou webhooks perdidos)
+  if (typeof extratoFetch === "function") {
+    try {
+      const extratoData = options.extratoDataOverride || (await extratoFetch());
+      const transacoes = Array.isArray(extratoData?.transacoes) ? extratoData.transacoes : [];
+      if (transacoes.length > 0) {
+        const extratoMatch = matchInterExtratoPixForSundayUpsell(r, upsell, transacoes, targetDb);
+        if (extratoMatch && extratoMatch.found) {
+          const confirmRes = await confirmSundayUpsellPayment(
+            r,
+            {
+              amount: extratoMatch.amount,
+              paidAt: extratoMatch.paidAt,
+              endToEndId: extratoMatch.endToEndId,
+              txId: extratoMatch.txId,
+              source: `${source} (Extrato)`
+            },
+            { targetDb, saveFn, sendZapiFn, skipSideEffects: options.skipSideEffects }
+          );
+          return { paid: true, ...confirmRes };
+        }
+      }
+    } catch (extErr) {
+      console.warn(`[Sunday Upsell Reconcile] Erro Extrato (${r.code || r.id}):`, extErr?.message || extErr);
+    }
+  }
+
+  return { paid: false, confirmed: false };
+}
+
+export async function reconcilePendingSundayUpsellPayments(options = {}) {
+  const targetDb = options.targetDb || db;
+  const nowMs = options.nowMs || Date.now();
+  const results = { checked: 0, confirmedCount: 0, conflictCount: 0, confirmedCodes: [] };
+  if (!targetDb || !Array.isArray(targetDb.reservations)) return results;
+
+  const targetCodeUpper = options.reservationCode ? String(options.reservationCode).trim().toUpperCase() : "";
+  const candidates = targetDb.reservations.filter((r) => {
+    if (!r || !r.pendingSundayUpsell) return false;
+    if (targetCodeUpper) {
+      const matchesCode = String(r.code || "").trim().toUpperCase() === targetCodeUpper || String(r.id) === targetCodeUpper;
+      if (!matchesCode) return false;
+    }
+    const stRes = String(r.status || "").toLowerCase().trim();
+    if (["cancelada", "cancelado", "cancelled", "expirada", "no_show"].includes(stRes)) return false;
+    if (r.hasSundayUpsell || r.pendingSundayUpsell.status === "paid" || r.pendingSundayUpsell.status === "paid_conflict_needs_admin") {
+      return false;
+    }
+    const uSt = String(r.pendingSundayUpsell.status || "");
+    if (["pending_payment", "awaiting_payment", "pending"].includes(uSt)) return true;
+    if (uSt === "expired") {
+      const expRef = r.pendingSundayUpsell.expiredAt || r.pendingSundayUpsell.expiresAt;
+      const expMs = expRef ? new Date(expRef).getTime() : NaN;
+      return Number.isFinite(expMs) && nowMs - expMs < 24 * 3600 * 1000;
+    }
+    return false;
+  });
+
+  if (candidates.length === 0) return results;
+
+  // Compartilha 1 única consulta em cache ao extrato para todo o lote
+  const extratoFetch = options.deps?.getCachedInterExtratoCompleto || getCachedInterExtratoCompleto;
+  let sharedExtrato = options.extratoDataOverride || null;
+  if (!sharedExtrato && typeof extratoFetch === "function") {
+    try {
+      sharedExtrato = await extratoFetch();
+    } catch (_) {
+      sharedExtrato = null;
+    }
+  }
+
+  for (const r of candidates) {
+    results.checked++;
+    const rec = await reconcilePendingSundayUpsellPayment(r, {
+      ...options,
+      targetDb,
+      nowMs,
+      extratoDataOverride: sharedExtrato
+    });
+    if (rec.confirmed) {
+      results.confirmedCount++;
+      results.confirmedCodes.push(r.code || String(r.id));
+    } else if (rec.conflict) {
+      results.conflictCount++;
+    }
+  }
+
+  return results;
+}
+
+globalThis.confirmSundayUpsellPayment = confirmSundayUpsellPayment;
+globalThis.reconcilePendingSundayUpsellPayment = reconcilePendingSundayUpsellPayment;
+globalThis.reconcilePendingSundayUpsellPayments = reconcilePendingSundayUpsellPayments;
 
 function isWaHistoryStatusDispatched(status) {
   const s = String(status || "").toLowerCase().trim();
@@ -114124,6 +115816,39 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
       r.paymentStatus = "sinal_pago";
       saveDatabase();
     }
+    const isUpsellStatusQuery = String(req.query?.upsell || "") === "1";
+    if (
+      r.pendingSundayUpsell &&
+      !r.hasSundayUpsell &&
+      r.pendingSundayUpsell.status !== "paid"
+    ) {
+      try {
+        await reconcilePendingSundayUpsellPayment(r, { source: "Status Pagamento PIX" });
+      } catch (errSunStatus) {
+        console.warn("[Payment Status] Erro ao reconciliar Domingo Sem Pressa:", errSunStatus?.message || errSunStatus);
+      }
+    }
+    const isSundayUpsellPaidNow = Boolean(r.hasSundayUpsell || r.pendingSundayUpsell?.status === "paid");
+    if (isUpsellStatusQuery) {
+      const upsellMetaNow = r.pendingSundayUpsell || null;
+      return res.json(sanitizePaymentStatusPayload({
+        code: r.code,
+        paid: isSundayUpsellPaidNow,
+        sundayUpsellPaid: isSundayUpsellPaidNow,
+        sundayUpsellStatus: isSundayUpsellPaidNow ? "paid" : (upsellMetaNow?.status || (r.sundayUpsellOfferSentDate ? "expired" : "none")),
+        sundayUpsellPixCopiaECola: isSundayUpsellPaidNow ? "" : (upsellMetaNow?.pixCopiaECola || ""),
+        paymentStatus: isSundayUpsellPaidNow ? "pago_total" : "aguardando_pix",
+        paymentMethod: "pix",
+        paidAt: r.sundayUpsellPaidAt || upsellMetaNow?.paidAt || null,
+        paidAmount: Number(r.sundayUpsellAmount || upsellMetaNow?.paidAmount || 0),
+        totalAmount: Number(upsellMetaNow?.promotionalPrice || r.sundayUpsellAmount || 0),
+        checkinDate: r.checkinDate,
+        checkoutDate: r.checkoutDate,
+        pixTxId: upsellMetaNow?.txid || null,
+        pixEndToEndId: upsellMetaNow?.pixEndToEndId || null
+      }));
+    }
+
     const hasPendingDirectBalance = hasRmGroupStatus
       ? rmSummaryStatus.pendingAmount > 0.01
       : hasPartialOrExtensionPending(r);
@@ -114151,6 +115876,8 @@ app.get("/api/pms/reservations/:code/payment-status", async (req, res) => {
       return res.json(sanitizePaymentStatusPayload({
         code: r.code,
         paid: true,
+        sundayUpsellPaid: isSundayUpsellPaidNow,
+        sundayUpsellStatus: isSundayUpsellPaidNow ? "paid" : (r.pendingSundayUpsell?.status || null),
         paymentStatus: "pago_total",
         paymentMethod: isSettledByCard ? (r.paymentMethod && r.paymentMethod !== "pix" ? r.paymentMethod : "cartao_credito") : (r.paymentMethod || "pix"),
         paidAt: r.paidAt || null,
@@ -122123,8 +123850,7 @@ app.get(["/api/pwa/notification-badge.png", "/notification-badge.png"], (req, re
 });
 
 // ── Página Oficial de Cópia Rápida de PIX (/copiar-pix/:code) ─────────────────
-app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) => {
-  sweepExpiredPreReservations(db, saveDatabase);
+app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], async (req, res) => {
   const rawCode = String(req.params.code || req.query.code || req.query.reserva || "").trim();
   const isPkgCopyLookup = isPackageCode(rawCode);
   const r = isPkgCopyLookup
@@ -122133,17 +123859,25 @@ app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) =
         (x.code && x.code.toUpperCase() === rawCode.toUpperCase()) || 
         String(x.id) === rawCode
       );
-  const pkgCopySummary = r && (r.packageId || r.packageCode) && (!r.pendingStayExtension || r.pendingStayExtension.status !== "pending_payment")
-    ? computePackageSummary(db, r.packageId || r.packageCode, { computeCardAmountFromPix })
-    : null;
-
   const isTestSundayUpsell = rawCode.toUpperCase() === "TEST-SUN-UPSELL";
-  const isSundayUpsell = Boolean(
+  const isSundayUpsellPre = Boolean(
     req.query.upsell === "1" ||
     isTestSundayUpsell ||
     r?.hasSundayUpsell ||
     r?.pendingSundayUpsell
   );
+  // Concilia pagamento PIX do Domingo Sem Pressa ANTES da varredura de expiração
+  if (r && isSundayUpsellPre && !isTestSundayUpsell && r.pendingSundayUpsell && !r.hasSundayUpsell && r.pendingSundayUpsell.status !== "paid") {
+    try {
+      await reconcilePendingSundayUpsellPayment(r, { source: "Página Copiar PIX" });
+    } catch (_) {}
+  }
+  sweepExpiredPreReservations(db, saveDatabase);
+  const pkgCopySummary = r && (r.packageId || r.packageCode) && (!r.pendingStayExtension || r.pendingStayExtension.status !== "pending_payment")
+    ? computePackageSummary(db, r.packageId || r.packageCode, { computeCardAmountFromPix })
+    : null;
+
+  const isSundayUpsell = isSundayUpsellPre;
 
   const isSundayUpsellPaid = Boolean(
     isSundayUpsell && !isTestSundayUpsell && r && (r.hasSundayUpsell || r.pendingSundayUpsell?.status === "paid")
@@ -122500,24 +124234,39 @@ app.get(["/copiar-pix/:code", "/copiar-pix", "/pix/:code", "/pix"], (req, res) =
       copyPix();
       const resCode = ${JSON.stringify(rawCode || "")};
       const pollToken = ${JSON.stringify(hasSeparateRequester ? (requesterPortalToken || "") : "")};
-      if (resCode) {
+      const isUpsellPage = ${JSON.stringify(Boolean(isSundayUpsell && !isTestSundayUpsell))};
+      const isAlreadySettledOnLoad = ${JSON.stringify(Boolean(isAlreadyPaid || isExpiredPreRes))};
+      if (resCode && !isAlreadySettledOnLoad) {
         const pollTimer = setInterval(async () => {
           try {
-            const pollUrl = '/api/pms/reservations/' + encodeURIComponent(resCode) + '/payment-status' + (pollToken ? ('?t=' + encodeURIComponent(pollToken)) : '');
+            const qp = [];
+            if (pollToken) qp.push('t=' + encodeURIComponent(pollToken));
+            if (isUpsellPage) qp.push('upsell=1');
+            const pollUrl = '/api/pms/reservations/' + encodeURIComponent(resCode) + '/payment-status' + (qp.length ? ('?' + qp.join('&')) : '');
             const resp = await fetch(pollUrl);
             if (!resp.ok) return;
             const data = await resp.json();
-            if (data && data.paid) {
+            const isConfirmedNow = isUpsellPage ? Boolean(data && data.sundayUpsellPaid) : Boolean(data && data.paid);
+            if (isConfirmedNow) {
               clearInterval(pollTimer);
               const badge = document.getElementById('status-badge');
               if (badge) {
+                badge.style.display = 'flex';
                 badge.style.background = 'rgba(16, 185, 129, 0.28)';
                 badge.style.borderColor = '#10b981';
                 badge.innerHTML = '<span>🎉 Pagamento PIX Confirmado Automaticamente!</span>';
               }
-            } else if (data && data.pixCopiaECola) {
+              if (isUpsellPage) {
+                setTimeout(() => window.location.reload(), 1200);
+              }
+            } else if (!isUpsellPage && data && data.pixCopiaECola) {
               const el = document.getElementById('pix-code');
               if (el && el.value && el.value !== data.pixCopiaECola) {
+                window.location.reload();
+              }
+            } else if (isUpsellPage && data && data.sundayUpsellPixCopiaECola) {
+              const el = document.getElementById('pix-code');
+              if (el && el.value && el.value !== data.sundayUpsellPixCopiaECola) {
                 window.location.reload();
               }
             }
@@ -125654,6 +127403,16 @@ setInterval(async () => {
       }
     }
 
+    // 0.5) Verifica pagamentos da Oferta Domingo Sem Pressa (pendingSundayUpsell) via Inter Cob + Extrato ANTES da varredura de expiração
+    try {
+      await reconcilePendingSundayUpsellPayments({
+        nowMs,
+        source: "Banco Inter (Auto-Sync)"
+      });
+    } catch (errSunSync) {
+      console.warn("[Auto-Sync Domingo Sem Pressa] Erro:", errSunSync?.message || errSunSync);
+    }
+
     // A) Checa pagamentos pendentes no Inter e Mercado Pago ANTES da varredura de expiração
     const pendingReservations = db.reservations.filter(r =>
       r.status !== "cancelada" &&
@@ -125871,6 +127630,23 @@ setInterval(async () => {
     });
     for (const rExt of recentPaidExtensionsMissingConfirm) {
       await ensureExtensionPaymentConfirmationDispatched(rExt, { source: "Auto-Healing Extensão" });
+    }
+
+    // D) Auto-healing de Ofertas Domingo Sem Pressa já pagas que ainda não receberam confirmação no WhatsApp
+    const recentPaidUpsellsMissingConfirm = db.reservations.filter((r) => {
+      if (!r || !r.hasSundayUpsell || !r.pendingSundayUpsell) return false;
+      if (r.sundayUpsellConfirmationSentAt || r.pendingSundayUpsell.confirmationSentAt) return false;
+      if (r.status === "cancelada" || r.status === "cancelled" || r.status === "expirada") return false;
+      const paidRef = r.sundayUpsellPaidAt || r.pendingSundayUpsell.paidAt;
+      if (paidRef && nowMs - new Date(paidRef).getTime() > 48 * 3600 * 1000) return false;
+      return true;
+    });
+    for (const rSunHeal of recentPaidUpsellsMissingConfirm) {
+      await dispatchSundayUpsellConfirmationWhatsApp(rSunHeal, {
+        upsellAmt: rSunHeal.sundayUpsellAmount || rSunHeal.pendingSundayUpsell.paidAmount || rSunHeal.pendingSundayUpsell.promotionalPrice,
+        targetCheckout: rSunHeal.pendingSundayUpsell.targetCheckoutDate || rSunHeal.checkoutDate,
+        paidIso: rSunHeal.sundayUpsellPaidAt || rSunHeal.pendingSundayUpsell.paidAt || checkIso
+      });
     }
   } catch (errLoop) {
     // Silencioso

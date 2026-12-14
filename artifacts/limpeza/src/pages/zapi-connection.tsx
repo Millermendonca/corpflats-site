@@ -642,21 +642,21 @@ export default function ZapiConnection() {
 
   return (
     <Shell>
-      <div className="p-4 md:p-8 max-w-6xl mx-auto space-y-6 pb-20">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-4 md:p-8 max-w-6xl mx-auto space-y-5 sm:space-y-6 pb-20">
         
         {/* Header Superior */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-5">
-          <div className="space-y-1">
-            <div className="flex items-center gap-3">
-              <div className="w-11 h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md">
-                <Smartphone className="w-6 h-6" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-5 min-w-0">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className="w-10 h-10 sm:w-11 sm:h-11 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
+                <Smartphone className="w-5 h-5 sm:w-6 sm:h-6" />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-xl md:text-2xl font-black tracking-tight text-foreground">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-lg sm:text-xl md:text-2xl font-black tracking-tight text-foreground leading-tight">
                     Conexão Z-API (WhatsApp)
                   </h1>
-                  <Badge variant="outline" className="border-emerald-500 text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-[11px] font-bold">
+                  <Badge variant="outline" className="border-emerald-500 text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 text-[10.5px] font-bold">
                     Sistema & Integrações
                   </Badge>
                 </div>

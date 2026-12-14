@@ -2194,7 +2194,7 @@ export default function CrmGuests() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-20 max-w-7xl mx-auto w-full">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-7xl mx-auto">
         <FrozenSlot
           freeze={isCrmModalOpen}
           deps={[
@@ -2219,13 +2219,13 @@ export default function CrmGuests() {
           render={() => (
             <>
         {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-card border border-border p-5 rounded-3xl shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center">
-              <Users className="w-6 h-6" />
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-card border border-border p-4 sm:p-5 rounded-3xl shadow-sm min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5 sm:w-6 sm:h-6" />
             </div>
-            <div>
-              <h1 className="text-xl font-black text-foreground flex items-center gap-2">
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-foreground flex flex-wrap items-center gap-2 leading-tight">
                 <span>CRM 360º • Hóspedes, Empresas & Agências B2B</span>
                 <Badge className="bg-primary/20 text-primary hover:bg-primary/30 border-0 text-[10px]">
                   LTV & Histórico Unificado
@@ -4227,7 +4227,7 @@ export default function CrmGuests() {
                   {loadingGuestCep && <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <div className="space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">CEP</Label>
                     <Input 
@@ -4240,13 +4240,13 @@ export default function CrmGuests() {
                       className="h-8.5 text-xs rounded-xl font-mono" 
                     />
                   </div>
-                  <div className="col-span-2 space-y-1">
+                  <div className="sm:col-span-2 space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Logradouro / Rua</Label>
                     <Input value={formAddress} onChange={e => setFormAddress(e.target.value)} placeholder="Rua / Av..." className="h-8.5 text-xs rounded-xl" />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <div className="space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Número</Label>
                     <Input value={formNumber} onChange={e => setFormNumber(e.target.value)} placeholder="Nº" className="h-8.5 text-xs rounded-xl" />
@@ -4261,7 +4261,7 @@ export default function CrmGuests() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div className="col-span-2 space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Cidade</Label>
                     <Input value={formCity} onChange={e => setFormCity(e.target.value)} placeholder="Cidade" className="h-8.5 text-xs rounded-xl" />
@@ -4926,7 +4926,7 @@ export default function CrmGuests() {
                   {loadingCompanyCep && <RefreshCw className="w-3.5 h-3.5 animate-spin text-primary" />}
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <div className="space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">CEP</Label>
                     <Input 
@@ -4939,13 +4939,13 @@ export default function CrmGuests() {
                       className="h-8.5 text-xs rounded-xl font-mono" 
                     />
                   </div>
-                  <div className="col-span-2 space-y-1">
+                  <div className="sm:col-span-2 space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Logradouro / Endereço</Label>
                     <Input value={compAddress} onChange={e => setCompAddress(e.target.value)} placeholder="Av. / Rua..." className="h-8.5 text-xs rounded-xl" />
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <div className="space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Número</Label>
                     <Input value={compNumber} onChange={e => setCompNumber(e.target.value)} placeholder="Nº" className="h-8.5 text-xs rounded-xl" />
@@ -4960,7 +4960,7 @@ export default function CrmGuests() {
                   </div>
                 </div>
 
-                <div className="grid grid-cols-4 gap-2">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                   <div className="col-span-2 space-y-1">
                     <Label className="text-[11px] font-semibold text-muted-foreground">Cidade</Label>
                     <Input value={compCity} onChange={e => setCompCity(e.target.value)} placeholder="Cidade" className="h-8.5 text-xs rounded-xl" />

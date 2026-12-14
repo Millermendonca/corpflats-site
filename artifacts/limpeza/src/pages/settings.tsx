@@ -703,15 +703,15 @@ export default function SystemSettings() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-20 max-w-6xl mx-auto">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-6xl mx-auto">
         {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-5 rounded-3xl shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center">
-              <Database className="w-6 h-6" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-4 sm:p-5 rounded-3xl shadow-sm min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5 sm:w-6 sm:h-6" />
             </div>
-            <div>
-              <h1 className="text-xl font-black text-foreground">Integrações Técnicas & Nuvem</h1>
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-foreground leading-tight">Integrações Técnicas & Nuvem</h1>
               <p className="text-xs text-muted-foreground">APIs de sincronização, nuvem de fotos, gateways de pagamento e usuários</p>
             </div>
           </div>
@@ -794,8 +794,8 @@ export default function SystemSettings() {
 
           <CardContent className="p-6 space-y-6">
             {/* Toggle Switch Bar */}
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 rounded-2xl bg-muted/40 border border-border/60">
-              <div className="flex items-center gap-3">
+            <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 sm:gap-4 p-3.5 sm:p-4 rounded-2xl bg-muted/40 border border-border/60">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <span 
                   className={cn("text-xs sm:text-sm font-bold transition-colors cursor-pointer select-none", !isGovActive ? "text-sky-600 dark:text-sky-400" : "text-muted-foreground hover:text-foreground")}
                   onClick={() => !togglingProvider && handleToggleCheckinProvider(false)}

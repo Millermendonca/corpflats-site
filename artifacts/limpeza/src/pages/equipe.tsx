@@ -750,19 +750,19 @@ export function TeamPage() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-20 max-w-7xl mx-auto px-4 md:px-6">
+      <div className="w-full min-w-0 space-y-5 sm:space-y-6 pb-20 max-w-7xl mx-auto px-3 py-4 sm:px-4 md:px-6">
         {/* Header Principal */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-6 rounded-3xl shadow-sm">
-          <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center shadow-xs">
-              <Users className="w-6 h-6" />
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-card border border-border p-4 sm:p-6 rounded-3xl shadow-sm min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center shadow-xs shrink-0">
+              <Users className="w-5 h-5 sm:w-6 sm:h-6" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-xl md:text-2xl font-black text-foreground tracking-tight">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-lg sm:text-xl md:text-2xl font-black text-foreground tracking-tight leading-tight">
                   Gestão de Equipe & Níveis de Acesso
                 </h1>
-                <Badge variant="outline" className="text-[11px] font-bold">
+                <Badge variant="outline" className="text-[11px] font-bold shrink-0">
                   {stats.total} Colaboradores
                 </Badge>
               </div>
@@ -772,7 +772,7 @@ export function TeamPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <Button
               variant="outline"
               size="sm"

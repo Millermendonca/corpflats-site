@@ -457,15 +457,15 @@ export default function SiteEditor() {
 
   return (
     <Shell>
-      <div className="p-4 sm:p-8 max-w-6xl mx-auto space-y-6 pb-28">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-8 max-w-6xl mx-auto space-y-5 sm:space-y-6 pb-28">
         {/* Header Superior com Ações Rápidas */}
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
-          <div className="space-y-1">
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs min-w-0">
+          <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2">
-              <div className="w-9 h-9 rounded-xl bg-sky-100 dark:bg-sky-950/60 text-sky-600 dark:text-sky-400 flex items-center justify-center font-bold">
+              <div className="w-9 h-9 rounded-xl bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B] flex items-center justify-center font-bold shrink-0">
                 <Globe className="w-5 h-5" />
               </div>
-              <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight">
+              <h1 className="text-lg sm:text-2xl font-black text-slate-900 dark:text-slate-100 tracking-tight leading-tight">
                 Editor & Personalizador do Site
               </h1>
             </div>
@@ -541,9 +541,9 @@ export default function SiteEditor() {
         </div>
 
         {/* Abas de Configuração do Site */}
-        <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-6">
-          <div className="overflow-x-auto pb-1">
-            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-2xl border border-slate-200 dark:border-slate-700 inline-flex gap-1 h-auto min-w-full sm:min-w-0">
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full min-w-0 space-y-5 sm:space-y-6">
+          <div className="w-full max-w-full overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity pb-1">
+            <TabsList className="bg-slate-100 dark:bg-slate-800/80 p-1 rounded-2xl border border-slate-200 dark:border-slate-700 inline-flex flex-nowrap gap-1 h-auto w-max sm:min-w-0">
               <TabsTrigger value="hero" className="rounded-xl py-2 px-3.5 text-xs font-bold data-[state=active]:bg-white dark:data-[state=active]:bg-slate-900 data-[state=active]:text-sky-700 dark:data-[state=active]:text-sky-300 data-[state=active]:shadow-xs gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>Banner & Hero</span>

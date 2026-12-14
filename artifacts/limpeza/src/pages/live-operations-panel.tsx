@@ -346,10 +346,10 @@ export default function LiveOperationsPanel() {
   }
 
   return (
-    <div className="h-screen w-screen bg-slate-950 text-slate-100 p-2.5 xl:p-3.5 font-sans select-none flex flex-col justify-between overflow-hidden">
+    <div className="min-h-[100dvh] lg:h-screen w-full max-w-full bg-slate-950 text-slate-100 p-2.5 xl:p-3.5 font-sans select-none flex flex-col justify-between gap-2.5 lg:gap-0 overflow-x-clip lg:overflow-hidden pb-8 lg:pb-3.5">
       {/* Faixa Crítica Dedicada de Falta de Energia Geral */}
       {isPowerOutageActive && (
-        <div className="mb-2 px-4 py-2 rounded-xl bg-gradient-to-r from-rose-950 via-rose-900 to-[#091E26] border border-rose-500/80 shadow-[0_0_24px_rgba(244,63,94,0.35)] flex items-center justify-between gap-3 shrink-0 animate-pulse">
+        <div className="mb-1 lg:mb-2 px-3 sm:px-4 py-2 rounded-xl bg-gradient-to-r from-rose-950 via-rose-900 to-[#091E26] border border-rose-500/80 shadow-[0_0_24px_rgba(244,63,94,0.35)] flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 shrink-0 animate-pulse">
           <div className="flex items-center gap-2.5 min-w-0">
             <Zap className="w-5 h-5 text-amber-300 shrink-0" />
             <span className="text-xs xl:text-sm font-black tracking-wide text-white truncate">
@@ -358,7 +358,7 @@ export default function LiveOperationsPanel() {
               {powerOutage?.isStormMode ? " • ⛈️ TEMPORAL EM CAMPOS" : ""} — Corredores, elevadores e recepção no gerador
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 text-[10px] font-black">
               {powerOutage?.eligibleCount ?? 0} hóspede(s) notificado(s)
             </Badge>
@@ -372,16 +372,16 @@ export default function LiveOperationsPanel() {
       {/* ════════════════════════════════════════════════════════════════════════
           🧭 ZONA A — BARRA DE COMANDO, RADAR DE URGÊNCIAS & SAÚDE TÉCNICA
       ════════════════════════════════════════════════════════════════════════ */}
-      <header className="grid grid-cols-12 items-center gap-3 bg-slate-900/80 border border-slate-800/90 px-3.5 py-2 rounded-2xl shrink-0 shadow-lg">
+      <header className="grid grid-cols-1 lg:grid-cols-12 items-center gap-2.5 lg:gap-3 bg-slate-900/80 border border-slate-800/90 px-3 sm:px-3.5 py-2.5 lg:py-2 rounded-2xl shrink-0 shadow-lg">
         {/* Identidade Esquerda (3 cols) */}
-        <div className="col-span-3 flex items-center gap-2.5">
-          <CorpFlatsIcon className="w-10 h-10" />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <h1 className="text-sm xl:text-base font-black text-white tracking-tight truncate flex items-center gap-1.5">
-                <CorpFlatsWordmark className="text-sm xl:text-base text-white" />
+        <div className="lg:col-span-3 flex items-center gap-2.5 min-w-0">
+          <CorpFlatsIcon className="w-9 h-9 lg:w-10 lg:h-10 shrink-0" />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <h1 className="text-sm xl:text-base font-black text-white tracking-tight flex items-center gap-1.5 min-w-0">
+                <CorpFlatsWordmark className="text-sm xl:text-base text-white whitespace-nowrap" />
                 <span className="text-[#C5A059]">•</span>
-                <span>Command Center</span>
+                <span className="truncate">Command Center</span>
               </h1>
               <Badge className="bg-emerald-500/20 text-emerald-400 border border-emerald-500/40 text-[9px] font-bold px-1.5 py-0 flex items-center gap-1 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
@@ -395,7 +395,7 @@ export default function LiveOperationsPanel() {
         </div>
 
         {/* Faixa Central de Urgências Dinâmicas (5 cols) */}
-        <div className="col-span-5">
+        <div className="lg:col-span-5 min-w-0">
           {currentAlert ? (
             <div
               className={`px-3 py-1.5 rounded-xl border flex items-center justify-between gap-2 transition-all ${
@@ -436,7 +436,7 @@ export default function LiveOperationsPanel() {
         </div>
 
         {/* Saúde Técnica + Relógio Digital Grande (4 cols) */}
-        <div className="col-span-4 flex items-center justify-end gap-3">
+        <div className="lg:col-span-4 flex items-center justify-between lg:justify-end gap-2 sm:gap-3 flex-wrap min-w-0">
           {/* Pílulas de Saúde Técnica */}
           <div className="hidden 2xl:flex items-center gap-1.5">
             <div
@@ -471,7 +471,7 @@ export default function LiveOperationsPanel() {
           </div>
 
           {/* Relógio Digital com Segundos */}
-          <div className="text-right leading-none border-l border-slate-800 pl-3">
+          <div className="text-left lg:text-right leading-none lg:border-l lg:border-slate-800 lg:pl-3">
             <span className="text-xl xl:text-2xl font-mono font-black text-amber-400 tracking-wider block">
               {format(currentTime, "HH:mm:ss")}
             </span>
@@ -520,21 +520,21 @@ export default function LiveOperationsPanel() {
       {/* ════════════════════════════════════════════════════════════════════════
           CORPO PRINCIPAL DE 12 COLUNAS (ZONA B + ZONA C + ZONA D)
       ════════════════════════════════════════════════════════════════════════ */}
-      <main className="grid grid-cols-12 gap-3 my-2.5 flex-1 min-h-0">
+      <main className="grid grid-cols-1 lg:grid-cols-12 gap-3 my-0 lg:my-2.5 flex-1 min-h-0 min-w-0">
         {/* ════════════════════════════════════════════════════════════════════
             🏢 ZONA B — MAPA VISUAL AO VIVO DOS 19 FLATS (5 Colunas • Fixo • Grid 4x5)
         ════════════════════════════════════════════════════════════════════ */}
-        <section className="col-span-5 bg-slate-900/75 border border-slate-800/90 rounded-2xl p-3 flex flex-col justify-between min-h-0 shadow-xl">
+        <section className="lg:col-span-5 bg-slate-900/75 border border-slate-800/90 rounded-2xl p-3 flex flex-col justify-between min-h-0 min-w-0 shadow-xl">
           {/* Header da Zona B + Resumo de Governança */}
-          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/80 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-slate-800/80 shrink-0">
             <div className="flex items-center gap-2">
-              <Building2 className="w-4 h-4 text-amber-400" />
+              <Building2 className="w-4 h-4 text-amber-400 shrink-0" />
               <h2 className="text-xs font-black uppercase tracking-wider text-white">
                 Mapa Ao Vivo das 19 Unidades
               </h2>
             </div>
 
-            <div className="flex items-center gap-1.5 text-[10px] font-bold">
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
               <span className="px-2 py-0.5 rounded-md bg-sky-950/90 text-sky-300 border border-sky-800/70">
                 Ocup: {occ.occupiedCount}/{occ.totalFlats}
               </span>
@@ -555,7 +555,7 @@ export default function LiveOperationsPanel() {
           </div>
 
           {/* Grid 4x5 (19 Flats + 1 Card de Fechamento da Grade) */}
-          <div className="grid grid-cols-4 grid-rows-5 gap-1.5 flex-1 min-h-0">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-rows-5 gap-2 lg:gap-1.5 flex-1 min-h-0">
             {flatsGrid.slice(0, 19).map((flat: any) => {
               const st = getFlatCardStyle(flat)
               const guestDisplay = flat.arrivingToday
@@ -723,10 +723,10 @@ export default function LiveOperationsPanel() {
         {/* ════════════════════════════════════════════════════════════════════
             🔄 ZONA C — GIRO DO DIA & CLIMA NO WHATSAPP (3.5 Colunas • Fixo)
         ════════════════════════════════════════════════════════════════════ */}
-        <section className="col-span-4 flex flex-col gap-3 min-h-0">
+        <section className="lg:col-span-4 flex flex-col gap-3 min-h-0 min-w-0">
           {/* BLOCO C1: GIRO DO DIA (DOBRADINHAS, CHECK-INS & CHECK-OUTS) */}
           <div className="bg-slate-900/75 border border-slate-800/90 rounded-2xl p-3 flex-1 flex flex-col justify-between min-h-0 shadow-xl">
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80 shrink-0">
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4 text-emerald-400" />
                 <h2 className="text-xs font-black uppercase tracking-wider text-white">
@@ -784,7 +784,7 @@ export default function LiveOperationsPanel() {
                         </Badge>
                       </div>
                       {/* Pipeline de 4 etapas da dobradinha */}
-                      <div className="grid grid-cols-4 gap-1 mt-1.5 text-[9px] font-bold text-center">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 mt-1.5 text-[9px] font-bold text-center">
                         <div
                           className={`py-0.5 rounded ${
                             t.checkoutDone
@@ -1036,11 +1036,11 @@ export default function LiveOperationsPanel() {
         {/* ════════════════════════════════════════════════════════════════════
             🎠 ZONA D — CARROSSEL EXECUTIVO & OPERACIONAL (3 Colunas • 15s)
         ════════════════════════════════════════════════════════════════════ */}
-        <section className="col-span-3 bg-slate-900/75 border border-slate-800/90 rounded-2xl p-3 flex flex-col justify-between min-h-0 shadow-xl">
+        <section className="lg:col-span-3 bg-slate-900/75 border border-slate-800/90 rounded-2xl p-3 flex flex-col justify-between min-h-0 min-w-0 shadow-xl">
           {/* Topo do Carrossel: Abas Indicadoras + Barra de Progresso */}
           <div className="space-y-2 pb-2 border-b border-slate-800/80 shrink-0">
-            <div className="flex items-center justify-between gap-1">
-              <div className="flex items-center gap-1">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar scroll-fade-x min-w-0 flex-1">
                 {[
                   { id: 0, label: "💰 Financeiro", icon: DollarSign },
                   { id: 1, label: "⭐ Avaliações", icon: Star },
@@ -1052,7 +1052,7 @@ export default function LiveOperationsPanel() {
                       setActiveSlide(tab.id)
                       setSlideProgress(0)
                     }}
-                    className={`px-2 py-1 rounded-lg text-[10px] font-black transition-all ${
+                    className={`shrink-0 whitespace-nowrap px-2 py-1 rounded-lg text-[10px] font-black transition-all ${
                       activeSlide === tab.id
                         ? "bg-amber-500 text-slate-950 shadow"
                         : "bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800"
@@ -1065,8 +1065,9 @@ export default function LiveOperationsPanel() {
 
               <button
                 onClick={() => setCarouselPaused(!carouselPaused)}
+                aria-label={carouselPaused ? "Retomar rotação automática" : "Fixar neste slide"}
                 title={carouselPaused ? "Retomar rotação automática" : "Fixar neste slide"}
-                className="p-1 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 hover:text-white"
+                className="p-1.5 rounded-lg bg-slate-950 border border-slate-800 text-slate-400 hover:text-white shrink-0"
               >
                 {carouselPaused ? <Play className="w-3 h-3 text-amber-400" /> : <Pause className="w-3 h-3" />}
               </button>
@@ -1378,7 +1379,7 @@ export default function LiveOperationsPanel() {
       {/* ════════════════════════════════════════════════════════════════════════
           📡 RODAPÉ — TICKER DE EVENTOS AO VIVO & TELEMETRIA DO SERVIDOR
       ════════════════════════════════════════════════════════════════════════ */}
-      <footer className="bg-slate-900/80 border border-slate-800/90 px-3.5 py-1.5 rounded-xl flex items-center justify-between gap-4 text-[11px] shrink-0">
+      <footer className="bg-slate-900/80 border border-slate-800/90 px-3 sm:px-3.5 py-2 lg:py-1.5 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 text-[11px] shrink-0">
         <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
           <Badge className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-black uppercase shrink-0 flex items-center gap-1">
             <Activity className="w-3 h-3" /> Feed Ao Vivo

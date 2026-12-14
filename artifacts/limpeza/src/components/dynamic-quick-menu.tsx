@@ -1804,7 +1804,7 @@ export function MobileQuickMenuBar({
             </div>
 
             {/* Grade de Ícones */}
-            <div className="grid grid-cols-4 gap-2 overflow-y-auto py-0.5 max-h-[52dvh]">
+            <div className="grid grid-cols-3 min-[380px]:grid-cols-4 gap-2 overflow-y-auto py-0.5 max-h-[52dvh]">
               {gridItems.map((item, idx) => {
                 const canon = canonicalizeRoute(item.href);
                 const active = isItemActive(item.href);
@@ -1896,8 +1896,11 @@ export function MobileQuickMenuBar({
       )}
 
       {/* Barra Inferior em 1 Linha (Celular) */}
-      <div className="md:hidden print:hidden fixed bottom-0 left-0 right-0 z-40 bg-card/95 backdrop-blur-md border-t border-border px-1.5 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom,0px))] flex items-center gap-1 shadow-2xl">
-        <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar">
+      <nav
+        aria-label="Atalhos rápidos"
+        className="md:hidden print:hidden fixed bottom-0 left-0 right-0 z-40 bg-card/95 backdrop-blur-md border-t border-border pl-[max(0.375rem,env(safe-area-inset-left,0px))] pr-[max(0.375rem,env(safe-area-inset-right,0px))] pt-1 pb-[max(0.35rem,env(safe-area-inset-bottom,0px))] flex items-center gap-1 shadow-2xl"
+      >
+        <div className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity">
           {visibleItems.map((item) => {
             const canon = canonicalizeRoute(item.href);
             const active = isItemActive(item.href);
@@ -1909,17 +1912,18 @@ export function MobileQuickMenuBar({
               <Link
                 key={item.href}
                 href={item.href}
-                className="shrink-0 min-w-[60px] flex-1 max-w-[88px]"
+                aria-current={active ? "page" : undefined}
+                className="shrink-0 snap-start min-w-[64px] flex-1 max-w-[92px]"
               >
                 <div
-                  className={`relative flex flex-col items-center py-1 px-1 rounded-xl transition-all ${
+                  className={`relative flex flex-col items-center justify-center min-h-[44px] py-1 px-1 rounded-xl transition-all ${
                     active
-                      ? "text-primary bg-primary/10 font-black"
+                      ? "text-primary bg-primary/10 font-black after:content-[''] after:absolute after:top-0 after:inset-x-3 after:border-t-2 after:border-[#C5A059] after:rounded-full"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   <div className="relative">
-                    <item.icon className="w-5 h-5" />
+                    <item.icon className="w-[18px] h-[18px]" aria-hidden="true" />
                     {isPinnedFav && (
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-500 absolute -top-0.5 -left-1.5" />
                     )}
@@ -1947,13 +1951,13 @@ export function MobileQuickMenuBar({
             onClick={() => setMobileGridOpen(true)}
             aria-label="Expandir grade de atalhos e configurar quantidade"
             title="Expandir grade e ajustar botões"
-            className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-all ${
+            className={`flex flex-col items-center justify-center min-h-[44px] min-w-[44px] py-1 px-1.5 rounded-xl transition-all ${
               mobileGridOpen
                 ? "text-primary bg-primary/10 font-black"
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <LayoutGrid className="w-5 h-5" />
+            <LayoutGrid className="w-[18px] h-[18px]" aria-hidden="true" />
             <span className="text-[9px] mt-0.5 font-bold leading-tight">
               Grade
             </span>
@@ -1964,19 +1968,19 @@ export function MobileQuickMenuBar({
             onClick={onOpenFullMenu}
             aria-label="Abrir menu completo por categorias"
             title="Menu completo por categorias"
-            className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-all ${
+            className={`flex flex-col items-center justify-center min-h-[44px] min-w-[44px] py-1 px-1.5 rounded-xl transition-all ${
               mobileMenuOpen
                 ? "text-primary bg-primary/10 font-black"
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <Menu className="w-5 h-5" />
+            <Menu className="w-[18px] h-[18px]" aria-hidden="true" />
             <span className="text-[9px] mt-0.5 font-bold leading-tight">
               Menu
             </span>
           </button>
         </div>
-      </div>
+      </nav>
     </>
   );
 }

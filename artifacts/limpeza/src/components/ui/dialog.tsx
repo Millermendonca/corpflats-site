@@ -70,8 +70,8 @@ const DialogContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        // Mobile: slide up from bottom, full width (clamped to 100vw), rounded top corners, hidden horizontal overflow
-        "fixed z-50 flex flex-col w-full max-w-[100vw] box-border gap-4 border bg-background p-4 sm:p-6 shadow-2xl duration-200",
+        // Mobile: slide up from bottom, full width (clamped to 100% — avoiding 100vw scrollbar overflow), safe-area bottom padding
+        "fixed z-50 flex flex-col w-full min-w-0 max-w-full box-border gap-4 border bg-background p-4 pb-[max(1rem,env(safe-area-inset-bottom,0px))] sm:p-6 shadow-2xl duration-200",
         "bottom-0 left-0 right-0 max-h-[92dvh] overflow-y-auto overflow-x-hidden rounded-t-2xl",
         "data-[state=open]:animate-in data-[state=closed]:animate-out",
         "data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",

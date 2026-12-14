@@ -247,7 +247,7 @@ export default function TvAdminPage() {
 
   return (
     <Shell>
-      <div className="min-h-screen bg-[#FAF7F2] dark:bg-background pb-12">
+      <div className="w-full min-w-0 min-h-[100dvh] bg-[#FAF7F2] dark:bg-background pb-12">
         {/* Hero Editorial Fotográfico Soho */}
         <div className="relative overflow-hidden px-4 sm:px-8 pt-8 pb-14">
           <img
@@ -580,7 +580,7 @@ export default function TvAdminPage() {
                     </Button>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
                       <Label className="text-xs font-bold text-[#091E26]">Volume Inicial (%)</Label>
                       <Input

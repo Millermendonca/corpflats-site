@@ -2743,7 +2743,7 @@ export default function WhatsappAutomation() {
 
   return (
     <Shell>
-      <div className="p-4 md:p-8 max-w-7xl mx-auto space-y-6">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-4 md:p-8 max-w-7xl mx-auto space-y-5 sm:space-y-6 pb-20">
         <FrozenSlot
           freeze={isWaAutomationModalOpen}
           deps={[
@@ -2771,20 +2771,20 @@ export default function WhatsappAutomation() {
             <>
         
         {/* Header Superior */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-5">
-          <div className="space-y-1">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b pb-5 min-w-0">
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-start sm:items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow-md shrink-0">
                 <MessageSquare className="w-5 h-5" />
               </div>
-              <div>
-                <h1 className="text-2xl font-black tracking-tight text-foreground flex items-center gap-2">
-                  Automação WhatsApp & Gatilhos
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-2xl font-black tracking-tight text-foreground flex flex-wrap items-center gap-2 leading-tight">
+                  <span>Automação WhatsApp & Gatilhos</span>
                   <Badge 
                     variant="outline" 
                     onClick={() => setLocation("/zapi-conexao")}
                     title="Clique para configurar o Modo de Entrega em Conexão Z-API"
-                    className={`cursor-pointer text-xs gap-1 transition-all ${
+                    className={`cursor-pointer text-[11px] sm:text-xs gap-1 transition-all ${
                       (config.deliveryMode || "text_links") === "text_links"
                         ? "border-emerald-500 text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100"
                         : "border-amber-500 text-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100"

@@ -749,14 +749,14 @@ export default function BreakfastProduction() {
 
   return (
     <Shell>
-      <div className="p-4 sm:p-6 space-y-6 max-w-7xl mx-auto w-full font-sans">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 max-w-7xl mx-auto font-sans">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                <Coffee className="w-6 h-6 text-amber-600" />
-                Gestão, Produção & Ficha Técnica de Café da Manhã
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 flex items-center gap-2 leading-tight">
+                <Coffee className="w-5 h-5 sm:w-6 sm:h-6 text-amber-600 shrink-0" />
+                <span>Gestão, Produção & Ficha Técnica de Café da Manhã</span>
               </h1>
               <Badge className="bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 font-bold text-xs">
                 Controle de Insumos & Cozinha

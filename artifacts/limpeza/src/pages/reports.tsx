@@ -1147,7 +1147,7 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
 
   return (
     <Shell>
-      <div className="flex-1 p-3 sm:p-6 md:p-8 max-w-6xl mx-auto w-full space-y-5 print:p-0 print:m-0 print:max-w-none pb-24">
+      <div className="flex-1 w-full min-w-0 p-3 sm:p-6 md:p-8 max-w-6xl mx-auto space-y-5 print:p-0 print:m-0 print:max-w-none pb-24">
         
         {/* ── CABEÇALHO SUPERIOR ── */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 pb-3 border-b border-border/80">
@@ -1258,7 +1258,7 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
             </div>
 
             {/* Inputs Manuais de Data */}
-            <div className="flex items-center gap-1.5 bg-muted/40 p-1.5 rounded-2xl border border-border/60">
+            <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] sm:flex sm:items-center gap-1.5 bg-muted/40 p-1.5 rounded-2xl border border-border/60 min-w-0">
               <Input 
                 type="date" 
                 value={startDate} 
@@ -1266,9 +1266,9 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
                   setStartDate(e.target.value)
                   setSelectedQuinzena("custom")
                 }} 
-                className="h-8 text-xs flex-1 sm:w-32 rounded-xl bg-background border border-border/50" 
+                className="h-8 text-xs w-full min-w-0 sm:w-32 px-2 rounded-xl bg-background border border-border/50" 
               />
-              <span className="text-xs font-bold text-muted-foreground px-1">até</span>
+              <span className="text-xs font-bold text-muted-foreground px-1 self-center">até</span>
               <Input 
                 type="date" 
                 value={endDate} 
@@ -1276,7 +1276,7 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
                   setEndDate(e.target.value)
                   setSelectedQuinzena("custom")
                 }} 
-                className="h-8 text-xs flex-1 sm:w-32 rounded-xl bg-background border border-border/50" 
+                className="h-8 text-xs w-full min-w-0 sm:w-32 px-2 rounded-xl bg-background border border-border/50" 
               />
             </div>
           </div>
@@ -1426,37 +1426,37 @@ Comprovante digital emitido em ${new Date().toLocaleDateString("pt-BR")}`
         {/* ── ABAS PRINCIPAIS UNIFICADAS ── */}
         {isAdmin ? (
           <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-5">
-            <TabsList className="bg-card border border-border p-1.5 rounded-2xl h-auto grid grid-cols-2 sm:grid-cols-4 gap-1.5 shadow-xs print:hidden w-full">
+            <TabsList className="bg-card border border-border p-1.5 rounded-2xl h-auto grid grid-cols-2 sm:grid-cols-4 gap-1.5 shadow-xs print:hidden w-full min-w-0">
               <TabsTrigger 
                 value="payroll" 
-                className="rounded-xl py-2.5 px-3 text-xs font-bold gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
+                className="min-w-0 rounded-xl py-2.5 px-2 sm:px-3 text-[11px] sm:text-xs font-bold gap-1.5 sm:gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
               >
-                <DollarSign className="w-4 h-4 shrink-0 text-emerald-500 data-[state=active]:text-inherit" />
-                <span>Fechamento Quinzenal</span>
+                <DollarSign className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-emerald-500 data-[state=active]:text-inherit" />
+                <span className="truncate">Fechamento</span>
               </TabsTrigger>
 
               <TabsTrigger 
                 value="statement" 
-                className="rounded-xl py-2.5 px-3 text-xs font-bold gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
+                className="min-w-0 rounded-xl py-2.5 px-2 sm:px-3 text-[11px] sm:text-xs font-bold gap-1.5 sm:gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
               >
-                <Wallet className="w-4 h-4 shrink-0 text-teal-500 data-[state=active]:text-inherit" />
-                <span>Extrato & Conta Corrente</span>
+                <Wallet className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-teal-500 data-[state=active]:text-inherit" />
+                <span className="truncate">Extrato & Saldo</span>
               </TabsTrigger>
 
               <TabsTrigger 
                 value="history" 
-                className="rounded-xl py-2.5 px-3 text-xs font-bold gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
+                className="min-w-0 rounded-xl py-2.5 px-2 sm:px-3 text-[11px] sm:text-xs font-bold gap-1.5 sm:gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
               >
-                <ListFilter className="w-4 h-4 shrink-0 text-primary data-[state=active]:text-inherit" />
-                <span>Quartos Limpos ({history.length})</span>
+                <ListFilter className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-primary data-[state=active]:text-inherit" />
+                <span className="truncate">Quartos ({history.length})</span>
               </TabsTrigger>
 
               <TabsTrigger 
                 value="charts" 
-                className="rounded-xl py-2.5 px-3 text-xs font-bold gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
+                className="min-w-0 rounded-xl py-2.5 px-2 sm:px-3 text-[11px] sm:text-xs font-bold gap-1.5 sm:gap-2 flex items-center justify-center data-[state=active]:bg-primary data-[state=active]:text-primary-foreground data-[state=active]:shadow-sm transition-all"
               >
-                <BarChart3 className="w-4 h-4 shrink-0 text-indigo-500 data-[state=active]:text-inherit" />
-                <span>Produtividade</span>
+                <BarChart3 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-indigo-500 data-[state=active]:text-inherit" />
+                <span className="truncate">Produtividade</span>
               </TabsTrigger>
             </TabsList>
 

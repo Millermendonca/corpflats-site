@@ -638,7 +638,7 @@ export default function ShoppingListPage() {
 
   return (
     <Shell>
-      <div className="space-y-4 max-w-2xl mx-auto pb-20 overflow-x-hidden w-full">
+      <div className="w-full min-w-0 px-3 py-3 sm:px-4 space-y-4 max-w-2xl mx-auto pb-24 overflow-x-clip">
 
         {/* Header compacto */}
         <div className="flex items-center justify-between py-1">

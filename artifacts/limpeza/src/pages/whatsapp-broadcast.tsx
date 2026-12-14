@@ -1776,7 +1776,7 @@ export default function WhatsappBroadcastPage() {
 
   return (
     <Shell>
-      <div className="flex flex-col min-h-[calc(100dvh-2rem)] p-3 md:p-5 gap-4 max-w-[1920px] mx-auto">
+      <div className="w-full min-w-0 flex flex-col min-h-[calc(100dvh-2rem)] p-3 md:p-5 gap-4 max-w-[1920px] mx-auto">
         {/* Cabeçalho do Módulo */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-card border border-border rounded-2xl p-4 shadow-xs">
           <div className="flex items-start md:items-center gap-3">
@@ -2960,7 +2960,7 @@ export default function WhatsappBroadcastPage() {
               {/* Contador Matemático Obrigatório:
                   Total filtrado (X) - Excluídos manualmente (Y) + Incluídos manualmente (Z) = Total para envio (W) */}
               <div className="space-y-1.5">
-                <div className="grid grid-cols-4 gap-1.5 bg-background border border-border rounded-xl p-2 text-center">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-background border border-border rounded-xl p-2 text-center">
                   <div className="p-1.5 rounded-lg bg-muted/40">
                     <span className="text-[10px] font-semibold text-muted-foreground block">
                       Total filtrado
@@ -3765,7 +3765,7 @@ export default function WhatsappBroadcastPage() {
               </div>
             )}
 
-            <div className="grid grid-cols-4 gap-2 p-2.5 rounded-xl bg-muted/50 border border-border text-center">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-2.5 rounded-xl bg-muted/50 border border-border text-center">
               <div>
                 <span className="text-[10px] text-muted-foreground block">Filtrados</span>
                 <strong className="text-sm">{totalFilteredCount}</strong>

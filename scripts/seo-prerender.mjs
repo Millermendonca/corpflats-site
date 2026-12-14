@@ -75,7 +75,7 @@ export const PUBLIC_LEGAL_PAGES_CATALOG = {
 };
 
 export const DEFAULT_GBP_RATING_VALUE = 4.9;
-export const DEFAULT_GBP_REVIEW_COUNT = 58;
+export const DEFAULT_GBP_REVIEW_COUNT = 60;
 export const DEFAULT_GBP_REVIEWS_URL =
   "https://www.google.com/travel/hotels/entity/CgoIgMi68P6vqvwQEAE/reviews?hl=pt-BR";
 
@@ -220,6 +220,13 @@ const DEFAULT_FALLBACK_TESTIMONIALS = [
     city: "Avaliação 5★ no Google",
     rating: 5,
     comment: "Finalizei minha estadia! Uma experiência verdadeiramente incrível. Flat super aconchegante, muito agradável, sem contar a praticidade da reserva e de todo processo. Com certeza, voltarei outras muitas vezes! (Translated by Google) I've finished my stay! A truly incredible experience. The apartment was super cozy and very pleasant, not to mention the ease of booking and the whole process. I will definitely be back many more times!",
+  },
+  {
+    id: 20,
+    name: "JANCER CARLOS DE OLIVEIRA CANECA",
+    city: "Avaliação 5★ no Google",
+    rating: 5,
+    comment: "Excelente (Translated by Google) Excellent",
   },
 ];
 

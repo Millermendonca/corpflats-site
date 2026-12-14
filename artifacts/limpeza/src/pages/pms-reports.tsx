@@ -68,19 +68,19 @@ export default function PmsReportsPage() {
 
   return (
     <Shell>
-      <div className="space-y-6 pb-20 max-w-7xl mx-auto w-full print:p-0 print:m-0 print:max-w-none">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 pb-20 max-w-7xl mx-auto print:p-0 print:m-0 print:max-w-none">
         {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-card border border-border p-5 rounded-3xl shadow-sm">
-          <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 text-indigo-600 flex items-center justify-center">
-              <TrendingUp className="w-6 h-6" />
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-card border border-border p-4 sm:p-5 rounded-3xl shadow-sm min-w-0">
+          <div className="flex items-start sm:items-center gap-3 min-w-0">
+            <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-[#0F3D4C]/10 text-[#0F3D4C] dark:text-[#E5C98B] flex items-center justify-center shrink-0">
+              <TrendingUp className="w-5 h-5 sm:w-6 sm:h-6" />
             </div>
-            <div>
-              <h1 className="text-xl font-black text-foreground flex items-center gap-2">
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-xl font-black text-foreground flex flex-wrap items-center gap-2 leading-tight">
                 <span>Relatórios & Ocupação (PMS)</span>
-                <Badge className="bg-indigo-600 text-white text-[10px]">Indicadores Hoteleiros</Badge>
+                <Badge className="bg-[#0F3D4C] text-[#E5C98B] text-[10px]">Indicadores Hoteleiros</Badge>
               </h1>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs text-muted-foreground mt-0.5">
                 Taxa de ocupação, diária média (ADR), RevPAR, ranking de rentabilidade dos flats e previsão futura
               </p>
             </div>
@@ -121,28 +121,30 @@ export default function PmsReportsPage() {
               ))}
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-bold text-muted-foreground">Período:</span>
+            <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] sm:flex sm:items-center gap-1.5 sm:gap-2 w-full lg:w-auto items-center min-w-0">
+              <span className="hidden sm:inline text-xs font-bold text-muted-foreground shrink-0">Período:</span>
               <Input 
                 type="date" 
+                aria-label="Data inicial"
                 value={startDate} 
                 onChange={e => {
                   setStartDate(e.target.value)
                   setSelectedQuickFilter("custom")
                 }} 
-                className="h-9 text-xs w-32 rounded-xl" 
+                className="h-9 text-xs w-full sm:w-36 min-w-0 px-2 rounded-xl" 
               />
-              <span className="text-xs text-muted-foreground">até</span>
+              <span className="text-[11px] sm:text-xs text-muted-foreground shrink-0">até</span>
               <Input 
                 type="date" 
+                aria-label="Data final"
                 value={endDate} 
                 onChange={e => {
                   setEndDate(e.target.value)
                   setSelectedQuickFilter("custom")
                 }} 
-                className="h-9 text-xs w-32 rounded-xl" 
+                className="h-9 text-xs w-full sm:w-36 min-w-0 px-2 rounded-xl" 
               />
-              <Button size="icon" variant="ghost" onClick={fetchReports} className="h-9 w-9 rounded-xl">
+              <Button size="icon" variant="ghost" onClick={fetchReports} aria-label="Atualizar relatório" className="h-9 w-9 shrink-0 rounded-xl">
                 <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
               </Button>
             </div>
@@ -150,19 +152,19 @@ export default function PmsReportsPage() {
         </Card>
 
         {/* ── CARDS DE PRINCIPAIS INDICADORES HOTELEIROS (KPIs) ── */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 sm:gap-3.5 min-w-0">
           {/* Taxa de Ocupação */}
-          <Card className="rounded-2xl border border-border p-4 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-indigo-500/10 text-indigo-600 flex items-center justify-center shrink-0">
-                <Percent className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border p-3 sm:p-4 shadow-xs min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 min-w-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                <Percent className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
-              <div>
-                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Taxa de Ocupação</div>
-                <div className="text-2xl font-black text-indigo-600">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Taxa de Ocupação</div>
+                <div className="text-lg sm:text-2xl font-black text-primary tabular-nums whitespace-nowrap">
                   {data?.metrics?.occupancyRate || 0}%
                 </div>
-                <div className="text-[10px] text-muted-foreground mt-0.5">
+                <div className="text-[10px] text-muted-foreground mt-0.5 truncate">
                   {data?.metrics?.totalNightsSold || 0} noites vendidas
                 </div>
               </div>
@@ -170,17 +172,17 @@ export default function PmsReportsPage() {
           </Card>
 
           {/* Diária Média (ADR) */}
-          <Card className="rounded-2xl border border-border p-4 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
-                <DollarSign className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border p-3 sm:p-4 shadow-xs min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 min-w-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+                <DollarSign className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
-              <div>
-                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Diária Média (ADR)</div>
-                <div className="text-2xl font-black text-emerald-600">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Diária Média (ADR)</div>
+                <div className="text-lg sm:text-2xl font-black text-emerald-600 tabular-nums whitespace-nowrap">
                   R$ {Number(data?.metrics?.adr || 0).toFixed(2)}
                 </div>
-                <div className="text-[10px] text-muted-foreground mt-0.5">
+                <div className="text-[10px] text-muted-foreground mt-0.5 truncate">
                   Preço médio por noite
                 </div>
               </div>
@@ -188,17 +190,17 @@ export default function PmsReportsPage() {
           </Card>
 
           {/* RevPAR */}
-          <Card className="rounded-2xl border border-border p-4 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-blue-500/10 text-blue-600 flex items-center justify-center shrink-0">
-                <Sparkles className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border p-3 sm:p-4 shadow-xs min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 min-w-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-[#C5A059]/15 text-[#9A7B3A] dark:text-[#E5C98B] flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
-              <div>
-                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">RevPAR</div>
-                <div className="text-2xl font-black text-blue-600">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">RevPAR</div>
+                <div className="text-lg sm:text-2xl font-black text-primary dark:text-[#E5C98B] tabular-nums whitespace-nowrap">
                   R$ {Number(data?.metrics?.revPar || 0).toFixed(2)}
                 </div>
-                <div className="text-[10px] text-muted-foreground mt-0.5">
+                <div className="text-[10px] text-muted-foreground mt-0.5 truncate">
                   Receita / quarto disponível
                 </div>
               </div>
@@ -206,17 +208,17 @@ export default function PmsReportsPage() {
           </Card>
 
           {/* Receita Bruta Total */}
-          <Card className="rounded-2xl border border-border p-4 shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
-                <TrendingUp className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border p-3 sm:p-4 shadow-xs min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3 min-w-0">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
+                <TrendingUp className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
-              <div>
-                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Receita de Hospedagem</div>
-                <div className="text-xl font-black text-foreground">
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Receita Hospedagem</div>
+                <div className="text-lg sm:text-xl font-black text-foreground tabular-nums whitespace-nowrap">
                   R$ {(data?.metrics?.totalRevenue || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                 </div>
-                <div className="text-[10px] text-muted-foreground mt-0.5">
+                <div className="text-[10px] text-muted-foreground mt-0.5 truncate">
                   {data?.metrics?.totalStays || 0} reservas no período
                 </div>
               </div>

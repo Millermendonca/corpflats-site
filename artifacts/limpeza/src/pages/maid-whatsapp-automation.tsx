@@ -649,12 +649,12 @@ export default function MaidWhatsappAutomation() {
 
   return (
     <Shell>
-      <div className="space-y-6 max-w-7xl mx-auto pb-16">
+      <div className="w-full min-w-0 px-3 py-4 sm:p-6 space-y-5 sm:space-y-6 max-w-7xl mx-auto pb-20">
         
         {/* Top Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border/80 pb-5">
-          <div>
-            <div className="flex items-center gap-2 mb-1">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border/80 pb-5 min-w-0">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
               <Badge variant="outline" className="text-[10px] font-bold tracking-wide uppercase px-2.5 py-0.5 border-primary/30 text-primary bg-primary/5">
                 🧹 Governança & Camareiras
               </Badge>
@@ -670,16 +670,16 @@ export default function MaidWhatsappAutomation() {
                 </Badge>
               )}
             </div>
-            <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-foreground flex items-center gap-2.5">
-              <MessageSquare className="w-7 h-7 text-primary" />
-              Automação WhatsApp das Camareiras
+            <h1 className="text-xl sm:text-3xl font-black tracking-tight text-foreground flex items-center gap-2 sm:gap-2.5 flex-wrap leading-tight">
+              <MessageSquare className="w-6 h-6 sm:w-7 sm:h-7 text-primary shrink-0" />
+              <span>Automação WhatsApp das Camareiras</span>
             </h1>
             <p className="text-xs sm:text-sm text-muted-foreground mt-1 max-w-3xl">
               Dispare alertas quando quartos passarem de 40 min em limpeza, envie o resumo diário de serviços às 18:00 e emita o demonstrativo oficial de fechamento quinzenal no WhatsApp das colaboradoras.
             </p>
           </div>
 
-          <div className="flex items-center gap-2 self-start sm:self-auto">
+          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
             <Button
               variant="outline"
               size="sm"
@@ -704,75 +704,75 @@ export default function MaidWhatsappAutomation() {
         </div>
 
         {/* Status & Quick Metrics Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card">
-            <CardContent className="p-4 flex items-center gap-3.5">
-              <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
-                <Users className="w-5 h-5" />
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-3.5 min-w-0">
+          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card min-w-0">
+            <CardContent className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3.5">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">Camareiras Ativas</p>
-                <p className="text-xl font-black text-foreground">{cleaners.length}</p>
-                <p className="text-[10px] text-emerald-600 font-medium">{configuredCleanersCount} com WhatsApp cadastrado</p>
+                <p className="text-[10px] sm:text-[11px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Camareiras Ativas</p>
+                <p className="text-lg sm:text-xl font-black text-foreground tabular-nums">{cleaners.length}</p>
+                <p className="text-[10px] text-emerald-600 font-medium leading-snug">{configuredCleanersCount} com WhatsApp</p>
               </div>
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card">
-            <CardContent className="p-4 flex items-center gap-3.5">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
-                <Hourglass className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card min-w-0">
+            <CardContent className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3.5">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
+                <Hourglass className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">Alerta Tempo Limpeza</p>
-                <p className="text-xl font-black text-foreground">&gt; {overtimeTrigger?.thresholdMinutes || 40} min</p>
-                <p className="text-[10px] text-muted-foreground">{overtimeTrigger?.enabled ? "✓ Ativo e monitorando" : "Inativo"}</p>
+                <p className="text-[10px] sm:text-[11px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Alerta Limpeza</p>
+                <p className="text-lg sm:text-xl font-black text-foreground tabular-nums whitespace-nowrap">&gt; {overtimeTrigger?.thresholdMinutes || 40} min</p>
+                <p className="text-[10px] text-muted-foreground leading-snug">{overtimeTrigger?.enabled ? "✓ Ativo e monitorando" : "Inativo"}</p>
               </div>
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card">
-            <CardContent className="p-4 flex items-center gap-3.5">
-              <div className="w-10 h-10 rounded-xl bg-sky-500/10 text-sky-600 flex items-center justify-center shrink-0">
-                <Calendar className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card min-w-0">
+            <CardContent className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3.5">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                <Calendar className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">Resumo Diário</p>
-                <p className="text-xl font-black text-foreground">{dailyTrigger?.scheduledTime || "18:00"}</p>
-                <p className="text-[10px] text-muted-foreground">Todo dia para quem limpou</p>
+                <p className="text-[10px] sm:text-[11px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Resumo Diário</p>
+                <p className="text-lg sm:text-xl font-black text-foreground tabular-nums">{dailyTrigger?.scheduledTime || "18:00"}</p>
+                <p className="text-[10px] text-muted-foreground leading-snug">Todo dia para quem limpou</p>
               </div>
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card">
-            <CardContent className="p-4 flex items-center gap-3.5">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
-                <Receipt className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card min-w-0">
+            <CardContent className="p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-3.5">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center shrink-0">
+                <Receipt className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">Fechamento Quinzena</p>
-                <p className="text-xl font-black text-foreground">15 e Fim do Mês</p>
-                <p className="text-[10px] text-muted-foreground">Disparo pontual às {closingTrigger?.scheduledTime || "18:00"}</p>
+                <p className="text-[10px] sm:text-[11px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Quinzena</p>
+                <p className="text-base sm:text-xl font-black text-foreground leading-tight">15 e Fim do Mês</p>
+                <p className="text-[10px] text-muted-foreground leading-snug">Disparo às {closingTrigger?.scheduledTime || "18:00"}</p>
               </div>
             </CardContent>
           </Card>
 
-          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card">
-            <CardContent className="p-4 flex items-center gap-3.5">
-              <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center shrink-0">
-                <Sparkles className="w-5 h-5" />
+          <Card className="rounded-2xl border border-border/80 shadow-xs bg-card col-span-2 lg:col-span-1 min-w-0">
+            <CardContent className="p-3 sm:p-4 flex items-center gap-3 sm:gap-3.5">
+              <div className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl bg-[#C5A059]/15 text-[#9A7B3A] dark:text-[#E5C98B] flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 sm:w-5 sm:h-5" />
               </div>
               <div className="min-w-0">
-                <p className="text-[11px] font-bold text-muted-foreground uppercase tracking-wider">Resumo Avaliações</p>
-                <p className="text-xl font-black text-foreground">{reviewSummaryTrigger?.scheduledTime || "18:00"}</p>
-                <p className="text-[10px] text-muted-foreground">{reviewSummaryTrigger?.enabled ? "✓ Ativo e pontual" : "Inativo"}</p>
+                <p className="text-[10px] sm:text-[11px] font-bold text-muted-foreground uppercase tracking-wider leading-snug">Resumo Avaliações</p>
+                <p className="text-lg sm:text-xl font-black text-foreground tabular-nums">{reviewSummaryTrigger?.scheduledTime || "18:00"}</p>
+                <p className="text-[10px] text-muted-foreground leading-snug">{reviewSummaryTrigger?.enabled ? "✓ Ativo e pontual" : "Inativo"}</p>
               </div>
             </CardContent>
           </Card>
         </div>
 
         {/* Master Switch Alert */}
-        <div className="flex items-center justify-between p-4 rounded-2xl bg-card border border-border/80 shadow-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-card border border-border/80 shadow-xs">
           <div className="flex items-center gap-3">
             <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${configEnabled ? "bg-emerald-500/10 text-emerald-600" : "bg-muted text-muted-foreground"}`}>
               <Zap className="w-4 h-4" />
@@ -800,33 +800,35 @@ export default function MaidWhatsappAutomation() {
         </div>
 
         {/* Main Tabs */}
-        <Tabs value={activeTab} onValueChange={(v) => { setActiveTab(v); if (v === "payments") fetchBalances(); }} className="space-y-6">
-          <TabsList className="bg-muted/60 p-1 rounded-2xl border border-border/60">
-            <TabsTrigger value="triggers" className="rounded-xl text-xs font-bold gap-2 data-[state=active]:bg-background data-[state=active]:shadow-xs">
-              <Zap className="w-4 h-4 text-amber-500" />
-              <span>Gatilhos & Mensagens</span>
-            </TabsTrigger>
-            <TabsTrigger value="payments" className="rounded-xl text-xs font-bold gap-2 data-[state=active]:bg-background data-[state=active]:shadow-xs">
-              <DollarSign className="w-4 h-4 text-emerald-500" />
-              <span>Pagamentos</span>
-            </TabsTrigger>
-            <TabsTrigger value="cleaners" className="rounded-xl text-xs font-bold gap-2 data-[state=active]:bg-background data-[state=active]:shadow-xs">
-              <Users className="w-4 h-4 text-primary" />
-              <span>Camareiras & WhatsApp</span>
-              <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4">
-                {cleaners.length}
-              </Badge>
-            </TabsTrigger>
-            <TabsTrigger value="history" className="rounded-xl text-xs font-bold gap-2 data-[state=active]:bg-background data-[state=active]:shadow-xs">
-              <History className="w-4 h-4 text-emerald-500" />
-              <span>Histórico de Envios</span>
-              {history.length > 0 && (
-                <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4">
-                  {history.length}
+        <Tabs value={activeTab} onValueChange={(v) => { setActiveTab(v); if (v === "payments") fetchBalances(); }} className="w-full min-w-0 space-y-5 sm:space-y-6">
+          <div className="w-full max-w-full overflow-x-auto no-scrollbar scroll-fade-x snap-x snap-proximity pb-1">
+            <TabsList className="bg-muted/60 p-1 rounded-2xl border border-border/60 inline-flex flex-nowrap w-max sm:w-auto h-auto gap-1">
+              <TabsTrigger value="triggers" className="shrink-0 snap-start rounded-xl text-xs font-bold gap-2 py-2 px-3 data-[state=active]:bg-background data-[state=active]:shadow-xs">
+                <Zap className="w-4 h-4 text-amber-500 shrink-0" />
+                <span>Gatilhos & Mensagens</span>
+              </TabsTrigger>
+              <TabsTrigger value="payments" className="shrink-0 snap-start rounded-xl text-xs font-bold gap-2 py-2 px-3 data-[state=active]:bg-background data-[state=active]:shadow-xs">
+                <DollarSign className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>Pagamentos</span>
+              </TabsTrigger>
+              <TabsTrigger value="cleaners" className="shrink-0 snap-start rounded-xl text-xs font-bold gap-2 py-2 px-3 data-[state=active]:bg-background data-[state=active]:shadow-xs">
+                <Users className="w-4 h-4 text-primary shrink-0" />
+                <span>Camareiras & WhatsApp</span>
+                <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4 shrink-0">
+                  {cleaners.length}
                 </Badge>
-              )}
-            </TabsTrigger>
-          </TabsList>
+              </TabsTrigger>
+              <TabsTrigger value="history" className="shrink-0 snap-start rounded-xl text-xs font-bold gap-2 py-2 px-3 data-[state=active]:bg-background data-[state=active]:shadow-xs">
+                <History className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>Histórico de Envios</span>
+                {history.length > 0 && (
+                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4 shrink-0">
+                    {history.length}
+                  </Badge>
+                )}
+              </TabsTrigger>
+            </TabsList>
+          </div>
 
 
           {/* ══════════════════════════════════════════════════════════════════════
@@ -845,7 +847,7 @@ export default function MaidWhatsappAutomation() {
             )}
 
             {/* Header da aba */}
-            <div className="flex items-center justify-between">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <h2 className="text-lg font-black text-foreground flex items-center gap-2">
                   <Wallet className="w-5 h-5 text-emerald-600" />

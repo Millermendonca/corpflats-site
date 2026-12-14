@@ -506,7 +506,7 @@ export default function MinibarInvoicesPage() {
 
   return (
     <Shell>
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5">
+      <div className="w-full min-w-0 max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 pb-20">
         <MinibarEcosystemNav currentScreen="notas" pendingInvoicesCount={stats.pendingCount} />
 
         {/* Cabeçalho */}

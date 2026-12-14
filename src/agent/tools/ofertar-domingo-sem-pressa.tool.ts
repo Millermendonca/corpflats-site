@@ -224,8 +224,10 @@ export const ofertarDomingoSemPressaTool: AgentToolDefinition<OfertarDomingoSemP
       }
 
       // 4. EFETIVAÇÃO E GERAÇÃO DO PIX DINÂMICO (BANCO INTER) COM NOVO HOLD DE 30 MINUTOS
-      let txid = `UPSELL_SUN_${reserva.id || 'RES'}_${Date.now()}`.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 35);
+      const cleanResIdTx = String(reserva.id || 'RES').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      let txid = `UPSELLSUN${cleanResIdTx}${String(Date.now()).slice(-6)}`.slice(0, 25);
       let pixPayload = '';
+      let pixIsDynamic = false;
       const createInterPix = (globalThis as any).createInterPixCob;
       if (typeof createInterPix === 'function') {
         try {
@@ -240,6 +242,7 @@ export const ofertarDomingoSemPressaTool: AgentToolDefinition<OfertarDomingoSemP
           if (interRes?.pixCopiaECola) {
             pixPayload = interRes.pixCopiaECola;
             txid = interRes.txid || txid;
+            pixIsDynamic = true;
           }
         } catch (_) {}
       }
@@ -250,8 +253,16 @@ export const ofertarDomingoSemPressaTool: AgentToolDefinition<OfertarDomingoSemP
       const holdExpiresAt = new Date(now.getTime() + 30 * 60 * 1000).toISOString();
 
       if (targetRes) {
+        const prevTxHistory = [
+          ...(Array.isArray(targetRes.pendingSundayUpsell?.txidHistory) ? targetRes.pendingSundayUpsell.txidHistory : []),
+          targetRes.pendingSundayUpsell?.txid,
+        ].filter(Boolean);
+        const txidHistory = Array.from(new Set([...prevTxHistory, txid]));
+        const originalCreatedAt = targetRes.pendingSundayUpsell?.createdAt || now.toISOString();
         targetRes.pendingSundayUpsell = {
           txid,
+          txidHistory,
+          pixIsDynamic,
           pixCopiaECola: pixPayload,
           promotionalPrice,
           normalDailyRate: normalRate,
@@ -260,7 +271,8 @@ export const ofertarDomingoSemPressaTool: AgentToolDefinition<OfertarDomingoSemP
           originalCheckoutTime: '12:00',
           targetCheckoutTime: '12:00',
           expiresAt: holdExpiresAt,
-          createdAt: now.toISOString(),
+          createdAt: originalCreatedAt,
+          reactivatedAt: targetRes.pendingSundayUpsell ? now.toISOString() : undefined,
           status: 'pending_payment',
           isSilentUpsellHold: true,
           incomingReservationId: incomingSameDayRes ? (incomingSameDayRes.code || incomingSameDayRes.id) : null,

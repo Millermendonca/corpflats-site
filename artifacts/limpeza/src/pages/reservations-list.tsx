@@ -1029,7 +1029,7 @@ export default function ReservationsListPage() {
 
   return (
     <Shell>
-      <div className="p-4 sm:p-6 space-y-4 max-w-[100vw] overflow-x-hidden pb-24">
+      <div className="w-full min-w-0 max-w-full px-3 py-4 sm:p-6 space-y-4 overflow-x-clip pb-24">
         {/* Cabeçalho Principal + Alternador Mapa/Lista + Ações Globais */}
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>

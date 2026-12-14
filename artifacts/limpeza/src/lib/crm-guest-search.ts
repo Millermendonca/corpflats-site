@@ -57,6 +57,7 @@ export interface IndexedCrmGuestItem<T = any> {
   emailNorm: string;
   cityNorm: string;
   compNorm: string;
+  isRequesterTagged: boolean;
 }
 
 export function buildIndexedCrmGuests<T = any>(crmGuests: T[]): IndexedCrmGuestItem<T>[] {
@@ -98,6 +99,10 @@ export function buildIndexedCrmGuests<T = any>(crmGuests: T[]): IndexedCrmGuestI
     const compNorm = normalizeCrmSearchText(
       `${g?.companyName || ""} ${g?.companyData?.companyName || ""}`
     );
+    const isRequesterTagged = Boolean(
+      Array.isArray(g?.tags) &&
+        (g.tags.includes("solicitante_terceiro") || g.tags.includes("Solicitante"))
+    );
 
     return {
       raw: g,
@@ -111,6 +116,7 @@ export function buildIndexedCrmGuests<T = any>(crmGuests: T[]): IndexedCrmGuestI
       emailNorm,
       cityNorm,
       compNorm,
+      isRequesterTagged,
     };
   });
 }
@@ -199,7 +205,8 @@ export function searchIndexedCrmList<T = any>(
   rawQuery: string,
   includeCompany: boolean,
   limit?: number,
-  includeCityAndEmail = true
+  includeCityAndEmail = true,
+  preferRequesters = false
 ): T[] {
   const rawTrimmed = String(rawQuery || "").trim();
   if (!rawTrimmed) return [];
@@ -212,7 +219,7 @@ export function searchIndexedCrmList<T = any>(
 
   if (!normQ && cleanDigits.length === 0) return [];
 
-  const scored: { item: T; score: number; idx: number }[] = [];
+  const scored: { item: T; score: number; isRequester: boolean; idx: number }[] = [];
   for (let i = 0; i < indexedList.length; i++) {
     const entry = indexedList[i];
     const score = scoreIndexedCrmGuest(
@@ -226,12 +233,15 @@ export function searchIndexedCrmList<T = any>(
       includeCityAndEmail
     );
     if (score > 0) {
-      scored.push({ item: entry.raw, score, idx: i });
+      scored.push({ item: entry.raw, score, isRequester: Boolean(entry.isRequesterTagged), idx: i });
     }
   }
 
   scored.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if (preferRequesters && a.isRequester !== b.isRequester) {
+      return a.isRequester ? -1 : 1;
+    }
     return a.idx - b.idx;
   });
 

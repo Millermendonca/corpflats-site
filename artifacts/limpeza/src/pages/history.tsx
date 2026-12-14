@@ -30,7 +30,7 @@ export default function History() {
 
   return (
     <Shell>
-      <div className="flex-1 p-4 md:p-8 max-w-6xl mx-auto w-full">
+      <div className="flex-1 w-full min-w-0 px-3 py-4 sm:p-4 md:p-8 max-w-6xl mx-auto">
         <div className="mb-8">
           <h1 className="text-3xl font-bold tracking-tight mb-2">Histórico de Limpezas</h1>
           <p className="text-muted-foreground">Registro de atividades realizadas</p>

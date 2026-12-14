@@ -2459,7 +2459,9 @@ const recentBotSentMessages = new Map(); // key: phone_normalizedText, val: time
 const recentBotMessageIds = new Set();
 const confirmedZapiDeliveryByMsgId = new Map(); // key: messageId, val: timestamp
 const confirmedZapiDeliveryByPhoneTail = new Map(); // key: last8Digits, val: Array<{ ts, textPrefix, messageId }>
+const failedZapiDeliveryByMsgId = new Map(); // key: messageId, val: { ts, status }
 let lastZapiWebhookActivityAt = 0;
+let lastZapiOutboundAckAt = 0;
 let globalSaveDatabaseFn = null;
 
 export function markZapiWebhookAlive(timestampMs = Date.now()) {
@@ -2467,6 +2469,42 @@ export function markZapiWebhookAlive(timestampMs = Date.now()) {
   if (ts > lastZapiWebhookActivityAt) {
     lastZapiWebhookActivityAt = ts;
   }
+}
+
+export function markZapiOutboundAckAlive(timestampMs = Date.now()) {
+  const ts = Number(timestampMs) || Date.now();
+  if (ts > lastZapiOutboundAckAt) {
+    lastZapiOutboundAckAt = ts;
+  }
+  markZapiWebhookAlive(ts);
+}
+
+export function hasRecentZapiOutboundAckActivity(db = null, maxAgeMs = 24 * 60 * 60 * 1000) {
+  const now = Date.now();
+  if (lastZapiOutboundAckAt > 0 && (now - lastZapiOutboundAckAt) <= maxAgeMs) {
+    return true;
+  }
+  if (db && Array.isArray(db.whatsappConversations)) {
+    for (const conv of db.whatsappConversations) {
+      if (!conv || !Array.isArray(conv.messages)) continue;
+      for (let i = conv.messages.length - 1; i >= Math.max(0, conv.messages.length - 20); i--) {
+        const m = conv.messages[i];
+        if (!m || !m.fromMe || !m.whatsappSentConfirmed) continue;
+        const mMs = new Date(m.timestamp || 0).getTime();
+        if (!Number.isNaN(mMs) && (now - mMs) <= maxAgeMs) {
+          lastZapiOutboundAckAt = Math.max(lastZapiOutboundAckAt, mMs);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+export function isZapiDeliveryExplicitlyFailed(messageId = "") {
+  const cleanId = String(messageId || "").trim();
+  if (!cleanId) return false;
+  return failedZapiDeliveryByMsgId.has(cleanId);
 }
 
 export function hasRecentZapiWebhookActivity(db = null, maxAgeMs = 60 * 60 * 1000) {
@@ -2487,7 +2525,7 @@ export function hasRecentZapiWebhookActivity(db = null, maxAgeMs = 60 * 60 * 100
 
 export function recordZapiDeliveryConfirmation({ messageId = "", phone = "", text = "", timestamp = Date.now() } = {}) {
   const now = Number(timestamp) || Date.now();
-  markZapiWebhookAlive(now);
+  markZapiOutboundAckAlive(now);
   const cleanId = String(messageId || "").trim();
   if (cleanId && !cleanId.startsWith("msg_") && !cleanId.startsWith("mock_") && cleanId !== "ok") {
     confirmedZapiDeliveryByMsgId.set(cleanId, now);
@@ -2666,9 +2704,56 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
     ""
   ).trim();
 
+  const isExplicitFailedStatus =
+    rawStatus === "ERROR" ||
+    rawStatus === "FAILED" ||
+    rawStatus === "REJECTED" ||
+    rawStatus === "UNDELIVERED";
+
+  if (isExplicitFailedStatus) {
+    markZapiOutboundAckAlive(now);
+    for (const msgId of ids) {
+      if (msgId && !msgId.startsWith("msg_") && !msgId.startsWith("mock_") && msgId !== "ok") {
+        failedZapiDeliveryByMsgId.set(msgId, { ts: now, status: rawStatus });
+        if (failedZapiDeliveryByMsgId.size > 500) {
+          for (const [k, v] of failedZapiDeliveryByMsgId.entries()) {
+            if (now - (v?.ts || 0) > 10 * 60 * 1000) failedZapiDeliveryByMsgId.delete(k);
+          }
+        }
+      }
+    }
+    let failedUpdatedCount = 0;
+    if (ids.length > 0 && db && Array.isArray(db.whatsappConversations)) {
+      const failIdSet = new Set(ids.filter(id => !id.startsWith("msg_") && !id.startsWith("mock_") && id !== "ok"));
+      for (const conv of db.whatsappConversations) {
+        if (!conv || !Array.isArray(conv.messages)) continue;
+        for (let i = conv.messages.length - 1; i >= 0; i--) {
+          const m = conv.messages[i];
+          if (!m || !m.fromMe) continue;
+          if (
+            failIdSet.has(String(m.messageId || "")) ||
+            failIdSet.has(String(m.zapiMessageId || ""))
+          ) {
+            if (m.status !== "delivered" && m.status !== "read") {
+              m.status = "failed";
+              m.deliveryFailedStatus = rawStatus;
+              failedUpdatedCount++;
+            }
+            break;
+          }
+        }
+      }
+      if (failedUpdatedCount > 0 && typeof saveDatabase === "function") {
+        scheduleCoalescedZapiStatusSave(saveDatabase);
+      }
+    }
+    return { confirmed: false, failed: true, updatedCount: failedUpdatedCount, ids, targetStatus: "failed" };
+  }
+
   let confirmed = false;
   if (ids.length > 0) {
     for (const msgId of ids) {
+      failedZapiDeliveryByMsgId.delete(msgId);
       recordZapiDeliveryConfirmation({ messageId: msgId, phone, text: candidateText, timestamp: now });
       confirmed = true;
     }
@@ -2792,6 +2877,7 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
 export function clearZapiDeliveryWatchdogStateForTest() {
   confirmedZapiDeliveryByMsgId.clear();
   confirmedZapiDeliveryByPhoneTail.clear();
+  failedZapiDeliveryByMsgId.clear();
   outboundMsgIndexById.clear();
   if (zapiStatusSaveTimer) {
     clearTimeout(zapiStatusSaveTimer);
@@ -2799,6 +2885,7 @@ export function clearZapiDeliveryWatchdogStateForTest() {
   }
   zapiStatusPendingSaveFn = null;
   lastZapiWebhookActivityAt = 0;
+  lastZapiOutboundAckAt = 0;
 }
 
 export function recordBotSentMessage({ messageId = "", phone = "", text = "" } = {}) {
@@ -8948,7 +9035,7 @@ export function sanitizeButtonsForHydratedTemplate(validButtons = [], options = 
         formattedActions.push({
           id: String(b.id || `btn_${formattedActions.length + 1}`),
           type: "REPLY",
-          label: safeLabel
+          label: sliceCodePointsSafe(labelClean, 20) || "Responder"
         });
       }
       continue;
@@ -9685,16 +9772,22 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         }
 
         // Watchdog anti-descarte silencioso de HydratedFourRowTemplate (/send-button-actions):
-        // DESATIVADO por padrão (opt-in explícito via config.enableButtonDeliveryWatchdog ou rawOpts._enableDeliveryWatchdog)
-        // porque a Z-API nem sempre emite ReceivedCallback fromMe em <20s para cards /send-button-actions com imagem
-        // (ex.: confirmação de check-out), o que gerava falso positivo e enviava uma 2ª mensagem (/send-link LARGE) 20s depois.
+        // Ativo por padrão com proteção anti-falso-positivo baseada em MessageStatusCallback / ACKs outbound reais:
+        // - Só dispara reenvio automático (/send-link LARGE ou /send-text) se a Z-API tiver reportado falha explícita (ERROR/FAILED)
+        //   OU se o webhook de ACKs outbound (MessageStatusCallback / fromMe) estiver comprovadamente ativo nas últimas 24h
+        //   e este card continuar sem nenhuma confirmação após 35s (descarte silencioso real pelo WhatsApp).
+        // - Pode ser desativado explicitamente via config.enableButtonDeliveryWatchdog === false ou rawOpts._enableDeliveryWatchdog === false.
         const hasCustomWatchdogDelay = rawOpts._deliveryWatchdogDelayMs !== undefined && rawOpts._deliveryWatchdogDelayMs !== null;
+        const watchdogExplicitlyDisabled = Boolean(
+          rawOpts._enableDeliveryWatchdog === false ||
+          config?.enableButtonDeliveryWatchdog === false
+        );
         const watchdogExplicitlyEnabled = Boolean(
           rawOpts._enableDeliveryWatchdog === true ||
           config?.enableButtonDeliveryWatchdog === true
         );
         const shouldArmDeliveryWatchdog = Boolean(
-          watchdogExplicitlyEnabled &&
+          !watchdogExplicitlyDisabled &&
           fallbackToText &&
           !rawOpts._isWatchdogFallback &&
           resolvedBtnMsgId &&
@@ -9705,7 +9798,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         if (shouldArmDeliveryWatchdog) {
           const watchdogDelayMs = hasCustomWatchdogDelay
             ? Math.max(10, Number(rawOpts._deliveryWatchdogDelayMs) || 20)
-            : 20000;
+            : (watchdogExplicitlyEnabled ? 20000 : 35000);
           const fallbackBaseText = headDeliveredBeforeButtons ? effectiveButtonBodyText : finalMessage;
           const fallbackTextWithLinks = formatMessageWithLinks(fallbackBaseText, safeFooter, validButtons);
           const saveDbRef = typeof rawOpts.saveDatabase === "function" ? rawOpts.saveDatabase : globalSaveDatabaseFn;
@@ -9725,12 +9818,15 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                 return;
               }
 
-              const webhookAlive = Boolean(
+              const explicitlyFailed = isZapiDeliveryExplicitlyFailed(resolvedBtnMsgId);
+              const webhookAlive = explicitlyFailed || Boolean(
                 rawOpts._forceWatchdogWebhookAlive === true ||
-                hasRecentZapiWebhookActivity(liveDb, 60 * 60 * 1000)
+                (watchdogExplicitlyEnabled
+                  ? hasRecentZapiWebhookActivity(liveDb, 60 * 60 * 1000)
+                  : hasRecentZapiOutboundAckActivity(liveDb, 24 * 60 * 60 * 1000))
               );
               if (!webhookAlive) {
-                console.log(`[Z-API Delivery Watchdog ℹ️] Card ${resolvedBtnMsgId} (${triggerEvent || "auto"}) para ${targetPhone} sem echo após ${watchdogDelayMs}ms, mas webhook está sem atividade recente (>60min); ignorando reenvio automático para evitar duplicatas.`);
+                console.log(`[Z-API Delivery Watchdog ℹ️] Card ${resolvedBtnMsgId} (${triggerEvent || "auto"}) para ${targetPhone} sem ACK após ${watchdogDelayMs}ms, mas sem atividade recente de callback outbound; ignorando reenvio automático para evitar duplicatas.`);
                 return;
               }
 
@@ -13416,7 +13512,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           db.zapiConfig[propImg] = defaultUrl;
         }
       }
-      if (!db.zapiConfig.deliveryMode || db.zapiConfig.deliveryMode === "text_links") {
+      if (!db.zapiConfig.deliveryMode) {
         db.zapiConfig.deliveryMode = "buttons";
       }
       if (!db.zapiConfig.guestGuidePdfName) {
@@ -14281,11 +14377,22 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     }
   });
 
-  app.get("/api/whatsapp/sunday-upsell/offers", (req, res) => {
+  app.get("/api/whatsapp/sunday-upsell/offers", async (req, res) => {
     try {
       const db = getDb();
       ensureDbDefaults();
       const { forceDate } = req.query || {};
+      if (typeof globalThis.reconcilePendingSundayUpsellPayments === "function") {
+        try {
+          await globalThis.reconcilePendingSundayUpsellPayments({
+            targetDb: db,
+            saveFn: saveDatabase,
+            source: "Painel Domingo Sem Pressa"
+          });
+        } catch (recErr) {
+          console.warn("[Sunday Upsell Offers Reconcile Warning]:", recErr?.message || recErr);
+        }
+      }
       const result = listSundayUpsellOffers(db, forceDate || null);
       res.json({
         success: true,
@@ -14293,6 +14400,33 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       });
     } catch (err) {
       console.error("[Sunday Upsell Offers List Error]:", err);
+      res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  app.post("/api/whatsapp/sunday-upsell/reconcile", async (req, res) => {
+    try {
+      const db = getDb();
+      ensureDbDefaults();
+      const { reservationCode, forceDate } = req.body || {};
+      let reconcileSummary = { checked: 0, confirmedCount: 0, conflictCount: 0, confirmedCodes: [] };
+      if (typeof globalThis.reconcilePendingSundayUpsellPayments === "function") {
+        reconcileSummary = await globalThis.reconcilePendingSundayUpsellPayments({
+          targetDb: db,
+          saveFn: saveDatabase,
+          reservationCode: reservationCode || null,
+          forceCheck: true,
+          source: "Conciliação Manual Domingo Sem Pressa"
+        });
+      }
+      const updatedList = listSundayUpsellOffers(db, forceDate || null);
+      res.json({
+        success: true,
+        reconcile: reconcileSummary,
+        ...updatedList
+      });
+    } catch (err) {
+      console.error("[Sunday Upsell Reconcile Route Error]:", err);
       res.status(500).json({ success: false, error: err.message });
     }
   });
@@ -18171,8 +18305,14 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           }
         }
 
-        // Checagem dinâmica: aviso de check-out não detectado (12:00 ou horário aprovado de Late Check-out)
-        if (item.triggerEvent === "checkout_not_detected" || item.templateId === "tpl_checkout_not_detected") {
+        // Checagem dinâmica: lembrete de saída (09:30) e aviso de check-out não detectado (12:00 / Late Check-out)
+        if (
+          item.triggerEvent === "checkout_reminder" ||
+          item.templateId === "tpl_checkout_reminder" ||
+          item.triggerEvent === "checkout_not_detected" ||
+          item.templateId === "tpl_checkout_not_detected"
+        ) {
+          const isNotDetectedEv = item.triggerEvent === "checkout_not_detected" || item.templateId === "tpl_checkout_not_detected";
           if (!resv) {
             item.status = "cancelled";
             item.error = "Cancelado: reserva não localizada";
@@ -18180,10 +18320,27 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             saveDatabase();
             continue;
           }
+          // Antes de cobrar check-out, reconcilia em tempo real eventual PIX de Domingo Sem Pressa recém-pago
+          if (
+            resv.pendingSundayUpsell &&
+            !resv.hasSundayUpsell &&
+            resv.pendingSundayUpsell.status !== "paid" &&
+            typeof globalThis.reconcilePendingSundayUpsellPayment === "function"
+          ) {
+            try {
+              await globalThis.reconcilePendingSundayUpsellPayment(resv, {
+                targetDb: db,
+                saveFn: saveDatabase,
+                source: "Pré-disparo Check-out"
+              });
+            } catch (_) {}
+          }
           if (resv.checkoutDate > todayStr && resv.earlyCheckoutDate !== todayStr) {
+            const targetTplKey = isNotDetectedEv ? "tpl_checkout_not_detected" : "tpl_checkout_reminder";
+            const targetEvKey = isNotDetectedEv ? "checkout_not_detected" : "checkout_reminder";
             const liveCoTpl =
-              (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.triggerEvent === "checkout_not_detected") ||
-              DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkout_not_detected");
+              (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.id === targetTplKey || t.triggerEvent === targetEvKey) ||
+              DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === targetTplKey);
             if (liveCoTpl) {
               const nextSched = calculateScheduledTime(liveCoTpl, resv, db, { nowOverride: now });
               const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
@@ -18203,22 +18360,24 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             saveDatabase();
             continue;
           }
-          const approvedCoHour = resolveApprovedReservationCheckoutTime(resv, db);
-          const approvedTargetDate = new Date(`${todayStr}T${approvedCoHour}:00-03:00`);
-          if (!isNaN(approvedTargetDate.getTime()) && approvedTargetDate.getTime() > now.getTime() + 60 * 1000) {
-            const liveCoTpl =
-              (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.triggerEvent === "checkout_not_detected") ||
-              DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkout_not_detected");
-            item.scheduledFor = approvedTargetDate.toISOString();
-            if (liveCoTpl) {
-              const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
-              const targetTypeForRender = item.recipientType || "guest";
-              item.renderedMessage = resolveWhatsAppTags(liveCoTpl.message, resv, db, appOriginForQueue, targetTypeForRender, liveCoTpl);
-              item.renderedButtons = renderTemplateButtons(liveCoTpl.buttons, resv, db, appOriginForQueue, targetTypeForRender, liveCoTpl);
+          if (isNotDetectedEv) {
+            const approvedCoHour = resolveApprovedReservationCheckoutTime(resv, db);
+            const approvedTargetDate = new Date(`${todayStr}T${approvedCoHour}:00-03:00`);
+            if (!isNaN(approvedTargetDate.getTime()) && approvedTargetDate.getTime() > now.getTime() + 60 * 1000) {
+              const liveCoTpl =
+                (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.triggerEvent === "checkout_not_detected") ||
+                DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkout_not_detected");
+              item.scheduledFor = approvedTargetDate.toISOString();
+              if (liveCoTpl) {
+                const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
+                const targetTypeForRender = item.recipientType || "guest";
+                item.renderedMessage = resolveWhatsAppTags(liveCoTpl.message, resv, db, appOriginForQueue, targetTypeForRender, liveCoTpl);
+                item.renderedButtons = renderTemplateButtons(liveCoTpl.buttons, resv, db, appOriginForQueue, targetTypeForRender, liveCoTpl);
+              }
+              item.updatedAt = nowIso;
+              saveDatabase();
+              continue;
             }
-            item.updatedAt = nowIso;
-            saveDatabase();
-            continue;
           }
         }
 
@@ -19395,12 +19554,31 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
     const { todayStr } = getBrasiliaDateParts(nowRef);
     const isNotDetectedTrigger = item.triggerEvent === "checkout_not_detected" || item.templateId === "tpl_checkout_not_detected";
 
-    if (isNotDetectedTrigger && method !== "manual_send_now") {
+    if (method !== "manual_send_now") {
+      // Reconcilia em tempo real eventual pagamento PIX de Domingo Sem Pressa antes de disparar cobrança de check-out
+      if (
+        resv &&
+        resv.pendingSundayUpsell &&
+        !resv.hasSundayUpsell &&
+        resv.pendingSundayUpsell.status !== "paid" &&
+        typeof globalThis.reconcilePendingSundayUpsellPayment === "function"
+      ) {
+        try {
+          await globalThis.reconcilePendingSundayUpsellPayment(resv, {
+            targetDb: db,
+            saveFn: saveDatabase,
+            source: "Trava Pré-disparo Check-out"
+          });
+        } catch (_) {}
+      }
+
       if (!resv || (resv.checkoutDate !== todayStr && resv.earlyCheckoutDate !== todayStr)) {
         if (resv && resv.checkoutDate > todayStr) {
+          const targetTplKey = isNotDetectedTrigger ? "tpl_checkout_not_detected" : "tpl_checkout_reminder";
+          const targetEvKey = isNotDetectedTrigger ? "checkout_not_detected" : "checkout_reminder";
           const liveCoTpl =
-            (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.triggerEvent === "checkout_not_detected") ||
-            DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkout_not_detected");
+            (db.whatsappTemplates || []).find(t => t.id === item.templateId || t.id === targetTplKey || t.triggerEvent === targetEvKey) ||
+            DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === targetTplKey);
           if (liveCoTpl) {
             const nextSched = calculateScheduledTime(liveCoTpl, resv, db, { nowOverride: nowRef });
             item.scheduledFor = nextSched;
@@ -19417,14 +19595,16 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
         return { waResult: null, emailLog: null, success: false, cancelled: true };
       }
 
-      const approvedCoHour = resolveApprovedReservationCheckoutTime(resv, db);
-      const approvedTargetDate = new Date(`${todayStr}T${approvedCoHour}:00-03:00`);
-      if (!isNaN(approvedTargetDate.getTime()) && approvedTargetDate.getTime() > nowRef.getTime() + 60 * 1000) {
-        item.scheduledFor = approvedTargetDate.toISOString();
-        item.status = "scheduled";
-        item.updatedAt = new Date().toISOString();
-        if (typeof saveDatabase === "function") saveDatabase();
-        return { waResult: null, emailLog: null, success: false, deferred: true };
+      if (isNotDetectedTrigger) {
+        const approvedCoHour = resolveApprovedReservationCheckoutTime(resv, db);
+        const approvedTargetDate = new Date(`${todayStr}T${approvedCoHour}:00-03:00`);
+        if (!isNaN(approvedTargetDate.getTime()) && approvedTargetDate.getTime() > nowRef.getTime() + 60 * 1000) {
+          item.scheduledFor = approvedTargetDate.toISOString();
+          item.status = "scheduled";
+          item.updatedAt = new Date().toISOString();
+          if (typeof saveDatabase === "function") saveDatabase();
+          return { waResult: null, emailLog: null, success: false, deferred: true };
+        }
       }
     }
 
@@ -20291,8 +20471,16 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
           }
         }
 
-        // Trava de Segurança: Modo de Teste / Sandbox (bloqueia só o WhatsApp; sem e-mail, não agenda)
-        const waBlockedByTestMode = Boolean(targetItem.phone) && db?.zapiConfig?.testModeOnly !== false && !isPhoneAllowedInTestMode(targetItem.phone, db?.zapiConfig);
+        // Trava de Segurança: Política do Canal guest_schedule / Modo de Teste (bloqueia só o WhatsApp; sem e-mail, não agenda)
+        const waBlockedByTestMode = Boolean(targetItem.phone) && (
+          db?.zapiConfig?.channels?.guest_schedule
+            ? !evaluateZapiChannelPolicy(db.zapiConfig, {
+                channelId: "guest_schedule",
+                phone: targetItem.phone,
+                db
+              }).allowed
+            : (db?.zapiConfig?.testModeOnly !== false && !isPhoneAllowedInTestMode(targetItem.phone, db?.zapiConfig))
+        );
         if ((!targetItem.phone || waBlockedByTestMode) && !targetItem.email) {
           continue;
         }
@@ -27705,10 +27893,9 @@ export function resolveSundayUpsellDuration(durationOption = "until_checkout", t
     const timeMatch = /^(\d{1,2}):(\d{2})$/.exec(String(checkoutTimeStr || "12:00").trim());
     const coHour = timeMatch ? Math.min(23, Math.max(0, parseInt(timeMatch[1], 10))) : 12;
     const coMin = timeMatch ? Math.min(59, Math.max(0, parseInt(timeMatch[2], 10))) : 0;
-    // BRT = UTC-3 -> UTC hour = coHour + 3
-    const utcHourStr = String(coHour + 3).padStart(2, "0");
-    const utcMinStr = String(coMin).padStart(2, "0");
-    const sundayCheckoutUtcMs = new Date(`${sunDate}T${utcHourStr}:${utcMinStr}:00.000Z`).getTime();
+    const coHourStr = String(coHour).padStart(2, "0");
+    const coMinStr = String(coMin).padStart(2, "0");
+    const sundayCheckoutUtcMs = new Date(`${sunDate}T${coHourStr}:${coMinStr}:00-03:00`).getTime();
     const diffMinutes = Math.round((sundayCheckoutUtcMs - nowMs) / 60000);
     const shortTimeLabel = coMin === 0 ? `${coHour}h` : `${coHour}h${String(coMin).padStart(2, "0")}`;
     if (Number.isFinite(diffMinutes) && diffMinutes >= 15) {
@@ -28153,8 +28340,10 @@ export async function reactivateSundayUpsellOffers(db, saveDatabase, {
       continue;
     }
 
-    let txid = `UPSELL_SUN_${r.code || r.id}_${Date.now()}`.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 35);
+    const cleanCodeReact = String(r.code || r.id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    let txid = `UPSELLSUN${cleanCodeReact}${String(Date.now()).slice(-6)}`.slice(0, 25);
     let pixPayload = "";
+    let pixIsDynamic = false;
     if (typeof globalThis.createInterPixCob === "function" && !isTestEnv) {
       try {
         const interCharge = await globalThis.createInterPixCob({
@@ -28168,6 +28357,7 @@ export async function reactivateSundayUpsellOffers(db, saveDatabase, {
         if (interCharge?.pixCopiaECola) {
           pixPayload = interCharge.pixCopiaECola;
           txid = interCharge.txid || txid;
+          pixIsDynamic = true;
         }
       } catch (interErr) {
         console.warn(`[Sunday Upsell Reactivate] Falha ao criar cobrança dinâmica no Banco Inter para ${r.code || r.id}, usando fallback:`, interErr.message);
@@ -28183,9 +28373,16 @@ export async function reactivateSundayUpsellOffers(db, saveDatabase, {
     const hadPreviousOffer = Boolean(r.pendingSundayUpsell || r.sundayUpsellOfferSentDate === targetSundayDate);
     const prevCount = Number(r.pendingSundayUpsell?.reactivationCount || 0);
     const originalCreatedAt = r.pendingSundayUpsell?.createdAt || nowIso;
+    const prevTxHistory = [
+      ...(Array.isArray(r.pendingSundayUpsell?.txidHistory) ? r.pendingSundayUpsell.txidHistory : []),
+      r.pendingSundayUpsell?.txid
+    ].filter(Boolean);
+    const txidHistory = Array.from(new Set([...prevTxHistory, txid]));
 
     r.pendingSundayUpsell = {
       txid,
+      txidHistory,
+      pixIsDynamic,
       pixCopiaECola: pixPayload,
       discountPercent,
       promotionalPrice: pricing.promotionalPrice,
@@ -28647,7 +28844,7 @@ export async function triggerSundayUpsellRoutine(db, saveDatabase, {
       };
     }
 
-    let txid = `UPSELL_SUN_TEST_${Date.now()}`.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 35);
+    let txid = `UPSELLSUNTEST${String(Date.now()).slice(-10)}`.slice(0, 25);
     let pixPayload = "";
     if (typeof globalThis.createInterPixCob === "function" && !isTestEnv) {
       try {
@@ -28747,8 +28944,10 @@ export async function triggerSundayUpsellRoutine(db, saveDatabase, {
     const resCheckoutTimeLabel = String(resCheckoutTime).replace(/:00$/, "h");
     const resDuration = resolveSundayUpsellDuration("until_checkout", targetSundayDate, new Date(nowMs), resCheckoutTime);
 
-    let txid = `UPSELL_SUN_${r.code || r.id}_${Date.now()}`.replace(/[^a-zA-Z0-9_]/g, "").slice(0, 35);
+    const cleanCodeSun = String(r.code || r.id || "").replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    let txid = `UPSELLSUN${cleanCodeSun}${String(Date.now()).slice(-6)}`.slice(0, 25);
     let pixPayload = "";
+    let pixIsDynamic = false;
     if (typeof globalThis.createInterPixCob === "function" && !isTestEnv) {
       try {
         const interCharge = await globalThis.createInterPixCob({
@@ -28762,6 +28961,7 @@ export async function triggerSundayUpsellRoutine(db, saveDatabase, {
         if (interCharge?.pixCopiaECola) {
           pixPayload = interCharge.pixCopiaECola;
           txid = interCharge.txid || txid;
+          pixIsDynamic = true;
         }
       } catch (interErr) {
         console.warn(`[Sunday Upsell] Falha ao criar cobrança dinâmica no Banco Inter para ${r.code || r.id}, usando fallback:`, interErr.message);
@@ -28782,8 +28982,16 @@ export async function triggerSundayUpsellRoutine(db, saveDatabase, {
       continue;
     }
 
+    const prevSunTxHistory = [
+      ...(Array.isArray(r.pendingSundayUpsell?.txidHistory) ? r.pendingSundayUpsell.txidHistory : []),
+      r.pendingSundayUpsell?.txid
+    ].filter(Boolean);
+    const txidHistory = Array.from(new Set([...prevSunTxHistory, txid]));
+
     r.pendingSundayUpsell = {
       txid,
+      txidHistory,
+      pixIsDynamic,
       pixCopiaECola: pixPayload,
       discountPercent,
       promotionalPrice,
@@ -28996,6 +29204,20 @@ export async function checkAndTriggerSundayUpsellMorningReminder(dbOrGetter, sav
       if (upsell.morningReminderSentAt) continue;
       if (String(upsell.originalCheckoutDate || r.checkoutDate || "").slice(0, 10) !== todayStr) continue;
       if (upsell.expiresAt && new Date(upsell.expiresAt).getTime() <= refNow.getTime()) continue;
+
+      // Antes de enviar o lembrete das 10:30, concilia se o hóspede já pagou o PIX
+      if (typeof globalThis.reconcilePendingSundayUpsellPayment === "function") {
+        try {
+          const recMorning = await globalThis.reconcilePendingSundayUpsellPayment(r, {
+            targetDb: db,
+            saveFn: saveDatabase,
+            source: "Pré-lembrete Domingo 10:30"
+          });
+          if (recMorning?.paid || r.hasSundayUpsell || r.pendingSundayUpsell?.status === "paid") {
+            continue;
+          }
+        } catch (_) {}
+      }
 
       result.checked++;
 
