@@ -1823,16 +1823,34 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
   const simDailyAfterDiscount = Math.round(simPlanBaseNight * (1 - simStayDiscountPct) * 100) / 100
   const simDirectTotal = Math.round((simDailyAfterDiscount * simNights + simFeesTotalBase) * 100) / 100
   const simBookingDivisor = 1 - (simPlan === "com_cafe" ? bookingComCafeFrac : bookingSemCafeFrac)
-  const simBookingBaseGross = Math.round((simDirectTotal / simBookingDivisor) * 100) / 100
-  const simBookingRackTotal = simPlan === "sem_cafe"
-    ? Math.round((simBookingBaseGross * (1 + bookingGeniusMarkupPctVal / 100)) * 100) / 100
-    : simBookingBaseGross
+  const simBookingAccommGross = Math.round(((simDailyAfterDiscount * simNights) / simBookingDivisor) * 100) / 100
+  const simBookingFeesGross = Math.round((
+    (simCleaningAdd > 0 ? booking15CleaningGross * (roomOnly.cleaningFeeType === "per_night" ? simNights : 1) : 0) +
+    (simPetAdd > 0 ? (simPlan === "com_cafe" ? booking18PetGross : booking15PetGross) * (petPolicy.feeType === "per_night" ? simNights : 1) : 0) +
+    ((simExtraBedAdd + simTwinAdd) / simBookingDivisor)
+  ) * 100) / 100
+  const simBookingRackAccomm = simPlan === "sem_cafe"
+    ? Math.round((simBookingAccommGross * (1 + bookingGeniusMarkupPctVal / 100)) * 100) / 100
+    : simBookingAccommGross
+  const simBookingRackTotal = Math.round((simBookingRackAccomm + simBookingFeesGross) * 100) / 100
   const simBookingTotal = simPlan === "sem_cafe"
-    ? Math.round((simBookingRackTotal * 0.85) * 100) / 100
-    : simBookingBaseGross
-  const simAirbnbTotal = Math.round((simDirectTotal / (1 - airbnbFrac)) * 100) / 100
+    ? Math.round((simBookingRackAccomm * 0.85 + simBookingFeesGross) * 100) / 100
+    : simBookingRackTotal
+  const simAirbnbBaseNight = simPlan === "com_cafe"
+    ? Math.round((comCafeBaseRateVal * (1 - simStayDiscountPct)) * 100) / 100
+    : simDailyAfterDiscount
+  const simAirbnbAccommGross = Math.round(((simAirbnbBaseNight / (1 - airbnbFrac)) * simNights) * 100) / 100
+  const simAirbnbExtraGuestGross = simPlan === "com_cafe" && simGuests >= 2
+    ? airbnbExtraGuestClamped * simNights
+    : 0
+  const simAirbnbFeesGross = Math.round((
+    (simCleaningAdd > 0 ? airbnb16CleaningSemCafeGross * (roomOnly.cleaningFeeType === "per_night" ? simNights : 1) : 0) +
+    (simPetAdd > 0 ? airbnb16PetGross * (petPolicy.feeType === "per_night" ? simNights : 1) : 0) +
+    ((simExtraBedAdd + simTwinAdd) / (1 - airbnbFrac))
+  ) * 100) / 100
+  const simAirbnbTotal = Math.round((simAirbnbAccommGross + simAirbnbExtraGuestGross + simAirbnbFeesGross) * 100) / 100
 
-  // Helper reutilizável: Preview Instantâneo de Canais (PIX -> Booking #1 Genius -> Booking #2 Com Café -> Airbnb 18,21%)
+  // Helper reutilizável: Preview Completo de Canais (Sem Café + Com Café 1H/2H em Site, Booking e Airbnb com Taxas e Preço Final)
   const renderChannelPreviewStrip = (
     targetNetValue: number,
     scope: "sem_cafe" | "com_cafe" | "both",
@@ -1848,72 +1866,214 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
           ? comCafeBaseRateVal
           : safeNet
 
+    const fmtMoney = (v: number) => {
+      const r = Math.round(v * 100) / 100
+      return Math.abs(r - Math.round(r)) < 0.005
+        ? `R$ ${Math.round(r).toLocaleString("pt-BR")}`
+        : `R$ ${r.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+    }
+
+    const cardMult = 1 + effectiveCardMarkupPct / 100
+    const siteCleanSem = roomOnly.cleaningFeeEnabled !== false ? cleaningFeeNetVal : 0
+
+    // Cenários SEM CAFÉ (1 noite + taxa de limpeza)
+    const siteSemNight = Math.round(semCafePreviewBase * 100) / 100
+    const siteSemPixFinal = Math.round((siteSemNight + siteCleanSem) * 100) / 100
+    const siteSemCardFinal = Math.round(siteSemPixFinal * cardMult * 100) / 100
+
     const b1AfterComm = semCafePreviewBase / (1 - bookingSemCafeFrac)
-    const b1Rack = b1AfterComm * (1 + bookingGeniusMarkupPctVal / 100)
-    const b1GeniusN23Guest = b1Rack * 0.85
-    const b2ComCafe1H = comCafePreviewBase / (1 - bookingComCafeFrac)
-    const b2ComCafe2H = (comCafePreviewBase + comCafeExtraGuestNetVal) / (1 - bookingComCafeFrac)
-    const airbnbSemCafeBruto = semCafePreviewBase / (1 - airbnbFrac)
-    const airbnbComCafeBruto = comCafePreviewBase / (1 - airbnbFrac)
-    const airbnbBruto = scope === "com_cafe" ? airbnbComCafeBruto : airbnbSemCafeBruto
+    const b1RackNight = Math.round(b1AfterComm * (1 + bookingGeniusMarkupPctVal / 100))
+    const b1GeniusNight = Math.round(b1AfterComm * (1 + bookingGeniusMarkupPctVal / 100) * 0.85)
+    const b1Clean = siteCleanSem > 0 ? booking15CleaningGross : 0
+    const b1GeniusFinal = b1GeniusNight + b1Clean
+    const b1RackFinal = b1RackNight + b1Clean
+
+    const airSemNight = Math.round(semCafePreviewBase / (1 - airbnbFrac))
+    const airSemClean = siteCleanSem > 0 ? airbnb16CleaningSemCafeGross : 0
+    const airSemFinal = airSemNight + airSemClean
+
+    // Cenários COM CAFÉ (1 Pessoa e 2 Pessoas · Limpeza R$ 0)
+    const siteCom1HPix = Math.round(comCafePreviewBase * 100) / 100
+    const siteCom1HCard = Math.round(siteCom1HPix * cardMult * 100) / 100
+    const siteCom2HPix = Math.round((comCafePreviewBase + comCafeExtraGuestNetVal) * 100) / 100
+    const siteCom2HCard = Math.round(siteCom2HPix * cardMult * 100) / 100
+
+    const b2Com1HFinal = Math.round(comCafePreviewBase / (1 - bookingComCafeFrac))
+    const b2Com2HFinal = Math.round((comCafePreviewBase + comCafeExtraGuestNetVal) / (1 - bookingComCafeFrac))
+
+    const airCom1HFinal = Math.round(comCafePreviewBase / (1 - airbnbFrac))
+    const airCom2HExtra = airbnbExtraGuestClamped
+    const airCom2HFinal = airCom1HFinal + airCom2HExtra
+
+    // Taxas opcionais (Twin / Pet) com gross-up real por canal
+    const twinB1Gross = twinSurchargePerNightVal > 0 ? Math.round(twinSurchargePerNightVal / (1 - bookingSemCafeFrac)) : 0
+    const twinB2Gross = twinSurchargePerNightVal > 0 ? Math.round(twinSurchargePerNightVal / (1 - bookingComCafeFrac)) : 0
+    const twinAirGross = twinSurchargePerNightVal > 0 ? Math.ceil(twinSurchargePerNightVal / (1 - airbnbFrac)) : 0
+
+    const showSemCafe = scope === "sem_cafe" || scope === "both"
+    const showComCafe = scope === "com_cafe" || scope === "both"
 
     return (
       <div
         data-testid="channel-instant-preview"
         role="status"
         aria-live="polite"
-        className={`rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 ${compact ? "p-2.5" : "p-3"} space-y-2`}
+        className={`w-full min-w-0 rounded-xl bg-[#091E26] text-white border border-[#C5A059]/45 ${compact ? "p-3" : "p-3.5"} space-y-3`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <span className="text-[10px] font-black uppercase tracking-widest text-[#E5C98B]">
-            Quanto o hóspede vai pagar por canal
+        <div className="flex flex-wrap items-center justify-between gap-1.5 border-b border-white/10 pb-2">
+          <span className="text-[10.5px] font-black uppercase tracking-widest text-[#E5C98B]">
+            Quanto o hóspede vai pagar por canal (1 noite + taxas)
           </span>
           <span className="text-[10px] font-mono text-[#CBD5E1]">
-            {scope === "sem_cafe" ? "Alvo: Sem Café" : scope === "com_cafe" ? "Alvo: Com Café (Limp. R$ 0)" : "Sem Café + Com Café"}
+            {scope === "sem_cafe"
+              ? "Sem Café · Diária + Limpeza"
+              : scope === "com_cafe"
+                ? "Com Café (1H e 2H) · Limp. R$ 0"
+                : "Sem Café + Com Café (1H e 2H)"}
           </span>
         </div>
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
-          <div className="rounded-lg bg-[#0F3D4C]/80 border border-emerald-400/35 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-emerald-300 block">🌐 Direto PIX (Líq.)</span>
-            <span className="font-black font-mono text-sm text-white block">
-              R$ {(scope === "com_cafe" ? comCafePreviewBase : semCafePreviewBase).toFixed(0)}
-            </span>
-            <span className="text-[9.5px] text-[#CBD5E1] block">
-              {scope === "both" ? `Com Café: R$ ${comCafePreviewBase.toFixed(0)}` : "Recebido líquido PMS"}
-            </span>
-          </div>
 
-          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-[#E5C98B] block">🏨 Booking #1 (S/C)</span>
-            <span className="font-black font-mono text-sm text-white block">
-              R$ {b1GeniusN23Guest.toFixed(0)} <span className="text-[10px] font-semibold text-[#E5C98B]">Genius</span>
-            </span>
-            <span className="text-[9.5px] text-[#CBD5E1] block">
-              Cheio: <strong className="text-white font-mono">R$ {b1Rack.toFixed(0)}</strong> (+R$ {booking15CleaningGross} limp.)
-            </span>
-          </div>
+        {/* BLOCO 1: SEM CAFÉ (Site + Booking #1 + Airbnb) */}
+        {showSemCafe && (
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#E5C98B]">
+                🛏️ Sem Café (1 ou 2 pessoas · c/ Taxa de Limpeza)
+              </span>
+              <span className="text-[9.5px] font-mono text-[#CBD5E1]">
+                Base líq. {fmtMoney(siteSemNight)} + Limp. {fmtMoney(siteCleanSem)}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0">
+              {/* Site Direto Sem Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-emerald-400/35 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-emerald-300">🌐 Site Direto</span>
+                  <span className="text-[9px] font-mono text-emerald-200/80">Limp. {fmtMoney(siteCleanSem)}</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  {fmtMoney(siteSemNight)} + {fmtMoney(siteCleanSem)} ={" "}
+                  <strong className="text-white text-xs">{fmtMoney(siteSemPixFinal)}</strong>{" "}
+                  <span className="text-emerald-300 text-[9.5px]">PIX</span>
+                </div>
+                <div className="text-[10px] text-[#CBD5E1]/90 font-mono">
+                  Cartão (+{effectiveCardMarkupPct}%): <strong className="text-white">{fmtMoney(siteSemCardFinal)}</strong>
+                </div>
+              </div>
 
-          <div className="rounded-lg bg-[#0F3D4C]/80 border border-[#C5A059]/40 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-[#E5C98B] block">☕ Booking #2 (C/C)</span>
-            <span className="font-black font-mono text-sm text-white block">R$ {b2ComCafe1H.toFixed(0)}</span>
-            <span className="text-[9.5px] text-[#CBD5E1] block">
-              2H: <strong className="text-white font-mono">R$ {b2ComCafe2H.toFixed(0)}</strong> · Limp. R$ 0
-            </span>
-          </div>
+              {/* Booking #1 Sem Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-[#C5A059]/45 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-[#E5C98B]">🏨 Booking #1 ({bookingSemCafeCommPct}%)</span>
+                  <span className="text-[9px] font-mono text-[#E5C98B]/80">Limp. {fmtMoney(b1Clean)}</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  <span className="text-[#E5C98B]">Genius:</span> {fmtMoney(b1GeniusNight)} + {fmtMoney(b1Clean)} ={" "}
+                  <strong className="text-white text-xs">{fmtMoney(b1GeniusFinal)}</strong>
+                </div>
+                <div className="text-[10px] text-[#CBD5E1]/90 font-mono">
+                  Cheio: {fmtMoney(b1RackNight)} + {fmtMoney(b1Clean)} ={" "}
+                  <strong className="text-white">{fmtMoney(b1RackFinal)}</strong>
+                </div>
+              </div>
 
-          <div className="rounded-lg bg-[#0F3D4C]/80 border border-rose-400/35 px-2.5 py-2 space-y-0.5">
-            <span className="text-[10px] font-bold text-rose-300 block">
-              🏠 Airbnb ({airbnbChannelCommPct.toFixed(2).replace(".", ",")}%)
-            </span>
-            <span className="font-black font-mono text-sm text-white block">R$ {airbnbBruto.toFixed(0)}</span>
-            <span className="text-[9.5px] text-[#CBD5E1] block">
-              {scope === "both"
-                ? `C/C: R$ ${airbnbComCafeBruto.toFixed(0)} · Limp. R$ ${airbnb16CleaningSemCafeGross}/0`
-                : scope === "com_cafe"
-                  ? "Limpeza R$ 0 (Com Café)"
-                  : `Limp. Sem Café R$ ${airbnb16CleaningSemCafeGross}`}
-            </span>
+              {/* Airbnb Sem Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-rose-400/35 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-rose-300">
+                    🏠 Airbnb ({airbnbChannelCommPct.toFixed(2).replace(".", ",")}%)
+                  </span>
+                  <span className="text-[9px] font-mono text-rose-200/80">Limp. {fmtMoney(airSemClean)}</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  {fmtMoney(airSemNight)} + {fmtMoney(airSemClean)} ={" "}
+                  <strong className="text-white text-xs">{fmtMoney(airSemFinal)}</strong>
+                </div>
+                <div className="text-[9.5px] text-[#CBD5E1]/85">
+                  1 ou 2 pessoas · preço final ao hóspede
+                </div>
+              </div>
+            </div>
           </div>
+        )}
+
+        {/* BLOCO 2: COM CAFÉ 1H E 2H (Site + Booking #2 + Airbnb) */}
+        {showComCafe && (
+          <div className={`space-y-1.5 min-w-0 ${showSemCafe ? "pt-2 border-t border-white/10" : ""}`}>
+            <div className="flex flex-wrap items-center justify-between gap-1">
+              <span className="text-[10px] font-extrabold uppercase tracking-wider text-[#E5C98B]">
+                ☕ Com Café (1 Pessoa e 2 Pessoas · Limpeza R$ 0)
+              </span>
+              <span className="text-[9.5px] font-mono text-[#CBD5E1]">
+                Base líq. 1H {fmtMoney(siteCom1HPix)} · 2H {fmtMoney(siteCom2HPix)}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs min-w-0">
+              {/* Site Direto Com Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-emerald-400/35 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-emerald-300">🌐 Site Direto</span>
+                  <span className="text-[9px] font-mono text-emerald-200/80">Limp. R$ 0</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  1H: <strong className="text-white text-xs">{fmtMoney(siteCom1HPix)}</strong> PIX{" "}
+                  <span className="text-[9.5px]">(Cart. {fmtMoney(siteCom1HCard)})</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  2H (+{fmtMoney(comCafeExtraGuestNetVal)}):{" "}
+                  <strong className="text-white text-xs">{fmtMoney(siteCom2HPix)}</strong> PIX{" "}
+                  <span className="text-[9.5px]">(Cart. {fmtMoney(siteCom2HCard)})</span>
+                </div>
+              </div>
+
+              {/* Booking #2 Com Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-[#C5A059]/45 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-[#E5C98B]">☕ Booking #2 ({bookingComCafeCommPct}%)</span>
+                  <span className="text-[9px] font-mono text-[#E5C98B]/80">Limp. R$ 0</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  1H: <strong className="text-white text-xs">{fmtMoney(b2Com1HFinal)}</strong>{" "}
+                  <span className="text-[9.5px] text-[#CBD5E1]/80">(final)</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  2H: <strong className="text-white text-xs">{fmtMoney(b2Com2HFinal)}</strong>{" "}
+                  <span className="text-[9.5px] text-[#CBD5E1]/80">(final)</span>
+                </div>
+              </div>
+
+              {/* Airbnb Com Café */}
+              <div className="min-w-0 rounded-lg bg-[#0F3D4C]/85 border border-rose-400/35 px-2.5 py-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-[10px] font-bold text-rose-300">
+                    🏠 Airbnb ({airbnbChannelCommPct.toFixed(2).replace(".", ",")}%)
+                  </span>
+                  <span className="text-[9px] font-mono text-rose-200/80">Limp. R$ 0</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  1H: <strong className="text-white text-xs">{fmtMoney(airCom1HFinal)}</strong>{" "}
+                  <span className="text-[9.5px] text-[#CBD5E1]/80">(final)</span>
+                </div>
+                <div className="text-[10.5px] text-[#CBD5E1] font-mono">
+                  2H: {fmtMoney(airCom1HFinal)} + {fmtMoney(airCom2HExtra)} ={" "}
+                  <strong className="text-white text-xs">{fmtMoney(airCom2HFinal)}</strong>
+                  {isAirbnbExtraGuestClamped && (
+                    <span className="text-[9px] text-amber-300 ml-1">(piso mín.)</span>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Rodapé de taxas opcionais (Twin & Pet) */}
+        <div className="pt-1.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[9.5px] font-mono text-[#CBD5E1]/90">
+          <span>
+            🛏️ 2 Solteiro/n: Site +{fmtMoney(twinSurchargePerNightVal)} · Booking +{fmtMoney(twinB1Gross)}/{fmtMoney(twinB2Gross)} · Airbnb +{fmtMoney(twinAirGross)}
+          </span>
+          <span>
+            🐾 Pet: Site +{fmtMoney(petFeeNetVal)} · Booking +{fmtMoney(booking15PetGross)}/{fmtMoney(booking18PetGross)} · Airbnb +{fmtMoney(airbnb16PetGross)}
+          </span>
         </div>
       </div>
     )
@@ -5276,7 +5436,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             ═══════════════════════════════════════════════════════════════════ */}
         {editingCell && (
           <Dialog open={Boolean(editingCell)} onOpenChange={open => !open && setEditingCell(null)}>
-            <DialogContent className="sm:max-w-xl max-h-[92dvh] overflow-y-auto border-[#C5A059]/45 p-4 sm:p-6">
+            <DialogContent className="sm:max-w-2xl max-h-[92dvh] overflow-y-auto border-[#C5A059]/45 p-4 sm:p-6">
               <DialogHeader className="pb-2.5 border-b border-border/70 text-left">
                 <DialogTitle className="text-base font-black text-[#091E26] dark:text-white flex items-center gap-2">
                   <Coins className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
@@ -5424,7 +5584,7 @@ export default function TarifasEditor({ initialTab }: TarifasEditorProps = {}) {
             ═══════════════════════════════════════════════════════════════════ */}
         {isBulkModalOpen && (
           <Dialog open={isBulkModalOpen} onOpenChange={setIsBulkModalOpen}>
-            <DialogContent className="sm:max-w-xl max-h-[92vh] overflow-y-auto border-[#C5A059]/40">
+            <DialogContent className="sm:max-w-2xl max-h-[92vh] overflow-y-auto border-[#C5A059]/40">
               <DialogHeader>
                 <DialogTitle className="text-base font-black flex items-center gap-2 text-[#091E26] dark:text-white">
                   <Sliders className="w-4 h-4 text-[#C5A059]" />
