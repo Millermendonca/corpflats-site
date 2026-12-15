@@ -678,7 +678,7 @@ export async function callZohoMailApi(db, endpointPath, options = {}) {
   try {
     const headers = {
       Authorization: `Zoho-oauthtoken ${tokenRes.accessToken}`,
-      Accept: "application/json",
+      Accept: options.responseType === "buffer" ? "*/*" : "application/json",
       ...(options.body && typeof options.body === "string" ? { "Content-Type": "application/json" } : {}),
       ...(options.headers || {})
     };
@@ -1694,18 +1694,25 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
                 for (const att of rawAtts) {
                   const attId = att?.attachmentId || att?.id;
                   const fname = String(att?.attachmentName || att?.filename || "");
-                  const mime = String(att?.contentType || "");
-                  if (attId && (fname.toLowerCase().endsWith(".pdf") || mime.toLowerCase() === "application/pdf")) {
+                  const mime = String(att?.contentType || "").toLowerCase();
+                  const isLikelyPdfAtt =
+                    fname.toLowerCase().endsWith(".pdf") ||
+                    mime.includes("pdf") ||
+                    (mime === "application/octet-stream" && /(?:voucher|reserva|confirm|b2b|\d{7,10})/i.test(fname));
+                  if (attId && isLikelyPdfAtt) {
                     try {
                       const fileRes = await callZohoMailApi(
                         db,
                         `/accounts/{accountId}/folders/${mapped.zohoFolderId}/messages/${mapped.zohoMessageId}/attachments/${attId}`,
                         { responseType: "buffer" }
                       );
-                      if (fileRes.ok && Buffer.isBuffer(fileRes.data)) {
-                        attachmentPdfBuffers.push(fileRes.data);
-                        const pdfText = extractTextFromPdfBuffer(fileRes.data);
-                        if (pdfText) attachmentPdfText += `\n${pdfText}`;
+                      if (fileRes.ok && Buffer.isBuffer(fileRes.data) && fileRes.data.length > 0) {
+                        const isPdfMagic = fileRes.data.subarray(0, 8).toString("latin1").includes("%PDF-");
+                        if (isPdfMagic || fname.toLowerCase().endsWith(".pdf") || mime.includes("pdf")) {
+                          attachmentPdfBuffers.push(fileRes.data);
+                          const pdfText = extractTextFromPdfBuffer(fileRes.data);
+                          if (pdfText) attachmentPdfText += `\n${pdfText}`;
+                        }
                       } else {
                         attFetchFailed = true;
                       }
@@ -1809,7 +1816,7 @@ export async function syncZohoMessagesToCache(db, { folder = "inbox", search = "
             const shouldMarkParsed =
               (!contentFetchFailed && !attFetchFailed) ||
               gotCompleteAgency ||
-              b2bIngestOk ||
+              (b2bIngestOk && !attFetchFailed) ||
               mapped.b2bParseAttempts >= MAX_B2B_PARSE_ATTEMPTS ||
               (!parsedB2b.b2bReservationNumber && !contentFetchFailed) ||
               isStaleForBackgroundAi;
@@ -4463,12 +4470,12 @@ function extractReservadoPorInfo(fullScan = "", { excludeDigitsSet = new Set() }
   };
 
   const candidates = [];
-  const lineStartRe = /(?:^|\n)[^\S\r\n]*Reservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,16})/gi;
+  const lineStartRe = /(?:^|\n)[^\S\r\n]*Reservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,24})/gi;
   for (const m of fullScan.matchAll(lineStartRe)) {
     candidates.push(parseSingleBlock(m[1]));
   }
   if (candidates.length === 0) {
-    const inlineRe = /\bReservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,16})/gi;
+    const inlineRe = /\bReservado\s+por\b[^\S\r\n]*[:\-]?[^\S\r\n]*([^\r\n]*(?:\n[^\r\n]+){0,24})/gi;
     for (const m of fullScan.matchAll(inlineRe)) {
       candidates.push(parseSingleBlock(m[1]));
     }
@@ -6041,12 +6048,25 @@ export async function extractB2bVoucherWithGeminiAI({
 
   const hasImages = Array.isArray(images) && images.length > 0;
   const hasPdfs = Array.isArray(pdfBuffers) && pdfBuffers.length > 0;
+  const hasRealPdfBinary =
+    hasPdfs && pdfBuffers.some(buf => Buffer.isBuffer(buf) && buf.length > 500);
+  const rawPdfTextForQuality = String(pdfText || rawText || "").trim();
   const effectivePdfLen =
     typeof extractedPdfTextLen === "number"
       ? extractedPdfTextLen
-      : String(pdfText || rawText || "").trim().length;
-  const hasUnreadablePdf = hasPdfs && effectivePdfLen < 80;
-  const hasRichNativePdfText = !hasImages && hasPdfs && effectivePdfLen >= 300;
+      : rawPdfTextForQuality.length;
+
+  // Detecta extração nativa corrompida/fragmentada letra-a-letra (ex: "C o r p F l a t s" ou glifos \ufffd)
+  const pdfTokens = rawPdfTextForQuality.split(/\s+/).filter(Boolean);
+  const singleAlphaTokens = pdfTokens.filter(t => /^[A-Za-zÀ-ÿ]$/.test(t)).length;
+  const replacementCharCount = (rawPdfTextForQuality.match(/\ufffd/g) || []).length;
+  const isFragmentedOrCorruptedPdfText =
+    hasPdfs &&
+    pdfTokens.length >= 20 &&
+    (singleAlphaTokens / pdfTokens.length > 0.35 || replacementCharCount / Math.max(1, rawPdfTextForQuality.length) > 0.05);
+
+  const hasUnreadablePdf = hasPdfs && (effectivePdfLen < 80 || isFragmentedOrCorruptedPdfText);
+  const hasRichNativePdfText = !hasImages && hasPdfs && effectivePdfLen >= 300 && !isFragmentedOrCorruptedPdfText;
   const responseFormat = {
     type: "text",
     mime_type: "application/json",
@@ -6054,8 +6074,8 @@ export async function extractB2bVoucherWithGeminiAI({
   };
 
   try {
-    // Onda 4/6: Se o texto nativo do PDF já foi extraído com riqueza (>=300 chars), tenta Pass 1 text-only em 3.5-flash-lite
-    // (evita enviar 560-2240+ tokens visuais de PDF duplicado), escalando com PDF resolution:"low" somente se faltar dado crítico!
+    // Onda 4/6: Se o texto nativo do PDF já foi extraído com riqueza (>=300 chars) e qualidade legível, tenta Pass 1 text-only
+    // em 3.5-flash-lite (evita enviar tokens visuais duplicados), escalando para Pass 2 visual se faltar dado crítico ou e-mails em PDF real!
     if (hasRichNativePdfText) {
       const textOnlyRes = await createGeminiInteraction({
         apiKey,
@@ -6069,23 +6089,34 @@ export async function extractB2bVoucherWithGeminiAI({
         telemetryModule: "b2b_vouchers"
       });
       const parsedTextOnly = parseB2bJson(textOnlyRes);
-      // Como o Pass 1 já recebe todo o texto nativo do PDF (>=300 chars) + HTML + corpo do e-mail,
-      // evita dobrar o gasto acionando Pass 2 visual só porque um voucher não imprimiu CNPJ ou telefone no PDF.
-      const isComplete = Boolean(
+      const hasCoreTrio = Boolean(
         parsedTextOnly &&
         parsedTextOnly.b2bReservationNumber &&
         parsedTextOnly.guestName &&
         parsedTextOnly.checkinDate
       );
+      const parsedHasAnyEmail = Boolean(
+        (parsedTextOnly?.agencyAgentEmail && String(parsedTextOnly.agencyAgentEmail).includes("@")) ||
+        (Array.isArray(parsedTextOnly?.nfDeliveryEmails) && parsedTextOnly.nfDeliveryEmails.some(e => String(e || "").includes("@")))
+      );
+      const rawPdfHasEmailSymbol = rawPdfTextForQuality.includes("@");
+      // Em PDFs reais (>500B), se Pass 1 não extraiu NENHUM e-mail (nem solicitante nem NF) — ou se havia '@' no texto e não foi extraído —
+      // escala para Pass 2 visual em Flash/medium para jamais disparar falso alerta de "E-mail do Solicitante ausente"!
+      const missingCriticalEmailsOnRealPdf =
+        !parsedHasAnyEmail && (hasRealPdfBinary || rawPdfHasEmailSymbol);
+      const isComplete = hasCoreTrio && !missingCriticalEmailsOnRealPdf;
       if (isComplete) {
         return parsedTextOnly;
       }
 
-      // Escala com PDF em resolution:"low" (280 tok/pág + texto nativo) se faltou algum campo essencial
+      // Escala com PDF visual (medium em Flash quando faltaram e-mails críticos em PDF real; low em Lite caso contrário)
       const visualRetryRes = await createGeminiInteraction({
         apiKey,
-        model: GEMINI_LITE_MODEL,
-        input: buildMediaParts({ includePdf: true, pdfResolution: "low" }),
+        model: missingCriticalEmailsOnRealPdf ? GEMINI_FLASH_MODEL : GEMINI_LITE_MODEL,
+        input: buildMediaParts({
+          includePdf: true,
+          pdfResolution: missingCriticalEmailsOnRealPdf ? "medium" : "low"
+        }),
         store: false,
         thinkingLevel: "low",
         maxOutputTokens: 1536,
@@ -9277,14 +9308,22 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
     const missingCoreAgencyData =
       !r.agencyName ||
       !r.agencyAgentName ||
-      (!r.agencyAgentEmail && !r.agencyAgentPhone);
+      (!r.agencyAgentEmail && !r.agencyAgentPhone) ||
+      (!r.agencyAgentEmail && isMissingGuestDataForCredential(r, db));
     if (!missingCoreAgencyData) continue;
 
     if (r.checkoutDate && String(r.checkoutDate).slice(0, 10) < cutoffIso) continue;
-    if (Number(r.b2bRepairAttempts || 0) >= 2) continue;
-    if (r.b2bRepairLastAttemptAt && (Date.now() - new Date(r.b2bRepairLastAttemptAt).getTime()) < 30 * 60 * 1000) continue;
+    const B2B_REPAIR_PARSER_VERSION = 2;
+    const needsOneTimeParserUpgradeRetry =
+      Number(r.b2bRepairParserVersion || 0) < B2B_REPAIR_PARSER_VERSION &&
+      (!r.checkoutDate || String(r.checkoutDate).slice(0, 10) >= new Date().toISOString().slice(0, 10));
+    if (!needsOneTimeParserUpgradeRetry) {
+      if (Number(r.b2bRepairAttempts || 0) >= 2) continue;
+      if (r.b2bRepairLastAttemptAt && (Date.now() - new Date(r.b2bRepairLastAttemptAt).getTime()) < 30 * 60 * 1000) continue;
+    }
 
-    r.b2bRepairAttempts = Number(r.b2bRepairAttempts || 0) + 1;
+    r.b2bRepairParserVersion = B2B_REPAIR_PARSER_VERSION;
+    r.b2bRepairAttempts = needsOneTimeParserUpgradeRetry ? 1 : Number(r.b2bRepairAttempts || 0) + 1;
     r.b2bRepairLastAttemptAt = new Date().toISOString();
     metadataMutated = true;
     const repairResKey = `repair_res_${r.id}`;
@@ -9347,18 +9386,25 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
               for (const att of atts) {
                 const attId = att?.attachmentId || att?.id;
                 const fname = String(att?.attachmentName || att?.filename || "");
-                const mime = String(att?.contentType || "");
-                if (attId && (fname.toLowerCase().endsWith(".pdf") || mime.toLowerCase() === "application/pdf")) {
+                const mime = String(att?.contentType || "").toLowerCase();
+                const isLikelyPdfAtt =
+                  fname.toLowerCase().endsWith(".pdf") ||
+                  mime.includes("pdf") ||
+                  (mime === "application/octet-stream" && /(?:voucher|reserva|confirm|b2b|\d{7,10})/i.test(fname));
+                if (attId && isLikelyPdfAtt) {
                   try {
                     const fileRes = await callZohoMailApi(
                       db,
                       `/accounts/{accountId}/folders/${folderId}/messages/${msg.zohoMessageId}/attachments/${attId}`,
                       { responseType: "buffer" }
                     );
-                    if (fileRes.ok && Buffer.isBuffer(fileRes.data)) {
-                      pdfBuffers.push(fileRes.data);
-                      const extracted = extractTextFromPdfBuffer(fileRes.data);
-                      if (extracted) pdfText += `\n${extracted}`;
+                    if (fileRes.ok && Buffer.isBuffer(fileRes.data) && fileRes.data.length > 0) {
+                      const isPdfMagic = fileRes.data.subarray(0, 8).toString("latin1").includes("%PDF-");
+                      if (isPdfMagic || fname.toLowerCase().endsWith(".pdf") || mime.includes("pdf")) {
+                        pdfBuffers.push(fileRes.data);
+                        const extracted = extractTextFromPdfBuffer(fileRes.data);
+                        if (extracted) pdfText += `\n${extracted}`;
+                      }
                     }
                   } catch {}
                 }
@@ -9378,6 +9424,8 @@ export async function repairIncompleteB2bReservations(db, saveDatabase) {
           markProcessedZohoB2bAiKey(db, [msg.id, repairResKey]);
           const parsed = await fetchAndParseB2bVoucher({
             rawText: [msg.snippet || "", pdfText].filter(Boolean).join("\n"),
+            emailBodyText: msg.snippet || "",
+            pdfText,
             htmlText,
             subject: msg.subject || "",
             fromEmail: msg.fromEmail || msg.fromAddress || "",
@@ -9563,29 +9611,63 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
   }
 
   // Quando o Webhook do Zoho envia apenas metadados/resumo (sem HTML completo ou sem bytes do PDF anexo),
-  // busca o conteúdo integral e os PDFs via API antes da ingestão direta B2B
-  if (rawWebhookMsgId && getZohoOAuthConfig(db).isConfigured && (!rawHtml || attachmentPdfBuffers.length === 0)) {
+  // busca o conteúdo integral e os PDFs via API antes da ingestão direta B2B (com fallback para outras pastas Inbox)
+  const webhookHasAttachmentsHint = Boolean(
+    payload?.hasAttachment === "1" ||
+    payload?.hasAttachment === 1 ||
+    payload?.hasAttachment === true ||
+    String(payload?.hasAttachment || "").toLowerCase() === "true" ||
+    payload?.data?.hasAttachment === "1" ||
+    payload?.data?.hasAttachment === 1 ||
+    payload?.data?.hasAttachment === true ||
+    String(payload?.data?.hasAttachment || "").toLowerCase() === "true" ||
+    attachments.length > 0
+  );
+  let webhookPdfFetchFailed = false;
+  const oauthConfiguredForWebhook = Boolean(getZohoOAuthConfig(db).isConfigured);
+
+  if (rawWebhookMsgId && oauthConfiguredForWebhook && (!rawHtml || attachmentPdfBuffers.length === 0)) {
     try {
-      let targetFolderId = rawWebhookFolderId;
-      if (!targetFolderId) {
-        const fMap = await resolveZohoFolders(db);
-        targetFolderId = fMap.inbox || fMap.inboxFolderIds?.[0] || "";
+      const candidateFolderIds = [];
+      if (rawWebhookFolderId) candidateFolderIds.push(rawWebhookFolderId);
+      const fMap = await resolveZohoFolders(db);
+      if (fMap?.inbox && !candidateFolderIds.includes(String(fMap.inbox))) {
+        candidateFolderIds.push(String(fMap.inbox));
       }
-      if (targetFolderId) {
-        if (!rawHtml) {
+      if (Array.isArray(fMap?.inboxFolderIds)) {
+        for (const fid of fMap.inboxFolderIds.slice(0, 3)) {
+          const sFid = String(fid || "");
+          if (sFid && !candidateFolderIds.includes(sFid)) candidateFolderIds.push(sFid);
+        }
+      }
+
+      let resolvedFolderId = candidateFolderIds[0] || "";
+      if (!rawHtml) {
+        for (const fId of candidateFolderIds) {
           const contentRes = await callZohoMailApi(
             db,
-            `/accounts/{accountId}/folders/${targetFolderId}/messages/${rawWebhookMsgId}/content`
+            `/accounts/{accountId}/folders/${fId}/messages/${rawWebhookMsgId}/content`
           );
           if (contentRes.ok && contentRes.data?.content) {
             rawHtml = contentRes.data.content;
+            resolvedFolderId = fId;
+            break;
           }
         }
-        if (attachmentPdfBuffers.length === 0) {
+      }
+
+      if (attachmentPdfBuffers.length === 0 && candidateFolderIds.length > 0) {
+        const foldersToTryAtt = resolvedFolderId
+          ? [resolvedFolderId, ...candidateFolderIds.filter(f => f !== resolvedFolderId)]
+          : candidateFolderIds;
+        let attInfoSucceeded = false;
+        for (const fId of foldersToTryAtt) {
           const attInfoRes = await callZohoMailApi(
             db,
-            `/accounts/{accountId}/folders/${targetFolderId}/messages/${rawWebhookMsgId}/attachmentinfo`
+            `/accounts/{accountId}/folders/${fId}/messages/${rawWebhookMsgId}/attachmentinfo`
           );
+          if (!attInfoRes.ok) continue;
+          attInfoSucceeded = true;
           const attList = Array.isArray(attInfoRes?.data?.attachments)
             ? attInfoRes.data.attachments
             : Array.isArray(attInfoRes?.data)
@@ -9598,24 +9680,48 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
           for (const att of attList) {
             const attId = att?.attachmentId || att?.id;
             const fname = String(att?.attachmentName || att?.filename || "");
-            const mime = String(att?.contentType || "");
-            if (attId && (fname.toLowerCase().endsWith(".pdf") || mime.toLowerCase() === "application/pdf")) {
+            const mime = String(att?.contentType || "").toLowerCase();
+            const isLikelyPdfAtt =
+              fname.toLowerCase().endsWith(".pdf") ||
+              mime.includes("pdf") ||
+              (mime === "application/octet-stream" && /(?:voucher|reserva|confirm|b2b|\d{7,10})/i.test(fname));
+            if (attId && isLikelyPdfAtt) {
               const fileRes = await callZohoMailApi(
                 db,
-                `/accounts/{accountId}/folders/${targetFolderId}/messages/${rawWebhookMsgId}/attachments/${attId}`,
+                `/accounts/{accountId}/folders/${fId}/messages/${rawWebhookMsgId}/attachments/${attId}`,
                 { responseType: "buffer" }
               );
-              if (fileRes.ok && Buffer.isBuffer(fileRes.data)) {
-                attachmentPdfBuffers.push(fileRes.data);
-                const extracted = extractTextFromPdfBuffer(fileRes.data);
-                if (extracted) attachmentPdfText += `\n${extracted}`;
+              if (fileRes.ok && Buffer.isBuffer(fileRes.data) && fileRes.data.length > 0) {
+                const isPdfMagic = fileRes.data.subarray(0, 8).toString("latin1").includes("%PDF-");
+                if (isPdfMagic || fname.toLowerCase().endsWith(".pdf") || mime.includes("pdf")) {
+                  attachmentPdfBuffers.push(fileRes.data);
+                  const extracted = extractTextFromPdfBuffer(fileRes.data);
+                  if (extracted) attachmentPdfText += `\n${extracted}`;
+                }
+              } else {
+                webhookPdfFetchFailed = true;
               }
             }
           }
+          break;
+        }
+        if (!attInfoSucceeded && webhookHasAttachmentsHint) {
+          webhookPdfFetchFailed = true;
         }
       }
-    } catch {}
+    } catch {
+      if (webhookHasAttachmentsHint) webhookPdfFetchFailed = true;
+    }
   }
+
+  // Se o webhook sinalizou anexo mas o PDF ainda não foi baixado com sucesso (ex: atraso de indexação do Zoho ou pasta diferente),
+  // delega a leitura completa ao syncZohoMessagesToCache imediatamente abaixo para não disparar falso alerta nem travar o ledger!
+  const deferDirectB2bToSync = Boolean(
+    rawWebhookMsgId &&
+    oauthConfiguredForWebhook &&
+    attachmentPdfBuffers.length === 0 &&
+    (webhookPdfFetchFailed || webhookHasAttachmentsHint)
+  );
 
   const combinedRawText = [rawText, attachmentPdfText].filter(Boolean).join("\n");
 
@@ -9664,7 +9770,7 @@ export async function handleZohoIncomingWebhook(db, saveDatabase, payload = {}) 
     const webhookAlreadyParsed = webhookZId ? hasProcessedZohoB2bParsedKey(db, [webhookZId]) : false;
     const webhookAlreadyAi = webhookZId ? hasProcessedZohoB2bAiKey(db, [webhookZId]) : false;
 
-    if (isB2bCandidate && !webhookAlreadyParsed) {
+    if (isB2bCandidate && !webhookAlreadyParsed && !deferDirectB2bToSync) {
       if (webhookZId) {
         markProcessedZohoB2bAiKey(db, [webhookZId]);
       }

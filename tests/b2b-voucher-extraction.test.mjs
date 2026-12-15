@@ -24,11 +24,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import http from 'node:http';
+import zlib from 'node:zlib';
 import PDFDocument from 'pdfkit';
 
 import {
   parseB2bVoucherText,
   fetchAndParseB2bVoucher,
+  extractB2bVoucherWithGeminiAI,
   ingestB2bVoucherIntoDb,
   dispatchB2bAgencyCredentialEmail,
   dispatchB2bAgencyBatchCredentialEmail,
@@ -1673,6 +1675,360 @@ Check-out: 06/12/2026
       assert.strictEqual(res.reservation.agencyAgentName, 'Giovanna');
       assert.strictEqual(res.reservation.agencyAgentEmail, 'atendimento@orleanstur.com.br', 'Deve cair no e-mail geral da agência, não no e-mail pessoal de Outro Agente');
       assert.strictEqual(res.reservation.agencyAgentPhone, '(11) 3000-0000', 'Deve cair no telefone geral da agência, não no celular de Outro Agente');
+    });
+  });
+
+  describe('13. Regressão RES-113-B2B-25668503 (PDF Chromium/Skia CIDFont por glifo, /Font indireto, Pass 2 visual & Webhook com anexo)', () => {
+    function buildChromiumStyleCidPdf(rows) {
+      // Monta tabela CID (/ToUnicode + /W) e stream idêntico ao Chromium/Skia (0.24 0 0 -0.24 cm + dx 0 Td <XXXX> Tj por glifo + múltiplos BT..ET na mesma linha Y)
+      const uniqueChars = Array.from(new Set(rows.flatMap(r => r.spans.flatMap(s => [...s.text]))));
+      const charToCid = new Map();
+      const bfCharLines = [];
+      const wEntries = [];
+      uniqueChars.forEach((ch, idx) => {
+        const cid = idx + 3;
+        charToCid.set(ch, cid);
+        const srcHex = cid.toString(16).toUpperCase().padStart(4, '0');
+        const dstHex = ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
+        bfCharLines.push(`<${srcHex}> <${dstHex}>`);
+        const w = ch === ' ' ? 274 : 'ilIjtf.,:;|!'.includes(ch) ? 260 : ch === '@' || ch === 'M' || ch === 'W' ? 880 : 540;
+        wEntries.push(`${cid} [${w}]`);
+      });
+
+      const cmapStr = [
+        '/CIDInit /ProcSet findresource begin',
+        '12 dict begin begincmap',
+        '1 begincodespacerange',
+        '<0000> <FFFF>',
+        'endcodespacerange',
+        `${bfCharLines.length} beginbfchar`,
+        ...bfCharLines,
+        'endbfchar',
+        'endcmap CMapName currentdict /CMap defineresource pop end end'
+      ].join('\n');
+
+      const fontSize = 10.66;
+      const streamLines = [
+        '.24 0 0 -.24 0 841.92 cm',
+        'q',
+        '3.125 0 0 3.125 0 0 cm'
+      ];
+      for (const row of rows) {
+        for (const span of row.spans) {
+          streamLines.push('BT');
+          streamLines.push(`/F4 ${fontSize} Tf`);
+          streamLines.push(`1 0 0 -1 ${span.x} ${row.y} Tm`);
+          let prevAdvance = 0;
+          const chars = [...span.text];
+          for (let ci = 0; ci < chars.length; ci++) {
+            const ch = chars[ci];
+            const cid = charToCid.get(ch);
+            const hex = cid.toString(16).toUpperCase().padStart(4, '0');
+            const w = ch === ' ' ? 274 : 'ilIjtf.,:;|!'.includes(ch) ? 260 : ch === '@' || ch === 'M' || ch === 'W' ? 880 : 540;
+            if (ci === 0) {
+              streamLines.push(`<${hex}> Tj`);
+            } else {
+              streamLines.push(`${prevAdvance.toFixed(4)} 0 Td <${hex}> Tj`);
+            }
+            prevAdvance = (w / 1000) * fontSize;
+          }
+          streamLines.push('ET');
+        }
+      }
+      streamLines.push('Q');
+
+      const cmapZ = zlib.deflateSync(Buffer.from(cmapStr, 'latin1'));
+      const contentZ = zlib.deflateSync(Buffer.from(streamLines.join('\n'), 'latin1'));
+
+      const parts = [
+        Buffer.from('%PDF-1.5\n', 'latin1'),
+        Buffer.from('2 0 obj\n<< /Type /Page /Resources 3 0 R /Contents 8 0 R >>\nendobj\n', 'latin1'),
+        Buffer.from('3 0 obj\n<< /Font 4 0 R >>\nendobj\n', 'latin1'),
+        Buffer.from('4 0 obj\n<< /F4 5 0 R >>\nendobj\n', 'latin1'),
+        Buffer.from('5 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 7 0 R >>\nendobj\n', 'latin1'),
+        Buffer.from(`6 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /DW 540 /W [${wEntries.join(' ')}] >>\nendobj\n`, 'latin1'),
+        Buffer.from(`7 0 obj\n<< /Length ${cmapZ.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+        cmapZ,
+        Buffer.from('\nendstream\nendobj\n', 'latin1'),
+        Buffer.from(`8 0 obj\n<< /Length ${contentZ.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+        contentZ,
+        Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1')
+      ];
+      return Buffer.concat(parts);
+    }
+
+    it('13.1 Deve extrair integralmente voucher Chromium/Skia CIDFont por glifo (RES-113-B2B-25668503 / MARINGA OBT / ESSILOR) sem fragmentar letras nem omitir e-mail do solicitante', async () => {
+      const pdfBuf = buildChromiumStyleCidPdf([
+        { y: 100, spans: [{ x: 40, text: 'Confirmação de Reserva' }] },
+        { y: 125, spans: [{ x: 40, text: 'Reserva:' }, { x: 100, text: '25668503' }, { x: 190, text: 'Confirmada' }, { x: 280, text: 'Emissão: 15/12/2026 08:24' }] },
+        { y: 155, spans: [{ x: 40, text: 'Reservado por' }] },
+        { y: 180, spans: [{ x: 40, text: 'Emissor:' }, { x: 105, text: 'MARINGA OBT' }, { x: 220, text: 'Email:' }, { x: 265, text: 'essilorluxottica@maringaturismo.com.br' }, { x: 520, text: 'Telefone:' }, { x: 580, text: '33333333' }] },
+        { y: 205, spans: [{ x: 40, text: 'Agência:' }, { x: 105, text: 'FILIAL MARINGA - RIO DE JANEIRO' }, { x: 340, text: 'Ponto de venda:' }, { x: 435, text: 'ESSILOR' }, { x: 510, text: 'CNPJ:' }, { x: 555, text: '30260871000458' }] },
+        { y: 235, spans: [{ x: 40, text: 'Reservado para' }] },
+        { y: 260, spans: [{ x: 40, text: 'Empresa:' }, { x: 105, text: 'ESSILOR' }] },
+        { y: 285, spans: [{ x: 40, text: 'Hóspede:' }, { x: 105, text: 'Rafael Pessanha' }] },
+        { y: 310, spans: [{ x: 40, text: 'Check-in:' }, { x: 105, text: '16/12/2026' }, { x: 220, text: 'Check-out:' }, { x: 295, text: '18/12/2026' }] },
+        { y: 335, spans: [{ x: 40, text: 'Diária:' }, { x: 105, text: 'R$ 280,00' }] }
+      ]);
+
+      const extracted = extractTextFromPdfBuffer(pdfBuf);
+      assert.ok(extracted.includes('essilorluxottica@maringaturismo.com.br'), `E-mail deve ser extraído contíguo sem espaços entre letras. Obtido:\n${extracted}`);
+      assert.ok(extracted.includes('FILIAL MARINGA - RIO DE JANEIRO'), `Agência deve ser extraída sem fragmentação. Obtido:\n${extracted}`);
+      assert.ok(extracted.includes('MARINGA OBT'), 'Emissor com sufixo OBT não pode quebrar parser BT/ET');
+      assert.ok(extracted.includes('30260871000458'), 'CNPJ deve ser extraído contíguo');
+
+      const parsed = await fetchAndParseB2bVoucher({
+        subject: 'Confirmação de Reserva 25668503 - (PESSANHA/RAFAEL)',
+        htmlText: '<p>Confirmação de Reserva 25668503</p><p>Agência: MARINGA OBT</p><p>Empresa: ESSILOR</p><p>Hóspede: Rafael Pessanha</p><p>Check-in: 16/12/2026</p><p>Check-out: 18/12/2026</p>',
+        pdfBuffers: [pdfBuf],
+        skipAi: true
+      });
+      assert.strictEqual(parsed.b2bReservationNumber, '25668503');
+      assert.strictEqual(parsed.guestName, 'Rafael Pessanha');
+      assert.strictEqual(parsed.checkinDate, '2026-12-16');
+      assert.strictEqual(parsed.checkoutDate, '2026-12-18');
+      assert.strictEqual(parsed.agencyName, 'FILIAL MARINGA - RIO DE JANEIRO');
+      assert.strictEqual(parsed.agencyAgentName, 'MARINGA OBT');
+      assert.strictEqual(parsed.agencyAgentEmail, 'essilorluxottica@maringaturismo.com.br');
+      assert.strictEqual(parsed.agencyCnpj, '30.260.871/0004-58');
+      assert.strictEqual(parsed.agencyPosUnit, 'ESSILOR');
+      assert.strictEqual(parsed.companyName, 'ESSILOR');
+      assert.strictEqual(parsed.agencyAgentPhone, '', 'Telefone inválido de 8 dígitos (33333333) não deve contaminar telefone nem impedir extração do e-mail');
+
+      const mockDb = createCleanMockDb();
+      const ingestRes = ingestB2bVoucherIntoDb(mockDb, parsed, { autoSendCredentialEmail: false });
+      assert.strictEqual(ingestRes.ok, true);
+      assert.strictEqual(ingestRes.reservation.agencyAgentEmail, 'essilorluxottica@maringaturismo.com.br');
+      assert.strictEqual(resolveB2bCredentialTargetEmail(ingestRes.reservation, mockDb), 'essilorluxottica@maringaturismo.com.br');
+      const alert2566 = (mockDb.b2bMissingDataAlerts || []).find(a => a.b2bReservationNumber === '25668503');
+      if (alert2566) {
+        assert.ok(
+          !alert2566.missingFields.includes('E-mail do Solicitante (Reservado por)'),
+          'Jamais deve acusar E-mail do Solicitante ausente quando ele consta no bloco Reservado por do PDF'
+        );
+      }
+    });
+
+    it('13.2 Parser PDF em passagem única não deve quebrar com strings literais contendo OBT ou ETKT', () => {
+      const stream = [
+        'BT',
+        '/F1 10 Tf',
+        '1 0 0 1 50 750 Tm',
+        '(ETKT Confirmacao de Reserva 25668599) Tj',
+        '0 -14 Td',
+        '(Reservado por) Tj',
+        '0 -14 Td',
+        '(Emissor: MARINGA OBT Email: essilorluxottica@maringaturismo.com.br) Tj',
+        '0 -14 Td',
+        '(Agencia: FILIAL MARINGA - RIO DE JANEIRO) Tj',
+        'ET'
+      ].join('\n');
+      const zStream = zlib.deflateSync(Buffer.from(stream, 'latin1'));
+      const rawPdf = Buffer.concat([
+        Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Length ${zStream.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+        zStream,
+        Buffer.from('\nendstream\nendobj\n%%EOF\n', 'latin1')
+      ]);
+      const txt = extractTextFromPdfBuffer(rawPdf);
+      assert.ok(txt.includes('MARINGA OBT'));
+      assert.ok(txt.includes('essilorluxottica@maringaturismo.com.br'));
+      assert.ok(txt.includes('FILIAL MARINGA - RIO DE JANEIRO'));
+    });
+
+    it('13.3 extractB2bVoucherWithGeminiAI deve escalar para Pass 2 visual quando PDF real (>500B) não retornar e-mail no Pass 1 ou texto nativo estiver fragmentado', async () => {
+      const origFetch = globalThis.fetch;
+      const calls = [];
+      globalThis.fetch = async (_url, opts) => {
+        const body = JSON.parse(opts.body);
+        const hasPdfDoc = Array.isArray(body.input) && body.input.some(p => p.type === 'document');
+        calls.push({ model: body.model, hasPdfDoc });
+        const payload = hasPdfDoc
+          ? {
+              b2bReservationNumber: '25668503',
+              guestName: 'Rafael Pessanha',
+              checkinDate: '2026-12-16',
+              checkoutDate: '2026-12-18',
+              agencyName: 'FILIAL MARINGA - RIO DE JANEIRO',
+              agencyAgentName: 'MARINGA OBT',
+              agencyAgentEmail: 'essilorluxottica@maringaturismo.com.br',
+              companyName: 'ESSILOR',
+              companyCnpj: '',
+              nfDeliveryEmails: []
+            }
+          : {
+              b2bReservationNumber: '25668503',
+              guestName: 'Rafael Pessanha',
+              checkinDate: '2026-12-16',
+              checkoutDate: '2026-12-18',
+              agencyName: 'MARINGA OBT',
+              agencyAgentName: 'MARINGA OBT',
+              agencyAgentEmail: '',
+              companyName: 'ESSILOR',
+              companyCnpj: '',
+              nfDeliveryEmails: []
+            };
+        return new Response(
+          JSON.stringify({
+            id: `int_b2b_vis_${calls.length}`,
+            steps: [{ type: 'model_output', content: [{ type: 'text', text: JSON.stringify(payload) }] }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      try {
+        const bigPdfBuf = Buffer.concat([Buffer.from('%PDF-1.5\n'), Buffer.alloc(1200, 0x20)]);
+        const richTextNoEmail = 'Confirmacao de Reserva 25668503 Hospede Rafael Pessanha Check-in 16/12/2026 Check-out 18/12/2026 Agencia MARINGA OBT Empresa ESSILOR '.repeat(4);
+        const resEscalate = await extractB2bVoucherWithGeminiAI({
+          pdfText: richTextNoEmail,
+          extractedPdfTextLen: richTextNoEmail.length,
+          pdfBuffers: [bigPdfBuf],
+          apiKey: 'test-key-escalate-pass2'
+        });
+        assert.strictEqual(calls.length, 2, 'PDF real sem nenhum e-mail extraído no Pass 1 deve escalar para Pass 2 visual');
+        assert.strictEqual(calls[0].hasPdfDoc, false);
+        assert.strictEqual(calls[1].hasPdfDoc, true);
+        assert.strictEqual(resEscalate?.agencyAgentEmail, 'essilorluxottica@maringaturismo.com.br');
+
+        // Caso B: texto fragmentado letra-a-letra deve ir direto para leitura visual do PDF na primeira chamada
+        calls.length = 0;
+        const fragmentedText = 'C o n f i r m a c a o d e R e s e r v a R e s e r v a d o p o r E m i s s o r M A R I N G A O B T E m a i l '.repeat(5);
+        const resFrag = await extractB2bVoucherWithGeminiAI({
+          pdfText: fragmentedText,
+          extractedPdfTextLen: fragmentedText.length,
+          pdfBuffers: [bigPdfBuf],
+          apiKey: 'test-key-fragmented-direct-visual'
+        });
+        assert.strictEqual(calls.length, 1, 'Texto nativo fragmentado letra-a-letra deve acionar leitura visual direto sem desperdiçar Pass 1');
+        assert.strictEqual(calls[0].hasPdfDoc, true);
+        assert.strictEqual(resFrag?.agencyAgentEmail, 'essilorluxottica@maringaturismo.com.br');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('13.4 handleZohoIncomingWebhook com hasAttachment=1 sem PDF baixável no webhook deve delegar ao syncZohoMessagesToCache sem envenenar ledger nem disparar alerta falso', async () => {
+      const origFetch = globalThis.fetch;
+      const pdfBuf = buildChromiumStyleCidPdf([
+        { y: 100, spans: [{ x: 40, text: 'Confirmação de Reserva' }] },
+        { y: 125, spans: [{ x: 40, text: 'Reserva:' }, { x: 100, text: '25668503' }, { x: 190, text: 'Confirmada' }] },
+        { y: 155, spans: [{ x: 40, text: 'Reservado por' }] },
+        { y: 180, spans: [{ x: 40, text: 'Emissor:' }, { x: 105, text: 'MARINGA OBT' }, { x: 220, text: 'Email:' }, { x: 265, text: 'essilorluxottica@maringaturismo.com.br' }, { x: 520, text: 'Telefone:' }, { x: 580, text: '33333333' }] },
+        { y: 205, spans: [{ x: 40, text: 'Agência:' }, { x: 105, text: 'FILIAL MARINGA - RIO DE JANEIRO' }, { x: 340, text: 'Ponto de venda:' }, { x: 435, text: 'ESSILOR' }, { x: 510, text: 'CNPJ:' }, { x: 555, text: '30260871000458' }] },
+        { y: 235, spans: [{ x: 40, text: 'Reservado para' }] },
+        { y: 260, spans: [{ x: 40, text: 'Empresa:' }, { x: 105, text: 'ESSILOR' }] },
+        { y: 285, spans: [{ x: 40, text: 'Hóspede:' }, { x: 105, text: 'Rafael Pessanha' }] },
+        { y: 310, spans: [{ x: 40, text: 'Check-in:' }, { x: 105, text: '16/12/2026' }, { x: 220, text: 'Check-out:' }, { x: 295, text: '18/12/2026' }] },
+        { y: 335, spans: [{ x: 40, text: 'Diária:' }, { x: 105, text: 'R$ 280,00' }] },
+        { y: 365, spans: [{ x: 40, text: 'Instruções para envio da documentação' }] },
+        { y: 390, spans: [{ x: 40, text: 'Enviar notas fiscais para faturamento@maringaturismo.com.br' }] }
+      ]);
+
+      let attInfoCalls = 0;
+      globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/oauth/v2/token')) {
+          return new Response(JSON.stringify({ access_token: 'tok_test', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        if (u.endsWith('/folders')) {
+          return new Response(
+            JSON.stringify({ data: [{ folderId: 'f_inbox', folderName: 'Inbox', folderType: 'Inbox' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/messages/view')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  messageId: '1797334468001',
+                  folderId: 'f_inbox',
+                  fromAddress: 'naoresponda@b2breservas.com.br',
+                  toAddress: 'reservas@corpflats.com.br',
+                  subject: 'Confirmação de Reserva 25668503 - (PESSANHA/RAFAEL)',
+                  summary: 'Reserva 25668503 MARINGA OBT ESSILOR',
+                  hasAttachment: '1',
+                  receivedTime: Date.now() - 5000
+                }
+              ]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/content')) {
+          return new Response(
+            JSON.stringify({
+              data: {
+                content: '<p>Confirmação de Reserva 25668503</p><p>Agência: MARINGA OBT</p><p>Empresa: ESSILOR</p><p>Hóspede: Rafael Pessanha</p><p>Check-in: 16/12/2026</p><p>Check-out: 18/12/2026</p>'
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/attachmentinfo')) {
+          attInfoCalls++;
+          // Simula atraso de indexação do Zoho na 1ª tentativa (durante webhook), respondendo OK na 2ª (sync imediato)
+          if (attInfoCalls === 1) {
+            return new Response(JSON.stringify({ status: { description: 'Not ready' } }), {
+              status: 404,
+              headers: { 'Content-Type': 'application/json' }
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                attachments: [
+                  { attachmentId: 'att_25668503', attachmentName: 'voucher_25668503.pdf', contentType: 'application/octet-stream' }
+                ]
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (u.includes('/attachments/att_25668503')) {
+          return new Response(pdfBuf, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' }
+          });
+        }
+        return new Response('{}', { status: 404 });
+      };
+
+      try {
+        const mockDb = createCleanMockDb();
+        mockDb.settings = {
+          zohoOAuth: {
+            clientId: 'cid',
+            clientSecret: 'csec',
+            refreshToken: 'rtok',
+            accountId: 'acc_1',
+            apiDomain: 'https://mail.zoho.com'
+          }
+        };
+        await handleZohoIncomingWebhook(mockDb, () => {}, {
+          messageId: '1797334468001',
+          folderId: 'f_inbox',
+          fromAddress: 'naoresponda@b2breservas.com.br',
+          subject: 'Confirmação de Reserva 25668503 - (PESSANHA/RAFAEL)',
+          summary: 'Reserva 25668503',
+          hasAttachment: '1',
+          content: '<p>Confirmação de Reserva 25668503</p><p>Agência: MARINGA OBT</p><p>Empresa: ESSILOR</p><p>Hóspede: Rafael Pessanha</p><p>Check-in: 16/12/2026</p><p>Check-out: 18/12/2026</p>'
+        });
+
+        const created = mockDb.reservations.find(r => r.b2bReservationNumber === '25668503');
+        assert.ok(created, 'Reserva 25668503 deve ser criada pelo sync com o PDF real');
+        assert.strictEqual(created.agencyName, 'FILIAL MARINGA - RIO DE JANEIRO');
+        assert.strictEqual(created.agencyAgentName, 'MARINGA OBT');
+        assert.strictEqual(created.agencyAgentEmail, 'essilorluxottica@maringaturismo.com.br');
+        assert.deepStrictEqual(created.nfDeliveryEmails, ['faturamento@maringaturismo.com.br']);
+        const alerts = (mockDb.b2bMissingDataAlerts || []).filter(a => a.b2bReservationNumber === '25668503');
+        assert.strictEqual(alerts.length, 0, 'Não deve disparar nenhum alerta de Revisão Manual B2B quando o PDF traz os e-mails');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     });
   });
 
