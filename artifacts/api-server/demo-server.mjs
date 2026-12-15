@@ -49410,6 +49410,15 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       r.code === "RES-509-0716" ||
       (String(r.flatNumber) === "509" && r.checkinDate === "2026-11-07" && /bruno\s+mainetti/i.test(String(r.guestName || "")))
     );
+    const rAuditLogs = Array.isArray(r.auditLogs) ? r.auditLogs : [];
+    let latestExpiredAuditTs = "";
+    for (const l of rAuditLogs) {
+      if (l && l.action === "expired") {
+        const ts = String(l.timestamp || "");
+        if (!latestExpiredAuditTs || ts > latestExpiredAuditTs) latestExpiredAuditTs = ts;
+      }
+    }
+    const hasExpiredAuditLog = Boolean(rAuditLogs.some(l => l && l.action === "expired"));
     const hadExpiredEvidence = Boolean(
       isKnownExpiredBruno509 ||
       r.expiredAt ||
@@ -49417,13 +49426,33 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       r.previousStatus === "expirada" ||
       r.previousStatus === "pre_reserva" ||
       (r.expiresAt && !isNaN(new Date(r.expiresAt).getTime()) && new Date(r.expiresAt).getTime() <= nowMs) ||
-      (Array.isArray(r.auditLogs) && r.auditLogs.some(l => l && l.action === "expired"))
+      hasExpiredAuditLog
     );
     if (!hadExpiredEvidence) continue;
+    const latestExpiredRefTs = [String(r.expiredAt || ""), latestExpiredAuditTs].filter(Boolean).sort().slice(-1)[0] || "";
     const wasReactivatedAfterExpire = Boolean(
-      r.reactivatedAt && (!r.expiredAt || String(r.reactivatedAt) > String(r.expiredAt)) && r.status === "pre_reserva"
+      r.reactivatedAt &&
+      (!r.expiredAt || String(r.reactivatedAt) > String(r.expiredAt)) &&
+      (!latestExpiredAuditTs || String(r.reactivatedAt) >= latestExpiredAuditTs)
     );
     if (wasReactivatedAfterExpire) continue;
+    const wasManuallyConfirmedAfterExpire = Boolean(
+      !r.expiredAt &&
+      rAuditLogs.some(l => {
+        if (!l || l.action === "expired") return false;
+        const lTs = String(l.timestamp || "");
+        if (latestExpiredRefTs && lTs && lTs < latestExpiredRefTs) return false;
+        const isHumanOrManual = l.actor?.type === "user" || /edi[çc][ãa]o manual|manual|reativ|confirm/i.test(String(l.source || ""));
+        if (!isHumanOrManual) return false;
+        const statusChange = Array.isArray(l.changes) && l.changes.some(c => {
+          if (!c || c.field !== "status") return false;
+          const nv = String(c.newValue || "").toLowerCase().trim();
+          return nv === "confirmada" || nv === "confirmed" || nv === "in_house" || nv === "hospedado";
+        });
+        return statusChange || l.action === "confirmed" || l.action === "reactivated";
+      })
+    );
+    if (wasManuallyConfirmedAfterExpire) continue;
     const rChan = String(r.channel || "").toLowerCase();
     const isOtaOrB2b = rChan.includes("booking") || rChan.includes("airbnb") || rChan.includes("b2b") || Boolean(r.b2bReservationNumber);
     if (isOtaOrB2b) continue;
@@ -49433,11 +49462,19 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
       Boolean(r.actualCheckinAt) ||
       Boolean(r._earlyCheckoutUndone) ||
       r.status === "in_house" ||
+      r.status === "hospedado" ||
       (typeof isFaturadoBoletoReservation === "function" && isFaturadoBoletoReservation(r)) ||
       (typeof hasRealPaymentEvidence === "function" && hasRealPaymentEvidence(r));
     if (isPaid) continue;
 
-    if (r.status !== "expirada" && r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "pre_reserva") {
+    const rStLower = String(r.status || "").toLowerCase().trim();
+    const isCheckoutContaminated = Boolean(
+      isKnownExpiredBruno509 ||
+      r.checkoutDone ||
+      ["completed", "checked_out", "checkout", "finalizada", "concluida"].includes(rStLower)
+    );
+
+    if (isCheckoutContaminated && rStLower !== "expirada" && rStLower !== "cancelada" && rStLower !== "cancelled" && rStLower !== "pre_reserva") {
       r.status = "expirada";
       if (!r.expiredAt) r.expiredAt = r.expiresAt || nowIso;
       r.checkoutDone = false;
@@ -49453,7 +49490,7 @@ export function sweepExpiredPreReservations(targetDb = db, saveFn = saveDatabase
         expiredRanges.push({ checkinDate: r.checkinDate, checkoutDate: r.checkoutDate });
       }
       discardOrphanCheckoutCleaningsForExpiredRes(r);
-    } else if (r.status === "expirada" && r.checkoutDone) {
+    } else if (rStLower === "expirada" && r.checkoutDone) {
       r.checkoutDone = false;
       delete r.actualCheckoutAt;
       delete r.actualCheckoutTime;
@@ -60278,6 +60315,12 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       }
     } else if (r.status === "confirmada" || r.status === "in_house" || r.status === "hospedado") {
       const prevExpConfirm = r.expiredAt || null;
+      const hadPriorExpirationOnConfirm = Boolean(
+        oldStatus === "expirada" ||
+        prevExpConfirm ||
+        r.expiredWhatsappSentAt ||
+        (Array.isArray(r.auditLogs) && r.auditLogs.some(l => l && l.action === "expired"))
+      );
       if (
         oldStatus === "expirada" &&
         prevExpConfirm &&
@@ -60293,6 +60336,19 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         delete r.credentialFirstRequestSentAt;
         delete r.credentialLastRequestSentAt;
         delete r.credentialCheckinUrgentAlertSentAt;
+      }
+      if (hadPriorExpirationOnConfirm) {
+        r._wasReactivatedBefore = true;
+        r.reactivatedAt = new Date().toISOString();
+      }
+      if (
+        String(r.paymentStatus || "").toLowerCase().trim() === "expirado" &&
+        Number(r.paidAmount || 0) <= 0.01
+      ) {
+        r.paymentStatus = "pendente";
+      }
+      if (r.previousStatus === "expirada" || r.previousStatus === "pre_reserva") {
+        delete r.previousStatus;
       }
       r.expiresAt = null;
       r.reminderAt = null;
