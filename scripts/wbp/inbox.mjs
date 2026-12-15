@@ -33,7 +33,9 @@ import { ChannexClient } from "./client.mjs";
 import {
   generatePackageCode,
   ensureRequesterPortalToken,
-  isOtaRelayEmailAddress
+  isOtaRelayEmailAddress,
+  mergeReservationsIntoPackage,
+  getPackageReservations
 } from "../package-reservations-service.mjs";
 
 const CHANNEX_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -88,7 +90,7 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
 
   if (isMultiFlatPkg && pkgCode) {
     const portalUrl = `${baseUrl}/solicitante/${encodeURIComponent(pkgCode)}${pkgToken ? `?t=${encodeURIComponent(pkgToken)}` : ""}#hospedes`;
-    const flatsCount = Math.max(list.length, Number(primary.packageTotalFlats) || list.length || 2);
+    const flatsCount = Math.max(list.length, Number(primary.packageActiveFlats || primary.packageTotalFlats) || list.length || 2);
     return [
       `${greeting}`,
       `Obrigado por sua reserva de ${flatsCount} flats na CorpFlats (Edifício Soho Residence Service)! Será um prazer receber seu grupo.`,
@@ -96,17 +98,16 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
       `📋 Reserva ${channelLabel}${displayCode ? ` #${displayCode}` : ""} • Pacote ${pkgCode} (${flatsCount} flats)${checkinBr && checkoutBr ? ` | ${checkinBr} a ${checkoutBr}` : ""}`,
       ``,
       `⚠️ AÇÃO OBRIGATÓRIA — IDENTIFICAÇÃO DOS HÓSPEDES DE CADA FLAT`,
-      `Como sua reserva possui ${flatsCount} flats, é OBRIGATÓRIO acessar o Portal do Pacote abaixo para identificar quem ficará hospedado em cada flat e liberar a entrada na portaria 24h:`,
+      `Como sua reserva possui ${flatsCount} flats, é OBRIGATÓRIO acessar o Portal do Solicitante abaixo para identificar quem ficará hospedado em cada flat e liberar a entrada na portaria 24h:`,
       ``,
       `🔗 ${portalUrl}`,
       ``,
       `Pelo link único acima você:`,
-      `• Identifica os hóspedes (nome e WhatsApp) de cada um dos ${flatsCount} flats — e pode marcar em qual flat você mesmo(a) ficará, caso se hospede;`,
-      `• Libera automaticamente o link de Pré-Check-in Digital e as instruções individuais de chegada (nº do flat, portaria e Wi-Fi) no WhatsApp de cada hóspede — sem exibir valores financeiros para os demais ocupantes;`,
-      `• Informa os veículos de cada flat (1 vaga gratuita por flat no estacionamento rotativo) e gerencia a Nota Fiscal (NFS-e) consolidada.`,
+      `• Informa apenas o Nome Completo e WhatsApp dos hóspedes de cada um dos ${flatsCount} flats — e pode marcar em qual flat você mesmo(a) ficará, caso se hospede;`,
+      `• Libera automaticamente o link de Pré-Check-in Digital e as instruções individuais de chegada (nº do flat, portaria 24h e Wi-Fi) no WhatsApp de cada hóspede — sem exibir valores financeiros para os demais ocupantes.`,
       ``,
       `📱 Telefone / WhatsApp do responsável:`,
-      `Se ainda não puder abrir o link agora, por favor responda esta mensagem informando um número de WhatsApp válido (com DDD). Assim cadastramos seu contato no pacote ${pkgCode} e enviamos o botão de gestão dos hóspedes por lá também.`,
+      `Se ainda não puder abrir o link agora, por favor responda esta mensagem informando um número de WhatsApp válido (com DDD). Assim cadastramos seu contato no pacote ${pkgCode} e enviamos o link de identificação dos hóspedes por lá também.`,
       `Você também pode enviar "${channelLabel}${displayCode ? ` ${displayCode}` : ""}" para nosso WhatsApp oficial ${officialWa}.`,
       ``,
       `🏨 Edifício Soho Residence Service:`,
@@ -589,7 +590,9 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
 
   if (isMultiFlatPkg && pkgCodeMatched) {
     const reqTokenPkg = ensureRequesterPortalToken(db, pkgCodeMatched) || String(primary.requesterPortalToken || "").trim();
-    for (const resItem of matchedReservations) {
+    const pkgAllSiblings = getPackageReservations(db, pkgCodeMatched).filter((r) => r && !cancelledSet.has(String(r.status || "").toLowerCase().trim()));
+    const pkgTargetsToUpdate = pkgAllSiblings.length > 0 ? pkgAllSiblings : matchedReservations;
+    for (const resItem of pkgTargetsToUpdate) {
       const chLabel = String(resItem.channel || "OTA").toUpperCase();
       const oldReqPhone = String(resItem.requesterPhone || resItem.requesterInfo?.whatsapp || "").trim();
       resItem.requesterPhone = extracted.normalized;
@@ -770,9 +773,13 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
   if (deps.skipOtaChatReply !== true && (hasExplicitMockSend || clientHasLiveOrLocalEndpoint || canUseDefaultClient)) {
     const client = (hasExplicitMockSend || clientHasLiveOrLocalEndpoint) ? deps.channexClient : new ChannexClient({ db });
     const reqTokenReply = String(primary.requesterPortalToken || "").trim();
+    const pkgFlatsCountReply = Math.max(
+      matchedReservations.length,
+      Number(primary.packageActiveFlats || primary.packageTotalFlats) || matchedReservations.length
+    );
     const replyLines = isMultiFlatPkg && pkgCodeMatched
       ? [
-          `✅ Obrigado! Cadastramos seu telefone (${extracted.display}) no Pacote ${pkgCodeMatched} (${matchedReservations.length} flats)${whatsappDispatched ? " e enviamos o link de gestão e identificação dos hóspedes pelo WhatsApp" : ""}.`,
+          `✅ Obrigado! Cadastramos seu telefone (${extracted.display}) no Pacote ${pkgCodeMatched} (${pkgFlatsCountReply} flats)${whatsappDispatched ? " e enviamos o link de gestão e identificação dos hóspedes pelo WhatsApp" : ""}.`,
           ``,
           `⚠️ Lembrando: é obrigatório identificar o hóspede de cada flat pelo link abaixo para liberar a portaria 24h e disparar as instruções individuais (sem valores financeiros para terceiros):`,
           `🔗 ${resolvedBaseUrl}/solicitante/${encodeURIComponent(pkgCodeMatched)}${reqTokenReply ? `?t=${encodeURIComponent(reqTokenReply)}` : ""}#hospedes`
@@ -2977,6 +2984,225 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
   });
 }
 
+function normalizeOtaGroupChannel(rawChannel) {
+  const ch = String(rawChannel || "").toLowerCase().trim();
+  if (ch.includes("booking")) return "booking";
+  if (ch.includes("airbnb")) return "airbnb";
+  return "";
+}
+
+function parsePhoneForOtaPersonMatch(rawPhone) {
+  const raw = String(rawPhone || "").trim();
+  if (!raw) return { digits: "", isBr: false };
+  const hasIntlNonBr = raw.startsWith("+") && !raw.startsWith("+55");
+  let d = raw.replace(/\D+/g, "");
+  if (!d) return { digits: "", isBr: false };
+  while (d.startsWith("0")) d = d.slice(1);
+  if (!hasIntlNonBr && d.startsWith("55") && (d.length === 12 || d.length === 13)) {
+    return { digits: d.slice(2), isBr: true };
+  }
+  if (!hasIntlNonBr && (d.length === 10 || d.length === 11) && /^[1-9]{2}/.test(d)) {
+    return { digits: d, isBr: true };
+  }
+  return { digits: d, isBr: false };
+}
+
+function phonesMatchOtaSamePerson(phoneA, phoneB) {
+  const a = parsePhoneForOtaPersonMatch(phoneA);
+  const b = parsePhoneForOtaPersonMatch(phoneB);
+  if (a.digits.length < 8 || b.digits.length < 8) return false;
+  if (a.digits === b.digits && a.isBr === b.isBr) return true;
+  if (a.isBr && b.isBr) {
+    return a.digits.slice(0, 2) === b.digits.slice(0, 2) && a.digits.slice(-8) === b.digits.slice(-8);
+  }
+  if ((a.isBr && b.digits.length >= 10) || (b.isBr && a.digits.length >= 10)) {
+    return false;
+  }
+  return a.digits.slice(-8) === b.digits.slice(-8);
+}
+
+function extractRealEmailForOtaPersonMatch(rawEmail) {
+  const clean = String(rawEmail || "").trim().toLowerCase();
+  if (!clean || !clean.includes("@")) return "";
+  if (isOtaRelayEmailAddress(clean)) return "";
+  return clean;
+}
+
+function normalizeFullNameForOtaPersonMatch(rawName) {
+  const clean = String(rawName || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+  if (
+    /a\s*definir|informar\s*depois|pendente|aguardando\s*solicitante/i.test(clean) ||
+    /^hospede(\s*(ota|channex|booking|airbnb|\d+))?$/i.test(clean) ||
+    /^guest(\s*(ota|channex|booking|airbnb|\d+))?$/i.test(clean) ||
+    /^solicitante(\s*(ota|channex))?$/i.test(clean) ||
+    /^unknown(\s*guest)?$/i.test(clean) ||
+    /^not\s*provided$/i.test(clean)
+  ) {
+    return "";
+  }
+  const words = clean.split(" ").filter(Boolean);
+  if (words.length < 2) return "";
+  return words.join(" ");
+}
+
+/**
+ * Encontra reservas OTA ativas (não canceladas, não expiradas, não check-out concluído)
+ * no MESMO canal (`booking` ou `airbnb`) com datas de estadia SOBREPOSTAS (`checkinA < checkoutB && checkoutA > checkinB`,
+ * estritamente >= 1 noite em comum) feitas pela MESMA pessoa (telefone normalizado, e-mail real não-relay ou nome completo >= 2 palavras).
+ *
+ * @param {object} db
+ * @param {object} normalized
+ * @param {Array<number|string|object>} [excludeIds]
+ * @returns {object[]}
+ */
+export function findOverlappingSamePersonOtaBookings(db, normalized, excludeIds = []) {
+  if (!db || !Array.isArray(db.reservations) || !normalized) return [];
+  const targetChannel = normalizeOtaGroupChannel(normalized.channel);
+  if (!targetChannel) return [];
+
+  const ciA = normalizeDateStr(normalized.checkinDate || "");
+  const coA = normalizeDateStr(normalized.checkoutDate || "");
+  if (!ciA || !coA || ciA >= coA) return [];
+
+  const excludeIdSet = new Set();
+  const excludeCodeSet = new Set();
+  const excludeObjSet = new Set();
+  for (const item of Array.isArray(excludeIds) ? excludeIds : []) {
+    if (item && typeof item === "object") {
+      excludeObjSet.add(item);
+      if (item.id != null) excludeIdSet.add(String(item.id));
+      if (item.code) excludeCodeSet.add(String(item.code).trim().toUpperCase());
+      if (item.reservationCode) excludeCodeSet.add(String(item.reservationCode).trim().toUpperCase());
+    } else if (item !== null && item !== undefined && item !== "") {
+      excludeIdSet.add(String(item).trim());
+      excludeCodeSet.add(String(item).trim().toUpperCase());
+    }
+  }
+
+  const candPhones = [normalized.guestPhone, normalized.requesterPhone]
+    .map((p) => String(p || "").trim())
+    .filter((p) => p.replace(/\D+/g, "").length >= 8);
+  const candEmails = Array.from(
+    new Set(
+      [normalized.guestEmail, normalized.requesterEmail]
+        .map(extractRealEmailForOtaPersonMatch)
+        .filter(Boolean)
+    )
+  );
+  const candNames = Array.from(
+    new Set(
+      [normalized.guestName, normalized.requesterName, normalized.otaBookerName]
+        .map(normalizeFullNameForOtaPersonMatch)
+        .filter(Boolean)
+    )
+  );
+
+  if (candPhones.length === 0 && candEmails.length === 0 && candNames.length === 0) {
+    return [];
+  }
+
+  const inactiveStatusSet = new Set([
+    "cancelada",
+    "cancelado",
+    "cancelled",
+    "canceled",
+    "expirada",
+    "expired",
+    "no_show",
+    "no-show",
+    "concluida",
+    "checked_out",
+    "completed",
+    "checkout"
+  ]);
+
+  return db.reservations.filter((r) => {
+    if (!r || r.isRoomMoveHistoricalSegment) return false;
+    if (excludeObjSet.has(r)) return false;
+    if (r.id != null && excludeIdSet.has(String(r.id))) return false;
+    const rCodeUp = String(r.code || r.reservationCode || "").trim().toUpperCase();
+    if (rCodeUp && excludeCodeSet.has(rCodeUp)) return false;
+
+    const stLower = String(r.status || "").toLowerCase().trim();
+    if (inactiveStatusSet.has(stLower)) return false;
+    if (r.checkoutDone === true || r.checkoutCompleted === true || Boolean(r.actualCheckoutAt || r.checkoutCompletedAt || r.checkedOutAt)) {
+      return false;
+    }
+
+    if (
+      normalized.channexBookingId &&
+      r.channexBookingId &&
+      String(r.channexBookingId).trim() === String(normalized.channexBookingId).trim()
+    ) {
+      return false;
+    }
+
+    const rChannel = normalizeOtaGroupChannel(r.channel || r.source || r.paymentMethod);
+    if (rChannel !== targetChannel) return false;
+
+    const ciB = normalizeDateStr(r.checkinDate || "");
+    const coB = normalizeDateStr(r.checkoutDate || "");
+    if (!ciB || !coB || ciB >= coB) return false;
+
+    // Sobreposição estrita de pelo menos 1 noite (nunca agrupa semanas distintas ou back-to-back)
+    if (!(ciA < coB && coA > ciB)) return false;
+
+    const rPhones = [
+      r.requesterPhone,
+      r.requesterInfo?.whatsapp,
+      r.requesterInfo?.phone,
+      r.guestPhone,
+      r.whatsappPhone
+    ].filter((p) => String(p || "").replace(/\D+/g, "").length >= 8);
+
+    if (candPhones.length > 0 && rPhones.length > 0) {
+      for (const cp of candPhones) {
+        for (const rp of rPhones) {
+          if (phonesMatchOtaSamePerson(cp, rp)) return true;
+        }
+      }
+    }
+
+    const rEmails = [
+      r.requesterEmail,
+      r.requesterInfo?.email,
+      r.guestEmail
+    ]
+      .map(extractRealEmailForOtaPersonMatch)
+      .filter(Boolean);
+
+    if (candEmails.length > 0 && rEmails.length > 0) {
+      for (const ce of candEmails) {
+        if (rEmails.includes(ce)) return true;
+      }
+    }
+
+    const rNames = [
+      r.otaBookerName,
+      r.requesterName,
+      r.requesterInfo?.name,
+      r.guestName
+    ]
+      .map(normalizeFullNameForOtaPersonMatch)
+      .filter(Boolean);
+
+    if (candNames.length > 0 && rNames.length > 0) {
+      for (const cn of candNames) {
+        if (rNames.includes(cn)) return true;
+      }
+    }
+
+    return false;
+  });
+}
+
 /**
  * Master Ingestion Coordinator: Processes incoming OTA bookings from both webhooks and background polling.
  */
@@ -3209,7 +3435,9 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             cleaningFeeExclusive: Number(firstChannexRoom?.cleaningFeeExclusive ?? normalized.cleaningFeeExclusive ?? 0),
             cleaningFeeInclusive: (firstChannexRoom?.cleaningFeeInclusive ?? normalized.cleaningFeeInclusive) !== false,
             otaCharges: firstChannexRoom?.otaCharges ?? normalized.otaCharges ?? [],
-            days: firstChannexRoom?.days ?? null
+            days: firstChannexRoom?.days ?? null,
+            roomGuests: firstChannexRoom?.roomGuests ?? [],
+            primaryGuestName: firstChannexRoom?.primaryGuestName ?? ""
           }
         ];
 
@@ -3676,6 +3904,132 @@ export async function processIncomingOTA(rawPayload, options = {}) {
 
   const primaryReservation = createdReservations[0];
 
+  // 8B. Auto-Agrupamento OTA: detecta reservas separadas (Booking/Airbnb) da MESMA pessoa em datas sobrepostas
+  // e promove automaticamente para Pacote (PKG-XXXXXX) com o comprador como Solicitante.
+  let effectivePackageCode = otaPackageCode;
+  let effectivePackageToken = otaPackageToken;
+  let autoGroupedPackageResult = null;
+  const resolvedBaseUrlInbox = String(
+    options?.baseUrl ||
+    db?.settings?.baseUrl ||
+    (typeof process !== "undefined" && (process.env?.SERVER_BASE_URL || process.env?.APP_BASE_URL)) ||
+    "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+
+  if (!isMultiFlatBooking && createdReservations.length === 1 && normalizeOtaGroupChannel(normalized.channel)) {
+    const overlappingMatches = findOverlappingSamePersonOtaBookings(db, normalized, createdReservations);
+    if (overlappingMatches.length > 0) {
+      const matchedPkgCodes = Array.from(
+        new Set(
+          overlappingMatches
+            .map((r) => String(r.packageCode || r.packageId || "").trim().toUpperCase())
+            .filter(Boolean)
+        )
+      );
+      const targetPackageCode = matchedPkgCodes[0] || undefined;
+      const compatibleMatches =
+        matchedPkgCodes.length > 1
+          ? overlappingMatches.filter((r) => {
+              const rc = String(r.packageCode || r.packageId || "").trim().toUpperCase();
+              return !rc || rc === targetPackageCode;
+            })
+          : overlappingMatches;
+
+      if (compatibleMatches.length > 0) {
+        const newRes = createdReservations[0];
+        const otaBookerName = otaRequesterName;
+        const otaBookerPhone =
+          otaRequesterPhone ||
+          compatibleMatches
+            .map((r) => String(r.requesterPhone || r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.guestPhone || "").trim())
+            .find(Boolean) ||
+          "";
+        const otaBookerEmail =
+          otaRequesterEmail ||
+          compatibleMatches
+            .map((r) => extractRealEmailForOtaPersonMatch(r.requesterEmail || r.requesterInfo?.email || r.guestEmail))
+            .find(Boolean) ||
+          "";
+
+        const rawSingleRoomGuest = String(roomsToAllocate[0]?.primaryGuestName || "").trim();
+        const normSingleRoomGuest = normPersonName(rawSingleRoomGuest);
+        const singleRoomHasDistinctGuest = Boolean(
+          normSingleRoomGuest &&
+          !/^h[oó]spede\s*(ota|channex)?$/.test(normSingleRoomGuest) &&
+          !/a\s*definir/.test(normSingleRoomGuest) &&
+          normSingleRoomGuest !== normBookerName
+        );
+
+        const newOccCount = Math.max(1, Math.min(3, Number(newRes.guestCount || newRes.adults) || 1));
+        const pendingGuestsSlots = [];
+        for (let gIdx = 1; gIdx <= newOccCount; gIdx++) {
+          pendingGuestsSlots.push({
+            index: gIdx,
+            isMain: gIdx === 1,
+            name: gIdx === 1 && singleRoomHasDistinctGuest ? rawSingleRoomGuest : "",
+            phone: "",
+            email: "",
+            cpf: "",
+            document: "",
+            informLater: gIdx === 1 ? !singleRoomHasDistinctGuest : true
+          });
+        }
+
+        newRes.guests = pendingGuestsSlots;
+        newRes.informGuestsLater = !singleRoomHasDistinctGuest;
+        newRes.guestPending = true;
+        newRes.guestName = singleRoomHasDistinctGuest ? rawSingleRoomGuest : "A Definir (Aguardando Solicitante)";
+        newRes.guestPhone = "";
+        newRes.guestEmail = "";
+        newRes.guestDocument = undefined;
+        newRes.requesterIsGuest1 = false;
+        if (!singleRoomHasDistinctGuest) {
+          delete newRes.guestId;
+        }
+        if (newOccCount >= 2) newRes.guest2InformLater = true;
+        if (newOccCount >= 3) newRes.guest3InformLater = true;
+        newRes.otaBookerName = otaBookerName;
+
+        // Preserva 100% dos hóspedes já preenchidos/pré-check-in concluído nas reservas anteriores;
+        // garante otaBookerName para rastreabilidade do solicitante no pacote.
+        for (const existingMatch of compatibleMatches) {
+          if (!existingMatch.otaBookerName) {
+            existingMatch.otaBookerName = otaBookerName;
+          }
+        }
+
+        const mergeOut = mergeReservationsIntoPackage(
+          db,
+          {
+            reservationIds: [
+              ...compatibleMatches.map((r) => r.id),
+              ...createdReservations.map((r) => r.id)
+            ],
+            targetPackageCode,
+            requesterInfo: {
+              name: otaBookerName,
+              phone: otaBookerPhone,
+              email: otaBookerEmail,
+              type: "other_person"
+            },
+            actor: { name: "Auto-Agrupamento OTA", role: "system" }
+          },
+          { baseUrl: resolvedBaseUrlInbox }
+        );
+
+        if (mergeOut?.ok) {
+          autoGroupedPackageResult = mergeOut;
+          effectivePackageCode = mergeOut.packageCode;
+          effectivePackageToken = mergeOut.requesterPortalToken;
+          const allMergedNow = getPackageReservations(db, mergeOut.packageCode);
+          for (const mr of allMergedNow) {
+            if (!mr.otaBookerName) mr.otaBookerName = otaBookerName;
+          }
+        }
+      }
+    }
+  }
+
   // Feature 25: Link vault record to primary reservation ID
   if (normalized.hasCard) {
     try {
@@ -3744,21 +4098,26 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       typeof options?.saveDatabase === "function"
         ? options.saveDatabase
         : (typeof globalThis.saveDatabase === "function" ? globalThis.saveDatabase : null);
-    const resolvedBaseUrlInbox = String(
-      options?.baseUrl ||
-      db?.settings?.baseUrl ||
-      (typeof process !== "undefined" && (process.env?.SERVER_BASE_URL || process.env?.APP_BASE_URL)) ||
-      "https://corpflats.com.br"
-    ).replace(/\/+$/, "");
 
-    if (isMultiFlatBooking && otaPackageCode && createdReservations.length > 1) {
-      const hasRequesterContact = Boolean(otaRequesterPhone.replace(/\D/g, "").length >= 10 || otaRequesterEmail);
+    const isConsolidatedPackageOta = Boolean(
+      effectivePackageCode &&
+      ((isMultiFlatBooking && createdReservations.length > 1) || autoGroupedPackageResult?.ok)
+    );
+
+    if (isConsolidatedPackageOta) {
+      const effectiveReqPhone = String(
+        autoGroupedPackageResult?.packageSummary?.requesterPhone || otaRequesterPhone || ""
+      ).trim();
+      const effectiveReqEmail = extractRealEmailForOtaPersonMatch(
+        autoGroupedPackageResult?.packageSummary?.requesterEmail || otaRequesterEmail || ""
+      );
+      const hasRequesterContact = Boolean(effectiveReqPhone.replace(/\D/g, "").length >= 10 || effectiveReqEmail);
       if (hasRequesterContact && dispatchPackageFn) {
         Promise.resolve(
-          dispatchPackageFn(db, otaPackageCode, resolvedBaseUrlInbox)
+          dispatchPackageFn(db, effectivePackageCode, resolvedBaseUrlInbox)
         ).catch((err) => {
           console.warn(
-            `[WBP Inbox] Aviso ao disparar notificação consolidada do pacote OTA (${otaPackageCode}):`,
+            `[WBP Inbox] Aviso ao disparar notificação consolidada do pacote OTA (${effectivePackageCode}):`,
             err?.message || err
           );
         });
@@ -3860,12 +4219,13 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     flatNumber,
     createdReservationsCount: createdReservations.length,
     createdFlatNumbers: createdReservations.map((r) => r.flatNumber),
-    ...(otaPackageCode
+    ...(effectivePackageCode
       ? {
-          packageId: otaPackageCode,
-          packageCode: otaPackageCode,
-          requesterPortalToken: otaPackageToken,
-          packagePortalUrl: `${resolvedOutBaseUrl}/solicitante/${encodeURIComponent(otaPackageCode)}?t=${encodeURIComponent(otaPackageToken)}#hospedes`
+          packageId: effectivePackageCode,
+          packageCode: effectivePackageCode,
+          requesterPortalToken: effectivePackageToken,
+          autoGroupedIntoPackage: Boolean(autoGroupedPackageResult?.ok),
+          packagePortalUrl: `${resolvedOutBaseUrl}/solicitante/${encodeURIComponent(effectivePackageCode)}${effectivePackageToken ? `?t=${encodeURIComponent(effectivePackageToken)}` : ""}#hospedes`
         }
       : {})
   };

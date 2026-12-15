@@ -9,11 +9,9 @@ import {
   Ban,
   Building2,
   Calendar,
-  Car,
   Check,
   CheckCircle2,
   Clock,
-  Coffee,
   Copy,
   CreditCard,
   Download,
@@ -22,18 +20,16 @@ import {
   KeyRound,
   Layers,
   Loader2,
-  Mail,
-  MessageCircle,
   Phone,
   QrCode,
   Receipt,
   RefreshCw,
+  Save,
   Search,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   User,
-  UserPlus,
   Users,
 } from "lucide-react"
 import { Card } from "@/components/ui/card"
@@ -59,9 +55,67 @@ import {
 import { CorpFlatsIcon, CorpFlatsSplashScreen, CorpFlatsWordmark } from "@/components/brand-logo"
 import { FinancialDocumentsSection } from "@/components/financial-documents-section"
 import { useToast } from "@/hooks/use-toast"
-import { formatPassport, formatPhoneForWhatsAppCheck, formatSmartPhone } from "@/lib/phone-mask"
+import { formatPhoneForWhatsAppCheck, formatSmartPhone } from "@/lib/phone-mask"
 import { getPrimaryEmail, parseEmailList, validateEmailList } from "@/lib/email-utils"
-import { isValidBrazilianCpf, phonesMatchBr } from "@/pages/agency-guest-credential"
+import { clearRequesterDeviceToken, saveRequesterDeviceToken } from "@/lib/requester-portal-memory"
+import {
+  doStayDatesOverlap,
+  inspectSlotDuplicates,
+  type GuestSlotCandidate,
+  type SlotDuplicateInspection,
+} from "@/lib/duplicate-guest-guard"
+
+const PLACEHOLDER_GUEST_RE =
+  /^(a\s*definir.*|informar\s*depois.*|pendente.*|sem\s+nome|h[óo]spede(\s+(ota|\d+))?|acompanhante(\s+\d+)?|guest(\s+\d+)?)$/i
+
+function cleanPlaceholderName(raw?: string | null): string {
+  const s = String(raw || "").trim()
+  if (!s || PLACEHOLDER_GUEST_RE.test(s)) return ""
+  return s
+}
+
+function phonesMatchBrLocal(phoneA?: string | null, phoneB?: string | null): boolean {
+  const cleanDigits = (raw?: string | null) => {
+    let d = String(raw || "").replace(/\D/g, "")
+    while (d.startsWith("0")) d = d.slice(1)
+    return d
+  }
+  const a = cleanDigits(phoneA)
+  const b = cleanDigits(phoneB)
+  if (a.length < 8 || b.length < 8) return false
+  if (a === b) return true
+  if (a.slice(-8) !== b.slice(-8)) return false
+  const getDdd = (d: string) => {
+    if (d.startsWith("55") && (d.length === 12 || d.length === 13)) return d.slice(2, 4)
+    if (d.length === 10 || d.length === 11) return d.slice(0, 2)
+    return null
+  }
+  const dddA = getDdd(a)
+  const dddB = getDdd(b)
+  if (dddA && dddB && dddA !== dddB) return false
+  return true
+}
+
+function normalizePhoneForPost(raw: string) {
+  const trimmed = String(raw || "").trim()
+  const digits = trimmed.replace(/\D/g, "")
+  const isIntl = trimmed.startsWith("+") && !digits.startsWith("55")
+  return {
+    isIntl,
+    digits,
+    payload: isIntl ? `+${digits}` : digits,
+  }
+}
+
+function isCompleteGuestName(name: string): boolean {
+  const clean = cleanPlaceholderName(name)
+  return clean.split(/\s+/).filter(Boolean).length >= 2
+}
+
+function isCompleteGuestPhone(phone: string): boolean {
+  const p = normalizePhoneForPost(phone)
+  return p.digits.length >= (p.isIntl ? 8 : 10)
+}
 
 const HoldCountdownBadge = memo(function HoldCountdownBadge({
   expiresAt,
@@ -136,29 +190,6 @@ function formatMoney(val?: number | string | null): string {
   })
 }
 
-function formatCpfMask(value: string): string {
-  const digits = String(value || "").replace(/\D/g, "").slice(0, 11)
-  if (digits.length <= 3) return digits
-  if (digits.length <= 6) return `${digits.slice(0, 3)}.${digits.slice(3)}`
-  if (digits.length <= 9) return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6)}`
-  return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9, 11)}`
-}
-
-function formatPhoneDisplay(phone?: string): string {
-  if (!phone) return ""
-  const digits = String(phone).replace(/\D/g, "")
-  if (digits.length === 13 && digits.startsWith("55")) {
-    return `(${digits.slice(2, 4)}) ${digits.slice(4, 9)}-${digits.slice(9)}`
-  }
-  if (digits.length === 12 && digits.startsWith("55")) {
-    return `(${digits.slice(2, 4)}) ${digits.slice(4, 8)}-${digits.slice(8)}`
-  }
-  if (digits.length === 11) {
-    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`
-  }
-  return phone
-}
-
 function formatDateTimeBr(dateStr?: string): string {
   if (!dateStr) return ""
   try {
@@ -174,121 +205,48 @@ function computeCardAmount(pixAmt: number): number {
   return Math.round((Number(pixAmt) || 0) * 1.05 * 100) / 100
 }
 
-function normalizeRelativeOrFullUrl(pathOrUrl: string): string {
-  if (!pathOrUrl) return ""
-  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl
-  const origin = typeof window !== "undefined" ? window.location.origin : ""
-  return `${origin}${pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`}`
-}
-
-function getOperationalBadgeMeta(item: any): {
-  label: string
-  className: string
-} {
-  const op = String(item?.operationalStatus || "").toLowerCase()
-  const st = String(item?.status || "").toLowerCase()
-  if (item?.isCancelled || st === "cancelada" || st === "cancelled" || op === "cancelado") {
-    return {
-      label: item?.operationalStatusLabel || "Cancelado",
-      className: "bg-rose-50 text-rose-700 border-rose-200",
-    }
-  }
-  if (item?.isExpired || st === "expirada" || op === "expirado") {
-    return {
-      label: item?.operationalStatusLabel || "Expirado",
-      className: "bg-amber-50 text-amber-800 border-amber-300",
-    }
-  }
-  if (op === "aguardando_pagamento" || st === "pre_reserva" || st === "pendente") {
-    return {
-      label: item?.operationalStatusLabel || "Aguardando Pagamento",
-      className: "bg-amber-50 text-amber-800 border-amber-300",
-    }
-  }
-  if (op === "checkout_realizado" || item?.checkedOutAt || st === "completed" || st === "checked_out") {
-    return {
-      label: item?.operationalStatusLabel || "Check-out Realizado",
-      className: "bg-slate-100 text-slate-700 border-slate-300",
-    }
-  }
-  if (op === "hospedado" || op === "hospedado_in_house" || item?.checkedInAt || st === "in_house") {
-    return {
-      label: item?.operationalStatusLabel || "Hospedado",
-      className: "bg-emerald-600 text-white border-emerald-600",
-    }
-  }
-  if (op === "pronto_para_checkin" || item?.preCheckinCompleted) {
-    return {
-      label: item?.operationalStatusLabel || "Pronto para Check-in",
-      className: "bg-emerald-50 text-emerald-700 border-emerald-200",
-    }
-  }
-  if (op === "pre_checkin_pendente") {
-    return {
-      label: item?.operationalStatusLabel || "Pré-Check-in Pendente",
-      className: "bg-sky-50 text-sky-700 border-sky-200",
-    }
-  }
-  return {
-    label: item?.operationalStatusLabel || "Confirmada",
-    className: "bg-emerald-50 text-emerald-700 border-emerald-200",
-  }
-}
-
-function getNormalizedFlatGuests(item: any): Array<{
+interface NormalizedGuestSlot {
   index: number
   name: string
   phone: string
-  email: string
-  document: string
   hasCompletedCheckin: boolean
   informLater: boolean
-}> {
+}
+
+function getNormalizedFlatGuests(item: any): NormalizedGuestSlot[] {
   const gCount = Math.min(3, Math.max(1, Number(item?.guestCount) || 1))
   const rawArr = Array.isArray(item?.guests) ? item.guests : []
-  const result: Array<{
-    index: number
-    name: string
-    phone: string
-    email: string
-    document: string
-    hasCompletedCheckin: boolean
-    informLater: boolean
-  }> = []
+  const result: NormalizedGuestSlot[] = []
 
   for (let i = 1; i <= gCount; i++) {
     const fromArr = rawArr.find((g: any) => Number(g?.index) === i) || rawArr[i - 1] || {}
     if (i === 1) {
-      const name = String(fromArr?.name || item?.guestName || "").trim()
-      const cleanName = /^(a definir|informar depois|pendente)/i.test(name) ? "" : name
+      const name = cleanPlaceholderName(fromArr?.name || item?.guestName || "")
+      const rawPhone = String(fromArr?.phone || fromArr?.whatsapp || item?.guestPhone || "").trim()
       result.push({
         index: 1,
-        name: cleanName,
-        phone: String(fromArr?.phone || item?.guestPhone || "").trim(),
-        email: String(fromArr?.email || item?.guestEmail || "").trim(),
-        document: String(fromArr?.cpf || fromArr?.document || item?.guestCpf || item?.guestDocument || "").trim(),
+        name,
+        phone: name || !item?.informGuestsLater ? rawPhone : "",
         hasCompletedCheckin: Boolean(fromArr?.hasCompletedCheckin || item?.preCheckinCompleted),
-        informLater: Boolean(item?.informGuestsLater && !cleanName),
+        informLater: Boolean(item?.informGuestsLater && !name),
       })
     } else if (i === 2) {
-      const name = String(fromArr?.name || item?.guest2Name || "").trim()
+      const name = cleanPlaceholderName(fromArr?.name || item?.guest2Name || "")
+      const rawPhone = String(fromArr?.phone || fromArr?.whatsapp || item?.guest2Phone || "").trim()
       result.push({
         index: 2,
         name,
-        phone: String(fromArr?.phone || item?.guest2Phone || "").trim(),
-        email: String(fromArr?.email || item?.guest2Email || "").trim(),
-        document: String(fromArr?.cpf || fromArr?.document || item?.guest2Document || "").trim(),
+        phone: rawPhone,
         hasCompletedCheckin: Boolean(fromArr?.hasCompletedCheckin),
         informLater: Boolean((item?.guest2InformLater || fromArr?.informLater) && !name),
       })
     } else {
-      const name = String(fromArr?.name || item?.guest3Name || "").trim()
+      const name = cleanPlaceholderName(fromArr?.name || item?.guest3Name || "")
+      const rawPhone = String(fromArr?.phone || fromArr?.whatsapp || item?.guest3Phone || "").trim()
       result.push({
         index: 3,
         name,
-        phone: String(fromArr?.phone || item?.guest3Phone || "").trim(),
-        email: String(fromArr?.email || item?.guest3Email || "").trim(),
-        document: String(fromArr?.cpf || fromArr?.document || item?.guest3Document || "").trim(),
+        phone: rawPhone,
         hasCompletedCheckin: Boolean(fromArr?.hasCompletedCheckin),
         informLater: Boolean((item?.guest3InformLater || fromArr?.informLater) && !name),
       })
@@ -298,48 +256,100 @@ function getNormalizedFlatGuests(item: any): Array<{
   return result
 }
 
-function getMissingFieldsList(item: any): string[] {
-  if (Array.isArray(item?.missingFields) && item.missingFields.length > 0) {
-    return item.missingFields.map((x: any) => String(x)).filter(Boolean)
-  }
-  const missing: string[] = []
-  const guests = getNormalizedFlatGuests(item)
-  for (const g of guests) {
-    if (!g.name) {
-      missing.push(`Nome do Hóspede ${g.index}`)
-    }
-    if (!g.phone || g.phone.replace(/\D/g, "").length < 8) {
-      missing.push(`WhatsApp do Hóspede ${g.index}`)
-    }
-  }
-  if (item?.informGuestsLater && missing.length === 0) {
-    missing.push("Dados dos hóspedes marcados para informar depois")
-  }
-  return missing
+function isFlatInactive(item: any): boolean {
+  const st = String(item?.status || "").toLowerCase()
+  return Boolean(item?.isCancelled || item?.isExpired || st === "cancelada" || st === "cancelled" || st === "expirada")
 }
 
-interface GuestModalDraft {
-  item: any
+function getFlatKey(item: any, idx: number): string {
+  return String(item?.code || item?.id || `flat-${idx}`)
+}
+
+interface GuestSlotDraft {
+  name: string
+  phone: string
+  waStatus: "idle" | "checking" | "valid" | "invalid"
+}
+
+interface FlatInlineDraft {
+  flatKey: string
+  code: string
   guestCount: number
   requesterIsGuest1: boolean
-  guestName: string
-  docType: "cpf" | "passport"
-  guestDocument: string
-  guestPhone: string
-  guestEmail: string
-  guest1WaStatus: "idle" | "checking" | "valid" | "invalid"
-  guest2InformLater: boolean
-  guest2Name: string
-  guest2Document: string
-  guest2Phone: string
-  guest2Email: string
-  guest2WaStatus: "idle" | "checking" | "valid" | "invalid"
-  guest3InformLater: boolean
-  guest3Name: string
-  guest3Document: string
-  guest3Phone: string
-  guest3Email: string
-  guest3WaStatus: "idle" | "checking" | "valid" | "invalid"
+  guests: [GuestSlotDraft, GuestSlotDraft, GuestSlotDraft]
+  dirty: boolean
+  saving: boolean
+  justSaved: boolean
+  lastError: string | null
+}
+
+function buildDraftFromItem(item: any, idx: number): FlatInlineDraft {
+  const normalized = getNormalizedFlatGuests(item)
+  const gCount = Math.min(3, Math.max(1, Number(item?.guestCount) || 1))
+  const mkSlot = (i: number): GuestSlotDraft => {
+    const g = normalized[i]
+    return {
+      name: g?.name || "",
+      phone: g?.phone ? formatSmartPhone(g.phone) : "",
+      waStatus: "idle",
+    }
+  }
+  return {
+    flatKey: getFlatKey(item, idx),
+    code: String(item?.code || ""),
+    guestCount: gCount,
+    requesterIsGuest1: Boolean(item?.requesterIsGuest1),
+    guests: [mkSlot(0), mkSlot(1), mkSlot(2)],
+    dirty: false,
+    saving: false,
+    justSaved: false,
+    lastError: null,
+  }
+}
+
+function getFlatCompletionBadge(item: any): {
+  label: string
+  className: string
+  state: "cancelled" | "expired" | "complete" | "partial" | "pending"
+} {
+  const st = String(item?.status || "").toLowerCase()
+  if (item?.isCancelled || st === "cancelada" || st === "cancelled") {
+    return {
+      label: "Cancelado",
+      className: "bg-rose-50 text-rose-700 border-rose-200",
+      state: "cancelled",
+    }
+  }
+  if (item?.isExpired || st === "expirada") {
+    return {
+      label: "Expirado",
+      className: "bg-amber-50 text-amber-800 border-amber-300",
+      state: "expired",
+    }
+  }
+  const guests = getNormalizedFlatGuests(item)
+  const g1 = guests[0]
+  const g1Complete = Boolean(g1 && isCompleteGuestName(g1.name) && isCompleteGuestPhone(g1.phone) && !item?.guestPhoneInvalid)
+  if (!g1Complete) {
+    return {
+      label: "Pendente",
+      className: "bg-amber-50 text-amber-800 border-amber-200",
+      state: "pending",
+    }
+  }
+  const missingCompanion = guests.slice(1).some((g) => !isCompleteGuestName(g.name) || !isCompleteGuestPhone(g.phone))
+  if (missingCompanion) {
+    return {
+      label: "⏳ Falta acompanhante",
+      className: "bg-amber-50 text-amber-800 border-amber-200",
+      state: "partial",
+    }
+  }
+  return {
+    label: guests.length > 1 ? "✓ Hóspedes cadastrados" : "✓ Hóspede cadastrado",
+    className: "bg-emerald-50 text-emerald-800 border-emerald-200",
+    state: "complete",
+  }
 }
 
 export default function RequesterPortal() {
@@ -350,6 +360,10 @@ export default function RequesterPortal() {
   const [, paramsGuest] = useRoute("/guest-portal/:code")
   const [, paramsPix] = useRoute("/copiar-pix/:code")
   const [, paramsPixShort] = useRoute("/pix/:code")
+  const [, paramsCred] = useRoute("/credenciamento/:code")
+  const [, paramsCredHosp] = useRoute("/credenciamento-hospede/:code")
+  const [, paramsIdent] = useRoute("/identificar-reserva/:code")
+  const [, paramsCad] = useRoute("/cadastro-hospede/:code")
   const { toast } = useToast()
 
   const getInitialCode = () => {
@@ -359,13 +373,27 @@ export default function RequesterPortal() {
       paramsAlt?.code ||
       paramsGuest?.code ||
       paramsPix?.code ||
-      paramsPixShort?.code
-    if (routeCode) return routeCode
+      paramsPixShort?.code ||
+      paramsCred?.code ||
+      paramsCredHosp?.code ||
+      paramsIdent?.code ||
+      paramsCad?.code
+    if (routeCode) return decodeURIComponent(routeCode).trim()
     if (typeof window !== "undefined") {
       const sp = new URLSearchParams(window.location.search)
-      return sp.get("code") || sp.get("q") || sp.get("reserva") || ""
+      return (sp.get("code") || sp.get("q") || sp.get("reserva") || "").trim()
     }
     return ""
+  }
+
+  const getInitialBatchCodes = () => {
+    if (typeof window === "undefined") return [] as string[]
+    const raw = (new URLSearchParams(window.location.search).get("codes") || "").trim()
+    if (!raw) return [] as string[]
+    return raw
+      .split(/[,;|]+/)
+      .map((c) => c.trim())
+      .filter(Boolean)
   }
 
   const getUrlToken = () => {
@@ -376,24 +404,42 @@ export default function RequesterPortal() {
 
   const parseLocatorAndToken = (input: string, fallbackToken = "") => {
     const trimmed = String(input || "").trim()
-    if (!trimmed) return { locator: "", token: fallbackToken }
-    if (/^https?:\/\//i.test(trimmed) || trimmed.includes("/solicitante/") || trimmed.includes("/minha-reserva/") || trimmed.includes("?t=") || trimmed.includes("&t=")) {
+    if (!trimmed) return { locator: "", token: fallbackToken, codes: [] as string[] }
+    if (
+      /^https?:\/\//i.test(trimmed) ||
+      trimmed.includes("/solicitante/") ||
+      trimmed.includes("/credenciamento") ||
+      trimmed.includes("/minha-reserva/") ||
+      trimmed.includes("?t=") ||
+      trimmed.includes("&t=") ||
+      trimmed.includes("?codes=")
+    ) {
       try {
         const normalized = /^https?:\/\//i.test(trimmed)
           ? trimmed
           : `https://corpflats.com.br${trimmed.startsWith("/") ? "" : "/"}${trimmed}`
         const parsed = new URL(normalized)
-        const pathMatch = parsed.pathname.match(/\/(?:solicitante|minha-reserva|portal-hospede|guest-portal|copiar-pix|pix)\/([^/?#]+)/i)
+        const pathMatch = parsed.pathname.match(
+          /\/(?:solicitante|credenciamento-hospede|credenciamento|identificar-reserva|identificar|cadastro-hospede|minha-reserva|portal-hospede|guest-portal|copiar-pix|pix)\/([^/?#]+)/i
+        )
         const extractedLoc = pathMatch?.[1]
           ? decodeURIComponent(pathMatch[1]).trim().toUpperCase()
           : (parsed.searchParams.get("code") || parsed.searchParams.get("reserva") || "").trim().toUpperCase()
         const extractedTok = (parsed.searchParams.get("t") || parsed.searchParams.get("token") || "").trim()
-        if (extractedLoc) {
-          return { locator: extractedLoc, token: extractedTok || fallbackToken }
+        const extractedCodes = (parsed.searchParams.get("codes") || "")
+          .split(/[,;|]+/)
+          .map((c) => c.trim())
+          .filter(Boolean)
+        if (extractedLoc || extractedCodes.length > 0) {
+          return {
+            locator: extractedLoc,
+            token: extractedTok || fallbackToken,
+            codes: extractedCodes,
+          }
         }
       } catch {}
     }
-    return { locator: trimmed.toUpperCase(), token: fallbackToken }
+    return { locator: trimmed.toUpperCase(), token: fallbackToken, codes: [] as string[] }
   }
 
   const formatRequesterPortalError = (json: any, status?: number) => {
@@ -402,7 +448,7 @@ export default function RequesterPortal() {
     if (rawCode === "REQUESTER_TOKEN_REQUIRED") {
       return (
         rawMsg ||
-        "Este link não contém o código de segurança exclusivo do solicitante. Para proteger valores e dados financeiros, solicite abaixo o reenvio do link autenticado."
+        "Este link não contém o código de segurança exclusivo do solicitante. Solicite o reenvio abaixo ou fale com nossa equipe."
       )
     }
     if (rawMsg && (/^[A-Z0-9_]{3,}$/.test(rawCode) || status === 401 || status === 403)) {
@@ -411,32 +457,39 @@ export default function RequesterPortal() {
     if (rawCode && !/^[A-Z0-9_]{3,}$/.test(rawCode)) {
       return rawCode
     }
-    if (status === 401 || status === 403) {
-      return "Link exclusivo do solicitante necessário para acessar os dados financeiros e operacionais desta reserva ou pacote."
+    if (status === 404) {
+      return rawMsg || "Reserva ou pacote não encontrado. Confira o localizador informado."
     }
     return rawMsg || "Não foi possível localizar o pacote ou reserva."
   }
 
   const rawCode = getInitialCode()
+  const initialBatchCodes = getInitialBatchCodes()
+  const rawBatchKey = initialBatchCodes.join(",")
+
   const [code, setCode] = useState(rawCode)
-  const [searchQuery, setSearchQuery] = useState(rawCode)
+  const [batchCodes, setBatchCodes] = useState<string[]>(initialBatchCodes)
+  const [searchQuery, setSearchQuery] = useState(rawCode || initialBatchCodes.join(","))
   const [urlToken, setUrlToken] = useState<string>(getUrlToken)
 
   const [data, setData] = useState<any | null>(null)
-  const [loading, setLoading] = useState<boolean>(Boolean(rawCode))
+  const [loading, setLoading] = useState<boolean>(Boolean(rawCode || initialBatchCodes.length > 0))
   const [error, setError] = useState<string | null>(null)
   const [accessRestricted, setAccessRestricted] = useState<boolean>(false)
   const [sendingAccessLink, setSendingAccessLink] = useState<boolean>(false)
   const [accessLinkFeedback, setAccessLinkFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null)
   const [accessLinkCooldown, setAccessLinkCooldown] = useState<number>(0)
-  const [showManualLocatorForm, setShowManualLocatorForm] = useState<boolean>(false)
+
+  // Inline flat guest drafts
+  const [flatDrafts, setFlatDrafts] = useState<Record<string, FlatInlineDraft>>({})
+  const [savingAllFlats, setSavingAllFlats] = useState<boolean>(false)
+  const lastLoadedLocatorKeyRef = useRef<string>("")
 
   // Copy states
-  const [copiedId, setCopiedId] = useState<string | null>(null)
   const [copiedPix, setCopiedPix] = useState(false)
   const [copiedReceipt, setCopiedReceipt] = useState(false)
 
-  // Financial states
+  // Financial states (full access only)
   const [paymentMethodTab, setPaymentMethodTab] = useState<"pix" | "card">("pix")
   const [changingMethod, setChangingMethod] = useState(false)
   const [checkingPayment, setCheckingPayment] = useState(false)
@@ -451,18 +504,6 @@ export default function RequesterPortal() {
   const [nfseEmail, setNfseEmail] = useState("")
   const [emittingNfse, setEmittingNfse] = useState(false)
   const [nfseMessage, setNfseMessage] = useState<string | null>(null)
-
-  // Vehicle modal state
-  const [vehicleModalItem, setVehicleModalItem] = useState<any | null>(null)
-  const [vehPlate, setVehPlate] = useState("")
-  const [vehBrand, setVehBrand] = useState("")
-  const [vehModel, setVehModel] = useState("")
-  const [vehColor, setVehColor] = useState("")
-  const [savingVehicle, setSavingVehicle] = useState(false)
-
-  // Guest 1/2/3 edit modal state
-  const [guestDraft, setGuestDraft] = useState<GuestModalDraft | null>(null)
-  const [savingGuests, setSavingGuests] = useState(false)
 
   // Modify dates modal state (inside collapsed accordion)
   const [modifyModalOpen, setModifyModalOpen] = useState(false)
@@ -512,9 +553,15 @@ export default function RequesterPortal() {
     return str ? `?${str}` : ""
   }
 
-  const fetchPortalData = async (targetCode = code, silent = false, tokenOverride?: string) => {
+  const fetchPortalData = async (
+    targetCode = code,
+    silent = false,
+    tokenOverride?: string,
+    batchCodesOverride?: string[]
+  ) => {
     const q = String(targetCode || "").trim()
-    if (!q) {
+    const activeBatch = batchCodesOverride !== undefined ? batchCodesOverride : batchCodes
+    if (!q && activeBatch.length === 0) {
       setLoading(false)
       return
     }
@@ -523,16 +570,27 @@ export default function RequesterPortal() {
       setError(null)
       setAccessRestricted(false)
       const freshUrlTok = getUrlToken()
-      const tok = String(tokenOverride !== undefined ? tokenOverride : (freshUrlTok || urlToken || data?.requesterPortalToken || "")).trim()
+      const tok = String(
+        tokenOverride !== undefined ? tokenOverride : freshUrlTok || urlToken || data?.requesterPortalToken || ""
+      ).trim()
       if (tok && tok !== urlToken) {
         setUrlToken(tok)
       }
-      const qs = tok ? `?t=${encodeURIComponent(tok)}` : ""
-      const res = await fetch(`/api/pms/requester-portal/${encodeURIComponent(q)}${qs}`, {
-        credentials: "include",
-      })
+
+      const sp = new URLSearchParams()
+      if (tok) sp.set("t", tok)
+      if (activeBatch.length > 0) sp.set("codes", activeBatch.join(","))
+      const qs = sp.toString() ? `?${sp.toString()}` : ""
+
+      const endpoint =
+        !q && activeBatch.length > 0
+          ? `/api/pms/requester-portal-batch${qs}`
+          : `/api/pms/requester-portal/${encodeURIComponent(q)}${qs}`
+
+      const res = await fetch(endpoint, { credentials: "include" })
       const json = await res.json().catch(() => ({}))
       if (res.status === 401 || res.status === 403) {
+        if (q) clearRequesterDeviceToken(q)
         setAccessRestricted(true)
         setError(formatRequesterPortalError(json, res.status))
         setData(null)
@@ -543,8 +601,13 @@ export default function RequesterPortal() {
         return
       }
       setData(json)
+      if (json?.requesterPortalToken && !json?.requester?.requesterIsGuest1) {
+        const locToSave = String(json?.locatorCode || json?.reservation?.code || q || "").trim()
+        if (locToSave) {
+          saveRequesterDeviceToken(locToSave, json.requesterPortalToken)
+        }
+      }
       setAccessLinkFeedback(null)
-      setShowManualLocatorForm(false)
       const resolvedMethod = String(json?.packageSummary?.paymentMethod || "").toLowerCase()
       if (resolvedMethod.includes("card") || resolvedMethod.includes("cartao")) {
         setPaymentMethodTab("card")
@@ -568,18 +631,18 @@ export default function RequesterPortal() {
 
   useEffect(() => {
     const freshTok = getUrlToken()
-    if (freshTok !== urlToken) {
-      setUrlToken(freshTok)
-    }
-    if (rawCode) {
+    const freshBatch = getInitialBatchCodes()
+    if (freshTok !== urlToken) setUrlToken(freshTok)
+    setBatchCodes(freshBatch)
+    if (rawCode || freshBatch.length > 0) {
       setCode(rawCode)
-      setSearchQuery(rawCode)
-      fetchPortalData(rawCode, false, freshTok)
+      setSearchQuery(rawCode || freshBatch.join(","))
+      fetchPortalData(rawCode, false, freshTok, freshBatch)
     } else {
       setLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rawCode])
+  }, [rawCode, rawBatchKey])
 
   const handleRequestAccessLink = async () => {
     const targetLocator = String(code || searchQuery || "").trim().toUpperCase()
@@ -616,13 +679,13 @@ export default function RequesterPortal() {
         type: "success",
         message:
           json.message ||
-          "Se o localizador estiver cadastrado com um solicitante válido, enviamos agora o link exclusivo para o WhatsApp e/ou e-mail registrado na reserva.",
+          "Enviamos o link autenticado para o WhatsApp e/ou e-mail registrado na reserva.",
       })
       setAccessLinkCooldown(60)
     } catch {
       setAccessLinkFeedback({
         type: "error",
-        message: "Erro de conexão ao solicitar o reenvio. Verifique sua internet ou fale conosco no WhatsApp.",
+        message: "Erro de conexão ao solicitar o reenvio. Fale conosco no WhatsApp.",
       })
     } finally {
       setSendingAccessLink(false)
@@ -630,6 +693,16 @@ export default function RequesterPortal() {
   }
 
   const requester = data?.requester || {}
+  const accessScope: "full" | "guests_only" = useMemo(() => {
+    if (data?.accessScope === "guests_only") return "guests_only"
+    if (data?.accessScope === "full") return "full"
+    if (data?.requesterPortalToken || data?.financialHubUrl) return "full"
+    if (data?.packageSummary && data.packageSummary.totalAmount !== undefined) return "full"
+    if (data?.reservation && data.reservation.totalAmount !== undefined) return "full"
+    return "guests_only"
+  }, [data])
+  const isFullAccess = accessScope === "full"
+
   const summary = useMemo(() => {
     if (data?.packageSummary) return data.packageSummary
     const r = data?.reservation
@@ -655,9 +728,15 @@ export default function RequesterPortal() {
       hasPixDiscount: typeof r.hasPixDiscount === "boolean" ? r.hasPixDiscount : resolvedCard.hasPixDiscount,
       isStandardMarkup: typeof r.isStandardMarkup === "boolean" ? r.isStandardMarkup : resolvedCard.isStandardMarkup,
       cardTotalAmount: Number(r.cardTotalAmount) > 0 ? Number(r.cardTotalAmount) : resolvedCard.cardTotalAmount,
-      cardPendingAmount: r.cardPendingAmount !== undefined && r.cardPendingAmount !== null ? Number(r.cardPendingAmount) : resolvedCard.cardPendingAmount,
+      cardPendingAmount:
+        r.cardPendingAmount !== undefined && r.cardPendingAmount !== null
+          ? Number(r.cardPendingAmount)
+          : resolvedCard.cardPendingAmount,
       isPaid: Boolean(r.isPaid),
       isFaturadoBoleto: Boolean(r.isFaturadoBoleto),
+      channel: r.channel || "direto",
+      isOtaPackage: Boolean(r.isOtaPackage ?? r.isOta),
+      isOtaPayAtProperty: Boolean(r.isOtaPayAtProperty),
       isAllCancelled: stLower === "cancelada" || stLower === "cancelled",
       isAllExpired: stLower === "expirada",
       paymentMethod: r.paymentMethod || "pix",
@@ -668,18 +747,60 @@ export default function RequesterPortal() {
       items: [r],
     }
   }, [data?.packageSummary, data?.reservation, data?.requester])
-  const isPackage = Boolean(data?.isPackage ?? (Array.isArray(summary?.items) && summary.items.length > 1))
-  const locatorCode = String(data?.locatorCode || summary?.packageCode || code || "").trim()
-  const requesterName = String(requester?.name || summary?.requesterName || "Solicitante").trim()
-  const items: any[] = useMemo(() => (Array.isArray(summary?.items) ? summary.items : []), [summary?.items])
-  const activeItems = useMemo(
-    () =>
-      items.filter((it) => {
-        const st = String(it?.status || "").toLowerCase()
-        return it && !it.isCancelled && !it.isExpired && st !== "cancelada" && st !== "cancelled" && st !== "expirada"
-      }),
-    [items]
+
+  const items: any[] = useMemo(() => {
+    if (Array.isArray(data?.items) && data.items.length > 0) return data.items
+    if (Array.isArray(summary?.items) && summary.items.length > 0) return summary.items
+    if (data?.reservation) return [data.reservation]
+    return []
+  }, [data?.items, summary?.items, data?.reservation])
+
+  const activeItems = useMemo(() => items.filter((it) => it && !isFlatInactive(it)), [items])
+  const isPackage = Boolean(data?.isPackage ?? items.length > 1)
+  const locatorCode = String(
+    data?.locatorCode || summary?.packageCode || code || (items.length === 1 ? items[0]?.code : "") || ""
+  ).trim()
+
+  const rawRequesterName = String(requester?.name || summary?.requesterName || "").trim()
+  const companyOrAgencyName = String(requester?.companyName || requester?.agencyName || "").trim()
+  const requesterName = rawRequesterName || companyOrAgencyName || "Solicitante"
+  const requesterPhone = String(requester?.whatsapp || requester?.phone || summary?.requesterPhone || "").trim()
+  const requesterHasOwnIdentity = Boolean(
+    isFullAccess &&
+      rawRequesterName &&
+      !/^solicitante$/i.test(rawRequesterName) &&
+      rawRequesterName.split(/\s+/).filter(Boolean).length >= 2 &&
+      requesterPhone.replace(/\D/g, "").length >= 8
   )
+
+  // Synchronize inline flat drafts with server items without losing unsaved edits in other flats
+  useEffect(() => {
+    if (!items.length) {
+      setFlatDrafts({})
+      return
+    }
+    const datasetKey = `${locatorCode}|${items.map((it, idx) => getFlatKey(it, idx)).join(",")}`
+    const isFreshDataset = lastLoadedLocatorKeyRef.current !== datasetKey
+    lastLoadedLocatorKeyRef.current = datasetKey
+
+    setFlatDrafts((prev) => {
+      const next: Record<string, FlatInlineDraft> = {}
+      items.forEach((it, idx) => {
+        const key = getFlatKey(it, idx)
+        const existing = prev[key]
+        if (!isFreshDataset && existing && existing.dirty) {
+          next[key] = existing
+        } else {
+          const fresh = buildDraftFromItem(it, idx)
+          if (!isFreshDataset && existing?.justSaved) {
+            fresh.justSaved = true
+          }
+          next[key] = fresh
+        }
+      })
+      return next
+    })
+  }, [items, locatorCode])
 
   const totalAmount = Number(summary?.totalAmount || 0)
   const paidAmount = Number(summary?.paidAmount || 0)
@@ -689,7 +810,6 @@ export default function RequesterPortal() {
     paidAmount,
     pendingAmount,
   })
-  const cardTotalAmount = Number(summary?.cardTotalAmount) > 0 ? Number(summary.cardTotalAmount) : resolvedSummaryCard.cardTotalAmount
   const cardPendingAmount =
     summary?.cardPendingAmount !== undefined && summary?.cardPendingAmount !== null
       ? Number(summary.cardPendingAmount)
@@ -712,20 +832,28 @@ export default function RequesterPortal() {
     : String(summary?.channel || "").toLowerCase().includes("expedia")
       ? "Expedia"
       : "Booking.com"
-  const isPaid = Boolean(!isAllCancelled && !isAllExpired && (summary?.isPaid || (totalAmount > 0 && pendingAmount <= 0.01)))
+  const isPaid = Boolean(
+    isFullAccess && !isAllCancelled && !isAllExpired && (summary?.isPaid || (totalAmount > 0 && pendingAmount <= 0.01))
+  )
   const hasUnpaidPreReservation = Boolean(
-    !isPaid &&
+    isFullAccess &&
+      !isPaid &&
       !isFaturadoBoleto &&
       !isOtaPayAtProperty &&
       !isAllCancelled &&
       !isAllExpired &&
-      activeItems.some((it) => String(it.status || "").toLowerCase() === "pre_reserva" || it.operationalStatus === "aguardando_pagamento")
+      activeItems.some(
+        (it) => String(it.status || "").toLowerCase() === "pre_reserva" || it.operationalStatus === "aguardando_pagamento"
+      )
   )
   const holdExpiresAt = summary?.expiresAt || activeItems.find((it) => it.expiresAt)?.expiresAt || null
-  const myGuestFlats = useMemo(() => activeItems.filter((it) => Boolean(it?.requesterIsGuest1)), [activeItems])
+  const myGuestFlats = useMemo(
+    () => (isFullAccess ? activeItems.filter((it) => Boolean(it?.requesterIsGuest1)) : []),
+    [isFullAccess, activeItems]
+  )
   const separateOwnStays: any[] = useMemo(
-    () => (Array.isArray(data?.requesterOwnStays) ? data.requesterOwnStays : []),
-    [data?.requesterOwnStays]
+    () => (isFullAccess && Array.isArray(data?.requesterOwnStays) ? data.requesterOwnStays : []),
+    [isFullAccess, data?.requesterOwnStays]
   )
   const hasSavedGuestAccount = useMemo(() => {
     if (typeof window === "undefined") return false
@@ -751,7 +879,10 @@ export default function RequesterPortal() {
         })
       )
     } catch {}
-    setLocation(targetUrl)
+    const navUrl = targetUrl.includes("view=guest")
+      ? targetUrl
+      : `${targetUrl}${targetUrl.includes("?") ? "&" : "?"}view=guest`
+    setLocation(navUrl)
   }
 
   const adminWhatsApp = String(data?.adminWhatsApp || "5522997124021")
@@ -759,38 +890,118 @@ export default function RequesterPortal() {
   const finalWaNumber =
     rawAdminDigits.length === 10 || rawAdminDigits.length === 11 ? `55${rawAdminDigits}` : rawAdminDigits
   const whatsappUrl = `https://wa.me/${finalWaNumber}?text=${encodeURIComponent(
-    `Olá! Sou ${requesterName} (Solicitante) e preciso de apoio com o localizador ${locatorCode}.`
+    `Olá! Sou ${requesterName} (Solicitante) e preciso de apoio com o localizador ${locatorCode || batchCodes.join(", ")}.`
   )}`
+
+  // Real-time duplicate guest inspection across all active flats & guest slots
+  const duplicateMap = useMemo(() => {
+    const emptyInsp: SlotDuplicateInspection = {
+      hasConflict: false,
+      firstConflict: null,
+      byField: {},
+    }
+    const allSlots: GuestSlotCandidate[] = []
+    items.forEach((it, idx) => {
+      if (!it || isFlatInactive(it)) return
+      const key = getFlatKey(it, idx)
+      const draft = flatDrafts[key] || buildDraftFromItem(it, idx)
+      const flatLabel = it.flatNumber ? `Flat ${it.flatNumber}` : `Flat #${idx + 1}`
+      for (let s = 0; s < draft.guestCount; s++) {
+        const slot = draft.guests[s]
+        const isOptionalBlank = s >= 1 && !slot.name.trim() && !slot.phone.trim()
+        allSlots.push({
+          flatIndex: idx,
+          flatLabel,
+          guestIndex: s + 1,
+          name: slot.name,
+          phone: slot.phone,
+          informLater: isOptionalBlank,
+          checkinDate: it.checkinDate || "",
+          checkoutDate: it.checkoutDate || "",
+        })
+      }
+    })
+
+    const map = new Map<string, [SlotDuplicateInspection, SlotDuplicateInspection, SlotDuplicateInspection]>()
+    items.forEach((it, idx) => {
+      const key = getFlatKey(it, idx)
+      if (!it || isFlatInactive(it)) {
+        map.set(key, [emptyInsp, emptyInsp, emptyInsp])
+        return
+      }
+      const draft = flatDrafts[key] || buildDraftFromItem(it, idx)
+      const flatLabel = it.flatNumber ? `Flat ${it.flatNumber}` : `Flat #${idx + 1}`
+      const tuple: [SlotDuplicateInspection, SlotDuplicateInspection, SlotDuplicateInspection] = [
+        emptyInsp,
+        emptyInsp,
+        emptyInsp,
+      ]
+      for (let s = 0; s < draft.guestCount; s++) {
+        const slot = draft.guests[s]
+        const isOptionalBlank = s >= 1 && !slot.name.trim() && !slot.phone.trim()
+        if (isOptionalBlank) continue
+        const candidate: GuestSlotCandidate = {
+          flatIndex: idx,
+          flatLabel,
+          guestIndex: s + 1,
+          name: slot.name,
+          phone: slot.phone,
+          informLater: false,
+          checkinDate: it.checkinDate || "",
+          checkoutDate: it.checkoutDate || "",
+        }
+        tuple[s] = inspectSlotDuplicates(candidate, allSlots)
+      }
+      map.set(key, tuple)
+    })
+    return map
+  }, [items, flatDrafts])
+
+  const reqPhoneCandidates = useMemo(() => {
+    if (!isFullAccess) return [] as string[]
+    const list = [requester?.whatsapp, requester?.phone, summary?.requesterPhone].filter(Boolean) as string[]
+    return Array.from(new Set(list.filter((p) => String(p).replace(/\D/g, "").length >= 8)))
+  }, [isFullAccess, requester?.whatsapp, requester?.phone, summary?.requesterPhone])
+
+  const dirtyActiveFlats = useMemo(() => {
+    return items
+      .map((it, idx) => ({ item: it, idx, key: getFlatKey(it, idx) }))
+      .filter(({ item, key }) => !isFlatInactive(item) && Boolean(flatDrafts[key]?.dirty))
+  }, [items, flatDrafts])
 
   useEffect(() => {
     if (typeof document === "undefined") return
     const activeLoc = String(locatorCode || code || "").trim().toUpperCase()
-    if (accessRestricted) {
-      document.title = activeLoc
-        ? `Acesso Exclusivo (${activeLoc}) — Portal do Solicitante | CorpFlats`
-        : "Acesso Exclusivo — Portal do Solicitante | CorpFlats"
-    } else if (data && activeLoc) {
+    if (data && activeLoc) {
       document.title = `Portal do Solicitante (${activeLoc}) | CorpFlats`
     } else {
       document.title = "Portal do Solicitante | CorpFlats"
     }
-  }, [accessRestricted, data, locatorCode, code])
+  }, [data, locatorCode, code])
 
-  // Auto scroll para a seção de identificação de hóspedes quando aberto com #hospedes
+  // Auto scroll to #hospedes when hash is present
   useEffect(() => {
-    if (typeof window === "undefined" || !data) return
-    if (window.location.hash === "#hospedes") {
-      const timer = setTimeout(() => {
-        const el = document.getElementById("hospedes")
-        if (el) el.scrollIntoView({ behavior: "smooth", block: "start" })
-      }, 220)
-      return () => clearTimeout(timer)
-    }
+    if (typeof window === "undefined" || !data || window.location.hash !== "#hospedes") return
+    const timer = setTimeout(() => {
+      const el = document.getElementById("hospedes")
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" })
+    }, 220)
+    return () => clearTimeout(timer)
   }, [data])
 
-  // Auto polling for pending payment
+  // Auto polling for pending payment (full access only)
   useEffect(() => {
-    if (!locatorCode || isPaid || isFaturadoBoleto || isOtaPayAtProperty || isAllCancelled || isAllExpired) return
+    if (
+      !isFullAccess ||
+      !locatorCode ||
+      isPaid ||
+      isFaturadoBoleto ||
+      isOtaPayAtProperty ||
+      isAllCancelled ||
+      isAllExpired
+    ) {
+      return
+    }
     const timer = setInterval(async () => {
       try {
         const qs = buildAuthQueryString()
@@ -802,7 +1013,13 @@ export default function RequesterPortal() {
           await fetchPortalData(locatorCode, true)
         } else if (json.packageSummary) {
           setData((prev: any) => (prev ? { ...prev, packageSummary: json.packageSummary } : prev))
-        } else if (json.totalAmount !== undefined || json.cardPendingAmount !== undefined || json.cardPricingMode !== undefined || json.pixCopiaECola || json.mpInitPoint !== undefined) {
+        } else if (
+          json.totalAmount !== undefined ||
+          json.cardPendingAmount !== undefined ||
+          json.cardPricingMode !== undefined ||
+          json.pixCopiaECola ||
+          json.mpInitPoint !== undefined
+        ) {
           setData((prev: any) =>
             prev?.reservation
               ? {
@@ -827,11 +1044,13 @@ export default function RequesterPortal() {
     }, 6000)
     return () => clearInterval(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locatorCode, effectiveToken, isPaid, isFaturadoBoleto, isOtaPayAtProperty, isAllCancelled, isAllExpired])
+  }, [isFullAccess, locatorCode, effectiveToken, isPaid, isFaturadoBoleto, isOtaPayAtProperty, isAllCancelled, isAllExpired])
 
   // Modify Checkout Status Polling
   useEffect(() => {
-    if (!modPollingActive || !checkoutData?.pendingId || !modifyModalOpen || !modTargetFlat?.code) return
+    if (!isFullAccess || !modPollingActive || !checkoutData?.pendingId || !modifyModalOpen || !modTargetFlat?.code) {
+      return
+    }
     const pendingId = checkoutData.pendingId
     const targetModCode = modTargetFlat.code
     const qs = buildAuthQueryString({
@@ -863,13 +1082,375 @@ export default function RequesterPortal() {
     }, 2500)
     return () => clearInterval(interval)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modPollingActive, checkoutData?.pendingId, modifyModalOpen, modTargetFlat?.code])
+  }, [isFullAccess, modPollingActive, checkoutData?.pendingId, modifyModalOpen, modTargetFlat?.code])
 
-  const handleCopyText = (text: string, id: string, title: string, description?: string) => {
+  // Inline Guest Form Handlers
+  const updateFlatGuestField = (
+    flatKey: string,
+    slotIndex: 0 | 1 | 2,
+    field: "name" | "phone",
+    rawValue: string
+  ) => {
+    setFlatDrafts((prev) => {
+      const cur = prev[flatKey]
+      if (!cur) return prev
+      const nextGuests: [GuestSlotDraft, GuestSlotDraft, GuestSlotDraft] = [
+        { ...cur.guests[0] },
+        { ...cur.guests[1] },
+        { ...cur.guests[2] },
+      ]
+      if (field === "phone") {
+        nextGuests[slotIndex] = {
+          ...nextGuests[slotIndex],
+          phone: formatSmartPhone(rawValue),
+          waStatus: "idle",
+        }
+      } else {
+        nextGuests[slotIndex] = {
+          ...nextGuests[slotIndex],
+          name: rawValue,
+        }
+      }
+      let nextReqIsG1 = cur.requesterIsGuest1
+      if (slotIndex === 0 && cur.requesterIsGuest1 && field === "phone") {
+        if (requesterPhone && rawValue.replace(/\D/g, "").length >= 8 && !phonesMatchBrLocal(rawValue, requesterPhone)) {
+          nextReqIsG1 = false
+        }
+      }
+      return {
+        ...prev,
+        [flatKey]: {
+          ...cur,
+          requesterIsGuest1: nextReqIsG1,
+          guests: nextGuests,
+          dirty: true,
+          justSaved: false,
+          lastError: null,
+        },
+      }
+    })
+  }
+
+  const handleToggleRequesterAsGuest1 = (flatKey: string, checked: boolean) => {
+    setFlatDrafts((prev) => {
+      const cur = prev[flatKey]
+      if (!cur) return prev
+      const nextGuests: [GuestSlotDraft, GuestSlotDraft, GuestSlotDraft] = [
+        { ...cur.guests[0] },
+        { ...cur.guests[1] },
+        { ...cur.guests[2] },
+      ]
+      if (checked) {
+        nextGuests[0] = {
+          name: rawRequesterName || nextGuests[0].name,
+          phone: requesterPhone ? formatSmartPhone(requesterPhone) : nextGuests[0].phone,
+          waStatus: "idle",
+        }
+      } else {
+        const matchesReq =
+          (!nextGuests[0].name || nextGuests[0].name.trim().toLowerCase() === rawRequesterName.toLowerCase()) &&
+          (!nextGuests[0].phone || phonesMatchBrLocal(nextGuests[0].phone, requesterPhone))
+        if (matchesReq) {
+          nextGuests[0] = { name: "", phone: "", waStatus: "idle" }
+        }
+      }
+      return {
+        ...prev,
+        [flatKey]: {
+          ...cur,
+          requesterIsGuest1: checked,
+          guests: nextGuests,
+          dirty: true,
+          justSaved: false,
+          lastError: null,
+        },
+      }
+    })
+  }
+
+  const checkWhatsAppForFlatSlot = async (
+    flatKey: string,
+    slotIndex: 0 | 1 | 2,
+    rawPhone: string
+  ): Promise<boolean> => {
+    const queryPhone = formatPhoneForWhatsAppCheck(rawPhone)
+    const setStatus = (status: GuestSlotDraft["waStatus"]) => {
+      setFlatDrafts((prev) => {
+        const cur = prev[flatKey]
+        if (!cur) return prev
+        const nextGuests: [GuestSlotDraft, GuestSlotDraft, GuestSlotDraft] = [
+          { ...cur.guests[0] },
+          { ...cur.guests[1] },
+          { ...cur.guests[2] },
+        ]
+        nextGuests[slotIndex] = { ...nextGuests[slotIndex], waStatus: status }
+        return { ...prev, [flatKey]: { ...cur, guests: nextGuests } }
+      })
+    }
+
+    if (!queryPhone) {
+      setStatus("idle")
+      return false
+    }
+    setStatus("checking")
+    try {
+      const res = await fetch(`/api/whatsapp/phone-exists/${encodeURIComponent(queryPhone)}`)
+      const json = await res.json().catch(() => ({}))
+      if (json && json.checked && json.exists === false) {
+        setStatus("invalid")
+        return false
+      }
+      setStatus("valid")
+      return true
+    } catch {
+      setStatus("valid")
+      return true
+    }
+  }
+
+  const saveSingleFlat = async (item: any, idx: number, skipRefresh = false): Promise<boolean> => {
+    const flatKey = getFlatKey(item, idx)
+    const draft = flatDrafts[flatKey]
+    if (!draft) return false
+
+    const setFlatError = (msg: string) => {
+      setFlatDrafts((prev) =>
+        prev[flatKey] ? { ...prev, [flatKey]: { ...prev[flatKey], saving: false, lastError: msg } } : prev
+      )
+    }
+
+    // Validate Guest 1 (always required)
+    const g1Name = draft.guests[0].name.trim()
+    const g1PhoneRaw = draft.guests[0].phone.trim()
+    if (!isCompleteGuestName(g1Name)) {
+      const msg = "Informe o nome completo (nome e sobrenome) do Hóspede 1."
+      setFlatError(msg)
+      toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+      return false
+    }
+    const p1 = normalizePhoneForPost(g1PhoneRaw)
+    if (p1.digits.length < (p1.isIntl ? 8 : 10)) {
+      const msg = "Informe o telefone / WhatsApp com DDD do Hóspede 1."
+      setFlatError(msg)
+      toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+      return false
+    }
+
+    // Validate Guest 2 (partial save allowed when BOTH blank)
+    let g2Blank = true
+    let g2Name = ""
+    let p2Payload = ""
+    if (draft.guestCount >= 2) {
+      g2Name = draft.guests[1].name.trim()
+      const g2PhoneRaw = draft.guests[1].phone.trim()
+      g2Blank = !g2Name && !g2PhoneRaw
+      if (!g2Blank) {
+        if (!isCompleteGuestName(g2Name)) {
+          const msg = "Complete nome e sobrenome do Hóspede 2 (ou deixe nome e WhatsApp em branco para informar depois)."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+        const p2 = normalizePhoneForPost(g2PhoneRaw)
+        if (p2.digits.length < (p2.isIntl ? 8 : 10)) {
+          const msg = "Complete o WhatsApp com DDD do Hóspede 2 (ou deixe nome e WhatsApp em branco para informar depois)."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+        p2Payload = p2.payload
+      }
+    }
+
+    // Validate Guest 3 (partial save allowed when BOTH blank)
+    let g3Blank = true
+    let g3Name = ""
+    let p3Payload = ""
+    if (draft.guestCount >= 3) {
+      g3Name = draft.guests[2].name.trim()
+      const g3PhoneRaw = draft.guests[2].phone.trim()
+      g3Blank = !g3Name && !g3PhoneRaw
+      if (!g3Blank) {
+        if (!isCompleteGuestName(g3Name)) {
+          const msg = "Complete nome e sobrenome do Hóspede 3 (ou deixe nome e WhatsApp em branco para informar depois)."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+        const p3 = normalizePhoneForPost(g3PhoneRaw)
+        if (p3.digits.length < (p3.isIntl ? 8 : 10)) {
+          const msg = "Complete o WhatsApp com DDD do Hóspede 3 (ou deixe nome e WhatsApp em branco para informar depois)."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+        p3Payload = p3.payload
+      }
+    }
+
+    // Duplicate check across slots & overlapping flats
+    const flatDupes = duplicateMap.get(flatKey)
+    if (flatDupes) {
+      for (let s = 0; s < draft.guestCount; s++) {
+        if (s === 1 && g2Blank) continue
+        if (s === 2 && g3Blank) continue
+        const insp = flatDupes[s]
+        if (insp?.hasConflict && insp.firstConflict) {
+          setFlatError(insp.firstConflict.message)
+          toast({
+            title: `Flat ${item.flatNumber} — ${insp.firstConflict.title}`,
+            description: insp.firstConflict.message,
+            variant: "destructive",
+          })
+          return false
+        }
+      }
+    }
+
+    // Requester phone guard (when full access knows requester phone)
+    if (reqPhoneCandidates.length > 0) {
+      if (!draft.requesterIsGuest1 && reqPhoneCandidates.some((rp) => phonesMatchBrLocal(p1.payload, rp))) {
+        const msg =
+          "Você informou o WhatsApp do solicitante no Hóspede 1. Marque 'Eu mesmo(a) vou me hospedar neste flat' ou informe o WhatsApp real do hóspede."
+        setFlatError(msg)
+        toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+        return false
+      }
+      if (!g2Blank && p2Payload && reqPhoneCandidates.some((rp) => phonesMatchBrLocal(p2Payload, rp))) {
+        const msg = "O WhatsApp do Hóspede 2 não pode ser o número do solicitante. Informe o WhatsApp individual do acompanhante."
+        setFlatError(msg)
+        toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+        return false
+      }
+      if (!g3Blank && p3Payload && reqPhoneCandidates.some((rp) => phonesMatchBrLocal(p3Payload, rp))) {
+        const msg = "O WhatsApp do Hóspede 3 não pode ser o número do solicitante. Informe o WhatsApp individual do acompanhante."
+        setFlatError(msg)
+        toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+        return false
+      }
+    }
+
+    // Mark saving
+    setFlatDrafts((prev) =>
+      prev[flatKey] ? { ...prev, [flatKey]: { ...prev[flatKey], saving: true, lastError: null } } : prev
+    )
+
+    try {
+      // Verify active WhatsApp accounts
+      const ok1 = draft.guests[0].waStatus === "valid" ? true : await checkWhatsAppForFlatSlot(flatKey, 0, p1.payload)
+      if (!ok1) {
+        const msg = "O número do Hóspede 1 não possui conta ativa no WhatsApp. Verifique e tente novamente."
+        setFlatError(msg)
+        toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+        return false
+      }
+      if (draft.guestCount >= 2 && !g2Blank && p2Payload) {
+        const ok2 = draft.guests[1].waStatus === "valid" ? true : await checkWhatsAppForFlatSlot(flatKey, 1, p2Payload)
+        if (!ok2) {
+          const msg = "O número do Hóspede 2 não possui conta ativa no WhatsApp. Verifique e tente novamente."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+      }
+      if (draft.guestCount >= 3 && !g3Blank && p3Payload) {
+        const ok3 = draft.guests[2].waStatus === "valid" ? true : await checkWhatsAppForFlatSlot(flatKey, 2, p3Payload)
+        if (!ok3) {
+          const msg = "O número do Hóspede 3 não possui conta ativa no WhatsApp. Verifique e tente novamente."
+          setFlatError(msg)
+          toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+          return false
+        }
+      }
+
+      const res = await fetch(`/api/pms/agency-guest-credential/${encodeURIComponent(item.code)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          guestCount: draft.guestCount,
+          requesterIsGuest1: Boolean(draft.requesterIsGuest1),
+          guestName: g1Name,
+          guestPhone: p1.payload,
+          guest2InformLater: draft.guestCount >= 2 ? g2Blank : false,
+          guest2: draft.guestCount >= 2 && !g2Blank ? { name: g2Name, phone: p2Payload } : null,
+          guest2Name: draft.guestCount >= 2 && !g2Blank ? g2Name : "",
+          guest2Phone: draft.guestCount >= 2 && !g2Blank ? p2Payload : "",
+          guest3InformLater: draft.guestCount >= 3 ? g3Blank : false,
+          guest3: draft.guestCount >= 3 && !g3Blank ? { name: g3Name, phone: p3Payload } : null,
+          guest3Name: draft.guestCount >= 3 && !g3Blank ? g3Name : "",
+          guest3Phone: draft.guestCount >= 3 && !g3Blank ? p3Payload : "",
+          sourceMode: "requester_portal",
+        }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        const errMsg = json.error || "Não foi possível salvar os hóspedes deste flat."
+        setFlatError(errMsg)
+        toast({ title: `Flat ${item.flatNumber}`, description: errMsg, variant: "destructive" })
+        return false
+      }
+
+      if (draft.requesterIsGuest1) {
+        clearRequesterDeviceToken(item.code)
+      } else if (effectiveToken) {
+        saveRequesterDeviceToken(item.code, effectiveToken)
+      }
+
+      setFlatDrafts((prev) =>
+        prev[flatKey]
+          ? {
+              ...prev,
+              [flatKey]: {
+                ...prev[flatKey],
+                dirty: false,
+                saving: false,
+                justSaved: true,
+                lastError: null,
+              },
+            }
+          : prev
+      )
+      if (!skipRefresh) {
+        toast({
+          title: `Flat ${item.flatNumber} salvo!`,
+          description: "Os hóspedes cadastrados recebem automaticamente o link da reserva e instruções no WhatsApp.",
+        })
+        await fetchPortalData(code, true)
+      }
+      return true
+    } catch {
+      const msg = "Erro de conexão ao salvar. Verifique sua internet e tente novamente."
+      setFlatError(msg)
+      toast({ title: `Flat ${item.flatNumber}`, description: msg, variant: "destructive" })
+      return false
+    }
+  }
+
+  const handleSaveAllDirtyFlats = async () => {
+    if (savingAllFlats || dirtyActiveFlats.length === 0) return
+    setSavingAllFlats(true)
+    let savedCount = 0
+    try {
+      for (const entry of dirtyActiveFlats) {
+        const ok = await saveSingleFlat(entry.item, entry.idx, true)
+        if (ok) savedCount++
+      }
+      if (savedCount > 0) {
+        toast({
+          title: savedCount === 1 ? "1 flat atualizado!" : `${savedCount} flats atualizados!`,
+          description: "As instruções e links de check-in foram enviados automaticamente no WhatsApp dos hóspedes.",
+        })
+        await fetchPortalData(code, true)
+      }
+    } finally {
+      setSavingAllFlats(false)
+    }
+  }
+
+  // Financial & Secondary Actions (full access only)
+  const handleCopyText = (text: string, title: string, description?: string) => {
     if (!text) return
     navigator.clipboard?.writeText(text)
-    setCopiedId(id)
-    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2500)
     toast({ title, description })
   }
 
@@ -934,26 +1515,6 @@ export default function RequesterPortal() {
       } else {
         if (json.packageSummary) {
           setData((prev: any) => (prev ? { ...prev, packageSummary: json.packageSummary } : prev))
-        } else if (json.totalAmount !== undefined || json.cardPendingAmount !== undefined || json.cardPricingMode !== undefined || json.pixCopiaECola || json.mpInitPoint !== undefined) {
-          setData((prev: any) =>
-            prev?.reservation
-              ? {
-                  ...prev,
-                  reservation: {
-                    ...prev.reservation,
-                    ...(json.totalAmount !== undefined ? { totalAmount: json.totalAmount } : {}),
-                    ...(json.cardPricingMode !== undefined ? { cardPricingMode: json.cardPricingMode } : {}),
-                    ...(json.customCardAmount !== undefined ? { customCardAmount: json.customCardAmount } : {}),
-                    ...(typeof json.hasPixDiscount === "boolean" ? { hasPixDiscount: json.hasPixDiscount } : {}),
-                    ...(typeof json.isStandardMarkup === "boolean" ? { isStandardMarkup: json.isStandardMarkup } : {}),
-                    ...(json.cardTotalAmount !== undefined ? { cardTotalAmount: json.cardTotalAmount } : {}),
-                    ...(json.cardPendingAmount !== undefined ? { cardPendingAmount: json.cardPendingAmount } : {}),
-                    ...(json.pixCopiaECola ? { pixCopiaECola: json.pixCopiaECola } : {}),
-                    ...(json.mpInitPoint !== undefined ? { mpInitPoint: json.mpInitPoint } : {}),
-                  },
-                }
-              : prev
-          )
         }
         setPaymentPendingFeedback(true)
         setTimeout(() => setPaymentPendingFeedback(false), 7000)
@@ -1006,412 +1567,6 @@ export default function RequesterPortal() {
       setNfseMessage("Erro de conexão ao emitir a NFS-e.")
     } finally {
       setEmittingNfse(false)
-    }
-  }
-
-  // Vehicle handlers
-  const openVehicleModal = (item: any) => {
-    setVehicleModalItem(item)
-    setVehPlate(String(item?.vehicle?.plate || ""))
-    setVehBrand(String(item?.vehicle?.brand || ""))
-    setVehModel(String(item?.vehicle?.model || ""))
-    setVehColor(String(item?.vehicle?.color || ""))
-  }
-
-  const handleSaveVehicle = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!vehicleModalItem?.code || !vehPlate.trim()) {
-      toast({
-        title: "Placa obrigatória",
-        description: "Informe a placa do veículo para liberar na garagem.",
-        variant: "destructive",
-      })
-      return
-    }
-    setSavingVehicle(true)
-    try {
-      const res = await fetch(`/api/pms/reservations/${encodeURIComponent(vehicleModalItem.code)}/vehicle`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          plate: vehPlate.trim().toUpperCase(),
-          brand: vehBrand.trim(),
-          model: vehModel.trim(),
-          color: vehColor.trim(),
-        }),
-      })
-      const json = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        toast({
-          title: "Erro ao salvar veículo",
-          description: json.error || "Não foi possível salvar os dados do veículo.",
-          variant: "destructive",
-        })
-      } else {
-        toast({
-          title: `Veículo salvo (Flat ${vehicleModalItem.flatNumber})`,
-          description: json.message || "Placa registrada com sucesso para liberação na portaria/garagem.",
-        })
-        setVehicleModalItem(null)
-        await fetchPortalData(locatorCode, true)
-      }
-    } catch {
-      toast({ title: "Erro de conexão", variant: "destructive" })
-    } finally {
-      setSavingVehicle(false)
-    }
-  }
-
-  // Guest 1/2/3 modal handlers
-  const openGuestModal = (item: any) => {
-    const guests = getNormalizedFlatGuests(item)
-    const g1 = guests[0] || { name: "", phone: "", email: "", document: "", informLater: false }
-    const g2 = guests[1] || { name: "", phone: "", email: "", document: "", informLater: false }
-    const g3 = guests[2] || { name: "", phone: "", email: "", document: "", informLater: false }
-    const isPassport = /[a-zA-Z]/.test(g1.document)
-    setGuestDraft({
-      item,
-      guestCount: Math.min(3, Math.max(1, Number(item.guestCount) || 1)),
-      requesterIsGuest1: Boolean(item.requesterIsGuest1),
-      guestName: g1.name,
-      docType: isPassport ? "passport" : "cpf",
-      guestDocument: g1.document ? (isPassport ? formatPassport(g1.document) : formatCpfMask(g1.document)) : "",
-      guestPhone: g1.phone ? formatSmartPhone(g1.phone) : "",
-      guestEmail: g1.email,
-      guest1WaStatus: "idle",
-      guest2InformLater: Boolean(item.guest2InformLater && !g2.name),
-      guest2Name: g2.name,
-      guest2Document: g2.document ? formatCpfMask(g2.document) : "",
-      guest2Phone: g2.phone ? formatSmartPhone(g2.phone) : "",
-      guest2Email: g2.email,
-      guest2WaStatus: "idle",
-      guest3InformLater: Boolean(item.guest3InformLater && !g3.name),
-      guest3Name: g3.name,
-      guest3Document: g3.document ? formatCpfMask(g3.document) : "",
-      guest3Phone: g3.phone ? formatSmartPhone(g3.phone) : "",
-      guest3Email: g3.email,
-      guest3WaStatus: "idle",
-    })
-  }
-
-  const checkWhatsAppForGuest = async (
-    slot: 1 | 2 | 3,
-    rawPhone: string
-  ): Promise<boolean> => {
-    const queryPhone = formatPhoneForWhatsAppCheck(rawPhone)
-    const statusKey = slot === 1 ? "guest1WaStatus" : slot === 2 ? "guest2WaStatus" : "guest3WaStatus"
-    if (!queryPhone) {
-      setGuestDraft((prev) => (prev ? { ...prev, [statusKey]: "idle" } : prev))
-      return false
-    }
-    setGuestDraft((prev) => (prev ? { ...prev, [statusKey]: "checking" } : prev))
-    try {
-      const res = await fetch(`/api/whatsapp/phone-exists/${encodeURIComponent(queryPhone)}`)
-      const json = await res.json().catch(() => ({}))
-      if (json && json.checked && json.exists === false) {
-        setGuestDraft((prev) => (prev ? { ...prev, [statusKey]: "invalid" } : prev))
-        return false
-      }
-      setGuestDraft((prev) => (prev ? { ...prev, [statusKey]: "valid" } : prev))
-      return true
-    } catch {
-      setGuestDraft((prev) => (prev ? { ...prev, [statusKey]: "valid" } : prev))
-      return true
-    }
-  }
-
-  const normalizePhoneForPost = (raw: string) => {
-    const trimmed = raw.trim()
-    const digits = trimmed.replace(/\D/g, "")
-    const isIntl = trimmed.startsWith("+") && !digits.startsWith("55")
-    return {
-      isIntl,
-      digits,
-      payload: isIntl ? `+${digits}` : digits,
-    }
-  }
-
-  const handleSaveGuestDraft = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!guestDraft) return
-    const { item, guestCount } = guestDraft
-    if (guestDraft.guestName.trim().split(/\s+/).filter(Boolean).length < 2) {
-      toast({
-        title: "Nome do Hóspede 1 incompleto",
-        description: "Informe nome e sobrenome do Hóspede 1.",
-        variant: "destructive",
-      })
-      return
-    }
-    const p1 = normalizePhoneForPost(guestDraft.guestPhone)
-    if (p1.digits.length < (p1.isIntl ? 8 : 10)) {
-      toast({
-        title: "WhatsApp do Hóspede 1 inválido",
-        description: "Informe o telefone / WhatsApp com DDD do Hóspede 1.",
-        variant: "destructive",
-      })
-      return
-    }
-    const hasDoc1 = guestDraft.guestDocument.trim().length > 0
-    const cleanDoc1 = guestDraft.guestDocument.replace(/\D/g, "")
-    const normPass1 = formatPassport(guestDraft.guestDocument)
-    if (hasDoc1) {
-      if (guestDraft.docType === "passport" && normPass1.replace(/[^A-Z0-9]/g, "").length < 5) {
-        toast({ title: "Passaporte do Hóspede 1 inválido", variant: "destructive" })
-        return
-      }
-      if (guestDraft.docType === "cpf" && !isValidBrazilianCpf(cleanDoc1)) {
-        toast({ title: "CPF do Hóspede 1 inválido", variant: "destructive" })
-        return
-      }
-    }
-    if (guestDraft.guestEmail.trim() && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(guestDraft.guestEmail.trim())) {
-      toast({ title: "E-mail do Hóspede 1 inválido", variant: "destructive" })
-      return
-    }
-
-    let p2Payload = ""
-    if (guestCount >= 2 && !guestDraft.guest2InformLater) {
-      if (guestDraft.guest2Name.trim().split(/\s+/).filter(Boolean).length < 2) {
-        toast({
-          title: "Nome do Hóspede 2 obrigatório",
-          description: "Informe nome e sobrenome do Hóspede 2 ou marque 'Informar depois'.",
-          variant: "destructive",
-        })
-        return
-      }
-      const p2 = normalizePhoneForPost(guestDraft.guest2Phone)
-      if (p2.digits.length < (p2.isIntl ? 8 : 10)) {
-        toast({
-          title: "WhatsApp do Hóspede 2 obrigatório",
-          description: "Informe o WhatsApp com DDD do Hóspede 2 ou marque 'Informar depois'.",
-          variant: "destructive",
-        })
-        return
-      }
-      p2Payload = p2.payload
-      const d2 = guestDraft.guest2Document.replace(/\D/g, "")
-      if (d2.length > 0 && !isValidBrazilianCpf(d2)) {
-        toast({ title: "CPF do Hóspede 2 inválido", variant: "destructive" })
-        return
-      }
-    }
-
-    let p3Payload = ""
-    if (guestCount >= 3 && !guestDraft.guest3InformLater) {
-      if (guestDraft.guest3Name.trim().split(/\s+/).filter(Boolean).length < 2) {
-        toast({
-          title: "Nome do Hóspede 3 obrigatório",
-          description: "Informe nome e sobrenome do Hóspede 3 ou marque 'Informar depois'.",
-          variant: "destructive",
-        })
-        return
-      }
-      const p3 = normalizePhoneForPost(guestDraft.guest3Phone)
-      if (p3.digits.length < (p3.isIntl ? 8 : 10)) {
-        toast({
-          title: "WhatsApp do Hóspede 3 obrigatório",
-          description: "Informe o WhatsApp com DDD do Hóspede 3 ou marque 'Informar depois'.",
-          variant: "destructive",
-        })
-        return
-      }
-      p3Payload = p3.payload
-      const d3 = guestDraft.guest3Document.replace(/\D/g, "")
-      if (d3.length > 0 && !isValidBrazilianCpf(d3)) {
-        toast({ title: "CPF do Hóspede 3 inválido", variant: "destructive" })
-        return
-      }
-    }
-
-    const reqPhoneCands = [
-      requester?.whatsapp,
-      requester?.phone,
-      summary?.requesterPhone,
-      item?.requesterInfo?.whatsapp,
-      item?.requesterInfo?.phone,
-      item?.requesterPhone,
-      item?.agencyAgentPhone,
-    ].filter(Boolean) as string[]
-    const activeIdx = activeItems.findIndex(
-      (it) => String(it?.id || it?.code) === String(item?.id || item?.code)
-    )
-    const allowRequesterAsG1Draft = Boolean(
-      guestDraft.requesterIsGuest1 &&
-      activeIdx <= 0 &&
-      (!item?.packageIndex || Number(item.packageIndex) === 1)
-    )
-
-    if (!allowRequesterAsG1Draft && reqPhoneCands.some((rp) => phonesMatchBr(p1.payload, rp))) {
-      toast({
-        title: "WhatsApp do solicitante não permitido",
-        description:
-          "Você informou o número do solicitante para o Hóspede 1 deste flat. Informe o WhatsApp real do hóspede (ou marque que você ficará no 1º flat).",
-        variant: "destructive",
-      })
-      return
-    }
-
-    if (p2Payload) {
-      if (phonesMatchBr(p2Payload, p1.payload)) {
-        toast({
-          title: "WhatsApp repetido no Hóspede 2",
-          description: "O WhatsApp do Hóspede 2 não pode ser igual ao do Hóspede 1.",
-          variant: "destructive",
-        })
-        return
-      }
-      if (reqPhoneCands.some((rp) => phonesMatchBr(p2Payload, rp))) {
-        toast({
-          title: "WhatsApp do solicitante no Hóspede 2",
-          description: "O WhatsApp do Hóspede 2 não pode ser o número do solicitante.",
-          variant: "destructive",
-        })
-        return
-      }
-    }
-
-    if (p3Payload) {
-      if (phonesMatchBr(p3Payload, p1.payload) || (p2Payload && phonesMatchBr(p3Payload, p2Payload))) {
-        toast({
-          title: "WhatsApp repetido no Hóspede 3",
-          description: "O WhatsApp do Hóspede 3 deve ser diferente do Hóspede 1 e 2.",
-          variant: "destructive",
-        })
-        return
-      }
-      if (reqPhoneCands.some((rp) => phonesMatchBr(p3Payload, rp))) {
-        toast({
-          title: "WhatsApp do solicitante no Hóspede 3",
-          description: "O WhatsApp do Hóspede 3 não pode ser o número do solicitante.",
-          variant: "destructive",
-        })
-        return
-      }
-    }
-
-    const conflictingOtherItem = activeItems.find((other) => {
-      if (!other || String(other.id || other.code) === String(item?.id || item?.code)) return false
-      if (other.guestPending || other.informGuestsLater) return false
-      const otherGuestName = String(other.guestName || other.guests?.[0]?.name || "").trim()
-      if (!otherGuestName || /a definir|informar depois|pendente|^h[óo]spede\s*\d*$/i.test(otherGuestName)) {
-        return false
-      }
-      const otherPhones = [
-        other.guestPhone,
-        ...(Array.isArray(other.guests) ? other.guests.map((g: any) => g?.phone || g?.whatsapp) : []),
-      ].filter((p) => String(p || "").replace(/\D/g, "").length >= 8)
-      return (
-        otherPhones.some((op) => phonesMatchBr(p1.payload, op)) ||
-        (p2Payload && otherPhones.some((op) => phonesMatchBr(p2Payload, op))) ||
-        (p3Payload && otherPhones.some((op) => phonesMatchBr(p3Payload, op)))
-      )
-    })
-    if (conflictingOtherItem) {
-      toast({
-        title: "WhatsApp já utilizado em outro flat",
-        description: `Este número já está cadastrado no Flat ${conflictingOtherItem.flatNumber || conflictingOtherItem.code}. Informe o WhatsApp individual de cada hóspede.`,
-        variant: "destructive",
-      })
-      return
-    }
-
-    setSavingGuests(true)
-    try {
-      const ok1 = await checkWhatsAppForGuest(1, p1.payload)
-      if (!ok1) {
-        toast({
-          title: "Hóspede 1 sem WhatsApp ativo",
-          description: "Informe um número com conta ativa no WhatsApp.",
-          variant: "destructive",
-        })
-        setSavingGuests(false)
-        return
-      }
-      if (guestCount >= 2 && !guestDraft.guest2InformLater && p2Payload) {
-        const ok2 = await checkWhatsAppForGuest(2, p2Payload)
-        if (!ok2) {
-          toast({
-            title: "Hóspede 2 sem WhatsApp ativo",
-            description: "Informe um número com conta ativa no WhatsApp para o Hóspede 2.",
-            variant: "destructive",
-          })
-          setSavingGuests(false)
-          return
-        }
-      }
-      if (guestCount >= 3 && !guestDraft.guest3InformLater && p3Payload) {
-        const ok3 = await checkWhatsAppForGuest(3, p3Payload)
-        if (!ok3) {
-          toast({
-            title: "Hóspede 3 sem WhatsApp ativo",
-            description: "Informe um número com conta ativa no WhatsApp para o Hóspede 3.",
-            variant: "destructive",
-          })
-          setSavingGuests(false)
-          return
-        }
-      }
-
-      const isFlat1Eligible = !item.packageIndex || Number(item.packageIndex) === 1
-      const res = await fetch(`/api/pms/agency-guest-credential/${encodeURIComponent(item.code)}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          guestCount,
-          ...(isFlat1Eligible ? { requesterIsGuest1: Boolean(guestDraft.requesterIsGuest1) } : {}),
-          guestName: guestDraft.guestName.trim(),
-          guestDocument: hasDoc1 ? (guestDraft.docType === "passport" ? normPass1 : cleanDoc1) : "",
-          docType: hasDoc1 ? (guestDraft.docType === "passport" ? "Passaporte" : "CPF") : "",
-          guestPhone: p1.payload,
-          guestEmail: guestDraft.guestEmail.trim(),
-          guest2InformLater: guestCount >= 2 ? guestDraft.guest2InformLater : false,
-          guest2:
-            guestCount >= 2 && !guestDraft.guest2InformLater && guestDraft.guest2Name.trim()
-              ? {
-                  name: guestDraft.guest2Name.trim(),
-                  document: guestDraft.guest2Document.replace(/\D/g, ""),
-                  phone: p2Payload,
-                  email: guestDraft.guest2Email.trim(),
-                }
-              : null,
-          guest3InformLater: guestCount >= 3 ? guestDraft.guest3InformLater : false,
-          guest3:
-            guestCount >= 3 && !guestDraft.guest3InformLater && guestDraft.guest3Name.trim()
-              ? {
-                  name: guestDraft.guest3Name.trim(),
-                  document: guestDraft.guest3Document.replace(/\D/g, ""),
-                  phone: p3Payload,
-                  email: guestDraft.guest3Email.trim(),
-                }
-              : null,
-          guest3Name: guestCount >= 3 && !guestDraft.guest3InformLater ? guestDraft.guest3Name.trim() : "",
-          guest3Document:
-            guestCount >= 3 && !guestDraft.guest3InformLater ? guestDraft.guest3Document.replace(/\D/g, "") : "",
-          guest3Phone: guestCount >= 3 && !guestDraft.guest3InformLater ? p3Payload : "",
-          guest3Email: guestCount >= 3 && !guestDraft.guest3InformLater ? guestDraft.guest3Email.trim() : "",
-          sourceMode: "agency",
-        }),
-      })
-      const json = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        toast({
-          title: "Não foi possível salvar hóspedes",
-          description: json.error || "Verifique os dados informados.",
-          variant: "destructive",
-        })
-      } else {
-        toast({
-          title: `Hóspedes atualizados (Flat ${item.flatNumber})`,
-          description: "Os dados foram salvos e as instruções atualizadas enviadas aos hóspedes.",
-        })
-        setGuestDraft(null)
-        await fetchPortalData(locatorCode, true)
-      }
-    } catch {
-      toast({ title: "Erro de conexão", variant: "destructive" })
-    } finally {
-      setSavingGuests(false)
     }
   }
 
@@ -1521,14 +1676,17 @@ export default function RequesterPortal() {
     setCancellingHold(true)
     try {
       const qs = buildAuthQueryString()
-      const res = await fetch(`/api/pms/guest-portal/${encodeURIComponent(modTargetFlat.code)}/modify-cancel-pending${qs}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          pendingId: checkoutData.pendingId,
-          ...(isPackage ? { packageCode: locatorCode } : {}),
-        }),
-      })
+      const res = await fetch(
+        `/api/pms/guest-portal/${encodeURIComponent(modTargetFlat.code)}/modify-cancel-pending${qs}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            pendingId: checkoutData.pendingId,
+            ...(isPackage ? { packageCode: locatorCode } : {}),
+          }),
+        }
+      )
       if (res.ok) {
         setModPollingActive(false)
         setCheckoutData(null)
@@ -1536,7 +1694,8 @@ export default function RequesterPortal() {
         setModifyModalOpen(false)
         await fetchPortalData(locatorCode, true)
       }
-    } catch {} finally {
+    } catch {
+    } finally {
       setCancellingHold(false)
     }
   }
@@ -1594,7 +1753,8 @@ export default function RequesterPortal() {
         const json = await res.json().catch(() => null)
         setCancelQuote(json)
       }
-    } catch {} finally {
+    } catch {
+    } finally {
       setLoadingCancelQuote(false)
     }
   }
@@ -1662,18 +1822,21 @@ export default function RequesterPortal() {
       "",
       `📋 DETALHAMENTO POR ACOMODAÇÃO:`,
       ...activeItems.map((it) => {
-        const n = it.nights || (it.checkinDate && it.checkoutDate ? Math.max(1, differenceInDays(parseISO(it.checkoutDate), parseISO(it.checkinDate))) : 1)
-        return `• Flat ${it.flatNumber} (${it.code}): ${formatDateBr(it.checkinDate)} a ${formatDateBr(it.checkoutDate)} (${n} diária${n > 1 ? "s" : ""}) • Hóspede: ${it.guestName || "A informar"} • R$ ${formatMoney(it.totalAmount)}`
+        const n =
+          it.nights ||
+          (it.checkinDate && it.checkoutDate
+            ? Math.max(1, differenceInDays(parseISO(it.checkoutDate), parseISO(it.checkinDate)))
+            : 1)
+        return `• Flat ${it.flatNumber} (${it.code}): ${formatDateBr(it.checkinDate)} a ${formatDateBr(it.checkoutDate)} (${n} diária${n > 1 ? "s" : ""}) • Hóspede: ${cleanPlaceholderName(it.guestName) || "A informar"} • R$ ${formatMoney(it.totalAmount)}`
       }),
       "",
       `💰 TOTAL DO PACOTE: R$ ${formatMoney(totalAmount)}`,
       `✅ TOTAL PAGO / LIQUIDADO: R$ ${formatMoney(paidAmount)}`,
       pendingAmount > 0.01 ? `⏳ SALDO PENDENTE: R$ ${formatMoney(pendingAmount)}` : `✓ QUITADO INTEGRALMENTE`,
-      `CorpFlats Hospedagens Ltda • CNPJ 47.964.813/0001-65 • Campos dos Goytacazes - RJ`,
+      `CorpFlats Hospedagem Ltda • CNPJ 47.964.813/0001-65 • Campos dos Goytacazes - RJ`,
     ]
     handleCopyText(
       lines.filter(Boolean).join("\n"),
-      "receipt_copy",
       "Recibo copiado!",
       "O demonstrativo unificado foi copiado para a área de transferência."
     )
@@ -1689,33 +1852,35 @@ export default function RequesterPortal() {
   <meta charset="utf-8" />
   <title>Recibo Unificado - CorpFlats - ${locatorCode}</title>
   <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #0f172a; background: #f8fafc; padding: 24px; font-size: 13px; }
-    .container { max-width: 740px; margin: 0 auto; background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 28px 32px; }
-    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0F3D4C; padding-bottom: 14px; margin-bottom: 18px; }
-    .brand { font-size: 22px; font-weight: 900; color: #0F3D4C; }
+    @page { size: A4 portrait; margin: 16mm; }
+    body { font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; color: #1E293B; background: #F8FAFC; padding: 24px; font-size: 13px; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .container { max-width: 740px; margin: 0 auto; background: #fff; border: 1px solid #E2E8F0; border-radius: 12px; padding: 28px 32px; }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #091E26; padding-bottom: 14px; margin-bottom: 18px; }
+    .brand { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 22px; font-weight: 800; color: #0F3D4C; letter-spacing: 0.04em; }
+    .brand span { color: #C5A059; }
     .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; background: #ecfdf5; color: #047857; border: 1px solid #10b981; font-weight: 800; font-size: 11px; }
     table { width: 100%; border-collapse: collapse; margin: 14px 0; }
-    th, td { border-bottom: 1px solid #e2e8f0; padding: 8px 10px; text-align: left; }
-    th { background: #f1f5f9; font-size: 11px; text-transform: uppercase; color: #475569; }
+    th, td { border-bottom: 1px solid #E2E8F0; padding: 8px 10px; text-align: left; }
+    th { background: #F8FAFC; font-size: 11px; text-transform: uppercase; color: #475569; }
     .right { text-align: right; font-family: monospace; }
-    .total-box { background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; margin-top: 14px; }
+    .total-box { background: #F8FAFC; border: 1px solid #C5A059; border-radius: 10px; padding: 14px; display: flex; justify-content: space-between; align-items: center; margin-top: 14px; }
     @media print { .no-print { display: none !important; } body { background: #fff; padding: 0; } .container { border: none; } }
   </style>
 </head>
 <body>
   <div class="no-print" style="max-width:740px;margin:0 auto 12px;text-align:right;">
-    <button onclick="window.print()" style="padding:8px 16px;background:#0F3D4C;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;">🖨️ Imprimir / PDF</button>
+    <button onclick="window.print()" style="padding:8px 16px;background:#0F3D4C;color:#fff;border:none;border-radius:8px;font-weight:700;cursor:pointer;">Imprimir / PDF</button>
   </div>
   <div class="container">
     <div class="header">
       <div>
-        <div class="brand">CorpFlats</div>
-        <div style="font-size:11px;color:#64748b;">CorpFlats Hospedagens Ltda • CNPJ 47.964.813/0001-65<br/>Campos dos Goytacazes - RJ</div>
+        <div class="brand">CORP FL<span>Λ</span>TS</div>
+        <div style="font-size:11px;color:#64748B;">CORP FLATS HOSPEDAGEM LTDA • CNPJ 47.964.813/0001-65<br/>Edifício Soho Residence Service • Campos dos Goytacazes - RJ</div>
       </div>
       <div style="text-align:right;">
         <div class="badge">${isPaid ? "✓ PAGO & QUITADO" : "COMPROVANTE"}</div>
-        <div style="font-family:monospace;font-weight:900;font-size:14px;margin-top:6px;">${locatorCode}</div>
-        <div style="font-size:11px;color:#64748b;">Emissão: ${emissionDate}</div>
+        <div style="font-family:monospace;font-weight:900;font-size:14px;margin-top:6px;color:#091E26;">${locatorCode}</div>
+        <div style="font-size:11px;color:#64748B;">Emissão: ${emissionDate}</div>
       </div>
     </div>
     <p><strong>Solicitante:</strong> ${requesterName}${requester?.companyName ? ` • ${requester.companyName}` : ""}${requester?.document ? ` • Doc: ${requester.document}` : ""}</p>
@@ -1732,9 +1897,9 @@ export default function RequesterPortal() {
         ${activeItems
           .map(
             (it) => `<tr>
-          <td><strong>Flat ${it.flatNumber}</strong><br/><span style="font-size:11px;color:#64748b;">${it.code}</span></td>
+          <td><strong>Flat ${it.flatNumber}</strong><br/><span style="font-size:11px;color:#64748B;">${it.code}</span></td>
           <td>${formatDateBr(it.checkinDate)} a ${formatDateBr(it.checkoutDate)}</td>
-          <td>${it.guestName || "A informar"}</td>
+          <td>${cleanPlaceholderName(it.guestName) || "A informar"}</td>
           <td class="right">R$ ${formatMoney(it.totalAmount)}</td>
         </tr>`
           )
@@ -1743,10 +1908,10 @@ export default function RequesterPortal() {
     </table>
     <div class="total-box">
       <div>
-        <div style="font-size:11px;font-weight:800;color:#065f46;text-transform:uppercase;">Total Liquidado</div>
-        <div style="font-size:12px;color:#047857;">Total contratado: R$ ${formatMoney(totalAmount)}</div>
+        <div style="font-size:11px;font-weight:800;color:#0F3D4C;text-transform:uppercase;">Total Liquidado</div>
+        <div style="font-size:12px;color:#475569;">Total contratado: R$ ${formatMoney(totalAmount)}</div>
       </div>
-      <div style="font-size:22px;font-weight:900;color:#047857;font-family:monospace;">R$ ${formatMoney(paidAmount)}</div>
+      <div style="font-size:22px;font-weight:900;color:#091E26;font-family:monospace;">R$ ${formatMoney(paidAmount)}</div>
     </div>
   </div>
 </body>
@@ -1759,54 +1924,245 @@ export default function RequesterPortal() {
     }
   }
 
+  // Render Direct Payment Panel (reused in top banner for pre-reservation and in collapsed accordion if partial balance)
+  const renderDirectPaymentPanel = () => (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <button
+          type="button"
+          disabled={changingMethod}
+          onClick={() => handleChangePaymentMethod("pix")}
+          className={`p-3.5 rounded-2xl border text-left transition-all flex items-center gap-3 cursor-pointer ${
+            paymentMethodTab === "pix"
+              ? "border-emerald-600 bg-emerald-50/70 ring-2 ring-emerald-500/20"
+              : "border-[#E7E0D5] bg-[#FAF7F2]/60 hover:bg-[#FAF7F2]"
+          }`}
+        >
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold shrink-0 ${
+              paymentMethodTab === "pix" ? "bg-emerald-600 text-white" : "bg-white border border-[#E7E0D5] text-[#0F3D4C]"
+            }`}
+          >
+            <QrCode className="w-4 h-4" />
+          </div>
+          <div>
+            <span className="font-bold text-xs sm:text-sm block text-[#091E26]">
+              {hasPixDiscount
+                ? isStandardMarkup
+                  ? "PIX Instantâneo (-5%)"
+                  : "PIX com Desconto"
+                : "PIX Instantâneo"}
+            </span>
+            <span className="text-[11px] text-[#5B6673] font-mono">
+              R$ {formatMoney(pendingAmount)} • Baixa Automática
+            </span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          disabled={changingMethod}
+          onClick={() => handleChangePaymentMethod("card")}
+          className={`p-3.5 rounded-2xl border text-left transition-all flex items-center gap-3 cursor-pointer ${
+            paymentMethodTab === "card"
+              ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.05] ring-2 ring-[#C5A059]/30"
+              : "border-[#E7E0D5] bg-[#FAF7F2]/60 hover:bg-[#FAF7F2]"
+          }`}
+        >
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold shrink-0 ${
+              paymentMethodTab === "card" ? "bg-[#0F3D4C] text-[#E5C98B]" : "bg-white border border-[#E7E0D5] text-[#0F3D4C]"
+            }`}
+          >
+            <CreditCard className="w-4 h-4" />
+          </div>
+          <div>
+            <span className="font-bold text-xs sm:text-sm block text-[#091E26]">
+              Cartão de Crédito (Mercado Pago)
+            </span>
+            <span className="text-[11px] text-[#5B6673] font-mono">
+              R$ {formatMoney(cardPendingAmount)} • Parcelamento
+            </span>
+          </div>
+        </button>
+      </div>
+
+      {paymentMethodTab === "pix" && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-center space-y-4">
+          {summary?.pixCopiaECola ? (
+            <>
+              <div className="inline-block p-3 bg-white rounded-2xl border border-[#E7E0D5] shadow-2xs">
+                <img
+                  src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
+                    summary.pixCopiaECola
+                  )}`}
+                  alt="QR Code PIX Banco Inter"
+                  className="w-44 h-44 mx-auto"
+                />
+              </div>
+              <div className="max-w-xl mx-auto space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2 p-2 bg-white rounded-xl border border-[#E7E0D5] text-left">
+                  <span className="font-mono text-[11px] text-[#5B6673] truncate flex-1 min-w-[160px] px-1 select-all">
+                    {summary.pixCopiaECola}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleCopyPix}
+                    className={`min-h-[38px] px-3.5 rounded-lg text-xs font-bold gap-1.5 ${
+                      copiedPix ? "bg-emerald-600 text-white" : "bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                    }`}
+                  >
+                    {copiedPix ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedPix ? "Copiado!" : "Copiar Código PIX"}</span>
+                  </Button>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <a
+                    href={`/copiar-pix/${encodeURIComponent(locatorCode)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl border border-[#E7E0D5] bg-white hover:bg-[#F4EFE7] text-[#0F3D4C] font-bold text-xs transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 text-[#C5A059]" />
+                    <span>Abrir Página PIX</span>
+                  </a>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={handleCheckPaymentStatus}
+                    disabled={checkingPayment}
+                    className="min-h-[40px] px-4 rounded-xl text-xs font-bold border-[#E7E0D5] bg-white hover:bg-[#F4EFE7] text-[#091E26] gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin text-[#0F3D4C]" : ""}`} />
+                    <span>{checkingPayment ? "Consultando..." : "Já fiz o PIX • Verificar"}</span>
+                  </Button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="p-4 text-xs text-[#5B6673]">
+              Gerando cobrança PIX unificada...{" "}
+              <Button
+                type="button"
+                variant="link"
+                onClick={() => handleChangePaymentMethod("pix")}
+                className="text-xs font-bold text-[#0F3D4C] p-0 h-auto"
+              >
+                Gerar agora
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {paymentMethodTab === "card" && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-center space-y-3">
+          <div className="text-xs text-[#5B6673]">
+            Valor no Cartão de Crédito:{" "}
+            <strong className="text-[#091E26] font-mono text-sm">R$ {formatMoney(cardPendingAmount)}</strong>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {summary?.mpInitPoint ? (
+              <a
+                href={summary.mpInitPoint}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center justify-center gap-2 min-h-[42px] py-2.5 px-5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs shadow-sm transition-colors"
+              >
+                <CreditCard className="w-4 h-4 text-[#E5C98B]" />
+                <span>Pagar no Cartão (Mercado Pago)</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            ) : (
+              <Button
+                type="button"
+                onClick={() => handleChangePaymentMethod("card")}
+                disabled={changingMethod}
+                className="min-h-[42px] rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs gap-2"
+              >
+                <CreditCard className="w-4 h-4 text-[#E5C98B]" />
+                <span>{changingMethod ? "Gerando link..." : "Gerar Link Mercado Pago"}</span>
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleCheckPaymentStatus}
+              disabled={checkingPayment}
+              className="min-h-[42px] rounded-xl text-xs font-bold border-[#E7E0D5] bg-white hover:bg-[#F4EFE7] text-[#091E26] gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin" : ""}`} />
+              <span>Verificar Pagamento</span>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {paymentPendingFeedback && (
+        <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>
+            Pagamento ainda não compensado pelo banco. Se acabou de pagar, aguarde alguns segundos e clique em verificar novamente.
+          </span>
+        </div>
+      )}
+    </div>
+  )
+
   if (loading) {
     return <CorpFlatsSplashScreen label="Carregando Portal do Solicitante..." />
   }
 
+  // ── Manual Locator Search / Error Screen (Light Executive CorpFlats) ──
   if (!data || error) {
     const activeLocatorLabel = String(code || searchQuery || "").trim().toUpperCase()
     const isRestrictedWithCode = Boolean(accessRestricted && activeLocatorLabel)
     const supportWaHref = `https://wa.me/${finalWaNumber}?text=${encodeURIComponent(
       activeLocatorLabel
-        ? `Olá! Preciso do link autenticado do Portal do Solicitante para o localizador ${activeLocatorLabel}.`
+        ? `Olá! Preciso de ajuda com o Portal do Solicitante para o localizador ${activeLocatorLabel}.`
         : "Olá! Preciso de ajuda para acessar o Portal do Solicitante da CorpFlats."
     )}`
 
     const handleSubmitLocatorForm = (e: React.FormEvent) => {
       e.preventDefault()
-      const { locator, token } = parseLocatorAndToken(searchQuery, "")
-      if (!locator) return
+      const { locator, token, codes } = parseLocatorAndToken(searchQuery, "")
+      if (!locator && codes.length === 0) return
       setCode(locator)
-      setSearchQuery(locator)
+      setBatchCodes(codes)
+      setSearchQuery(locator || codes.join(","))
       setUrlToken(token)
-      const targetUrl = `/solicitante/${encodeURIComponent(locator)}${token ? `?t=${encodeURIComponent(token)}` : ""}`
+      const sp = new URLSearchParams()
+      if (token) sp.set("t", token)
+      if (codes.length > 0) sp.set("codes", codes.join(","))
+      const qs = sp.toString() ? `?${sp.toString()}` : ""
+      const targetUrl = locator ? `/solicitante/${encodeURIComponent(locator)}${qs}` : `/solicitante${qs}`
       if (typeof window !== "undefined") {
         window.history.replaceState(null, "", targetUrl)
       }
       setLocation(targetUrl)
-      fetchPortalData(locator, false, token)
+      fetchPortalData(locator, false, token, codes)
     }
 
     return (
-      <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] flex flex-col font-sans pb-16">
-        <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-3 shadow-2xs">
+      <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white pb-16">
+        <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs">
           <nav aria-label="Navegação principal" className="max-w-4xl mx-auto flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={() => setLocation("/reservar")}
-              className="flex items-center gap-2.5 cursor-pointer rounded-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
+              className="flex items-center gap-2.5 cursor-pointer rounded-xl hover:opacity-90 transition-opacity focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
               aria-label="Ir para o site oficial da CorpFlats"
+              translate="no"
             >
-              <CorpFlatsIcon className="w-8 h-8" />
-              <span translate="no">
-                <CorpFlatsWordmark className="text-base text-[#0F3D4C]" />
-              </span>
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
+              <CorpFlatsWordmark className="text-base sm:text-lg text-[#0F3D4C]" />
             </button>
             <a
               href={supportWaHref}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors text-xs font-bold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white transition-colors text-xs font-bold shadow-2xs"
             >
               <WhatsAppIcon className="w-3.5 h-3.5" />
               <span>WhatsApp</span>
@@ -1814,29 +2170,27 @@ export default function RequesterPortal() {
           </nav>
         </header>
 
-        <main className="flex-1 flex items-center justify-center p-4">
-          <Card className="w-full max-w-lg bg-white border border-slate-200 rounded-3xl p-6 sm:p-8 shadow-xl space-y-5">
-            <div className="text-center space-y-2.5">
-              <div className="w-14 h-14 rounded-2xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 flex items-center justify-center mx-auto shadow-md">
-                {accessRestricted ? <ShieldAlert className="w-7 h-7 text-[#C5A059]" aria-hidden="true" /> : <KeyRound className="w-7 h-7 text-[#E5C98B]" aria-hidden="true" />}
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <Card className="w-full max-w-md bg-white border border-[#E7E0D5] rounded-[26px] p-6 sm:p-8 shadow-xl shadow-[#091E26]/8 space-y-5">
+            <div className="text-center space-y-2">
+              <div className="w-14 h-14 rounded-2xl bg-[#091E26] border border-[#C5A059]/50 text-[#E5C98B] flex items-center justify-center mx-auto shadow-md">
+                {accessRestricted ? (
+                  <ShieldAlert className="w-7 h-7 text-[#C5A059]" aria-hidden="true" />
+                ) : (
+                  <KeyRound className="w-7 h-7 text-[#E5C98B]" aria-hidden="true" />
+                )}
               </div>
-              <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-[#0F3D4C] block">
-                Portal do Solicitante • Gestor de Viagem
+              <span className="block text-[10px] font-bold uppercase tracking-[0.16em] text-[#8C6D32]">
+                Portal do Solicitante • Edifício Soho
               </span>
-              <h1 className="text-xl font-extrabold tracking-tight text-[#091E26]">
-                {accessRestricted ? "Acesso Exclusivo do Solicitante" : "Localizar Pacote ou Reserva"}
+              <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#091E26]">
+                {accessRestricted ? "Acesso Exclusivo do Solicitante" : "Identificar Hóspedes da Reserva"}
               </h1>
-              <p className="text-sm text-slate-600 leading-relaxed">
+              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
                 {accessRestricted
-                  ? "Este painel financeiro e gerencial exibe tarifas, pagamentos, hóspedes e notas fiscais, sendo protegido por link autenticado enviado ao solicitante."
-                  : "Informe o código localizador ou cole o link autenticado do pacote (ex.: PKG-...) para gerenciar pagamentos, hóspedes e veículos."}
+                  ? "Solicite abaixo o reenvio do link exclusivo do solicitante ou informe o código localizador."
+                  : "Informe o código localizador da reserva ou pacote (ex.: PKG-..., RES-... ou código B2B) para informar os hóspedes de cada flat."}
               </p>
-              {isRestrictedWithCode && (
-                <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 text-xs font-mono font-bold">
-                  <span>Localizador:</span>
-                  <span>{activeLocatorLabel}</span>
-                </div>
-              )}
             </div>
 
             {error && (
@@ -1865,12 +2219,12 @@ export default function RequesterPortal() {
                   ) : accessLinkCooldown > 0 ? (
                     <>
                       <CheckCircle2 className="w-4 h-4 text-emerald-300" aria-hidden="true" />
-                      <span>Link enviado • Aguarde {accessLinkCooldown}s para reenviar</span>
+                      <span>Link enviado • Aguarde {accessLinkCooldown}s</span>
                     </>
                   ) : (
                     <>
                       <ShieldCheck className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
-                      <span>Receber link de acesso no meu WhatsApp / E-mail</span>
+                      <span>Receber link no WhatsApp / E-mail</span>
                     </>
                   )}
                 </Button>
@@ -1878,97 +2232,65 @@ export default function RequesterPortal() {
                 {accessLinkFeedback && (
                   <div
                     role={accessLinkFeedback.type === "error" ? "alert" : "status"}
-                    aria-live="polite"
                     className={
                       accessLinkFeedback.type === "success"
-                        ? "p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs sm:text-sm text-emerald-900 flex items-start gap-2.5 leading-relaxed"
-                        : "p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs sm:text-sm text-rose-900 flex items-start gap-2.5 leading-relaxed"
+                        ? "p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-start gap-2"
+                        : "p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 flex items-start gap-2"
                     }
                   >
                     {accessLinkFeedback.type === "success" ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" aria-hidden="true" />
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
                     ) : (
-                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                      <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                     )}
                     <span>{accessLinkFeedback.message}</span>
                   </div>
                 )}
-
-                <a
-                  href={supportWaHref}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-full min-h-[48px] px-4 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-900 font-bold text-sm inline-flex items-center justify-center gap-2 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0F3D4C]"
-                >
-                  <WhatsAppIcon className="w-4 h-4 text-[#008069]" />
-                  <span>Pedir ajuda no WhatsApp da CorpFlats</span>
-                </a>
-
-                <div className="pt-1 text-center">
-                  <button
-                    type="button"
-                    aria-expanded={showManualLocatorForm}
-                    aria-controls="requester-manual-locator-form"
-                    onClick={() => setShowManualLocatorForm((prev) => !prev)}
-                    className="text-xs font-semibold text-[#0F3D4C] hover:text-[#091E26] underline underline-offset-4 py-2 px-3 rounded-lg cursor-pointer"
-                  >
-                    {showManualLocatorForm
-                      ? "Ocultar campo de link ou outro localizador"
-                      : "Possui o link completo com token ou outro localizador?"}
-                  </button>
-                </div>
               </div>
             )}
 
-            {(!isRestrictedWithCode || showManualLocatorForm) && (
-              <form
-                id="requester-manual-locator-form"
-                onSubmit={handleSubmitLocatorForm}
-                className="space-y-3 pt-1"
-              >
-                <div className="space-y-1.5 text-left">
-                  <Label htmlFor="requester-locator-input" className="text-xs font-bold text-[#091E26]">
-                    {isRestrictedWithCode ? "Link completo autenticado ou localizador" : "Código localizador ou link autenticado"}
-                  </Label>
-                  <p id="requester-locator-hint" className="text-xs text-slate-500">
-                    {isRestrictedWithCode
-                      ? "Cole o link completo recebido no WhatsApp/e-mail (com ?t=...) ou informe outro código."
-                      : "Exemplo: PKG-965508 ou o link completo enviado no WhatsApp."}
-                  </p>
+            <form onSubmit={handleSubmitLocatorForm} className="space-y-4">
+              <div className="space-y-1.5 text-left">
+                <Label htmlFor="requester-locator-input" className="text-xs font-bold text-[#091E26]">
+                  Localizador da Reserva, Pacote ou Link:
+                </Label>
+                <div className="relative">
                   <Input
                     id="requester-locator-input"
                     name="locator"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Ex: PKG-965508 ou cole o link completo"
-                    aria-describedby="requester-locator-hint"
-                    aria-invalid={Boolean(error) && !accessRestricted}
+                    placeholder="Ex: PKG-965508 ou RES-211-0045"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
                     enterKeyHint="go"
                     required
-                    className="min-h-[48px] rounded-xl font-mono text-base border-slate-300 focus-visible:ring-[#0F3D4C]"
+                    className="pl-10 min-h-[48px] text-sm rounded-xl bg-[#FAF7F2] focus:bg-white border-[#E7E0D5] text-[#091E26] font-mono font-bold focus-visible:ring-[#0F3D4C]"
+                    autoFocus
                   />
+                  <Search className="w-4 h-4 text-[#8C6D32] absolute left-3.5 top-3.5" aria-hidden="true" />
                 </div>
-                <Button
-                  type="submit"
-                  className="w-full min-h-[48px] rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-sm gap-2 cursor-pointer"
-                >
-                  <Search className="w-4 h-4" aria-hidden="true" />
-                  <span>Abrir Portal do Solicitante</span>
-                </Button>
-              </form>
-            )}
+              </div>
+
+              <Button
+                type="submit"
+                disabled={!searchQuery.trim()}
+                className="w-full min-h-[48px] bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-sm rounded-xl shadow-md gap-2 cursor-pointer"
+              >
+                <Search className="w-4 h-4 text-[#E5C98B]" aria-hidden="true" />
+                <span>Abrir Portal do Solicitante</span>
+              </Button>
+            </form>
 
             {code && !code.toUpperCase().startsWith("PKG-") && (
               <Button
                 type="button"
                 variant="outline"
                 onClick={() => setLocation(`/minha-reserva/${encodeURIComponent(code)}`)}
-                className="w-full min-h-[44px] rounded-xl text-xs font-bold border-slate-300 text-[#0F3D4C] hover:bg-slate-50 cursor-pointer"
+                className="w-full min-h-[44px] rounded-xl text-xs font-bold border-[#E7E0D5] bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] cursor-pointer"
               >
-                Ir para Área do Hóspede ({code})
+                Sou o próprio hóspede • Ir para Minha Reserva ({code})
               </Button>
             )}
           </Card>
@@ -1977,34 +2299,40 @@ export default function RequesterPortal() {
     )
   }
 
+  // Status badge for collapsed secondary Accordion trigger (full access only)
+  const secondaryFinancialStatusBadge = isAllCancelled
+    ? { label: "Cancelado", cls: "bg-rose-50 text-rose-700 border-rose-200" }
+    : isAllExpired
+      ? { label: "Expirado", cls: "bg-amber-50 text-amber-800 border-amber-200" }
+      : isPaid
+        ? { label: isOtaPackage ? `✓ Pago (${otaChannelLabel})` : "✓ Quitado", cls: "bg-emerald-50 text-emerald-800 border-emerald-200" }
+        : isOtaPayAtProperty
+          ? { label: "Acerto no Check-in", cls: "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45" }
+          : isFaturadoBoleto
+            ? { label: "Faturado", cls: "bg-[#F4EFE7] text-[#0F3D4C] border-[#C5A059]/45" }
+            : { label: "Pagamento Pendente", cls: "bg-amber-50 text-amber-800 border-amber-200" }
+
   return (
-    <div className="min-h-screen bg-slate-50/70 text-slate-900 flex flex-col font-sans pb-20 w-full max-w-full overflow-x-hidden">
-      {/* ── Top Navbar ── */}
-      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-8 py-2.5 sm:py-3 shadow-2xs">
-        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
+    <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans pb-24 selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
+      {/* ── Clean Sticky Light Navbar (CorpFlats Light Executive) ── */}
+      <nav className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-[#E7E0D5] px-3.5 sm:px-8 py-2.5 sm:py-3 shadow-2xs w-full max-w-full">
+        <div className="max-w-4xl mx-auto flex items-center justify-between gap-2 sm:gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9 shrink-0" />
+            <span translate="no" className="shrink-0">
+              <CorpFlatsIcon className="w-8 h-8 sm:w-9 sm:h-9" />
+            </span>
             <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <CorpFlatsWordmark className="text-sm sm:text-base text-[#0F3D4C] leading-none" />
-                <Badge className="bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold px-2 py-0.5">
-                  Gestor de Viagem
-                </Badge>
-                {isAllCancelled ? (
-                  <Badge className="bg-rose-600 text-white text-[10px] font-bold">✕ Cancelado</Badge>
-                ) : isAllExpired ? (
-                  <Badge className="bg-amber-600 text-white text-[10px] font-bold">⏳ Expirado</Badge>
-                ) : isPaid ? (
-                  <Badge className="bg-emerald-600 text-white text-[10px] font-bold">✓ Quitado</Badge>
-                ) : isFaturadoBoleto ? (
-                  <Badge className="bg-indigo-600 text-white text-[10px] font-bold">🏦 Faturado</Badge>
-                ) : (
-                  <Badge className="bg-amber-600 text-white text-[10px] font-bold">⏳ Pagamento Pendente</Badge>
-                )}
+              <div className="flex items-center gap-2">
+                <span translate="no" className="shrink-0">
+                  <CorpFlatsWordmark className="text-sm sm:text-base md:text-lg text-[#0F3D4C] leading-none" />
+                </span>
               </div>
-              <span className="text-[11px] text-slate-500 font-mono block truncate mt-0.5">
-                Localizador: <strong className="text-slate-800">{locatorCode}</strong>
-              </span>
+              {locatorCode && (
+                <span className="text-[10.5px] sm:text-[11px] text-[#5B6673] font-mono font-medium block mt-0.5 truncate">
+                  <span className="hidden sm:inline">Localizador: </span>
+                  <strong className="text-[#091E26] font-bold">{locatorCode}</strong>
+                </span>
+              )}
             </div>
           </div>
 
@@ -2025,7 +2353,7 @@ export default function RequesterPortal() {
               href={whatsappUrl}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1.5 min-h-9 py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-xs shrink-0"
+              className="inline-flex items-center gap-1.5 min-h-9 py-2 px-3 sm:px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-2xs shrink-0 transition-colors"
             >
               <WhatsAppIcon className="w-4 h-4 shrink-0" />
               <span>WhatsApp</span>
@@ -2034,76 +2362,60 @@ export default function RequesterPortal() {
         </div>
       </nav>
 
-      <main className="max-w-5xl w-full mx-auto px-4 py-6 sm:py-8 space-y-6">
-        {/* ── 1. Cabeçalho Exclusivo do Solicitante ── */}
-        <Card className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border border-[#C5A059]/45 rounded-3xl p-6 sm:p-8 shadow-xl space-y-4">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <main className="max-w-4xl w-full mx-auto px-3.5 sm:px-6 py-5 sm:py-7 space-y-5">
+        {/* ── 1. Compact Dark Executive Hero Banner ── */}
+        <section className="rounded-[24px] bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] border border-[#C5A059]/45 text-white p-5 sm:p-7 shadow-lg space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-[#E5C98B] bg-[#C5A059]/15 border border-[#C5A059]/35 px-3 py-1 rounded-full">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                Portal do Solicitante • Gestor de Viagem
+              <span className="inline-flex items-center gap-1.5 text-[10.5px] font-bold uppercase tracking-[0.16em] text-[#E5C98B] bg-[#C5A059]/15 border border-[#C5A059]/35 px-3 py-1 rounded-full">
+                <ShieldCheck className="w-3.5 h-3.5 text-[#C5A059]" aria-hidden="true" />
+                Portal do Solicitante
               </span>
-              <h1 className="text-2xl sm:text-3xl font-black tracking-tight text-white">
+              <h1 className="text-xl sm:text-2xl font-extrabold tracking-tight text-white">
                 Olá, {requesterName}!
               </h1>
-              <p className="text-xs sm:text-sm text-slate-200/90">
-                {requester?.companyName ? (
+              <p className="text-xs sm:text-sm text-slate-200/90 leading-relaxed max-w-xl">
+                {companyOrAgencyName && companyOrAgencyName.toLowerCase() !== requesterName.toLowerCase() ? (
                   <>
-                    Empresa / Agência: <strong className="text-white">{requester.companyName}</strong> •{" "}
+                    <strong className="text-white">{companyOrAgencyName}</strong> •{" "}
                   </>
                 ) : null}
-                Gerencie em um só lugar pagamentos, notas fiscais, dados dos hóspedes, veículos e links individuais sem valores.
+                Informe o nome e o WhatsApp de cada hóspede nos flats abaixo. Você pode salvar parcialmente e editar sempre que precisar.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {locatorCode && (
+                <div className="px-3.5 py-2 rounded-2xl bg-white/10 border border-white/15 text-xs">
+                  <span className="text-[10px] uppercase tracking-wider text-[#E5C98B] block font-bold">
+                    Localizador
+                  </span>
+                  <span className="font-mono font-extrabold text-sm text-white">{locatorCode}</span>
+                </div>
+              )}
               <div className="px-3.5 py-2 rounded-2xl bg-white/10 border border-white/15 text-xs">
                 <span className="text-[10px] uppercase tracking-wider text-[#E5C98B] block font-bold">
-                  Localizador
+                  Acomodações
                 </span>
-                <span className="font-mono font-black text-sm text-white">{locatorCode}</span>
-              </div>
-              <div className="px-3.5 py-2 rounded-2xl bg-white/10 border border-white/15 text-xs">
-                <span className="text-[10px] uppercase tracking-wider text-[#E5C98B] block font-bold">
-                  Flats Ativos
-                </span>
-                <span className="font-black text-sm text-white">
-                  {activeItems.length} {activeItems.length === 1 ? "Flat" : "Flats"}
-                  {items.length > activeItems.length ? ` (de ${items.length})` : ""}
+                <span className="font-extrabold text-sm text-white">
+                  {activeItems.length > 0 ? activeItems.length : items.length}{" "}
+                  {(activeItems.length > 0 ? activeItems.length : items.length) === 1 ? "Flat" : "Flats"}
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Cronômetro de Pré-Reserva se pendente */}
-          {hasUnpaidPreReservation && holdExpiresAt && (
-            <div className="p-4 rounded-2xl bg-amber-50/95 border border-amber-300 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5">
-                <Clock className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-                <div className="text-xs space-y-0.5">
-                  <span className="font-black block text-sm">
-                    ⏳ Pré-reserva garantida até {formatDateTimeBr(holdExpiresAt)}
-                  </span>
-                  <span className="text-amber-900 block">
-                    Conclua o pagamento dentro do prazo abaixo para confirmar os apartamentos e liberar os links de check-in dos hóspedes.
-                  </span>
-                </div>
-              </div>
-              <HoldCountdownBadge expiresAt={holdExpiresAt} onExpire={() => fetchPortalData(locatorCode, true)} />
-            </div>
-          )}
-
           {isAllExpired && (
             <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <div>
-                <strong className="font-black block text-sm">⏳ Pré-Reserva Expirada</strong>
+                <strong className="font-extrabold block text-sm">⏳ Pré-Reserva Expirada</strong>
                 <span>O prazo de pagamento encerrou. Fale com nossa equipe no WhatsApp para verificar disponibilidade e reativar.</span>
               </div>
               <a
                 href={whatsappUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
+                className="inline-flex items-center justify-center gap-2 min-h-[40px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold shrink-0"
               >
                 <WhatsAppIcon className="w-4 h-4" />
                 <span>Reativar no WhatsApp</span>
@@ -2113,39 +2425,18 @@ export default function RequesterPortal() {
 
           {isAllCancelled && (
             <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-900 text-xs">
-              <strong className="font-black block text-sm">✕ Reservas Canceladas</strong>
-              <span>Todas as acomodações deste localizador foram canceladas e as cobranças suspensas.</span>
+              <strong className="font-extrabold block text-sm">✕ Reservas Canceladas</strong>
+              <span>Todas as acomodações deste localizador foram canceladas.</span>
             </div>
           )}
 
-          {/* Atalho direto para o Painel Completo do Solicitante (Todas as Reservas + Aba Financeiro) */}
-          {data?.financialHubUrl && (
-            <div className="pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs text-white/90">
-                <span className="font-bold text-[#E5C98B] block">Central do Solicitante • Boletos, Notas e Histórico</span>
-                <span className="text-[11px] text-white/75">
-                  Consulte todas as suas reservas, boletos (Pago, Pendente, Em Atraso) e NFS-e em um só lugar.
-                </span>
-              </div>
-              <Button
-                type="button"
-                onClick={() => setLocation(data.financialHubUrl)}
-                className="bg-white hover:bg-slate-100 text-[#091E26] font-black text-xs rounded-xl h-9 px-4 gap-1.5 shadow-md shrink-0"
-              >
-                <Receipt className="w-3.5 h-3.5 text-[#0F3D4C]" />
-                <span>Ver Todas as Reservas &amp; Financeiro</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Button>
-            </div>
-          )}
-
-          {/* Atalho direto caso o próprio solicitante seja Hóspede 1 em algum flat do pacote ou tenha reserva pessoal separada */}
-          {(myGuestFlats.length > 0 || separateOwnStays.length > 0) && (
-            <div className="pt-2 border-t border-white/15 space-y-3">
+          {/* Atalho "Acessar minha hospedagem" — apenas quando accessScope === "full" e o solicitante está hospedado */}
+          {isFullAccess && (myGuestFlats.length > 0 || separateOwnStays.length > 0) && (
+            <div className="pt-3 border-t border-white/15 space-y-2.5">
               {myGuestFlats.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <span className="text-xs text-[#E5C98B] font-medium">
-                    Você também está hospedado como titular nesta viagem:
+                    Você também está hospedado(a) nesta reserva:
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {myGuestFlats.map((it) => {
@@ -2155,8 +2446,7 @@ export default function RequesterPortal() {
                           key={it.code}
                           type="button"
                           onClick={() => openGuestStayWithReturn(`/minha-reserva/${encodeURIComponent(it.code)}`)}
-                          aria-label={`${btnLabel} — reserva ${it.code}`}
-                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-black text-xs rounded-xl min-h-10 px-4 py-2 gap-1.5 shadow-md"
+                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs rounded-xl min-h-[40px] px-4 py-2 gap-1.5 shadow-md"
                         >
                           <User className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>{btnLabel}</span>
@@ -2169,17 +2459,14 @@ export default function RequesterPortal() {
               )}
 
               {separateOwnStays.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <span className="text-xs text-[#E5C98B] font-medium">
-                    Você também possui {separateOwnStays.length === 1 ? "outra hospedagem pessoal ativa ou futura" : "outras hospedagens pessoais ativas ou futuras"}:
+                    Você também possui {separateOwnStays.length === 1 ? "outra hospedagem pessoal" : "outras hospedagens pessoais"}:
                   </span>
                   <div className="flex flex-wrap gap-2">
                     {separateOwnStays.map((stay) => {
-                      const periodTag = stay.isToday || stay.isInHouse
-                        ? "Hoje"
-                        : stay.checkinDate
-                          ? formatDateBr(stay.checkinDate)
-                          : ""
+                      const periodTag =
+                        stay.isToday || stay.isInHouse ? "Hoje" : stay.checkinDate ? formatDateBr(stay.checkinDate) : ""
                       const btnLabel = `Acessar minha hospedagem (Flat ${stay.flatNumber}${periodTag ? ` • ${periodTag}` : ""})`
                       return (
                         <Button
@@ -2190,8 +2477,7 @@ export default function RequesterPortal() {
                               stay.guestPortalUrl || `/minha-reserva/${encodeURIComponent(stay.code)}`
                             )
                           }
-                          aria-label={`${btnLabel} — reserva ${stay.code}`}
-                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-black text-xs rounded-xl min-h-10 px-4 py-2 gap-1.5 shadow-md"
+                          className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs rounded-xl min-h-[40px] px-4 py-2 gap-1.5 shadow-md"
                         >
                           <User className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>{btnLabel}</span>
@@ -2204,747 +2490,411 @@ export default function RequesterPortal() {
               )}
             </div>
           )}
-        </Card>
+        </section>
 
-        {/* ── 2. Card Financeiro Unificado (Exclusivo do Solicitante) ── */}
-        {!isAllCancelled && !isAllExpired && (
-          <Card className="bg-white rounded-3xl border border-slate-200/90 shadow-md p-5 sm:p-7 space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-10 h-10 rounded-2xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
-                  <Receipt className="w-5 h-5" />
+        {/* ── 2. Pending Direct Payment Banner (ONLY if accessScope === "full" AND hasUnpaidPreReservation) ── */}
+        {isFullAccess && hasUnpaidPreReservation && (
+          <Card className="rounded-[24px] bg-white border border-[#C5A059]/60 p-5 sm:p-6 shadow-md space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#EFEAE2]">
+              <div className="flex items-start gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center shrink-0">
+                  <Clock className="w-5 h-5" />
                 </div>
                 <div>
-                  <h2 className="text-base sm:text-lg font-black text-slate-900">
-                    Financeiro Unificado • Pagamento, Recibo & NFS-e
+                  <h2 className="text-sm sm:text-base font-extrabold text-[#091E26]">
+                    Pagamento Pendente para Confirmar {isPackage ? "o Pacote" : "a Reserva"}
                   </h2>
-                  <span className="text-xs text-slate-500">
-                    Visível exclusivamente para o Solicitante (nunca exibido nos portais individuais dos hóspedes)
-                  </span>
+                  <p className="text-xs text-[#5B6673]">
+                    {holdExpiresAt
+                      ? `Pré-reserva garantida até ${formatDateTimeBr(holdExpiresAt)}. Conclua abaixo para confirmar.`
+                      : "Conclua o pagamento abaixo para confirmar as acomodações e liberar os check-ins."}
+                  </p>
                 </div>
               </div>
-
-              <Badge
-                className={
-                  isPaid
-                    ? "bg-emerald-600 text-white font-bold text-xs px-3 py-1"
-                    : isOtaPayAtProperty
-                      ? "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/50 font-bold text-xs px-3 py-1"
-                      : isFaturadoBoleto
-                        ? "bg-indigo-600 text-white font-bold text-xs px-3 py-1"
-                        : "bg-amber-600 text-white font-bold text-xs px-3 py-1"
-                }
-              >
-                {isPaid
-                  ? (isOtaPackage ? `✓ Pago via ${otaChannelLabel}` : "✓ Pago Integralmente")
-                  : isOtaPayAtProperty
-                    ? `🏨 Confirmada • Pagamento no Check-in`
-                    : isFaturadoBoleto
-                      ? "🏦 Faturado Corporativo"
-                      : `⏳ Pendente PIX: R$ ${formatMoney(pendingAmount)}`}
-              </Badge>
-            </div>
-
-            {/* Resumo de valores */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  Valor Total {isPackage ? "do Pacote" : "da Reserva"}{" "}
-                  {isOtaPackage
-                    ? `(${otaChannelLabel})`
-                    : hasPixDiscount
-                      ? (isStandardMarkup ? "(PIX -5%)" : "(PIX)")
-                      : "(PIX)"}
-                </span>
-                <span className="text-lg font-black text-slate-900 font-mono block mt-0.5">
-                  R$ {formatMoney(totalAmount)}
-                </span>
-              </div>
-              <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200">
-                <span className="text-[10px] font-bold uppercase text-emerald-800 block">Valor Pago</span>
-                <span className="text-lg font-black text-emerald-700 font-mono block mt-0.5">
-                  R$ {formatMoney(paidAmount)}
-                </span>
-              </div>
-              <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200/80">
-                <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  {pendingAmount > 0.01
-                    ? (isOtaPackage ? `Acerto no Check-in (${otaChannelLabel})` : "Saldo Pendente (Cartão)")
-                    : "Saldo Restante"}
-                </span>
-                <span className="text-lg font-black text-slate-900 font-mono block mt-0.5">
-                  {pendingAmount > 0.01
-                    ? (isOtaPackage
-                        ? `R$ ${formatMoney(pendingAmount)}`
-                        : `R$ ${formatMoney(pendingAmount)} (Cartão R$ ${formatMoney(cardPendingAmount)})`)
-                    : "R$ 0,00"}
-                </span>
-              </div>
+              {holdExpiresAt && (
+                <HoldCountdownBadge expiresAt={holdExpiresAt} onExpire={() => fetchPortalData(locatorCode, true)} />
+              )}
             </div>
 
             {paymentSuccessNotice && (
-              <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs flex items-center gap-2.5">
+              <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center gap-2.5">
                 <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
                 <div>
                   <strong className="block text-sm">Pagamento Confirmado!</strong>
-                  <span>A compensação foi identificada e todas as acomodações ativas estão confirmadas.</span>
+                  <span>Todas as acomodações ativas foram confirmadas.</span>
                 </div>
               </div>
             )}
 
-            {/* Status Faturado */}
-            {!isPaid && isFaturadoBoleto && (
-              <div className="p-4 rounded-2xl bg-indigo-50/80 border border-indigo-200 text-xs text-indigo-950 space-y-1">
-                <div className="font-bold text-sm flex items-center gap-2">
-                  <Building2 className="w-4 h-4 text-indigo-700" />
-                  <span>Reserva Confirmada • Faturamento Corporativo (Boleto a Prazo)</span>
-                </div>
-                <p className="text-indigo-800 leading-relaxed">
-                  Valor total programado para faturamento: <strong>R$ {formatMoney(totalAmount)}</strong> conforme condições comerciais acordadas. Os hóspedes já estão confirmados e liberados.
-                </p>
-              </div>
-            )}
-
-            {/* Status Reserva OTA com Pagamento na Propriedade */}
-            {!isPaid && isOtaPayAtProperty && (
-              <div className="p-4 rounded-2xl bg-[#091E26] border border-[#C5A059]/45 text-xs text-slate-100 space-y-1.5">
-                <div className="font-bold text-sm flex items-center gap-2 text-[#E5C98B]">
-                  <Building2 className="w-4 h-4 text-[#C5A059]" />
-                  <span>
-                    Reserva Confirmada ({String(summary?.channel || "").toLowerCase().includes("airbnb") ? "Airbnb" : "Booking.com"}) • Pagamento no Check-in
-                  </span>
-                </div>
-                <p className="text-slate-200 leading-relaxed">
-                  Valor total da reserva: <strong className="text-white">R$ {formatMoney(totalAmount)}</strong> (acerto diretamente na hospedagem conforme condições da plataforma). Identifique os hóspedes de cada flat abaixo para liberar o acesso na portaria 24h.
-                </p>
-              </div>
-            )}
-
-            {/* Painel de Pagamento Pendente (PIX + Cartão) */}
-            {!isPaid && !isFaturadoBoleto && !isOtaPayAtProperty && (
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    disabled={changingMethod}
-                    onClick={() => handleChangePaymentMethod("pix")}
-                    className={`p-3.5 rounded-2xl border text-left transition-all flex items-center gap-3 ${
-                      paymentMethodTab === "pix"
-                        ? "border-emerald-600 bg-emerald-50/70 ring-2 ring-emerald-500/25"
-                        : "border-slate-200 hover:bg-slate-50"
-                    }`}
-                  >
-                    <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold shrink-0 ${
-                        paymentMethodTab === "pix" ? "bg-emerald-600 text-white" : "bg-slate-100 text-slate-600"
-                      }`}
-                    >
-                      <QrCode className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="font-bold text-xs sm:text-sm block text-slate-900">
-                        {hasPixDiscount
-                          ? (isStandardMarkup ? "PIX Instantâneo (-5%)" : "PIX com Desconto")
-                          : "PIX Instantâneo"}
-                      </span>
-                      <span className="text-[11px] text-slate-600 font-mono">
-                        R$ {formatMoney(pendingAmount)} • Baixa Automática
-                      </span>
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={changingMethod}
-                    onClick={() => handleChangePaymentMethod("card")}
-                    className={`p-3.5 rounded-2xl border text-left transition-all flex items-center gap-3 ${
-                      paymentMethodTab === "card"
-                        ? "border-sky-600 bg-sky-50/70 ring-2 ring-sky-500/25"
-                        : "border-slate-200 hover:bg-slate-50"
-                    }`}
-                  >
-                    <div
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold shrink-0 ${
-                        paymentMethodTab === "card" ? "bg-sky-600 text-white" : "bg-slate-100 text-slate-600"
-                      }`}
-                    >
-                      <CreditCard className="w-4 h-4" />
-                    </div>
-                    <div>
-                      <span className="font-bold text-xs sm:text-sm block text-slate-900">
-                        Cartão de Crédito (Mercado Pago)
-                      </span>
-                      <span className="text-[11px] text-slate-600 font-mono">
-                        R$ {formatMoney(cardPendingAmount)} • Parcelamento
-                      </span>
-                    </div>
-                  </button>
-                </div>
-
-                {paymentMethodTab === "pix" && (
-                  <div className="p-4 sm:p-6 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-4">
-                    {summary?.pixCopiaECola ? (
-                      <>
-                        <div className="inline-block p-3 bg-white rounded-2xl border border-slate-200 shadow-xs">
-                          <img
-                            src={`https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=${encodeURIComponent(
-                              summary.pixCopiaECola
-                            )}`}
-                            alt="QR Code PIX Banco Inter"
-                            className="w-44 h-44 mx-auto"
-                          />
-                        </div>
-                        <div className="max-w-xl mx-auto space-y-2">
-                          <div className="flex flex-wrap items-center gap-2 p-2 bg-white rounded-xl border border-slate-200 text-left">
-                            <span className="font-mono text-[11px] text-slate-600 truncate flex-1 min-w-[160px] px-1 select-all">
-                              {summary.pixCopiaECola}
-                            </span>
-                            <Button
-                              type="button"
-                              size="sm"
-                              onClick={handleCopyPix}
-                              className={`h-8 px-3 rounded-lg text-xs font-bold gap-1.5 ${
-                                copiedPix ? "bg-emerald-600 text-white" : "bg-slate-900 hover:bg-slate-800 text-white"
-                              }`}
-                            >
-                              {copiedPix ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                              <span>{copiedPix ? "Copiado!" : "Copiar Código PIX"}</span>
-                            </Button>
-                          </div>
-                          <div className="flex flex-wrap items-center justify-center gap-2">
-                            <a
-                              href={`/copiar-pix/${encodeURIComponent(locatorCode)}`}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Abrir Página PIX (/copiar-pix/{locatorCode})</span>
-                            </a>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              onClick={handleCheckPaymentStatus}
-                              disabled={checkingPayment}
-                              className="h-9 px-4 rounded-xl text-xs font-bold border-slate-300 gap-1.5"
-                            >
-                              <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin text-sky-600" : ""}`} />
-                              <span>{checkingPayment ? "Consultando..." : "Já fiz o PIX • Verificar"}</span>
-                            </Button>
-                          </div>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="p-4 text-xs text-slate-600">
-                        Gerando cobrança PIX unificada...{" "}
-                        <Button
-                          type="button"
-                          variant="link"
-                          onClick={() => handleChangePaymentMethod("pix")}
-                          className="text-xs font-bold p-0 h-auto"
-                        >
-                          Gerar agora
-                        </Button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {paymentMethodTab === "card" && (
-                  <div className="p-4 sm:p-6 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-3">
-                    <div className="text-xs text-slate-600">
-                      Valor no Cartão de Crédito:{" "}
-                      <strong className="text-slate-900 font-mono text-sm">
-                        R$ {formatMoney(cardPendingAmount)}
-                      </strong>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-center gap-2.5">
-                      {summary?.mpInitPoint ? (
-                        <a
-                          href={summary.mpInitPoint}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center justify-center gap-2 py-2.5 px-5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs shadow-sm"
-                        >
-                          <CreditCard className="w-4 h-4" />
-                          <span>Pagar no Cartão (Mercado Pago)</span>
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      ) : (
-                        <Button
-                          type="button"
-                          onClick={() => handleChangePaymentMethod("card")}
-                          disabled={changingMethod}
-                          className="rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs gap-2"
-                        >
-                          <CreditCard className="w-4 h-4" />
-                          <span>{changingMethod ? "Gerando link..." : "Gerar Link Mercado Pago"}</span>
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        variant="outline"
-                        onClick={handleCheckPaymentStatus}
-                        disabled={checkingPayment}
-                        className="rounded-xl text-xs font-bold gap-1.5"
-                      >
-                        <RefreshCw className={`w-3.5 h-3.5 ${checkingPayment ? "animate-spin" : ""}`} />
-                        <span>Verificar Pagamento</span>
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {paymentPendingFeedback && (
-                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>
-                      Pagamento ainda não compensado pelo banco. Se acabou de pagar, aguarde alguns segundos e clique em verificar novamente.
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Boletos Faturados, Pré-Boletos & NFS-e Emitidas */}
-            <FinancialDocumentsSection
-              boletos={Array.isArray(data?.boletos) ? data.boletos : []}
-              preBoletos={Array.isArray(data?.preBoletos) ? data.preBoletos : []}
-              nfseInvoices={Array.isArray(data?.nfseInvoices) ? data.nfseInvoices : []}
-              title="Boletos & Notas Fiscais (NFS-e) desta Contratação"
-            />
-
-            {/* Ações Pós-Confirmação: Recibo Unificado & NFS-e Consolidada */}
-            {(isPaid || paidAmount > 0 || isFaturadoBoleto) && (
-              <div className="pt-3 border-t border-slate-100 space-y-3">
-                <div className="flex flex-wrap gap-2.5">
-                  <Button
-                    type="button"
-                    onClick={() => setReceiptModalOpen(true)}
-                    className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl h-10 px-4 gap-2"
-                  >
-                    <FileText className="w-4 h-4" />
-                    <span>Ver / Baixar Recibo Unificado</span>
-                  </Button>
-
-                  {summary?.consolidatedNfseNumber && summary?.consolidatedInvoiceId ? (
-                    <a
-                      href={`/api/nfse/danfse/${encodeURIComponent(summary.consolidatedInvoiceId)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center px-4 h-10 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs gap-2"
-                    >
-                      <Download className="w-4 h-4" />
-                      <span>Baixar NFS-e Consolidada Nº {summary.consolidatedNfseNumber}</span>
-                    </a>
-                  ) : !hasUnpaidPreReservation ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => {
-                        setNfseDoc(String(requester?.document || summary?.requesterDocument || ""))
-                        setNfseName(String(requester?.companyName || requesterName || ""))
-                        setNfseEmail(String(requester?.email || summary?.requesterEmail || ""))
-                        setNfseMessage(null)
-                        setNfseOpen((prev) => !prev)
-                      }}
-                      className="border-emerald-300 text-emerald-900 hover:bg-emerald-50 font-bold text-xs rounded-xl h-10 px-4 gap-2"
-                    >
-                      <Receipt className="w-4 h-4 text-emerald-700" />
-                      <span>Emitir NFS-e Consolidada (CPF ou CNPJ)</span>
-                    </Button>
-                  ) : null}
-                </div>
-
-                {nfseMessage && (
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800">
-                    {nfseMessage}
-                  </div>
-                )}
-
-                {nfseOpen && (
-                  <div className="p-4 rounded-2xl bg-emerald-50/60 border border-emerald-200 space-y-3">
-                    <div className="text-xs font-bold text-emerald-950">
-                      Emitir 1 NFS-e Consolidada (CPF 11 dígitos ou CNPJ 14 dígitos) para todas as diárias ativas:
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                      <Input
-                        value={nfseDoc}
-                        onChange={(e) => {
-                          setNfseDoc(e.target.value)
-                          setNfseMessage(null)
-                        }}
-                        placeholder="CPF (11 díg.) ou CNPJ (14 díg.)"
-                        className="bg-white text-xs h-9 font-mono"
-                      />
-                      <Input
-                        value={nfseName}
-                        onChange={(e) => setNfseName(e.target.value)}
-                        placeholder="Nome Completo ou Razão Social"
-                        className="bg-white text-xs h-9"
-                      />
-                      <Input
-                        value={nfseEmail}
-                        onChange={(e) => {
-                          setNfseEmail(e.target.value)
-                          setNfseMessage(null)
-                        }}
-                        placeholder="E-mail(s) para envio (separe com ;)"
-                        className="bg-white text-xs h-9"
-                      />
-                    </div>
-                    <Button
-                      type="button"
-                      disabled={emittingNfse}
-                      onClick={handleEmitConsolidatedNfse}
-                      className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs h-9 px-4 rounded-xl gap-1.5"
-                    >
-                      {emittingNfse && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                      <span>{emittingNfse ? "Emitindo NFS-e..." : "Confirmar e Emitir NFS-e Consolidada"}</span>
-                    </Button>
-                  </div>
-                )}
-              </div>
-            )}
+            {renderDirectPaymentPanel()}
           </Card>
         )}
 
-        {/* ── 3. Lista Completa de Flats & Hóspedes ── */}
-        <section id="hospedes" className="space-y-4 scroll-mt-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        {/* ── 3. Main Focus at the Top: Ultra-Clean Flats List + Direct Inline Guest Forms ── */}
+        <section id="hospedes" className="space-y-4 scroll-mt-20">
+          <div className="flex items-center justify-between gap-2 px-1">
             <div>
-              <h2 className="text-lg font-black text-slate-900 flex items-center gap-2">
-                <Layers className="w-5 h-5 text-[#0F3D4C]" />
-                <span>Acomodações & Hóspedes ({items.length})</span>
+              <h2 className="text-base sm:text-lg font-extrabold text-[#091E26] flex items-center gap-2">
+                <Layers className="w-4.5 h-4.5 text-[#0F3D4C]" aria-hidden="true" />
+                <span>Hóspedes por Flat ({items.length})</span>
               </h2>
-              <p className="text-xs text-slate-500">
-                Preencha hóspedes, cadastre veículos e copie os links sem valores para enviar diretamente a cada ocupante.
+              <p className="text-xs text-[#5B6673]">
+                Preencha nome completo e WhatsApp de quem vai se hospedar em cada apartamento.
               </p>
             </div>
-
-            {isPackage && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  onClick={() => setLocation(`/credenciamento/${encodeURIComponent(locatorCode)}`)}
-                  className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs rounded-xl h-9 px-4 gap-1.5"
-                >
-                  <Users className="w-3.5 h-3.5 text-[#E5C98B]" />
-                  <span>Credenciamento em Lote</span>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() =>
-                    handleCopyText(
-                      normalizeRelativeOrFullUrl(`/credenciamento/${encodeURIComponent(locatorCode)}`),
-                      "batch_cred",
-                      "Link de credenciamento em lote copiado!"
-                    )
-                  }
-                  className="rounded-xl h-9 px-3 text-xs font-bold gap-1.5"
-                >
-                  {copiedId === "batch_cred" ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedId === "batch_cred" ? "Copiado!" : "Copiar Link Lote"}</span>
-                </Button>
-              </div>
-            )}
           </div>
 
           <div className="space-y-4">
             {items.map((it, idx) => {
-              const opBadge = getOperationalBadgeMeta(it)
-              const guests = getNormalizedFlatGuests(it)
-              const missingFields = getMissingFieldsList(it)
-              const isInactive =
-                Boolean(it.isCancelled || it.isExpired) ||
-                ["cancelada", "cancelled", "expirada"].includes(String(it.status || "").toLowerCase())
-              const isBreakfastLinkAllowed = Boolean(
-                it.includeBreakfast &&
-                  !isInactive &&
-                  String(it.status || "").toLowerCase() === "confirmada"
+              const flatKey = getFlatKey(it, idx)
+              const draft = flatDrafts[flatKey] || buildDraftFromItem(it, idx)
+              const inactive = isFlatInactive(it)
+              const completionBadge = getFlatCompletionBadge(it)
+              const serverGuests = getNormalizedFlatGuests(it)
+              const flatDupes = duplicateMap.get(flatKey)
+
+              // Check if requester is already checked in another OVERLAPPING active flat
+              const requesterCheckedElsewhereOverlapping = items.some((other, otherIdx) => {
+                if (!other || otherIdx === idx || isFlatInactive(other)) return false
+                const otherKey = getFlatKey(other, otherIdx)
+                const otherDraft = flatDrafts[otherKey]
+                const otherChecked = otherDraft ? otherDraft.requesterIsGuest1 : Boolean(other.requesterIsGuest1)
+                if (!otherChecked) return false
+                return doStayDatesOverlap(it.checkinDate, it.checkoutDate, other.checkinDate, other.checkoutDate)
+              })
+
+              const showRequesterSelfCheckbox = Boolean(
+                !inactive &&
+                  requesterHasOwnIdentity &&
+                  (draft.requesterIsGuest1 || !requesterCheckedElsewhereOverlapping)
               )
-              const guestPortalUrlFull = normalizeRelativeOrFullUrl(
-                it.guestPortalUrl || `/minha-reserva/${encodeURIComponent(it.code)}`
+
+              const serverAlreadyHasGuest1 = Boolean(
+                serverGuests[0] &&
+                  isCompleteGuestName(serverGuests[0].name) &&
+                  isCompleteGuestPhone(serverGuests[0].phone) &&
+                  !it.guestPhoneInvalid
               )
-              const preCheckinUrlFull = normalizeRelativeOrFullUrl(
-                it.preCheckinUrl || `/pre-checkin/${encodeURIComponent(it.code)}`
-              )
-              const breakfastUrlFull = normalizeRelativeOrFullUrl(
-                it.breakfastUrl || `/cafe/${encodeURIComponent(it.code)}`
-              )
-              const nightsCount =
-                Number(it.nights) ||
-                (it.checkinDate && it.checkoutDate
-                  ? Math.max(1, differenceInDays(parseISO(it.checkoutDate), parseISO(it.checkinDate)))
-                  : 1)
+
+              const g1Draft = draft.guests[0]
+              const g1NameTyped = g1Draft.name.trim()
+              const g1PhoneMatchesRequester =
+                reqPhoneCandidates.length > 0 &&
+                !draft.requesterIsGuest1 &&
+                g1Draft.phone.replace(/\D/g, "").length >= 8 &&
+                reqPhoneCandidates.some((rp) => phonesMatchBrLocal(g1Draft.phone, rp))
 
               return (
                 <Card
-                  key={it.id || it.code || idx}
-                  className={`rounded-3xl border p-5 sm:p-6 space-y-4 shadow-sm ${
-                    isInactive ? "bg-slate-100/70 border-slate-200 opacity-80" : "bg-white border-slate-200/90"
+                  key={flatKey}
+                  className={`rounded-[24px] border p-5 sm:p-6 shadow-sm space-y-4 transition-colors ${
+                    inactive
+                      ? "bg-[#F4EFE7]/60 border-[#E7E0D5] opacity-80"
+                      : "bg-white border-[#E7E0D5]"
                   }`}
                 >
-                  {/* Cabeçalho do Flat */}
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
-                    <div className="space-y-1">
+                  {/* ── Flat Header (STRICTLY SIMPLE: Flat + Code + Dates + Occupancy + Status) ── */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-3.5 border-b border-[#EFEAE2]">
+                    <div className="space-y-1.5">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-base sm:text-lg font-black text-slate-900">
+                        <h3 className="text-base sm:text-lg font-extrabold text-[#091E26] tracking-tight">
                           Flat {it.flatNumber}
-                        </span>
-                        <span className="font-mono text-xs text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md">
-                          {it.code}
-                        </span>
-                        <Badge variant="outline" className={`text-[11px] font-bold ${opBadge.className}`}>
-                          {opBadge.label}
-                        </Badge>
-                        {it.requesterIsGuest1 && !isInactive && (
-                          <Badge className="bg-[#0F3D4C]/10 text-[#0F3D4C] border border-[#0F3D4C]/25 text-[10px] font-bold">
-                            Sua Hospedagem
-                          </Badge>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
-                        <span className="inline-flex items-center gap-1">
-                          <Calendar className="w-3.5 h-3.5 text-slate-400" />
-                          <strong>{formatDateBr(it.checkinDate)}</strong> ({it.checkinTime || "14:00"}) até{" "}
-                          <strong>{formatDateBr(it.checkoutDate)}</strong> ({it.checkoutTime || "12:00"}) •{" "}
-                          {nightsCount} {nightsCount === 1 ? "diária" : "diárias"}
-                        </span>
-                        <span>•</span>
-                        <span>{it.guestCount || 1} {(it.guestCount || 1) === 1 ? "hóspede" : "hóspedes"}</span>
-                        <span>•</span>
-                        <span>{it.includeBreakfast ? "☕ Café Incluso" : "Sem Café"}</span>
-                        <span>•</span>
-                        <span>{it.twinBeds ? "2 Camas Solteiro" : "Cama Casal"}</span>
-                        {it.extraMattress && (
-                          <>
-                            <span>•</span>
-                            <span className="font-semibold text-indigo-700">+ Colchão Extra</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="text-left sm:text-right shrink-0">
-                      <span className="text-[10px] uppercase font-bold text-slate-400 block">Valor do Flat</span>
-                      <span className="font-mono text-base font-black text-slate-900">
-                        R$ {formatMoney(it.totalAmount)}
-                      </span>
-                      {Number(it.paidAmount) > 0 && Number(it.paidAmount) < Number(it.totalAmount) - 0.01 && (
-                        <span className="block text-[11px] text-emerald-700 font-semibold">
-                          Pago: R$ {formatMoney(it.paidAmount)}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Alertas de Dados Faltantes ou WhatsApp Inválido */}
-                  {!isInactive && (it.guestPhoneInvalid || missingFields.length > 0) && (
-                    <div className="space-y-2">
-                      {it.guestPhoneInvalid && (
-                        <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div className="flex items-start gap-2">
-                            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                            <div>
-                              <strong className="font-bold block">WhatsApp inválido / sem conta ativa</strong>
-                              <span>Atualize o número do hóspede para enviarmos as instruções de check-in e acesso.</span>
-                            </div>
-                          </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            onClick={() => openGuestModal(it)}
-                            className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-xl h-8 shrink-0"
-                          >
-                            Corrigir WhatsApp
-                          </Button>
-                        </div>
-                      )}
-
-                      {missingFields.length > 0 && (
-                        <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                          <div className="flex items-start gap-2">
-                            <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                            <div>
-                              <strong className="font-bold block">Dados pendentes para o check-in</strong>
-                              <span>Pendências: {missingFields.join(", ")}.</span>
-                            </div>
-                          </div>
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openGuestModal(it)}
-                            className="border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-xs font-bold rounded-xl h-8 shrink-0"
-                          >
-                            Preencher Agora
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Hóspedes 1 / 2 / 3 */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                    {guests.map((g) => (
-                      <div
-                        key={g.index}
-                        className="p-3 rounded-2xl bg-slate-50/90 border border-slate-200/80 text-xs space-y-1"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="font-bold text-slate-500 text-[10px] uppercase tracking-wider">
-                            Hóspede {g.index}
+                        </h3>
+                        {it.code && (
+                          <span className="font-mono text-[11px] font-semibold text-[#5B6673] bg-[#FAF7F2] border border-[#E7E0D5] px-2 py-0.5 rounded-lg">
+                            {it.code}
                           </span>
-                          {g.hasCompletedCheckin ? (
-                            <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-md">
-                              ✓ Pré-Check-in
-                            </span>
-                          ) : (
-                            <span className="text-[10px] font-medium text-slate-500 bg-white border border-slate-200 px-1.5 py-0.5 rounded-md">
-                              {g.informLater ? "Informar depois" : "Pendente"}
-                            </span>
-                          )}
-                        </div>
-                        <div className="font-bold text-slate-900 truncate">
-                          {g.name || <span className="text-amber-700 italic">A informar</span>}
-                        </div>
-                        <div className="text-[11px] text-slate-600 flex items-center gap-1 truncate">
-                          <Phone className="w-3 h-3 text-slate-400 shrink-0" />
-                          <span>{g.phone ? formatPhoneDisplay(g.phone) : "WhatsApp pendente"}</span>
-                        </div>
-                        {g.document && (
-                          <div className="text-[11px] text-slate-500 font-mono truncate">
-                            Doc: {g.document}
-                          </div>
                         )}
-                        {g.email && (
-                          <div className="text-[11px] text-slate-500 flex items-center gap-1 truncate">
-                            <Mail className="w-3 h-3 text-slate-400 shrink-0" />
-                            <span className="truncate">{g.email}</span>
-                          </div>
+                        {it.b2bReservationNumber && (
+                          <span className="font-mono text-[11px] font-semibold text-[#0F3D4C] bg-[#F4EFE7] border border-[#C5A059]/35 px-2 py-0.5 rounded-lg">
+                            #{it.b2bReservationNumber}
+                          </span>
                         )}
                       </div>
-                    ))}
-                  </div>
 
-                  {/* Veículo do Flat */}
-                  <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <Car className="w-4 h-4 text-sky-700 shrink-0" />
-                      {it.vehicle?.plate ? (
-                        <span>
-                          <strong>Veículo:</strong>{" "}
-                          <span className="font-mono font-bold text-slate-900">{it.vehicle.plate}</span>
-                          {[it.vehicle.brand, it.vehicle.model, it.vehicle.color].filter(Boolean).length > 0
-                            ? ` • ${[it.vehicle.brand, it.vehicle.model, it.vehicle.color].filter(Boolean).join(" ")}`
-                            : ""}
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#475569]">
+                        <span className="inline-flex items-center gap-1.5 font-medium">
+                          <Calendar className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                          <strong className="text-[#091E26]">{formatDateBr(it.checkinDate)}</strong>
+                          <span className="text-[#8C6D32]">→</span>
+                          <strong className="text-[#091E26]">{formatDateBr(it.checkoutDate)}</strong>
                         </span>
-                      ) : (
-                        <span className="text-slate-500">Nenhum veículo cadastrado para este flat</span>
-                      )}
-                    </div>
-                    {!isInactive && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openVehicleModal(it)}
-                          className="h-8 rounded-xl text-xs font-bold gap-1.5 bg-white"
-                        >
-                          <Car className="w-3.5 h-3.5 text-sky-600" />
-                          <span>{it.vehicle?.plate ? "Editar Veículo" : "Cadastrar Veículo"}</span>
-                        </Button>
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openGuestModal(it)}
-                          className="h-8 rounded-xl text-xs font-bold gap-1.5 bg-white"
-                        >
-                          <UserPlus className="w-3.5 h-3.5 text-[#0F3D4C]" />
-                          <span>Preencher / Editar Hóspedes</span>
-                        </Button>
+                        <span className="text-[#CBD5E1]">•</span>
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#0F3D4C]">
+                          <Users className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                          <span>
+                            {draft.guestCount} {draft.guestCount === 1 ? "hóspede" : "hóspedes"}
+                          </span>
+                        </span>
                       </div>
-                    )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Badge
+                        variant="outline"
+                        className={`text-[11px] font-bold px-2.5 py-1 rounded-full ${completionBadge.className}`}
+                      >
+                        {completionBadge.label}
+                      </Badge>
+                    </div>
                   </div>
 
-                  {/* Links Rápidos s/ Valores para Copiar e Enviar ao Hóspede */}
-                  {!isInactive && (
-                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
-                      <span className="text-[11px] font-bold text-slate-500 mr-1">
-                        Links para o Hóspede (sem valores):
-                      </span>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          handleCopyText(
-                            guestPortalUrlFull,
-                            `guest_${it.code}`,
-                            `Link Área do Hóspede copiado (Flat ${it.flatNumber})`,
-                            "Este link não exibe valores financeiros para o hóspede."
-                          )
-                        }
-                        className="h-8 rounded-xl text-[11px] font-bold gap-1.5 bg-white"
-                      >
-                        {copiedId === `guest_${it.code}` ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5 text-slate-500" />
-                        )}
-                        <span>{copiedId === `guest_${it.code}` ? "Copiado!" : "Área do Hóspede"}</span>
-                      </Button>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() =>
-                          handleCopyText(
-                            preCheckinUrlFull,
-                            `pre_${it.code}`,
-                            `Link Pré-Check-in copiado (Flat ${it.flatNumber})`
-                          )
-                        }
-                        className="h-8 rounded-xl text-[11px] font-bold gap-1.5 bg-white"
-                      >
-                        {copiedId === `pre_${it.code}` ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                        ) : (
-                          <FileText className="w-3.5 h-3.5 text-indigo-600" />
-                        )}
-                        <span>{copiedId === `pre_${it.code}` ? "Copiado!" : "Pré-Check-in"}</span>
-                      </Button>
-
-                      {isBreakfastLinkAllowed && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() =>
-                            handleCopyText(
-                              breakfastUrlFull,
-                              `cafe_${it.code}`,
-                              `Link do Café da Manhã copiado (Flat ${it.flatNumber})`
-                            )
-                          }
-                          className="h-8 rounded-xl text-[11px] font-bold gap-1.5 bg-white border-amber-200 text-amber-900 hover:bg-amber-50"
-                        >
-                          {copiedId === `cafe_${it.code}` ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : (
-                            <Coffee className="w-3.5 h-3.5 text-amber-600" />
-                          )}
-                          <span>{copiedId === `cafe_${it.code}` ? "Copiado!" : "Café"}</span>
-                        </Button>
+                  {/* Inactive flat notice */}
+                  {inactive ? (
+                    <p className="text-xs text-[#5B6673]">
+                      Esta acomodação está {completionBadge.state === "cancelled" ? "cancelada" : "expirada"} e não necessita cadastro de hóspedes.
+                    </p>
+                  ) : (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        saveSingleFlat(it, idx, false)
+                      }}
+                      className="space-y-4"
+                    >
+                      {/* Invalid WhatsApp warning banner */}
+                      {it.guestPhoneInvalid && (
+                        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-900 flex items-start gap-2.5">
+                          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                          <div>
+                            <strong className="font-bold block">WhatsApp inválido / sem conta ativa</strong>
+                            <span>
+                              Corrija o número abaixo e clique em Salvar para reenviarmos o link da reserva e instruções de check-in.
+                            </span>
+                          </div>
+                        </div>
                       )}
-                    </div>
+
+                      {/* Optional checkbox: Requester is Guest 1 (works on ANY eligible flat in the package!) */}
+                      {showRequesterSelfCheckbox && (
+                        <label className="flex items-center gap-2.5 rounded-2xl bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-[#E7E0D5] px-3.5 py-2.5 cursor-pointer transition-colors">
+                          <input
+                            type="checkbox"
+                            checked={draft.requesterIsGuest1}
+                            onChange={(e) => handleToggleRequesterAsGuest1(flatKey, e.target.checked)}
+                            className="w-4 h-4 rounded accent-[#0F3D4C] shrink-0"
+                          />
+                          <span className="text-xs font-bold text-[#0F3D4C]">
+                            Eu mesmo(a) vou me hospedar neste flat
+                          </span>
+                        </label>
+                      )}
+
+                      {/* Inline Guest Blocks (exact guestCount: 1, 2 or 3 — ONLY Name + WhatsApp) */}
+                      <div className="space-y-3">
+                        {Array.from({ length: draft.guestCount }, (_, slotIdx) => {
+                          const sIdx = slotIdx as 0 | 1 | 2
+                          const slot = draft.guests[sIdx]
+                          const srvGuest = serverGuests[sIdx]
+                          const dupeInsp = flatDupes?.[sIdx]
+                          const nameConflict = dupeInsp?.byField.name
+                          const phoneConflict = dupeInsp?.byField.phone
+
+                          const trimmedName = slot.name.trim()
+                          const trimmedPhone = slot.phone.trim()
+                          const isOptionalSlot = sIdx >= 1
+                          const isBothBlank = !trimmedName && !trimmedPhone
+                          const isHalfFilled = isOptionalSlot && ((Boolean(trimmedName) && !trimmedPhone) || (!trimmedName && Boolean(trimmedPhone)))
+                          const nameIncomplete = Boolean(trimmedName) && !isCompleteGuestName(trimmedName)
+                          const isPhoneReqConflict =
+                            reqPhoneCandidates.length > 0 &&
+                            trimmedPhone.replace(/\D/g, "").length >= 8 &&
+                            reqPhoneCandidates.some((rp) => phonesMatchBrLocal(trimmedPhone, rp)) &&
+                            (sIdx > 0 || !draft.requesterIsGuest1)
+
+                          const slotSavedClean = Boolean(
+                            !draft.dirty &&
+                              srvGuest &&
+                              isCompleteGuestName(srvGuest.name) &&
+                              isCompleteGuestPhone(srvGuest.phone) &&
+                              !(sIdx === 0 && it.guestPhoneInvalid)
+                          )
+
+                          const slotLabel =
+                            draft.guestCount === 1
+                              ? "Hóspede"
+                              : sIdx === 0
+                                ? "Hóspede 1 (Titular)"
+                                : `Hóspede ${sIdx + 1} (Acompanhante)`
+
+                          return (
+                            <div
+                              key={sIdx}
+                              className="rounded-2xl bg-[#FAF7F2]/85 border border-[#E7E0D5] p-3.5 sm:p-4 space-y-3"
+                            >
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-[11px] font-extrabold uppercase tracking-[0.12em] text-[#0F3D4C]">
+                                  {slotLabel}
+                                </span>
+
+                                <div className="flex items-center gap-1.5">
+                                  {srvGuest?.hasCompletedCheckin && (
+                                    <span className="text-[10.5px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                                      ✓ Pré-check-in concluído
+                                    </span>
+                                  )}
+                                  {!srvGuest?.hasCompletedCheckin && slotSavedClean && (
+                                    <span className="text-[10.5px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                                      ✓ Salvo
+                                    </span>
+                                  )}
+                                  {isOptionalSlot && isBothBlank && (
+                                    <span className="text-[10.5px] font-semibold text-[#5B6673] bg-white border border-[#E7E0D5] px-2 py-0.5 rounded-full">
+                                      Pode informar depois
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {/* Input 1: Nome completo */}
+                                <div className="space-y-1">
+                                  <Label
+                                    htmlFor={`guest-name-${flatKey}-${sIdx}`}
+                                    className="text-xs font-bold text-[#091E26]"
+                                  >
+                                    Nome completo{sIdx === 0 ? " *" : ""}
+                                  </Label>
+                                  <Input
+                                    id={`guest-name-${flatKey}-${sIdx}`}
+                                    type="text"
+                                    value={slot.name}
+                                    onChange={(e) => updateFlatGuestField(flatKey, sIdx, "name", e.target.value)}
+                                    placeholder={sIdx === 0 ? "Nome e sobrenome do hóspede" : "Nome e sobrenome (opcional agora)"}
+                                    autoComplete="name"
+                                    className={`bg-white min-h-[44px] rounded-xl text-sm text-[#091E26] border-[#E7E0D5] focus-visible:ring-[#0F3D4C] ${
+                                      nameConflict ? "border-rose-400 focus-visible:ring-rose-500" : ""
+                                    }`}
+                                  />
+                                  {nameConflict && (
+                                    <p className="text-[11px] font-semibold text-rose-700 leading-snug">
+                                      {nameConflict.message}
+                                    </p>
+                                  )}
+                                  {!nameConflict && nameIncomplete && (
+                                    <p className="text-[11px] font-medium text-amber-700">
+                                      Informe nome e sobrenome.
+                                    </p>
+                                  )}
+                                </div>
+
+                                {/* Input 2: Telefone (WhatsApp) */}
+                                <div className="space-y-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <Label
+                                      htmlFor={`guest-phone-${flatKey}-${sIdx}`}
+                                      className="text-xs font-bold text-[#091E26] flex items-center gap-1"
+                                    >
+                                      <Phone className="w-3 h-3 text-[#C5A059]" aria-hidden="true" />
+                                      <span>Telefone (WhatsApp){sIdx === 0 ? " *" : ""}</span>
+                                    </Label>
+                                    {slot.waStatus === "checking" && (
+                                      <span className="text-[10.5px] font-semibold text-[#0F3D4C]">Verificando...</span>
+                                    )}
+                                    {slot.waStatus === "valid" && (
+                                      <span className="text-[10.5px] font-bold text-emerald-700">✓ WhatsApp ativo</span>
+                                    )}
+                                    {slot.waStatus === "invalid" && (
+                                      <span className="text-[10.5px] font-bold text-rose-600">✕ Sem WhatsApp</span>
+                                    )}
+                                  </div>
+                                  <Input
+                                    id={`guest-phone-${flatKey}-${sIdx}`}
+                                    type="tel"
+                                    value={slot.phone}
+                                    onChange={(e) => updateFlatGuestField(flatKey, sIdx, "phone", e.target.value)}
+                                    onBlur={() => {
+                                      if (slot.phone.replace(/\D/g, "").length >= 8) {
+                                        checkWhatsAppForFlatSlot(flatKey, sIdx, slot.phone)
+                                      }
+                                    }}
+                                    placeholder="(22) 99999-9999"
+                                    autoComplete="tel"
+                                    className={`bg-white min-h-[44px] rounded-xl text-sm text-[#091E26] border-[#E7E0D5] focus-visible:ring-[#0F3D4C] ${
+                                      phoneConflict || slot.waStatus === "invalid" || isPhoneReqConflict
+                                        ? "border-rose-400 focus-visible:ring-rose-500"
+                                        : ""
+                                    }`}
+                                  />
+                                  {phoneConflict && (
+                                    <p className="text-[11px] font-semibold text-rose-700 leading-snug">
+                                      {phoneConflict.message}
+                                    </p>
+                                  )}
+                                  {!phoneConflict && isPhoneReqConflict && (
+                                    <p className="text-[11px] font-semibold text-amber-800 leading-snug">
+                                      {sIdx === 0 && showRequesterSelfCheckbox
+                                        ? "Este é o WhatsApp do solicitante. Marque 'Eu mesmo(a) vou me hospedar neste flat' ou informe o WhatsApp do hóspede."
+                                        : "Informe o WhatsApp individual do hóspede (diferente do solicitante)."}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {isHalfFilled && (
+                                <p className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                                  Para cadastrar o Hóspede {sIdx + 1}, preencha nome completo e WhatsApp — ou deixe os dois campos em branco para informar depois.
+                                </p>
+                              )}
+                            </div>
+                          )
+                        })}
+                      </div>
+
+                      {/* Inline flat error feedback */}
+                      {draft.lastError && (
+                        <div
+                          role="alert"
+                          className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2"
+                        >
+                          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                          <span>{draft.lastError}</span>
+                        </div>
+                      )}
+
+                      {/* Footer hint + Per-flat Save button */}
+                      <div className="pt-1 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <p className="text-[11.5px] text-[#5B6673] leading-relaxed">
+                          Ao salvar, cada hóspede recebe automaticamente no WhatsApp o link da reserva, manual e check-in conforme nossa régua.
+                        </p>
+
+                        <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+                          {(draft.justSaved || (serverAlreadyHasGuest1 && !draft.dirty)) && (
+                            <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1.5 rounded-xl">
+                              <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>Salvo</span>
+                            </span>
+                          )}
+
+                          <Button
+                            type="submit"
+                            disabled={
+                              draft.saving ||
+                              savingAllFlats ||
+                              (!g1NameTyped && !draft.guests[0].phone.trim()) ||
+                              g1PhoneMatchesRequester
+                            }
+                            className={`min-h-[44px] px-5 rounded-xl font-bold text-xs sm:text-sm gap-2 cursor-pointer transition-all ${
+                              draft.dirty || !serverAlreadyHasGuest1
+                                ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-sm"
+                                : "bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] border border-[#E7E0D5]"
+                            }`}
+                          >
+                            {draft.saving ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                                <span>Salvando...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Save className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+                                <span>{serverAlreadyHasGuest1 ? "Salvar alterações" : "Salvar hóspedes"}</span>
+                              </>
+                            )}
+                          </Button>
+                        </div>
+                      </div>
+                    </form>
                   )}
                 </Card>
               )
@@ -2952,966 +2902,880 @@ export default function RequesterPortal() {
           </div>
         </section>
 
-        {/* ── 4. Seção Discreta / Recolhida por Padrão: Alterações & Cancelamento ── */}
-        {activeItems.length > 0 && (
-          <Accordion
-            type="single"
-            collapsible
-            className="bg-white rounded-3xl border border-slate-200/90 shadow-sm px-5 sm:px-7"
-          >
-            <AccordionItem value="manage-stays" className="border-b-0">
-              <AccordionTrigger className="py-5 text-sm font-black text-slate-800 hover:no-underline">
-                <span className="flex items-center gap-2">
-                  <Settings2 className="w-4 h-4 text-slate-500" />
-                  <span>⚙️ Alterar Datas ou Cancelar Acomodação</span>
-                </span>
-              </AccordionTrigger>
-              <AccordionContent className="space-y-4 pb-6">
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  Altere as datas de um apartamento específico (sujeito à disponibilidade e recálculo tarifário) ou cancele uma acomodação individual ou todo o pacote.
-                </p>
-
-                <div className="space-y-2.5">
-                  {activeItems.map((it) => (
-                    <div
-                      key={it.code}
-                      className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+        {/* ── 4. Discrete Collapsed Secondary Section at the Bottom (ONLY when accessScope === "full") ── */}
+        {isFullAccess && (
+          <section className="pt-2">
+            <Accordion
+              type="single"
+              collapsible
+              className="rounded-[24px] bg-white border border-[#E7E0D5] shadow-sm px-5 sm:px-6"
+            >
+              <AccordionItem value="secondary-financial-manage" className="border-b-0">
+                <AccordionTrigger className="py-4 sm:py-5 text-left hover:no-underline cursor-pointer">
+                  <div className="flex flex-wrap items-center justify-between gap-2 w-full pr-2">
+                    <span className="flex items-center gap-2.5 text-sm font-extrabold text-[#0F3D4C]">
+                      <span className="w-8 h-8 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] flex items-center justify-center shrink-0">
+                        <Receipt className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+                      </span>
+                      <span>
+                        {isOtaPackage
+                          ? "Financeiro, Recibo e Nota Fiscal (NFS-e)"
+                          : "Financeiro, Recibo, Nota Fiscal (NFS-e) e Alterações"}
+                      </span>
+                    </span>
+                    <Badge
+                      variant="outline"
+                      className={`text-[10.5px] font-bold px-2.5 py-0.5 rounded-full ${secondaryFinancialStatusBadge.cls}`}
                     >
-                      <div>
-                        <strong className="text-slate-900 font-bold text-sm">
-                          Flat {it.flatNumber} ({it.code})
-                        </strong>
-                        <div className="text-slate-600">
-                          {formatDateBr(it.checkinDate)} a {formatDateBr(it.checkoutDate)} • {it.guestName || "Hóspede a definir"}
+                      {secondaryFinancialStatusBadge.label}
+                    </Badge>
+                  </div>
+                </AccordionTrigger>
+
+                <AccordionContent className="space-y-6 pb-6 pt-1">
+                  {/* A. Financial Summary & Documents */}
+                  {!isAllCancelled && !isAllExpired && (
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                        <div className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5]">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#5B6673] block">
+                            Valor Total {isPackage ? "do Pacote" : "da Reserva"}{" "}
+                            {isOtaPackage
+                              ? `(${otaChannelLabel})`
+                              : hasPixDiscount
+                                ? isStandardMarkup
+                                  ? "(PIX -5%)"
+                                  : "(PIX)"
+                                : "(PIX)"}
+                          </span>
+                          <span className="text-lg font-extrabold text-[#091E26] font-mono block mt-0.5">
+                            R$ {formatMoney(totalAmount)}
+                          </span>
+                        </div>
+                        <div className="p-3.5 rounded-2xl bg-emerald-50/70 border border-emerald-200">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 block">
+                            Valor Pago
+                          </span>
+                          <span className="text-lg font-extrabold text-emerald-700 font-mono block mt-0.5">
+                            R$ {formatMoney(paidAmount)}
+                          </span>
+                        </div>
+                        <div className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5]">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#5B6673] block">
+                            {pendingAmount > 0.01
+                              ? isOtaPackage
+                                ? `Acerto no Check-in (${otaChannelLabel})`
+                                : "Saldo Pendente"
+                              : "Saldo Restante"}
+                          </span>
+                          <span className="text-lg font-extrabold text-[#091E26] font-mono block mt-0.5">
+                            {pendingAmount > 0.01
+                              ? isOtaPackage
+                                ? `R$ ${formatMoney(pendingAmount)}`
+                                : `R$ ${formatMoney(pendingAmount)} (Cartão R$ ${formatMoney(cardPendingAmount)})`
+                              : "R$ 0,00"}
+                          </span>
                         </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openModifyModalForFlat(it)}
-                          className="h-9 px-3 rounded-xl border-sky-300 bg-sky-50/70 hover:bg-sky-100 text-sky-900 font-bold text-xs gap-1.5"
-                        >
-                          <Calendar className="w-3.5 h-3.5 text-sky-700" />
-                          <span>Alterar Datas</span>
-                        </Button>
-                        {activeItems.length > 1 && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openCancelDialog("single", it)}
-                            className="h-9 px-3 rounded-xl border-rose-200 text-rose-700 hover:bg-rose-50 font-bold text-xs gap-1.5"
-                          >
-                            <Ban className="w-3.5 h-3.5" />
-                            <span>Cancelar Flat {it.flatNumber}</span>
-                          </Button>
+
+                      {paymentSuccessNotice && (
+                        <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center gap-2.5">
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                          <div>
+                            <strong className="block text-sm">Pagamento Confirmado!</strong>
+                            <span>A compensação foi identificada e todas as acomodações ativas estão confirmadas.</span>
+                          </div>
+                        </div>
+                      )}
+
+                      {!isPaid && isFaturadoBoleto && (
+                        <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/45 text-xs text-[#1E293B] space-y-1">
+                          <div className="font-bold text-sm text-[#091E26] flex items-center gap-2">
+                            <Building2 className="w-4 h-4 text-[#0F3D4C]" />
+                            <span>Reserva Confirmada • Faturamento Corporativo (Boleto a Prazo)</span>
+                          </div>
+                          <p className="text-[#5B6673] leading-relaxed">
+                            Valor total programado para faturamento:{" "}
+                            <strong className="text-[#091E26]">R$ {formatMoney(totalAmount)}</strong> conforme condições comerciais acordadas.
+                          </p>
+                        </div>
+                      )}
+
+                      {!isPaid && isOtaPayAtProperty && (
+                        <div className="p-4 rounded-2xl bg-[#091E26] border border-[#C5A059]/45 text-xs text-slate-100 space-y-1.5">
+                          <div className="font-bold text-sm flex items-center gap-2 text-[#E5C98B]">
+                            <Building2 className="w-4 h-4 text-[#C5A059]" />
+                            <span>Reserva Confirmada ({otaChannelLabel}) • Pagamento no Check-in</span>
+                          </div>
+                          <p className="text-slate-200 leading-relaxed">
+                            Valor total da reserva: <strong className="text-white">R$ {formatMoney(totalAmount)}</strong> (acerto diretamente na hospedagem conforme condições da plataforma).
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Direct payment controls when balance pending outside pre_reserva */}
+                      {!isPaid && !isFaturadoBoleto && !isOtaPayAtProperty && !hasUnpaidPreReservation && pendingAmount > 0.01 && (
+                        renderDirectPaymentPanel()
+                      )}
+
+                      {/* Boletos Faturados, Pré-Boletos & NFS-e Emitidas */}
+                      <FinancialDocumentsSection
+                        boletos={Array.isArray(data?.boletos) ? data.boletos : []}
+                        preBoletos={Array.isArray(data?.preBoletos) ? data.preBoletos : []}
+                        nfseInvoices={Array.isArray(data?.nfseInvoices) ? data.nfseInvoices : []}
+                        title="Boletos & Notas Fiscais (NFS-e)"
+                      />
+
+                      {/* Recibo Unificado, NFS-e Consolidada & Central Financeira */}
+                      <div className="pt-3 border-t border-[#EFEAE2] space-y-3">
+                        <div className="flex flex-wrap gap-2.5">
+                          {(isPaid || paidAmount > 0 || isFaturadoBoleto) && (
+                            <Button
+                              type="button"
+                              onClick={() => setReceiptModalOpen(true)}
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl min-h-[40px] px-4 gap-2 cursor-pointer"
+                            >
+                              <FileText className="w-4 h-4" />
+                              <span>Ver / Baixar Recibo Unificado</span>
+                            </Button>
+                          )}
+
+                          {(isPaid || paidAmount > 0 || isFaturadoBoleto) &&
+                            (summary?.consolidatedNfseNumber && summary?.consolidatedInvoiceId ? (
+                              <a
+                                href={`/api/nfse/danfse/${encodeURIComponent(summary.consolidatedInvoiceId)}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center justify-center px-4 min-h-[40px] rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs gap-2"
+                              >
+                                <Download className="w-4 h-4 text-[#E5C98B]" />
+                                <span>Baixar NFS-e Consolidada Nº {summary.consolidatedNfseNumber}</span>
+                              </a>
+                            ) : !hasUnpaidPreReservation ? (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => {
+                                  setNfseDoc(String(requester?.document || summary?.requesterDocument || ""))
+                                  setNfseName(String(requester?.companyName || requesterName || ""))
+                                  setNfseEmail(String(requester?.email || summary?.requesterEmail || ""))
+                                  setNfseMessage(null)
+                                  setNfseOpen((prev) => !prev)
+                                }}
+                                className="border-[#C5A059]/60 bg-[#FAF7F2] hover:bg-[#F4EFE7] text-[#0F3D4C] font-bold text-xs rounded-xl min-h-[40px] px-4 gap-2 cursor-pointer"
+                              >
+                                <Receipt className="w-4 h-4 text-[#C5A059]" />
+                                <span>Emitir NFS-e Consolidada (CPF ou CNPJ)</span>
+                              </Button>
+                            ) : null)}
+
+                          {data?.financialHubUrl && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              onClick={() => setLocation(data.financialHubUrl)}
+                              className="border-[#E7E0D5] bg-white hover:bg-[#FAF7F2] text-[#091E26] font-bold text-xs rounded-xl min-h-[40px] px-4 gap-1.5 cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 text-[#0F3D4C]" />
+                              <span>Central Financeira &amp; Histórico</span>
+                            </Button>
+                          )}
+                        </div>
+
+                        {nfseMessage && (
+                          <div className="p-3 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] text-xs font-semibold text-[#091E26]">
+                            {nfseMessage}
+                          </div>
+                        )}
+
+                        {nfseOpen && (
+                          <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/50 space-y-3">
+                            <div className="text-xs font-bold text-[#091E26]">
+                              Emitir 1 NFS-e Consolidada (CPF 11 dígitos ou CNPJ 14 dígitos) para todas as diárias ativas:
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                              <Input
+                                value={nfseDoc}
+                                onChange={(e) => {
+                                  setNfseDoc(e.target.value)
+                                  setNfseMessage(null)
+                                }}
+                                placeholder="CPF (11 díg.) ou CNPJ (14 díg.)"
+                                className="bg-white border-[#E7E0D5] text-xs h-10 font-mono rounded-xl"
+                              />
+                              <Input
+                                value={nfseName}
+                                onChange={(e) => setNfseName(e.target.value)}
+                                placeholder="Nome Completo ou Razão Social"
+                                className="bg-white border-[#E7E0D5] text-xs h-10 rounded-xl"
+                              />
+                              <Input
+                                value={nfseEmail}
+                                onChange={(e) => {
+                                  setNfseEmail(e.target.value)
+                                  setNfseMessage(null)
+                                }}
+                                placeholder="E-mail(s) para envio (separe com ;)"
+                                className="bg-white border-[#E7E0D5] text-xs h-10 rounded-xl"
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              disabled={emittingNfse}
+                              onClick={handleEmitConsolidatedNfse}
+                              className="bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs min-h-[40px] px-4 rounded-xl gap-1.5 cursor-pointer"
+                            >
+                              {emittingNfse && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              <span>{emittingNfse ? "Emitindo NFS-e..." : "Confirmar e Emitir NFS-e Consolidada"}</span>
+                            </Button>
+                          </div>
                         )}
                       </div>
                     </div>
-                  ))}
-                </div>
+                  )}
 
-                <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-xs text-slate-600">
-                    <strong className="block text-rose-800">
-                      {isPackage && activeItems.length > 1
-                        ? "Cancelamento Integral do Pacote"
-                        : "Cancelar Reserva"}
-                    </strong>
-                    <span>
-                      {isPackage && activeItems.length > 1
-                        ? `Cancela todos os ${activeItems.length} flats ativos do pacote ${locatorCode} de uma só vez.`
-                        : "Cancela a reserva ativa conforme a política de cancelamento."}
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    variant="destructive"
-                    onClick={() =>
-                      openCancelDialog(
-                        isPackage && activeItems.length > 1 ? "whole" : "single",
-                        activeItems[0]
-                      )
-                    }
-                    className="rounded-xl font-bold text-xs h-10 px-4 gap-1.5 shrink-0"
-                  >
-                    <Ban className="w-4 h-4" />
-                    <span>
-                      {isPackage && activeItems.length > 1
-                        ? "Cancelar Pacote Inteiro"
-                        : "Cancelar Acomodação"}
-                    </span>
-                  </Button>
-                </div>
-              </AccordionContent>
-            </AccordionItem>
-          </Accordion>
+                  {/* B. Alterações de Datas & Cancelamento */}
+                  {activeItems.length > 0 && isOtaPackage && (
+                    <div className="pt-5 border-t border-[#EFEAE2]">
+                      <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/45 text-xs text-[#1E293B] space-y-1.5">
+                        <div className="flex items-center gap-2 font-extrabold text-sm text-[#091E26]">
+                          <Calendar className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                          <span>Alterações de datas e cancelamento ({otaChannelLabel})</span>
+                        </div>
+                        <p className="text-[#475569] leading-relaxed">
+                          Para reservas feitas pelo <strong className="text-[#091E26]">{otaChannelLabel}</strong>, solicitações de alteração de datas, ocupação ou cancelamento são realizadas diretamente pela plataforma {otaChannelLabel}. Recibo, emissão de NFS-e e gestão dos hóspedes seguem disponíveis normalmente aqui.
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {activeItems.length > 0 && !isOtaPackage && (
+                    <div className="pt-5 border-t border-[#EFEAE2] space-y-4">
+                      <div className="flex items-center gap-2">
+                        <Settings2 className="w-4 h-4 text-[#0F3D4C]" aria-hidden="true" />
+                        <h3 className="text-sm font-extrabold text-[#091E26]">
+                          Alterar Datas ou Cancelar Acomodação
+                        </h3>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        {activeItems.map((it) => (
+                          <div
+                            key={it.code}
+                            className="p-3.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                          >
+                            <div>
+                              <strong className="text-[#091E26] font-bold text-sm">
+                                Flat {it.flatNumber} ({it.code})
+                              </strong>
+                              <div className="text-[#5B6673]">
+                                {formatDateBr(it.checkinDate)} a {formatDateBr(it.checkoutDate)} •{" "}
+                                {cleanPlaceholderName(it.guestName) || "Hóspede a definir"}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => openModifyModalForFlat(it)}
+                                className="min-h-[38px] px-3 rounded-xl border-[#C5A059]/60 bg-white hover:bg-[#F4EFE7] text-[#0F3D4C] font-bold text-xs gap-1.5 cursor-pointer"
+                              >
+                                <Calendar className="w-3.5 h-3.5 text-[#C5A059]" />
+                                <span>Alterar Datas</span>
+                              </Button>
+                              {activeItems.length > 1 && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => openCancelDialog("single", it)}
+                                  className="min-h-[38px] px-3 rounded-xl border-rose-200 bg-white text-rose-700 hover:bg-rose-50 font-bold text-xs gap-1.5 cursor-pointer"
+                                >
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>Cancelar Flat {it.flatNumber}</span>
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="pt-3 border-t border-[#EFEAE2] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="text-xs text-[#5B6673]">
+                          <strong className="block text-rose-800">
+                            {isPackage && activeItems.length > 1 ? "Cancelamento Integral do Pacote" : "Cancelar Reserva"}
+                          </strong>
+                          <span>
+                            {isPackage && activeItems.length > 1
+                              ? `Cancela todos os ${activeItems.length} flats ativos do pacote ${locatorCode} de uma só vez.`
+                              : "Cancela a reserva ativa conforme a política de cancelamento."}
+                          </span>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          onClick={() =>
+                            openCancelDialog(
+                              isPackage && activeItems.length > 1 ? "whole" : "single",
+                              activeItems[0]
+                            )
+                          }
+                          className="rounded-xl font-bold text-xs min-h-[40px] px-4 gap-1.5 shrink-0 cursor-pointer"
+                        >
+                          <Ban className="w-4 h-4" />
+                          <span>
+                            {isPackage && activeItems.length > 1 ? "Cancelar Pacote Inteiro" : "Cancelar Acomodação"}
+                          </span>
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </AccordionContent>
+              </AccordionItem>
+            </Accordion>
+          </section>
         )}
 
-        <div className="text-center pt-2 pb-4 text-[11px] text-slate-400">
+        <footer className="text-center pt-3 pb-4 text-[11px] text-[#5B6673]">
           CorpFlats Hospedagem • Edifício Soho Residence Service • Centro, Campos dos Goytacazes - RJ
-        </div>
+        </footer>
       </main>
 
-      {/* ── Modal: Veículo por Flat ── */}
-      <Dialog open={Boolean(vehicleModalItem)} onOpenChange={(open) => !open && setVehicleModalItem(null)}>
-        <DialogContent className="sm:max-w-md bg-white rounded-3xl p-6">
-          <DialogHeader>
-            <DialogTitle className="text-base font-black text-slate-900 flex items-center gap-2">
-              <Car className="w-5 h-5 text-sky-600" />
-              <span>Veículo • Flat {vehicleModalItem?.flatNumber}</span>
-            </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
-              Informe os dados do veículo para liberação automática na garagem do Edifício Soho.
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleSaveVehicle} className="space-y-3 pt-1">
-            <div className="space-y-1">
-              <Label className="text-xs font-bold">Placa do Veículo *</Label>
-              <Input
-                value={vehPlate}
-                onChange={(e) => setVehPlate(e.target.value.toUpperCase())}
-                placeholder="ABC1D23"
-                required
-                className="font-mono uppercase h-10 rounded-xl"
-              />
+      {/* ── Sticky Save All Bar when 2+ flats have unsaved edits ── */}
+      {dirtyActiveFlats.length >= 2 && (
+        <div className="fixed bottom-4 inset-x-3.5 z-30 flex justify-center pointer-events-none">
+          <div className="pointer-events-auto max-w-xl w-full rounded-2xl bg-[#091E26]/95 backdrop-blur-md text-white border border-[#C5A059]/55 px-4 py-3 shadow-2xl flex items-center justify-between gap-3">
+            <div className="text-xs">
+              <strong className="block font-extrabold text-[#E5C98B]">
+                {dirtyActiveFlats.length} flats com alterações pendentes
+              </strong>
+              <span className="text-slate-200/85">Salve todos de uma vez para disparar as instruções.</span>
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="space-y-1">
-                <Label className="text-xs font-bold">Marca</Label>
-                <Input
-                  value={vehBrand}
-                  onChange={(e) => setVehBrand(e.target.value)}
-                  placeholder="Ex: Toyota"
-                  className="h-10 rounded-xl"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs font-bold">Modelo</Label>
-                <Input
-                  value={vehModel}
-                  onChange={(e) => setVehModel(e.target.value)}
-                  placeholder="Ex: Corolla"
-                  className="h-10 rounded-xl"
-                />
-              </div>
-            </div>
-            <div className="space-y-1">
-              <Label className="text-xs font-bold">Cor</Label>
-              <Input
-                value={vehColor}
-                onChange={(e) => setVehColor(e.target.value)}
-                placeholder="Ex: Prata"
-                className="h-10 rounded-xl"
-              />
-            </div>
-            <DialogFooter className="pt-2 gap-2">
-              <Button type="button" variant="outline" onClick={() => setVehicleModalItem(null)} className="rounded-xl">
-                Cancelar
-              </Button>
-              <Button
-                type="submit"
-                disabled={savingVehicle}
-                className="rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold gap-1.5"
-              >
-                {savingVehicle && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{savingVehicle ? "Salvando..." : "Salvar Veículo"}</span>
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+            <Button
+              type="button"
+              disabled={savingAllFlats}
+              onClick={handleSaveAllDirtyFlats}
+              className="bg-[#C5A059] hover:bg-[#b58e45] text-[#091E26] font-extrabold text-xs rounded-xl min-h-[42px] px-4 gap-1.5 shrink-0 cursor-pointer"
+            >
+              {savingAllFlats ? (
+                <>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>Salvando...</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" />
+                  <span>Salvar todas as alterações ({dirtyActiveFlats.length} flats)</span>
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+      )}
 
-      {/* ── Modal: Hóspedes 1, 2 & 3 por Flat ── */}
-      <Dialog open={Boolean(guestDraft)} onOpenChange={(open) => !open && setGuestDraft(null)}>
-        <DialogContent className="sm:max-w-2xl max-h-[90vh] overflow-y-auto bg-white rounded-3xl p-6">
-          <DialogHeader>
-            <DialogTitle className="text-base font-black text-slate-900 flex items-center gap-2">
-              <Users className="w-5 h-5 text-[#0F3D4C]" />
-              <span>
-                Hóspedes do Flat {guestDraft?.item?.flatNumber} ({guestDraft?.item?.code})
-              </span>
-            </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
-              Preencha ou atualize os ocupantes (Hóspede 1{guestDraft && guestDraft.guestCount >= 2 ? ", 2" : ""}{guestDraft && guestDraft.guestCount >= 3 ? " e 3" : ""}). Os links enviados a eles não exibem valores.
-            </DialogDescription>
-          </DialogHeader>
+      {/* ── Modals (ONLY rendered when accessScope === "full") ── */}
+      {isFullAccess && (
+        <>
+          {/* Modal: Alterar Datas do Flat */}
+          <Dialog
+            open={modifyModalOpen}
+            onOpenChange={(open) => {
+              if (!open && modStep === "checkout" && checkoutData?.pendingId) {
+                setConfirmCancelHoldInline(true)
+                return
+              }
+              setModifyModalOpen(open)
+            }}
+          >
+            <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white border border-[#E7E0D5] rounded-3xl p-6">
+              <DialogHeader>
+                <DialogTitle className="text-base font-extrabold text-[#091E26]">
+                  {modStep === "preview" && `Alterar Datas • Flat ${modTargetFlat?.flatNumber}`}
+                  {modStep === "checkout" && "Pagamento da Alteração"}
+                  {modStep === "success" && "Alteração Confirmada!"}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-[#5B6673]">
+                  Localizador do Flat: <strong className="font-mono text-[#091E26]">{modTargetFlat?.code}</strong>
+                </DialogDescription>
+              </DialogHeader>
 
-          {guestDraft && (
-            <form onSubmit={handleSaveGuestDraft} className="space-y-4 pt-1">
-              {(!guestDraft.item?.packageIndex || Number(guestDraft.item?.packageIndex) === 1) && (
-                <label className="flex items-center justify-between gap-2 rounded-xl bg-teal-50 border border-teal-200 px-3.5 py-2.5 cursor-pointer text-xs">
-                  <span className="flex items-center gap-2 font-bold text-teal-900">
+              {confirmCancelHoldInline && modStep === "checkout" && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2">
+                  <strong className="block">Você possui um bloqueio provisório ativo para estas datas.</strong>
+                  <p>Deseja cancelar o bloqueio provisório e manter as datas originais?</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="destructive"
+                      disabled={cancellingHold}
+                      onClick={handleCancelHold}
+                      className="rounded-xl text-xs font-bold"
+                    >
+                      {cancellingHold ? "Cancelando..." : "Sim, cancelar bloqueio"}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setConfirmCancelHoldInline(false)}
+                      className="rounded-xl text-xs font-bold"
+                    >
+                      Continuar no pagamento
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {modStep === "preview" && (
+                <div className="space-y-4 text-xs">
+                  {previewError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{previewError}</span>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs font-bold text-[#091E26]">Novo Check-in</Label>
+                      <Input
+                        type="date"
+                        value={modCheckinDate}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setModCheckinDate(val)
+                          if (val && modCheckoutDate) handleRunPreview(val, modCheckoutDate, modGuestCount)
+                        }}
+                        className="h-10 rounded-xl border-[#E7E0D5]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs font-bold text-[#091E26]">Novo Check-out</Label>
+                      <Input
+                        type="date"
+                        value={modCheckoutDate}
+                        min={modCheckinDate || undefined}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setModCheckoutDate(val)
+                          if (modCheckinDate && val) handleRunPreview(modCheckinDate, val, modGuestCount)
+                        }}
+                        className="h-10 rounded-xl border-[#E7E0D5]"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs font-bold text-[#091E26]">Hóspedes no Flat</Label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[1, 2, 3].map((n) => (
+                        <Button
+                          key={n}
+                          type="button"
+                          variant={modGuestCount === n ? "default" : "outline"}
+                          onClick={() => {
+                            setModGuestCount(n)
+                            if (modCheckinDate && modCheckoutDate) handleRunPreview(modCheckinDate, modCheckoutDate, n)
+                          }}
+                          className={`h-9 rounded-xl text-xs font-bold ${
+                            modGuestCount === n
+                              ? "bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                              : "border-[#E7E0D5] text-[#091E26]"
+                          }`}
+                        >
+                          {n} {n === 1 ? "Hóspede" : "Hóspedes"}
+                        </Button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <Label className="text-xs font-bold text-[#091E26]">Motivo (opcional)</Label>
+                    <Input
+                      value={modReason}
+                      onChange={(e) => setModReason(e.target.value)}
+                      placeholder="Ex: Reagendamento corporativo"
+                      className="h-9 rounded-xl text-xs border-[#E7E0D5]"
+                    />
+                  </div>
+
+                  {previewLoading && (
+                    <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-center text-[#5B6673] font-semibold flex items-center justify-center gap-2">
+                      <RefreshCw className="w-4 h-4 animate-spin text-[#0F3D4C]" />
+                      <span>Calculando disponibilidade e valores...</span>
+                    </div>
+                  )}
+
+                  {previewData && !previewLoading && (
+                    <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-[#5B6673]">Disponibilidade:</span>
+                        <Badge className={previewData.available ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"}>
+                          {previewData.available ? "Disponível" : "Indisponível"}
+                        </Badge>
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[#5B6673]">Noites:</span>
+                        <span className="font-bold text-[#091E26]">
+                          {previewData.originalDates?.nights} → {previewData.newDates?.nights} diárias
+                        </span>
+                      </div>
+                      {previewData.requiresPayment && (
+                        <div className="flex items-center justify-between pt-2 border-t border-[#E7E0D5] font-bold text-emerald-800">
+                          <span>Diferença (PIX -5%):</span>
+                          <span className="font-mono">+ R$ {formatMoney(previewData.additionalAmountToPay)}</span>
+                        </div>
+                      )}
+                      {previewData.recalculatesPackagePix && (
+                        <div className="flex items-center justify-between pt-2 border-t border-[#E7E0D5] font-bold text-[#0F3D4C]">
+                          <span>Novo Total PIX do Pacote:</span>
+                          <span className="font-mono">
+                            R$ {formatMoney(previewData.projectedPackagePixTotal ?? pendingAmount)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <DialogFooter className="gap-2 pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setModifyModalOpen(false)}
+                      className="rounded-xl border-[#E7E0D5]"
+                    >
+                      Fechar
+                    </Button>
+                    {previewData?.available && previewData?.requiresPayment && (
+                      <Button
+                        type="button"
+                        disabled={checkoutLoading}
+                        onClick={handleProceedToCheckout}
+                        className="rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold text-xs gap-1.5"
+                      >
+                        <span>
+                          {checkoutLoading
+                            ? "Gerando cobrança..."
+                            : `Pagar Diferença (R$ ${formatMoney(previewData.additionalAmountToPay)})`}
+                        </span>
+                        <ArrowRight className="w-4 h-4 text-[#E5C98B]" />
+                      </Button>
+                    )}
+                    {previewData?.available && !previewData?.requiresPayment && (
+                      <Button
+                        type="button"
+                        disabled={checkoutLoading}
+                        onClick={handleConfirmZeroCostModify}
+                        className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs gap-1.5"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>{checkoutLoading ? "Confirmando..." : "Confirmar Alteração"}</span>
+                      </Button>
+                    )}
+                  </DialogFooter>
+                </div>
+              )}
+
+              {modStep === "checkout" && checkoutData && (
+                <div className="space-y-4 text-xs">
+                  {checkoutError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">{checkoutError}</div>
+                  )}
+                  <div className="p-3 rounded-2xl bg-[#FAF7F2] border border-[#C5A059]/45 flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#0F3D4C]">Bloqueio provisório de 30 minutos</span>
+                    {checkoutData.expiresAt && (
+                      <HoldCountdownBadge
+                        expiresAt={checkoutData.expiresAt}
+                        onExpire={() => setCheckoutError("Tempo expirado.")}
+                      />
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setModPaymentMethod("pix")}
+                      className={`p-2.5 rounded-xl border font-bold cursor-pointer ${
+                        modPaymentMethod === "pix"
+                          ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                          : "bg-white border-[#E7E0D5] text-[#091E26]"
+                      }`}
+                    >
+                      PIX (R$ {formatMoney(checkoutData.additionalAmountToPay)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setModPaymentMethod("card")}
+                      className={`p-2.5 rounded-xl border font-bold cursor-pointer ${
+                        modPaymentMethod === "card"
+                          ? "bg-[#0F3D4C] text-white border-[#0F3D4C]"
+                          : "bg-white border-[#E7E0D5] text-[#091E26]"
+                      }`}
+                    >
+                      Cartão (R${" "}
+                      {formatMoney(
+                        checkoutData.additionalCardAmountToPay || computeCardAmount(checkoutData.additionalAmountToPay)
+                      )}
+                      )
+                    </button>
+                  </div>
+
+                  {modPaymentMethod === "pix" && checkoutData.pixCopiaECola && (
+                    <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] text-center space-y-3">
+                      {checkoutData.pixQrCodeUrl && (
+                        <img
+                          src={checkoutData.pixQrCodeUrl}
+                          alt="QR Code Alteração"
+                          className="w-40 h-40 mx-auto rounded-xl"
+                        />
+                      )}
+                      <Button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(checkoutData.pixCopiaECola)
+                          setModCopiedPix(true)
+                          setTimeout(() => setModCopiedPix(false), 3000)
+                        }}
+                        className="w-full rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold gap-1.5"
+                      >
+                        {modCopiedPix ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                        <span>{modCopiedPix ? "PIX Copiado!" : "Copiar Código PIX"}</span>
+                      </Button>
+                    </div>
+                  )}
+
+                  {modPaymentMethod === "card" && checkoutData.mpCheckoutUrl && (
+                    <a
+                      href={checkoutData.mpCheckoutUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="w-full inline-flex items-center justify-center py-3 px-4 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold gap-2"
+                    >
+                      <CreditCard className="w-4 h-4 text-[#E5C98B]" />
+                      <span>Pagar no Mercado Pago ↗</span>
+                    </a>
+                  )}
+
+                  <DialogFooter className="pt-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={cancellingHold}
+                      onClick={handleCancelHold}
+                      className="rounded-xl border-rose-200 text-rose-700 font-bold"
+                    >
+                      {cancellingHold ? "Cancelando..." : "Cancelar Alteração"}
+                    </Button>
+                  </DialogFooter>
+                </div>
+              )}
+
+              {modStep === "success" && (
+                <div className="space-y-4 text-center py-2">
+                  <CheckCircle2 className="w-12 h-12 text-emerald-600 mx-auto" />
+                  <div className="text-sm font-bold text-[#091E26]">
+                    {modifySuccessInfo?.message || "Alteração concluída com sucesso!"}
+                  </div>
+                  <Button
+                    type="button"
+                    onClick={() => setModifyModalOpen(false)}
+                    className="w-full rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold"
+                  >
+                    Concluir
+                  </Button>
+                </div>
+              )}
+            </DialogContent>
+          </Dialog>
+
+          {/* Modal: Confirmação de Cancelamento (NO window.confirm) */}
+          <Dialog open={Boolean(cancelDialogTarget)} onOpenChange={(open) => !open && setCancelDialogTarget(null)}>
+            <DialogContent className="sm:max-w-md bg-white border border-[#E7E0D5] rounded-3xl p-6">
+              <DialogHeader>
+                <DialogTitle className="text-base font-extrabold text-rose-700 flex items-center gap-2">
+                  <AlertTriangle className="w-5 h-5 shrink-0" />
+                  <span>
+                    {cancelDialogTarget?.mode === "whole"
+                      ? "Confirmar Cancelamento do Pacote Inteiro"
+                      : `Confirmar Cancelamento • Flat ${cancelDialogTarget?.item?.flatNumber || ""}`}
+                  </span>
+                </DialogTitle>
+                <DialogDescription className="text-xs text-[#5B6673]">
+                  {cancelDialogTarget?.mode === "whole"
+                    ? `Esta ação cancelará todas as ${activeItems.length} acomodações ativas do pacote ${locatorCode}.`
+                    : `Esta ação cancelará apenas o Flat ${cancelDialogTarget?.item?.flatNumber} (${cancelDialogTarget?.item?.code}), mantendo os demais ativos.`}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-3 text-xs pt-1">
+                {cancelDialogTarget?.mode === "whole" && activeItems.length > 1 && (
+                  <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 space-y-1 text-rose-900">
+                    <strong className="block">Acomodações incluídas no cancelamento:</strong>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {activeItems.map((it) => (
+                        <li key={it.code}>
+                          Flat {it.flatNumber} ({it.code}) — {cleanPlaceholderName(it.guestName) || "A informar"}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {loadingCancelQuote ? (
+                  <div className="p-3 rounded-xl bg-[#FAF7F2] border border-[#E7E0D5] text-[#5B6673] flex items-center gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Consultando política de cancelamento...</span>
+                  </div>
+                ) : cancelQuote ? (
+                  <div className="p-3 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-1">
+                    <div className="font-bold text-[#091E26]">Política Aplicável</div>
+                    <p className="text-[#5B6673] leading-relaxed">{cancelQuote.explanation}</p>
+                  </div>
+                ) : null}
+
+                <div className="space-y-1">
+                  <Label className="text-xs font-bold text-[#091E26]">Motivo do cancelamento (opcional)</Label>
+                  <Input
+                    value={cancelReason}
+                    onChange={(e) => setCancelReason(e.target.value)}
+                    placeholder="Ex: Alteração na agenda da equipe"
+                    className="h-9 rounded-xl text-xs border-[#E7E0D5]"
+                  />
+                </div>
+
+                {cancelDialogTarget?.mode === "whole" && isPackage && activeItems.length > 1 && (
+                  <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={guestDraft.requesterIsGuest1}
-                      onChange={(e) => {
-                        const checked = e.target.checked
-                        setGuestDraft((prev) =>
-                          prev
-                            ? {
-                                ...prev,
-                                requesterIsGuest1: checked,
-                                ...(checked && requesterName && !prev.guestName
-                                  ? {
-                                      guestName: requesterName,
-                                      guestPhone: requester?.phone ? formatSmartPhone(requester.phone) : prev.guestPhone,
-                                      guestEmail: requester?.email || prev.guestEmail,
-                                    }
-                                  : {}),
-                              }
-                            : prev
-                        )
-                      }}
-                      className="w-4 h-4 accent-teal-600"
+                      checked={cancelWholeConfirmChecked}
+                      onChange={(e) => setCancelWholeConfirmChecked(e.target.checked)}
+                      className="mt-0.5 w-4 h-4 accent-rose-600 shrink-0"
                     />
-                    <span>O próprio Solicitante ficará neste flat como Hóspede 1</span>
-                  </span>
-                </label>
-              )}
+                    <span className="text-amber-950 font-semibold leading-snug">
+                      Confirmo que desejo cancelar TODOS os {activeItems.length} flats do pacote {locatorCode}.
+                    </span>
+                  </label>
+                )}
+              </div>
 
-              {/* Hóspede 1 */}
-              <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                <div className="text-xs font-black text-slate-800 uppercase tracking-wider">Hóspede 1 (Titular)</div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <Label className="text-xs">Nome Completo *</Label>
-                    <Input
-                      value={guestDraft.guestName}
-                      onChange={(e) => setGuestDraft((p) => (p ? { ...p, guestName: e.target.value } : p))}
-                      placeholder="Nome e sobrenome"
-                      required
-                      className="bg-white h-9 text-xs"
-                    />
+              <DialogFooter className="gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setCancelDialogTarget(null)}
+                  className="rounded-xl border-[#E7E0D5]"
+                >
+                  Manter Acomodação
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={
+                    cancellingReservation ||
+                    (cancelDialogTarget?.mode === "whole" &&
+                      isPackage &&
+                      activeItems.length > 1 &&
+                      !cancelWholeConfirmChecked)
+                  }
+                  onClick={handleConfirmCancelDialog}
+                  className="rounded-xl font-bold text-xs gap-1.5"
+                >
+                  {cancellingReservation && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>
+                    {cancellingReservation
+                      ? "Cancelando..."
+                      : cancelDialogTarget?.mode === "whole"
+                        ? "Sim, Cancelar Pacote Inteiro"
+                        : "Sim, Cancelar Flat"}
+                  </span>
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
+          {/* Modal: Recibo Unificado */}
+          <Dialog open={receiptModalOpen} onOpenChange={setReceiptModalOpen}>
+            <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white border border-[#E7E0D5] rounded-3xl p-6">
+              <DialogHeader>
+                <DialogTitle className="text-base font-extrabold text-[#091E26]">
+                  Recibo Unificado • {locatorCode}
+                </DialogTitle>
+                <DialogDescription className="text-xs text-[#5B6673]">
+                  Demonstrativo financeiro exclusivo do Solicitante ({requesterName})
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="space-y-3 text-xs">
+                <div className="p-3 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-1">
+                  <div>
+                    <strong>Solicitante:</strong> {requesterName}
                   </div>
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between">
-                      <Label className="text-xs">WhatsApp (com DDD) *</Label>
-                      {guestDraft.guest1WaStatus === "checking" && (
-                        <span className="text-[10px] text-sky-600">Verificando...</span>
-                      )}
-                      {guestDraft.guest1WaStatus === "valid" && (
-                        <span className="text-[10px] font-bold text-emerald-600">✓ Ativo</span>
-                      )}
-                      {guestDraft.guest1WaStatus === "invalid" && (
-                        <span className="text-[10px] font-bold text-rose-600">✕ Sem WhatsApp</span>
-                      )}
+                  {requester?.companyName && (
+                    <div>
+                      <strong>Empresa:</strong> {requester.companyName}
                     </div>
-                    <Input
-                      type="tel"
-                      value={guestDraft.guestPhone}
-                      onChange={(e) =>
-                        setGuestDraft((p) =>
-                          p ? { ...p, guestPhone: formatSmartPhone(e.target.value), guest1WaStatus: "idle" } : p
-                        )
-                      }
-                      onBlur={() => {
-                        if (guestDraft.guestPhone.replace(/\D/g, "").length >= 8) {
-                          checkWhatsAppForGuest(1, guestDraft.guestPhone)
-                        }
-                      }}
-                      placeholder="(22) 99999-9999"
-                      required
-                      className="bg-white h-9 text-xs"
-                    />
+                  )}
+                  {requester?.document && (
+                    <div>
+                      <strong>CPF / CNPJ:</strong> <span className="font-mono">{requester.document}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2">
+                  {activeItems.map((it) => (
+                    <div
+                      key={it.code}
+                      className="p-3 rounded-xl border border-[#E7E0D5] flex items-center justify-between gap-2"
+                    >
+                      <div>
+                        <strong className="text-[#091E26]">
+                          Flat {it.flatNumber} ({it.code})
+                        </strong>
+                        <div className="text-[#5B6673]">
+                          {formatDateBr(it.checkinDate)} a {formatDateBr(it.checkoutDate)} •{" "}
+                          {cleanPlaceholderName(it.guestName) || "Hóspede a informar"}
+                        </div>
+                      </div>
+                      <span className="font-mono font-bold text-[#091E26]">R$ {formatMoney(it.totalAmount)}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
+                  <div>
+                    <span className="text-[10px] font-extrabold uppercase text-emerald-800 block">Total Liquidado</span>
+                    <span className="text-emerald-700 font-semibold">Contratado: R$ {formatMoney(totalAmount)}</span>
                   </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">CPF ou Passaporte (Opcional)</Label>
-                    <Input
-                      value={guestDraft.guestDocument}
-                      onChange={(e) => {
-                        const raw = e.target.value
-                        if (/[a-zA-Z]/.test(raw)) {
-                          setGuestDraft((p) =>
-                            p ? { ...p, docType: "passport", guestDocument: formatPassport(raw) } : p
-                          )
-                        } else {
-                          setGuestDraft((p) =>
-                            p ? { ...p, docType: "cpf", guestDocument: formatCpfMask(raw) } : p
-                          )
-                        }
-                      }}
-                      placeholder="000.000.000-00"
-                      className="bg-white h-9 text-xs font-mono"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <Label className="text-xs">E-mail (Opcional)</Label>
-                    <Input
-                      type="email"
-                      value={guestDraft.guestEmail}
-                      onChange={(e) => setGuestDraft((p) => (p ? { ...p, guestEmail: e.target.value } : p))}
-                      placeholder="hospede@empresa.com.br"
-                      className="bg-white h-9 text-xs"
-                    />
-                  </div>
+                  <span className="font-mono text-xl font-extrabold text-emerald-800">R$ {formatMoney(paidAmount)}</span>
                 </div>
               </div>
 
-              {/* Hóspede 2 */}
-              {guestDraft.guestCount >= 2 && (
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black text-slate-800 uppercase tracking-wider">Hóspede 2</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGuestDraft((p) => (p ? { ...p, guest2InformLater: !p.guest2InformLater } : p))
-                      }
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                        guestDraft.guest2InformLater
-                          ? "bg-amber-100 border-amber-300 text-amber-900"
-                          : "bg-white border-slate-300 text-slate-700"
-                      }`}
-                    >
-                      {guestDraft.guest2InformLater ? "⏳ Informar Hóspede 2 depois" : "Informar depois"}
-                    </button>
-                  </div>
-                  {!guestDraft.guest2InformLater && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label className="text-xs">Nome Completo *</Label>
-                        <Input
-                          value={guestDraft.guest2Name}
-                          onChange={(e) => setGuestDraft((p) => (p ? { ...p, guest2Name: e.target.value } : p))}
-                          placeholder="Nome e sobrenome"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <Label className="text-xs">WhatsApp (com DDD) *</Label>
-                          {guestDraft.guest2WaStatus === "checking" && (
-                            <span className="text-[10px] text-sky-600">Verificando...</span>
-                          )}
-                          {guestDraft.guest2WaStatus === "valid" && (
-                            <span className="text-[10px] font-bold text-emerald-600">✓ Ativo</span>
-                          )}
-                          {guestDraft.guest2WaStatus === "invalid" && (
-                            <span className="text-[10px] font-bold text-rose-600">✕ Sem WhatsApp</span>
-                          )}
-                        </div>
-                        <Input
-                          type="tel"
-                          value={guestDraft.guest2Phone}
-                          onChange={(e) =>
-                            setGuestDraft((p) =>
-                              p ? { ...p, guest2Phone: formatSmartPhone(e.target.value), guest2WaStatus: "idle" } : p
-                            )
-                          }
-                          onBlur={() => {
-                            if (guestDraft.guest2Phone.replace(/\D/g, "").length >= 8) {
-                              checkWhatsAppForGuest(2, guestDraft.guest2Phone)
-                            }
-                          }}
-                          placeholder="(22) 99999-9999"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">CPF (Opcional)</Label>
-                        <Input
-                          value={guestDraft.guest2Document}
-                          onChange={(e) =>
-                            setGuestDraft((p) => (p ? { ...p, guest2Document: formatCpfMask(e.target.value) } : p))
-                          }
-                          placeholder="000.000.000-00"
-                          className="bg-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">E-mail (Opcional)</Label>
-                        <Input
-                          type="email"
-                          value={guestDraft.guest2Email}
-                          onChange={(e) => setGuestDraft((p) => (p ? { ...p, guest2Email: e.target.value } : p))}
-                          placeholder="hospede2@empresa.com.br"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Hóspede 3 */}
-              {guestDraft.guestCount >= 3 && (
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black text-slate-800 uppercase tracking-wider">Hóspede 3</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setGuestDraft((p) => (p ? { ...p, guest3InformLater: !p.guest3InformLater } : p))
-                      }
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border ${
-                        guestDraft.guest3InformLater
-                          ? "bg-amber-100 border-amber-300 text-amber-900"
-                          : "bg-white border-slate-300 text-slate-700"
-                      }`}
-                    >
-                      {guestDraft.guest3InformLater ? "⏳ Informar Hóspede 3 depois" : "Informar depois"}
-                    </button>
-                  </div>
-                  {!guestDraft.guest3InformLater && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <Label className="text-xs">Nome Completo *</Label>
-                        <Input
-                          value={guestDraft.guest3Name}
-                          onChange={(e) => setGuestDraft((p) => (p ? { ...p, guest3Name: e.target.value } : p))}
-                          placeholder="Nome e sobrenome"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between">
-                          <Label className="text-xs">WhatsApp (com DDD) *</Label>
-                          {guestDraft.guest3WaStatus === "checking" && (
-                            <span className="text-[10px] text-sky-600">Verificando...</span>
-                          )}
-                          {guestDraft.guest3WaStatus === "valid" && (
-                            <span className="text-[10px] font-bold text-emerald-600">✓ Ativo</span>
-                          )}
-                          {guestDraft.guest3WaStatus === "invalid" && (
-                            <span className="text-[10px] font-bold text-rose-600">✕ Sem WhatsApp</span>
-                          )}
-                        </div>
-                        <Input
-                          type="tel"
-                          value={guestDraft.guest3Phone}
-                          onChange={(e) =>
-                            setGuestDraft((p) =>
-                              p ? { ...p, guest3Phone: formatSmartPhone(e.target.value), guest3WaStatus: "idle" } : p
-                            )
-                          }
-                          onBlur={() => {
-                            if (guestDraft.guest3Phone.replace(/\D/g, "").length >= 8) {
-                              checkWhatsAppForGuest(3, guestDraft.guest3Phone)
-                            }
-                          }}
-                          placeholder="(22) 99999-9999"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">CPF (Opcional)</Label>
-                        <Input
-                          value={guestDraft.guest3Document}
-                          onChange={(e) =>
-                            setGuestDraft((p) => (p ? { ...p, guest3Document: formatCpfMask(e.target.value) } : p))
-                          }
-                          placeholder="000.000.000-00"
-                          className="bg-white h-9 text-xs font-mono"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <Label className="text-xs">E-mail (Opcional)</Label>
-                        <Input
-                          type="email"
-                          value={guestDraft.guest3Email}
-                          onChange={(e) => setGuestDraft((p) => (p ? { ...p, guest3Email: e.target.value } : p))}
-                          placeholder="hospede3@empresa.com.br"
-                          className="bg-white h-9 text-xs"
-                        />
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
               <DialogFooter className="gap-2 pt-2">
-                <Button type="button" variant="outline" onClick={() => setGuestDraft(null)} className="rounded-xl">
-                  Cancelar
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleCopyUnifiedReceipt}
+                  className="rounded-xl border-[#E7E0D5] gap-1.5"
+                >
+                  {copiedReceipt ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedReceipt ? "Copiado!" : "Copiar Dados"}</span>
                 </Button>
                 <Button
-                  type="submit"
-                  disabled={savingGuests}
+                  type="button"
+                  onClick={handlePrintUnifiedReceipt}
                   className="rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white font-bold gap-1.5"
                 >
-                  {savingGuests && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                  <span>{savingGuests ? "Salvando..." : "Salvar Hóspedes"}</span>
+                  <Download className="w-4 h-4 text-[#E5C98B]" />
+                  <span>Imprimir / PDF</span>
                 </Button>
               </DialogFooter>
-            </form>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {/* ── Modal: Alterar Datas do Flat ── */}
-      <Dialog
-        open={modifyModalOpen}
-        onOpenChange={(open) => {
-          if (!open && modStep === "checkout" && checkoutData?.pendingId) {
-            setConfirmCancelHoldInline(true)
-            return
-          }
-          setModifyModalOpen(open)
-        }}
-      >
-        <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white rounded-3xl p-6">
-          <DialogHeader>
-            <DialogTitle className="text-base font-black text-slate-900">
-              {modStep === "preview" && `Alterar Datas • Flat ${modTargetFlat?.flatNumber}`}
-              {modStep === "checkout" && "Pagamento da Alteração"}
-              {modStep === "success" && "Alteração Confirmada!"}
-            </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
-              Localizador do Flat: <strong className="font-mono">{modTargetFlat?.code}</strong>
-            </DialogDescription>
-          </DialogHeader>
-
-          {confirmCancelHoldInline && modStep === "checkout" && (
-            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-2">
-              <strong className="block">Você possui um bloqueio provisório ativo para estas datas.</strong>
-              <p>Deseja cancelar o bloqueio provisório e manter as datas originais?</p>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="destructive"
-                  disabled={cancellingHold}
-                  onClick={handleCancelHold}
-                  className="rounded-xl text-xs font-bold"
-                >
-                  {cancellingHold ? "Cancelando..." : "Sim, cancelar bloqueio"}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => setConfirmCancelHoldInline(false)}
-                  className="rounded-xl text-xs font-bold"
-                >
-                  Continuar no pagamento
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {modStep === "preview" && (
-            <div className="space-y-4 text-xs">
-              {previewError && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                  <span>{previewError}</span>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <Label className="text-xs font-bold">Novo Check-in</Label>
-                  <Input
-                    type="date"
-                    value={modCheckinDate}
-                    onChange={(e) => {
-                      const val = e.target.value
-                      setModCheckinDate(val)
-                      if (val && modCheckoutDate) handleRunPreview(val, modCheckoutDate, modGuestCount)
-                    }}
-                    className="h-10 rounded-xl"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label className="text-xs font-bold">Novo Check-out</Label>
-                  <Input
-                    type="date"
-                    value={modCheckoutDate}
-                    min={modCheckinDate || undefined}
-                    onChange={(e) => {
-                      const val = e.target.value
-                      setModCheckoutDate(val)
-                      if (modCheckinDate && val) handleRunPreview(modCheckinDate, val, modGuestCount)
-                    }}
-                    className="h-10 rounded-xl"
-                  />
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <Label className="text-xs font-bold">Hóspedes no Flat</Label>
-                <div className="grid grid-cols-3 gap-2">
-                  {[1, 2, 3].map((n) => (
-                    <Button
-                      key={n}
-                      type="button"
-                      variant={modGuestCount === n ? "default" : "outline"}
-                      onClick={() => {
-                        setModGuestCount(n)
-                        if (modCheckinDate && modCheckoutDate) handleRunPreview(modCheckinDate, modCheckoutDate, n)
-                      }}
-                      className="h-9 rounded-xl text-xs font-bold"
-                    >
-                      {n} {n === 1 ? "Hóspede" : "Hóspedes"}
-                    </Button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <Label className="text-xs font-bold">Motivo (opcional)</Label>
-                <Input
-                  value={modReason}
-                  onChange={(e) => setModReason(e.target.value)}
-                  placeholder="Ex: Reagendamento corporativo"
-                  className="h-9 rounded-xl text-xs"
-                />
-              </div>
-
-              {previewLoading && (
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center text-slate-600 font-semibold flex items-center justify-center gap-2">
-                  <RefreshCw className="w-4 h-4 animate-spin text-sky-600" />
-                  <span>Calculando disponibilidade e valores...</span>
-                </div>
-              )}
-
-              {previewData && !previewLoading && (
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-slate-600">Disponibilidade:</span>
-                    <Badge className={previewData.available ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"}>
-                      {previewData.available ? "Disponível" : "Indisponível"}
-                    </Badge>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-600">Noites:</span>
-                    <span className="font-bold">
-                      {previewData.originalDates?.nights} → {previewData.newDates?.nights} diárias
-                    </span>
-                  </div>
-                  {previewData.requiresPayment && (
-                    <div className="flex items-center justify-between pt-2 border-t border-slate-200 font-bold text-emerald-800">
-                      <span>Diferença (PIX -5%):</span>
-                      <span className="font-mono">+ R$ {formatMoney(previewData.additionalAmountToPay)}</span>
-                    </div>
-                  )}
-                  {previewData.recalculatesPackagePix && (
-                    <div className="flex items-center justify-between pt-2 border-t border-slate-200 font-bold text-indigo-900">
-                      <span>Novo Total PIX do Pacote:</span>
-                      <span className="font-mono">
-                        R$ {formatMoney(previewData.projectedPackagePixTotal ?? pendingAmount)}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              <DialogFooter className="gap-2 pt-2">
-                <Button type="button" variant="outline" onClick={() => setModifyModalOpen(false)} className="rounded-xl">
-                  Fechar
-                </Button>
-                {previewData?.available && previewData?.requiresPayment && (
-                  <Button
-                    type="button"
-                    disabled={checkoutLoading}
-                    onClick={handleProceedToCheckout}
-                    className="rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs gap-1.5"
-                  >
-                    <span>
-                      {checkoutLoading
-                        ? "Gerando cobrança..."
-                        : `Pagar Diferença (R$ ${formatMoney(previewData.additionalAmountToPay)})`}
-                    </span>
-                    <ArrowRight className="w-4 h-4" />
-                  </Button>
-                )}
-                {previewData?.available && !previewData?.requiresPayment && (
-                  <Button
-                    type="button"
-                    disabled={checkoutLoading}
-                    onClick={handleConfirmZeroCostModify}
-                    className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs gap-1.5"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>{checkoutLoading ? "Confirmando..." : "Confirmar Alteração"}</span>
-                  </Button>
-                )}
-              </DialogFooter>
-            </div>
-          )}
-
-          {modStep === "checkout" && checkoutData && (
-            <div className="space-y-4 text-xs">
-              {checkoutError && (
-                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">{checkoutError}</div>
-              )}
-              <div className="p-3 rounded-2xl bg-sky-50 border border-sky-200 flex items-center justify-between gap-2">
-                <span className="font-bold text-sky-900">Bloqueio provisório de 30 minutos</span>
-                {checkoutData.expiresAt && (
-                  <HoldCountdownBadge
-                    expiresAt={checkoutData.expiresAt}
-                    onExpire={() => setCheckoutError("Tempo expirado.")}
-                  />
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => setModPaymentMethod("pix")}
-                  className={`p-2.5 rounded-xl border font-bold ${
-                    modPaymentMethod === "pix" ? "bg-slate-900 text-white border-slate-900" : "bg-white border-slate-200"
-                  }`}
-                >
-                  PIX (R$ {formatMoney(checkoutData.additionalAmountToPay)})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setModPaymentMethod("card")}
-                  className={`p-2.5 rounded-xl border font-bold ${
-                    modPaymentMethod === "card" ? "bg-slate-900 text-white border-slate-900" : "bg-white border-slate-200"
-                  }`}
-                >
-                  Cartão (R$ {formatMoney(checkoutData.additionalCardAmountToPay || computeCardAmount(checkoutData.additionalAmountToPay))})
-                </button>
-              </div>
-
-              {modPaymentMethod === "pix" && checkoutData.pixCopiaECola && (
-                <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-center space-y-3">
-                  {checkoutData.pixQrCodeUrl && (
-                    <img src={checkoutData.pixQrCodeUrl} alt="QR Code Alteração" className="w-40 h-40 mx-auto rounded-xl" />
-                  )}
-                  <Button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(checkoutData.pixCopiaECola)
-                      setModCopiedPix(true)
-                      setTimeout(() => setModCopiedPix(false), 3000)
-                    }}
-                    className="w-full rounded-xl bg-slate-900 text-white font-bold gap-1.5"
-                  >
-                    {modCopiedPix ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                    <span>{modCopiedPix ? "PIX Copiado!" : "Copiar Código PIX"}</span>
-                  </Button>
-                </div>
-              )}
-
-              {modPaymentMethod === "card" && checkoutData.mpCheckoutUrl && (
-                <a
-                  href={checkoutData.mpCheckoutUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="w-full inline-flex items-center justify-center py-3 px-4 rounded-xl bg-sky-600 text-white font-bold gap-2"
-                >
-                  <CreditCard className="w-4 h-4" />
-                  <span>Pagar no Mercado Pago ↗</span>
-                </a>
-              )}
-
-              <DialogFooter className="pt-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={cancellingHold}
-                  onClick={handleCancelHold}
-                  className="rounded-xl border-rose-200 text-rose-700 font-bold"
-                >
-                  {cancellingHold ? "Cancelando..." : "Cancelar Alteração"}
-                </Button>
-              </DialogFooter>
-            </div>
-          )}
-
-          {modStep === "success" && (
-            <div className="space-y-4 text-center py-2">
-              <CheckCircle2 className="w-12 h-12 text-emerald-600 mx-auto" />
-              <div className="text-sm font-bold text-slate-900">
-                {modifySuccessInfo?.message || "Alteração concluída com sucesso!"}
-              </div>
-              <Button
-                type="button"
-                onClick={() => setModifyModalOpen(false)}
-                className="w-full rounded-xl bg-[#0F3D4C] text-white font-bold"
-              >
-                Concluir
-              </Button>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {/* ── Modal: Confirmação de Cancelamento (Flat Individual ou Pacote Inteiro) ── */}
-      <Dialog open={Boolean(cancelDialogTarget)} onOpenChange={(open) => !open && setCancelDialogTarget(null)}>
-        <DialogContent className="sm:max-w-md bg-white rounded-3xl p-6">
-          <DialogHeader>
-            <DialogTitle className="text-base font-black text-rose-700 flex items-center gap-2">
-              <AlertTriangle className="w-5 h-5 shrink-0" />
-              <span>
-                {cancelDialogTarget?.mode === "whole"
-                  ? "Confirmar Cancelamento do Pacote Inteiro"
-                  : `Confirmar Cancelamento • Flat ${cancelDialogTarget?.item?.flatNumber || ""}`}
-              </span>
-            </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
-              {cancelDialogTarget?.mode === "whole"
-                ? `Esta ação cancelará todas as ${activeItems.length} acomodações ativas do pacote ${locatorCode}.`
-                : `Esta ação cancelará apenas o Flat ${cancelDialogTarget?.item?.flatNumber} (${cancelDialogTarget?.item?.code}), mantendo os demais ativos.`}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3 text-xs pt-1">
-            {cancelDialogTarget?.mode === "whole" && activeItems.length > 1 && (
-              <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200 space-y-1 text-rose-900">
-                <strong className="block">Acomodações incluídas no cancelamento:</strong>
-                <ul className="list-disc pl-4 space-y-0.5">
-                  {activeItems.map((it) => (
-                    <li key={it.code}>
-                      Flat {it.flatNumber} ({it.code}) — {it.guestName || "A informar"}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {loadingCancelQuote ? (
-              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-slate-600 flex items-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin" />
-                <span>Consultando política de cancelamento...</span>
-              </div>
-            ) : cancelQuote ? (
-              <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
-                <div className="font-bold text-slate-800">Política Aplicável</div>
-                <p className="text-slate-600 leading-relaxed">{cancelQuote.explanation}</p>
-              </div>
-            ) : null}
-
-            <div className="space-y-1">
-              <Label className="text-xs font-bold">Motivo do cancelamento (opcional)</Label>
-              <Input
-                value={cancelReason}
-                onChange={(e) => setCancelReason(e.target.value)}
-                placeholder="Ex: Alteração na agenda da equipe"
-                className="h-9 rounded-xl text-xs"
-              />
-            </div>
-
-            {cancelDialogTarget?.mode === "whole" && isPackage && activeItems.length > 1 && (
-              <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={cancelWholeConfirmChecked}
-                  onChange={(e) => setCancelWholeConfirmChecked(e.target.checked)}
-                  className="mt-0.5 w-4 h-4 accent-rose-600 shrink-0"
-                />
-                <span className="text-amber-950 font-semibold leading-snug">
-                  Confirmo que desejo cancelar TODOS os {activeItems.length} flats do pacote {locatorCode}.
-                </span>
-              </label>
-            )}
-          </div>
-
-          <DialogFooter className="gap-2 pt-2">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setCancelDialogTarget(null)}
-              className="rounded-xl"
-            >
-              Manter Acomodação
-            </Button>
-            <Button
-              type="button"
-              variant="destructive"
-              disabled={
-                cancellingReservation ||
-                (cancelDialogTarget?.mode === "whole" &&
-                  isPackage &&
-                  activeItems.length > 1 &&
-                  !cancelWholeConfirmChecked)
-              }
-              onClick={handleConfirmCancelDialog}
-              className="rounded-xl font-bold text-xs gap-1.5"
-            >
-              {cancellingReservation && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>
-                {cancellingReservation
-                  ? "Cancelando..."
-                  : cancelDialogTarget?.mode === "whole"
-                    ? "Sim, Cancelar Pacote Inteiro"
-                    : "Sim, Cancelar Flat"}
-              </span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      {/* ── Modal: Recibo Unificado do Pacote ── */}
-      <Dialog open={receiptModalOpen} onOpenChange={setReceiptModalOpen}>
-        <DialogContent className="sm:max-w-xl max-h-[90vh] overflow-y-auto bg-white rounded-3xl p-6">
-          <DialogHeader>
-            <DialogTitle className="text-base font-black text-slate-900">
-              Recibo Unificado • {locatorCode}
-            </DialogTitle>
-            <DialogDescription className="text-xs text-slate-500">
-              Demonstrativo financeiro exclusivo do Solicitante ({requesterName})
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-3 text-xs">
-            <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
-              <div>
-                <strong>Solicitante:</strong> {requesterName}
-              </div>
-              {requester?.companyName && (
-                <div>
-                  <strong>Empresa:</strong> {requester.companyName}
-                </div>
-              )}
-              {requester?.document && (
-                <div>
-                  <strong>CPF / CNPJ:</strong> <span className="font-mono">{requester.document}</span>
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              {activeItems.map((it) => (
-                <div
-                  key={it.code}
-                  className="p-3 rounded-xl border border-slate-200 flex items-center justify-between gap-2"
-                >
-                  <div>
-                    <strong className="text-slate-900">
-                      Flat {it.flatNumber} ({it.code})
-                    </strong>
-                    <div className="text-slate-500">
-                      {formatDateBr(it.checkinDate)} a {formatDateBr(it.checkoutDate)} • {it.guestName || "Hóspede a informar"}
-                    </div>
-                  </div>
-                  <span className="font-mono font-bold text-slate-900">R$ {formatMoney(it.totalAmount)}</span>
-                </div>
-              ))}
-            </div>
-
-            <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-between">
-              <div>
-                <span className="text-[10px] font-black uppercase text-emerald-800 block">Total Liquidado</span>
-                <span className="text-emerald-700 font-semibold">
-                  Contratado: R$ {formatMoney(totalAmount)}
-                </span>
-              </div>
-              <span className="font-mono text-xl font-black text-emerald-800">R$ {formatMoney(paidAmount)}</span>
-            </div>
-          </div>
-
-          <DialogFooter className="gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={handleCopyUnifiedReceipt} className="rounded-xl gap-1.5">
-              {copiedReceipt ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>{copiedReceipt ? "Copiado!" : "Copiar Dados"}</span>
-            </Button>
-            <Button
-              type="button"
-              onClick={handlePrintUnifiedReceipt}
-              className="rounded-xl bg-[#0F3D4C] text-white font-bold gap-1.5"
-            >
-              <Download className="w-4 h-4" />
-              <span>Imprimir / PDF</span>
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+            </DialogContent>
+          </Dialog>
+        </>
+      )}
     </div>
   )
 }

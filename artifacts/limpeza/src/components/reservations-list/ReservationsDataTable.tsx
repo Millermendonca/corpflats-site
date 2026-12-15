@@ -30,6 +30,7 @@ import {
   Building2,
   AlertTriangle,
   Users,
+  Layers,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -111,6 +112,7 @@ interface ReservationsDataTableProps {
   onExportSelectedCsv: () => void;
   onPrintSelected: () => void;
   onBroadcastSelected: () => void;
+  onMergeSelectedToPackage?: () => void;
   canBroadcast?: boolean;
 }
 
@@ -156,6 +158,7 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
   onExportSelectedCsv,
   onPrintSelected,
   onBroadcastSelected,
+  onMergeSelectedToPackage,
   canBroadcast = true,
 }) => {
   const [pageSize, setPageSize] = useState<number>(100);
@@ -175,16 +178,20 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
     visibleUids.length > 0 && visibleUids.every((u) => selectedUids.has(u));
 
   const selectedSummary = useMemo(() => {
-    if (selectedUids.size === 0) return { count: 0, nights: 0, gross: 0 };
+    if (selectedUids.size === 0) {
+      return { count: 0, nights: 0, gross: 0, hasExistingPackage: false };
+    }
     let nights = 0;
     let gross = 0;
+    let hasExistingPackage = false;
     for (const r of rows) {
       if (selectedUids.has(r.uid)) {
         nights += Number(r.nights) || 0;
         gross += Number(r.totalAmount) || 0;
+        if (r.packageCode) hasExistingPackage = true;
       }
     }
-    return { count: selectedUids.size, nights, gross };
+    return { count: selectedUids.size, nights, gross, hasExistingPackage };
   }, [rows, selectedUids]);
 
   const showCol = (k: OptionalColumnKey) => visibleColumns.includes(k);
@@ -1102,10 +1109,10 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onClick={() => onCopyPackageCredentialLink?.(row)}
-                                    className="text-xs font-semibold gap-2 cursor-pointer text-amber-800 dark:text-amber-300"
+                                    className="text-xs font-semibold gap-2 cursor-pointer text-[#0F3D4C] dark:text-[#E5C98B]"
                                   >
                                     <Users className="w-3.5 h-3.5 shrink-0" />
-                                    <span>👥 Link Único Cadastro Hóspedes</span>
+                                    <span>👥 Portal do Solicitante (Hóspedes)</span>
                                   </DropdownMenuItem>
                                   <DropdownMenuItem
                                     onClick={() => onCopyPortalLink(row)}
@@ -1369,7 +1376,21 @@ export const ReservationsDataTable: React.FC<ReservationsDataTableProps> = ({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {selectedUids.size >= 2 && onMergeSelectedToPackage && (
+              <Button
+                size="sm"
+                onClick={onMergeSelectedToPackage}
+                className="h-8 text-xs font-extrabold gap-1.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/60 shadow-xs cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-[#E5C98B]" />
+                <span>
+                  {selectedSummary.hasExistingPackage
+                    ? "Unir ao Pacote"
+                    : "Juntar em Pacote"}
+                </span>
+              </Button>
+            )}
             <Button
               size="sm"
               variant="secondary"

@@ -5875,6 +5875,7 @@ export function healRequesterPortalUrlWithDb(rawUrl, db = null) {
       : null;
     const solMatch = pathname.match(/^\/solicitante\/([^/]+)$/i);
     if (!pkgInMinMatch && !singleReqInMinMatch && !solMatch) return rawUrl;
+    if (solMatch && parsed.searchParams.has("codes")) return rawUrl;
 
     const locator = decodeURIComponent((pkgInMinMatch ? pkgInMinMatch[1] : (singleReqInMinMatch ? singleReqInMinMatch[1] : solMatch[1])) || "").trim();
     if (!locator) return rawUrl;
@@ -6711,7 +6712,11 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     "{{link_checkin}}": linkCheckinDigital,
     "{{link_precheckin}}": linkCheckinDigital,
     "{{link_portal_hospede}}": linkPortalHospede,
-    "{{link_credenciamento_agencia}}": `${appOrigin}/credenciamento/${encodeURIComponent(String(resCode))}`,
+    "{{link_credenciamento_agencia}}": (() => {
+      const targetCode = pkgCodeForLinks || String(resCode || "").trim();
+      const tok = resolveOrEnsureRequesterPortalToken(reservation, db, pkgCodeForLinks || "");
+      return `${appOrigin}/solicitante/${encodeURIComponent(targetCode)}${tok ? `?t=${encodeURIComponent(tok)}` : ""}#hospedes`;
+    })(),
     "{{nome_agencia}}": reservation.agencyTradeName || reservation.agencyName || requester.company || requester.name || "Agência Parceira",
     "{{numero_reserva_b2b}}": reservation.b2bReservationNumber || reservation.externalReservationNumber || resCode,
     "{{link_pagamento}}": hideFinancialForGuest ? "" : linkPagamento,
@@ -8728,8 +8733,8 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
         slot: "portal",
         linkUrl: cleaned,
         ...resolveSlotPreviewImageUrls("portal", config),
-        title: `🏢 Portal do Solicitante${flatSuffix} • CorpFlats`,
-        linkDescription: capDesc(`${guestPrefix}gerencie pagamentos, cadastro de hóspedes, veículos, recibos e nota fiscal (NFS-e) desta reserva.`)
+        title: `Portal do Solicitante${flatSuffix} • CorpFlats`,
+        linkDescription: capDesc(`${guestPrefix}informe os dados dos hóspedes e acompanhe as acomodações desta reserva.`)
       };
     }
     return {
@@ -23000,7 +23005,10 @@ export async function sendCredentialContingencyManagerAlert(
     const baseUrl = String(details.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br")
       .replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br")
       .replace(/\/+$/, "");
-    const credLink = `${baseUrl}/credenciamento/${encodeURIComponent(String(resCode))}`;
+    const alertPkgCode = String(reservation.packageCode || reservation.packageId || "").trim().toUpperCase();
+    const alertTargetCode = alertPkgCode || String(resCode);
+    const alertTok = resolveOrEnsureRequesterPortalToken(reservation, db, alertPkgCode);
+    const credLink = `${baseUrl}/solicitante/${encodeURIComponent(alertTargetCode)}${alertTok ? `?t=${encodeURIComponent(alertTok)}` : ""}#hospedes`;
 
     let msg = "";
     let notifTitle = "";
@@ -23160,7 +23168,11 @@ export async function dispatchRequesterGuestCredentialRequest(dbOrGetter, saveDa
     const rCode = String(reservation.code || reservation.reservationCode || reservation.id || "").trim();
     const b2bNum = String(reservation.b2bReservationNumber || reservation.externalReservationNumber || "").trim();
     const refNumber = b2bNum || rCode;
-    const credUrl = `${baseUrl}/credenciamento/${encodeURIComponent(rCode)}`;
+    const credPkgCode = String(reservation.packageCode || reservation.packageId || "").trim().toUpperCase();
+    const credTok = resolveOrEnsureRequesterPortalToken(reservation, db, credPkgCode);
+    const credUrl = credPkgCode
+      ? `${baseUrl}/solicitante/${encodeURIComponent(credPkgCode)}${credTok ? `?t=${encodeURIComponent(credTok)}` : ""}#hospedes`
+      : `${baseUrl}/solicitante/${encodeURIComponent(rCode)}${credTok ? `?t=${encodeURIComponent(credTok)}` : ""}#hospedes`;
 
     if (isReminder) {
       const rCodeUpper = rCode.toUpperCase();
@@ -23435,7 +23447,22 @@ export async function dispatchBatchRequesterGuestCredentialRequest(dbOrGetter, s
     const codes = activeItems
       .map(it => String(it.reservation.code || it.reservation.reservationCode || it.reservation.id || "").trim())
       .filter(Boolean);
-    const batchCredUrl = `${baseUrl}/credenciamento/${encodeURIComponent(codes[0])}?codes=${encodeURIComponent(codes.join(","))}`;
+    const batchPkgCodes = Array.from(
+      new Set(
+        activeItems
+          .map(it => String(it.reservation.packageCode || it.reservation.packageId || "").trim().toUpperCase())
+          .filter(Boolean)
+      )
+    );
+    const allShareOnePkg =
+      batchPkgCodes.length === 1 &&
+      activeItems.every(it => String(it.reservation.packageCode || it.reservation.packageId || "").trim().toUpperCase() === batchPkgCodes[0]);
+    let batchCredUrl = `${baseUrl}/solicitante/${encodeURIComponent(codes[0])}?codes=${encodeURIComponent(codes.join(","))}`;
+    if (allShareOnePkg) {
+      const sharedPkgCode = batchPkgCodes[0];
+      const sharedPkgTok = resolveOrEnsureRequesterPortalToken(firstRes, db, sharedPkgCode);
+      batchCredUrl = `${baseUrl}/solicitante/${encodeURIComponent(sharedPkgCode)}${sharedPkgTok ? `?t=${encodeURIComponent(sharedPkgTok)}` : ""}#hospedes`;
+    }
 
     const count = activeItems.length;
     const anyReminder = activeItems.some(it => it.isReminder);

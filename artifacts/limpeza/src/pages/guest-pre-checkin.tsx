@@ -18,6 +18,8 @@ import { compressImage } from "@/lib/image-compression"
 import { isValidBrazilianCpf } from "./agency-guest-credential"
 import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo"
 import { PortalHeroPicture } from "@/components/portal-hero-picture"
+import { ConvertToRequesterBanner, ConvertToRequesterModal } from "@/components/convert-to-requester-modal"
+import { getRequesterDeviceToken, shouldBypassRequesterAutoRedirect } from "@/lib/requester-portal-memory"
 import { formatSmartPhone, formatCpfOrPassport, formatPhoneForWhatsAppCheck, isPlausibleCpfOrPassport } from "@/lib/phone-mask"
 import {
   inspectSlotDuplicates,
@@ -278,6 +280,8 @@ export default function GuestPreCheckin() {
   const [isCompleted, setIsCompleted] = useState(false)
   const [isEditing, setIsEditing] = useState(false)
   const [compressing, setCompressing] = useState(false)
+  const [canConvertToRequester, setCanConvertToRequester] = useState(false)
+  const [convertToRequesterOpen, setConvertToRequesterOpen] = useState(false)
 
   // Minor of age (ECA Art. 82)
   const [minorKinship, setMinorKinship] = useState("filho")
@@ -2094,6 +2098,17 @@ export default function GuestPreCheckin() {
           setSerproPrecheckinUrl(data.serproPrecheckinUrl)
         }
         if (data.reservation) {
+          const effectivePreCode = data.reservation.code || code
+          const isSepReq = Boolean(data.isSeparateRequester ?? data.reservation?.isSeparateRequester)
+          const isReqG1 = Boolean(data.requesterIsGuest1 ?? data.reservation?.requesterIsGuest1)
+          if (isSepReq && !isReqG1 && !shouldBypassRequesterAutoRedirect()) {
+            const savedReqTok = getRequesterDeviceToken(effectivePreCode) || getRequesterDeviceToken(code)
+            if (savedReqTok) {
+              setLocation(`/solicitante/${encodeURIComponent(effectivePreCode)}?t=${encodeURIComponent(savedReqTok)}`, { replace: true })
+              return
+            }
+          }
+          setCanConvertToRequester(Boolean(data.canConvertToRequester ?? data.reservation?.canConvertToRequester))
           setReservation(data.reservation)
           loadGuestData(data, targetGuestIndex)
         }
@@ -4003,6 +4018,11 @@ export default function GuestPreCheckin() {
               Confirme seus dados cadastrais obrigatórios pela legislação brasileira para agilizar a liberação das chaves e autorização na portaria do condomínio.
             </p>
           </Card>
+        )}
+
+        {/* Opção "Não sou eu o hóspede" antes do preenchimento do Pré-Check-in */}
+        {reservation && canConvertToRequester && !isCompleted && !isReadOnlyDocument && selectedGuestIndex === 1 && (
+          <ConvertToRequesterBanner compact onClick={() => setConvertToRequesterOpen(true)} />
         )}
 
         {/* Banner de Re-assinatura: Individualizado por Hóspede Selecionado */}
@@ -5933,6 +5953,23 @@ export default function GuestPreCheckin() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {reservation && (
+        <ConvertToRequesterModal
+          open={convertToRequesterOpen}
+          onOpenChange={setConvertToRequesterOpen}
+          reservationCode={reservation.code || code}
+          flatNumber={reservation.flatNumber || reservation.flatId}
+          guestCount={reservation.guestCount || reservation.adults || 1}
+          channelLabel={formatChannelName(reservation.channel)}
+          initialRequesterName={reservation.guestName || fullName || ""}
+          initialRequesterPhone={reservation.guestPhone || phone || ""}
+          initialRequesterEmail={reservation.guestEmail || email || ""}
+          onConverted={(result) => {
+            setLocation(result.requesterPortalUrl, { replace: true })
+          }}
+        />
+      )}
     </div>
   )
 }

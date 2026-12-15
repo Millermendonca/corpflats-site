@@ -60,6 +60,7 @@ import { ReservationsDataTable } from "@/components/reservations-list/Reservatio
 import { ReservationQuickDrawer } from "@/components/reservations-list/ReservationQuickDrawer";
 import { ChannexSyncSheet } from "@/components/reservations-list/ChannexSyncSheet";
 import { DuplicateReservationModal } from "@/components/duplicate-reservation-modal";
+import { PackageMergeModal } from "@/components/package-merge-modal";
 import type { DuplicateHandoffDraft } from "@/lib/duplicate-reservation";
 
 const PmsCalendarLazy = lazy(() => import("@/pages/pms-calendar"));
@@ -194,6 +195,8 @@ export default function ReservationsListPage() {
   const [creatingNewRes, setCreatingNewRes] = useState<boolean>(false);
   const [duplicateTarget, setDuplicateTarget] = useState<any | null>(null);
   const [duplicateFullDraft, setDuplicateFullDraft] = useState<DuplicateHandoffDraft | null>(null);
+  const [mergeModalOpen, setMergeModalOpen] = useState<boolean>(false);
+  const [mergeModalInitialIds, setMergeModalInitialIds] = useState<number[]>([]);
 
   const fetchCentralData = useCallback(
     async (showInitialSpinner = false) => {
@@ -685,7 +688,11 @@ export default function ReservationsListPage() {
   };
 
   const getPackageCredentialUrl = (row: UnifiedReservationRow) => {
-    return `${getOriginUrl()}/credenciamento/${encodeURIComponent(row.packageCode || row.code)}`;
+    const reqTok = String(
+      row.requesterPortalToken || row.rawReservation?.requesterPortalToken || ""
+    ).trim();
+    const tokQs = reqTok ? `?t=${encodeURIComponent(reqTok)}` : "";
+    return `${getOriginUrl()}/solicitante/${encodeURIComponent(row.packageCode || row.code)}${tokQs}`;
   };
 
   const handleCopyPortalLink = (row: UnifiedReservationRow) => {
@@ -715,10 +722,10 @@ export default function ReservationsListPage() {
   const handleCopyPackageCredentialLink = (row: UnifiedReservationRow) => {
     copyToClipboard(
       getPackageCredentialUrl(row),
-      "👥 Link Único Cadastro Hóspedes copiado!",
+      "👥 Link do Portal do Solicitante copiado!",
       row.packageCode
-        ? `Pacote ${row.packageCode} (Hóspedes 1 e 2)`
-        : `Credenciamento (${row.code})`
+        ? `Pacote ${row.packageCode} — Portal do Solicitante`
+        : `Portal do Solicitante (${row.code})`
     );
   };
 
@@ -880,6 +887,107 @@ export default function ReservationsListPage() {
       await fetchCentralData(false);
     } else {
       toast({ title: "Não foi possível desfazer o check-out", variant: "destructive" });
+    }
+  };
+
+  // Junção / Desvinculação de Pacotes Multi-Flat
+  const rawReservationsForMerge = useMemo(
+    () =>
+      allRows
+        .filter((r) => r.sourceType === "pms")
+        .map((r) =>
+          r.rawReservation
+            ? {
+                ...r.rawReservation,
+                flatNumber: r.rawReservation.flatNumber || r.flatNumber,
+                requesterPortalToken:
+                  r.rawReservation.requesterPortalToken || r.requesterPortalToken,
+              }
+            : r
+        ),
+    [allRows]
+  );
+
+  const handleOpenMergeFromSelection = () => {
+    const chosen = allRows.filter(
+      (r) =>
+        selectedUids.has(r.uid) &&
+        r.sourceType === "pms" &&
+        !r.isRoomMoveHistoricalSegment &&
+        !["cancelada", "expirada", "quarantine"].includes(r.canonicalStatus)
+    );
+    const ids = Array.from(
+      new Set(chosen.map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0))
+    );
+    if (ids.length === 0) {
+      toast({
+        title: "Nenhuma reserva ativa selecionada",
+        description: "Selecione reservas ativas do PMS para juntar em pacote.",
+        variant: "destructive",
+      });
+      return;
+    }
+    setMergeModalInitialIds(ids);
+    setMergeModalOpen(true);
+  };
+
+  const handleOpenMergeFromRow = (row: UnifiedReservationRow) => {
+    closeQuickDrawer();
+    const numId = Number(row.id);
+    if (row.packageCode) {
+      const activeSibIds = allRows
+        .filter(
+          (r) =>
+            r.sourceType === "pms" &&
+            r.packageCode === row.packageCode &&
+            !r.isRoomMoveHistoricalSegment &&
+            !["cancelada", "expirada", "quarantine"].includes(r.canonicalStatus)
+        )
+        .map((r) => Number(r.id))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      setMergeModalInitialIds(
+        activeSibIds.length > 0 ? Array.from(new Set(activeSibIds)) : Number.isFinite(numId) ? [numId] : []
+      );
+    } else {
+      setMergeModalInitialIds(Number.isFinite(numId) ? [numId] : []);
+    }
+    setMergeModalOpen(true);
+  };
+
+  const handleDetachFromPackage = async (row: UnifiedReservationRow) => {
+    const pkgCode = String(row.packageCode || row.packageId || "").trim();
+    if (!pkgCode) return;
+    try {
+      const res = await fetch(
+        `/api/pms/packages/${encodeURIComponent(pkgCode)}/detach/${encodeURIComponent(String(row.id))}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+        }
+      );
+      const j = await res.json().catch(() => ({}));
+      if (!res.ok || j?.ok === false) {
+        toast({
+          title: "Não foi possível desvincular do pacote",
+          description: j?.error || "Tente novamente.",
+          variant: "destructive",
+        });
+        return;
+      }
+      toast({
+        title: `Flat ${row.flatNumber || row.code} desvinculado do pacote ${pkgCode}`,
+        description: j?.dissolvedPackage
+          ? "Como restava apenas 1 flat, o pacote foi dissolvido mantendo todas as reservas e dados intactos."
+          : "A reserva agora é independente com valores, pagamentos e hóspedes preservados.",
+      });
+      await fetchCentralData(false);
+    } catch (err: any) {
+      toast({
+        title: "Erro ao desvincular do pacote",
+        description: err?.message || "Falha de comunicação com o servidor.",
+        variant: "destructive",
+      });
     }
   };
 
@@ -1271,6 +1379,7 @@ export default function ReservationsListPage() {
                 setSelectedUids(new Set())
               )
             }
+            onMergeSelectedToPackage={handleOpenMergeFromSelection}
             canBroadcast={canBroadcast}
           />
         )}
@@ -1357,6 +1466,8 @@ export default function ReservationsListPage() {
           )
         }
         onOpenSecureCard={(row) => setSecureCardRow(row)}
+        onOpenMergePackage={handleOpenMergeFromRow}
+        onDetachFromPackage={handleDetachFromPackage}
       />
 
       {/* Gaveta de Conciliação de Quarentena OTA */}
@@ -1456,6 +1567,18 @@ export default function ReservationsListPage() {
           setCreatingNewRes(false);
           setDuplicateFullDraft(null);
           setEditingResCode(createdRes.code || String(createdRes.id));
+        }}
+      />
+
+      {/* Modal de Junção / Vinculação de Reservas em Pacote */}
+      <PackageMergeModal
+        open={mergeModalOpen}
+        onOpenChange={setMergeModalOpen}
+        initialReservationIds={mergeModalInitialIds}
+        allReservations={rawReservationsForMerge}
+        onMerged={() => {
+          setSelectedUids(new Set());
+          fetchCentralData(false);
         }}
       />
 

@@ -336,7 +336,9 @@ import {
   dispatchIndividualFlatGuestInstructions,
   settlePackagePaymentAtomically,
   cancelSinglePackageFlat,
-  reactivateExpiredPackage
+  reactivateExpiredPackage,
+  mergeReservationsIntoPackage,
+  detachReservationFromPackage
 } from "./package-reservations-service.mjs";
 import {
   DEFAULT_REFUND_CONFIG,
@@ -17037,13 +17039,16 @@ async function _loadDatabaseImpl() {
     }
     if (!db.settings.mercadoPagoConfig || !db.settings.mercadoPagoConfig.accessToken) {
       if (process.env.MERCADOPAGO_ACCESS_TOKEN) {
+        const prevMpCfg = db.settings.mercadoPagoConfig || {};
         db.settings.mercadoPagoConfig = {
+          ...prevMpCfg,
           accessToken: process.env.MERCADOPAGO_ACCESS_TOKEN,
-          publicKey: process.env.MERCADOPAGO_PUBLIC_KEY || "",
-          clientId: process.env.MERCADOPAGO_CLIENT_ID || "",
-          clientSecret: process.env.MERCADOPAGO_CLIENT_SECRET || "",
+          publicKey: prevMpCfg.publicKey || process.env.MERCADOPAGO_PUBLIC_KEY || "",
+          clientId: prevMpCfg.clientId || process.env.MERCADOPAGO_CLIENT_ID || "",
+          clientSecret: prevMpCfg.clientSecret || process.env.MERCADOPAGO_CLIENT_SECRET || "",
+          webhookSecret: String(prevMpCfg.webhookSecret || process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim(),
           isConfigured: true,
-          sandbox: process.env.MERCADOPAGO_SANDBOX === "true",
+          sandbox: prevMpCfg.sandbox !== undefined ? Boolean(prevMpCfg.sandbox) : process.env.MERCADOPAGO_SANDBOX === "true",
           updatedAt: new Date().toISOString()
         };
         saveDatabase();
@@ -55183,6 +55188,121 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
   };
 }
 
+app.post("/api/pms/packages/merge", async (req, res) => {
+  try {
+    const authUser = requirePmsPackageStaffAuth(req, res);
+    if (!authUser) return;
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const actor = {
+      id: authUser.id || null,
+      name: authUser.username || authUser.name || "Administrador",
+      role: authUser.role || "admin",
+      type: "user"
+    };
+    const result = await mergeReservationsIntoPackage(
+      db,
+      {
+        reservationIds: Array.isArray(req.body?.reservationIds) ? req.body.reservationIds : [],
+        targetPackageCode: req.body?.targetPackageCode || "",
+        requesterInfo: req.body?.requesterInfo || undefined,
+        actor
+      },
+      {
+        baseUrl,
+        computeCardAmountFromPix,
+        saveDatabase
+      }
+    );
+    if (!result || !result.ok) {
+      return res.status(result?.status || 400).json({
+        ok: false,
+        success: false,
+        error: result?.error || "Não foi possível unir as reservas no pacote."
+      });
+    }
+    saveDatabase("pms_packages_merged");
+    let whatsappSent = false;
+    if (req.body?.sendWhatsApp === true) {
+      try {
+        const dispRes = await dispatchPackagePreReservationCreated(db, result.packageCode, baseUrl, {
+          computeCardAmountFromPix,
+          cleanWhatsAppPhone,
+          sendZapiMessage,
+          sendZapiDocument: typeof sendZapiDocument === "function" ? sendZapiDocument : undefined,
+          sendZapiMedia: typeof sendZapiDocument === "function" ? ((cfg, opts) => sendZapiDocument(cfg, opts)) : undefined,
+          hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
+          checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
+          createNotification: typeof createNotification === "function" ? createNotification : undefined,
+          scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((d) => scheduleUpcomingReservationTriggers(d, saveDatabase)) : undefined,
+          appendMessageToConversation,
+          sendEmailAsync,
+          wrapEmailTemplate,
+          saveDatabase
+        });
+        whatsappSent = Boolean(dispRes?.sentWhatsapp);
+      } catch (waErr) {
+        console.warn("[PMS Package Merge] Aviso ao disparar WhatsApp do pacote:", waErr?.message || waErr);
+      }
+    }
+    return res.json({
+      ok: true,
+      success: true,
+      ...result,
+      whatsappSent
+    });
+  } catch (err) {
+    return res.status(err?.statusCode || 500).json({
+      ok: false,
+      success: false,
+      error: err?.message || "Erro interno ao unir reservas no pacote."
+    });
+  }
+});
+
+app.post("/api/pms/packages/:packageId/detach/:reservationId", async (req, res) => {
+  try {
+    const authUser = requirePmsPackageStaffAuth(req, res);
+    if (!authUser) return;
+    const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+    const actor = {
+      id: authUser.id || null,
+      name: authUser.username || authUser.name || "Administrador",
+      role: authUser.role || "admin",
+      type: "user"
+    };
+    const result = await detachReservationFromPackage(
+      db,
+      req.params.packageId,
+      req.params.reservationId,
+      {
+        baseUrl,
+        computeCardAmountFromPix,
+        saveDatabase,
+        actor
+      }
+    );
+    if (!result || !result.ok) {
+      return res.status(result?.status || 400).json({
+        ok: false,
+        success: false,
+        error: result?.error || "Não foi possível desvincular o flat do pacote."
+      });
+    }
+    saveDatabase("pms_package_item_detached");
+    return res.json({
+      ok: true,
+      success: true,
+      ...result
+    });
+  } catch (err) {
+    return res.status(err?.statusCode || 500).json({
+      ok: false,
+      success: false,
+      error: err?.message || "Erro interno ao desvincular flat do pacote."
+    });
+  }
+});
+
 app.put("/api/pms/packages/:packageId", async (req, res) => {
   try {
     const authUser = requirePmsPackageStaffAuth(req, res);
@@ -63344,18 +63464,259 @@ function isValidRequesterTokenOrStaff(r, req, options) {
   return false;
 }
 
-app.get("/api/pms/requester-portal/:code", async (req, res) => {
+async function handleRequesterPortalLookup(req, res, { isBatchEndpoint = false } = {}) {
   try {
-    const code = String(req.params.code || "").trim();
     if (!db.reservations) db.reservations = [];
     sweepExpiredPreReservations(db, saveDatabase);
 
-    const isPkgLookup = isPackageCode(code);
-    const r = isPkgLookup
-      ? getPrimaryPackageReservation(db, code)
-      : findReservationByLocatorOrContact(code, { preferGuestRole: false });
-    if (!r) {
-      return res.status(404).json({ success: false, error: "Reserva ou pacote não encontrado." });
+    const buildOpStatus = (itemRes) => {
+      const stLower = String(itemRes.status || "").toLowerCase();
+      if (stLower === "cancelada" || stLower === "cancelled" || stLower === "cancelado") {
+        return { operationalStatus: "cancelled", operationalStatusLabel: "Cancelado" };
+      }
+      if (isPreReservationBlocked(itemRes) || stLower === "pre_reserva" || stLower === "expirada") {
+        return { operationalStatus: "awaiting_payment", operationalStatusLabel: stLower === "expirada" ? "Expirado" : "Aguardando Pagamento" };
+      }
+      if (itemRes.checkoutDone || stLower === "completed" || stLower === "checked_out" || stLower === "checkout") {
+        return { operationalStatus: "checked_out", operationalStatusLabel: "Check-out Realizado" };
+      }
+      if (itemRes.checkedInAt || itemRes.actualCheckinAt || stLower === "in_house" || stLower === "checkin") {
+        return { operationalStatus: "in_house", operationalStatusLabel: "Hospedado" };
+      }
+      const credIncomp = (itemRes.packageId || itemRes.packageCode)
+        ? isFlatGuestCredentialIncomplete(itemRes)
+        : isMissingGuestDataForCredential(itemRes, db);
+      if (credIncomp || !(itemRes.preCheckinCompleted || itemRes.fnhrCompleted)) {
+        return { operationalStatus: "pending_pre_checkin", operationalStatusLabel: "Pré-Check-in Pendente" };
+      }
+      return { operationalStatus: "ready_for_checkin", operationalStatusLabel: "Pronto para Check-in" };
+    };
+
+    const buildSanitizedGuestOnlyItem = (itemRes, idxFallback = 0) => {
+      const gArr = Array.isArray(itemRes.guests) ? itemRes.guests : [];
+      const occ = Math.min(3, Math.max(1, Number(itemRes.guestCount || itemRes.adults) || 1));
+      const isPlaceholderNm = (nm) => !nm || /a definir|informar depois|pendente|^h[oó]spede\s*\d*$/i.test(String(nm).trim());
+      const g1Raw = String(itemRes.guestName || gArr[0]?.name || "").trim();
+      const g1Pending = Boolean(itemRes.informGuestsLater || itemRes.guestPending || isPlaceholderNm(g1Raw));
+      const g1Name = g1Pending ? "" : g1Raw;
+      const g1Phone = g1Pending ? "" : String(itemRes.guestPhone || gArr[0]?.phone || gArr[0]?.whatsapp || "").trim();
+      const guestsSanitized = [
+        {
+          index: 1,
+          name: g1Name,
+          phone: g1Phone,
+          hasCompletedCheckin: Boolean(gArr[0]?.hasCompletedCheckin || itemRes.preCheckinCompleted || itemRes.fnhrCompleted),
+          informLater: Boolean(itemRes.informGuestsLater || itemRes.guestPending || gArr[0]?.informLater || !g1Name)
+        }
+      ];
+      if (occ >= 2) {
+        const g2 = gArr[1] || {};
+        const g2Raw = String(g2.name || "").trim();
+        const g2Name = isPlaceholderNm(g2Raw) ? "" : g2Raw;
+        const g2Phone = String(g2.phone || g2.whatsapp || "").trim();
+        guestsSanitized.push({
+          index: 2,
+          name: g2Name,
+          phone: g2Phone,
+          hasCompletedCheckin: Boolean(g2.hasCompletedCheckin),
+          informLater: Boolean(itemRes.guest2InformLater || g2.informLater || (!g2Name && !g2Phone))
+        });
+      }
+      if (occ >= 3) {
+        const g3 = gArr[2] || {};
+        const g3Raw = String(g3.name || "").trim();
+        const g3Name = isPlaceholderNm(g3Raw) ? "" : g3Raw;
+        const g3Phone = String(g3.phone || g3.whatsapp || "").trim();
+        guestsSanitized.push({
+          index: 3,
+          name: g3Name,
+          phone: g3Phone,
+          hasCompletedCheckin: Boolean(g3.hasCompletedCheckin),
+          informLater: Boolean(itemRes.guest3InformLater || g3.informLater || (!g3Name && !g3Phone))
+        });
+      }
+      const op = buildOpStatus(itemRes);
+      const nightsCount = itemRes.checkinDate && itemRes.checkoutDate
+        ? Math.max(1, Math.round((new Date(`${String(itemRes.checkoutDate).slice(0, 10)}T12:00:00Z`) - new Date(`${String(itemRes.checkinDate).slice(0, 10)}T12:00:00Z`)) / 86400000))
+        : 1;
+      const activePhoneAlerts = Array.isArray(itemRes.guestPhoneCorrectionRequests)
+        ? itemRes.guestPhoneCorrectionRequests.filter(c => c && c.status !== "resolved")
+        : [];
+      return {
+        id: itemRes.id,
+        code: itemRes.code,
+        b2bReservationNumber: itemRes.b2bReservationNumber || itemRes.externalReservationNumber || null,
+        packageIndex: Number(itemRes.packageIndex) || idxFallback + 1,
+        flatId: itemRes.flatId,
+        flatNumber: String(itemRes.flatNumber || ""),
+        checkinDate: itemRes.checkinDate,
+        checkoutDate: itemRes.checkoutDate,
+        checkinTime: itemRes.checkinTime || "14:00",
+        checkoutTime: itemRes.lateCheckoutTime || itemRes.checkoutTime || "12:00",
+        nights: nightsCount,
+        guestCount: occ,
+        guestName: g1Name,
+        guestPhone: g1Phone,
+        guests: guestsSanitized,
+        requesterIsGuest1: Boolean(itemRes.requesterIsGuest1),
+        informGuestsLater: Boolean(itemRes.informGuestsLater || itemRes.guestPending),
+        guest2InformLater: Boolean(occ >= 2 && (itemRes.guest2InformLater || gArr[1]?.informLater || (!guestsSanitized[1]?.name && !guestsSanitized[1]?.phone))),
+        guest3InformLater: Boolean(occ >= 3 && (itemRes.guest3InformLater || gArr[2]?.informLater || (!guestsSanitized[2]?.name && !guestsSanitized[2]?.phone))),
+        guestPhoneInvalid: Boolean(itemRes.guestPhoneInvalid || activePhoneAlerts.length > 0),
+        status: itemRes.status || "confirmada",
+        operationalStatus: op.operationalStatus,
+        operationalStatusLabel: op.operationalStatusLabel,
+        preCheckinCompleted: Boolean(itemRes.preCheckinCompleted || itemRes.fnhrCompleted || itemRes.hasPreCheckin),
+        isCancelled: isPackageItemCancelled(itemRes),
+        isExpired: isPackageItemExpired(itemRes)
+      };
+    };
+
+    const resolveSafeRequesterDisplayName = (refRes, pkgSum = null, recipsObj = null) => {
+      const candidate = String(
+        pkgSum?.requesterName ||
+        recipsObj?.requester?.name ||
+        refRes?.requesterInfo?.name ||
+        refRes?.requesterName ||
+        refRes?.agencyAgentName ||
+        refRes?.agencyTradeName ||
+        refRes?.agencyName ||
+        refRes?.companyName ||
+        (!isPendingGuestName(refRes?.guestName) ? refRes?.guestName : "") ||
+        ""
+      ).trim();
+      return candidate || "Solicitante";
+    };
+
+    const providedToken = String(req.query?.t || req.query?.token || req.headers?.["x-requester-token"] || "").trim();
+    const isStaffAuth = (() => {
+      const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
+      return Boolean(authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase()));
+    })();
+
+    const rawCodesQuery = String(req.query?.codes || req.query?.package || "").trim();
+    const routeCode = String(req.params?.code || "").trim();
+    const isBatchMode = Boolean(isBatchEndpoint || rawCodesQuery);
+
+    let r = null;
+    let code = routeCode;
+    let isPkgLookup = false;
+
+    if (isBatchMode) {
+      const codesList = rawCodesQuery
+        .split(/[,;|]+/)
+        .map(c => c.trim())
+        .filter(Boolean)
+        .slice(0, 30);
+      if (routeCode && !/^(lote|batch)$/i.test(routeCode) && !codesList.some(c => c.toUpperCase() === routeCode.toUpperCase())) {
+        codesList.unshift(routeCode);
+      }
+      if (codesList.length === 0) {
+        return res.status(400).json({ success: false, error: "Nenhum código de reserva informado no lote." });
+      }
+
+      const seenBatchKeys = new Set();
+      const batchReservations = [];
+      for (const c of codesList) {
+        if (isPackageCode(c)) {
+          const pkgItems = getPackageReservations(db, c);
+          for (const item of pkgItems) {
+            const uKey = String(item.id || item.code);
+            if (seenBatchKeys.has(uKey)) continue;
+            seenBatchKeys.add(uKey);
+            batchReservations.push(item);
+          }
+          continue;
+        }
+        const found = findReservationByLocatorOrContact(c, { preferGuestRole: false });
+        if (!found) continue;
+        const uKey = String(found.id || found.code);
+        if (seenBatchKeys.has(uKey)) continue;
+        seenBatchKeys.add(uKey);
+        batchReservations.push(found);
+      }
+
+      if (batchReservations.length === 0) {
+        return res.status(404).json({ success: false, error: "Nenhuma reserva localizada para os códigos informados." });
+      }
+
+      const distinctPkgCodes = Array.from(
+        new Set(
+          batchReservations
+            .map(item => String(item.packageCode || item.packageId || "").trim().toUpperCase())
+            .filter(Boolean)
+        )
+      );
+      const sharedPkgCode =
+        distinctPkgCodes.length === 1 &&
+        batchReservations.every(item => String(item.packageCode || item.packageId || "").trim().toUpperCase() === distinctPkgCodes[0])
+          ? distinctPkgCodes[0]
+          : null;
+
+      let canUpgradeBatchToFull = false;
+      if (sharedPkgCode) {
+        const primaryForBatch = getPrimaryPackageReservation(db, sharedPkgCode) || batchReservations[0];
+        const pkgTok = ensureLocalRequesterPortalToken(db, primaryForBatch);
+        const batchTokenMatch = Boolean(pkgTok && providedToken && providedToken === pkgTok);
+        if (batchTokenMatch) {
+          canUpgradeBatchToFull = true;
+          r = primaryForBatch;
+          code = sharedPkgCode;
+          isPkgLookup = true;
+        }
+      }
+
+      if (!canUpgradeBatchToFull) {
+        const firstBatchRes = batchReservations[0];
+        const firstRecips = getReservationRecipients(firstBatchRes, db);
+        const firstIsB2b = isB2bReservation(firstBatchRes);
+        const sanitizedItems = batchReservations.map((itemRes, idx) => buildSanitizedGuestOnlyItem(itemRes, idx));
+        const locatorDisplay = sharedPkgCode || firstBatchRes.code || codesList[0];
+        return res.json({
+          success: true,
+          accessScope: "guests_only",
+          isPackage: sanitizedItems.length > 1 || Boolean(sharedPkgCode),
+          isBatch: true,
+          locatorCode: locatorDisplay,
+          requesterPortalToken: null,
+          requester: {
+            name: resolveSafeRequesterDisplayName(firstBatchRes, null, firstRecips),
+            phone: "",
+            email: "",
+            document: "",
+            companyName: firstBatchRes.companyName || "",
+            agencyName: firstBatchRes.agencyTradeName || firstBatchRes.agencyName || "",
+            type: firstBatchRes.requesterType || (firstIsB2b ? "agency_b2b" : (firstBatchRes.companyName ? "company" : (firstBatchRes.requesterIsGuest1 ? "guest" : "other_person"))),
+            isB2b: firstIsB2b
+          },
+          items: sanitizedItems,
+          packageSummary: {
+            packageId: sharedPkgCode || `LOTE-${locatorDisplay}`,
+            packageCode: locatorDisplay,
+            totalFlatsCreated: sanitizedItems.length,
+            activeFlatsCount: sanitizedItems.filter(it => !it.isCancelled && !it.isExpired).length,
+            expiredFlatsCount: sanitizedItems.filter(it => it.isExpired).length,
+            cancelledFlatsCount: sanitizedItems.filter(it => it.isCancelled).length,
+            isAllCancelled: sanitizedItems.length > 0 && sanitizedItems.every(it => it.isCancelled),
+            isAllExpired: sanitizedItems.length > 0 && sanitizedItems.every(it => it.isExpired),
+            items: sanitizedItems
+          },
+          reservation: sanitizedItems.length === 1 ? sanitizedItems[0] : null,
+          nfseInvoices: [],
+          boletos: [],
+          preBoletos: [],
+          financialHubUrl: null,
+          requesterOwnStays: []
+        });
+      }
+    } else {
+      isPkgLookup = isPackageCode(code);
+      r = isPkgLookup
+        ? getPrimaryPackageReservation(db, code)
+        : findReservationByLocatorOrContact(code, { preferGuestRole: false });
+      if (!r) {
+        return res.status(404).json({ success: false, error: "Reserva ou pacote não encontrado." });
+      }
     }
 
     const hadTokenBefore = Boolean(r.requesterPortalToken);
@@ -63365,25 +63726,58 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
         saveDatabase("requester_portal_token_lazy_backfill");
       } catch (_) {}
     }
-    const isStaffAuth = (() => {
-      const authU = typeof getAuthUser === "function" ? getAuthUser(req) : null;
-      return Boolean(authU && ["admin", "dev", "reception", "recepcao"].includes(String(authU.role || "").toLowerCase()));
-    })();
-    const providedToken = String(req.query?.t || req.query?.token || req.headers?.["x-requester-token"] || "").trim();
     const hasTokenMatch = Boolean(requesterPortalToken && providedToken && providedToken === requesterPortalToken);
+    const isPackage = Boolean(isPkgLookup || r.packageId || r.packageCode);
+    const pkgKey = isPackage ? String(r.packageId || r.packageCode || code).trim().toUpperCase() : null;
+    const recips = getReservationRecipients(r, db);
+    const isB2b = isB2bReservation(r);
 
-    // #INS-044: Exige token ?t= válido ou sessão de staff TAMBÉM para pacotes PKG-* (elimina bypass anônimo e vazamento de requesterPortalToken)
+    // #INS-044 (Segurança em 2 Níveis):
+    // Sem token ?t= válido e sem sessão staff -> retorna 200 OK em modo `guests_only`
+    // (ZERO valores financeiros, ZERO PIX/cartão, ZERO boletos/NFS-e, ZERO PII do solicitante e ZERO requesterPortalToken).
     if (!hasTokenMatch && !isStaffAuth) {
-      return res.status(403).json({
-        success: false,
-        error: "REQUESTER_TOKEN_REQUIRED",
-        message: "Link exclusivo do solicitante necessário para acessar os dados financeiros e operacionais desta reserva ou pacote."
+      const rawItems = isPackage && pkgKey ? getPackageReservations(db, pkgKey) : [r];
+      const sanitizedItems = rawItems.map((itemRes, idx) => buildSanitizedGuestOnlyItem(itemRes, idx));
+      const reqDisplayName = resolveSafeRequesterDisplayName(r, null, recips);
+      const locatorDisplay = isPackage && pkgKey ? pkgKey : r.code;
+      return res.json({
+        success: true,
+        accessScope: "guests_only",
+        isPackage,
+        locatorCode: locatorDisplay,
+        requesterPortalToken: null,
+        requester: {
+          name: reqDisplayName,
+          phone: "",
+          email: "",
+          document: "",
+          companyName: r.companyName || "",
+          agencyName: r.agencyTradeName || r.agencyName || "",
+          type: r.requesterType || (isB2b ? "agency_b2b" : (r.companyName ? "company" : (r.requesterIsGuest1 ? "guest" : "other_person"))),
+          isB2b
+        },
+        items: sanitizedItems,
+        packageSummary: isPackage ? {
+          packageId: pkgKey,
+          packageCode: pkgKey,
+          totalFlatsCreated: sanitizedItems.length,
+          activeFlatsCount: sanitizedItems.filter(it => !it.isCancelled && !it.isExpired).length,
+          expiredFlatsCount: sanitizedItems.filter(it => it.isExpired).length,
+          cancelledFlatsCount: sanitizedItems.filter(it => it.isCancelled).length,
+          isAllCancelled: sanitizedItems.length > 0 && sanitizedItems.every(it => it.isCancelled),
+          isAllExpired: sanitizedItems.length > 0 && sanitizedItems.every(it => it.isExpired),
+          items: sanitizedItems
+        } : null,
+        reservation: isPackage ? null : sanitizedItems[0],
+        nfseInvoices: [],
+        boletos: [],
+        preBoletos: [],
+        financialHubUrl: null,
+        requesterOwnStays: []
       });
     }
 
     const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
-    const isPackage = Boolean(isPkgLookup || r.packageId || r.packageCode);
-    const pkgKey = isPackage ? (r.packageId || r.packageCode || code.toUpperCase()) : null;
 
     if (isPackage && pkgKey) {
       await syncPackagePixAndPaymentLinks(db, pkgKey, {
@@ -63402,20 +63796,23 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
       ? computePackageSummary(db, pkgKey, { baseUrl, computeCardAmountFromPix })
       : null;
 
-    const recips = getReservationRecipients(r, db);
-    const isB2b = isB2bReservation(r);
-    const reqName = String(
-      pkgSummary?.requesterName ||
-      recips.requester?.name ||
-      r.requesterInfo?.name ||
-      r.requesterName ||
-      r.agencyAgentName ||
-      r.agencyTradeName ||
-      r.agencyName ||
-      r.companyName ||
-      r.guestName ||
-      ""
-    ).trim();
+    if (pkgSummary && Array.isArray(pkgSummary.items) && pkgKey) {
+      const rawPkgList = getPackageReservations(db, pkgKey);
+      const rawById = new Map(rawPkgList.map((item) => [String(item.id), item]));
+      const rawByCode = new Map(rawPkgList.map((item) => [String(item.code || "").toUpperCase(), item]));
+      pkgSummary.items = pkgSummary.items.map((it, idx) => {
+        const rawItem = rawById.get(String(it.id)) || rawByCode.get(String(it.code || "").toUpperCase()) || null;
+        return {
+          ...it,
+          b2bReservationNumber: it.b2bReservationNumber ?? rawItem?.b2bReservationNumber ?? rawItem?.externalReservationNumber ?? null,
+          packageIndex: Number(it.packageIndex || rawItem?.packageIndex) || idx + 1,
+          guest2InformLater: it.guest2InformLater !== undefined ? Boolean(it.guest2InformLater) : Boolean(rawItem?.guest2InformLater),
+          guest3InformLater: it.guest3InformLater !== undefined ? Boolean(it.guest3InformLater) : Boolean(rawItem?.guest3InformLater)
+        };
+      });
+    }
+
+    const reqName = resolveSafeRequesterDisplayName(r, pkgSummary, recips);
     const reqPhone = String(
       pkgSummary?.requesterPhone ||
       recips.requester?.phone ||
@@ -63472,45 +63869,53 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
       }
     }
 
-    const buildOpStatus = (itemRes) => {
-      const stLower = String(itemRes.status || "").toLowerCase();
-      if (stLower === "cancelada" || stLower === "cancelled" || stLower === "cancelado") {
-        return { operationalStatus: "cancelled", operationalStatusLabel: "Cancelado" };
-      }
-      if (isPreReservationBlocked(itemRes) || stLower === "pre_reserva" || stLower === "expirada") {
-        return { operationalStatus: "awaiting_payment", operationalStatusLabel: stLower === "expirada" ? "Expirado" : "Aguardando Pagamento" };
-      }
-      if (itemRes.checkoutDone || stLower === "completed" || stLower === "checked_out" || stLower === "checkout") {
-        return { operationalStatus: "checked_out", operationalStatusLabel: "Check-out Realizado" };
-      }
-      if (itemRes.checkedInAt || itemRes.actualCheckinAt || stLower === "in_house" || stLower === "checkin") {
-        return { operationalStatus: "in_house", operationalStatusLabel: "Hospedado" };
-      }
-      const credIncomp = (itemRes.packageId || itemRes.packageCode)
-        ? isFlatGuestCredentialIncomplete(itemRes)
-        : isMissingGuestDataForCredential(itemRes, db);
-      if (credIncomp || !(itemRes.preCheckinCompleted || itemRes.fnhrCompleted)) {
-        return { operationalStatus: "pending_pre_checkin", operationalStatusLabel: "Pré-Check-in Pendente" };
-      }
-      return { operationalStatus: "ready_for_checkin", operationalStatusLabel: "Pronto para Check-in" };
-    };
-
     const singleOp = buildOpStatus(r);
     const singleNights = r.checkinDate && r.checkoutDate
       ? Math.max(1, Math.round((new Date(`${r.checkoutDate}T12:00:00Z`) - new Date(`${r.checkinDate}T12:00:00Z`)) / 86400000))
       : 1;
+    const singleChanLower = String(r.channel || r.source || r.paymentMethod || "").toLowerCase().trim();
+    const singleIsOta = typeof isOtaPackageReservation === "function"
+      ? isOtaPackageReservation(r)
+      : Boolean(
+          singleChanLower.includes("booking") ||
+          singleChanLower.includes("airbnb") ||
+          singleChanLower.includes("expedia") ||
+          singleChanLower.includes("vrbo") ||
+          singleChanLower === "ota" ||
+          r.channexBookingId ||
+          r.wbpBookingId ||
+          r.otaReservationCode ||
+          r.ota_reservation_code
+        );
+    const singleIsOtaPayAtPropertyRaw = Boolean(
+      singleIsOta &&
+      (r.collectAtCheckin === true || String(r.paymentCollect || "").toLowerCase().trim() === "property")
+    );
+    const singleIsPaid = Boolean(
+      !isPreReservationBlocked(r) &&
+      (
+        (singleIsOta && !singleIsOtaPayAtPropertyRaw) ||
+        r.paymentStatus === "pago_total" ||
+        r.paymentStatus === "pago" ||
+        (Number(r.paidAmount) >= Number(r.totalAmount) && Number(r.totalAmount) > 0)
+      )
+    );
+    const singleIsOtaPayAtProperty = Boolean(singleIsOtaPayAtPropertyRaw && !singleIsPaid);
+    const effectiveSinglePaidAmount =
+      singleIsPaid && Number(r.totalAmount) > 0 && Number(r.paidAmount || 0) <= 0
+        ? Number(r.totalAmount)
+        : (Number(r.paidAmount) || 0);
+    const effectiveSinglePendingAmount = singleIsPaid
+      ? 0
+      : Math.max(0, Math.round(((Number(r.totalAmount) || 0) - effectiveSinglePaidAmount) * 100) / 100);
     const singleCardPricing = resolveReservationCardPricing(r, {
       db,
       totalAmount: Number(r.totalAmount) || 0,
-      paidAmount: Number(r.paidAmount) || 0,
-      pendingAmount: singlePendingAmount
+      paidAmount: effectiveSinglePaidAmount,
+      pendingAmount: effectiveSinglePendingAmount
     });
     const singleCardTotal = singleCardPricing.cardTotalAmount;
     const singleCardPending = singleCardPricing.cardPendingAmount;
-    const singleIsPaid = Boolean(
-      !isPreReservationBlocked(r) &&
-      (r.paymentStatus === "pago_total" || r.paymentStatus === "pago" || (Number(r.paidAmount) >= Number(r.totalAmount) && Number(r.totalAmount) > 0))
-    );
 
     // Identifica estadias separadas (ativas ou futuras) em que o próprio solicitante autenticado é Hóspede direto
     // (ex.: reserva pessoal de hoje + pacote multi-flat simultâneo) para atalho de 1 clique entre os portais.
@@ -63599,8 +64004,76 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
       }
     })();
 
+    const singleOcc = Math.min(3, Math.max(1, Number(r.guestCount || r.adults) || 1));
+    const singleRawGuests = Array.isArray(r.guests) ? r.guests : [];
+    const singleReservationPayload = isPackage ? null : {
+      id: r.id,
+      code: r.code,
+      b2bReservationNumber: r.b2bReservationNumber || r.externalReservationNumber || null,
+      packageIndex: Number(r.packageIndex) || 1,
+      flatId: r.flatId,
+      flatNumber: String(r.flatNumber || ""),
+      checkinDate: r.checkinDate,
+      checkoutDate: r.checkoutDate,
+      checkinTime: r.checkinTime || "14:00",
+      checkoutTime: r.checkoutTime || "12:00",
+      nights: singleNights,
+      guestCount: singleOcc,
+      guestName: r.guestName || "",
+      guestPhone: r.guestPhone || "",
+      guestEmail: r.guestEmail || "",
+      guestCpf: r.guestDocument || "",
+      guests: singleRawGuests,
+      requesterIsGuest1: Boolean(r.requesterIsGuest1),
+      informGuestsLater: Boolean(r.informGuestsLater || r.guestPending),
+      guest2InformLater: Boolean(singleOcc >= 2 && (r.guest2InformLater || singleRawGuests[1]?.informLater || (!String(singleRawGuests[1]?.name || "").trim() && !String(singleRawGuests[1]?.phone || "").trim()))),
+      guest3InformLater: Boolean(singleOcc >= 3 && (r.guest3InformLater || singleRawGuests[2]?.informLater || (!String(singleRawGuests[2]?.name || "").trim() && !String(singleRawGuests[2]?.phone || "").trim()))),
+      missingFields: isMissingGuestDataForCredential(r, db) ? ["guest_data"] : [],
+      guestPhoneInvalid: Boolean(r.guestPhoneInvalid || (Array.isArray(r.guestPhoneCorrectionRequests) && r.guestPhoneCorrectionRequests.some(c => c && c.status !== "resolved"))),
+      includeBreakfast: hasReservationBreakfast(r),
+      hasBreakfast: hasReservationBreakfast(r),
+      twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
+      extraMattress: Boolean(r.extraMattress),
+      vehicle: r.vehicle || null,
+      channel: r.channel || "direto",
+      isOta: singleIsOta,
+      isOtaPackage: singleIsOta,
+      isOtaPayAtProperty: singleIsOtaPayAtProperty,
+      totalAmount: Number(r.totalAmount) || 0,
+      paidAmount: effectiveSinglePaidAmount,
+      pendingAmount: effectiveSinglePendingAmount,
+      cardPricingMode: singleCardPricing.cardPricingMode,
+      customCardAmount: singleCardPricing.customCardAmount,
+      ignoreCardSurcharge: singleCardPricing.ignoreCardSurcharge,
+      hasPixDiscount: singleCardPricing.hasPixDiscount,
+      isStandardMarkup: singleCardPricing.isStandardMarkup,
+      cardTotalAmount: singleCardTotal,
+      cardPendingAmount: singleCardPending,
+      paymentStatus: singleIsPaid ? "pago_total" : (r.paymentStatus || "pendente"),
+      paymentMethod: r.paymentMethod || (singleIsOta ? (singleChanLower.includes("airbnb") ? "airbnb" : "booking") : "pix"),
+      isPaid: singleIsPaid,
+      isFaturadoBoleto: isFaturadoBoletoReservation(r),
+      status: r.status || "confirmada",
+      isCancelled: isPackageItemCancelled(r),
+      isExpired: isPackageItemExpired(r),
+      expiresAt: r.expiresAt || null,
+      expiredAt: r.expiredAt || null,
+      pixCopiaECola: singleIsOta ? null : (r.pixCopiaECola || null),
+      pixTxId: singleIsOta ? null : (r.pixTxId || null),
+      mpInitPoint: singleIsOta ? null : (r.mpInitPoint || null),
+      operationalStatus: singleOp.operationalStatus,
+      operationalStatusLabel: singleOp.operationalStatusLabel,
+      preCheckinCompleted: Boolean(r.preCheckinCompleted || r.fnhrCompleted),
+      checkedInAt: r.checkedInAt || r.actualCheckinAt || null,
+      checkedOutAt: r.checkoutAt || r.checkedOutAt || null,
+      guestPortalUrl: `/minha-reserva/${r.code}`,
+      preCheckinUrl: `/pre-checkin/${r.code}`,
+      breakfastUrl: `/cafe/${r.code}`
+    };
+
     return res.json({
       success: true,
+      accessScope: "full",
       isPackage,
       locatorCode: isPackage && pkgSummary ? pkgSummary.packageCode : r.code,
       requesterPortalToken,
@@ -63615,72 +64088,28 @@ app.get("/api/pms/requester-portal/:code", async (req, res) => {
         requesterIsGuest1: Boolean(r.requesterIsGuest1),
         isB2b
       },
+      items: isPackage && pkgSummary ? pkgSummary.items : [singleReservationPayload],
       packageSummary: pkgSummary,
       requesterOwnStays,
       nfseInvoices,
       boletos,
       preBoletos,
       financialHubUrl,
-      reservation: isPackage ? null : {
-        id: r.id,
-        code: r.code,
-        flatId: r.flatId,
-        flatNumber: String(r.flatNumber || ""),
-        checkinDate: r.checkinDate,
-        checkoutDate: r.checkoutDate,
-        checkinTime: r.checkinTime || "14:00",
-        checkoutTime: r.checkoutTime || "12:00",
-        nights: singleNights,
-        guestCount: Math.min(3, Math.max(1, Number(r.guestCount || r.adults) || 1)),
-        guestName: r.guestName || "",
-        guestPhone: r.guestPhone || "",
-        guestEmail: r.guestEmail || "",
-        guestCpf: r.guestDocument || "",
-        guests: Array.isArray(r.guests) ? r.guests : [],
-        requesterIsGuest1: Boolean(r.requesterIsGuest1),
-        informGuestsLater: Boolean(r.informGuestsLater || r.guestPending),
-        missingFields: isMissingGuestDataForCredential(r, db) ? ["guest_data"] : [],
-        guestPhoneInvalid: Array.isArray(r.guestPhoneCorrectionRequests) && r.guestPhoneCorrectionRequests.some(c => c && c.status !== "resolved"),
-        includeBreakfast: hasReservationBreakfast(r),
-        hasBreakfast: hasReservationBreakfast(r),
-        twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
-        extraMattress: Boolean(r.extraMattress),
-        vehicle: r.vehicle || null,
-        totalAmount: Number(r.totalAmount) || 0,
-        paidAmount: Number(r.paidAmount) || 0,
-        pendingAmount: singlePendingAmount,
-        cardPricingMode: singleCardPricing.cardPricingMode,
-        customCardAmount: singleCardPricing.customCardAmount,
-        ignoreCardSurcharge: singleCardPricing.ignoreCardSurcharge,
-        hasPixDiscount: singleCardPricing.hasPixDiscount,
-        isStandardMarkup: singleCardPricing.isStandardMarkup,
-        cardTotalAmount: singleCardTotal,
-        cardPendingAmount: singleCardPending,
-        paymentStatus: r.paymentStatus || "pendente",
-        paymentMethod: r.paymentMethod || "pix",
-        isPaid: singleIsPaid,
-        isFaturadoBoleto: isFaturadoBoletoReservation(r),
-        status: r.status || "confirmada",
-        expiresAt: r.expiresAt || null,
-        expiredAt: r.expiredAt || null,
-        pixCopiaECola: r.pixCopiaECola || null,
-        pixTxId: r.pixTxId || null,
-        mpInitPoint: r.mpInitPoint || null,
-        operationalStatus: singleOp.operationalStatus,
-        operationalStatusLabel: singleOp.operationalStatusLabel,
-        preCheckinCompleted: Boolean(r.preCheckinCompleted || r.fnhrCompleted),
-        checkedInAt: r.checkedInAt || r.actualCheckinAt || null,
-        checkedOutAt: r.checkoutAt || r.checkedOutAt || null,
-        guestPortalUrl: `/minha-reserva/${r.code}`,
-        preCheckinUrl: `/pre-checkin/${r.code}`,
-        breakfastUrl: `/cafe/${r.code}`
-      }
+      reservation: singleReservationPayload
     });
   } catch (err) {
     console.error("[Requester Portal] Erro:", err);
     return res.status(500).json({ success: false, error: err.message });
   }
-});
+}
+
+app.get("/api/pms/requester-portal-batch", (req, res) =>
+  handleRequesterPortalLookup(req, res, { isBatchEndpoint: true })
+);
+
+app.get("/api/pms/requester-portal/:code", (req, res) =>
+  handleRequesterPortalLookup(req, res, { isBatchEndpoint: false })
+);
 
 // ── Reenvio Seguro de Link Autenticado ao Solicitante (Zero Vazamento de Dados) ─
 const _requesterAccessLinkThrottle = new Map();
@@ -64486,11 +64915,16 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
     } catch (_) {}
   }
 
+  const convertToRequesterElig = evaluateConvertToRequesterEligibility(r, db, {
+    isCompanion: isCompanionGuestParam
+  });
+
   res.json({
     checkinProvider: db.settings?.checkinProvider || "proprio",
     hideFinancialForGuest,
     isSeparateRequester,
     isRequesterView,
+    canConvertToRequester: Boolean(convertToRequesterElig.eligible),
     isPackageView: Boolean(showPackageFinancials),
     packageSummary: showPackageFinancials ? pkgPortalSummary : null,
     linkedRequesterPortals,
@@ -64517,6 +64951,8 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       companyName: r.companyName || null,
       hideFinancialForGuest,
       isSeparateRequester,
+      requesterIsGuest1: Boolean(r.requesterIsGuest1),
+      canConvertToRequester: Boolean(convertToRequesterElig.eligible),
       requesterName: (isSeparateRequester || isExplicitPrivacyHidden) ? resolvedPortalRequesterLabel : null,
       serproReservaId: r.serproReservaId || null,
       serproPrecheckinUrl: r.serproPrecheckinUrl || r.link_precheckin || null,
@@ -65782,14 +66218,18 @@ app.get(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credential
   const isGuestSelfQuery = String(req.query?.mode || req.query?.sourceMode || "").toLowerCase() === "guest";
   return res.json({
     reservation: serializeReservationForAgencyCredential(r, {
-      includeRequesterPii: !isGuestSelfQuery && (Boolean(r.packageId || r.packageCode) || isValidRequesterTokenOrStaff(r, req) || !(r.hideFinancialForGuest || r.nfHideFromGuest) || (Boolean(r.requesterIsGuest1) && (!r.packageIndex || Number(r.packageIndex) === 1))),
+      includeRequesterPii: !isGuestSelfQuery && (Boolean(r.packageId || r.packageCode) || isValidRequesterTokenOrStaff(r, req) || !(r.hideFinancialForGuest || r.nfHideFromGuest) || Boolean(r.requesterIsGuest1)),
       isGuestSelfMode: isGuestSelfQuery
     })
   });
 });
 
 // Endpoint Público: Salvar Credenciamento do Hóspede pelo Solicitante / Agência + Disparar Régua ao Hóspede
-app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credential/:code"], async (req, res) => {
+app.post([
+  "/api/pms/agency-guest-credential/:code",
+  "/api/agency-guest-credential/:code",
+  "/api/pms/requester-portal/:code/guests"
+], async (req, res) => {
   try {
     const code = String(req.params.code || "").trim();
     const r = findReservationByLocatorOrContact(code);
@@ -65810,6 +66250,17 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       });
     }
 
+    // Captura telefones, nomes e vínculos CRM anteriores ANTES de mutar a reserva
+    const prevG1Phone = String(r.guestPhone || r.guests?.[0]?.phone || r.guests?.[0]?.whatsapp || "").trim();
+    const prevG2Phone = String(r.guests?.[1]?.phone || r.guests?.[1]?.whatsapp || "").trim();
+    const prevG3Phone = String(r.guests?.[2]?.phone || r.guests?.[2]?.whatsapp || "").trim();
+    const prevG1Name = String(r.guestName || r.guests?.[0]?.name || "").trim();
+    const prevG2Name = String(r.guests?.[1]?.name || "").trim();
+    const prevG3Name = String(r.guests?.[2]?.name || "").trim();
+    const prevG1GuestId = r.guestId || r.guests?.[0]?.guestId || null;
+    const prevG2GuestId = r.guests?.[1]?.guestId || null;
+    const prevG3GuestId = r.guests?.[2]?.guestId || null;
+
     const {
       guestName,
       guestDocument,
@@ -65826,7 +66277,9 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       requesterIsGuest1
     } = req.body || {};
 
-    const useRequesterAsGuest1 = Boolean(requesterIsGuest1 && (!r.packageIndex || Number(r.packageIndex) === 1));
+    // Permite "Eu mesmo(a) vou me hospedar neste flat" em QUALQUER flat elegível do pacote
+    // (a proteção anti-duplicidade em flats sobrepostos abaixo impede marcar o solicitante em 2 flats simultâneos)
+    const useRequesterAsGuest1 = Boolean(requesterIsGuest1);
     const reqFallbackName = r.requesterInfo?.name || r.requesterName || "";
     const reqFallbackPhone = r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || "";
     const reqFallbackEmail = r.requesterInfo?.email || r.requesterEmail || "";
@@ -65839,17 +66292,6 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
         ? guestName
         : (useRequesterAsGuest1 && reqFallbackName ? reqFallbackName : fallbackExistingName)
     ).trim();
-    const explicitDocInput = guestDocument !== undefined
-      ? String(guestDocument).trim()
-      : (cpf !== undefined ? String(cpf).trim() : "");
-    const rawDocInput = explicitDocInput || (useRequesterAsGuest1 && reqFallbackCpf ? reqFallbackCpf : String(r.guestDocument || "").trim());
-    const isPassportDoc =
-      String(docType || r.guestDocType || "").toLowerCase().includes("pass") ||
-      /[a-zA-Z]/.test(rawDocInput);
-    const cleanPassport = isPassportDoc
-      ? rawDocInput.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20)
-      : "";
-    const cleanDoc = rawDocInput ? (isPassportDoc ? cleanPassport : rawDocInput.replace(/\D/g, "")) : "";
 
     const rawPhoneInput = String(
       guestPhone || whatsapp || (useRequesterAsGuest1 && reqFallbackPhone ? reqFallbackPhone : r.guestPhone) || ""
@@ -65859,13 +66301,43 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       ? `+${rawPhoneInput.slice(1).replace(/\D/g, "")}`
       : rawPhoneInput.replace(/\D/g, "");
     const cleanPhoneDigits = cleanPhone.replace(/\D/g, "");
-    const rawSecPhoneInput = String(guestSecondaryPhone || r.guestSecondaryPhone || "").trim();
+
+    const prevG1Digits = prevG1Phone.replace(/\D/g, "");
+    const g1PhoneChanged = Boolean(cleanPhoneDigits && (!prevG1Digits || !matchClientPhone(cleanPhone, prevG1Phone)));
+    const prevG1CrmRecord = prevG1GuestId
+      ? (db.guests || []).find(g => g && Number(g.id) === Number(prevG1GuestId))
+      : null;
+    const prevG1RefName = String(prevG1CrmRecord?.fullName || prevG1CrmRecord?.name || prevG1Name || "").trim();
+    const g1NameIncompatible = Boolean(
+      prevG1RefName &&
+      !isPendingGuestName(prevG1RefName) &&
+      cleanName &&
+      !isPendingGuestName(cleanName) &&
+      !areGuestNamesLooselyCompatible(prevG1RefName, cleanName)
+    );
+    const isG1SwappedToDifferentPerson = Boolean(
+      g1NameIncompatible && (g1PhoneChanged || Boolean(prevG1GuestId))
+    );
+
+    const explicitDocInput = guestDocument !== undefined
+      ? String(guestDocument).trim()
+      : (cpf !== undefined ? String(cpf).trim() : "");
+    const rawDocInput = explicitDocInput || (useRequesterAsGuest1 && reqFallbackCpf ? reqFallbackCpf : (isG1SwappedToDifferentPerson ? "" : String(r.guestDocument || "").trim()));
+    const isPassportDoc =
+      String(docType || (isG1SwappedToDifferentPerson ? "" : r.guestDocType) || "").toLowerCase().includes("pass") ||
+      /[a-zA-Z]/.test(rawDocInput);
+    const cleanPassport = isPassportDoc
+      ? rawDocInput.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 20)
+      : "";
+    const cleanDoc = rawDocInput ? (isPassportDoc ? cleanPassport : rawDocInput.replace(/\D/g, "")) : "";
+
+    const rawSecPhoneInput = String(guestSecondaryPhone || (isG1SwappedToDifferentPerson ? "" : r.guestSecondaryPhone) || "").trim();
     const isIntlSecPhone = rawSecPhoneInput.startsWith("+") && !rawSecPhoneInput.slice(1).replace(/\D/g, "").startsWith("55");
     const cleanSecPhone = isIntlSecPhone
       ? `+${rawSecPhoneInput.slice(1).replace(/\D/g, "")}`
       : rawSecPhoneInput.replace(/\D/g, "");
     const explicitEmailInput = guestEmail !== undefined ? String(guestEmail).trim() : "";
-    const cleanEmail = explicitEmailInput || (useRequesterAsGuest1 && reqFallbackEmail ? reqFallbackEmail : String(r.guestEmail || "").trim());
+    const cleanEmail = explicitEmailInput || (useRequesterAsGuest1 && reqFallbackEmail ? reqFallbackEmail : (isG1SwappedToDifferentPerson ? "" : String(r.guestEmail || "").trim()));
 
     if (!cleanName || isPendingGuestName(cleanName) || cleanName.split(/\s+/).filter(Boolean).length < 2) {
       return res.status(400).json({ error: "O nome completo (nome e sobrenome) do hóspede é obrigatório." });
@@ -65890,22 +66362,64 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       return res.status(400).json({ error: "O telefone / WhatsApp do hóspede com DDD é obrigatório." });
     }
 
-    // Valida Hóspede 2 antecipadamente quando ocupação >= 2 e NÃO foi marcado "Informar depois"
+    // Valida Hóspede 2 e 3 com suporte fluido a salvamento parcial:
+    // Se ambos Nome e Telefone vierem vazios, trata automaticamente como "informar depois" (sem retornar 400).
+    // Exige ambos apenas quando pelo menos um dos dois campos foi preenchido.
     const contractedOccPreview = Math.max(1, Number(r.guestCount || r.adults) || 1);
     const maxAllowedOccPreview = (r.packageId || r.packageCode) ? contractedOccPreview : 3;
     const requestedOccPreview = (req.body?.guestCount !== undefined && Number(req.body.guestCount) >= 1)
       ? Math.min(maxAllowedOccPreview, Math.max(1, Number(req.body.guestCount)))
       : contractedOccPreview;
+
+    const hasExplicitG2Fields =
+      req.body?.guest2Name !== undefined ||
+      req.body?.guest2Phone !== undefined ||
+      req.body?.guest2 !== undefined;
     const g2PayloadPre = req.body?.guest2 && typeof req.body.guest2 === "object" ? req.body.guest2 : {};
-    const rawG2NamePre = String(req.body?.guest2Name ?? g2PayloadPre.name ?? r.guests?.[1]?.name ?? "").trim();
-    const rawG2PhonePre = String(req.body?.guest2Phone ?? g2PayloadPre.phone ?? g2PayloadPre.whatsapp ?? r.guests?.[1]?.phone ?? "").trim();
-    const rawG2DocPre = String(req.body?.guest2Document ?? g2PayloadPre.document ?? g2PayloadPre.cpf ?? r.guests?.[1]?.cpf ?? "").trim();
-    const g2ExplicitLaterPre = Boolean(req.body?.guest2InformLater || g2PayloadPre.informLater);
+    const rawG2NamePre = String(
+      req.body?.guest2Name !== undefined
+        ? req.body.guest2Name
+        : (g2PayloadPre.name !== undefined ? g2PayloadPre.name : (!hasExplicitG2Fields ? (r.guests?.[1]?.name ?? "") : ""))
+    ).trim();
+    const rawG2PhonePre = String(
+      req.body?.guest2Phone !== undefined
+        ? req.body.guest2Phone
+        : (g2PayloadPre.phone !== undefined
+            ? g2PayloadPre.phone
+            : (g2PayloadPre.whatsapp !== undefined
+                ? g2PayloadPre.whatsapp
+                : (!hasExplicitG2Fields ? (r.guests?.[1]?.phone ?? r.guests?.[1]?.whatsapp ?? "") : "")))
+    ).trim();
+    const prevG2Digits = prevG2Phone.replace(/\D/g, "");
+    const g2PhoneDigitsNow = rawG2PhonePre.replace(/\D/g, "");
+    const g2PhoneChanged = Boolean(g2PhoneDigitsNow && (!prevG2Digits || !matchClientPhone(rawG2PhonePre, prevG2Phone)));
+    const prevG2CrmRecord = prevG2GuestId
+      ? (db.guests || []).find(g => g && Number(g.id) === Number(prevG2GuestId))
+      : null;
+    const prevG2RefName = String(prevG2CrmRecord?.fullName || prevG2CrmRecord?.name || prevG2Name || "").trim();
+    const g2NameIncompatible = Boolean(
+      prevG2RefName &&
+      !isPendingGuestName(prevG2RefName) &&
+      rawG2NamePre &&
+      !isPendingGuestName(rawG2NamePre) &&
+      !areGuestNamesLooselyCompatible(prevG2RefName, rawG2NamePre)
+    );
+    const isG2SwappedToDifferentPerson = Boolean(
+      g2NameIncompatible && (g2PhoneChanged || Boolean(prevG2GuestId))
+    );
+    const rawG2DocPre = String(
+      req.body?.guest2Document ?? g2PayloadPre.document ?? g2PayloadPre.cpf ?? (isG2SwappedToDifferentPerson ? "" : (r.guests?.[1]?.cpf ?? r.guests?.[1]?.document ?? ""))
+    ).trim();
+    const rawG2EmailPre = String(
+      req.body?.guest2Email ?? g2PayloadPre.email ?? (isG2SwappedToDifferentPerson ? "" : (r.guests?.[1]?.email ?? ""))
+    ).trim().toLowerCase();
+    const g2BothEmptyPre = (!rawG2NamePre || isPendingGuestName(rawG2NamePre)) && !rawG2PhonePre;
+    const g2ExplicitLaterPre = Boolean(req.body?.guest2InformLater || g2PayloadPre.informLater || g2BothEmptyPre);
 
     if (requestedOccPreview >= 2 && !g2ExplicitLaterPre) {
       if (!rawG2NamePre || isPendingGuestName(rawG2NamePre) || rawG2NamePre.split(/\s+/).filter(Boolean).length < 2) {
         return res.status(400).json({
-          error: "O nome completo (nome e sobrenome) do Hóspede 2 é obrigatório para reserva com 2 hóspedes, ou marque 'Informar Hóspede 2 depois'.",
+          error: "O nome completo (nome e sobrenome) do Hóspede 2 é obrigatório quando o campo for preenchido, ou deixe Nome e WhatsApp em branco para informar depois.",
           missingGuest2Name: true
         });
       }
@@ -65913,7 +66427,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       const g2PhoneDigitsPre = rawG2PhonePre.replace(/\D/g, "");
       if (!g2PhoneDigitsPre || g2PhoneDigitsPre.length < (isIntlG2Pre ? 8 : 10)) {
         return res.status(400).json({
-          error: "O WhatsApp com DDD do Hóspede 2 é obrigatório, ou marque 'Informar Hóspede 2 depois'.",
+          error: "O WhatsApp com DDD do Hóspede 2 é obrigatório quando o campo for preenchido, ou deixe Nome e WhatsApp em branco para informar depois.",
           missingGuest2Phone: true
         });
       }
@@ -65926,16 +66440,55 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       }
     }
 
+    const hasExplicitG3Fields =
+      req.body?.guest3Name !== undefined ||
+      req.body?.guest3Phone !== undefined ||
+      req.body?.guest3 !== undefined;
     const g3PayloadPre = req.body?.guest3 && typeof req.body.guest3 === "object" ? req.body.guest3 : {};
-    const rawG3NamePre = String(req.body?.guest3Name ?? g3PayloadPre.name ?? r.guests?.[2]?.name ?? "").trim();
-    const rawG3PhonePre = String(req.body?.guest3Phone ?? g3PayloadPre.phone ?? g3PayloadPre.whatsapp ?? r.guests?.[2]?.phone ?? "").trim();
-    const rawG3DocPre = String(req.body?.guest3Document ?? g3PayloadPre.document ?? g3PayloadPre.cpf ?? r.guests?.[2]?.cpf ?? "").trim();
-    const g3ExplicitLaterPre = Boolean(req.body?.guest3InformLater || g3PayloadPre.informLater);
+    const rawG3NamePre = String(
+      req.body?.guest3Name !== undefined
+        ? req.body.guest3Name
+        : (g3PayloadPre.name !== undefined ? g3PayloadPre.name : (!hasExplicitG3Fields ? (r.guests?.[2]?.name ?? "") : ""))
+    ).trim();
+    const rawG3PhonePre = String(
+      req.body?.guest3Phone !== undefined
+        ? req.body.guest3Phone
+        : (g3PayloadPre.phone !== undefined
+            ? g3PayloadPre.phone
+            : (g3PayloadPre.whatsapp !== undefined
+                ? g3PayloadPre.whatsapp
+                : (!hasExplicitG3Fields ? (r.guests?.[2]?.phone ?? r.guests?.[2]?.whatsapp ?? "") : "")))
+    ).trim();
+    const prevG3Digits = prevG3Phone.replace(/\D/g, "");
+    const g3PhoneDigitsNow = rawG3PhonePre.replace(/\D/g, "");
+    const g3PhoneChanged = Boolean(g3PhoneDigitsNow && (!prevG3Digits || !matchClientPhone(rawG3PhonePre, prevG3Phone)));
+    const prevG3CrmRecord = prevG3GuestId
+      ? (db.guests || []).find(g => g && Number(g.id) === Number(prevG3GuestId))
+      : null;
+    const prevG3RefName = String(prevG3CrmRecord?.fullName || prevG3CrmRecord?.name || prevG3Name || "").trim();
+    const g3NameIncompatible = Boolean(
+      prevG3RefName &&
+      !isPendingGuestName(prevG3RefName) &&
+      rawG3NamePre &&
+      !isPendingGuestName(rawG3NamePre) &&
+      !areGuestNamesLooselyCompatible(prevG3RefName, rawG3NamePre)
+    );
+    const isG3SwappedToDifferentPerson = Boolean(
+      g3NameIncompatible && (g3PhoneChanged || Boolean(prevG3GuestId))
+    );
+    const rawG3DocPre = String(
+      req.body?.guest3Document ?? g3PayloadPre.document ?? g3PayloadPre.cpf ?? (isG3SwappedToDifferentPerson ? "" : (r.guests?.[2]?.cpf ?? r.guests?.[2]?.document ?? ""))
+    ).trim();
+    const rawG3EmailPre = String(
+      req.body?.guest3Email ?? g3PayloadPre.email ?? (isG3SwappedToDifferentPerson ? "" : (r.guests?.[2]?.email ?? ""))
+    ).trim().toLowerCase();
+    const g3BothEmptyPre = (!rawG3NamePre || isPendingGuestName(rawG3NamePre)) && !rawG3PhonePre;
+    const g3ExplicitLaterPre = Boolean(req.body?.guest3InformLater || g3PayloadPre.informLater || g3BothEmptyPre);
 
     if (requestedOccPreview >= 3 && !g3ExplicitLaterPre) {
       if (!rawG3NamePre || isPendingGuestName(rawG3NamePre) || rawG3NamePre.split(/\s+/).filter(Boolean).length < 2) {
         return res.status(400).json({
-          error: "O nome completo (nome e sobrenome) do Hóspede 3 é obrigatório para reserva com 3 hóspedes, ou marque 'Informar Hóspede 3 depois'.",
+          error: "O nome completo (nome e sobrenome) do Hóspede 3 é obrigatório quando o campo for preenchido, ou deixe Nome e WhatsApp em branco para informar depois.",
           missingGuest3Name: true
         });
       }
@@ -65943,7 +66496,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       const g3PhoneDigitsPre = rawG3PhonePre.replace(/\D/g, "");
       if (!g3PhoneDigitsPre || g3PhoneDigitsPre.length < (isIntlG3Pre ? 8 : 10)) {
         return res.status(400).json({
-          error: "O WhatsApp com DDD do Hóspede 3 é obrigatório, ou marque 'Informar Hóspede 3 depois'.",
+          error: "O WhatsApp com DDD do Hóspede 3 é obrigatório quando o campo for preenchido, ou deixe Nome e WhatsApp em branco para informar depois.",
           missingGuest3Phone: true
         });
       }
@@ -65999,7 +66552,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
 
       if (!useRequesterAsGuest1 && reqPhonesToGuard.some(rp => matchClientPhone(cleanPhone, rp))) {
         return res.status(400).json({
-          error: "Você informou o WhatsApp do próprio solicitante/comprador para um flat em que o solicitante não vai se hospedar. Informe o WhatsApp real do Hóspede 1 (ou marque que o solicitante será o Hóspede 1 no Flat 1).",
+          error: "Você informou o WhatsApp do próprio solicitante/comprador para um flat em que o solicitante não vai se hospedar. Informe o WhatsApp real do Hóspede 1 ou marque a opção 'Eu mesmo(a) vou me hospedar neste flat'.",
           requesterPhoneConflict: true,
           guestIndex: 1
         });
@@ -66207,7 +66760,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       });
     }
 
-    let finalDocUrl = docPhotoUrl || r.docPhotoUrl || (r.guests && r.guests[0]?.docPhotoUrl) || null;
+    let finalDocUrl = docPhotoUrl || (isG1SwappedToDifferentPerson ? null : (r.docPhotoUrl || (r.guests && r.guests[0]?.docPhotoUrl) || null));
     if (docPhotoBase64 && String(docPhotoBase64).startsWith("data:")) {
       let normalizedDocBase64 = String(docPhotoBase64);
       if (normalizedDocBase64.startsWith("data:application/octet-stream;base64,")) {
@@ -66216,17 +66769,30 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       finalDocUrl = await uploadImageToStorage(normalizedDocBase64, `b2b_cred_${r.code}`, db, "guests");
     }
 
-    const resolvedDocType = cleanDoc ? (isPassportDoc ? "Passaporte" : "CPF") : (r.guestDocType || "CPF");
+    const resolvedDocType = cleanDoc ? (isPassportDoc ? "Passaporte" : "CPF") : (isG1SwappedToDifferentPerson ? "CPF" : (r.guestDocType || "CPF"));
     r.guestName = cleanName;
     r.guestPending = false;
-    if (cleanDoc) {
-      r.guestDocument = cleanDoc;
+    if (isG1SwappedToDifferentPerson) {
+      r.guestDocument = cleanDoc || "";
       r.guestDocType = resolvedDocType;
+      r.guestSecondaryPhone = cleanSecPhone || "";
+      r.guestEmail = cleanEmail || "";
+      r.docPhotoUrl = finalDocUrl || null;
+      r.guestId = null;
+      r.guestCode = null;
+      r.preCheckinCompleted = false;
+      r.hasPreCheckin = false;
+      r.fnhrCompleted = false;
+    } else {
+      if (cleanDoc) {
+        r.guestDocument = cleanDoc;
+        r.guestDocType = resolvedDocType;
+      }
+      if (cleanSecPhone) r.guestSecondaryPhone = cleanSecPhone;
+      if (cleanEmail) r.guestEmail = cleanEmail;
+      if (finalDocUrl) r.docPhotoUrl = finalDocUrl;
     }
     r.guestPhone = cleanPhone;
-    if (cleanSecPhone) r.guestSecondaryPhone = cleanSecPhone;
-    if (cleanEmail) r.guestEmail = cleanEmail;
-    if (finalDocUrl) r.docPhotoUrl = finalDocUrl;
     if (notes) {
       const labelPrefix = sourceMode === "guest" ? "Identificação Hóspede" : "Credenciamento Solicitante";
       r.receptionNotes = r.receptionNotes
@@ -66260,7 +66826,8 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       r.adults = r.guestCount;
     }
 
-    if (!Array.isArray(r.guests) || r.guests.length === 0) {
+    if (!Array.isArray(r.guests) || r.guests.length === 0 || isG1SwappedToDifferentPerson) {
+      const preservedOtherGuests = Array.isArray(r.guests) ? r.guests.slice(1) : [];
       r.guests = [{
         index: 1,
         isMain: true,
@@ -66270,10 +66837,10 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
         docType: resolvedDocType,
         phone: cleanPhone,
         email: r.guestEmail || "",
-        docPhotoUrl: finalDocUrl,
+        docPhotoUrl: finalDocUrl || null,
         informLater: false,
         hasCompletedCheckin: Boolean(r.guestDocument && cleanPhone)
-      }];
+      }, ...preservedOtherGuests];
     } else {
       r.guests[0] = {
         ...r.guests[0],
@@ -66291,12 +66858,11 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
 
     // Suporte completo ao Hóspede 2 (conforme ocupação do flat: 2 ou 3 pessoas)
     const effectiveOcc = Math.max(1, Number(r.guestCount || r.adults) || 1);
-    const g2Payload = req.body?.guest2 && typeof req.body.guest2 === "object" ? req.body.guest2 : {};
-    const rawG2Name = String(req.body?.guest2Name ?? g2Payload.name ?? r.guests?.[1]?.name ?? "").trim();
-    const rawG2Phone = String(req.body?.guest2Phone ?? g2Payload.phone ?? g2Payload.whatsapp ?? r.guests?.[1]?.phone ?? "").trim();
-    const rawG2Doc = String(req.body?.guest2Document ?? g2Payload.document ?? g2Payload.cpf ?? r.guests?.[1]?.cpf ?? "").trim();
-    const rawG2Email = String(req.body?.guest2Email ?? g2Payload.email ?? r.guests?.[1]?.email ?? "").trim().toLowerCase();
-    const g2ExplicitLater = Boolean(req.body?.guest2InformLater || g2Payload.informLater);
+    const rawG2Name = rawG2NamePre;
+    const rawG2Phone = rawG2PhonePre;
+    const rawG2Doc = rawG2DocPre;
+    const rawG2Email = rawG2EmailPre;
+    const g2ExplicitLater = g2ExplicitLaterPre;
 
     if (effectiveOcc >= 2) {
       if (!g2ExplicitLater && rawG2Name) {
@@ -66310,7 +66876,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
           : rawG2Phone.replace(/\D/g, "");
         r.guest2InformLater = false;
         r.guests[1] = {
-          ...(r.guests[1] || {}),
+          ...(isG2SwappedToDifferentPerson ? {} : (r.guests[1] || {})),
           index: 2,
           isMain: false,
           name: rawG2Name,
@@ -66325,7 +66891,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
         if (!db.guests) db.guests = [];
         if (cleanPhoneG2.replace(/\D/g, "").length >= 8 || cleanDocG2 || (rawG2Email && rawG2Email.includes("@"))) {
           const existingG2 = findMatchingExistingCrmGuest(db, {
-            guestId: r.guests?.[1]?.guestId,
+            guestId: isG2SwappedToDifferentPerson ? undefined : prevG2GuestId,
             name: rawG2Name,
             document: cleanDocG2,
             phone: cleanPhoneG2,
@@ -66380,7 +66946,6 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       } else {
         r.guest2InformLater = true;
         r.guests[1] = {
-          ...(r.guests[1] || {}),
           index: 2,
           isMain: false,
           name: "",
@@ -66388,7 +66953,8 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
           cpf: "",
           document: "",
           email: "",
-          informLater: true
+          informLater: true,
+          hasCompletedCheckin: false
         };
       }
     } else if (r.guests.length > 1) {
@@ -66397,12 +66963,11 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
     }
 
     // Suporte completo ao Hóspede 3 (quando ocupação === 3)
-    const g3Payload = req.body?.guest3 && typeof req.body.guest3 === "object" ? req.body.guest3 : {};
-    const rawG3Name = String(req.body?.guest3Name ?? g3Payload.name ?? r.guests?.[2]?.name ?? "").trim();
-    const rawG3Phone = String(req.body?.guest3Phone ?? g3Payload.phone ?? g3Payload.whatsapp ?? r.guests?.[2]?.phone ?? "").trim();
-    const rawG3Doc = String(req.body?.guest3Document ?? g3Payload.document ?? g3Payload.cpf ?? r.guests?.[2]?.cpf ?? "").trim();
-    const rawG3Email = String(req.body?.guest3Email ?? g3Payload.email ?? r.guests?.[2]?.email ?? "").trim().toLowerCase();
-    const g3ExplicitLater = Boolean(req.body?.guest3InformLater || g3Payload.informLater);
+    const rawG3Name = rawG3NamePre;
+    const rawG3Phone = rawG3PhonePre;
+    const rawG3Doc = rawG3DocPre;
+    const rawG3Email = rawG3EmailPre;
+    const g3ExplicitLater = g3ExplicitLaterPre;
 
     if (effectiveOcc >= 3) {
       if (!g3ExplicitLater && rawG3Name) {
@@ -66416,7 +66981,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
           : rawG3Phone.replace(/\D/g, "");
         r.guest3InformLater = false;
         r.guests[2] = {
-          ...(r.guests[2] || {}),
+          ...(isG3SwappedToDifferentPerson ? {} : (r.guests[2] || {})),
           index: 3,
           isMain: false,
           name: rawG3Name,
@@ -66431,7 +66996,7 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
         if (!db.guests) db.guests = [];
         if (cleanPhoneG3.replace(/\D/g, "").length >= 8 || cleanDocG3 || (rawG3Email && rawG3Email.includes("@"))) {
           const existingG3 = findMatchingExistingCrmGuest(db, {
-            guestId: r.guests?.[2]?.guestId,
+            guestId: isG3SwappedToDifferentPerson ? undefined : prevG3GuestId,
             name: rawG3Name,
             document: cleanDocG3,
             phone: cleanPhoneG3,
@@ -66486,7 +67051,6 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       } else {
         r.guest3InformLater = true;
         r.guests[2] = {
-          ...(r.guests[2] || {}),
           index: 3,
           isMain: false,
           name: "",
@@ -66494,7 +67058,8 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
           cpf: "",
           document: "",
           email: "",
-          informLater: true
+          informLater: true,
+          hasCompletedCheckin: false
         };
       }
     } else {
@@ -66538,10 +67103,10 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       r.hasPreCheckin = true;
     }
 
-    // Atualiza o cadastro no CRM de Hóspedes (db.guests) com busca anti-duplicidade e preservação do nome mais completo
+    // Atualiza o cadastro no CRM de Hóspedes (db.guests) com proteção contra sobrescrita ao trocar de hóspede
     if (!db.guests) db.guests = [];
     let guestRecord = findMatchingExistingCrmGuest(db, {
-      guestId: r.guestId || r.guests?.[0]?.guestId,
+      guestId: isG1SwappedToDifferentPerson ? undefined : prevG1GuestId,
       name: cleanName,
       document: cleanDoc,
       phone: cleanPhone,
@@ -66606,7 +67171,10 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       db.guests.push(guestRecord);
       r.guestId = guestRecord.id;
       r.guestCode = guestRecord.guestCode;
-      if (r.guests?.[0]) r.guests[0].guestId = guestRecord.id;
+      if (r.guests?.[0]) {
+        r.guests[0].guestId = guestRecord.id;
+        r.guests[0].guestCode = guestRecord.guestCode;
+      }
     }
 
     r.guestPhoneUpdatedAt = new Date().toISOString();
@@ -66625,9 +67193,26 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       dispatchConfirmedReservationToReceptionAndGarage(r, "guest_credential_completed").catch(() => {});
     }
 
+    // Identifica quais telefones de hóspedes foram recém-adicionados ou alterados para disparar a régua imediatamente
+    const newG1Phone = String(r.guestPhone || "").trim();
+    const newG2Phone = effectiveOcc >= 2 && !r.guest2InformLater ? String(r.guests?.[1]?.phone || "").trim() : "";
+    const newG3Phone = effectiveOcc >= 3 && !r.guest3InformLater ? String(r.guests?.[2]?.phone || "").trim() : "";
+    const isPhoneAddedOrChanged = (prevP, nextP) => {
+      const nextD = String(nextP || "").replace(/\D/g, "");
+      if (nextD.length < 8) return false;
+      const prevD = String(prevP || "").replace(/\D/g, "");
+      if (prevD.length < 8) return true;
+      return !matchClientPhone(prevP, nextP);
+    };
+    const changedPhoneGuestIndices = [];
+    if (isPhoneAddedOrChanged(prevG1Phone, newG1Phone)) changedPhoneGuestIndices.push(1);
+    if (isPhoneAddedOrChanged(prevG2Phone, newG2Phone)) changedPhoneGuestIndices.push(2);
+    if (isPhoneAddedOrChanged(prevG3Phone, newG3Phone)) changedPhoneGuestIndices.push(3);
+
     // Motor de Disparo ao Hóspede:
-    // - Em pacotes multi-flat (r.packageId), envia EXCLUSIVAMENTE instruções sem valores financeiros para Hóspede 1 e 2!
-    // - Em reservas individuais B2B avulsas, utiliza o motor Catch-Up padrão da régua.
+    // - Em pacotes multi-flat (r.packageId), envia instruções sem valores financeiros para Hóspedes 1..3
+    //   e executa Catch-Up da régua para telefones novos/alterados ou em janela de check-in/in-house (sem duplicar).
+    // - Em reservas individuais avulsas, utiliza o motor Catch-Up padrão da régua.
     const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
     let catchUpResult = { dispatchedStages: [] };
     try {
@@ -66641,18 +67226,52 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
             hasPdfAlreadyBeenSentOrInFlight: typeof hasPdfAlreadyBeenSentOrInFlight === "function" ? hasPdfAlreadyBeenSentOrInFlight : undefined,
             checkZapiPhoneExists: typeof checkZapiPhoneExists === "function" ? checkZapiPhoneExists : undefined,
             createNotification: typeof createNotification === "function" ? createNotification : undefined,
+            dispatchCatchUpGuestRulerMessages,
             scheduleUpcomingReservationTriggers: typeof scheduleUpcomingReservationTriggers === "function" ? ((d) => scheduleUpcomingReservationTriggers(d, saveDatabase)) : undefined,
             appendMessageToConversation,
             saveDatabase
           });
-          catchUpResult = { dispatchedStages: sentPkgGuests.map(g => `package_guest_${g.guestIndex}_instructions`) };
+          const stages = sentPkgGuests.filter(g => g && g.sent).map(g => `package_guest_${g.guestIndex}_instructions`);
+
+          const todayBrStr = getBrasiliaNow().date;
+          const ciStr = String(r.checkinDate || "").slice(0, 10);
+          const coStr = String(r.checkoutDate || "").slice(0, 10);
+          const isWithinActiveRulerWindow = Boolean(
+            (ciStr && todayBrStr >= ciStr && (!coStr || todayBrStr <= coStr)) ||
+            ["in_house", "checkin", "checked_in"].includes(String(r.status || "").toLowerCase().trim()) ||
+            Boolean(r.checkedInAt || r.actualCheckinAt)
+          );
+          const sentIndexSet = new Set(
+            sentPkgGuests
+              .filter(g => g && (g.sent || g.skippedSameAsRequester || g.skippedRequesterNonGuest))
+              .map(g => Number(g.guestIndex))
+          );
+          const unsentChangedIndices = changedPhoneGuestIndices.filter(idx => !sentIndexSet.has(idx));
+
+          if (isWithinActiveRulerWindow || unsentChangedIndices.length > 0) {
+            const catchUpIndices = isWithinActiveRulerWindow
+              ? (changedPhoneGuestIndices.length > 0 ? changedPhoneGuestIndices : undefined)
+              : unsentChangedIndices;
+            const pkgCatchUp = await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, {
+              baseUrl,
+              ...(catchUpIndices ? { onlyGuestIndices: catchUpIndices } : {})
+            });
+            if (Array.isArray(pkgCatchUp?.dispatchedStages)) {
+              stages.push(...pkgCatchUp.dispatchedStages);
+            }
+          }
+
+          catchUpResult = { dispatchedStages: stages };
           try {
             scheduleUpcomingReservationTriggers(db, saveDatabase);
           } catch (_) {}
           saveDatabase("credential_package_guest_instructions");
         }
       } else {
-        catchUpResult = await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, { baseUrl });
+        catchUpResult = await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, {
+          baseUrl,
+          ...(changedPhoneGuestIndices.length > 0 ? { onlyGuestIndices: changedPhoneGuestIndices } : {})
+        });
       }
     } catch (errWa) {
       console.warn("[B2B Credential] Aviso ao disparar régua de WhatsApp para o hóspede:", errWa.message);
@@ -66678,16 +67297,21 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
       });
     }
 
+    const pendingCompLabels = [];
+    if (effectiveOcc >= 2 && r.guest2InformLater) pendingCompLabels.push("Hóspede 2");
+    if (effectiveOcc >= 3 && r.guest3InformLater) pendingCompLabels.push("Hóspede 3");
+
     return res.json({
       ok: true,
       success: true,
       guest2Pending: Boolean(r.guest2InformLater),
       guest3Pending: Boolean(r.guest3InformLater),
       isCredentialComplete: !credIncompleteAfter,
+      changedPhoneGuestIndices,
       dispatchedStages: catchUpResult.dispatchedStages || [],
-      message: r.guest2InformLater
-        ? "Hóspede 1 salvo com sucesso! O cadastro do Hóspede 2 permanece pendente ('Informar depois') neste flat."
-        : "Credenciamento concluído com sucesso! Os dados do hóspede foram liberados para a portaria 24h e as mensagens da régua (incluindo a confirmação de reserva) foram enviadas ao WhatsApp do hóspede.",
+      message: pendingCompLabels.length > 0
+        ? `Hóspede salvo com sucesso! O cadastro de ${pendingCompLabels.join(" e ")} permanece pendente e poderá ser preenchido a qualquer momento.`
+        : "Hóspedes salvos com sucesso! Os dados foram liberados para a portaria 24h e as mensagens da régua foram enviadas ao WhatsApp dos hóspedes.",
       reservation: {
         code: r.code,
         requesterIsGuest1: Boolean(r.requesterIsGuest1),
@@ -66695,7 +67319,9 @@ app.post(["/api/pms/agency-guest-credential/:code", "/api/agency-guest-credentia
         guestDocument: r.guestDocument,
         guestPhone: r.guestPhone,
         guestEmail: r.guestEmail,
+        guests: Array.isArray(r.guests) ? r.guests : [],
         guest2InformLater: Boolean(r.guest2InformLater),
+        guest3InformLater: Boolean(r.guest3InformLater),
         isCredentialComplete: !credIncompleteAfter,
         hasDocPhoto: Boolean(r.docPhotoUrl),
         credentialCompletedAt: r.b2bCredentialCompletedAt || null
@@ -68017,6 +68643,643 @@ app.post(["/api/pms/guest-portal/:code/confirm-single-guest", "/api/pms/reservat
     guestCount: 1
   });
 });
+
+// ── Elegibilidade e Conversão "Não sou eu o hóspede" (Hóspede → Solicitante) ──
+function evaluateConvertToRequesterEligibility(r, dbInstance = db, options = {}) {
+  if (!r || typeof r !== "object") {
+    return { eligible: false, httpStatus: 404, code: "NOT_FOUND", message: "Reserva não encontrada." };
+  }
+  const stLower = String(r.status || "").toLowerCase().trim();
+  if (stLower === "cancelada" || stLower === "cancelado" || stLower === "cancelled") {
+    return { eligible: false, httpStatus: 410, code: "CANCELLED", message: "Esta reserva encontra-se cancelada." };
+  }
+  if (stLower === "expirada" || stLower === "expired") {
+    return { eligible: false, httpStatus: 410, code: "EXPIRED", message: "Esta pré-reserva expirou." };
+  }
+  if (
+    stLower === "completed" ||
+    stLower === "checked_out" ||
+    stLower === "checkout" ||
+    stLower === "no_show" ||
+    Boolean(r.checkoutDone || r.checkedOutAt || r.checkoutAt)
+  ) {
+    return { eligible: false, httpStatus: 409, code: "STAY_CLOSED", message: "Esta hospedagem já foi encerrada." };
+  }
+  if (
+    Boolean(r.checkedInAt || r.actualCheckinAt) ||
+    stLower === "in_house" ||
+    stLower === "checkin" ||
+    stLower === "checked_in"
+  ) {
+    return {
+      eligible: false,
+      httpStatus: 409,
+      code: "ALREADY_CHECKED_IN",
+      message: "Não é possível converter para solicitante após a realização do check-in."
+    };
+  }
+  const hasCompletedPreCheckin = Boolean(
+    r.preCheckinCompleted ||
+    r.fnhrCompleted ||
+    (typeof hasReservationCompletedAnyCheckin === "function" && hasReservationCompletedAnyCheckin(r))
+  );
+  if (hasCompletedPreCheckin) {
+    return {
+      eligible: false,
+      httpStatus: 409,
+      code: "PRE_CHECKIN_COMPLETED",
+      message: "Não é possível converter para solicitante porque o pré-check-in já foi concluído."
+    };
+  }
+  if (options.isCompanion) {
+    return {
+      eligible: false,
+      httpStatus: 403,
+      code: "COMPANION_VIEW",
+      message: "Apenas o titular original da reserva pode transferi-la para outro hóspede."
+    };
+  }
+  if (isB2bReservation(r) || Boolean(r.packageId || r.packageCode)) {
+    return {
+      eligible: false,
+      httpStatus: 409,
+      code: "ALREADY_MANAGED_REQUESTER",
+      message: "Esta reserva já é gerenciada por um solicitante ou agência."
+    };
+  }
+  const recips = typeof getReservationRecipients === "function" ? getReservationRecipients(r, dbInstance) : null;
+  const alreadySeparate = Boolean(
+    recips?.requester?.isDifferentFromGuest ||
+    (r.requesterType && r.requesterType !== "guest" && !r.requesterIsGuest1) ||
+    r.hideFinancialForGuest ||
+    r.nfHideFromGuest
+  );
+  if (alreadySeparate) {
+    return {
+      eligible: false,
+      httpStatus: 409,
+      code: "ALREADY_SEPARATE_REQUESTER",
+      message: "Esta reserva já possui um solicitante separado cadastrado."
+    };
+  }
+  return { eligible: true, httpStatus: 200, code: "ELIGIBLE" };
+}
+
+app.post(
+  ["/api/pms/guest-portal/:code/convert-to-requester", "/api/pms/reservations/by-code/:code/convert-to-requester"],
+  async (req, res) => {
+    try {
+      const code = String(req.params.code || "").trim();
+      if (!db.reservations) db.reservations = [];
+      const r = findReservationByLocatorOrContact(code, { preferGuestRole: true });
+      if (!r) {
+        return res.status(404).json({ error: "Reserva não encontrada." });
+      }
+
+      const elig = evaluateConvertToRequesterEligibility(r, db);
+      if (!elig.eligible) {
+        return res.status(elig.httpStatus || 409).json({
+          error: elig.message,
+          code: elig.code
+        });
+      }
+
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const normalizeInputPhone = (rawVal) => {
+        const s = String(rawVal || "").trim();
+        if (!s) return { cleaned: "", digits: "", isIntl: false };
+        const isIntl = s.startsWith("+") && !s.slice(1).replace(/\D/g, "").startsWith("55");
+        const cleaned = isIntl ? `+${s.slice(1).replace(/\D/g, "")}` : s.replace(/\D/g, "");
+        return { cleaned, digits: cleaned.replace(/\D/g, ""), isIntl };
+      };
+
+      // 1. Dados da Solicitante (herdados da reserva original, editáveis caso o canal tenha enviado incompleto)
+      const prevGuestName = String(r.guestName || r.guests?.[0]?.name || "").trim();
+      const prevGuestPhone = String(r.guestPhone || r.guests?.[0]?.phone || "").trim();
+      const prevGuestEmail = String(r.guestEmail || r.guests?.[0]?.email || "").trim();
+      const prevGuestId = r.guestId || null;
+
+      const rawReqName = body.requesterName !== undefined ? String(body.requesterName).trim() : prevGuestName;
+      const finalRequesterName = rawReqName || prevGuestName || "Solicitante";
+      if (finalRequesterName.length < 2 || isPendingGuestName(finalRequesterName)) {
+        return res.status(400).json({
+          error: "Informe o seu nome como solicitante da reserva.",
+          field: "requesterName"
+        });
+      }
+
+      const rawReqPhoneSrc = body.requesterPhone !== undefined ? String(body.requesterPhone).trim() : prevGuestPhone;
+      const reqPhoneParsed = normalizeInputPhone(rawReqPhoneSrc || prevGuestPhone);
+      if (reqPhoneParsed.digits && reqPhoneParsed.digits.length < (reqPhoneParsed.isIntl ? 8 : 10)) {
+        return res.status(400).json({
+          error: "O WhatsApp informado para o solicitante está incompleto. Inclua o DDD.",
+          field: "requesterPhone"
+        });
+      }
+      const finalRequesterPhone = reqPhoneParsed.cleaned || "";
+
+      const rawReqEmailSrc = body.requesterEmail !== undefined ? String(body.requesterEmail).trim().toLowerCase() : prevGuestEmail.toLowerCase();
+      if (body.requesterEmail !== undefined && rawReqEmailSrc && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawReqEmailSrc)) {
+        return res.status(400).json({
+          error: "O e-mail informado para o solicitante é inválido.",
+          field: "requesterEmail"
+        });
+      }
+      const finalRequesterEmail = rawReqEmailSrc && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawReqEmailSrc) ? rawReqEmailSrc : "";
+
+      // 2. Validação do Hóspede 1 (Obrigatório: Nome Completo + WhatsApp válido)
+      const cleanGuest1Name = String(body.guestName || "").trim();
+      if (!cleanGuest1Name || isPendingGuestName(cleanGuest1Name) || cleanGuest1Name.split(/\s+/).filter(Boolean).length < 2) {
+        return res.status(400).json({
+          error: "Informe o nome completo (nome e sobrenome) do hóspede que vai se hospedar.",
+          field: "guestName",
+          guestIndex: 1
+        });
+      }
+
+      const g1PhoneParsed = normalizeInputPhone(body.guestPhone || body.whatsapp || "");
+      if (!g1PhoneParsed.digits || g1PhoneParsed.digits.length < (g1PhoneParsed.isIntl ? 8 : 10)) {
+        return res.status(400).json({
+          error: "Informe o WhatsApp com DDD do hóspede que vai se hospedar.",
+          field: "guestPhone",
+          guestIndex: 1
+        });
+      }
+
+      const reqPhonesToGuard = [finalRequesterPhone, prevGuestPhone].filter(p => String(p || "").replace(/\D/g, "").length >= 8);
+      if (reqPhonesToGuard.some(rp => matchClientPhone(g1PhoneParsed.cleaned, rp))) {
+        return res.status(400).json({
+          error: "O WhatsApp do hóspede não pode ser igual ao seu número de solicitante. Informe o WhatsApp real de quem vai se hospedar.",
+          requesterPhoneConflict: true,
+          field: "guestPhone",
+          guestIndex: 1
+        });
+      }
+
+      // 3. Validação de Acompanhantes (Hóspede 2 e 3, quando guestCount >= 2 / 3)
+      const effectiveOcc = Math.min(3, Math.max(1, Number(r.guestCount || r.adults) || 1));
+      const g2Obj = body.guest2 && typeof body.guest2 === "object" ? body.guest2 : {};
+      const rawG2Name = String(body.guest2Name ?? g2Obj.name ?? "").trim();
+      const g2PhoneParsed = normalizeInputPhone(body.guest2Phone ?? g2Obj.phone ?? g2Obj.whatsapp ?? "");
+      const g2BothEmpty = !rawG2Name && !g2PhoneParsed.digits;
+      const g2InformLater = effectiveOcc >= 2 ? Boolean(body.guest2InformLater || g2Obj.informLater || g2BothEmpty) : false;
+
+      if (effectiveOcc >= 2 && !g2InformLater) {
+        if (!rawG2Name || isPendingGuestName(rawG2Name) || rawG2Name.split(/\s+/).filter(Boolean).length < 2) {
+          return res.status(400).json({
+            error: "Informe o nome completo (nome e sobrenome) do Hóspede 2, ou marque 'Informar depois'.",
+            field: "guest2Name",
+            guestIndex: 2
+          });
+        }
+        if (!g2PhoneParsed.digits || g2PhoneParsed.digits.length < (g2PhoneParsed.isIntl ? 8 : 10)) {
+          return res.status(400).json({
+            error: "Informe o WhatsApp com DDD do Hóspede 2, ou marque 'Informar depois'.",
+            field: "guest2Phone",
+            guestIndex: 2
+          });
+        }
+        if (matchClientPhone(g2PhoneParsed.cleaned, g1PhoneParsed.cleaned)) {
+          return res.status(400).json({
+            error: "O WhatsApp do Hóspede 2 deve ser diferente do WhatsApp do Hóspede 1.",
+            duplicateCompanionPhone: true,
+            field: "guest2Phone",
+            guestIndex: 2
+          });
+        }
+        if (reqPhonesToGuard.some(rp => matchClientPhone(g2PhoneParsed.cleaned, rp))) {
+          return res.status(400).json({
+            error: "O WhatsApp do Hóspede 2 não pode ser o número do solicitante.",
+            requesterPhoneConflict: true,
+            field: "guest2Phone",
+            guestIndex: 2
+          });
+        }
+      }
+
+      const g3Obj = body.guest3 && typeof body.guest3 === "object" ? body.guest3 : {};
+      const rawG3Name = String(body.guest3Name ?? g3Obj.name ?? "").trim();
+      const g3PhoneParsed = normalizeInputPhone(body.guest3Phone ?? g3Obj.phone ?? g3Obj.whatsapp ?? "");
+      const g3BothEmpty = !rawG3Name && !g3PhoneParsed.digits;
+      const g3InformLater = effectiveOcc >= 3 ? Boolean(body.guest3InformLater || g3Obj.informLater || g3BothEmpty) : false;
+
+      if (effectiveOcc >= 3 && !g3InformLater) {
+        if (!rawG3Name || isPendingGuestName(rawG3Name) || rawG3Name.split(/\s+/).filter(Boolean).length < 2) {
+          return res.status(400).json({
+            error: "Informe o nome completo (nome e sobrenome) do Hóspede 3, ou marque 'Informar depois'.",
+            field: "guest3Name",
+            guestIndex: 3
+          });
+        }
+        if (!g3PhoneParsed.digits || g3PhoneParsed.digits.length < (g3PhoneParsed.isIntl ? 8 : 10)) {
+          return res.status(400).json({
+            error: "Informe o WhatsApp com DDD do Hóspede 3, ou marque 'Informar depois'.",
+            field: "guest3Phone",
+            guestIndex: 3
+          });
+        }
+        if (
+          matchClientPhone(g3PhoneParsed.cleaned, g1PhoneParsed.cleaned) ||
+          (!g2InformLater && g2PhoneParsed.cleaned && matchClientPhone(g3PhoneParsed.cleaned, g2PhoneParsed.cleaned))
+        ) {
+          return res.status(400).json({
+            error: "O WhatsApp do Hóspede 3 deve ser exclusivo deste acompanhante.",
+            duplicateCompanionPhone: true,
+            field: "guest3Phone",
+            guestIndex: 3
+          });
+        }
+        if (reqPhonesToGuard.some(rp => matchClientPhone(g3PhoneParsed.cleaned, rp))) {
+          return res.status(400).json({
+            error: "O WhatsApp do Hóspede 3 não pode ser o número do solicitante.",
+            requesterPhoneConflict: true,
+            field: "guest3Phone",
+            guestIndex: 3
+          });
+        }
+      }
+
+      // 4. Validação de conta ativa no WhatsApp via Z-API (graceful fallback se offline/não configurado)
+      try {
+        if (typeof checkZapiPhoneExists === "function") {
+          const wa1 = await checkZapiPhoneExists(g1PhoneParsed.cleaned, db?.zapiConfig);
+          if (wa1 && wa1.checked && wa1.exists === false) {
+            return res.status(400).json({
+              error: "O telefone informado para o Hóspede 1 não possui conta ativa no WhatsApp. Verifique o número para que o hóspede receba as instruções de acesso.",
+              invalidWhatsApp: true,
+              field: "guestPhone",
+              guestIndex: 1
+            });
+          }
+          if (effectiveOcc >= 2 && !g2InformLater && g2PhoneParsed.cleaned) {
+            const wa2 = await checkZapiPhoneExists(g2PhoneParsed.cleaned, db?.zapiConfig);
+            if (wa2 && wa2.checked && wa2.exists === false) {
+              return res.status(400).json({
+                error: "O telefone informado para o Hóspede 2 não possui conta ativa no WhatsApp. Verifique o número informado.",
+                invalidWhatsApp: true,
+                field: "guest2Phone",
+                guestIndex: 2
+              });
+            }
+          }
+          if (effectiveOcc >= 3 && !g3InformLater && g3PhoneParsed.cleaned) {
+            const wa3 = await checkZapiPhoneExists(g3PhoneParsed.cleaned, db?.zapiConfig);
+            if (wa3 && wa3.checked && wa3.exists === false) {
+              return res.status(400).json({
+                error: "O telefone informado para o Hóspede 3 não possui conta ativa no WhatsApp. Verifique o número informado.",
+                invalidWhatsApp: true,
+                field: "guest3Phone",
+                guestIndex: 3
+              });
+            }
+          }
+        }
+      } catch (waErr) {
+        console.warn("[ConvertToRequester] Falha ao consultar phone-exists na Z-API (prosseguindo):", waErr?.message);
+      }
+
+      const nowIso = new Date().toISOString();
+
+      // 5. Promove o titular original para Solicitante ("other_person") e ativa sigilo financeiro para o hóspede
+      r.requesterType = "other_person";
+      r.requesterIsGuest1 = false;
+      r.requesterName = finalRequesterName;
+      r.requesterPhone = finalRequesterPhone;
+      r.requesterEmail = finalRequesterEmail;
+      r.requesterInfo = {
+        ...(r.requesterInfo || {}),
+        name: finalRequesterName,
+        phone: finalRequesterPhone,
+        whatsapp: finalRequesterPhone,
+        email: finalRequesterEmail,
+        convertedFromSelfServiceAt: nowIso
+      };
+      r.hideFinancialForGuest = true;
+      r.nfHideFromGuest = true;
+      const requesterPortalToken = ensureLocalRequesterPortalToken(db, r);
+
+      // 6. Higieniza dados pessoais / rascunhos do titular antigo para não vazar na ficha do novo hóspede
+      r.guestDocument = "";
+      r.guestCpf = "";
+      r.guestDocType = "CPF";
+      r.guestEmail = "";
+      r.guestSecondaryPhone = "";
+      r.docPhotoUrl = null;
+      delete r.documentPhotoUrl;
+      r.selfieUrl = null;
+      delete r.photoUrl;
+      r.birthDate = "";
+      r.aiDocInspection = null;
+      delete r.preCheckinDraft;
+      r.preCheckinCompleted = false;
+      r.hasPreCheckin = false;
+      r.fnhrCompleted = false;
+      r.needsReSignature = false;
+      delete r.reSignatureReason;
+      r.vehicle = null;
+      r.guestId = null;
+      delete r.guestCode;
+
+      // 7. Atribui Hóspede 1 (+ Acompanhantes 2/3) e vincula/cria registros separados no CRM (sem sobrescrever a solicitante)
+      if (!db.guests) db.guests = [];
+      const upsertSeparateCrmGuest = (gName, gPhone) => {
+        const existing = findMatchingExistingCrmGuest(db, {
+          name: gName,
+          phone: gPhone
+        });
+        if (existing && Number(existing.id) !== Number(prevGuestId)) {
+          const preserved = pickBestPreservedGuestName(existing, gName) || gName;
+          existing.name = preserved;
+          existing.fullName = preserved;
+          if (gPhone) {
+            existing.phone = gPhone;
+            existing.whatsapp = gPhone;
+          }
+          if (!existing.guestCode) existing.guestCode = `HOSP-${String(existing.id).padStart(5, "0")}`;
+          existing.updatedAt = nowIso;
+          return {
+            guestId: existing.id,
+            guestCode: existing.guestCode,
+            name: preserved,
+            document: existing.document || existing.cpf || "",
+            email: existing.email || ""
+          };
+        }
+        const nextId = db.guests.length > 0 ? Math.max(...db.guests.map(g => Number(g?.id) || 0)) + 1 : 1;
+        const gCode = `HOSP-${String(nextId).padStart(5, "0")}`;
+        db.guests.push({
+          id: nextId,
+          guestCode: gCode,
+          name: gName,
+          fullName: gName,
+          cpf: "",
+          document: "",
+          documentNumber: "",
+          docType: "CPF",
+          phone: gPhone,
+          whatsapp: gPhone,
+          email: "",
+          createdAt: nowIso,
+          updatedAt: nowIso
+        });
+        return { guestId: nextId, guestCode: gCode, name: gName, document: "", email: "" };
+      };
+
+      const crmG1 = upsertSeparateCrmGuest(cleanGuest1Name, g1PhoneParsed.cleaned);
+      r.guestName = crmG1.name;
+      r.guestPhone = g1PhoneParsed.cleaned;
+      r.guestId = crmG1.guestId;
+      r.guestCode = crmG1.guestCode;
+      if (crmG1.document) r.guestDocument = crmG1.document;
+      if (crmG1.email) r.guestEmail = crmG1.email;
+      r.guestPending = false;
+      r.informGuestsLater = false;
+
+      const nextGuests = [{
+        index: 1,
+        isMain: true,
+        guestId: crmG1.guestId,
+        guestCode: crmG1.guestCode,
+        name: crmG1.name,
+        cpf: crmG1.document || "",
+        document: crmG1.document || "",
+        docType: "CPF",
+        phone: g1PhoneParsed.cleaned,
+        email: crmG1.email || "",
+        docPhotoUrl: null,
+        informLater: false,
+        hasCompletedCheckin: false
+      }];
+
+      const filledGuestIndices = [1];
+
+      if (effectiveOcc >= 2) {
+        if (!g2InformLater && rawG2Name && g2PhoneParsed.cleaned) {
+          const crmG2 = upsertSeparateCrmGuest(rawG2Name, g2PhoneParsed.cleaned);
+          r.guest2InformLater = false;
+          nextGuests.push({
+            index: 2,
+            isMain: false,
+            guestId: crmG2.guestId,
+            guestCode: crmG2.guestCode,
+            name: crmG2.name,
+            cpf: crmG2.document || "",
+            document: crmG2.document || "",
+            docType: "CPF",
+            phone: g2PhoneParsed.cleaned,
+            email: crmG2.email || "",
+            docPhotoUrl: null,
+            informLater: false,
+            hasCompletedCheckin: false
+          });
+          filledGuestIndices.push(2);
+        } else {
+          r.guest2InformLater = true;
+          nextGuests.push({
+            index: 2,
+            isMain: false,
+            name: "",
+            cpf: "",
+            document: "",
+            phone: "",
+            email: "",
+            informLater: true,
+            hasCompletedCheckin: false
+          });
+        }
+      } else {
+        r.guest2InformLater = false;
+      }
+
+      if (effectiveOcc >= 3) {
+        if (!g3InformLater && rawG3Name && g3PhoneParsed.cleaned) {
+          const crmG3 = upsertSeparateCrmGuest(rawG3Name, g3PhoneParsed.cleaned);
+          r.guest3InformLater = false;
+          nextGuests.push({
+            index: 3,
+            isMain: false,
+            guestId: crmG3.guestId,
+            guestCode: crmG3.guestCode,
+            name: crmG3.name,
+            cpf: crmG3.document || "",
+            document: crmG3.document || "",
+            docType: "CPF",
+            phone: g3PhoneParsed.cleaned,
+            email: crmG3.email || "",
+            docPhotoUrl: null,
+            informLater: false,
+            hasCompletedCheckin: false
+          });
+          filledGuestIndices.push(3);
+        } else {
+          r.guest3InformLater = true;
+          nextGuests.push({
+            index: 3,
+            isMain: false,
+            name: "",
+            cpf: "",
+            document: "",
+            phone: "",
+            email: "",
+            informLater: true,
+            hasCompletedCheckin: false
+          });
+        }
+      } else {
+        r.guest3InformLater = false;
+      }
+
+      r.guests = nextGuests;
+      r.credentialSourceMode = "requester_self_convert";
+      r.credentialStatus =
+        (effectiveOcc >= 2 && r.guest2InformLater) || (effectiveOcc >= 3 && r.guest3InformLater)
+          ? "partial_guest2_pending"
+          : "completed";
+      r.b2bCredentialCompletedAt = r.credentialStatus === "completed" ? nowIso : (r.b2bCredentialCompletedAt || null);
+      r.guestPhoneUpdatedAt = nowIso;
+      r.updatedAt = nowIso;
+
+      if (!Array.isArray(r.modificationHistory)) r.modificationHistory = [];
+      r.modificationHistory.push({
+        id: `conv_req_${Date.now()}`,
+        at: nowIso,
+        source: "guest_portal_convert_to_requester",
+        actor: finalRequesterName,
+        summary: `Titular original (${finalRequesterName}) converteu-se em Solicitante e indicou ${r.guestName} como hóspede.`,
+        changes: [
+          { field: "requesterType", label: "Tipo de Solicitante", oldValue: "guest", newValue: "other_person" },
+          { field: "requesterName", label: "Solicitante", oldValue: null, newValue: finalRequesterName },
+          { field: "guestName", label: "Hóspede", oldValue: prevGuestName, newValue: r.guestName },
+          { field: "guestPhone", label: "WhatsApp Hóspede", oldValue: prevGuestPhone, newValue: r.guestPhone }
+        ]
+      });
+
+      if (typeof logAuditEvent === "function") {
+        logAuditEvent({
+          level: "info",
+          category: "reservation",
+          action: "GUEST_CONVERTED_TO_REQUESTER",
+          actor: { name: finalRequesterName, role: "requester" },
+          source: "guest_portal",
+          details: {
+            reservationId: r.id,
+            reservationCode: r.code,
+            channel: r.channel || "direto",
+            requesterName: finalRequesterName,
+            requesterPhone: finalRequesterPhone,
+            previousGuestName: prevGuestName,
+            newGuestName: r.guestName,
+            newGuestPhone: r.guestPhone,
+            filledGuestIndices
+          }
+        });
+      }
+
+      invalidateGuestCache();
+      saveDatabase("guest_converted_to_requester");
+
+      // 8. Limpa filas antigas de estadia da solicitante (WhatsApp + E-mail)
+      try {
+        if (typeof sanitizeRequesterStayQueues === "function") {
+          sanitizeRequesterStayQueues(db, saveDatabase);
+        }
+        const rCodeUpper = String(r.code || "").trim().toUpperCase();
+        const rIdStr = r.id != null ? String(r.id) : "";
+        if (Array.isArray(db.whatsappQueue) && reqPhonesToGuard.length > 0) {
+          for (const qItem of db.whatsappQueue) {
+            if (!qItem || (qItem.status !== "scheduled" && qItem.status !== "pending")) continue;
+            const qCode = String(qItem.reservationCode || "").trim().toUpperCase();
+            const qId = qItem.reservationId != null ? String(qItem.reservationId) : "";
+            const sameRes = (rCodeUpper && qCode === rCodeUpper) || (rIdStr && qId === rIdStr);
+            if (!sameRes) continue;
+            if ((qItem.recipientType || "guest") === "requester") continue;
+            const qPhone = qItem.guestPhone || qItem.phone || "";
+            if (qPhone && reqPhonesToGuard.some(rp => matchClientPhone(qPhone, rp))) {
+              qItem.status = "cancelled";
+              qItem.cancelReason = "CONVERTED_TO_REQUESTER";
+              qItem.error = "Cancelado: titular original convertido para Solicitante";
+              qItem.updatedAt = nowIso;
+            }
+          }
+        }
+      } catch (sanErr) {
+        console.warn("[ConvertToRequester] Aviso ao higienizar filas da solicitante:", sanErr?.message);
+      }
+
+      // Reagenda e-mails/lembretes de estadia para o novo hóspede e atualiza portaria/garagem
+      try {
+        if (typeof ensureReservationScheduledEmails === "function") {
+          ensureReservationScheduledEmails(db, saveDatabase, r);
+        }
+        if (typeof scheduleUpcomingReservationTriggers === "function") {
+          scheduleUpcomingReservationTriggers(db, saveDatabase);
+        }
+      } catch (schedErr) {
+        console.warn("[ConvertToRequester] Aviso ao reagendar régua da reserva:", schedErr?.message);
+      }
+      if (r.status !== "pre_reserva" && r.status !== "cancelada") {
+        dispatchConfirmedReservationToReceptionAndGarage(r, "guest_converted_to_requester").catch(() => {});
+      }
+
+      const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+
+      // 9. Dispara boas-vindas + Pré-Check-in + Portal do Hóspede + Manual PDF para o(s) novo(s) hóspede(s)
+      let guestDispatchResult = { dispatchedStages: [] };
+      try {
+        if (r.status !== "pre_reserva" && r.status !== "cancelada") {
+          guestDispatchResult = await dispatchCatchUpGuestRulerMessages(db, saveDatabase, r, {
+            baseUrl,
+            onlyGuestIndices: filledGuestIndices,
+            forceResendInstructions: true
+          });
+        }
+      } catch (errGuestWa) {
+        console.warn("[ConvertToRequester] Aviso ao disparar WhatsApp ao novo hóspede:", errGuestWa?.message);
+      }
+
+      // 10. Dispara confirmação + link oficial do Portal do Solicitante no WhatsApp/E-mail da Solicitante
+      let requesterNotified = false;
+      try {
+        if (typeof dispatchRequesterReservationConfirmed === "function" && r.status !== "pre_reserva") {
+          const reqDisp = await dispatchRequesterReservationConfirmed(db, saveDatabase, r, baseUrl);
+          requesterNotified = Boolean(reqDisp && reqDisp.ok !== false && !reqDisp.skipped);
+        }
+      } catch (errReqWa) {
+        console.warn("[ConvertToRequester] Aviso ao disparar confirmação ao solicitante:", errReqWa?.message);
+      }
+
+      saveDatabase("guest_converted_to_requester_dispatched");
+
+      const requesterPortalUrl = `/solicitante/${encodeURIComponent(r.code)}?t=${encodeURIComponent(requesterPortalToken)}`;
+      return res.json({
+        ok: true,
+        success: true,
+        locatorCode: r.code,
+        requesterPortalToken,
+        requesterPortalUrl,
+        guestPortalUrl: `/minha-reserva/${encodeURIComponent(r.code)}`,
+        preCheckinUrl: `/pre-checkin/${encodeURIComponent(r.code)}`,
+        dispatchedGuestStages: guestDispatchResult?.dispatchedStages || [],
+        requesterNotified,
+        message: "Pronto! Você agora é o solicitante desta reserva e o hóspede já recebeu as instruções de acesso no WhatsApp.",
+        reservation: {
+          code: r.code,
+          requesterType: r.requesterType,
+          requesterName: r.requesterName,
+          requesterPhone: r.requesterPhone,
+          requesterEmail: r.requesterEmail,
+          requesterIsGuest1: false,
+          guestName: r.guestName,
+          guestPhone: r.guestPhone,
+          guests: r.guests
+        }
+      });
+    } catch (err) {
+      console.error("[ConvertToRequester] Erro:", err);
+      return res.status(500).json({ error: err?.message || "Erro interno ao converter para solicitante." });
+    }
+  }
+);
 
 function isGuestPortalRequesterAuthorized(r, code, req) {
   if (!r) return false;
@@ -83136,15 +84399,27 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
   const isB2bRes = Boolean(String(r.channel || "").toLowerCase() === "b2b" || r.b2bReservationNumber || r.agencyId || r.agencyName);
   const preCheckinGuestParam = String(req.query?.guest || req.query?.guestIndex || req.query?.hospede || "").trim();
   const isPreCheckinCompanion = preCheckinGuestParam === "2" || preCheckinGuestParam === "3";
+  const preCheckinRecips = typeof getReservationRecipients === "function" ? getReservationRecipients(r, db) : null;
+  const preCheckinIsSeparateRequester = Boolean(
+    preCheckinRecips?.requester?.isDifferentFromGuest ||
+    isB2bRes ||
+    (r.requesterType && r.requesterType !== "guest" && !r.requesterIsGuest1) ||
+    ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
+  );
+  const preCheckinConvertElig = evaluateConvertToRequesterEligibility(r, db, {
+    isCompanion: isPreCheckinCompanion
+  });
   const hideFinPreCheckin = Boolean(
     isB2bRes ||
     isPreCheckinCompanion ||
     r.hideFinancialForGuest ||
+    preCheckinIsSeparateRequester ||
     ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
   );
+  const { requesterPortalToken: _stripReqTok, ...rWithoutReqTok } = r;
   const safeRes = hideFinPreCheckin
     ? {
-        ...r,
+        ...rWithoutReqTok,
         totalAmount: 0,
         paidAmount: 0,
         cardTotalAmount: 0,
@@ -83165,10 +84440,18 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         receptionNotes: "",
         hideFinancialForGuest: true
       }
-    : r;
+    : rWithoutReqTok;
   res.json({
-    reservation: safeRes,
+    reservation: {
+      ...safeRes,
+      isSeparateRequester: preCheckinIsSeparateRequester,
+      requesterIsGuest1: Boolean(r.requesterIsGuest1),
+      canConvertToRequester: Boolean(preCheckinConvertElig.eligible)
+    },
     hideFinancialForGuest: hideFinPreCheckin,
+    isSeparateRequester: preCheckinIsSeparateRequester,
+    requesterIsGuest1: Boolean(r.requesterIsGuest1),
+    canConvertToRequester: Boolean(preCheckinConvertElig.eligible),
     guest: guest || {},
     guestCount,
     guests: r.guests,
@@ -116481,6 +117764,7 @@ const DEFAULT_MP_CONFIG = {
   publicKey: process.env.MERCADOPAGO_PUBLIC_KEY || "",
   clientId: process.env.MERCADOPAGO_CLIENT_ID || "",
   clientSecret: process.env.MERCADOPAGO_CLIENT_SECRET || "",
+  webhookSecret: String(process.env.MERCADOPAGO_WEBHOOK_SECRET || "").trim(),
   isConfigured: Boolean(process.env.MERCADOPAGO_ACCESS_TOKEN),
   sandbox: process.env.MERCADOPAGO_SANDBOX === "true"
 };
@@ -116537,7 +117821,7 @@ async function createMercadoPagoPreference({
     auto_return: "approved",
     external_reference: reservationCode,
     statement_descriptor: "CORPFLATS",
-    notification_url: "https://corpflats.com.br/api/pms/mercadopago/webhook",
+    notification_url: "https://corpflats.com.br/api/pms/mercadopago/webhook?source_news=webhooks",
     payment_methods: {
       excluded_payment_types: [
         { id: "ticket" },
@@ -116695,7 +117979,7 @@ app.post("/api/pms/mercadopago/create-preference", async (req, res) => {
 });
 
 // 7.2 Webhook Oficial do Mercado Pago — #INS-018 + #INS-121: validação criptográfica HMAC-SHA256 (x-signature) + verificação obrigatória na API oficial
-function verifyMercadoPagoWebhookSignature(req, secret) {
+export function verifyMercadoPagoWebhookSignature(req, secret) {
   const sigHeader = String(req.headers?.["x-signature"] || "").trim();
   if (!sigHeader) return { ok: false, reason: "missing_x_signature" };
   const parts = {};
@@ -116707,7 +117991,8 @@ function verifyMercadoPagoWebhookSignature(req, secret) {
   const v1 = parts.v1 || "";
   if (!ts || !v1) return { ok: false, reason: "malformed_x_signature" };
 
-  const queryDataId = String(req.query?.["data.id"] || req.query?.id || "").trim();
+  const explicitQueryDataId = String(req.query?.["data.id"] || "").trim();
+  const legacyQueryId = String(req.query?.id || "").trim();
   const bodyDataId = String(req.body?.data?.id || req.body?.id || "").trim();
   const normId = (val) => (/^[A-Za-z0-9]+$/.test(val) ? val.toLowerCase() : val);
   const xRequestId = String(req.headers?.["x-request-id"] || "").trim();
@@ -116720,14 +118005,16 @@ function verifyMercadoPagoWebhookSignature(req, secret) {
     return manifestParts.join("");
   };
 
-  // Documentação oficial MP: data.id vem da query string (se ausente na query, o MP pode omitir `id:...;` do manifest)
+  // Documentação oficial MP: `id:` no manifest usa estritamente `data.id` da query string.
+  // Quando `data.id` não está presente na query (ex.: Feed v2.0 `?id=...&topic=...`), o MP pode omitir `id:...;`
+  // e assinar apenas `request-id:...;ts:...;`.
   const candidateManifests = Array.from(
     new Set(
       [
-        buildManifest(queryDataId || bodyDataId),
-        queryDataId ? buildManifest(queryDataId) : null,
-        !queryDataId ? buildManifest("") : null,
-        bodyDataId && bodyDataId !== queryDataId ? buildManifest(bodyDataId) : null
+        explicitQueryDataId ? buildManifest(explicitQueryDataId) : null,
+        !explicitQueryDataId ? buildManifest("") : null,
+        legacyQueryId && legacyQueryId !== explicitQueryDataId ? buildManifest(legacyQueryId) : null,
+        bodyDataId && bodyDataId !== explicitQueryDataId && bodyDataId !== legacyQueryId ? buildManifest(bodyDataId) : null
       ].filter(Boolean)
     )
   );
@@ -116802,7 +118089,22 @@ app.post("/api/pms/mercadopago/webhook", async (req, res) => {
       }
 
       if (!sigOk) {
-        // #INS-121: Em produção, se o segredo de webhook foi rotacionado/divergente no painel MP,
+        const mpUserAgent = String(req.headers?.["user-agent"] || "").trim();
+        const isLegacyIpnFeed = Boolean(
+          !req.query?.["data.id"] &&
+          req.query?.topic &&
+          req.query?.id &&
+          /MercadoPago\s+Feed/i.test(mpUserAgent)
+        );
+
+        // Links criados antes de `?source_news=webhooks` ainda podem disparar IPN legado `topic=merchant_order`
+        // (que não é processado pelo PMS). Retornar 200 (no-op) evita tempestade de retentativas 401 sem risco financeiro.
+        if (process.env.NODE_ENV !== "test" && isLegacyIpnFeed && actionType === "merchant_order") {
+          console.log(`[Mercado Pago Webhook] Ignorando IPN legado merchant_order #${queryId || "n/a"} (no-op sem impacto financeiro).`);
+          return res.status(200).send("OK");
+        }
+
+        // #INS-121: Em produção, se o segredo de webhook foi rotacionado/divergente no painel MP (ou IPN legado topic=payment),
         // valida diretamente o payment ID na API oficial do Mercado Pago usando nosso accessToken privado.
         // Pagamentos forjados/inexistentes continuam sendo rejeitados com HTTP 401 (#INS-018).
         const canFallbackToOfficialApi = Boolean(
@@ -116821,7 +118123,7 @@ app.post("/api/pms/mercadopago/webhook", async (req, res) => {
         }
 
         if (!verifiedByOfficialApi) {
-          console.warn(`[Mercado Pago Webhook] Rejeitado por assinatura x-signature inválida (${lastReason}) [type=${actionType || "n/a"}, id=${queryId || "n/a"}].`);
+          console.warn(`[Mercado Pago Webhook] Rejeitado por assinatura x-signature inválida (${lastReason}) [type=${actionType || "n/a"}, id=${queryId || "n/a"}, ua=${mpUserAgent || "n/a"}].`);
           logAuditEvent({
             level: "warn",
             category: "financial",
@@ -116829,6 +118131,10 @@ app.post("/api/pms/mercadopago/webhook", async (req, res) => {
             details: {
               reason: lastReason,
               hasSignature: Boolean(req.headers?.["x-signature"]),
+              hasRequestId: Boolean(req.headers?.["x-request-id"]),
+              hasExplicitDataId: Boolean(req.query?.["data.id"]),
+              isLegacyIpnFeed,
+              userAgent: mpUserAgent.slice(0, 80) || null,
               actionType: actionType || null,
               queryId: queryId || null,
               hasDbSecret: Boolean(dbWebhookSecret),
@@ -116838,31 +118144,50 @@ app.post("/api/pms/mercadopago/webhook", async (req, res) => {
           return res.status(401).json({ error: "Assinatura x-signature inválida ou ausente." });
         }
 
-        console.warn(`[Mercado Pago Webhook] Assinatura x-signature divergiu (${lastReason}), porém pagamento #${paymentRes.id} (ref: ${paymentRes.external_reference}) foi validado diretamente na API oficial do Mercado Pago.`);
-        logAuditEvent({
-          level: "warn",
-          category: "financial",
-          action: "MERCADOPAGO_WEBHOOK_SIGNATURE_MISMATCH_API_VERIFIED",
-          details: {
-            reason: lastReason,
-            queryId: String(paymentRes.id),
-            externalReference: paymentRes.external_reference || null,
-            mpStatus: paymentRes.status || null,
-            hasDbSecret: Boolean(dbWebhookSecret),
-            hasEnvSecret: Boolean(envWebhookSecret)
-          }
-        });
-        const nowSigMs = Date.now();
-        if (typeof createNotification === "function" && (nowSigMs - _lastMpSigMismatchNotifAtMs) > 12 * 60 * 60 * 1000) {
-          _lastMpSigMismatchNotifAtMs = nowSigMs;
-          createNotification({
+        if (isLegacyIpnFeed) {
+          console.log(`[Mercado Pago Webhook] IPN legado Feed v2.0 (payment #${paymentRes.id}, ref: ${paymentRes.external_reference}) validado diretamente na API oficial do Mercado Pago.`);
+          logAuditEvent({
+            level: "info",
             category: "financial",
-            title: "⚠️ Assinatura Webhook Mercado Pago Divergente",
-            message: `O pagamento #${paymentRes.id} (${paymentRes.external_reference}) foi validado direto na API oficial do Mercado Pago, mas a chave secreta x-signature está divergente. Atualize a Assinatura Secreta do Webhook em Configurações → Mercado Pago.`,
-            severity: "warning",
-            metadata: { paymentId: String(paymentRes.id), externalReference: paymentRes.external_reference || null },
-            targetUrl: "/configuracoes"
+            action: "MERCADOPAGO_LEGACY_IPN_API_VERIFIED",
+            details: {
+              reason: lastReason,
+              queryId: String(paymentRes.id),
+              externalReference: paymentRes.external_reference || null,
+              mpStatus: paymentRes.status || null,
+              userAgent: mpUserAgent.slice(0, 80) || null
+            }
           });
+        } else {
+          console.warn(`[Mercado Pago Webhook] Assinatura x-signature divergiu (${lastReason}), porém pagamento #${paymentRes.id} (ref: ${paymentRes.external_reference}) foi validado diretamente na API oficial do Mercado Pago.`);
+          logAuditEvent({
+            level: "warn",
+            category: "financial",
+            action: "MERCADOPAGO_WEBHOOK_SIGNATURE_MISMATCH_API_VERIFIED",
+            details: {
+              reason: lastReason,
+              queryId: String(paymentRes.id),
+              externalReference: paymentRes.external_reference || null,
+              mpStatus: paymentRes.status || null,
+              hasRequestId: Boolean(req.headers?.["x-request-id"]),
+              hasExplicitDataId: Boolean(req.query?.["data.id"]),
+              userAgent: mpUserAgent.slice(0, 80) || null,
+              hasDbSecret: Boolean(dbWebhookSecret),
+              hasEnvSecret: Boolean(envWebhookSecret)
+            }
+          });
+          const nowSigMs = Date.now();
+          if (typeof createNotification === "function" && (nowSigMs - _lastMpSigMismatchNotifAtMs) > 12 * 60 * 60 * 1000) {
+            _lastMpSigMismatchNotifAtMs = nowSigMs;
+            createNotification({
+              category: "financial",
+              title: "⚠️ Assinatura Webhook Mercado Pago Divergente",
+              message: `O pagamento #${paymentRes.id} (${paymentRes.external_reference}) foi validado direto na API oficial do Mercado Pago, mas a chave secreta x-signature está divergente. Atualize a Assinatura Secreta do Webhook em Configurações → Mercado Pago.`,
+              severity: "warning",
+              metadata: { paymentId: String(paymentRes.id), externalReference: paymentRes.external_reference || null },
+              targetUrl: "/configuracoes"
+            });
+          }
         }
       }
     }
@@ -123257,18 +124582,18 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
   let imageAlt = "CorpFlats • Flats Executivos no Edifício Soho Residence Service";
 
   if (isCredenciamento) {
-    const flatPart = flatNumber ? ` • Flat ${flatNumber}` : "";
+    const flatPart = isPackageCode(resCode) ? ` • Pacote ${resCode.toUpperCase()}` : (flatNumber ? ` • Flat ${flatNumber}` : "");
     const periodPart = periodLabel ? ` (${periodLabel})` : "";
-    title = `🪪 Preencher Dados do Hóspede${flatPart}${periodPart} • CorpFlats`;
-    if (guestFirstName) {
-      desc = `Olá ${guestFirstName}! Preencha seus dados de identificação para liberar seu acesso na recepção 24h do Edifício Soho Residence.`;
+    title = `Portal do Solicitante${flatPart}${periodPart} • CorpFlats`;
+    if (requesterFirstName) {
+      desc = `Olá ${requesterFirstName}! Informe nome completo e WhatsApp dos hóspedes e acompanhe as acomodações desta reserva na CorpFlats.`;
     } else if (agencyName) {
-      desc = `Reserva ${agencyName}: informe nome completo, documento e WhatsApp do hóspede para liberação na portaria 24h do Soho Residence.`;
+      desc = `Reserva ${agencyName}: informe nome completo e WhatsApp dos hóspedes para liberação na portaria 24h do Edifício Soho Residence.`;
     } else {
-      desc = "Informe o nome completo, documento e WhatsApp do hóspede que ocupará o flat para liberação rápida na recepção 24h.";
+      desc = "Informe nome completo e WhatsApp dos hóspedes e acompanhe as acomodações da reserva no Edifício Soho Residence.";
     }
     image = resolvePreviewImageUrl(zCfg.credentialPreviewImage, "credenciamento-preview.jpg");
-    imageAlt = "Cadastro de Dados do Hóspede • CorpFlats";
+    imageAlt = "Portal do Solicitante • CorpFlats";
   } else if (isBreakfast) {
     title = flatNumber
       ? `☕ Cardápio de Café da Manhã • Flat ${flatNumber} • CorpFlats`
@@ -123343,10 +124668,10 @@ export function resolveSpaOpenGraphMetadata(req, dbRef = db) {
       image = resolvePreviewImageUrl(zCfg.preReservaPreviewImage, "prereserva-preview.jpg");
       imageAlt = "Pagamento Pré-Reserva • CorpFlats";
     } else if (isRequesterView) {
-      title = `🏢 Portal do Solicitante${flatPart} • CorpFlats`;
+      title = `Portal do Solicitante${flatPart} • CorpFlats`;
       desc = requesterFirstName
-        ? `Olá ${requesterFirstName}! Acompanhe status de check-in, pagamentos, hóspedes, comprovantes e nota fiscal (NFS-e) desta reserva.`
-        : "Acompanhe em tempo real o status da hospedagem, credenciamento de hóspedes, pagamentos, comprovantes e nota fiscal (NFS-e).";
+        ? `Olá ${requesterFirstName}! Informe nome completo e WhatsApp dos hóspedes e acompanhe as acomodações desta reserva na CorpFlats.`
+        : "Informe nome completo e WhatsApp dos hóspedes e acompanhe as acomodações da reserva no Edifício Soho Residence.";
       image = resolvePreviewImageUrl(zCfg.portalPreviewImage, "portal-preview.jpg");
       imageAlt = "Portal do Solicitante • CorpFlats";
     } else {

@@ -27,6 +27,9 @@ import {
   BedDouble,
   Users,
   Link2,
+  Layers,
+  Unlink,
+  AlertTriangle,
 } from "lucide-react";
 import {
   Sheet,
@@ -78,6 +81,8 @@ interface ReservationQuickDrawerProps {
   onOpenNfseHub: (row: UnifiedReservationRow) => void;
   onOpenPaymentsHub: (row: UnifiedReservationRow) => void;
   onOpenSecureCard: (row: UnifiedReservationRow) => void;
+  onOpenMergePackage?: (row: UnifiedReservationRow) => void;
+  onDetachFromPackage?: (row: UnifiedReservationRow) => Promise<void> | void;
 }
 
 export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
@@ -108,6 +113,8 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
   onOpenNfseHub,
   onOpenPaymentsHub,
   onOpenSecureCard,
+  onOpenMergePackage,
+  onDetachFromPackage,
 }) => {
   const { toast } = useToast();
   const [activeTab, setActiveTab] = useState<"overview" | "financial" | "history">("overview");
@@ -116,12 +123,19 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [resendingCommId, setResendingCommId] = useState<string | number | null>(null);
   const [busyOp, setBusyOp] = useState(false);
+  const [confirmDetach, setConfirmDetach] = useState(false);
+  const [detaching, setDetaching] = useState(false);
 
   useEffect(() => {
     if (!open) {
       setActiveTab("overview");
+      setConfirmDetach(false);
     }
   }, [open]);
+
+  useEffect(() => {
+    setConfirmDetach(false);
+  }, [row?.uid]);
 
   // Navegação rápida pelo teclado (Alt + Setas ↑/↓) estilo Mews / Cloudbeds
   useEffect(() => {
@@ -182,6 +196,10 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
   };
   const stMeta = STATUS_BADGE_MAP[row.canonicalStatus] || STATUS_BADGE_MAP.confirmada;
   const arrival = formatArrivalTimestamp(row.receivedAtIso);
+  const isActivePmsRow =
+    row.sourceType === "pms" &&
+    !row.isRoomMoveHistoricalSegment &&
+    !["cancelada", "expirada", "quarantine"].includes(row.canonicalStatus);
 
   const handleResendComm = async (commId: string | number) => {
     setResendingCommId(commId);
@@ -332,21 +350,21 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
                   variant="outline"
                   size="sm"
                   onClick={() => (onCopyPaymentLink || onCopyPortalLink)(row)}
-                  className="h-7 text-xs font-semibold gap-1 rounded-lg border-indigo-300 text-indigo-700 dark:border-indigo-800 dark:text-indigo-300"
+                  className="h-7 text-xs font-semibold gap-1 rounded-lg border-[#0F3D4C]/40 text-[#0F3D4C] dark:border-[#C5A059]/50 dark:text-[#E5C98B]"
                   title={`/solicitante/${row.packageCode}`}
                 >
                   <CreditCard className="w-3 h-3" />
-                  💳 Link Pagamento / Recibo do Pacote (Solicitante)
+                  💳 Portal do Solicitante / Pagamento
                 </Button>
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={() => onCopyPackageCredentialLink?.(row)}
-                  className="h-7 text-xs font-semibold gap-1 rounded-lg border-amber-300 text-amber-800 dark:border-amber-800 dark:text-amber-300"
-                  title={`/credenciamento/${row.packageCode}`}
+                  className="h-7 text-xs font-semibold gap-1 rounded-lg border-[#C5A059]/60 text-[#0F3D4C] dark:border-[#C5A059]/50 dark:text-[#E5C98B]"
+                  title={`/solicitante/${row.packageCode}`}
                 >
-                  <Users className="w-3 h-3" />
-                  👥 Link Único Cadastro Hóspedes
+                  <Users className="w-3 h-3 text-[#C5A059]" />
+                  👥 Portal do Solicitante (Hóspedes)
                 </Button>
                 <Button
                   variant="outline"
@@ -358,17 +376,52 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
                   <Link2 className="w-3 h-3 text-primary" />
                   🔑 Portal Individual deste Flat (s/ valores)
                 </Button>
+                {isActivePmsRow && onOpenMergePackage && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onOpenMergePackage(row)}
+                    className="h-7 text-xs font-bold gap-1 rounded-lg bg-[#0F3D4C] hover:bg-[#091E26] text-white border-[#C5A059]/50 cursor-pointer"
+                  >
+                    <Layers className="w-3 h-3 text-[#E5C98B]" />
+                    + Unir Reserva ao Pacote
+                  </Button>
+                )}
+                {isActivePmsRow && onDetachFromPackage && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmDetach((v) => !v)}
+                    className="h-7 text-xs font-bold gap-1 rounded-lg border-amber-400/80 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                  >
+                    <Unlink className="w-3 h-3" />
+                    Desvincular do Pacote
+                  </Button>
+                )}
               </>
             ) : (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => onCopyPortalLink(row)}
-                className="h-7 text-xs font-semibold gap-1 rounded-lg"
-              >
-                <Copy className="w-3 h-3 text-primary" />
-                Portal Hóspede
-              </Button>
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onCopyPortalLink(row)}
+                  className="h-7 text-xs font-semibold gap-1 rounded-lg"
+                >
+                  <Copy className="w-3 h-3 text-primary" />
+                  Portal Hóspede
+                </Button>
+                {isActivePmsRow && onOpenMergePackage && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onOpenMergePackage(row)}
+                    className="h-7 text-xs font-bold gap-1 rounded-lg bg-[#0F3D4C] hover:bg-[#091E26] text-white border-[#C5A059]/50 cursor-pointer"
+                  >
+                    <Layers className="w-3 h-3 text-[#E5C98B]" />
+                    Juntar em Pacote / Vincular
+                  </Button>
+                )}
+              </>
             )}
 
             <Button
@@ -460,6 +513,51 @@ export const ReservationQuickDrawer: React.FC<ReservationQuickDrawerProps> = ({
               </Button>
             )}
           </div>
+
+          {confirmDetach && row.packageCode && onDetachFromPackage && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/90 dark:bg-amber-950/40 p-3 space-y-2 text-xs">
+              <div className="flex items-start gap-2 text-amber-950 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-extrabold">
+                    Desvincular Flat {row.flatNumber || row.code} do pacote {row.packageCode}?
+                  </div>
+                  <p className="text-[11px] text-amber-900/90 dark:text-amber-300/90 mt-0.5">
+                    A reserva continuará ativa com valores, pagamentos e hóspedes intactos (apenas sairá deste pacote).
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={detaching}
+                  onClick={() => setConfirmDetach(false)}
+                  className="h-7 text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={detaching}
+                  onClick={async () => {
+                    setDetaching(true);
+                    try {
+                      await onDetachFromPackage(row);
+                      setConfirmDetach(false);
+                    } finally {
+                      setDetaching(false);
+                    }
+                  }}
+                  className="h-7 px-3 text-xs font-extrabold rounded-lg bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 cursor-pointer"
+                >
+                  {detaching ? "Desvinculando..." : "Confirmar Desvínculo"}
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Conteúdo em Abas */}

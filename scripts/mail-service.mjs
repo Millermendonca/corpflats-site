@@ -1960,9 +1960,18 @@ export function renderB2bAgencyCredentialRequestEmail({
     .replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br")
     .replace(/\/+$/, "");
 
+  const resPkgCode = String(reservation?.packageCode || reservation?.packageId || "").trim().toUpperCase();
+  const resPortalTok = String(
+    reservation?.requesterPortalToken ||
+    (resPkgCode && Array.isArray(db?.reservations)
+      ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === resPkgCode && x.requesterPortalToken)?.requesterPortalToken
+      : "") ||
+    ""
+  ).trim();
+  const defaultPortalTarget = resPkgCode || String(resCode);
   const finalCredentialUrl =
     credentialUrl ||
-    `${hostBase}/credenciamento/${encodeURIComponent(String(resCode))}`;
+    `${hostBase}/solicitante/${encodeURIComponent(defaultPortalTarget)}${resPortalTok ? `?t=${encodeURIComponent(resPortalTok)}` : ""}#hospedes`;
 
   const refLabel = b2bNumber
     ? `Reserva #${b2bNumber}${rloc && rloc !== b2bNumber ? ` (RLOC: ${rloc})` : ""}`
@@ -2153,9 +2162,31 @@ export function renderB2bAgencyBatchCredentialRequestEmail({
   const codes = normalizedItems
     .map(it => String(it.reservation?.code || it.reservation?.id || "").trim())
     .filter(Boolean);
+  const batchPkgCodes = Array.from(
+    new Set(
+      normalizedItems
+        .map(it => String(it.reservation?.packageCode || it.reservation?.packageId || "").trim().toUpperCase())
+        .filter(Boolean)
+    )
+  );
+  const allItemsShareOnePkg =
+    batchPkgCodes.length === 1 &&
+    normalizedItems.every(it => String(it.reservation?.packageCode || it.reservation?.packageId || "").trim().toUpperCase() === batchPkgCodes[0]);
+  const sharedBatchPkgCode = allItemsShareOnePkg ? batchPkgCodes[0] : "";
+  const sharedBatchPkgTok = sharedBatchPkgCode
+    ? String(
+        normalizedItems.find(it => it.reservation?.requesterPortalToken)?.reservation?.requesterPortalToken ||
+        (Array.isArray(db?.reservations)
+          ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === sharedBatchPkgCode && x.requesterPortalToken)?.requesterPortalToken
+          : "") ||
+        ""
+      ).trim()
+    : "";
   const finalBatchUrl =
     batchCredentialUrl ||
-    `${hostBase}/credenciamento/${encodeURIComponent(codes[0] || "lote")}?codes=${encodeURIComponent(codes.join(","))}`;
+    (sharedBatchPkgCode
+      ? `${hostBase}/solicitante/${encodeURIComponent(sharedBatchPkgCode)}${sharedBatchPkgTok ? `?t=${encodeURIComponent(sharedBatchPkgTok)}` : ""}#hospedes`
+      : `${hostBase}/solicitante/${encodeURIComponent(codes[0] || "lote")}?codes=${encodeURIComponent(codes.join(","))}`);
 
   const reqContactName = firstRes?.requesterInfo?.name || firstRes?.requesterName || "";
   const resolvedCompanyName = company?.tradeName || company?.corporateName || firstRes?.companyName || "";
@@ -2238,7 +2269,15 @@ export function renderB2bAgencyBatchCredentialRequestEmail({
         ? `Reserva #${b2bNum}${rloc && rloc !== b2bNum ? ` (RLOC: ${rloc})` : ""}`
         : `Reserva #${resCode}`;
       const compLabel = r.companyName || resolvedCompanyName || "";
-      const indivUrl = `${hostBase}/credenciamento/${encodeURIComponent(resCode)}`;
+      const itemPkgCode = String(r.packageCode || r.packageId || "").trim().toUpperCase();
+      const itemTok = String(
+        r.requesterPortalToken ||
+        (itemPkgCode && Array.isArray(db?.reservations)
+          ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === itemPkgCode && x.requesterPortalToken)?.requesterPortalToken
+          : "") ||
+        ""
+      ).trim();
+      const indivUrl = `${hostBase}/solicitante/${encodeURIComponent(itemPkgCode || resCode)}${itemTok ? `?t=${encodeURIComponent(itemTok)}` : ""}#hospedes`;
       const isTodayItem =
         it.reminderKind === "checkin_morning" ||
         it.reminderKind === "checkin_noon" ||
@@ -2338,7 +2377,15 @@ export function renderB2bAgencyBatchCredentialRequestEmail({
       const refNum = b2bNum || resCode;
       const flatClean = String(r.flatNumber || "").replace(/^flat\s*/i, "").trim();
       const gRaw = String(r.guestName || "").trim();
-      const indivUrl = `${hostBase}/credenciamento/${encodeURIComponent(resCode)}`;
+      const itemPkgCodeTxt = String(r.packageCode || r.packageId || "").trim().toUpperCase();
+      const itemTokTxt = String(
+        r.requesterPortalToken ||
+        (itemPkgCodeTxt && Array.isArray(db?.reservations)
+          ? db.reservations.find((x) => x && String(x.packageCode || x.packageId || "").trim().toUpperCase() === itemPkgCodeTxt && x.requesterPortalToken)?.requesterPortalToken
+          : "") ||
+        ""
+      ).trim();
+      const indivUrl = `${hostBase}/solicitante/${encodeURIComponent(itemPkgCodeTxt || resCode)}${itemTokTxt ? `?t=${encodeURIComponent(itemTokTxt)}` : ""}#hospedes`;
       return `${idx + 1}) Reserva #${refNum} (${resCode}) • Flat ${flatClean} • ${formatDateBr(r.checkinDate)} a ${formatDateBr(r.checkoutDate)}${gRaw ? ` • Hóspede: ${gRaw}` : ""}\n   Link individual: ${indivUrl}`;
     })
     .join("\n\n");
@@ -5355,7 +5402,7 @@ export function htmlToStructuredReceptionWhatsAppBody(html = "", fallbackText = 
     if (!cleanHref || cleanHref.startsWith("mailto:") || cleanHref.startsWith("tel:") || cleanHref.startsWith("#")) {
       return cleanInner;
     }
-    if (/\/(portaria|pre-checkin|verificar-ficha|credenciamento|servico)/i.test(cleanHref)) {
+    if (/\/(portaria|pre-checkin|verificar-ficha|credenciamento|solicitante|servico)/i.test(cleanHref)) {
       if (cleanInner && !cleanInner.includes(cleanHref)) {
         return `\n🔗 *${cleanInner}:* ${cleanHref}\n`;
       }

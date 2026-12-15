@@ -505,6 +505,18 @@
   }
 }
 
+/* Modal nativo <dialog> (scroll containment + backdrop sem mutar body) */
+dialog.cf-native-modal:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.cf-native-modal::backdrop {
+  background: rgba(9, 30, 38, 0.64);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 /* Lightbox nativo <dialog> do Café da Manhã (scroll containment + backdrop sem mutar body) */
 dialog.cf-breakfast-lightbox:modal {
   overscroll-behavior: contain;

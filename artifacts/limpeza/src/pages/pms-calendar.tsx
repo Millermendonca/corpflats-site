@@ -21,7 +21,7 @@ import {
   Calendar as CalendarIcon, User, Users, Phone, Mail, ShieldAlert, CheckCircle2,
   Clock, DollarSign, BedDouble, AlertTriangle, Lock, Trash2, Edit3, MessageCircle, KeyRound, Sparkles, FileText, Tag, Coffee, Building2, Wind, Zap, Bed, Check, RotateCcw, AlertCircle, RefreshCw, SlidersHorizontal, Copy, CopyPlus,
   LogIn, LogOut, TrendingUp, Send, ChevronDown, ChevronUp, History, ArrowRight, ArrowLeftRight, CreditCard, ExternalLink, QrCode, Link2, DoorOpen, Car,
-  Download, Upload, FileSpreadsheet, Wrench, Camera, Refrigerator, Bell, Gift, ListOrdered, Package
+  Download, Upload, FileSpreadsheet, Wrench, Camera, Refrigerator, Bell, Gift, ListOrdered, Package, Layers, Unlink
 } from "lucide-react"
 import { compressImage } from "@/lib/image-compression"
 import { useToast } from "@/hooks/use-toast"
@@ -82,6 +82,7 @@ import { ReservationHoverCard } from "@/components/reservation-hover-card"
 import { FlatInventoryHoverCard } from "@/components/flat-inventory-hover-card"
 import { RoomMoveSwapDialog } from "@/components/room-move-swap-dialog"
 import { DuplicateReservationModal } from "@/components/duplicate-reservation-modal"
+import { PackageMergeModal } from "@/components/package-merge-modal"
 import {
   type DuplicateHandoffDraft,
   addDaysIso,
@@ -7377,6 +7378,18 @@ export default function PmsCalendar(props?: {
   const [pkgEditRefundResolution, setPkgEditRefundResolution] = useState<"partial_refund" | "credit" | "no_refund">("partial_refund")
   const [pkgEditRefundAmount, setPkgEditRefundAmount] = useState("")
   const [pkgActionLoading, setPkgActionLoading] = useState(false)
+  const [mergeModalOpen, setMergeModalOpen] = useState(false)
+  const [mergeModalInitialIds, setMergeModalInitialIds] = useState<number[]>([])
+  const [detachConfirmResId, setDetachConfirmResId] = useState<number | null>(null)
+  const mergeAllReservations = useMemo(() => {
+    const flatsMap = new Map<string, string>()
+    for (const fl of data.flats || []) {
+      if (fl?.id != null && fl?.number) flatsMap.set(String(fl.id), String(fl.number))
+    }
+    return (data.reservations || []).map((r: any) =>
+      r?.flatNumber ? r : { ...r, flatNumber: flatsMap.get(String(r?.flatId ?? "")) || "" }
+    )
+  }, [data.reservations, data.flats])
 
   // ── Estados Unificados Multi-Flat & Empresa/CNPJ Inline (derivados de formFlats) ──
   const [editingPackageCode, setEditingPackageCode] = useState<string | null>(null)
@@ -7537,7 +7550,7 @@ export default function PmsCalendar(props?: {
   }, [modalOnly])
 
   const wasResModalOpenRef = useRef(false)
-  const isResOrDuplicateOpen = resModalOpen || Boolean(duplicateTarget)
+  const isResOrDuplicateOpen = resModalOpen || Boolean(duplicateTarget) || mergeModalOpen
   useEffect(() => {
     window.dispatchEvent(new CustomEvent("gfm-res-modal-state", { detail: { open: isResOrDuplicateOpen } }))
     if (wasResModalOpenRef.current && !isResOrDuplicateOpen) {
@@ -7590,6 +7603,7 @@ export default function PmsCalendar(props?: {
     setSimpleMultiFlatDifferentDates(false)
     setPkgEditNfseOpen(false)
     setPkgEditCancelOpen(false)
+    setDetachConfirmResId(null)
     setPkgCancelTargetRes(resItem)
     const rawPkgCode = String(resItem.packageCode || resItem.packageId || "").trim()
     const sourceReservationsList = Array.isArray(options?.overrideReservations) && options.overrideReservations.length > 0
@@ -14263,7 +14277,7 @@ export default function PmsCalendar(props?: {
           (createdReservationsList[0]?.requesterPortalPath
             ? `${originBase}${createdReservationsList[0].requesterPortalPath}`
             : `${originBase}/solicitante/${encodeURIComponent(pkgCodeCreated)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}`)
-        const credUrl = pkgSum.batchCredentialUrl || `${originBase}/credenciamento/${encodeURIComponent(pkgCodeCreated)}`
+        const credUrl = pkgSum.batchCredentialUrl || `${originBase}/solicitante/${encodeURIComponent(pkgCodeCreated)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}#hospedes`
         const copyPixUrl = pkgSum.packageCopyPixUrl || `${originBase}/copiar-pix/${encodeURIComponent(pkgCodeCreated)}`
         const balanceLabel = formIsFaturadoBoleto
           ? "Faturado (Boleto)"
@@ -18251,6 +18265,41 @@ export default function PmsCalendar(props?: {
                     )
                   })()}
 
+                {/* Ação de Vinculação a Pacote para Reserva Solta Ativa */}
+                {selectedRes &&
+                  !selectedRes.packageId &&
+                  !selectedRes.packageCode &&
+                  !selectedRes.isRoomMoveHistoricalSegment &&
+                  !["cancelada", "cancelled", "cancelado", "expirada", "expired", "no_show"].includes(
+                    String(selectedRes.status || "").toLowerCase()
+                  ) && (
+                    <div className="p-2.5 rounded-2xl border border-[#C5A059]/50 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/65 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Layers className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B] shrink-0" />
+                        <div className="min-w-0">
+                          <span className="font-extrabold text-[#091E26] dark:text-slate-100">
+                            Pacote Multi-Flat
+                          </span>
+                          <span className="text-muted-foreground ml-1.5 hidden sm:inline">
+                            Agrupe esta reserva com outras do mesmo solicitante em um único Portal.
+                          </span>
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          setMergeModalInitialIds([Number(selectedRes.id)])
+                          setMergeModalOpen(true)
+                        }}
+                        className="h-7 px-3 text-[11px] font-extrabold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/50 gap-1.5 rounded-xl cursor-pointer shrink-0"
+                      >
+                        <Layers className="w-3 h-3 text-[#E5C98B]" />
+                        <span>Juntar em Pacote / Vincular</span>
+                      </Button>
+                    </div>
+                  )}
+
                 {/* Painel de Gestão de Reserva Pertencente a Pacote Multi-Flat (Edição Completa do Pacote) */}
                 {selectedRes && Boolean(selectedRes.packageId || selectedRes.packageCode) && (() => {
                   const pkgCode = String(selectedRes.packageCode || selectedRes.packageId || "")
@@ -18260,6 +18309,11 @@ export default function PmsCalendar(props?: {
                   const activeSiblings = pkgSiblings.filter(
                     (r: any) => !["cancelada", "cancelled", "expirada"].includes(String(r.status || "").toLowerCase())
                   )
+                  const reqToken = String(
+                    selectedRes.requesterPortalToken ||
+                    activeSiblings.find((s: any) => s?.requesterPortalToken)?.requesterPortalToken ||
+                    ""
+                  ).trim()
                   const liveTotals = computeUnifiedReservationTotals()
                   const pkgTotalVal = isPackageEditMode
                     ? liveTotals.curTot
@@ -18272,6 +18326,7 @@ export default function PmsCalendar(props?: {
                   const targetCancelRes = pkgCancelTargetRes || selectedRes
                   const isCurrentFlatPaid =
                     targetCancelRes.paymentStatus === "pago_total" || targetCancelRes.paymentStatus === "pago"
+                  const isDetachConfirmOpen = Number(detachConfirmResId) === Number(targetCancelRes.id)
 
                   return (
                     <div className="p-3.5 rounded-2xl border-2 border-[#C5A059]/60 bg-gradient-to-br from-[#091E26]/[0.05] via-[#0F3D4C]/[0.04] to-transparent dark:from-[#091E26] dark:via-[#0F3D4C]/40 dark:to-[#091E26]/70 space-y-2.5 text-xs">
@@ -18293,14 +18348,26 @@ export default function PmsCalendar(props?: {
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button
                             type="button"
+                            size="sm"
+                            onClick={() => {
+                              setDetachConfirmResId(null)
+                              setMergeModalInitialIds(
+                                activeSiblings
+                                  .map((s: any) => Number(s.id))
+                                  .filter((n: number) => Number.isFinite(n) && n > 0)
+                              )
+                              setMergeModalOpen(true)
+                            }}
+                            className="h-7 px-2.5 text-[11px] font-extrabold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/50 gap-1 cursor-pointer"
+                          >
+                            <Layers className="w-3 h-3 text-[#E5C98B]" />
+                            <span>+ Unir Reserva Solta</span>
+                          </Button>
+                          <Button
+                            type="button"
                             variant="outline"
                             size="sm"
                             onClick={() => {
-                              const reqToken = String(
-                                selectedRes.requesterPortalToken ||
-                                activeSiblings.find((s: any) => s?.requesterPortalToken)?.requesterPortalToken ||
-                                ""
-                              ).trim()
                               const url = selectedRes.requesterPortalPath
                                 ? `${window.location.origin}${selectedRes.requesterPortalPath}`
                                 : `${window.location.origin}/solicitante/${encodeURIComponent(pkgCode)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}`
@@ -18331,9 +18398,9 @@ export default function PmsCalendar(props?: {
                             variant="outline"
                             size="sm"
                             onClick={() => {
-                              const url = `${window.location.origin}/credenciamento/${encodeURIComponent(pkgCode)}`
+                              const url = `${window.location.origin}/solicitante/${encodeURIComponent(pkgCode)}${reqToken ? `?t=${encodeURIComponent(reqToken)}` : ""}#hospedes`
                               navigator.clipboard.writeText(url)
-                              toast({ title: "Link único de Hóspedes 1 e 2 copiado!", description: url })
+                              toast({ title: "Link Portal do Solicitante (Hóspedes) copiado!", description: url })
                             }}
                             className="h-7 px-2 text-[11px] font-bold gap-1 cursor-pointer"
                           >
@@ -18393,6 +18460,7 @@ export default function PmsCalendar(props?: {
                                     if (matchedSib) {
                                       setSelectedRes(matchedSib)
                                       setPkgCancelTargetRes(matchedSib)
+                                      setDetachConfirmResId(null)
                                       setEditingPackageClickedResId(matchedSib.id)
                                       fetchAuditLogs(matchedSib.code || matchedSib.id)
                                       fetchCommunications(matchedSib.code || matchedSib.id)
@@ -18448,6 +18516,7 @@ export default function PmsCalendar(props?: {
                             onClick={() => {
                               setPkgEditNfseOpen((v) => !v)
                               setPkgEditCancelOpen(false)
+                              setDetachConfirmResId(null)
                             }}
                             className="h-7 px-2 text-[11px] font-bold gap-1 cursor-pointer"
                           >
@@ -18488,6 +18557,25 @@ export default function PmsCalendar(props?: {
                             <CreditCard className="w-3 h-3" />
                             <span>1 Boleto Único</span>
                           </Button>
+                          {!["cancelada", "cancelled", "cancelado", "expirada", "expired"].includes(
+                            String(targetCancelRes.status || "").toLowerCase()
+                          ) && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                const targetId = Number(targetCancelRes.id)
+                                setDetachConfirmResId((prev) => (prev === targetId ? null : targetId))
+                                setPkgEditCancelOpen(false)
+                                setPkgEditNfseOpen(false)
+                              }}
+                              className="h-7 px-2 text-[11px] font-bold border-amber-400/80 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 gap-1 cursor-pointer"
+                            >
+                              <Unlink className="w-3 h-3" />
+                              <span>Desvincular Flat {targetCancelRes.flatNumber || targetCancelRes.flatId}</span>
+                            </Button>
+                          )}
                           {activeSiblings.length >= 2 && (
                             <Button
                               type="button"
@@ -18503,6 +18591,7 @@ export default function PmsCalendar(props?: {
                                   return nextOpen
                                 })
                                 setPkgEditNfseOpen(false)
+                                setDetachConfirmResId(null)
                               }}
                               className="h-7 px-2 text-[11px] font-bold border-rose-300 text-rose-700 dark:text-rose-300 gap-1 cursor-pointer"
                             >
@@ -18512,6 +18601,78 @@ export default function PmsCalendar(props?: {
                           )}
                         </div>
                       </div>
+
+                      {/* Painel inline: Desvincular Flat do Pacote (sem cancelar a reserva) */}
+                      {isDetachConfirmOpen && (
+                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-800 space-y-2">
+                          <div className="font-bold text-amber-950 dark:text-amber-200 text-xs flex items-center gap-1.5">
+                            <Unlink className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span>
+                              Desvincular Flat {targetCancelRes.flatNumber || targetCancelRes.flatId} ({targetCancelRes.code}) do pacote {pkgCode}?
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-amber-900 dark:text-amber-300 leading-relaxed">
+                            A reserva NÃO será cancelada — valores, status de pagamento e hóspedes já preenchidos serão preservados intactos.
+                            {activeSiblings.length <= 2
+                              ? " Como restará apenas 1 flat ativo, o pacote será dissolvido automaticamente."
+                              : " Os demais flats continuarão vinculados a este pacote."}
+                          </p>
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={pkgActionLoading}
+                              onClick={() => setDetachConfirmResId(null)}
+                              className="h-7 text-xs cursor-pointer"
+                            >
+                              Cancelar
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={pkgActionLoading}
+                              onClick={async () => {
+                                setPkgActionLoading(true)
+                                try {
+                                  const r = await fetch(
+                                    `/api/pms/packages/${encodeURIComponent(pkgCode)}/detach/${encodeURIComponent(String(targetCancelRes.id))}`,
+                                    {
+                                      method: "POST",
+                                      headers: { "Content-Type": "application/json" },
+                                      credentials: "include",
+                                    }
+                                  )
+                                  const j = await r.json().catch(() => ({}))
+                                  if (!r.ok || j?.ok === false) {
+                                    toast({
+                                      title: "Erro ao desvincular flat do pacote",
+                                      description: j?.error || "Tente novamente.",
+                                      variant: "destructive",
+                                    })
+                                    return
+                                  }
+                                  toast({
+                                    title: `Flat ${targetCancelRes.flatNumber || targetCancelRes.flatId} desvinculado do pacote ${pkgCode}`,
+                                    description: j?.dissolvedPackage
+                                      ? "Como restava apenas 1 flat ativo, o pacote foi dissolvido preservando todas as reservas."
+                                      : "A reserva agora segue independente com valores e pagamentos intactos.",
+                                  })
+                                  setDetachConfirmResId(null)
+                                  setResModalOpen(false)
+                                  await fetchData()
+                                  notifyCalendarUpdated()
+                                } finally {
+                                  setPkgActionLoading(false)
+                                }
+                              }}
+                              className="h-7 px-3 text-xs font-extrabold bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/45 cursor-pointer"
+                            >
+                              {pkgActionLoading ? "Desvinculando..." : "Confirmar Desvínculo"}
+                            </Button>
+                          </div>
+                        </div>
+                      )}
 
                       {/* Painel inline: Emitir 1 NFS-e Única do Pacote (CPF ou CNPJ) */}
                       {pkgEditNfseOpen && (
@@ -19114,9 +19275,10 @@ export default function PmsCalendar(props?: {
                               variant="outline"
                               onClick={() => {
                                 const code = selectedRes.packageCode || selectedRes.code || selectedRes.b2bReservationNumber || selectedRes.id
-                                const url = `${window.location.origin}/credenciamento/${encodeURIComponent(String(code))}`
+                                const reqTok = String(selectedRes.requesterPortalToken || "").trim()
+                                const url = `${window.location.origin}/solicitante/${encodeURIComponent(String(code))}${reqTok ? `?t=${encodeURIComponent(reqTok)}` : ""}#hospedes`
                                 navigator.clipboard.writeText(url)
-                                toast({ title: "Link de Credenciamento Copiado!", description: url })
+                                toast({ title: "Link do Portal do Solicitante Copiado!", description: url })
                               }}
                               className="h-7 px-2 text-[10.5px] font-bold border-purple-300 dark:border-purple-700 text-purple-800 dark:text-purple-200 gap-1"
                             >
@@ -23921,7 +24083,8 @@ export default function PmsCalendar(props?: {
                             variant="outline"
                             onClick={() => {
                               const code = selectedRes.packageCode || selectedRes.code || selectedRes.b2bReservationNumber || selectedRes.id;
-                              const url = `${window.location.origin}/credenciamento/${encodeURIComponent(String(code))}`;
+                              const reqTok = String(selectedRes.requesterPortalToken || "").trim();
+                              const url = `${window.location.origin}/solicitante/${encodeURIComponent(String(code))}${reqTok ? `?t=${encodeURIComponent(reqTok)}` : ""}#hospedes`;
                               const agName = selectedRes.requesterInfo?.name || selectedRes.requesterName || selectedRes.agencyTradeName || selectedRes.agencyName || formAgencyName || "Solicitante";
                               const b2bNum = selectedRes.b2bReservationNumber || formB2bReservationNumber || code;
                               const checkinBr = selectedRes.checkinDate ? String(selectedRes.checkinDate).substring(0, 10).split("-").reverse().join("/") : "";
@@ -23948,7 +24111,8 @@ export default function PmsCalendar(props?: {
                             variant="outline"
                             onClick={() => {
                               const code = selectedRes.packageCode || selectedRes.code || selectedRes.b2bReservationNumber || selectedRes.id;
-                              const url = `${window.location.origin}/credenciamento/${encodeURIComponent(String(code))}`;
+                              const reqTok = String(selectedRes.requesterPortalToken || "").trim();
+                              const url = `${window.location.origin}/solicitante/${encodeURIComponent(String(code))}${reqTok ? `?t=${encodeURIComponent(reqTok)}` : ""}#hospedes`;
                               const agName = selectedRes.requesterInfo?.name || selectedRes.requesterName || selectedRes.agencyTradeName || selectedRes.agencyName || formAgencyName || "Solicitante";
                               const b2bNum = selectedRes.b2bReservationNumber || formB2bReservationNumber || code;
                               const checkinBr = selectedRes.checkinDate ? String(selectedRes.checkinDate).substring(0, 10).split("-").reverse().join("/") : "";
@@ -23971,12 +24135,12 @@ export default function PmsCalendar(props?: {
                         <div className="font-semibold text-foreground flex items-center justify-between gap-2 flex-wrap">
                           <span>Mensagem & Link enviados para a Agência ({selectedRes.b2bCredentialEmailRecipient || selectedRes.agencyAgentEmail || "E-mail da Agência"}):</span>
                           <a
-                            href={`/credenciamento/${encodeURIComponent(String(selectedRes.packageCode || selectedRes.code || selectedRes.id))}`}
+                            href={`/solicitante/${encodeURIComponent(String(selectedRes.packageCode || selectedRes.code || selectedRes.id))}${selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : ""}#hospedes`}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-purple-700 dark:text-purple-300 underline font-mono text-[10.5px]"
+                            className="text-[#0F3D4C] dark:text-[#E5C98B] underline font-mono text-[10.5px]"
                           >
-                            Abrir Link de Credenciamento ↗
+                            Abrir Portal do Solicitante ↗
                           </a>
                         </div>
                         <div className="whitespace-pre-wrap leading-relaxed font-sans text-[11px] text-foreground/90 bg-muted/30 p-2 rounded-lg border">
@@ -23991,8 +24155,8 @@ Confirmamos com muita satisfação a reserva #${selectedRes.b2bReservationNumber
 • Canal da Reserva: ${formatReservationChannelLabel(selectedRes)}
 
 ⚠️ IMPORTANTE — LIBERAÇÃO ANTECIPADA NA RECEPÇÃO:
-Como ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (Nome Completo, CPF, WhatsApp e E-mail) pelo nosso link seguro para gerarmos a liberação na recepção e enviarmos as instruções de acesso:
-👉 ${window.location.origin}/credenciamento/${encodeURIComponent(String(selectedRes.packageCode || selectedRes.code || selectedRes.id))}
+Como ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (Nome Completo e WhatsApp) pelo nosso Portal do Solicitante para gerarmos a liberação na recepção e enviarmos as instruções de acesso:
+👉 ${window.location.origin}/solicitante/${encodeURIComponent(String(selectedRes.packageCode || selectedRes.code || selectedRes.id))}${selectedRes.requesterPortalToken ? `?t=${encodeURIComponent(String(selectedRes.requesterPortalToken))}` : ""}#hospedes
 
 Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora no balcão, pois sem o credenciamento prévio pelo link a recepção não conseguirá localizar a reserva nem autorizar a entrada.`}
                         </div>
@@ -24571,13 +24735,13 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                       },
                       {
                         id: "credenciamento_pacote",
-                        title: "Link Único de Cadastro de Hóspedes (1 e 2)",
-                        url: `${origin}/credenciamento/${encodeURIComponent(pkgCode)}`,
-                        desc: `Formulário único para o solicitante cadastrar Hóspede 1 e Hóspede 2 de cada flat do pacote ${pkgCode}.`,
+                        title: "Portal do Solicitante — Cadastro de Hóspedes",
+                        url: `${origin}/solicitante/${encodeURIComponent(pkgCode)}${reqTokForLinks}#hospedes`,
+                        desc: `Portal unificado para o solicitante cadastrar Nome e WhatsApp dos hóspedes de cada flat do pacote ${pkgCode}.`,
                         icon: Users,
-                        badge: "Credenciamento",
-                        badgeColor: "bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-300",
-                        iconColor: "text-amber-600 bg-amber-100 dark:bg-amber-950/60 dark:text-amber-400",
+                        badge: "Hóspedes",
+                        badgeColor: "bg-[#091E26] text-[#E5C98B] border-[#C5A059]/50",
+                        iconColor: "text-[#0F3D4C] bg-[#0F3D4C]/10 dark:bg-[#091E26] dark:text-[#E5C98B]",
                       },
                     ]
                   : []),
@@ -26830,6 +26994,20 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                 }
               }, 220)
               setTimeout(() => setHighlightedFlatNumber(null), 4200)
+            }
+          }}
+        />
+
+        <PackageMergeModal
+          open={mergeModalOpen}
+          onOpenChange={setMergeModalOpen}
+          initialReservationIds={mergeModalInitialIds}
+          allReservations={mergeAllReservations}
+          onMerged={async () => {
+            await fetchData(false)
+            notifyCalendarUpdated()
+            if (resModalOpen) {
+              setResModalOpen(false)
             }
           }}
         />

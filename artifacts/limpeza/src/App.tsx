@@ -65,7 +65,6 @@ const WhatsappAutomation = lazyWithRetry(() => import('@/pages/whatsapp-automati
 const WhatsappBroadcast = lazyWithRetry(() => import('@/pages/whatsapp-broadcast'));
 const WhatsappChat = lazyWithRetry(() => import('@/pages/whatsapp-chat'));
 const GuestPreCheckin = lazyWithRetry(() => import('@/pages/guest-pre-checkin'));
-const AgencyGuestCredential = lazyWithRetry(() => import('@/pages/agency-guest-credential'));
 const GuestLobbyCheckin = lazyWithRetry(() => import('@/pages/guest-lobby-checkin'));
 const VerifyFnrh = lazyWithRetry(() => import('@/pages/verify-fnrh'));
 const BookingEngine = lazyWithRetry(() => import('@/pages/booking-engine'));
@@ -514,15 +513,15 @@ function Router() {
         <Route path="/guest-portal" component={GuestPortalWrapper} />
         <Route path="/pre-checkin/:code" component={GuestPreCheckin} />
         <Route path="/pre-checkin" component={GuestPreCheckin} />
-        <Route path="/credenciamento/:code" component={AgencyGuestCredential} />
-        <Route path="/credenciamento" component={AgencyGuestCredential} />
-        <Route path="/credenciamento-hospede/:code" component={AgencyGuestCredential} />
-        <Route path="/credenciamento-hospede" component={AgencyGuestCredential} />
-        <Route path="/identificar-reserva/:code" component={AgencyGuestCredential} />
-        <Route path="/identificar-reserva" component={AgencyGuestCredential} />
-        <Route path="/identificar" component={AgencyGuestCredential} />
-        <Route path="/cadastro-hospede/:code" component={AgencyGuestCredential} />
-        <Route path="/cadastro-hospede" component={AgencyGuestCredential} />
+        <Route path="/credenciamento/:code" component={RequesterPortal} />
+        <Route path="/credenciamento" component={RequesterPortal} />
+        <Route path="/credenciamento-hospede/:code" component={RequesterPortal} />
+        <Route path="/credenciamento-hospede" component={RequesterPortal} />
+        <Route path="/identificar-reserva/:code" component={RequesterPortal} />
+        <Route path="/identificar-reserva" component={RequesterPortal} />
+        <Route path="/identificar" component={RequesterPortal} />
+        <Route path="/cadastro-hospede/:code" component={RequesterPortal} />
+        <Route path="/cadastro-hospede" component={RequesterPortal} />
         <Route path="/chegada/:code" component={GuestLobbyCheckin} />
         <Route path="/chegada" component={GuestLobbyCheckin} />
         <Route path="/localizar-reserva/:code" component={GuestLobbyCheckin} />

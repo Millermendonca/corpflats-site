@@ -26,6 +26,8 @@ import { CorpFlatsLocationExplorer, CorpFlatsWeatherWidget } from "@/components/
 import { DirectBookingPerkCard } from "@/components/direct-booking-perk-card"
 import { FinancialDocumentsSection } from "@/components/financial-documents-section"
 import { CheckoutNfseRequestCard } from "@/components/checkout-nfse-request-card"
+import { ConvertToRequesterBanner, ConvertToRequesterModal } from "@/components/convert-to-requester-modal"
+import { getRequesterDeviceToken, shouldBypassRequesterAutoRedirect } from "@/lib/requester-portal-memory"
 import { generateLodgingJsonLd } from "@/lib/calendar-helper"
 import { calculateCancellationPolicy } from "@/lib/cancellation-helper"
 import { resolveReservationCardPricing } from "@/lib/card-pricing"
@@ -489,6 +491,7 @@ export default function GuestPortal() {
   const [copiedReceipt, setCopiedReceipt] = useState(false)
   const [termsModalOpen, setTermsModalOpen] = useState(false)
   const [termsModalTab, setTermsModalTab] = useState<"rules" | "contract">("rules")
+  const [convertToRequesterOpen, setConvertToRequesterOpen] = useState(false)
   const [claimingEarly, setClaimingEarly] = useState(false)
   const [reminderSaved, setReminderSaved] = useState(false)
 
@@ -779,8 +782,19 @@ export default function GuestPortal() {
         return
       }
       const json = await res.json()
-      setData(json)
       const effectiveCode = json.reservation?.code || q
+      if (
+        json.isSeparateRequester &&
+        !json.reservation?.requesterIsGuest1 &&
+        !shouldBypassRequesterAutoRedirect()
+      ) {
+        const savedReqTok = getRequesterDeviceToken(effectiveCode) || getRequesterDeviceToken(q)
+        if (savedReqTok) {
+          setLocation(`/solicitante/${encodeURIComponent(effectiveCode)}?t=${encodeURIComponent(savedReqTok)}`, { replace: true })
+          return
+        }
+      }
+      setData(json)
       try {
         localStorage.setItem("corpflats_guest_session", effectiveCode)
       } catch {}
@@ -2909,7 +2923,16 @@ export default function GuestPortal() {
     }
   }
 
-  const isPortalModalOpen = modifyModalOpen || cancelModalOpen || receiptModalOpen || termsModalOpen
+  const canConvertToRequester = Boolean(
+    (data?.canConvertToRequester ?? reservation?.canConvertToRequester) &&
+    !isCancelled &&
+    !isExpiredPreReservation &&
+    !isPreCheckinDone &&
+    !hasEnteredFlat &&
+    activeGuestIndex === 1
+  )
+
+  const isPortalModalOpen = modifyModalOpen || cancelModalOpen || receiptModalOpen || termsModalOpen || convertToRequesterOpen
 
   return (
     <div className="min-h-screen bg-[#FAF7F2] text-[#1E293B] flex flex-col font-sans selection:bg-[#0F3D4C] selection:text-white w-full max-w-full overflow-x-hidden">
@@ -3867,6 +3890,11 @@ export default function GuestPortal() {
               ✕
             </button>
           </div>
+        )}
+
+        {/* ── Opção "Não sou eu o hóspede" (conversão direta para Portal do Solicitante) ── */}
+        {canConvertToRequester && (
+          <ConvertToRequesterBanner onClick={() => setConvertToRequesterOpen(true)} />
         )}
 
         {/* ── 1. Resumo da Estadia (Ocupantes, Check-in / Check-out, Modificar) ─────────── */}
@@ -7498,6 +7526,21 @@ export default function GuestPortal() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConvertToRequesterModal
+        open={convertToRequesterOpen}
+        onOpenChange={setConvertToRequesterOpen}
+        reservationCode={individualStayCode || reservation.code}
+        flatNumber={reservation.flatNumber}
+        guestCount={reservation.guestCount || reservation.adults || 1}
+        channelLabel={formatChannelName(reservation.channel)}
+        initialRequesterName={reservation.guestName || ""}
+        initialRequesterPhone={reservation.guestPhone || ""}
+        initialRequesterEmail={reservation.guestEmail || ""}
+        onConverted={(result) => {
+          setLocation(result.requesterPortalUrl, { replace: true })
+        }}
+      />
     </div>
   )
 }

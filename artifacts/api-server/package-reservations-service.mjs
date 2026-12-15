@@ -208,21 +208,38 @@ function diffNightsSimple(checkinDate, checkoutDate) {
   return Math.max(1, Math.round(ms / 86400000));
 }
 
-function getBrasiliaDateStrNow(nowOverride = null) {
+function getBrasiliaDatePartsLocal(nowOverride = null) {
   const now = nowOverride instanceof Date ? nowOverride : (nowOverride ? new Date(nowOverride) : new Date());
   try {
     const parts = new Intl.DateTimeFormat("en-CA", {
       timeZone: "America/Sao_Paulo",
       year: "numeric",
       month: "2-digit",
-      day: "2-digit"
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false
     }).formatToParts(now);
     const map = {};
     for (const p of parts) map[p.type] = p.value;
-    return `${map.year}-${map.month}-${map.day}`;
+    const hRaw = Number(map.hour);
+    const mRaw = Number(map.minute);
+    return {
+      todayStr: `${map.year}-${map.month}-${map.day}`,
+      hour: Number.isFinite(hRaw) ? (hRaw === 24 ? 0 : hRaw) : 12,
+      minute: Number.isFinite(mRaw) ? mRaw : 0
+    };
   } catch {
-    return now.toISOString().slice(0, 10);
+    return {
+      todayStr: now.toISOString().slice(0, 10),
+      hour: now.getUTCHours(),
+      minute: now.getUTCMinutes()
+    };
   }
+}
+
+function getBrasiliaDateStrNow(nowOverride = null) {
+  return getBrasiliaDatePartsLocal(nowOverride).todayStr;
 }
 
 export function ensureRequesterPortalToken(db, resOrPkg) {
@@ -701,9 +718,7 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
   const missingCredentialCodes = missingCredentialItems.map((r) => r.code).filter(Boolean);
 
   const batchCredentialPath =
-    activeCodes.length > 0
-      ? `/credenciamento/${encodeURIComponent(pkgCode)}?codes=${encodeURIComponent(activeCodes.join(","))}`
-      : `/credenciamento/${encodeURIComponent(pkgCode)}`;
+    `/solicitante/${encodeURIComponent(pkgCode)}${requesterPortalToken ? `?t=${encodeURIComponent(requesterPortalToken)}` : ""}#hospedes`;
 
   const isAllPaid = activeItems.length > 0 && pendingAmount <= 0.01;
   const isAllCancelled = activeItems.length === 0 && expiredItems.length === 0 && cancelledItems.length > 0;
@@ -1450,10 +1465,9 @@ export async function registerAndNotifyInvalidGuestPhone(db, r, target = {}, dep
     `Por favor, *responda aqui mesmo neste WhatsApp* com o número correto (com DDD) de *${guestName}* para liberarmos o acesso e reenviarmos as instruções imediatamente!`;
 
   const cleanBase = String(deps.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
-  const pkgToken = pkgRef ? ensureRequesterPortalToken(db, r) : ensureRequesterPortalToken(db, r);
-  const portalUrl = pkgRef
-    ? `${cleanBase}/solicitante/${encodeURIComponent(pkgRef)}${pkgToken ? `?t=${encodeURIComponent(pkgToken)}` : ""}`
-    : `${cleanBase}/credenciamento/${encodeURIComponent(r.code)}`;
+  const pkgToken = ensureRequesterPortalToken(db, pkgRef || r);
+  const portalCode = pkgRef || r.code;
+  const portalUrl = `${cleanBase}/solicitante/${encodeURIComponent(portalCode)}${pkgToken ? `?t=${encodeURIComponent(pkgToken)}` : ""}#hospedes`;
   const buttons = [
     { id: `btn_fix_phone_${r.code}_${guestIndex}`, type: "URL", label: "🔐 Atualizar no Portal", url: portalUrl }
   ];
@@ -2467,8 +2481,23 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
   const onlyIndices = Array.isArray(deps.onlyGuestIndices) && deps.onlyGuestIndices.length > 0
     ? new Set(deps.onlyGuestIndices.map((n) => Number(n)))
     : null;
-  const todayBr = getBrasiliaDateStrNow();
+  const nowRefGlobal = deps.nowOverride || db?._nowOverride || null;
+  const { todayStr: todayBr, hour: brHourGlobal, minute: brMinuteGlobal } = getBrasiliaDatePartsLocal(nowRefGlobal);
   const triggerEvt = deps.triggerEvent || "reservation_created";
+
+  const hasAlreadySentPackageInstrToPhone = (resObj, gIdx, candDigits) => {
+    if (!resObj || !candDigits) return false;
+    const exactKey = `pkgGuestInstrSent_${gIdx}_${candDigits}`;
+    if (resObj[exactKey]) return true;
+    const prefix = `pkgGuestInstrSent_${gIdx}_`;
+    for (const k of Object.keys(resObj)) {
+      if (k.startsWith(prefix) && resObj[k]) {
+        const prevDigits = k.slice(prefix.length);
+        if (guestPhonesMatchStrictDup(prevDigits, candDigits)) return true;
+      }
+    }
+    return false;
+  };
 
   const primary = reservationsList[0];
   const allRequesterDigitsSet = new Set();
@@ -2563,17 +2592,16 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
 
       const isAllowedRequesterSelfStay = Boolean(
         r.requesterIsGuest1 === true &&
-        (!r.packageIndex || Number(r.packageIndex) === 1) &&
         target.index === 1
       );
 
       if (target.isSameAsRequester) {
         if (!isAllowedRequesterSelfStay) {
-          // Solicitante NÃO é hóspede deste flat (ou é flat secundário / acompanhante): bloqueia disparo operacional sempre
+          // Solicitante NÃO é hóspede deste flat (ou é acompanhante): bloqueia disparo operacional sempre
           sentTo.push({ reservationCode: r.code, flatNumber: r.flatNumber, guestIndex: target.index, skippedRequesterNonGuest: true });
           continue;
         }
-        // Solicitante é o Hóspede 1 do 1º flat: evita 2º WhatsApp imediato redundante logo após o recibo do pacote
+        // Solicitante é o Hóspede 1 deste flat: evita 2º WhatsApp imediato redundante logo após o recibo do pacote
         if (!deps.forceSendToRequesterGuest) {
           const sentKeyReq = `pkgGuestInstrSent_${target.index}_${target.digits}`;
           if (!r[sentKeyReq]) r[sentKeyReq] = new Date().toISOString();
@@ -2604,7 +2632,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
 
       let cleanTargetPhone = target.digits;
       const sentKeyBeforeCheck = `pkgGuestInstrSent_${target.index}_${target.digits}`;
-      if (r[sentKeyBeforeCheck] && !deps.forceResend) continue;
+      if (hasAlreadySentPackageInstrToPhone(r, target.index, target.digits) && !deps.forceResend) continue;
 
       if (!deps.suppressExternalSend && !deps.skipWhatsAppPreCheck && !target.isSameAsRequester) {
         const waCheck = await verifyWhatsAppPhoneActive(target.phone, db?.zapiConfig, db, deps);
@@ -2623,7 +2651,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
       }
 
       const sentKey = `pkgGuestInstrSent_${target.index}_${cleanTargetPhone}`;
-      if (r[sentKey] && !deps.forceResend) continue;
+      if (hasAlreadySentPackageInstrToPhone(r, target.index, cleanTargetPhone) && !deps.forceResend) continue;
 
       const preCheckinUrl =
         target.index > 1
@@ -2709,6 +2737,36 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
       const finalButtons = guestButtons.slice(0, 2);
       let gSent = false;
       let sentIntro = false;
+      const sentRulerStages = [];
+
+      const rNowOverride = deps.nowOverride || r._nowOverride || nowRefGlobal;
+      const { todayStr: rTodayBr, hour: rBrHour, minute: rBrMinute } = rNowOverride
+        ? getBrasiliaDatePartsLocal(rNowOverride)
+        : { todayStr: todayBr, hour: brHourGlobal, minute: brMinuteGlobal };
+
+      const hasPhoneReceivedRulerEvent = (eventsList, onlyToday = false) => {
+        const evSet = new Set(Array.isArray(eventsList) ? eventsList : [eventsList]);
+        const rCodeUp = String(r.code || r.reservationCode || "").trim().toUpperCase();
+        const rIdS = r.id != null ? String(r.id) : "";
+        return (Array.isArray(db?.whatsappHistory) ? db.whatsappHistory : []).some((h) => {
+          if (!h) return false;
+          const stH = String(h.status || "").toLowerCase().trim();
+          if (stH !== "sent" && stH !== "delivered" && stH !== "read") return false;
+          const hCode = String(h.reservationCode || "").trim().toUpperCase();
+          const hId = h.reservationId != null ? String(h.reservationId) : "";
+          const sameRes = (rCodeUp && hCode === rCodeUp) || (rIdS && (hId === rIdS || hCode === rIdS));
+          if (!sameRes) return false;
+          if (!evSet.has(h.triggerEvent) && !evSet.has(h.templateId)) return false;
+          if (!guestPhonesMatchStrictDup(h.guestPhone, cleanTargetPhone) && !phonesEndMatch(h.guestPhone, cleanTargetPhone)) {
+            return false;
+          }
+          if (onlyToday) {
+            const hDate = getBrasiliaDateStrNow(h.sentAt || h.timestamp || h.createdAt);
+            if (hDate !== rTodayBr) return false;
+          }
+          return true;
+        });
+      };
 
       if (cleanTargetPhone && typeof deps.sendZapiMessage === "function" && !deps.suppressExternalSend) {
         try {
@@ -2730,7 +2788,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
             })
           );
 
-          if (introTpl && !isReturningGuest) {
+          if (introTpl && !isReturningGuest && !hasPhoneReceivedRulerEvent(["corpflats_intro", "tpl_corpflats_intro"])) {
             const introSentIso = new Date().toISOString();
             const introMsg = resolveWhatsAppTags(introTpl.message || "", r, db, cleanBase, targetRecipType);
             const introRes = await deps.sendZapiMessage(db?.zapiConfig, {
@@ -2812,13 +2870,16 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
           const alreadyHasPdf =
             typeof deps.hasPdfAlreadyBeenSentOrInFlight === "function"
               ? Boolean(deps.hasPdfAlreadyBeenSentOrInFlight(db, r.code, r.id, cleanTargetPhone))
-              : (db?.whatsappHistory || []).some(
-                  (h) =>
-                    h &&
-                    h.status === "sent" &&
-                    h.documentUrl &&
-                    String(h.reservationCode || "").toUpperCase() === String(r.code || "").toUpperCase() &&
-                    phonesEndMatch(h.guestPhone, cleanTargetPhone)
+              : (
+                  (Array.isArray(r.manualPdfSentPhones) && r.manualPdfSentPhones.some((p) => phonesEndMatch(p, cleanTargetPhone))) ||
+                  (db?.whatsappHistory || []).some(
+                    (h) =>
+                      h &&
+                      h.status === "sent" &&
+                      h.documentUrl &&
+                      String(h.reservationCode || "").toUpperCase() === String(r.code || "").toUpperCase() &&
+                      phonesEndMatch(h.guestPhone, cleanTargetPhone)
+                  )
                 );
 
           const hasDedicatedMediaSender =
@@ -2893,6 +2954,9 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
 
           if (gSent) {
             r[sentKey] = sentIso;
+            if (sentKeyBeforeCheck !== sentKey) {
+              r[sentKeyBeforeCheck] = sentIso;
+            }
             r.confirmationWhatsappSentAt = r.confirmationWhatsappSentAt || sentIso;
             const normPkgPhone = String(cleanTargetPhone || "").replace(/\D/g, "").replace(/^55/, "");
             if (normPkgPhone) {
@@ -2946,6 +3010,168 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
               messageId: gRes?.messageId || `msg_pkgg_${Date.now()}_${target.index}`
             });
           }
+
+          // Etapas atrasadas da régua do dia para telefone recém-salvo ou alterado em flat de pacote
+          // (sempre sem valores financeiros e com deduplicação estrita por telefone + reserva).
+          if (gSent && deps.skipDayOfRuler !== true) {
+            const checkinIsoR = String(r.checkinDate || "").slice(0, 10);
+            const checkoutIsoR = String(r.checkoutDate || "").slice(0, 10);
+            const isCheckinTodayR = Boolean(checkinIsoR && checkinIsoR === rTodayBr);
+            const isActiveStayWindowR = Boolean(checkinIsoR && checkoutIsoR && rTodayBr >= checkinIsoR && rTodayBr < checkoutIsoR);
+            const isLiveZapiR = Boolean(db?.zapiConfig?.instanceId?.trim() && db?.zapiConfig?.token?.trim());
+            const pauseRulerMs = deps.fastDelay ? 25 : (isLiveZapiR ? 1500 : 25);
+            const guestSafeRes = {
+              ...r,
+              hideFinancialForGuest: true,
+              nfHideFromGuest: true
+            };
+
+            const findEnabledTemplate = (tplId, triggerName) => {
+              const custom = Array.isArray(db?.whatsappTemplates)
+                ? db.whatsappTemplates.find((t) => t && (t.id === tplId || t.triggerEvent === triggerName))
+                : null;
+              if (custom) return custom.enabled === false ? null : custom;
+              return DEFAULT_WHATSAPP_TEMPLATES.find((t) => t && (t.id === tplId || t.triggerEvent === triggerName)) || null;
+            };
+
+            const dispatchGuestRulerStage = async (stageEvent, tplId, stageButtons) => {
+              const tpl = findEnabledTemplate(tplId, stageEvent);
+              if (!tpl || !tpl.message) return false;
+              const stageMsg = resolveWhatsAppTags(tpl.message, guestSafeRes, db, cleanBase, targetRecipType);
+              if (!stageMsg) return false;
+              await new Promise((resolve) => setTimeout(resolve, pauseRulerMs));
+              const stageSentIso = new Date().toISOString();
+              const sRes = await deps.sendZapiMessage(db?.zapiConfig, {
+                phone: cleanTargetPhone,
+                message: stageMsg,
+                footer: tpl.footer || "CorpFlats • Hospedagem Contemporânea",
+                buttons: stageButtons.slice(0, 2),
+                channelId: "guest_schedule",
+                recipientRole: "guest",
+                triggerEvent: stageEvent,
+                db
+              });
+              const sOk = Boolean(sRes?.success || sRes?.ok || sRes?.sent || sRes?.messageId || sRes?.zaapId);
+              db.whatsappHistory.push({
+                id: `wah_pkgruler_${stageEvent}_${r.id}_${target.index}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                reservationId: r.id,
+                reservationCode: r.code,
+                packageCode: r.packageCode || r.packageId || null,
+                guestName: target.name,
+                guestPhone: cleanTargetPhone,
+                recipientType: targetRecipType,
+                recipientRole: "guest",
+                triggerEvent: stageEvent,
+                templateId: tpl.id || tplId,
+                message: stageMsg,
+                buttons: stageButtons.slice(0, 2),
+                status: sOk ? "sent" : "failed",
+                messageId: sRes?.messageId || null,
+                error: sRes?.error || null,
+                sentAt: stageSentIso
+              });
+              if (sOk && typeof deps.appendMessageToConversation === "function") {
+                deps.appendMessageToConversation(db, {
+                  phone: cleanTargetPhone,
+                  senderName: "CorpFlats",
+                  senderPhone: db?.zapiConfig?.instanceId || "",
+                  fromMe: true,
+                  text: stageMsg,
+                  type: "text",
+                  buttons: stageButtons.slice(0, 2),
+                  triggerEvent: stageEvent,
+                  reservationCode: r.code,
+                  status: "delivered",
+                  timestamp: stageSentIso,
+                  messageId: sRes?.messageId || `msg_pkgruler_${stageEvent}_${Date.now()}_${target.index}`
+                });
+              }
+              if (sOk) sentRulerStages.push(stageEvent);
+              return sOk;
+            };
+
+            // 1) Dia do check-in (>= 08:30 BRT): checkin_day_instructions
+            if (
+              isCheckinTodayR &&
+              !hasEnteredFlat &&
+              (rBrHour > 8 || (rBrHour === 8 && rBrMinute >= 30)) &&
+              !hasPhoneReceivedRulerEvent(["checkin_day_instructions", "tpl_checkin_day_instructions"])
+            ) {
+              const dayBtns = [
+                !preCheckinDoneForTarget
+                  ? { id: "btn_chk", type: "URL", url: preCheckinUrl, label: "📝 Fazer Check-in Online" }
+                  : (isFlatCleanAndReleased ? { id: "btn_cheguei", type: "URL", url: autocheckinUrl, label: "📍 Já Cheguei no Flat" } : null),
+                { id: "btn_portal", type: "URL", url: portalUrl, label: "🏨 Portal da Reserva" }
+              ].filter(Boolean);
+              await dispatchGuestRulerStage("checkin_day_instructions", "tpl_checkin_day_instructions", dayBtns);
+            }
+
+            // 2) Flat pronto no dia do check-in: room_ready / room_ready_ota / room_ready_regular
+            if (isCheckinTodayR && !hasEnteredFlat) {
+              const readinessR = evaluateFlatCheckinReadiness(db, r, rNowOverride);
+              const flatReadyForStage = Boolean(
+                r.roomReadySentDate === rTodayBr ||
+                (readinessR.isFlatReady && (rBrHour >= 10 || readinessR.isAtOrAfterStandardCheckin))
+              );
+              if (
+                flatReadyForStage &&
+                !hasPhoneReceivedRulerEvent([
+                  "room_ready",
+                  "room_ready_ota",
+                  "room_ready_regular",
+                  "tpl_room_ready_direct",
+                  "tpl_room_ready_ota",
+                  "tpl_room_ready_regular"
+                ])
+              ) {
+                const isOtaOrB2bR = Boolean(
+                  isOtaPackageReservation(r) ||
+                  String(r.channel || "").toLowerCase().includes("b2b")
+                );
+                const rrEvent = isOtaOrB2bR
+                  ? "room_ready_ota"
+                  : (readinessR.isAtOrAfterStandardCheckin ? "room_ready_regular" : "room_ready");
+                const rrTplId = isOtaOrB2bR
+                  ? "tpl_room_ready_ota"
+                  : (readinessR.isAtOrAfterStandardCheckin ? "tpl_room_ready_regular" : "tpl_room_ready_direct");
+                const rrBtns = [
+                  preCheckinDoneForTarget
+                    ? { id: "btn_cheguei", type: "URL", url: autocheckinUrl, label: "📍 Já Cheguei no Flat" }
+                    : { id: "btn_chk", type: "URL", url: preCheckinUrl, label: "📝 Fazer Check-in Online" },
+                  { id: "btn_portal", type: "URL", url: portalUrl, label: "🏨 Portal do Hóspede" }
+                ];
+                await dispatchGuestRulerStage(rrEvent, rrTplId, rrBtns);
+              }
+            }
+
+            // 3) Lembrete de café da manhã (18:00–20:00 BRT em estadia ativa com café incluso)
+            if (
+              Boolean(r.includeBreakfast || r.breakfastIncluded) &&
+              isActiveStayWindowR &&
+              rBrHour >= 18 &&
+              rBrHour < 20 &&
+              !hasPhoneReceivedRulerEvent(["breakfast_reminder", "tpl_breakfast_reminder"], true)
+            ) {
+              const tomorrowDateObj = new Date(`${rTodayBr}T12:00:00Z`);
+              tomorrowDateObj.setUTCDate(tomorrowDateObj.getUTCDate() + 1);
+              const tomorrowBrStr = tomorrowDateObj.toISOString().slice(0, 10);
+              const hasActiveBreakfastOrderTomorrow = Array.isArray(db?.breakfastOrders) && db.breakfastOrders.some((o) => {
+                if (!o) return false;
+                const oSt = String(o.status || "").toLowerCase().trim();
+                if (oSt === "cancelled" || oSt === "cancelado") return false;
+                const sameResO =
+                  (r.code && (String(o.reservationCode || "").toUpperCase() === String(r.code).toUpperCase())) ||
+                  (r.id != null && String(o.reservationId) === String(r.id));
+                const oDate = String(o.deliveryDate || o.date || o.breakfastDate || "").slice(0, 10);
+                return sameResO && (!oDate || oDate === tomorrowBrStr);
+              });
+              if (!hasActiveBreakfastOrderTomorrow) {
+                await dispatchGuestRulerStage("breakfast_reminder", "tpl_breakfast_reminder", [
+                  { id: "btn_cafe", type: "URL", url: breakfastUrl, label: "🥐 Montar Café da Manhã" }
+                ]);
+              }
+            }
+          }
         } catch (err) {
           console.warn(`[Package Guest Msg] Erro ao enviar instruções ao hóspede ${target.name} (${r.code}):`, err?.message || err);
         }
@@ -2959,6 +3185,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
         phone: cleanTargetPhone,
         sent: gSent,
         sentIntro,
+        sentRulerStages,
         hideFinancialForGuest: true
       });
     }
@@ -3735,5 +3962,521 @@ export async function reactivateExpiredPackage(db, targetResOrPkgId, options = {
     reactivatedCodes: candidates.map((r) => r.code),
     reassignedFlats,
     summary
+  };
+}
+
+function isReservationInactiveForPackageMerge(r) {
+  if (!r) return true;
+  const st = String(r.status || "").toLowerCase().trim();
+  return (
+    isPackageItemCancelled(r) ||
+    isPackageItemExpired(r) ||
+    st === "expired" ||
+    st === "no_show" ||
+    st === "no-show"
+  );
+}
+
+function comparePackageItemsForOrder(a, b) {
+  const ciA = String(a?.checkinDate || "").slice(0, 10);
+  const ciB = String(b?.checkinDate || "").slice(0, 10);
+  if (ciA !== ciB) return ciA.localeCompare(ciB);
+  const fA = String(a?.flatNumber || "");
+  const fB = String(b?.flatNumber || "");
+  const fCmp = fA.localeCompare(fB, undefined, { numeric: true });
+  if (fCmp !== 0) return fCmp;
+  return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+}
+
+/**
+ * Junta 2+ reservas soltas em um novo pacote (PKG-XXXXXX) ou anexa reservas soltas
+ * a um pacote existente, preservando 100% dos valores, pagamentos, canais, diárias,
+ * encargos e dados de hóspedes já preenchidos em cada reserva.
+ */
+export function mergeReservationsIntoPackage(db, params = {}, deps = {}) {
+  if (!db || !Array.isArray(db.reservations)) {
+    return { ok: false, status: 400, error: "Banco de dados de reservas indisponível." };
+  }
+
+  const rawIds = Array.isArray(params.reservationIds) ? params.reservationIds : [];
+  const findResByIdOrCode = (ref) => {
+    if (ref === null || ref === undefined || ref === "") return null;
+    const str = String(ref).trim();
+    if (!str) return null;
+    const upper = str.toUpperCase();
+    return (
+      db.reservations.find(
+        (r) =>
+          r &&
+          (String(r.id) === str ||
+            String(r.code || "").trim().toUpperCase() === upper ||
+            String(r.reservationCode || "").trim().toUpperCase() === upper)
+      ) || null
+    );
+  };
+
+  const requestedList = [];
+  const seenRequested = new Set();
+  const missingRefs = [];
+  for (const ref of rawIds) {
+    const found = findResByIdOrCode(ref);
+    if (!found) {
+      if (ref !== null && ref !== undefined && String(ref).trim() !== "") {
+        missingRefs.push(String(ref).trim());
+      }
+      continue;
+    }
+    const dedupKey = found.id != null ? `id:${found.id}` : `obj:${db.reservations.indexOf(found)}`;
+    if (!seenRequested.has(dedupKey)) {
+      seenRequested.add(dedupKey);
+      requestedList.push(found);
+    }
+  }
+
+  if (missingRefs.length > 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Reserva(s) não encontrada(s): ${missingRefs.join(", ")}.`
+    };
+  }
+
+  const inactiveRequested = requestedList.filter((r) => isReservationInactiveForPackageMerge(r));
+  if (inactiveRequested.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Não é possível agrupar reservas canceladas, expiradas ou no-show (${inactiveRequested
+        .map((r) => r.code || r.id)
+        .join(", ")}).`
+    };
+  }
+
+  const normalizedTargetPkg = String(params.targetPackageCode || "").trim().toUpperCase();
+  const targetPkgMembers = normalizedTargetPkg ? getPackageReservations(db, normalizedTargetPkg) : [];
+
+  const distinctExistingPkgCodes = new Set();
+  for (const r of requestedList) {
+    const existingCode = getPackageIdFromTarget(r);
+    if (existingCode) distinctExistingPkgCodes.add(existingCode);
+  }
+  if (normalizedTargetPkg && (targetPkgMembers.length > 0 || isPackageCode(normalizedTargetPkg))) {
+    distinctExistingPkgCodes.add(normalizedTargetPkg);
+  }
+
+  if (distinctExistingPkgCodes.size >= 2) {
+    return {
+      ok: false,
+      status: 400,
+      error: `As reservas selecionadas pertencem a pacotes diferentes (${Array.from(distinctExistingPkgCodes).join(
+        ", "
+      )}). Desvincule antes de unir em um único pacote.`
+    };
+  }
+
+  const singleExistingPkgCode =
+    distinctExistingPkgCodes.size === 1 ? Array.from(distinctExistingPkgCodes)[0] : "";
+  const existingPkgMembers = singleExistingPkgCode
+    ? getPackageReservations(db, singleExistingPkgCode)
+    : [];
+
+  // Inclui todas as reservas ativas já pertencentes ao pacote destino/existente (sem duplicar)
+  const mergedActiveMap = new Map();
+  const addActiveToSet = (r) => {
+    if (!r || isReservationInactiveForPackageMerge(r)) return;
+    const k = r.id != null ? `id:${r.id}` : `obj:${db.reservations.indexOf(r)}`;
+    if (!mergedActiveMap.has(k)) mergedActiveMap.set(k, r);
+  };
+  for (const r of existingPkgMembers) addActiveToSet(r);
+  for (const r of requestedList) addActiveToSet(r);
+
+  const activeMerged = Array.from(mergedActiveMap.values());
+  if (activeMerged.length < 2) {
+    return {
+      ok: false,
+      status: 400,
+      error: "São necessárias pelo menos 2 reservas ativas para criar ou unir em um pacote."
+    };
+  }
+
+  let packageCode = "";
+  let createdNewPackage = false;
+  if (normalizedTargetPkg && isPackageCode(normalizedTargetPkg)) {
+    packageCode = normalizedTargetPkg;
+    createdNewPackage = existingPkgMembers.length === 0;
+  } else if (singleExistingPkgCode) {
+    packageCode = singleExistingPkgCode;
+    createdNewPackage = existingPkgMembers.length === 0;
+  } else {
+    packageCode = generatePackageCode(db);
+    createdNewPackage = true;
+  }
+
+  activeMerged.sort(comparePackageItemsForOrder);
+
+  const existingToken =
+    existingPkgMembers
+      .find((r) => r && typeof r.requesterPortalToken === "string" && r.requesterPortalToken.trim().length >= 8)
+      ?.requesterPortalToken.trim() ||
+    activeMerged
+      .find((r) => r && typeof r.requesterPortalToken === "string" && r.requesterPortalToken.trim().length >= 8)
+      ?.requesterPortalToken.trim() ||
+    "";
+  const requesterPortalToken = existingToken || `REQ_${crypto.randomBytes(12).toString("hex")}`;
+
+  const targetPrimary =
+    existingPkgMembers.find((r) => !isReservationInactiveForPackageMerge(r) && r.isPackagePrimary) ||
+    existingPkgMembers.find((r) => !isReservationInactiveForPackageMerge(r)) ||
+    null;
+  const fallbackRef = targetPrimary || activeMerged[0];
+  const pReq = params.requesterInfo && typeof params.requesterInfo === "object" ? params.requesterInfo : {};
+
+  const cleanStr = (v) => String(v ?? "").trim();
+  const isPlaceholderNm = (nm) => {
+    const s = cleanStr(nm);
+    return !s || /a\s*definir|informar\s*depois|pendente|^h[oó]spede(\s*(ota|channex|\d+))?$/i.test(s);
+  };
+  const pickValidName = (...cands) => {
+    for (const c of cands) {
+      const s = cleanStr(c);
+      if (s && !isPlaceholderNm(s)) return s;
+    }
+    for (const c of cands) {
+      const s = cleanStr(c);
+      if (s) return s;
+    }
+    return "Solicitante";
+  };
+  const pickNonEmpty = (...cands) => {
+    for (const c of cands) {
+      const s = cleanStr(c);
+      if (s) return s;
+    }
+    return "";
+  };
+  const pickRealEmail = (...cands) => {
+    for (const c of cands) {
+      const s = cleanStr(c).toLowerCase();
+      if (s && s.includes("@") && !isOtaRelayEmailAddress(s)) return s;
+    }
+    return "";
+  };
+
+  const requesterName = pickValidName(
+    pReq.name,
+    fallbackRef?.requesterInfo?.name,
+    fallbackRef?.requesterName,
+    fallbackRef?.otaBookerName,
+    fallbackRef?.companyName,
+    fallbackRef?.agencyName,
+    fallbackRef?.guestName,
+    ...activeMerged.map((r) => r.requesterInfo?.name || r.requesterName || r.otaBookerName || r.guestName)
+  );
+  const requesterPhone = pickNonEmpty(
+    pReq.whatsapp,
+    pReq.phone,
+    fallbackRef?.requesterInfo?.whatsapp,
+    fallbackRef?.requesterInfo?.phone,
+    fallbackRef?.requesterPhone,
+    fallbackRef?.guestPhone,
+    ...activeMerged.map((r) => r.requesterInfo?.whatsapp || r.requesterInfo?.phone || r.requesterPhone || r.guestPhone)
+  );
+  const requesterEmail = pickRealEmail(
+    pReq.email,
+    fallbackRef?.requesterInfo?.email,
+    fallbackRef?.requesterEmail,
+    fallbackRef?.guestEmail,
+    ...activeMerged.map((r) => r.requesterInfo?.email || r.requesterEmail || r.guestEmail)
+  );
+  const requesterDocument = pickNonEmpty(
+    pReq.document,
+    pReq.cpf,
+    pReq.cnpj,
+    fallbackRef?.requesterInfo?.cpf,
+    fallbackRef?.requesterInfo?.document,
+    fallbackRef?.requesterDocument,
+    fallbackRef?.companyCnpj,
+    fallbackRef?.agencyCnpj,
+    fallbackRef?.guestCpf,
+    fallbackRef?.guestDocument
+  );
+  const requesterCompanyName = pickNonEmpty(
+    pReq.companyName,
+    fallbackRef?.requesterInfo?.companyName,
+    fallbackRef?.companyName
+  );
+  const requesterAgencyName = pickNonEmpty(
+    pReq.agencyName,
+    fallbackRef?.requesterInfo?.agencyName,
+    fallbackRef?.agencyName
+  );
+  const requesterType = pickNonEmpty(
+    pReq.type,
+    fallbackRef?.requesterInfo?.type,
+    fallbackRef?.requesterType,
+    requesterAgencyName ? "agency" : (requesterCompanyName ? "company" : "other_person")
+  );
+
+  const resolvedRequesterInfo = {
+    ...(fallbackRef?.requesterInfo && typeof fallbackRef.requesterInfo === "object" ? fallbackRef.requesterInfo : {}),
+    ...pReq,
+    name: requesterName,
+    phone: requesterPhone,
+    whatsapp: requesterPhone,
+    email: requesterEmail,
+    ...(requesterDocument ? { cpf: requesterDocument, document: requesterDocument } : {}),
+    ...(requesterCompanyName ? { companyName: requesterCompanyName } : {}),
+    ...(requesterAgencyName ? { agencyName: requesterAgencyName } : {}),
+    type: requesterType
+  };
+
+  const inactiveExisting = existingPkgMembers.filter((r) => isReservationInactiveForPackageMerge(r));
+  const totalFlatsCount = activeMerged.length + inactiveExisting.length;
+  const activeFlatsCount = activeMerged.length;
+  const nowIso = new Date().toISOString();
+  const actorObj =
+    params.actor && typeof params.actor === "object"
+      ? {
+          name: params.actor.name || "Operador PMS",
+          role: params.actor.role || "admin",
+          type: params.actor.type || (params.actor.role === "system" ? "automation" : "user")
+        }
+      : { name: "Operador PMS", role: "admin", type: "user" };
+  const mergedReservationIds = activeMerged.map((r) => r.id);
+
+  activeMerged.forEach((r, idx) => {
+    const prevPkg = getPackageIdFromTarget(r);
+    r.packageId = packageCode;
+    r.packageCode = packageCode;
+    r.isPackageReservation = true;
+    r.packageIndex = idx + 1;
+    r.packageTotalFlats = totalFlatsCount;
+    r.packageActiveFlats = activeFlatsCount;
+    r.isPackagePrimary = idx === 0;
+    r.requesterPortalToken = requesterPortalToken;
+    r.requesterName = requesterName;
+    r.requesterPhone = requesterPhone;
+    r.requesterEmail = requesterEmail;
+    if (requesterDocument) r.requesterDocument = requesterDocument;
+    r.requesterType = requesterType;
+    r.requesterInfo = {
+      ...(r.requesterInfo && typeof r.requesterInfo === "object" ? r.requesterInfo : {}),
+      ...resolvedRequesterInfo
+    };
+    r.hideFinancialForGuest = r.requesterIsGuest1 ? false : true;
+    r.nfHideFromGuest = r.requesterIsGuest1 ? false : true;
+    r.updatedAt = nowIso;
+
+    if (!Array.isArray(r.auditLogs)) r.auditLogs = [];
+    r.auditLogs.unshift({
+      id: `log_pkg_merge_${r.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      action: "PACKAGE_MERGED",
+      timestamp: nowIso,
+      actor: actorObj,
+      source: "Pacote Multi-Flat",
+      description: createdNewPackage
+        ? `Reserva agrupada no novo Pacote ${packageCode} (${idx + 1}/${activeFlatsCount} flats; solicitante: ${requesterName}).`
+        : prevPkg === packageCode
+          ? `Pacote ${packageCode} atualizado após união de reservas (${idx + 1}/${activeFlatsCount} flats; solicitante: ${requesterName}).`
+          : `Reserva unida ao Pacote existente ${packageCode} (${idx + 1}/${activeFlatsCount} flats; solicitante: ${requesterName}).`,
+      details: {
+        packageCode,
+        createdNewPackage,
+        packageIndex: idx + 1,
+        packageActiveFlats: activeFlatsCount,
+        mergedReservationIds
+      }
+    });
+  });
+
+  for (const r of inactiveExisting) {
+    r.packageTotalFlats = totalFlatsCount;
+    r.packageActiveFlats = activeFlatsCount;
+    r.isPackagePrimary = false;
+    r.requesterPortalToken = requesterPortalToken;
+  }
+
+  const cleanBase = String(deps.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  const packageSummary = computePackageSummary(db, packageCode, {
+    baseUrl: cleanBase,
+    computeCardAmountFromPix: deps.computeCardAmountFromPix
+  });
+  const requesterPortalPath = `/solicitante/${encodeURIComponent(packageCode)}?t=${encodeURIComponent(requesterPortalToken)}`;
+  const requesterPortalUrl = `${cleanBase}${requesterPortalPath}`;
+
+  if (typeof deps.saveDatabase === "function") {
+    deps.saveDatabase("package_merged");
+  }
+
+  return {
+    ok: true,
+    packageCode,
+    createdNewPackage,
+    requesterPortalToken,
+    requesterPortalPath,
+    requesterPortalUrl,
+    mergedReservationIds,
+    packageSummary
+  };
+}
+
+/**
+ * Desvincula uma reserva de um pacote (PKG-XXXXXX) sem cancelar nem alterar valores,
+ * pagamentos, dados de hóspedes ou token do solicitante. Se restar apenas 1 reserva ativa
+ * no pacote, dissolve automaticamente o vínculo de pacote da reserva remanescente.
+ */
+export function detachReservationFromPackage(db, packageIdOrCode, reservationIdOrCode, deps = {}) {
+  if (!db || !Array.isArray(db.reservations)) {
+    return { ok: false, status: 400, error: "Banco de dados de reservas indisponível." };
+  }
+
+  const pkgCode = getPackageIdFromTarget(packageIdOrCode);
+  const all = pkgCode ? getPackageReservations(db, pkgCode) : [];
+  if (!pkgCode || all.length === 0) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Pacote não encontrado: ${packageIdOrCode || "(vazio)"}.`
+    };
+  }
+
+  const refStr = String(reservationIdOrCode ?? "").trim();
+  const refUpper = refStr.toUpperCase();
+  const target =
+    all.find(
+      (r) =>
+        r &&
+        (String(r.id) === refStr ||
+          String(r.code || "").trim().toUpperCase() === refUpper ||
+          String(r.reservationCode || "").trim().toUpperCase() === refUpper)
+    ) || null;
+
+  if (!target) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Reserva ${reservationIdOrCode} não encontrada no pacote ${pkgCode}.`
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorObj =
+    deps.actor && typeof deps.actor === "object"
+      ? {
+          name: deps.actor.name || "Operador PMS",
+          role: deps.actor.role || "admin",
+          type: deps.actor.type || (deps.actor.role === "system" ? "automation" : "user")
+        }
+      : { name: "Operador PMS", role: "admin", type: "user" };
+
+  delete target.packageId;
+  delete target.packageCode;
+  delete target.packageIndex;
+  delete target.packageTotalFlats;
+  delete target.packageActiveFlats;
+  target.isPackageReservation = false;
+  target.isPackagePrimary = false;
+  target.updatedAt = nowIso;
+
+  if (!Array.isArray(target.auditLogs)) target.auditLogs = [];
+  target.auditLogs.unshift({
+    id: `log_pkg_detach_${target.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    action: "PACKAGE_ITEM_DETACHED",
+    timestamp: nowIso,
+    actor: actorObj,
+    source: "Pacote Multi-Flat",
+    description: `Flat ${target.flatNumber} (${target.code || target.id}) desvinculado do Pacote ${pkgCode}, mantendo dados financeiros e de hóspedes intactos.`,
+    details: {
+      previousPackageCode: pkgCode,
+      detachedReservationId: target.id
+    }
+  });
+
+  const remainingAll = all.filter((r) => r !== target && String(r.id) !== String(target.id));
+  const remainingActive = remainingAll
+    .filter((r) => !isReservationInactiveForPackageMerge(r))
+    .sort(comparePackageItemsForOrder);
+  const remainingInactive = remainingAll.filter((r) => isReservationInactiveForPackageMerge(r));
+
+  let dissolvedPackage = false;
+  if (remainingActive.length <= 1) {
+    dissolvedPackage = true;
+    for (const rem of remainingActive) {
+      delete rem.packageId;
+      delete rem.packageCode;
+      delete rem.packageIndex;
+      delete rem.packageTotalFlats;
+      delete rem.packageActiveFlats;
+      rem.isPackageReservation = false;
+      rem.isPackagePrimary = false;
+      rem.updatedAt = nowIso;
+      if (!Array.isArray(rem.auditLogs)) rem.auditLogs = [];
+      rem.auditLogs.unshift({
+        id: `log_pkg_dissolve_${rem.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: "PACKAGE_ITEM_DETACHED",
+        timestamp: nowIso,
+        actor: actorObj,
+        source: "Pacote Multi-Flat",
+        description: `Pacote ${pkgCode} dissolvido automaticamente após desvinculação do Flat ${target.flatNumber} (restou apenas 1 flat ativo).`,
+        details: {
+          previousPackageCode: pkgCode,
+          detachedReservationId: target.id,
+          dissolvedPackage: true
+        }
+      });
+    }
+    for (const remInact of remainingInactive) {
+      remInact.packageActiveFlats = 0;
+      remInact.isPackagePrimary = false;
+    }
+  } else {
+    remainingActive.forEach((rem, idx) => {
+      rem.packageIndex = idx + 1;
+      rem.packageTotalFlats = remainingAll.length;
+      rem.packageActiveFlats = remainingActive.length;
+      rem.isPackagePrimary = idx === 0;
+      rem.updatedAt = nowIso;
+      if (!Array.isArray(rem.auditLogs)) rem.auditLogs = [];
+      rem.auditLogs.unshift({
+        id: `log_pkg_reindex_${rem.id}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        action: "PACKAGE_ITEM_DETACHED",
+        timestamp: nowIso,
+        actor: actorObj,
+        source: "Pacote Multi-Flat",
+        description: `Flat ${target.flatNumber} (${target.code || target.id}) desvinculado do Pacote ${pkgCode}; pacote reindexado (${idx + 1}/${remainingActive.length} flats ativos).`,
+        details: {
+          packageCode: pkgCode,
+          detachedReservationId: target.id,
+          packageIndex: idx + 1,
+          remainingCount: remainingActive.length
+        }
+      });
+    });
+    for (const remInact of remainingInactive) {
+      remInact.packageTotalFlats = remainingAll.length;
+      remInact.packageActiveFlats = remainingActive.length;
+      remInact.isPackagePrimary = false;
+    }
+  }
+
+  const cleanBase = String(deps.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br").replace(/\/+$/, "");
+  const packageSummary = dissolvedPackage
+    ? null
+    : computePackageSummary(db, pkgCode, {
+        baseUrl: cleanBase,
+        computeCardAmountFromPix: deps.computeCardAmountFromPix
+      });
+
+  if (typeof deps.saveDatabase === "function") {
+    deps.saveDatabase("package_item_detached");
+  }
+
+  return {
+    ok: true,
+    packageCode: pkgCode,
+    detachedReservationId: target.id,
+    remainingCount: remainingActive.length,
+    dissolvedPackage,
+    packageSummary
   };
 }
