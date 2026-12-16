@@ -129853,6 +129853,16 @@ function isUnlinkedInternalMinibarInspection(i) {
   return false;
 }
 
+function normalizeMinibarGuestNameText(raw = "") {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function getReservationCourtesyInspections(reservation, flatStr) {
   if (!reservation) return [];
   const resCode = String(reservation.code || (reservation.id ? `RES-${reservation.id}` : "")).trim();
@@ -129876,13 +129886,32 @@ function getReservationCourtesyInspections(reservation, flatStr) {
       if (resCode && i.reservationCode && resCandidateCodes.has(String(i.reservationCode).trim())) return true;
       if (reservation.id && i.reservationId && String(i.reservationId) === String(reservation.id)) return true;
       if (i.reservationCode && resCode && !resCandidateCodes.has(String(i.reservationCode).trim())) return false;
+      if (i.reservationId && reservation.id && String(i.reservationId) !== String(reservation.id)) return false;
       if (effectiveFlat && String(i.flatNumber).trim() === effectiveFlat) {
         if (reservation.checkinDate && reservation.checkoutDate) {
-          const inspDate = String(i.launchDate || i.inspectedAt || "").slice(0, 10);
-          if (inspDate > reservation.checkinDate && inspDate < reservation.checkoutDate) {
+          const inspDate = String(i.launchDate || (i.inspectedAt ? getExecutionDateStr(i.inspectedAt) : "") || "").slice(0, 10);
+          const effOutDate = getEffectiveCheckoutDateForMinibar(reservation) || String(reservation.checkoutDate).slice(0, 10);
+          if (i.guestName && reservation.guestName) {
+            const normI = normalizeMinibarGuestNameText(i.guestName);
+            const normR = normalizeMinibarGuestNameText(reservation.guestName);
+            const iTokens = normI.split(/\s+/).filter(w => w.length >= 3);
+            const rTokens = normR.split(/\s+/).filter(w => w.length >= 3);
+            if (iTokens.length > 0 && rTokens.length > 0 && !iTokens.some(t => rTokens.includes(t))) {
+              return false;
+            }
+          }
+          if (inspDate > reservation.checkinDate && inspDate < effOutDate) {
             return true;
           }
-          if (inspDate === reservation.checkinDate || inspDate === reservation.checkoutDate) {
+          if (inspDate === reservation.checkinDate || inspDate === effOutDate) {
+            if (
+              inspDate === reservation.checkinDate &&
+              reservation.actualCheckinAt &&
+              i.inspectedAt &&
+              String(i.inspectedAt) < String(reservation.actualCheckinAt)
+            ) {
+              return false;
+            }
             const hasCompetingTurnoverRes = (db.reservations || []).some(other => {
               if (!other || other === reservation || !isValidMinibarReservationStatus(other)) return false;
               if (resolveCanonicalReservationFlatNumber(other) !== effectiveFlat) return false;
@@ -130372,18 +130401,21 @@ function isCompletedPostCheckoutMinibarInspectionRecord(insp, resv, actualOutIso
 
   if (insp.isFinalCheckoutInspection === true) return true;
 
+  // Lançamento diário durante a estadia grava status="divergencia" quando há consumo pago,
+  // mas isFinalCheckoutInspection === false / isDailyLaunch === true — nunca deve contar como
+  // conferência final pós-check-out nem liberar cobrança/lembrete antes da vistoria real de saída.
+  if (insp.isFinalCheckoutInspection === false || insp.isDailyLaunch === true) {
+    return false;
+  }
+
   const actualOutIso = String(actualOutIsoOverride || getReservationCanonicalActualCheckoutIso(resv)).trim();
   if (actualOutIso && insp.inspectedAt && String(insp.inspectedAt) >= actualOutIso) {
     return true;
   }
 
-  // Lançamento diário durante a estadia grava status="divergencia" quando há consumo pago,
-  // mas isFinalCheckoutInspection === false — nunca deve liberar pagamento antes da conferência pós-check-out.
-  if (insp.isFinalCheckoutInspection === false || insp.isDailyLaunch === true) {
-    return false;
-  }
-
-  // Fallback legado (inspeções antigas sem o booleano isFinalCheckoutInspection) somente após saída real/data de check-out expirada
+  // Fallback legado (inspeções antigas sem o booleano isFinalCheckoutInspection) somente quando
+  // a vistoria realmente ocorreu na data de check-out (ou depois) e após eventual saída registrada —
+  // jamais promovendo um lançamento de dia anterior da estadia para conferência final pós-check-out.
   if (insp.isFinalCheckoutInspection === undefined && insp.status === "divergencia") {
     const todayBrl = getBrasiliaNow().date;
     const hasDepartedOrPastOut = Boolean(
@@ -130393,7 +130425,13 @@ function isCompletedPostCheckoutMinibarInspectionRecord(insp, resv, actualOutIso
         resv?.status === "checked_out" ||
         (resv?.checkoutDate && String(resv.checkoutDate).slice(0, 10) < todayBrl)
     );
-    if (hasDepartedOrPastOut) return true;
+    const inspDateYmd = String(
+      insp.launchDate || (insp.inspectedAt ? getExecutionDateStr(insp.inspectedAt) : "") || ""
+    ).slice(0, 10);
+    const effOutYmd = getEffectiveCheckoutDateForMinibar(resv);
+    const isOnOrAfterCheckoutDay = !effOutYmd || !inspDateYmd || inspDateYmd >= effOutYmd;
+    const isAfterActualOutIfKnown = !actualOutIso || !insp.inspectedAt || String(insp.inspectedAt) >= actualOutIso;
+    if (hasDepartedOrPastOut && isOnOrAfterCheckoutDay && isAfterActualOutIfKnown) return true;
   }
 
   return false;
@@ -130401,13 +130439,29 @@ function isCompletedPostCheckoutMinibarInspectionRecord(insp, resv, actualOutIso
 
 function hasReservationCompletedPostCheckoutMinibarInspection(resv, flatStr, todayStr) {
   if (!resv) return false;
+  const resCode = String(resv.code || (resv.id ? `RES-${resv.id}` : "")).trim();
+  const effOutForCheck = getEffectiveCheckoutDateForMinibar(resv);
+  const finalStampDateBr = resv.finalMinibarInspectionAt ? getExecutionDateStr(resv.finalMinibarInspectionAt) : "";
+  const isPrematureFinalStamp = Boolean(
+    resv.finalMinibarInspectionAt &&
+      effOutForCheck &&
+      finalStampDateBr &&
+      finalStampDateBr < effOutForCheck &&
+      !(db.minibarInspections || []).some(
+        i =>
+          i &&
+          i.isFinalCheckoutInspection === true &&
+          ((resCode && String(i.reservationCode || "").trim() === resCode) ||
+            (resv.id && String(i.reservationId || "") === String(resv.id)))
+      )
+  );
   if (
     resv.finalMinibarInspectionAt &&
+    !isPrematureFinalStamp &&
     (!resv._checkoutUndoneAt || String(resv.finalMinibarInspectionAt) > String(resv._checkoutUndoneAt))
   ) {
     return true;
   }
-  const resCode = String(resv.code || (resv.id ? `RES-${resv.id}` : "")).trim();
   const actualOutIso = getReservationCanonicalActualCheckoutIso(resv);
   const wasCheckoutAutoStampedByCleaning = Boolean(
     resv.checkoutMethod === "cleaning_completed" ||
@@ -130434,7 +130488,14 @@ function hasReservationCompletedPostCheckoutMinibarInspection(resv, flatStr, tod
 
   return (db.minibarInspections || []).some(i => {
     if (!i || i.status === "nq" || i.status === "np" || i.isSkipMark || i.isCourtesyCorrectionOnly) return false;
+    if (isUnlinkedInternalMinibarInspection(i)) return false;
+    if (i.isFinalCheckoutInspection === false || i.isDailyLaunch === true) return false;
     if (flatStr && i.flatNumber && String(i.flatNumber).trim() !== String(flatStr).trim()) return false;
+    const belongsToDifferentRes = Boolean(
+      (resCode && i.reservationCode && String(i.reservationCode).trim() !== resCode) ||
+      (resv.id && i.reservationId && String(i.reservationId) !== String(resv.id))
+    );
+    if (belongsToDifferentRes) return false;
     const iDate = String(i.launchDate || String(i.inspectedAt || "").slice(0, 10));
     const matchRes =
       (resCode && i.reservationCode && String(i.reservationCode).trim() === resCode) ||
@@ -130446,7 +130507,7 @@ function hasReservationCompletedPostCheckoutMinibarInspection(resv, flatStr, tod
       iDate === targetDay &&
       (!resv._checkoutUndoneAt || !i.inspectedAt || String(i.inspectedAt) > String(resv._checkoutUndoneAt)) &&
       ((earliestVacatedIso && i.inspectedAt && String(i.inspectedAt) >= earliestVacatedIso) ||
-        (wasCheckoutAutoStampedByCleaning && (i.status === "ok" || i.noActiveGuestInFlat === true || Boolean(i.unoccupiedLaunchMode))))
+        (wasCheckoutAutoStampedByCleaning && i.status === "ok"))
     ) {
       return true;
     }
@@ -131902,6 +131963,34 @@ function doesMinibarOrderMatchReservation(order, reservation) {
     return true;
   }
   if (!order.reservationId && !order.reservationCode && flatStr && String(order.flatNumber || "").trim() === flatStr) {
+    // Blindagem anti-vazamento entre estadias: pedidos órfãos (sem reservationId/reservationCode) só podem ser associados
+    // à reserva ativa/recente do flat se a data do pedido estiver dentro da janela da hospedagem e o nome/telefone não contradisser outro hóspede.
+    const orderDateYmd = String(
+      order.launchDate || (order.createdAt ? getExecutionDateStr(order.createdAt) : "") || ""
+    ).slice(0, 10);
+    const resCheckinYmd = String(reservation.checkinDate || "").slice(0, 10);
+    const resEffOutYmd = getEffectiveCheckoutDateForMinibar(reservation) || String(reservation.checkoutDate || "").slice(0, 10);
+    const withinStayWindow = Boolean(
+      !orderDateYmd ||
+      ((!resCheckinYmd || orderDateYmd >= resCheckinYmd) && (!resEffOutYmd || orderDateYmd <= resEffOutYmd))
+    );
+    if (!withinStayWindow) {
+      return false;
+    }
+    const orderGuestNorm = normalizeMinibarGuestNameText(order.guestName || "");
+    const resGuestNorm = normalizeMinibarGuestNameText(reservation.guestName || "");
+    if (
+      orderGuestNorm &&
+      orderGuestNorm !== "hospede" &&
+      orderGuestNorm !== "hospede corpflats" &&
+      resGuestNorm
+    ) {
+      const oTokens = orderGuestNorm.split(/\s+/).filter(w => w.length >= 3);
+      const rTokens = resGuestNorm.split(/\s+/).filter(w => w.length >= 3);
+      if (oTokens.length > 0 && rTokens.length > 0 && !oTokens.some(t => rTokens.includes(t))) {
+        return false;
+      }
+    }
     const activeRes = findActiveOrRecentReservationForFlat(flatStr);
     if (activeRes && String(activeRes.id) === String(reservation.id)) {
       return true;
@@ -132211,8 +132300,27 @@ function buildReservationMinibarStatement(reservation, flatStrOverride = "") {
         (reservation.checkoutDate && String(reservation.checkoutDate).slice(0, 10) < todayStr))
   );
 
+  const effOutForStatement = getEffectiveCheckoutDateForMinibar(reservation);
+  const finalStampDateBrForStmt = reservation?.finalMinibarInspectionAt
+    ? getExecutionDateStr(reservation.finalMinibarInspectionAt)
+    : "";
+  const hasPrematurePreCheckoutStamp = Boolean(
+    reservation?.finalMinibarInspectionAt &&
+      effOutForStatement &&
+      finalStampDateBrForStmt &&
+      finalStampDateBrForStmt < effOutForStatement &&
+      !(db.minibarInspections || []).some(
+        i =>
+          i &&
+          i.isFinalCheckoutInspection === true &&
+          ((resCode && i.reservationCode === resCode) ||
+            (reservation.id && String(i.reservationId) === String(reservation.id)))
+      )
+  );
+
   const hasValidFinalInspTimestamp = Boolean(
     reservation?.finalMinibarInspectionAt &&
+      !hasPrematurePreCheckoutStamp &&
       (!reservation?._checkoutUndoneAt ||
         String(reservation.finalMinibarInspectionAt) > String(reservation._checkoutUndoneAt))
   );
@@ -134566,7 +134674,12 @@ function resolveReservationMinibarReferenceDateYmd(reservation, flatStr) {
     reservation.checkoutDate ||
     getBrasiliaNow().date;
 
-  return getExecutionDateStr(candidate);
+  const resolvedYmd = getExecutionDateStr(candidate);
+  const effOutYmd = getEffectiveCheckoutDateForMinibar(reservation);
+  if (effOutYmd && resolvedYmd && resolvedYmd < effOutYmd) {
+    return effOutYmd;
+  }
+  return resolvedYmd;
 }
 
 function collectPendingMinibarCollectionTargets({ lookbackDays, nowOverride = null } = {}) {
@@ -134992,6 +135105,8 @@ async function processDailyMinibarPaymentReminders({
       const state = reservation.minibarReminderState[guestKey];
 
       if (!force) {
+        const effOutYmdGuard = getEffectiveCheckoutDateForMinibar(reservation);
+        if (effOutYmdGuard && todayStr <= effOutYmdGuard) continue; // Nunca disparar cobrança D+1 no próprio dia do check-out (ou antes)
         if (todayStr <= target.referenceDateYmd) continue; // Somente a partir de D+1
         if (state.paused) continue;
         if ((Number(state.reminderCount) || 0) >= maxDays) continue;
@@ -135077,6 +135192,17 @@ async function processDailyMinibarPaymentReminders({
           const waRes = await _callMinibarSendZapiMessage(zapiConfig, {
             phone: target.guestPhone,
             message: whatsappText,
+            buttons: target.paymentUrl
+              ? [
+                  {
+                    id: "btn_frigobar",
+                    type: "URL",
+                    label: isFormalDay7 ? "💳 Regularizar Frigobar" : "💳 Pagar Frigobar",
+                    url: target.paymentUrl
+                  }
+                ]
+              : [],
+            stripCoveredUrlsInButtonBody: true,
             channelId: "stay_operations",
             recipientRole: "guest",
             triggerEvent,
@@ -139635,21 +139761,23 @@ app.post("/api/minibar/inspections", async (req, res) => {
     }
 
     const isFinalCheckoutInspection = Boolean(req.body?.isFinalCheckoutInspection);
+    const isExplicitNonFinalReq = req.body?.isFinalCheckoutInspection === false;
     const actuallyCheckedOutInPms = earlyCheckActuallyCheckedOut;
     const resCheckedOut =
       actuallyCheckedOutInPms ||
       Boolean(
         reservation &&
-          (isFinalCheckoutInspection || (!isExplicitInStayDailyLaunch && hasValidFinalMinibarInspAt))
+          (isFinalCheckoutInspection || (!isExplicitInStayDailyLaunch && !isExplicitNonFinalReq && hasValidFinalMinibarInspAt))
       );
 
     const isEffectiveFinalCheckoutInspection =
       !isSkipMark &&
       !isInternalAdjustmentMode &&
       !isGuestStillInHouseAfterTransfer &&
+      !isExplicitNonFinalReq &&
       Boolean(
         isFinalCheckoutInspection ||
-          resCheckedOut ||
+          (!isExplicitInStayDailyLaunch && resCheckedOut) ||
           (!isDailyLaunch && normalizedReqStatus !== "lancamento_diario" && normalizedReqStatus === "divergencia")
       );
 
@@ -139921,6 +140049,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
             waDailyRes = await sendZapiMessage(zapiConfig, {
               phone: rawPhone,
               message: dailyMsg,
+              buttons: portalUrl
+                ? [{ id: "btn_frigobar", type: "URL", label: "🧊 Ver Extrato Frigobar", url: portalUrl }]
+                : [],
+              stripCoveredUrlsInButtonBody: true,
               channelId: "stay_operations",
               recipientRole: "guest",
               triggerEvent: "minibar_daily_summary",
@@ -140173,6 +140305,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
               waSplitRes = await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
+                buttons: paymentUrl
+                  ? [{ id: "btn_frigobar", type: "URL", label: "💳 Pagar Frigobar", url: paymentUrl }]
+                  : [],
+                stripCoveredUrlsInButtonBody: true,
                 channelId: "stay_operations",
                 recipientRole: "guest",
                 triggerEvent: "minibar_discrepancy",
@@ -140334,6 +140470,10 @@ app.post("/api/minibar/inspections", async (req, res) => {
               waDiscRes = await sendZapiMessage(zapiConfig, {
                 phone: targetPhone,
                 message: sofiaMsg,
+                buttons: paymentUrl
+                  ? [{ id: "btn_frigobar", type: "URL", label: "💳 Pagar Frigobar", url: paymentUrl }]
+                  : [],
+                stripCoveredUrlsInButtonBody: true,
                 channelId: "stay_operations",
                 recipientRole: "guest",
                 triggerEvent: "minibar_discrepancy",

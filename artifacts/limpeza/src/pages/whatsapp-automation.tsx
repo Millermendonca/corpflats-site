@@ -623,7 +623,7 @@ export default function WhatsappAutomation() {
     token: "",
     clientToken: "",
     enabled: false,
-    deliveryMode: "text_links",
+    deliveryMode: "buttons",
     fallbackToText: true,
     testModeOnly: true,
     testAllowedPhones: "22998505276",
@@ -2785,12 +2785,12 @@ export default function WhatsappAutomation() {
                     onClick={() => setLocation("/zapi-conexao")}
                     title="Clique para configurar o Modo de Entrega em Conexão Z-API"
                     className={`cursor-pointer text-[11px] sm:text-xs gap-1 transition-all ${
-                      (config.deliveryMode || "text_links") === "text_links"
-                        ? "border-emerald-500 text-emerald-700 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100"
-                        : "border-amber-500 text-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100"
+                      (config.deliveryMode || "buttons") === "text_links"
+                        ? "border-amber-500 text-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100"
+                        : "border-[#0F3D4C]/40 text-[#0F3D4C] bg-[#0F3D4C]/5 dark:border-[#C5A059]/40 dark:text-[#E5C98B] dark:bg-[#091E26] hover:bg-[#0F3D4C]/10"
                     }`}
                   >
-                    {(config.deliveryMode || "text_links") === "text_links" ? "💬 Texto com Links (100% Entregue)" : "🔘 Botões Interativos (Meta)"}
+                    {(config.deliveryMode || "buttons") === "text_links" ? "💬 Texto com Links" : "🔘 Botões Interativos"}
                   </Badge>
                 </h1>
                 <p className="text-xs md:text-sm text-muted-foreground">
@@ -2905,7 +2905,7 @@ export default function WhatsappAutomation() {
               className="gap-1.5 text-xs rounded-xl"
               onClick={() => {
                 setTestMessage(renderPreviewText(editingMessage))
-                setTestSendMode((config.deliveryMode || "text_links") === "buttons" ? "buttons" : "text")
+                setTestSendMode((config.deliveryMode || "buttons") === "text_links" ? "text" : "buttons")
                 setTestIncludeDocument(editingHasAttachment || Boolean(editingDocumentUrl))
                 setTestModalOpen(true)
               }}
@@ -5839,7 +5839,7 @@ export default function WhatsappAutomation() {
                             onClick={() => {
                               selectTemplateForEditing(tpl)
                               setTestMessage(renderPreviewText(tpl.message))
-                              setTestSendMode((config.deliveryMode || "text_links") === "buttons" ? "buttons" : "text")
+                              setTestSendMode((config.deliveryMode || "buttons") === "text_links" ? "text" : "buttons")
                               setTestIncludeDocument(Boolean(tpl.hasAttachment === true || (tpl.hasAttachment === undefined && tpl.documentUrl)))
                               setTestModalOpen(true)
                             }}
@@ -6557,7 +6557,7 @@ export default function WhatsappAutomation() {
                           size="sm" 
                           onClick={() => {
                             setTestMessage(renderPreviewText(editingMessage))
-                            setTestSendMode((config.deliveryMode || "text_links") === "buttons" ? "buttons" : "text")
+                            setTestSendMode((config.deliveryMode || "buttons") === "text_links" ? "text" : "buttons")
                             setTestModalOpen(true)
                           }}
                           className="text-xs gap-1.5"
@@ -7272,7 +7272,7 @@ export default function WhatsappAutomation() {
                             onClick={() => {
                               const currentMsg = qmInlineDrafts[qm.id] !== undefined ? qmInlineDrafts[qm.id] : qm.message
                               setTestMessage(renderPreviewText(currentMsg))
-                              setTestSendMode((config.deliveryMode || "text_links") === "buttons" ? "buttons" : "text")
+                              setTestSendMode((config.deliveryMode || "buttons") === "text_links" ? "text" : "buttons")
                               setTestModalOpen(true)
                             }}
                           >

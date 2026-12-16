@@ -466,6 +466,7 @@ export default function AnserveRestockPage() {
   const [semConsumoWaterConsumed, setSemConsumoWaterConsumed] = useState<number>(0);
   const [semConsumoPeanutsConsumed, setSemConsumoPeanutsConsumed] = useState<number>(0);
   const [semConsumoCourtesyCorrectionMode, setSemConsumoCourtesyCorrectionMode] = useState<boolean>(false);
+  const [semConsumoPriorChargeConfirmed, setSemConsumoPriorChargeConfirmed] = useState<boolean>(false);
 
   // "Lançar Consumo do Dia" form state
   const [launchDateYmd, setLaunchDateYmd] = useState<string>(getTodayYmdBr());
@@ -1173,6 +1174,7 @@ export default function AnserveRestockPage() {
     setSemConsumoWaterConsumed(0);
     setSemConsumoPeanutsConsumed(0);
     setSemConsumoCourtesyCorrectionMode(false);
+    setSemConsumoPriorChargeConfirmed(false);
   };
 
   // Open "Lançar Consumo do Dia" modal
@@ -4169,9 +4171,96 @@ export default function AnserveRestockPage() {
                 : isSemUnoccupied && unoccupiedLaunchMode === "internal_adjustment"
                 ? 2
                 : Math.max(0, 2 - savedSemPeanuts);
+              const priorPendingAmount = !isSemUnoccupied ? Number(semConsumoModalFlat?.pendingBalance || 0) : 0;
+              const hasPriorPendingPaidBalance = priorPendingAmount > 0.01;
+              const isPostCheckoutWithPriorPending = Boolean(semConsumoModalFlat?.isCheckedOut && hasPriorPendingPaidBalance);
+              const priorPaidDays = (semConsumoModalFlat?.dailyLaunches || [])
+                .map((day) => ({
+                  dateBr: day.dateBr,
+                  items: (day.items || []).filter(
+                    (it) => !it.isCourtesy && Number(it.remainingQuantity ?? it.quantity ?? 0) > 0
+                  )
+                }))
+                .filter((d) => d.items.length > 0);
 
               return (
                 <div className="space-y-4 py-2 text-xs">
+                  {hasPriorPendingPaidBalance && (
+                    <div
+                      className={`p-3.5 rounded-2xl border space-y-2.5 ${
+                        isPostCheckoutWithPriorPending
+                          ? "bg-amber-50/90 dark:bg-amber-950/35 border-[#C5A059] text-[#091E26] dark:text-amber-100"
+                          : "bg-slate-50 dark:bg-slate-900/50 border-[#C5A059]/60 text-foreground"
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <h4 className="text-xs font-black text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                            <span>⚠️</span>
+                            <span>
+                              {isPostCheckoutWithPriorPending
+                                ? `Atenção: cobrança de R$ ${priorPendingAmount.toFixed(2)} será enviada no WhatsApp!`
+                                : `Este flat já possui R$ ${priorPendingAmount.toFixed(2)} lançados anteriormente`}
+                            </span>
+                          </h4>
+                          <p className="text-[11px] leading-snug text-slate-700 dark:text-slate-300">
+                            {isPostCheckoutWithPriorPending
+                              ? `Ao confirmar esta conferência final pós-check-out, o sistema enviará automaticamente a cobrança abaixo para ${semConsumoModalFlat?.currentReservation?.guestName || "o hóspede"}:`
+                              : "Confira os itens pagos já registrados nesta estadia:"}
+                          </p>
+                        </div>
+                      </div>
+
+                      {priorPaidDays.length > 0 && (
+                        <div className="rounded-xl bg-white/85 dark:bg-[#091E26]/80 border border-[#C5A059]/40 px-3 py-2 space-y-1.5 text-[11px]">
+                          {priorPaidDays.map((day) => (
+                            <div key={day.dateBr}>
+                              <span className="font-bold text-[#0F3D4C] dark:text-[#E5C98B]">📅 {day.dateBr}:</span>
+                              <ul className="pl-3 mt-0.5 space-y-0.5 text-slate-800 dark:text-slate-200">
+                                {day.items.map((it, idx) => (
+                                  <li key={`${day.dateBr}-${it.productId || idx}`}>
+                                    • {Number(it.remainingQuantity ?? it.quantity)}x {it.productName} — R${" "}
+                                    {Number(it.remainingTotalPrice ?? it.totalPrice ?? 0).toFixed(2)}
+                                  </li>
+                                ))}
+                              </ul>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            const targetFlat = semConsumoModalFlat;
+                            setSemConsumoModalFlat(null);
+                            if (targetFlat) setViewConsumptionModalFlat(targetFlat);
+                          }}
+                          className="h-8 rounded-xl text-[11px] font-bold border-[#0F3D4C]/40 text-[#0F3D4C] hover:bg-[#0F3D4C]/10 dark:border-[#E5C98B]/40 dark:text-[#E5C98B]"
+                        >
+                          🔎 Ver / Corrigir Consumo Antes
+                        </Button>
+                      </div>
+
+                      {isPostCheckoutWithPriorPending && (
+                        <label className="flex items-start gap-2 pt-1.5 border-t border-[#C5A059]/30 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={semConsumoPriorChargeConfirmed}
+                            onChange={(e) => setSemConsumoPriorChargeConfirmed(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 rounded border-[#0F3D4C] accent-[#0F3D4C] shrink-0"
+                          />
+                          <span className="text-[11px] font-bold text-[#091E26] dark:text-amber-100 leading-tight">
+                            Confirmo que os itens anteriores realmente pertencem ao Flat {semConsumoModalFlat?.flatNumber} e autorizo o envio da cobrança de R$ {priorPendingAmount.toFixed(2)} no WhatsApp.
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  )}
+
                   <div className="space-y-1.5">
                     <Label htmlFor="sem-consumo-inspector" className="text-xs font-bold">
                       Responsável pela Conferência
@@ -4425,9 +4514,19 @@ export default function AnserveRestockPage() {
                 Cancelar
               </Button>
               <Button
-                disabled={submittingInspection}
+                disabled={
+                  submittingInspection ||
+                  Boolean(
+                    semConsumoModalFlat &&
+                      semConsumoModalFlat.status !== "livre" &&
+                      semConsumoModalFlat.status !== "entrada_hoje" &&
+                      semConsumoModalFlat.isCheckedOut &&
+                      Number(semConsumoModalFlat.pendingBalance || 0) > 0.01 &&
+                      !semConsumoPriorChargeConfirmed
+                  )
+                }
                 onClick={handleSubmitSemConsumo}
-                className="rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white"
+                className="rounded-xl text-xs font-bold bg-[#0F3D4C] hover:bg-[#091E26] text-white"
               >
                 {submittingInspection ? "Registrando..." : "Confirmar Passagem"}
               </Button>

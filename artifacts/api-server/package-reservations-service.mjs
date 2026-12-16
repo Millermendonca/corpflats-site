@@ -4,6 +4,7 @@ import {
   evaluateFlatCheckinReadiness,
   DEFAULT_WHATSAPP_TEMPLATES,
   resolveWhatsAppTags,
+  hasReservationBreakfast,
   isFrequentOrReturningGuestRecipient,
   resolveReservationCardPricing,
   normalizeCardPricingMode
@@ -2698,8 +2699,8 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
         `🔑 *Acesso ao flat:* Cartão NFC retirado na recepção 24h após concluir o Check-in Online\n` +
         `📍 *Endereço:* ${hotelAddress}\n\n` +
         (preCheckinDoneForTarget
-          ? `Use os botões abaixo para acessar sua *Área do Hóspede*${r.includeBreakfast ? " e montar seu café da manhã" : ""}:`
-          : `Use os botões abaixo para concluir o *Check-in Online* e acessar sua *Área do Hóspede*:`);
+          ? `Use os botões abaixo para acessar sua *Área do Hóspede*${hasReservationBreakfast(r) ? " e montar seu café da manhã" : ""}:`
+          : `Use os botões abaixo para concluir o *Check-in Online*${hasReservationBreakfast(r) ? ", montar seu café da manhã" : ""} e acessar sua *Área do Hóspede*:`);
 
       const guestButtons = [];
       if (!hasEnteredFlat) {
@@ -2719,13 +2720,7 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
           });
         }
       }
-      guestButtons.push({
-        id: "btn_portal",
-        type: "URL",
-        url: portalUrl,
-        label: "🏨 Área do Hóspede"
-      });
-      if (r.includeBreakfast === true && guestButtons.length < 2) {
+      if (hasReservationBreakfast(r)) {
         guestButtons.push({
           id: "btn_cafe",
           type: "URL",
@@ -2733,8 +2728,16 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
           label: "🥐 Escolher Itens do Café"
         });
       }
+      guestButtons.push({
+        id: "btn_portal",
+        type: "URL",
+        url: portalUrl,
+        label: "🏨 Área do Hóspede"
+      });
 
-      const finalButtons = guestButtons.slice(0, 2);
+      // Mantém os 2 botões CTA prioritários no WhatsApp (ex.: Check-in + Café, ou Café + Portal);
+      // quando houver 3º botão (Área do Hóspede), sendZapiMessage preserva o link no corpo da mensagem sem estourar o limite de 2 CTAs.
+      const finalButtons = guestButtons.slice(0, 3);
       let gSent = false;
       let sentIntro = false;
       const sentRulerStages = [];

@@ -73,7 +73,7 @@ function makeBaseDb() {
   };
 }
 
-test("1. Templates críticos ficam abaixo de 980 chars e com no máximo 2 botões CTA válidos (sem Maps rebaixado)", () => {
+test("1. Templates críticos ficam abaixo de 980 chars e com no máximo 2 botões CTA válidos (sem Maps rebaixado e com botão de café quando incluso)", () => {
   const db = makeBaseDb();
   const sampleRes = {
     id: 101,
@@ -95,6 +95,7 @@ test("1. Templates críticos ficam abaixo de 980 chars e com no máximo 2 botõe
     paidAmount: 450,
     pixCopiaECola: "00020126580014br.gov.bcb.pix013647964813000165520400005303986540450.005802BR5919CORPFLATS6014CAMPOS62070503***6304ABCD"
   };
+  const sampleResNoBreakfast = { ...sampleRes, includeBreakfast: false };
 
   const criticalIds = [
     "tpl_b2b_agency_credential",
@@ -115,6 +116,19 @@ test("1. Templates críticos ficam abaixo de 980 chars e com no máximo 2 botõe
     "tpl_sunday_upsell_reminder"
   ];
 
+  const templatesWithCafeBtn = new Set([
+    "tpl_new_reservation_direct",
+    "tpl_new_reservation_ota",
+    "tpl_room_ready_direct",
+    "tpl_room_ready_ota",
+    "tpl_room_ready_regular",
+    "tpl_pre_checkin_completed",
+    "tpl_checkin_day_instructions",
+    "tpl_checkin_completed",
+    "tpl_payment_confirmed",
+    "tpl_sameday_reservation_instructions"
+  ]);
+
   for (const id of criticalIds) {
     const tpl = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === id);
     assert.ok(tpl, `Template ${id} deve existir`);
@@ -122,10 +136,27 @@ test("1. Templates críticos ficam abaixo de 980 chars e com no máximo 2 botõe
     const overflow = splitWhatsAppInteractiveOverflow(rendered, WHATSAPP_INTERACTIVE_BODY_SAFE_LIMIT);
     assert.equal(overflow.needsSplit, false, `Template ${id} estourou limite (${rendered.length} chars)`);
 
+    // Sem café incluso: 0 botões rebaixados e no máximo 2 CTAs
+    const btnsNoCafe = renderTemplateButtons(tpl.buttons, sampleResNoBreakfast, db, "https://corpflats.com.br", "guest", tpl);
+    const sanitizedNoCafe = sanitizeButtonsForHydratedTemplate(btnsNoCafe, { config: db.zapiConfig });
+    assert.ok(sanitizedNoCafe.formattedActions.length <= 2, `Template ${id} (sem café) tem mais de 2 botões CTA`);
+    assert.equal(sanitizedNoCafe.demotedUrlButtons.length, 0, `Template ${id} (sem café) rebaixou botão para URL no texto: ${JSON.stringify(sanitizedNoCafe.demotedUrlButtons)}`);
+
+    // Com café incluso: sempre <= 2 CTAs nativos no WhatsApp, sem Maps rebaixado e btn_cafe nos templates elegíveis
     const btns = renderTemplateButtons(tpl.buttons, sampleRes, db, "https://corpflats.com.br", "guest", tpl);
     const sanitized = sanitizeButtonsForHydratedTemplate(btns, { config: db.zapiConfig });
     assert.ok(sanitized.formattedActions.length <= 2, `Template ${id} tem mais de 2 botões CTA`);
-    assert.equal(sanitized.demotedUrlButtons.length, 0, `Template ${id} rebaixou botão para URL no texto: ${JSON.stringify(sanitized.demotedUrlButtons)}`);
+    assert.equal(
+      sanitized.demotedUrlButtons.some(d => /maps|share\.google/i.test(String(d.url || ""))),
+      false,
+      `Template ${id} rebaixou Maps para texto: ${JSON.stringify(sanitized.demotedUrlButtons)}`
+    );
+    if (templatesWithCafeBtn.has(id)) {
+      assert.ok(
+        sanitized.formattedActions.some(a => a.id === "btn_cafe" && String(a.url || "").includes("/cafe/")),
+        `Template ${id} com café incluso deve entregar botão nativo btn_cafe`
+      );
+    }
   }
 
   const dayTpl = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_checkin_day_instructions");

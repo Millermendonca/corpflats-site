@@ -2501,10 +2501,15 @@ export function hasRecentZapiOutboundAckActivity(db = null, maxAgeMs = 24 * 60 *
   return false;
 }
 
-export function isZapiDeliveryExplicitlyFailed(messageId = "") {
-  const cleanId = String(messageId || "").trim();
-  if (!cleanId) return false;
-  return failedZapiDeliveryByMsgId.has(cleanId);
+export function isZapiDeliveryExplicitlyFailed(messageIdOrIds = "") {
+  const list = Array.isArray(messageIdOrIds) ? messageIdOrIds : [messageIdOrIds];
+  for (const raw of list) {
+    const cleanId = String(raw || "").trim();
+    if (cleanId && failedZapiDeliveryByMsgId.has(cleanId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function hasRecentZapiWebhookActivity(db = null, maxAgeMs = 60 * 60 * 1000) {
@@ -2553,10 +2558,19 @@ export function recordZapiDeliveryConfirmation({ messageId = "", phone = "", tex
   }
 }
 
-export function isZapiDeliveryConfirmed({ messageId = "", phone = "", text = "", sinceMs = 0, db = null } = {}) {
-  const cleanId = String(messageId || "").trim();
-  if (cleanId && confirmedZapiDeliveryByMsgId.has(cleanId)) {
-    return true;
+export function isZapiDeliveryConfirmed({ messageId = "", messageIds = [], phone = "", text = "", sinceMs = 0, db = null } = {}) {
+  const candidateIdSet = new Set();
+  const rawList = Array.isArray(messageIds) ? [messageId, ...messageIds] : [messageId];
+  for (const raw of rawList) {
+    const c = String(raw || "").trim();
+    if (c && c !== "ok" && !c.startsWith("msg_") && !c.startsWith("mock_")) {
+      candidateIdSet.add(c);
+    }
+  }
+  for (const cleanId of candidateIdSet) {
+    if (confirmedZapiDeliveryByMsgId.has(cleanId)) {
+      return true;
+    }
   }
   const normPrefix = String(text || "").trim().slice(0, 60);
   const phoneDigits = String(phone || "").replace(/\D/g, "");
@@ -2565,7 +2579,7 @@ export function isZapiDeliveryConfirmed({ messageId = "", phone = "", text = "",
     const entries = confirmedZapiDeliveryByPhoneTail.get(tail8) || [];
     for (const e of entries) {
       if (sinceMs && e.ts < sinceMs - 15000) continue;
-      if (cleanId && e.messageId && e.messageId === cleanId) return true;
+      if (e.messageId && candidateIdSet.has(String(e.messageId).trim())) return true;
       if (normPrefix.length >= 16 && e.textPrefix.length >= 16) {
         const a = normPrefix.slice(0, 35);
         const b = e.textPrefix.slice(0, 35);
@@ -2585,7 +2599,13 @@ export function isZapiDeliveryConfirmed({ messageId = "", phone = "", text = "",
         if (!m || !m.fromMe) continue;
         const mMs = new Date(m.timestamp || 0).getTime();
         if (sinceMs && !Number.isNaN(mMs) && mMs < sinceMs - 15000) break;
-        if (cleanId && (m.messageId === cleanId || m.zapiMessageId === cleanId) && m.whatsappSentConfirmed) {
+        if (
+          candidateIdSet.size > 0 &&
+          m.whatsappSentConfirmed &&
+          (candidateIdSet.has(String(m.messageId || "").trim()) ||
+            candidateIdSet.has(String(m.zapiMessageId || "").trim()) ||
+            candidateIdSet.has(String(m.id || "").trim()))
+        ) {
           return true;
         }
         // Echo direto salvo em conversa irmã (ex: variação de 9º dígito) sem triggerEvent
@@ -2684,7 +2704,7 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
       if (s) ids.push(s);
     }
   }
-  for (const cand of [body.messageId, body.id, body.zaapId, body.data?.key?.id, body.key?.id]) {
+  for (const cand of [body.messageId, body.id, body.zaapId, body.data?.messageId, body.data?.id, body.data?.zaapId, body.data?.key?.id, body.key?.id]) {
     const s = String(cand || "").trim();
     if (s && !ids.includes(s)) ids.push(s);
   }
@@ -2695,10 +2715,19 @@ export function recordZapiWebhookDeliveryOrStatus(body, db = null, saveDatabase 
     body.hydratedTemplate?.message ||
     body.hydratedTemplate?.hydratedContentText ||
     body.hydratedTemplate?.contentText ||
+    body.hydratedTemplate?.text ||
     body.hydratedTemplate?.caption ||
+    body.hydratedTemplate?.title ||
     body.buttonsMessage?.message ||
     body.buttonsMessage?.contentText ||
     body.buttonsMessage?.text ||
+    body.buttonsMessage?.caption ||
+    body.templateMessage?.hydratedTemplate?.hydratedContentText ||
+    body.templateMessage?.hydratedTemplate?.message ||
+    body.message?.templateMessage?.hydratedTemplate?.hydratedContentText ||
+    body.message?.buttonsMessage?.contentText ||
+    body.data?.message?.templateMessage?.hydratedTemplate?.hydratedContentText ||
+    body.data?.message?.buttonsMessage?.contentText ||
     body.image?.caption ||
     body.caption ||
     ""
@@ -7558,12 +7587,42 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     }
   }
 
-  // Templates e eventos permitidos para inclusão do botão de café (apenas lembrete/link explícito de café, mantendo máx. 2 botões CTA nas confirmações)
+  // Templates e eventos permitidos para inclusão automática do botão de café da manhã quando a reserva inclui café:
+  // Mantém a entrega do botão interativo de café em confirmações, pré-check-in concluído, dia do check-in, quarto liberado,
+  // check-in realizado e lembrete de café (sempre respeitando o teto de 2 botões CTA nativos do WhatsApp em sanitizeButtonsForHydratedTemplate).
   const ALLOWED_TEMPLATES_FOR_CAFE = [
+    "tpl_new_reservation_direct",
+    "tpl_new_reservation_ota",
+    "tpl_new_reservation",
+    "tpl_payment_confirmed",
+    "tpl_sameday_reservation_instructions",
+    "tpl_pre_checkin_completed",
+    "tpl_pre_checkin_resign_in_house",
+    "tpl_checkin_day_instructions",
+    "tpl_room_ready_direct",
+    "tpl_room_ready_ota",
+    "tpl_room_ready_regular",
+    "tpl_checkin_completed",
     "tpl_breakfast_reminder",
-    "qm_breakfast"
+    "qm_breakfast",
+    "qm_payment_confirmed",
+    "qm_summary_checkin"
   ];
   const ALLOWED_EVENTS_FOR_CAFE = [
+    "reservation_created",
+    "new_reservation",
+    "new_reservation_direct",
+    "new_reservation_ota",
+    "payment_confirmed",
+    "sameday_reservation",
+    "pre_checkin_completed",
+    "pre_checkin_resign_in_house",
+    "checkin_day_instructions",
+    "room_ready",
+    "room_ready_direct",
+    "room_ready_ota",
+    "room_ready_regular",
+    "checkin_completed",
     "breakfast_reminder"
   ];
 
@@ -7576,6 +7635,10 @@ export function renderTemplateButtons(rawButtons, reservation = {}, db = {}, bas
     list = list.filter(b => b.id !== "btn_cafe" && (!b.url || (!String(b.url).includes("/cafe") && !String(b.url).includes("link_cafe_manha"))));
   } else {
     // Para reservas ativas com café OU disparo explícito de café:
+    // Em checkin_completed, substitui botão CALL secundário pelo botão de café (evita excesso de CTA e risco de descarte CALL+imagem)
+    if (templateId === "tpl_checkin_completed" || triggerEvent === "checkin_completed") {
+      list = list.filter(b => b && b.type !== "CALL" && b.id !== "btn_call");
+    }
     const safeCafeUrl = linkCafeManha || `${baseUrl || "https://corpflats.com.br"}/cafe/${resCode}`;
     const existingCafeIdx = list.findIndex(b => b.id === "btn_cafe" || (b.url && String(b.url).includes("/cafe/")));
     const cafeBtn = {
@@ -8561,8 +8624,12 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
     };
   }
 
-  const isMinibarRoute = /^\/(frigobar|minibar)(\/|$)/i.test(pathname);
-  const { flatLabel, guestFirst, isPreReserva } = lookupOutboundPreviewReservation(secondSeg, db, isMinibarRoute);
+  const isDirectMinibarPath = /^\/(frigobar|minibar)(\/|$)/i.test(pathname);
+  const isNestedPortalMinibarPath = /^\/(minha-reserva|portal-hospede|guest-portal|portal)\/[^/]+\/(frigobar|minibar)(\/|$)/i.test(pathname);
+  const isMinibarRoute = isDirectMinibarPath || isNestedPortalMinibarPath;
+  const isNestedPortalBreakfastPath = /^\/(minha-reserva|portal-hospede|guest-portal|portal)\/[^/]+\/(cafe|cafe-da-manha|breakfast|room-service)(\/|$)/i.test(pathname);
+  const isNestedPortalCheckoutPath = /^\/(minha-reserva|portal-hospede|guest-portal|portal)\/[^/]+\/(checkout|check-out|saida)(\/|$)/i.test(pathname);
+  const { flatLabel, guestFirst, isPreReserva } = lookupOutboundPreviewReservation(secondSeg, db, isDirectMinibarPath);
   const flatSuffix = flatLabel ? ` • ${flatLabel}` : "";
   const guestPrefix = guestFirst ? `${guestFirst}, ` : "";
   const capDesc = (txt) => txt ? txt.charAt(0).toUpperCase() + txt.slice(1) : "";
@@ -8607,7 +8674,7 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
     };
   }
 
-  if (/^\/(cafe|breakfast|room-service)(\/|$)/i.test(pathname)) {
+  if (/^\/(cafe|breakfast|room-service)(\/|$)/i.test(pathname) || isNestedPortalBreakfastPath) {
     return {
       slot: "breakfast",
       linkUrl: cleaned,
@@ -8623,11 +8690,13 @@ export function classifyOutboundPreviewUrl(rawUrl, config = null, db = null) {
       linkUrl: cleaned,
       ...resolveSlotPreviewImageUrls("minibar", config),
       title: `🍫 Frigobar & Conveniência${flatSuffix} • CorpFlats`,
-      linkDescription: "Consulte a tabela de bebidas e snacks do flat e registre seu consumo pelo celular."
+      linkDescription: isNestedPortalMinibarPath
+        ? capDesc(`${guestPrefix}consulte o extrato de consumo do frigobar, pague via PIX ou Cartão e emita sua Nota Fiscal.`)
+        : "Consulte a tabela de bebidas e snacks do flat e registre seu consumo pelo celular."
     };
   }
 
-  if (/^\/(checkout|check-out|saida)(\/|$)/i.test(pathname)) {
+  if (/^\/(checkout|check-out|saida)(\/|$)/i.test(pathname) || isNestedPortalCheckoutPath) {
     return {
       slot: "checkout",
       linkUrl: cleaned,
@@ -9591,9 +9660,35 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
     const headerImageForButtons = explicitZapiImage || buttonPreview?.buttonHeaderImage || "";
     const safeFooter = footer ? sliceCodePointsSafe(footer, 60) : "";
 
+    // Quando o chamador solicita limpeza de URLs já cobertas por botões URL (ex: avisos/cobranças de frigobar),
+    // remove a linha crua "🔗 https://..." apenas do corpo do card com botões (preservando finalMessage para fallback texto/link).
+    let buttonBodyInput = finalMessage;
+    if (rawOpts.stripCoveredUrlsInButtonBody && formattedActions.some(a => a && a.type === "URL" && a.url)) {
+      let cleanedBody = String(finalMessage || "");
+      for (const act of formattedActions) {
+        if (!act || act.type !== "URL" || !act.url) continue;
+        const escapedUrl = String(act.url).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        cleanedBody = cleanedBody.replace(
+          new RegExp(`^[ \\t]*(?:🔗[ \\t]*)?${escapedUrl}[ \\t]*\\r?\\n?`, "gmi"),
+          ""
+        );
+      }
+      if (cleanedBody !== finalMessage) {
+        cleanedBody = cleanedBody
+          .replace(/através do link oficial abaixo\s*:/gi, "pelo botão abaixo:")
+          .replace(/pelo link oficial abaixo\s*:/gi, "pelo botão abaixo:")
+          .replace(/pelo link abaixo\s*:/gi, "pelo botão abaixo:")
+          .replace(/acesse o link abaixo\s*:/gi, "toque no botão abaixo:")
+          .replace(/através do link abaixo/gi, "pelo botão abaixo")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+        buttonBodyInput = cleanedBody;
+      }
+    }
+
     // Blindagem estrita contra descarte silencioso do WhatsApp (> 1.024 UTF-16 no /send-button-actions):
-    const overflowSplit = splitWhatsAppInteractiveOverflow(finalMessage, WHATSAPP_INTERACTIVE_BODY_SAFE_LIMIT);
-    let effectiveButtonBodyText = finalMessage;
+    const overflowSplit = splitWhatsAppInteractiveOverflow(buttonBodyInput, WHATSAPP_INTERACTIVE_BODY_SAFE_LIMIT);
+    let effectiveButtonBodyText = buttonBodyInput;
     let effectiveHeaderImageForButtons = headerImageForButtons;
     let headDeliveredBeforeButtons = false;
     let abortDueToNoWhatsApp = null;
@@ -9739,6 +9834,13 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
 
       if (res.ok && !data.error && (data.zaapId || data.id || data.messageId || data.value)) {
         const resolvedBtnMsgId = data.messageId || data.id || data.zaapId || "ok";
+        const initialBtnCandidateIds = Array.from(
+          new Set(
+            [data.messageId, data.id, data.zaapId]
+              .map(v => String(v || "").trim())
+              .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_"))
+          )
+        );
         console.log(`[Z-API ✓] Mensagem com botões aceita para ${targetPhone}. ID: ${resolvedBtnMsgId}`);
         primaryResult = {
           success: true,
@@ -9753,7 +9855,13 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
           channelId: policy.channelId,
           data
         };
-        recordBotSentMessage({ messageId: primaryResult.messageId, phone: targetPhone, text: effectiveButtonBodyText });
+        if (initialBtnCandidateIds.length > 0) {
+          for (const cid of initialBtnCandidateIds) {
+            recordBotSentMessage({ messageId: cid, phone: targetPhone, text: effectiveButtonBodyText });
+          }
+        } else {
+          recordBotSentMessage({ messageId: primaryResult.messageId, phone: targetPhone, text: effectiveButtonBodyText });
+        }
 
         // Se uma foto explícita foi solicitada (ex: Achados e Perdidos) e o /send-button-actions precisou remover a foto no fallback,
         // envia a foto real via /send-image para garantir que o cliente sempre receba a imagem na conversa
@@ -9777,11 +9885,10 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         }
 
         // Watchdog anti-descarte silencioso de HydratedFourRowTemplate (/send-button-actions):
-        // Ativo por padrão com proteção anti-falso-positivo baseada em MessageStatusCallback / ACKs outbound reais:
-        // - Só dispara reenvio automático (/send-link LARGE ou /send-text) se a Z-API tiver reportado falha explícita (ERROR/FAILED)
-        //   OU se o webhook de ACKs outbound (MessageStatusCallback / fromMe) estiver comprovadamente ativo nas últimas 24h
-        //   e este card continuar sem nenhuma confirmação após 35s (descarte silencioso real pelo WhatsApp).
-        // - Pode ser desativado explicitamente via config.enableButtonDeliveryWatchdog === false ou rawOpts._enableDeliveryWatchdog === false.
+        // - Rastreia TODOS os IDs retornados (messageId, id e zaapId) para evitar falso positivo por divergência de ID no callback.
+        // - Quando o card inicial tinha imagem de cabeçalho e não recebe ACK (ou recebe ERROR), tenta PRIMEIRO reenviar
+        //   /send-button-actions SEM imagem de cabeçalho para preservar os botões interativos nativos.
+        // - Somente se o card sem imagem também falhar ou não confirmar entrega, dispara o resgate seguro (/send-link LARGE ou /send-text).
         const hasCustomWatchdogDelay = rawOpts._deliveryWatchdogDelayMs !== undefined && rawOpts._deliveryWatchdogDelayMs !== null;
         const watchdogExplicitlyDisabled = Boolean(
           rawOpts._enableDeliveryWatchdog === false ||
@@ -9803,10 +9910,145 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         if (shouldArmDeliveryWatchdog) {
           const watchdogDelayMs = hasCustomWatchdogDelay
             ? Math.max(10, Number(rawOpts._deliveryWatchdogDelayMs) || 20)
-            : (watchdogExplicitlyEnabled ? 20000 : 35000);
+            : (watchdogExplicitlyEnabled ? 20000 : 45000);
+          const stage2DelayMs = hasCustomWatchdogDelay
+            ? Math.max(10, Math.round(watchdogDelayMs * 0.65))
+            : 30000;
           const fallbackBaseText = headDeliveredBeforeButtons ? effectiveButtonBodyText : finalMessage;
           const fallbackTextWithLinks = formatMessageWithLinks(fallbackBaseText, safeFooter, validButtons);
           const saveDbRef = typeof rawOpts.saveDatabase === "function" ? rawOpts.saveDatabase : globalSaveDatabaseFn;
+          const hadHeaderImageOnFirstTry = Boolean(buttonActionsPayload.image && !imageFallbackUsed);
+          const trackedBtnIds = initialBtnCandidateIds.length > 0 ? [...initialBtnCandidateIds] : [resolvedBtnMsgId];
+
+          const runTextOrLinkRescue = async (liveDb, reasonLabel = "descarte silencioso") => {
+            if (
+              isZapiDeliveryConfirmed({
+                messageId: resolvedBtnMsgId,
+                messageIds: trackedBtnIds,
+                phone: targetPhone,
+                text: effectiveButtonBodyText,
+                sinceMs: buttonSentAtMs,
+                db: liveDb
+              })
+            ) {
+              return;
+            }
+
+            console.warn(`[Z-API Delivery Watchdog ⚠️] Card /send-button-actions (${trackedBtnIds.join("/")}) para ${targetPhone} (${triggerEvent || "auto"}) sem confirmação (${reasonLabel}) — aplicando fallback seguro sem botões...`);
+
+            let fbSuccess = false;
+            let fbMethod = null;
+            let fbMsgId = null;
+
+            const wdPreview = resolveZapiOutboundPreview({
+              message: fallbackTextWithLinks,
+              buttons: [],
+              rawButtons: validButtons,
+              triggerEvent,
+              config,
+              db: liveDb,
+              disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert)
+            });
+
+            if (wdPreview && wdPreview.linkUrl && wdPreview.publicImageUrl) {
+              try {
+                const sendLinkUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-link`;
+                const msgForLink = fallbackTextWithLinks.includes(wdPreview.linkUrl)
+                  ? fallbackTextWithLinks
+                  : `${fallbackTextWithLinks.trim()}\n\n${wdPreview.linkUrl}`;
+                const linkRes = await fetch(sendLinkUrl, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    phone: targetPhone,
+                    message: msgForLink,
+                    image: wdPreview.publicImageUrl,
+                    linkUrl: wdPreview.linkUrl,
+                    title: wdPreview.title,
+                    linkDescription: wdPreview.linkDescription,
+                    linkType: "LARGE"
+                  }),
+                  signal: AbortSignal.timeout(25000)
+                });
+                const linkData = await linkRes.json().catch(() => ({}));
+                if (linkRes.ok && !linkData.error && (linkData.zaapId || linkData.id || linkData.messageId)) {
+                  fbSuccess = true;
+                  fbMethod = "watchdog_send_link";
+                  fbMsgId = linkData.messageId || linkData.id || linkData.zaapId || "ok";
+                } else if (isZapiNoWhatsAppAccountError(linkRes.status, linkData)) {
+                  return;
+                }
+              } catch (wdLinkErr) {
+                console.warn(`[Z-API Delivery Watchdog] /send-link falhou (${wdLinkErr.message}), tentando /send-text...`);
+              }
+            }
+
+            if (!fbSuccess) {
+              try {
+                const textUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-text`;
+                const txtRes = await fetch(textUrl, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ phone: targetPhone, message: fallbackTextWithLinks }),
+                  signal: AbortSignal.timeout(25000)
+                });
+                const txtData = await txtRes.json().catch(() => ({}));
+                if (txtRes.ok && !txtData.error && (txtData.zaapId || txtData.id || txtData.messageId)) {
+                  fbSuccess = true;
+                  fbMethod = "watchdog_text_links";
+                  fbMsgId = txtData.messageId || txtData.id || txtData.zaapId || "ok";
+                }
+              } catch (wdTxtErr) {
+                console.warn(`[Z-API Delivery Watchdog] /send-text falhou:`, wdTxtErr.message);
+              }
+            }
+
+            if (fbSuccess) {
+              const fbIso = new Date().toISOString();
+              recordBotSentMessage({ messageId: fbMsgId, phone: targetPhone, text: fallbackTextWithLinks });
+              console.log(`[Z-API Delivery Watchdog ✓] Fallback ${fbMethod} entregue para ${targetPhone} (substituindo card ${resolvedBtnMsgId}). Novo ID: ${fbMsgId}`);
+
+              if (liveDb && Array.isArray(liveDb.whatsappConversations)) {
+                const targetTail = String(targetPhone || "").replace(/\D/g, "").slice(-8);
+                const trackedSet = new Set(trackedBtnIds);
+                for (const conv of liveDb.whatsappConversations) {
+                  if (!conv || !Array.isArray(conv.messages)) continue;
+                  if (targetTail.length === 8 && String(conv.phone || "").replace(/\D/g, "").slice(-8) !== targetTail) continue;
+                  const origMsg = [...conv.messages].reverse().find(
+                    m => m && m.fromMe && (trackedSet.has(String(m.messageId || "")) || trackedSet.has(String(m.zapiMessageId || "")) || trackedSet.has(String(m.id || "")))
+                  );
+                  if (origMsg) {
+                    origMsg.watchdogFallbackTriggered = true;
+                    origMsg.watchdogFallbackMethod = fbMethod;
+                    origMsg.watchdogFallbackMessageId = fbMsgId;
+                    origMsg.watchdogFallbackAt = fbIso;
+                    if (fbMsgId && fbMsgId !== "ok") {
+                      origMsg.fallbackMessageId = fbMsgId;
+                    }
+                    break;
+                  }
+                }
+              }
+
+              if (liveDb && Array.isArray(liveDb.whatsappHistory)) {
+                const histEntry = [...liveDb.whatsappHistory].reverse().find(
+                  h => h && h.sentAt && Math.abs(new Date(h.sentAt).getTime() - buttonSentAtMs) < 90000 &&
+                       matchClientPhone(h.guestPhone, targetPhone) &&
+                       (!triggerEvent || h.triggerEvent === triggerEvent)
+                );
+                if (histEntry) {
+                  histEntry.watchdogFallbackTriggered = true;
+                  histEntry.watchdogFallbackMethod = fbMethod;
+                  histEntry.watchdogFallbackMessageId = fbMsgId;
+                  histEntry.watchdogFallbackAt = fbIso;
+                }
+              }
+
+              if (typeof saveDbRef === "function") {
+                try { saveDbRef(); } catch (_) {}
+              }
+            }
+          };
 
           const watchdogTimer = setTimeout(async () => {
             try {
@@ -9814,6 +10056,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
               if (
                 isZapiDeliveryConfirmed({
                   messageId: resolvedBtnMsgId,
+                  messageIds: trackedBtnIds,
                   phone: targetPhone,
                   text: effectiveButtonBodyText,
                   sinceMs: buttonSentAtMs,
@@ -9823,7 +10066,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                 return;
               }
 
-              const explicitlyFailed = isZapiDeliveryExplicitlyFailed(resolvedBtnMsgId);
+              const explicitlyFailed = isZapiDeliveryExplicitlyFailed(trackedBtnIds);
               const webhookAlive = explicitlyFailed || Boolean(
                 rawOpts._forceWatchdogWebhookAlive === true ||
                 (watchdogExplicitlyEnabled
@@ -9840,6 +10083,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                 if (
                   isZapiDeliveryConfirmed({
                     messageId: resolvedBtnMsgId,
+                    messageIds: trackedBtnIds,
                     phone: targetPhone,
                     text: effectiveButtonBodyText,
                     sinceMs: buttonSentAtMs,
@@ -9849,119 +10093,68 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                   return;
                 }
 
-                console.warn(`[Z-API Delivery Watchdog ⚠️] Card /send-button-actions (${resolvedBtnMsgId}) para ${targetPhone} (${triggerEvent || "auto"}) não recebeu echo do WhatsApp em ${watchdogDelayMs}ms — aplicando fallback seguro sem botões...`);
-
-                let fbSuccess = false;
-                let fbMethod = null;
-                let fbMsgId = null;
-
-                const wdPreview = resolveZapiOutboundPreview({
-                  message: fallbackTextWithLinks,
-                  buttons: [],
-                  rawButtons: validButtons,
-                  triggerEvent,
-                  config,
-                  db: liveDb,
-                  disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert)
-                });
-
-                if (wdPreview && wdPreview.linkUrl && wdPreview.publicImageUrl) {
+                // Etapa 1: Se o card inicial usou imagem de cabeçalho, tenta primeiro reenviar /send-button-actions SEM imagem
+                // para manter os botões interativos nativos (evita cair direto para texto com link quando só a imagem foi rejeitada pelo WhatsApp).
+                if (hadHeaderImageOnFirstTry && rawOpts._skipWatchdogHeaderlessButtonRetry !== true) {
                   try {
-                    const sendLinkUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-link`;
-                    const msgForLink = fallbackTextWithLinks.includes(wdPreview.linkUrl)
-                      ? fallbackTextWithLinks
-                      : `${fallbackTextWithLinks.trim()}\n\n${wdPreview.linkUrl}`;
-                    const linkRes = await fetch(sendLinkUrl, {
+                    const { image: _wdDroppedImage, ...payloadNoImg } = buttonActionsPayload;
+                    console.warn(`[Z-API Delivery Watchdog 🔁] Card com imagem (${trackedBtnIds.join("/")}) para ${targetPhone} (${triggerEvent || "auto"}) sem ACK em ${watchdogDelayMs}ms — retentando /send-button-actions SEM imagem para preservar os botões...`);
+                    const retryRes = await fetch(buttonActionsUrl, {
                       method: "POST",
                       headers,
-                      body: JSON.stringify({
-                        phone: targetPhone,
-                        message: msgForLink,
-                        image: wdPreview.publicImageUrl,
-                        linkUrl: wdPreview.linkUrl,
-                        title: wdPreview.title,
-                        linkDescription: wdPreview.linkDescription,
-                        linkType: "LARGE"
-                      }),
+                      body: JSON.stringify(payloadNoImg),
                       signal: AbortSignal.timeout(25000)
                     });
-                    const linkData = await linkRes.json().catch(() => ({}));
-                    if (linkRes.ok && !linkData.error && (linkData.zaapId || linkData.id || linkData.messageId)) {
-                      fbSuccess = true;
-                      fbMethod = "watchdog_send_link";
-                      fbMsgId = linkData.messageId || linkData.id || linkData.zaapId || "ok";
-                    } else if (isZapiNoWhatsAppAccountError(linkRes.status, linkData)) {
+                    const retryData = await retryRes.json().catch(() => ({}));
+                    if (isZapiNoWhatsAppAccountError(retryRes.status, retryData)) {
                       return;
                     }
-                  } catch (wdLinkErr) {
-                    console.warn(`[Z-API Delivery Watchdog] /send-link falhou (${wdLinkErr.message}), tentando /send-text...`);
-                  }
-                }
-
-                if (!fbSuccess) {
-                  try {
-                    const textUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-text`;
-                    const txtRes = await fetch(textUrl, {
-                      method: "POST",
-                      headers,
-                      body: JSON.stringify({ phone: targetPhone, message: fallbackTextWithLinks }),
-                      signal: AbortSignal.timeout(25000)
-                    });
-                    const txtData = await txtRes.json().catch(() => ({}));
-                    if (txtRes.ok && !txtData.error && (txtData.zaapId || txtData.id || txtData.messageId)) {
-                      fbSuccess = true;
-                      fbMethod = "watchdog_text_links";
-                      fbMsgId = txtData.messageId || txtData.id || txtData.zaapId || "ok";
-                    }
-                  } catch (wdTxtErr) {
-                    console.warn(`[Z-API Delivery Watchdog] /send-text falhou:`, wdTxtErr.message);
-                  }
-                }
-
-                if (fbSuccess) {
-                  const fbIso = new Date().toISOString();
-                  recordBotSentMessage({ messageId: fbMsgId, phone: targetPhone, text: fallbackTextWithLinks });
-                  console.log(`[Z-API Delivery Watchdog ✓] Fallback ${fbMethod} entregue para ${targetPhone} (substituindo card ${resolvedBtnMsgId}). Novo ID: ${fbMsgId}`);
-
-                  if (liveDb && Array.isArray(liveDb.whatsappConversations)) {
-                    const targetTail = String(targetPhone || "").replace(/\D/g, "").slice(-8);
-                    for (const conv of liveDb.whatsappConversations) {
-                      if (!conv || !Array.isArray(conv.messages)) continue;
-                      if (targetTail.length === 8 && String(conv.phone || "").replace(/\D/g, "").slice(-8) !== targetTail) continue;
-                      const origMsg = [...conv.messages].reverse().find(
-                        m => m && m.fromMe && (m.messageId === resolvedBtnMsgId || m.id === resolvedBtnMsgId)
+                    if (retryRes.ok && !retryData.error && (retryData.zaapId || retryData.id || retryData.messageId || retryData.value)) {
+                      const retryIds = Array.from(
+                        new Set(
+                          [retryData.messageId, retryData.id, retryData.zaapId]
+                            .map(v => String(v || "").trim())
+                            .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_"))
+                        )
                       );
-                      if (origMsg) {
-                        origMsg.watchdogFallbackTriggered = true;
-                        origMsg.watchdogFallbackMethod = fbMethod;
-                        origMsg.watchdogFallbackMessageId = fbMsgId;
-                        origMsg.watchdogFallbackAt = fbIso;
-                        if (fbMsgId && fbMsgId !== "ok") {
-                          origMsg.fallbackMessageId = fbMsgId;
-                        }
-                        break;
+                      for (const rid of retryIds) {
+                        if (!trackedBtnIds.includes(rid)) trackedBtnIds.push(rid);
+                        recordBotSentMessage({ messageId: rid, phone: targetPhone, text: effectiveButtonBodyText });
                       }
+                      const stage2Timer = setTimeout(async () => {
+                        try {
+                          const liveDb2 = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
+                          if (
+                            isZapiDeliveryConfirmed({
+                              messageId: resolvedBtnMsgId,
+                              messageIds: trackedBtnIds,
+                              phone: targetPhone,
+                              text: effectiveButtonBodyText,
+                              sinceMs: buttonSentAtMs,
+                              db: liveDb2
+                            })
+                          ) {
+                            console.log(`[Z-API Delivery Watchdog ✓] Retentativa de botões sem imagem confirmada para ${targetPhone} — botões preservados sem fallback de link!`);
+                            return;
+                          }
+                          await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
+                            await runTextOrLinkRescue(liveDb2, `botões sem imagem também sem ACK após ${stage2DelayMs}ms`);
+                          }, hasCustomWatchdogDelay ? 0 : undefined);
+                        } catch (wdErr2) {
+                          console.warn(`[Z-API Delivery Watchdog Etapa 2] Erro inesperado:`, wdErr2?.message || wdErr2);
+                        }
+                      }, stage2DelayMs);
+                      if (typeof stage2Timer?.unref === "function") {
+                        stage2Timer.unref();
+                      }
+                      return;
                     }
-                  }
-
-                  if (liveDb && Array.isArray(liveDb.whatsappHistory)) {
-                    const histEntry = [...liveDb.whatsappHistory].reverse().find(
-                      h => h && h.sentAt && Math.abs(new Date(h.sentAt).getTime() - buttonSentAtMs) < 60000 &&
-                           matchClientPhone(h.guestPhone, targetPhone) &&
-                           (!triggerEvent || h.triggerEvent === triggerEvent)
-                    );
-                    if (histEntry) {
-                      histEntry.watchdogFallbackTriggered = true;
-                      histEntry.watchdogFallbackMethod = fbMethod;
-                      histEntry.watchdogFallbackMessageId = fbMsgId;
-                      histEntry.watchdogFallbackAt = fbIso;
-                    }
-                  }
-
-                  if (typeof saveDbRef === "function") {
-                    try { saveDbRef(); } catch (_) {}
+                  } catch (retryBtnErr) {
+                    console.warn(`[Z-API Delivery Watchdog] Retentativa /send-button-actions sem imagem falhou (${retryBtnErr?.message || retryBtnErr}), prosseguindo para fallback seguro...`);
                   }
                 }
+
+                await runTextOrLinkRescue(liveDb, `sem ACK após ${watchdogDelayMs}ms`);
               }, hasCustomWatchdogDelay ? 0 : undefined);
             } catch (wdErr) {
               console.warn(`[Z-API Delivery Watchdog] Erro inesperado:`, wdErr?.message || wdErr);
@@ -10769,6 +10962,7 @@ export function hasActiveBreakfastOrderForDate(db, resv, targetDateStr) {
     const oCode = String(o.reservationCode || "").trim().toUpperCase();
     if (rId && oId && rId === oId) return true;
     if (rCode && oCode && rCode === oCode) return true;
+    if ((oId && rId && oId !== rId) || (oCode && rCode && oCode !== rCode)) return false;
     if (flatNum && String(o.roomNumber || "").trim() === flatNum) return true;
     return false;
   });
@@ -12479,6 +12673,7 @@ export function appendMessageToConversation(db, {
   status = "delivered",
   timestamp = null,
   messageId = null,
+  zapiMessageId = null,
   referenceMessageId = null,
   quotedText = null,
   isGroup = false,
@@ -12759,6 +12954,9 @@ export function appendMessageToConversation(db, {
   const newMsg = {
     id: finalMsgId,
     messageId: finalMsgId,
+    ...(zapiMessageId && String(zapiMessageId).trim() && String(zapiMessageId).trim() !== finalMsgId
+      ? { zapiMessageId: String(zapiMessageId).trim() }
+      : {}),
     fromMe: Boolean(fromMe),
     senderName: fromMe ? "CorpFlats" : (senderName || conv.name),
     senderPhone: senderPhone || "",
@@ -19702,6 +19900,31 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
   let emailLog = null;
   let shouldSendDoc = false;
 
+  // Reidrata botões em tempo real para itens agendados (evita botões obsoletos/vazios ou ausência de btn_cafe após atualização de reserva/template)
+  if (!buttons && resv && !ROOM_READY_GROUP_EVENTS.has(item.triggerEvent) && item.triggerEvent !== "checkout_reminder" && item.triggerEvent !== "checkout_not_detected") {
+    const liveQueueTpl =
+      (item.templateId && (db.whatsappTemplates || []).find(t => t && t.id === item.templateId)) ||
+      (db.whatsappTemplates || []).find(t => t && t.triggerEvent === item.triggerEvent) ||
+      (item.templateId && DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === item.templateId)) ||
+      DEFAULT_WHATSAPP_TEMPLATES.find(t => t.triggerEvent === item.triggerEvent);
+    if (liveQueueTpl && Array.isArray(liveQueueTpl.buttons) && liveQueueTpl.buttons.length > 0) {
+      const needsBtnRefresh =
+        !Array.isArray(sendButtons) ||
+        sendButtons.length === 0 ||
+        (hasReservationBreakfast(resv) && !sendButtons.some(b => b && b.id === "btn_cafe")) ||
+        item.triggerEvent === "checkin_day_instructions" ||
+        item.triggerEvent === "pre_checkin_reminder" ||
+        item.triggerEvent === "breakfast_reminder";
+      if (needsBtnRefresh) {
+        const targetTypeForRender = item.recipientType || "guest";
+        const tplForRender = { ...liveQueueTpl, triggerEvent: item.triggerEvent || liveQueueTpl.triggerEvent };
+        const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
+        item.renderedButtons = renderTemplateButtons(tplForRender.buttons, resv, db, appOriginForQueue, targetTypeForRender, tplForRender);
+        sendButtons = item.renderedButtons || [];
+      }
+    }
+  }
+
   if (item.guestPhone && !skipWhatsApp) {
     const isCheckinCompletedItem = item.triggerEvent === "checkin_completed" || item.templateId === "tpl_checkin_completed";
     shouldSendDoc = !isCheckinCompletedItem && Boolean(includeDocument && item.documentUrl);
@@ -19785,7 +20008,8 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
       reservationCode: item.reservationCode,
       status: waResult.success ? "sent" : "failed",
       timestamp: sentAtWa,
-      messageId: waResult.messageId || `msg_${historyPrefix}_${Date.now()}`
+      messageId: waResult.messageId || `msg_${historyPrefix}_${Date.now()}`,
+      zapiMessageId: waResult.zaapId || null
     });
 
     if (
@@ -20019,7 +20243,8 @@ export async function dispatchTemplateToTarget(db, saveDatabase, { tpl, eventNam
           reservationCode: reservation.code,
           status: waResult.success ? "sent" : "failed",
           timestamp: new Date().toISOString(),
-          messageId: waResult.messageId || `msg_auto_${Date.now()}`
+          messageId: waResult.messageId || `msg_auto_${Date.now()}`,
+          zapiMessageId: waResult.zaapId || null
         });
 
         if (
@@ -20763,6 +20988,10 @@ export async function triggerImmediateWhatsApp(dbOrGetter, saveDatabase, eventNa
             await sendZapiMessage(db.zapiConfig, {
               phone: reservation.guestPhone,
               message: holdMsg,
+              buttons: holdUrl
+                ? [{ id: "btn_frigobar", type: "URL", label: "💳 Regularizar Frigobar", url: holdUrl }]
+                : [],
+              stripCoveredUrlsInButtonBody: true,
               channelId: "stay_operations",
               recipientRole: "guest",
               triggerEvent: "minibar_restriction_door_password_held",

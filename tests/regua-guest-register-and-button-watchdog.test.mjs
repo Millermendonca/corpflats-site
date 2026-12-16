@@ -278,13 +278,22 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
   it("1B. Flat 408 (Ângelo): Watchdog automático ativo por padrão resgata /send-button-actions descartado silenciosamente quando há ACK outbound (ex: PDF entregue) e NÃO duplica quando há confirmação ou sem ACK outbound", async () => {
     const zapiCalls = [];
-    globalThis.fetch = async (url, init) => {
+      let btnCallSeq = 0;
+      globalThis.fetch = async (url, init) => {
       const u = String(url);
       if (u.startsWith(BASE_URL)) return originalFetch(url, init);
       const body = init?.body ? JSON.parse(init.body) : {};
       zapiCalls.push({ url: u, body });
       if (u.includes("/send-button-actions")) {
-        return { ok: true, status: 200, json: async () => ({ messageId: "3EB0ANGELO408DROP" }) };
+        btnCallSeq++;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            messageId: btnCallSeq === 1 ? "3EB0ANGELO408DROP" : `3EB0ANGELO408RETRY_${btnCallSeq}`,
+            zaapId: `ZAAP_408_${btnCallSeq}`
+          })
+        };
       }
       if (u.includes("/send-document")) {
         return { ok: true, status: 200, json: async () => ({ messageId: "3EB0ANGELO408PDF1" }) };
@@ -336,12 +345,15 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
         mockDb
       );
 
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 180));
 
-      assert.equal(zapiCalls.length, 2, "Watchdog padrão deve disparar fallback /send-link LARGE após descarte silencioso do card de botões");
+      assert.equal(zapiCalls.length, 3, "Watchdog deve retentar /send-button-actions sem imagem antes de acionar fallback /send-link LARGE");
       assert.match(zapiCalls[0].url, /\/send-button-actions$/);
-      assert.match(zapiCalls[1].url, /\/send-link$/);
-      assert.equal(zapiCalls[1].body.linkType, "LARGE");
+      assert.ok(zapiCalls[0].body.image, "1ª tentativa envia card de botões com imagem de cabeçalho");
+      assert.match(zapiCalls[1].url, /\/send-button-actions$/);
+      assert.equal(zapiCalls[1].body.image, undefined, "Etapa 1 do watchdog retenta botões SEM imagem para preservar botões interativos");
+      assert.match(zapiCalls[2].url, /\/send-link$/);
+      assert.equal(zapiCalls[2].body.linkType, "LARGE");
 
       // Cenário 2: Sem ACK outbound (apenas inbound genérico) -> ZERO falso positivo no modo padrão!
       zapiCalls.length = 0;
@@ -390,11 +402,13 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
       assert.equal(failOut.confirmed, false, "Status ERROR nunca pode confirmar entrega");
       assert.equal(failOut.failed, true, "Status ERROR deve ser marcado como falha explícita");
 
-      await new Promise((r) => setTimeout(r, 140));
-      assert.equal(zapiCalls.length, 2, "Status ERROR da Z-API deve acionar fallback automático do watchdog");
-      assert.match(zapiCalls[1].url, /\/send-link$/);
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(zapiCalls.length, 3, "Status ERROR da Z-API deve tentar botões sem imagem e depois acionar fallback /send-link");
+      assert.match(zapiCalls[1].url, /\/send-button-actions$/);
+      assert.equal(zapiCalls[1].body.image, undefined);
+      assert.match(zapiCalls[2].url, /\/send-link$/);
 
-      // Cenário 4: Quando MessageStatusCallback RECEIVED confirma o próprio card -> ZERO duplicata!
+      // Cenário 4: Quando MessageStatusCallback RECEIVED confirma o próprio card (inclusive via zaapId!) -> ZERO duplicata!
       zapiCalls.length = 0;
       clearZapiDeliveryWatchdogStateForTest();
       markZapiOutboundAckAlive(Date.now());
@@ -409,11 +423,35 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
         _deliveryWatchdogDelayMs: 60
       });
       recordZapiWebhookDeliveryOrStatus(
-        { type: "MessageStatusCallback", status: "RECEIVED", ids: [okRes.messageId], phone: "5522999114408" },
+        { type: "MessageStatusCallback", status: "RECEIVED", ids: [okRes.zaapId], phone: "5522999114408" },
         mockDb
       );
       await new Promise((r) => setTimeout(r, 140));
-      assert.equal(zapiCalls.length, 1, "Card confirmado por MessageStatusCallback RECEIVED não pode duplicar");
+      assert.equal(zapiCalls.length, 1, "Card confirmado por MessageStatusCallback RECEIVED via zaapId não pode acionar watchdog/duplicata");
+
+      // Cenário 5: Card com imagem cai, mas Etapa 1 (botões sem imagem) recebe ACK -> NÃO cai para /send-link sem botões!
+      zapiCalls.length = 0;
+      clearZapiDeliveryWatchdogStateForTest();
+      markZapiOutboundAckAlive(Date.now());
+      await sendZapiMessage(mockDb.zapiConfig, {
+        phone: "5522999114408",
+        message: msgAngelo,
+        footer: "CorpFlats",
+        buttons: [{ id: "btn_portal", type: "URL", label: "🏨 Ver Minha Reserva", url: "https://corpflats.com.br/minha-reserva/RES-408-0001" }],
+        channelId: "guest_schedule",
+        triggerEvent: "reservation_created",
+        db: mockDb,
+        _deliveryWatchdogDelayMs: 50
+      });
+      // Aguarda Etapa 1 disparar (/send-button-actions sem imagem) e confirma o ID retornado pela Etapa 1
+      await new Promise((r) => setTimeout(r, 65));
+      assert.equal(zapiCalls.length, 2, "Etapa 1 deve ter disparado retentativa de botões sem imagem");
+      recordZapiWebhookDeliveryOrStatus(
+        { type: "MessageStatusCallback", status: "SENT", ids: [`3EB0ANGELO408RETRY_${btnCallSeq}`], phone: "5522999114408" },
+        mockDb
+      );
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(zapiCalls.length, 2, "Quando retentativa de botões sem imagem é confirmada, NÃO deve enviar fallback /send-link sem botões");
     } finally {
       globalThis.fetch = originalFetch;
     }

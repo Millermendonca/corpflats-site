@@ -1544,62 +1544,62 @@ export default function ZapiConnection() {
             </div>
 
             {/* Seletor Oficial de Modo de Entrega das Mensagens */}
-            <div className="p-4 rounded-2xl border bg-emerald-500/5 border-emerald-500/20 space-y-3">
+            <div className="p-4 rounded-2xl border bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60 border-[#0F3D4C]/20 dark:border-[#C5A059]/30 space-y-3">
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
                   <Label className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                    <Send className="w-3.5 h-3.5 text-emerald-600" />
+                    <Send className="w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B]" />
                     Modo de Envio Padrão do WhatsApp (Automações &amp; Mensagens Rápidas)
                   </Label>
                   <p className="text-[11px] text-muted-foreground mt-0.5">
                     Escolha como os disparos automáticos da régua, mensagens rápidas do card e testes são entregues ao hóspede.
                   </p>
                 </div>
-                <Badge className={(config.deliveryMode || "text_links") === "text_links" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}>
-                  {(config.deliveryMode || "text_links") === "text_links" ? "✓ 100% Entregue via Texto" : "🔘 Botões Interativos"}
+                <Badge className={(config.deliveryMode || "buttons") === "text_links" ? "bg-amber-100 text-amber-800 border border-amber-300" : "bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40"}>
+                  {(config.deliveryMode || "buttons") === "text_links" ? "💬 Texto com Links" : "🔘 Botões Interativos"}
                 </Badge>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div 
-                  onClick={() => setConfig({ ...config, deliveryMode: "text_links" })}
+                  onClick={() => setConfig({ ...config, deliveryMode: "buttons" })}
                   className={`cursor-pointer p-3 rounded-xl border transition-all ${
-                    (config.deliveryMode || "text_links") === "text_links"
-                      ? "border-emerald-600 bg-emerald-50/80 dark:bg-emerald-950/60 ring-1 ring-emerald-600 shadow-2xs"
+                    (config.deliveryMode || "buttons") !== "text_links"
+                      ? "border-[#0F3D4C] bg-[#0F3D4C]/[0.06] dark:border-[#C5A059]/60 dark:bg-[#091E26] ring-1 ring-[#C5A059]/40 shadow-2xs"
                       : "border-border hover:bg-muted/30 opacity-70"
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
-                      💬 Texto Formatado com Links
+                    <span className="text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                      🔘 Botões Interativos Nativos
                     </span>
-                    <span className="text-[9px] font-black uppercase tracking-wider bg-emerald-600 text-white px-1.5 py-0.5 rounded-md">
-                      Recomendado
+                    <span className="text-[9px] font-black uppercase tracking-wider bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/40 px-1.5 py-0.5 rounded-md">
+                      Padrão CorpFlats
                     </span>
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-1.5 leading-relaxed">
-                    <strong>100% de entrega garantida</strong> em qualquer conta de WhatsApp (pessoal, business ou recém-trocada). Os botões são convertidos em links clicáveis diretos e elegantes. Não sofre bloqueios da Meta.
+                    Envia os <strong>botões interativos oficiais</strong> do WhatsApp (Check-in Online, Café da Manhã, Portal). Inclui proteção automática que retenta botões sem imagem e aplica fallback seguro caso algum aparelho rejeite o card.
                   </p>
                 </div>
 
                 <div 
-                  onClick={() => setConfig({ ...config, deliveryMode: "buttons" })}
+                  onClick={() => setConfig({ ...config, deliveryMode: "text_links" })}
                   className={`cursor-pointer p-3 rounded-xl border transition-all ${
-                    config.deliveryMode === "buttons"
-                      ? "border-emerald-600 bg-emerald-50/80 dark:bg-emerald-950/60 ring-1 ring-emerald-600 shadow-2xs"
+                    (config.deliveryMode || "buttons") === "text_links"
+                      ? "border-amber-600 bg-amber-50/80 dark:bg-amber-950/40 ring-1 ring-amber-600 shadow-2xs"
                       : "border-border hover:bg-muted/30 opacity-70"
                   }`}
                 >
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                      🔘 Botões Interativos Nativos
+                      💬 Texto Formatado com Links
                     </span>
                     <span className="text-[9px] font-bold text-muted-foreground bg-muted px-1.5 py-0.5 rounded-md">
-                      Meta Business
+                      Contingência
                     </span>
                   </div>
                   <p className="text-[11px] text-muted-foreground mt-1.5 leading-relaxed">
-                    Envia os botões nativos do WhatsApp. <em>Atenção:</em> se a conta conectada na Z-API foi trocada recentemente ou for nova, a Meta pode silenciar o envio dos botões.
+                    Converte todos os botões em links clicáveis no texto. Use apenas em contingência caso a instância WhatsApp conectada na Z-API esteja sofrendo bloqueio temporário de botões pela Meta.
                   </p>
                 </div>
               </div>
