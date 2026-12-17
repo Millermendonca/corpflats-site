@@ -4103,6 +4103,56 @@ export default function PmsCalendar(props?: {
     }
   }
 
+  const handleResendWhatsAppHistory = async (histItem: any) => {
+    const actionKey = `resend_${histItem?.id || histItem?.sentAt || "wa"}`
+    setDispatchingActionId(actionKey)
+    try {
+      const targetPhone = histItem?.guestPhone || selectedRes?.guestPhone
+      let res = histItem?.id
+        ? await fetch(`/api/whatsapp/history/${encodeURIComponent(String(histItem.id))}/resend`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sendMode: "text", phone: targetPhone })
+          })
+        : null
+      if (!res || res.status === 404) {
+        res = await fetch("/api/whatsapp/send-test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            phone: targetPhone,
+            message: histItem?.message || histItem?.renderedMessage || "",
+            title: histItem?.title || "",
+            footer: histItem?.footer || "CorpFlats • Hospedagem Contemporânea",
+            buttons: Array.isArray(histItem?.buttons) ? histItem.buttons : [],
+            reservationCode: histItem?.reservationCode || selectedRes?.code || null,
+            recipientName: histItem?.recipientName || histItem?.guestName || selectedRes?.guestName || "Hóspede",
+            triggerEvent: histItem?.triggerEvent || "history_manual_resend",
+            sendMode: "text"
+          })
+        })
+      }
+      const data = await res.json().catch(() => ({}))
+      if (res.ok && data.success) {
+        toast({
+          title: "Reenviado em Texto + Link!",
+          description: "Mensagem reenviada sem botões interativos para entrega garantida no WhatsApp."
+        })
+        if (selectedRes) fetchCommunications(selectedRes.code || selectedRes.id)
+      } else {
+        toast({
+          title: "Falha ao reenviar",
+          description: data.error || data.result?.error || "Não foi possível reenviar esta mensagem no WhatsApp.",
+          variant: "destructive"
+        })
+      }
+    } catch (err: any) {
+      toast({ title: "Erro ao reenviar", description: err.message, variant: "destructive" })
+    } finally {
+      setDispatchingActionId(null)
+    }
+  }
+
   const handleCancelWhatsApp = async (queueId: string) => {
     if (!confirm("Deseja cancelar esta mensagem agendada de WhatsApp?")) return
     try {
@@ -24283,28 +24333,59 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                         ) : (
                           <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
                             {sentWa.map((h: any, idx: number) => {
-                              const isFailed = h.status === "failed";
+                              const rawDeliveryStatus = String(h.deliveryStatus || "").toLowerCase();
+                              const isWatchdogRescued = Boolean(h.watchdogFallbackTriggered);
+                              const isRedirected = Boolean(h.redirected);
+                              const isFailed = h.status === "failed" || (rawDeliveryStatus === "failed" && !isWatchdogRescued);
+                              const isRead = rawDeliveryStatus === "read";
+                              const isDelivered = !isRead && (rawDeliveryStatus === "delivered" || Boolean(h.whatsappSentConfirmed));
+                              const isAwaitingReceipt = !isFailed && !isRead && !isDelivered && (rawDeliveryStatus === "sent" || rawDeliveryStatus === "pending_ack" || rawDeliveryStatus === "rescued_pending_ack");
+                              const resendActionKey = `resend_${h?.id || h?.sentAt || "wa"}`;
                               return (
                                 <div
                                   key={h.id || `hist_${idx}`}
                                   className={`p-3 rounded-xl border text-xs space-y-1.5 ${
                                     isFailed 
                                       ? "bg-rose-50/40 border-rose-200 dark:bg-rose-950/20 dark:border-rose-900/40"
-                                      : "bg-card border-border hover:border-border/80"
+                                      : isAwaitingReceipt || isRedirected
+                                        ? "bg-amber-50/30 border-amber-200/80 dark:bg-amber-950/15 dark:border-amber-900/40"
+                                        : "bg-card border-border hover:border-border/80"
                                   }`}
                                 >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <div className="flex items-center gap-1.5">
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
                                       <span className="font-bold text-foreground">
                                         {h.title || h.triggerEvent || "WhatsApp Entregue"}
                                       </span>
                                       {isFailed ? (
                                         <Badge variant="destructive" className="text-[9.5px] px-1.5 py-0 h-4 font-bold gap-1">
-                                          <AlertCircle className="w-2.5 h-2.5" /> Falha
+                                          <AlertCircle className="w-2.5 h-2.5" /> Falha na entrega
+                                        </Badge>
+                                      ) : isRead ? (
+                                        <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white text-[9.5px] px-1.5 py-0 h-4 font-bold gap-1">
+                                          <CheckCircle2 className="w-2.5 h-2.5" /> Lido ✓✓
+                                        </Badge>
+                                      ) : isDelivered ? (
+                                        <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white text-[9.5px] px-1.5 py-0 h-4 font-bold gap-1">
+                                          <CheckCircle2 className="w-2.5 h-2.5" /> Entregue ✓✓
+                                        </Badge>
+                                      ) : isAwaitingReceipt ? (
+                                        <Badge variant="outline" className="text-[9.5px] px-1.5 py-0 h-4 font-bold gap-1 border-amber-400 text-amber-800 bg-amber-100/70 dark:text-amber-300 dark:bg-amber-950/40">
+                                          <Clock className="w-2.5 h-2.5" /> Sem confirmação ✓✓
                                         </Badge>
                                       ) : (
                                         <Badge className="bg-emerald-600 hover:bg-emerald-600 text-white text-[9.5px] px-1.5 py-0 h-4 font-bold gap-1">
                                           <CheckCircle2 className="w-2.5 h-2.5" /> Enviado
+                                        </Badge>
+                                      )}
+                                      {isWatchdogRescued && (
+                                        <Badge className="bg-[#091E26] hover:bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[9px] px-1.5 py-0 h-4 font-semibold gap-1">
+                                          Resgatado (Link/Texto)
+                                        </Badge>
+                                      )}
+                                      {isRedirected && (
+                                        <Badge variant="outline" className="border-amber-400 bg-amber-100/80 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200 text-[9px] px-1.5 py-0 h-4 font-bold gap-1">
+                                          Modo Teste (Redirecionado)
                                         </Badge>
                                       )}
                                       {h.documentName && (
@@ -24313,19 +24394,40 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                                         </Badge>
                                       )}
                                     </div>
-                                    <span className="text-[10px] text-muted-foreground">
+                                    <span className="text-[10px] text-muted-foreground shrink-0">
                                       {h.sentAt ? format(parseISO(h.sentAt), "dd/MM/yyyy 'às' HH:mm", { locale: ptBR }) : ""}
                                     </span>
                                   </div>
 
-                                  <div className="text-[10.5px] text-muted-foreground">
-                                    Destinatário: <strong className="text-foreground">{h.guestPhone || selectedRes?.guestPhone}</strong>
-                                    {h.method && ` • Método: ${h.method}`}
+                                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                                    <div className="text-[10.5px] text-muted-foreground">
+                                      Destinatário: <strong className="text-foreground">{h.guestPhone || selectedRes?.guestPhone}</strong>
+                                      {h.method && ` • Método: ${h.method}`}
+                                      {isRedirected && h.effectivePhone && ` • Redirecionado para: ${h.effectivePhone}`}
+                                    </div>
+                                    {(h.message || h.renderedMessage) && (
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={dispatchingActionId === resendActionKey}
+                                        onClick={() => handleResendWhatsAppHistory(h)}
+                                        title="Reenviar esta mensagem em formato Texto + Link Preview (sem botões interativos)"
+                                        className="h-6 px-2 text-[10px] font-bold gap-1 rounded-lg border-[#0F3D4C]/30 text-[#0F3D4C] hover:bg-[#0F3D4C] hover:text-white dark:border-[#C5A059]/40 dark:text-[#E5C98B] dark:hover:bg-[#091E26]"
+                                      >
+                                        {dispatchingActionId === resendActionKey ? (
+                                          <RefreshCw className="w-2.5 h-2.5 animate-spin" />
+                                        ) : (
+                                          <RotateCcw className="w-2.5 h-2.5" />
+                                        )}
+                                        <span>Reenviar (Texto)</span>
+                                      </Button>
+                                    )}
                                   </div>
 
-                                  {isFailed && h.error && (
+                                  {isFailed && (h.error || h.deliveryFailedStatus) && (
                                     <p className="text-[10.5px] text-rose-600 font-medium">
-                                      Erro: {h.error}
+                                      Erro: {h.error || `Status Z-API: ${h.deliveryFailedStatus}`}
                                     </p>
                                   )}
 

@@ -82515,7 +82515,63 @@ app.get("/api/pms/reservations/:id/communications", async (req, res) => {
   });
 
   // 6. Incorpora também mensagens outbound de WhatsApp das conversas ativas se pertencerem a esta reserva
+  //    e enriquece itens do histórico com o status real de entrega/leitura/watchdog da conversa.
   const convs = (db.whatsappConversations || []).filter(c => phoneMatches(c.phone) || phoneMatches(c.id));
+  const convOutboundMsgs = [];
+  convs.forEach(conv => {
+    (conv.messages || []).forEach(m => {
+      if (m && m.fromMe) convOutboundMsgs.push({ conv, m });
+    });
+  });
+
+  const enrichedWhatsappHistory = whatsappHistory.map(h => {
+    const out = { ...h };
+    const hIds = new Set(
+      [out.messageId, out.zaapId, out.fallbackMessageId, out.watchdogFallbackMessageId]
+        .map(v => String(v || "").trim())
+        .filter(Boolean)
+    );
+    const hSentMs = out.sentAt ? new Date(out.sentAt).getTime() : 0;
+    const matchedPair = convOutboundMsgs.find(({ m }) => {
+      const mIds = [m.messageId, m.zapiMessageId, m.id, m.fallbackMessageId, m.watchdogFallbackMessageId]
+        .map(v => String(v || "").trim())
+        .filter(Boolean);
+      if (hIds.size > 0 && mIds.some(id => hIds.has(id))) return true;
+      if (out.message && m.text && String(m.text).trim() === String(out.message).trim()) {
+        if (!out.triggerEvent || !m.triggerEvent || out.triggerEvent === m.triggerEvent) {
+          const mMs = m.timestamp ? new Date(m.timestamp).getTime() : 0;
+          if (!hSentMs || !mMs || Math.abs(hSentMs - mMs) < 120000) return true;
+        }
+      }
+      return false;
+    });
+    if (matchedPair?.m) {
+      const cm = matchedPair.m;
+      if (!out.messageId && cm.messageId) out.messageId = cm.messageId;
+      if (!out.zaapId && cm.zapiMessageId) out.zaapId = cm.zapiMessageId;
+      if (cm.watchdogFallbackTriggered && !out.watchdogFallbackTriggered) {
+        out.watchdogFallbackTriggered = true;
+        out.watchdogFallbackMethod = cm.watchdogFallbackMethod || out.watchdogFallbackMethod;
+        out.watchdogFallbackMessageId = cm.watchdogFallbackMessageId || out.watchdogFallbackMessageId;
+        out.watchdogFallbackAt = cm.watchdogFallbackAt || out.watchdogFallbackAt;
+      }
+      if (cm.whatsappSentConfirmed && !out.whatsappSentConfirmed) {
+        out.whatsappSentConfirmed = true;
+      }
+      if (cm.status === "read") {
+        out.deliveryStatus = "read";
+      } else if (cm.status === "delivered" && out.deliveryStatus !== "read") {
+        out.deliveryStatus = "delivered";
+      } else if (cm.status === "failed" && out.deliveryStatus !== "delivered" && out.deliveryStatus !== "read") {
+        out.deliveryStatus = "failed";
+        if (cm.deliveryFailedStatus) out.deliveryFailedStatus = cm.deliveryFailedStatus;
+      } else if (!out.deliveryStatus && cm.status === "sent") {
+        out.deliveryStatus = "pending_ack";
+      }
+    }
+    return out;
+  });
+
   convs.forEach(conv => {
     (conv.messages || []).forEach(m => {
       if (!m.fromMe) return;
@@ -82529,13 +82585,16 @@ app.get("/api/pms/reservations/:id/communications", async (req, res) => {
             (!resCheckoutPlusGrace || !m.timestamp || String(m.timestamp).slice(0, 10) <= resCheckoutPlusGrace)
           );
       if (isRel) {
-        const already = whatsappHistory.some(h =>
+        const already = enrichedWhatsappHistory.some(h =>
           (h.id && m.id && h.id === m.id) ||
+          (h.messageId && m.messageId && h.messageId === m.messageId) ||
           (h.message === m.text && h.triggerEvent === m.triggerEvent)
         );
         if (!already) {
-          whatsappHistory.push({
+          enrichedWhatsappHistory.push({
             id: m.id || m.messageId || `conv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            messageId: m.messageId || null,
+            zaapId: m.zapiMessageId || null,
             reservationCode: m.reservationCode || resCode,
             reservationId: r?.id,
             packageCode: m.packageCode || pkgCode || null,
@@ -82548,6 +82607,10 @@ app.get("/api/pms/reservations/:id/communications", async (req, res) => {
             documentUrl: m.mediaUrl || null,
             documentName: m.fileName || null,
             status: m.status === "failed" ? "failed" : "sent",
+            deliveryStatus: m.status === "read" ? "read" : (m.status === "delivered" || m.whatsappSentConfirmed ? "delivered" : (m.status === "failed" ? "failed" : "pending_ack")),
+            whatsappSentConfirmed: Boolean(m.whatsappSentConfirmed),
+            watchdogFallbackTriggered: Boolean(m.watchdogFallbackTriggered),
+            watchdogFallbackMethod: m.watchdogFallbackMethod || null,
             method: "whatsapp",
             sentAt: m.timestamp || new Date().toISOString()
           });
@@ -82556,13 +82619,13 @@ app.get("/api/pms/reservations/:id/communications", async (req, res) => {
     });
   });
 
-  whatsappHistory.sort((a, b) => new Date(b.sentAt || 0).getTime() - new Date(a.sentAt || 0).getTime());
+  enrichedWhatsappHistory.sort((a, b) => new Date(b.sentAt || 0).getTime() - new Date(a.sentAt || 0).getTime());
 
   res.json({
     emails: emailsSent,
     emailsScheduled,
     whatsappQueue,
-    whatsappHistory,
+    whatsappHistory: enrichedWhatsappHistory,
     legacy: emailsSent
   });
 });

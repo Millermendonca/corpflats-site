@@ -242,6 +242,7 @@ const {
   clearZapiDeliveryWatchdogStateForTest,
   markZapiWebhookAlive,
   markZapiOutboundAckAlive,
+  isPhoneButtonsUnsupportedRecently,
   appendMessageToConversation,
   DEFAULT_WHATSAPP_TEMPLATES
 } = zapiMod;
@@ -357,7 +358,7 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
       // Cenário 2: Sem ACK outbound (apenas inbound genérico) -> ZERO falso positivo no modo padrão!
       zapiCalls.length = 0;
-      clearZapiDeliveryWatchdogStateForTest();
+      clearZapiDeliveryWatchdogStateForTest(mockDb);
       markZapiWebhookAlive(Date.now()); // só inbound, nenhum ACK outbound
       await sendZapiMessage(mockDb.zapiConfig, {
         phone: "5522999114408",
@@ -374,7 +375,7 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
       // Cenário 3: MessageStatusCallback com status ERROR/FAILED NÃO confirma entrega e aciona resgate!
       zapiCalls.length = 0;
-      clearZapiDeliveryWatchdogStateForTest();
+      clearZapiDeliveryWatchdogStateForTest(mockDb);
       const errRes = await sendZapiMessage(mockDb.zapiConfig, {
         phone: "5522999114408",
         message: msgAngelo,
@@ -410,7 +411,7 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
       // Cenário 4: Quando MessageStatusCallback RECEIVED confirma o próprio card (inclusive via zaapId!) -> ZERO duplicata!
       zapiCalls.length = 0;
-      clearZapiDeliveryWatchdogStateForTest();
+      clearZapiDeliveryWatchdogStateForTest(mockDb);
       markZapiOutboundAckAlive(Date.now());
       const okRes = await sendZapiMessage(mockDb.zapiConfig, {
         phone: "5522999114408",
@@ -431,7 +432,7 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
       // Cenário 5: Card com imagem cai, mas Etapa 1 (botões sem imagem) recebe ACK -> NÃO cai para /send-link sem botões!
       zapiCalls.length = 0;
-      clearZapiDeliveryWatchdogStateForTest();
+      clearZapiDeliveryWatchdogStateForTest(mockDb);
       markZapiOutboundAckAlive(Date.now());
       await sendZapiMessage(mockDb.zapiConfig, {
         phone: "5522999114408",
@@ -443,15 +444,157 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
         db: mockDb,
         _deliveryWatchdogDelayMs: 50
       });
-      // Aguarda Etapa 1 disparar (/send-button-actions sem imagem) e confirma o ID retornado pela Etapa 1
+      // Aguarda Etapa 1 disparar (/send-button-actions sem imagem) e confirma com RECEIVED (entrega real no aparelho)
       await new Promise((r) => setTimeout(r, 65));
       assert.equal(zapiCalls.length, 2, "Etapa 1 deve ter disparado retentativa de botões sem imagem");
       recordZapiWebhookDeliveryOrStatus(
-        { type: "MessageStatusCallback", status: "SENT", ids: [`3EB0ANGELO408RETRY_${btnCallSeq}`], phone: "5522999114408" },
+        { type: "MessageStatusCallback", status: "RECEIVED", ids: [`3EB0ANGELO408RETRY_${btnCallSeq}`], phone: "5522999114408" },
         mockDb
       );
       await new Promise((r) => setTimeout(r, 120));
-      assert.equal(zapiCalls.length, 2, "Quando retentativa de botões sem imagem é confirmada, NÃO deve enviar fallback /send-link sem botões");
+      assert.equal(zapiCalls.length, 2, "Quando retentativa de botões sem imagem é confirmada com RECEIVED, NÃO deve enviar fallback /send-link sem botões");
+
+      // Cenário 6 (Paula Lima Souza +55 49 6530-8909 • Meta Cloud API):
+      // /send-button-actions + /send-button-otp recebem HTTP 200 e apenas status SENT (1 tique, nunca RECEIVED):
+      // Watchdog NÃO pode ser enganado por SENT, deve resgatar card via /send-link LARGE, resgatar PIX via /send-text,
+      // atualizar whatsappHistory e marcar contato para envio adaptativo sem botões no próximo disparo (lembrete 11:17)!
+      zapiCalls.length = 0;
+      clearZapiDeliveryWatchdogStateForTest();
+      const paulaDb = {
+        zapiConfig: {
+          enabled: true,
+          instanceId: "MOCK_INST_PAULA",
+          token: "MOCK_TOK_PAULA",
+          testModeOnly: false,
+          deliveryMode: "buttons",
+          preReservaPreviewImage: "https://corpflats.com.br/previews/v3/prereserva-preview.jpg"
+        },
+        whatsappConversations: [{ id: "554965308909", phone: "554965308909", name: "Paula Lima Souza", messages: [] }],
+        whatsappHistory: [],
+        reservations: []
+      };
+      const pixSample = "00020126360014br.gov.bcb.pix0114479648130001655204000053039865406230.005802BR5914CORPFLATS LTDA6006CAMPOS62100506RES4916304ABCD";
+      const prevFetchForPaula = globalThis.fetch;
+      let paulaBtnSeq = 0;
+      globalThis.fetch = async (url, init) => {
+        const u = String(url);
+        if (u.startsWith(BASE_URL)) return originalFetch(url, init);
+        const body = init?.body ? JSON.parse(init.body) : {};
+        zapiCalls.push({ url: u, body });
+        if (u.includes("/send-button-actions")) {
+          paulaBtnSeq++;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messageId: `3EB0PAULA_BTN_${paulaBtnSeq}`,
+              zaapId: `ZAAP_PAULA_BTN_${paulaBtnSeq}`
+            })
+          };
+        }
+        if (u.includes("/send-button-otp")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              messageId: "3EB0PAULA_OTP_1",
+              zaapId: "ZAAP_PAULA_OTP_1"
+            })
+          };
+        }
+        if (u.includes("/send-link")) {
+          return { ok: true, status: 200, json: async () => ({ messageId: "3EB0PAULA_RESCUE_LINK", zaapId: "ZAAP_PAULA_RESCUE_LINK" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ messageId: "3EB0PAULA_RESCUE_TXT", zaapId: "ZAAP_PAULA_RESCUE_TXT" }) };
+      };
+      try {
+        const paulaRes = await sendZapiMessage(paulaDb.zapiConfig, {
+          phone: "(49) 6530-8909",
+          message: "Olá, *Paula*! ⏳\nSua *Pré-Reserva* no *CorpFlats* está *Aguardando Pagamento*.\n• PIX (-5%): *R$ 230,00*",
+          footer: "CorpFlats • Hospedagem Contemporânea",
+          buttons: [
+            { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "https://corpflats.com.br/minha-reserva/RES-113-PAULA" },
+            { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: pixSample, url: "https://corpflats.com.br/copiar-pix?code=RES-113-PAULA" }
+          ],
+          channelId: "guest_schedule",
+          triggerEvent: "pre_reservation_created",
+          db: paulaDb,
+          _deliveryWatchdogDelayMs: 45
+        });
+        assert.equal(paulaRes.success, true);
+        assert.equal(paulaRes.phone, "554965308909", "Número BR de 8 dígitos (49) 6530-8909 deve ser preservado como 554965308909");
+
+        paulaDb.whatsappHistory.push({
+          id: "hist_paula_1",
+          reservationCode: "RES-113-PAULA",
+          guestPhone: "(49) 6530-8909",
+          triggerEvent: "pre_reservation_created",
+          message: "Olá, *Paula*! ⏳",
+          status: "sent",
+          deliveryStatus: "pending_ack",
+          messageId: paulaRes.messageId,
+          zaapId: paulaRes.zaapId,
+          method: paulaRes.method,
+          sentAt: new Date().toISOString()
+        });
+
+        // Simula Z-API emitindo apenas status SENT (1 tique, nunca RECEIVED) para o card e para o OTP
+        const sentAckCard = recordZapiWebhookDeliveryOrStatus(
+          { type: "MessageStatusCallback", status: "SENT", ids: [paulaRes.messageId], phone: "554965308909" },
+          paulaDb
+        );
+        assert.equal(sentAckCard.confirmed, false, "Status SENT nunca pode confirmar entrega real de botões");
+        assert.equal(sentAckCard.serverAckOnly, true, "Status SENT deve ser tratado apenas como ACK de servidor");
+        assert.equal(paulaDb.whatsappHistory[0].deliveryStatus, "sent", "Histórico deve refletir apenas status 'sent' enquanto aguarda RECEIVED");
+
+        recordZapiWebhookDeliveryOrStatus(
+          { type: "MessageStatusCallback", status: "SENT", ids: ["3EB0PAULA_OTP_1"], phone: "554965308909" },
+          paulaDb
+        );
+
+        await new Promise((r) => setTimeout(r, 220));
+
+        assert.ok(
+          zapiCalls.some((c) => /\/send-link$/.test(c.url)),
+          "Watchdog deve resgatar pré-reserva via /send-link LARGE quando botões ficam presos em SENT sem RECEIVED"
+        );
+        assert.ok(
+          zapiCalls.some((c) => /\/send-text$/.test(c.url) && c.body?.message === pixSample),
+          "Watchdog do PIX Companion deve enviar o código PIX puro via /send-text quando /send-button-otp fica sem RECEIVED"
+        );
+        assert.equal(paulaDb.whatsappHistory[0].watchdogFallbackTriggered, true, "whatsappHistory deve registrar o resgate do watchdog");
+        assert.equal(paulaDb.whatsappHistory[0].watchdogFallbackMethod, "watchdog_send_link");
+        assert.equal(isPhoneButtonsUnsupportedRecently(paulaDb, "(49) 6530-8909"), true, "Contato com descarte silencioso deve ser marcado para envio adaptativo sem botões");
+
+        // Confirmação RECEIVED no fallback promove deliveryStatus do histórico para delivered
+        const recAck = recordZapiWebhookDeliveryOrStatus(
+          { type: "MessageStatusCallback", status: "RECEIVED", ids: ["3EB0PAULA_RESCUE_LINK"], phone: "554965308909" },
+          paulaDb
+        );
+        assert.equal(recAck.confirmed, true);
+        assert.equal(paulaDb.whatsappHistory[0].deliveryStatus, "delivered", "RECEIVED no fallback deve promover histórico para delivered");
+
+        // Próximo disparo para Paula (ex.: lembrete 11:17) deve pular botões e enviar direto /send-link LARGE!
+        zapiCalls.length = 0;
+        const reminderRes = await sendZapiMessage(paulaDb.zapiConfig, {
+          phone: "(49) 6530-8909",
+          message: "Olá, *Paula*! ⏰ Sua pré-reserva expira em 30 minutos.",
+          footer: "CorpFlats • Hospedagem Contemporânea",
+          buttons: [
+            { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "https://corpflats.com.br/minha-reserva/RES-113-PAULA" }
+          ],
+          channelId: "guest_schedule",
+          triggerEvent: "pre_reservation_expiring_soon",
+          db: paulaDb,
+          _deliveryWatchdogDelayMs: 45
+        });
+        assert.equal(reminderRes.success, true);
+        assert.equal(reminderRes.method, "send_link", "Disparo seguinte para contato que descartou botões deve ir direto via /send-link LARGE");
+        assert.equal(zapiCalls.length, 1);
+        assert.match(zapiCalls[0].url, /\/send-link$/);
+      } finally {
+        globalThis.fetch = prevFetchForPaula;
+      }
     } finally {
       globalThis.fetch = originalFetch;
     }
