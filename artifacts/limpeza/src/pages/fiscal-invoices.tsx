@@ -66,6 +66,78 @@ interface CrmSearchItem {
   raw: any
 }
 
+function resolveReservationFiscalAmountFrontend(r: any, diarias = 1): number {
+  if (!r || typeof r !== "object") return 0
+  const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100
+  if (r.confirmedFiscalData?.managerApprovedValue && Number(r.confirmedFiscalData?.valorServico) > 0) {
+    return round2(Number(r.confirmedFiscalData.valorServico))
+  }
+  const rawCharges = Array.isArray(r.charges) ? r.charges : []
+  const chargesConsumption = rawCharges
+    .filter((c: any) =>
+      c && (
+        c.type === "damage" ||
+        c.type === "consumo" ||
+        /minibar|frigobar|consumo|consumption|anserve|bebida|lanche/i.test(String(c.type || c.category || c.title || c.description || ""))
+      )
+    )
+    .reduce((acc: number, c: any) => acc + Number(c.amount || 0), 0)
+  const explicitAcc = Number(r.accommodationAmount || 0)
+  const baseGross = Number(r.totalAmount || r.totalPrice || r.price || (Number(r.dailyRate || 0) * diarias) || 0)
+  const baseAccomm = explicitAcc > 0
+    ? round2(explicitAcc)
+    : round2(Math.max(0, baseGross > 0 ? baseGross - chargesConsumption : Number(r.dailyRate || 0) * diarias))
+
+  const pm = String(r.paymentMethod || "").trim().toLowerCase()
+  const isFat = Boolean(
+    r.isFaturadoBoleto ||
+    pm === "faturado" ||
+    pm === "boleto" ||
+    pm === "boleto_faturado" ||
+    pm === "faturado_boleto" ||
+    pm === "faturado_pj" ||
+    pm === "faturado_b2b" ||
+    r.billingMode === "faturado" ||
+    r.paymentStatus === "faturado" ||
+    String(r.b2bPaymentType || "").trim().toUpperCase() === "FATURADO"
+  )
+  const rawPayments = Array.isArray(r.payments) ? r.payments : []
+  const validPayments = rawPayments.filter((p: any) => {
+    if (!p || !(Number(p.amount) > 0)) return false
+    if (isFat && !r.pixEndToEndId && !r.mpPaymentId) {
+      const isSynth =
+        !p.endToEndId &&
+        !p.mpPaymentId &&
+        !String(p.id || "").startsWith("pay_bol_") &&
+        /^(pagamento integral|pagamento inicial|complemento de quita[cç][aã]o)$/i.test(String(p.notes || "").trim())
+      if (isSynth) return false
+    }
+    return true
+  })
+  const paymentsSum = round2(validPayments.reduce((s: number, p: any) => s + Math.max(0, Number(p.amount) || 0), 0))
+  const hasRealPay = Boolean(r.pixEndToEndId || r.mpPaymentId || validPayments.length > 0)
+  const rawPaidField = round2(Math.max(0, Number(r.paidAmount ?? r.amountPaid) || 0))
+  const safePaidField = isFat && !hasRealPay ? 0 : rawPaidField
+  const rawPaid = round2(Math.max(safePaidField, paymentsSum))
+
+  if (rawPaid > 0) {
+    const consumoEmbutido = chargesConsumption > 0 && rawPaid >= baseAccomm + chargesConsumption - 0.05 ? chargesConsumption : 0
+    const paidForAccomm = Math.max(0, round2(rawPaid - consumoEmbutido))
+    if (paidForAccomm > 0) {
+      if (paidForAccomm > baseAccomm + 0.01) {
+        return paidForAccomm
+      }
+      const paySt = String(r.paymentStatus || "").trim().toLowerCase()
+      const isSettled = ["pago_total", "pago", "paid", "pago_integralmente"].includes(paySt)
+      const hasPendingExt = Boolean(r.pendingStayExtension && r.pendingStayExtension.status === "pending_payment")
+      if (isSettled && !hasPendingExt) {
+        return paidForAccomm
+      }
+    }
+  }
+  return baseAccomm > 0 ? baseAccomm : round2(baseGross)
+}
+
 export default function FiscalInvoicesPage() {
   const { toast } = useToast()
   const [, setLocation] = useLocation()
@@ -1586,7 +1658,6 @@ export default function FiscalInvoicesPage() {
     const flat = String(res.flatNumber || "")
     const checkin = res.checkinDate ? String(res.checkinDate).substring(0, 10) : ""
     const checkout = res.checkoutDate ? String(res.checkoutDate).substring(0, 10) : ""
-    const valor = String(res.totalAmount || res.price || res.totalPrice || "")
     let diarias = 1
     if (checkin && checkout) {
       const t1 = new Date(checkin).getTime()
@@ -1595,6 +1666,8 @@ export default function FiscalInvoicesPage() {
         diarias = Math.max(1, Math.round((t2 - t1) / (1000 * 60 * 60 * 24)))
       }
     }
+    const resolvedStayValor = resolveReservationFiscalAmountFrontend(res, diarias)
+    const valor = resolvedStayValor > 0 ? String(resolvedStayValor) : String(res.totalAmount || res.price || res.totalPrice || "")
 
     const resSlot = Array.isArray(res.guests) && res.guests.length > 0 ? res.guests[0] : null
     const crmGuest = guests.find(g => {
@@ -1934,7 +2007,7 @@ export default function FiscalInvoicesPage() {
         checkIn: checkinParam || (matchedRes ? String(matchedRes.checkinDate) : undefined),
         checkOut: checkoutParam || (matchedRes ? String(matchedRes.checkoutDate) : undefined),
         quantidadeDiarias: diariasNum,
-        valorServico: valorParam || (matchedRes ? String(matchedRes.totalAmount) : undefined)
+        valorServico: valorParam || (matchedRes ? String(resolveReservationFiscalAmountFrontend(matchedRes, diariasNum) || matchedRes.totalAmount || "") : undefined)
       }
 
       if (matchedAgency) {
@@ -2826,16 +2899,10 @@ export default function FiscalInvoicesPage() {
 
       const rawCharges = Array.isArray(r.charges) ? r.charges : []
       const chargesConsumption = rawCharges
-        .filter((c: any) => c.type === "damage" || c.type === "consumo" || /frigobar|consumo|bebida|lanche/i.test(String(c.description || "")))
+        .filter((c: any) => c.type === "damage" || c.type === "consumo" || /minibar|frigobar|consumo|consumption|anserve|bebida|lanche/i.test(String(c.type || c.category || c.title || c.description || "")))
         .reduce((acc: number, c: any) => acc + Number(c.amount || 0), 0)
-      const chargesOther = rawCharges
-        .filter((c: any) => !(c.type === "damage" || c.type === "consumo" || /frigobar|consumo|bebida|lanche/i.test(String(c.description || ""))))
-        .reduce((acc: number, c: any) => acc + Number(c.amount || 0), 0)
-      const explicitAcc = Number(r.accommodationAmount || 0)
       const baseGross = Number(r.totalAmount || r.totalPrice || r.price || (Number(r.dailyRate || 0) * diarias) || 250)
-      const resolvedAccommodationAmount = explicitAcc > 0
-        ? explicitAcc
-        : Math.max(0, Number(r.dailyRate || 0) > 0 ? (Number(r.dailyRate) * diarias) + chargesOther : baseGross - chargesConsumption)
+      const resolvedAccommodationAmount = resolveReservationFiscalAmountFrontend(r, diarias) || Math.max(0, baseGross - chargesConsumption)
       const resolvedConsumptionAmount = Number(r.consumptionAmount || chargesConsumption || 0)
 
       const tomadorDefaultName = activeTomadorType === "agency"
@@ -2846,11 +2913,18 @@ export default function FiscalInvoicesPage() {
 
       const todayIso = new Date().toISOString().slice(0, 10)
       const thirtyDaysAgoIso = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)
-      const isFaturadoBoleto =
+      const isFaturadoBoleto = Boolean(
+        r.isFaturadoBoleto ||
         r.paymentMethod === "faturado" ||
         r.paymentMethod === "boleto" ||
+        r.paymentMethod === "boleto_faturado" ||
+        r.paymentMethod === "faturado_boleto" ||
+        r.paymentMethod === "faturado_pj" ||
+        r.paymentMethod === "faturado_b2b" ||
         r.billingMode === "faturado" ||
-        r.paymentStatus === "faturado"
+        r.paymentStatus === "faturado" ||
+        String(r.b2bPaymentType || "").toUpperCase() === "FATURADO"
+      )
       const isInStay =
         r.status === "hospedado" ||
         Boolean(r.checkinDate && r.checkoutDate && r.checkinDate <= todayIso && r.checkoutDate >= todayIso)
@@ -2964,7 +3038,7 @@ export default function FiscalInvoicesPage() {
     const recipientType: "guest" | "company" | "agency" = res.activeTomadorType || (res.isPj ? "company" : "guest")
     const isAgency = recipientType === "agency" && Boolean(res.agency)
     const isComp = recipientType === "company" && Boolean(res.company)
-    const valorNum = Number(res.totalAmount || res.price || res.totalPrice || 250)
+    const valorNum = resolveReservationFiscalAmountFrontend(res, res.diarias || 1) || Number(res.totalAmount || res.price || res.totalPrice || 250)
     const stayInfo = {
       flatNumber: String(res.flatNumber || ""),
       checkIn: res.checkinDate,
@@ -3295,7 +3369,7 @@ export default function FiscalInvoicesPage() {
             checkIn: item.checkinDate,
             checkOut: item.checkoutDate,
             quantidadeDiarias: item.diarias,
-            valorServico: item.totalAmount || "0",
+            valorServico: resolveReservationFiscalAmountFrontend(item, item.diarias || 1) || item.totalAmount || "0",
             descricaoServico: isPj 
               ? buildCorporateDescription(item.guestName, String(item.flatNumber), item.checkinDate, item.checkoutDate, item.diarias, extraIds)
               : buildStandardDescription(item.guestName, String(item.flatNumber), item.checkinDate, item.checkoutDate, item.diarias, extraIds)

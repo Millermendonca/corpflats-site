@@ -7928,7 +7928,13 @@ export default function PmsCalendar(props?: {
     );
     const calcFromRates = loadedDailyRates.reduce((acc, d) => acc + (Number(d.rate) || 0), 0);
 
-    if (loadedCharges.length === 0 && calcFromRates > 0 && Number(resItem.totalAmount) > calcFromRates + 0.05 && !resItem.earlyCheckout) {
+    const isCardSurchargeDiffOnOpen = Boolean(
+      (resItem.basePixTotalAmount && Number(resItem.basePixTotalAmount) > 0 && Math.abs(calcFromRates - Number(resItem.basePixTotalAmount)) <= 0.05) ||
+      ((resItem.mpPaymentId || /cart[aã]o|card|mercadopago/i.test(String(resItem.paymentMethod || ""))) &&
+        calcFromRates > 0 &&
+        Math.abs(Number(resItem.totalAmount) - Math.round(calcFromRates * 1.05 * 100) / 100) <= 0.5)
+    );
+    if (!isCardSurchargeDiffOnOpen && loadedCharges.length === 0 && calcFromRates > 0 && Number(resItem.totalAmount) > calcFromRates + 0.05 && !resItem.earlyCheckout) {
       const diffFee = Math.round((Number(resItem.totalAmount) - calcFromRates) * 100) / 100;
       loadedCharges.push({
         id: `charge_cleaning_${resItem.id || Date.now()}`,

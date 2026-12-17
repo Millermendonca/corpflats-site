@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { parseEmailList } from "./mail-service.mjs";
+import { syncBreakfastOrdersForRoomMove } from "./room-move-service.mjs";
 import {
   evaluateFlatCheckinReadiness,
   DEFAULT_WHATSAPP_TEMPLATES,
@@ -665,10 +666,16 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
   for (const r of activeItems) {
     const rTotal = round2(Number(r.totalAmount) || 0);
     const settled = isReservationSettledInPackage(r);
-    const rPaid = settled ? rTotal : round2(Math.min(rTotal, Number(r.paidAmount) || 0));
+    const rPaysSum = Array.isArray(r.payments)
+      ? round2(r.payments.reduce((s, p) => s + Math.max(0, Number(p?.amount) || 0), 0))
+      : 0;
+    const rActualPaid = round2(Math.max(Number(r.paidAmount ?? r.amountPaid) || 0, rPaysSum));
+    const rPaid = settled
+      ? (rActualPaid > 0 ? rActualPaid : rTotal)
+      : rActualPaid;
     totalAmount = round2(totalAmount + rTotal);
     paidAmount = round2(paidAmount + rPaid);
-    pendingAmount = round2(pendingAmount + Math.max(0, round2(rTotal - rPaid)));
+    pendingAmount = round2(pendingAmount + (settled ? 0 : Math.max(0, round2(rTotal - rPaid))));
 
     const rCardInfo = resolveReservationCardPricing(r, {
       db,
@@ -3272,6 +3279,7 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
     if (cardAllocation) {
       r.basePixTotalAmount = r.basePixTotalAmount || baseTotalBefore;
       r.totalAmount = cardAllocation.newTotal;
+      r.totalPrice = cardAllocation.newTotal;
       r.cardTotalAmount = cardAllocation.newTotal;
     }
     const rTotal = round2(Number(r.totalAmount) || 0);
@@ -3931,6 +3939,12 @@ export async function reactivateExpiredPackage(db, targetResOrPkgId, options = {
       const oldFlat = r.flatNumber;
       r.flatId = replacement.id;
       r.flatNumber = String(replacement.number);
+      syncBreakfastOrdersForRoomMove(db, r, {
+        targetFlat: replacement,
+        oldFlatNumber: String(oldFlat || ""),
+        cutDate: r.checkinDate,
+        shouldSplit: false
+      });
       reassignedFlats.push({ reservationCode: r.code, oldFlat, newFlat: r.flatNumber });
     }
 

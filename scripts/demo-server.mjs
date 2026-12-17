@@ -59,7 +59,10 @@ import {
   buildConsolidatedNfseDescription,
   extractNfseBodyInstructionsFromText,
   sanitizeNfseBodyInstructions,
-  buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation
+  buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation,
+  resolveReservationEffectivePaidAmount,
+  resolveReservationFiscalValue,
+  computePaidBoletoConsumptionForReservation
 } from "./chat-service.mjs";
 import {
   lookupCep,
@@ -542,7 +545,8 @@ import {
   previewRoomMoveOrSwap,
   executeRoomMove,
   executeFlatSwap,
-  undoLastRoomMove
+  undoLastRoomMove,
+  syncBreakfastOrdersForRoomMove
 } from "./room-move-service.mjs";
 
 async function triggerCheckoutWhatsApp(dbOrGetter, saveDb, reservation, source = "manual") {
@@ -582,9 +586,22 @@ function buildOfficialNfseDraftForReservation(targetDb, options = {}) {
     activeSeg?.confirmedFiscalData?.managerApprovedValue &&
     Number(activeSeg?.confirmedFiscalData?.valorServico) > 0
   );
+  const rmBreakdown = typeof computeReservationAccommodationAndConsumption === "function"
+    ? computeReservationAccommodationAndConsumption(activeSeg, targetDb)
+    : null;
+  const rmResolvedAccomm = Number(rmBreakdown?.accommodationAmount || 0) || resolveReservationFiscalValue(
+    {
+      ...activeSeg,
+      totalAmount: Number(rmSummary.accommodationTotal || rmSummary.totalAmount || 0),
+      paidAmount: Number(rmSummary.paidAmount || 0),
+      payments: rmSummary.segments.flatMap(s => (Array.isArray(s?.payments) ? s.payments : [])),
+      paymentStatus: rmSummary.isFullyPaid ? "pago_total" : activeSeg?.paymentStatus
+    },
+    { db: targetDb, respectManagerApproved: false }
+  );
   const consolidatedValor = hasApprovedCustomVal
     ? Number(activeSeg.confirmedFiscalData.valorServico)
-    : Number(rmSummary.accommodationTotal || rmSummary.totalAmount || 0);
+    : Number(rmResolvedAccomm || rmSummary.accommodationTotal || rmSummary.totalAmount || 0);
   const syntheticRes = {
     ...activeSeg,
     checkinDate: rmSummary.originalCheckinDate || activeSeg.checkinDate,
@@ -624,8 +641,8 @@ function buildOfficialNfseDraftForReservation(targetDb, options = {}) {
     checkoutDate: rmSummary.finalCheckoutDate || draft.checkoutDate,
     quantidadeDiarias: rmSummary.totalNights || draft.quantidadeDiarias,
     diarias: rmSummary.totalNights || draft.diarias,
-    valorOriginal: rmSummary.accommodationTotal || draft.valorOriginal,
-    valorServico: hasApprovedCustomVal ? draft.valorServico : (rmSummary.accommodationTotal || draft.valorServico),
+    valorOriginal: rmResolvedAccomm || rmSummary.accommodationTotal || draft.valorOriginal,
+    valorServico: hasApprovedCustomVal ? draft.valorServico : (rmResolvedAccomm || rmSummary.accommodationTotal || draft.valorServico),
     descricaoServico: desc,
     discriminacao: desc,
     discriminacaoSugerida: desc
@@ -7754,7 +7771,35 @@ export function reconcileUniversalIntegrity(incomingState = null) {
           }
           return;
         }
-        // Evita reintroduzir pedido duplicado antigo quando já existe pedido ativo mais recente para o mesmo quarto e data
+        // Evita reintroduzir pedido duplicado antigo quando já existe pedido ativo mais recente
+        // para a mesma reserva (inclusive após troca de flat) ou para o mesmo quarto e data
+        const incResId = incOrder.reservationId != null ? Number(incOrder.reservationId) : null;
+        const incResCodeUpper = incOrder.reservationCode ? String(incOrder.reservationCode).trim().toUpperCase() : "";
+        const sameResActive = (incResId || incResCodeUpper)
+          ? db.breakfastOrders.find(o => {
+              if (!o || o.date !== incOrder.date || o.status === "cancelled" || o.isHistoricalRoomMoveOrder) return false;
+              const oResId = o.reservationId != null ? Number(o.reservationId) : null;
+              const oResCodeUpper = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
+              return (incResId && oResId && oResId === incResId) || (incResCodeUpper && oResCodeUpper && oResCodeUpper === incResCodeUpper);
+            })
+          : null;
+        if (sameResActive && incOrder.status !== "cancelled") {
+          const linkedActiveRes = (db.reservations || []).find(rv =>
+            rv && !rv.isRoomMoveHistoricalSegment && (
+              (incResId && Number(rv.id) === incResId) ||
+              (incResCodeUpper && String(rv.code || rv.reservationCode || "").trim().toUpperCase() === incResCodeUpper)
+            )
+          );
+          const curOnActiveFlat = Boolean(linkedActiveRes && String(sameResActive.roomNumber).trim() === String(linkedActiveRes.flatNumber || "").trim());
+          const incOnActiveFlat = Boolean(linkedActiveRes && String(incOrder.roomNumber).trim() === String(linkedActiveRes.flatNumber || "").trim());
+          const incTs = incOrder.updatedAt || incOrder.createdAt || "";
+          const curTs = sameResActive.updatedAt || sameResActive.createdAt || "";
+          if ((incOnActiveFlat && !curOnActiveFlat) || (incOnActiveFlat === curOnActiveFlat && incTs && (!curTs || incTs > curTs))) {
+            Object.assign(sameResActive, incOrder, { id: sameResActive.id });
+            changed = true;
+          }
+          return;
+        }
         const sameSlotActive = db.breakfastOrders.find(o =>
           o.date === incOrder.date &&
           String(o.roomNumber).trim() === String(incOrder.roomNumber).trim() &&
@@ -11818,20 +11863,145 @@ export async function reconcileFromAuditLogs(db, pgPool) {
           continue;
         }
 
-        let existing = db.breakfastOrders.find(o => String(o.roomNumber) === room && o.date === dt);
+        // Resolve reserva vinculada (inclusive após troca de flat / split) para impedir ressurreição fantasma no flat antigo
+        const metaResId = meta.reservationId != null && meta.reservationId !== "" ? Number(meta.reservationId) : null;
+        const metaResCodeUpper = meta.reservationCode ? String(meta.reservationCode).trim().toUpperCase() : "";
+        const rawLinkedRes = (metaResId || metaResCodeUpper)
+          ? (db.reservations || []).find(r =>
+              r && (
+                (metaResId && Number(r.id) === metaResId) ||
+                (metaResCodeUpper && String(r.code || r.reservationCode || "").trim().toUpperCase() === metaResCodeUpper)
+              )
+            )
+          : null;
+
+        let activeLinkedRes = rawLinkedRes;
+        const groupResIds = new Set();
+        const groupResCodes = new Set();
+        if (metaResId) groupResIds.add(metaResId);
+        if (metaResCodeUpper) groupResCodes.add(metaResCodeUpper);
+        if (rawLinkedRes) {
+          if (rawLinkedRes.id != null) groupResIds.add(Number(rawLinkedRes.id));
+          if (rawLinkedRes.code) groupResCodes.add(String(rawLinkedRes.code).trim().toUpperCase());
+          if (rawLinkedRes.reservationCode) groupResCodes.add(String(rawLinkedRes.reservationCode).trim().toUpperCase());
+          if (rawLinkedRes.roomMoveGroupId) {
+            const grpSegs = (db.reservations || []).filter(
+              s => s && String(s.roomMoveGroupId || "") === String(rawLinkedRes.roomMoveGroupId)
+            );
+            for (const s of grpSegs) {
+              if (s.id != null) groupResIds.add(Number(s.id));
+              if (s.code) groupResCodes.add(String(s.code).trim().toUpperCase());
+              if (s.reservationCode) groupResCodes.add(String(s.reservationCode).trim().toUpperCase());
+            }
+            const activeSeg =
+              grpSegs.find(s => !s.isRoomMoveHistoricalSegment && s.isRoomMoveActiveSegment) ||
+              grpSegs.find(s => !s.isRoomMoveHistoricalSegment);
+            if (activeSeg) activeLinkedRes = activeSeg;
+          } else if (rawLinkedRes.isRoomMoveHistoricalSegment) {
+            const activeByRef = (db.reservations || []).find(s =>
+              s && !s.isRoomMoveHistoricalSegment && (
+                (rawLinkedRes.activeReservationId != null && Number(s.id) === Number(rawLinkedRes.activeReservationId)) ||
+                (rawLinkedRes.activeReservationCode && String(s.code || "").trim().toUpperCase() === String(rawLinkedRes.activeReservationCode).trim().toUpperCase())
+              )
+            );
+            if (activeByRef) {
+              activeLinkedRes = activeByRef;
+              if (activeByRef.id != null) groupResIds.add(Number(activeByRef.id));
+              if (activeByRef.code) groupResCodes.add(String(activeByRef.code).trim().toUpperCase());
+            }
+          }
+        }
+
+        const isResInactiveForBf = (resObj) => {
+          if (!resObj) return false;
+          const st = String(resObj.status || "").toLowerCase().trim();
+          return (
+            st === "cancelada" ||
+            st === "cancelado" ||
+            st === "cancelled" ||
+            st === "no_show" ||
+            st === "noshow" ||
+            st === "expirada" ||
+            resObj.noShow === true ||
+            resObj.isNoShow === true
+          );
+        };
+
+        const activeResInLogRoom = (db.reservations || []).find(r =>
+          r &&
+          !r.isRoomMoveHistoricalSegment &&
+          !isResInactiveForBf(r) &&
+          String(r.flatNumber || "").trim() === room &&
+          r.checkinDate && r.checkoutDate &&
+          dt >= r.checkinDate && dt <= r.checkoutDate
+        ) || null;
+
+        const transferredFromLogRoomRes = (!activeLinkedRes && !activeResInLogRoom)
+          ? ((db.reservations || []).find(r => {
+              if (!r || r.isRoomMoveHistoricalSegment || isResInactiveForBf(r)) return false;
+              if (!r.checkinDate || !r.checkoutDate || dt < r.checkinDate || dt > r.checkoutDate) return false;
+              if (String(r.transferredFromFlatNumber || "").trim() === room) return true;
+              if (r.roomMoveGroupId) {
+                return (db.reservations || []).some(
+                  seg => seg && seg.isRoomMoveHistoricalSegment && String(seg.roomMoveGroupId || "") === String(r.roomMoveGroupId) && String(seg.flatNumber || "").trim() === room
+                );
+              }
+              return false;
+            }) || null)
+          : null;
+
+        const effectiveRes = activeLinkedRes || transferredFromLogRoomRes || activeResInLogRoom;
+        const effectiveResFlatNum = effectiveRes?.flatNumber ? String(effectiveRes.flatNumber).trim().replace(/\D/g, "") : "";
+        const isPastBeforeMoveCut = Boolean(
+          activeLinkedRes?.roomMoveCutDate &&
+          dt < String(activeLinkedRes.roomMoveCutDate).substring(0, 10)
+        );
+        const resolvedRoom = (effectiveResFlatNum && effectiveResFlatNum !== room && !isPastBeforeMoveCut)
+          ? effectiveResFlatNum
+          : room;
+
+        // 1º: casa por ID explícito; 2º: casa pela mesma reserva/grupo na mesma data (independente do flat antigo!);
+        // 3º: casa pelo flat resolvido (novo) ou flat do log na mesma data
+        let existing =
+          (explicitIdCandidate ? db.breakfastOrders.find(o => o && Number(o.id) === explicitIdCandidate) : null) ||
+          ((groupResIds.size > 0 || groupResCodes.size > 0)
+            ? db.breakfastOrders.find(o => {
+                if (!o || o.date !== dt) return false;
+                if (o.isHistoricalRoomMoveOrder && !isPastBeforeMoveCut) return false;
+                const oId = o.reservationId != null ? Number(o.reservationId) : null;
+                const oCode = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
+                return (oId != null && groupResIds.has(oId)) || (oCode && groupResCodes.has(oCode));
+              })
+            : null) ||
+          (resolvedRoom !== room
+            ? db.breakfastOrders.find(o => o && String(o.roomNumber).trim() === resolvedRoom && o.date === dt)
+            : null) ||
+          db.breakfastOrders.find(o => o && String(o.roomNumber).trim() === room && o.date === dt) ||
+          null;
+
         if (existing) {
-          if (existing.status === "cancelled" && !existing.cancelledManually && !existing.cancelledByCheckout) {
+          const existingMatchesActiveFlat = !effectiveResFlatNum || String(existing.roomNumber).trim() === effectiveResFlatNum || isPastBeforeMoveCut;
+          if (
+            existing.status === "cancelled" &&
+            !existing.cancelledManually &&
+            !existing.cancelledByCheckout &&
+            existingMatchesActiveFlat &&
+            !isResInactiveForBf(effectiveRes)
+          ) {
             existing.status = "pending";
             existing.cancelReason = null;
             changed = true;
           }
         } else {
-          const activeRes = (db.reservations || []).find(r =>
-            String(r.flatNumber) === room &&
-            r.status !== "cancelada" &&
-            r.checkinDate && r.checkoutDate &&
-            dt >= r.checkinDate && dt <= r.checkoutDate
-          );
+          // Se a reserva vinculada existe mas está cancelada/no-show/expirada ou fora do período (e não é data histórica válida), não ressuscita pedido
+          if (activeLinkedRes) {
+            if (isResInactiveForBf(activeLinkedRes)) continue;
+            if (!isPastBeforeMoveCut && activeLinkedRes.checkinDate && activeLinkedRes.checkoutDate && (dt < activeLinkedRes.checkinDate || dt > activeLinkedRes.checkoutDate)) {
+              continue;
+            }
+          }
+
+          const activeRes = effectiveRes;
 
           const finalClientName = (meta.clientName || extractedName || activeRes?.guestName || "Hóspede").trim();
           const rawGuestCount = meta.guestCount || activeRes?.guestCount || 1;
@@ -11888,7 +12058,9 @@ export async function reconcileFromAuditLogs(db, pgPool) {
             id: orderIdToUse,
             date: dt,
             deliveryTime: deliveryTime,
-            roomNumber: room,
+            roomNumber: resolvedRoom,
+            flatNumber: resolvedRoom,
+            ...(activeRes?.flatId != null ? { flatId: activeRes.flatId } : {}),
             clientName: finalClientName,
             guestCount: finalGuestCount,
             isStandard: meta.isStandard !== undefined ? Boolean(meta.isStandard) : true,
@@ -11900,8 +12072,8 @@ export async function reconcileFromAuditLogs(db, pgPool) {
             notes: meta.notes || "",
             status: "pending",
             phone: meta.phone || activeRes?.guestPhone || "",
-            reservationCode: meta.reservationCode || activeRes?.code || null,
-            reservationId: meta.reservationId || activeRes?.id || null,
+            reservationCode: activeRes?.code || meta.reservationCode || null,
+            reservationId: activeRes?.id || meta.reservationId || null,
             originalCheckin: activeRes?.checkinDate || null,
             originalCheckout: activeRes?.checkoutDate || null,
             createdAt: createdTs
@@ -11909,7 +12081,7 @@ export async function reconcileFromAuditLogs(db, pgPool) {
 
           db.breakfastOrders.unshift(newOrder);
           changed = true;
-          console.log(`[Reconcile Audit] Pedido de café restaurado/criado para Flat ${room} na data ${dt} (Hóspede: ${finalClientName}, ID: ${orderIdToUse}).`);
+          console.log(`[Reconcile Audit] Pedido de café restaurado/criado para Flat ${resolvedRoom} na data ${dt} (Hóspede: ${finalClientName}, ID: ${orderIdToUse}).`);
         }
       }
     }
@@ -16575,6 +16747,7 @@ async function _loadDatabaseImpl() {
         }
       }
       reconcileUniversalIntegrity(loaded);
+      try { reconcileAndDeduplicateBreakfastOrders(db); } catch (_) {}
       sanitizeReservationFlags();
       ensureHrCollections(db);
       ensurePowerOutageCollections(db);
@@ -16788,7 +16961,9 @@ async function _loadDatabaseImpl() {
           const didSanitizeCompanyRequesters = sanitizePollutedCompanyContactsAndRequesters(db);
           const didSanitizeDupCompanies = typeof sanitizeDuplicateCompaniesAndTypos === "function" ? sanitizeDuplicateCompaniesAndTypos(db) : false;
           const didBackfillReqTokens = ensureAllReservationsRequesterTokens(db);
-          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters || didSanitizeDupCompanies || didSanitizeFlatsTags || didBackfillReqTokens);
+          let didDedupBreakfast = false;
+          try { didDedupBreakfast = reconcileAndDeduplicateBreakfastOrders(db); } catch (bfDedupErr) { console.warn("[PostgreSQL] Aviso em reconcileAndDeduplicateBreakfastOrders:", bfDedupErr?.message || bfDedupErr); }
+          const hadReconcileChanges = Boolean(didChange || didAuditReconcile || didDedupBreakfast || didMigrateEmails || didMigratePeriodicTasks || didSanitizeFatBoletos || didSanitizeCompanyRequesters || didSanitizeDupCompanies || didSanitizeFlatsTags || didBackfillReqTokens);
           if (hadReconcileChanges) {
             console.log("[PostgreSQL] Estado universal reconciliado sem perdas e sincronizado na nuvem!");
           }
@@ -50344,7 +50519,10 @@ app.get("/api/pms/calendar", (req, res) => {
     const isOtaRes = rChanLower.includes("booking") || rChanLower.includes("airbnb");
     const hasPendingPartialExtension = hasPartialOrExtensionPending(r);
     const isPaid = !hasPendingPartialExtension && (isOtaRes || r.paymentStatus === "pago_total" || r.paymentStatus === "pago");
-    const sanitizedPaid = isPaid && Number(r.totalAmount) > 0 ? Number(r.totalAmount) : (Number(r.paidAmount) || 0);
+    const actualPaidRecorded = resolveReservationEffectivePaidAmount(r);
+    const sanitizedPaid = isOtaRes && !hasPendingPartialExtension && r.paymentCollect !== "Property"
+      ? Math.max(actualPaidRecorded, Number(r.totalAmount) || 0)
+      : (actualPaidRecorded > 0 ? actualPaidRecorded : (isPaid && Number(r.totalAmount) > 0 ? Number(r.totalAmount) : 0));
 
     const fNum = String(r.flatNumber || "");
     const todayCleanReq = cleaningRequestsToday.find(cr =>
@@ -50802,8 +50980,11 @@ app.get("/api/pms/reservations/central", (req, res) => {
         const isPaid =
           !hasPendingPartialExtension &&
           ((isOtaRes && r.paymentCollect !== "Property") || r.paymentStatus === "pago_total" || r.paymentStatus === "pago");
-        const paidAmount = isPaid && totalAmount > 0 ? totalAmount : Math.round((Number(r.paidAmount) || 0) * 100) / 100;
-        const balanceDue = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+        const actualPaidRecorded = resolveReservationEffectivePaidAmount(r);
+        const paidAmount = isOtaRes && !hasPendingPartialExtension && r.paymentCollect !== "Property"
+          ? Math.max(actualPaidRecorded, totalAmount)
+          : (actualPaidRecorded > 0 ? actualPaidRecorded : (isPaid && totalAmount > 0 ? totalAmount : 0));
+        const balanceDue = isPaid ? 0 : Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
 
         // Estimativa / valor líquido descontando comissão OTA ou taxa de gateway
         let commissionAmount = 0;
@@ -59956,7 +60137,14 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   if (!explicitlyZeroedCleaningFee && !explicitlyClearedCleaningFromCharges) {
     const hasCleaningInCharges = r.charges.some(c => c && (c.type === "cleaning" || /limpeza/i.test(String(c.title || ""))));
     let candidateCleaningFee = Number(req.body.cleaningFee ?? r.cleaningFee ?? oldCleaningFeeBeforeEdit) || 0;
+    const isCardSurchargeDiffOnPut = Boolean(
+      (r.basePixTotalAmount && Number(r.basePixTotalAmount) > 0 && Math.abs(oldRatesSumBeforeEdit - Number(r.basePixTotalAmount)) <= 0.05) ||
+      ((r.mpPaymentId || /cart[aã]o|card|mercadopago/i.test(String(r.paymentMethod || ""))) &&
+        oldRatesSumBeforeEdit > 0 &&
+        Math.abs(oldTotalAmount - computeCardAmountFromPix(oldRatesSumBeforeEdit)) <= 0.5)
+    );
     if (
+      !isCardSurchargeDiffOnPut &&
       candidateCleaningFee <= 0 &&
       oldChargesBeforeEdit.length === 0 &&
       oldRatesSumBeforeEdit > 0 &&
@@ -61274,25 +61462,20 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
   // Sincronização automática de pedidos de café da manhã caso a reserva seja cancelada ou check-out antecipado/estendido
   // Sincronização automática de pedidos de café da manhã caso o flat da reserva seja alterado
-  const currentFlatNum = String(r.flatNumber || (db.flats.find(f => f.id === r.flatId)?.number || ""));
-  const prevFlatNum = String(oldFlatId ? (db.flats.find(f => f.id === oldFlatId)?.number || "") : (r.flatNumber || ""));
+  const currentFlatNum = String(r.flatNumber || (db.flats.find(f => f.id === r.flatId)?.number || "")).trim();
+  const prevFlatNum = String(
+    oldFlatNumber ||
+    (oldFlatId ? (db.flats.find(f => f.id === oldFlatId)?.number || "") : "")
+  ).trim();
 
-  if (oldFlatId !== r.flatId || (prevFlatNum && currentFlatNum && prevFlatNum !== currentFlatNum)) {
+  if ((oldFlatId !== undefined && Number(oldFlatId) !== Number(r.flatId)) || (prevFlatNum && currentFlatNum && prevFlatNum !== currentFlatNum)) {
     if (!db.breakfastOrders) db.breakfastOrders = [];
-    let updatedOrdersCount = 0;
-    db.breakfastOrders.forEach(o => {
-      const matchReservation =
-        (o.reservationId && Number(o.reservationId) === Number(r.id)) ||
-        (o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) ||
-        (prevFlatNum && String(o.roomNumber) === prevFlatNum && o.date >= r.checkinDate && o.date <= r.checkoutDate);
-
-      if (matchReservation) {
-        o.roomNumber = currentFlatNum;
-        if (o.flatNumber) o.flatNumber = currentFlatNum;
-        if (o.flatId !== undefined) o.flatId = r.flatId;
-        o.updatedAt = new Date().toISOString();
-        updatedOrdersCount++;
-      }
+    const targetFlatObjForBf = (db.flats || []).find(f => Number(f.id) === Number(r.flatId) || String(f.number) === currentFlatNum) || { id: r.flatId, number: currentFlatNum };
+    const updatedOrdersCount = syncBreakfastOrdersForRoomMove(db, r, {
+      targetFlat: targetFlatObjForBf,
+      oldFlatNumber: prevFlatNum,
+      cutDate: r.checkinDate,
+      shouldSplit: false
     });
     if (updatedOrdersCount > 0) {
       console.log(`[PMS] Sincronizados ${updatedOrdersCount} pedidos de café da manhã para o novo Flat ${currentFlatNum} (Reserva ${r.code || r.id}).`);
@@ -61367,7 +61550,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
 
   // Sincronização de pedidos de café da manhã em alteração de datas/flat
-  if (oldCheckin !== r.checkinDate || oldCheckout !== r.checkoutDate || (oldFlatId !== undefined && Number(oldFlatId) !== Number(r.flatId)) || (req.body.flatNumber !== undefined && String(req.body.flatNumber) !== String(r.flatNumber))) {
+  if (oldCheckin !== r.checkinDate || oldCheckout !== r.checkoutDate || (oldFlatId !== undefined && Number(oldFlatId) !== Number(r.flatId)) || (oldFlatNumber !== undefined && String(oldFlatNumber) !== String(r.flatNumber))) {
     if (!db.breakfastOrders) db.breakfastOrders = [];
     const nowBrl = getBrasiliaNow();
     const todayStr = nowBrl.date;
@@ -61376,15 +61559,10 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         if (o.date < r.checkinDate || o.date > r.checkoutDate) {
           o.status = "cancelled";
           o.cancelReason = computeBreakfastCancellationReason(o, r, todayStr, nowBrl, db);
-        } else if (o.date >= r.checkinDate && o.date <= r.checkoutDate && o.status === "cancelled") {
+        } else if (o.date >= r.checkinDate && o.date <= r.checkoutDate && o.status === "cancelled" && !o.cancelledManually) {
           o.status = "pending";
           o.cancelReason = null;
         }
-        if (r.flatNumber) {
-          o.roomNumber = String(r.flatNumber);
-          o.flatNumber = String(r.flatNumber);
-        }
-        if (r.flatId) o.flatId = Number(r.flatId) || r.flatId;
       }
     });
   }
@@ -63957,10 +64135,11 @@ async function handleRequesterPortalLookup(req, res, { isBatchEndpoint = false }
       )
     );
     const singleIsOtaPayAtProperty = Boolean(singleIsOtaPayAtPropertyRaw && !singleIsPaid);
+    const singleActualPaid = resolveReservationEffectivePaidAmount(r);
     const effectiveSinglePaidAmount =
-      singleIsPaid && Number(r.totalAmount) > 0 && Number(r.paidAmount || 0) <= 0
+      singleIsPaid && Number(r.totalAmount) > 0 && singleActualPaid <= 0
         ? Number(r.totalAmount)
-        : (Number(r.paidAmount) || 0);
+        : singleActualPaid;
     const effectiveSinglePendingAmount = singleIsPaid
       ? 0
       : Math.max(0, Math.round(((Number(r.totalAmount) || 0) - effectiveSinglePaidAmount) * 100) / 100);
@@ -64659,10 +64838,16 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
 
   const refreshedRmSummary = hasRoomMoveGroup ? computeRoomMoveConsolidatedSummary(db, r) : rmSummary;
   const resolvedTotal = hasRoomMoveGroup ? Number(refreshedRmSummary?.totalAmount || 0) : (Number(r.totalAmount) || 0);
+  const actualSinglePaid = resolveReservationEffectivePaidAmount(r);
+  const rmPaid = Number(refreshedRmSummary?.paidAmount || 0);
   const resolvedPaid = hasRoomMoveGroup
-    ? (isPaid ? resolvedTotal : Number(refreshedRmSummary?.paidAmount || 0))
-    : (isPaid ? (resolvedTotal > 0 ? resolvedTotal : (isOta ? 0 : (Number(r.paidAmount) || 0))) : (isUnpaidPre && !isPaid ? 0 : (Number(r.paidAmount) || 0)));
-  const pendingAmount = Math.max(0, Math.round((resolvedTotal - resolvedPaid) * 100) / 100);
+    ? (isPaid ? (rmPaid > 0 ? (isOta ? Math.max(rmPaid, resolvedTotal) : rmPaid) : resolvedTotal) : rmPaid)
+    : (isPaid
+        ? (isOta
+            ? Math.max(actualSinglePaid, resolvedTotal)
+            : (actualSinglePaid > 0 ? actualSinglePaid : (resolvedTotal > 0 ? resolvedTotal : 0)))
+        : (isUnpaidPre && !isPaid ? 0 : actualSinglePaid));
+  const pendingAmount = isPaid ? 0 : Math.max(0, Math.round((resolvedTotal - resolvedPaid) * 100) / 100);
   const portalCardPricing = resolveReservationCardPricing(r, {
     db,
     totalAmount: resolvedTotal,
@@ -64672,7 +64857,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
   const cardTotalAmount = portalCardPricing.cardTotalAmount;
   const cardPendingAmount = portalCardPricing.cardPendingAmount;
 
-  if (!hasRoomMoveGroup && isPaid && resolvedTotal > 0 && r.paidAmount !== resolvedTotal) {
+  if (!hasRoomMoveGroup && isPaid && resolvedTotal > 0 && actualSinglePaid <= 0 && r.paidAmount !== resolvedTotal) {
     r.paidAmount = resolvedTotal;
     saveDatabase();
   }
@@ -70366,12 +70551,11 @@ export async function commitPendingModification(r, pending, {
 
   // Sincronização de pedidos de café se o flat mudar
   if (targetFlatNumber && targetFlatNumber !== String(oldFlatNumber)) {
-    (db.breakfastOrders || []).forEach(o => {
-      if ((o.reservationCode && (o.reservationCode === r.code || o.reservationCode === r.reservationCode)) || o.reservationId === r.id) {
-        o.roomNumber = targetFlatNumber;
-        o.flatNumber = targetFlatNumber;
-        if (targetFlatId) o.flatId = Number(targetFlatId) || targetFlatId;
-      }
+    syncBreakfastOrdersForRoomMove(db, r, {
+      targetFlat: { id: targetFlatId ? (Number(targetFlatId) || targetFlatId) : r.flatId, number: targetFlatNumber },
+      oldFlatNumber: String(oldFlatNumber || ""),
+      cutDate: targetCheckin,
+      shouldSplit: false
     });
   }
 
@@ -71968,17 +72152,20 @@ app.post("/api/pms/guest-portal/:code/modify", async (req, res) => {
       if (o.date < newCheckinDate || o.date > newCheckoutDate) {
         o.status = "cancelled";
         o.cancelReason = computeBreakfastCancellationReason(o, r, todayStr, nowBrl, db);
-      } else if (o.date >= newCheckinDate && o.date <= newCheckoutDate && o.status === "cancelled") {
+      } else if (o.date >= newCheckinDate && o.date <= newCheckoutDate && o.status === "cancelled" && !o.cancelledManually) {
         o.status = "pending";
         o.cancelReason = null;
       }
-      if (targetFlatNumber && targetFlatNumber !== String(oldFlatNumber)) {
-        o.roomNumber = targetFlatNumber;
-        o.flatNumber = targetFlatNumber;
-        if (targetFlatId) o.flatId = Number(targetFlatId) || targetFlatId;
-      }
     }
   });
+  if (targetFlatNumber && targetFlatNumber !== String(oldFlatNumber)) {
+    syncBreakfastOrdersForRoomMove(db, r, {
+      targetFlat: { id: targetFlatId ? (Number(targetFlatId) || targetFlatId) : r.flatId, number: targetFlatNumber },
+      oldFlatNumber: String(oldFlatNumber || ""),
+      cutDate: newCheckinDate,
+      shouldSplit: false
+    });
+  }
 
   // Preserva o estado de notificação prévia da portaria antes de eventual limpeza de carimbos por mudança de check-in
   const hadReceptionReceivedBeforeEdit = hasReceptionReceivedReservation(r, db);
@@ -96878,7 +97065,12 @@ app.post("/api/nfse/emit-batch", async (req, res) => {
                 const diff = Math.round((new Date(reservationObj.checkoutDate) - new Date(reservationObj.checkinDate)) / 86400000);
                 if (diff > 0) diarias = diff;
               }
-              payload.valorServico = Number(reservationObj.totalAmount || (Number(reservationObj.dailyRate || 0) * diarias) || 250);
+              const objBreakdown = computeReservationAccommodationAndConsumption(reservationObj, db);
+              payload.valorServico = Number(
+                objBreakdown.accommodationAmount ||
+                resolveReservationFiscalValue(reservationObj, { db, diarias, fallbackValor: 250 }) ||
+                250
+              );
             }
             const objGuestPersonalSet = typeof collectReservationGuestPersonalEmails === "function"
               ? collectReservationGuestPersonalEmails(reservationObj, db, [guest?.email])
@@ -97300,7 +97492,8 @@ app.post("/api/nfse/emit-consolidated", async (req, res) => {
       const diff = Math.round((new Date(r.checkoutDate) - new Date(r.checkinDate)) / 86400000);
       if (diff > 0) diarias = diff;
     }
-    const val = Number(r.totalAmount || (Number(r.dailyRate || 0) * diarias) || 0);
+    const bd = computeReservationAccommodationAndConsumption(r, db);
+    const val = Number(bd?.accommodationAmount || resolveReservationFiscalValue(r, { db, diarias }) || 0);
     return acc + val;
   }, 0) * 100) / 100;
 
@@ -99080,6 +99273,24 @@ app.post("/api/nfse/replace/:id", async (req, res) => {
   );
   const safeReplaceTomadorTelefone = isReplaceGuestPhone ? "" : (original.tomadorTelefone || "");
 
+  const replaceValorServico = (() => {
+    if (typeof computeReservationAccommodationAndConsumption === "function" && typeof resolveReservationEffectivePaidAmount === "function") {
+      if (original.isConsolidated && linkedResList.length > 0) {
+        const anyPaid = linkedResList.some(r => resolveReservationEffectivePaidAmount(r) > 0);
+        if (anyPaid) {
+          const sumVal = Math.round(
+            linkedResList.reduce((acc, r) => acc + Number(computeReservationAccommodationAndConsumption(r, db)?.accommodationAmount || 0), 0) * 100
+          ) / 100;
+          if (sumVal > 0) return sumVal;
+        }
+      } else if (linkedRes && resolveReservationEffectivePaidAmount(linkedRes) > 0) {
+        const resVal = Number(computeReservationAccommodationAndConsumption(linkedRes, db)?.accommodationAmount || 0);
+        if (resVal > 0) return resVal;
+      }
+    }
+    return original.valorServico;
+  })();
+
   const draft = {
     tomadorNome: original.tomadorNome,
     tomadorCpfCnpj: original.tomadorCpfCnpj,
@@ -99100,7 +99311,7 @@ app.post("/api/nfse/replace/:id", async (req, res) => {
     flatNumber: original.flatNumber || "",
     checkinDate: original.checkinDate || null,
     checkoutDate: original.checkoutDate || null,
-    valorServico: original.valorServico,
+    valorServico: replaceValorServico,
     aliquota: original.aliquota || 2.0,
     cnae: original.cnae || "5510801",
     codigoServico: original.codigoServico || "09.02",
@@ -101218,9 +101429,11 @@ app.get("/api/breakfast/reservation-context", (req, res) => {
     const cleanRoom = roomParam.replace(/^flat\s*/i, "").trim();
     const matchingRoomRes = (db.reservations || []).filter(resObj => {
       if (!resObj) return false;
+      if (resObj.isRoomMoveHistoricalSegment) return false;
       const flatMatch = String(resObj.flatNumber || "").trim() === cleanRoom;
       if (!flatMatch) return false;
-      return !isResCancelled(resObj) && String(resObj.status || "").toLowerCase() !== "expirada";
+      const stLow = String(resObj.status || "").toLowerCase().trim();
+      return !isResCancelled(resObj) && stLow !== "expirada" && stLow !== "no_show" && stLow !== "noshow" && !resObj.noShow && !resObj.isNoShow;
     });
     const inStayTargetDate = nowBrl.hour >= 5 ? tomorrowStr : todayStr;
     r = matchingRoomRes.find(x => !isPreReservationBlocked(x) && x.checkinDate <= inStayTargetDate && x.checkoutDate >= inStayTargetDate && isHasBreakfastFlag(x)) ||
@@ -101482,9 +101695,392 @@ export function isReservationEligibleForBreakfastOnDate(
   return { eligible: true, reason: null };
 }
 
+function registerBreakfastOrderTombstoneLocal(targetDb, order) {
+  if (!targetDb || !order) return;
+  const numId = Number(order.id);
+  if (numId) {
+    if (!Array.isArray(targetDb.deletedBreakfastOrderIds)) targetDb.deletedBreakfastOrderIds = [];
+    if (!targetDb.deletedBreakfastOrderIds.includes(numId)) {
+      targetDb.deletedBreakfastOrderIds.push(numId);
+      if (targetDb.deletedBreakfastOrderIds.length > 500) {
+        targetDb.deletedBreakfastOrderIds = targetDb.deletedBreakfastOrderIds.slice(-500);
+      }
+    }
+  }
+  const cleanRoom = String(order.roomNumber || order.flatNumber || "").trim().replace(/\D/g, "");
+  const cleanDate = String(order.date || order.deliveryDate || "").substring(0, 10);
+  if (cleanRoom && cleanDate) {
+    if (!Array.isArray(targetDb.deletedBreakfastOrderSignatures)) targetDb.deletedBreakfastOrderSignatures = [];
+    const sig = `${cleanRoom}|${cleanDate}|${String(order.createdAt || "").substring(0, 19)}`;
+    if (!targetDb.deletedBreakfastOrderSignatures.includes(sig)) {
+      targetDb.deletedBreakfastOrderSignatures.push(sig);
+      if (targetDb.deletedBreakfastOrderSignatures.length > 500) {
+        targetDb.deletedBreakfastOrderSignatures = targetDb.deletedBreakfastOrderSignatures.slice(-500);
+      }
+    }
+  }
+}
+
+function collectReservationPhonesLast8Local(resObj) {
+  const out = new Set();
+  if (!resObj) return out;
+  const candidates = [
+    resObj.guestPhone,
+    resObj.phone,
+    ...(Array.isArray(resObj.guests) ? resObj.guests.map(g => g?.phone || g?.whatsapp) : [])
+  ];
+  for (const raw of candidates) {
+    const d = String(raw || "").replace(/\D/g, "");
+    if (d.length >= 8) out.add(d.slice(-8));
+  }
+  return out;
+}
+
+function isReservationInactiveForBreakfastOps(resObj) {
+  if (!resObj) return true;
+  const st = String(resObj.status || "").toLowerCase().trim();
+  return (
+    st === "cancelada" ||
+    st === "cancelado" ||
+    st === "cancelled" ||
+    st === "no_show" ||
+    st === "noshow" ||
+    st === "expirada" ||
+    resObj.noShow === true ||
+    resObj.isNoShow === true ||
+    isPreReservationBlocked(resObj)
+  );
+}
+
+/**
+ * Reconciliação canônica e deduplicação de pedidos de café da manhã:
+ * - Garante que pedidos pendentes/futuros de reservas que trocaram de flat apontem sempre para o flat ativo.
+ * - Preserva cafés históricos já entregues no flat anterior (antes/no corte do split), vinculando-os ao segmento histórico (-T1).
+ * - Reconcilia pedidos manuais órfãos deixados no flat antigo após troca de flat.
+ * - Elimina qualquer duplicidade ativa (mesma reserva ativa + mesma data, ou mesmo quarto + mesma data),
+ *   registrando tombstones para impedir ressurreição em reinícios ou merges.
+ */
+export function reconcileAndDeduplicateBreakfastOrders(targetDb = db) {
+  if (!targetDb || !Array.isArray(targetDb.breakfastOrders) || targetDb.breakfastOrders.length === 0) {
+    return false;
+  }
+  const reservations = Array.isArray(targetDb.reservations) ? targetDb.reservations : [];
+  let changed = false;
+  const nowIso = new Date().toISOString();
+
+  const findResByOrderRef = (order) => {
+    if (!order) return null;
+    const oId = order.reservationId != null && order.reservationId !== "" ? Number(order.reservationId) : null;
+    const oCode = order.reservationCode ? String(order.reservationCode).trim().toUpperCase() : "";
+    if (!oId && !oCode) return null;
+    return (
+      reservations.find(
+        r =>
+          r &&
+          ((oId && Number(r.id) === oId) ||
+            (oCode && String(r.code || r.reservationCode || "").trim().toUpperCase() === oCode))
+      ) || null
+    );
+  };
+
+  const getActiveResForGroup = (rawRes) => {
+    if (!rawRes) return null;
+    if (rawRes.isRoomMoveHistoricalSegment || rawRes.roomMoveGroupId) {
+      return getActiveRoomMoveReservation(targetDb, rawRes) || rawRes;
+    }
+    return rawRes;
+  };
+
+  const getPastSegmentForFlat = (rawRes, roomStr) => {
+    if (!rawRes || !roomStr) return null;
+    const segs = rawRes.roomMoveGroupId ? getRoomMoveGroupReservations(targetDb, rawRes) : [rawRes];
+    return (
+      segs.find(
+        s => s && s.isRoomMoveHistoricalSegment && String(s.flatNumber || "").trim() === String(roomStr).trim()
+      ) || null
+    );
+  };
+
+  const hasActiveResInRoomOnDate = (roomStr, dateStr) => {
+    if (!roomStr || !dateStr) return false;
+    return reservations.some(r => {
+      if (!r || r.isRoomMoveHistoricalSegment || isReservationInactiveForBreakfastOps(r)) return false;
+      if (String(r.flatNumber || "").trim() !== String(roomStr).trim()) return false;
+      return Boolean(r.checkinDate && r.checkoutDate && dateStr >= r.checkinDate && dateStr <= r.checkoutDate && !r.earlyCheckout && !r.checkoutDone && r.status !== "completed" && r.status !== "checked_out");
+    });
+  };
+
+  const normName = (v) =>
+    String(v || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  // Passo 1: Alinhamento de flat e vínculo de pedidos órfãos ou desalinhados pós-troca de flat
+  for (const order of targetDb.breakfastOrders) {
+    if (!order) continue;
+    const oDate = String(order.date || order.deliveryDate || "").substring(0, 10);
+    const oRoom = String(order.roomNumber || order.flatNumber || "").trim();
+    const st = String(order.status || "").toLowerCase().trim();
+    const isCancelled = st === "cancelled" || st === "cancelado";
+    const isServed = st === "delivered" || st === "ready";
+    if (!oDate || isCancelled) continue;
+
+    const rawRes = findResByOrderRef(order);
+    if (rawRes) {
+      const activeRes = getActiveResForGroup(rawRes);
+      const activeFlatNum = String(activeRes?.flatNumber || "").trim();
+      const cutDate = String(activeRes?.roomMoveCutDate || rawRes?.roomMoveCutDate || "").substring(0, 10);
+
+      // Caso histórico legítimo: café já entregue/pronto no flat antigo na data <= data de corte do split
+      const isGenuineHistoricalServed = Boolean(
+        isServed &&
+        cutDate &&
+        oDate <= cutDate &&
+        activeFlatNum &&
+        oRoom &&
+        oRoom !== activeFlatNum
+      );
+      if (isGenuineHistoricalServed) {
+        const pastSeg = getPastSegmentForFlat(rawRes, oRoom);
+        if (pastSeg) {
+          if (Number(order.reservationId) !== Number(pastSeg.id) || String(order.reservationCode || "") !== String(pastSeg.code || "") || !order.isHistoricalRoomMoveOrder) {
+            order.reservationId = pastSeg.id;
+            order.reservationCode = pastSeg.code || pastSeg.reservationCode || order.reservationCode;
+            order.isHistoricalRoomMoveOrder = true;
+            order.updatedAt = nowIso;
+            changed = true;
+          }
+        }
+        continue;
+      }
+
+      // Se a reserva ativa está em outro flat (ex: mudou 211 -> 907) e o pedido está no flat antigo:
+      if (
+        activeRes &&
+        !activeRes.isRoomMoveHistoricalSegment &&
+        !isReservationInactiveForBreakfastOps(activeRes) &&
+        activeFlatNum &&
+        oRoom !== activeFlatNum
+      ) {
+        const inActivePeriod = Boolean(
+          (!activeRes.checkinDate || oDate >= activeRes.checkinDate) &&
+          (!activeRes.checkoutDate || oDate <= activeRes.checkoutDate)
+        );
+        const afterCutOrMovable = !cutDate || oDate > cutDate || (oDate === cutDate && !isServed);
+        if (inActivePeriod && afterCutOrMovable) {
+          const alreadyHasOrderOnActiveFlat = targetDb.breakfastOrders.some(other => {
+            if (!other || other === order || other.isHistoricalRoomMoveOrder) return false;
+            const otherSt = String(other.status || "").toLowerCase().trim();
+            if (otherSt === "cancelled" || otherSt === "cancelado") return false;
+            if (String(other.date || other.deliveryDate || "").substring(0, 10) !== oDate) return false;
+            const otherRes = findResByOrderRef(other);
+            const otherActive = otherRes ? getActiveResForGroup(otherRes) : null;
+            return Boolean(
+              String(other.roomNumber || other.flatNumber || "").trim() === activeFlatNum &&
+              ((otherActive && Number(otherActive.id) === Number(activeRes.id)) || !otherRes)
+            );
+          });
+
+          if (!alreadyHasOrderOnActiveFlat) {
+            order.movedFromRoomNumber = oRoom;
+            order.roomNumber = activeFlatNum;
+            order.flatNumber = activeFlatNum;
+            if (activeRes.flatId != null) order.flatId = activeRes.flatId;
+            order.reservationId = activeRes.id;
+            if (activeRes.code || activeRes.reservationCode) {
+              order.reservationCode = activeRes.code || activeRes.reservationCode;
+            }
+            delete order.isHistoricalRoomMoveOrder;
+            order.updatedAt = nowIso;
+            changed = true;
+          } else {
+            // Já existe pedido no flat ativo: vincula ao activeRes para o Passo 2 eliminar esta cópia fantasma do flat antigo
+            order.reservationId = activeRes.id;
+            if (activeRes.code || activeRes.reservationCode) {
+              order.reservationCode = activeRes.code || activeRes.reservationCode;
+            }
+            delete order.isHistoricalRoomMoveOrder;
+            changed = true;
+          }
+        }
+      }
+      continue;
+    }
+
+    // Pedido manual sem reservationId/reservationCode que ficou órfão no flat antigo após troca
+    if (!isServed && oRoom && !hasActiveResInRoomOnDate(oRoom, oDate)) {
+      const oPhoneDigits = String(order.phone || "").replace(/\D/g, "");
+      const oPhone8 = oPhoneDigits.length >= 8 ? oPhoneDigits.slice(-8) : "";
+      const oNameNorm = normName(order.clientName);
+      const oFirstToken = oNameNorm ? oNameNorm.split(" ")[0] : "";
+
+      const candidateMovedRes = reservations.find(r => {
+        if (!r || r.isRoomMoveHistoricalSegment || isReservationInactiveForBreakfastOps(r)) return false;
+        if (String(r.flatNumber || "").trim() === oRoom) return false;
+        if (!r.checkinDate || !r.checkoutDate || oDate < r.checkinDate || oDate > r.checkoutDate) return false;
+        if (r.earlyCheckout || r.checkoutDone || r.status === "completed" || r.status === "checked_out") return false;
+        const wasMovedFromORoom =
+          String(r.transferredFromFlatNumber || "").trim() === oRoom ||
+          Boolean(
+            r.roomMoveGroupId &&
+            reservations.some(
+              seg => seg && seg.isRoomMoveHistoricalSegment && String(seg.roomMoveGroupId || "") === String(r.roomMoveGroupId) && String(seg.flatNumber || "").trim() === oRoom
+            )
+          );
+        const rPhones8 = collectReservationPhonesLast8Local(r);
+        const phoneMatch = Boolean(oPhone8 && rPhones8.has(oPhone8));
+        const rNameNorm = normName(r.guestName);
+        const nameMatch = Boolean(
+          oNameNorm &&
+          rNameNorm &&
+          (oNameNorm === rNameNorm ||
+            (oFirstToken.length >= 3 && (rNameNorm.startsWith(oFirstToken + " ") || rNameNorm === oFirstToken)))
+        );
+        if (wasMovedFromORoom && (phoneMatch || nameMatch || (!oPhone8 && !oNameNorm))) return true;
+        // Mesmo sem roomMoveGroup (ex: cancelou 211 e criou nova reserva em 907 para a mesma pessoa no mesmo dia)
+        if (phoneMatch && (nameMatch || !oNameNorm)) return true;
+        return false;
+      });
+
+      if (candidateMovedRes) {
+        const destFlat = String(candidateMovedRes.flatNumber || "").trim();
+        if (!hasReservationBreakfast(candidateMovedRes)) {
+          order.status = "cancelled";
+          order.cancelReason = `Reserva transferida para Flat ${destFlat} sem café da manhã incluso`;
+          order.updatedAt = nowIso;
+          changed = true;
+        } else {
+          order.movedFromRoomNumber = oRoom;
+          order.reservationId = candidateMovedRes.id;
+          order.reservationCode = candidateMovedRes.code || candidateMovedRes.reservationCode || null;
+          const alreadyHasOnDest = targetDb.breakfastOrders.some(
+            other =>
+              other &&
+              other !== order &&
+              other.status !== "cancelled" &&
+              String(other.date || other.deliveryDate || "").substring(0, 10) === oDate &&
+              (String(other.roomNumber || other.flatNumber || "").trim() === destFlat ||
+                (other.reservationId != null && Number(other.reservationId) === Number(candidateMovedRes.id)))
+          );
+          if (!alreadyHasOnDest && destFlat) {
+            order.roomNumber = destFlat;
+            order.flatNumber = destFlat;
+            if (candidateMovedRes.flatId != null) order.flatId = candidateMovedRes.flatId;
+          }
+          order.updatedAt = nowIso;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // Passo 2: Deduplicação estrita por (reserva ativa + data) e por (quarto + data)
+  const statusRank = (s) => {
+    const k = String(s || "").toLowerCase().trim();
+    if (k === "delivered") return 4;
+    if (k === "ready") return 3;
+    if (k === "in_production") return 2;
+    if (k === "pending" || k === "scheduled" || k === "") return 1;
+    return 0;
+  };
+
+  const toRemove = new Set();
+
+  // 2a. Mesmo grupo de reserva ativa + mesma data (nunca pode haver 2 pedidos ativos para a mesma reserva na mesma manhã)
+  const byActiveResDate = new Map();
+  for (const order of targetDb.breakfastOrders) {
+    if (!order || order.isHistoricalRoomMoveOrder) continue;
+    const st = String(order.status || "").toLowerCase().trim();
+    if (st === "cancelled" || st === "cancelado") continue;
+    const oDate = String(order.date || order.deliveryDate || "").substring(0, 10);
+    if (!oDate) continue;
+    const rawRes = findResByOrderRef(order);
+    const activeRes = rawRes ? getActiveResForGroup(rawRes) : null;
+    const resKey = activeRes?.id != null
+      ? `RESID:${activeRes.id}`
+      : (activeRes?.code
+          ? `RESCODE:${String(activeRes.code).trim().toUpperCase()}`
+          : (order.reservationId != null
+              ? `RESID:${order.reservationId}`
+              : (order.reservationCode ? `RESCODE:${String(order.reservationCode).trim().toUpperCase()}` : null)));
+    if (!resKey) continue;
+    const grpKey = `${resKey}|${oDate}`;
+    if (!byActiveResDate.has(grpKey)) byActiveResDate.set(grpKey, { activeRes, orders: [] });
+    byActiveResDate.get(grpKey).orders.push(order);
+  }
+
+  for (const { activeRes, orders } of byActiveResDate.values()) {
+    if (orders.length <= 1) continue;
+    const targetFlatNum = activeRes?.flatNumber ? String(activeRes.flatNumber).trim() : "";
+    orders.sort((a, b) => {
+      if (targetFlatNum) {
+        const aOnActive = String(a.roomNumber || a.flatNumber || "").trim() === targetFlatNum ? 1 : 0;
+        const bOnActive = String(b.roomNumber || b.flatNumber || "").trim() === targetFlatNum ? 1 : 0;
+        if (aOnActive !== bOnActive) return bOnActive - aOnActive;
+      }
+      const stDiff = statusRank(b.status) - statusRank(a.status);
+      if (stDiff !== 0) return stDiff;
+      const tsA = String(a.updatedAt || a.createdAt || "");
+      const tsB = String(b.updatedAt || b.createdAt || "");
+      if (tsA !== tsB) return tsB.localeCompare(tsA);
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+    for (let i = 1; i < orders.length; i++) {
+      toRemove.add(orders[i]);
+      registerBreakfastOrderTombstoneLocal(targetDb, orders[i]);
+    }
+  }
+
+  // 2b. Mesmo quarto + mesma data (garante 1 único pedido ativo por flat/manhã)
+  const byRoomDate = new Map();
+  for (const order of targetDb.breakfastOrders) {
+    if (!order || toRemove.has(order)) continue;
+    const st = String(order.status || "").toLowerCase().trim();
+    if (st === "cancelled" || st === "cancelado") continue;
+    const oDate = String(order.date || order.deliveryDate || "").substring(0, 10);
+    const oRoom = String(order.roomNumber || order.flatNumber || "").trim();
+    if (!oDate || !oRoom) continue;
+    const key = `${oRoom}|${oDate}`;
+    if (!byRoomDate.has(key)) byRoomDate.set(key, []);
+    byRoomDate.get(key).push(order);
+  }
+
+  for (const orders of byRoomDate.values()) {
+    if (orders.length <= 1) continue;
+    orders.sort((a, b) => {
+      const aHasRef = (a.reservationId || a.reservationCode) ? 1 : 0;
+      const bHasRef = (b.reservationId || b.reservationCode) ? 1 : 0;
+      if (aHasRef !== bHasRef) return bHasRef - aHasRef;
+      const stDiff = statusRank(b.status) - statusRank(a.status);
+      if (stDiff !== 0) return stDiff;
+      const tsA = String(a.updatedAt || a.createdAt || "");
+      const tsB = String(b.updatedAt || b.createdAt || "");
+      if (tsA !== tsB) return tsB.localeCompare(tsA);
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+    for (let i = 1; i < orders.length; i++) {
+      toRemove.add(orders[i]);
+      registerBreakfastOrderTombstoneLocal(targetDb, orders[i]);
+    }
+  }
+
+  if (toRemove.size > 0) {
+    targetDb.breakfastOrders = targetDb.breakfastOrders.filter(o => !toRemove.has(o));
+    changed = true;
+    console.log(`[Breakfast Dedup] Removido(s) ${toRemove.size} pedido(s) duplicado(s) de café da manhã.`);
+  }
+
+  return changed;
+}
+
 // GET /api/breakfast/orders?date=YYYY-MM-DD
 app.get("/api/breakfast/orders", (req, res) => {
   initBreakfastData();
+  const didDedupOrders = reconcileAndDeduplicateBreakfastOrders(db);
   const date = req.query.date || getTodayStr();
   const allOrders = db.breakfastOrders || [];
 
@@ -101501,22 +102097,24 @@ app.get("/api/breakfast/orders", (req, res) => {
     let matchingRes = null;
     if (order.reservationCode || order.reservationId) {
       matchingRes = (db.reservations || []).find(r =>
-        (order.reservationCode && (r.code === order.reservationCode || r.reservationCode === order.reservationCode)) ||
-        (order.reservationId && r.id === order.reservationId)
+        (order.reservationCode && String(r.code || r.reservationCode || "").trim().toUpperCase() === String(order.reservationCode).trim().toUpperCase()) ||
+        (order.reservationId && Number(r.id) === Number(order.reservationId))
       );
       if (!matchingRes) {
         order.status = "cancelled";
         order.cancelReason = "Reserva não consta no calendário do hotel (quarto alterado ou reserva excluída)";
       }
     } else if (order.roomNumber) {
-      // Prioriza reserva ativa (sem check-out) que cobre a data do café antes de cair em reservas com earlyCheckout
+      // Prioriza reserva ativa (sem segmento histórico de troca e sem check-out) que cobre a data do café
       matchingRes = (db.reservations || []).find(r =>
+        !r.isRoomMoveHistoricalSegment &&
         (String(r.flatNumber) === String(order.roomNumber) || r.flatId === Number(order.roomNumber)) &&
         r.checkinDate <= order.date &&
         r.checkoutDate >= order.date &&
         !r.earlyCheckout &&
         r.status !== "cancelada" && r.status !== "cancelled"
       ) || (db.reservations || []).find(r =>
+        !r.isRoomMoveHistoricalSegment &&
         (String(r.flatNumber) === String(order.roomNumber) || r.flatId === Number(order.roomNumber)) &&
         r.checkinDate <= order.date &&
         ((r.originalCheckoutDate && r.originalCheckoutDate >= order.date) || r.checkoutDate >= order.date) &&
@@ -101525,6 +102123,18 @@ app.get("/api/breakfast/orders", (req, res) => {
     }
 
     if (matchingRes) {
+      // Segmento histórico (-T1 após troca de flat): preserva cafés já entregues até a data de corte e cancela pendentes remanescentes
+      if (matchingRes.isRoomMoveHistoricalSegment === true) {
+        const oStLow = String(order.status || "").toLowerCase().trim();
+        const isServedHist = oStLow === "delivered" || oStLow === "ready" || Boolean(order.isHistoricalRoomMoveOrder);
+        if (isServedHist && (!matchingRes.checkoutDate || order.date <= matchingRes.checkoutDate)) {
+          return;
+        }
+        order.status = "cancelled";
+        order.cancelReason = `Reserva transferida do Flat ${matchingRes.flatNumber || order.roomNumber} para o Flat ${matchingRes.transferredToFlatNumber || "novo"}`;
+        return;
+      }
+
       const matchSt = String(matchingRes.status || "").toLowerCase().trim();
       const isResCancelled = matchSt === "cancelada" || matchSt === "cancelado" || matchSt === "cancelled";
       const isResNoShow = Boolean(matchSt === "no_show" || matchSt === "noshow" || matchingRes.noShow === true || matchingRes.isNoShow === true);
@@ -101532,6 +102142,11 @@ app.get("/api/breakfast/orders", (req, res) => {
       const isBeforeCheckin = order.date < matchingRes.checkinDate;
       const isAfterCheckout = order.date > matchingRes.checkoutDate;
       const hasBf = hasReservationBreakfast(matchingRes);
+      const isFlatMismatch = Boolean(
+        matchingRes.flatNumber &&
+        order.roomNumber &&
+        String(matchingRes.flatNumber).trim() !== String(order.roomNumber).trim()
+      );
 
       // Checa estritamente se ESTA reserva teve check-out antecipado registrado OU check-out no próprio dia do café antes do horário de entrega
       const orderDeliveryTime = order.deliveryTime || "08:00";
@@ -101608,12 +102223,14 @@ app.get("/api/breakfast/orders", (req, res) => {
         };
       }
 
-      if (isResCancelled || isResNoShow || isResPreReservation || isBeforeCheckin || isAfterCheckout || !hasBf || isCheckoutTriggeredCancel) {
+      if (isResCancelled || isResNoShow || isResPreReservation || isBeforeCheckin || isAfterCheckout || !hasBf || isCheckoutTriggeredCancel || isFlatMismatch) {
         order.status = "cancelled";
         order.cancelReason = isResNoShow
           ? "Reserva marcada como No-Show no calendário do hotel"
-          : computeBreakfastCancellationReason(order, matchingRes, todayStr, nowBrl, db);
-      } else if (order.status === "cancelled" && !order.cancelledManually && (
+          : (isFlatMismatch
+              ? `Reserva transferida do Flat ${order.roomNumber} para o Flat ${matchingRes.flatNumber}`
+              : computeBreakfastCancellationReason(order, matchingRes, todayStr, nowBrl, db));
+      } else if (order.status === "cancelled" && !order.cancelledManually && !isFlatMismatch && (
         order.cancelledByCheckout ||
         order.checkoutWarningInfo ||
         order.cancelReason === "Pedido cancelado no calendário" ||
@@ -101638,7 +102255,7 @@ app.get("/api/breakfast/orders", (req, res) => {
       }
     }
   });
-  if (restoredAnyOrder || syncedRetroactive509) {
+  if (didDedupOrders || restoredAnyOrder || syncedRetroactive509) {
     saveDatabase();
   }
 
@@ -103948,20 +104565,31 @@ app.post("/api/breakfast/orders", (req, res) => {
   }
 
   const savedOrders = [];
+  const activeGroupSegs = activeRes?.roomMoveGroupId ? getRoomMoveGroupReservations(db, activeRes) : (activeRes ? [activeRes] : []);
   const normTargetCodes = new Set(
-    [activeRes?.code, activeRes?.reservationCode, reservationCode]
+    [
+      activeRes?.code,
+      activeRes?.reservationCode,
+      reservationCode,
+      ...activeGroupSegs.flatMap(s => [s?.code, s?.reservationCode])
+    ]
       .filter(Boolean)
       .map(c => String(c).trim().toUpperCase())
   );
-  const cleanRoomStr = String(roomNumber).trim();
+  const targetResIdSet = new Set(
+    [activeRes?.id, ...activeGroupSegs.map(s => s?.id)]
+      .filter(v => v != null)
+      .map(Number)
+  );
+  const cleanRoomStr = String(activeRes?.flatNumber || roomNumber).trim();
 
   for (const tDate of targetDates) {
-    // 1º: tenta casar pelo vínculo de reserva; 2º: casa pedido ativo do mesmo flat na mesma manhã (evita duplicidade entre pedido manual x link ou renovação no mesmo quarto)
+    // 1º: tenta casar pelo vínculo de reserva (incluindo grupo de troca de flat); 2º: casa pedido ativo do mesmo flat na mesma manhã
     let existingIndex = (db.breakfastOrders || []).findIndex(o => {
-      if (!o || o.date !== tDate) return false;
+      if (!o || o.date !== tDate || o.isHistoricalRoomMoveOrder) return false;
       const oCode = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
       if (oCode && normTargetCodes.has(oCode)) return true;
-      if (activeRes?.id && o.reservationId && Number(o.reservationId) === Number(activeRes.id)) return true;
+      if (o.reservationId != null && targetResIdSet.has(Number(o.reservationId))) return true;
       return false;
     });
     if (existingIndex < 0) {
@@ -103977,6 +104605,8 @@ app.post("/api/breakfast/orders", (req, res) => {
       const existing = db.breakfastOrders[existingIndex];
       existing.deliveryTime = deliveryTime || guestOrders?.[0]?.deliveryTime || "08:00";
       existing.roomNumber = cleanRoomStr;
+      existing.flatNumber = cleanRoomStr;
+      if (activeRes?.flatId != null) existing.flatId = activeRes.flatId;
       existing.clientName = clientName.trim();
       existing.guestCount = gCount;
       existing.isStandard = Boolean(isStandard);
@@ -103999,14 +104629,17 @@ app.post("/api/breakfast/orders", (req, res) => {
       existing.updatedAt = new Date().toISOString();
       savedOrders.push(existing);
 
-      // Higieniza eventuais pedidos ativos duplicados remanescentes do mesmo quarto e data
+      // Higieniza eventuais pedidos ativos duplicados remanescentes (mesmo quarto OU mesma reserva em flat anterior)
       db.breakfastOrders = (db.breakfastOrders || []).filter((o, idx) => {
         if (idx === existingIndex) return true;
-        if (o && o.date === tDate && String(o.roomNumber).trim() === cleanRoomStr && o.status !== "cancelled") {
-          if (!Array.isArray(db.deletedBreakfastOrderIds)) db.deletedBreakfastOrderIds = [];
-          if (o.id && !db.deletedBreakfastOrderIds.includes(Number(o.id))) {
-            db.deletedBreakfastOrderIds.push(Number(o.id));
-          }
+        if (!o || o.date !== tDate || o.status === "cancelled" || o.isHistoricalRoomMoveOrder) return true;
+        const oCode = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
+        const sameResDup =
+          (oCode && normTargetCodes.has(oCode)) ||
+          (o.reservationId != null && targetResIdSet.has(Number(o.reservationId)));
+        const sameRoomDup = String(o.roomNumber).trim() === cleanRoomStr;
+        if (sameRoomDup || sameResDup) {
+          registerBreakfastOrderTombstoneLocal(db, o);
           return false;
         }
         return true;
@@ -104017,6 +104650,8 @@ app.post("/api/breakfast/orders", (req, res) => {
         date: tDate,
         deliveryTime: deliveryTime || guestOrders?.[0]?.deliveryTime || "08:00",
         roomNumber: cleanRoomStr,
+        flatNumber: cleanRoomStr,
+        ...(activeRes?.flatId != null ? { flatId: activeRes.flatId } : {}),
         clientName: clientName.trim(),
         guestCount: gCount,
         isStandard: Boolean(isStandard),
@@ -104083,11 +104718,13 @@ app.post("/api/breakfast/orders", (req, res) => {
 
   createNotification({
     category: "breakfast",
-    title: `☕ Pedido de Café ${targetDates.length > 1 ? `(${targetDates.length} dias)` : ''} - Apt ${roomNumber}`,
+    title: `☕ Pedido de Café ${targetDates.length > 1 ? `(${targetDates.length} dias)` : ''} - Apt ${cleanRoomStr}`,
     message: `${clientName} agendou café para ${targetDates.join(", ")} às ${deliveryTime || '08:00'} (${gCount} ${gCount === 1 ? 'pessoa' : 'pessoas'})`,
     severity: "info",
     metadata: {
-      roomNumber: String(roomNumber),
+      orderId: savedOrders[0]?.id || null,
+      orderIds: savedOrders.map(o => o.id).filter(Boolean),
+      roomNumber: String(cleanRoomStr),
       deliveryTime: deliveryTime || guestOrders?.[0]?.deliveryTime || "08:00",
       guestCount: gCount,
       dates: targetDates,
@@ -104243,6 +104880,8 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
   if (existingIdx >= 0) {
     const existing = db.breakfastOrders[existingIdx];
     existing.roomNumber = cleanRoomStr || existing.roomNumber;
+    existing.flatNumber = cleanRoomStr || existing.flatNumber || existing.roomNumber;
+    if (repeatRes?.flatId != null) existing.flatId = repeatRes.flatId;
     existing.deliveryTime = timeToUse;
     existing.clientName = original.clientName || existing.clientName;
     existing.guestCount = original.guestCount || existing.guestCount;
@@ -104269,6 +104908,8 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
       ...original,
       id: db.breakfastOrders.length > 0 ? Math.max(...db.breakfastOrders.map(o => Number(o.id) || 0)) + 1 : 1,
       roomNumber: cleanRoomStr || original.roomNumber,
+      flatNumber: cleanRoomStr || original.flatNumber || original.roomNumber,
+      ...(repeatRes?.flatId != null ? { flatId: repeatRes.flatId } : {}),
       date: dateToUse,
       deliveryTime: timeToUse,
       status: "pending",
@@ -104282,8 +104923,10 @@ app.post("/api/breakfast/orders/repeat", (req, res) => {
       createdAt: new Date().toISOString()
     };
     delete savedOrder.updatedAt;
+    delete savedOrder.isHistoricalRoomMoveOrder;
     db.breakfastOrders.unshift(savedOrder);
   }
+  reconcileAndDeduplicateBreakfastOrders(db);
 
   if (typeof invalidateRequestsForDateCache === "function") invalidateRequestsForDateCache();
   saveDatabase();
@@ -104377,20 +105020,213 @@ app.delete("/api/breakfast/orders/:id", (req, res) => {
   res.json({ success: true, message: "Pedido cancelado com sucesso." });
 });
 
+/**
+ * Validação estrita de elegibilidade para disparo de notificação WhatsApp de café da manhã
+ * (em produção / a caminho). Garante que o hóspede NUNCA receba aviso de entrega para um flat
+ * antigo, segmento histórico de troca de quarto (-T1), pedido cancelado ou flat sem reserva ativa.
+ */
+export function validateBreakfastOrderWhatsappEligibility(
+  targetDb,
+  order,
+  { type = "on_the_way", force = false, cleanPhone = "" } = {}
+) {
+  if (!order) {
+    return { allowed: false, statusCode: 404, blocked: true, code: "ORDER_NOT_FOUND", error: "Pedido não encontrado." };
+  }
+  const orderStatusLow = String(order.status || "").toLowerCase().trim();
+  if (orderStatusLow === "cancelled" || orderStatusLow === "cancelado") {
+    return {
+      allowed: false,
+      statusCode: 409,
+      blocked: true,
+      code: "ORDER_CANCELLED",
+      error: `Notificação bloqueada: o pedido do Apt ${order.roomNumber} está cancelado${order.cancelReason ? ` (${order.cancelReason})` : ""}.`
+    };
+  }
+
+  const reservations = Array.isArray(targetDb?.reservations) ? targetDb.reservations : [];
+  const orderDate = String(order.date || order.deliveryDate || "").substring(0, 10);
+  const orderRoom = String(order.roomNumber || order.flatNumber || "").trim();
+  const nowBrl = getBrasiliaNow();
+  const todayStr = nowBrl.date;
+  const orderDeliveryTime = order.deliveryTime || "08:00";
+
+  const isResActiveForDateOnRoom = (rv) => {
+    if (!rv || rv.isRoomMoveHistoricalSegment) return false;
+    if (isReservationInactiveForBreakfastOps(rv)) return false;
+    if (orderDate && rv.checkinDate && orderDate < rv.checkinDate) return false;
+    if (orderDate && rv.checkoutDate && orderDate > rv.checkoutDate) return false;
+    const isCompletedOrCheckedOut = Boolean(
+      rv.earlyCheckout ||
+      rv.checkoutDone ||
+      rv.status === "completed" ||
+      rv.status === "checked_out" ||
+      rv.actualCheckoutAt
+    );
+    if (isCompletedOrCheckedOut) {
+      const actualCheckoutBrlDate = rv.actualCheckoutAt
+        ? new Date(new Date(rv.actualCheckoutAt).getTime() - 3 * 3600 * 1000).toISOString().substring(0, 10)
+        : (rv.earlyCheckoutDate ? String(rv.earlyCheckoutDate).substring(0, 10) : null);
+      const checkoutTimeCandidate = rv.earlyCheckoutTime || rv.actualCheckoutTime || "";
+      if (actualCheckoutBrlDate && orderDate && actualCheckoutBrlDate < orderDate) return false;
+      if (actualCheckoutBrlDate && orderDate && actualCheckoutBrlDate === orderDate && checkoutTimeCandidate && isTimeBefore(checkoutTimeCandidate, orderDeliveryTime)) {
+        return false;
+      }
+      if (!actualCheckoutBrlDate && orderDate && orderDate >= todayStr) return false;
+    }
+    return true;
+  };
+
+  const phoneDigits8 = (() => {
+    const d = String(cleanPhone || order.phone || "").replace(/\D/g, "");
+    return d.length >= 8 ? d.slice(-8) : "";
+  })();
+
+  const rawLinkedRes = (order.reservationId != null || order.reservationCode)
+    ? reservations.find(
+        rv =>
+          rv &&
+          ((order.reservationId != null && String(rv.id) === String(order.reservationId)) ||
+            (order.reservationCode && String(rv.code || rv.reservationCode || "").trim().toUpperCase() === String(order.reservationCode).trim().toUpperCase()))
+      ) || null
+    : null;
+
+  let resolvedActiveRes = null;
+
+  if (rawLinkedRes) {
+    const activeGroupRes = (rawLinkedRes.isRoomMoveHistoricalSegment || rawLinkedRes.roomMoveGroupId)
+      ? (getActiveRoomMoveReservation(targetDb, rawLinkedRes) || rawLinkedRes)
+      : rawLinkedRes;
+    const activeFlat = String(activeGroupRes?.flatNumber || "").trim();
+
+    if (rawLinkedRes.isRoomMoveHistoricalSegment || (activeFlat && orderRoom && activeFlat !== orderRoom)) {
+      return {
+        allowed: false,
+        statusCode: 409,
+        blocked: true,
+        code: "RESERVATION_MOVED_TO_ANOTHER_FLAT",
+        activeFlatNumber: activeFlat || null,
+        error: activeFlat && activeFlat !== orderRoom
+          ? `Notificação bloqueada: este pedido aponta para o Flat ${orderRoom}, mas a reserva ativa de ${activeGroupRes?.guestName || order.clientName} está no Flat ${activeFlat}. Envie a notificação apenas no pedido do Flat ${activeFlat}.`
+          : `Notificação bloqueada: o pedido do Flat ${orderRoom} pertence a um segmento histórico anterior à troca de apartamento.`
+      };
+    }
+
+    if (!isResActiveForDateOnRoom(activeGroupRes)) {
+      return {
+        allowed: false,
+        statusCode: 409,
+        blocked: true,
+        code: "RESERVATION_NOT_ACTIVE_FOR_FLAT",
+        error: `Notificação bloqueada: a reserva vinculada ao Flat ${orderRoom} não está ativa para a data ${orderDate || "informada"} (cancelada, check-out concluído ou fora do período).`
+      };
+    }
+    resolvedActiveRes = activeGroupRes;
+  } else {
+    const activeResInOrderRoom = reservations.find(
+      rv => String(rv?.flatNumber || "").trim() === orderRoom && isResActiveForDateOnRoom(rv)
+    ) || null;
+
+    const otherActiveResByPhone = phoneDigits8
+      ? reservations.find(
+          rv =>
+            String(rv?.flatNumber || "").trim() !== orderRoom &&
+            isResActiveForDateOnRoom(rv) &&
+            collectReservationPhonesLast8Local(rv).has(phoneDigits8)
+        ) || null
+      : null;
+
+    if (!activeResInOrderRoom) {
+      if (otherActiveResByPhone) {
+        return {
+          allowed: false,
+          statusCode: 409,
+          blocked: true,
+          code: "GUEST_ACTIVE_IN_ANOTHER_FLAT",
+          activeFlatNumber: String(otherActiveResByPhone.flatNumber || ""),
+          error: `Notificação bloqueada: não há reserva ativa no Flat ${orderRoom} para ${orderDate}. Este hóspede possui reserva ativa no Flat ${otherActiveResByPhone.flatNumber}.`
+        };
+      }
+      return {
+        allowed: false,
+        statusCode: 409,
+        blocked: true,
+        code: "NO_ACTIVE_RESERVATION_IN_FLAT",
+        error: `Notificação bloqueada: não existe reserva ativa no Flat ${orderRoom} para ${orderDate || "esta data"}.`
+      };
+    }
+
+    // Se o telefone do pedido não bate com o ocupante atual do flat e pertence a uma reserva ativa em OUTRO flat
+    // (ex: hóspede antigo mudou de 211 para 907 e um novo hóspede entrou no 211), bloqueia envio cruzado!
+    if (phoneDigits8 && otherActiveResByPhone && !collectReservationPhonesLast8Local(activeResInOrderRoom).has(phoneDigits8)) {
+      return {
+        allowed: false,
+        statusCode: 409,
+        blocked: true,
+        code: "PHONE_BELONGS_TO_OTHER_ACTIVE_FLAT",
+        activeFlatNumber: String(otherActiveResByPhone.flatNumber || ""),
+        error: `Notificação bloqueada: este WhatsApp pertence à reserva ativa do Flat ${otherActiveResByPhone.flatNumber}, não ao ocupante atual do Flat ${orderRoom}.`
+      };
+    }
+    resolvedActiveRes = activeResInOrderRoom;
+  }
+
+  // Anti-duplicação: se outro pedido da mesma reserva ativa na mesma data já enviou este mesmo aviso
+  if (!force && resolvedActiveRes && orderDate) {
+    const resIdStr = resolvedActiveRes.id != null ? String(resolvedActiveRes.id) : "";
+    const resCodeUpper = String(resolvedActiveRes.code || resolvedActiveRes.reservationCode || "").trim().toUpperCase();
+    const siblingAlreadyNotified = (targetDb.breakfastOrders || []).find(other => {
+      if (!other || Number(other.id) === Number(order.id)) return false;
+      if (String(other.date || other.deliveryDate || "").substring(0, 10) !== orderDate) return false;
+      const sameRes =
+        (resIdStr && other.reservationId != null && String(other.reservationId) === resIdStr) ||
+        (resCodeUpper && other.reservationCode && String(other.reservationCode).trim().toUpperCase() === resCodeUpper);
+      if (!sameRes) return false;
+      return Boolean(type === "in_production" ? other.inProductionNotifiedAt : other.onTheWayNotifiedAt);
+    });
+    if (siblingAlreadyNotified) {
+      return {
+        allowed: false,
+        statusCode: 409,
+        blocked: true,
+        code: "DUPLICATE_NOTIFICATION_SAME_RESERVATION",
+        error: `Notificação bloqueada: este aviso de café já foi enviado para a reserva ativa (${resolvedActiveRes.code || resolvedActiveRes.id}) no Flat ${siblingAlreadyNotified.roomNumber} na data ${orderDate}.`
+      };
+    }
+  }
+
+  return { allowed: true, linkedRes: resolvedActiveRes };
+}
+
 // POST /api/breakfast/orders/:id/whatsapp (Disparo direto via WhatsApp API oficial / Z-API)
 app.post("/api/breakfast/orders/:id/whatsapp", async (req, res) => {
   initBreakfastData();
   const id = Number(req.params.id);
   const order = db.breakfastOrders.find(o => o.id === id);
-  if (!order) return res.status(404).json({ error: "Pedido não encontrado" });
+  if (!order) return res.status(404).json({ error: "Pedido não encontrado", blocked: true });
 
   const rawPhone = order.phone || "";
   const cleanPhone = cleanWhatsAppPhone(rawPhone) || rawPhone.replace(/\D/g, "");
   if (!cleanPhone) {
-    return res.status(400).json({ error: "O pedido não possui telefone/WhatsApp válido cadastrado." });
+    return res.status(400).json({ error: "O pedido não possui telefone/WhatsApp válido cadastrado.", blocked: true });
   }
 
-  const linkedRes = (db.reservations || []).find(rv =>
+  const type = req.body?.type === "in_production" ? "in_production" : "on_the_way";
+  const elig = validateBreakfastOrderWhatsappEligibility(db, order, {
+    type,
+    force: Boolean(req.body?.force),
+    cleanPhone
+  });
+  if (!elig.allowed) {
+    return res.status(elig.statusCode || 409).json({
+      error: elig.error,
+      blocked: true,
+      code: elig.code,
+      activeFlatNumber: elig.activeFlatNumber || null
+    });
+  }
+
+  const linkedRes = elig.linkedRes || (db.reservations || []).find(rv =>
     rv &&
     ((order.reservationId !== undefined && order.reservationId !== null && String(rv.id) === String(order.reservationId)) ||
      (order.reservationCode && String(rv.code || rv.reservationCode || "").trim().toUpperCase() === String(order.reservationCode).trim().toUpperCase()))
@@ -104402,12 +105238,12 @@ app.post("/api/breakfast/orders/:id/whatsapp", async (req, res) => {
     });
     if (!bfPhoneElig.phoneAllowedForStay) {
       return res.status(400).json({
-        error: "Este WhatsApp pertence ao solicitante da reserva (não-hóspede) ou está repetido em outro flat do pacote. Atualize o WhatsApp real do hóspede deste flat antes de enviar aviso do café."
+        error: "Este WhatsApp pertence ao solicitante da reserva (não-hóspede) ou está repetido em outro flat do pacote. Atualize o WhatsApp real do hóspede deste flat antes de enviar aviso do café.",
+        blocked: true
       });
     }
   }
 
-  const type = req.body?.type === "in_production" ? "in_production" : "on_the_way";
   const firstName = (order.clientName || "Hóspede").split(" ")[0];
 
   // Cooldown anti-clique-duplo (60s por pedido + tipo de aviso)
@@ -104461,7 +105297,9 @@ app.post("/api/breakfast/orders/:id/whatsapp", async (req, res) => {
   if (!db.whatsappHistory) db.whatsappHistory = [];
   db.whatsappHistory.push({
     id: `bfk_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-    reservationCode: order.reservationCode || null,
+    reservationCode: order.reservationCode || linkedRes?.code || null,
+    reservationId: order.reservationId || linkedRes?.id || null,
+    flatNumber: String(order.roomNumber || ""),
     guestName: order.clientName,
     guestPhone: cleanPhone,
     triggerEvent: type === "in_production" ? "breakfast_in_production" : "breakfast_on_the_way",
@@ -114543,6 +115381,12 @@ export async function confirmSundayUpsellPayment(r, paymentDetails = {}, options
       incomingRes.flatNumber = newIncomingFlatNum;
       if (chosenAltFlat.id != null) incomingRes.flatId = chosenAltFlat.id;
       incomingRes.updatedAt = paidIso;
+      syncBreakfastOrdersForRoomMove(targetDb, incomingRes, {
+        targetFlat: chosenAltFlat,
+        oldFlatNumber: oldIncomingFlat,
+        cutDate: incomingRes.checkinDate,
+        shouldSplit: false
+      });
       reallocatedIncomingInfo = {
         incomingRes,
         oldFlat: oldIncomingFlat,
@@ -116118,6 +116962,12 @@ function applyExpiredReservationReactivationGuard(r, targetDb = db, source = "Pa
     r.flatId = altFlat.id;
     r.flatNumber = String(altFlat.number);
     r.status = "confirmada";
+    syncBreakfastOrdersForRoomMove(targetDb, r, {
+      targetFlat: altFlat,
+      oldFlatNumber: oldFlat,
+      cutDate: r.checkinDate,
+      shouldSplit: false
+    });
     delete r.expiredAt;
     delete r.expiresAt;
     createNotification({
@@ -116409,8 +117259,15 @@ async function confirmReservationPayment(r, {
     if (extMeta.newFlatNumber && String(extMeta.newFlatNumber) !== String(r.flatNumber)) {
       const targetFlatObj = (db.flats || []).find(f => String(f.number) === String(extMeta.newFlatNumber));
       if (targetFlatObj) {
+        const prevFlatForExt = String(r.flatNumber || "");
         r.flatId = targetFlatObj.id;
         r.flatNumber = String(targetFlatObj.number);
+        syncBreakfastOrdersForRoomMove(db, r, {
+          targetFlat: targetFlatObj,
+          oldFlatNumber: prevFlatForExt,
+          cutDate: r.checkinDate,
+          shouldSplit: false
+        });
       }
     }
     if (!alreadyApplied) {
@@ -116497,6 +117354,7 @@ async function confirmReservationPayment(r, {
         if (isCard && isLastSeg && nextSegPaid > segTotal && segTotal > 0) {
           seg.basePixTotalAmount = seg.basePixTotalAmount || segTotal;
           seg.totalAmount = nextSegPaid;
+          seg.totalPrice = nextSegPaid;
           seg.cardTotalAmount = nextSegPaid;
         }
         const effSegTotal = Number(seg.totalAmount || 0);
@@ -116693,6 +117551,7 @@ async function confirmReservationPayment(r, {
   if (isCard && totalAmount > 0 && (cumulativePaid > totalAmount || isFullCustomCardSettlement)) {
     r.basePixTotalAmount = r.basePixTotalAmount || totalAmount;
     r.totalAmount = cumulativePaid;
+    r.totalPrice = cumulativePaid;
     r.cardTotalAmount = cumulativePaid;
   }
 
@@ -120049,9 +120908,37 @@ function computeReservationAccommodationAndConsumption(r, dbRef = db) {
     return segAccomm;
   };
 
-  const accommodationAmount = Math.round(
+  const baseGroupAccommodationAmount = Math.round(
     groupSegs.reduce((sum, seg) => sum + computeSegmentAccommodation(seg), 0) * 100
   ) / 100;
+
+  // Regra canônica (em nível do grupo para evitar dupla contagem em troca de flat):
+  // a NFS-e de hospedagem reflete SEMPRE o valor efetivamente pago pela hospedagem
+  // (ex.: cartão +5%: R$ 252 em vez de R$ 240; ou desconto aplicado na quitação), excluindo consumo Anserve.
+  const groupPaidBoletoCons = Math.round(
+    groupSegs.reduce((sum, seg) => sum + computePaidBoletoConsumptionForReservation(seg, dbRef), 0) * 100
+  ) / 100;
+  const groupSyntheticRes = groupSegs.length === 1
+    ? groupSegs[0]
+    : {
+        ...r,
+        totalAmount: baseGroupAccommodationAmount,
+        paidAmount: Math.round(
+          groupSegs.reduce((sum, seg) => sum + resolveReservationEffectivePaidAmount(seg), 0) * 100
+        ) / 100,
+        payments: groupSegs.flatMap(seg => (Array.isArray(seg.payments) ? seg.payments : [])),
+        paymentStatus: groupSegs.every(seg => ["pago_total", "pago", "paid", "pago_integralmente"].includes(String(seg?.paymentStatus || "").toLowerCase().trim()))
+          ? "pago_total"
+          : (r?.paymentStatus || "pendente"),
+        pendingStayExtension: groupSegs.find(seg => seg?.pendingStayExtension?.status === "pending_payment")?.pendingStayExtension || null
+      };
+  const accommodationAmount = resolveReservationFiscalValue(groupSyntheticRes, {
+    db: dbRef,
+    baseAccommodationAmount: baseGroupAccommodationAmount,
+    consumptionFromCharges,
+    paidBoletoConsumption: groupPaidBoletoCons,
+    respectManagerApproved: false
+  });
 
   const totalWithConsumption = Math.round((accommodationAmount + totalConsumption) * 100) / 100;
 
@@ -144315,16 +145202,28 @@ app.post("/api/minibar/auth-pin", (req, res) => {
       v: AUTH_SESSION_VERSION
     });
 
-    res.cookie(AUTH_COOKIE_NAME, token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      path: "/",
-      maxAge: matchedUser.role === "anserve_repositora" ? 18 * 3600 * 1000 : 7 * 24 * 3600 * 1000
-    });
+    const existingSessionUser = getAuthUser(req);
+    const preserveHigherSession = Boolean(
+      existingSessionUser &&
+        (existingSessionUser.role === "dev" ||
+          existingSessionUser.role === "admin" ||
+          existingSessionUser.role === "anserve_gestor") &&
+        matchedUser.role === "anserve_repositora"
+    );
+
+    if (!preserveHigherSession) {
+      res.cookie(AUTH_COOKIE_NAME, token, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === "production",
+        sameSite: "lax",
+        path: "/",
+        maxAge: matchedUser.role === "anserve_repositora" ? 18 * 3600 * 1000 : 7 * 24 * 3600 * 1000
+      });
+    }
 
     res.json({
       success: true,
+      preservedAdminSession: preserveHigherSession,
       shiftDate,
       shiftStartedAt,
       user: {

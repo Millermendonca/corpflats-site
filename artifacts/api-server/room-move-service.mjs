@@ -484,9 +484,13 @@ function computeSegmentFinancials(r) {
   const totalAmount = rawTotal > 0 ? rawTotal : round2(accommodationTotal + chargesTotal);
   const paySt = String(r?.paymentStatus || "").toLowerCase().trim();
   const isSettledStatus = ["pago_total", "pago", "paid", "pago_integralmente"].includes(paySt);
+  const paymentsSum = Array.isArray(r?.payments)
+    ? round2(r.payments.reduce((s, p) => s + Math.max(0, Number(p?.amount) || 0), 0))
+    : 0;
   const explicitPaid = r?.paidAmount != null ? round2(Number(r.paidAmount) || 0) : (r?.amountPaid != null ? round2(Number(r.amountPaid) || 0) : null);
-  const paidAmount = explicitPaid !== null ? explicitPaid : (isSettledStatus ? totalAmount : 0);
-  const pendingAmount = round2(Math.max(0, totalAmount - paidAmount));
+  const recordedPaid = round2(Math.max(explicitPaid !== null ? explicitPaid : 0, paymentsSum));
+  const paidAmount = recordedPaid > 0 ? recordedPaid : (explicitPaid !== null ? explicitPaid : (isSettledStatus ? totalAmount : 0));
+  const pendingAmount = isSettledStatus ? 0 : round2(Math.max(0, totalAmount - paidAmount));
   return {
     accommodationTotal,
     chargesTotal,
@@ -1158,42 +1162,261 @@ function upsertRoomMoveCutoffCleaningCard(db, { flatId, flatNumber, cutDate, lea
   return newCard;
 }
 
-function syncBreakfastOrdersForRoomMove(db, reservation, { targetFlat, cutDate, shouldSplit }) {
-  if (!Array.isArray(db?.breakfastOrders) || !reservation) return 0;
+function normalizePhoneDigitsLocal(raw) {
+  const digits = String(raw || "").replace(/\D/g, "");
+  return digits.length >= 8 ? digits.slice(-8) : "";
+}
+
+function normalizeGuestNameLocal(raw) {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function registerRemovedBreakfastOrderTombstone(db, order) {
+  if (!db || !order) return;
+  const numId = Number(order.id);
+  if (numId) {
+    if (!Array.isArray(db.deletedBreakfastOrderIds)) db.deletedBreakfastOrderIds = [];
+    if (!db.deletedBreakfastOrderIds.includes(numId)) {
+      db.deletedBreakfastOrderIds.push(numId);
+      if (db.deletedBreakfastOrderIds.length > 500) {
+        db.deletedBreakfastOrderIds = db.deletedBreakfastOrderIds.slice(-500);
+      }
+    }
+  }
+  const cleanRoom = String(order.roomNumber || order.flatNumber || "").trim().replace(/\D/g, "");
+  const cleanDate = normalizeDateStr(order.date);
+  if (cleanRoom && cleanDate) {
+    if (!Array.isArray(db.deletedBreakfastOrderSignatures)) db.deletedBreakfastOrderSignatures = [];
+    const sig = `${cleanRoom}|${cleanDate}|${String(order.createdAt || "").substring(0, 19)}`;
+    if (!db.deletedBreakfastOrderSignatures.includes(sig)) {
+      db.deletedBreakfastOrderSignatures.push(sig);
+      if (db.deletedBreakfastOrderSignatures.length > 500) {
+        db.deletedBreakfastOrderSignatures = db.deletedBreakfastOrderSignatures.slice(-500);
+      }
+    }
+  }
+}
+
+export function syncBreakfastOrdersForRoomMove(
+  db,
+  reservation,
+  { targetFlat, oldFlatNumber = null, cutDate = null, shouldSplit = false, pastSegment = null } = {}
+) {
+  if (!Array.isArray(db?.breakfastOrders) || !reservation || !targetFlat) return 0;
   const nowIso = getEffectiveDate().toISOString();
-  const targetNum = String(targetFlat.number);
+  const targetNum = String(targetFlat.number ?? targetFlat.flatNumber ?? targetFlat).trim();
+  const targetFlatId = targetFlat.id !== undefined ? targetFlat.id : (reservation.flatId ?? null);
+  const oldNum = String(oldFlatNumber || reservation.transferredFromFlatNumber || "").trim();
+  const effectiveCutDate = normalizeDateStr(cutDate || reservation.roomMoveCutDate || reservation.checkinDate || getTodayStrLocal());
+  const resCheckout = normalizeDateStr(reservation.checkoutDate);
+  const resCheckin = normalizeDateStr(reservation.checkinDate);
+
+  const resCodesUpper = new Set(
+    [reservation.code, reservation.reservationCode]
+      .filter(Boolean)
+      .map((c) => String(c).trim().toUpperCase())
+  );
+  const resIdNum = reservation.id != null ? Number(reservation.id) : null;
+
+  const resPhonesLast8 = new Set(
+    [
+      reservation.guestPhone,
+      reservation.phone,
+      ...(Array.isArray(reservation.guests) ? reservation.guests.map((g) => g?.phone || g?.whatsapp) : [])
+    ]
+      .map(normalizePhoneDigitsLocal)
+      .filter(Boolean)
+  );
+  const resGuestNorm = normalizeGuestNameLocal(reservation.guestName);
+  const resFirstToken = resGuestNorm ? resGuestNorm.split(" ")[0] : "";
+
   let updatedCount = 0;
 
   for (const o of db.breakfastOrders) {
     if (!o) continue;
-    const matchesById = o.reservationId != null && Number(o.reservationId) === Number(reservation.id);
-    const matchesByCode = Boolean(
-      o.reservationCode &&
-      ((reservation.code && String(o.reservationCode) === String(reservation.code)) ||
-        (reservation.reservationCode && String(o.reservationCode) === String(reservation.reservationCode)))
-    );
-    if (!matchesById && !matchesByCode) continue;
+    const oDate = normalizeDateStr(o.date || o.deliveryDate);
+    const oCodeUpper = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
+    const matchesById = resIdNum != null && o.reservationId != null && Number(o.reservationId) === resIdNum;
+    const matchesByCode = Boolean(oCodeUpper && resCodesUpper.has(oCodeUpper));
 
-    const orderDate = normalizeDateStr(o.date);
+    // Fallback seguro para pedidos manuais (sem reservationId/reservationCode) lançados no flat antigo
+    let matchesUnlinkedOnOldFlat = false;
+    if (!matchesById && !matchesByCode && !o.reservationId && !o.reservationCode && oldNum && oldNum !== targetNum) {
+      const oRoom = String(o.roomNumber || o.flatNumber || "").trim();
+      const inMoveWindow = Boolean(
+        oDate &&
+        (!effectiveCutDate || oDate >= effectiveCutDate) &&
+        (!resCheckout || oDate <= resCheckout)
+      );
+      if (oRoom === oldNum && inMoveWindow) {
+        const hasOtherActiveResInOldFlat = (db.reservations || []).some((other) => {
+          if (!other || Number(other.id) === resIdNum) return false;
+          if (pastSegment && Number(other.id) === Number(pastSegment.id)) return false;
+          if (other.isRoomMoveHistoricalSegment) return false;
+          const st = String(other.status || "").toLowerCase().trim();
+          if (["cancelada", "cancelado", "cancelled", "expirada", "no_show", "noshow"].includes(st)) return false;
+          if (String(other.flatNumber || "").trim() !== oldNum) return false;
+          const oIn = normalizeDateStr(other.checkinDate);
+          const oOut = normalizeDateStr(other.checkoutDate);
+          return Boolean(oIn && oOut && oDate >= oIn && oDate <= oOut);
+        });
+        if (!hasOtherActiveResInOldFlat) {
+          const oPhone8 = normalizePhoneDigitsLocal(o.phone);
+          const phoneMatches = Boolean(oPhone8 && resPhonesLast8.has(oPhone8));
+          const oNameNorm = normalizeGuestNameLocal(o.clientName);
+          const nameMatches = Boolean(
+            resGuestNorm &&
+            oNameNorm &&
+            (oNameNorm === resGuestNorm ||
+              (resFirstToken.length >= 3 && (oNameNorm.startsWith(resFirstToken + " ") || oNameNorm === resFirstToken || resGuestNorm.startsWith(oNameNorm + " "))))
+          );
+          if (phoneMatches || nameMatches || (!oPhone8 && !oNameNorm)) {
+            matchesUnlinkedOnOldFlat = true;
+          }
+        }
+      }
+    }
+
+    if (!matchesById && !matchesByCode && !matchesUnlinkedOnOldFlat) continue;
+
     const st = String(o.status || "").toLowerCase().trim();
-    const isMovableStatus = st === "pending" || st === "scheduled";
+    const isCancelled = st === "cancelled" || st === "cancelado";
+    const isServed = st === "delivered" || st === "ready";
+    const isMovableStatus = st === "" || st === "pending" || st === "scheduled" || st === "in_production";
 
     let shouldMoveOrder = false;
     if (shouldSplit) {
-      shouldMoveOrder = orderDate > cutDate || (orderDate === cutDate && isMovableStatus);
+      shouldMoveOrder = Boolean(
+        !isCancelled &&
+        (oDate > effectiveCutDate || (oDate === effectiveCutDate && isMovableStatus))
+      );
     } else {
-      shouldMoveOrder = orderDate > cutDate || isMovableStatus || normalizeDateStr(reservation.checkinDate) >= cutDate;
+      shouldMoveOrder = Boolean(
+        !isCancelled &&
+        (oDate > effectiveCutDate || isMovableStatus || (resCheckin && resCheckin >= effectiveCutDate))
+      );
     }
 
     if (shouldMoveOrder) {
+      const prevRoom = String(o.roomNumber || o.flatNumber || "").trim();
+      if (prevRoom && prevRoom !== targetNum) {
+        o.movedFromRoomNumber = prevRoom;
+      }
       o.roomNumber = targetNum;
       o.flatNumber = targetNum;
-      if (o.flatId !== undefined || targetFlat.id != null) o.flatId = targetFlat.id;
+      if (o.flatId !== undefined || targetFlatId != null) o.flatId = targetFlatId;
+      if (resIdNum != null) o.reservationId = reservation.id;
+      if (reservation.code || reservation.reservationCode) {
+        o.reservationCode = reservation.code || reservation.reservationCode;
+      }
+      delete o.isHistoricalRoomMoveOrder;
       o.updatedAt = nowIso;
       updatedCount += 1;
+    } else if (shouldSplit && pastSegment && oDate && effectiveCutDate && oDate <= effectiveCutDate && (isServed || oDate < effectiveCutDate)) {
+      // Preserva histórico de cafés já entregues/passados no flat anterior vinculados ao segmento histórico (-T1)
+      o.reservationId = pastSegment.id;
+      o.reservationCode = pastSegment.code || pastSegment.reservationCode || o.reservationCode;
+      o.isHistoricalRoomMoveOrder = true;
+      o.updatedAt = nowIso;
     }
   }
+
+  // Deduplicação estrita por (esta reserva + data): garante que nunca sobrem 2 pedidos ativos
+  // (ex: 1 no flat antigo + 1 no flat novo) para o mesmo hóspede na mesma manhã.
+  const statusRank = (s) => {
+    const k = String(s || "").toLowerCase().trim();
+    if (k === "delivered") return 4;
+    if (k === "ready") return 3;
+    if (k === "in_production") return 2;
+    if (k === "pending" || k === "scheduled" || k === "") return 1;
+    return 0;
+  };
+  const activeByDate = new Map();
+  for (const o of db.breakfastOrders) {
+    if (!o || o.isHistoricalRoomMoveOrder) continue;
+    const st = String(o.status || "").toLowerCase().trim();
+    if (st === "cancelled" || st === "cancelado") continue;
+    const oCodeUpper = o.reservationCode ? String(o.reservationCode).trim().toUpperCase() : "";
+    const belongsToRes =
+      (resIdNum != null && o.reservationId != null && Number(o.reservationId) === resIdNum) ||
+      Boolean(oCodeUpper && resCodesUpper.has(oCodeUpper));
+    if (!belongsToRes) continue;
+    const dtKey = normalizeDateStr(o.date || o.deliveryDate);
+    if (!dtKey) continue;
+    if (!activeByDate.has(dtKey)) activeByDate.set(dtKey, []);
+    activeByDate.get(dtKey).push(o);
+  }
+
+  const dupToRemove = new Set();
+  for (const [, list] of activeByDate.entries()) {
+    if (list.length <= 1) continue;
+    list.sort((a, b) => {
+      const aOnTarget = String(a.roomNumber || a.flatNumber || "").trim() === targetNum ? 1 : 0;
+      const bOnTarget = String(b.roomNumber || b.flatNumber || "").trim() === targetNum ? 1 : 0;
+      if (aOnTarget !== bOnTarget) return bOnTarget - aOnTarget;
+      const stDiff = statusRank(b.status) - statusRank(a.status);
+      if (stDiff !== 0) return stDiff;
+      const tsA = String(a.updatedAt || a.createdAt || "");
+      const tsB = String(b.updatedAt || b.createdAt || "");
+      if (tsA !== tsB) return tsB.localeCompare(tsA);
+      return (Number(b.id) || 0) - (Number(a.id) || 0);
+    });
+    for (let i = 1; i < list.length; i++) {
+      dupToRemove.add(list[i]);
+      registerRemovedBreakfastOrderTombstone(db, list[i]);
+    }
+  }
+  if (dupToRemove.size > 0) {
+    db.breakfastOrders = db.breakfastOrders.filter((o) => !dupToRemove.has(o));
+  }
+
   return updatedCount;
+}
+
+function syncQueuesForRoomMove(db, reservation, { targetFlat, pastSegment = null } = {}) {
+  if (!db || !reservation || !targetFlat) return;
+  const nowIso = getEffectiveDate().toISOString();
+  const targetNum = String(targetFlat.number);
+  const resIdStr = reservation.id != null ? String(reservation.id) : "";
+  const resCodes = new Set(
+    [reservation.code, reservation.reservationCode].filter(Boolean).map((c) => String(c).trim().toUpperCase())
+  );
+  const pastIdStr = pastSegment?.id != null ? String(pastSegment.id) : "";
+  const pastCodes = new Set(
+    [pastSegment?.code, pastSegment?.reservationCode].filter(Boolean).map((c) => String(c).trim().toUpperCase())
+  );
+
+  const syncList = (queue) => {
+    if (!Array.isArray(queue)) return;
+    for (const item of queue) {
+      if (!item || (item.status !== "scheduled" && item.status !== "pending" && item.status !== "pending_approval")) continue;
+      const qId = item.reservationId != null ? String(item.reservationId) : "";
+      const qCode = String(item.reservationCode || "").trim().toUpperCase();
+      if ((pastIdStr && qId === pastIdStr) || (qCode && pastCodes.has(qCode))) {
+        item.status = "cancelled";
+        item.error = "Cancelado: segmento histórico após troca de apartamento";
+        item.updatedAt = nowIso;
+        continue;
+      }
+      if ((resIdStr && qId === resIdStr) || (qCode && resCodes.has(qCode))) {
+        if (String(item.flatNumber || "") !== targetNum) {
+          item.flatNumber = targetNum;
+          if (targetFlat.id != null) item.flatId = targetFlat.id;
+          item._needsFlatRerender = true;
+          item.updatedAt = nowIso;
+        }
+      }
+    }
+  };
+
+  syncList(db.whatsappQueue);
+  syncList(db.emailQueue);
 }
 
 function mutateSingleReservationMove(db, r, {
@@ -2118,8 +2341,15 @@ export async function executeRoomMove(db, params = {}, deps = {}) {
   const syncCleaningFn = deps?.syncCleaningCardsForConfirmedReservation || defaultSyncCleaningCardsForConfirmedReservation;
   syncCleaningFn(db, r);
 
-  // Café da Manhã (somente por reservationId / reservationCode)
-  syncBreakfastOrdersForRoomMove(db, r, { targetFlat, cutDate, shouldSplit });
+  // Café da Manhã (por reservationId / reservationCode + fallback manual seguro, sem duplicar)
+  syncBreakfastOrdersForRoomMove(db, r, {
+    targetFlat,
+    oldFlatNumber: moveResult.oldFlatNumber,
+    cutDate,
+    shouldSplit,
+    pastSegment: moveResult.rPast
+  });
+  syncQueuesForRoomMove(db, r, { targetFlat, pastSegment: moveResult.rPast });
 
   // Callbacks externos & ARI sync
   if (typeof deps?.onAfterReservationRoomMoved === "function") {
@@ -2435,9 +2665,23 @@ export async function executeFlatSwap(db, params = {}, deps = {}) {
   syncCleaningFn(db, resA);
   syncCleaningFn(db, resB);
 
-  // ── 5. Sincronização de Café da Manhã estritamente por ID/código ───────────
-  syncBreakfastOrdersForRoomMove(db, resA, { targetFlat: flatB, cutDate, shouldSplit: shouldSplitA });
-  syncBreakfastOrdersForRoomMove(db, resB, { targetFlat: flatA, cutDate, shouldSplit: shouldSplitB });
+  // ── 5. Sincronização de Café da Manhã estritamente por ID/código + filas ──
+  syncBreakfastOrdersForRoomMove(db, resA, {
+    targetFlat: flatB,
+    oldFlatNumber: String(flatA.number),
+    cutDate,
+    shouldSplit: shouldSplitA,
+    pastSegment: moveA.rPast
+  });
+  syncBreakfastOrdersForRoomMove(db, resB, {
+    targetFlat: flatA,
+    oldFlatNumber: String(flatB.number),
+    cutDate,
+    shouldSplit: shouldSplitB,
+    pastSegment: moveB.rPast
+  });
+  syncQueuesForRoomMove(db, resA, { targetFlat: flatB, pastSegment: moveA.rPast });
+  syncQueuesForRoomMove(db, resB, { targetFlat: flatA, pastSegment: moveB.rPast });
 
   // ── 6. Callbacks externos & ARI sync ───────────────────────────────────────
   if (typeof deps?.onAfterReservationRoomMoved === "function") {
@@ -2741,16 +2985,29 @@ export function undoLastRoomMove(db, params = {}, deps = {}) {
   const syncCleaningFn = deps?.syncCleaningCardsForConfirmedReservation || defaultSyncCleaningCardsForConfirmedReservation;
   syncCleaningFn(db, r);
 
-  // 7. Restaura pedidos de café da manhã futuros/pendentes de volta para o flat de origem
+  // 7. Restaura pedidos de café da manhã futuros/pendentes de volta para o flat de origem e re-vincula histórico do rPast
   if (Array.isArray(db.breakfastOrders)) {
+    const rCodeUpper = String(r.code || r.reservationCode || "").trim().toUpperCase();
+    const pastCodeUpper = String(rPast.code || rPast.reservationCode || "").trim().toUpperCase();
     for (const o of db.breakfastOrders) {
       if (!o) continue;
+      const oCodeUpper = String(o.reservationCode || "").trim().toUpperCase();
+      const matchesPast =
+        (o.reservationId != null && Number(o.reservationId) === Number(rPast.id)) ||
+        (pastCodeUpper && oCodeUpper === pastCodeUpper);
+      if (matchesPast) {
+        o.reservationId = r.id;
+        o.reservationCode = r.code || r.reservationCode || o.reservationCode;
+        delete o.isHistoricalRoomMoveOrder;
+        o.updatedAt = nowIso;
+      }
       const matchesRes =
+        matchesPast ||
         (o.reservationId != null && Number(o.reservationId) === Number(r.id)) ||
-        (o.reservationCode && r.code && String(o.reservationCode) === String(r.code));
+        (rCodeUpper && oCodeUpper === rCodeUpper);
       if (!matchesRes) continue;
       const st = String(o.status || "").toLowerCase();
-      if (String(o.roomNumber) === currentFlatNumber && (o.date > cutDate || st === "pending" || st === "scheduled")) {
+      if (String(o.roomNumber) === currentFlatNumber && (o.date > cutDate || st === "pending" || st === "scheduled" || st === "in_production")) {
         o.roomNumber = restoredFlatNumber;
         o.flatNumber = restoredFlatNumber;
         if (o.flatId !== undefined || restoredFlatId != null) o.flatId = restoredFlatId;

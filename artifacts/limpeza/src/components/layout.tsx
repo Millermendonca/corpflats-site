@@ -177,10 +177,12 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   const logout = useLogout({
     mutation: {
-      onSuccess: () => {
+      onSettled: () => {
         unsubscribeWebPush().catch(() => {})
         clearQuickMenuSessionTrackers()
         try {
+          sessionStorage.removeItem("gfm_auth_user_session_v1")
+          localStorage.removeItem("gfm_auth_user_session_v1")
           localStorage.removeItem("corpflats_anserve_token")
           localStorage.removeItem("corpflats_anserve_shift_date")
           localStorage.removeItem("corpflats_anserve_shift_started_at")

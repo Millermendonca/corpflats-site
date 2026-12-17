@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useLocation } from "wouter"
 import { useLogin, useGetMe, getGetMeQueryKey } from "@workspace/api-client-react"
 import { useQueryClient } from "@tanstack/react-query"
@@ -16,7 +16,21 @@ export default function Login() {
   const [, setLocation] = useLocation()
   const queryClient = useQueryClient()
   const [errorMsg, setErrorMsg] = useState("")
-  const { data: user } = useGetMe()
+  const { data: user, isError, isFetching } = useGetMe({
+    query: {
+      staleTime: 0,
+      refetchOnMount: "always"
+    }
+  })
+
+  useEffect(() => {
+    if (isError || user === null) {
+      try {
+        sessionStorage.removeItem("gfm_auth_user_session_v1")
+        localStorage.removeItem("gfm_auth_user_session_v1")
+      } catch {}
+    }
+  }, [isError, user])
 
   const getRedirectDateStr = () => {
     const now = new Date()
@@ -33,6 +47,11 @@ export default function Login() {
   const login = useLogin({
     mutation: {
       onSuccess: (data) => {
+        try {
+          const serialized = JSON.stringify(data)
+          sessionStorage.setItem("gfm_auth_user_session_v1", serialized)
+          localStorage.setItem("gfm_auth_user_session_v1", serialized)
+        } catch {}
         queryClient.setQueryData(getGetMeQueryKey(), data)
         setLocation(resolveInitialRouteForUser(data as any, getRedirectDateStr()))
       },
@@ -42,10 +61,13 @@ export default function Login() {
     }
   })
 
-  if (user) {
-    setTimeout(() => {
+  useEffect(() => {
+    if (user && !isError && !isFetching) {
       setLocation(resolveInitialRouteForUser(user as any, getRedirectDateStr()))
-    }, 0)
+    }
+  }, [user, isError, isFetching, setLocation])
+
+  if (user && !isError && !isFetching) {
     return null
   }
 

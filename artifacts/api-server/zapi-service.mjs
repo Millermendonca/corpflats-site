@@ -18480,6 +18480,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           }
           const isStayActiveForTomorrow = Boolean(
             resv &&
+            !resv.isRoomMoveHistoricalSegment &&
             resv.checkinDate &&
             resv.checkoutDate &&
             todayStr >= resv.checkinDate &&
@@ -19174,6 +19175,8 @@ export function buildQueueItemForTarget(db, { tpl, resv, target, scheduledFor, c
     id: `${idPrefix}_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
     reservationId: resv.id,
     reservationCode: resv.code,
+    flatId: resv.flatId ?? null,
+    flatNumber: String(resv.flatNumber || ""),
     guestName: resv.guestName,
     guestPhone: target.phone || "",
     guestEmail: target.email || "",
@@ -19853,6 +19856,7 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
 
     const isStayActiveForTomorrow = Boolean(
       resv &&
+      !resv.isRoomMoveHistoricalSegment &&
       resv.checkinDate &&
       resv.checkoutDate &&
       todayStr >= resv.checkinDate &&
@@ -19873,6 +19877,24 @@ export async function deliverQueueItem(db, saveDatabase, item, { method = "autom
       item.updatedAt = new Date().toISOString();
       if (typeof saveDatabase === "function") saveDatabase();
       return { waResult: null, emailLog: null, success: false, cancelled: true };
+    }
+
+    // Re-renderiza o lembrete de café caso o apartamento da reserva tenha mudado após o agendamento na fila
+    if (resv && (item._needsFlatRerender || (item.flatNumber && resv.flatNumber && String(item.flatNumber) !== String(resv.flatNumber)))) {
+      const liveBfTpl =
+        (item.templateId && (db.whatsappTemplates || []).find(t => t && t.id === item.templateId)) ||
+        (db.whatsappTemplates || []).find(t => t && t.triggerEvent === "breakfast_reminder") ||
+        DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_breakfast_reminder");
+      if (liveBfTpl) {
+        const targetTypeForRender = item.recipientType || "guest";
+        const tplForRender = { ...liveBfTpl, triggerEvent: item.triggerEvent || liveBfTpl.triggerEvent };
+        const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
+        item.flatNumber = String(resv.flatNumber || item.flatNumber || "");
+        if (resv.flatId != null) item.flatId = resv.flatId;
+        item.renderedMessage = resolveWhatsAppTags(tplForRender.message, resv, db, appOriginForQueue, targetTypeForRender, tplForRender);
+        item.renderedButtons = renderTemplateButtons(tplForRender.buttons, resv, db, appOriginForQueue, targetTypeForRender, tplForRender);
+        delete item._needsFlatRerender;
+      }
     }
   }
 
@@ -20378,6 +20400,7 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
         const qSchedDay = getBrasiliaDateStrFromIso(qItem.scheduledFor);
         const isStayActiveToday = Boolean(
           qResv &&
+          !qResv.isRoomMoveHistoricalSegment &&
           qResv.checkinDate &&
           qResv.checkoutDate &&
           todayStr >= qResv.checkinDate &&
@@ -20443,8 +20466,9 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
   twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
   const twoDaysAgoStr = twoDaysAgo.toISOString().substring(0, 10);
 
-  // Processar reservas ativas/futuras e recentes (para NPS)
+  // Processar reservas ativas/futuras e recentes (para NPS), excluindo segmentos históricos de troca de flat (-T1)
   const reservationsToProcess = (db.reservations || []).filter(r => 
+    !r.isRoomMoveHistoricalSegment &&
     r.status !== "cancelada" && 
     r.status !== "cancelled" && 
     r.status !== "CANCELLED" && 

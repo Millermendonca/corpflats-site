@@ -1,5 +1,5 @@
 import { type ReactNode, Suspense, lazy, useEffect } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from '@/components/error-boundary';
 import { Toaster } from '@/components/ui/toaster';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -190,7 +190,23 @@ function setCachedAuthUser(user: any | null) {
   } catch {}
 }
 
+function isAuthUnauthorizedError(error: any): boolean {
+  const status = error?.status ?? error?.response?.status;
+  if (status === 401) return true;
+  const msg = String(error?.message || "");
+  return /\b401\b|n[aã]o autenticado/i.test(msg);
+}
+
 const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (error, query) => {
+      const firstKey = Array.isArray(query.queryKey) ? String(query.queryKey[0] || "") : "";
+      if (firstKey === "/api/auth/me" && isAuthUnauthorizedError(error)) {
+        setCachedAuthUser(null);
+        queryClient.setQueryData(getGetMeQueryKey(), null);
+      }
+    }
+  }),
   defaultOptions: {
     queries: {
       refetchOnWindowFocus: false,
@@ -206,22 +222,33 @@ const queryClient = new QueryClient({
   }
 });
 
-const initialUser = getCachedAuthUser();
-if (initialUser) {
-  queryClient.setQueryData(getGetMeQueryKey(), initialUser);
-}
-
-// Hook centralizado para guards com revalidação não-bloqueante
+// Hook centralizado para guards com revalidação real contra /api/auth/me (sem jamais prender sessão zumbi em localStorage)
 function useSessionUser() {
-  const { data: user, isLoading, isError } = useGetMe();
+  const { data: user, isLoading, isError, error } = useGetMe({
+    query: {
+      staleTime: 0,
+      refetchOnMount: 'always',
+      refetchOnWindowFocus: true
+    }
+  });
+
+  const isUnauthorized = Boolean(isError && isAuthUnauthorizedError(error));
 
   useEffect(() => {
-    if (user) {
-      setCachedAuthUser(user);
-    } else if (user === null || isError) {
+    if (isUnauthorized || user === null) {
       setCachedAuthUser(null);
+      queryClient.setQueryData(getGetMeQueryKey(), null);
+    } else if (user && !isError) {
+      setCachedAuthUser(user);
     }
-  }, [user, isError]);
+  }, [user, isError, isUnauthorized]);
+
+  if (isUnauthorized || user === null) {
+    return {
+      user: null,
+      isLoading: false,
+    };
+  }
 
   const cached = getCachedAuthUser();
   const effectiveUser = user !== undefined ? user : cached;

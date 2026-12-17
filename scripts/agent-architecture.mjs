@@ -39,7 +39,9 @@ import {
   evaluateFlatCheckinReadiness,
 } from './zapi-service.mjs';
 import { validateGuestEmailAddress, updateGuestEmailAndResendRecentPending } from './mail-service.mjs';
+import { resolveReservationFiscalValue } from './chat-service.mjs';
 import { buildSofiaPowerOutageContext } from './power-outage-service.mjs';
+import { syncBreakfastOrdersForRoomMove } from './room-move-service.mjs';
 import { WbpPricingManager, calculateSebraeRate, STANDARD_SEBRAE_SEASONALITY_FACTORS } from './wbp/pricing.mjs';
 import {
   generatePackageCode,
@@ -1394,8 +1396,9 @@ export function buildConsolidatedPackageStayDescription(params) {
       ...gArr.slice(1).map((g) => (g?.name && !isPlaceholderGuestName(g.name) ? g.name : '')),
     ].filter(Boolean);
     const gStr = gNames.length > 0 ? formatGuestListPtBr(gNames) : 'Hóspede designado';
+    const itemFiscalVal = resolveReservationFiscalValue(r, { diarias, respectManagerApproved: false });
     lines.push(
-      `${idx + 1}. Flat ${r.flatNumber} (${r.code || r.id}): ${ci} a ${co} (${diarias} diária(s)) — ${gStr} — R$ ${Number(r.totalAmount || 0).toFixed(2)}`
+      `${idx + 1}. Flat ${r.flatNumber} (${r.code || r.id}): ${ci} a ${co} (${diarias} diária(s)) — ${gStr} — R$ ${Number(itemFiscalVal || r.totalAmount || 0).toFixed(2)}`
     );
   });
   if (params.extraNotes && String(params.extraNotes).trim()) {
@@ -5465,6 +5468,12 @@ export const solicitarLateCheckoutTool = {
             incomingSameDayRes.flatId = fairFlat.id || fairFlat.number;
             incomingSameDayRes.flatNumber = String(fairFlat.number);
             incomingSameDayRes.updatedAt = new Date().toISOString();
+            syncBreakfastOrdersForRoomMove(db, incomingSameDayRes, {
+              targetFlat: fairFlat,
+              oldFlatNumber: String(oldIncomingFlat || ''),
+              cutDate: incomingSameDayRes.checkinDate,
+              shouldSplit: false
+            });
             if (!Array.isArray(incomingSameDayRes.auditLogs)) incomingSameDayRes.auditLogs = [];
             incomingSameDayRes.auditLogs.push({
               id: `audit_sunday_swap_${Date.now()}`,
@@ -7329,13 +7338,26 @@ export const gerenciarNotaFiscalNfseTool = {
         targetRes?.requesterEmail ||
         targetRes?.guestEmail ||
         'Não informado';
+      const pkgActiveListForVal = isPackageConsolidated && db
+        ? getPackageReservations(db, pkgCode).filter((r) => isPackageItemActive(r) && !r.isRoomMoveHistoricalSegment)
+        : [];
+      const pkgFiscalSumVal = pkgActiveListForVal.length > 0
+        ? Math.round(pkgActiveListForVal.reduce((acc, r) => acc + resolveReservationFiscalValue(r, { db, respectManagerApproved: false }), 0) * 100) / 100
+        : Number(pkgSummary?.paidAmount > Number(pkgSummary?.totalAmount || 0) ? pkgSummary.paidAmount : (pkgSummary?.totalAmount || 0));
+      const singleFiscalVal = targetRes
+        ? resolveReservationFiscalValue(targetRes, { db, respectManagerApproved: false })
+        : 0;
+      const hasApprovedCustomFiscalVal = Boolean(existingState.managerApprovedValue && Number(existingState.valorServico) > 0);
       const valorOriginal = Number(
-        isPackageConsolidated
-          ? pkgSummary.totalAmount || existingState.valorOriginal || 237.0
-          : existingState.valorOriginal ||
-              existingState.valorServico ||
-              targetRes?.totalAmount ||
-              237.0
+        hasApprovedCustomFiscalVal
+          ? existingState.valorServico
+          : (isPackageConsolidated
+              ? pkgFiscalSumVal || pkgSummary?.totalAmount || existingState.valorOriginal || 237.0
+              : singleFiscalVal ||
+                  existingState.valorOriginal ||
+                  existingState.valorServico ||
+                  targetRes?.totalAmount ||
+                  237.0)
       );
 
       if (

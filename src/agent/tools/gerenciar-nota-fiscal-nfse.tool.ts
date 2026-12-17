@@ -129,8 +129,15 @@ function buildConsolidatedPackageStayDescription(params: {
       ...gArr.slice(1).map((g: any) => (g?.name && !/a definir|informar depois|^h[oó]spede\s*\d*$/i.test(String(g.name)) ? g.name : '')),
     ].filter(Boolean);
     const gStr = gNames.length > 0 ? formatGuestListPtBr(gNames) : 'Hóspede designado';
+    const rPaysSum = Array.isArray(r.payments)
+      ? Math.round(r.payments.reduce((s: number, p: any) => s + Math.max(0, Number(p?.amount) || 0), 0) * 100) / 100
+      : 0;
+    const rPaid = Math.round(Math.max(Number(r.paidAmount ?? r.amountPaid) || 0, rPaysSum) * 100) / 100;
+    const rBase = Number(r.totalAmount || 0);
+    const rSettled = ['pago_total', 'pago', 'paid', 'pago_integralmente'].includes(String(r.paymentStatus || '').trim().toLowerCase());
+    const rDisplayVal = rPaid > rBase + 0.01 ? rPaid : (rSettled && rPaid > 0 ? rPaid : rBase);
     lines.push(
-      `${i + 1}. Flat ${r.flatNumber} (${r.code || r.id}): ${ci} a ${co} (${diarias} diária(s)) — ${gStr} — R$ ${Number(r.totalAmount || 0).toFixed(2)}`
+      `${i + 1}. Flat ${r.flatNumber} (${r.code || r.id}): ${ci} a ${co} (${diarias} diária(s)) — ${gStr} — R$ ${Number(rDisplayVal || 0).toFixed(2)}`
     );
   });
   if (params.extraNotes && params.extraNotes.trim()) {
@@ -330,18 +337,41 @@ export const gerenciarNotaFiscalNfseTool: AgentToolDefinition<GerenciarNotaFisca
             context.hospede?.nome ||
             'Hóspede');
 
-      const pkgTotalFromItems = pkgActiveItems.length > 0
-        ? Math.round(pkgActiveItems.reduce((acc, r) => acc + (Number(r.totalAmount) || 0), 0) * 100) / 100
-        : Number(reservaAny.pacote_multi_flat?.totalAmount || reservaAny.pacote_multi_flat?.valor_total_pacote || 0);
+      const resolveItemPaidFiscal = (rItem: any): number => {
+        if (!rItem) return 0;
+        const baseTot = Number(rItem.totalAmount || rItem.valorTotal || rItem.totalPrice || 0);
+        const paysArr = Array.isArray(rItem.payments) ? rItem.payments : [];
+        const paysSum = Math.round(paysArr.reduce((s: number, p: any) => s + Math.max(0, Number(p?.amount) || 0), 0) * 100) / 100;
+        const paidVal = Math.round(Math.max(Number(rItem.paidAmount ?? rItem.amountPaid) || 0, paysSum) * 100) / 100;
+        const paySt = String(rItem.paymentStatus || '').trim().toLowerCase();
+        const isSettled = ['pago_total', 'pago', 'paid', 'pago_integralmente'].includes(paySt);
+        const hasPendingExt = Boolean(rItem.pendingStayExtension && rItem.pendingStayExtension.status === 'pending_payment');
+        if (paidVal > baseTot + 0.01) return paidVal;
+        if (isSettled && !hasPendingExt && paidVal > 0) return paidVal;
+        return baseTot;
+      };
 
-      const valorOriginal = isConsolidatedPkg && pkgTotalFromItems > 0
-        ? pkgTotalFromItems
+      const pkgTotalFromItems = pkgActiveItems.length > 0
+        ? Math.round(pkgActiveItems.reduce((acc, r) => acc + resolveItemPaidFiscal(r), 0) * 100) / 100
         : Number(
-            existingState.valorOriginal ||
-              existingState.valorServico ||
-              targetRes?.totalAmount ||
-              237.0
+            Number(reservaAny.pacote_multi_flat?.paidAmount || 0) > Number(reservaAny.pacote_multi_flat?.totalAmount || 0)
+              ? reservaAny.pacote_multi_flat?.paidAmount
+              : (reservaAny.pacote_multi_flat?.totalAmount || reservaAny.pacote_multi_flat?.valor_total_pacote || 0)
           );
+
+      const hasApprovedCustomVal = Boolean(existingState.managerApprovedValue && Number(existingState.valorServico) > 0);
+      const singlePaidFiscalVal = resolveItemPaidFiscal(targetRes);
+      const valorOriginal = hasApprovedCustomVal
+        ? Number(existingState.valorServico)
+        : (isConsolidatedPkg && pkgTotalFromItems > 0
+            ? pkgTotalFromItems
+            : Number(
+                singlePaidFiscalVal ||
+                  existingState.valorOriginal ||
+                  existingState.valorServico ||
+                  targetRes?.totalAmount ||
+                  237.0
+              ));
 
       // TRAVA DE VALOR FISCAL: Qualquer alteração no valor monetário exige aprovação do gestor
       if (

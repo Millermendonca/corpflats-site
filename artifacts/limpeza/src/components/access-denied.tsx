@@ -16,10 +16,18 @@ export function AccessDenied({ moduleName = "este serviço" }: AccessDeniedProps
   const [, setLocation] = useLocation()
   const { data: user } = useGetMe()
   const queryClient = useQueryClient()
+  const clearLocalAuthSession = () => {
+    try {
+      sessionStorage.removeItem("gfm_auth_user_session_v1")
+      localStorage.removeItem("gfm_auth_user_session_v1")
+    } catch {}
+    queryClient.setQueryData(getGetMeQueryKey(), null)
+  }
+
   const logoutMutation = useLogout({
     mutation: {
-      onSuccess: () => {
-        queryClient.setQueryData(getGetMeQueryKey(), null)
+      onSettled: () => {
+        clearLocalAuthSession()
         setLocation("/login")
       }
     }
@@ -29,8 +37,8 @@ export function AccessDenied({ moduleName = "este serviço" }: AccessDeniedProps
     try {
       await logoutMutation.mutateAsync()
     } catch {
-      await fetch("/api/auth/logout", { method: "POST" })
-      queryClient.setQueryData(getGetMeQueryKey(), null)
+      await fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {})
+      clearLocalAuthSession()
       setLocation("/login")
     }
   }

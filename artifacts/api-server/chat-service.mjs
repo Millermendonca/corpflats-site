@@ -12,6 +12,161 @@ export function onlyDigits(str = "") {
   return String(str || "").replace(/\D/g, "");
 }
 
+function round2Fiscal(v) {
+  return Math.round((Number(v) || 0) * 100) / 100;
+}
+
+export function isFaturadoReservationBasic(r) {
+  if (!r || typeof r !== "object") return false;
+  const pm = String(r.paymentMethod || "").trim().toLowerCase();
+  return Boolean(
+    r.isFaturadoBoleto ||
+    pm === "boleto_faturado" ||
+    pm === "faturado_boleto" ||
+    pm === "boleto" ||
+    pm === "faturado_pj" ||
+    pm === "faturado_b2b" ||
+    String(r.b2bPaymentType || "").trim().toUpperCase() === "FATURADO"
+  );
+}
+
+/**
+ * Retorna o valor efetivamente pago registrado na reserva (considerando paidAmount,
+ * amountPaid e soma dos lançamentos válidos em payments, ignorando entradas sintéticas
+ * não verificadas em boletos faturados em aberto).
+ */
+export function resolveReservationEffectivePaidAmount(r) {
+  if (!r || typeof r !== "object") return 0;
+  const isFat = isFaturadoReservationBasic(r);
+  const rawPayments = Array.isArray(r.payments) ? r.payments : [];
+  const validPayments = rawPayments.filter((p) => {
+    if (!p) return false;
+    const amt = Number(p.amount) || 0;
+    if (amt <= 0) return false;
+    if (isFat && !r.pixEndToEndId && !r.mpPaymentId) {
+      const isSynthetic =
+        !p.endToEndId &&
+        !p.mpPaymentId &&
+        !String(p.id || "").startsWith("pay_bol_") &&
+        /^(pagamento integral|pagamento inicial|complemento de quita[cç][aã]o)$/i.test(String(p.notes || "").trim());
+      if (isSynthetic) return false;
+    }
+    return true;
+  });
+  const paymentsSum = round2Fiscal(validPayments.reduce((s, p) => s + Math.max(0, Number(p.amount) || 0), 0));
+  const hasRealPaymentEvidence = Boolean(r.pixEndToEndId || r.mpPaymentId || validPayments.length > 0);
+  const rawPaidField = round2Fiscal(Math.max(0, Number(r.paidAmount ?? r.amountPaid) || 0));
+  const safePaidField = (isFat && !hasRealPaymentEvidence) ? 0 : rawPaidField;
+  return round2Fiscal(Math.max(safePaidField, paymentsSum));
+}
+
+export function computePaidBoletoConsumptionForReservation(r, db = null) {
+  if (!r || !db || !Array.isArray(db.boletos)) return 0;
+  const isBolPaid = (st) => {
+    const s = String(st || "").trim().toLowerCase();
+    return s === "pago" || s === "paid" || s === "liquidado" || s === "quitado" || s === "recebido";
+  };
+  let totalPaidMbCons = 0;
+  for (const b of db.boletos) {
+    if (!b || !isBolPaid(b.status)) continue;
+    const covers =
+      (b.reservationId != null && Number(b.reservationId) === Number(r.id)) ||
+      (b.reservationCode && r.code && String(b.reservationCode) === String(r.code));
+    if (!covers) continue;
+    const consAmt = Number(b.consumptionAmount || 0);
+    if (consAmt > 0) {
+      totalPaidMbCons = round2Fiscal(totalPaidMbCons + consAmt);
+    } else if (Array.isArray(b.minibarOrderIds) && b.minibarOrderIds.length > 0 && Array.isArray(db.minibarOrders)) {
+      const sumMb = b.minibarOrderIds.reduce((s, id) => {
+        const ord = db.minibarOrders.find((o) => o && String(o.id) === String(id));
+        return s + (Number(ord?.totalAmount || ord?.amount || 0));
+      }, 0);
+      totalPaidMbCons = round2Fiscal(totalPaidMbCons + sumMb);
+    }
+  }
+  return totalPaidMbCons;
+}
+
+/**
+ * Regra canônica de valor fiscal da NFS-e de Hospedagem:
+ * A NFS-e deve refletir SEMPRE o valor efetivamente pago pelo cliente pela hospedagem
+ * (ex.: pagamento em cartão com acréscimo de 5%: R$ 252 em vez de R$ 240; valor exato
+ * personalizado no cartão; desconto aplicado na quitação), excluindo consumo de frigobar
+ * (Anserve) quando embutido, e respeitando aprovação explícita do gestor quando houver.
+ */
+export function resolveReservationFiscalValue(r, opts = {}) {
+  const respectManagerApproved = opts.respectManagerApproved !== false;
+  const confFiscal = r?.confirmedFiscalData || null;
+  if (respectManagerApproved && confFiscal?.managerApprovedValue && Number(confFiscal.valorServico) > 0) {
+    return round2Fiscal(Number(confFiscal.valorServico));
+  }
+
+  const diarias = Math.max(1, Number(opts.diarias || r?.quantidadeDiarias || r?.diarias || r?.nights || 1));
+  const chargesArr = Array.isArray(r?.charges) ? r.charges : [];
+  const inferredConsumptionFromCharges = chargesArr
+    .filter((c) => c && /minibar|frigobar|consumo|consumption|anserve/i.test(String(c.type || c.category || c.title || c.description || "")))
+    .reduce((s, c) => s + (Number(c.amount) || 0), 0);
+  const consumptionFromCharges = Math.max(
+    0,
+    round2Fiscal(opts.consumptionFromCharges !== undefined ? opts.consumptionFromCharges : inferredConsumptionFromCharges)
+  );
+  const paidBoletoConsumption = Math.max(
+    0,
+    round2Fiscal(
+      opts.paidBoletoConsumption !== undefined
+        ? opts.paidBoletoConsumption
+        : (opts.db ? computePaidBoletoConsumptionForReservation(r, opts.db) : 0)
+    )
+  );
+
+  let baseAccomm = opts.baseAccommodationAmount !== undefined && opts.baseAccommodationAmount !== null
+    ? round2Fiscal(Number(opts.baseAccommodationAmount) || 0)
+    : 0;
+  if (baseAccomm <= 0 && r) {
+    const rawTot = round2Fiscal(Number(r.totalAmount || r.valorTotal || r.totalPrice || r.price || 0));
+    if (rawTot > 0) {
+      baseAccomm = Math.max(0, round2Fiscal(rawTot - consumptionFromCharges));
+    } else if (Number(r.dailyRate || opts.fallbackDailyRate || 0) > 0) {
+      baseAccomm = round2Fiscal(Number(r.dailyRate || opts.fallbackDailyRate) * diarias);
+    }
+  }
+  if (baseAccomm <= 0 && Number(opts.fallbackValor || 0) > 0) {
+    baseAccomm = round2Fiscal(Number(opts.fallbackValor));
+  }
+
+  if (!r || typeof r !== "object") return baseAccomm;
+
+  const rawPaid = resolveReservationEffectivePaidAmount(r);
+  if (rawPaid <= 0) return baseAccomm;
+
+  let consumoEmbutidoNoPago = 0;
+  if (paidBoletoConsumption > 0) {
+    consumoEmbutidoNoPago = Math.min(rawPaid, paidBoletoConsumption);
+  } else if (consumptionFromCharges > 0 && rawPaid >= baseAccomm + consumptionFromCharges - 0.05) {
+    consumoEmbutidoNoPago = consumptionFromCharges;
+  }
+  const paidForAccommodation = Math.max(0, round2Fiscal(rawPaid - consumoEmbutidoNoPago));
+  if (paidForAccommodation <= 0) return baseAccomm;
+
+  const paySt = String(r.paymentStatus || "").trim().toLowerCase();
+  const isSettledStatus = ["pago_total", "pago", "paid", "pago_integralmente"].includes(paySt);
+  const hasPendingExt = Boolean(r.pendingStayExtension && r.pendingStayExtension.status === "pending_payment");
+
+  // 1) Se o valor efetivamente pago em hospedagem excede a tarifa base (ex.: Cartão +5%: 252 vs 240),
+  //    a NFS-e SEMPRE reflete o valor pago.
+  if (paidForAccommodation > baseAccomm + 0.01) {
+    return paidForAccommodation;
+  }
+
+  // 2) Se a reserva está quitada sem extensão pendente, a NFS-e reflete exatamente o valor pago
+  //    (cobrindo também descontos ou valor exato no cartão abaixo da tarifa PIX).
+  if (isSettledStatus && !hasPendingExt) {
+    return paidForAccommodation;
+  }
+
+  return baseAccomm;
+}
+
 function toTitleCaseLocal(str = "") {
   return String(str || "")
     .trim()
@@ -330,7 +485,10 @@ export function buildConsolidatedNfseDescription(reservations = [], options = {}
     }
     const itemVal = typeof options?.getItemAmount === "function"
       ? Number(options.getItemAmount(item) || 0)
-      : Number(item.accommodationAmount ?? item.totalAmount ?? (Number(item.dailyRate || 0) * diarias) ?? 0);
+      : resolveReservationFiscalValue(item, {
+          baseAccommodationAmount: item.accommodationAmount != null ? Number(item.accommodationAmount) : undefined,
+          diarias
+        });
     computedTotal += itemVal;
 
     const guestLabel = item.guestName || item.guest?.fullName || (isCorporate ? "Colaborador" : "Hóspede");
@@ -949,7 +1107,12 @@ export function buildOfficialNfseDraftForReservation(db, options = {}) {
   const confFiscal = r?.confirmedFiscalData || null;
   const invDetails = r?.invoiceDetails || null;
 
-  const valorOriginal = Number(r?.totalAmount || r?.valorTotal || r?.totalPrice || r?.price || (Number(r?.dailyRate || 0) * diarias) || options?.valorServico || 0);
+  const valorOriginal = resolveReservationFiscalValue(r, {
+    db,
+    diarias,
+    fallbackValor: options?.valorServico,
+    respectManagerApproved: false
+  });
   const valorServico = (confFiscal?.managerApprovedValue && Number(confFiscal.valorServico) > 0)
     ? Number(confFiscal.valorServico)
     : valorOriginal;

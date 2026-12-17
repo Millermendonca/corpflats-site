@@ -542,6 +542,19 @@ export default function BreakfastProduction() {
       })
       const json = await res.json().catch(() => ({}))
 
+      // Bloqueio explícito de regra de negócio (flat trocado / sem reserva ativa / pedido cancelado / cooldown):
+      // NÃO altera status local e NÃO abre WhatsApp Web de redundância!
+      if (!res.ok && (json?.blocked || res.status === 400 || res.status === 404 || res.status === 409 || res.status === 429)) {
+        toast({
+          variant: "destructive",
+          title: res.status === 429 ? "⏳ Aguarde para reenviar" : "🚫 Notificação bloqueada",
+          description: json?.error || `Não é permitido enviar notificação para o Apt ${order.roomNumber}.`
+        })
+        await fetchOrders({ silent: true })
+        restoreScroll()
+        return
+      }
+
       const nowIso = new Date().toISOString()
       const optimisticPatch = json?.order
         ? json.order

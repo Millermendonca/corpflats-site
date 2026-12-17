@@ -12,11 +12,15 @@
  */
 
 import { cleanWhatsAppPhone, DEFAULT_TEST_ALLOWED_PHONES, isFaqApplicableToClient, matchClientPhone, generateStaticPixPayload, linkOperatorResponseToPendingFaq, captureOperatorResponseForFaq, isDeveloperPhone, isOwnHotelWhatsAppPhone, isBotMessage, DEVELOPER_PHONES, doesReservationMatchPhone, findAllReservationsByPhone, findReservationByPhone, isBuildingReceptionPhone, sanitizeWhatsAppSenderName, formatPhoneDisplay, evaluateZapiChannelPolicy, ensureZapiChannels, getReservationRecipients, triggerImmediateWhatsApp, formatReservationChannelLabel, resolveReservationGuestCount, computeCardAmountFromPix, evaluateFlatCheckinReadiness, hasGuestAlreadyReviewedOnGoogle } from "./zapi-service.mjs";
-import { buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation } from "./chat-service.mjs";
+import {
+  buildOfficialNfseDraftForReservation as _rawBuildOfficialNfseDraftForReservation,
+  resolveReservationFiscalValue
+} from "./chat-service.mjs";
 import {
   getRoomMoveGroupReservations,
   getActiveRoomMoveReservation,
-  computeRoomMoveConsolidatedSummary
+  computeRoomMoveConsolidatedSummary,
+  syncBreakfastOrdersForRoomMove
 } from "./room-move-service.mjs";
 import {
   createGeminiInteraction,
@@ -59,9 +63,19 @@ function buildOfficialNfseDraftForReservation(db, options = {}) {
     activeSeg?.confirmedFiscalData?.managerApprovedValue &&
     Number(activeSeg?.confirmedFiscalData?.valorServico) > 0
   );
+  const rmResolvedFiscalVal = resolveReservationFiscalValue(
+    {
+      ...activeSeg,
+      totalAmount: Number(rmSummary.accommodationTotal || rmSummary.totalAmount || 0),
+      paidAmount: Number(rmSummary.paidAmount || 0),
+      payments: rmSummary.segments.flatMap(s => (Array.isArray(s?.payments) ? s.payments : [])),
+      paymentStatus: rmSummary.isFullyPaid ? "pago_total" : activeSeg?.paymentStatus
+    },
+    { db, respectManagerApproved: false }
+  );
   const consolidatedValor = hasApprovedCustomVal
     ? Number(activeSeg.confirmedFiscalData.valorServico)
-    : Number(rmSummary.accommodationTotal || rmSummary.totalAmount || 0);
+    : Number(rmResolvedFiscalVal || rmSummary.accommodationTotal || rmSummary.totalAmount || 0);
   const syntheticRes = {
     ...activeSeg,
     checkinDate: rmSummary.originalCheckinDate || activeSeg.checkinDate,
@@ -101,8 +115,8 @@ function buildOfficialNfseDraftForReservation(db, options = {}) {
     checkoutDate: rmSummary.finalCheckoutDate || draft.checkoutDate,
     quantidadeDiarias: rmSummary.totalNights || draft.quantidadeDiarias,
     diarias: rmSummary.totalNights || draft.diarias,
-    valorOriginal: rmSummary.accommodationTotal || draft.valorOriginal,
-    valorServico: hasApprovedCustomVal ? draft.valorServico : (rmSummary.accommodationTotal || draft.valorServico),
+    valorOriginal: rmResolvedFiscalVal || rmSummary.accommodationTotal || draft.valorOriginal,
+    valorServico: hasApprovedCustomVal ? draft.valorServico : (rmResolvedFiscalVal || rmSummary.accommodationTotal || draft.valorServico),
     descricaoServico: desc,
     discriminacao: desc,
     discriminacaoSugerida: desc
@@ -2796,6 +2810,12 @@ export function handleReallocateReservationFlat(db, args = {}) {
     resB.reallocatedBy = "sofia_ai";
     resB.reallocationReason = `Remanejado automaticamente para liberar Flat ${targetFlat.number} para ${resA.guestName} (${args.reason || "solicitação de hóspede"})`;
     resB.updatedAt = nowIso;
+    syncBreakfastOrdersForRoomMove(db, resB, {
+      targetFlat: altFlat,
+      oldFlatNumber: prevNum,
+      cutDate: resB.checkinDate,
+      shouldSplit: false
+    });
 
     if (!Array.isArray(resB.auditLogs)) resB.auditLogs = [];
     resB.auditLogs.unshift({
@@ -2821,6 +2841,12 @@ export function handleReallocateReservationFlat(db, args = {}) {
   resA.reallocatedBy = "sofia_ai";
   resA.reallocationReason = args.reason || "Solicitação de troca pelo hóspede via WhatsApp";
   resA.updatedAt = nowIso;
+  syncBreakfastOrdersForRoomMove(db, resA, {
+    targetFlat,
+    oldFlatNumber,
+    cutDate: resA.checkinDate,
+    shouldSplit: false
+  });
 
   if (!Array.isArray(resA.auditLogs)) resA.auditLogs = [];
   resA.auditLogs.unshift({
@@ -14770,6 +14796,19 @@ export async function handleWhatsAppFiscalFlow({
       });
 
       const isCheckedOut = isReservationCheckedOutForFiscal(resForConf, db);
+      // Garante sincronização em tempo real do valor pago da hospedagem antes de agendar/emitir
+      // (evita emitir valor PIX antigo caso o hóspede tenha pago no cartão +5% após iniciar conferência)
+      if (resForConf && !conf.managerApprovedValue && !resForConf.confirmedFiscalData?.managerApprovedValue) {
+        const freshPaidFiscalVal = Number(
+          buildOfficialNfseDraftForReservation(db, { reservation: resForConf })?.valorServico ||
+          resolveReservationFiscalValue(resForConf, { db, respectManagerApproved: false }) ||
+          0
+        );
+        if (freshPaidFiscalVal > 0 && Math.abs(freshPaidFiscalVal - Number(conf.valorServico || 0)) > 0.01) {
+          conf.valorOriginal = freshPaidFiscalVal;
+          conf.valorServico = freshPaidFiscalVal;
+        }
+      }
       const valFmt = formatMoneyBr(conf.valorServico);
 
       // Se o hóspede ainda NÃO fez check-out: confirma os dados, não emite ainda e agenda para o check-out!
@@ -22985,6 +23024,12 @@ export async function handleManagerMaintenanceReply({
       resObj.flatId = newFlatObj.id;
       resObj.flatNumber = String(newFlatObj.number);
       resObj.updatedAt = now;
+      syncBreakfastOrdersForRoomMove(db, resObj, {
+        targetFlat: newFlatObj,
+        oldFlatNumber: String(oldFlatNum || ""),
+        cutDate: getBrasiliaDateParts().todayStr,
+        shouldSplit: false
+      });
       if (!Array.isArray(resObj.auditLogs)) resObj.auditLogs = [];
       resObj.auditLogs.push({
         id: `audit_${Date.now()}`,
@@ -23421,9 +23466,16 @@ export async function handleManagerExtensionReply({
 
   if (chosenOption === 1) {
     if (incomingRes && altFlatObj) {
+      const prevIncomingFlat = String(incomingRes.flatNumber || "");
       incomingRes.flatId = altFlatObj.id;
       incomingRes.flatNumber = String(altFlatObj.number);
       incomingRes.updatedAt = now;
+      syncBreakfastOrdersForRoomMove(db, incomingRes, {
+        targetFlat: altFlatObj,
+        oldFlatNumber: prevIncomingFlat,
+        cutDate: incomingRes.checkinDate,
+        shouldSplit: false
+      });
     }
     const chargeInfo = await buildIntegratedExtensionCharge(currentRes, "EXT");
     const holdMeta = applyManagerStayExtensionHold(currentRes, chargeInfo, null);

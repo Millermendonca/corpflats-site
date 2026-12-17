@@ -912,7 +912,9 @@ export default function AnserveRestockPage() {
           if (data.user.username) {
             localStorage.setItem("corpflats_anserve_username", data.user.username);
           }
-          queryClient.setQueryData(getGetMeQueryKey(), data.user);
+          if (!data.preservedAdminSession && !isManagerRole) {
+            queryClient.setQueryData(getGetMeQueryKey(), data.user);
+          }
         }
         toast({
           title: `Turno de hoje iniciado! (${formatYmdToBr(resolvedShiftDate)})`,
