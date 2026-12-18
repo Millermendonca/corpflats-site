@@ -482,7 +482,7 @@ import {
   updateWbpAlertSettings
 } from "./wbp/alerts.mjs";
 import * as wbpClientMod from "./wbp/client.mjs";
-import { WBPClient, ChannexClient } from "./wbp/client.mjs";
+import { WBPClient, ChannexClient, webhookEventMaskIncludes } from "./wbp/client.mjs";
 
 export function isFlatConvertibleTwin(flat) {
   if (!flat || typeof flat !== "object") return false;
@@ -507,18 +507,46 @@ export function isReservationTwoSingleBeds(resObj) {
   if (!resObj || typeof resObj !== "object") return false;
   if (resObj.twoSingleBeds === true || resObj.twinBeds === true) return true;
   const pref = String(resObj.bedPreference || "").toLowerCase().trim();
-  if (pref === "two_single" || pref === "twin" || pref === "solteiro_duplo" || pref === "2_solteiro") return true;
+  if (
+    pref === "two_single" ||
+    pref === "twin" ||
+    pref === "solteiro_duplo" ||
+    pref === "2_solteiro" ||
+    pref.includes("solteiro")
+  ) {
+    return true;
+  }
   const bt = String(resObj.bedType || "").toLowerCase().trim();
   if (
     bt === "solteiro_duplo" ||
     bt === "twin" ||
     bt === "two_single" ||
     bt === "2 solteiro" ||
-    bt === "2 camas de solteiro"
+    bt === "2 camas de solteiro" ||
+    bt === "2_solteiro" ||
+    bt.includes("solteiro") ||
+    bt.includes("twin")
   ) {
     return true;
   }
   return false;
+}
+
+export function resolveReservationBedConfig(resObj) {
+  const isTwoSingle = isReservationTwoSingleBeds(resObj);
+  const gCount = Math.max(1, Number(resObj?.guestCount) || Number(resObj?.adults) || 1);
+  const hasExtraMattress = Boolean(
+    resObj?.extraMattress || resObj?.extraBed || resObj?.hasExtraBed || gCount >= 3
+  );
+  const baseLabel = isTwoSingle ? "2 Camas de Solteiro" : "Cama de Casal";
+  return {
+    twinBeds: isTwoSingle,
+    twoSingleBeds: isTwoSingle,
+    bedPreference: isTwoSingle ? "two_single" : "queen",
+    bedType: isTwoSingle ? "solteiro_duplo" : "casal",
+    extraMattress: Boolean(resObj?.extraMattress),
+    bedConfigLabel: hasExtraMattress ? `${baseLabel} + Colchão Extra` : baseLabel
+  };
 }
 import {
   CreditCardVault,
@@ -2817,7 +2845,72 @@ if (pgPool) {
 const wbpAlertsManager = getAlertsManager();
 const wbpClient = new WBPClient({ db });
 const channexClient = new ChannexClient({ db });
-const wbpWorker = new WbpBackgroundWorker({ db, storage: wbpStorage, client: wbpClient, channexClient, alertsManager: wbpAlertsManager, saveDatabase, triggerImmediateWhatsApp });
+const wbpUpdateGuestPhoneHook = (params = {}) =>
+  typeof globalThis.updateGuestPhoneAndResendInstructions === "function"
+    ? globalThis.updateGuestPhoneAndResendInstructions(params)
+    : null;
+const wbpDispatchPackageHook = (targetDb, packageIdOrRes, baseUrl, extraDeps) =>
+  typeof globalThis.dispatchPackagePreReservationCreated === "function"
+    ? globalThis.dispatchPackagePreReservationCreated(targetDb, packageIdOrRes, baseUrl, extraDeps)
+    : null;
+const wbpWorker = new WbpBackgroundWorker({
+  db,
+  storage: wbpStorage,
+  client: wbpClient,
+  channexClient,
+  alertsManager: wbpAlertsManager,
+  saveDatabase,
+  triggerImmediateWhatsApp,
+  updateGuestPhoneAndResendInstructions: wbpUpdateGuestPhoneHook,
+  dispatchPackagePreReservationCreated: wbpDispatchPackageHook
+});
+const runChannexPostBootMessageSync = async (triggerLabel = "post_boot") => {
+  try {
+    if (!isWbpEnabled(db)) return { skipped: true, reason: "integration_off" };
+    if (process.env.NODE_ENV !== "test") {
+      wbpWorker.start();
+      wbpAlertsManager.startDailySummaryScheduler(db);
+      startCardAutoPurgeScheduler(db, wbpVault);
+      startTwinCutoffSchedulerSafe();
+    }
+    const cfg = getChannexConfig(db);
+    if (!cfg?.apiKey) return { skipped: true, reason: "missing_api_key" };
+    let webhookRepair = null;
+    try {
+      webhookRepair = await channexClient.ensureWebhookSupportsMessages(cfg.propertyId, {
+        bypassSwitch: true,
+        apiKey: cfg.apiKey,
+        baseUrl: process.env.SERVER_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br"
+      });
+      if (webhookRepair?.updated) {
+        console.log(
+          `[Channex Boot Sync:${triggerLabel}] Webhook ${webhookRepair.webhookId} atualizado para incluir eventos de chat OTA (event_mask=${webhookRepair.eventMask}, send_data=${webhookRepair.sendData}).`
+        );
+      }
+    } catch (whErr) {
+      console.warn(`[Channex Boot Sync:${triggerLabel}] Aviso ao verificar webhook de mensagens:`, whErr?.message || whErr);
+    }
+    let chatSync = null;
+    if (getIntegrationMode(db) === WBP_MODES.AUTO) {
+      try {
+        wbpWorker.channexClient = channexClient;
+        chatSync = await wbpWorker.pollChannexOtaChatMessages({ includeThreadsScan: true });
+        if (chatSync?.capturedCount > 0) {
+          console.log(
+            `[Channex Boot Sync:${triggerLabel}] ${chatSync.capturedCount} telefone(s) capturado(s) do chat OTA:`,
+            JSON.stringify(chatSync.results.map((r) => ({ code: r.reservationCode, phone: r.displayPhone })))
+          );
+        }
+      } catch (chatErr) {
+        console.warn(`[Channex Boot Sync:${triggerLabel}] Aviso ao varrer mensagens OTA:`, chatErr?.message || chatErr);
+      }
+    }
+    return { ok: true, webhookRepair, chatSync };
+  } catch (err) {
+    console.warn(`[Channex Boot Sync:${triggerLabel}] Aviso:`, err?.message || err);
+    return { ok: false, error: err?.message || String(err) };
+  }
+};
 const startTwinCutoffSchedulerSafe = () => {
   const startTwinCutoffScheduler = wbpAriSyncMod.startTwinCutoffScheduler;
   if (typeof startTwinCutoffScheduler === "function") {
@@ -2854,7 +2947,18 @@ wbpAriSync.onTaskLogged = () => {
   } catch (_) {}
 };
 
-const wbpCallbackRouter = createWbpCallbackRouter({ db, storage: wbpStorage, client: wbpClient, channexClient, worker: wbpWorker, alertsManager: wbpAlertsManager, saveDatabase, triggerImmediateWhatsApp });
+const wbpCallbackRouter = createWbpCallbackRouter({
+  db,
+  storage: wbpStorage,
+  client: wbpClient,
+  channexClient,
+  worker: wbpWorker,
+  alertsManager: wbpAlertsManager,
+  saveDatabase,
+  triggerImmediateWhatsApp,
+  updateGuestPhoneAndResendInstructions: wbpUpdateGuestPhoneHook,
+  dispatchPackagePreReservationCreated: wbpDispatchPackageHook
+});
 app.use("/api/callback/wbp", wbpCallbackRouter);
 app.use("/api/callback", wbpCallbackRouter);
 
@@ -5081,8 +5185,63 @@ app.post("/api/wbp/channex/poll-feed", async (req, res) => {
       propertyId: propertyId || cfg.propertyId || channexClient.propertyId,
       bypassSwitch: Boolean(bypassSwitch)
     });
+    let otaChatMessages = null;
+    if (cfg?.apiKey && getIntegrationMode(db) === WBP_MODES.AUTO) {
+      try {
+        otaChatMessages = await wbpWorker.pollChannexOtaChatMessages({
+          bypassSwitch: Boolean(bypassSwitch),
+          includeThreadsScan: true
+        });
+      } catch (chatErr) {
+        otaChatMessages = { error: chatErr?.message || String(chatErr) };
+      }
+    }
     saveDatabase("channex_poll_feed");
-    res.json({ success: true, ...result });
+    res.json({ success: true, ...result, otaChatMessages });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/wbp/channex/sync-messages", async (req, res) => {
+  try {
+    const {
+      bookingIds = [],
+      repairWebhook = true,
+      bypassSwitch = true,
+      forceCheck = false
+    } = req.body || {};
+    const cfg = getChannexConfig(db);
+    if (!cfg?.apiKey) {
+      return res.status(400).json({ success: false, error: "CHANNEX_API_KEY não configurada." });
+    }
+    let webhookRepair = null;
+    if (repairWebhook !== false) {
+      try {
+        webhookRepair = await channexClient.ensureWebhookSupportsMessages(cfg.propertyId, {
+          bypassSwitch: Boolean(bypassSwitch),
+          apiKey: cfg.apiKey,
+          baseUrl: process.env.SERVER_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br"
+        });
+      } catch (whErr) {
+        webhookRepair = { updated: false, error: whErr?.message || String(whErr) };
+      }
+    }
+    wbpWorker.channexClient = channexClient;
+    const syncResult = await wbpWorker.pollChannexOtaChatMessages({
+      bookingIds: Array.isArray(bookingIds) ? bookingIds : [],
+      bypassSwitch: Boolean(bypassSwitch),
+      forceCheck: Boolean(forceCheck),
+      includeThreadsScan: true
+    });
+    if (syncResult?.capturedCount > 0) {
+      saveDatabase("manual_channex_sync_messages");
+    }
+    res.json({
+      success: true,
+      webhookRepair,
+      ...syncResult
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -5127,8 +5286,19 @@ app.get("/api/wbp/channex/diagnostics", async (req, res) => {
         eventMask: w.attributes?.event_mask,
         isActive: w.attributes?.is_active,
         isSigned: w.attributes?.is_signed,
-        sendData: w.attributes?.send_data
+        sendData: w.attributes?.send_data,
+        supportsMessages: Boolean(
+          w.attributes?.is_active !== false &&
+          w.attributes?.send_data !== false &&
+          webhookEventMaskIncludes(w.attributes?.event_mask)
+        )
       })),
+      messagesWebhookReady: webhooks.some(
+        (w) =>
+          w.attributes?.is_active !== false &&
+          w.attributes?.send_data !== false &&
+          webhookEventMaskIncludes(w.attributes?.event_mask)
+      ),
       installedApps: installedApps.map((a) => ({
         id: a.id,
         code: a.attributes?.application_code,
@@ -17052,6 +17222,7 @@ async function _loadDatabaseImpl() {
                 .catch(err => {
                   console.warn("[Zoho Post-Hydration Sync] Aviso:", err?.message || err);
                 });
+              runChannexPostBootMessageSync("post_pg_hydration").catch(() => {});
             }, 1500);
           }
         } else if (querySucceeded) {
@@ -30752,6 +30923,345 @@ function checkOverdueServiceFlats() {
   }
 }
 
+// ── Sistema "Flat por Último" (Última Opção na Alocação) ─────────────────────
+export function getFlatAllocateLastInfo(flat, targetDb = db) {
+  if (!flat) {
+    return {
+      enabled: false,
+      reason: "",
+      expectedResolutionDate: null,
+      manualEnabled: false,
+      manualReason: "",
+      linkedObservationIds: [],
+      linkedDiaryIds: [],
+      sources: [],
+      enabledAt: null,
+      updatedAt: null,
+      updatedBy: null
+    };
+  }
+
+  const cfg = flat.allocateLast && typeof flat.allocateLast === "object" ? flat.allocateLast : {};
+  const fId = Number(flat.id);
+  const fNum = String(flat.number ?? "");
+
+  const openLinkedObs = (targetDb?.observations || []).filter(o =>
+    o &&
+    Boolean(o.allocateLast) &&
+    o.status !== "resolvida" &&
+    (Number(o.flatId) === fId || (fNum && String(o.flatNumber) === fNum))
+  );
+
+  const openLinkedDiary = (targetDb?.flatDiaryEntries || []).filter(e =>
+    e &&
+    Boolean(e.allocateLast) &&
+    e.status === "in_progress_outside" &&
+    (Number(e.flatId) === fId || (fNum && String(e.flatNumber) === fNum))
+  );
+
+  const hasLegacyFlag = cfg.manualEnabled === undefined && Boolean(cfg.enabled || flat.isAllocateLast === true);
+  const manualEnabled = cfg.manualEnabled !== undefined ? Boolean(cfg.manualEnabled) : (hasLegacyFlag && openLinkedObs.length === 0 && openLinkedDiary.length === 0);
+  const manualReason = String(cfg.manualReason ?? (manualEnabled ? (cfg.reason || flat.allocateLastReason || "") : "")).trim();
+
+  const sources = [];
+  if (manualEnabled) {
+    sources.push({
+      type: "manual",
+      label: "Manual no Flat",
+      reason: manualReason || "Marcado para alocar por último",
+      expectedResolutionDate: cfg.expectedResolutionDate || null
+    });
+  }
+  for (const o of openLinkedObs) {
+    sources.push({
+      type: "observation",
+      id: o.id,
+      label: `Ocorrência #${o.id}`,
+      reason: String(o.text || "Ocorrência aberta").trim(),
+      expectedResolutionDate: o.allocateLastExpectedDate || null
+    });
+  }
+  for (const d of openLinkedDiary) {
+    const itemDesc = d.itemName ? `${d.itemName}${d.title && d.title !== d.itemName ? ` (${d.title})` : ""}` : (d.title || "Item retirado do flat");
+    sources.push({
+      type: "diary",
+      id: d.id,
+      label: "Item fora do flat",
+      reason: String(itemDesc).trim(),
+      expectedResolutionDate: d.allocateLastExpectedDate || d.expectedReturnDate || null
+    });
+  }
+
+  const enabled = sources.length > 0;
+  const uniqueReasons = Array.from(new Set(sources.map(s => s.reason).filter(Boolean)));
+  const reason = enabled ? (uniqueReasons.join(" • ") || "Marcado para alocar por último") : "";
+
+  const candidateDates = [
+    manualEnabled ? cfg.expectedResolutionDate : null,
+    ...openLinkedObs.map(o => o.allocateLastExpectedDate || null),
+    ...openLinkedDiary.map(d => d.allocateLastExpectedDate || d.expectedReturnDate || null)
+  ].filter(d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)).sort();
+  const expectedResolutionDate = enabled ? (candidateDates[0] || null) : null;
+
+  return {
+    enabled,
+    reason,
+    expectedResolutionDate,
+    manualEnabled,
+    manualReason,
+    linkedObservationIds: openLinkedObs.map(o => o.id),
+    linkedDiaryIds: openLinkedDiary.map(d => d.id),
+    sources,
+    enabledAt: enabled ? (cfg.enabledAt || cfg.updatedAt || null) : null,
+    updatedAt: cfg.updatedAt || flat.updatedAt || null,
+    updatedBy: cfg.updatedBy || null
+  };
+}
+
+export function isFlatAllocateLast(flat, targetDb = db) {
+  return getFlatAllocateLastInfo(flat, targetDb).enabled;
+}
+
+export function buildFlatAllocateLastFields(flat, targetDb = db) {
+  const info = getFlatAllocateLastInfo(flat, targetDb);
+  return {
+    allocateLast: info,
+    isAllocateLast: info.enabled,
+    allocateLastReason: info.enabled ? info.reason : "",
+    allocateLastExpectedDate: info.enabled ? info.expectedResolutionDate : null
+  };
+}
+
+export function syncFlatAllocateLastSnapshot(flat, { actorName = null, targetDb = db } = {}) {
+  if (!flat) return { enabled: false, changed: false, info: getFlatAllocateLastInfo(null, targetDb) };
+  const prevEnabled = Boolean(flat.allocateLast?.enabled || flat.isAllocateLast);
+  const prevReason = String(flat.allocateLast?.reason || flat.allocateLastReason || "");
+  const prevDate = flat.allocateLast?.expectedResolutionDate || null;
+  const info = getFlatAllocateLastInfo(flat, targetDb);
+  const nowIso = new Date().toISOString();
+  const prevCfg = flat.allocateLast && typeof flat.allocateLast === "object" ? flat.allocateLast : {};
+
+  flat.allocateLast = {
+    enabled: info.enabled,
+    reason: info.reason,
+    expectedResolutionDate: info.expectedResolutionDate,
+    manualEnabled: info.manualEnabled,
+    manualReason: info.manualReason,
+    linkedObservationIds: info.linkedObservationIds,
+    linkedDiaryIds: info.linkedDiaryIds,
+    enabledAt: info.enabled ? (prevCfg.enabledAt || nowIso) : null,
+    updatedAt: nowIso,
+    updatedBy: actorName || prevCfg.updatedBy || null
+  };
+  flat.isAllocateLast = info.enabled;
+  flat.allocateLastReason = info.enabled ? info.reason : "";
+  flat.allocateLastExpectedDate = info.enabled ? info.expectedResolutionDate : null;
+  flat.updatedAt = nowIso;
+
+  const changed = prevEnabled !== info.enabled || prevReason !== info.reason || prevDate !== info.expectedResolutionDate;
+  return { enabled: info.enabled, wasEnabled: prevEnabled, autoCleared: prevEnabled && !info.enabled, changed, info };
+}
+
+export function evaluateFlatAllocateLastUpcomingImpact(flat, targetDb = db) {
+  if (!flat) return { upcomingReservations: [], eligibleCount: 0, blockedCount: 0 };
+  const todayStr = getTodayStr();
+  const nowMs = Date.now();
+  const fId = Number(flat.id);
+  const fNum = String(flat.number ?? "");
+
+  const upcoming = (targetDb?.reservations || [])
+    .filter(r => {
+      if (!r) return false;
+      if (Number(r.flatId) !== fId && String(r.flatNumber) !== fNum) return false;
+      const st = String(r.status || "").toLowerCase();
+      if (["cancelada", "cancelled", "cancelado", "expirada", "no_show", "completed", "checked_out", "finalizada"].includes(st)) return false;
+      if (r.checkoutDone || r.earlyCheckout) return false;
+      if ((st === "pre_reserva" || st === "pendente") && r.expiresAt && new Date(r.expiresAt).getTime() < nowMs && r.paymentStatus !== "pago_total" && r.paymentStatus !== "pago") {
+        return false;
+      }
+      return String(r.checkinDate || "").slice(0, 10) >= todayStr;
+    })
+    .sort((a, b) => String(a.checkinDate || "").localeCompare(String(b.checkinDate || "")));
+
+  // Evita sugerir o mesmo flat substituto em datas sobrepostas dentro da mesma simulação
+  const provisionalAssignments = [];
+
+  const items = upcoming.map(r => {
+    const st = String(r.status || "").toLowerCase();
+    const isCheckedIn = Boolean(
+      r.checkinDone ||
+      st === "checked_in" ||
+      (typeof hasGuestPhysicallyCheckedIn === "function" && hasGuestPhysicallyCheckedIn(targetDb, r))
+    );
+    const isLocked = Boolean(r.isFlatLocked || r.flatLocked);
+    const instructionsSent = Boolean(
+      r.checkinInstructionsSent ||
+      r.checkinInstructionsSentAt ||
+      r.passwordSent ||
+      r.lockCodeSent ||
+      r.accessSent
+    );
+    const wantTwin = Boolean(
+      r.twinBeds ||
+      r.twoSingleBeds ||
+      r.bedPreference === "two_single" ||
+      r.bedType === "twin" ||
+      r.requestedRoomCategory === "flat_twin"
+    );
+
+    let suggestedFlat = null;
+    if (!isCheckedIn && !isLocked && !instructionsSent) {
+      const fs = calculateFairShareStats(r.checkinDate, r.checkoutDate, r.id);
+      const normalCandidates = (fs?.allStats || [])
+        .filter(s => {
+          if (!s?.isAvailable || !s.flat) return false;
+          if (Number(s.flat.id) === fId || String(s.flat.number) === fNum) return false;
+          if (isFlatAllocateLast(s.flat, targetDb)) return false;
+          if (wantTwin && !isFlatConvertibleTwin(s.flat)) return false;
+          const overlapsProv = provisionalAssignments.some(pa =>
+            Number(pa.flatId) === Number(s.flat.id) &&
+            r.checkinDate < pa.checkoutDate &&
+            r.checkoutDate > pa.checkinDate
+          );
+          return !overlapsProv;
+        })
+        .sort((a, b) => {
+          if (!wantTwin) {
+            const aConv = isFlatConvertibleTwin(a.flat) ? 1 : 0;
+            const bConv = isFlatConvertibleTwin(b.flat) ? 1 : 0;
+            if (aConv !== bConv) return aConv - bConv;
+          }
+          if (a.monthOccupiedDays !== b.monthOccupiedDays) return a.monthOccupiedDays - b.monthOccupiedDays;
+          if (a.checkinDayPriority !== b.checkinDayPriority) return a.checkinDayPriority - b.checkinDayPriority;
+          if (a.daysSinceLastCheckout !== b.daysSinceLastCheckout) return b.daysSinceLastCheckout - a.daysSinceLastCheckout;
+          return String(a.flat.number).localeCompare(String(b.flat.number), undefined, { numeric: true });
+        });
+
+      if (normalCandidates.length > 0) {
+        suggestedFlat = normalCandidates[0].flat;
+        provisionalAssignments.push({
+          flatId: suggestedFlat.id,
+          checkinDate: r.checkinDate,
+          checkoutDate: r.checkoutDate
+        });
+      }
+    }
+
+    let blockedReason = null;
+    let blockedLabel = null;
+    if (isCheckedIn) {
+      blockedReason = "checked_in";
+      blockedLabel = "Check-in já realizado";
+    } else if (isLocked) {
+      blockedReason = "locked";
+      blockedLabel = r.flatLockReason ? `Flat travado (${r.flatLockReason})` : "Flat travado (Não Trocar)";
+    } else if (instructionsSent) {
+      blockedReason = "instructions_sent";
+      blockedLabel = "Instruções de chegada já enviadas ao hóspede";
+    } else if (!suggestedFlat) {
+      blockedReason = "no_normal_flat_available";
+      blockedLabel = wantTwin
+        ? "Nenhum outro flat Twin normal livre no período"
+        : "Nenhum outro flat normal livre no período";
+    }
+
+    return {
+      reservationId: r.id,
+      code: r.code || r.reservationCode || `#${r.id}`,
+      guestName: r.guestName || "Hóspede",
+      channel: r.channel || "direto",
+      checkinDate: r.checkinDate,
+      checkoutDate: r.checkoutDate,
+      status: r.status || "confirmada",
+      twinBeds: wantTwin,
+      canReallocate: Boolean(!blockedReason && suggestedFlat),
+      blockedReason,
+      blockedLabel,
+      suggestedFlat: suggestedFlat ? { id: suggestedFlat.id, number: String(suggestedFlat.number) } : null
+    };
+  });
+
+  return {
+    upcomingReservations: items,
+    eligibleCount: items.filter(i => i.canReallocate).length,
+    blockedCount: items.filter(i => !i.canReallocate).length
+  };
+}
+
+export function notifyAdminAllocateLastUsed({ reservation, flat, sourceLabel = "Alocação", actorName = null, targetDb = db } = {}) {
+  try {
+    if (!reservation) return false;
+    const resolvedFlat = flat || (targetDb?.flats || []).find(f =>
+      (reservation.flatId != null && Number(f.id) === Number(reservation.flatId)) ||
+      (reservation.flatNumber != null && String(f.number) === String(reservation.flatNumber))
+    );
+    if (!resolvedFlat) return false;
+    const info = getFlatAllocateLastInfo(resolvedFlat, targetDb);
+    if (!info.enabled) return false;
+
+    const flatNum = String(resolvedFlat.number);
+    if (reservation._lastResortAlertedFlat === flatNum) return false;
+    reservation._lastResortAlertedFlat = flatNum;
+    reservation._lastResortAlertedAt = new Date().toISOString();
+
+    const fmtBr = (iso) => {
+      if (!iso || String(iso).length < 10) return String(iso || "");
+      const [yy, mm, dd] = String(iso).slice(0, 10).split("-");
+      return `${dd}/${mm}/${yy}`;
+    };
+    const resCode = reservation.code || reservation.reservationCode || `#${reservation.id}`;
+    const guestName = reservation.guestName || "Hóspede";
+    const cinBr = fmtBr(reservation.checkinDate);
+    const coutBr = fmtBr(reservation.checkoutDate);
+    const expLine = info.expectedResolutionDate ? ` • Previsão: ${fmtBr(info.expectedResolutionDate)}` : "";
+    const actorSuffix = actorName ? ` por ${actorName}` : "";
+
+    createNotification({
+      category: "alerta",
+      severity: "warning",
+      title: `⏳ Flat por Último Alocado — Apt ${flatNum}`,
+      message: `Reserva ${resCode} (${guestName} • ${cinBr} a ${coutBr}) entrou no Apt ${flatNum} via ${sourceLabel}${actorSuffix}. Motivo pendente: ${info.reason}${expLine}.`,
+      metadata: {
+        flatId: resolvedFlat.id,
+        flatNumber: flatNum,
+        reservationId: reservation.id,
+        reservationCode: resCode,
+        sourceLabel,
+        allocateLastReason: info.reason,
+        expectedResolutionDate: info.expectedResolutionDate
+      },
+      targetUrl: `/reservas?focus=${encodeURIComponent(resCode)}`
+    });
+
+    const serverBaseUrl = typeof getServerBaseUrl === "function" ? getServerBaseUrl() : "https://corpflats.com.br";
+    const waMsg = [
+      `⏳ *ALERTA — Flat "Por Último" Alocado (Apt ${flatNum})*`,
+      `O Apt *${flatNum}* estava marcado como última opção e acabou de receber uma reserva:`,
+      ``,
+      `• *Motivo pendente:* ${info.reason}`,
+      info.expectedResolutionDate ? `• *Previsão de resolução:* ${fmtBr(info.expectedResolutionDate)}` : null,
+      `• *Reserva:* ${resCode} — *${guestName}*`,
+      `• *Período:* ${cinBr} a ${coutBr}`,
+      `• *Origem:* ${sourceLabel}${actorSuffix}`,
+      ``,
+      `🔗 *Ver no Mapa de Reservas:*`,
+      `${serverBaseUrl}/reservas?focus=${encodeURIComponent(resCode)}`
+    ].filter(Boolean).join("\n");
+
+    if (typeof notifyAdminMaintenanceWhatsApp === "function") {
+      notifyAdminMaintenanceWhatsApp(waMsg, "flat_allocate_last_used");
+    }
+    return true;
+  } catch (err) {
+    console.warn("[AllocateLast] Falha ao notificar gestor:", err?.message || err);
+    return false;
+  }
+}
+
+globalThis.isFlatAllocateLast = (flat, targetDb = db) => isFlatAllocateLast(flat, targetDb);
+globalThis.getFlatAllocateLastInfo = (flat, targetDb = db) => getFlatAllocateLastInfo(flat, targetDb);
+globalThis.notifyAdminAllocateLastUsed = (opts) => notifyAdminAllocateLastUsed(opts);
+
 // ── Flats Endpoints ─────────────────────────────────────────────────────────
 app.get("/api/flats", (req, res) => {
   res.set("Cache-Control", "no-store, no-cache, must-revalidate");
@@ -30765,6 +31275,7 @@ app.get("/api/flats", (req, res) => {
     flat.isOccupied = realtime.isOccupied;
     return {
       ...flat,
+      ...buildFlatAllocateLastFields(flat, db),
       serviceInProgress: getFlatServiceInProgress(flat.id, flat.number),
       isOccupied: realtime.isOccupied,
       isDirty: realtime.isDirty,
@@ -30777,6 +31288,240 @@ app.get("/api/flats", (req, res) => {
   });
   triggerBackgroundSync();
   res.json(activeFlats);
+});
+
+app.get("/api/flats/:id/allocate-last/impact", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth) return res.status(401).json({ error: "Não autenticado." });
+  const idParam = req.params.id;
+  const flat = (db.flats || []).find(f => Number(f.id) === Number(idParam) || String(f.number) === String(idParam));
+  if (!flat) return res.status(404).json({ error: "Flat não encontrado." });
+
+  const info = getFlatAllocateLastInfo(flat, db);
+  const impact = evaluateFlatAllocateLastUpcomingImpact(flat, db);
+  res.json({
+    flatId: flat.id,
+    flatNumber: String(flat.number),
+    ...buildFlatAllocateLastFields(flat, db),
+    allocateLast: info,
+    ...impact
+  });
+});
+
+app.put("/api/flats/:id/allocate-last", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || !["admin", "dev", "reception", "recepcao", "gerente", "manager"].includes(String(userAuth.role || "").toLowerCase())) {
+    return res.status(403).json({ error: "Sem permissão para alterar prioridade de alocação do flat." });
+  }
+  const idParam = req.params.id;
+  const flat = (db.flats || []).find(f => Number(f.id) === Number(idParam) || String(f.number) === String(idParam));
+  if (!flat) return res.status(404).json({ error: "Flat não encontrado." });
+
+  const { enabled, reason = "", expectedResolutionDate = null, clearLinked = true } = req.body || {};
+  const actorName = userAuth.name || userAuth.username || "Admin";
+  const nowIso = new Date().toISOString();
+  const cleanReason = String(reason || "").trim();
+  const cleanExpDate = expectedResolutionDate && /^\d{4}-\d{2}-\d{2}$/.test(String(expectedResolutionDate).trim())
+    ? String(expectedResolutionDate).trim()
+    : null;
+
+  if (Boolean(enabled)) {
+    const currentInfo = getFlatAllocateLastInfo(flat, db);
+    if (!cleanReason && currentInfo.sources.filter(s => s.type !== "manual").length === 0) {
+      return res.status(400).json({ error: "Informe o motivo para deixar este flat por último." });
+    }
+    const prevCfg = flat.allocateLast && typeof flat.allocateLast === "object" ? flat.allocateLast : {};
+    flat.allocateLast = {
+      ...prevCfg,
+      manualEnabled: true,
+      manualReason: cleanReason || prevCfg.manualReason || currentInfo.reason || "Marcado para alocar por último",
+      expectedResolutionDate: cleanExpDate,
+      enabledAt: prevCfg.enabledAt || nowIso,
+      updatedAt: nowIso,
+      updatedBy: actorName
+    };
+  } else {
+    const prevCfg = flat.allocateLast && typeof flat.allocateLast === "object" ? flat.allocateLast : {};
+    flat.allocateLast = {
+      ...prevCfg,
+      enabled: false,
+      manualEnabled: false,
+      manualReason: "",
+      expectedResolutionDate: null,
+      updatedAt: nowIso,
+      updatedBy: actorName
+    };
+    if (clearLinked !== false) {
+      const fId = Number(flat.id);
+      const fNum = String(flat.number);
+      for (const o of (db.observations || [])) {
+        if (o && o.allocateLast && o.status !== "resolvida" && (Number(o.flatId) === fId || String(o.flatNumber) === fNum)) {
+          o.allocateLast = false;
+          o.updatedAt = nowIso;
+        }
+      }
+      for (const d of (db.flatDiaryEntries || [])) {
+        if (d && d.allocateLast && d.status === "in_progress_outside" && (Number(d.flatId) === fId || String(d.flatNumber) === fNum)) {
+          d.allocateLast = false;
+          d.updatedAt = nowIso;
+        }
+      }
+    }
+  }
+
+  const syncRes = syncFlatAllocateLastSnapshot(flat, { actorName, targetDb: db });
+  invalidateFlatsCache();
+  saveDatabase(Boolean(enabled) ? "enable_flat_allocate_last" : "disable_flat_allocate_last");
+
+  try {
+    notifyPmsMutation(db, {
+      type: Boolean(enabled) ? "flat_allocate_last_enabled" : "flat_allocate_last_disabled",
+      flatId: flat.id,
+      flatNumber: flat.number
+    });
+  } catch (_) {}
+
+  try {
+    logAuditEvent({
+      level: "info",
+      category: "flats",
+      action: Boolean(enabled) ? "FLAT_ALLOCATE_LAST_ENABLED" : "FLAT_ALLOCATE_LAST_DISABLED",
+      actor: { id: userAuth.id, name: actorName, role: userAuth.role },
+      details: {
+        flatId: flat.id,
+        flatNumber: flat.number,
+        reason: syncRes.info.reason,
+        expectedResolutionDate: syncRes.info.expectedResolutionDate
+      }
+    });
+  } catch (_) {}
+
+  const impact = syncRes.enabled ? evaluateFlatAllocateLastUpcomingImpact(flat, db) : { upcomingReservations: [], eligibleCount: 0, blockedCount: 0 };
+  res.json({
+    success: true,
+    flat: {
+      ...flat,
+      ...buildFlatAllocateLastFields(flat, db)
+    },
+    impact
+  });
+});
+
+app.post("/api/flats/:id/allocate-last/reallocate", (req, res) => {
+  const userAuth = getAuthUser(req);
+  if (!userAuth || !["admin", "dev", "reception", "recepcao", "gerente", "manager"].includes(String(userAuth.role || "").toLowerCase())) {
+    return res.status(403).json({ error: "Sem permissão para remanejar reservas." });
+  }
+  const idParam = req.params.id;
+  const flat = (db.flats || []).find(f => Number(f.id) === Number(idParam) || String(f.number) === String(idParam));
+  if (!flat) return res.status(404).json({ error: "Flat não encontrado." });
+
+  const requestedIds = Array.isArray(req.body?.reservationIds) && req.body.reservationIds.length > 0
+    ? new Set(req.body.reservationIds.map(id => Number(id)))
+    : null;
+
+  const impact = evaluateFlatAllocateLastUpcomingImpact(flat, db);
+  const actorName = userAuth.name || userAuth.username || "Admin";
+  const nowIso = new Date().toISOString();
+  const allocateInfo = getFlatAllocateLastInfo(flat, db);
+  const moved = [];
+  const skipped = [];
+  const affectedRanges = [];
+
+  for (const item of impact.upcomingReservations) {
+    if (requestedIds && !requestedIds.has(Number(item.reservationId))) continue;
+    const resObj = (db.reservations || []).find(r => Number(r.id) === Number(item.reservationId));
+    if (!resObj) continue;
+
+    if (!item.canReallocate || !item.suggestedFlat) {
+      skipped.push({
+        reservationId: item.reservationId,
+        code: item.code,
+        guestName: item.guestName,
+        reason: item.blockedReason,
+        label: item.blockedLabel
+      });
+      continue;
+    }
+
+    // Revalida conflito no flat de destino no momento da gravação
+    const destFlat = (db.flats || []).find(f => Number(f.id) === Number(item.suggestedFlat.id));
+    if (!destFlat || isFlatAllocateLast(destFlat, db)) {
+      skipped.push({
+        reservationId: item.reservationId,
+        code: item.code,
+        guestName: item.guestName,
+        reason: "destination_unavailable",
+        label: "Flat destino não está mais elegível"
+      });
+      continue;
+    }
+
+    const fsCheck = calculateFairShareStats(resObj.checkinDate, resObj.checkoutDate, resObj.id);
+    const destStat = (fsCheck?.allStats || []).find(s => Number(s.flat?.id) === Number(destFlat.id));
+    if (!destStat?.isAvailable) {
+      skipped.push({
+        reservationId: item.reservationId,
+        code: item.code,
+        guestName: item.guestName,
+        reason: "destination_conflict",
+        label: `Apt ${destFlat.number} ficou indisponível no período`
+      });
+      continue;
+    }
+
+    const oldFlatNumber = String(resObj.flatNumber || flat.number);
+    resObj.flatId = destFlat.id;
+    resObj.flatNumber = String(destFlat.number);
+    resObj.updatedAt = nowIso;
+
+    if (typeof addReservationAuditLog === "function") {
+      addReservationAuditLog(resObj, {
+        action: "flat_reallocated_allocate_last",
+        actor: { id: userAuth.id, name: actorName, role: userAuth.role, type: "staff" },
+        source: "Flat por Último (Remanejamento 1-Clique)",
+        description: `Remanejado do Apt ${oldFlatNumber} para o Apt ${destFlat.number} pois o Apt ${oldFlatNumber} foi marcado como última opção (${allocateInfo.reason || "prioridade reduzida"}).`
+      });
+    }
+
+    if (typeof syncCleaningCardsForConfirmedReservation === "function") {
+      try { syncCleaningCardsForConfirmedReservation(db, resObj); } catch (_) {}
+    }
+
+    affectedRanges.push({ checkinDate: resObj.checkinDate, checkoutDate: resObj.checkoutDate });
+    moved.push({
+      reservationId: resObj.id,
+      code: resObj.code || resObj.reservationCode || `#${resObj.id}`,
+      guestName: resObj.guestName || "Hóspede",
+      checkinDate: resObj.checkinDate,
+      checkoutDate: resObj.checkoutDate,
+      fromFlatNumber: oldFlatNumber,
+      toFlatId: destFlat.id,
+      toFlatNumber: String(destFlat.number)
+    });
+  }
+
+  if (moved.length > 0) {
+    try { reconcileUniversalIntegrity(); } catch (_) {}
+    invalidateFlatsCache();
+    saveDatabase("reallocate_allocate_last_reservations");
+    try {
+      notifyPmsMutation(db, {
+        type: "allocate_last_batch_reallocation",
+        availabilityRanges: affectedRanges
+      });
+    } catch (_) {}
+  }
+
+  const refreshedImpact = evaluateFlatAllocateLastUpcomingImpact(flat, db);
+  res.json({
+    success: true,
+    movedCount: moved.length,
+    skippedCount: skipped.length,
+    moved,
+    skipped,
+    impact: refreshedImpact
+  });
 });
 
 app.post("/api/flats", (req, res) => {
@@ -38622,9 +39367,13 @@ app.post("/api/flats/diary", (req, res) => {
     title,
     description = "",
     itemName = null,
+    itemRemoved = null,
+    itemDestination = null,
     status = "done", // "done" | "in_progress_outside"
     executedAt = null,
     expectedReturnDate = null,
+    allocateLast = false,
+    allocateLastExpectedDate = null,
     authorName = null,
     photos = []
   } = req.body || {};
@@ -38639,9 +39388,17 @@ app.post("/api/flats/diary", (req, res) => {
 
   const catalogItem = serviceTypeId
     ? (db.serviceCatalog || []).find(c => c.id === serviceTypeId)
-    : inferServiceTypeFromText(title || itemName || "");
+    : inferServiceTypeFromText(title || itemName || itemRemoved || "");
 
-  const resolvedTitle = String(title || catalogItem?.name || itemName || "Registro no Diário").trim();
+  const resolvedItemName = itemName || itemRemoved || null;
+  const resolvedTitle = String(title || catalogItem?.name || resolvedItemName || "Registro no Diário").trim();
+  const resolvedStatus = status === "in_progress_outside" ? "in_progress_outside" : "done";
+  const resolvedEntryType = ["service", "item_removed", "note", "inspection"].includes(entryType)
+    ? entryType
+    : (resolvedStatus === "in_progress_outside" ? "item_removed" : "service");
+  const cleanExpDate = (allocateLastExpectedDate || expectedReturnDate) && /^\d{4}-\d{2}-\d{2}$/.test(String(allocateLastExpectedDate || expectedReturnDate).trim())
+    ? String(allocateLastExpectedDate || expectedReturnDate).trim()
+    : null;
   const nowIso = new Date().toISOString();
   const execIso = executedAt
     ? (String(executedAt).length === 10 ? `${executedAt}T12:00:00.000Z` : new Date(executedAt).toISOString())
@@ -38649,6 +39406,7 @@ app.post("/api/flats/diary", (req, res) => {
 
   if (!Array.isArray(db.flatDiaryEntries)) db.flatDiaryEntries = [];
   const createdEntries = [];
+  const allocateLastImpacts = [];
 
   for (const fId of targetFlatIds) {
     const flatObj = (db.flats || []).find(f => Number(f.id) === Number(fId));
@@ -38658,13 +39416,17 @@ app.post("/api/flats/diary", (req, res) => {
       flatNumber: flatObj ? String(flatObj.number) : String(fId),
       serviceTypeId: catalogItem ? catalogItem.id : (serviceTypeId || null),
       serviceTypeName: catalogItem ? catalogItem.name : resolvedTitle,
-      entryType: ["service", "item_removed", "note", "inspection"].includes(entryType) ? entryType : "service",
+      entryType: resolvedEntryType,
       title: resolvedTitle,
       description: String(description || "").trim(),
-      itemName: itemName ? String(itemName).trim() : null,
-      status: status === "in_progress_outside" ? "in_progress_outside" : "done",
+      itemName: resolvedItemName ? String(resolvedItemName).trim() : null,
+      itemRemoved: resolvedItemName ? String(resolvedItemName).trim() : null,
+      itemDestination: itemDestination ? String(itemDestination).trim() : null,
+      status: resolvedStatus,
       executedAt: execIso,
-      expectedReturnDate: expectedReturnDate || null,
+      expectedReturnDate: expectedReturnDate || cleanExpDate || null,
+      allocateLast: Boolean(allocateLast && resolvedStatus === "in_progress_outside"),
+      allocateLastExpectedDate: Boolean(allocateLast && resolvedStatus === "in_progress_outside") ? cleanExpDate : null,
       returnedAt: null,
       returnedBy: null,
       returnNotes: null,
@@ -38675,13 +39437,22 @@ app.post("/api/flats/diary", (req, res) => {
     };
     db.flatDiaryEntries.unshift(entry);
     createdEntries.push(entry);
+    if (flatObj && entry.allocateLast) {
+      syncFlatAllocateLastSnapshot(flatObj, { actorName: entry.authorName, targetDb: db });
+      const imp = evaluateFlatAllocateLastUpcomingImpact(flatObj, db);
+      if (imp.upcomingReservations.length > 0) {
+        allocateLastImpacts.push({ flatId: flatObj.id, flatNumber: String(flatObj.number), ...imp });
+      }
+    }
   }
 
+  invalidateFlatsCache();
   saveDatabase("create_flat_diary_entries");
   res.status(201).json({
     success: true,
     entries: createdEntries,
-    entry: createdEntries[0]
+    entry: createdEntries[0],
+    allocateLastImpacts
   });
 });
 
@@ -38693,15 +39464,28 @@ app.patch("/api/flats/diary/:id", (req, res) => {
   const entry = db.flatDiaryEntries.find(e => String(e.id) === String(req.params.id));
   if (!entry) return res.status(404).json({ error: "Registro do diário não encontrado." });
 
-  const { status, title, description, itemName, executedAt, returnedAt, returnNotes, serviceTypeId } = req.body || {};
+  const { status, title, description, itemName, executedAt, returnedAt, returnNotes, serviceTypeId, allocateLast, allocateLastExpectedDate } = req.body || {};
   const nowIso = new Date().toISOString();
 
   if (status !== undefined) {
     entry.status = status;
-    if (status === "done" && !entry.returnedAt && entry.entryType === "item_removed") {
-      entry.returnedAt = returnedAt ? new Date(returnedAt).toISOString() : nowIso;
-      entry.returnedBy = userAuth.name || userAuth.username || "Administração";
+    if (status === "done") {
+      if (!entry.returnedAt && (entry.entryType === "item_removed" || entry.itemRemoved || entry.itemName)) {
+        entry.returnedAt = returnedAt ? new Date(returnedAt).toISOString() : nowIso;
+        entry.returnedBy = userAuth.name || userAuth.username || "Administração";
+      }
+      if (entry.allocateLast) {
+        entry.allocateLast = false;
+      }
     }
+  }
+  if (allocateLast !== undefined) {
+    entry.allocateLast = Boolean(allocateLast && entry.status === "in_progress_outside");
+  }
+  if (allocateLastExpectedDate !== undefined) {
+    entry.allocateLastExpectedDate = allocateLastExpectedDate && /^\d{4}-\d{2}-\d{2}$/.test(String(allocateLastExpectedDate).trim())
+      ? String(allocateLastExpectedDate).trim()
+      : null;
   }
   if (title !== undefined) entry.title = String(title).trim();
   if (description !== undefined) entry.description = String(description).trim();
@@ -38717,8 +39501,22 @@ app.patch("/api/flats/diary/:id", (req, res) => {
   }
   entry.updatedAt = nowIso;
 
+  const flatObj = (db.flats || []).find(f => Number(f.id) === Number(entry.flatId) || String(f.number) === String(entry.flatNumber));
+  let flatAllocateLastSync = null;
+  if (flatObj) {
+    flatAllocateLastSync = syncFlatAllocateLastSnapshot(flatObj, {
+      actorName: userAuth.name || userAuth.username || "Administração",
+      targetDb: db
+    });
+    invalidateFlatsCache();
+  }
+
   saveDatabase("update_flat_diary_entry");
-  res.json({ success: true, entry });
+  res.json({
+    success: true,
+    entry,
+    flatAllocateLastRestored: Boolean(flatAllocateLastSync?.autoCleared)
+  });
 });
 
 app.delete("/api/flats/diary/:id", (req, res) => {
@@ -38726,7 +39524,15 @@ app.delete("/api/flats/diary/:id", (req, res) => {
   if (!userAuth || (userAuth.role !== "admin" && userAuth.role !== "dev")) {
     return res.status(403).json({ error: "Apenas administradores podem excluir registros do diário." });
   }
+  const removedEntry = (db.flatDiaryEntries || []).find(e => String(e.id) === String(req.params.id));
   db.flatDiaryEntries = (db.flatDiaryEntries || []).filter(e => String(e.id) !== String(req.params.id));
+  if (removedEntry?.allocateLast) {
+    const flatObj = (db.flats || []).find(f => Number(f.id) === Number(removedEntry.flatId) || String(f.number) === String(removedEntry.flatNumber));
+    if (flatObj) {
+      syncFlatAllocateLastSnapshot(flatObj, { actorName: userAuth.name || userAuth.username || "Admin", targetDb: db });
+      invalidateFlatsCache();
+    }
+  }
   saveDatabase("delete_flat_diary_entry");
   res.json({ success: true });
 });
@@ -38972,6 +39778,7 @@ app.get("/api/flats/xray", (req, res) => {
 
     return {
       ...flat,
+      ...buildFlatAllocateLastFields(flat, db),
       technicalSheet: flat.technicalSheet || {},
       tags: Array.isArray(flat.tags) ? flat.tags : [],
       notes: flat.notes || "",
@@ -40519,6 +41326,8 @@ app.post("/api/observations", async (req, res) => {
       text,
       photos: rawPhotos = [],
       isRentalBlocker = false,
+      allocateLast = false,
+      allocateLastExpectedDate = null,
       assignedTo = "unassigned",
       allowedRoomStatuses = null,
       requireQuote = true,
@@ -40590,6 +41399,10 @@ app.post("/api/observations", async (req, res) => {
       photos: uploadedPhotos,
       status: "aberta",
       isRentalBlocker: Boolean(isRentalBlocker),
+      allocateLast: Boolean(allocateLast && !isRentalBlocker),
+      allocateLastExpectedDate: Boolean(allocateLast && !isRentalBlocker) && allocateLastExpectedDate && /^\d{4}-\d{2}-\d{2}$/.test(String(allocateLastExpectedDate).trim())
+        ? String(allocateLastExpectedDate).trim()
+        : null,
       blockStartDate: isRentalBlocker ? todayStr : null,
       blockEndDate: null,
       assignedTo: assignedTo || "unassigned",
@@ -40627,6 +41440,12 @@ app.post("/api/observations", async (req, res) => {
     db.observations.unshift(newObs);
 
     syncMaintenanceObservationBlocks(newObs);
+    let allocateLastImpact = null;
+    if (flat && newObs.allocateLast) {
+      syncFlatAllocateLastSnapshot(flat, { actorName: authorName, targetDb: db });
+      invalidateFlatsCache();
+      allocateLastImpact = evaluateFlatAllocateLastUpcomingImpact(flat, db);
+    }
     saveDatabase("create_maintenance_observation");
 
     try {
@@ -40715,7 +41534,10 @@ app.post("/api/observations", async (req, res) => {
       }
     }
 
-    res.status(201).json(enriched);
+    res.status(201).json({
+      ...enriched,
+      allocateLastImpact
+    });
   } catch (err) {
     console.error("[Maintenance] Erro ao criar ocorrência:", err);
     res.status(500).json({ error: "Erro ao registrar ocorrência: " + err.message });
@@ -40741,6 +41563,8 @@ app.patch("/api/observations/:id/triage", (req, res) => {
 
   const {
     isRentalBlocker,
+    allocateLast,
+    allocateLastExpectedDate,
     blockStartDate,
     blockEndDate,
     specialty,
@@ -40761,6 +41585,7 @@ app.patch("/api/observations/:id/triage", (req, res) => {
     obs.isRentalBlocker = Boolean(isRentalBlocker);
     if (obs.isRentalBlocker) {
       obs.manualBlockDismissed = false;
+      obs.allocateLast = false;
       if (!obs.blockStartDate) {
         obs.blockStartDate = todayStr;
       }
@@ -40768,6 +41593,14 @@ app.patch("/api/observations/:id/triage", (req, res) => {
       obs.manualBlockDismissed = true;
       obs.blockWhenScheduled = false;
     }
+  }
+  if (allocateLast !== undefined) {
+    obs.allocateLast = Boolean(allocateLast && !obs.isRentalBlocker);
+  }
+  if (allocateLastExpectedDate !== undefined) {
+    obs.allocateLastExpectedDate = allocateLastExpectedDate && /^\d{4}-\d{2}-\d{2}$/.test(String(allocateLastExpectedDate).trim())
+      ? String(allocateLastExpectedDate).trim()
+      : null;
   }
 
   // Se era uma Sugestão da IA ("sugestao_ia"), ao passar pela triagem do gestor ela vira uma demanda real ("aberta")
@@ -40840,6 +41673,14 @@ app.patch("/api/observations/:id/triage", (req, res) => {
 
   obs.updatedAt = nowIso;
   syncMaintenanceObservationBlocks(obs);
+  const triageFlatObj = (db.flats || []).find(f => Number(f.id) === Number(obs.flatId) || String(f.number) === String(obs.flatNumber));
+  if (triageFlatObj && (allocateLast !== undefined || allocateLastExpectedDate !== undefined || isRentalBlocker !== undefined)) {
+    syncFlatAllocateLastSnapshot(triageFlatObj, {
+      actorName: userAuth.name || userAuth.username || "Admin",
+      targetDb: db
+    });
+    invalidateFlatsCache();
+  }
   saveDatabase("triage_maintenance_observation");
 
   try {
@@ -41101,6 +41942,16 @@ app.patch("/api/observations/:id/resolve", (req, res) => {
 
   // Remove bloqueio de inventário imediatamente
   syncMaintenanceObservationBlocks(obs);
+  let flatAllocateLastRestored = false;
+  if (obs.allocateLast) {
+    obs.allocateLast = false;
+    const obsFlatObj = (db.flats || []).find(f => Number(f.id) === Number(obs.flatId) || String(f.number) === String(obs.flatNumber));
+    if (obsFlatObj) {
+      const syncOut = syncFlatAllocateLastSnapshot(obsFlatObj, { actorName: resolverName, targetDb: db });
+      flatAllocateLastRestored = Boolean(syncOut?.autoCleared);
+      invalidateFlatsCache();
+    }
+  }
 
   // Grava automaticamente no Diário 360º do Flat
   if (!Array.isArray(db.flatDiaryEntries)) db.flatDiaryEntries = [];
@@ -41137,7 +41988,10 @@ app.patch("/api/observations/:id/resolve", (req, res) => {
     });
   } catch (_) {}
 
-  res.json(enrichObservationWithLiveStatus(obs, todayStr));
+  res.json({
+    ...enrichObservationWithLiveStatus(obs, todayStr),
+    flatAllocateLastRestored
+  });
 });
 
 // DELETE /api/observations/:id — Exclui demanda de manutenção e limpa bloqueio (Admin)
@@ -41158,6 +42012,13 @@ app.delete("/api/observations/:id", (req, res) => {
     }
   }
   syncMaintenanceObservationBlocks(removed, true);
+  if (removed?.allocateLast) {
+    const remFlatObj = (db.flats || []).find(f => Number(f.id) === Number(removed.flatId) || String(f.number) === String(removed.flatNumber));
+    if (remFlatObj) {
+      syncFlatAllocateLastSnapshot(remFlatObj, { actorName: userAuth.name || userAuth.username || "Admin", targetDb: db });
+      invalidateFlatsCache();
+    }
+  }
   saveDatabase("delete_maintenance_observation");
 
   try {
@@ -41598,6 +42459,15 @@ app.post("/api/handyman/public/:token/tickets/:id/finish", async (req, res) => {
     obs.needsCleaningAfter = typeof needsCleaning === "boolean" ? needsCleaning : null;
     obs.paymentStatus = obs.paymentStatus || "pending";
     obs.updatedAt = nowIso;
+
+    if (obs.allocateLast) {
+      obs.allocateLast = false;
+      const hmFlatObj = (db.flats || []).find(f => Number(f.id) === Number(obs.flatId) || String(f.number) === String(obs.flatNumber));
+      if (hmFlatObj) {
+        syncFlatAllocateLastSnapshot(hmFlatObj, { actorName: workerName, targetDb: db });
+        invalidateFlatsCache();
+      }
+    }
 
     // Se informou que precisa de limpeza da camareira, gera/atualiza card de limpeza pós-reparo
     if (obs.needsCleaningAfter === true) {
@@ -45109,6 +45979,7 @@ export function getUnifiedReservationsForScope(scope, targetDb = db) {
       guestName: r.guestName || "",
       guestEmail: r.guestEmail || "",
       guestCount: r.guestCount || r.adults || 1,
+      ...resolveReservationBedConfig(r),
       status: r.status || "confirmada",
       paymentStatus: hideFinancialForGuest ? null : (r.paymentStatus || "pendente"),
       paymentMethod: hideFinancialForGuest ? null : (r.paymentMethod || "pix"),
@@ -46602,9 +47473,18 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
           error: `Não há flats com suporte a 2 camas de solteiro disponíveis para o período ${rIn} a ${rOut} (Flat ${i + 1}).`
         });
       }
+      freeTwins.sort((a, b) => {
+        const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+        const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+        if (aLast !== bLast) return aLast - bLast;
+        return (usageCountMap.get(String(a.number)) || 0) - (usageCountMap.get(String(b.number)) || 0);
+      });
       chosen = freeTwins[0];
     } else {
       freeForWindow.sort((a, b) => {
+        const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+        const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+        if (aLast !== bLast) return aLast - bLast;
         const aConv = isFlatConvertibleTwin(a) ? 1 : 0;
         const bConv = isFlatConvertibleTwin(b) ? 1 : 0;
         if (aConv !== bConv) return aConv - bConv;
@@ -46897,6 +47777,11 @@ async function handleDirectBookingMultiFlatPackage(req, res) {
     });
 
     db.reservations.push(resRecord);
+    notifyAdminAllocateLastUsed({
+      reservation: resRecord,
+      flat,
+      sourceLabel: `Site Direto (Pacote ${pkgCode})`
+    });
     if (typeof syncCleaningCardsForConfirmedReservation === "function") {
       syncCleaningCardsForConfirmedReservation(db, resRecord);
     }
@@ -47411,6 +48296,14 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
             error: "Não há flats suficientes com suporte a 2 camas de solteiro para todas as unidades solicitadas."
           });
         }
+        availableTwins.sort((a, b) => {
+          const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+          const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+          if (aLast !== bLast) return aLast - bLast;
+          const usageA = usageCountMap.get(String(a.number)) || 0;
+          const usageB = usageCountMap.get(String(b.number)) || 0;
+          return usageA - usageB;
+        });
         chosen = availableTwins[0];
 
         // Lança solicitação de governança se necessário
@@ -47432,9 +48325,12 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
           createdAt: new Date().toISOString()
         });
       } else {
-        // Prioriza flats somente Queen primeiro (preservando conversíveis para Twin), depois menor uso
+        // Prioriza flats normais antes de "Por Último", depois somente Queen (preservando conversíveis para Twin), depois menor uso
         const availableQueen = candidateFlats.filter(f => !allocatedFlats.some(a => a.id === f.id));
         availableQueen.sort((a, b) => {
+          const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+          const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+          if (aLast !== bLast) return aLast - bLast;
           const aConv = isFlatConvertibleTwin(a) ? 1 : 0;
           const bConv = isFlatConvertibleTwin(b) ? 1 : 0;
           if (aConv !== bConv) return aConv - bConv;
@@ -47975,6 +48871,10 @@ app.post("/api/reservations/direct-booking", async (req, res) => {
 
     if (!db.reservations) db.reservations = [];
     db.reservations.push(reservation);
+    notifyAdminAllocateLastUsed({
+      reservation,
+      sourceLabel: "Site Direto"
+    });
 
     // Atualiza status no funil / carrinho abandonado se houver sessionId ou telefone
     if (!db.abandonedCarts) db.abandonedCarts = [];
@@ -48565,13 +49465,20 @@ export function calculateFairShareStats(checkinDate, checkoutDate, excludeResId 
       daysSinceLastCheckout = Math.max(0, Math.round((reqInMs - lastOutMs) / 86400000));
     }
 
+    const alInfo = getFlatAllocateLastInfo(flat, db);
+
     return {
       flat: {
         ...flat,
+        ...buildFlatAllocateLastFields(flat, db),
         cleaningStatus,
         cleaningLabel
       },
       isAvailable,
+      isAllocateLast: alInfo.enabled,
+      allocateLastReason: alInfo.enabled ? alInfo.reason : "",
+      allocateLastExpectedDate: alInfo.enabled ? alInfo.expectedResolutionDate : null,
+      allocateLast: alInfo,
       isFlatBlockedStatus,
       hasServiceOrderConflict,
       hasPendingModConflict,
@@ -48609,11 +49516,17 @@ export function calculateFairShareStats(checkinDate, checkoutDate, excludeResId 
   const available = flatStats.filter(s => s.isAvailable);
 
   // Ordenação:
+  // 0º Flats normais SEMPRE antes de flats marcados como "Por Último" (última opção absoluta)
   // 1º Menor uso / taxa de ocupação no mês (rodízio justo para distribuir todos os quartos por igual)
   // 2º Prontidão operacional e limpeza no check-in (1 = Vago & Limpo, 2 = Em Limpeza, 3 = Vago & Sujo, 4 = Saída no Dia)
   // 3º Maior tempo ocioso desde o último check-out
   // 4º Número do flat
   available.sort((a, b) => {
+    const aLast = a.isAllocateLast ? 1 : 0;
+    const bLast = b.isAllocateLast ? 1 : 0;
+    if (aLast !== bLast) {
+      return aLast - bLast;
+    }
     if (a.monthOccupiedDays !== b.monthOccupiedDays) {
       return a.monthOccupiedDays - b.monthOccupiedDays;
     }
@@ -50302,6 +51215,8 @@ function computeCalendarStateVersion({ start, end, normFocusCode, todayStr, isMo
       mixStr(f.hasMicrowave ? 1 : 0);
       mixStr(f.notes);
       mixStr(f.updatedAt);
+      const alInfo = getFlatAllocateLastInfo(f, db);
+      mixStr(alInfo.enabled ? `AL1:${alInfo.reason}:${alInfo.expectedResolutionDate || ""}` : "AL0");
       if (Array.isArray(f.tags)) mixStr(f.tags.join(","));
     }
   }
@@ -50464,6 +51379,7 @@ app.get("/api/pms/calendar", (req, res) => {
 
     return {
       ...f,
+      ...buildFlatAllocateLastFields(f, db),
       cleaningStatus,
       cleaningLabel,
       isMinibarPendingForCheckin,
@@ -52273,6 +53189,32 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
         err.statusCode = 409;
         throw err;
       }
+      const fsPkg = calculateFairShareStats(fCheckin, fCheckout, null);
+      const rankMap = new Map();
+      (fsPkg?.allStats || [])
+        .filter((s) => s && s.isAvailable && s.flat)
+        .sort((a, b) => {
+          const aLast = a.isAllocateLast ? 1 : 0;
+          const bLast = b.isAllocateLast ? 1 : 0;
+          if (aLast !== bLast) return aLast - bLast;
+          if (!wantTwin) {
+            const aConv = isFlatConvertibleTwin(a.flat) ? 1 : 0;
+            const bConv = isFlatConvertibleTwin(b.flat) ? 1 : 0;
+            if (aConv !== bConv) return aConv - bConv;
+          }
+          if (a.monthOccupiedDays !== b.monthOccupiedDays) return a.monthOccupiedDays - b.monthOccupiedDays;
+          if (a.checkinDayPriority !== b.checkinDayPriority) return a.checkinDayPriority - b.checkinDayPriority;
+          return b.daysSinceLastCheckout - a.daysSinceLastCheckout;
+        })
+        .forEach((s, rIdx) => rankMap.set(Number(s.flat.id), rIdx));
+      candidates.sort((a, b) => {
+        const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+        const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+        if (aLast !== bLast) return aLast - bLast;
+        const rA = rankMap.has(Number(a.id)) ? rankMap.get(Number(a.id)) : 9999;
+        const rB = rankMap.has(Number(b.id)) ? rankMap.get(Number(b.id)) : 9999;
+        return rA - rB;
+      });
       chosenFlat = candidates[0];
     } else {
       // Verifica duplicidade intra-pacote com datas sobrepostas
@@ -53349,6 +54291,12 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
     });
 
     db.reservations.unshift(newRes);
+    notifyAdminAllocateLastUsed({
+      reservation: newRes,
+      flat,
+      sourceLabel: ctx.sourceLabel || `PMS Pacote (${pkgCode})`,
+      actorName: creatorName
+    });
     if (typeof syncCleaningCardsForConfirmedReservation === "function") {
       syncCleaningCardsForConfirmedReservation(db, newRes);
     }
@@ -54089,6 +55037,32 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
         err.statusCode = 409;
         throw err;
       }
+      const fsPkg = calculateFairShareStats(fCheckin, fCheckout, null);
+      const rankMap = new Map();
+      (fsPkg?.allStats || [])
+        .filter((s) => s && s.isAvailable && s.flat)
+        .sort((a, b) => {
+          const aLast = a.isAllocateLast ? 1 : 0;
+          const bLast = b.isAllocateLast ? 1 : 0;
+          if (aLast !== bLast) return aLast - bLast;
+          if (!wantTwin) {
+            const aConv = isFlatConvertibleTwin(a.flat) ? 1 : 0;
+            const bConv = isFlatConvertibleTwin(b.flat) ? 1 : 0;
+            if (aConv !== bConv) return aConv - bConv;
+          }
+          if (a.monthOccupiedDays !== b.monthOccupiedDays) return a.monthOccupiedDays - b.monthOccupiedDays;
+          if (a.checkinDayPriority !== b.checkinDayPriority) return a.checkinDayPriority - b.checkinDayPriority;
+          return b.daysSinceLastCheckout - a.daysSinceLastCheckout;
+        })
+        .forEach((s, rIdx) => rankMap.set(Number(s.flat.id), rIdx));
+      candidates.sort((a, b) => {
+        const aLast = isFlatAllocateLast(a, db) ? 1 : 0;
+        const bLast = isFlatAllocateLast(b, db) ? 1 : 0;
+        if (aLast !== bLast) return aLast - bLast;
+        const rA = rankMap.has(Number(a.id)) ? rankMap.get(Number(a.id)) : 9999;
+        const rB = rankMap.has(Number(b.id)) ? rankMap.get(Number(b.id)) : 9999;
+        return rA - rB;
+      });
       chosenFlat = candidates[0];
     } else {
       const dupInBatch = preparedDrafts.find(
@@ -55028,6 +56002,12 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
         description: `Novo flat (Flat ${flat.number}) adicionado ao pacote ${pkgCode}`
       });
       db.reservations.unshift(newSibling);
+      notifyAdminAllocateLastUsed({
+        reservation: newSibling,
+        flat,
+        sourceLabel: ctx.sourceLabel || `PMS Pacote (${pkgCode})`,
+        actorName: editorName
+      });
       pkgGuestDiffMetaByResId.set(String(newSibling.id), {
         isNewSibling: true,
         oldStatus: "",
@@ -57799,6 +58779,13 @@ app.post("/api/pms/reservations", async (req, res) => {
     }
   } catch (_) {}
 
+  // Alerta ao Gestor se a reserva caiu em um flat marcado como "Por Último"
+  notifyAdminAllocateLastUsed({
+    reservation: newReservation,
+    sourceLabel: newReservation.channel ? `PMS (${newReservation.channel})` : "PMS Recepção",
+    actorName: userAuth?.name || userAuth?.username || null
+  });
+
   // ── WBP Incremental ARI Sync Trigger ─────────────────────────────────────────
   try {
     notifyPmsMutation(db, {
@@ -60034,6 +61021,13 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   // Se houve alteração de flat ou datas, garante que req.body.guests não ressuscite flags de check-in concluído
   // e só solicita re-assinatura se o check-in digital já havia sido concluído anteriormente (e não for pré-reserva bloqueada)
   if (isDatesOrFlatChanged) {
+    if (Number(r.flatId) !== Number(oldFlatId) || String(r.flatNumber) !== String(oldFlatNumber)) {
+      notifyAdminAllocateLastUsed({
+        reservation: r,
+        sourceLabel: "Alteração de Flat no PMS",
+        actorName: userAuth?.name || userAuth?.username || null
+      });
+    }
     const shouldRequireReSig = Boolean(hadCheckinBeforeEdit && !isPreReservationBlocked(r));
     r.needsReSignature = shouldRequireReSig;
     if (shouldRequireReSig) {
@@ -61976,7 +62970,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       const isAfter0701 = isSameDay && (brDate.getHours() > 7 || (brDate.getHours() === 7 && brDate.getMinutes() >= 1));
 
       if (isAfter0701) {
-        triggerImmediateWhatsApp(db, saveDatabase, "sameday_reservation", { ...r, _forceInitialWelcome: true }, editBaseUrl).catch(() => {});
+        triggerImmediateWhatsApp(db, saveDatabase, "sameday_reservation", { ...r, _forceInitialWelcome: true, _fromPreReservationPayment: Boolean(isDirectOnConfirm && Number(r.paidAmount) > 0) }, editBaseUrl).catch(() => {});
       } else {
         if (isDirectOnConfirm) {
           triggerImmediateWhatsApp(db, saveDatabase, "payment_confirmed", { ...r, _forceInitialWelcome: true }, editBaseUrl).catch(() => {});
@@ -63789,6 +64783,7 @@ async function handleRequesterPortalLookup(req, res, { isBatchEndpoint = false }
         checkoutTime: itemRes.lateCheckoutTime || itemRes.checkoutTime || "12:00",
         nights: nightsCount,
         guestCount: occ,
+        ...resolveReservationBedConfig(itemRes),
         guestName: g1Name,
         guestPhone: g1Phone,
         guests: guestsSanitized,
@@ -64267,8 +65262,7 @@ async function handleRequesterPortalLookup(req, res, { isBatchEndpoint = false }
       guestPhoneInvalid: Boolean(r.guestPhoneInvalid || (Array.isArray(r.guestPhoneCorrectionRequests) && r.guestPhoneCorrectionRequests.some(c => c && c.status !== "resolved"))),
       includeBreakfast: hasReservationBreakfast(r),
       hasBreakfast: hasReservationBreakfast(r),
-      twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
-      extraMattress: Boolean(r.extraMattress),
+      ...resolveReservationBedConfig(r),
       vehicle: r.vehicle || null,
       channel: r.channel || "direto",
       isOta: singleIsOta,
@@ -65277,6 +66271,7 @@ app.get("/api/pms/guest-portal/:code", async (req, res) => {
       roomMoveTrail: hasRoomMoveGroup ? (refreshedRmSummary?.flatTrail || null) : null,
       roomMoveSummary: hasRoomMoveGroup ? refreshedRmSummary : null,
       guestCount: r.guestCount || r.adults || 1,
+      ...resolveReservationBedConfig(r),
       guests: r.guests || [],
       channel: r.channel || "site",
       dailyRate: hideFinancialForGuest ? 0 : (Number(r.dailyRate) || 0),
@@ -84723,9 +85718,10 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
     ((r.packageId || r.packageCode) && !r.requesterIsGuest1)
   );
   const { requesterPortalToken: _stripReqTok, ...rWithoutReqTok } = r;
+  const rWithBedConfig = { ...rWithoutReqTok, ...resolveReservationBedConfig(r) };
   const safeRes = hideFinPreCheckin
     ? {
-        ...rWithoutReqTok,
+        ...rWithBedConfig,
         totalAmount: 0,
         paidAmount: 0,
         cardTotalAmount: 0,
@@ -84746,7 +85742,7 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         receptionNotes: "",
         hideFinancialForGuest: true
       }
-    : rWithoutReqTok;
+    : rWithBedConfig;
   res.json({
     reservation: {
       ...safeRes,
@@ -92989,7 +93985,9 @@ import {
   consultNationalDpsById,
   fetchNationalDfeFromAdn,
   checkMunicipalConvenioParams,
-  cancelNationalNfseByChave
+  cancelNationalNfseByChave,
+  formatCodigoTributacaoNacional,
+  resolveFiscalRuleWithSettings
 } from "./national-nfse.mjs";
 
 function formatCpf(cpf = "") {
@@ -93526,8 +94524,8 @@ function getFiscalData() {
         flatNumber: "113",
         reservationId: 1,
         valorServico: 750.00,
-        cnae: "5510-8/01",
-        codigoTributacaoNacional: "09.02.01",
+        cnae: "5510-8/02",
+        codigoTributacaoNacional: "09.01.04",
         discriminacao: "SERVIÇOS DE HOSPEDAGEM EM FLAT PORTO SEGURO (3 DIÁRIAS) - APARTAMENTO 113. DIÁRIAS COM WI-FI, ENERGIA E LIMPEZA INCLUSA.",
         status: "autorizada",
         protocoloAutorizacao: "ADN_20260825_91823",
@@ -93550,8 +94548,8 @@ function getFiscalData() {
         flatNumber: "511",
         reservationId: 2,
         valorServico: 1250.00,
-        cnae: "5510-8/01",
-        codigoTributacaoNacional: "09.02.01",
+        cnae: "5510-8/02",
+        codigoTributacaoNacional: "09.01.04",
         discriminacao: "SERVIÇOS DE HOSPEDAGEM CORPORATIVA EM FLAT - APARTAMENTO 511. DIÁRIAS COM WI-FI E LIMPEZA INCLUSA.",
         status: "autorizada",
         protocoloAutorizacao: "ADN_20260826_10482",
@@ -93718,26 +94716,86 @@ app.get("/api/invoices/lookup-cep/:cep", async (req, res) => {
 // ─── Chat Fiscal Conversacional Oficial do Nota-Fácil ────────────────────────
 
 // ─── Configurações Fiscais & Templates com Tags Dinâmicas ────────────────────
-app.get("/api/nfse/settings", (req, res) => {
-  if (!db.fiscalSettings) {
-    db.fiscalSettings = {
+function ensureNormalizedFiscalSettings(targetDb = db) {
+  let dirty = false;
+  if (!targetDb.fiscalSettings || typeof targetDb.fiscalSettings !== "object") {
+    targetDb.fiscalSettings = {
       descriptionTemplate: DEFAULT_FISCAL_TEMPLATE,
       aliquotaPadrao: 2.00,
-      codigoServico: "09.02",
-      codigoTributacaoMunicipio: "799020000",
-      cnae: "5510801",
+      codigoServico: "09.01",
+      codigoTributacaoNacional: "09.01.04",
+      codigoTributacaoMunicipal: "001",
+      codigoTributacaoMunicipio: "551080200",
+      cnae: "5510802",
+      cNBS: "103031100",
+      cIndOp: "030101",
+      cstIbsCbs: "200",
+      cClassTrib: "200048",
+      cAtvSN: "07",
       optanteSimplesNacional: true,
       cnpjPrestador: "47.964.813/0001-65",
       inscricaoMunicipal: "142591",
-      razaoSocial: "Rental Miller's LTDA"
+      razaoSocial: "Rental Miller's LTDA",
+      _hotelariaCodesMigratedV1: true
     };
-    saveDatabase();
+    dirty = true;
   }
-  if (db.fiscalSettings?.descriptionTemplate && db.fiscalSettings.descriptionTemplate.includes("Conselheiro Otaviano, 509")) {
-    db.fiscalSettings.descriptionTemplate = db.fiscalSettings.descriptionTemplate.replace(/Conselheiro Otaviano,\s*509/gi, "Conselheiro Otaviano, 209");
-    saveDatabase();
+  const fsCfg = targetDb.fiscalSettings;
+  if (!fsCfg._hotelariaCodesMigratedV1) {
+    const rawTribNacDigits = onlyDigits(fsCfg.codigoTributacaoNacional || "");
+    if (!rawTribNacDigits || rawTribNacDigits === "090202" || rawTribNacDigits === "090201") {
+      fsCfg.codigoTributacaoNacional = "09.01.04";
+    }
+    const rawTribMun = String(fsCfg.codigoTributacaoMunicipal ?? "").trim();
+    if (!rawTribMun || rawTribMun === "006") {
+      fsCfg.codigoTributacaoMunicipal = "001";
+    }
+    const rawCodServ = String(fsCfg.codigoServico || "").trim();
+    if (!rawCodServ || rawCodServ === "09.02") {
+      fsCfg.codigoServico = "09.01";
+    }
+    const rawGiss = onlyDigits(fsCfg.codigoTributacaoMunicipio || "");
+    if (!rawGiss || rawGiss === "799020000" || rawGiss === "090202" || rawGiss === "090201") {
+      fsCfg.codigoTributacaoMunicipio = "551080200";
+    }
+    const rawCnae = onlyDigits(fsCfg.cnae || "");
+    if (!rawCnae || rawCnae === "5510801") {
+      fsCfg.cnae = "5510802";
+    }
+    const rawNbs = onlyDigits(fsCfg.cNBS || "");
+    if (!rawNbs || rawNbs === "101011000") {
+      fsCfg.cNBS = "103031100";
+    }
+    const rawIndOp = onlyDigits(fsCfg.cIndOp || "");
+    if (!rawIndOp || rawIndOp === "100301") {
+      fsCfg.cIndOp = "030101";
+    }
+    if (!onlyDigits(fsCfg.cstIbsCbs || "")) {
+      fsCfg.cstIbsCbs = "200";
+    }
+    const rawClassTrib = onlyDigits(fsCfg.cClassTrib || "");
+    if (!rawClassTrib || rawClassTrib === "200051") {
+      fsCfg.cClassTrib = "200048";
+    }
+    if (!onlyDigits(fsCfg.cAtvSN || "")) {
+      fsCfg.cAtvSN = "07";
+    }
+    fsCfg._hotelariaCodesMigratedV1 = true;
+    dirty = true;
   }
-  res.json(db.fiscalSettings);
+  if (fsCfg.descriptionTemplate && fsCfg.descriptionTemplate.includes("Conselheiro Otaviano, 509")) {
+    fsCfg.descriptionTemplate = fsCfg.descriptionTemplate.replace(/Conselheiro Otaviano,\s*509/gi, "Conselheiro Otaviano, 209");
+    dirty = true;
+  }
+  if (dirty && process.env.NODE_ENV !== "test") {
+    try { saveDatabase(); } catch (_) {}
+  }
+  return fsCfg;
+}
+
+app.get("/api/nfse/settings", (req, res) => {
+  const settings = ensureNormalizedFiscalSettings(db);
+  res.json(settings);
 });
 
 app.post("/api/nfse/settings", (req, res) => {
@@ -93745,22 +94803,39 @@ app.post("/api/nfse/settings", (req, res) => {
     descriptionTemplate,
     aliquotaPadrao,
     codigoServico,
+    codigoTributacaoNacional,
+    codigoTributacaoMunicipal,
     codigoTributacaoMunicipio,
     cnae,
+    cNBS,
+    cIndOp,
+    cstIbsCbs,
+    cClassTrib,
+    cAtvSN,
     optanteSimplesNacional
-  } = req.body;
+  } = req.body || {};
 
-  if (!db.fiscalSettings) db.fiscalSettings = {};
+  const fsCfg = ensureNormalizedFiscalSettings(db);
 
-  if (descriptionTemplate !== undefined) db.fiscalSettings.descriptionTemplate = descriptionTemplate;
-  if (aliquotaPadrao !== undefined) db.fiscalSettings.aliquotaPadrao = Number(aliquotaPadrao);
-  if (codigoServico !== undefined) db.fiscalSettings.codigoServico = codigoServico;
-  if (codigoTributacaoMunicipio !== undefined) db.fiscalSettings.codigoTributacaoMunicipio = codigoTributacaoMunicipio;
-  if (cnae !== undefined) db.fiscalSettings.cnae = cnae;
-  if (optanteSimplesNacional !== undefined) db.fiscalSettings.optanteSimplesNacional = Boolean(optanteSimplesNacional);
+  if (descriptionTemplate !== undefined) fsCfg.descriptionTemplate = descriptionTemplate;
+  if (aliquotaPadrao !== undefined) fsCfg.aliquotaPadrao = Number(aliquotaPadrao);
+  if (codigoServico !== undefined) fsCfg.codigoServico = String(codigoServico).trim();
+  if (codigoTributacaoNacional !== undefined) {
+    const cleanTn = onlyDigits(codigoTributacaoNacional);
+    fsCfg.codigoTributacaoNacional = cleanTn.length === 6 ? formatCodigoTributacaoNacional(cleanTn) : String(codigoTributacaoNacional).trim();
+  }
+  if (codigoTributacaoMunicipal !== undefined) fsCfg.codigoTributacaoMunicipal = String(codigoTributacaoMunicipal).trim();
+  if (codigoTributacaoMunicipio !== undefined) fsCfg.codigoTributacaoMunicipio = onlyDigits(codigoTributacaoMunicipio) || String(codigoTributacaoMunicipio).trim();
+  if (cnae !== undefined) fsCfg.cnae = onlyDigits(cnae) || String(cnae).trim();
+  if (cNBS !== undefined) fsCfg.cNBS = onlyDigits(cNBS) || String(cNBS).trim();
+  if (cIndOp !== undefined) fsCfg.cIndOp = onlyDigits(cIndOp) || String(cIndOp).trim();
+  if (cstIbsCbs !== undefined) fsCfg.cstIbsCbs = onlyDigits(cstIbsCbs) || String(cstIbsCbs).trim();
+  if (cClassTrib !== undefined) fsCfg.cClassTrib = onlyDigits(cClassTrib) || String(cClassTrib).trim();
+  if (cAtvSN !== undefined) fsCfg.cAtvSN = onlyDigits(cAtvSN) || String(cAtvSN).trim();
+  if (optanteSimplesNacional !== undefined) fsCfg.optanteSimplesNacional = Boolean(optanteSimplesNacional);
 
   saveDatabase();
-  res.json({ success: true, settings: db.fiscalSettings });
+  res.json({ success: true, settings: fsCfg });
 });
 
 app.post("/api/invoices/chat", async (req, res) => {
@@ -95945,10 +97020,12 @@ export async function executeNfseEmissionInternal(payload) {
   let emissionResult;
 
   try {
+    const activeFiscalSettings = ensureNormalizedFiscalSettings(db);
     const dpsData = buildNationalDpsPayload({
       numeroDps: nextDpsNumber,
       serie: "1",
       regraFiscalId: payload.regraFiscalId || "hospedagem_corpflats",
+      fiscalSettings: activeFiscalSettings,
       tomador: {
         cpfCnpj: cleanDoc,
         nome: toTitleCase(tomadorNome),
@@ -96076,9 +97153,16 @@ export async function executeNfseEmissionInternal(payload) {
       consolidatedStaysCount: payload.consolidatedStaysCount || (payload.reservationId ? 1 : (Array.isArray(payload.reservationIds) ? payload.reservationIds.length : 1)),
       valorServico: valor,
       aliquota: resolvedAliquota,
-      cnae: payload.cnae || "5510801",
-      codigoServico: payload.codigoServico || "09.02",
-      codigoTributacaoMunicipio: payload.codigoTributacaoMunicipio || "090201",
+      cnae: onlyDigits(payload.cnae || dpsData.rule?.cnae || activeFiscalSettings.cnae || "5510802"),
+      codigoServico: payload.codigoServico || dpsData.rule?.codigoItemListaServico || activeFiscalSettings.codigoServico || "09.01",
+      codigoTributacaoNacional: dpsData.rule?.codigoTributacaoNacional || activeFiscalSettings.codigoTributacaoNacional || "09.01.04",
+      codigoTributacaoMunicipal: dpsData.rule?.codigoTributacaoMunicipal || activeFiscalSettings.codigoTributacaoMunicipal || "001",
+      codigoTributacaoMunicipio: payload.codigoTributacaoMunicipio || dpsData.rule?.codigoTributacaoMunicipioGiss || activeFiscalSettings.codigoTributacaoMunicipio || "551080200",
+      cNBS: dpsData.rule?.cNBS || activeFiscalSettings.cNBS || "103031100",
+      cIndOp: dpsData.rule?.cIndOp || activeFiscalSettings.cIndOp || "030101",
+      cstIbsCbs: dpsData.rule?.cstIbsCbs || activeFiscalSettings.cstIbsCbs || "200",
+      cClassTrib: dpsData.rule?.cClassTrib || activeFiscalSettings.cClassTrib || "200048",
+      cAtvSN: dpsData.rule?.cAtvSN || activeFiscalSettings.cAtvSN || "07",
       discriminacao: resolvedDiscriminacao,
       status: "autorizada",
       linkPrefeitura: linkPrefeitura,
@@ -98277,9 +99361,11 @@ function enqueueNfseRetry(payload, errorMessage, engine = "padrao_nacional") {
       valorServico: valor,
       discriminacao: payload.discriminacao || "",
       aliquota: payload.aliquota || 2.0,
-      cnae: payload.cnae || "5510801",
-      codigoServico: payload.codigoServico || "09.02",
-      codigoTributacaoMunicipio: payload.codigoTributacaoMunicipio || "799020000"
+      cnae: payload.cnae || db.fiscalSettings?.cnae || "5510802",
+      codigoServico: payload.codigoServico || db.fiscalSettings?.codigoServico || "09.01",
+      codigoTributacaoNacional: payload.codigoTributacaoNacional || db.fiscalSettings?.codigoTributacaoNacional || "09.01.04",
+      codigoTributacaoMunicipal: payload.codigoTributacaoMunicipal || db.fiscalSettings?.codigoTributacaoMunicipal || "001",
+      codigoTributacaoMunicipio: payload.codigoTributacaoMunicipio || db.fiscalSettings?.codigoTributacaoMunicipio || "551080200"
     }
   };
   db.nfseRetryQueue.unshift(newItem);
@@ -98624,10 +99710,12 @@ async function processSingleNfseRetryItem(item) {
     p.tomadorCidade = normRetryAddr.cidade;
     p.tomadorUf = normRetryAddr.uf;
 
+    const activeRetryFiscalSettings = ensureNormalizedFiscalSettings(db);
     const dpsData = buildNationalDpsPayload({
       numeroDps: nextDpsNumber,
       serie: "1",
       regraFiscalId: p.regraFiscalId || "hospedagem_corpflats",
+      fiscalSettings: activeRetryFiscalSettings,
       tomador: {
         cpfCnpj: cleanRetryDoc,
         nome: toTitleCase(p.tomadorNome),
@@ -98740,9 +99828,16 @@ async function processSingleNfseRetryItem(item) {
       reservationCodes: Array.isArray(p.reservationCodes) ? p.reservationCodes : (p.reservationCode ? [p.reservationCode] : []),
       valorServico: Number(p.valorServico),
       aliquota: Number(p.aliquota || 2.0),
-      cnae: p.cnae || "5510801",
-      codigoServico: p.codigoServico || "09.02",
-      codigoTributacaoMunicipio: p.codigoTributacaoMunicipio || "090201",
+      cnae: onlyDigits(p.cnae || dpsData.rule?.cnae || activeRetryFiscalSettings.cnae || "5510802"),
+      codigoServico: p.codigoServico || dpsData.rule?.codigoItemListaServico || activeRetryFiscalSettings.codigoServico || "09.01",
+      codigoTributacaoNacional: dpsData.rule?.codigoTributacaoNacional || activeRetryFiscalSettings.codigoTributacaoNacional || "09.01.04",
+      codigoTributacaoMunicipal: dpsData.rule?.codigoTributacaoMunicipal || activeRetryFiscalSettings.codigoTributacaoMunicipal || "001",
+      codigoTributacaoMunicipio: p.codigoTributacaoMunicipio || dpsData.rule?.codigoTributacaoMunicipioGiss || activeRetryFiscalSettings.codigoTributacaoMunicipio || "551080200",
+      cNBS: dpsData.rule?.cNBS || activeRetryFiscalSettings.cNBS || "103031100",
+      cIndOp: dpsData.rule?.cIndOp || activeRetryFiscalSettings.cIndOp || "030101",
+      cstIbsCbs: dpsData.rule?.cstIbsCbs || activeRetryFiscalSettings.cstIbsCbs || "200",
+      cClassTrib: dpsData.rule?.cClassTrib || activeRetryFiscalSettings.cClassTrib || "200048",
+      cAtvSN: dpsData.rule?.cAtvSN || activeRetryFiscalSettings.cAtvSN || "07",
       discriminacao: p.discriminacao || "",
       status: "autorizada",
       linkPrefeitura,
@@ -98972,7 +100067,9 @@ app.get("/api/nfse/xml/:id", (req, res) => {
             xNome: inv.tomadorNome
           },
           serv: {
-            cTribNac: inv.codigoTributacaoNacional || "09.02.02",
+            cTribNac: onlyDigits(inv.codigoTributacaoNacional || db.fiscalSettings?.codigoTributacaoNacional || "090104"),
+            cTribMun: inv.codigoTributacaoMunicipal || db.fiscalSettings?.codigoTributacaoMunicipal || "001",
+            cNBS: onlyDigits(inv.cNBS || db.fiscalSettings?.cNBS || "103031100"),
             xDescServ: inv.discriminacao
           },
           valores: {
@@ -99376,9 +100473,11 @@ app.post("/api/nfse/replace/:id", async (req, res) => {
     checkoutDate: original.checkoutDate || null,
     valorServico: replaceValorServico,
     aliquota: original.aliquota || 2.0,
-    cnae: original.cnae || "5510801",
-    codigoServico: original.codigoServico || "09.02",
-    codigoTributacaoMunicipio: original.codigoTributacaoMunicipio || "799020000",
+    cnae: db.fiscalSettings?.cnae || "5510802",
+    codigoServico: db.fiscalSettings?.codigoServico || "09.01",
+    codigoTributacaoNacional: db.fiscalSettings?.codigoTributacaoNacional || "09.01.04",
+    codigoTributacaoMunicipal: db.fiscalSettings?.codigoTributacaoMunicipal || "001",
+    codigoTributacaoMunicipio: db.fiscalSettings?.codigoTributacaoMunicipio || "551080200",
     regraFiscalId: original.regraFiscalId || "hospedagem_corpflats",
     discriminacao: original.discriminacao,
     sistemaEmissor: original.sistemaEmissor,
@@ -99653,6 +100752,9 @@ app.post("/api/nfse/adn-sync", async (req, res) => {
       const tomaDoc = (tomaBlock.match(/<(?:CPF|CNPJ)>(\d+)<\/(?:CPF|CNPJ)>/) || [])[1] || "";
       const tomaNome = (tomaBlock.match(/<xNome>([^<]+)<\/xNome>/) || [])[1] || "Hóspede";
       const xDescServ = (xml.match(/<xDescServ>([\s\S]*?)<\/xDescServ>/) || [])[1] || "";
+      const xmlCTribNac = (xml.match(/<cTribNac>(\d{4,6})<\/cTribNac>/) || [])[1] || "090104";
+      const xmlCTribMun = (xml.match(/<cTribMun>([^<]+)<\/cTribMun>/) || [])[1] || (xmlCTribNac === "090202" ? "006" : "001");
+      const xmlCNbs = (xml.match(/<cNBS>(\d{9})<\/cNBS>/) || [])[1] || "";
       if (!nNfse) continue;
 
       const existing = (db.invoices || []).find(i =>
@@ -99690,9 +100792,12 @@ app.post("/api/nfse/adn-sync", async (req, res) => {
           tomadorCpfCnpj: tomaDoc,
           valorServico: vServ,
           aliquota: 2.0,
-          cnae: "5510801",
-          codigoServico: "09.02",
-          codigoTributacaoMunicipio: "090202",
+          cnae: xmlCTribNac.startsWith("0901") ? "5510802" : "5510801",
+          codigoServico: `${xmlCTribNac.slice(0, 2)}.${xmlCTribNac.slice(2, 4)}`,
+          codigoTributacaoNacional: formatCodigoTributacaoNacional(xmlCTribNac),
+          codigoTributacaoMunicipal: xmlCTribMun,
+          codigoTributacaoMunicipio: xmlCTribNac.startsWith("0901") ? "551080200" : xmlCTribNac,
+          cNBS: xmlCNbs || (xmlCTribNac.startsWith("0901") ? "103031100" : ""),
           discriminacao: xDescServ,
           status: "autorizada",
           rawXml: xml,
@@ -110346,12 +111451,18 @@ app.get("/api/live-ops/metrics", (req, res) => {
       const rawLabel = String(f.colName || f.name || "").replace(fNum, "").replace(/^X\s*/i, "").replace(/\s*X$/i, "").trim();
       const shortType = rawLabel ? rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1) : "Flat";
 
+      const alInfoLive = getFlatAllocateLastInfo(f, db);
+
       return {
         id: f.id,
         number: fNum,
         shortType,
         visualState,
         cleanStatus: cleanSt,
+        isAllocateLast: alInfoLive.enabled,
+        allocateLastReason: alInfoLive.enabled ? alInfoLive.reason : "",
+        allocateLastExpectedDate: alInfoLive.enabled ? alInfoLive.expectedResolutionDate : null,
+        allocateLast: alInfoLive,
         maidName: resolveGovMaidName(req),
         cleanCompletedAt: req?.completedAt || null,
         isOccupied: Boolean(resCurrent),
@@ -112664,10 +113775,18 @@ app.post("/api/pms/smart-allocate", (req, res) => {
         reasons.push("🎯 Encaixe perfeito de calendário (Zero gap residual)");
       }
 
+      const alInfo = getFlatAllocateLastInfo(flat, db);
+      if (alInfo.enabled) {
+        score -= 10000;
+        reasons.push(`⏳ Última Opção (${alInfo.reason})`);
+      }
+
       return {
         flatId: flat.id,
         flatNumber: flat.number,
         floor: flat.floor || "Padrão",
+        isAllocateLast: alInfo.enabled,
+        allocateLastReason: alInfo.enabled ? alInfo.reason : "",
         score,
         monthDiariasCount,
         isCleanToday,
@@ -112676,8 +113795,13 @@ app.post("/api/pms/smart-allocate", (req, res) => {
       };
     });
 
-    // Ordena pelo maior score
-    scoredFlats.sort((a, b) => b.score - a.score);
+    // Ordena: flats normais sempre antes de "Por Último", depois maior score
+    scoredFlats.sort((a, b) => {
+      const aLast = a.isAllocateLast ? 1 : 0;
+      const bLast = b.isAllocateLast ? 1 : 0;
+      if (aLast !== bLast) return aLast - bLast;
+      return b.score - a.score;
+    });
     const chosen = scoredFlats[0];
 
     res.json({
@@ -116606,7 +117730,8 @@ async function ensurePaymentConfirmationDispatched(r, { wasPreReserva = false } 
       try {
         await triggerImmediateWhatsApp(db, saveDatabase, "sameday_reservation", {
           ...r,
-          _forceInitialWelcome: true
+          _forceInitialWelcome: true,
+          _fromPreReservationPayment: Boolean(isPreOrWasPre && isDirect)
         });
       } catch (err) {
         console.error("[WhatsApp Dispatch] Erro ao disparar sameday_reservation:", err.message);
@@ -123410,7 +124535,15 @@ async function emitCheckoutFaturadoPackage(r, options = {}) {
           tomadorCidade: payerForNf.cidade,
           tomadorUf: payerForNf.uf,
           tomadorCep: payerForNf.cep,
-          codigoTributacaoNacional: db.nfseConfig?.codigoTributacaoNacional || "090101",
+          codigoTributacaoNacional: db.fiscalSettings?.codigoTributacaoNacional || db.nfseConfig?.codigoTributacaoNacional || "09.01.04",
+          codigoTributacaoMunicipal: db.fiscalSettings?.codigoTributacaoMunicipal || "001",
+          codigoServico: db.fiscalSettings?.codigoServico || "09.01",
+          cnae: db.fiscalSettings?.cnae || "5510802",
+          cNBS: db.fiscalSettings?.cNBS || "103031100",
+          cIndOp: db.fiscalSettings?.cIndOp || "030101",
+          cstIbsCbs: db.fiscalSettings?.cstIbsCbs || "200",
+          cClassTrib: db.fiscalSettings?.cClassTrib || "200048",
+          cAtvSN: db.fiscalSettings?.cAtvSN || "07",
           discriminacao: nfDiscriminacao,
           valorServico: nfValue,
           aliquotaIss: Number(db.nfseConfig?.aliquotaSimples ?? 2.01),
@@ -140387,7 +141520,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
     );
     const isSetCourtesyTotalMode = Boolean(requestedSetTotalFlag && reservation);
     const isSetInternalCourtesyTotalMode = Boolean(requestedSetTotalFlag && isInternalAdjustmentMode && !reservation);
-    const hasWelcomeKitPayload = Boolean(
+    let hasWelcomeKitPayload = Boolean(
       isSetCourtesyTotalMode ||
       isSetInternalCourtesyTotalMode ||
       welcomeKitConsumption ||
@@ -140485,6 +141618,130 @@ app.post("/api/minibar/inspections", async (req, res) => {
       }
     }
 
+    const rawEffectiveCountedList =
+      Array.isArray(consumedItems) && consumedItems.length > 0
+        ? consumedItems
+        : Array.isArray(countedItems) && countedItems.length > 0
+        ? countedItems
+        : Array.isArray(missingItems)
+        ? missingItems
+        : [];
+
+    // Blindagem determinística da Água Mineral Copo (Kit de Boas-Vindas — 2 primeiros copos por estadia são cortesia R$ 0,00):
+    // Se a reserva ainda possuir cota de cortesia (< 2 copos) e a repositora lançar `prod_agua_mineral_copo` na lista paga,
+    // converte automaticamente até `2 - cortesiaAtual` unidades para cortesia (sem cobrar o hóspede e sem duplicar custo Anserve).
+    let autoConvertedWaterCupsToCourtesy = 0;
+    let effectiveCountedList = rawEffectiveCountedList;
+    let effectiveRestockedItems = Array.isArray(restockedItems) ? restockedItems : [];
+
+    if (reservation && !isSkipMark && !isInternalAdjustmentMode && rawEffectiveCountedList.length > 0) {
+      const stayCourtesyWaterBeforePaid = isSetCourtesyTotalMode
+        ? Math.min(2, Math.max(0, Number(waterCupsConsumed) || 0))
+        : Math.min(2, Math.max(0, basePriorWater + effectiveInspectionWater));
+      let freeWaterQuotaLeft = Math.max(0, 2 - stayCourtesyWaterBeforePaid);
+
+      if (freeWaterQuotaLeft > 0) {
+        const isDirectDeltaMode = Boolean(
+          isDailyLaunch || status === "lancamento_diario" || isLinkLastReservationMode || isRetroactiveLaunch
+        );
+        let alreadyPaidWaterCupsLegacy = 0;
+        if (!isDirectDeltaMode) {
+          const priorPaidOrdersForGuard = (db.minibarOrders || []).filter(
+            o =>
+              o &&
+              o.paymentStatus === "pago" &&
+              (doesMinibarOrderMatchReservation(o, reservation) ||
+                o.reservationCode === finalResCode ||
+                String(o.reservationId) === String(reservation?.id))
+          );
+          for (const ord of priorPaidOrdersForGuard) {
+            for (const it of ord.items || []) {
+              if (it && it.productId === "prod_agua_mineral_copo") {
+                alreadyPaidWaterCupsLegacy += Number(it.quantity) || 0;
+              }
+            }
+          }
+        }
+
+        const adjustedCounted = [];
+        for (const rawItem of rawEffectiveCountedList) {
+          if (!rawItem) continue;
+          if (rawItem.productId === "prod_agua_mineral_copo" && freeWaterQuotaLeft > 0) {
+            const rawQty = isDirectDeltaMode
+              ? Math.max(0, Number(rawItem.quantity ?? rawItem.countedQuantity) || 0)
+              : rawItem.undeclaredQuantity !== undefined
+              ? Math.max(0, Number(rawItem.undeclaredQuantity) || 0)
+              : Math.max(0, (Number(rawItem.countedQuantity ?? rawItem.quantity) || 0) - alreadyPaidWaterCupsLegacy);
+
+            if (rawQty > 0) {
+              const absorb = Math.min(rawQty, freeWaterQuotaLeft);
+              autoConvertedWaterCupsToCourtesy += absorb;
+              freeWaterQuotaLeft -= absorb;
+              const remainingPaidQty = rawQty - absorb;
+              if (remainingPaidQty > 0) {
+                adjustedCounted.push({
+                  ...rawItem,
+                  quantity: remainingPaidQty,
+                  ...(rawItem.countedQuantity !== undefined
+                    ? { countedQuantity: Math.max(remainingPaidQty, (Number(rawItem.countedQuantity) || 0) - absorb) }
+                    : {}),
+                  ...(rawItem.undeclaredQuantity !== undefined ? { undeclaredQuantity: remainingPaidQty } : {})
+                });
+              }
+              continue;
+            }
+          }
+          adjustedCounted.push(rawItem);
+        }
+
+        if (autoConvertedWaterCupsToCourtesy > 0) {
+          effectiveCountedList = adjustedCounted;
+          hasWelcomeKitPayload = true;
+
+          if (isSetCourtesyTotalMode) {
+            const nextTargetW = Math.min(2, stayCourtesyWaterBeforePaid + autoConvertedWaterCupsToCourtesy);
+            const reconciledAfterAbsorb = reconcileReservationWelcomeKitTotal({
+              reservation,
+              flatStr,
+              targetWater: nextTargetW,
+              targetPeanuts: mendoratoPeanutsConsumed,
+              launchDateStr,
+              inspectorName: resolvedInspectorName,
+              applyUpwardToExistingInspection: false
+            });
+            basePriorWater = reconciledAfterAbsorb.previousTotalWater;
+            effectiveInspectionWater = reconciledAfterAbsorb.deltaWaterForNewInspection;
+            welcomeKitCorrection = {
+              previousWaterCups: reconciledAfterAbsorb.previousTotalWater,
+              newWaterCups: reconciledAfterAbsorb.newTotalWater,
+              previousMendoratoPeanuts: reconciledAfterAbsorb.previousTotalPeanuts,
+              newMendoratoPeanuts: reconciledAfterAbsorb.newTotalPeanuts
+            };
+          } else {
+            effectiveInspectionWater = Math.min(2, effectiveInspectionWater + autoConvertedWaterCupsToCourtesy);
+          }
+
+          let restockDeductLeft = autoConvertedWaterCupsToCourtesy;
+          const adjustedRestocked = [];
+          for (const rItem of effectiveRestockedItems) {
+            if (!rItem) continue;
+            if (rItem.productId === "prod_agua_mineral_copo" && !rItem.isCourtesy && restockDeductLeft > 0) {
+              const rQty = Math.max(0, Number(rItem.quantity) || 0);
+              const deduct = Math.min(rQty, restockDeductLeft);
+              restockDeductLeft -= deduct;
+              const nextRQty = rQty - deduct;
+              if (nextRQty > 0) {
+                adjustedRestocked.push({ ...rItem, quantity: nextRQty });
+              }
+              continue;
+            }
+            adjustedRestocked.push(rItem);
+          }
+          effectiveRestockedItems = adjustedRestocked;
+        }
+      }
+    }
+
     const rawWelcomeKitRecord = hasWelcomeKitPayload ? {
       waterCups: effectiveInspectionWater,
       mendoratoPeanuts: effectiveInspectionPeanuts,
@@ -140521,8 +141778,8 @@ app.post("/api/minibar/inspections", async (req, res) => {
     let restockedPaidItemsTotalCost = 0;
     const processedRestocked = [];
 
-    if (Array.isArray(restockedItems)) {
-      for (const item of restockedItems) {
+    if (Array.isArray(effectiveRestockedItems)) {
+      for (const item of effectiveRestockedItems) {
         // R4: Reposição do kit de cortesia é feita pela camareira no turnover, nunca pela repositora
         const isKitCourtesy = item.productId === "prod_amendoim_mendorato" ||
           String(item.productId || "").includes("mendorato") ||
@@ -140563,15 +141820,6 @@ app.post("/api/minibar/inspections", async (req, res) => {
     let whatsappSofiaAlertSent = false;
     let notifiedPhones = [];
     let whatsappMessagesSent = [];
-
-    const effectiveCountedList =
-      Array.isArray(consumedItems) && consumedItems.length > 0
-        ? consumedItems
-        : Array.isArray(countedItems) && countedItems.length > 0
-        ? countedItems
-        : Array.isArray(missingItems)
-        ? missingItems
-        : [];
 
     const isLaunchMode =
       Boolean(isDailyLaunch) ||
@@ -140840,6 +142088,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
       notes: notes || defaultSkipNote,
       welcomeKitConsumption: welcomeKitRecord,
       welcomeKitCorrection,
+      autoConvertedWaterCupsToCourtesy: isSkipMark ? 0 : autoConvertedWaterCupsToCourtesy,
       chargeOrderId: null,
       autoSplitOrderIds: [],
       whatsappSofiaAlertSent: false,
@@ -141569,6 +142818,7 @@ app.post("/api/minibar/inspections", async (req, res) => {
       splitBreakdown: updatedStatement?.splitBreakdown || null,
       whatsappSofiaAlertSent: inspection.whatsappSofiaAlertSent,
       postCheckoutNotificationType: inspection.postCheckoutNotificationType,
+      autoConvertedWaterCupsToCourtesy: isSkipMark ? 0 : autoConvertedWaterCupsToCourtesy,
       notifiedPhones: inspection.notifiedPhones,
       whatsappMessagesSent: inspection.whatsappMessagesSent,
       statement: updatedStatement,
@@ -142820,6 +144070,34 @@ const handleConsumptionCorrection = async (req, res) => {
     const resolveProdMeta = pid =>
       productsCatalog.find(p => p && p.id === pid) || fallbackProdMetaById.get(pid) || null;
 
+    // Blindagem determinística da Água Mineral Copo na correção:
+    // Qualquer unidade NÃO PAGA de `prod_agua_mineral_copo` acima da cota paga bloqueada é absorvida automaticamente
+    // na cortesia do Kit de Boas-Vindas enquanto a reserva ainda tiver saldo (< 2 copos gratuitos).
+    let autoConvertedWaterCupsInCorrection = 0;
+    const currentStayCourtesyWaterBeforeCorr = Math.min(
+      2,
+      Math.max(0, Number(beforeStatement?.welcomeKitSummary?.waterCupsConsumed) || 0)
+    );
+    const currentStayCourtesyPeanutsBeforeCorr = Math.min(
+      2,
+      Math.max(0, Number(beforeStatement?.welcomeKitSummary?.peanutsConsumed) || 0)
+    );
+    const freeWaterQuotaLeftInCorr = Math.max(0, 2 - currentStayCourtesyWaterBeforeCorr);
+    const lockedPaidWaterInCorr =
+      (settledQtyByProd.get("prod_agua_mineral_copo") || 0) +
+      (partialPaidOnPendingByProd.get("prod_agua_mineral_copo") || 0);
+    const requestedWaterTargetInCorr = targetQtyByProd.get("prod_agua_mineral_copo") || 0;
+    const unpaidWaterInTargetCorr = Math.max(0, requestedWaterTargetInCorr - lockedPaidWaterInCorr);
+    if (freeWaterQuotaLeftInCorr > 0 && unpaidWaterInTargetCorr > 0) {
+      autoConvertedWaterCupsInCorrection = Math.min(unpaidWaterInTargetCorr, freeWaterQuotaLeftInCorr);
+      const nextPaidWaterQty = Math.max(lockedPaidWaterInCorr, requestedWaterTargetInCorr - autoConvertedWaterCupsInCorrection);
+      if (nextPaidWaterQty > 0) {
+        targetQtyByProd.set("prod_agua_mineral_copo", nextPaidWaterQty);
+      } else {
+        targetQtyByProd.delete("prod_agua_mineral_copo");
+      }
+    }
+
     // Trava Determinística Q3: Proíbe reduzir qualquer produto abaixo da quantidade já paga naquele dia
     const allInvolvedProdIds = new Set([
       ...previousQtyByProd.keys(),
@@ -142828,7 +144106,7 @@ const handleConsumptionCorrection = async (req, res) => {
       ...partialPaidOnPendingByProd.keys()
     ]);
 
-    let hasAnyQtyChange = false;
+    let hasPaidQtyChange = false;
     for (const pid of allInvolvedProdIds) {
       const prevQty = previousQtyByProd.get(pid) || 0;
       const targetQty = targetQtyByProd.get(pid) || 0;
@@ -142847,14 +144125,28 @@ const handleConsumptionCorrection = async (req, res) => {
       }
 
       if (prevQty !== targetQty) {
-        hasAnyQtyChange = true;
+        hasPaidQtyChange = true;
       }
     }
+
+    const hasAnyQtyChange = hasPaidQtyChange || autoConvertedWaterCupsInCorrection > 0;
 
     if (!hasAnyQtyChange) {
       return res.status(400).json({
         success: false,
         error: `Nenhuma alteração foi identificada nas quantidades do dia ${launchDateBr}.`
+      });
+    }
+
+    if (autoConvertedWaterCupsInCorrection > 0) {
+      reconcileReservationWelcomeKitTotal({
+        reservation: billingTargetRes,
+        flatStr: effectiveFlat,
+        targetWater: Math.min(2, currentStayCourtesyWaterBeforeCorr + autoConvertedWaterCupsInCorrection),
+        targetPeanuts: currentStayCourtesyPeanutsBeforeCorr,
+        launchDateStr,
+        inspectorName: resolvedActorName,
+        applyUpwardToExistingInspection: true
       });
     }
 
@@ -143278,11 +144570,12 @@ const handleConsumptionCorrection = async (req, res) => {
     }
 
     // Regra Q4: Disparo do WhatsApp informando a correção
-    // - Só envia se o hóspede JÁ recebeu alguma mensagem anterior de consumo (priorWaInfo.hadPriorMessage === true)
+    // - Só envia se houve alteração real nos itens pagos E o hóspede JÁ recebeu alguma mensagem anterior de consumo
     // - Para Repositora: 100% automático e obrigatório quando já houve msg anterior
     // - Para Admin/Gestor: marcado por padrão, podendo passar sendCorrectionWhatsApp === false em casos específicos
     const shouldSendCorrectionWa = Boolean(
-      priorWaInfo.hadPriorMessage &&
+      hasPaidQtyChange &&
+        priorWaInfo.hadPriorMessage &&
         (isRepositoraOnlyCaller ? true : sendCorrectionWhatsApp !== false)
     );
 
@@ -143363,6 +144656,7 @@ const handleConsumptionCorrection = async (req, res) => {
       launchDate: launchDateStr,
       launchDateBr,
       keptOrderId,
+      autoConvertedWaterCupsToCourtesy: autoConvertedWaterCupsInCorrection,
       hadPriorConsumptionWhatsapp: priorWaInfo.hadPriorMessage,
       whatsappCorrectionSent: waCorrectionResult.sent,
       notifiedPhones: waCorrectionResult.notifiedPhones,
@@ -148253,6 +149547,7 @@ const httpServer = app.listen(PORT, "0.0.0.0", () => {
           .catch(err => {
             console.warn("[B2B Boot Credential Sync] Aviso:", err.message);
           });
+        runChannexPostBootMessageSync("post_boot_local").catch(() => {});
       }
     }, 3000);
 

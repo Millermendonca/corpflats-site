@@ -2556,6 +2556,37 @@ export function hasGuestRequestedSpecificFlat(db, res, targetFlatNumber = null) 
   return false;
 }
 
+function getFlatAllocateLastSafe(flat, db) {
+  if (!flat) return { enabled: false, reason: "", expectedResolutionDate: null };
+  if (typeof globalThis.getFlatAllocateLastInfo === "function") {
+    try {
+      return globalThis.getFlatAllocateLastInfo(flat, db);
+    } catch (_) {}
+  }
+  const cfg = flat.allocateLast && typeof flat.allocateLast === "object" ? flat.allocateLast : {};
+  const fId = Number(flat.id);
+  const fNum = String(flat.number ?? "");
+  const openObs = (db?.observations || []).filter(o =>
+    o && Boolean(o.allocateLast) && o.status !== "resolvida" && (Number(o.flatId) === fId || (fNum && String(o.flatNumber) === fNum))
+  );
+  const openDiary = (db?.flatDiaryEntries || []).filter(d =>
+    d && Boolean(d.allocateLast) && d.status === "in_progress_outside" && (Number(d.flatId) === fId || (fNum && String(d.flatNumber) === fNum))
+  );
+  const manualEnabled = cfg.manualEnabled !== undefined ? Boolean(cfg.manualEnabled) : Boolean(cfg.enabled || flat.isAllocateLast);
+  const reasons = [];
+  if (manualEnabled && (cfg.manualReason || cfg.reason || flat.allocateLastReason)) {
+    reasons.push(String(cfg.manualReason || cfg.reason || flat.allocateLastReason).trim());
+  }
+  for (const o of openObs) if (o.text) reasons.push(String(o.text).trim());
+  for (const d of openDiary) reasons.push(String(d.itemName || d.itemRemoved || d.title || "Item fora do flat").trim());
+  const enabled = manualEnabled || openObs.length > 0 || openDiary.length > 0;
+  return {
+    enabled,
+    reason: enabled ? (Array.from(new Set(reasons.filter(Boolean))).join(" • ") || "Marcado para alocar por último") : "",
+    expectedResolutionDate: enabled ? (cfg.expectedResolutionDate || openObs[0]?.allocateLastExpectedDate || openDiary[0]?.allocateLastExpectedDate || openDiary[0]?.expectedReturnDate || null) : null
+  };
+}
+
 /**
  * Encontra um flat alternativo livre para um hóspede que precise ser deslocado
  */
@@ -2578,6 +2609,10 @@ export function findAlternateFlatForGuest(db, candidateRes, excludeFlatNumbers =
   const wantHighFloor = Boolean(candidateRes.prefersHighFloor);
 
   const sortedFlats = [...allFlats].sort((a, b) => {
+    const aLast = getFlatAllocateLastSafe(a, db).enabled ? 1 : 0;
+    const bLast = getFlatAllocateLastSafe(b, db).enabled ? 1 : 0;
+    if (aLast !== bLast) return aLast - bLast;
+
     const infoA = getFlatAmenitiesInfo(a);
     const infoB = getFlatAmenitiesInfo(b);
 
@@ -3404,6 +3439,16 @@ function createPreReservationSync(db, args = {}) {
   }
 
   db.reservations.unshift(newReservation);
+  try {
+    if (typeof globalThis.notifyAdminAllocateLastUsed === "function") {
+      globalThis.notifyAdminAllocateLastUsed({
+        reservation: newReservation,
+        flat,
+        sourceLabel: "IA Sofia (WhatsApp)",
+        targetDb: db
+      });
+    }
+  } catch (_) {}
 
   const appOrigin = db?.settings?.baseUrl || process.env.APP_BASE_URL || "https://corpflats.com.br";
   return {
@@ -9901,6 +9946,24 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
 
   const conversationStateSection = `[ESTADO DA CONVERSA] Datas: ${convState.hasDates ? `${convState.checkIn} a ${convState.checkOut} (${convState.nights}d)` : "não informadas"} | Hóspedes: ${convState.guestsExplicit ? convState.guests : "padrão 1"} | Plano: ${convState.breakfastPreference || "indefinido"} | Quer reservar: ${convState.wantsToBook ? "SIM" : "NÃO"}${convState.activePreReservation ? ` | Pré-res: ${convState.activePreReservation.code} (Flat ${convState.activePreReservation.flatNumber})` : ""}`;
 
+  // Nota interna sigilosa caso o flat da reserva ativa esteja marcado como "Última Opção"
+  let allocateLastConfidentialNotice = "";
+  if (guestContext.hasReservation && guestContext.flatNumber) {
+    const guestFlatObj = (db?.flats || []).find(f =>
+      (guestContext.reservation?.flatId != null && Number(f.id) === Number(guestContext.reservation.flatId)) ||
+      String(f.number) === String(guestContext.flatNumber)
+    );
+    const alInfo = getFlatAllocateLastSafe(guestFlatObj, db);
+    if (alInfo.enabled) {
+      const expStr = alInfo.expectedResolutionDate ? ` (previsão de resolução: ${alInfo.expectedResolutionDate})` : "";
+      allocateLastConfidentialNotice =
+        `- [INFO INTERNA SIGILOSA DO FLAT ${guestContext.flatNumber} — NÃO MENCIONAR PROATIVAMENTE]: ` +
+        `Este apartamento está marcado internamente como "Última Opção" pelo motivo: "${alInfo.reason}"${expStr}. ` +
+        `REGRA ESTRITA: NUNCA revele, cite ou insinue isso ao hóspede por iniciativa própria. ` +
+        `Use esta informação APENAS se o hóspede perguntar ou reclamar especificamente sobre esse item — nesse caso, aja com empatia, não invente desculpas e acione imediatamente o administrador via notificar_administrador.`;
+    }
+  }
+
   // Apenas deltas operacionais que não constam no JSON de contexto (evita duplicar flat/datas/privacidade)
   const dynamicOperationalDeltaSection = [
     `[STATUS OPERACIONAL ATUAL]`,
@@ -9908,6 +9971,7 @@ export async function generateAiWhatsAppResponse({ db, phone, messageText, quote
     guestContext.hasReservation
       ? `- Limpeza hoje: ${guestContext.cleaningStatus.toUpperCase()} | Frigobar conferido: ${guestContext.isMinibarInspected ? "SIM" : "PENDENTE"}${guestContext.isMinibarPendingForEarlyCheckin ? " (obrigatório p/ early check-in <14h)" : ""} | Quarto pronto agora: ${guestContext.isRoomReady ? "SIM" : "NÃO"}${guestContext.minibarUrl ? ` | Link Frigobar: ${guestContext.minibarUrl}` : ""}`
       : `- Modo: Lead / Nova Cotação`,
+    allocateLastConfidentialNotice,
     isPricingQuery ? `- Nota de turno: pergunta sobre PREÇO/DIÁRIA (forneça valores das diárias e peça datas; não responda apenas logística de bandeja de café).` : "",
     preAnalysis.promptBlock || "",
     conversationStateSection,
@@ -20475,6 +20539,7 @@ export function selectFairShareFlat(db, checkinDate, checkoutDate, excludeResId 
     const isCompletelyVacantOnCheckin = !hasPendingCheckoutOnCheckinDay;
     const isAvailableInPeriod = !hasResConflict && !hasPendingModConflict && !hasBlockConflict && !hasServiceOrderConflict;
     const amenitiesInfo = getFlatAmenitiesInfo(flat);
+    const alInfo = getFlatAllocateLastSafe(flat, db);
 
     return {
       id: flat.id,
@@ -20482,6 +20547,9 @@ export function selectFairShareFlat(db, checkinDate, checkoutDate, excludeResId 
       type: flat.type || "Standard",
       floor: flat.floor || null,
       status: flat.status || "disponivel",
+      isAllocateLast: alInfo.enabled,
+      allocateLastReason: alInfo.enabled ? alInfo.reason : "",
+      allocateLastExpectedDate: alInfo.enabled ? alInfo.expectedResolutionDate : null,
       cleaningStatus,
       isClean: cleaningStatus === "clean",
       isDirty: cleaningStatus === "dirty",
@@ -20502,6 +20570,11 @@ export function selectFairShareFlat(db, checkinDate, checkoutDate, excludeResId 
   const availableFlats = stats
     .filter(s => s.isAvailableInPeriod)
     .sort((a, b) => {
+      const aLast = a.isAllocateLast ? 1 : 0;
+      const bLast = b.isAllocateLast ? 1 : 0;
+      if (aLast !== bLast) {
+        return aLast - bLast;
+      }
       if (a.monthOccupiedDays !== b.monthOccupiedDays) {
         return a.monthOccupiedDays - b.monthOccupiedDays;
       }
@@ -22104,6 +22177,16 @@ export async function createStandardPmsPreReservation(db, proposal, options = {}
   }
 
   db.reservations.unshift(newReservation);
+  try {
+    if (typeof globalThis.notifyAdminAllocateLastUsed === "function") {
+      globalThis.notifyAdminAllocateLastUsed({
+        reservation: newReservation,
+        flat,
+        sourceLabel: "IA Sofia (WhatsApp)",
+        targetDb: db
+      });
+    }
+  } catch (_) {}
 
   if (typeof saveDatabase === "function") {
     try { saveDatabase("pre_reservation_created_by_sofia_assistant"); } catch (_) {}

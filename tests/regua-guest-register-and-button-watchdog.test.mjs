@@ -243,6 +243,7 @@ const {
   markZapiWebhookAlive,
   markZapiOutboundAckAlive,
   isPhoneButtonsUnsupportedRecently,
+  isPhoneRichLinkUnsupportedRecently,
   appendMessageToConversation,
   DEFAULT_WHATSAPP_TEMPLATES
 } = zapiMod;
@@ -348,13 +349,14 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
 
       await new Promise((r) => setTimeout(r, 180));
 
-      assert.equal(zapiCalls.length, 3, "Watchdog deve retentar /send-button-actions sem imagem antes de acionar fallback /send-link LARGE");
+      assert.equal(zapiCalls.length, 4, "Watchdog deve escalar: botões+img -> botões sem img -> /send-link LARGE -> /send-text puro quando nenhum recebe RECEIVED");
       assert.match(zapiCalls[0].url, /\/send-button-actions$/);
       assert.ok(zapiCalls[0].body.image, "1ª tentativa envia card de botões com imagem de cabeçalho");
       assert.match(zapiCalls[1].url, /\/send-button-actions$/);
       assert.equal(zapiCalls[1].body.image, undefined, "Etapa 1 do watchdog retenta botões SEM imagem para preservar botões interativos");
       assert.match(zapiCalls[2].url, /\/send-link$/);
       assert.equal(zapiCalls[2].body.linkType, "LARGE");
+      assert.match(zapiCalls[3].url, /\/send-text$/);
 
       // Cenário 2: Sem ACK outbound (apenas inbound genérico) -> ZERO falso positivo no modo padrão!
       zapiCalls.length = 0;
@@ -404,10 +406,11 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
       assert.equal(failOut.failed, true, "Status ERROR deve ser marcado como falha explícita");
 
       await new Promise((r) => setTimeout(r, 180));
-      assert.equal(zapiCalls.length, 3, "Status ERROR da Z-API deve tentar botões sem imagem e depois acionar fallback /send-link");
+      assert.equal(zapiCalls.length, 4, "Status ERROR da Z-API deve tentar botões sem imagem, /send-link e por fim /send-text puro");
       assert.match(zapiCalls[1].url, /\/send-button-actions$/);
       assert.equal(zapiCalls[1].body.image, undefined);
       assert.match(zapiCalls[2].url, /\/send-link$/);
+      assert.match(zapiCalls[3].url, /\/send-text$/);
 
       // Cenário 4: Quando MessageStatusCallback RECEIVED confirma o próprio card (inclusive via zaapId!) -> ZERO duplicata!
       zapiCalls.length = 0;
@@ -552,29 +555,34 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
           paulaDb
         );
 
-        await new Promise((r) => setTimeout(r, 220));
+        await new Promise((r) => setTimeout(r, 260));
 
         assert.ok(
           zapiCalls.some((c) => /\/send-link$/.test(c.url)),
-          "Watchdog deve resgatar pré-reserva via /send-link LARGE quando botões ficam presos em SENT sem RECEIVED"
+          "Watchdog Etapa 2 tenta /send-link LARGE após botões sem RECEIVED"
+        );
+        assert.ok(
+          zapiCalls.some((c) => /\/send-text$/.test(c.url) && String(c.body?.message || "").includes("Pré-Reserva") && String(c.body?.message || "").includes("https://corpflats.com.br/minha-reserva/RES-113-PAULA")),
+          "Watchdog Etapa 3 deve resgatar a mensagem completa da pré-reserva via /send-text puro quando /send-link LARGE também fica sem RECEIVED"
         );
         assert.ok(
           zapiCalls.some((c) => /\/send-text$/.test(c.url) && c.body?.message === pixSample),
           "Watchdog do PIX Companion deve enviar o código PIX puro via /send-text quando /send-button-otp fica sem RECEIVED"
         );
         assert.equal(paulaDb.whatsappHistory[0].watchdogFallbackTriggered, true, "whatsappHistory deve registrar o resgate do watchdog");
-        assert.equal(paulaDb.whatsappHistory[0].watchdogFallbackMethod, "watchdog_send_link");
+        assert.equal(paulaDb.whatsappHistory[0].watchdogFallbackMethod, "watchdog_text_links");
         assert.equal(isPhoneButtonsUnsupportedRecently(paulaDb, "(49) 6530-8909"), true, "Contato com descarte silencioso deve ser marcado para envio adaptativo sem botões");
+        assert.equal(isPhoneRichLinkUnsupportedRecently(paulaDb, "(49) 6530-8909"), true, "Contato que descartou /send-link LARGE deve ser marcado para envio direto via /send-text puro");
 
-        // Confirmação RECEIVED no fallback promove deliveryStatus do histórico para delivered
+        // Confirmação RECEIVED no fallback /send-text promove deliveryStatus do histórico para delivered
         const recAck = recordZapiWebhookDeliveryOrStatus(
-          { type: "MessageStatusCallback", status: "RECEIVED", ids: ["3EB0PAULA_RESCUE_LINK"], phone: "554965308909" },
+          { type: "MessageStatusCallback", status: "RECEIVED", ids: ["3EB0PAULA_RESCUE_TXT"], phone: "554965308909" },
           paulaDb
         );
         assert.equal(recAck.confirmed, true);
         assert.equal(paulaDb.whatsappHistory[0].deliveryStatus, "delivered", "RECEIVED no fallback deve promover histórico para delivered");
 
-        // Próximo disparo para Paula (ex.: lembrete 11:17) deve pular botões e enviar direto /send-link LARGE!
+        // Próximo disparo para Paula (ex.: lembrete 11:17) deve pular botões E /send-link LARGE e enviar direto via /send-text puro!
         zapiCalls.length = 0;
         const reminderRes = await sendZapiMessage(paulaDb.zapiConfig, {
           phone: "(49) 6530-8909",
@@ -589,9 +597,38 @@ describe("Régua WhatsApp: Cadastro de hóspede (#RES-114-9502) e Watchdog/deliv
           _deliveryWatchdogDelayMs: 45
         });
         assert.equal(reminderRes.success, true);
-        assert.equal(reminderRes.method, "send_link", "Disparo seguinte para contato que descartou botões deve ir direto via /send-link LARGE");
+        assert.equal(reminderRes.method, "text_links", "Disparo seguinte para contato que descartou botões e /send-link deve ir direto via /send-text puro");
         assert.equal(zapiCalls.length, 1);
-        assert.match(zapiCalls[0].url, /\/send-link$/);
+        assert.match(zapiCalls[0].url, /\/send-text$/);
+
+        // Cenário 6B: Reenvio manual "Reenviar (Texto)" (sendMode='text' + disableLinkPreview=true) mesmo em contato novo vai 100% via /send-text (NUNCA /send-link LARGE)
+        clearZapiDeliveryWatchdogStateForTest(paulaDb);
+        zapiCalls.length = 0;
+        const directTextResend = await sendZapiMessage(paulaDb.zapiConfig, {
+          phone: "(49) 6530-8909",
+          message: "Olá, *Paula*! ⏳\nSua *Pré-Reserva* no *CorpFlats* está *Aguardando Pagamento*.\nToque nos botões abaixo para pagar pelo portal ou copiar o PIX:",
+          footer: "CorpFlats • Hospedagem Contemporânea",
+          buttons: [
+            { id: "btn_pagar", type: "URL", label: "💳 Ver Reserva & Pagar", url: "https://corpflats.com.br/minha-reserva/RES-113-PAULA" },
+            { id: "btn_pix", type: "COPY", label: "📋 Copiar Código PIX", copyCode: pixSample, url: "https://corpflats.com.br/copiar-pix?code=RES-113-PAULA" }
+          ],
+          sendMode: "text",
+          disableLinkPreview: true,
+          channelId: "guest_schedule",
+          triggerEvent: "pre_reservation_created",
+          db: paulaDb
+        });
+        assert.equal(directTextResend.success, true);
+        assert.equal(directTextResend.method, "text_links", "Reenviar (Texto) deve usar /send-text puro sem tentar /send-link LARGE");
+        assert.equal(zapiCalls.some((c) => /\/send-link$/.test(c.url)), false, "Reenviar (Texto) NÃO pode chamar /send-link LARGE");
+        assert.ok(
+          zapiCalls.some((c) => /\/send-text$/.test(c.url) && String(c.body?.message || "").includes("Use os links abaixo") && String(c.body?.message || "").includes("https://corpflats.com.br/minha-reserva/RES-113-PAULA")),
+          "Reenviar (Texto) deve entregar o corpo completo do orçamento + link do portal via /send-text"
+        );
+        assert.ok(
+          zapiCalls.some((c) => /\/send-text$/.test(c.url) && c.body?.message === pixSample),
+          "Reenviar (Texto) também deve entregar o PIX Copia e Cola puro via /send-text logo em seguida"
+        );
       } finally {
         globalThis.fetch = prevFetchForPaula;
       }

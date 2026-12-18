@@ -259,7 +259,7 @@ Sua pré-reserva no *{{nome_hotel}}* agora está *Confirmada & Garantida*!
 • Código da Reserva: *{{numero_reserva}}*
 • Acomodação: *Flat {{quarto}}*
 • Entrada: *{{data_checkin}}* • Saída: *{{data_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Canal da Reserva: *{{canal_reserva}}*
 
 Realize agora seu pré-checkin digital para liberação rápida na portaria:`,
@@ -294,7 +294,7 @@ Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 • Acomodação: *Flat {{quarto}}*
 • Entrada (Check-in): *{{data_checkin}} a partir das 14:00*
 • Saída (Check-out): *{{data_checkout}} até às 12:00*
-• Total de Hóspedes: *{{num_hospedes}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Café da Manhã: *{{status_cafe}}*
 • Canal da Reserva: *{{canal_reserva}}*
 
@@ -340,7 +340,7 @@ Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 • Código da Reserva: *{{numero_reserva}}*
 • Entrada (Check-in): *{{data_checkin}} a partir das 14:00*
 • Saída (Check-out): *{{data_checkout}} até às 12:00*
-• Total de Hóspedes: *{{num_hospedes}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Canal da Reserva: *{{canal_reserva}}*
 
 🔑 *Sobre o seu apartamento e liberação de entrada:*
@@ -377,7 +377,7 @@ Sua reserva no *{{nome_hotel}}* para *HOJE* está *Confirmada*!
 • Acomodação: *Flat {{quarto}}*
 • Entrada (Check-in): *Hoje a partir das {{horario_checkin}}*
 • Saída (Check-out): *{{data_checkout}} até às {{horario_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Café da Manhã: *{{status_cafe}}*
 • Canal da Reserva: *{{canal_reserva}}*
 

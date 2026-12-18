@@ -399,17 +399,26 @@ export function MinibarRetroactiveLaunchDialog({
       }
 
       const pendingNow = Number(data.statement?.pendingBalance ?? calc.totalAmount);
+      const autoConvRetro = Number(data.autoConvertedWaterCupsToCourtesy) || 0;
+      const autoConvPrefix =
+        autoConvRetro > 0
+          ? `🎁 ${autoConvRetro} copo(s) d'água convertido(s) automaticamente para cortesia (R$ 0,00). `
+          : "";
+      const effectiveRetroAmt = Number(data.inspection?.discrepancyTotalAmount ?? calc.totalAmount);
+      const hasEffectivePaidRetro = effectiveRetroAmt > 0.01;
       toast({
-        title: hasPaid
+        title: hasEffectivePaidRetro
           ? `Lançamento pós-checkout salvo — ${selectedRes.code}!`
           : `Cortesia retroativa registrada — ${selectedRes.code}!`,
-        description: hasPaid
-          ? data.whatsappSofiaAlertSent
-            ? selectedRes.isConsumptionFaturado
-              ? `R$ ${calc.totalAmount.toFixed(2)} lançado (Dia ${formatYmdToBr(launchDateYmd)}). Informativo de consumo faturado enviado no WhatsApp.`
-              : `R$ ${calc.totalAmount.toFixed(2)} lançado (Dia ${formatYmdToBr(launchDateYmd)}). Cobrança do saldo pendente (R$ ${pendingNow.toFixed(2)}) enviada automaticamente no WhatsApp!`
-            : `R$ ${calc.totalAmount.toFixed(2)} lançado na reserva ${selectedRes.code} (Dia ${formatYmdToBr(launchDateYmd)}).`
-          : `Cortesias atualizadas para a estadia de ${selectedRes.guestName} (R$ 0,00 • sem disparo de WhatsApp).`
+        description:
+          autoConvPrefix +
+          (hasEffectivePaidRetro
+            ? data.whatsappSofiaAlertSent
+              ? selectedRes.isConsumptionFaturado
+                ? `R$ ${effectiveRetroAmt.toFixed(2)} lançado (Dia ${formatYmdToBr(launchDateYmd)}). Informativo de consumo faturado enviado no WhatsApp.`
+                : `R$ ${effectiveRetroAmt.toFixed(2)} lançado (Dia ${formatYmdToBr(launchDateYmd)}). Cobrança do saldo pendente (R$ ${pendingNow.toFixed(2)}) enviada automaticamente no WhatsApp!`
+              : `R$ ${effectiveRetroAmt.toFixed(2)} lançado na reserva ${selectedRes.code} (Dia ${formatYmdToBr(launchDateYmd)}).`
+            : `Cortesias atualizadas para a estadia de ${selectedRes.guestName} (R$ 0,00 • sem disparo de WhatsApp).`)
       });
 
       onSuccess?.();
@@ -833,7 +842,15 @@ export function MinibarRetroactiveLaunchDialog({
                           key={num}
                           type="button"
                           disabled={num > maxWaterToAdd}
-                          onClick={() => setWaterConsumed(num)}
+                          onClick={() => {
+                            setWaterConsumed(num);
+                            if (Math.min(2, savedWater + num) < 2) {
+                              setQuantities((prev) => {
+                                if (!prev["prod_agua_mineral_copo"]) return prev;
+                                return { ...prev, prod_agua_mineral_copo: 0 };
+                              });
+                            }
+                          }}
                           className={`px-2 h-8 min-w-[30px] rounded-lg text-xs font-black transition-all disabled:opacity-30 ${
                             waterConsumed === num
                               ? "bg-[#0F3D4C] text-white"
@@ -907,19 +924,47 @@ export function MinibarRetroactiveLaunchDialog({
                   {nonCourtesyProducts.map((prod) => {
                     const qty = Math.max(0, Number(quantities[prod.id]) || 0);
                     const subtotal = qty * (Number(prod.price) || 0);
+                    const isWaterCupProd = prod.id === "prod_agua_mineral_copo";
+                    const effectiveWaterSelected = Math.min(2, savedWater + waterConsumed);
+                    const remainingFreeWaterCups = Math.max(0, 2 - effectiveWaterSelected);
+                    const waterCupCourtesyActive = isWaterCupProd && remainingFreeWaterCups > 0;
+
                     return (
                       <div
                         key={prod.id}
                         className={`p-3 flex items-center justify-between gap-3 transition-colors ${
-                          qty > 0 ? "bg-[#0F3D4C]/[0.06] dark:bg-[#C5A059]/10" : "bg-card"
+                          qty > 0
+                            ? "bg-[#0F3D4C]/[0.06] dark:bg-[#C5A059]/10"
+                            : waterCupCourtesyActive
+                            ? "bg-amber-500/[0.04]"
+                            : "bg-card"
                         }`}
                       >
                         <div className="min-w-0 flex-1">
-                          <span className="font-bold text-xs sm:text-sm text-foreground block truncate">
-                            {prod.name}
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            R$ {Number(prod.price).toFixed(2)} un.
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-bold text-xs sm:text-sm text-foreground block truncate">
+                              {prod.name}
+                            </span>
+                            {isWaterCupProd && (
+                              waterCupCourtesyActive ? (
+                                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[9px] px-1.5 py-0 h-4 font-bold">
+                                  🎁 Cortesia {effectiveWaterSelected}/2 (R$ 0,00)
+                                </Badge>
+                              ) : (
+                                <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 text-[9px] px-1.5 py-0 h-4 font-bold">
+                                  ✓ Cortesia 2/2 usada • extra R$ {Number(prod.price).toFixed(2)}
+                                </Badge>
+                              )
+                            )}
+                          </div>
+                          <span className="text-[11px] text-muted-foreground block">
+                            {waterCupCourtesyActive ? (
+                              <span className="text-[#0F3D4C] dark:text-[#E5C98B] font-semibold">
+                                Primeiros 2 copos são cortesia (faltam {remainingFreeWaterCups}/2) — tocar em + lança como cortesia R$ 0,00.
+                              </span>
+                            ) : (
+                              <>R$ {Number(prod.price).toFixed(2)} un.</>
+                            )}
                           </span>
                         </div>
 
@@ -946,14 +991,26 @@ export function MinibarRetroactiveLaunchDialog({
                           <span className="font-black text-sm min-w-[24px] text-center">{qty}</span>
                           <button
                             type="button"
-                            aria-label={`Aumentar ${prod.name}`}
-                            onClick={() =>
+                            aria-label={
+                              waterCupCourtesyActive
+                                ? `Lançar 1 Copo d'Água como cortesia (${effectiveWaterSelected + 1}/2)`
+                                : `Aumentar ${prod.name}`
+                            }
+                            onClick={() => {
+                              if (waterCupCourtesyActive) {
+                                setWaterConsumed((prev) => Math.min(maxWaterToAdd, prev + 1));
+                                return;
+                              }
                               setQuantities((prev) => ({
                                 ...prev,
                                 [prod.id]: qty + 1
-                              }))
-                            }
-                            className="w-8 h-8 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white flex items-center justify-center shadow-xs"
+                              }));
+                            }}
+                            className={`w-8 h-8 rounded-xl flex items-center justify-center shadow-xs ${
+                              waterCupCourtesyActive
+                                ? "bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/60"
+                                : "bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                            }`}
                           >
                             <Plus className="w-3.5 h-3.5" />
                           </button>

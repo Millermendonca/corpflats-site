@@ -18,6 +18,7 @@ import {
   Check,
   Slash,
   ClipboardList,
+  Hourglass,
 } from "lucide-react"
 import { getFlatOrganizedInventory, renderAmenityIcon } from "@/lib/flat-amenities"
 
@@ -109,6 +110,9 @@ export function FlatInventoryHoverCard({
     ? flat.openMaintenanceIssues
     : []
   const itemsOutside: any[] = Array.isArray(flat?.itemsOutside) ? flat.itemsOutside : []
+  const isAllocateLast = Boolean(flat?.isAllocateLast ?? flat?.allocateLast?.enabled)
+  const allocateLastReason = String(flat?.allocateLastReason || flat?.allocateLast?.reason || "").trim()
+  const allocateLastExpectedDate = flat?.allocateLastExpectedDate || flat?.allocateLast?.expectedResolutionDate || null
 
   const { highlights, groups, technicalDetails, notes, floorNumber, totalItemsCount } = inventory
 
@@ -253,9 +257,37 @@ export function FlatInventoryHoverCard({
             </div>
           </div>
 
-          {/* Alertas Operacionais (Manutenção aberta ou Item retirado do flat) */}
-          {(openMaintenanceIssues.length > 0 || itemsOutside.length > 0) && (
+          {/* Alertas Operacionais (Flat por Último, Manutenção aberta ou Item retirado do flat) */}
+          {(isAllocateLast || openMaintenanceIssues.length > 0 || itemsOutside.length > 0) && (
             <div className="mt-2.5 space-y-1.5">
+              {isAllocateLast && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    handleClose()
+                    onEditFlat(flat)
+                  }}
+                  className="w-full text-left flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl border border-[#C5A059]/70 bg-[#091E26] text-[#E5C98B] text-[10.5px] font-bold transition-colors cursor-pointer hover:bg-[#0F3D4C]"
+                >
+                  <span className="flex items-start gap-1.5 min-w-0">
+                    <Hourglass className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#C5A059]" />
+                    <span className="min-w-0">
+                      <span className="block leading-tight">
+                        Última Opção na Alocação
+                        {allocateLastExpectedDate ? ` • Prev.: ${String(allocateLastExpectedDate).slice(8, 10)}/${String(allocateLastExpectedDate).slice(5, 7)}` : ""}
+                      </span>
+                      {allocateLastReason && (
+                        <span className="block text-[10px] font-medium text-slate-200 truncate mt-0.5">
+                          {allocateLastReason}
+                        </span>
+                      )}
+                    </span>
+                  </span>
+                  <span className="underline shrink-0 text-[9.5px] text-[#E5C98B]">Gerenciar</span>
+                </button>
+              )}
+
               {openMaintenanceIssues.length > 0 && (
                 <button
                   type="button"

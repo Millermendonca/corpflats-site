@@ -26,6 +26,7 @@ import {
   generateStaticPixPayload,
   formatReservationChannelLabel,
   resolveReservationGuestCount,
+  resolveReservationBedConfigLabel,
   computeCardAmountFromPix,
   resolveReservationCardPricing,
   sendZapiMessage,
@@ -2598,9 +2599,17 @@ export const gerarLinkReservaTool = {
         } else if (db) {
           if (!Array.isArray(db.reservations)) db.reservations = [];
           pkgCode = generatePackageCode(db);
-          const allFlats = Array.isArray(db.flats) && db.flats.length > 0
+          const isFlatLastAgent = (fl) => {
+            if (!fl) return false;
+            if (typeof globalThis.isFlatAllocateLast === 'function') {
+              try { return Boolean(globalThis.isFlatAllocateLast(fl, db)); } catch (_) {}
+            }
+            return Boolean(fl.allocateLast?.enabled || fl.allocateLast?.manualEnabled || fl.isAllocateLast);
+          };
+          const allFlats = (Array.isArray(db.flats) && db.flats.length > 0
             ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
-            : [{ id: 1, number: '113' }, { id: 2, number: '114' }, { id: 3, number: '212' }];
+            : [{ id: 1, number: '113' }, { id: 2, number: '114' }, { id: 3, number: '212' }]
+          ).sort((a, b) => (isFlatLastAgent(a) ? 1 : 0) - (isFlatLastAgent(b) ? 1 : 0));
           let nextId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
           const nowMsPkg = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
           const nowIsoPkg = new Date(nowMsPkg).toISOString();
@@ -2699,6 +2708,16 @@ export const gerarLinkReservaTool = {
             };
             used.push(rec);
             db.reservations.unshift(rec);
+            try {
+              if (typeof globalThis.notifyAdminAllocateLastUsed === 'function') {
+                globalThis.notifyAdminAllocateLastUsed({
+                  reservation: rec,
+                  flat: candidate,
+                  sourceLabel: 'IA Sofia (Pacote WhatsApp)',
+                  targetDb: db,
+                });
+              }
+            } catch (_) {}
           }
           sum = await syncPackagePixAndPaymentLinks(db, pkgCode, {
             baseUrl: baseUrlPkg,
@@ -2710,9 +2729,9 @@ export const gerarLinkReservaTool = {
         }
 
         const msg =
-          `Confirme com entusiasmo que o pacote *${pkgCode}* com *${sum.activeFlatsCount} flats* (${sum.items.map((x) => `Flat ${x.flatNumber}`).join(', ')}) foi bloqueado por 30 minutos para *${solNome}*!\n` +
-          `Informe o valor único de *R$ ${sum.pendingAmount.toFixed(2)} no PIX* (ou R$ ${sum.cardPendingAmount.toFixed(2)} no Cartão), o código PIX único (\`${sum.pixCopiaECola}\`) e o painel unificado (${sum.packagePortalUrl}). ` +
-          `Avise que após o pagamento único ele receberá 1 recibo do pacote todo (com opção de 1 NFS-e única CPF/CNPJ) e 1 link único para cadastrar/revisar o Hóspede 1 e 2 de cada flat, e cada hóspede receberá apenas as instruções do seu flat sem ver valores.`;
+          `Confirme de forma enxuta que a cotação e pré-reserva do pacote *${pkgCode}* com *${sum.activeFlatsCount} flats* foram separadas por 30 minutos para *${solNome}* — NÃO informe números específicos de flats antes do pagamento.\n` +
+          `Informe que a mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Pacote & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados. ` +
+          `Avise que após o pagamento os números dos flats serão confirmados, ele receberá o recibo do pacote e cada hóspede receberá apenas as instruções do seu flat (sem valores).`;
         return {
           status: 'SUCESSO_EXECUTADO',
           dados: {
@@ -2842,6 +2861,13 @@ export const gerarLinkReservaTool = {
       let selectedFlat = { id: 1, number: '101' };
 
       if (db) {
+        const isFlatLastSingle = (fl) => {
+          if (!fl) return false;
+          if (typeof globalThis.isFlatAllocateLast === 'function') {
+            try { return Boolean(globalThis.isFlatAllocateLast(fl, db)); } catch (_) {}
+          }
+          return Boolean(fl.allocateLast?.enabled || fl.allocateLast?.manualEnabled || fl.isAllocateLast);
+        };
         const allFlats = Array.isArray(db.flats) && db.flats.length > 0
           ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
           : [{ id: 1, number: '113' }];
@@ -2869,6 +2895,17 @@ export const gerarLinkReservaTool = {
           return !hasConflict;
         });
         if (availableFlats.length > 0) {
+          availableFlats.sort((a, b) => {
+            const aLast = isFlatLastSingle(a) ? 1 : 0;
+            const bLast = isFlatLastSingle(b) ? 1 : 0;
+            if (aLast !== bLast) return aLast - bLast;
+            if (!q.wantsTwin) {
+              const aConv = twinAllowedSingle.includes(String(a.number || a.id || '')) ? 1 : 0;
+              const bConv = twinAllowedSingle.includes(String(b.number || b.id || '')) ? 1 : 0;
+              if (aConv !== bConv) return aConv - bConv;
+            }
+            return 0;
+          });
           selectedFlat = availableFlats[0];
         } else if (allFlats.length > 0) {
           selectedFlat = allFlats[0];
@@ -3130,6 +3167,16 @@ export const gerarLinkReservaTool = {
         };
 
         db.reservations.unshift(newReservation);
+        try {
+          if (typeof globalThis.notifyAdminAllocateLastUsed === 'function') {
+            globalThis.notifyAdminAllocateLastUsed({
+              reservation: newReservation,
+              flat: selectedFlat,
+              sourceLabel: 'IA Sofia (WhatsApp)',
+              targetDb: db,
+            });
+          }
+        } catch (_) {}
 
         db.preReservations.push({
           id: nextResId,
@@ -3186,9 +3233,9 @@ export const gerarLinkReservaTool = {
         ? ' Avise também que, assim que o pagamento for confirmado, enviaremos automaticamente o link seguro de credenciamento para preencher os dados do hóspede antes do check-in.'
         : '';
       const msg =
-        `Confirme de forma enxuta que a pré-reserva *${codigoPreReserva}* (Flat ${selectedFlat.number || selectedFlat.id}) foi bloqueada por 30 minutos ${destinatarioResumo} (${checkin} a ${checkout}), ` +
-        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, canal *WhatsApp*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ` +
-        `A mensagem oficial com os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}${infoVeiculo}`;
+        `Confirme de forma enxuta que a cotação e pré-reserva *${codigoPreReserva}* (1 flat) foram separadas por 30 minutos ${destinatarioResumo} (${checkin} a ${checkout}), ` +
+        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão) — NÃO informe o número específico do flat antes do pagamento (ele é revelado automaticamente após a confirmação). ` +
+        `A mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}${infoVeiculo}`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -3476,16 +3523,18 @@ export const consultarDetalhesReservaTool = {
       const linkPortalHospede = reserva.link_portal_hospede || `${baseUrl}/minha-reserva/${reserva.id}${guestQuery}`;
       const linkCafe = (!isPreResUnpaid && reserva.cafe_incluso !== false) ? `${baseUrl}/minha-reserva/${reserva.id}/cafe` : null;
       const qtdHospedes = Number(reserva.quantidade_hospedes || 1);
+      const pessoasTxt = `${qtdHospedes} ${qtdHospedes === 1 ? 'pessoa' : 'pessoas'}`;
+      const configuracaoCama = resolveReservationBedConfigLabel(targetRes || reserva);
       const canalLabel = reserva.canal_reserva_nome || formatReservationChannelLabel(reserva.canal_reserva || 'whatsapp');
 
       // CENÁRIO 1: Privacidade Financeira ativa (Hóspede não-solicitante ou Acompanhante)
       if (ocultarFinanceiro) {
         const msgPriv = isPreResUnpaid
           ? `Apresente ao hóspede o resumo operacional da reserva *${reserva.id}* no *${reserva.nome_imovel}*: ` +
-            `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, Total de Hóspedes: *${qtdHospedes}*, Canal: *${canalLabel}*. ` +
+            `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, Hóspedes: *${pessoasTxt}*, Configuração de Cama: *${configuracaoCama}*, Canal: *${canalLabel}*. ` +
             `Informe que a reserva está em processo de confirmação junto ao Solicitante responsável (NUNCA mencione valores, PIX, saldo ou comprovante de pagamento).`
           : `Apresente ao hóspede o resumo operacional da sua estadia *${reserva.id}* no *${reserva.nome_imovel}* (SEM mencionar qualquer valor financeiro, diária, status de pagamento ou recibo, pois pertencem exclusivamente ao Solicitante): ` +
-            `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, Total de Hóspedes: *${qtdHospedes}*, Canal: *${canalLabel}*, ` +
+            `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, Hóspedes: *${pessoasTxt}*, Configuração de Cama: *${configuracaoCama}*, Canal: *${canalLabel}*, ` +
             `Wi-Fi rede "${reserva.wifi_rede}" (senha: "${reserva.wifi_senha}")` +
             (linkPreCheckin ? `, Link de Pré-Check-in Digital: ${linkPreCheckin}` : '') +
             `, Portal exclusivo de instruções do flat: ${linkPortalHospede}.`;
@@ -3499,6 +3548,7 @@ export const consultarDetalhesReservaTool = {
             data_checkout: reserva.data_checkout,
             ocultar_financeiro: true,
             quantidade_hospedes: qtdHospedes,
+            configuracao_cama: configuracaoCama,
             canal_reserva: canalLabel,
             wifi_rede: isPreResUnpaid ? null : reserva.wifi_rede,
             wifi_senha: isPreResUnpaid ? null : reserva.wifi_senha,
@@ -3543,6 +3593,7 @@ export const consultarDetalhesReservaTool = {
                   data_checkin: it.checkinDate,
                   data_checkout: it.checkoutDate,
                   quantidade_hospedes: it.guestCount,
+                  configuracao_cama: it.bedConfigLabel || resolveReservationBedConfigLabel(it),
                   hospede_titular: it.informGuestsLater ? 'A informar após pagamento' : it.guestName,
                   valor_flat: it.totalAmount,
                 })),
@@ -3552,7 +3603,7 @@ export const consultarDetalhesReservaTool = {
 
       if (pkgCtx) {
         const flatsTxt = (pkgCtx.flats || [])
-          .map((f) => `Flat ${f.flat} (${f.data_checkin} a ${f.data_checkout}, ${f.hospede_titular}, R$ ${Number(f.valor_flat || 0).toFixed(2)})`)
+          .map((f) => `Flat ${f.flat} (${f.data_checkin} a ${f.data_checkout}, ${f.quantidade_hospedes || 1} ${(f.quantidade_hospedes || 1) === 1 ? 'pessoa' : 'pessoas'}, ${f.configuracao_cama || 'Cama de Casal'}, ${f.hospede_titular}, R$ ${Number(f.valor_flat || 0).toFixed(2)})`)
           .join('; ');
         const isPkgPaid = Number(pkgCtx.pendingAmount ?? pkgCtx.valor_pendente_pacote ?? 0) <= 0.01;
         const msgPkg = !isPkgPaid
@@ -3594,12 +3645,12 @@ export const consultarDetalhesReservaTool = {
       const msg = isPreResUnpaid
         ? `Apresente ao cliente o resumo completo da pré-reserva *${reserva.id}* no *${reserva.nome_imovel}*, informando obrigatoriamente: ` +
           `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, ` +
-          `Total de Hóspedes: *${qtdHospedes}*, Canal da Reserva: *${canalLabel}*, ` +
+          `Hóspedes: *${pessoasTxt}*, Configuração de Cama: *${configuracaoCama}*, Canal da Reserva: *${canalLabel}*, ` +
           `Status: Pré-Reserva aguardando confirmação do pagamento. ` +
           `Informe o link do Portal da Reserva para pagamento (${linkPortalReserva}) e explique que o pré-check-in digital e o agendamento do café da manhã serão liberados assim que o pagamento for confirmado.`
         : `Apresente ao hóspede com clareza o resumo completo da reserva *${reserva.id}* no *${reserva.nome_imovel}*, informando obrigatoriamente: ` +
           `Check-in em ${reserva.data_checkin}, Check-out em ${reserva.data_checkout}, ` +
-          `Total de Hóspedes: *${qtdHospedes}*, Canal da Reserva: *${canalLabel}*, ` +
+          `Hóspedes: *${pessoasTxt}*, Configuração de Cama: *${configuracaoCama}*, Canal da Reserva: *${canalLabel}*, ` +
           `Status de pagamento: ${reserva.status_pagamento || 'PAGO_INTEGRALMENTE'}, Wi-Fi rede "${reserva.wifi_rede}" (senha: "${reserva.wifi_senha}"), ` +
           `Link oficial para Pré-Check-in Digital (FNRH, foto do documento e assinatura): ${linkPreCheckin}, ` +
           `Link do Portal do Hóspede / Comprovante de Pagamento (Recibo): ${linkPortalReserva}.`;
@@ -3615,6 +3666,7 @@ export const consultarDetalhesReservaTool = {
           valor_diaria: reserva.valor_diaria ?? Number(targetRes?.dailyRate || 237),
           valor_total: reserva.valor_total ?? Number(targetRes?.totalAmount || 0),
           quantidade_hospedes: qtdHospedes,
+          configuracao_cama: configuracaoCama,
           canal_reserva: canalLabel,
           wifi_rede: isPreResUnpaid ? null : reserva.wifi_rede,
           wifi_senha: isPreResUnpaid ? null : reserva.wifi_senha,

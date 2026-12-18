@@ -165,6 +165,41 @@ function resolveEmailGuestCount(reservation) {
   return Math.max(1, Math.round(raw));
 }
 
+function formatEmailGuestCountLabel(reservation) {
+  const n = resolveEmailGuestCount(reservation);
+  return `${n} ${n === 1 ? "pessoa" : "pessoas"}`;
+}
+
+function resolveEmailBedConfigLabel(reservation) {
+  if (!reservation || typeof reservation !== "object") return "Cama de Casal";
+  if (reservation.bedConfigLabel && String(reservation.bedConfigLabel).trim()) {
+    return String(reservation.bedConfigLabel).trim();
+  }
+  const pref = String(reservation.bedPreference || "").toLowerCase().trim();
+  const bt = String(reservation.bedType || "").toLowerCase().trim();
+  const isTwin = Boolean(
+    reservation.twoSingleBeds === true ||
+    reservation.twinBeds === true ||
+    pref === "two_single" ||
+    pref === "twin" ||
+    pref === "solteiro_duplo" ||
+    pref === "2_solteiro" ||
+    pref.includes("solteiro") ||
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt === "2 solteiro" ||
+    bt === "2 camas de solteiro" ||
+    bt === "2_solteiro" ||
+    bt.includes("solteiro") ||
+    bt.includes("twin")
+  );
+  const gCount = resolveEmailGuestCount(reservation);
+  const hasExtra = Boolean(reservation.extraMattress || reservation.extraBed || reservation.hasExtraBed || gCount >= 3);
+  const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal";
+  return hasExtra ? `${base} + Colchão Extra` : base;
+}
+
 function formatEmailChannelLabel(reservation) {
   if (!reservation || typeof reservation !== "object") return "Site CorpFlats";
   if (reservation.channelLabel && String(reservation.channelLabel).trim()) {
@@ -1723,7 +1758,8 @@ export function renderReservationConfirmationEmail({ reservation, flat, settings
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Edifício:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${buildingName}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Acomodação:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${flatDisplay}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Código da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; color: #111827; font-weight: 600; width: 62%;">#${resCode}</td></tr>
-        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailGuestCount(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailGuestCountLabel(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Configuração de Cama:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailBedConfigLabel(reservation)}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailChannelLabel(reservation)}</td></tr>
       </table>
     </div>
@@ -1814,7 +1850,8 @@ export function renderPreCheckinReminderEmail({ reservation, flat, settings, bas
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Apartamento:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${flatDisplay} (${buildingName})</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Código da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; color: #111827; font-weight: 600; width: 62%;">#${resCode}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Data de Entrada:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${checkinDateBr} (a partir das ${checkinTime})</td></tr>
-        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailGuestCount(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailGuestCountLabel(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Configuração de Cama:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailBedConfigLabel(reservation)}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailChannelLabel(reservation)}</td></tr>
       </table>
     </div>
@@ -1889,7 +1926,8 @@ export function renderAccessInstructionsEmail({ reservation, flat, settings, bas
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Acomodação:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${flatDisplay} (${buildingName})</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Código da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 13px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; color: #111827; font-weight: 600; width: 62%;">#${resCode}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Horário de Entrada:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${checkinDateBr} a partir das ${checkinTime}</td></tr>
-        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailGuestCount(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailGuestCountLabel(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Configuração de Cama:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailBedConfigLabel(reservation)}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailChannelLabel(reservation)}</td></tr>
       </table>
     </div>
@@ -2080,7 +2118,8 @@ export function renderB2bAgencyCredentialRequestEmail({
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Edifício / Acomodação:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${escapeHtml(flatDisplay)} — ${escapeHtml(buildingName)}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Entrada (Check-in):</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${checkinDateBr} (a partir das ${checkinTime})</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Saída (Check-out):</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${checkoutDateBr} (até às ${checkoutTime})</td></tr>
-        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailGuestCount(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Total de Hóspedes:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${formatEmailGuestCountLabel(reservation)}</td></tr>
+        <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Configuração de Cama:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${resolveEmailBedConfigLabel(reservation)}</td></tr>
         <tr><td class="label" style="padding: 5px 0; font-size: 13px; color: #6B7280; font-weight: 500; width: 38%;">Canal da Reserva:</td><td class="val" style="padding: 5px 0; font-size: 14px; color: #111827; font-weight: 600; width: 62%;">${escapeHtml(formatEmailChannelLabel(reservation))}</td></tr>
       </table>
     </div>
@@ -2100,7 +2139,7 @@ export function renderB2bAgencyCredentialRequestEmail({
     ? (isCheckinDayReminder
         ? `O check-in da ${refLabel}${!isPendingGuest ? ` (${guestName})` : ""} no ${buildingName} (${flatDisplay}) acontece HOJE (${checkinDateBr}, a partir das ${checkinTime}), e vimos que os dados completos do hóspede ainda não foram preenchidos.`
         : `Passando para lembrar que vimos que os dados completos do hóspede da ${refLabel}${!isPendingGuest ? ` (${guestName})` : ""} no ${buildingName} (${flatDisplay}), período de ${checkinDateBr} a ${checkoutDateBr}, ainda não foram preenchidos.`)
-    : `Confirmamos a reserva ${refLabel}${!isPendingGuest ? ` para o(a) hóspede ${guestName}` : ""} no ${buildingName} (${flatDisplay}), período de ${checkinDateBr} a ${checkoutDateBr} • Total de Hóspedes: ${resolveEmailGuestCount(reservation)} • Canal: ${formatEmailChannelLabel(reservation)}.`;
+    : `Confirmamos a reserva ${refLabel}${!isPendingGuest ? ` para o(a) hóspede ${guestName}` : ""} no ${buildingName} (${flatDisplay}), período de ${checkinDateBr} a ${checkoutDateBr} • Hóspedes: ${formatEmailGuestCountLabel(reservation)} • Cama: ${resolveEmailBedConfigLabel(reservation)} • Canal: ${formatEmailChannelLabel(reservation)}.`;
   const bodyText = [
     `Olá, ${agentName || agencyName}!`,
     textIntro,

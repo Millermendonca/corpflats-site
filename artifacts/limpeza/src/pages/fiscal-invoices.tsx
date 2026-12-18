@@ -258,9 +258,16 @@ export default function FiscalInvoicesPage() {
   const [fiscalSettings, setFiscalSettings] = useState<any>({
     descriptionTemplate: "Nota relativa à hospedagem {artigo} {nome_hospede}{flat_info}.\nLocal: {local_nome}.\n{local_endereco}\nQuantidade de diárias: {diarias}\n{checkin_info}\n{checkout_info}",
     aliquotaPadrao: 2.00,
-    codigoServico: "09.02",
-    codigoTributacaoMunicipio: "799020000",
-    cnae: "5510801",
+    codigoServico: "09.01",
+    codigoTributacaoNacional: "09.01.04",
+    codigoTributacaoMunicipal: "001",
+    codigoTributacaoMunicipio: "551080200",
+    cnae: "5510802",
+    cNBS: "103031100",
+    cIndOp: "030101",
+    cstIbsCbs: "200",
+    cClassTrib: "200048",
+    cAtvSN: "07",
     optanteSimplesNacional: true
   })
   const [savingSettings, setSavingSettings] = useState(false)
@@ -5378,6 +5385,12 @@ export default function FiscalInvoicesPage() {
                     {/* Valores e Tributação */}
                     <div className="border border-border/80 rounded-2xl p-2.5 bg-muted/10 space-y-2">
                       <span className="font-black text-[10px] uppercase text-muted-foreground tracking-wider">Valores &amp; Tributos</span>
+                      <div className="px-2.5 py-1.5 rounded-xl border border-[#C5A059]/35 bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] text-[10px] font-mono text-[#0F3D4C] dark:text-[#E5C98B] flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                        <span><strong>cTribNac:</strong> {fiscalSettings.codigoTributacaoNacional || "09.01.04"} / {fiscalSettings.codigoTributacaoMunicipal || "001"}</span>
+                        <span><strong>NBS:</strong> {fiscalSettings.cNBS || "103031100"}</span>
+                        <span><strong>IBS/CBS:</strong> CST {fiscalSettings.cstIbsCbs || "200"} • ClassTrib {fiscalSettings.cClassTrib || "200048"}</span>
+                        <span><strong>cAtvSN:</strong> {fiscalSettings.cAtvSN || "07"}</span>
+                      </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 sm:gap-2 text-[11px] sm:text-[10px]">
                         <div className="flex justify-between gap-2"><span className="text-muted-foreground">Valor dos Serviços:</span> <strong className="font-mono tabular-nums">R$ {previewValorServico.toFixed(2)}</strong></div>
                         <div className="flex justify-between gap-2"><span className="text-muted-foreground">Deduções Legais:</span> <span className="font-mono tabular-nums">R$ 0,00</span></div>
@@ -7177,10 +7190,78 @@ export default function FiscalInvoicesPage() {
                   {/* Parâmetros Fiscais da Empresa */}
                   <div className="space-y-4 pt-2 border-t border-border">
                     <h3 className="fiscal-heading-balance text-xs font-black text-foreground uppercase tracking-wider flex items-center gap-1.5">
-                      <Building2 className="w-4 h-4 text-primary shrink-0" aria-hidden="true" /> Parâmetros Municipais &amp; Tributários
+                      <Building2 className="w-4 h-4 text-[#0F3D4C] dark:text-[#C5A059] shrink-0" aria-hidden="true" /> Parâmetros Municipais &amp; Tributários (LC 116 / ADN)
                     </h3>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-4 text-xs">
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Cód. Tributação Nacional (cTribNac)</Label>
+                        <Input 
+                          inputMode="decimal"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.codigoTributacaoNacional || "09.01.04"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoTributacaoNacional: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">09.01.04 = Flats / Apart-hotéis • 09.01.01 = Hotéis</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Cód. Tributação Municipal ADN (cTribMun)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.codigoTributacaoMunicipal || "001"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoTributacaoMunicipal: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">Campos dos Goytacazes (3301009): 001 (Apart-Hotéis)</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Item da Lista de Serviço (LC 116)</Label>
+                        <Input 
+                          inputMode="decimal"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.codigoServico || "09.01"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoServico: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">CNAE Principal (Hospedagem)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cnae || "5510802"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cnae: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">5510802 = Apart-hotéis • 5510801 = Hotéis</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Cód. Tributação Municipal (GISS 9 díg.)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.codigoTributacaoMunicipio || "551080200"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoTributacaoMunicipio: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                      </div>
+
                       <div className="space-y-1.5 min-w-0">
                         <Label className="font-bold">Alíquota de ISS (%)</Label>
                         <Input 
@@ -7189,46 +7270,7 @@ export default function FiscalInvoicesPage() {
                           step="0.01"
                           value={fiscalSettings.aliquotaPadrao || "2.00"}
                           onChange={e => setFiscalSettings({ ...fiscalSettings, aliquotaPadrao: e.target.value })}
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5"
-                        />
-                      </div>
-
-                      <div className="space-y-1.5 min-w-0">
-                        <Label className="font-bold">Item da Lista de Serviço (ABRASF)</Label>
-                        <Input 
-                          inputMode="decimal"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={fiscalSettings.codigoServico || "09.02"}
-                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoServico: e.target.value })}
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5"
-                        />
-                      </div>
-
-                      <div className="space-y-1.5 min-w-0">
-                        <Label className="font-bold">Código de Tributação Municipal</Label>
-                        <Input 
-                          inputMode="numeric"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={fiscalSettings.codigoTributacaoMunicipio || "799020000"}
-                          onChange={e => setFiscalSettings({ ...fiscalSettings, codigoTributacaoMunicipio: e.target.value })}
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5"
-                        />
-                      </div>
-
-                      <div className="space-y-1.5 min-w-0">
-                        <Label className="font-bold">CNAE Principal</Label>
-                        <Input 
-                          inputMode="numeric"
-                          autoCorrect="off"
-                          autoCapitalize="none"
-                          spellCheck={false}
-                          value={fiscalSettings.cnae || "5510801"}
-                          onChange={e => setFiscalSettings({ ...fiscalSettings, cnae: e.target.value })}
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5"
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
                         />
                       </div>
 
@@ -7237,17 +7279,101 @@ export default function FiscalInvoicesPage() {
                         <Input 
                           value="142591"
                           disabled
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 bg-muted/60"
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 bg-muted/60 font-mono"
                         />
                       </div>
 
-                      <div className="space-y-1.5 min-w-0">
+                      <div className="space-y-1.5 min-w-0 sm:col-span-2">
                         <Label className="font-bold">CNPJ Prestador</Label>
                         <Input 
-                          value="47.964.813/0001-65"
+                          value="47.964.813/0001-65 — Rental Miller's LTDA"
                           disabled
-                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 bg-muted/60"
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 bg-muted/60 font-mono"
                         />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Classificação Reforma Tributária (IBS/CBS & Simples Nacional — LC 214/2025 / NT 009) */}
+                  <div className="space-y-4 pt-4 border-t border-[#C5A059]/30">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <h3 className="fiscal-heading-balance text-xs font-black text-foreground uppercase tracking-wider flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" /> Classificação Reforma Tributária (IBS/CBS &amp; Simples — LC 214/2025)
+                      </h3>
+                      <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/40 text-[10px] font-bold self-start sm:self-auto">
+                        Hotelaria / Flats • Redução 40% (Art. 281)
+                      </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5 sm:gap-4 text-xs">
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Código NBS (9 dígitos)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cNBS || "103031100"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cNBS: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">103031100 (c/ faxina diária) • 103031200 (s/ faxina diária)</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Indicador de Operação (cIndOp)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cIndOp || "030101"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cIndOp: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">030101 = Fruição presencial (Art. 11, III, LC 214/2025)</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">CST IBS/CBS</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cstIbsCbs || "200"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cstIbsCbs: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">200 = Tributação com alíquota reduzida</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0">
+                        <Label className="font-bold">Classificação Tributária (cClassTrib)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cClassTrib || "200048"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cClassTrib: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">200048 = Hotelaria, Parques de Diversão e Temáticos</p>
+                      </div>
+
+                      <div className="space-y-1.5 min-w-0 sm:col-span-2">
+                        <Label className="font-bold">Código de Atividade Simples Nacional (cAtvSN — NT 009)</Label>
+                        <Input 
+                          inputMode="numeric"
+                          autoCorrect="off"
+                          autoCapitalize="none"
+                          spellCheck={false}
+                          value={fiscalSettings.cAtvSN || "07"}
+                          onChange={e => setFiscalSettings({ ...fiscalSettings, cAtvSN: e.target.value })}
+                          className="text-base md:text-xs rounded-xl h-11 md:h-9.5 font-mono"
+                        />
+                        <p className="text-[10px] text-muted-foreground">07 = Prestação de serviços com incidência de ISS tributados pelo Anexo III</p>
                       </div>
                     </div>
                   </div>

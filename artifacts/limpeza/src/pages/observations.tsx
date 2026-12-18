@@ -118,6 +118,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
   const [newPhotos, setNewPhotos] = useState<string[]>([])
   const [compressingNewPhoto, setCompressingNewPhoto] = useState(false)
   const [newIsRentalBlocker, setNewIsRentalBlocker] = useState(false)
+  const [newAllocateLast, setNewAllocateLast] = useState(false)
+  const [newAllocateLastExpectedDate, setNewAllocateLastExpectedDate] = useState("")
   const [newAssignHandymanNow, setNewAssignHandymanNow] = useState(false)
   const [isCreating, setIsCreating] = useState(false)
 
@@ -125,6 +127,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
   const [triageObs, setTriageObs] = useState<any | null>(null)
   const [triageText, setTriageText] = useState<string>("")
   const [triageBlocker, setTriageBlocker] = useState<boolean>(false)
+  const [triageAllocateLast, setTriageAllocateLast] = useState<boolean>(false)
+  const [triageAllocateLastExpectedDate, setTriageAllocateLastExpectedDate] = useState<string>("")
   const [triageAssignedTo, setTriageAssignedTo] = useState<"handyman" | "admin">("handyman")
   const [triageSpecialty, setTriageSpecialty] = useState<string>("geral")
   const [triageAllowedStatuses, setTriageAllowedStatuses] = useState<string[]>([
@@ -187,6 +191,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
     setTriageObs(obs)
     setTriageText(obs.text || "")
     setTriageBlocker(Boolean(obs.isRentalBlocker))
+    setTriageAllocateLast(Boolean(obs.allocateLast && !obs.isRentalBlocker))
+    setTriageAllocateLastExpectedDate(obs.allocateLastExpectedDate ? String(obs.allocateLastExpectedDate).slice(0, 10) : "")
     setTriageAssignedTo(obs.assignedTo === "admin" ? "admin" : "handyman")
     setTriageSpecialty(obs.specialty || "geral")
     setTriageAllowedStatuses(
@@ -247,6 +253,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
           text: newText.trim(),
           photos: newPhotos,
           isRentalBlocker: isAdmin ? newIsRentalBlocker : false,
+          allocateLast: isAdmin && !newIsRentalBlocker ? newAllocateLast : false,
+          allocateLastExpectedDate: isAdmin && !newIsRentalBlocker && newAllocateLast && newAllocateLastExpectedDate ? newAllocateLastExpectedDate : null,
           assignedTo: isAdmin && newAssignHandymanNow ? "handyman" : "unassigned",
         }),
       })
@@ -261,6 +269,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
           credentials: "include",
           body: JSON.stringify({
             isRentalBlocker: newIsRentalBlocker,
+            allocateLast: !newIsRentalBlocker ? newAllocateLast : false,
+            allocateLastExpectedDate: !newIsRentalBlocker && newAllocateLast && newAllocateLastExpectedDate ? newAllocateLastExpectedDate : null,
             assignedTo: "handyman",
             specialty: newSpecialty,
             allowedRoomStatuses: ["vago_limpo", "vago_sujo", "checkin_hoje_limpo", "checkin_hoje_sujo"],
@@ -270,10 +280,15 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
         })
       }
 
+      const upcomingCount = data?.allocateLastImpact?.upcomingReservations?.length || 0
       toast({
         title: "🔧 Demanda de Manutenção Registrada!",
         description: isAdmin
-          ? (newAssignHandymanNow ? "Demanda criada e enviada para o WhatsApp do Faz-Tudo!" : "Demanda registrada com sucesso.")
+          ? (newAllocateLast && !newIsRentalBlocker
+              ? `Demanda criada e flat marcado como Última Opção até resolver.${upcomingCount > 0 ? ` Atenção: há ${upcomingCount} reserva(s) futura(s) neste flat (abra o flat no Mapa de Reservas para remanejar em 1 clique).` : ""}`
+              : newAssignHandymanNow
+                ? "Demanda criada e enviada para o WhatsApp do Faz-Tudo!"
+                : "Demanda registrada com sucesso.")
           : "A gerência recebeu um alerta no WhatsApp com a foto e descrição do problema.",
       })
       setNewObsOpen(false)
@@ -281,6 +296,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
       setNewText("")
       setNewPhotos([])
       setNewIsRentalBlocker(false)
+      setNewAllocateLast(false)
+      setNewAllocateLastExpectedDate("")
       setNewAssignHandymanNow(false)
       refreshAll()
     } catch (err: any) {
@@ -302,6 +319,8 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
         body: JSON.stringify({
           text: triageText.trim() || triageObs.text,
           isRentalBlocker: triageBlocker,
+          allocateLast: !triageBlocker ? triageAllocateLast : false,
+          allocateLastExpectedDate: !triageBlocker && triageAllocateLast && triageAllocateLastExpectedDate ? triageAllocateLastExpectedDate : null,
           assignedTo: triageAssignedTo,
           specialty: triageSpecialty,
           allowedRoomStatuses: triageAllowedStatuses,
@@ -426,9 +445,12 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
         body: JSON.stringify({ resolvedNote: resolveNote.trim() }),
       })
       if (!res.ok) throw new Error("Falha ao concluir manutenção")
+      const resolvedData = await res.json().catch(() => ({}))
       toast({
         title: "✅ Manutenção Concluída!",
-        description: `O Flat ${resolveObs.flatNumber} foi desbloqueado no calendário e registrado no Diário 360º.`,
+        description: resolvedData?.flatAllocateLastRestored
+          ? `O Flat ${resolveObs.flatNumber} foi resolvido, registrado no Diário 360º e voltou automaticamente ao rodízio normal!`
+          : `O Flat ${resolveObs.flatNumber} foi desbloqueado no calendário e registrado no Diário 360º.`,
       })
       setResolveObs(null)
       setResolveNote("")
@@ -872,9 +894,16 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
                               🚫 Impeditivo (Flat Bloqueado)
                             </Badge>
                           ) : (
-                            <Badge variant="outline" className="text-[10px] font-semibold border-emerald-500/40 text-emerald-700 dark:text-emerald-300">
-                              🟢 Não Impeditivo (Flat Livre)
-                            </Badge>
+                            <>
+                              <Badge variant="outline" className="text-[10px] font-semibold border-emerald-500/40 text-emerald-700 dark:text-emerald-300">
+                                🟢 Não Impeditivo (Flat Livre)
+                              </Badge>
+                              {obs.allocateLast && (
+                                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 text-[10px] font-bold">
+                                  ⏳ Flat por Último{obs.allocateLastExpectedDate ? ` (Prev. ${String(obs.allocateLastExpectedDate).slice(8, 10)}/${String(obs.allocateLastExpectedDate).slice(5, 7)})` : ""}
+                                </Badge>
+                              )}
+                            </>
                           )
                         )}
                       </div>
@@ -1236,13 +1265,42 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
                     <input
                       type="checkbox"
                       checked={newIsRentalBlocker}
-                      onChange={e => setNewIsRentalBlocker(e.target.checked)}
+                      onChange={e => {
+                        setNewIsRentalBlocker(e.target.checked)
+                        if (e.target.checked) setNewAllocateLast(false)
+                      }}
                       className="rounded border-border w-4 h-4 accent-rose-600"
                     />
                     <span className="font-bold text-rose-700 dark:text-rose-400">
                       🚫 Problema Impeditivo para Locação (Bloquear flat no calendário imediatamente)
                     </span>
                   </label>
+                  {!newIsRentalBlocker && (
+                    <div className="space-y-1.5 pl-0.5">
+                      <label className="flex items-center gap-2.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={newAllocateLast}
+                          onChange={e => setNewAllocateLast(e.target.checked)}
+                          className="rounded border-border w-4 h-4 accent-[#0F3D4C]"
+                        />
+                        <span className="font-bold text-[#091E26] dark:text-[#E5C98B]">
+                          ⏳ Deixar flat por último na alocação até resolver (sem bloquear vendas)
+                        </span>
+                      </label>
+                      {newAllocateLast && (
+                        <div className="flex items-center gap-2 pl-6">
+                          <Label className="text-[11px] text-muted-foreground shrink-0">Previsão de resolução (opcional):</Label>
+                          <Input
+                            type="date"
+                            value={newAllocateLastExpectedDate}
+                            onChange={e => setNewAllocateLastExpectedDate(e.target.value)}
+                            className="h-8 text-xs rounded-lg w-40"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <label className="flex items-center gap-2.5 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1454,7 +1512,10 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
 
                       <button
                         type="button"
-                        onClick={() => setTriageBlocker(true)}
+                        onClick={() => {
+                          setTriageBlocker(true)
+                          setTriageAllocateLast(false)
+                        }}
                         className={`p-3 rounded-2xl border text-left transition-all ${
                           triageBlocker
                             ? "border-rose-600 bg-rose-500/10 ring-2 ring-rose-500/30"
@@ -1469,6 +1530,38 @@ export default function Observations({ embedded = false }: { embedded?: boolean 
                         </p>
                       </button>
                     </div>
+
+                    {!triageBlocker && (
+                      <div className="p-3 rounded-2xl border border-[#C5A059]/50 bg-[#091E26]/[0.04] dark:bg-[#091E26]/60 space-y-2">
+                        <label className="flex items-start gap-2.5 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={triageAllocateLast}
+                            onChange={e => setTriageAllocateLast(e.target.checked)}
+                            className="mt-0.5 rounded border-border w-4 h-4 accent-[#0F3D4C]"
+                          />
+                          <span className="text-xs font-bold text-[#091E26] dark:text-[#E5C98B] leading-snug">
+                            ⏳ Deixar Flat {triageObs.flatNumber} por último na alocação até esta demanda ser resolvida
+                            <span className="block text-[10.5px] font-normal text-muted-foreground mt-0.5">
+                              Continua vendável em todos os canais, mas só recebe hóspede se não sobrar nenhum outro flat normal livre. Desativa automaticamente ao resolver.
+                            </span>
+                          </span>
+                        </label>
+                        {triageAllocateLast && (
+                          <div className="flex items-center gap-2 pl-6">
+                            <Label className="text-[11px] font-semibold text-muted-foreground shrink-0">
+                              Previsão de resolução (opcional):
+                            </Label>
+                            <Input
+                              type="date"
+                              value={triageAllocateLastExpectedDate}
+                              onChange={e => setTriageAllocateLastExpectedDate(e.target.value)}
+                              className="h-8 text-xs rounded-lg w-40 bg-background"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* 2. Quem vai resolver? */}

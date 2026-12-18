@@ -254,6 +254,91 @@ export function resolveReservationGuestCount(reservation) {
 }
 
 /**
+ * Identifica se a reserva utiliza configuração de 2 camas de solteiro (Twin).
+ */
+export function isReservationTwinBeds(reservation) {
+  if (!reservation || typeof reservation !== "object") return false;
+  if (reservation.twoSingleBeds === true || reservation.twinBeds === true) return true;
+  const pref = String(reservation.bedPreference || "").toLowerCase().trim();
+  if (
+    pref === "two_single" ||
+    pref === "twin" ||
+    pref === "solteiro_duplo" ||
+    pref === "2_solteiro" ||
+    pref.includes("solteiro")
+  ) {
+    return true;
+  }
+  const bt = String(reservation.bedType || "").toLowerCase().trim();
+  if (
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt === "2 solteiro" ||
+    bt === "2 camas de solteiro" ||
+    bt === "2_solteiro" ||
+    bt.includes("solteiro") ||
+    bt.includes("twin")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export const QUEEN_BED_FOOTNOTE = "_*A cama Queen pode ser composta por 2 camas de solteiro unidas, como é comum em hotéis._";
+
+/**
+ * Identifica se a reserva utiliza cama Queen (não sendo exclusivamente 2 camas de solteiro).
+ */
+export function isReservationQueenBed(reservation) {
+  if (!reservation || typeof reservation !== "object") return true;
+  const customLbl = String(reservation._packageBedConfigLabel || reservation.bedConfigLabel || "").toLowerCase();
+  if (customLbl) {
+    if (customLbl.includes("queen") || customLbl.includes("casal")) return true;
+    if (customLbl.includes("solteiro") || customLbl.includes("twin")) return false;
+  }
+  return !isReservationTwinBeds(reservation);
+}
+
+/**
+ * Retorna a descrição amigável da configuração de cama da reserva
+ * ("1 Cama Queen" ou "2 Camas de Solteiro", com "+ Colchão Extra" quando aplicável).
+ */
+export function resolveReservationBedConfigLabel(reservation) {
+  if (!reservation || typeof reservation !== "object") return "1 Cama Queen";
+  if (reservation._packageBedConfigLabel && String(reservation._packageBedConfigLabel).trim()) {
+    return String(reservation._packageBedConfigLabel).trim().replace(/\bCama\s+de\s+Casal\b/gi, "1 Cama Queen");
+  }
+  if (reservation.bedConfigLabel && String(reservation.bedConfigLabel).trim()) {
+    return String(reservation.bedConfigLabel).trim().replace(/\bCama\s+de\s+Casal\b/gi, "1 Cama Queen");
+  }
+  const isTwin = isReservationTwinBeds(reservation);
+  const gCount = resolveReservationGuestCount(reservation);
+  const hasExtraMattress = Boolean(
+    reservation.extraMattress || reservation.extraBed || reservation.hasExtraBed || gCount >= 3
+  );
+  const base = isTwin ? "2 Camas de Solteiro" : "1 Cama Queen";
+  return hasExtraMattress ? `${base} + Colchão Extra` : base;
+}
+
+/**
+ * Retorna a descrição da cama para cotações/pré-reservas, acrescentando asterisco (*)
+ * apenas quando houver cama Queen (para referenciar a nota de rodapé explicativa).
+ */
+export function resolveReservationQuoteBedLabel(reservation) {
+  const baseLabel = resolveReservationBedConfigLabel(reservation);
+  if (!isReservationQueenBed(reservation)) return baseLabel;
+  if (baseLabel.includes("*")) return baseLabel;
+  if (/1\s*Cama\s+Queen/i.test(baseLabel)) {
+    return baseLabel.replace(/1\s*Cama\s+Queen/i, "1 Cama Queen*");
+  }
+  if (/Cama\s+Queen/i.test(baseLabel)) {
+    return baseLabel.replace(/Cama\s+Queen/i, "Cama Queen*");
+  }
+  return `${baseLabel}*`;
+}
+
+/**
  * Formata o nome amigável do canal onde foi feita a reserva para exibição em mensagens e resumos.
  */
 export function formatReservationChannelLabel(reservationOrChannel) {
@@ -765,7 +850,8 @@ Na recepção do prédio, você apenas se identifica para pegar a chave do flat 
     message: `Olá, *{{nome_destinatario}}*! 👋
 
 Confirmamos a reserva *#{{numero_reserva_b2b}}* (*Flat {{quarto}}*) no *Edifício Soho Residence Service*:
-• Período: *{{data_checkin}} a {{data_checkout}}* • *{{num_hospedes}} hóspede(s)*
+• Período: *{{data_checkin}} a {{data_checkout}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Hóspede: *{{nome_hospede}}*
 
 ⚠️ *Dados obrigatórios para a portaria 24h:*
@@ -794,7 +880,8 @@ Reserva *{{numero_reserva}}* confirmada no *{{nome_hotel}}* (*Flat {{quarto}}*).
 
 📋 *Resumo:*
 • Entrada: *{{data_checkin}}* ({{horario_checkin}}) • Saída: *{{data_checkout}}* ({{horario_checkout}})
-• Hóspede(s): *{{nomes_hospedes_solicitante}}* ({{num_hospedes}} pax) • Café: *{{status_cafe}}*
+• Hóspede(s): *{{nomes_hospedes_solicitante}}* (*{{num_hospedes}} {{rotulo_pessoas}}*)
+• Configuração: *{{tipo_cama}}* • Café: *{{status_cafe}}*
 
 💰 *Financeiro:*
 {{bloco_financeiro_solicitante}}
@@ -809,8 +896,8 @@ Use os botões abaixo para acessar seu *Portal do Solicitante*:`,
   {
     id: "tpl_pre_reserva",
     triggerEvent: "pre_reservation_created",
-    title: "Pré-Reserva • Confirmação & Aguardando Pagamento",
-    description: "Enviado automaticamente para o solicitante quando uma pré-reserva é registrada ou atualizada, com mensagem enxuta e apenas botões interativos (Portal e Copiar PIX).",
+    title: "Cotação & Pré-Reserva • Resumo e Aguardando Pagamento",
+    description: "Enviado automaticamente para o solicitante quando uma pré-reserva é registrada ou atualizada, com abordagem de cotação/orçamento + pré-reserva (sem revelar o número do flat antes do pagamento), média por diária, observação condicional de cama Queen e botões interativos (Portal e Copiar PIX).",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "requester",
@@ -818,19 +905,23 @@ Use os botões abaixo para acessar seu *Portal do Solicitante*:`,
     offsetValue: 0,
     offsetUnit: "minutes",
     fixedTime: "",
-    message: `Olá, *{{primeiro_nome_destinatario}}*! ⏳
-Sua *Pré-Reserva* no *{{nome_hotel}}* está *Aguardando Pagamento*.{{aviso_validade_pre_reserva}}
+    message: `Olá, *{{primeiro_nome_destinatario}}*! 👋
 
-📋 *Flat {{quarto}}* • *{{numero_reserva}}*
-• Entrada: *{{data_checkin}}* ({{horario_checkin}})
-• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_diarias}} diária(s)
-• {{num_hospedes}} hóspede(s) • Café: *{{status_cafe}}*
+Preparamos a cotação para a sua hospedagem na *{{nome_hotel}}* e já deixamos uma *pré-reserva* separada para você — basta concluir o pagamento para confirmar.
 
-💰 *Pagamento:*
-• PIX (-5%): *{{quanto_falta}}*
-• Cartão de Crédito: *{{quanto_falta_cartao}}*
+📋 *Resumo da Cotação • {{numero_reserva}}*
+• *Entrada:* {{data_checkin}} (a partir das {{horario_checkin}})
+• *Saída:* {{data_checkout}} (até às {{horario_checkout}}) • {{num_diarias}} {{rotulo_diarias}}
+• *Acomodação:* {{qtd_flats}}
+• *Hóspedes:* {{qtd_pessoas}}
+• *Cama:* {{tipo_cama_cotacao}}
+• *Café da manhã:* {{status_cafe}}
 
-{{instrucao_pagamento}}`,
+💰 *Valores*
+{{bloco_valores_cotacao}}
+{{aviso_validade_pre_reserva}}
+
+{{instrucao_pagamento}}{{nota_cama_queen}}`,
     footer: "CorpFlats • Hospedagem Contemporânea",
     buttons: [
       { id: "btn_portal", type: "URL", label: "💳 Ver Reserva & Pagar", url: "{{link_portal_hospede}}" },
@@ -841,7 +932,7 @@ Sua *Pré-Reserva* no *{{nome_hotel}}* está *Aguardando Pagamento*.{{aviso_vali
     id: "tpl_pre_reserva_lembrete",
     triggerEvent: "pre_reservation_expiring_soon",
     title: "Lembrete • Sua Pré-Reserva Expira em Breve",
-    description: "Enviado automaticamente antes da pré-reserva expirar (faltando 10 min na de 30m, 30 min na de 2h, ou 2h na de Até 23:59), de forma enxuta com botões interativos.",
+    description: "Enviado automaticamente antes da pré-reserva expirar (faltando 10 min na de 30m, 30 min na de 2h, ou 2h na de Até 23:59), de forma enxuta com botões interativos e sem expor o número do flat antes da confirmação.",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "requester",
@@ -850,7 +941,8 @@ Sua *Pré-Reserva* no *{{nome_hotel}}* está *Aguardando Pagamento*.{{aviso_vali
     offsetUnit: "minutes",
     fixedTime: "",
     message: `Olá, *{{primeiro_nome_destinatario}}*! ⏰
-Sua pré-reserva (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) expira em *{{tempo_restante_pre_reserva}}* (até *{{validade_pre_reserva}}*).
+
+Sua pré-reserva (*{{numero_reserva}}* • *{{data_checkin}} a {{data_checkout}}*) expira em *{{tempo_restante_pre_reserva}}* (até *{{validade_pre_reserva}}*).
 
 💰 PIX (-5%): *{{quanto_falta}}* • Cartão: *{{quanto_falta_cartao}}*
 
@@ -865,7 +957,7 @@ Garanta sua estadia pelos botões abaixo:`,
     id: "tpl_pre_reserva_expirada",
     triggerEvent: "pre_reservation_expired",
     title: "Pré-Reserva Expirada • Prazo de Pagamento Encerrado",
-    description: "Enviado automaticamente quando o prazo de validade da pré-reserva expira sem confirmação de pagamento, informando que a acomodação foi liberada e orientando a consultar disponibilidade e valores novamente caso ainda haja interesse.",
+    description: "Enviado automaticamente quando o prazo de validade da pré-reserva expira sem confirmação de pagamento, informando que a disponibilidade foi liberada e orientando a consultar disponibilidade e valores novamente caso ainda haja interesse.",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "requester",
@@ -875,7 +967,7 @@ Garanta sua estadia pelos botões abaixo:`,
     fixedTime: "",
     message: `Olá, *{{primeiro_nome_destinatario}}*! ⏳
 
-O prazo da sua pré-reserva (*Flat {{quarto}}* • *{{data_checkin}} a {{data_checkout}}*) *expirou* e o apartamento voltou a ficar disponível no calendário.
+O prazo da sua pré-reserva (*{{numero_reserva}}* • *{{data_checkin}} a {{data_checkout}}*) *expirou* e a disponibilidade foi liberada no calendário.
 
 💬 Ainda tem interesse? Responda por aqui para consultarmos a disponibilidade e reativarmos a reserva!`,
     footer: "CorpFlats • Hospedagem Contemporânea",
@@ -900,7 +992,8 @@ Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 
 📋 *Flat {{quarto}}* • *{{numero_reserva}}*
 • Entrada: *{{data_checkin}}* ({{horario_checkin}})
-• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_hospedes}} hóspede(s)
+• Saída: *{{data_checkout}}* ({{horario_checkout}})
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Café da Manhã: *{{status_cafe}}*
 
 💰 *Financeiro:*
@@ -937,7 +1030,8 @@ Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 
 📋 *Flat {{quarto}}* • *{{numero_reserva}}*
 • Entrada: *{{data_checkin}}* ({{horario_checkin}})
-• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_hospedes}} hóspede(s)
+• Saída: *{{data_checkout}}* ({{horario_checkout}})
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Café: *{{status_cafe}}*
 
 💰 Total: *{{valor_total}}* • Pago: *{{valor_pago}}* • Saldo: *{{quanto_falta}}*
@@ -972,9 +1066,10 @@ Adiante seu check-in online ou gerencie a reserva abaixo:`,
     message: `Olá, *{{primeiro_nome}}*! 🌟
 Sua reserva no *{{nome_hotel}}* está *Confirmada*!
 
-📋 *{{numero_reserva}}* • {{num_hospedes}} hóspede(s) ({{canal_reserva}})
+📋 *{{numero_reserva}}* ({{canal_reserva}})
 • Entrada: *{{data_checkin}}* (a partir das 14:00)
 • Saída: *{{data_checkout}}* (até às 12:00)
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 
 🔑 *Liberação do Flat:* informaremos o número do seu apartamento no dia da chegada a partir das *12:00* assim que estiver higienizado.
 💡 _Na próxima reserva direta (site/WhatsApp), você ganha Early Check-in a partir das 10:00 (conforme disponibilidade)!_
@@ -1679,8 +1774,8 @@ O prazo da pré-reserva de extensão (*{{diarias_extras_expiradas}}* • *Flat {
   {
     id: "tpl_payment_confirmed",
     triggerEvent: "payment_confirmed",
-    title: "Pagamento Confirmado (Site/WhatsApp) • Reserva Garantida",
-    description: "Enviado exclusivamente para reservas de Site ou WhatsApp quando uma pré-reserva é quitada e convertida em confirmada. Disparado para o Solicitante e o Hóspede.",
+    title: "Pagamento Confirmado (Site/WhatsApp) • Confirmação Enxuta & Check-in",
+    description: "Enviado exclusivamente para reservas de Site ou WhatsApp quando uma pré-reserva é quitada e convertida em confirmada. Versão enxuta para quem já recebeu a pré-reserva (revelando o número do flat + instruções de Check-in Online e recepção + Early Check-in + endereço + PDF Manual e botões); para hóspede distinto que não recebeu a pré-reserva, inclui automaticamente o resumo completo da estadia sem valores.",
     enabled: true,
     channels: ["site", "whatsapp", "outros"],
     recipientTarget: "both",
@@ -1692,22 +1787,14 @@ O prazo da pré-reserva de extensão (*{{diarias_extras_expiradas}}* • *Flat {
     documentUrl: "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf",
     documentName: "Manual_do_Hospede_CorpFlats.pdf",
     documentCaption: "Segue em anexo o Manual do Hóspede em PDF com todas as orientações da sua acomodação! 📖",
-    message: `Olá, *{{primeiro_nome_destinatario}}*! 💚🎉
-Pagamento de *{{valor_pago}}* (*{{forma_pagamento}}*) confirmado! Sua reserva no *{{nome_hotel}}* está *Garantida*!
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ✅
 
-📋 *Flat {{quarto}}* • *{{numero_reserva}}*
-• Entrada: *{{data_checkin}}* ({{horario_checkin}})
-• Saída: *{{data_checkout}}* ({{horario_checkout}}) • {{num_hospedes}} hóspede(s)
-• Café: *{{status_cafe}}*
+{{cabecalho_confirmacao_pagamento}}
 
-💰 Total: *{{valor_total}}* • Pago: *{{valor_pago}}* • Saldo: *{{quanto_falta}}*
+{{resumo_confirmacao_pagamento}}
 {{instrucao_saldo}}
 
-{{early_checkin_beneficio}}
-
-📍 {{endereco_hotel}}
-
-Adiante seu *Pré-Check-in Digital* pelos botões abaixo:`,
+{{instrucao_checkin_pos_pagamento}}`,
     footer: "CorpFlats • Pagamento Aprovado",
     buttons: [
       { id: "btn_chk", type: "URL", label: "📝 Fazer Check-in Online", url: "{{link_checkin_digital}}" },
@@ -1718,7 +1805,7 @@ Adiante seu *Pré-Check-in Digital* pelos botões abaixo:`,
     id: "tpl_sameday_reservation_instructions",
     triggerEvent: "sameday_reservation",
     title: "Reserva de Hoje • Confirmação & Instruções Imediatas",
-    description: "Disparado imediatamente para reservas confirmadas no próprio dia do check-in, consolidando confirmação e orientações de entrada sem duplicar com o lembrete da manhã.",
+    description: "Disparado imediatamente para reservas confirmadas no próprio dia do check-in, consolidando confirmação (com aviso de pagamento quando vier de pré-reserva) e orientações completas de entrada sem duplicar com o lembrete da manhã.",
     enabled: true,
     channels: ["site", "whatsapp", "booking", "airbnb", "b2b", "outros"],
     recipientTarget: "guest",
@@ -1730,17 +1817,18 @@ Adiante seu *Pré-Check-in Digital* pelos botões abaixo:`,
     documentUrl: "/api/storage/files/documents/Manual_do_Hospede_CorpFlats.pdf",
     documentName: "Manual_do_Hospede_CorpFlats.pdf",
     documentCaption: "Segue em anexo o Manual do Hóspede em PDF com todas as orientações da sua acomodação! 📖",
-    message: `Olá, *{{primeiro_nome}}*! 🌟🔑
-Sua reserva no *{{nome_hotel}}* para *HOJE* está *Confirmada*!
+    message: `Olá, *{{primeiro_nome}}*! ✅
+{{cabecalho_sameday_confirmacao}}
 
-📋 *Flat {{quarto}}* • *{{numero_reserva}}* ({{num_hospedes}} hóspede(s))
-• Entrada: *Hoje* ({{horario_checkin}}) • Saída: *{{data_checkout}}* ({{horario_checkout}})
-• Café: *{{status_cafe}}* • Pagamento: *{{status_pagamento}}*
+🔑 *Flat {{quarto}}* • *{{numero_reserva}}*
+• *Entrada:* Hoje ({{horario_checkin}}) • *Saída:* {{data_checkout}} ({{horario_checkout}})
+• *Hóspedes:* {{qtd_pessoas}} • {{tipo_cama}}
+• *Café da manhã:* {{status_cafe}}
 
 {{status_liberacao_flat_hoje}}
 
+{{instrucao_portaria_sameday}}
 📍 {{endereco_hotel}} • 🗺️ {{link_maps}}
-🏨 *Portaria 24h:* informe seu nome e *Flat {{quarto}}*.
 📶 *Wi-Fi:* *{{wifi_rede}}* • Senha: *{{wifi_senha}}*
 
 {{mensagem_cafe_incluso}}
@@ -1853,22 +1941,18 @@ Use os botões abaixo para pagar ou copiar o PIX:`,
     title: "Confirmar Pagamento & Reserva",
     shortLabel: "Pago & Confirmado",
     icon: "✅",
-    description: "Aviso de pagamento aprovado e confirmação de reserva.",
+    description: "Aviso enxuto de pagamento aprovado, revelação do número do flat e orientações de Check-in Online.",
     category: "Financeiro",
     recipientTarget: "requester",
     enabled: true,
-    message: `Olá, *{{primeiro_nome}}*! 💚🎉
-Confirmamos o recebimento do seu pagamento de *{{valor_pago}}* via *{{forma_pagamento}}*.
-Sua reserva no *{{nome_hotel}}* (*Flat {{quarto}}*) está confirmada!
+    message: `Olá, *{{primeiro_nome_destinatario}}*! ✅
 
-📋 *Resumo da Reserva:*
-• Código: *{{numero_reserva}}*
-• Período: *{{data_checkin}} a {{data_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
-• Canal da Reserva: *{{canal_reserva}}*
+{{cabecalho_confirmacao_pagamento}}
 
-Acesse seu portal para realizar o Pré-Check-in Digital:
-{{link_checkin_digital}}`,
+{{resumo_confirmacao_pagamento}}
+
+🏨 *Como funciona o Check-in:*
+Faça o *Check-in Online* pelo botão abaixo para liberar sua entrada. Na chegada, basta se identificar na recepção 24h e retirar a chave do *Flat {{quarto}}*.`,
     footer: "CorpFlats • Pagamento Aprovado",
     buttons: [
       { id: "btn_chk", type: "URL", label: "📝 Fazer Check-in Online", url: "{{link_checkin_digital}}" },
@@ -1890,7 +1974,7 @@ Aqui está o resumo da sua estadia confirmada no *{{nome_hotel}}*:
 🏨 *Flat {{quarto}}*
 📅 Entrada: *{{data_checkin}}* a partir das *{{horario_checkin}}*
 📅 Saída: *{{data_checkout}}* até às *{{horario_checkout}}*
-👥 Hóspedes: *{{num_hospedes}}*
+👥 Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • 🛏️ *{{tipo_cama}}*
 📌 Canal da Reserva: *{{canal_reserva}}*
 
 Para agilizar sua entrada na portaria, preencha o *Pré-Check-in Digital*:
@@ -2461,9 +2545,57 @@ const confirmedZapiDeliveryByMsgId = new Map(); // key: messageId, val: timestam
 const confirmedZapiDeliveryByPhoneTail = new Map(); // key: last8Digits, val: Array<{ ts, textPrefix, messageId }>
 const failedZapiDeliveryByMsgId = new Map(); // key: messageId, val: { ts, status }
 const buttonsUnsupportedByPhoneTail = new Map(); // key: last8Digits, val: timestamp (contatos Meta Cloud API / WhatsApp que descartam /send-button-actions)
+const richLinkUnsupportedByPhoneTail = new Map(); // key: last8Digits, val: timestamp (contatos que descartam /send-link LARGE e exigem /send-text puro)
 let lastZapiWebhookActivityAt = 0;
 let lastZapiOutboundAckAt = 0;
 let globalSaveDatabaseFn = null;
+
+export function markPhoneRichLinkUnsupported(db = null, phone = "", timestampIso = new Date().toISOString()) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const tail8 = digits.slice(-8);
+  const tsMs = new Date(timestampIso).getTime() || Date.now();
+  if (tail8.length === 8) {
+    richLinkUnsupportedByPhoneTail.set(tail8, tsMs);
+    if (richLinkUnsupportedByPhoneTail.size > 400) {
+      for (const [k, t] of richLinkUnsupportedByPhoneTail.entries()) {
+        if ((tsMs - t) > 7 * 24 * 60 * 60 * 1000) richLinkUnsupportedByPhoneTail.delete(k);
+      }
+    }
+  }
+  if (db && Array.isArray(db.whatsappConversations) && tail8.length === 8) {
+    for (const conv of db.whatsappConversations) {
+      if (!conv || conv.isGroup) continue;
+      const cTail = String(conv.phone || "").replace(/\D/g, "").slice(-8);
+      if (cTail === tail8) {
+        conv.richLinkUnsupportedAt = timestampIso;
+      }
+    }
+  }
+}
+
+export function isPhoneRichLinkUnsupportedRecently(db = null, phone = "", maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const tail8 = digits.slice(-8);
+  if (tail8.length !== 8) return false;
+  const now = Date.now();
+  const memTs = richLinkUnsupportedByPhoneTail.get(tail8);
+  if (memTs && (now - memTs) <= maxAgeMs) {
+    return true;
+  }
+  if (db && Array.isArray(db.whatsappConversations)) {
+    for (const conv of db.whatsappConversations) {
+      if (!conv || conv.isGroup || !conv.richLinkUnsupportedAt) continue;
+      const cTail = String(conv.phone || "").replace(/\D/g, "").slice(-8);
+      if (cTail !== tail8) continue;
+      const cMs = new Date(conv.richLinkUnsupportedAt).getTime();
+      if (!Number.isNaN(cMs) && (now - cMs) <= maxAgeMs) {
+        richLinkUnsupportedByPhoneTail.set(tail8, cMs);
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export function markPhoneButtonsUnsupported(db = null, phone = "", timestampIso = new Date().toISOString()) {
   const digits = String(phone || "").replace(/\D/g, "");
@@ -3072,6 +3204,7 @@ export function clearZapiDeliveryWatchdogStateForTest(db = null) {
   confirmedZapiDeliveryByPhoneTail.clear();
   failedZapiDeliveryByMsgId.clear();
   buttonsUnsupportedByPhoneTail.clear();
+  richLinkUnsupportedByPhoneTail.clear();
   outboundMsgIndexById.clear();
   if (zapiStatusSaveTimer) {
     clearTimeout(zapiStatusSaveTimer);
@@ -3087,6 +3220,7 @@ export function clearZapiDeliveryWatchdogStateForTest(db = null) {
     if (Array.isArray(db.whatsappConversations)) {
       for (const c of db.whatsappConversations) {
         if (c && c.buttonsUnsupportedAt) delete c.buttonsUnsupportedAt;
+        if (c && c.richLinkUnsupportedAt) delete c.richLinkUnsupportedAt;
       }
     }
   }
@@ -5741,7 +5875,7 @@ export function getRecipientTypeLabel(type) {
 }
 
 const EMAIL_SUBJECT_BY_EVENT = {
-  pre_reservation_created: "Pré-reserva recebida • Aguardando pagamento",
+  pre_reservation_created: "Cotação e Pré-reserva • Aguardando pagamento",
   pre_reservation_expiring_soon: "⏰ Lembrete: sua pré-reserva expira em breve",
   pre_reservation_expired: "Pré-reserva expirada • Prazo de pagamento encerrado",
   requester_reservation_confirmed: "Confirmação de reserva e faturamento",
@@ -6423,7 +6557,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       if (activeExtHold && resStatus !== "pre_reserva" && resStatus !== "pendente") {
         avisoValidadePreReserva = `\n⏰ *Validade da diária extra:* até *${validadePreReserva}* (se expirar, a reserva original permanece confirmada).`;
       } else {
-        avisoValidadePreReserva = `\n⏰ *Validade:* até *${validadePreReserva}* (após esse prazo, o flat volta a ficar disponível).`;
+        avisoValidadePreReserva = `\n⏰ *Prazo da pré-reserva:* válida até *${validadePreReserva}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
       }
     }
   }
@@ -6548,9 +6682,9 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   } else if (isFaturadoBoletoRes) {
     instrucaoPagamento = "Modalidade Faturado (Boleto Corporativo) — cobrança programada conforme prazo combinado.";
   } else if (paidAmount === 0) {
-    instrucaoPagamento = `Toque nos botões abaixo para pagar pelo portal ou copiar o PIX:${inlineValidityFallback}`;
+    instrucaoPagamento = `Para confirmar sua reserva, use os botões abaixo:${inlineValidityFallback}`;
   } else if (paidAmount > 0 && pendingAmount > 0) {
-    instrucaoPagamento = `Pagamento parcial de *${formatCurrency(paidAmount)}* recebido. Quite o saldo pelos botões abaixo:${inlineValidityFallback}`;
+    instrucaoPagamento = `Pagamento parcial de *${formatCurrency(paidAmount)}* recebido. Para quitar o saldo e confirmar sua reserva, use os botões abaixo:${inlineValidityFallback}`;
   } else {
     instrucaoPagamento = "Reserva 100% quitada! Nenhuma pendência financeira.";
   }
@@ -6852,6 +6986,83 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     if (c.includes("balcao") || c.includes("balcão") || c.includes("presencial") || c.includes("decolar") || c.includes("expedia") || c.includes("outro")) return "Outros";
     return reservation.channel ? String(reservation.channel) : "Site Próprio";
   })();
+  const bedConfigLabel = resolveReservationBedConfigLabel(reservation);
+  const quoteBedLabel = resolveReservationQuoteBedLabel(reservation);
+  const hasQueenBed = isReservationQueenBed(reservation);
+  const flatsCountForTag = Math.max(1, Number(reservation._packageFlatsCount) || 1);
+  const qtdFlatsLabel = flatsCountForTag === 1 ? "1 flat" : `${flatsCountForTag} flats`;
+  const rotuloDiarias = totalNights === 1 ? "diária" : "diárias";
+
+  // Composição enxuta dos valores da cotação (PIX -5% e Cartão de Crédito + média por diária quando > 1 diária)
+  const quotePixAmtForBlock = pendingAmount > 0.01 ? pendingAmount : totalAmount;
+  const quoteCardAmtForBlock = pendingAmount > 0.01 ? cardPendingAmount : cardTotalAmount;
+  const avgDailyPixAmt = totalNights > 0 ? Math.round((totalAmount / totalNights) * 100) / 100 : totalAmount;
+  const avgDailyCardAmt = totalNights > 0 ? Math.round((cardTotalAmount / totalNights) * 100) / 100 : cardTotalAmount;
+  const avgDailyPixSuffix = totalNights > 1 && avgDailyPixAmt > 0 ? ` _(média de ${formatCurrency(avgDailyPixAmt)}/diária)_` : "";
+  const avgDailyCardSuffix = totalNights > 1 && avgDailyCardAmt > 0 ? ` _(média de ${formatCurrency(avgDailyCardAmt)}/diária)_` : "";
+  const pixQuoteLabel = tplCardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX";
+  const blocoValoresCotacao = hideFinancialForGuest
+    ? ""
+    : (paidAmount > 0 && pendingAmount > 0.01
+        ? `• Total: *${formatCurrency(totalAmount)}*${avgDailyPixSuffix} • Já pago: *${formatCurrency(paidAmount)}*\n` +
+          `• Saldo no ${pixQuoteLabel}: *${formatCurrency(pendingAmount)}*\n` +
+          `• Saldo no Cartão de Crédito: *${formatCurrency(cardPendingAmount)}*`
+        : `• ${pixQuoteLabel}: *${formatCurrency(quotePixAmtForBlock)}*${avgDailyPixSuffix}\n` +
+          `• Cartão de Crédito: *${formatCurrency(quoteCardAmtForBlock)}*${avgDailyCardSuffix}`);
+
+  // Blocos dinâmicos para pós-pagamento (enxuto para quem já recebeu a pré-reserva; resumo completo sem valores para hóspede distinto)
+  const confirmedPaidAmtForMsg = paidAmount > 0.01 ? paidAmount : totalAmount;
+  const cabecalhoConfirmacaoPagamento = hideFinancialForGuest
+    ? `Sua reserva na *${hotelName}* está *Confirmada*!`
+    : `Seu pagamento de *${formatCurrency(confirmedPaidAmtForMsg)}* (*${formaPagamento}*) foi confirmado e sua reserva na *${hotelName}* está garantida!`;
+
+  const resumoConfirmacaoPagamento = hideFinancialForGuest
+    ? `🔑 *Flat ${flatNumber}* • *${resCode}*\n` +
+      `• *Entrada:* ${checkinBr} (a partir das ${checkinTime})\n` +
+      `• *Saída:* ${checkoutBr} (até às ${checkoutTime}) • ${totalNights} ${rotuloDiarias}\n` +
+      `• *Hóspedes:* ${guestCount} ${guestCount === 1 ? "pessoa" : "pessoas"}\n` +
+      `• *Cama:* ${bedConfigLabel}\n` +
+      `• *Café da manhã:* ${statusCafe}`
+    : `🔑 *Flat ${flatNumber}* • *${resCode}*\n` +
+      `• *Período:* ${checkinBr} a ${checkoutBr}` +
+      (recipientIsRequester && requester.isDifferentFromGuest && guest.name && !isPendingGuestName(guest.name)
+        ? `\n• *Hóspede:* ${guest.name}`
+        : "");
+
+  const instrucaoCheckinPosPagamento = suppressStayOpsForRequester
+    ? `Acompanhe os detalhes da reserva e comprovantes pelo portal abaixo:`
+    : (isPreCheckinDone
+        ? `🏨 *Como funciona o Check-in:*\nSeu *Check-in Online* já está concluído! Na chegada, basta se identificar na recepção 24h e retirar a chave do *Flat ${flatNumber}*.`
+        : `🏨 *Como funciona o Check-in:*\nFaça o *Check-in Online* pelo botão abaixo para liberar sua entrada. Na chegada, basta se identificar na recepção 24h e retirar a chave do *Flat ${flatNumber}*.`) +
+      (earlyCheckinBeneficio ? `\n\n${earlyCheckinBeneficio}` : "") +
+      `\n\n📍 ${hotelAddress}` +
+      `\n\nEnviei também o *Manual do Hóspede (PDF)* em anexo. ` +
+      (isPreCheckinDone
+        ? `Acompanhe os detalhes da sua estadia pelo portal abaixo:`
+        : `Adiante seu *Check-in Online* ou acompanhe tudo pelo portal abaixo:`);
+
+  const cameFromPreResPaymentForSameDay = Boolean(
+    !hideFinancialForGuest &&
+    !isOta &&
+    !isB2b &&
+    isPaid &&
+    paidAmount > 0.01 &&
+    (
+      reservation._fromPreReservationPayment ||
+      reservation.wasPreReservation ||
+      reservation.preReservationCreatedAt ||
+      reservation.expiresAt ||
+      reservation._preReservationRulerSentAt ||
+      reservation.paidAt
+    )
+  );
+  const cabecalhoSamedayConfirmacao = cameFromPreResPaymentForSameDay
+    ? `Seu pagamento de *${formatCurrency(paidAmount)}* (*${formaPagamento}*) foi confirmado e sua reserva na *${hotelName}* para *HOJE* está garantida!`
+    : `Sua reserva na *${hotelName}* para *HOJE* está *Confirmada*!`;
+  const instrucaoPortariaSameday = isPreCheckinDone
+    ? `🏨 *Recepção 24h:* como seu *Check-in Online* já foi concluído, ao chegar basta se identificar com seu nome e retirar a chave do *Flat ${flatNumber}*.`
+    : `🏨 *Como funciona o Check-in:* após concluir o *Check-in Online* pelo botão abaixo, basta se identificar na recepção 24h com seu nome e retirar a chave do *Flat ${flatNumber}*.`;
+
   const tagsMap = {
     "{{nome_hospede}}": displayGuestName,
     "{{nome_completo}}": safeFullName,
@@ -6868,13 +7079,30 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
     "{{numero_reserva}}": resCode,
     "{{quarto}}": flatNumber,
     "{{unidade}}": unitValue,
+    "{{qtd_flats}}": qtdFlatsLabel,
+    "{{qtd_quartos}}": qtdFlatsLabel,
     "{{data_checkin}}": checkinBr,
     "{{data_checkout}}": checkoutBr,
     "{{canal}}": normBroadcastChannel,
     "{{horario_checkin}}": checkinTime,
     "{{horario_checkout}}": checkoutTime,
     "{{num_hospedes}}": String(guestCount),
+    "{{rotulo_pessoas}}": guestCount === 1 ? "pessoa" : "pessoas",
+    "{{qtd_pessoas}}": `${guestCount} ${guestCount === 1 ? "pessoa" : "pessoas"}`,
+    "{{tipo_cama}}": bedConfigLabel,
+    "{{configuracao_cama}}": bedConfigLabel,
+    "{{tipo_cama_cotacao}}": quoteBedLabel,
+    "{{nota_cama_queen}}": hasQueenBed ? `\n\n${QUEEN_BED_FOOTNOTE}` : "",
     "{{num_diarias}}": String(totalNights),
+    "{{rotulo_diarias}}": rotuloDiarias,
+    "{{media_diaria_pix}}": hideFinancialForGuest ? "" : formatCurrency(avgDailyPixAmt),
+    "{{media_diaria_cartao}}": hideFinancialForGuest ? "" : formatCurrency(avgDailyCardAmt),
+    "{{bloco_valores_cotacao}}": blocoValoresCotacao,
+    "{{cabecalho_confirmacao_pagamento}}": cabecalhoConfirmacaoPagamento,
+    "{{resumo_confirmacao_pagamento}}": resumoConfirmacaoPagamento,
+    "{{instrucao_checkin_pos_pagamento}}": instrucaoCheckinPosPagamento,
+    "{{cabecalho_sameday_confirmacao}}": cabecalhoSamedayConfirmacao,
+    "{{instrucao_portaria_sameday}}": instrucaoPortariaSameday,
     "{{valor_total}}": hideFinancialForGuest ? "" : formatCurrency(totalAmount),
     "{{valor_total_cartao}}": hideFinancialForGuest ? "" : formatCurrency(cardTotalAmount),
     "{{valor_cartao}}": hideFinancialForGuest ? "" : formatCurrency(cardPendingAmount),
@@ -7083,10 +7311,15 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       .replace(/\n{3,}/g, "\n\n");
   }
   if (reservation._isPreReservationUpdate) {
-    rendered = rendered.replace(
-      /Recebemos o pedido de \*Pré-Reserva\*/gi,
-      "Atualizamos os dados da sua *Pré-Reserva*"
-    );
+    rendered = rendered
+      .replace(
+        /Preparamos a cota[çc][aã]o para a sua hospedagem na \*\{\{nome_hotel\}\}\* e j[áa] deixamos uma \*pr[ée]-reserva\* separada para voc[êe] — basta concluir o pagamento para confirmar\./gi,
+        "Atualizamos a cotação e a sua *pré-reserva* na *{{nome_hotel}}* — basta concluir o pagamento para confirmar."
+      )
+      .replace(
+        /Recebemos o pedido de \*Pré-Reserva\*/gi,
+        "Atualizamos os dados da sua *Pré-Reserva*"
+      );
   }
   if (reservation._isExtensionPaymentConfirmed && (templateId === "tpl_reservation_updated" || triggerEvent === "reservation_updated")) {
     const extPaidAmt = Number(reservation._extensionPaidAmount) || Number(reservation.pendingStayExtension?.amount) || 0;
@@ -7120,7 +7353,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         `• Acomodação: *Flat {{quarto}}*\n` +
         `• Período: *{{data_checkin}} a {{data_checkout}}* ({{num_diarias}} diária(s))\n` +
         `• Horário de Check-out: *até às {{horario_checkout}}*\n` +
-        `• Total de Hóspedes: *{{num_hospedes}}*\n` +
+        `• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*\n` +
         `• Canal da Reserva: *{{canal_reserva}}*\n` +
         `• Pagamento Confirmado Agora: *${extPaidFmt} (${extMethodLabel})*\n` +
         `• Valor Total Pago: *{{valor_pago}}*\n` +
@@ -7141,7 +7374,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
         `• Acomodação: *Flat {{quarto}}*\n` +
         `• Período: *{{data_checkin}} a {{data_checkout}}* ({{num_diarias}} diária(s))\n` +
         `• Horário de Check-out: *até às {{horario_checkout}}*\n` +
-        `• Total de Hóspedes: *{{num_hospedes}}*\n` +
+        `• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*\n` +
         `• Canal da Reserva: *{{canal_reserva}}*` +
         (needReSignNote
           ? `\n\n📝 *Assinatura da Ficha Online:*\nComo o período da sua estadia foi prorrogado, clique no botão *"Assinar Ficha Online"* abaixo para atualizar rapidamente sua ficha na recepção.`
@@ -7287,6 +7520,13 @@ export function formatMessageWithLinks(message, footer = "", buttons = []) {
   const validButtons = (buttons || []).filter(b => b && b.label && (b.url || b.phone || b.copyCode || b.type === "REPLY" || b.type === "COPY"));
 
   if (validButtons.length > 0) {
+    text = text
+      .replace(/Toque nos bot[oõ]es abaixo/gi, "Use os links abaixo")
+      .replace(/Utilize os bot[oõ]es abaixo/gi, "Use os links abaixo")
+      .replace(/Use os bot[oõ]es abaixo/gi, "Use os links abaixo")
+      .replace(/pelos bot[oõ]es abaixo/gi, "pelos links abaixo")
+      .replace(/pelo bot[oõ]o abaixo/gi, "pelo link abaixo")
+      .replace(/toque no bot[aã]o abaixo/gi, "acesse o link abaixo");
     const linkItems = validButtons
       .filter(b => b && (b.url || b.phone || b.copyCode || b.type === "COPY"))
       .map(b => {
@@ -7300,9 +7540,10 @@ export function formatMessageWithLinks(message, footer = "", buttons = []) {
           if (code) {
             if (text.includes(code)) return null;
             const isPix = String(code).startsWith("000201") || /pix/i.test(String(b.label || ""));
+            const cleanCopyLabel = String(b.label || "").replace(/^📋\s*/u, "").trim() || "Copiar Código";
             return isPix
-              ? `📋 *${b.label} (PIX Copia e Cola):*\n\`${code}\``
-              : `📋 *${b.label}:* \`${code}\``;
+              ? `📋 *${cleanCopyLabel} (PIX Copia e Cola):*\n\`${code}\``
+              : `📋 *${cleanCopyLabel}:* \`${code}\``;
           }
         }
         const urlStr = ensureHttpsPublicUrl(String(b.url || "").trim());
@@ -9712,6 +9953,14 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
       }
     }
 
+    const recipientRichLinkUnsupported = Boolean(
+      !rawOpts.forceRichLink &&
+      isPhoneRichLinkUnsupportedRecently(activeDb, targetPhone)
+    );
+    if (recipientRichLinkUnsupported) {
+      console.log(`[Z-API Adaptive Delivery] Destinatário ${targetPhone} teve descarte recente de /send-link LARGE — enviando direto via /send-text puro.`);
+    }
+
     const textPreview = !primaryResult ? resolveZapiOutboundPreview({
       message: textWithLinks,
       buttons: [],
@@ -9719,7 +9968,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
       triggerEvent,
       config,
       db: activeDb,
-      disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert)
+      disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert || recipientRichLinkUnsupported)
     }) : null;
 
     if (textPreview && textPreview.linkUrl && textPreview.publicImageUrl) {
@@ -9741,6 +9990,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
       }
 
       try {
+        const linkSentAtMs = Date.now();
         console.log(`[Z-API] Enviando mensagem com Link Preview LARGE (${textPreview.slot}) para ${targetPhone}...`);
         const linkRes = await fetch(sendLinkUrl, {
           method: "POST",
@@ -9750,20 +10000,152 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         });
         const linkData = await linkRes.json().catch(() => ({}));
         if (linkRes.ok && !linkData.error && (linkData.zaapId || linkData.id || linkData.messageId)) {
-          const msgId = linkData.zaapId || linkData.id || linkData.messageId;
-          console.log(`[Z-API ✓] Link Preview (${textPreview.slot}) entregue para ${targetPhone}. ID: ${msgId}`);
+          const msgId = linkData.messageId || linkData.id || linkData.zaapId || "ok";
+          const linkTrackedIds = Array.from(
+            new Set(
+              [linkData.messageId, linkData.id, linkData.zaapId]
+                .map(v => String(v || "").trim())
+                .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_"))
+            )
+          );
+          console.log(`[Z-API ✓] Link Preview (${textPreview.slot}) aceito para ${targetPhone}. ID: ${msgId}`);
           primaryResult = {
             success: true,
             method: "send_link",
             previewSlot: textPreview.slot,
             messageId: msgId,
+            zaapId: linkData.zaapId || null,
             phone: targetPhone,
             originalPhone: cleanPhone,
             redirected: Boolean(policy.redirected),
             channelId: policy.channelId,
             data: linkData
           };
-          recordBotSentMessage({ messageId: primaryResult.messageId, phone: targetPhone, text: finalMessage });
+          for (const lid of (linkTrackedIds.length > 0 ? linkTrackedIds : [msgId])) {
+            recordBotSentMessage({ messageId: lid, phone: targetPhone, text: finalMessage });
+          }
+
+          // Watchdog anti-descarte silencioso de /send-link LARGE (ex.: contas Meta Cloud API que descartam /send-link LARGE mas entregam /send-text):
+          const hasCustomLinkWdDelay = rawOpts._deliveryWatchdogDelayMs !== undefined && rawOpts._deliveryWatchdogDelayMs !== null;
+          const linkWdDisabled = Boolean(rawOpts._enableDeliveryWatchdog === false || config?.enableButtonDeliveryWatchdog === false);
+          const shouldArmLinkWatchdog = Boolean(
+            !linkWdDisabled &&
+            fallbackToText &&
+            !rawOpts._isWatchdogFallback &&
+            linkTrackedIds.length > 0 &&
+            (process.env.NODE_ENV !== "test" || hasCustomLinkWdDelay)
+          );
+          if (shouldArmLinkWatchdog) {
+            const linkWatchdogDelayMs = hasCustomLinkWdDelay
+              ? Math.max(10, Number(rawOpts._deliveryWatchdogDelayMs) || 20)
+              : 45000;
+            const saveDbLinkRef = typeof rawOpts.saveDatabase === "function" ? rawOpts.saveDatabase : globalSaveDatabaseFn;
+            const linkWdTimer = setTimeout(async () => {
+              try {
+                const liveDbLink = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
+                if (
+                  isZapiDeliveryConfirmed({
+                    messageId: msgId,
+                    messageIds: linkTrackedIds,
+                    phone: targetPhone,
+                    text: textWithLinks,
+                    sinceMs: linkSentAtMs,
+                    db: liveDbLink
+                  })
+                ) {
+                  return;
+                }
+                const linkExplicitFail = isZapiDeliveryExplicitlyFailed(linkTrackedIds);
+                const linkWebhookAlive = linkExplicitFail || Boolean(
+                  rawOpts._forceWatchdogWebhookAlive === true ||
+                  hasRecentZapiOutboundAckActivity(liveDbLink, 24 * 60 * 60 * 1000)
+                );
+                if (!linkWebhookAlive) return;
+
+                await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
+                  if (
+                    isZapiDeliveryConfirmed({
+                      messageId: msgId,
+                      messageIds: linkTrackedIds,
+                      phone: targetPhone,
+                      text: textWithLinks,
+                      sinceMs: linkSentAtMs,
+                      db: liveDbLink
+                    })
+                  ) {
+                    return;
+                  }
+                  console.warn(`[Z-API Link Watchdog ⚠️] /send-link LARGE (${linkTrackedIds.join("/")}) para ${targetPhone} sem RECEIVED/READ após ${linkWatchdogDelayMs}ms — resgatando via /send-text puro...`);
+                  const textUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-text`;
+                  const txtRes = await fetch(textUrl, {
+                    method: "POST",
+                    headers,
+                    body: JSON.stringify({ phone: targetPhone, message: textWithLinks }),
+                    signal: AbortSignal.timeout(25000)
+                  });
+                  const txtData = await txtRes.json().catch(() => ({}));
+                  if (txtRes.ok && !txtData.error && (txtData.zaapId || txtData.id || txtData.messageId)) {
+                    const txtMsgId = txtData.messageId || txtData.id || txtData.zaapId || "ok";
+                    const fbIso = new Date().toISOString();
+                    recordBotSentMessage({ messageId: txtMsgId, phone: targetPhone, text: textWithLinks });
+                    markPhoneRichLinkUnsupported(liveDbLink, targetPhone, fbIso);
+                    console.log(`[Z-API Link Watchdog ✓] Resgate /send-text entregue para ${targetPhone} (substituindo /send-link ${msgId}). Novo ID: ${txtMsgId}`);
+
+                    const trackedSet = new Set(linkTrackedIds);
+                    if (liveDbLink && Array.isArray(liveDbLink.whatsappConversations)) {
+                      const targetTail = String(targetPhone || "").replace(/\D/g, "").slice(-8);
+                      for (const conv of liveDbLink.whatsappConversations) {
+                        if (!conv || !Array.isArray(conv.messages)) continue;
+                        if (targetTail.length === 8 && String(conv.phone || "").replace(/\D/g, "").slice(-8) !== targetTail) continue;
+                        const origMsg = [...conv.messages].reverse().find(
+                          m => m && m.fromMe && (trackedSet.has(String(m.messageId || "")) || trackedSet.has(String(m.zapiMessageId || "")) || trackedSet.has(String(m.id || "")))
+                        );
+                        if (origMsg) {
+                          origMsg.watchdogFallbackTriggered = true;
+                          origMsg.watchdogFallbackMethod = "watchdog_text_links";
+                          origMsg.watchdogFallbackMessageId = txtMsgId;
+                          origMsg.watchdogFallbackAt = fbIso;
+                          if (txtMsgId && txtMsgId !== "ok") {
+                            origMsg.fallbackMessageId = txtMsgId;
+                            indexOutboundWhatsappMessage(liveDbLink, conv, origMsg);
+                          }
+                          break;
+                        }
+                      }
+                    }
+                    if (liveDbLink && Array.isArray(liveDbLink.whatsappHistory)) {
+                      const histEntry = [...liveDbLink.whatsappHistory].reverse().find(
+                        h => h && (
+                          trackedSet.has(String(h.messageId || "")) ||
+                          trackedSet.has(String(h.zaapId || "")) ||
+                          (h.sentAt && Math.abs(new Date(h.sentAt).getTime() - linkSentAtMs) < 90000 &&
+                            matchClientPhone(h.guestPhone, targetPhone) &&
+                            (!triggerEvent || h.triggerEvent === triggerEvent))
+                        )
+                      );
+                      if (histEntry) {
+                        histEntry.watchdogFallbackTriggered = true;
+                        histEntry.watchdogFallbackMethod = "watchdog_text_links";
+                        histEntry.watchdogFallbackMessageId = txtMsgId;
+                        histEntry.watchdogFallbackAt = fbIso;
+                        if (histEntry.deliveryStatus !== "delivered" && histEntry.deliveryStatus !== "read") {
+                          histEntry.deliveryStatus = "rescued_pending_ack";
+                        }
+                      }
+                    }
+                    if (typeof saveDbLinkRef === "function") {
+                      try { saveDbLinkRef(); } catch (_) {}
+                    }
+                  }
+                }, hasCustomLinkWdDelay ? 0 : undefined);
+              } catch (linkWdErr) {
+                console.warn(`[Z-API Link Watchdog] Erro inesperado:`, linkWdErr?.message || linkWdErr);
+              }
+            }, linkWatchdogDelayMs);
+            if (typeof linkWdTimer?.unref === "function") {
+              linkWdTimer.unref();
+            }
+          }
         } else if (isZapiNoWhatsAppAccountError(linkRes.status, linkData)) {
           console.warn(`[Z-API] /send-link recusado por conta WhatsApp inexistente (${targetPhone}):`, linkData);
           primaryResult = {
@@ -9802,11 +10184,13 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         const data = await res.json().catch(() => ({}));
 
         if (res.ok && (data.zaapId || data.id || data.messageId)) {
-          console.log(`[Z-API ✓] Texto entregue para ${targetPhone}. ID: ${data.zaapId || data.id}`);
+          const txtMsgId = data.messageId || data.id || data.zaapId || "ok";
+          console.log(`[Z-API ✓] Texto entregue para ${targetPhone}. ID: ${txtMsgId}`);
           primaryResult = {
             success: true,
             method: "text_links",
-            messageId: data.zaapId || data.id,
+            messageId: txtMsgId,
+            zaapId: data.zaapId || null,
             phone: targetPhone,
             originalPhone: cleanPhone,
             redirected: Boolean(policy.redirected),
@@ -10124,7 +10508,9 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
             let fbSuccess = false;
             let fbMethod = null;
             let fbMsgId = null;
+            let fbLinkTrackedIds = [];
 
+            const richLinkAlreadyUnsupported = isPhoneRichLinkUnsupportedRecently(liveDb, targetPhone);
             const wdPreview = resolveZapiOutboundPreview({
               message: fallbackTextWithLinks,
               buttons: [],
@@ -10132,7 +10518,7 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
               triggerEvent,
               config,
               db: liveDb,
-              disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert)
+              disableLinkPreview: Boolean(rawOpts.disableLinkPreview || rawOpts.isAdminAlert || richLinkAlreadyUnsupported)
             });
 
             if (wdPreview && wdPreview.linkUrl && wdPreview.publicImageUrl) {
@@ -10160,6 +10546,13 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
                   fbSuccess = true;
                   fbMethod = "watchdog_send_link";
                   fbMsgId = linkData.messageId || linkData.id || linkData.zaapId || "ok";
+                  fbLinkTrackedIds = Array.from(
+                    new Set(
+                      [linkData.messageId, linkData.id, linkData.zaapId]
+                        .map(v => String(v || "").trim())
+                        .filter(v => v && v !== "ok" && !v.startsWith("msg_") && !v.startsWith("mock_"))
+                    )
+                  );
                 } else if (isZapiNoWhatsAppAccountError(linkRes.status, linkData)) {
                   return;
                 }
@@ -10190,60 +10583,123 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
 
             if (fbSuccess) {
               const fbIso = new Date().toISOString();
+              const applyRescueStamp = (stampDb, stampMethod, stampMsgId, stampIso) => {
+                const trackedSet = new Set([...trackedBtnIds, ...fbLinkTrackedIds]);
+                if (stampDb && Array.isArray(stampDb.whatsappConversations)) {
+                  const targetTail = String(targetPhone || "").replace(/\D/g, "").slice(-8);
+                  for (const conv of stampDb.whatsappConversations) {
+                    if (!conv || !Array.isArray(conv.messages)) continue;
+                    if (targetTail.length === 8 && String(conv.phone || "").replace(/\D/g, "").slice(-8) !== targetTail) continue;
+                    const origMsg = [...conv.messages].reverse().find(
+                      m => m && m.fromMe && (trackedSet.has(String(m.messageId || "")) || trackedSet.has(String(m.zapiMessageId || "")) || trackedSet.has(String(m.id || "")) || trackedSet.has(String(m.fallbackMessageId || "")))
+                    );
+                    if (origMsg) {
+                      origMsg.watchdogFallbackTriggered = true;
+                      origMsg.watchdogFallbackMethod = stampMethod;
+                      origMsg.watchdogFallbackMessageId = stampMsgId;
+                      origMsg.watchdogFallbackAt = stampIso;
+                      if (stampMsgId && stampMsgId !== "ok") {
+                        origMsg.fallbackMessageId = stampMsgId;
+                        indexOutboundWhatsappMessage(stampDb, conv, origMsg);
+                      }
+                      break;
+                    }
+                  }
+                }
+                if (stampDb && Array.isArray(stampDb.whatsappHistory)) {
+                  const histEntry = [...stampDb.whatsappHistory].reverse().find(
+                    h => h && (
+                      trackedSet.has(String(h.messageId || "")) ||
+                      trackedSet.has(String(h.zaapId || "")) ||
+                      trackedSet.has(String(h.watchdogFallbackMessageId || "")) ||
+                      (h.sentAt && Math.abs(new Date(h.sentAt).getTime() - buttonSentAtMs) < 150000 &&
+                        matchClientPhone(h.guestPhone, targetPhone) &&
+                        (!triggerEvent || h.triggerEvent === triggerEvent))
+                    )
+                  );
+                  if (histEntry) {
+                    histEntry.watchdogFallbackTriggered = true;
+                    histEntry.watchdogFallbackMethod = stampMethod;
+                    histEntry.watchdogFallbackMessageId = stampMsgId;
+                    histEntry.watchdogFallbackAt = stampIso;
+                    if (histEntry.deliveryStatus !== "delivered" && histEntry.deliveryStatus !== "read") {
+                      histEntry.deliveryStatus = "rescued_pending_ack";
+                    }
+                    if (histEntry.status === "failed") {
+                      histEntry.status = "sent";
+                      histEntry.error = null;
+                    }
+                  }
+                }
+                if (typeof saveDbRef === "function") {
+                  try { saveDbRef(); } catch (_) {}
+                }
+              };
+
               recordBotSentMessage({ messageId: fbMsgId, phone: targetPhone, text: fallbackTextWithLinks });
               markPhoneButtonsUnsupported(liveDb, targetPhone, fbIso);
-              console.log(`[Z-API Delivery Watchdog ✓] Fallback ${fbMethod} entregue para ${targetPhone} (substituindo card ${resolvedBtnMsgId}). Novo ID: ${fbMsgId}`);
+              console.log(`[Z-API Delivery Watchdog ✓] Fallback ${fbMethod} aceito para ${targetPhone} (substituindo card ${resolvedBtnMsgId}). Novo ID: ${fbMsgId}`);
+              applyRescueStamp(liveDb, fbMethod, fbMsgId, fbIso);
 
-              const trackedSet = new Set(trackedBtnIds);
-              if (liveDb && Array.isArray(liveDb.whatsappConversations)) {
-                const targetTail = String(targetPhone || "").replace(/\D/g, "").slice(-8);
-                for (const conv of liveDb.whatsappConversations) {
-                  if (!conv || !Array.isArray(conv.messages)) continue;
-                  if (targetTail.length === 8 && String(conv.phone || "").replace(/\D/g, "").slice(-8) !== targetTail) continue;
-                  const origMsg = [...conv.messages].reverse().find(
-                    m => m && m.fromMe && (trackedSet.has(String(m.messageId || "")) || trackedSet.has(String(m.zapiMessageId || "")) || trackedSet.has(String(m.id || "")))
-                  );
-                  if (origMsg) {
-                    origMsg.watchdogFallbackTriggered = true;
-                    origMsg.watchdogFallbackMethod = fbMethod;
-                    origMsg.watchdogFallbackMessageId = fbMsgId;
-                    origMsg.watchdogFallbackAt = fbIso;
-                    if (fbMsgId && fbMsgId !== "ok") {
-                      origMsg.fallbackMessageId = fbMsgId;
-                      indexOutboundWhatsappMessage(liveDb, conv, origMsg);
+              // Etapa 3 (Blindagem contra descarte silencioso do próprio /send-link LARGE, ex.: contas Meta Cloud API):
+              // Se o resgate usou /send-link LARGE e também não receber RECEIVED/READ após stage2DelayMs,
+              // envia /send-text puro (100% entregue) e marca richLinkUnsupportedAt no contato!
+              if (fbMethod === "watchdog_send_link" && fbLinkTrackedIds.length > 0 && rawOpts._skipWatchdogLinkToTextStage3 !== true) {
+                const linkRescueSentAtMs = Date.now();
+                const stage3Timer = setTimeout(async () => {
+                  try {
+                    const liveDb3 = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
+                    const allCheckedIds = [...trackedBtnIds, ...fbLinkTrackedIds];
+                    if (
+                      isZapiDeliveryConfirmed({
+                        messageId: fbMsgId,
+                        messageIds: allCheckedIds,
+                        phone: targetPhone,
+                        text: fallbackTextWithLinks,
+                        sinceMs: buttonSentAtMs,
+                        db: liveDb3
+                      })
+                    ) {
+                      return;
                     }
-                    break;
+                    await runSerializedForZapiPhone(targetPhone, realInstanceConfigured, async () => {
+                      if (
+                        isZapiDeliveryConfirmed({
+                          messageId: fbMsgId,
+                          messageIds: allCheckedIds,
+                          phone: targetPhone,
+                          text: fallbackTextWithLinks,
+                          sinceMs: buttonSentAtMs,
+                          db: liveDb3
+                        })
+                      ) {
+                        return;
+                      }
+                      console.warn(`[Z-API Delivery Watchdog Etapa 3 ⚠️] /send-link LARGE (${fbLinkTrackedIds.join("/")}) também sem RECEIVED/READ após ${stage2DelayMs}ms para ${targetPhone} — enviando /send-text puro garantido...`);
+                      const textUrl = `${baseUrl}/instances/${instanceId}/token/${token}/send-text`;
+                      const txtRes3 = await fetch(textUrl, {
+                        method: "POST",
+                        headers,
+                        body: JSON.stringify({ phone: targetPhone, message: fallbackTextWithLinks }),
+                        signal: AbortSignal.timeout(25000)
+                      });
+                      const txtData3 = await txtRes3.json().catch(() => ({}));
+                      if (txtRes3.ok && !txtData3.error && (txtData3.zaapId || txtData3.id || txtData3.messageId)) {
+                        const txt3Id = txtData3.messageId || txtData3.id || txtData3.zaapId || "ok";
+                        const txt3Iso = new Date().toISOString();
+                        recordBotSentMessage({ messageId: txt3Id, phone: targetPhone, text: fallbackTextWithLinks });
+                        markPhoneRichLinkUnsupported(liveDb3, targetPhone, txt3Iso);
+                        console.log(`[Z-API Delivery Watchdog Etapa 3 ✓] Resgate /send-text puro entregue para ${targetPhone}. Novo ID: ${txt3Id}`);
+                        applyRescueStamp(liveDb3, "watchdog_text_links", txt3Id, txt3Iso);
+                      }
+                    }, hasCustomWatchdogDelay ? 0 : undefined);
+                  } catch (wdErr3) {
+                    console.warn(`[Z-API Delivery Watchdog Etapa 3] Erro inesperado:`, wdErr3?.message || wdErr3);
                   }
+                }, stage2DelayMs);
+                if (typeof stage3Timer?.unref === "function") {
+                  stage3Timer.unref();
                 }
-              }
-
-              if (liveDb && Array.isArray(liveDb.whatsappHistory)) {
-                const histEntry = [...liveDb.whatsappHistory].reverse().find(
-                  h => h && (
-                    trackedSet.has(String(h.messageId || "")) ||
-                    trackedSet.has(String(h.zaapId || "")) ||
-                    (h.sentAt && Math.abs(new Date(h.sentAt).getTime() - buttonSentAtMs) < 90000 &&
-                      matchClientPhone(h.guestPhone, targetPhone) &&
-                      (!triggerEvent || h.triggerEvent === triggerEvent))
-                  )
-                );
-                if (histEntry) {
-                  histEntry.watchdogFallbackTriggered = true;
-                  histEntry.watchdogFallbackMethod = fbMethod;
-                  histEntry.watchdogFallbackMessageId = fbMsgId;
-                  histEntry.watchdogFallbackAt = fbIso;
-                  if (histEntry.deliveryStatus !== "delivered" && histEntry.deliveryStatus !== "read") {
-                    histEntry.deliveryStatus = "rescued_pending_ack";
-                  }
-                  if (histEntry.status === "failed") {
-                    histEntry.status = "sent";
-                    histEntry.error = null;
-                  }
-                }
-              }
-
-              if (typeof saveDbRef === "function") {
-                try { saveDbRef(); } catch (_) {}
               }
             }
           };
@@ -10645,8 +11101,8 @@ export async function sendZapiMessage(configOrPhone, optionsOrMessage = {}, thir
         );
         if (shouldArmOtpWatchdog) {
           const otpWatchdogDelayMs = hasCustomOtpWdDelay
-            ? Math.max(20, Math.round((Number(rawOpts._deliveryWatchdogDelayMs) || 30) * 1.75))
-            : 80000;
+            ? Math.max(30, Math.round((Number(rawOpts._deliveryWatchdogDelayMs) || 30) * 2.6))
+            : 115000;
           const otpWdTimer = setTimeout(async () => {
             try {
               const liveDbOtp = activeDb || (typeof globalDbGetter === "function" ? globalDbGetter() : null);
@@ -13521,6 +13977,8 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
   const needsPreCheckinNoCallMigration = !db.zapiConfig.preCheckinNoCallMigration20261202;
   const needsConcisePaymentButtonsOnlyMigration = !db.zapiConfig.concisePaymentButtonsOnlyMigration20261207;
   const needsUxOverhaulMigration = !db.zapiConfig.whatsappUxOverhaulMigration20261207;
+  const needsGuestCountAndBedMigration = !db.zapiConfig.reservationGuestBedMigration20261218;
+  const needsPreResQuoteMigration = !db.zapiConfig.preResQuoteApproachMigration20261218;
 
   if (needsPreCheckinNoCallMigration && Array.isArray(db.whatsappTemplates)) {
     const defPreComp = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_pre_checkin_completed");
@@ -13714,7 +14172,68 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     }
   }
 
-  if (needsIntroMigration || needsButtonBodyMigration || needsRequesterConfirmMigration || needsConcisePaymentButtonsOnlyMigration || needsUxOverhaulMigration) {
+  if (needsGuestCountAndBedMigration && Array.isArray(db.whatsappTemplates)) {
+    const GUEST_BED_SYNC_IDS = [
+      "tpl_b2b_agency_credential",
+      "tpl_requester_reservation_confirmed",
+      "tpl_pre_reserva",
+      "tpl_new_reservation",
+      "tpl_new_reservation_direct",
+      "tpl_new_reservation_ota",
+      "tpl_payment_confirmed",
+      "tpl_sameday_reservation_instructions"
+    ];
+    for (const syncId of GUEST_BED_SYNC_IDS) {
+      const defSync = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === syncId);
+      const dbSync = db.whatsappTemplates.find(t => t && t.id === syncId);
+      if (defSync && dbSync && (!dbSync.message?.includes("{{tipo_cama}}") || !dbSync.message?.includes("{{num_hospedes}}"))) {
+        dbSync.message = defSync.message;
+        changed = true;
+      }
+    }
+    if (Array.isArray(db.whatsappQuickMessages)) {
+      for (const qmId of ["qm_payment_confirmed", "qm_summary_checkin"]) {
+        const defQm = DEFAULT_WHATSAPP_QUICK_MESSAGES.find(q => q.id === qmId);
+        const dbQm = db.whatsappQuickMessages.find(q => q && q.id === qmId);
+        if (defQm && dbQm && (!dbQm.message?.includes("{{tipo_cama}}") || !dbQm.message?.includes("{{num_hospedes}}"))) {
+          dbQm.message = defQm.message;
+          changed = true;
+        }
+      }
+    }
+  }
+
+  if (needsPreResQuoteMigration && Array.isArray(db.whatsappTemplates)) {
+    const PRE_RES_QUOTE_SYNC_IDS = [
+      "tpl_pre_reserva",
+      "tpl_pre_reserva_lembrete",
+      "tpl_pre_reserva_expirada",
+      "tpl_payment_confirmed",
+      "tpl_sameday_reservation_instructions"
+    ];
+    for (const syncId of PRE_RES_QUOTE_SYNC_IDS) {
+      const defSync = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === syncId);
+      const dbSync = db.whatsappTemplates.find(t => t && (t.id === syncId || t.triggerEvent === defSync?.triggerEvent));
+      if (defSync && dbSync) {
+        dbSync.title = defSync.title;
+        dbSync.description = defSync.description;
+        dbSync.message = defSync.message;
+        dbSync.buttons = JSON.parse(JSON.stringify(defSync.buttons || []));
+        changed = true;
+      }
+    }
+    if (Array.isArray(db.whatsappQuickMessages)) {
+      const defQmPay = DEFAULT_WHATSAPP_QUICK_MESSAGES.find(q => q.id === "qm_payment_confirmed");
+      const dbQmPay = db.whatsappQuickMessages.find(q => q && q.id === "qm_payment_confirmed");
+      if (defQmPay && dbQmPay) {
+        dbQmPay.description = defQmPay.description;
+        dbQmPay.message = defQmPay.message;
+        changed = true;
+      }
+    }
+  }
+
+  if (needsIntroMigration || needsButtonBodyMigration || needsRequesterConfirmMigration || needsConcisePaymentButtonsOnlyMigration || needsUxOverhaulMigration || needsGuestCountAndBedMigration || needsPreResQuoteMigration) {
     if (Array.isArray(db.whatsappQueue) && Array.isArray(db.reservations)) {
       const appOriginForQueue = process.env.APP_BASE_URL || db?.settings?.baseUrl || "https://corpflats.com.br";
       const nowIso = new Date().toISOString();
@@ -13745,6 +14264,8 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     db.zapiConfig.requesterConfirmationMigration20261128 = true;
     db.zapiConfig.concisePaymentButtonsOnlyMigration20261207 = true;
     db.zapiConfig.whatsappUxOverhaulMigration20261207 = true;
+    db.zapiConfig.reservationGuestBedMigration20261218 = true;
+    db.zapiConfig.preResQuoteApproachMigration20261218 = true;
     changed = true;
     if (typeof saveDatabase === "function") {
       saveDatabase();
@@ -14193,7 +14714,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               tpl.message?.includes("Nome Completo, CPF, WhatsApp e E-mail") ||
               tpl.footer?.includes("B2B") ||
               !tpl.message?.includes("{{num_hospedes}}") ||
-              !tpl.message?.includes("{{canal_reserva}}"))
+              !tpl.message?.includes("{{tipo_cama}}"))
           ) {
             tpl.title = defCred.title;
             tpl.description = defCred.description;
@@ -14202,10 +14723,16 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             tpl.buttons = defCred.buttons;
           }
         }
+        if (tpl.id === "tpl_requester_reservation_confirmed") {
+          const defReqConfSync = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_requester_reservation_confirmed");
+          if (defReqConfSync && (!tpl.message?.includes("{{tipo_cama}}") || !tpl.message?.includes("{{num_hospedes}}"))) {
+            tpl.message = defReqConfSync.message;
+          }
+        }
         if (tpl.id === "tpl_pre_reserva") {
           tpl.recipientTarget = "requester";
           tpl.channels = ["site", "whatsapp", "outros"];
-          if (tpl.message.includes("{{chave_pix}}") || tpl.message.includes("Confirmação Automática") || !tpl.buttons?.some(b => b.copyCode || b.id === "btn_pix") || tpl.buttons?.some(b => b.url && b.url.includes("whatsapp.com/otp")) || tpl.message.includes("Para agilizar sua estadia") || tpl.message.includes("sem filas") || !tpl.message.includes("status_cafe") || !tpl.message.includes("quanto_falta_cartao") || tpl.message.includes("12x") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{canal_reserva}}")) {
+          if (tpl.message.includes("{{chave_pix}}") || tpl.message.includes("Confirmação Automática") || !tpl.buttons?.some(b => b.copyCode || b.id === "btn_pix") || tpl.buttons?.some(b => b.url && b.url.includes("whatsapp.com/otp")) || tpl.message.includes("Para agilizar sua estadia") || tpl.message.includes("sem filas") || !tpl.message.includes("status_cafe") || !tpl.message.includes("quanto_falta_cartao") || tpl.message.includes("12x") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{tipo_cama}}")) {
             const defPre = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_pre_reserva");
             if (defPre) {
               tpl.title = defPre.title;
@@ -14287,7 +14814,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             tpl.documentUrl = db?.zapiConfig?.guestGuidePdfUrl || defPay.documentUrl;
             tpl.documentName = db?.zapiConfig?.guestGuidePdfName || defPay.documentName;
             tpl.documentCaption = tpl.documentCaption || defPay.documentCaption;
-            if (!tpl.message.includes("status_cafe") || tpl.message.includes("sem filas") || !tpl.message.includes("{{num_hospedes}}")) {
+            if (!tpl.message.includes("status_cafe") || tpl.message.includes("sem filas") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{tipo_cama}}")) {
               tpl.message = defPay.message;
               tpl.buttons = JSON.parse(JSON.stringify(defPay.buttons));
             }
@@ -14384,7 +14911,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             tpl.documentUrl = db?.zapiConfig?.guestGuidePdfUrl || defDir.documentUrl;
             tpl.documentName = db?.zapiConfig?.guestGuidePdfName || defDir.documentName;
             tpl.documentCaption = tpl.documentCaption || defDir.documentCaption;
-            if (!tpl.message.includes("status_cafe") || tpl.message.includes("sem filas") || tpl.message.includes("você tem direito à entrada antecipada") || !tpl.message.includes("{{num_hospedes}}")) {
+            if (!tpl.message.includes("status_cafe") || tpl.message.includes("sem filas") || tpl.message.includes("você tem direito à entrada antecipada") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{tipo_cama}}")) {
               tpl.message = defDir.message;
               tpl.description = defDir.description;
               tpl.buttons = JSON.parse(JSON.stringify(defDir.buttons));
@@ -14412,7 +14939,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
             tpl.documentUrl = db?.zapiConfig?.guestGuidePdfUrl || defOta.documentUrl;
             tpl.documentName = db?.zapiConfig?.guestGuidePdfName || defOta.documentName;
             tpl.documentCaption = tpl.documentCaption || defOta.documentCaption;
-            if (tpl.message.includes("{{valor_total}}") || !tpl.message.includes("12:00") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{canal_reserva}}")) {
+            if (tpl.message.includes("{{valor_total}}") || !tpl.message.includes("12:00") || !tpl.message.includes("{{num_hospedes}}") || !tpl.message.includes("{{canal_reserva}}") || !tpl.message.includes("{{tipo_cama}}")) {
               tpl.message = defOta.message;
               tpl.title = defOta.title;
               tpl.description = defOta.description;
@@ -14425,7 +14952,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           tpl.channels = ["outros"];
           tpl.title = "Nova Reserva • Confirmação & Resumo (Legado / Desativado)";
           const defNewGen = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_new_reservation");
-          if (defNewGen && (!tpl.message?.includes("{{num_hospedes}}") || !tpl.message?.includes("{{canal_reserva}}"))) {
+          if (defNewGen && (!tpl.message?.includes("{{num_hospedes}}") || !tpl.message?.includes("{{tipo_cama}}"))) {
             tpl.message = defNewGen.message;
           }
         }
@@ -14488,7 +15015,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
               !tpl.message.includes("status_pagamento") ||
               !tpl.message.includes("status_liberacao_flat_hoje") ||
               tpl.message.includes("horario_liberacao_hoje") ||
-              !tpl.message.includes("{{num_hospedes}}")
+              !tpl.message.includes("{{num_hospedes}}") ||
+              !tpl.message.includes("{{tipo_cama}}")
             ) {
               tpl.title = defSame.title;
               tpl.description = defSame.description;
@@ -14609,13 +15137,13 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         }
         if (qm.id === "qm_payment_confirmed") {
           const defConfQm = DEFAULT_WHATSAPP_QUICK_MESSAGES.find(q => q.id === "qm_payment_confirmed");
-          if (defConfQm && (!qm.message?.includes("{{num_hospedes}}") || !qm.message?.includes("{{canal_reserva}}"))) {
+          if (defConfQm && (!qm.message?.includes("{{num_hospedes}}") || !qm.message?.includes("{{canal_reserva}}") || !qm.message?.includes("{{tipo_cama}}"))) {
             qm.message = defConfQm.message;
           }
         }
         if (qm.id === "qm_summary_checkin") {
           const defSumQm = DEFAULT_WHATSAPP_QUICK_MESSAGES.find(q => q.id === "qm_summary_checkin");
-          if (defSumQm && (!qm.message?.includes("{{num_hospedes}}") || !qm.message?.includes("{{canal_reserva}}"))) {
+          if (defSumQm && (!qm.message?.includes("{{num_hospedes}}") || !qm.message?.includes("{{canal_reserva}}") || !qm.message?.includes("{{tipo_cama}}"))) {
             qm.message = defSumQm.message;
           }
         }
@@ -15497,7 +16025,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     res.json({ success: delivery.success, result: delivery.waResult || { success: delivery.success, method: item.method, error: item.error }, emailSent: Boolean(delivery.emailLog), queueItem: item });
   });
 
-  // 9b. Reenviar item do Histórico de WhatsApp (padrão: modo texto + Link Preview para contornar descarte de botões)
+  // 9b. Reenviar item do Histórico de WhatsApp (padrão: /send-text puro sem botões e sem /send-link LARGE para 100% de entrega garantida)
   app.post("/api/whatsapp/history/:id/resend", async (req, res) => {
     const db = getDb();
     ensureDbDefaults();
@@ -15511,6 +16039,23 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       return res.status(400).json({ error: "Telefone de destino ausente no registro do histórico." });
     }
     const sendMode = req.body?.sendMode === "buttons" ? "buttons" : "text";
+    const disableLinkPreview = req.body?.disableLinkPreview !== undefined
+      ? Boolean(req.body.disableLinkPreview)
+      : sendMode === "text";
+
+    // Se o operador precisou reenviar em texto puro um envio anterior não confirmado (buttons / send_link),
+    // registra adaptativamente o contato para evitar novos descartes silenciosos nos próximos disparos (ex.: lembrete de expiração).
+    if (
+      sendMode === "text" &&
+      !hist.whatsappSentConfirmed &&
+      hist.deliveryStatus !== "delivered" &&
+      hist.deliveryStatus !== "read"
+    ) {
+      const nowIsoMark = new Date().toISOString();
+      markPhoneButtonsUnsupported(db, targetPhone, nowIsoMark);
+      markPhoneRichLinkUnsupported(db, targetPhone, nowIsoMark);
+    }
+
     const sendResult = await sendZapiMessage(db?.zapiConfig, {
       phone: targetPhone,
       message: hist.message || "",
@@ -15518,6 +16063,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       footer: hist.footer || "CorpFlats • Hospedagem Contemporânea",
       buttons: Array.isArray(hist.buttons) ? hist.buttons : [],
       sendMode,
+      disableLinkPreview,
       documentUrl: hist.documentUrl || undefined,
       documentName: hist.documentName || undefined,
       channelId: "guest_schedule",
@@ -15726,13 +16272,16 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       footer,
       buttons: finalButtons,
       sendMode: effectiveSendMode,
+      disableLinkPreview: Boolean(req.body?.disableLinkPreview),
       documentUrl: finalDocUrl,
       documentName: finalDocName,
       documentCaption: hasDocTest ? documentCaption : undefined,
       bypassTestMode: Boolean(bypassTestMode),
       channelId: "transactional_chat",
       recipientRole: "operator",
-      triggerEvent: req.body?.triggerEvent || "manual_test_send"
+      triggerEvent: req.body?.triggerEvent || "manual_test_send",
+      db,
+      saveDatabase
     });
 
     const resolvedTrigger = req.body?.triggerEvent || "manual_button_dispatch";
@@ -15898,6 +16447,8 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
         const pkgPaid = Math.round(pkgSibs.reduce((acc, s) => acc + (Number(s.paidAmount) || 0), 0) * 100) / 100;
         const pkgFlats = pkgSibs.map((s) => s.flatNumber).filter(Boolean).join(" e ");
         const pkgGuestsSum = pkgSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
+        const pkgBedLabels = Array.from(new Set(pkgSibs.map((s) => resolveReservationBedConfigLabel(s))));
+        const pkgBedConfigLabel = pkgBedLabels.length === 1 ? pkgBedLabels[0] : "Casal / 2 Solteiro (por flat)";
         const pkgTok = resolveOrEnsureRequesterPortalToken(pkgSibs[0] || reservation, db, pkgKeyForDispatch);
         reservation = {
           ...reservation,
@@ -15909,6 +16460,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
           paidAmount: pkgPaid,
           guestCount: pkgGuestsSum || reservation.guestCount,
           adults: pkgGuestsSum || reservation.adults,
+          _packageBedConfigLabel: pkgBedConfigLabel,
           pixCopiaECola: reservation.packagePixCopiaECola || reservation.pixCopiaECola || ""
         };
       }
@@ -21025,6 +21577,8 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
             const pkgTotal = Math.round(pendingPkgSibs.reduce((acc, s) => acc + (Number(s.totalAmount) || 0), 0) * 100) / 100;
             const pkgPaid = Math.round(pendingPkgSibs.reduce((acc, s) => acc + (Number(s.paidAmount) || 0), 0) * 100) / 100;
             const pkgGuests = pendingPkgSibs.reduce((acc, s) => acc + Math.max(1, Number(s.guestCount || s.adults) || 1), 0);
+            const pkgBedLabelsPre = Array.from(new Set(pendingPkgSibs.map((s) => resolveReservationBedConfigLabel(s))));
+            const pkgBedConfigLabelPre = pkgBedLabelsPre.length === 1 ? pkgBedLabelsPre[0] : "Casal / 2 Solteiro (por flat)";
             const pkgTok = resolveOrEnsureRequesterPortalToken(pendingPkgSibs[0] || resv, db, pkgKeyPre);
             const minIn = pendingPkgSibs.map((s) => s.checkinDate).filter(Boolean).sort()[0] || resv.checkinDate;
             const maxOut = pendingPkgSibs.map((s) => s.checkoutDate).filter(Boolean).sort().slice(-1)[0] || resv.checkoutDate;
@@ -21037,6 +21591,7 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
               flatNumber: uniquePendingFlats.join(" e "),
               guestCount: pkgGuests,
               adults: pkgGuests,
+              _packageBedConfigLabel: pkgBedConfigLabelPre,
               checkinDate: minIn,
               checkoutDate: maxOut,
               totalAmount: pkgTotal,

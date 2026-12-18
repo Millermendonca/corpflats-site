@@ -377,7 +377,7 @@ Sua estadia agora está *100% Confirmada & Garantida*!
 • Código: *{{numero_reserva}}*
 • Acomodação: *Flat {{quarto}}*
 • Período: *{{data_checkin}} a {{data_checkout}}*
-• Total de Hóspedes: *{{num_hospedes}}*
+• Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • *{{tipo_cama}}*
 • Canal da Reserva: *{{canal_reserva}}*
 • Valor Pago: *{{valor_pago}}*
 
@@ -404,7 +404,7 @@ Aqui está o resumo da sua estadia confirmada no *{{nome_hotel}}*:
 🏨 *Flat {{quarto}}*
 📅 Entrada: *{{data_checkin}}* a partir das *{{horario_checkin}}*
 📅 Saída: *{{data_checkout}}* até às *{{horario_checkout}}*
-👥 Hóspedes: *{{num_hospedes}}*
+👥 Hóspedes: *{{num_hospedes}} {{rotulo_pessoas}}* • 🛏️ *{{tipo_cama}}*
 📌 Canal da Reserva: *{{canal_reserva}}*
 
 Para agilizar sua entrada na portaria sem filas, preencha o *Pré-Check-in Digital*:
@@ -713,6 +713,46 @@ export function renderQuickMessage(
     "{{horario_checkin}}": checkinTime,
     "{{horario_checkout}}": checkoutTime,
     "{{num_hospedes}}": String(guestCount),
+    "{{rotulo_pessoas}}": guestCount === 1 ? "pessoa" : "pessoas",
+    "{{qtd_pessoas}}": `${guestCount} ${guestCount === 1 ? "pessoa" : "pessoas"}`,
+    "{{tipo_cama}}": (() => {
+      if (resItem?.bedConfigLabel && String(resItem.bedConfigLabel).trim()) return String(resItem.bedConfigLabel).trim()
+      const pref = String(resItem?.bedPreference || "").toLowerCase().trim()
+      const bt = String(resItem?.bedType || "").toLowerCase().trim()
+      const isTwin = Boolean(
+        resItem?.twoSingleBeds === true ||
+        resItem?.twinBeds === true ||
+        pref === "two_single" ||
+        pref === "twin" ||
+        pref.includes("solteiro") ||
+        bt === "solteiro_duplo" ||
+        bt === "twin" ||
+        bt === "two_single" ||
+        bt.includes("solteiro") ||
+        bt.includes("twin")
+      )
+      const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal"
+      return Boolean(resItem?.extraMattress || guestCount >= 3) ? `${base} + Colchão Extra` : base
+    })(),
+    "{{configuracao_cama}}": (() => {
+      if (resItem?.bedConfigLabel && String(resItem.bedConfigLabel).trim()) return String(resItem.bedConfigLabel).trim()
+      const pref = String(resItem?.bedPreference || "").toLowerCase().trim()
+      const bt = String(resItem?.bedType || "").toLowerCase().trim()
+      const isTwin = Boolean(
+        resItem?.twoSingleBeds === true ||
+        resItem?.twinBeds === true ||
+        pref === "two_single" ||
+        pref === "twin" ||
+        pref.includes("solteiro") ||
+        bt === "solteiro_duplo" ||
+        bt === "twin" ||
+        bt === "two_single" ||
+        bt.includes("solteiro") ||
+        bt.includes("twin")
+      )
+      const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal"
+      return Boolean(resItem?.extraMattress || guestCount >= 3) ? `${base} + Colchão Extra` : base
+    })(),
     "{{num_diarias}}": String(totalNights),
     "{{valor_total}}": hideFinancialForGuest ? "" : formattedTotal,
     "{{valor_pago}}": hideFinancialForGuest ? "" : formattedPaid,
@@ -913,7 +953,7 @@ function normalizeQuickMessagesList(list: any[]): WhatsAppQuickMessage[] {
       const defConf = DEFAULT_QUICK_MESSAGES.find(q => q.id === "qm_payment_confirmed")
       if (
         defConf &&
-        (!next.message?.includes("{{num_hospedes}}") || !next.message?.includes("{{canal_reserva}}"))
+        (!next.message?.includes("{{num_hospedes}}") || !next.message?.includes("{{canal_reserva}}") || !next.message?.includes("{{tipo_cama}}"))
       ) {
         next = {
           ...next,
@@ -925,7 +965,7 @@ function normalizeQuickMessagesList(list: any[]): WhatsAppQuickMessage[] {
       const defSum = DEFAULT_QUICK_MESSAGES.find(q => q.id === "qm_summary_checkin")
       if (
         defSum &&
-        (!next.message?.includes("{{num_hospedes}}") || !next.message?.includes("{{canal_reserva}}"))
+        (!next.message?.includes("{{num_hospedes}}") || !next.message?.includes("{{canal_reserva}}") || !next.message?.includes("{{tipo_cama}}"))
       ) {
         next = {
           ...next,

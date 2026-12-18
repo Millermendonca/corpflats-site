@@ -116,6 +116,34 @@ const HoldCountdownBadge = memo(function HoldCountdownBadge({
   )
 })
 
+function resolvePortalBedConfigLabel(resObj: any): string {
+  if (resObj?.bedConfigLabel && String(resObj.bedConfigLabel).trim()) {
+    return String(resObj.bedConfigLabel).trim()
+  }
+  const pref = String(resObj?.bedPreference || "").toLowerCase().trim()
+  const bt = String(resObj?.bedType || "").toLowerCase().trim()
+  const isTwin = Boolean(
+    resObj?.twoSingleBeds === true ||
+    resObj?.twinBeds === true ||
+    pref === "two_single" ||
+    pref === "twin" ||
+    pref === "solteiro_duplo" ||
+    pref === "2_solteiro" ||
+    pref.includes("solteiro") ||
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt === "2 solteiro" ||
+    bt === "2 camas de solteiro" ||
+    bt.includes("solteiro") ||
+    bt.includes("twin")
+  )
+  const gCount = Math.max(1, Number(resObj?.guestCount || resObj?.adults) || 1)
+  const hasExtra = Boolean(resObj?.extraMattress || resObj?.extraBed || resObj?.hasExtraBed || gCount >= 3)
+  const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal"
+  return hasExtra ? `${base} + Colchão Extra` : base
+}
+
 function formatDate(dateStr?: string): string {
   if (!dateStr) return "—"
   const parts = String(dateStr).substring(0, 10).split("-")
@@ -2050,6 +2078,9 @@ export default function GuestPortal() {
   const checkinFormatted = reservation.checkinDate ? format(parseISO(reservation.checkinDate), "dd 'de' MMMM 'de' yyyy", { locale: ptBR }) : ""
   const checkoutFormatted = reservation.checkoutDate ? format(parseISO(reservation.checkoutDate), "dd 'de' MMMM 'de' yyyy", { locale: ptBR }) : ""
   const nights = reservation.checkinDate && reservation.checkoutDate ? Math.max(1, differenceInDays(parseISO(reservation.checkoutDate), parseISO(reservation.checkinDate))) : 1
+  const guestCountDisplay = Math.max(1, Number(reservation.guestCount || reservation.adults) || 1)
+  const guestCountLabel = `${guestCountDisplay} ${guestCountDisplay === 1 ? "pessoa" : "pessoas"}`
+  const bedConfigLabel = resolvePortalBedConfigLabel(reservation)
 
   const guestName = (currentGuest?.name && !currentGuest.name.startsWith("Hóspede ") 
     ? currentGuest.name 
@@ -2140,6 +2171,7 @@ export default function GuestPortal() {
       receiptHolderDoc ? `CPF / CNPJ: ${receiptHolderDoc}` : "",
       receiptHolderPhone ? `Telefone / WhatsApp: ${formatPhoneDisplay(receiptHolderPhone)}` : "",
       `Acomodação: ${receiptUnitsLabel}`,
+      `Hóspedes: ${guestCountLabel} • Configuração de Cama: ${bedConfigLabel}`,
       pkgActiveReceiptItems.length > 1
         ? `Quantidade de Unidades: ${pkgActiveReceiptItems.length} flats confirmados`
         : `Período Contratado: ${checkinFormatted} até ${checkoutFormatted} (${nights} diária${nights > 1 ? "s" : ""})`,
@@ -2581,7 +2613,11 @@ export default function GuestPortal() {
         </div>
         <div class="info-item">
           <span class="info-label">Período Contratado</span>
-          <span class="info-value">${pkgActiveReceiptItems.length > 1 ? `${pkgActiveReceiptItems.length} flats confirmados no pacote` : `${nights} diária${nights > 1 ? "s" : ""} • ${reservation?.guestCount || 1} hóspede${(reservation?.guestCount || 1) > 1 ? "s" : ""}`}</span>
+          <span class="info-value">${pkgActiveReceiptItems.length > 1 ? `${pkgActiveReceiptItems.length} flats confirmados no pacote` : `${nights} diária${nights > 1 ? "s" : ""} • ${guestCountLabel}`}</span>
+        </div>
+        <div class="info-item">
+          <span class="info-label">Configuração de Cama</span>
+          <span class="info-value">${bedConfigLabel}</span>
         </div>
         <div class="info-item">
           <span class="info-label">Check-in</span>
@@ -3289,8 +3325,13 @@ export default function GuestPortal() {
             <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
               {nights} {nights === 1 ? "diária" : "diárias"}
             </span>
-            <span className="px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
-              {reservation.guestCount || 1} {reservation.guestCount === 1 ? "hóspede" : "hóspedes"}
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+              <Users className="w-3 h-3 text-[#E5C98B] shrink-0" aria-hidden="true" />
+              <span>{guestCountLabel}</span>
+            </span>
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-white/15 backdrop-blur-xs border border-white/20 text-white text-[11px] font-semibold">
+              <BedDouble className="w-3 h-3 text-[#E5C98B] shrink-0" aria-hidden="true" />
+              <span>{bedConfigLabel}</span>
             </span>
             {!isCancelled && hasBreakfast && (
               <span className="px-2.5 py-1 rounded-full bg-emerald-500/25 backdrop-blur-xs border border-emerald-300/40 text-emerald-100 text-[11px] font-bold">
@@ -3983,6 +4024,36 @@ export default function GuestPortal() {
             </div>
           )}
 
+          {/* Resumo Rápido: Quantidade de Pessoas & Configuração de Cama */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="px-3.5 py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-white border border-[#C5A059]/35 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                <Users className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <span className="block text-[9.5px] font-extrabold uppercase tracking-[0.12em] text-[#8C6D32]">
+                  Hóspedes
+                </span>
+                <span className="block text-xs sm:text-sm font-extrabold text-[#091E26] truncate">
+                  {guestCountLabel}
+                </span>
+              </div>
+            </div>
+            <div className="px-3.5 py-2.5 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] flex items-center gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-white border border-[#C5A059]/35 text-[#0F3D4C] flex items-center justify-center shrink-0">
+                <BedDouble className="w-4 h-4 text-[#C5A059]" aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <span className="block text-[9.5px] font-extrabold uppercase tracking-[0.12em] text-[#8C6D32]">
+                  Tipo de Cama
+                </span>
+                <span className="block text-xs sm:text-sm font-extrabold text-[#091E26] leading-tight">
+                  {bedConfigLabel}
+                </span>
+              </div>
+            </div>
+          </div>
+
           {/* Grid de Entrada e Saída */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="p-4 rounded-2xl bg-[#FAF7F2] border border-[#E7E0D5] space-y-2 flex flex-col justify-between">
@@ -4672,6 +4743,17 @@ export default function GuestPortal() {
                   <span className="text-sm sm:text-base font-extrabold text-[#091E26] block">
                     Apartamento {reservation.flatNumber}
                   </span>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] font-bold text-[#0F3D4C] mt-0.5 mb-1">
+                    <span className="inline-flex items-center gap-1">
+                      <Users className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                      <span>{guestCountLabel}</span>
+                    </span>
+                    <span className="text-[#C5A059]" aria-hidden="true">•</span>
+                    <span className="inline-flex items-center gap-1">
+                      <BedDouble className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                      <span>{bedConfigLabel}</span>
+                    </span>
+                  </div>
                   <span className="text-xs text-[#5B6673]">
                     Dirija-se à <strong className="text-[#091E26]">portaria 24h</strong> e informe seu <strong className="text-[#091E26]">nome</strong> e o número do flat.
                   </span>
@@ -7277,8 +7359,12 @@ export default function GuestPortal() {
                 <span className="font-semibold text-[#091E26]">
                   {pkgActiveReceiptItems.length > 1
                     ? `${pkgActiveReceiptItems.length} flats confirmados no pacote`
-                    : `${nights} diária${nights > 1 ? "s" : ""} • ${reservation.guestCount || 1} hóspede${(reservation.guestCount || 1) > 1 ? "s" : ""}`}
+                    : `${nights} diária${nights > 1 ? "s" : ""} • ${guestCountLabel}`}
                 </span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-1">
+                <span className="text-[#5B6673]">Configuração de Cama:</span>
+                <span className="font-semibold text-[#091E26]">{bedConfigLabel}</span>
               </div>
             </div>
 

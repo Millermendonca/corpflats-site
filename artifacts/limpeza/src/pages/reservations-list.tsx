@@ -771,6 +771,10 @@ export default function ReservationsListPage() {
   };
 
   const handleCopySummaryText = (row: UnifiedReservationRow) => {
+    const gQty = Math.max(1, Number(row.guestCount) || 1);
+    const bedLabel =
+      (row.twinBeds ? "2 Camas de Solteiro" : "Cama de Casal") +
+      (row.extraMattress || gQty >= 3 ? " + Colchão Extra" : "");
     const text = [
       `🏨 *Resumo da Reserva ${row.code}*`,
       row.packageCode
@@ -780,8 +784,8 @@ export default function ReservationsListPage() {
               : ""
           }*`
         : null,
-      `• Hóspede: *${row.guestName}* (${row.guestCount} pax)`,
-      `• Acomodação: *Flat ${row.flatNumber || "A definir"}*`,
+      `• Hóspede: *${row.guestName}* (*${gQty} ${gQty === 1 ? "pessoa" : "pessoas"}*)`,
+      `• Acomodação: *Flat ${row.flatNumber || "A definir"}* • *${bedLabel}*`,
       `• Check-in: *${formatDateBrFull(row.checkinDate)}* (${row.checkinTime})`,
       `• Check-out: *${formatDateBrFull(row.checkoutDate)}* (${row.checkoutTime})`,
       `• Diárias: *${row.nights} noite(s)*`,

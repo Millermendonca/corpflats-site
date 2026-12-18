@@ -80,6 +80,7 @@ import {
 } from "@/lib/flat-amenities"
 import { ReservationHoverCard } from "@/components/reservation-hover-card"
 import { FlatInventoryHoverCard } from "@/components/flat-inventory-hover-card"
+import { FlatAllocateLastControl } from "@/components/flat-allocate-last-control"
 import { RoomMoveSwapDialog } from "@/components/room-move-swap-dialog"
 import { DuplicateReservationModal } from "@/components/duplicate-reservation-modal"
 import { PackageMergeModal } from "@/components/package-merge-modal"
@@ -1723,11 +1724,17 @@ const FlatReservationCard = memo(function FlatReservationCard({
                   const isDirty = !isFutureCheckin && (cleanSt === "dirty" || Boolean(fairShareStatForSelected?.isDirty));
                   const isCleaningNow = !isFutureCheckin && (cleanSt === "cleaning_now" || Boolean(fairShareStatForSelected?.isCleaningNow));
                   const isBest = !isEditMode && index === 0 && String(flat.flatId) === String(fairShareResult?.bestFlatId);
+                  const isSelectedAllocateLast = Boolean(
+                    (selectedFlatObj as any)?.isAllocateLast ||
+                    fairShareStatForSelected?.isAllocateLast
+                  );
                   let statusShort = "🟢 Vago & Limpo";
                   if (samePkgFlatOverlap) {
                     statusShort = "⚠️ Duplicado no pacote";
                   } else if (!isSelectedAvailable) {
                     statusShort = conflictListForSelected.length > 0 ? "⚠️ Ocupado" : "🔒 Bloqueado";
+                  } else if (isSelectedAllocateLast) {
+                    statusShort = "⏳ Última Opção";
                   } else if (hasSameDaySelected) {
                     statusShort = "🔄 Saída no Dia";
                   } else if (isDirty) {
@@ -1788,11 +1795,18 @@ const FlatReservationCard = memo(function FlatReservationCard({
                 const isDirty = !isFutureCheckin && (cleaningStatus === "dirty" || Boolean(useStat && flatStat?.isDirty));
                 const isCleaningNow = !isFutureCheckin && (cleaningStatus === "cleaning_now" || Boolean(useStat && flatStat?.isCleaningNow));
                 const daysCount = flatStat?.monthOccupiedDays || 0;
+                const isLastResort = Boolean((f as any).isAllocateLast || flatStat?.isAllocateLast);
+                const lastResortReason = String((f as any).allocateLastReason || flatStat?.allocateLastReason || "").trim();
 
                 let stateBadgeText = `🟢 Vago & Limpo (${daysCount}d)`;
                 let stateBadgeClass = "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20";
                 let bestSuffix = "Vago & Limpo";
-                if (hasSameDayTurnover) {
+                if (isLastResort) {
+                  const shortReason = lastResortReason ? ` • ${lastResortReason.slice(0, 22)}${lastResortReason.length > 22 ? "…" : ""}` : "";
+                  stateBadgeText = `⏳ Última Opção${shortReason}`;
+                  stateBadgeClass = "text-[#E5C98B] bg-[#091E26] border border-[#C5A059]/60";
+                  bestSuffix = "Última Opção";
+                } else if (hasSameDayTurnover) {
                   stateBadgeText = `🔄 Saída no Dia (${daysCount}d)`;
                   stateBadgeClass = "text-amber-700 dark:text-amber-300 bg-amber-500/15 border border-amber-500/30";
                   bestSuffix = "Saída no Dia";
@@ -1892,6 +1906,39 @@ const FlatReservationCard = memo(function FlatReservationCard({
                 className="h-6 text-[10px] font-bold text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 px-2 border border-amber-500/30 rounded"
               >
                 Usar Apt {fairShareResult.bestFlatNumber}
+              </Button>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Aviso quando o Flat selecionado está marcado como "Por Último" (Última Opção) */}
+      {flat.flatId !== "auto" && Boolean((selectedFlatObj as any)?.isAllocateLast || fairShareStatForSelected?.isAllocateLast) && (() => {
+        const reasonTxt = String((selectedFlatObj as any)?.allocateLastReason || fairShareStatForSelected?.allocateLastReason || "Marcado para alocar por último");
+        const expDate = (selectedFlatObj as any)?.allocateLastExpectedDate || fairShareStatForSelected?.allocateLastExpectedDate || null;
+        const bestIsNormal = fairShareResult?.bestFlatId && String(fairShareResult.bestFlatId) !== String(flat.flatId) && !fairShareResult?.allStats?.find((s: any) => Number(s.flat?.id) === Number(fairShareResult.bestFlatId))?.isAllocateLast;
+        return (
+          <div className="p-2.5 bg-[#091E26] border border-[#C5A059]/60 rounded-xl flex items-center justify-between gap-2 text-xs text-slate-100">
+            <div className="flex items-start gap-2 min-w-0">
+              <span className="text-sm shrink-0 mt-0.5">⏳</span>
+              <div className="min-w-0">
+                <span className="font-bold text-[#E5C98B] block">
+                  Apt {selectedFlatObj?.number || flat.flatId} está marcado como ÚLTIMA OPÇÃO
+                </span>
+                <span className="text-[11px] text-slate-200 block">
+                  Motivo: <strong>{reasonTxt}</strong>
+                  {expDate ? ` • Previsão: ${String(expDate).slice(8, 10)}/${String(expDate).slice(5, 7)}/${String(expDate).slice(0, 4)}` : ""}
+                </span>
+              </div>
+            </div>
+            {bestIsNormal && (
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => onPatchFlat(flat.uid, { flatId: String(fairShareResult.bestFlatId), forceOverbooking: false }, { manualFlatSelect: true })}
+                className="h-7 text-[10px] font-bold bg-[#C5A059] hover:bg-[#E5C98B] text-[#091E26] border-0 shrink-0 px-2.5 rounded-lg"
+              >
+                Trocar p/ Apt {fairShareResult.bestFlatNumber}
               </Button>
             )}
           </div>
@@ -4112,7 +4159,7 @@ export default function PmsCalendar(props?: {
         ? await fetch(`/api/whatsapp/history/${encodeURIComponent(String(histItem.id))}/resend`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ sendMode: "text", phone: targetPhone })
+            body: JSON.stringify({ sendMode: "text", disableLinkPreview: true, phone: targetPhone })
           })
         : null
       if (!res || res.status === 404) {
@@ -4128,15 +4175,16 @@ export default function PmsCalendar(props?: {
             reservationCode: histItem?.reservationCode || selectedRes?.code || null,
             recipientName: histItem?.recipientName || histItem?.guestName || selectedRes?.guestName || "Hóspede",
             triggerEvent: histItem?.triggerEvent || "history_manual_resend",
-            sendMode: "text"
+            sendMode: "text",
+            disableLinkPreview: true
           })
         })
       }
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
         toast({
-          title: "Reenviado em Texto + Link!",
-          description: "Mensagem reenviada sem botões interativos para entrega garantida no WhatsApp."
+          title: "Reenviado em Texto Puro!",
+          description: "Mensagem completa + links reenviados via texto simples (/send-text) para entrega garantida no WhatsApp."
         })
         if (selectedRes) fetchCommunications(selectedRes.code || selectedRes.id)
       } else {
@@ -15777,12 +15825,19 @@ export default function PmsCalendar(props?: {
       const isDirty = !isFutureCheckin && (cleaningStatus === "dirty" || Boolean(flatStat?.isDirty))
       const isCleaningNow = !isFutureCheckin && (cleaningStatus === "cleaning_now" || Boolean(flatStat?.isCleaningNow))
       const daysCount = flatStat?.monthOccupiedDays || 0
+      const isLastResort = Boolean((f as any).isAllocateLast || flatStat?.isAllocateLast)
+      const lastResortReason = String((f as any).allocateLastReason || flatStat?.allocateLastReason || "").trim()
 
       let stateBadgeText = `🟢 Vago & Limpo (${daysCount}d)`
       let stateBadgeClass = "text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border border-emerald-500/20"
       let bestSuffix = "Vago & Limpo"
 
-      if (hasSameDayTurnover) {
+      if (isLastResort) {
+        const shortReason = lastResortReason ? ` • ${lastResortReason.slice(0, 22)}${lastResortReason.length > 22 ? "…" : ""}` : ""
+        stateBadgeText = `⏳ Última Opção${shortReason}`
+        stateBadgeClass = "text-[#E5C98B] bg-[#091E26] border border-[#C5A059]/60"
+        bestSuffix = "Última Opção"
+      } else if (hasSameDayTurnover) {
         stateBadgeText = `🔄 Saída no Dia • Ocupado (${daysCount}d)`
         stateBadgeClass = "text-amber-700 dark:text-amber-300 bg-amber-500/15 border border-amber-500/30"
         bestSuffix = "Saída no Dia"
@@ -16551,6 +16606,14 @@ export default function PmsCalendar(props?: {
                               <span className="font-black text-slate-900 dark:text-slate-100 text-xs tracking-tight whitespace-nowrap">
                                 Apt {flat.number}
                               </span>
+                              {Boolean((flat as any).isAllocateLast) && (
+                                <span
+                                  className="inline-flex items-center px-1 py-0.2 rounded text-[8.5px] font-black bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 whitespace-nowrap"
+                                  title={`⏳ ÚLTIMA OPÇÃO NA ALOCAÇÃO\nMotivo: ${(flat as any).allocateLastReason || "Marcado para alocar por último"}${(flat as any).allocateLastExpectedDate ? `\nPrevisão: ${String((flat as any).allocateLastExpectedDate).slice(8, 10)}/${String((flat as any).allocateLastExpectedDate).slice(5, 7)}/${String((flat as any).allocateLastExpectedDate).slice(0, 4)}` : ""}`}
+                                >
+                                  ⏳ Último
+                                </span>
+                              )}
                               {isMinibarPendingForCheckin && (
                                 <span
                                   className="inline-flex items-center px-1 py-0.2 rounded text-[8.5px] font-black bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/40 whitespace-nowrap"
@@ -24146,8 +24209,11 @@ export default function PmsCalendar(props?: {
                               const checkinBr = selectedRes.checkinDate ? String(selectedRes.checkinDate).substring(0, 10).split("-").reverse().join("/") : "";
                               const checkoutBr = selectedRes.checkoutDate ? String(selectedRes.checkoutDate).substring(0, 10).split("-").reverse().join("/") : "";
                               const guestsNum = resolveReservationGuestCount(selectedRes);
+                              const guestsText = `${guestsNum} ${guestsNum === 1 ? "pessoa" : "pessoas"}`;
+                              const isTwinB2b = Boolean(selectedRes.twinBeds || selectedRes.twoSingleBeds || String(selectedRes.bedType || "").toLowerCase().includes("solteiro") || String(selectedRes.bedType || "").toLowerCase().includes("twin") || String(selectedRes.bedPreference || "").toLowerCase().includes("solteiro") || selectedRes.bedPreference === "two_single");
+                              const bedText = (isTwinB2b ? "2 Camas de Solteiro" : "Cama de Casal") + (Boolean(selectedRes.extraMattress || guestsNum >= 3) ? " + Colchão Extra" : "");
                               const channelLbl = formatReservationChannelLabel(selectedRes);
-                              const msg = `Olá, *${agName}*! Tudo bem? 👋\n\nConfirmamos com muita satisfação a reserva *#${b2bNum}* para o(a) hóspede *${selectedRes.guestName}* no *Edifício Soho Residence Service* (*Flat ${selectedRes.flatNumber}*).\n\n📋 *Resumo da Reserva:*\n• Código: *#${b2bNum}*\n• Acomodação: *Flat ${selectedRes.flatNumber}*\n• Período: *${checkinBr} a ${checkoutBr}*\n• Total de Hóspedes: *${guestsNum}*\n• Canal da Reserva: *${channelLbl}*\n\n⚠️ *Importante — Dados do Hóspede para Liberação na Recepção:*\nComo ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (*Nome Completo, CPF, WhatsApp e E-mail*) pelo nosso link seguro para gerarmos a liberação na recepção e enviarmos as instruções de acesso:\n\n👉 ${url}\n\nRessaltamos gentilmente que *não é possível informar esses dados apenas na hora no balcão*, pois sem o cadastro prévio pelo link a recepção não conseguirá localizar a reserva nem liberar a entrada.`;
+                              const msg = `Olá, *${agName}*! Tudo bem? 👋\n\nConfirmamos com muita satisfação a reserva *#${b2bNum}* para o(a) hóspede *${selectedRes.guestName}* no *Edifício Soho Residence Service* (*Flat ${selectedRes.flatNumber}*).\n\n📋 *Resumo da Reserva:*\n• Código: *#${b2bNum}*\n• Acomodação: *Flat ${selectedRes.flatNumber}*\n• Período: *${checkinBr} a ${checkoutBr}*\n• Hóspedes: *${guestsText}* • *${bedText}*\n• Canal da Reserva: *${channelLbl}*\n\n⚠️ *Importante — Dados do Hóspede para Liberação na Recepção:*\nComo ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (*Nome Completo, CPF, WhatsApp e E-mail*) pelo nosso link seguro para gerarmos a liberação na recepção e enviarmos as instruções de acesso:\n\n👉 ${url}\n\nRessaltamos gentilmente que *não é possível informar esses dados apenas na hora no balcão*, pois sem o cadastro prévio pelo link a recepção não conseguirá localizar a reserva nem liberar a entrada.`;
                               const rawPhone = String(selectedRes.requesterInfo?.phone || selectedRes.requesterPhone || selectedRes.agencyAgentPhone || formAgencyAgentPhone || "");
                               const parts = rawPhone.split(/[\/;|,]+/).map(s => s.trim()).filter(Boolean);
                               const mobile = parts.find(p => p.replace(/\D/g, "").replace(/^55/, "").length === 11) || parts[0] || "";
@@ -24174,8 +24240,11 @@ export default function PmsCalendar(props?: {
                               const checkinBr = selectedRes.checkinDate ? String(selectedRes.checkinDate).substring(0, 10).split("-").reverse().join("/") : "";
                               const checkoutBr = selectedRes.checkoutDate ? String(selectedRes.checkoutDate).substring(0, 10).split("-").reverse().join("/") : "";
                               const guestsNum = resolveReservationGuestCount(selectedRes);
+                              const guestsText = `${guestsNum} ${guestsNum === 1 ? "pessoa" : "pessoas"}`;
+                              const isTwinB2b = Boolean(selectedRes.twinBeds || selectedRes.twoSingleBeds || String(selectedRes.bedType || "").toLowerCase().includes("solteiro") || String(selectedRes.bedType || "").toLowerCase().includes("twin") || String(selectedRes.bedPreference || "").toLowerCase().includes("solteiro") || selectedRes.bedPreference === "two_single");
+                              const bedText = (isTwinB2b ? "2 Camas de Solteiro" : "Cama de Casal") + (Boolean(selectedRes.extraMattress || guestsNum >= 3) ? " + Colchão Extra" : "");
                               const channelLbl = formatReservationChannelLabel(selectedRes);
-                              const msg = `Olá, *${agName}*! Tudo bem? 👋\n\nConfirmamos com muita satisfação a reserva *#${b2bNum}* para o(a) hóspede *${selectedRes.guestName}* no *Edifício Soho Residence Service* (*Flat ${selectedRes.flatNumber}*).\n\n📋 *Resumo da Reserva:*\n• Código: *#${b2bNum}*\n• Acomodação: *Flat ${selectedRes.flatNumber}*\n• Período: *${checkinBr} a ${checkoutBr}*\n• Total de Hóspedes: *${guestsNum}*\n• Canal da Reserva: *${channelLbl}*\n\n⚠️ *Importante — Dados do Hóspede para Liberação na Recepção:*\nComo ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (*Nome Completo, CPF, WhatsApp e E-mail*) pelo nosso link seguro para gerarmos a liberação na recepção e enviarmos as instruções de acesso:\n\n👉 ${url}\n\nRessaltamos gentilmente que *não é possível informar esses dados apenas na hora no balcão*, pois sem o cadastro prévio pelo link a recepção não conseguirá localizar a reserva nem liberar a entrada.`;
+                              const msg = `Olá, *${agName}*! Tudo bem? 👋\n\nConfirmamos com muita satisfação a reserva *#${b2bNum}* para o(a) hóspede *${selectedRes.guestName}* no *Edifício Soho Residence Service* (*Flat ${selectedRes.flatNumber}*).\n\n📋 *Resumo da Reserva:*\n• Código: *#${b2bNum}*\n• Acomodação: *Flat ${selectedRes.flatNumber}*\n• Período: *${checkinBr} a ${checkoutBr}*\n• Hóspedes: *${guestsText}* • *${bedText}*\n• Canal da Reserva: *${channelLbl}*\n\n⚠️ *Importante — Dados do Hóspede para Liberação na Recepção:*\nComo ainda não temos o contato direto do hóspede na reserva, pedimos que preencha antecipadamente os dados dele(a) (*Nome Completo, CPF, WhatsApp e E-mail*) pelo nosso link seguro para gerarmos a liberação na recepção e enviarmos as instruções de acesso:\n\n👉 ${url}\n\nRessaltamos gentilmente que *não é possível informar esses dados apenas na hora no balcão*, pois sem o cadastro prévio pelo link a recepção não conseguirá localizar a reserva nem liberar a entrada.`;
                               navigator.clipboard.writeText(msg);
                               toast({ title: "Mensagem + Link Copiados!", description: url });
                             }}
@@ -24207,7 +24276,7 @@ Confirmamos com muita satisfação a reserva #${selectedRes.b2bReservationNumber
 • Código: #${selectedRes.b2bReservationNumber || selectedRes.code}
 • Acomodação: Flat ${selectedRes.flatNumber}
 • Período: ${selectedRes.checkinDate ? String(selectedRes.checkinDate).substring(0, 10).split("-").reverse().join("/") : ""} a ${selectedRes.checkoutDate ? String(selectedRes.checkoutDate).substring(0, 10).split("-").reverse().join("/") : ""}
-• Total de Hóspedes: ${resolveReservationGuestCount(selectedRes)}
+• Hóspedes: ${resolveReservationGuestCount(selectedRes)} ${resolveReservationGuestCount(selectedRes) === 1 ? "pessoa" : "pessoas"} • ${(Boolean(selectedRes.twinBeds || selectedRes.twoSingleBeds || String(selectedRes.bedType || "").toLowerCase().includes("solteiro") || String(selectedRes.bedType || "").toLowerCase().includes("twin") || String(selectedRes.bedPreference || "").toLowerCase().includes("solteiro") || selectedRes.bedPreference === "two_single") ? "2 Camas de Solteiro" : "Cama de Casal") + (Boolean(selectedRes.extraMattress || resolveReservationGuestCount(selectedRes) >= 3) ? " + Colchão Extra" : "")}
 • Canal da Reserva: ${formatReservationChannelLabel(selectedRes)}
 
 ⚠️ IMPORTANTE — LIBERAÇÃO ANTECIPADA NA RECEPÇÃO:
@@ -25427,6 +25496,20 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
 
             {/* Conteúdo com Rolagem do Catálogo */}
             <form onSubmit={handleSaveFlatTags} className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+              {/* Controle Rápido: Deixar este Flat por Último na Alocação */}
+              {selectedFlatForTags && (
+                <FlatAllocateLastControl
+                  flat={selectedFlatForTags}
+                  compact
+                  onUpdated={(updatedFlat) => {
+                    if (updatedFlat) {
+                      setSelectedFlatForTags((prev: any) => (prev ? { ...prev, ...updatedFlat } : prev))
+                    }
+                    fetchData(false)
+                  }}
+                />
+              )}
+
               {/* Categorias Filtradas */}
               {AMENITY_CATEGORIES.filter(c => c.id !== "all").map(cat => {
                 if (amenityCategoryFilter !== "all" && amenityCategoryFilter !== cat.id) return null;

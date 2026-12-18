@@ -583,6 +583,14 @@ export default function LiveOperationsPanel() {
                           GIRO
                         </span>
                       )}
+                      {flat.isAllocateLast && (
+                        <span
+                          className="text-[7.5px] font-black bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/70 px-1 py-0 rounded uppercase"
+                          title={`⏳ ÚLTIMA OPÇÃO NA ALOCAÇÃO\nMotivo: ${flat.allocateLastReason || "Marcado para alocar por último"}${flat.allocateLastExpectedDate ? `\nPrevisão: ${String(flat.allocateLastExpectedDate).slice(8, 10)}/${String(flat.allocateLastExpectedDate).slice(5, 7)}/${String(flat.allocateLastExpectedDate).slice(0, 4)}` : ""}`}
+                        >
+                          ⏳ ÚLTIMO
+                        </span>
+                      )}
                     </div>
                     <span className={`text-[7px] xl:text-[8px] font-bold px-1 py-0.5 rounded truncate ${st.badge}`}>
                       {st.badgeText}
@@ -617,9 +625,19 @@ export default function LiveOperationsPanel() {
                         </p>
                       </div>
                     ) : (
-                      <p className="text-[9px] text-slate-400 font-medium truncate">
-                        {flat.shortType} • Livre
-                      </p>
+                      <div className="min-w-0">
+                        <p className="text-[9px] text-slate-400 font-medium truncate">
+                          {flat.shortType} • Livre
+                        </p>
+                        {flat.isAllocateLast && flat.allocateLastReason && (
+                          <p
+                            className="text-[8px] text-[#E5C98B] font-semibold truncate"
+                            title={flat.allocateLastReason}
+                          >
+                            ⏳ {flat.allocateLastReason}
+                          </p>
+                        )}
+                      </div>
                     )}
                   </div>
 

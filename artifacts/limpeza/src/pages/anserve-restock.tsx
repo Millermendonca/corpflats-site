@@ -1936,14 +1936,19 @@ export default function AnserveRestockPage() {
           }
 
           const newTot = Number(dataCorr.correction?.newDayTotal ?? dailyLaunchCalculation.totalAmount);
+          const autoConvCorr = Number(dataCorr.autoConvertedWaterCupsToCourtesy) || 0;
           toast({
             title:
               newTot <= 0.01
                 ? `Consumo do dia ${formatYmdToBr(launchDateYmd)} zerado! ✅`
                 : `Consumo do dia ${formatYmdToBr(launchDateYmd)} corrigido! ✅`,
-            description: dataCorr.whatsappCorrectionSent
-              ? `Novo total do dia: R$ ${newTot.toFixed(2)} • Mensagem explicando a correção enviada ao WhatsApp do hóspede!`
-              : `Novo total do dia: R$ ${newTot.toFixed(2)} atualizado no sistema.`
+            description:
+              (autoConvCorr > 0
+                ? `🎁 ${autoConvCorr} copo(s) d'água absorvido(s) automaticamente como cortesia (R$ 0,00). `
+                : "") +
+              (dataCorr.whatsappCorrectionSent
+                ? `Novo total do dia: R$ ${newTot.toFixed(2)} • Mensagem explicando a correção enviada ao WhatsApp do hóspede!`
+                : `Novo total do dia: R$ ${newTot.toFixed(2)} atualizado no sistema.`)
           });
           setLaunchModalFlat(null);
           fetchData();
@@ -2046,39 +2051,50 @@ export default function AnserveRestockPage() {
 
       const data = await res.json();
       if (res.ok && data.success) {
+        const autoConvLaunch = Number(data.autoConvertedWaterCupsToCourtesy) || 0;
+        const autoConvPrefix =
+          autoConvLaunch > 0
+            ? `🎁 ${autoConvLaunch} copo(s) d'água convertido(s) automaticamente para cortesia (R$ 0,00). `
+            : "";
+        const effectiveChargedAmt = Number(
+          data.inspection?.discrepancyTotalAmount ?? dailyLaunchCalculation.totalAmount
+        );
+        const hasEffectivePaidItems = effectiveChargedAmt > 0.01;
         toast({
-          title: isPostCheckout && consumedItemsList.length > 0
+          title: isPostCheckout && hasEffectivePaidItems
             ? "Conferência Final Pós-Checkout Concluída! ✅"
             : isUnoccupied
             ? unoccupiedLaunchMode === "internal_adjustment"
               ? `Ocorrência / Ajuste interno registrado no Flat ${launchModalFlat.flatNumber}! 🛠️`
               : `Consumo pós-checkout vinculado à reserva ${targetResCode}! 🔄`
-            : consumedItemsList.length === 0 && hasCourtesyCorrection
+            : !hasEffectivePaidItems && hasCourtesyCorrection
             ? `Cortesia corrigida na estadia! ✅`
-            : consumedItemsList.length === 0 && hasCourtesyConsumed
+            : !hasEffectivePaidItems && (hasCourtesyConsumed || autoConvLaunch > 0)
             ? `Consumo de cortesia salvo (${formatYmdToBr(launchDateYmd)})! 🎁`
             : `Consumo do dia ${formatYmdToBr(launchDateYmd)} lançado! ✅`,
-          description: isUnoccupied && !isUnoccupiedLinkLast
-            ? "Gravado no sistema e nos relatórios, sem disparar WhatsApp automático."
-            : isUnoccupiedLinkLast
-            ? data.whatsappSofiaAlertSent
-              ? `R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)} lançado em ${targetResCode} • Cobrança enviada automaticamente no WhatsApp do hóspede!`
-              : consumedItemsList.length === 0
-              ? `Cortesias atualizadas na reserva ${targetResCode} (R$ 0,00 • sem WhatsApp).`
-              : `R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)} vinculado à reserva ${targetResCode}.`
-            : data.whatsappSofiaAlertSent
-            ? data.postCheckoutNotificationType === "daily_summary"
-              ? `Resumo diário (R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)}) e link de acompanhamento enviados ao WhatsApp do(s) hóspede(s)!`
-              : data.postCheckoutNotificationType === "courtesy_only_no_charge"
-              ? "Aviso enviado no WhatsApp do hóspede informando que não houve consumo cobrável (apenas itens de cortesia)."
-              : data.postCheckoutNotificationType === "remaining_balance"
-              ? `Diferença do último dia lançada! Mensagem com o saldo restante (R$ ${Number(data.statement?.pendingBalance || 0).toFixed(2)}) enviada ao WhatsApp do hóspede!`
-              : `Total da estadia (R$ ${Number(data.statement?.pendingBalance || dailyLaunchCalculation.totalAmount).toFixed(2)}) enviado ao WhatsApp do hóspede com link de pagamento!`
-            : consumedItemsList.length === 0 && hasCourtesyCorrection
-            ? `Total atualizado para 💧 ${welcomeKitWaterConsumed}/2 • 🥜 ${welcomeKitPeanutsConsumed}/2 no Flat ${launchModalFlat.flatNumber} (R$ 0,00).`
-            : consumedItemsList.length === 0 && hasCourtesyConsumed
-            ? `Cortesia (R$ 0,00) registrada com sucesso no Flat ${launchModalFlat.flatNumber}.`
-            : `R$ ${dailyLaunchCalculation.totalAmount.toFixed(2)} adicionado ao extrato do Flat ${launchModalFlat.flatNumber}.`
+          description:
+            autoConvPrefix +
+            (isUnoccupied && !isUnoccupiedLinkLast
+              ? "Gravado no sistema e nos relatórios, sem disparar WhatsApp automático."
+              : isUnoccupiedLinkLast
+              ? data.whatsappSofiaAlertSent
+                ? `R$ ${effectiveChargedAmt.toFixed(2)} lançado em ${targetResCode} • Cobrança enviada automaticamente no WhatsApp do hóspede!`
+                : !hasEffectivePaidItems
+                ? `Cortesias atualizadas na reserva ${targetResCode} (R$ 0,00 • sem WhatsApp).`
+                : `R$ ${effectiveChargedAmt.toFixed(2)} vinculado à reserva ${targetResCode}.`
+              : data.whatsappSofiaAlertSent
+              ? data.postCheckoutNotificationType === "daily_summary"
+                ? `Resumo diário (R$ ${effectiveChargedAmt.toFixed(2)}) e link de acompanhamento enviados ao WhatsApp do(s) hóspede(s)!`
+                : data.postCheckoutNotificationType === "courtesy_only_no_charge"
+                ? "Aviso enviado no WhatsApp do hóspede informando que não houve consumo cobrável (apenas itens de cortesia)."
+                : data.postCheckoutNotificationType === "remaining_balance"
+                ? `Diferença do último dia lançada! Mensagem com o saldo restante (R$ ${Number(data.statement?.pendingBalance || 0).toFixed(2)}) enviada ao WhatsApp do hóspede!`
+                : `Total da estadia (R$ ${Number(data.statement?.pendingBalance || effectiveChargedAmt).toFixed(2)}) enviado ao WhatsApp do hóspede com link de pagamento!`
+              : !hasEffectivePaidItems && hasCourtesyCorrection
+              ? `Total atualizado para 💧 ${welcomeKitWaterConsumed}/2 • 🥜 ${welcomeKitPeanutsConsumed}/2 no Flat ${launchModalFlat.flatNumber} (R$ 0,00).`
+              : !hasEffectivePaidItems && (hasCourtesyConsumed || autoConvLaunch > 0)
+              ? `Cortesia (R$ 0,00) registrada com sucesso no Flat ${launchModalFlat.flatNumber}.`
+              : `R$ ${effectiveChargedAmt.toFixed(2)} adicionado ao extrato do Flat ${launchModalFlat.flatNumber}.`)
         });
         setLaunchModalFlat(null);
         fetchData();
@@ -4832,7 +4848,23 @@ export default function AnserveRestockPage() {
                                 aria-label={`${btnText} Copo d'Água`}
                                 aria-pressed={welcomeKitWaterConsumed === num}
                                 disabled={num > maxLaunchWater}
-                                onClick={() => setWelcomeKitWaterConsumed(num)}
+                                onClick={() => {
+                                  setWelcomeKitWaterConsumed(num);
+                                  const nextTotalCourtesyW = launchCourtesyCorrectionMode
+                                    ? num
+                                    : Math.min(2, savedLaunchWater + num);
+                                  const isInternalOnly = isLaunchUnoccupied && unoccupiedLaunchMode === "internal_adjustment";
+                                  if (!isInternalOnly && nextTotalCourtesyW < 2) {
+                                    const lockedPaidWater = launchPaidCorrectionMode
+                                      ? Math.max(0, Number(launchSavedDaySnapshot.paidMap["prod_agua_mineral_copo"] || 0))
+                                      : 0;
+                                    setLaunchedQuantities((prev) => {
+                                      const curPaidW = Number(prev["prod_agua_mineral_copo"] || 0);
+                                      if (curPaidW <= lockedPaidWater) return prev;
+                                      return { ...prev, prod_agua_mineral_copo: lockedPaidWater };
+                                    });
+                                  }
+                                }}
                                 className={`px-2 h-7 min-w-[28px] rounded-lg text-xs font-black transition-all disabled:opacity-30 disabled:cursor-not-allowed ${
                                   welcomeKitWaterConsumed === num
                                     ? "bg-sky-600 text-white shadow-xs"
@@ -5016,6 +5048,25 @@ export default function AnserveRestockPage() {
               )}
 
               {/* Lista de Produtos para Lançar Quantidade Consumida no Dia */}
+              {(() => {
+                const isListUnoccupied =
+                  launchModalFlat?.status === "livre" || launchModalFlat?.status === "entrada_hoje";
+                const isInternalModeList = isListUnoccupied && unoccupiedLaunchMode === "internal_adjustment";
+                const targetListSummary = isListUnoccupied
+                  ? unoccupiedLaunchMode === "link_last_reservation"
+                    ? launchModalFlat?.lastDepartedReservation?.welcomeKitSummary
+                    : null
+                  : launchModalFlat?.welcomeKitSummary;
+                const savedListWater = Math.min(2, Math.max(0, Number(targetListSummary?.waterCupsConsumed) || 0));
+                const maxListWaterToAdd = launchCourtesyCorrectionMode ? 2 : Math.max(0, 2 - savedListWater);
+                const effectiveCourtesyWaterSelected = launchCourtesyCorrectionMode
+                  ? welcomeKitWaterConsumed
+                  : Math.min(2, savedListWater + welcomeKitWaterConsumed);
+                const remainingCourtesyWaterCups = isInternalModeList
+                  ? 0
+                  : Math.max(0, 2 - effectiveCourtesyWaterSelected);
+
+                return (
               <div className="border border-border rounded-2xl overflow-hidden bg-card">
                 <div className="divide-y divide-border max-h-[42vh] overflow-y-auto overscroll-contain">
                   {dailyLaunchCalculation.rows.map(({ product: prod, qty, subtotal }) => {
@@ -5025,6 +5076,8 @@ export default function AnserveRestockPage() {
                     const savedPrevQty = launchPaidCorrectionMode
                       ? Math.max(0, Number(launchSavedDaySnapshot.qtyMap[prod.id] || 0))
                       : 0;
+                    const isWaterCupProd = prod.id === "prod_agua_mineral_copo";
+                    const waterCupCourtesyActive = isWaterCupProd && !isInternalModeList && remainingCourtesyWaterCups > 0;
 
                     return (
                       <div
@@ -5033,7 +5086,9 @@ export default function AnserveRestockPage() {
                           launchPaidCorrectionMode && qty !== savedPrevQty
                             ? "bg-amber-500/10"
                             : qty > 0
-                            ? "bg-sky-500/10"
+                            ? "bg-[#0F3D4C]/[0.06] dark:bg-[#C5A059]/10"
+                            : waterCupCourtesyActive
+                            ? "bg-amber-500/[0.04]"
                             : "bg-card"
                         }`}
                       >
@@ -5047,19 +5102,38 @@ export default function AnserveRestockPage() {
                                 ✓ {minLockedQty} pago
                               </Badge>
                             )}
+                            {isWaterCupProd && !isInternalModeList && (
+                              waterCupCourtesyActive ? (
+                                <Badge className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 text-[9px] px-1.5 py-0 h-4 font-bold">
+                                  🎁 Cortesia {effectiveCourtesyWaterSelected}/2 (R$ 0,00)
+                                </Badge>
+                              ) : (
+                                <Badge className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30 text-[9px] px-1.5 py-0 h-4 font-bold">
+                                  ✓ Cortesia 2/2 usada • extra R$ {Number(prod.price).toFixed(2)}
+                                </Badge>
+                              )
+                            )}
                           </div>
-                          <span className="text-[11px] text-muted-foreground">
-                            R$ {Number(prod.price).toFixed(2)} un. • Padrão no flat:{" "}
-                            <strong>{prod.defaultQuantity ?? 2} un.</strong>
-                            {launchPaidCorrectionMode && savedPrevQty > 0
-                              ? ` • Salvo: ${savedPrevQty}x`
-                              : ""}
+                          <span className="text-[11px] text-muted-foreground block">
+                            {waterCupCourtesyActive ? (
+                              <span className="text-[#0F3D4C] dark:text-[#E5C98B] font-semibold">
+                                Primeiros 2 copos da estadia são cortesia (faltam {remainingCourtesyWaterCups}/2) — tocar em + lança como cortesia R$ 0,00.
+                              </span>
+                            ) : (
+                              <>
+                                R$ {Number(prod.price).toFixed(2)} un. • Padrão no flat:{" "}
+                                <strong>{prod.defaultQuantity ?? 2} un.</strong>
+                                {launchPaidCorrectionMode && savedPrevQty > 0
+                                  ? ` • Salvo: ${savedPrevQty}x`
+                                  : ""}
+                              </>
+                            )}
                           </span>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
                           {qty > 0 && (
-                            <span className="text-xs font-black font-mono text-sky-600 dark:text-sky-400 mr-1">
+                            <span className="text-xs font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B] mr-1">
                               R$ {subtotal.toFixed(2)}
                             </span>
                           )}
@@ -5085,14 +5159,26 @@ export default function AnserveRestockPage() {
 
                           <button
                             type="button"
-                            aria-label={`Aumentar ${prod.name}`}
-                            onClick={() =>
+                            aria-label={
+                              waterCupCourtesyActive
+                                ? `Lançar 1 Copo d'Água como cortesia (${effectiveCourtesyWaterSelected + 1}/2)`
+                                : `Aumentar ${prod.name}`
+                            }
+                            onClick={() => {
+                              if (waterCupCourtesyActive) {
+                                setWelcomeKitWaterConsumed((prev) => Math.min(maxListWaterToAdd, prev + 1));
+                                return;
+                              }
                               setLaunchedQuantities((prev) => ({
                                 ...prev,
                                 [prod.id]: qty + 1
-                              }))
-                            }
-                            className="w-8 h-8 rounded-xl bg-sky-600 hover:bg-sky-500 text-white active:scale-95 flex items-center justify-center font-bold shadow-xs"
+                              }));
+                            }}
+                            className={`w-8 h-8 rounded-xl active:scale-95 flex items-center justify-center font-bold shadow-xs ${
+                              waterCupCourtesyActive
+                                ? "bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/60"
+                                : "bg-[#0F3D4C] hover:bg-[#091E26] text-white"
+                            }`}
                           >
                             <Plus className="w-3.5 h-3.5" aria-hidden="true" />
                           </button>
@@ -5118,7 +5204,7 @@ export default function AnserveRestockPage() {
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="text-base font-black font-mono text-sky-600 dark:text-sky-400">
+                    <span className="text-base font-black font-mono text-[#0F3D4C] dark:text-[#E5C98B]">
                       {launchModalFlat &&
                       (launchModalFlat.status === "livre" || launchModalFlat.status === "entrada_hoje") &&
                       unoccupiedLaunchMode === "internal_adjustment"
@@ -5128,6 +5214,8 @@ export default function AnserveRestockPage() {
                   </div>
                 </div>
               </div>
+                );
+              })()}
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">

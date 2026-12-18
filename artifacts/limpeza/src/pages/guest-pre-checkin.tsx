@@ -3995,7 +3995,17 @@ export default function GuestPreCheckin() {
               <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
                 <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Acomodação</span>
                 <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">Flat {reservation.flatNumber || reservation.flatId}</span>
-                <span className="text-[10px] text-[#5B6673] font-medium block mt-0.5">Soho Residence</span>
+                <span className="text-[10px] text-[#0F3D4C] font-semibold block mt-0.5">
+                  {(() => {
+                    if ((reservation as any)?.bedConfigLabel) return String((reservation as any).bedConfigLabel)
+                    const pref = String((reservation as any)?.bedPreference || "").toLowerCase()
+                    const bt = String((reservation as any)?.bedType || "").toLowerCase()
+                    const isTwin = Boolean((reservation as any)?.twoSingleBeds || (reservation as any)?.twinBeds || pref.includes("solteiro") || pref === "two_single" || pref === "twin" || bt.includes("solteiro") || bt.includes("twin"))
+                    const gNum = Math.max(1, Number(reservation.guestCount || reservation.adults) || 1)
+                    const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal"
+                    return Boolean((reservation as any)?.extraMattress || gNum >= 3) ? `${base} + Colchão Extra` : base
+                  })()}
+                </span>
               </div>
               <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
                 <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Check-in</span>
@@ -4009,7 +4019,12 @@ export default function GuestPreCheckin() {
               </div>
               <div className="bg-[#FAF7F2] border border-[#E7E0D5] p-3 rounded-2xl">
                 <span className="text-[10px] font-extrabold text-[#8C6D32] uppercase tracking-[0.12em] block">Hóspedes</span>
-                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">{reservation.guestCount || reservation.adults || 1} Pessoa(s)</span>
+                <span className="text-xs sm:text-sm font-extrabold text-[#091E26] block mt-0.5">
+                  {(() => {
+                    const gNum = Math.max(1, Number(reservation.guestCount || reservation.adults) || 1)
+                    return `${gNum} ${gNum === 1 ? "Pessoa" : "Pessoas"}`
+                  })()}
+                </span>
                 <span className="text-[10px] text-[#0F3D4C] font-semibold block mt-0.5">{formatChannelName(reservation.channel)}</span>
               </div>
             </div>

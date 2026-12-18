@@ -16,7 +16,8 @@ import {
   Webhook,
   Activity,
   SlidersHorizontal,
-  AlertTriangle
+  AlertTriangle,
+  MessageSquare
 } from "lucide-react";
 import { useLocation } from "wouter";
 import { navigateFromOverlay } from "@/lib/back-navigation";
@@ -65,7 +66,8 @@ interface ChannexDiagnostics {
     stateLength: number;
     propertySetupValid: boolean;
   } | null;
-  webhooks?: Array<{ id: string; callbackUrl: string; isActive: boolean; isSigned: boolean }>;
+  webhooks?: Array<{ id: string; callbackUrl: string; eventMask?: string; isActive: boolean; isSigned: boolean; sendData?: boolean; supportsMessages?: boolean }>;
+  messagesWebhookReady?: boolean;
   installedApps?: Array<{ id: string; code: string; isActive: boolean }>;
   channels?: Array<{ id: string; title: string; channel: string; isActive: boolean }>;
   unackedFeedCount?: number;
@@ -91,6 +93,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   const [mode, setMode] = useState<WbpIntegrationMode>(initialMode);
   const [isSavingMode, setIsSavingMode] = useState(false);
   const [isPolling, setIsPolling] = useState(false);
+  const [isSyncingMessages, setIsSyncingMessages] = useState(false);
   const [isSyncingAri, setIsSyncingAri] = useState(false);
   const [isSettingUp, setIsSettingUp] = useState(false);
   const [isSyncingChannelRules, setIsSyncingChannelRules] = useState(false);
@@ -221,9 +224,10 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
       if (data?.error) {
         toast({ title: "Aviso no Feed Channex", description: data.error });
       } else {
+        const capturedPhones = Number(data?.otaChatMessages?.capturedCount || 0);
         toast({
           title: "Feed de reservas consultado!",
-          description: `${data?.processedCount ?? 0} revisões processadas na Channex.io.`,
+          description: `${data?.processedCount ?? 0} revisões processadas na Channex.io${capturedPhones > 0 ? ` • ${capturedPhones} telefone(s) capturado(s) do chat OTA` : ""}.`,
         });
       }
       await loadChannexTelemetry();
@@ -232,6 +236,39 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
       toast({ title: "Consulta de revisões disparada" });
     } finally {
       setIsPolling(false);
+    }
+  };
+
+  const handleSyncOtaChatMessages = async () => {
+    setIsSyncingMessages(true);
+    try {
+      const res = await fetch("/api/wbp/channex/sync-messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repairWebhook: true, bypassSwitch: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        toast({
+          title: "Erro ao sincronizar chat OTA",
+          description: data?.error || "Não foi possível consultar mensagens na Channex.",
+          variant: "destructive",
+        });
+        return;
+      }
+      const captured = Number(data?.capturedCount || 0);
+      const scanned = Number(data?.scannedBookings || 0);
+      const repaired = Boolean(data?.webhookRepair?.updated);
+      toast({
+        title: captured > 0 ? `${captured} telefone(s) capturado(s) do chat OTA!` : "Varredura de Chat OTA concluída",
+        description: `${scanned} reserva(s) pendente(s) verificada(s)${repaired ? " • Webhook atualizado para receber evento 'message' em tempo real" : ""}.`,
+      });
+      await loadDiagnostics();
+      await onRefreshCentral();
+    } catch {
+      toast({ title: "Erro ao sincronizar mensagens do chat OTA", variant: "destructive" });
+    } finally {
+      setIsSyncingMessages(false);
     }
   };
 
@@ -425,6 +462,7 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
   };
 
   const activeWebhook = diagnostics?.webhooks?.find((w) => w.isActive);
+  const messagesWebhookReady = Boolean(diagnostics?.messagesWebhookReady ?? activeWebhook?.supportsMessages);
   const hasBookingCrs = Boolean(diagnostics?.installedApps?.some((a) => a.code === "booking_crs"));
   const hasPciApp = Boolean(diagnostics?.installedApps?.some((a) => a.code === "channex_pci"));
 
@@ -588,6 +626,17 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                 >
                   <CreditCard className="w-3.5 h-3.5 text-[#C5A059]" />
                   Reservas & Cartões PCI
+                </Button>
+
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleSyncOtaChatMessages}
+                  disabled={isSyncingMessages}
+                  className="justify-start gap-2 h-9 text-xs font-bold rounded-xl border-[#C5A059]/45 sm:col-span-2"
+                >
+                  <MessageSquare className={`w-3.5 h-3.5 text-[#0F3D4C] dark:text-[#E5C98B] ${isSyncingMessages ? "animate-pulse" : ""}`} />
+                  {isSyncingMessages ? "Varrendo Chat Airbnb / Booking..." : "Sincronizar Chat OTA (Capturar Telefones + Webhook)"}
                 </Button>
               </div>
 
@@ -825,6 +874,9 @@ export const ChannexSyncSheet: React.FC<ChannexSyncSheetProps> = ({
                 </Badge>
                 <Badge variant="outline" className={`text-[10px] ${activeWebhook ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "border-amber-500/40 text-amber-700"}`}>
                   Webhook: {activeWebhook ? (activeWebhook.isSigned ? "Ativo + HMAC" : "Ativo") : "Não registrado"}
+                </Badge>
+                <Badge variant="outline" className={`text-[10px] ${messagesWebhookReady ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "border-amber-500/40 text-amber-700"}`}>
+                  Chat OTA: {messagesWebhookReady ? "Evento 'message' OK" : "Sem evento 'message'"}
                 </Badge>
                 <Badge variant="outline" className={`text-[10px] ${hasBookingCrs ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-300" : "text-muted-foreground"}`}>
                   Booking CRS: {hasBookingCrs ? "Ativo" : "Inativo"}

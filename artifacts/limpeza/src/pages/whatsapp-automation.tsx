@@ -282,7 +282,13 @@ const TAG_GROUPS = [
       { tag: "{{horario_checkin}}", label: "Horário Check-in", example: "14:00" },
       { tag: "{{horario_checkout}}", label: "Horário Check-out", example: "12:00" },
       { tag: "{{num_hospedes}}", label: "Qtd. Hóspedes", example: "2" },
+      { tag: "{{qtd_pessoas}}", label: "Hóspedes (ex.: 2 pessoas)", example: "2 pessoas" },
+      { tag: "{{qtd_flats}}", label: "Qtd. Flats (ex.: 1 flat)", example: "1 flat" },
+      { tag: "{{tipo_cama}}", label: "Tipo de Cama (1 Queen / 2 Solteiro)", example: "1 Cama Queen" },
+      { tag: "{{tipo_cama_cotacao}}", label: "Tipo de Cama na Cotação (com * se Queen)", example: "1 Cama Queen*" },
+      { tag: "{{nota_cama_queen}}", label: "Nota de Rodapé Cama Queen (Condicional)", example: "_*A cama Queen pode ser composta por 2 camas de solteiro unidas, como é comum em hotéis._" },
       { tag: "{{num_diarias}}", label: "Qtd. Diárias", example: "2" },
+      { tag: "{{rotulo_diarias}}", label: "Rótulo Diária(s)", example: "diárias" },
       { tag: "{{status_cafe}}", label: "Café da Manhã", example: "Incluso" },
       { tag: "{{aviso_cafe_exclusivo_flat}}", label: "Aviso Café no Flat (Condicional)", example: "☕ *Sobre o seu Café da Manhã:* informamos que em nossas hospedagens o café da manhã é servido *exclusivamente no flat* (no conforto da sua acomodação)." },
       { tag: "{{valor_total}}", label: "Valor Total", example: "R$ 450,00" },
@@ -309,6 +315,12 @@ const TAG_GROUPS = [
     category: "💳 Pagamento & PIX",
     tags: [
       { tag: "{{valor_total}}", label: "Valor Total da Reserva", example: "R$ 450,00" },
+      { tag: "{{bloco_valores_cotacao}}", label: "Bloco Valores Cotação (PIX/Cartão + Média Diária)", example: "• PIX (-5%): *R$ 450,00* _(média de R$ 225,00/diária)_\n• Cartão de Crédito: *R$ 473,68* _(média de R$ 236,84/diária)_" },
+      { tag: "{{media_diaria_pix}}", label: "Valor Médio por Diária (PIX)", example: "R$ 225,00" },
+      { tag: "{{media_diaria_cartao}}", label: "Valor Médio por Diária (Cartão)", example: "R$ 236,84" },
+      { tag: "{{cabecalho_confirmacao_pagamento}}", label: "Cabeçalho Pós-Pagamento (Enxuto/Hóspede)", example: "Seu pagamento de *R$ 450,00* (*PIX*) foi confirmado e sua reserva na *CorpFlats* está garantida!" },
+      { tag: "{{resumo_confirmacao_pagamento}}", label: "Resumo Pós-Pagamento (Enxuto/Hóspede Distinto)", example: "🔑 *Flat 113* • *RES-113-0034*\n• *Período:* 03/09/2026 a 05/09/2026" },
+      { tag: "{{instrucao_checkin_pos_pagamento}}", label: "Bloco Check-in Online & Recepção (Pós-Pagto)", example: "🏨 *Como funciona o Check-in:*\nFaça o *Check-in Online* pelo botão abaixo para liberar sua entrada..." },
       { tag: "{{valor_pago}}", label: "Quanto foi Pago", example: "R$ 200,00" },
       { tag: "{{quanto_falta}}", label: "Quanto Falta Pagar", example: "R$ 250,00" },
       { tag: "{{saldo_restante}}", label: "Saldo Restante", example: "R$ 250,00" },
@@ -2616,17 +2628,106 @@ export default function WhatsappAutomation() {
       "{{horario_checkin}}": "14:00",
       "{{horario_checkout}}": "12:00",
       "{{num_hospedes}}": String(targetRes.id ? resolveReservationGuestCount(targetRes) : 2),
-      "{{num_diarias}}": "2",
+      "{{rotulo_pessoas}}": (targetRes.id ? resolveReservationGuestCount(targetRes) : 2) === 1 ? "pessoa" : "pessoas",
+      "{{qtd_pessoas}}": (() => {
+        const n = targetRes.id ? resolveReservationGuestCount(targetRes) : 2
+        return `${n} ${n === 1 ? "pessoa" : "pessoas"}`
+      })(),
+      "{{tipo_cama}}": (() => {
+        const pref = String(targetRes?.bedPreference || "").toLowerCase().trim()
+        const bt = String(targetRes?.bedType || "").toLowerCase().trim()
+        const isTwin = Boolean(targetRes?.twoSingleBeds || targetRes?.twinBeds || pref.includes("solteiro") || pref === "two_single" || pref === "twin" || bt.includes("solteiro") || bt.includes("twin"))
+        const n = targetRes.id ? resolveReservationGuestCount(targetRes) : 2
+        const base = isTwin ? "2 Camas de Solteiro" : "1 Cama Queen"
+        return Boolean(targetRes?.extraMattress || n >= 3) ? `${base} + Colchão Extra` : base
+      })(),
+      "{{configuracao_cama}}": (() => {
+        const pref = String(targetRes?.bedPreference || "").toLowerCase().trim()
+        const bt = String(targetRes?.bedType || "").toLowerCase().trim()
+        const isTwin = Boolean(targetRes?.twoSingleBeds || targetRes?.twinBeds || pref.includes("solteiro") || pref === "two_single" || pref === "twin" || bt.includes("solteiro") || bt.includes("twin"))
+        const n = targetRes.id ? resolveReservationGuestCount(targetRes) : 2
+        const base = isTwin ? "2 Camas de Solteiro" : "1 Cama Queen"
+        return Boolean(targetRes?.extraMattress || n >= 3) ? `${base} + Colchão Extra` : base
+      })(),
+      "{{tipo_cama_cotacao}}": (() => {
+        const pref = String(targetRes?.bedPreference || "").toLowerCase().trim()
+        const bt = String(targetRes?.bedType || "").toLowerCase().trim()
+        const isTwin = Boolean(targetRes?.twoSingleBeds || targetRes?.twinBeds || pref.includes("solteiro") || pref === "two_single" || pref === "twin" || bt.includes("solteiro") || bt.includes("twin"))
+        const n = targetRes.id ? resolveReservationGuestCount(targetRes) : 2
+        const base = isTwin ? "2 Camas de Solteiro" : "1 Cama Queen*"
+        return Boolean(targetRes?.extraMattress || n >= 3) ? `${base} + Colchão Extra` : base
+      })(),
+      "{{nota_cama_queen}}": (() => {
+        const pref = String(targetRes?.bedPreference || "").toLowerCase().trim()
+        const bt = String(targetRes?.bedType || "").toLowerCase().trim()
+        const isTwin = Boolean(targetRes?.twoSingleBeds || targetRes?.twinBeds || pref.includes("solteiro") || pref === "two_single" || pref === "twin" || bt.includes("solteiro") || bt.includes("twin"))
+        return isTwin ? "" : "\n\n_*A cama Queen pode ser composta por 2 camas de solteiro unidas, como é comum em hotéis._"
+      })(),
+      "{{qtd_flats}}": "1 flat",
+      "{{qtd_quartos}}": "1 flat",
+      "{{num_diarias}}": (() => {
+        if (targetRes.checkinDate && targetRes.checkoutDate) {
+          const diff = Math.round((new Date(targetRes.checkoutDate).getTime() - new Date(targetRes.checkinDate).getTime()) / (1000 * 60 * 60 * 24))
+          if (diff > 0) return String(diff)
+        }
+        return "2"
+      })(),
+      "{{rotulo_diarias}}": (() => {
+        if (targetRes.checkinDate && targetRes.checkoutDate) {
+          const diff = Math.round((new Date(targetRes.checkoutDate).getTime() - new Date(targetRes.checkinDate).getTime()) / (1000 * 60 * 60 * 24))
+          if (diff === 1) return "diária"
+        }
+        return "diárias"
+      })(),
       "{{valor_total}}": fmtTotal,
       "{{valor_pago}}": fmtPaid,
       "{{quanto_falta}}": fmtPending,
+      "{{quanto_falta_cartao}}": (Math.round(((pendingAmount > 0 ? pendingAmount : totalAmount) / 0.95) * 100) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" }),
       "{{saldo_restante}}": fmtPending,
+      "{{media_diaria_pix}}": (() => {
+        const nightsPrev = (targetRes.checkinDate && targetRes.checkoutDate)
+          ? Math.max(1, Math.round((new Date(targetRes.checkoutDate).getTime() - new Date(targetRes.checkinDate).getTime()) / (1000 * 60 * 60 * 24)) || 2)
+          : 2
+        return (Math.round((totalAmount / nightsPrev) * 100) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+      })(),
+      "{{media_diaria_cartao}}": (() => {
+        const nightsPrev = (targetRes.checkinDate && targetRes.checkoutDate)
+          ? Math.max(1, Math.round((new Date(targetRes.checkoutDate).getTime() - new Date(targetRes.checkinDate).getTime()) / (1000 * 60 * 60 * 24)) || 2)
+          : 2
+        const cardTotPrev = Math.round((totalAmount / 0.95) * 100) / 100
+        return (Math.round((cardTotPrev / nightsPrev) * 100) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+      })(),
+      "{{bloco_valores_cotacao}}": (() => {
+        const nightsPrev = (targetRes.checkinDate && targetRes.checkoutDate)
+          ? Math.max(1, Math.round((new Date(targetRes.checkoutDate).getTime() - new Date(targetRes.checkinDate).getTime()) / (1000 * 60 * 60 * 24)) || 2)
+          : 2
+        const pixTotPrev = pendingAmount > 0.01 ? pendingAmount : totalAmount
+        const cardTotPrev = Math.round((pixTotPrev / 0.95) * 100) / 100
+        const avgPix = (Math.round((totalAmount / nightsPrev) * 100) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+        const avgCard = (Math.round(((totalAmount / 0.95) / nightsPrev) * 100) / 100).toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+        const fmtPixP = pixTotPrev.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+        const fmtCardP = cardTotPrev.toLocaleString("pt-BR", { style: "currency", currency: "BRL" })
+        const sufPix = nightsPrev > 1 ? ` _(média de ${avgPix}/diária)_` : ""
+        const sufCard = nightsPrev > 1 ? ` _(média de ${avgCard}/diária)_` : ""
+        return `• PIX (-5%): *${fmtPixP}*${sufPix}\n• Cartão de Crédito: *${fmtCardP}*${sufCard}`
+      })(),
+      "{{aviso_validade_pre_reserva}}": `\n⏰ *Prazo da pré-reserva:* válida até *hoje às 16:00 (2 horas)*. Após esse prazo, a disponibilidade é liberada automaticamente.`,
+      "{{validade_pre_reserva}}": "hoje às 16:00 (2 horas)",
+      "{{tempo_restante_pre_reserva}}": "30 minutos",
+      "{{cabecalho_confirmacao_pagamento}}": `Seu pagamento de *${fmtPaid || fmtTotal}* (*PIX*) foi confirmado e sua reserva na *CorpFlats* está garantida!`,
+      "{{resumo_confirmacao_pagamento}}": `🔑 *Flat ${targetRes.flatNumber || "113"}* • *${code}*\n• *Período:* ${targetRes.checkinDate ? targetRes.checkinDate.split("-").reverse().join("/") : "03/09/2026"} a ${targetRes.checkoutDate ? targetRes.checkoutDate.split("-").reverse().join("/") : "05/09/2026"}`,
+      "{{instrucao_checkin_pos_pagamento}}": `🏨 *Como funciona o Check-in:*\nFaça o *Check-in Online* pelo botão abaixo para liberar sua entrada. Na chegada, basta se identificar na recepção 24h e retirar a chave do *Flat ${targetRes.flatNumber || "113"}*.\n\n🎁 *Benefício Exclusivo — Early Check-in a partir das 10:00:*\nCheck-in oficial *a partir das 14:00*. Reservas diretas contam com entrada antecipada às 10:00 como *cortesia ESTRITAMENTE MEDIANTE DISPONIBILIDADE* (após saída anterior e limpeza; avisaremos por aqui!).\n\n📍 Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ\n\nEnviei também o *Manual do Hóspede (PDF)* em anexo. Adiante seu *Check-in Online* ou acompanhe tudo pelo portal abaixo:`,
+      "{{cabecalho_sameday_confirmacao}}": `Seu pagamento de *${fmtPaid || fmtTotal}* (*PIX*) foi confirmado e sua reserva na *CorpFlats* para *HOJE* está garantida!`,
+      "{{instrucao_portaria_sameday}}": `🏨 *Como funciona o Check-in:* após concluir o *Check-in Online* pelo botão abaixo, basta se identificar na recepção 24h com seu nome e retirar a chave do *Flat ${targetRes.flatNumber || "113"}*.`,
+      "{{status_liberacao_flat_hoje}}": `✨ *Status do Flat ${targetRes.flatNumber || "113"}:* *Limpo e Liberado para Entrada Imediata!* 🔑`,
+      "{{mensagem_cafe_incluso}}": (targetRes.includeBreakfast !== undefined ? Boolean(targetRes.includeBreakfast) : targetRes.ratePlan === "with_breakfast") ? "🥐 *Café Incluso:* Servido exclusivamente no seu flat!" : "",
+      "{{instrucao_checkin_ou_chegada}}": `👉 *Pré-Check-in Digital Obrigatório:* Preencha pelo botão abaixo para liberar sua entrada na portaria:`,
       "{{status_confirmacao}}": isPreReserva ? "Pré-Reserva" : "Confirmada",
       "{{status_pagamento}}": isPaidInFull ? "Confirmado / Pago" : (paidAmount > 0 ? "Sinal Pago" : "Pendente"),
       "{{chave_pix}}": "47.964.813/0001-65",
       "{{titular_pix}}": "CorpFlats Hospedagem",
       "{{instrucao_saldo}}": pendingAmount > 0 ? `ℹ️ *Aviso de Pagamento:* Resta o saldo de ${fmtPending} a acertar no check-in.` : "",
-      "{{instrucao_pagamento}}": `Para garantir e confirmar sua acomodação, efetue o pagamento via PIX ou cartão pelo portal do hóspede:\n👉 https://corpflats.com.br/minha-reserva/${code}`,
+      "{{instrucao_pagamento}}": `Para confirmar sua reserva, use os botões abaixo:`,
       "{{canal_reserva}}": formatReservationChannelLabel(targetRes),
       "{{nome_hotel}}": "CorpFlats - Soho Residence",
       "{{endereco_hotel}}": "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ",

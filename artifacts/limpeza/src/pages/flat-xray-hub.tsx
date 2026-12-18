@@ -32,6 +32,7 @@ import ServiceOrders from "@/pages/service-orders";
 import Tasks from "@/pages/tasks";
 import Observations from "@/pages/observations";
 import SurveysPage from "@/pages/surveys";
+import { FlatAllocateLastControl } from "@/components/flat-allocate-last-control";
 import {
   Activity,
   Wrench,
@@ -140,6 +141,10 @@ export interface FlatXrayItem {
   bedType: "casal" | "solteiro_duplo" | "";
   hasMicrowave: boolean;
   notes: string;
+  isAllocateLast?: boolean;
+  allocateLastReason?: string;
+  allocateLastExpectedDate?: string | null;
+  allocateLast?: any;
   technicalSheet: TechnicalSheet;
   serviceCoverage: Record<string, ServiceCoverageItem>;
   itemsOutside: any[];
@@ -299,6 +304,8 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
   const [diaryIsRemovedItem, setDiaryIsRemovedItem] = useState(false);
   const [diaryItemRemoved, setDiaryItemRemoved] = useState("");
   const [diaryItemDestination, setDiaryItemDestination] = useState("");
+  const [diaryAllocateLast, setDiaryAllocateLast] = useState(false);
+  const [diaryAllocateLastExpectedDate, setDiaryAllocateLastExpectedDate] = useState("");
 
   const openNewDiaryModal = (opts?: {
     flatIds?: number[];
@@ -319,6 +326,8 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
     setDiaryIsRemovedItem(isRemoved);
     setDiaryItemRemoved(isRemoved ? "Cortina / Blackout" : "");
     setDiaryItemDestination(isRemoved ? "Lavanderia Externa" : "");
+    setDiaryAllocateLast(false);
+    setDiaryAllocateLastExpectedDate("");
     setDiaryModalOpen(true);
   };
 
@@ -353,6 +362,8 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
           status: diaryIsRemovedItem ? "in_progress_outside" : "done",
           itemRemoved: diaryIsRemovedItem ? diaryItemRemoved.trim() || diaryTitle.trim() : null,
           itemDestination: diaryIsRemovedItem ? diaryItemDestination.trim() || "Lavanderia / Manutenção" : null,
+          allocateLast: diaryIsRemovedItem ? diaryAllocateLast : false,
+          allocateLastExpectedDate: diaryIsRemovedItem && diaryAllocateLast && diaryAllocateLastExpectedDate ? diaryAllocateLastExpectedDate : null,
         }),
       });
       if (!res.ok) {
@@ -361,13 +372,20 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
       }
       return res.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/flats"] });
       setDiaryModalOpen(false);
       setBatchSelectedFlatIds([]);
+      const impactCount = Array.isArray(data?.allocateLastImpacts)
+        ? data.allocateLastImpacts.reduce((acc: number, x: any) => acc + (x.upcomingReservations?.length || 0), 0)
+        : 0;
       toast({
         title: diaryIsRemovedItem ? "Retirada de item registrada!" : "Execução registrada no Diário!",
-        description: `Histórico atualizado em ${diaryFlatIds.length} flat(s).`,
+        description:
+          diaryIsRemovedItem && diaryAllocateLast
+            ? `Flat(s) marcado(s) como Última Opção até devolver o item.${impactCount > 0 ? ` Atenção: há ${impactCount} reserva(s) futura(s) — abra o prontuário do flat para remanejar em 1 clique.` : ""}`
+            : `Histórico atualizado em ${diaryFlatIds.length} flat(s).`,
       });
     },
     onError: (err: any) => {
@@ -391,11 +409,14 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
       if (!res.ok) throw new Error("Falha ao registrar devolução do item.");
       return res.json();
     },
-    onSuccess: () => {
+    onSuccess: (data: any) => {
       queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/flats"] });
       toast({
         title: "Item devolvido e reinstalado no Flat!",
-        description: "O alerta de item fora do flat foi concluído no diário.",
+        description: data?.flatAllocateLastRestored
+          ? "Alerta concluído e o flat voltou automaticamente ao rodízio normal de alocação!"
+          : "O alerta de item fora do flat foi concluído no diário.",
       });
     },
   });
@@ -1224,6 +1245,7 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                   const dedetCov = flat.serviceCoverage?.["dedetizacao"];
                   const cortinaCov = flat.serviceCoverage?.["lavagem_cortina"];
                   const hasAlerts =
+                    Boolean(flat.isAllocateLast) ||
                     (flat.itemsOutside?.length || 0) > 0 ||
                     (flat.openIssues?.length || 0) > 0 ||
                     (flat.aiSuggestionIssues?.length || 0) > 0 ||
@@ -1294,6 +1316,14 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                         {/* Alertas Ativos do Flat (Item fora, Avaria aberta, Preventiva vencida) */}
                         {hasAlerts && (
                           <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {flat.isAllocateLast && (
+                              <Badge
+                                className="bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 text-[10px] font-bold px-2 py-0.5 rounded-lg"
+                                title={flat.allocateLastReason || "Última opção na alocação"}
+                              >
+                                ⏳ Última Opção{flat.allocateLastReason ? `: ${flat.allocateLastReason.slice(0, 28)}${flat.allocateLastReason.length > 28 ? "…" : ""}` : ""}
+                              </Badge>
+                            )}
                             {(flat.itemsOutside || []).map((item: any) => (
                               <Badge
                                 key={item.id}
@@ -1552,6 +1582,16 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                 {/* ── SUB-ABA 1: DIÁRIO & LINHA DO TEMPO UNIFICADA DO FLAT ── */}
                 {prontuarioTab === "timeline" && (
                   <div className="space-y-4 py-3">
+                    {/* Controle Rápido: Prioridade "Por Último" deste Flat */}
+                    <FlatAllocateLastControl
+                      flat={selectedFlat}
+                      compact
+                      onUpdated={() => {
+                        refetchXray();
+                        queryClient.invalidateQueries({ queryKey: ["/api/flats"] });
+                      }}
+                    />
+
                     {/* Resumo de Cobertura Oficial neste Flat */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                       {catalog.slice(0, 8).map((cat) => {
@@ -2311,6 +2351,32 @@ export default function FlatXrayHub({ defaultTab }: { defaultTab?: HubTabId } = 
                       placeholder="Ex: Lavanderia Externa, Assistência..."
                       className="h-8 text-xs bg-background rounded-lg"
                     />
+                  </div>
+                  <div className="sm:col-span-2 pt-2 border-t border-amber-400/40 space-y-2">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={diaryAllocateLast}
+                        onChange={(e) => setDiaryAllocateLast(e.target.checked)}
+                        className="mt-0.5 rounded border-border w-4 h-4 accent-[#0F3D4C]"
+                      />
+                      <span className="text-xs font-bold text-[#091E26] dark:text-[#E5C98B] leading-snug">
+                        ⏳ Deixar flat por último na alocação até devolver este item (continua vendável, mas só entra se não houver outro flat normal livre)
+                      </span>
+                    </label>
+                    {diaryAllocateLast && (
+                      <div className="flex items-center gap-2 pl-6">
+                        <Label className="text-[11px] font-semibold text-amber-950 dark:text-amber-200 shrink-0">
+                          Previsão de devolução (opcional):
+                        </Label>
+                        <Input
+                          type="date"
+                          value={diaryAllocateLastExpectedDate}
+                          onChange={(e) => setDiaryAllocateLastExpectedDate(e.target.value)}
+                          className="h-8 text-xs bg-background rounded-lg w-40"
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

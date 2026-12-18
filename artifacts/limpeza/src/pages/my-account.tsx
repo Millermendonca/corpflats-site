@@ -11,7 +11,7 @@ import {
   User, Shield, Key, KeyRound, Fingerprint, Calendar, Car, Briefcase, 
   Trash2, Download, CheckCircle2, AlertTriangle, LogOut, ArrowRight, 
   ExternalLink, Lock, Eye, EyeOff, Save, Check, Smartphone, Globe, MapPin,
-  Wallet, Receipt, Building2, FileText, FileCode2, Search, Clock
+  Wallet, Receipt, Building2, FileText, FileCode2, Search, Clock, Users, BedDouble
 } from "lucide-react"
 import { 
   getCurrentSession, updateAccountProfile, changeAccountPassword, 
@@ -1339,6 +1339,24 @@ export default function MyAccount() {
                         r.guestPortalUrl || `/minha-reserva/${encodeURIComponent(resCodeDisplay)}`
                       const requesterPortalPath = r.portalUrl || guestPortalPath
                       const isDualRole = Boolean(r.isRequesterRole && r.isGuestRole)
+                      const resGuestCount = Math.max(1, Number(r.guestCount || r.adults) || 1)
+                      const resBedLabel = (() => {
+                        if (r.bedConfigLabel && String(r.bedConfigLabel).trim()) return String(r.bedConfigLabel).trim()
+                        const pref = String(r.bedPreference || "").toLowerCase().trim()
+                        const bt = String(r.bedType || "").toLowerCase().trim()
+                        const isTwin = Boolean(
+                          r.twoSingleBeds ||
+                          r.twinBeds ||
+                          pref.includes("solteiro") ||
+                          pref === "two_single" ||
+                          pref === "twin" ||
+                          bt.includes("solteiro") ||
+                          bt.includes("twin") ||
+                          bt === "two_single"
+                        )
+                        const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal"
+                        return Boolean(r.extraMattress || resGuestCount >= 3) ? `${base} + Colchão Extra` : base
+                      })()
 
                       return (
                         <div
@@ -1373,6 +1391,16 @@ export default function MyAccount() {
                                 )}
                                 <span className="font-bold text-xs text-slate-800 dark:text-slate-200">
                                   {formatDateBrShort(r.checkinDate || r.checkIn)} até {formatDateBrShort(r.checkoutDate || r.checkOut)}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B]">
+                                  <Users className="w-3 h-3 text-[#C5A059] shrink-0" aria-hidden="true" />
+                                  <span>{resGuestCount} {resGuestCount === 1 ? "pessoa" : "pessoas"}</span>
+                                </span>
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-bold text-[#0F3D4C] dark:text-[#E5C98B]">
+                                  <BedDouble className="w-3 h-3 text-[#C5A059] shrink-0" aria-hidden="true" />
+                                  <span>{resBedLabel}</span>
                                 </span>
                               </div>
                               <p className="text-[11px] text-slate-500 break-words">

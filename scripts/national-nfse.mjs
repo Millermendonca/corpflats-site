@@ -415,15 +415,17 @@ export const TAX_CATALOG = {
     empresa: "Rental Miller's LTDA",
     cnpjPrestador: "47.964.813/0001-65",
     inscricaoMunicipal: "142591",
-    cnae: "5510-8/01", // Hotéis e similares
-    codigoTributacaoNacional: "09.02.02", // Hospedagens e congêneres (padrão ADN Rental Miller's)
-    codigoTributacaoMunicipal: "006",
-    codigoItemListaServico: "09.02",
-    codigoNbs: "1.0101.10.00",
-    cNBS: "101011000", // Nota Técnica 008: Nomenclatura Brasileira de Serviços (Hospedagem em hotéis e similares)
-    cIndOp: "100301", // Nota Técnica 008: Código Indicador da Operação (Prestação de serviço no estabelecimento)
-    cstIbsCbs: "200", // Nota Técnica 008: Código de Situação Tributária (CST-IBS/CBS)
-    cClassTrib: "200051", // Nota Técnica 008: Classificação Tributária (ClassTrib)
+    cnae: "5510-8/02", // Apart-hotéis (CNAE cadastrado no CNPJ da Rental Miller's LTDA)
+    codigoTributacaoNacional: "09.01.04", // Hospedagem em apart-service condominiais, flat, apart-hotéis, residence-service e congêneres
+    codigoTributacaoMunicipal: "001", // Apart-Hotéis (parametrizado no ADN Campos dos Goytacazes 3301009: 09.01.04.001)
+    codigoTributacaoMunicipioGiss: "551080200", // Código municipal 9 dígitos (fallback GISS)
+    codigoItemListaServico: "09.01",
+    codigoNbs: "1.0303.11.00",
+    cNBS: "103031100", // NBS 2.0: Serviços de hospedagem em quartos/unidades para visitantes com serviços diários de faxina
+    cIndOp: "030101", // Anexo VII/VIII (LC 214/2025 art. 11, III): Serviço prestado fisicamente / fruído presencialmente por PF
+    cstIbsCbs: "200", // CST-IBS/CBS: Alíquota reduzida (Regime Específico Hotelaria - redução de 40%, art. 281 LC 214/2025)
+    cClassTrib: "200048", // ClassTrib oficial: Hotelaria, Parques de Diversão e Parques Temáticos
+    cAtvSN: "07", // NT 009 (Simples Nacional): Prestação de serviços com incidência de ISS tributados pelo Anexo III
     indTotTrib: 0, // Decreto 8.264/2014 (Lei 12.741/2012): Indicador de opção pelo não destaque (Simples Nacional)
     opSimpNac: 3, // 3 = Optante Simples Nacional ME/EPP (Anexo I SNNFSe)
     regApTribSN: 1, // 1 = Apuração dos tributos federais e municipal pelo SN
@@ -435,6 +437,107 @@ export const TAX_CATALOG = {
     padraoDescricao: "SERVIÇOS DE HOSPEDAGEM EM FLAT MOBILIADO COM WI-FI, ENERGIA E LIMPEZA INCLUSA."
   }
 };
+
+export function formatCodigoTributacaoNacional(raw = "090104") {
+  const d = onlyDigits(raw);
+  if (d.length === 6) return `${d.slice(0, 2)}.${d.slice(2, 4)}.${d.slice(4, 6)}`;
+  if (d.length === 4) return `${d.slice(0, 2)}.${d.slice(2, 4)}`;
+  return String(raw || "09.01.04").trim() || "09.01.04";
+}
+
+export function formatCodigoNbs(raw = "103031100") {
+  const d = onlyDigits(raw);
+  if (d.length === 9) return `${d.slice(0, 1)}.${d.slice(1, 5)}.${d.slice(5, 7)}.${d.slice(7, 9)}`;
+  return String(raw || "").trim() || "-";
+}
+
+export function resolveNationalServiceDescription(cTribNac = "090104") {
+  const code = onlyDigits(cTribNac);
+  if (code === "090104") {
+    return "Hospedagem em apart-service condominiais, flat, apart-hotéis, hotéis residência, residence-service, suite service e congêneres.";
+  }
+  if (code === "090101") {
+    return "Hospedagem em hotéis, hotelaria marítima e congêneres.";
+  }
+  if (code === "090102") {
+    return "Hospedagem em pensões, albergues, pousadas, hospedarias, ocupação por temporada com fornecimento de serviços e congêneres.";
+  }
+  if (code === "090103") {
+    return "Hospedagem em motéis e congêneres.";
+  }
+  if (code.startsWith("0901")) {
+    return "Hospedagem de qualquer natureza em hotéis, apart-service condominiais, flat, apart-hotéis, hotéis residência, residence-service, suite service e congêneres.";
+  }
+  if (code.startsWith("0902")) {
+    return "Organização, Promoção E Execução De Programas De Turismo, Passeios, Viagens, Excursões, Hospedagens E Congêneres.";
+  }
+  return "Hospedagem em apart-service condominiais, flat, apart-hotéis, hotéis residência, residence-service, suite service e congêneres.";
+}
+
+export function resolveFiscalRuleWithSettings(regraFiscalId = "hospedagem_corpflats", fiscalSettings = null) {
+  const base = TAX_CATALOG[regraFiscalId] || TAX_CATALOG.hospedagem_corpflats;
+  if (!fiscalSettings || typeof fiscalSettings !== "object") return { ...base };
+
+  const rawTribNacDigits = onlyDigits(fiscalSettings.codigoTributacaoNacional || "");
+  const codigoTributacaoNacional = rawTribNacDigits.length === 6
+    ? formatCodigoTributacaoNacional(rawTribNacDigits)
+    : base.codigoTributacaoNacional;
+
+  const rawTribMunAdn = String(fiscalSettings.codigoTributacaoMunicipal ?? "").trim();
+  const codigoTributacaoMunicipal = rawTribMunAdn
+    ? rawTribMunAdn
+    : base.codigoTributacaoMunicipal;
+
+  const rawItemLc116 = String(fiscalSettings.codigoServico || "").trim();
+  const codigoItemListaServico = /^\d{2}\.\d{2}$/.test(rawItemLc116)
+    ? rawItemLc116
+    : (codigoTributacaoNacional.slice(0, 5) || base.codigoItemListaServico);
+
+  const rawGissDigits = onlyDigits(fiscalSettings.codigoTributacaoMunicipio || "");
+  const codigoTributacaoMunicipioGiss = rawGissDigits.length >= 6
+    ? rawGissDigits
+    : base.codigoTributacaoMunicipioGiss;
+
+  const rawCnaeDigits = onlyDigits(fiscalSettings.cnae || "");
+  const cnae = rawCnaeDigits.length === 7
+    ? `${rawCnaeDigits.slice(0, 4)}-${rawCnaeDigits.slice(4, 5)}/${rawCnaeDigits.slice(5, 7)}`
+    : base.cnae;
+
+  const rawNbsDigits = onlyDigits(fiscalSettings.cNBS || fiscalSettings.codigoNbs || "");
+  const cNBS = rawNbsDigits.length === 9 ? rawNbsDigits : base.cNBS;
+  const codigoNbs = formatCodigoNbs(cNBS);
+
+  const rawIndOp = onlyDigits(fiscalSettings.cIndOp || "");
+  const cIndOp = rawIndOp.length === 6 ? rawIndOp : base.cIndOp;
+
+  const rawCst = onlyDigits(fiscalSettings.cstIbsCbs || "");
+  const cstIbsCbs = rawCst.length === 3 ? rawCst : base.cstIbsCbs;
+
+  const rawClassTrib = onlyDigits(fiscalSettings.cClassTrib || "");
+  const cClassTrib = rawClassTrib.length === 6 ? rawClassTrib : base.cClassTrib;
+
+  const rawAtvSn = onlyDigits(fiscalSettings.cAtvSN || "");
+  const cAtvSN = rawAtvSn.length === 2 ? rawAtvSn : base.cAtvSN;
+
+  const aliqNum = Number(fiscalSettings.aliquotaPadrao);
+  const aliquotaIss = Number.isFinite(aliqNum) && aliqNum > 0 ? aliqNum : base.aliquotaIss;
+
+  return {
+    ...base,
+    cnae,
+    codigoTributacaoNacional,
+    codigoTributacaoMunicipal,
+    codigoTributacaoMunicipioGiss,
+    codigoItemListaServico,
+    codigoNbs,
+    cNBS,
+    cIndOp,
+    cstIbsCbs,
+    cClassTrib,
+    cAtvSN,
+    aliquotaIss
+  };
+}
 
 // ─── 3. Gerador de Chave de Acesso Padrão Nacional (50 Dígitos) ──────────────
 
@@ -479,6 +582,7 @@ export function buildNationalDpsPayload({
   numeroDps,
   serie = "1",
   regraFiscalId = "hospedagem_corpflats",
+  fiscalSettings = null,
   tomador,
   valorServico,
   discriminacao,
@@ -486,7 +590,7 @@ export function buildNationalDpsPayload({
   reservationCode,
   ambiente = "producao"
 }) {
-  const rule = TAX_CATALOG[regraFiscalId] || TAX_CATALOG.hospedagem_corpflats;
+  const rule = resolveFiscalRuleWithSettings(regraFiscalId, fiscalSettings);
   const cleanDoc = onlyDigits(tomador.cpfCnpj);
   const isCnpj = cleanDoc.length > 11;
   const dataHoraEmissao = new Date().toISOString();
@@ -571,10 +675,11 @@ export function buildNationalDpsPayload({
           cLocPrestacao: rule.municipioIncidencia
         },
         cServ: {
-          cTribNac: rule.codigoTributacaoNacional.replace(/\D/g, "") || "090202",
-          cTribMun: rule.codigoTributacaoMunicipal || "006",
+          cTribNac: rule.codigoTributacaoNacional.replace(/\D/g, "") || "090104",
+          cTribMun: rule.codigoTributacaoMunicipal || "001",
           CNAE: rule.cnae.replace(/\D/g, ""),
-          cNBS: rule.cNBS || "101011000",
+          cNBS: rule.cNBS || "103031100",
+          cAtvSN: rule.cAtvSN || "07",
           xDescServ: discriminacao || `${rule.padraoDescricao} - APARTAMENTO ${flatNumber || ""}${reservationCode ? ` (RESERVA ${reservationCode})` : ""}.`
         }
       },
@@ -600,22 +705,22 @@ export function buildNationalDpsPayload({
               vTotTribMun: (valor * (rule.aliquotaIss / 100)).toFixed(2)
             }
           }
-        },
-        IBSCBS: {
-          finNFSe: 0,
-          indFinal: 0,
-          cIndOp: rule.cIndOp || "100301",
-          indDest: 0,
-          valores: {
-            trib: {
-              gIBSCBS: {
-                CST: rule.cstIbsCbs || "200",
-                cClassTrib: rule.cClassTrib || "200051"
-              }
-            },
-            cLocalidadeIncid: rule.municipioIncidencia,
-            pRedutor: 0
-          }
+        }
+      },
+      IBSCBS: {
+        finNFSe: 0,
+        indFinal: 0,
+        cIndOp: rule.cIndOp || "030101",
+        indDest: 0,
+        valores: {
+          trib: {
+            gIBSCBS: {
+              CST: rule.cstIbsCbs || "200",
+              cClassTrib: rule.cClassTrib || "200048"
+            }
+          },
+          cLocalidadeIncid: rule.municipioIncidencia,
+          pRedutor: 0
         }
       }
     }
@@ -653,14 +758,49 @@ export function signDpsXmlContent({
   return `<?xml version="1.0" encoding="utf-8"?><DPS xmlns="http://www.sped.fazenda.gov.br/nfse" versao="${versao}">${infDPS.replace(' xmlns="http://www.sped.fazenda.gov.br/nfse"', '')}<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">${signedInfo.replace(' xmlns="http://www.w3.org/2000/09/xmldsig#"', '')}<SignatureValue>${signatureValue}</SignatureValue><KeyInfo><X509Data><X509Certificate>${certBase64Pure}</X509Certificate></X509Data></KeyInfo></Signature></DPS>`;
 }
 
-function buildCanonicalInfDpsXml({ idDPS, tpAmb, dhStr, serie, nDPS, dComp, cLocEmi, cnpj, im = "142591", includeIm = false, tomaXml, xDescServ, valorNum, includeFinNFSe = false, includeNt008 = false }) {
+function buildCanonicalInfDpsXml({
+  idDPS,
+  tpAmb,
+  dhStr,
+  serie,
+  nDPS,
+  dComp,
+  cLocEmi,
+  cnpj,
+  im = "142591",
+  includeIm = false,
+  tomaXml,
+  xDescServ,
+  valorNum,
+  cTribNac = "090104",
+  cTribMun = "001",
+  cNBS = "103031100",
+  cAtvSN = "07",
+  cIndOp = "030101",
+  cstIbsCbs = "200",
+  cClassTrib = "200048",
+  includeFinNFSe = false,
+  includeNbs = true,
+  includeCAtvSN = false,
+  includeNt008 = false
+}) {
   const finTag = includeFinNFSe ? `<finNFSe>0</finNFSe>` : "";
   const imTag = includeIm && im ? `<IM>${im}</IM>` : "";
-  const nbsTag = includeNt008 ? `<cNBS>101011000</cNBS>` : "";
+  const cleanTribNac = onlyDigits(cTribNac || "090104").slice(0, 6) || "090104";
+  const cleanTribMun = String(cTribMun ?? "001").trim();
+  const tribMunTag = cleanTribMun ? `<cTribMun>${escXml(cleanTribMun)}</cTribMun>` : "";
+  const cleanNbs = onlyDigits(cNBS || "103031100");
+  const nbsTag = (includeNbs || includeNt008) && cleanNbs.length === 9 ? `<cNBS>${cleanNbs}</cNBS>` : "";
+  const cleanAtvSn = onlyDigits(cAtvSN || "07");
+  const atvSnTag = includeCAtvSN && cleanAtvSn.length === 2 ? `<cAtvSN>${cleanAtvSn}</cAtvSN>` : "";
+  const cleanIndOp = onlyDigits(cIndOp || "030101").slice(0, 6) || "030101";
+  const cleanCst = onlyDigits(cstIbsCbs || "200").slice(0, 3) || "200";
+  const cleanClassTrib = onlyDigits(cClassTrib || "200048").slice(0, 6) || "200048";
+  // Conforme XSD oficial da NFS-e Nacional (Anexo VI): <IBSCBS> é filho direto de <infDPS>, após </valores>
   const ibscbsTag = includeNt008
-    ? `<IBSCBS><finNFSe>0</finNFSe><indFinal>0</indFinal><cIndOp>100301</cIndOp><indDest>0</indDest><valores><trib><gIBSCBS><CST>200</CST><cClassTrib>200051</cClassTrib></gIBSCBS></trib><cLocalidadeIncid>${cLocEmi}</cLocalidadeIncid><pRedutor>0</pRedutor></valores></IBSCBS>`
+    ? `<IBSCBS><finNFSe>0</finNFSe><indFinal>0</indFinal><cIndOp>${cleanIndOp}</cIndOp><indDest>0</indDest><valores><trib><gIBSCBS><CST>${cleanCst}</CST><cClassTrib>${cleanClassTrib}</cClassTrib></gIBSCBS></trib></valores></IBSCBS>`
     : "";
-  return `<infDPS xmlns="http://www.sped.fazenda.gov.br/nfse" Id="${idDPS}"><tpAmb>${tpAmb}</tpAmb><dhEmi>${dhStr}</dhEmi><verAplic>1.00</verAplic><serie>${serie}</serie><nDPS>${nDPS}</nDPS><dCompet>${dComp}</dCompet><tpEmit>1</tpEmit>${finTag}<cLocEmi>${cLocEmi}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imTag}<regTrib><opSimpNac>3</opSimpNac><regApTribSN>1</regApTribSN><regEspTrib>0</regEspTrib></regTrib></prest>${tomaXml}<serv><locPrest><cLocPrestacao>${cLocEmi}</cLocPrestacao></locPrest><cServ><cTribNac>090202</cTribNac><cTribMun>006</cTribMun><xDescServ>${escXml(xDescServ)}</xDescServ>${nbsTag}</cServ></serv><valores><vServPrest><vServ>${valorNum}</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><pTotTrib><pTotTribFed>0.00</pTotTribFed><pTotTribEst>0.00</pTotTribEst><pTotTribMun>0.00</pTotTribMun></pTotTrib></totTrib></trib>${ibscbsTag}</valores></infDPS>`;
+  return `<infDPS xmlns="http://www.sped.fazenda.gov.br/nfse" Id="${idDPS}"><tpAmb>${tpAmb}</tpAmb><dhEmi>${dhStr}</dhEmi><verAplic>1.00</verAplic><serie>${serie}</serie><nDPS>${nDPS}</nDPS><dCompet>${dComp}</dCompet><tpEmit>1</tpEmit>${finTag}<cLocEmi>${cLocEmi}</cLocEmi><prest><CNPJ>${cnpj}</CNPJ>${imTag}<regTrib><opSimpNac>3</opSimpNac><regApTribSN>1</regApTribSN><regEspTrib>0</regEspTrib></regTrib></prest>${tomaXml}<serv><locPrest><cLocPrestacao>${cLocEmi}</cLocPrestacao></locPrest><cServ><cTribNac>${cleanTribNac}</cTribNac>${tribMunTag}<xDescServ>${escXml(xDescServ)}</xDescServ>${nbsTag}${atvSnTag}</cServ></serv><valores><vServPrest><vServ>${valorNum}</vServ></vServPrest><trib><tribMun><tribISSQN>1</tribISSQN><tpRetISSQN>1</tpRetISSQN></tribMun><totTrib><pTotTrib><pTotTribFed>0.00</pTotTribFed><pTotTribEst>0.00</pTotTribEst><pTotTribMun>0.00</pTotTribMun></pTotTrib></totTrib></trib></valores>${ibscbsTag}</infDPS>`;
 }
 
 function signXmlElementExcC14n(xml, elementId, privKeyPem, certPem) {
@@ -712,6 +852,13 @@ async function transmitViaMunicipalAdnIntegrator({
   pAliq,
   xDescServ,
   dComp,
+  itemListaServico = "09.01",
+  cnae = "5510802",
+  codTribMunGiss = "551080200",
+  cNBS = "103031100",
+  cIndOp = "030101",
+  cstIbsCbs = "200",
+  cClassTrib = "200048",
   includeNbsTag = false
 }) {
   ensureNfseCertFilesOnDisk();
@@ -741,12 +888,20 @@ async function transmitViaMunicipalAdnIntegrator({
     : "";
   const tomadorXml = `<TomadorServico><IdentificacaoTomador>${identDoc}</IdentificacaoTomador><RazaoSocial>${escXml(tomaNome)}</RazaoSocial>${endBlk}${contatoBlk}</TomadorServico>`;
 
-  // Adequação Decreto 8.264/2014 (totTrib / indTotTrib = 0) + Nota Técnica 008 (IBSCBS: cIndOp, CST, cClassTrib, NBS)
-  const tribBlock = `<trib><tribFed><piscofins><CST>00</CST><vBCPisCofins>0.00</vBCPisCofins><pAliqPis>0.00</pAliqPis><pAliqCofins>0.00</pAliqCofins><vPis>0.00</vPis><vCofins>0.00</vCofins></piscofins></tribFed><totTrib><indTotTrib>0</indTotTrib></totTrib></trib>`;
-  const ibscbsBlock = `<IBSCBS><finNFSe>0</finNFSe><indFinal>0</indFinal><cIndOp>100301</cIndOp><indDest>0</indDest><valores><trib><gIBSCBS><CST>200</CST><cClassTrib>200051</cClassTrib></gIBSCBS></trib><cLocalidadeIncid>3301009</cLocalidadeIncid><pRedutor>0</pRedutor></valores></IBSCBS>`;
-  const nbsXml = includeNbsTag ? `<CodigoNbs>101011000</CodigoNbs>` : "";
+  // Adequação Decreto 8.264/2014 (totTrib / indTotTrib = 0) + Reforma Tributária LC 214/2025 (Hotelaria: 09.01, NBS 1.0303.11.00, cIndOp 030101, CST 200, cClassTrib 200048)
+  const cleanItemLc = String(itemListaServico || "09.01").trim() || "09.01";
+  const cleanCnaeGiss = onlyDigits(cnae || "5510802") || "5510802";
+  const cleanCodTribMunGiss = onlyDigits(codTribMunGiss || "551080200") || "551080200";
+  const cleanNbsGiss = onlyDigits(cNBS || "103031100") || "103031100";
+  const cleanIndOpGiss = onlyDigits(cIndOp || "030101") || "030101";
+  const cleanCstGiss = onlyDigits(cstIbsCbs || "200") || "200";
+  const cleanClassTribGiss = onlyDigits(cClassTrib || "200048") || "200048";
 
-  const rpsUnsigned = `<Rps xmlns="http://www.giss.com.br/tipos-v2_04.xsd"><InfDeclaracaoPrestacaoServico Id="${rpsId}"><Rps><IdentificacaoRps><Numero>${rpsNum}</Numero><Serie>1</Serie><Tipo>1</Tipo></IdentificacaoRps><DataEmissao>${dComp}</DataEmissao><Status>1</Status></Rps><Competencia>${dComp}</Competencia><Servico><Valores><ValorServicos>${valorNum}</ValorServicos><ValorIss>0.00</ValorIss><Aliquota>${aliqFormatted}</Aliquota>${tribBlock}${ibscbsBlock}</Valores><IssRetido>2</IssRetido><ItemListaServico>09.02</ItemListaServico><CodigoCnae>5510801</CodigoCnae><CodigoTributacaoMunicipio>799020000</CodigoTributacaoMunicipio>${nbsXml}<Discriminacao>${escXml(xDescServ)}</Discriminacao><CodigoMunicipio>3301009</CodigoMunicipio><CodigoPais>0076</CodigoPais><ExigibilidadeISS>1</ExigibilidadeISS><MunicipioIncidencia>3301009</MunicipioIncidencia></Servico><Prestador><CpfCnpj><Cnpj>${cnpj}</Cnpj></CpfCnpj><InscricaoMunicipal>${im}</InscricaoMunicipal></Prestador>${tomadorXml}<OptanteSimplesNacional>1</OptanteSimplesNacional><IncentivoFiscal>2</IncentivoFiscal></InfDeclaracaoPrestacaoServico></Rps>`;
+  const tribBlock = `<trib><tribFed><piscofins><CST>00</CST><vBCPisCofins>0.00</vBCPisCofins><pAliqPis>0.00</pAliqPis><pAliqCofins>0.00</pAliqCofins><vPis>0.00</vPis><vCofins>0.00</vCofins></piscofins></tribFed><totTrib><indTotTrib>0</indTotTrib></totTrib></trib>`;
+  const ibscbsBlock = `<IBSCBS><finNFSe>0</finNFSe><indFinal>0</indFinal><cIndOp>${cleanIndOpGiss}</cIndOp><indDest>0</indDest><valores><trib><gIBSCBS><CST>${cleanCstGiss}</CST><cClassTrib>${cleanClassTribGiss}</cClassTrib></gIBSCBS></trib><cLocalidadeIncid>3301009</cLocalidadeIncid><pRedutor>0</pRedutor></valores></IBSCBS>`;
+  const nbsXml = includeNbsTag ? `<CodigoNbs>${cleanNbsGiss}</CodigoNbs>` : "";
+
+  const rpsUnsigned = `<Rps xmlns="http://www.giss.com.br/tipos-v2_04.xsd"><InfDeclaracaoPrestacaoServico Id="${rpsId}"><Rps><IdentificacaoRps><Numero>${rpsNum}</Numero><Serie>1</Serie><Tipo>1</Tipo></IdentificacaoRps><DataEmissao>${dComp}</DataEmissao><Status>1</Status></Rps><Competencia>${dComp}</Competencia><Servico><Valores><ValorServicos>${valorNum}</ValorServicos><ValorIss>0.00</ValorIss><Aliquota>${aliqFormatted}</Aliquota>${tribBlock}${ibscbsBlock}</Valores><IssRetido>2</IssRetido><ItemListaServico>${escXml(cleanItemLc)}</ItemListaServico><CodigoCnae>${cleanCnaeGiss}</CodigoCnae><CodigoTributacaoMunicipio>${cleanCodTribMunGiss}</CodigoTributacaoMunicipio>${nbsXml}<Discriminacao>${escXml(xDescServ)}</Discriminacao><CodigoMunicipio>3301009</CodigoMunicipio><CodigoPais>0076</CodigoPais><ExigibilidadeISS>1</ExigibilidadeISS><MunicipioIncidencia>3301009</MunicipioIncidencia></Servico><Prestador><CpfCnpj><Cnpj>${cnpj}</Cnpj></CpfCnpj><InscricaoMunicipal>${im}</InscricaoMunicipal></Prestador>${tomadorXml}<OptanteSimplesNacional>1</OptanteSimplesNacional><IncentivoFiscal>2</IncentivoFiscal></InfDeclaracaoPrestacaoServico></Rps>`;
   const loteUnsigned = `<EnviarLoteRpsEnvio xmlns="http://www.giss.com.br/enviar-lote-rps-envio-v2_04.xsd" xmlns:t="http://www.giss.com.br/tipos-v2_04.xsd"><LoteRps Id="${loteId}" versao="2.04"><t:NumeroLote>${rpsNum}</t:NumeroLote><t:Prestador><t:CpfCnpj><t:Cnpj>${cnpj}</t:Cnpj></t:CpfCnpj><t:InscricaoMunicipal>${im}</t:InscricaoMunicipal></t:Prestador><t:QuantidadeRps>1</t:QuantidadeRps><t:ListaRps>${rpsUnsigned}</t:ListaRps></LoteRps></EnviarLoteRpsEnvio>`;
 
   const loteWithRpsSigned = signXmlElementExcC14n(loteUnsigned, rpsId, privKeyPem, certPem);
@@ -788,7 +943,10 @@ async function transmitViaMunicipalAdnIntegrator({
     if (!includeNbsTag && /nbs|CodigoNbs/i.test(outXml)) {
       return transmitViaMunicipalAdnIntegrator({
         numeroRps, cnpj, im, tomaDoc, isCnpj, tomaNome, xLgrToma, nroToma, xCplToma, xBairroToma,
-        cMunToma, cepToma, foneToma, emailToma, valorNum, pAliq, xDescServ, dComp, includeNbsTag: true
+        cMunToma, cepToma, foneToma, emailToma, valorNum, pAliq, xDescServ, dComp,
+        itemListaServico: cleanItemLc, cnae: cleanCnaeGiss, codTribMunGiss: cleanCodTribMunGiss,
+        cNBS: cleanNbsGiss, cIndOp: cleanIndOpGiss, cstIbsCbs: cleanCstGiss, cClassTrib: cleanClassTribGiss,
+        includeNbsTag: true
       });
     }
     throw new Error(`Rejeição na recepção do lote: ${outXml.slice(0, 350)}`);
@@ -840,7 +998,10 @@ async function transmitViaMunicipalAdnIntegrator({
     if (!includeNbsTag && /nbs|CodigoNbs/i.test(unescapedXml)) {
       return transmitViaMunicipalAdnIntegrator({
         numeroRps: rpsNum + 1, cnpj, im, tomaDoc, isCnpj, tomaNome, xLgrToma, nroToma, xCplToma, xBairroToma,
-        cMunToma, cepToma, foneToma, emailToma, valorNum, pAliq, xDescServ, dComp, includeNbsTag: true
+        cMunToma, cepToma, foneToma, emailToma, valorNum, pAliq, xDescServ, dComp,
+        itemListaServico: cleanItemLc, cnae: cleanCnaeGiss, codTribMunGiss: cleanCodTribMunGiss,
+        cNBS: cleanNbsGiss, cIndOp: cleanIndOpGiss, cstIbsCbs: cleanCstGiss, cClassTrib: cleanClassTribGiss,
+        includeNbsTag: true
       });
     }
     const msgs = Array.from(unescapedXml.matchAll(/<[\w:]*Mensagem>([\s\S]*?)<\/[\w:]*Mensagem>/g)).map(m => m[1].trim());
@@ -950,6 +1111,17 @@ export async function processNationalInvoiceEmission({
   const { dhStr, dComp } = getBrasiliaTimeString(3);
   const tpAmb = dps.tpAmb || 1;
   const xDescServ = dps.serv?.cServ?.xDescServ || "Hospedagem em flat mobiliado";
+  const resolvedRule = invoiceData.rule || TAX_CATALOG.hospedagem_corpflats;
+  const cTribNacXml = onlyDigits(dps.serv?.cServ?.cTribNac || resolvedRule.codigoTributacaoNacional || "090104").slice(0, 6) || "090104";
+  const cTribMunXml = String(dps.serv?.cServ?.cTribMun ?? resolvedRule.codigoTributacaoMunicipal ?? "001").trim();
+  const cNbsXml = onlyDigits(dps.serv?.cServ?.cNBS || resolvedRule.cNBS || "103031100");
+  const cAtvSnXml = onlyDigits(dps.serv?.cServ?.cAtvSN || resolvedRule.cAtvSN || "07");
+  const cIndOpXml = onlyDigits(dps.IBSCBS?.cIndOp || dps.valores?.IBSCBS?.cIndOp || resolvedRule.cIndOp || "030101");
+  const cstIbsCbsXml = onlyDigits(dps.IBSCBS?.valores?.trib?.gIBSCBS?.CST || dps.valores?.IBSCBS?.valores?.trib?.gIBSCBS?.CST || resolvedRule.cstIbsCbs || "200");
+  const cClassTribXml = onlyDigits(dps.IBSCBS?.valores?.trib?.gIBSCBS?.cClassTrib || dps.valores?.IBSCBS?.valores?.trib?.gIBSCBS?.cClassTrib || resolvedRule.cClassTrib || "200048");
+  const itemListaGiss = resolvedRule.codigoItemListaServico || `${cTribNacXml.slice(0, 2)}.${cTribNacXml.slice(2, 4)}`;
+  const cnaeGiss = onlyDigits(dps.serv?.cServ?.CNAE || resolvedRule.cnae || "5510802");
+  const codTribMunGiss = onlyDigits(resolvedRule.codigoTributacaoMunicipioGiss || "551080200");
 
   const signOrWrapDps = (infDpsContent, versao = "1.00", customIdDps = idDPS) => {
     try {
@@ -970,8 +1142,8 @@ export async function processNationalInvoiceEmission({
 
   let currentNDps = nDPS;
   let currentIdDps = idDPS;
-
-  const infDPS100 = buildCanonicalInfDpsXml({
+  let includeNbsInDps = true;
+  const buildCurrentInfDps = (overrides = {}) => buildCanonicalInfDpsXml({
     idDPS: currentIdDps,
     tpAmb,
     dhStr,
@@ -984,9 +1156,19 @@ export async function processNationalInvoiceEmission({
     tomaXml,
     xDescServ,
     valorNum,
-    pAliq,
-    includeFinNFSe: false
+    cTribNac: cTribNacXml,
+    cTribMun: cTribMunXml,
+    cNBS: cNbsXml,
+    cAtvSN: cAtvSnXml,
+    cIndOp: cIndOpXml,
+    cstIbsCbs: cstIbsCbsXml,
+    cClassTrib: cClassTribXml,
+    includeNbs: includeNbsInDps,
+    includeFinNFSe: false,
+    ...overrides
   });
+
+  const infDPS100 = buildCurrentInfDps();
   let dpsXml = signOrWrapDps(infDPS100, "1.00", currentIdDps);
 
   // 1. Chamada com a SEFIN Nacional (Gov.br) com fallback resiliente para teste
@@ -1013,6 +1195,20 @@ export async function processNationalInvoiceEmission({
     } else {
       sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
 
+      // Se a SEFIN rejeitar por erro específico de <cNBS> no layout v1.00, tenta reenvio seguro sem <cNBS>
+      const nbsErrors = sefinResult?.response?.erros || [];
+      if (
+        includeNbsInDps &&
+        Array.isArray(nbsErrors) &&
+        nbsErrors.some(e => /\bcNBS\b|\bNBS\b/i.test(`${e.Codigo || ""} ${e.Descricao || ""} ${e.Complemento || ""}`))
+      ) {
+        includeNbsInDps = false;
+        currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
+        currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
+        dpsXml = signOrWrapDps(buildCurrentInfDps(), "1.00", currentIdDps);
+        sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
+      }
+
       // Se o nDPS já tiver sido utilizado anteriormente na série (duplicidade de DPS), incrementa automaticamente sem colisão no mesmo segundo
       const dupErrors = sefinResult?.response?.erros || [];
       if (
@@ -1021,23 +1217,7 @@ export async function processNationalInvoiceEmission({
       ) {
         currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
-        const retryInfDps = buildCanonicalInfDpsXml({
-          idDPS: currentIdDps,
-          tpAmb,
-          dhStr,
-          serie,
-          nDPS: currentNDps,
-          dComp,
-          cLocEmi,
-          cnpj,
-          includeIm: false,
-          tomaXml,
-          xDescServ,
-          valorNum,
-          pAliq,
-          includeFinNFSe: false
-        });
-        dpsXml = signOrWrapDps(retryInfDps, "1.00", currentIdDps);
+        dpsXml = signOrWrapDps(buildCurrentInfDps(), "1.00", currentIdDps);
         sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
       }
 
@@ -1053,23 +1233,7 @@ export async function processNationalInvoiceEmission({
         tomaXml = buildTomaXml(cMunToma, cepToma, true);
         currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
-        const retryWithEndInfDps = buildCanonicalInfDpsXml({
-          idDPS: currentIdDps,
-          tpAmb,
-          dhStr,
-          serie,
-          nDPS: currentNDps,
-          dComp,
-          cLocEmi,
-          cnpj,
-          includeIm: false,
-          tomaXml,
-          xDescServ,
-          valorNum,
-          pAliq,
-          includeFinNFSe: false
-        });
-        dpsXml = signOrWrapDps(retryWithEndInfDps, "1.00", currentIdDps);
+        dpsXml = signOrWrapDps(buildCurrentInfDps(), "1.00", currentIdDps);
         sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
       }
 
@@ -1094,46 +1258,14 @@ export async function processNationalInvoiceEmission({
         tomaXml = buildTomaXml(cMunToma, cepToma);
         currentNDps = nextUniqueFallbackDpsNumber(currentNDps);
         currentIdDps = `DPS${cLocEmi}${tpInsc}${cnpj}${seriePad}${currentNDps.padStart(15, "0")}`;
-        const retryCepInfDps = buildCanonicalInfDpsXml({
-          idDPS: currentIdDps,
-          tpAmb,
-          dhStr,
-          serie,
-          nDPS: currentNDps,
-          dComp,
-          cLocEmi,
-          cnpj,
-          includeIm: false,
-          tomaXml,
-          xDescServ,
-          valorNum,
-          pAliq,
-          includeFinNFSe: false
-        });
-        dpsXml = signOrWrapDps(retryCepInfDps, "1.00", currentIdDps);
+        dpsXml = signOrWrapDps(buildCurrentInfDps(), "1.00", currentIdDps);
         sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
       }
 
       // Fallback automático para layout 1.01 caso a SEFIN solicite a tag finNFSe (E1235)
       const firstErrors = sefinResult?.response?.erros || [];
       if (Array.isArray(firstErrors) && firstErrors.some(e => String(e.Complemento || e.Descricao || "").includes("finNFSe"))) {
-        const infDPS101 = buildCanonicalInfDpsXml({
-          idDPS: currentIdDps,
-          tpAmb,
-          dhStr,
-          serie,
-          nDPS: currentNDps,
-          dComp,
-          cLocEmi,
-          cnpj,
-          includeIm: false,
-          tomaXml,
-          xDescServ,
-          valorNum,
-          pAliq,
-          includeFinNFSe: true
-        });
-        dpsXml = signOrWrapDps(infDPS101, "1.01", currentIdDps);
+        dpsXml = signOrWrapDps(buildCurrentInfDps({ includeFinNFSe: true }), "1.01", currentIdDps);
         sefinResult = await transmitDpsToNationalAdn(dpsXml, envMode);
       }
       // Fallback automático para o Integrador Municipal ADN caso SEFIN retorne E0160/E0012/E0014
@@ -1157,7 +1289,14 @@ export async function processNationalInvoiceEmission({
           valorNum,
           pAliq,
           xDescServ,
-          dComp
+          dComp,
+          itemListaServico: itemListaGiss,
+          cnae: cnaeGiss,
+          codTribMunGiss,
+          cNBS: cNbsXml,
+          cIndOp: cIndOpXml,
+          cstIbsCbs: cstIbsCbsXml,
+          cClassTrib: cClassTribXml
         });
       }
     }
@@ -1289,8 +1428,8 @@ export function generateNationalXmlContent(data) {
           <xNome>${escXml(dps.toma?.xNome)}</xNome>
         </toma>
         <serv>
-          <cTribNac>${dps.serv?.cServ?.cTribNac}</cTribNac>
-          <xDescServ>${escXml(dps.serv?.cServ?.xDescServ)}</xDescServ>
+          <cTribNac>${dps.serv?.cServ?.cTribNac || "090104"}</cTribNac>${dps.serv?.cServ?.cTribMun ? `\n          <cTribMun>${escXml(dps.serv.cServ.cTribMun)}</cTribMun>` : ""}
+          <xDescServ>${escXml(dps.serv?.cServ?.xDescServ)}</xDescServ>${dps.serv?.cServ?.cNBS ? `\n          <cNBS>${onlyDigits(dps.serv.cServ.cNBS)}</cNBS>` : ""}
         </serv>
         <valores>
           <vServ>${dps.valores?.vServPrest?.vServ}</vServ>
@@ -1503,13 +1642,55 @@ function buildOfficialQrCodeSvgDataUri(qrUrl) {
   }
 }
 
+function extractDanfseTaxMeta(invoice = {}) {
+  const xml = String(invoice.rawXml || "");
+  const xmlTribNac = xml ? (xml.match(/<cTribNac>(\d{4,6})<\/cTribNac>/)?.[1] || "") : "";
+  const xmlTribMun = xml ? (xml.match(/<cTribMun>([^<]+)<\/cTribMun>/)?.[1] || "").trim() : "";
+  const xmlXTribNac = xml ? (xml.match(/<xTribNac>([^<]+)<\/xTribNac>/)?.[1] || "").trim() : "";
+  const xmlNbs = xml ? (xml.match(/<cNBS>(\d{9})<\/cNBS>/)?.[1] || "") : "";
+  const xmlCst = xml ? (xml.match(/<gIBSCBS>[\s\S]*?<CST>(\d{3})<\/CST>/)?.[1] || "") : "";
+  const xmlClassTrib = xml ? (xml.match(/<cClassTrib>(\d{6})<\/cClassTrib>/)?.[1] || "") : "";
+  const xmlIndOp = xml ? (xml.match(/<cIndOp>(\d{6})<\/cIndOp>/)?.[1] || "") : "";
+  const xmlVTotalIbsCbs = xml ? Number(xml.match(/<vIBSCBS>([\d.]+)<\/vIBSCBS>/)?.[1] || 0) : 0;
+
+  const baseRule = TAX_CATALOG.hospedagem_corpflats;
+  const cTribNacDigits = onlyDigits(xmlTribNac || invoice.codigoTributacaoNacional || baseRule.codigoTributacaoNacional) || "090104";
+  const cTribNacFmt = formatCodigoTributacaoNacional(cTribNacDigits);
+  const cTribMun = xmlTribMun || String(invoice.codigoTributacaoMunicipal ?? "").trim() || (cTribNacDigits === "090202" ? "006" : baseRule.codigoTributacaoMunicipal);
+  const serviceDescOfficial = xmlXTribNac || resolveNationalServiceDescription(cTribNacDigits);
+  const cNbsDigits = onlyDigits(xmlNbs || invoice.cNBS || invoice.codigoNbs || (cTribNacDigits.startsWith("0902") ? "" : baseRule.cNBS));
+  const cNbsFmt = cNbsDigits.length === 9 ? formatCodigoNbs(cNbsDigits) : "-";
+  const cstIbsCbs = onlyDigits(xmlCst || invoice.cstIbsCbs || (cTribNacDigits.startsWith("0902") ? "" : baseRule.cstIbsCbs)) || "-";
+  const cClassTrib = onlyDigits(xmlClassTrib || invoice.cClassTrib || (cTribNacDigits.startsWith("0902") ? "" : baseRule.cClassTrib)) || "-";
+  const cIndOp = onlyDigits(xmlIndOp || invoice.cIndOp || (cTribNacDigits.startsWith("0902") ? "" : baseRule.cIndOp)) || "-";
+  const totalIbsCbsNum = Number.isFinite(Number(invoice.totalIbsCbs)) && Number(invoice.totalIbsCbs) > 0
+    ? Number(invoice.totalIbsCbs)
+    : (Number.isFinite(xmlVTotalIbsCbs) ? xmlVTotalIbsCbs : 0);
+
+  return {
+    cTribNacDigits,
+    cTribNacFmt,
+    cTribMun,
+    serviceDescOfficial,
+    cNbsFmt,
+    cstIbsCbs,
+    cClassTrib,
+    cIndOp,
+    totalIbsCbsNum
+  };
+}
+
 export function renderDanfseHtml(invoice = {}) {
   const chaveAcesso = String(invoice.chaveAcesso || "");
   const chaveNumNota = onlyDigits(chaveAcesso).length === 50 ? onlyDigits(chaveAcesso).slice(23, 36).replace(/^0+/, "") : "";
   const numNota = String(invoice.numeroNfse || invoice.numeroNota || invoice.numero || chaveNumNota || invoice.id || "1");
   const numDps = String(invoice.numeroDps || invoice.numeroRps || numNota);
   const serieDps = String(invoice.serieDps || invoice.serie || "10000");
-  const valor = Number(invoice.valorServico || 0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const valorNum = Number(invoice.valorServico || 0);
+  const taxMeta = extractDanfseTaxMeta(invoice);
+  const valor = valorNum.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const totalIbsCbsFmt = taxMeta.totalIbsCbsNum.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const valorComIbsCbsFmt = (valorNum + taxMeta.totalIbsCbsNum).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const aliq = Number(invoice.aliquota || 2.0).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const cleanDoc = onlyDigits(invoice.tomadorCpfCnpj || "");
   const isCnpj = cleanDoc.length > 11;
@@ -1671,11 +1852,11 @@ export function renderDanfseHtml(invoice = {}) {
           <tr class="row-line"><td colspan="4" style="text-align: center; padding: 2px;">INTERMEDIÁRIO DA OPERAÇÃO NÃO IDENTIFICADO NA NFS-e</td></tr>
           <tr class="row-line">
             <td class="shaded sec-title">SERVIÇO PRESTADO</td>
-            <td><div class="lbl">Código de Tributação Nacional/Municipal</div><div class="val">09.02.02 / 006</div></td>
-            <td><div class="lbl">Código da NBS</div><div class="val">-</div></td>
+            <td><div class="lbl">Código de Tributação Nacional/Municipal</div><div class="val">${taxMeta.cTribNacFmt} / ${taxMeta.cTribMun}</div></td>
+            <td><div class="lbl">Código da NBS</div><div class="val">${taxMeta.cNbsFmt}</div></td>
             <td><div class="lbl">Local da Prestação / Sigla UF / País</div><div class="val">CAMPOS DOS GOYTACAZES / RJ / -</div></td>
           </tr>
-          <tr><td colspan="4"><div class="val">Organização, Promoção E Execução De Programas De Turismo, Passeios, Viagens, Excursões, Hospedagens E Congêneres.</div></td></tr>
+          <tr><td colspan="4"><div class="val">${escXml(taxMeta.serviceDescOfficial)}</div></td></tr>
           <tr><td colspan="4"><div class="lbl">Descrição do Serviço</div><div class="val" style="white-space: pre-wrap;">${invoice.discriminacao || ""}</div></td></tr>
           <tr class="row-line">
             <td class="shaded sec-title">TRIBUTAÇÃO MUNICIPAL (ISSQN)</td>
@@ -1697,8 +1878,8 @@ export function renderDanfseHtml(invoice = {}) {
           <tr>
             <td><div class="lbl">Total das Retenções (ISSQN / Federais)</div><div class="val">R$ 0,00</div></td>
             <td><div class="lbl">VALOR LÍQUIDO DA NFS-e</div><div class="val">R$ ${valor}</div></td>
-            <td><div class="lbl">Total do IBS/CBS</div><div class="val">R$ 0,00</div></td>
-            <td class="shaded"><div class="lbl">VALOR LÍQUIDO DA NFS-e + IBS/CBS</div><div class="val">R$ 0,00</div></td>
+            <td><div class="lbl">Total do IBS/CBS</div><div class="val">R$ ${totalIbsCbsFmt}</div></td>
+            <td class="shaded"><div class="lbl">VALOR LÍQUIDO DA NFS-e + IBS/CBS</div><div class="val">R$ ${valorComIbsCbsFmt}</div></td>
           </tr>
           <tr class="row-line">
             <td colspan="4">
@@ -1785,7 +1966,10 @@ export async function generateNfsePdfBuffer(invoice = {}) {
   if (adnPdf) return adnPdf;
 
   const valorNum = Number(invoice.valorServico || 0);
+  const taxMeta = extractDanfseTaxMeta(invoice);
   const valorStr = valorNum.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const totalIbsCbsStr = taxMeta.totalIbsCbsNum.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const valorComIbsCbsStr = (valorNum + taxMeta.totalIbsCbsNum).toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const aliqNum = Number(invoice.aliquota || 2.0);
   const aliqStr = aliqNum.toLocaleString("pt-BR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -1998,13 +2182,13 @@ export async function generateNfsePdfBuffer(invoice = {}) {
       y = 276.9489;
       hLine(y);
       sectionBadge(y, "SERVIÇO PRESTADO");
-      field(X1, y, "Código de Tributação Nacional/Municipal", "09.02.02 / 006");
-      field(X2, y, "Código da NBS", "-");
+      field(X1, y, "Código de Tributação Nacional/Municipal", `${taxMeta.cTribNacFmt} / ${taxMeta.cTribMun}`);
+      field(X2, y, "Código da NBS", taxMeta.cNbsFmt);
       field(X3, y, "Local da Prestação / Sigla UF / País", "CAMPOS DOS GOYTACAZES / RJ / -");
       y += 19.32;
 
       doc.fillColor(BLACK).font("Helvetica").fontSize(7)
-        .text("Organização, Promoção E Execução De Programas De Turismo, Passeios, Viagens, Excursões, Hospedagens E Congêneres.", X0 + 3.4, y + 1.2, { width: W_TOTAL - 6, lineBreak: false });
+        .text(taxMeta.serviceDescOfficial, X0 + 3.4, y + 1.2, { width: W_TOTAL - 6, lineBreak: false });
       y += 11.35;
 
       const discText = String(invoice.discriminacao ||
@@ -2042,8 +2226,8 @@ export async function generateNfsePdfBuffer(invoice = {}) {
       y = 412.992;
       hLine(y);
       sectionBadge(y, "TRIBUTAÇÃO IBS/CBS");
-      field(X1, y, "CST / cClassTrib", "- / -");
-      field(X2, y, "Indicador de Operação / Código IBGE Incidência / Município Incidência / Sigla UF", "- / - / - / -", { width: W_COL * 2 });
+      field(X1, y, "CST / cClassTrib", `${taxMeta.cstIbsCbs} / ${taxMeta.cClassTrib}`);
+      field(X2, y, "Indicador de Operação / Código IBGE Incidência / Município Incidência / Sigla UF", taxMeta.cIndOp !== "-" ? `${taxMeta.cIndOp} / 3301009 / CAMPOS DOS GOYTACAZES / RJ` : "- / - / - / -", { width: W_COL * 2 });
       y += 19.32;
 
       field(X0, y, "Exclusões e Reduções da Base de Cálculo", "R$ 0,00");
@@ -2074,9 +2258,9 @@ export async function generateNfsePdfBuffer(invoice = {}) {
 
       field(X0, y, "Total das Retenções (ISSQN / Federais)", "R$ 0,00");
       field(X1, y, "VALOR LÍQUIDO DA NFS-e", `R$ ${valorStr}`);
-      field(X2, y, "Total do IBS/CBS", "R$ 0,00");
+      field(X2, y, "Total do IBS/CBS", `R$ ${totalIbsCbsStr}`);
       shadeRect(X3, y, W_COL, 19.0742);
-      field(X3, y, "VALOR LÍQUIDO DA NFS-e + IBS/CBS", "R$ 0,00");
+      field(X3, y, "VALOR LÍQUIDO DA NFS-e + IBS/CBS", `R$ ${valorComIbsCbsStr}`);
 
       // ── 11. INFORMAÇÕES COMPLEMENTARES (y = 528.4374 .. 795.8) ───────────
       y = 528.4374;

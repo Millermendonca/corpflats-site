@@ -7,6 +7,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
+  BedDouble,
   Building2,
   Calendar,
   Check,
@@ -1827,7 +1828,9 @@ export default function RequesterPortal() {
           (it.checkinDate && it.checkoutDate
             ? Math.max(1, differenceInDays(parseISO(it.checkoutDate), parseISO(it.checkinDate)))
             : 1)
-        return `• Flat ${it.flatNumber} (${it.code}): ${formatDateBr(it.checkinDate)} a ${formatDateBr(it.checkoutDate)} (${n} diária${n > 1 ? "s" : ""}) • Hóspede: ${cleanPlaceholderName(it.guestName) || "A informar"} • R$ ${formatMoney(it.totalAmount)}`
+        const gQty = Math.max(1, Number(it.guestCount) || 1)
+        const bedLbl = it.bedConfigLabel || ((it.twinBeds || it.twoSingleBeds || String(it.bedType || "").toLowerCase().includes("solteiro") || String(it.bedType || "").toLowerCase().includes("twin")) ? "2 Camas de Solteiro" : "Cama de Casal") + (Boolean(it.extraMattress || gQty >= 3) ? " + Colchão Extra" : "")
+        return `• Flat ${it.flatNumber} (${it.code}): ${formatDateBr(it.checkinDate)} a ${formatDateBr(it.checkoutDate)} (${n} diária${n > 1 ? "s" : ""} • ${gQty} ${gQty === 1 ? "pessoa" : "pessoas"} • ${bedLbl}) • Hóspede: ${cleanPlaceholderName(it.guestName) || "A informar"} • R$ ${formatMoney(it.totalAmount)}`
       }),
       "",
       `💰 TOTAL DO PACOTE: R$ ${formatMoney(totalAmount)}`,
@@ -2623,7 +2626,19 @@ export default function RequesterPortal() {
                         <span className="inline-flex items-center gap-1 font-semibold text-[#0F3D4C]">
                           <Users className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
                           <span>
-                            {draft.guestCount} {draft.guestCount === 1 ? "hóspede" : "hóspedes"}
+                            {draft.guestCount} {draft.guestCount === 1 ? "pessoa" : "pessoas"}
+                          </span>
+                        </span>
+                        <span className="text-[#CBD5E1]">•</span>
+                        <span className="inline-flex items-center gap-1 font-semibold text-[#0F3D4C]">
+                          <BedDouble className="w-3.5 h-3.5 text-[#C5A059] shrink-0" aria-hidden="true" />
+                          <span>
+                            {it.bedConfigLabel || (
+                              ((it.twinBeds || it.twoSingleBeds || String(it.bedType || "").toLowerCase().includes("solteiro") || String(it.bedType || "").toLowerCase().includes("twin"))
+                                ? "2 Camas de Solteiro"
+                                : "Cama de Casal") +
+                              (Boolean(it.extraMattress || draft.guestCount >= 3) ? " + Colchão Extra" : "")
+                            )}
                           </span>
                         </span>
                       </div>

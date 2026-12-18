@@ -47,6 +47,44 @@ function formatIsoDateBrOta(isoStr) {
   return `${d}/${m}/${y}`;
 }
 
+function resolveOtaGuestCount(resObj) {
+  if (!resObj || typeof resObj !== "object") return 1;
+  const raw =
+    Number(resObj.guestCount) ||
+    Number(resObj.guestsCount) ||
+    Number(resObj.numGuests) ||
+    Number(resObj.adults) ||
+    (Array.isArray(resObj.guests) && resObj.guests.length > 0 ? resObj.guests.length : 0) ||
+    1;
+  return Math.max(1, Math.round(raw));
+}
+
+function resolveOtaBedConfigLabel(resObj) {
+  if (!resObj || typeof resObj !== "object") return "Cama de Casal";
+  if (resObj.bedConfigLabel && String(resObj.bedConfigLabel).trim()) {
+    return String(resObj.bedConfigLabel).trim();
+  }
+  const pref = String(resObj.bedPreference || "").toLowerCase().trim();
+  const bt = String(resObj.bedType || "").toLowerCase().trim();
+  const isTwin = Boolean(
+    resObj.twoSingleBeds === true ||
+    resObj.twinBeds === true ||
+    pref === "two_single" ||
+    pref === "twin" ||
+    pref === "solteiro_duplo" ||
+    pref.includes("solteiro") ||
+    bt === "solteiro_duplo" ||
+    bt === "twin" ||
+    bt === "two_single" ||
+    bt.includes("solteiro") ||
+    bt.includes("twin")
+  );
+  const gCount = resolveOtaGuestCount(resObj);
+  const hasExtra = Boolean(resObj.extraMattress || resObj.extraBed || resObj.hasExtraBed || gCount >= 3);
+  const base = isTwin ? "2 Camas de Solteiro" : "Cama de Casal";
+  return hasExtra ? `${base} + Colchão Extra` : base;
+}
+
 /**
  * Monta a mensagem oficial de boas-vindas pós-reserva para envio automático no chat da OTA
  * (Airbnb / Booking.com) via Channex Messages API, já contendo o link exclusivo do Pré-Check-in Digital.
@@ -91,11 +129,15 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
   if (isMultiFlatPkg && pkgCode) {
     const portalUrl = `${baseUrl}/solicitante/${encodeURIComponent(pkgCode)}${pkgToken ? `?t=${encodeURIComponent(pkgToken)}` : ""}#hospedes`;
     const flatsCount = Math.max(list.length, Number(primary.packageActiveFlats || primary.packageTotalFlats) || list.length || 2);
+    const totalPkgGuests = list.reduce((acc, it) => acc + resolveOtaGuestCount(it), 0) || resolveOtaGuestCount(primary);
+    const distinctBeds = Array.from(new Set(list.map((it) => resolveOtaBedConfigLabel(it))));
+    const pkgBedSummary = distinctBeds.length === 1 ? distinctBeds[0] : "Casal / 2 Solteiro (ver por flat)";
     return [
       `${greeting}`,
       `Obrigado por sua reserva de ${flatsCount} flats na CorpFlats (Edifício Soho Residence Service)! Será um prazer receber seu grupo.`,
       ``,
       `📋 Reserva ${channelLabel}${displayCode ? ` #${displayCode}` : ""} • Pacote ${pkgCode} (${flatsCount} flats)${checkinBr && checkoutBr ? ` | ${checkinBr} a ${checkoutBr}` : ""}`,
+      `👥 Hóspedes: ${totalPkgGuests} ${totalPkgGuests === 1 ? "pessoa" : "pessoas"} • 🛏️ Configuração: ${pkgBedSummary}`,
       ``,
       `⚠️ AÇÃO OBRIGATÓRIA — IDENTIFICAÇÃO DOS HÓSPEDES DE CADA FLAT`,
       `Como sua reserva possui ${flatsCount} flats, é OBRIGATÓRIO acessar o Portal do Solicitante abaixo para identificar quem ficará hospedado em cada flat e liberar a entrada na portaria 24h:`,
@@ -125,11 +167,15 @@ export function buildOtaWelcomeChatMessage(reservationsOrSingle, opts = {}) {
           .join("\n")
       : `🔗 ${baseUrl}/pre-checkin/${primary.code}`;
 
+  const singleGuestCount = resolveOtaGuestCount(primary);
+  const singleBedLabel = resolveOtaBedConfigLabel(primary);
+
   return [
     `${greeting}`,
     `Obrigado por sua reserva na CorpFlats (Edifício Soho Residence Service)! Será um prazer receber você.`,
     ``,
     `📋 Reserva ${channelLabel}${displayCode ? ` #${displayCode}` : ""}${checkinBr && checkoutBr ? ` | ${checkinBr} a ${checkoutBr}` : ""}`,
+    `👥 Hóspedes: ${singleGuestCount} ${singleGuestCount === 1 ? "pessoa" : "pessoas"} • 🛏️ Configuração: ${singleBedLabel}`,
     ``,
     `⚠️ AÇÃO OBRIGATÓRIA — PRÉ-CHECK-IN DIGITAL`,
     `O preenchimento do Pré-Check-in Digital abaixo é OBRIGATÓRIO para liberar sua entrada na portaria 24h do condomínio.`,
@@ -273,11 +319,19 @@ export async function sendOtaWelcomeMessageViaChannex({
     const apiRes = await client.sendBookingMessage(bookingId, messageText);
     const sentAt = new Date().toISOString();
     const msgId = apiRes?.data?.id || apiRes?.id || null;
+    const msgThreadId =
+      apiRes?.data?.relationships?.message_thread?.data?.id ||
+      apiRes?.relationships?.message_thread?.data?.id ||
+      apiRes?.message_thread_id ||
+      null;
 
     for (const r of list) {
       r.otaWelcomeMessageSentAt = sentAt;
       r.otaWelcomeMessageId = msgId;
       r.otaWelcomeMessageChannel = primary.channel || "ota";
+      if (msgThreadId) {
+        r.otaMessageThreadId = String(msgThreadId).trim();
+      }
       delete r.otaWelcomeMessageError;
       if (!Array.isArray(r.auditLogs)) r.auditLogs = [];
       r.auditLogs.unshift({
@@ -300,6 +354,7 @@ export async function sendOtaWelcomeMessageViaChannex({
       sent: true,
       bookingId,
       messageId: msgId,
+      messageThreadId: msgThreadId,
       channel: primary.channel || "ota",
       sentAt,
       messageText
@@ -340,17 +395,50 @@ function formatBrPhoneForDisplay(digitsOrPhone) {
   return raw;
 }
 
+const VALID_BR_DDDS = new Set([
+  "11", "12", "13", "14", "15", "16", "17", "18", "19",
+  "21", "22", "24", "27", "28",
+  "31", "32", "33", "34", "35", "37", "38",
+  "41", "42", "43", "44", "45", "46", "47", "48", "49",
+  "51", "53", "54", "55",
+  "61", "62", "63", "64", "65", "66", "67", "68", "69",
+  "71", "73", "74", "75", "77", "79",
+  "81", "82", "83", "84", "85", "86", "87", "88", "89",
+  "91", "92", "93", "94", "95", "96", "97", "98", "99"
+]);
+
+function isUsableGuestPhoneDigits(rawPhone) {
+  const d = String(rawPhone || "").replace(/\D/g, "");
+  if (d.length < 10 || d.length > 15) return false;
+  if (/^(\d)\1+$/.test(d)) return false;
+  const tail = d.length > 10 ? d.slice(-9) : d.slice(-8);
+  if (/^(\d)\1+$/.test(tail)) return false;
+  return true;
+}
+
 /**
  * Extrai e valida um número de telefone/WhatsApp enviado pelo hóspede no chat da OTA
  * (Booking.com / Airbnb), filtrando códigos de reserva, datas, CPFs, CEPs, URLs e
  * o telefone oficial do próprio hotel para evitar falsos positivos.
+ * Suporta formatos brasileiros e internacionais, copiar/colar de iOS/WhatsApp (caracteres
+ * bidi/NBSP/hífens Unicode), espaços ao redor de hífens, agrupamentos 3-3-3 / 4-5 / 2-2-2-2,
+ * prefixo de operadora (021/015), +55 0DD, DDD separado e quebra de linha entre DDD e número.
  *
  * @param {string} messageText
  * @param {{ excludePhones?: string[], reservationCodes?: string[] }} [options]
  * @returns {{ normalized: string, display: string, isBrazilian: boolean }|null}
  */
 export function extractValidPhoneFromOtaChatMessage(messageText, options = {}) {
-  const rawText = String(messageText || "").trim();
+  const rawInput = String(messageText || "");
+  if (!rawInput.trim()) return null;
+
+  // Normaliza caracteres invisíveis (copiar/colar iPhone/Android/WhatsApp), hífens e espaços Unicode
+  const rawText = rawInput
+    .replace(/([0-9])\uFE0F?\u20E3/g, "$1")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g, "")
+    .replace(/[\u2010-\u2015\u2212\uFE58\uFE63\uFF0D]/g, "-")
+    .replace(/[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]/g, " ")
+    .trim();
   if (!rawText) return null;
 
   const excludedTails = new Set(["997124021", "97124021"]);
@@ -374,16 +462,18 @@ export function extractValidPhoneFromOtaChatMessage(messageText, options = {}) {
     .replace(/\b[\w.+-]+@[\w.-]+\.[a-z]{2,}\b/gi, " ")
     .replace(/\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, " ") // CPF formatado
     .replace(/\b\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}\b/g, " ") // CNPJ formatado
-    .replace(/\b\d{5}-\d{3}\b/g, " ") // CEP formatado
-    .replace(/\b\d{2}\/\d{2}\/\d{2,4}\b/g, " ") // Datas BR
+    .replace(/(?<!\d)\d{5}-\d{3}(?![\d-])/g, " ") // CEP formatado isolado (não corta 22998-765-432)
+    .replace(/\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g, " ") // Datas BR
+    .replace(/(?<![\d/])\d{2}\/\d{2}(?![\d/-])/g, " ") // Datas curtas DD/MM isoladas
     .replace(/\b\d{4}-\d{2}-\d{2}\b/g, " ") // Datas ISO
-    .replace(/\bRES-[A-Z0-9-]+\b/gi, " ");
+    .replace(/\b(?:RES|PKG)-[A-Z0-9-]+\b/gi, " ")
+    .replace(/\bHM[A-Z0-9]{6,12}\b/gi, " ");
 
   // Remove eventuais menções explícitas de CPF/RG/Reserva seguidos de dígitos puros
-  cleaned = cleaned.replace(/\b(?:cpf|cnpj|rg|cep|reserva|c[oó]digo|protocolo)\s*[:#-]?\s*[\d.\-\/]{8,18}\b/gi, " ");
-
-  const candidateRe = /(?:\+\d{1,3}[\s.-]?)?(?:\(?0?[1-9]{2}\)?[\s.-]?)?(?:9[\s.-]?\d{4}|\d{4,5})[\s.-]?\d{4}\b|\+\d[\d\s().-]{9,18}\d/g;
-  const matches = cleaned.match(candidateRe) || [];
+  cleaned = cleaned.replace(
+    /\b(?:cpf|cnpj|rg|cep|reserva|c[oó]digo|protocolo)\s*[:#-]?\s*[\d.\-\/]{8,18}(?!\d)/gi,
+    " "
+  );
 
   const isJunkDigits = (d) => {
     if (/^(\d)\1+$/.test(d)) return true;
@@ -398,51 +488,108 @@ export function extractValidPhoneFromOtaChatMessage(messageText, options = {}) {
     );
   };
 
-  for (const rawMatch of matches) {
+  const tryFormatValidBrLocal = (local) => {
+    if (!local || (local.length !== 10 && local.length !== 11)) return null;
+    const ddd = local.slice(0, 2);
+    if (!VALID_BR_DDDS.has(ddd)) return null;
+    if (local.length === 11 && local[2] === "9") {
+      return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+    }
+    if (local.length === 10 && /^[2-9]$/.test(local[2])) {
+      return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+    }
+    return null;
+  };
+
+  const evaluateCandidate = (rawMatch) => {
     const trimmed = String(rawMatch || "").trim();
+    if (!trimmed) return null;
     const hasPlus = trimmed.startsWith("+");
     let digits = trimmed.replace(/\D/g, "");
-    if (!digits || digits.length < 10 || digits.length > 15) continue;
-    if (excludedCodes.has(digits)) continue;
-    if (isJunkDigits(digits)) continue;
+    if (!digits || digits.length < 10 || digits.length > 16) return null;
+    if (excludedCodes.has(digits)) return null;
+    if (isJunkDigits(digits)) return null;
 
     const tail8 = digits.slice(-8);
     const tail9 = digits.slice(-9);
-    if (excludedTails.has(tail8) || excludedTails.has(tail9)) continue;
+    if (excludedTails.has(tail8) || excludedTails.has(tail9)) return null;
 
-    // Número brasileiro explícito (+55 ou 55 + 10/11 dígitos) ou nacional (0?DDD + 8/9 dígitos)
+    // 0055 + DDD + número (ex.: 0055 22 99876-5432)
+    if (digits.startsWith("0055") && digits.length >= 14 && digits.length <= 16) {
+      digits = digits.slice(2);
+    }
+
+    // +55 0DD ... ou 55 0DD ... (zero à esquerda no DDD após +55)
+    if (digits.startsWith("550") && (digits.length === 13 || digits.length === 14)) {
+      const brRes = tryFormatValidBrLocal(digits.slice(3));
+      if (brRes) return brRes;
+    }
+
+    // +55 / 55 + 10 ou 11 dígitos brasileiros
     if (digits.startsWith("55") && (digits.length === 12 || digits.length === 13)) {
-      const local = digits.slice(2);
-      const ddd = local.slice(0, 2);
-      if (/^[1-9]{2}$/.test(ddd)) {
-        if (local.length === 11 && local[2] === "9") {
-          return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
-        }
-        if (local.length === 10 && /^[2-9]$/.test(local[2])) {
-          return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
-        }
-      }
-      continue;
+      const brRes = tryFormatValidBrLocal(digits.slice(2));
+      if (brRes) return brRes;
+      if (hasPlus) return null; // Evita retornar +55 inválido como internacional
     }
 
     if (!hasPlus) {
-      let local = digits;
-      if (local.startsWith("0") && (local.length === 11 || local.length === 12)) {
-        local = local.slice(1);
+      // Prefixo de operadora 0XX + DDD + número (ex.: 021 22 99876-5432, 015 22 99876-5432)
+      if (digits.startsWith("0") && (digits.length === 13 || digits.length === 14)) {
+        const brCarrier = tryFormatValidBrLocal(digits.slice(3));
+        if (brCarrier) return brCarrier;
       }
-      if (local.length === 11 && /^[1-9]{2}9\d{8}$/.test(local)) {
-        return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
+      // 0 + DDD + número (ex.: 022 99876-5432)
+      if (digits.startsWith("0") && (digits.length === 11 || digits.length === 12)) {
+        const brZero = tryFormatValidBrLocal(digits.slice(1));
+        if (brZero) return brZero;
       }
-      if (local.length === 10 && /^[1-9]{2}[2-9]\d{7}$/.test(local)) {
-        return { normalized: `55${local}`, display: formatBrPhoneForDisplay(`55${local}`), isBrazilian: true };
-      }
-      continue;
+      // DDD + número padrão (10 ou 11 dígitos)
+      const brDirect = tryFormatValidBrLocal(digits);
+      if (brDirect) return brDirect;
+      return null;
     }
 
     // Internacional (+CC...) com 10 a 15 dígitos
     if (hasPlus && digits.length >= 10 && digits.length <= 15) {
       return { normalized: `+${digits}`, display: `+${digits}`, isBrazilian: false };
     }
+    return null;
+  };
+
+  // 1. Varredura horizontal flexível (cobre espaços duplos, " - ", "/", ".", agrupamentos 3-3-3, 4-5, 2-2-2-2 etc.)
+  const flexibleCandidateRe = /(?:\+[ \t]*)?(?:\([ \t]*\d{2,3}[ \t]*\)|\d)(?:[ \t().\/\-]*\d){9,15}/g;
+  const matches = cleaned.match(flexibleCandidateRe) || [];
+
+  for (const rawMatch of matches) {
+    const direct = evaluateCandidate(rawMatch);
+    if (direct) return direct;
+
+    // Se havia um número solto imediatamente antes na mesma linha (ex.: "2 22 99876-5432"), tenta aparar tokens iniciais
+    const parts = String(rawMatch || "").trim().split(/[ \t\/]+/).filter(Boolean);
+    for (let startIdx = 1; startIdx < parts.length; startIdx++) {
+      const sub = parts.slice(startIdx).join(" ");
+      const subRes = evaluateCandidate(sub);
+      if (subRes) return subRes;
+    }
+  }
+
+  // 2. Fallback para DDD explícito separado por texto/pontuação (ex.: "DDD 22, número 99876-5432")
+  const explicitDddRe =
+    /\bddd\s*[:=\-]?\s*\(?0?([1-9]\d)\)?\b[\s,;:/\-]*(?:(?:e|num(?:ero|éro)?|n[º°o]?|tel(?:efone)?|cel(?:ular)?|whats(?:app)?|zap)?\s*[:=\-]?\s*)?(\d(?:[ \t.\-]*\d){7,8})\b/gi;
+  let dddMatch;
+  while ((dddMatch = explicitDddRe.exec(cleaned)) !== null) {
+    const combined = `${dddMatch[1]}${String(dddMatch[2] || "").replace(/\D/g, "")}`;
+    const res = evaluateCandidate(combined);
+    if (res) return res;
+  }
+
+  // 3. Fallback para DDD e número em duas linhas consecutivas (ex.: "22\n99876-5432" ou "(22)\n99876-5432")
+  const twoLineRe = /(?:^|\n)[ \t]*\(?0?([1-9]\d)\)?[ \t]*\r?\n[ \t]*(\d(?:[ \t.\-]*\d){7,8})\b/g;
+  let twoLineMatch;
+  while ((twoLineMatch = twoLineRe.exec(cleaned)) !== null) {
+    const combined = `${twoLineMatch[1]}${String(twoLineMatch[2] || "").replace(/\D/g, "")}`;
+    const res = evaluateCandidate(combined);
+    if (res) return res;
   }
 
   return null;
@@ -450,8 +597,9 @@ export function extractValidPhoneFromOtaChatMessage(messageText, options = {}) {
 
 /**
  * Processa mensagem recebida do hóspede no chat da OTA (Airbnb / Booking.com) via webhook
- * Channex (`event: "message"`): se contiver um telefone/WhatsApp válido, cadastra automaticamente
- * na reserva + CRM, aciona o envio de instruções/Pré-Check-in no WhatsApp e confirma no chat OTA.
+ * Channex (`event: "message"`) ou sincronização ativa (`syncPendingOtaChatPhones`):
+ * se contiver um telefone/WhatsApp válido, cadastra automaticamente na reserva + CRM,
+ * aciona o envio de instruções/Pré-Check-in no WhatsApp e confirma no chat OTA.
  */
 export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
   const db = deps.db || (typeof global !== "undefined" && global.db ? global.db : null);
@@ -459,47 +607,124 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
     return { handled: false, reason: "missing_db_or_payload" };
   }
 
+  const outerPayload = rawPayload?.payload && typeof rawPayload.payload === "object" ? rawPayload.payload : rawPayload;
   const inner =
-    rawPayload?.payload ||
-    rawPayload?.data?.attributes ||
-    rawPayload?.attributes ||
-    rawPayload ||
+    outerPayload?.data?.attributes ||
+    outerPayload?.attributes ||
+    outerPayload ||
     {};
 
-  const sender = String(inner.sender || rawPayload?.sender || "").toLowerCase().trim();
-  if (sender && sender !== "guest") {
+  const sender = String(inner.sender || outerPayload?.sender || rawPayload?.sender || "").toLowerCase().trim();
+  const allowedGuestSenders = new Set(["guest", "customer", "traveler"]);
+  if (sender && !allowedGuestSenders.has(sender)) {
     return { handled: false, reason: "non_guest_sender", sender };
   }
   if (!sender) {
     return { handled: false, reason: "missing_sender" };
   }
 
-  const bookingId = String(
-    inner.booking_id ||
-    rawPayload?.booking_id ||
-    inner.relationships?.booking?.data?.id ||
+  const threadId = String(
+    inner.message_thread_id ||
+    outerPayload?.message_thread_id ||
+    rawPayload?.message_thread_id ||
+    inner.relationships?.message_thread?.data?.id ||
+    outerPayload?.data?.relationships?.message_thread?.data?.id ||
+    rawPayload?.data?.relationships?.message_thread?.data?.id ||
     ""
   ).trim();
+
+  let bookingId = String(
+    inner.booking_id ||
+    outerPayload?.booking_id ||
+    rawPayload?.booking_id ||
+    inner.relationships?.booking?.data?.id ||
+    outerPayload?.data?.relationships?.booking?.data?.id ||
+    rawPayload?.data?.relationships?.booking?.data?.id ||
+    ""
+  ).trim();
+
   const messageText = String(inner.message || inner.body || inner.text || "").trim();
-  if (!bookingId || !messageText) {
-    return { handled: false, reason: "missing_booking_or_message", bookingId: bookingId || null };
+  if (!messageText) {
+    return { handled: false, reason: "missing_booking_or_message", bookingId: bookingId || null, threadId: threadId || null };
   }
 
   const reservations = Array.isArray(db.reservations) ? db.reservations : [];
   const cancelledSet = new Set(["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"]);
+
+  // Em mensagens do Airbnb via Channex, `booking_id` pode vir nulo com apenas `message_thread_id`.
+  // Tenta resolver pela reserva local (`otaMessageThreadId`) ou consultando `GET /message_threads/:id`.
+  if (!bookingId && threadId) {
+    const localByThread = reservations.find(
+      (r) =>
+        r &&
+        !cancelledSet.has(String(r.status || "").toLowerCase().trim()) &&
+        r.otaMessageThreadId &&
+        String(r.otaMessageThreadId).trim() === threadId
+    );
+    if (localByThread) {
+      bookingId = String(
+        localByThread.channexBookingId ||
+        localByThread.wbpBookingId ||
+        localByThread.otaReservationCode ||
+        threadId
+      ).trim();
+    } else {
+      const canFetchThread = Boolean(
+        (deps.channexClient && typeof deps.channexClient.getMessageThread === "function") ||
+        (process.env.NODE_ENV !== "test" && Boolean(getChannexConfig(db)?.apiKey))
+      );
+      if (canFetchThread) {
+        try {
+          const threadClient =
+            deps.channexClient && typeof deps.channexClient.getMessageThread === "function"
+              ? deps.channexClient
+              : new ChannexClient({ db });
+          const threadRes = await threadClient.getMessageThread(threadId, { bypassSwitch: true });
+          const resolvedFromApi = String(
+            threadRes?.data?.relationships?.booking?.data?.id ||
+            threadRes?.data?.attributes?.booking_id ||
+            ""
+          ).trim();
+          if (resolvedFromApi) {
+            bookingId = resolvedFromApi;
+          }
+        } catch (threadErr) {
+          console.warn(`[Channex Chat Phone] Não foi possível resolver booking_id da thread ${threadId}:`, threadErr?.message || threadErr);
+        }
+      }
+    }
+  }
+
+  if (!bookingId && !threadId) {
+    return { handled: false, reason: "missing_booking_or_message", bookingId: null };
+  }
+
   const matchedReservations = reservations.filter((r) => {
     if (!r) return false;
     const st = String(r.status || "").toLowerCase().trim();
     if (cancelledSet.has(st)) return false;
     return (
-      (r.channexBookingId && String(r.channexBookingId).trim() === bookingId) ||
-      (r.wbpBookingId && String(r.wbpBookingId).trim() === bookingId) ||
-      (r.otaReservationCode && String(r.otaReservationCode).trim() === bookingId)
+      (bookingId && r.channexBookingId && String(r.channexBookingId).trim() === bookingId) ||
+      (bookingId && r.wbpBookingId && String(r.wbpBookingId).trim() === bookingId) ||
+      (bookingId && r.otaReservationCode && String(r.otaReservationCode).trim() === bookingId) ||
+      (threadId && r.otaMessageThreadId && String(r.otaMessageThreadId).trim() === threadId)
     );
   });
 
   if (matchedReservations.length === 0) {
-    return { handled: false, reason: "reservation_not_found", bookingId };
+    return { handled: false, reason: "reservation_not_found", bookingId: bookingId || null, threadId: threadId || null };
+  }
+
+  // Persiste o vínculo da thread na reserva para futuras mensagens sem booking_id
+  if (threadId) {
+    for (const r of matchedReservations) {
+      if (!r.otaMessageThreadId) {
+        r.otaMessageThreadId = threadId;
+      }
+    }
+  }
+  if (!bookingId && matchedReservations[0]?.channexBookingId) {
+    bookingId = String(matchedReservations[0].channexBookingId).trim();
   }
 
   const primary = matchedReservations[0];
@@ -747,7 +972,7 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
 
   if (typeof saveDbFn === "function") {
     try {
-      await Promise.resolve(saveDbFn("ota_chat_phone_captured"));
+      await Promise.resolve(saveDbFn("manual_ota_chat_phone_captured"));
     } catch (_) {}
   }
 
@@ -755,7 +980,7 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
   let otaReplySent = false;
   const hasExplicitMockSend = Boolean(
     deps.channexClient &&
-    typeof deps.channexClient.sendBookingMessage === "function" &&
+    (typeof deps.channexClient.sendBookingMessage === "function" || typeof deps.channexClient.sendThreadMessage === "function") &&
     !(deps.channexClient instanceof ChannexClient)
   );
   const clientHasLiveOrLocalEndpoint = Boolean(
@@ -766,7 +991,7 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
   const canUseDefaultClient = Boolean(
     !deps.channexClient &&
     process.env.NODE_ENV !== "test" &&
-    CHANNEX_UUID_RE.test(bookingId) &&
+    (CHANNEX_UUID_RE.test(bookingId) || CHANNEX_UUID_RE.test(threadId)) &&
     Boolean(getChannexConfig(db)?.apiKey)
   );
 
@@ -790,18 +1015,37 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
           `⚠️ Lembrando: o preenchimento do Pré-Check-in Digital é obrigatório para liberar sua entrada na portaria 24h e receber todas as instruções de chegada (flat, acesso e Wi-Fi):`,
           `🔗 ${resolvedBaseUrl}/pre-checkin/${primary.code}`
         ];
+    const replyBody = replyLines.join("\n");
     try {
-      await client.sendBookingMessage(bookingId, replyLines.join("\n"));
-      otaReplySent = true;
+      if (bookingId && typeof client.sendBookingMessage === "function") {
+        await client.sendBookingMessage(bookingId, replyBody);
+        otaReplySent = true;
+      } else if (threadId && typeof client.sendThreadMessage === "function") {
+        await client.sendThreadMessage(threadId, replyBody);
+        otaReplySent = true;
+      }
     } catch (replyErr) {
-      console.warn(`[Channex Chat Phone] Aviso ao responder confirmação no chat OTA (${bookingId}):`, replyErr?.message || replyErr);
+      if (threadId && typeof client.sendThreadMessage === "function") {
+        try {
+          await client.sendThreadMessage(threadId, replyBody);
+          otaReplySent = true;
+        } catch (threadReplyErr) {
+          console.warn(
+            `[Channex Chat Phone] Aviso ao responder confirmação no chat OTA (${bookingId || threadId}):`,
+            threadReplyErr?.message || threadReplyErr
+          );
+        }
+      } else {
+        console.warn(`[Channex Chat Phone] Aviso ao responder confirmação no chat OTA (${bookingId}):`, replyErr?.message || replyErr);
+      }
     }
   }
 
   return {
     handled: true,
     updated: true,
-    bookingId,
+    bookingId: bookingId || null,
+    threadId: threadId || null,
     reservationCode: primary.code,
     packageCode: pkgCodeMatched || null,
     updatedCodes,
@@ -811,6 +1055,306 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
     registeredWithoutWhatsApp,
     otaReplySent
   };
+}
+
+let inFlightOtaChatSyncPromise = null;
+
+/**
+ * Varre ativamente as mensagens do chat OTA (Airbnb / Booking.com) via Channex Messages API
+ * para reservas ativas/futuras que ainda estejam sem telefone/WhatsApp cadastrado.
+ * Serve como rede de segurança automática caso um webhook `event: "message"` não seja entregue
+ * (ex.: event_mask antigo sem `message`, `send_data: false`, reinício do servidor ou falha transitória).
+ *
+ * @param {object} [opts]
+ * @returns {Promise<{ scannedBookings: number, capturedCount: number, results: Array<object>, skipped?: boolean, reason?: string }>}
+ */
+export async function syncPendingOtaChatPhones(opts = {}) {
+  if (inFlightOtaChatSyncPromise && !opts.bookingIds?.length) {
+    return inFlightOtaChatSyncPromise;
+  }
+
+  const run = async () => {
+    const db = opts.db || (typeof global !== "undefined" && global.db ? global.db : null);
+    if (!db || !Array.isArray(db.reservations)) {
+      return { skipped: true, reason: "missing_db", scannedBookings: 0, capturedCount: 0, results: [] };
+    }
+
+    const mode = getIntegrationMode(db);
+    if (mode === WBP_MODES.OFF && !opts.bypassSwitch) {
+      return { skipped: true, reason: "integration_off", scannedBookings: 0, capturedCount: 0, results: [] };
+    }
+
+    const hasExplicitClient = Boolean(
+      opts.channexClient &&
+      (typeof opts.channexClient.getBookingMessages === "function" || typeof opts.channexClient.getThreadMessages === "function")
+    );
+    const chxCfg = getChannexConfig(db);
+    if (!hasExplicitClient && !chxCfg?.apiKey) {
+      return { skipped: true, reason: "missing_channex_api_key", scannedBookings: 0, capturedCount: 0, results: [] };
+    }
+
+    const client = hasExplicitClient ? opts.channexClient : new ChannexClient({ db });
+    const reqOpts = { bypassSwitch: Boolean(opts.bypassSwitch), ...(chxCfg?.apiKey ? { apiKey: chxCfg.apiKey } : {}) };
+    const cancelledSet = new Set(["cancelada", "cancelado", "cancelled", "expirada", "expired", "no_show"]);
+    const todayIso = getBrasiliaTodayIso();
+    const yesterdayIso = addDays(todayIso, -1);
+    const explicitBookingIdSet = new Set(
+      (Array.isArray(opts.bookingIds) ? opts.bookingIds : [])
+        .map((id) => String(id || "").trim())
+        .filter(Boolean)
+    );
+    const explicitThreadIdSet = new Set(
+      (Array.isArray(opts.threadIds) ? opts.threadIds : [])
+        .map((id) => String(id || "").trim())
+        .filter(Boolean)
+    );
+    const hasExplicitFilter = explicitBookingIdSet.size > 0 || explicitThreadIdSet.size > 0;
+
+    // Agrupa reservas elegíveis por channexBookingId (ou otaMessageThreadId)
+    const bookingGroups = new Map();
+    for (const r of db.reservations) {
+      if (!r) continue;
+      const st = String(r.status || "").toLowerCase().trim();
+      if (cancelledSet.has(st)) continue;
+
+      const chxBid = String(r.channexBookingId || "").trim();
+      const thId = String(r.otaMessageThreadId || "").trim();
+      if (!chxBid && !thId) continue;
+
+      const matchesExplicit =
+        (chxBid && explicitBookingIdSet.has(chxBid)) ||
+        (thId && explicitThreadIdSet.has(thId));
+      if (hasExplicitFilter && !matchesExplicit) continue;
+
+      // Sem filtro explícito, só consulta reservas com UUID válido (ou client mockado) e checkout >= ontem
+      if (!hasExplicitFilter) {
+        if (!hasExplicitClient && chxBid && !CHANNEX_UUID_RE.test(chxBid)) continue;
+        const co = String(r.checkoutDate || "").slice(0, 10);
+        if (co && co < yesterdayIso) continue;
+      }
+
+      const groupKey = chxBid || `thread:${thId}`;
+      if (!bookingGroups.has(groupKey)) {
+        bookingGroups.set(groupKey, { bookingId: chxBid, threadId: thId, reservations: [], latestTs: 0 });
+      }
+      const grp = bookingGroups.get(groupKey);
+      grp.reservations.push(r);
+      if (!grp.threadId && thId) grp.threadId = thId;
+      const ts = new Date(r.updatedAt || r.createdAt || 0).getTime();
+      if (Number.isFinite(ts) && ts > grp.latestTs) grp.latestTs = ts;
+    }
+
+    // Filtra apenas reservas que ainda NÃO possuem telefone válido cadastrado (exceto se forceCheck=true)
+    const pendingTargets = [];
+    for (const grp of bookingGroups.values()) {
+      const primary = grp.reservations[0];
+      const pkgCode = String(primary?.packageCode || primary?.packageId || "").trim().toUpperCase();
+      const isMultiFlatPkg = Boolean(grp.reservations.length > 1 || (pkgCode && /^PKG-/i.test(pkgCode)));
+      const alreadyHasPhone = isMultiFlatPkg
+        ? grp.reservations.some((r) =>
+            isUsableGuestPhoneDigits(r.requesterPhone || r.requesterInfo?.whatsapp || r.requesterInfo?.phone)
+          )
+        : grp.reservations.every((r) => isUsableGuestPhoneDigits(r.guestPhone));
+
+      if (alreadyHasPhone && !opts.forceCheck) continue;
+      pendingTargets.push(grp);
+    }
+
+    pendingTargets.sort((a, b) => b.latestTs - a.latestTs);
+    const maxBookings = Math.max(1, Math.min(50, Number(opts.maxBookings || 20)));
+    const targetsToScan = pendingTargets.slice(0, maxBookings);
+
+    // Opcionalmente consulta `/message_threads` para descobrir threads recentes cujo booking ainda não tinha threadId
+    const threadIdByBookingFromApi = new Map();
+    if (opts.includeThreadsScan && typeof client.listMessageThreads === "function" && targetsToScan.length > 0) {
+      try {
+        const propId = chxCfg?.propertyId || client?.propertyId || "";
+        const threadsRes = await client.listMessageThreads(propId, { ...reqOpts, limit: 30 });
+        for (const t of Array.isArray(threadsRes?.data) ? threadsRes.data : []) {
+          const tId = String(t?.id || "").trim();
+          const bId = String(t?.relationships?.booking?.data?.id || "").trim();
+          if (tId && bId) {
+            threadIdByBookingFromApi.set(bId, tId);
+          }
+        }
+      } catch (tErr) {
+        if (tErr?.status === 403 || tErr?.code === "forbidden") {
+          return { skipped: true, reason: "messages_app_not_installed", scannedBookings: 0, capturedCount: 0, results: [] };
+        }
+      }
+    }
+
+    const excludePhonesBase = [
+      db?.settings?.hotelWhatsappDisplay,
+      db?.settings?.hotelPhone,
+      db?.settings?.adminPhone,
+      db?.zapiConfig?.adminPhone,
+      "(22) 99712-4021"
+    ].filter(Boolean);
+
+    const results = [];
+    let scannedBookings = 0;
+    let capturedCount = 0;
+
+    for (const target of targetsToScan) {
+      const bookingId = target.bookingId;
+      const threadId = target.threadId || (bookingId ? threadIdByBookingFromApi.get(bookingId) || "" : "");
+      scannedBookings++;
+
+      let msgRes = null;
+      try {
+        if (bookingId && typeof client.getBookingMessages === "function") {
+          msgRes = await client.getBookingMessages(bookingId, reqOpts);
+        } else if (threadId && typeof client.getThreadMessages === "function") {
+          msgRes = await client.getThreadMessages(threadId, reqOpts);
+        }
+      } catch (err) {
+        if (err?.status === 403 || err?.code === "forbidden") {
+          return {
+            skipped: true,
+            reason: "messages_app_not_installed",
+            scannedBookings,
+            capturedCount,
+            results
+          };
+        }
+        // Fallback para thread messages se booking messages falhar com 404/422 mas temos threadId
+        if (threadId && typeof client.getThreadMessages === "function") {
+          try {
+            msgRes = await client.getThreadMessages(threadId, reqOpts);
+          } catch (_) {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      }
+
+      const rawMsgs = Array.isArray(msgRes?.data) ? msgRes.data : [];
+      if (rawMsgs.length === 0) continue;
+
+      // Extrai e ordena mensagens do hóspede da mais recente para a mais antiga
+      const guestMessages = [];
+      let discoveredThreadId = threadId;
+      for (const m of rawMsgs) {
+        const attrs = m?.attributes || m || {};
+        const relThreadId = String(m?.relationships?.message_thread?.data?.id || attrs.message_thread_id || "").trim();
+        if (relThreadId && !discoveredThreadId) discoveredThreadId = relThreadId;
+        const sender = String(attrs.sender || "").toLowerCase().trim();
+        if (sender !== "guest" && sender !== "customer" && sender !== "traveler") continue;
+        const text = String(attrs.message || attrs.body || attrs.text || "").trim();
+        if (!text) continue;
+        const insertedAt = attrs.inserted_at || attrs.created_at || "";
+        const tsMs = insertedAt ? new Date(insertedAt).getTime() : 0;
+        guestMessages.push({
+          id: String(m?.id || attrs.id || "").trim(),
+          text,
+          sender,
+          threadId: relThreadId || discoveredThreadId,
+          insertedAt,
+          tsMs: Number.isFinite(tsMs) ? tsMs : 0
+        });
+      }
+
+      if (discoveredThreadId) {
+        for (const r of target.reservations) {
+          if (!r.otaMessageThreadId) r.otaMessageThreadId = discoveredThreadId;
+        }
+      }
+      if (guestMessages.length === 0) continue;
+
+      guestMessages.sort((a, b) => b.tsMs - a.tsMs);
+
+      const reservationCodes = target.reservations.flatMap((r) => [
+        r.code,
+        r.reservationCode,
+        r.packageCode,
+        r.packageId,
+        r.otaReservationCode,
+        r.ota_reservation_code,
+        r.externalOrderId,
+        r.parentExternalOrderId
+      ]).filter(Boolean);
+
+      // 1. Procura telefone válido na mensagem individual mais recente do hóspede
+      let chosenMsg = null;
+      for (const gm of guestMessages) {
+        const ext = extractValidPhoneFromOtaChatMessage(gm.text, {
+          excludePhones: excludePhonesBase,
+          reservationCodes
+        });
+        if (ext) {
+          chosenMsg = { ...gm, syntheticText: gm.text };
+          break;
+        }
+      }
+
+      // 2. Fallback: se o hóspede mandou DDD em uma mensagem e o número na seguinte (dentro de 10 min)
+      if (!chosenMsg && guestMessages.length >= 2) {
+        for (let i = 0; i < guestMessages.length - 1; i++) {
+          const newer = guestMessages[i];
+          const older = guestMessages[i + 1];
+          const diffMs = newer.tsMs && older.tsMs ? Math.abs(newer.tsMs - older.tsMs) : 0;
+          if (diffMs > 10 * 60 * 1000) continue;
+          const combinedText = `${older.text} ${newer.text}`;
+          const ext = extractValidPhoneFromOtaChatMessage(combinedText, {
+            excludePhones: excludePhonesBase,
+            reservationCodes
+          });
+          if (ext) {
+            chosenMsg = { ...newer, syntheticText: combinedText };
+            break;
+          }
+        }
+      }
+
+      if (!chosenMsg) continue;
+
+      const chatRes = await processIncomingOtaChatMessage(
+        {
+          event: "message",
+          payload: {
+            id: chosenMsg.id || `poll_${Date.now()}`,
+            booking_id: bookingId || null,
+            message_thread_id: chosenMsg.threadId || discoveredThreadId || null,
+            sender: chosenMsg.sender || "guest",
+            message: chosenMsg.syntheticText
+          }
+        },
+        {
+          db,
+          channexClient: client,
+          saveDatabase: opts.saveDatabase,
+          triggerImmediateWhatsApp: opts.triggerImmediateWhatsApp,
+          updateGuestPhoneAndResendInstructions: opts.updateGuestPhoneAndResendInstructions,
+          dispatchPackagePreReservationCreated: opts.dispatchPackagePreReservationCreated,
+          baseUrl: opts.baseUrl || db?.settings?.baseUrl || "",
+          skipOtaChatReply: opts.skipOtaChatReply
+        }
+      );
+
+      if (chatRes?.handled && chatRes?.updated) {
+        capturedCount++;
+        results.push(chatRes);
+      }
+    }
+
+    return {
+      scannedBookings,
+      pendingCount: pendingTargets.length,
+      capturedCount,
+      results
+    };
+  };
+
+  if (opts.bookingIds?.length) {
+    return run();
+  }
+
+  inFlightOtaChatSyncPromise = run().finally(() => {
+    inFlightOtaChatSyncPromise = null;
+  });
+  return inFlightOtaChatSyncPromise;
 }
 
 /**
@@ -1871,6 +2415,28 @@ export function calculateFairShareStats(db) {
   return stats;
 }
 
+function isFlatMarkedAllocateLast(flat, db) {
+  if (!flat) return false;
+  if (typeof globalThis.isFlatAllocateLast === "function") {
+    try {
+      return Boolean(globalThis.isFlatAllocateLast(flat, db));
+    } catch (_) {}
+  }
+  if (flat.allocateLast?.enabled || flat.allocateLast?.manualEnabled || flat.isAllocateLast === true) {
+    return true;
+  }
+  const fId = Number(flat.id);
+  const fNum = String(flat.number ?? "");
+  const hasObs = (db?.observations || []).some(
+    (o) => o && Boolean(o.allocateLast) && o.status !== "resolvida" && (Number(o.flatId) === fId || (fNum && String(o.flatNumber) === fNum))
+  );
+  if (hasObs) return true;
+  const hasDiary = (db?.flatDiaryEntries || []).some(
+    (d) => d && Boolean(d.allocateLast) && d.status === "in_progress_outside" && (Number(d.flatId) === fId || (fNum && String(d.flatNumber) === fNum))
+  );
+  return hasDiary;
+}
+
 /**
  * Allocates optimal flat across 19 Soho flats using Canonical Availability and Fair-Share Ranking.
  */
@@ -1963,6 +2529,13 @@ export function allocateFairShareFlat(checkinDate, checkoutDate, options = {}) {
   };
 
   candidateFlats.sort((a, b) => {
+    // Flats normais SEMPRE antes de flats marcados como "Por Último" (última opção absoluta)
+    const lastA = isFlatMarkedAllocateLast(a, db) ? 1 : 0;
+    const lastB = isFlatMarkedAllocateLast(b, db) ? 1 : 0;
+    if (lastA !== lastB) {
+      return lastA - lastB;
+    }
+
     // For Flat Queen bookings, prioritize Queen-only flats (!isConvertibleTwinFlat) BEFORE convertible Twins
     // to preserve convertible inventory for Flat 2 Solteiro demand.
     if (roomCategory === "flat_queen") {
@@ -1998,6 +2571,7 @@ export function allocateFairShareFlat(checkinDate, checkoutDate, options = {}) {
   return {
     allocated: true,
     flat: selected,
+    allocateLastUsed: isFlatMarkedAllocateLast(selected, db),
     availableCount: candidateFlats.length
   };
 }
@@ -2879,6 +3453,16 @@ export function handleOtaModification({ db, normalized, alertsManager = null }) 
     existing.flatNumber = String(alloc.flat.number);
     existing.checkinDate = newCheckin;
     existing.checkoutDate = newCheckout;
+    try {
+      if (typeof globalThis.notifyAdminAllocateLastUsed === "function") {
+        globalThis.notifyAdminAllocateLastUsed({
+          reservation: existing,
+          flat: alloc.flat,
+          sourceLabel: `OTA Modificação (${normalized.channel || "Channex"})`,
+          targetDb: db
+        });
+      }
+    } catch (_) {}
     if (isRoomMovedExisting && normalized.checkinDate < existing.roomMoveCutDate) {
       existing.originalStayCheckinDate = normalized.checkinDate;
     }
@@ -3894,6 +4478,16 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     }
 
     db.reservations.push(newReservation);
+    try {
+      if (typeof globalThis.notifyAdminAllocateLastUsed === "function") {
+        globalThis.notifyAdminAllocateLastUsed({
+          reservation: newReservation,
+          flat,
+          sourceLabel: `OTA (${normalized.channel || "Channex"})`,
+          targetDb: db
+        });
+      }
+    } catch (_) {}
     try {
       if (typeof globalThis.applyMinibarRestrictionHoldIfNeeded === "function") {
         globalThis.applyMinibarRestrictionHoldIfNeeded(newReservation, { source: newReservation.channel || "ota_channex" });

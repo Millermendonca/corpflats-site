@@ -5,6 +5,12 @@ import {
   evaluateFlatCheckinReadiness,
   DEFAULT_WHATSAPP_TEMPLATES,
   resolveWhatsAppTags,
+  resolveReservationGuestCount,
+  isReservationTwinBeds,
+  isReservationQueenBed,
+  resolveReservationBedConfigLabel,
+  resolveReservationQuoteBedLabel,
+  QUEEN_BED_FOOTNOTE,
   hasReservationBreakfast,
   isFrequentOrReturningGuestRecipient,
   resolveReservationCardPricing,
@@ -1052,9 +1058,12 @@ export function computePackageSummary(db, packageIdOrRes, opts = {}) {
         estimatedArrivalTime: r.estimatedArrivalTime || null,
         flatCleanStatus: isFlatEmPrep ? "em_preparacao" : "limpo",
         includeBreakfast: Boolean(r.includeBreakfast),
-        twinBeds: Boolean(r.twinBeds || r.bedType === "twin" || r.bedType === "2 Solteiro"),
+        twinBeds: isReservationTwinBeds(r),
+        twoSingleBeds: isReservationTwinBeds(r),
+        bedPreference: isReservationTwinBeds(r) ? "two_single" : "queen",
         extraMattress: Boolean(r.extraMattress),
-        bedType: r.bedType || (r.twinBeds ? "twin" : "queen"),
+        bedType: isReservationTwinBeds(r) ? "solteiro_duplo" : (r.bedType || "casal"),
+        bedConfigLabel: resolveReservationBedConfigLabel(r),
         earlyCheckinAuthorized: Boolean(r.earlyCheckinAuthorized),
         isFlatLocked: Boolean(r.isFlatLocked || r.flatLocked),
         flatLockReason: String(r.flatLockReason || ""),
@@ -1905,11 +1914,11 @@ function formatPackagePreReservationValidity(expiresAtIso, holdLabelRaw = "", no
         cleanHold && !cleanHold.toLowerCase().includes("23:59") && !cleanHold.toLowerCase().includes(expTime)
           ? ` (${cleanHold})`
           : "";
-      return `\n⏰ *Validade:* até *${datePart}${holdSuffix}* (após esse prazo, os flats voltam a ficar disponíveis).`;
+      return `⏰ *Prazo da pré-reserva:* válida até *${datePart}${holdSuffix}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
     }
   }
   if (cleanHold) {
-    return `\n⏰ *Validade:* *${cleanHold}* (após esse prazo, os flats voltam a ficar disponíveis).`;
+    return `⏰ *Prazo da pré-reserva:* *${cleanHold}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
   }
   return "";
 }
@@ -2029,52 +2038,87 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
   const sendSecondCredentialMessageForPkg = Boolean(!isUnpaidPreReservaPkg && summary.needsGuestCredentials && !isB2bAgencyPkg);
 
   let msgText = "";
+  const anyQueenInPkg = activeSummaryItems.some((it) => isReservationQueenBed(it));
   if (isUnpaidPreReservaPkg) {
     const avisoValidade = formatPackagePreReservationValidity(summary.expiresAt, holdLabel, db?._nowOverride || null);
+    const checkinTimePkg = db?.settings?.checkinTime || "14:00";
+    const checkoutTimePkg = db?.settings?.checkoutTime || "12:00";
+    const firstCi = String(activeSummaryItems[0]?.checkinDate || "").slice(0, 10);
+    const firstCo = String(activeSummaryItems[0]?.checkoutDate || "").slice(0, 10);
+    const allSameDates = activeSummaryItems.length > 0 && activeSummaryItems.every(
+      (it) => String(it.checkinDate || "").slice(0, 10) === firstCi && String(it.checkoutDate || "").slice(0, 10) === firstCo
+    );
+    const commonNights = Math.max(1, Number(activeSummaryItems[0]?.nights) || 1);
+    const flatsCountLabelPkg = `${summary.activeFlatsCount} ${summary.activeFlatsCount === 1 ? "flat" : "flats"}`;
+    const totalGuestsLabelPkg = `${totalGuestsPkg} ${totalGuestsPkg === 1 ? "pessoa" : "pessoas"}`;
+
+    const summaryHeaderBlock = allSameDates
+      ? `📋 *Resumo da Cotação • ${summary.packageCode}*\n` +
+        `• *Entrada:* ${fmtIsoFullBr(firstCi)} (a partir das ${checkinTimePkg})\n` +
+        `• *Saída:* ${fmtIsoFullBr(firstCo)} (até às ${checkoutTimePkg}) • ${commonNights} ${commonNights === 1 ? "diária" : "diárias"}\n` +
+        `• *Acomodação:* ${flatsCountLabelPkg} • ${totalGuestsLabelPkg} no total`
+      : `📋 *Resumo da Cotação • ${summary.packageCode}*\n` +
+        `• *Acomodação:* ${flatsCountLabelPkg} • ${totalGuestsLabelPkg} no total`;
+
     const detailedFlatsLines = activeSummaryItems
-      .map((it) => {
-        const occLabel = `${it.guestCount} hósp.`;
+      .map((it, idx) => {
+        const gQty = Math.max(1, Number(it.guestCount) || 1);
+        const occLabel = `${gQty} ${gQty === 1 ? "pessoa" : "pessoas"}`;
         const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
-        const hasExtraMattress = Boolean(it.extraMattress || Number(it.guestCount) >= 3);
-        const bedLabel = (it.twinBeds ? "2 solteiro" : "Casal") + (hasExtraMattress ? " + Colchão Extra" : "");
-        const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
-        return (
-          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bedLabel} • ${bfLabel})\n` +
-          `  ${gLabel} — *R$ ${formatMoneyBr(it.totalAmount)}*`
-        );
+        const bedLabel = resolveReservationQuoteBedLabel(it);
+        const nIt = Math.max(1, Number(it.nights) || 1);
+        const datesPart = allSameDates
+          ? ""
+          : `${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${nIt} ${nIt === 1 ? "diária" : "diárias"}) • `;
+        return `• *Flat ${idx + 1}:* ${datesPart}${occLabel} • ${bedLabel} • ${bfLabel}`;
       })
       .join("\n");
 
-    const pixLabelPkg = summary.isStandardMarkup !== false ? "PIX (-5%)" : "PIX";
-    const finBlock = hasPartialPayment
-      ? `• Total: *R$ ${formatMoneyBr(summary.totalAmount)}* • Pago: *R$ ${formatMoneyBr(paidAmt)}*\n` +
-        `• Saldo ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*\n` +
-        `• Saldo Cartão: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
-      : `• ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*\n` +
-        `• Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`;
-
-    const credNote = summary.needsGuestCredentials
-      ? `\n_Pelo portal você também informa os hóspedes de cada flat._`
+    const totalFlatNightsPkg = activeSummaryItems.reduce((acc, it) => acc + Math.max(1, Number(it.nights) || 1), 0);
+    const cardTotalPkgAmt = round2(Number(summary.cardTotalAmount) || computeCardItemFn(summary.totalAmount));
+    const avgPixPerNightPkg = totalFlatNightsPkg > 0 ? round2(summary.totalAmount / totalFlatNightsPkg) : 0;
+    const avgCardPerNightPkg = totalFlatNightsPkg > 0 ? round2(cardTotalPkgAmt / totalFlatNightsPkg) : 0;
+    const perFlatSuffix = summary.activeFlatsCount > 1 ? "/diária por flat" : "/diária";
+    const avgPixSuffixPkg = totalFlatNightsPkg > 1 && avgPixPerNightPkg > 0
+      ? ` _(média de R$ ${formatMoneyBr(avgPixPerNightPkg)}${perFlatSuffix})_`
+      : "";
+    const avgCardSuffixPkg = totalFlatNightsPkg > 1 && avgCardPerNightPkg > 0
+      ? ` _(média de R$ ${formatMoneyBr(avgCardPerNightPkg)}${perFlatSuffix})_`
       : "";
 
+    const pixLabelPkg = summary.isStandardMarkup !== false ? "PIX (-5%)" : "PIX";
+    const finBlock = hasPartialPayment
+      ? `• Total: *R$ ${formatMoneyBr(summary.totalAmount)}*${avgPixSuffixPkg} • Já pago: *R$ ${formatMoneyBr(paidAmt)}*\n` +
+        `• Saldo no ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*\n` +
+        `• Saldo no Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*`
+      : `• ${pixLabelPkg}: *R$ ${formatMoneyBr(pendingAmt)}*${avgPixSuffixPkg}\n` +
+        `• Cartão de Crédito: *R$ ${formatMoneyBr(summary.cardPendingAmount)}*${avgCardSuffixPkg}`;
+
+    const credNote = summary.needsGuestCredentials
+      ? `\n_Pelo portal você também pode informar os hóspedes de cada flat._`
+      : "";
+    const validitySection = avisoValidade ? `\n\n${avisoValidade}` : "";
+    const queenFootnoteSection = anyQueenInPkg ? `\n\n${QUEEN_BED_FOOTNOTE}` : "";
+
     msgText =
-      `Olá, *${reqNameFirst}*! ⏳\n` +
-      `Sua *Pré-Reserva* de *${summary.activeFlatsCount} flats* (*${summary.packageCode}*) no *${hotelName}* está *Aguardando Pagamento*.${avisoValidade}\n\n` +
-      `📋 *Flats:*\n` +
+      `Olá, *${reqNameFirst}*! 👋\n\n` +
+      `Preparamos a cotação para a sua hospedagem na *${hotelName}* e já deixamos uma *pré-reserva* separada para você — basta concluir o pagamento para confirmar.\n\n` +
+      `${summaryHeaderBlock}\n\n` +
+      `🛏️ *Configuração dos Flats*\n` +
       `${detailedFlatsLines}\n\n` +
-      `💰 *Total do Pacote:*\n` +
-      `${finBlock}\n\n` +
-      `Toque nos botões abaixo para pagar ou copiar o PIX:${credNote}`;
+      `💰 *Valores do Pacote*\n` +
+      `${finBlock}${validitySection}\n\n` +
+      `Para confirmar sua reserva, use os botões abaixo:${credNote}${queenFootnoteSection}`;
   } else {
     const flatsLines = activeSummaryItems
       .map((it) => {
-        const occLabel = `${it.guestCount} hósp.`;
+        const gQty = Math.max(1, Number(it.guestCount) || 1);
+        const occLabel = `${gQty} ${gQty === 1 ? "pessoa" : "pessoas"}`;
         const bfLabel = it.includeBreakfast ? "Com café" : "Sem café";
-        const hasExtraMattress = Boolean(it.extraMattress || Number(it.guestCount) >= 3);
-        const bedLabel = (it.twinBeds ? "2 solteiro" : "Casal") + (hasExtraMattress ? " + Colchão Extra" : "");
+        const bedLabel = it.bedConfigLabel || resolveReservationBedConfigLabel(it);
         const gLabel = it.informGuestsLater ? "A informar" : (it.guestName || "A definir");
         return (
-          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bfLabel} • ${bedLabel})\n` +
+          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)} (${it.nights}d • ${occLabel} • ${bedLabel} • ${bfLabel})\n` +
           `  ${gLabel} — *R$ ${formatMoneyBr(it.totalAmount)}*`
         );
       })
@@ -2337,23 +2381,23 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
     try {
       const subject = allConfirmed
         ? `Reserva Confirmada — Pacote ${summary.packageCode} (${summary.activeFlatsCount} Flats) — CorpFlats`
-        : `Pré-Reserva Pacote ${summary.packageCode} (${summary.activeFlatsCount} Flats) — CorpFlats`;
+        : `Cotação e Pré-Reserva — Pacote ${summary.packageCode} (${summary.activeFlatsCount} Flats) — CorpFlats`;
       const emailBadge = isPaid
         ? "Pacote Confirmado"
         : isFaturado
           ? "Pacote Faturado"
           : allConfirmed
             ? (hasPartialPayment ? "Confirmada • Pgto Parcial" : "Confirmada • Pgto Pendente")
-            : "Pré-Reserva";
+            : "Cotação & Pré-Reserva";
 
       const htmlRows = summary.items
         .filter((it) => it.isActive)
         .map(
-          (it) =>
+          (it, idx) =>
             `<tr>
-              <td style="padding:8px;border-bottom:1px solid #e2e8f0;"><strong>Flat ${it.flatNumber}</strong></td>
+              <td style="padding:8px;border-bottom:1px solid #e2e8f0;"><strong>${isUnpaidPreReservaPkg ? `Flat ${idx + 1}` : `Flat ${it.flatNumber}`}</strong></td>
               <td style="padding:8px;border-bottom:1px solid #e2e8f0;">${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)}</td>
-              <td style="padding:8px;border-bottom:1px solid #e2e8f0;">${it.guestCount} pax • ${it.includeBreakfast ? "Com Café" : "Sem Café"}</td>
+              <td style="padding:8px;border-bottom:1px solid #e2e8f0;">${Math.max(1, Number(it.guestCount) || 1)} ${Math.max(1, Number(it.guestCount) || 1) === 1 ? "pessoa" : "pessoas"} • ${isUnpaidPreReservaPkg ? resolveReservationQuoteBedLabel(it) : (it.bedConfigLabel || resolveReservationBedConfigLabel(it))} • ${it.includeBreakfast ? "Com Café" : "Sem Café"}</td>
               <td style="padding:8px;border-bottom:1px solid #e2e8f0;">${it.informGuestsLater ? "A informar" : it.guestName}</td>
               <td style="padding:8px;border-bottom:1px solid #e2e8f0;text-align:right;">R$ ${formatMoneyBr(it.totalAmount)}</td>
             </tr>`
@@ -2366,7 +2410,7 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
           <p>${
             allConfirmed
               ? `Sua reserva <strong>${summary.packageCode}</strong> com <strong>${summary.activeFlatsCount} flats</strong> está registrada (${statusLabel} • ${paymentStatusLabel}).`
-              : `Sua pré-reserva <strong>${summary.packageCode}</strong> com <strong>${summary.activeFlatsCount} flats</strong> foi gerada (${paymentStatusLabel}).`
+              : `Preparamos a cotação da sua hospedagem e deixamos uma <strong>pré-reserva (${summary.packageCode})</strong> com <strong>${summary.activeFlatsCount} flats</strong> separada para você — basta concluir o pagamento para confirmar.`
           }</p>
           <p style="font-size:14px;margin:8px 0;">
             <strong>Status:</strong> ${statusLabel} &nbsp;|&nbsp; <strong>Status do pagamento:</strong> ${paymentStatusLabel}
@@ -2383,6 +2427,11 @@ export async function dispatchPackagePreReservationCreated(db, packageIdOrRes, b
             </thead>
             <tbody>${htmlRows}</tbody>
           </table>
+          ${
+            isUnpaidPreReservaPkg && anyQueenInPkg
+              ? `<p style="font-size:12px;color:#64748b;font-style:italic;margin:6px 0 12px 0;">*A cama Queen pode ser composta por 2 camas de solteiro unidas, como é comum em hotéis.</p>`
+              : ""
+          }
           <p style="font-size:16px;"><strong>Total do Pacote: R$ ${formatMoneyBr(summary.totalAmount)}</strong></p>
           ${
             !isUnpaidPreReservaPkg
@@ -2692,8 +2741,9 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
 
       const firstName = target.name.split(/\s+/)[0] || "Hóspede";
       const bfText = r.includeBreakfast ? "Incluso ☕" : "Não incluso";
-      const hasExtraMattressGuest = Boolean(r.extraMattress || Number(r.guestCount || r.adults) >= 3);
-      const bedText = (r.twinBeds ? "2 Camas de Solteiro" : "Cama de Casal") + (hasExtraMattressGuest ? " + Colchão Extra" : "");
+      const guestCountPkgItem = resolveReservationGuestCount(r);
+      const guestsTextPkg = `${guestCountPkgItem} ${guestCountPkgItem === 1 ? "pessoa" : "pessoas"}`;
+      const bedText = resolveReservationBedConfigLabel(r);
       const hotelAddress = db?.settings?.hotelAddress || "Edifício Soho Residence Service, Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes/RJ";
 
       const guestMsg =
@@ -2702,7 +2752,8 @@ export async function dispatchIndividualFlatGuestInstructions(db, reservationsLi
         `🏢 *Flat ${r.flatNumber}* (Reserva *${r.code}*)\n` +
         `📅 *Check-in:* ${formatDateBrShort(r.checkinDate)} a partir das ${r.checkinTime || "14:00"}\n` +
         `📅 *Check-out:* ${formatDateBrShort(r.checkoutDate)} até as ${r.checkoutTime || "12:00"}\n` +
-        `🛏️ *Configuração:* ${bedText} • Café da manhã: ${bfText}\n` +
+        `👥 *Hóspedes:* ${guestsTextPkg} • 🛏️ *${bedText}*\n` +
+        `☕ *Café da manhã:* ${bfText}\n` +
         `🔑 *Acesso ao flat:* Cartão NFC retirado na recepção 24h após concluir o Check-in Online\n` +
         `📍 *Endereço:* ${hotelAddress}\n\n` +
         (preCheckinDoneForTarget
@@ -3361,22 +3412,33 @@ export async function settlePackagePaymentAtomically(db, triggerResOrPkgId, paym
     for (const r of activeItems) r.packagePaymentReceiptSentAt = nowIso;
 
     const reqFirstName = String(summary.requesterName || "Cliente").trim().split(/\s+/)[0] || "Cliente";
+    const reqSelfFlatForMsg = activeItems.find((r) => r.requesterIsGuest1 === true && (!r.packageIndex || Number(r.packageIndex) === 1))
+      || activeItems.find((r) => r.requesterIsGuest1 === true);
+    const hotelAddrSettle = db?.settings?.hotelAddress || "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ";
     const flatsBreakdown = summary.items
       .filter((it) => it.isActive)
       .map(
         (it) =>
-          `• *Flat ${it.flatNumber}* (${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)}) — R$ ${formatMoneyBr(it.totalAmount)}`
+          `• *Flat ${it.flatNumber}* • ${formatDateBrShort(it.checkinDate)} a ${formatDateBrShort(it.checkoutDate)}`
       )
       .join("\n");
 
+    const selfCheckinInstrPkg = reqSelfFlatForMsg
+      ? `\n\n🏨 *Como funciona o Check-in (Flat ${reqSelfFlatForMsg.flatNumber}):*\n` +
+        `Faça o *Check-in Online* ${summary.needsGuestCredentials ? "pelo portal" : "pelo botão abaixo"} para liberar sua entrada. Na chegada, basta se identificar na recepção 24h e retirar a chave.\n\n` +
+        `📍 ${hotelAddrSettle}\n\n` +
+        `Enviei também o *Manual do Hóspede (PDF)* em anexo.`
+      : "";
+
     const receiptMsg =
-      `✅ *Pagamento Confirmado — Pacote ${pkgCode}!*\n\n` +
-      `Olá, *${reqFirstName}*! Recebemos seu pagamento de *R$ ${formatMoneyBr(summary.totalAmount)}* e todos os *${summary.activeFlatsCount} flats* do seu pacote estão garantidos!\n\n` +
-      `🏢 *Flats Confirmados:*\n${flatsBreakdown}\n\n` +
+      `Olá, *${reqFirstName}*! ✅\n\n` +
+      `Seu pagamento de *R$ ${formatMoneyBr(summary.totalAmount)}* foi confirmado e todos os *${summary.activeFlatsCount} flats* do seu pacote (*${pkgCode}*) estão garantidos!\n\n` +
+      `🔑 *Flats Confirmados:*\n${flatsBreakdown}${selfCheckinInstrPkg}\n\n` +
       (summary.needsGuestCredentials
-        ? `👥 *Próximo Passo:* Use o botão *Cadastrar Hóspedes* abaixo para informar os hóspedes de cada flat.\n\n`
-        : `✨ _Os hóspedes já cadastrados receberão apenas as instruções do seu respectivo flat (sem valores financeiros)._\n\n`) +
-      `🧾 Acesse seu recibo e nota fiscal consolidada pelo botão abaixo:`;
+        ? `👥 *Próximo passo:* use o botão *Cadastrar Hóspedes* abaixo para informar os hóspedes de cada flat.`
+        : reqSelfFlatForMsg
+          ? `Adiante seu *Check-in Online* ou acompanhe o pacote pelos botões abaixo:`
+          : `Os hóspedes já cadastrados receberão automaticamente as instruções individuais do seu flat (sem valores).\n\nAcompanhe o pacote e comprovantes pelo botão abaixo:`);
 
     const cleanReqPhone =
       typeof deps.cleanWhatsAppPhone === "function"

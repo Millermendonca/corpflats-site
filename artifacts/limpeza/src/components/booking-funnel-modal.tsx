@@ -3940,6 +3940,39 @@ export function BookingFunnelModal({
                   {rooms.length >= 2 ? `Flats ${confirmedReservation.flatNumber}` : `Flat ${confirmedReservation.flatNumber}`}
                 </span>
               </div>
+              {(() => {
+                const totalAdultsConfirm = rooms.reduce((acc, rm) => acc + Math.max(1, Number(rm.adults) || 1), 0)
+                const distinctBedsConfirm = Array.from(
+                  new Set(
+                    rooms.map((rm) => {
+                      const base = rm.bedType === "twin" ? "2 Camas de Solteiro" : "Cama de Casal"
+                      return Number(rm.adults) >= 3 ? `${base} + Colchão Extra` : base
+                    })
+                  )
+                )
+                const bedConfirmLabel =
+                  distinctBedsConfirm.length === 1
+                    ? distinctBedsConfirm[0]
+                    : rooms
+                        .map((rm, idx) => `Flat #${idx + 1}: ${rm.bedType === "twin" ? "2 Solteiro" : "Casal"}${Number(rm.adults) >= 3 ? " + Extra" : ""}`)
+                        .join(" • ")
+                return (
+                  <>
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-slate-500 shrink-0">Hóspedes:</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100 text-right">
+                        {totalAdultsConfirm} {totalAdultsConfirm === 1 ? "pessoa" : "pessoas"}
+                      </span>
+                    </div>
+                    <div className="flex justify-between items-center gap-2">
+                      <span className="text-slate-500 shrink-0">Configuração de Cama:</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100 text-right">
+                        {bedConfirmLabel}
+                      </span>
+                    </div>
+                  </>
+                )
+              })()}
               <div className="flex flex-wrap justify-between items-center gap-2 pt-1.5 border-t border-slate-200 dark:border-slate-700">
                 <span className="text-slate-500">Status:</span>
                 {!isPixPaid ? (

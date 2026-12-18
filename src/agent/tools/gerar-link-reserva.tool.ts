@@ -862,10 +862,10 @@ export const gerarLinkReservaTool: AgentToolDefinition<GerarLinkReservaArgs> = {
         ? ' Avise também que, assim que o pagamento for confirmado, enviaremos automaticamente o link seguro de credenciamento para preencher os dados do hóspede antes do check-in.'
         : '';
       const msg =
-        `Confirme de forma enxuta que a pré-reserva *${codigoPreReserva}* foi bloqueada por 30 minutos ${destinatarioResumo} ` +
-        `(${checkin} a ${checkout}, *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, Canal: *WhatsApp*) ` +
-        `no valor de *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ` +
-        `A mensagem oficial com os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}`;
+        `Confirme de forma enxuta que a cotação e pré-reserva *${codigoPreReserva}* (1 flat) foram separadas por 30 minutos ${destinatarioResumo} ` +
+        `(${checkin} a ${checkout}, *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*) ` +
+        `no valor de *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão) — NÃO informe o número específico do flat antes do pagamento. ` +
+        `A mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}`;
 
       return {
         status: 'SUCESSO_EXECUTADO',

@@ -79,6 +79,7 @@ export function MinibarConsumptionCorrectionDialog({
   const [reservationCode, setReservationCode] = useState("");
   const [guestName, setGuestName] = useState("");
   const [hadPriorWhatsapp, setHadPriorWhatsapp] = useState(false);
+  const [courtesyWaterUsed, setCourtesyWaterUsed] = useState(0);
   const [dailyLaunches, setDailyLaunches] = useState<DayGroup[]>([]);
   const [catalog, setCatalog] = useState<CatalogProduct[]>([]);
 
@@ -126,6 +127,7 @@ export function MinibarConsumptionCorrectionDialog({
         setReservationCode(String(data.reservation?.code || target.reservationCode || ""));
         setGuestName(String(data.reservation?.guestName || target.guestName || "Hóspede"));
         setHadPriorWhatsapp(Boolean(data.hadPriorConsumptionWhatsapp));
+        setCourtesyWaterUsed(Math.min(2, Math.max(0, Number(data.statement?.welcomeKitSummary?.waterCupsConsumed) || 0)));
         setDailyLaunches(groups);
         setCatalog(prods);
 
@@ -281,14 +283,19 @@ export function MinibarConsumptionCorrectionDialog({
       }
 
       const newTot = Number(data.correction?.newDayTotal ?? nextTotal);
+      const autoConv = Number(data.autoConvertedWaterCupsToCourtesy) || 0;
       toast({
         title:
           newTot <= 0.01
             ? `Consumo do dia ${activeDaySnapshot.dateBr} zerado! ✅`
             : `Consumo do dia ${activeDaySnapshot.dateBr} corrigido! ✅`,
-        description: data.whatsappCorrectionSent
-          ? `Flat ${flatNumber} (${guestName}) • Novo total do dia: R$ ${newTot.toFixed(2)}. Mensagem de retificação enviada no WhatsApp!`
-          : `Flat ${flatNumber} (${guestName}) • Novo total do dia: R$ ${newTot.toFixed(2)} atualizado no sistema.`
+        description:
+          (autoConv > 0
+            ? `🎁 ${autoConv} copo(s) d'água absorvido(s) automaticamente como cortesia (R$ 0,00). `
+            : "") +
+          (data.whatsappCorrectionSent
+            ? `Flat ${flatNumber} (${guestName}) • Novo total do dia: R$ ${newTot.toFixed(2)}. Mensagem de retificação enviada no WhatsApp!`
+            : `Flat ${flatNumber} (${guestName}) • Novo total do dia: R$ ${newTot.toFixed(2)} atualizado no sistema.`)
       });
 
       onCorrected?.();
@@ -398,6 +405,16 @@ export function MinibarConsumptionCorrectionDialog({
                     )}
                 </div>
               </div>
+
+              {courtesyWaterUsed < 2 &&
+                Number(editQuantities["prod_agua_mineral_copo"] || 0) >
+                  Math.max(0, Number(activeDaySnapshot.lockedPaidMap["prod_agua_mineral_copo"] || 0)) && (
+                  <div className="p-2.5 rounded-xl bg-[#0F3D4C]/[0.07] dark:bg-[#091E26] border border-[#C5A059]/45 text-[11px] font-semibold text-[#091E26] dark:text-[#E5C98B]">
+                    🎁 <strong>Proteção de Cortesia:</strong> Esta reserva ainda tem{" "}
+                    <strong>{2 - courtesyWaterUsed}/2</strong> copo(s) d'água gratuito(s) no Kit de Boas-Vindas. Ao salvar, até{" "}
+                    {2 - courtesyWaterUsed} unidade(s) em aberto de <strong>Água Mineral Copo</strong> serão convertidas automaticamente em cortesia (R$ 0,00).
+                  </div>
+                )}
 
               {activeDaySnapshot.isFullyPaidLocked && (
                 <div className="p-2.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-[11px] font-semibold text-amber-900 dark:text-amber-200">

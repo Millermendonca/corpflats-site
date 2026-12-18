@@ -14,7 +14,7 @@ import { getIntegrationMode, getActiveProvider, getChannexConfig, isWbpEnabled, 
 import { defaultStorage } from "./storage.mjs";
 import { WBPClient, ChannexClient } from "./client.mjs";
 import { getAriSynchronizer } from "./ari-sync.mjs";
-import { processIncomingOTA, processIncomingOtaChatMessage, routeToQuarantine, stripCvvDeep, maskPan, detectCardBrand } from "./inbox.mjs";
+import { processIncomingOTA, processIncomingOtaChatMessage, syncPendingOtaChatPhones, routeToQuarantine, stripCvvDeep, maskPan, detectCardBrand } from "./inbox.mjs";
 import { getAlertsManager } from "./alerts.mjs";
 import { getCardVault } from "./vault.mjs";
 
@@ -485,15 +485,42 @@ export function createWbpCallbackRouter(options = {}) {
         }
         let chatResult = null;
         try {
-          chatResult = await processIncomingOtaChatMessage(sanitizedPayload, {
-            db,
-            channexClient,
-            saveDatabase,
-            triggerImmediateWhatsApp: options.triggerImmediateWhatsApp,
-            updateGuestPhoneAndResendInstructions: options.updateGuestPhoneAndResendInstructions,
-            baseUrl: options.baseUrl || db?.settings?.baseUrl || ""
-          });
-          await msgClaim.release({ status: "processed_message", event: eventType, payloadId, chatResult });
+          const isLightweightMessageWebhook = Boolean(
+            !rawInner?.message &&
+            !rawInner?.body &&
+            !rawInner?.text &&
+            !rawInner?.sender &&
+            !body?.sender
+          );
+          if (isLightweightMessageWebhook && (channexClient?.apiKey || chxCfg.apiKey || typeof channexClient?.getBookingMessages === "function")) {
+            chatResult = await syncPendingOtaChatPhones({
+              db,
+              channexClient,
+              saveDatabase,
+              triggerImmediateWhatsApp: options.triggerImmediateWhatsApp,
+              updateGuestPhoneAndResendInstructions: options.updateGuestPhoneAndResendInstructions,
+              dispatchPackagePreReservationCreated: options.dispatchPackagePreReservationCreated,
+              baseUrl: options.baseUrl || db?.settings?.baseUrl || "",
+              bookingIds: rawInner?.booking_id || body.booking_id ? [String(rawInner?.booking_id || body.booking_id).trim()] : [],
+              includeThreadsScan: true
+            });
+          } else {
+            chatResult = await processIncomingOtaChatMessage(sanitizedPayload, {
+              db,
+              channexClient,
+              saveDatabase,
+              triggerImmediateWhatsApp: options.triggerImmediateWhatsApp,
+              updateGuestPhoneAndResendInstructions: options.updateGuestPhoneAndResendInstructions,
+              dispatchPackagePreReservationCreated: options.dispatchPackagePreReservationCreated,
+              baseUrl: options.baseUrl || db?.settings?.baseUrl || ""
+            });
+          }
+          // Se o webhook de mensagem chegou antes da reserva ser gravada (entrega fora de ordem), não trava idempotencyKey permanentemente
+          if (chatResult?.reason === "reservation_not_found") {
+            await msgClaim.release(null, "reservation_not_found_retryable");
+          } else {
+            await msgClaim.release({ status: "processed_message", event: eventType, payloadId, chatResult });
+          }
         } catch (msgErr) {
           console.warn("[Channex Webhook] Erro ao processar mensagem de chat OTA:", msgErr?.message || msgErr);
           await msgClaim.release(null, msgErr?.message || String(msgErr));
@@ -503,6 +530,56 @@ export function createWbpCallbackRouter(options = {}) {
           event: eventType,
           payloadId,
           chatResult
+        });
+      }
+
+      // Link Airbnb/OTA message thread to booking and sweep any guest phone sent before thread assignment
+      if (eventType === "message_thread_booking_assigned") {
+        const assignClaim = await storage.claimForProcessing(idempotencyKey, payloadId, bookingId);
+        if (!assignClaim.shouldProcess) {
+          return res.status(200).json({ status: "already_processed", event: eventType, payloadId });
+        }
+        let threadSyncResult = null;
+        try {
+          const assignedBookingId = String(rawInner?.booking_id || body.booking_id || "").trim();
+          const assignedThreadId = String(rawInner?.message_thread_id || body.message_thread_id || "").trim();
+          if (assignedBookingId && assignedThreadId && Array.isArray(db?.reservations)) {
+            for (const r of db.reservations) {
+              if (!r) continue;
+              if (
+                String(r.channexBookingId || "").trim() === assignedBookingId ||
+                String(r.wbpBookingId || "").trim() === assignedBookingId
+              ) {
+                r.otaMessageThreadId = assignedThreadId;
+              }
+            }
+          }
+          if (
+            (assignedBookingId || assignedThreadId) &&
+            (channexClient?.apiKey || chxCfg.apiKey || typeof channexClient?.getBookingMessages === "function")
+          ) {
+            threadSyncResult = await syncPendingOtaChatPhones({
+              db,
+              channexClient,
+              saveDatabase,
+              triggerImmediateWhatsApp: options.triggerImmediateWhatsApp,
+              updateGuestPhoneAndResendInstructions: options.updateGuestPhoneAndResendInstructions,
+              dispatchPackagePreReservationCreated: options.dispatchPackagePreReservationCreated,
+              baseUrl: options.baseUrl || db?.settings?.baseUrl || "",
+              bookingIds: assignedBookingId ? [assignedBookingId] : [],
+              threadIds: assignedThreadId ? [assignedThreadId] : []
+            });
+          }
+          await assignClaim.release({ status: "processed_thread_assigned", event: eventType, payloadId, threadSyncResult });
+        } catch (assignErr) {
+          console.warn("[Channex Webhook] Erro ao processar message_thread_booking_assigned:", assignErr?.message || assignErr);
+          await assignClaim.release(null, assignErr?.message || String(assignErr));
+        }
+        return res.status(200).json({
+          status: "acknowledged",
+          event: eventType,
+          payloadId,
+          threadSyncResult
         });
       }
 
@@ -901,9 +978,17 @@ export class WbpBackgroundWorker {
     this.channexClient = options.channexClient || new ChannexClient({ db: this.db, ...options });
     this.alertsManager = options.alertsManager || getAlertsManager();
     this.saveDatabase = typeof options.saveDatabase === "function" ? options.saveDatabase : null;
+    this.triggerImmediateWhatsApp = typeof options.triggerImmediateWhatsApp === "function" ? options.triggerImmediateWhatsApp : null;
+    this.updateGuestPhoneAndResendInstructions =
+      typeof options.updateGuestPhoneAndResendInstructions === "function" ? options.updateGuestPhoneAndResendInstructions : null;
+    this.dispatchPackagePreReservationCreated =
+      typeof options.dispatchPackagePreReservationCreated === "function" ? options.dispatchPackagePreReservationCreated : null;
+    this.baseUrl = options.baseUrl || "";
     this.intervalId = null;
+    this.messagesIntervalId = null;
     this.isPolling = false;
     this.intervalMs = options.intervalMs || 15 * 60 * 1000;
+    this.messagesIntervalMs = options.messagesIntervalMs || 2 * 60 * 1000;
   }
 
   start(intervalMs = null) {
@@ -921,6 +1006,21 @@ export class WbpBackgroundWorker {
       }
       await this.poll();
     }, ms);
+
+    if (!this.messagesIntervalId && process.env.NODE_ENV !== "test") {
+      this.messagesIntervalId = setInterval(async () => {
+        if (!isWbpEnabled(this.db)) {
+          this.stop();
+          return;
+        }
+        if (getIntegrationMode(this.db) !== WBP_MODES.AUTO) return;
+        try {
+          await this.pollChannexOtaChatMessages();
+        } catch (err) {
+          console.warn("[Channex Messages Poller] Aviso na varredura periódica de telefones:", err?.message || err);
+        }
+      }, this.messagesIntervalMs);
+    }
   }
 
   stop() {
@@ -928,10 +1028,40 @@ export class WbpBackgroundWorker {
       clearInterval(this.intervalId);
       this.intervalId = null;
     }
+    if (this.messagesIntervalId) {
+      clearInterval(this.messagesIntervalId);
+      this.messagesIntervalId = null;
+    }
   }
 
   async runPollCycle() {
     return this.poll();
+  }
+
+  /**
+   * Safety-net poller for Channex OTA chat messages (`GET /bookings/:id/messages`):
+   * scans active/future OTA reservations still missing a valid guest/requester phone
+   * so guest replies on Airbnb / Booking.com are always captured even if a webhook was missed.
+   */
+  async pollChannexOtaChatMessages(options = {}) {
+    return syncPendingOtaChatPhones({
+      db: this.db,
+      channexClient: this.channexClient,
+      saveDatabase: this.saveDatabase,
+      triggerImmediateWhatsApp: options.triggerImmediateWhatsApp || this.triggerImmediateWhatsApp,
+      updateGuestPhoneAndResendInstructions:
+        options.updateGuestPhoneAndResendInstructions || this.updateGuestPhoneAndResendInstructions,
+      dispatchPackagePreReservationCreated:
+        options.dispatchPackagePreReservationCreated || this.dispatchPackagePreReservationCreated,
+      baseUrl: options.baseUrl || this.baseUrl || this.db?.settings?.baseUrl || "",
+      bookingIds: options.bookingIds,
+      threadIds: options.threadIds,
+      maxBookings: options.maxBookings,
+      includeThreadsScan: Boolean(options.includeThreadsScan),
+      forceCheck: Boolean(options.forceCheck),
+      bypassSwitch: Boolean(options.bypassSwitch),
+      skipOtaChatReply: options.skipOtaChatReply
+    });
   }
 
   /**
@@ -1018,7 +1148,10 @@ export class WbpBackgroundWorker {
               db: this.db,
               storage: this.storage,
               alertsManager: this.alertsManager,
-              saveDatabase: this.saveDatabase
+              saveDatabase: this.saveDatabase,
+              channexClient: this.channexClient,
+              triggerImmediateWhatsApp: this.triggerImmediateWhatsApp,
+              dispatchPackagePreReservationCreated: this.dispatchPackagePreReservationCreated
             });
 
             if (typeof this.saveDatabase === "function") {
@@ -1103,6 +1236,24 @@ export class WbpBackgroundWorker {
             const chxEvt = ep.startsWith("channex_")
               ? ep.slice("channex_".length)
               : String(item.payload?.event || "").toLowerCase().trim();
+            if (chxEvt === "message") {
+              try {
+                const msgRecResult = await processIncomingOtaChatMessage(item.payload, {
+                  db: this.db,
+                  channexClient: this.channexClient,
+                  saveDatabase: this.saveDatabase,
+                  triggerImmediateWhatsApp: this.triggerImmediateWhatsApp,
+                  updateGuestPhoneAndResendInstructions: this.updateGuestPhoneAndResendInstructions,
+                  dispatchPackagePreReservationCreated: this.dispatchPackagePreReservationCreated,
+                  baseUrl: this.baseUrl || this.db?.settings?.baseUrl || ""
+                });
+                await claim.release({ recovered: true, event: chxEvt, chatResult: msgRecResult });
+              } catch (msgRecErr) {
+                console.warn("[Channex Recovery] Erro ao recuperar mensagem de chat OTA:", msgRecErr?.message || msgRecErr);
+                await claim.release(null, msgRecErr?.message || String(msgRecErr));
+              }
+              continue;
+            }
             const isNonBookingChannex =
               (ep.startsWith("channex_") || String(item.idempotencyKey || "").startsWith("chx_evt_")) &&
               chxEvt &&
@@ -1182,11 +1333,19 @@ export class WbpBackgroundWorker {
 
       // 2. If Channex API Key is configured and no legacy WBP client is forced, poll Channex Feed
       let channexFeedResult = null;
+      let channexChatMessagesResult = null;
       if (hasChannexApiKey) {
         try {
           channexFeedResult = await this.pollChannexFeed();
         } catch (chxErr) {
           console.warn("[Channex Background Worker] Erro ao consultar feed:", chxErr.message);
+        }
+        if (mode === WBP_MODES.AUTO) {
+          try {
+            channexChatMessagesResult = await this.pollChannexOtaChatMessages();
+          } catch (chatErr) {
+            console.warn("[Channex Background Worker] Erro ao varrer mensagens OTA:", chatErr?.message || chatErr);
+          }
         }
       }
 
@@ -1194,7 +1353,9 @@ export class WbpBackgroundWorker {
         !this.client ||
         (channexFeedResult && getActiveProvider(this.db) === "channex" && !this.client.sharedSecret)
       ) {
-        return channexFeedResult || { skipped: true, reason: "no_legacy_client" };
+        return channexFeedResult
+          ? { ...channexFeedResult, otaChatMessages: channexChatMessagesResult }
+          : { skipped: true, reason: "no_legacy_client", otaChatMessages: channexChatMessagesResult };
       }
 
       // 3. Poll WBP GetBookingList with 5-minute version margin

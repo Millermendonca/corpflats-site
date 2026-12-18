@@ -317,6 +317,65 @@ export function extractAirbnbListingMappingMap(sources = {}) {
   return extractAirbnbListingMappingDetails(sources).mappings;
 }
 
+export const CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS = [
+  "message",
+  "message_thread_booking_assigned"
+];
+
+/**
+ * Checks whether a Channex webhook `event_mask` covers all required event names.
+ * Accepts `"*"` (wildcard) or semicolon/comma-separated event lists.
+ *
+ * @param {string} mask
+ * @param {string[]} [requiredEvents]
+ * @returns {boolean}
+ */
+export function webhookEventMaskIncludes(mask, requiredEvents = CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS) {
+  const raw = String(mask || "").trim();
+  if (!raw) return false;
+  const tokens = new Set(
+    raw
+      .split(/[;,\s]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  if (tokens.has("*")) return true;
+  return (Array.isArray(requiredEvents) ? requiredEvents : []).every((ev) =>
+    tokens.has(String(ev || "").trim().toLowerCase())
+  );
+}
+
+/**
+ * Merges required events into an existing Channex `event_mask` without dropping existing subscriptions.
+ *
+ * @param {string} existingMask
+ * @param {string[]} [requiredEvents]
+ * @returns {string}
+ */
+export function mergeWebhookEventMask(existingMask, requiredEvents = CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS) {
+  const raw = String(existingMask || "").trim();
+  if (!raw) return "*";
+  const ordered = [];
+  const seen = new Set();
+  for (const part of raw.split(/[;,\s]+/)) {
+    const clean = part.trim().toLowerCase();
+    if (!clean) continue;
+    if (clean === "*") return "*";
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      ordered.push(clean);
+    }
+  }
+  for (const reqEv of Array.isArray(requiredEvents) ? requiredEvents : []) {
+    const clean = String(reqEv || "").trim().toLowerCase();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      ordered.push(clean);
+    }
+  }
+  return ordered.join(";");
+}
+
 const channexHttpsAgent = new https.Agent({
   keepAlive: true,
   maxSockets: 10,
@@ -841,17 +900,46 @@ export class ChannexClient {
         const existingMatch = whList.find((wh) => {
           const attrs = wh?.attributes || wh || {};
           const whUrl = String(attrs.callback_url || "").trim().replace(/\/+$/, "").toLowerCase();
-          const whPropId = attrs.property_id;
+          const whPropId = attrs.property_id || wh?.relationships?.property?.data?.id;
           const isActive = attrs.is_active !== false;
           const sameProperty = !whPropId || whPropId === targetPropertyId;
           return isActive && sameProperty && whUrl === normalizedTargetUrl;
         });
         if (existingMatch?.id) {
+          const attrs = existingMatch.attributes || existingMatch || {};
+          const hasMessageEvents = webhookEventMaskIncludes(attrs.event_mask, CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS);
+          const hasSendData = attrs.send_data !== false;
+          if (!hasMessageEvents || !hasSendData) {
+            const existingSigningKeyId =
+              attrs.signing_key_id ||
+              existingMatch.relationships?.signing_key?.data?.id ||
+              resolvedCfg.signingKeyId ||
+              "";
+            const keepSigned = Boolean(attrs.is_signed && existingSigningKeyId);
+            const nextMask = mergeWebhookEventMask(attrs.event_mask, CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS);
+            try {
+              await this.updateWebhook(
+                existingMatch.id,
+                {
+                  property_id: attrs.property_id || targetPropertyId,
+                  callback_url: attrs.callback_url || callbackUrl,
+                  event_mask: nextMask,
+                  is_active: true,
+                  send_data: true,
+                  request_params: attrs.request_params || {},
+                  headers: attrs.headers || {},
+                  ...(keepSigned ? { is_signed: true, signing_key_id: existingSigningKeyId } : {})
+                },
+                reqOpts
+              );
+            } catch (_) {}
+          }
           return existingMatch.id;
         }
       } catch (_) {
         // Fall back to createWebhook if listing fails
       }
+      const signingKeyId = resolvedCfg.signingKeyId || "";
       const createdWh = await this.createWebhook(
         {
           property_id: targetPropertyId,
@@ -860,7 +948,8 @@ export class ChannexClient {
           is_active: true,
           send_data: true,
           request_params: {},
-          headers: {}
+          headers: {},
+          ...(signingKeyId ? { is_signed: true, signing_key_id: signingKeyId } : {})
         },
         reqOpts
       );
@@ -2107,6 +2196,104 @@ export class ChannexClient {
     return this.request("PUT", `/webhooks/${webhookId}`, { webhook }, options);
   }
 
+  /**
+   * Ensures the active Channex webhook for this property has `send_data: true` and an `event_mask`
+   * covering `message` and `message_thread_booking_assigned` (or `*`), so guest replies in
+   * Airbnb / Booking.com chats arrive in real time at `/api/callback/channex`.
+   *
+   * @param {string} [propertyId]
+   * @param {{ callbackUrl?: string, bypassSwitch?: boolean, apiKey?: string }} [options]
+   */
+  async ensureWebhookSupportsMessages(propertyId = this._resolveConfig().propertyId, options = {}) {
+    const resolvedCfg = this._resolveConfig();
+    const targetPropId = String(propertyId || resolvedCfg.propertyId || "").trim();
+    const reqOpts = {
+      bypassSwitch: options.bypassSwitch !== undefined ? Boolean(options.bypassSwitch) : true,
+      ...(options.apiKey ? { apiKey: options.apiKey } : {})
+    };
+    const defaultBase = String(
+      options.baseUrl ||
+      process.env.SERVER_BASE_URL ||
+      "https://corpflats.com.br"
+    ).trim().replace(/\/+$/, "");
+    const expectedCallback = String(options.callbackUrl || `${defaultBase}/api/callback/channex`).trim().replace(/\/+$/, "").toLowerCase();
+
+    const listRes = await this.listWebhooks(targetPropId || undefined, reqOpts);
+    const webhooks = Array.isArray(listRes?.data) ? listRes.data : [];
+    const targetWh =
+      webhooks.find((wh) => {
+        const attrs = wh?.attributes || wh || {};
+        const url = String(attrs.callback_url || "").trim().replace(/\/+$/, "").toLowerCase();
+        return url === expectedCallback;
+      }) ||
+      webhooks.find((wh) => {
+        const attrs = wh?.attributes || wh || {};
+        const url = String(attrs.callback_url || "").trim().toLowerCase();
+        return attrs.is_active !== false && url.includes("/api/callback/channex");
+      }) ||
+      null;
+
+    if (!targetWh?.id) {
+      return {
+        found: false,
+        updated: false,
+        reason: "no_matching_webhook",
+        webhooksCount: webhooks.length
+      };
+    }
+
+    const attrs = targetWh.attributes || targetWh || {};
+    const currentMask = String(attrs.event_mask || "").trim();
+    const currentSendData = Boolean(attrs.send_data);
+    const currentActive = attrs.is_active !== false;
+    const coversMessages = webhookEventMaskIncludes(currentMask, CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS);
+
+    if (coversMessages && currentSendData && currentActive) {
+      return {
+        found: true,
+        updated: false,
+        alreadyConfigured: true,
+        webhookId: targetWh.id,
+        callbackUrl: attrs.callback_url,
+        eventMask: currentMask,
+        sendData: currentSendData
+      };
+    }
+
+    const nextMask = mergeWebhookEventMask(currentMask, CHANNEX_REQUIRED_MESSAGE_WEBHOOK_EVENTS);
+    const existingSigningKeyId =
+      attrs.signing_key_id ||
+      targetWh.relationships?.signing_key?.data?.id ||
+      resolvedCfg.signingKeyId ||
+      "";
+    const keepSigned = Boolean(attrs.is_signed && existingSigningKeyId);
+    const propIdForPut = attrs.property_id || targetWh.relationships?.property?.data?.id || targetPropId || null;
+
+    const updatePayload = {
+      property_id: propIdForPut,
+      callback_url: attrs.callback_url,
+      event_mask: nextMask,
+      is_active: true,
+      send_data: true,
+      request_params: attrs.request_params || {},
+      headers: attrs.headers || {},
+      ...(keepSigned ? { is_signed: true, signing_key_id: existingSigningKeyId } : {})
+    };
+
+    const putRes = await this.updateWebhook(targetWh.id, updatePayload, reqOpts);
+    const updatedAttrs = putRes?.data?.attributes || updatePayload;
+    return {
+      found: true,
+      updated: true,
+      webhookId: targetWh.id,
+      callbackUrl: updatedAttrs.callback_url || attrs.callback_url,
+      previousEventMask: currentMask,
+      eventMask: updatedAttrs.event_mask || nextMask,
+      previousSendData: currentSendData,
+      sendData: updatedAttrs.send_data !== false
+    };
+  }
+
   async deleteWebhook(webhookId, options = {}) {
     if (!webhookId) throw new Error("webhookId é obrigatório para deleteWebhook.");
     return this.request("DELETE", `/webhooks/${webhookId}`, null, options);
@@ -2215,6 +2402,35 @@ export class ChannexClient {
   async getBookingMessages(bookingId, options = {}) {
     if (!bookingId) throw new Error("bookingId é obrigatório para getBookingMessages.");
     return this.request("GET", `/bookings/${bookingId}/messages`, null, options);
+  }
+
+  async listMessageThreads(propertyId = this._resolveConfig().propertyId, options = {}) {
+    const params = new URLSearchParams();
+    if (propertyId) params.set("filter[property_id]", propertyId);
+    if (options.limit) params.set("pagination[limit]", String(options.limit));
+    if (options.page) params.set("pagination[page]", String(options.page));
+    const qs = params.toString();
+    return this.request("GET", `/message_threads${qs ? `?${qs}` : ""}`, null, options);
+  }
+
+  async getMessageThread(threadId, options = {}) {
+    if (!threadId) throw new Error("threadId é obrigatório para getMessageThread.");
+    return this.request("GET", `/message_threads/${threadId}`, null, options);
+  }
+
+  async getThreadMessages(threadId, options = {}) {
+    if (!threadId) throw new Error("threadId é obrigatório para getThreadMessages.");
+    return this.request("GET", `/message_threads/${threadId}/messages`, null, options);
+  }
+
+  async sendThreadMessage(threadId, messageText, options = {}) {
+    if (!threadId) throw new Error("threadId é obrigatório para sendThreadMessage.");
+    return this.request(
+      "POST",
+      `/message_threads/${threadId}/messages`,
+      { message: { message: String(messageText || "") } },
+      options
+    );
   }
 
   async sendBookingMessage(bookingId, messageText, options = {}) {
