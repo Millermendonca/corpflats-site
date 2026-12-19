@@ -130,7 +130,7 @@ export function isReservationTwoSingleBeds(obj) {
 }
 
 export function resolveTwoSingleBedsForCleaning(db, cleaningReqOrFlat = null, targetDateStr = null) {
-  const refDate = targetDateStr || cleaningReqOrFlat?.requestDate || getBrasiliaNow().date;
+  const refDate = String(targetDateStr || cleaningReqOrFlat?.requestDate || getBrasiliaNow().date).slice(0, 10);
   const flatId = cleaningReqOrFlat?.flatId != null ? Number(cleaningReqOrFlat.flatId) : null;
   const flatObj = (db?.flats || []).find(
     (f) =>
@@ -139,82 +139,105 @@ export function resolveTwoSingleBedsForCleaning(db, cleaningReqOrFlat = null, ta
   );
   const flatNumber = String(flatObj?.number || cleaningReqOrFlat?.flatNumber || (flatId != null ? flatId : "")).trim();
 
-  if (isReservationTwoSingleBeds(cleaningReqOrFlat)) {
+  const isBreakfastDishes = Boolean(
+    cleaningReqOrFlat && (
+      cleaningReqOrFlat.isBreakfastDishesOnly ||
+      cleaningReqOrFlat.source === "breakfast_dishes" ||
+      cleaningReqOrFlat.cleaningType === "breakfast_dishes" ||
+      cleaningReqOrFlat.type === "breakfast_dishes"
+    )
+  );
+  if (isBreakfastDishes) {
+    return { twoSingleBeds: false, reservation: null, flatNumber, alertText: "" };
+  }
+
+  const isStayover = Boolean(
+    cleaningReqOrFlat && (
+      cleaningReqOrFlat.source === "stayover" ||
+      cleaningReqOrFlat.cleaningType === "stayover" ||
+      cleaningReqOrFlat.type === "stayover"
+    )
+  );
+  const isInstructionCard = Boolean(
+    cleaningReqOrFlat && (
+      cleaningReqOrFlat.isInstructionOnly ||
+      cleaningReqOrFlat.isBedAdjustmentOnly ||
+      cleaningReqOrFlat.source === "manual_instruction" ||
+      cleaningReqOrFlat.type === "instruction" ||
+      cleaningReqOrFlat.type === "bed_adjustment_only"
+    )
+  );
+  const isManualTwin = Boolean(
+    cleaningReqOrFlat && (
+      cleaningReqOrFlat.manualTwinBeds ||
+      (cleaningReqOrFlat.isManualInstruction && isInstructionCard)
+    )
+  );
+
+  // 1. Marcação explícita/manual do administrador no card daquela data
+  if (isManualTwin) {
+    const flag = typeof cleaningReqOrFlat.twinBeds === "boolean"
+      ? cleaningReqOrFlat.twinBeds
+      : isReservationTwoSingleBeds(cleaningReqOrFlat);
     return {
-      twoSingleBeds: true,
+      twoSingleBeds: flag,
       reservation: null,
       flatNumber,
-      alertText: TWO_SINGLE_BEDS_MAID_ALERT
+      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
     };
   }
 
-  const inactive = new Set(["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"]);
-  const activeReservations = (db?.reservations || []).filter(
-    (r) => r && !inactive.has(String(r.status || "").toLowerCase().trim())
-  );
-
-  // 1. Reserva explicitamente vinculada à solicitação de limpeza
-  if (cleaningReqOrFlat && (cleaningReqOrFlat.autoReservationId || cleaningReqOrFlat.reservationId || cleaningReqOrFlat.autoReservationCode)) {
-    const linked = activeReservations.find(
-      (r) =>
-        (cleaningReqOrFlat.autoReservationId && Number(r.id) === Number(cleaningReqOrFlat.autoReservationId)) ||
-        (cleaningReqOrFlat.reservationId && Number(r.id) === Number(cleaningReqOrFlat.reservationId)) ||
-        (cleaningReqOrFlat.autoReservationCode && r.code === cleaningReqOrFlat.autoReservationCode)
-    );
-    if (linked) {
-      const flag = isReservationTwoSingleBeds(linked);
-      return {
-        twoSingleBeds: flag,
-        reservation: linked,
-        flatNumber,
-        alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
-      };
-    }
+  // Arrumação diária de stayover sem marcação manual não solicita separação de camas
+  if (isStayover) {
+    return { twoSingleBeds: false, reservation: null, flatNumber, alertText: "" };
   }
+
+  // Sem contexto de banco, cai para a flag do próprio objeto recebido
+  if (!db || !Array.isArray(db.reservations)) {
+    const flag = isReservationTwoSingleBeds(cleaningReqOrFlat);
+    return {
+      twoSingleBeds: flag,
+      reservation: null,
+      flatNumber,
+      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
+    };
+  }
+
+  const inactive = new Set([
+    "cancelada",
+    "cancelado",
+    "cancelled",
+    "expirada",
+    "expired",
+    "pre_reserva",
+    "pendente",
+    "pending_payment",
+    "no_show",
+    "deleted",
+    "excluida"
+  ]);
+  const activeReservations = (db.reservations || []).filter(
+    (r) =>
+      r &&
+      !inactive.has(String(r.status || "").toLowerCase().trim()) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== refDate
+  );
 
   const sameFlat = (r) =>
     (flatObj?.id != null && Number(r.flatId) === Number(flatObj.id)) ||
     (flatId !== null && Number(r.flatId) === flatId) ||
     (flatNumber && String(r.flatNumber || "") === flatNumber);
 
-  // 2. Reserva de check-in no mesmo dia da faxina
-  const arrivingSameDay = activeReservations.find((r) => sameFlat(r) && String(r.checkinDate || "").slice(0, 10) === refDate);
+  // 2. ESTRITAMENTE reserva ativa/confirmada com CHECK-IN na data da faxina (refDate) neste flat
+  const arrivingSameDay = activeReservations.find(
+    (r) => sameFlat(r) && String(r.checkinDate || "").slice(0, 10) === refDate
+  );
   if (arrivingSameDay) {
     const flag = isReservationTwoSingleBeds(arrivingSameDay);
     return {
       twoSingleBeds: flag,
       reservation: arrivingSameDay,
-      flatNumber,
-      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
-    };
-  }
-
-  // 3. Próxima reserva futura de entrada no flat (mais próxima após refDate)
-  const nextUpcoming = activeReservations
-    .filter((r) => sameFlat(r) && String(r.checkinDate || "").slice(0, 10) > refDate)
-    .sort((a, b) => String(a.checkinDate || "").localeCompare(String(b.checkinDate || "")))[0];
-  if (nextUpcoming) {
-    const flag = isReservationTwoSingleBeds(nextUpcoming);
-    return {
-      twoSingleBeds: flag,
-      reservation: nextUpcoming,
-      flatNumber,
-      alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
-    };
-  }
-
-  // 4. Reserva em estada ativa (stayover)
-  const inHouse = activeReservations.find(
-    (r) =>
-      sameFlat(r) &&
-      String(r.checkinDate || "").slice(0, 10) <= refDate &&
-      String(r.checkoutDate || "").slice(0, 10) > refDate
-  );
-  if (inHouse) {
-    const flag = isReservationTwoSingleBeds(inHouse);
-    return {
-      twoSingleBeds: flag,
-      reservation: inHouse,
       flatNumber,
       alertText: flag ? TWO_SINGLE_BEDS_MAID_ALERT : ""
     };

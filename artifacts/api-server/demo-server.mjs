@@ -9133,6 +9133,18 @@ export function reconcileUniversalIntegrity(incomingState = null) {
           if (cid > maxCleanId) maxCleanId = cid;
         }
 
+        const arrivingOnCheckout = (db.reservations || []).find(otherR =>
+          otherR &&
+          otherR.id !== r.id &&
+          !isNonConfirmedInstructionStatus(otherR.status) &&
+          !otherR.isRoomMoveHistoricalSegment &&
+          otherR.roomMoveCutDate !== checkoutDate &&
+          (String(otherR.flatNumber || (db.flats.find(f => f.id === otherR.flatId)?.number || "")) === String(r.flatNumber) || (r.flatId && Number(otherR.flatId) === Number(r.flatId))) &&
+          String(otherR.checkinDate || "").slice(0, 10) === checkoutDate
+        );
+        const arrivingCheckoutTwin = Boolean(arrivingOnCheckout && isReservationTwoSingleBeds(arrivingOnCheckout));
+        const arrivingCheckoutMattress = Boolean(arrivingOnCheckout && arrivingOnCheckout.extraMattress);
+
         db.cleaningRequests.push({
           id: maxCleanId + 1,
           flatId: r.flatId || (flat ? flat.id : null),
@@ -9148,11 +9160,15 @@ export function reconcileUniversalIntegrity(incomingState = null) {
           isVacantExplicitlySet: false,
           isPriority: false,
           isExtended: false,
-          twinBeds: Boolean(r.twinBeds),
-          extraMattress: Boolean(r.extraMattress),
+          twinBeds: arrivingCheckoutTwin,
+          twoSingleBeds: arrivingCheckoutTwin,
+          bedPreference: arrivingCheckoutTwin ? "two_single" : "queen",
+          extraMattress: arrivingCheckoutMattress,
+          autoReservationId: arrivingOnCheckout ? arrivingOnCheckout.id : null,
+          autoReservationCode: arrivingOnCheckout ? arrivingOnCheckout.code : null,
           adminNote: `Limpeza de check-out gerada automaticamente para o Flat ${r.flatNumber} (Reserva ${r.code || r.id})`,
           leavingGuest: r.guestName || "Hóspede",
-          arrivingGuest: null,
+          arrivingGuest: arrivingOnCheckout ? (arrivingOnCheckout.guestName || arrivingOnCheckout.title || null) : null,
           pendingObservation: null,
           willCleanAt: `${checkoutDate}T13:00:00.000Z`,
           createdAt: `${checkoutDate}T08:00:00.000Z`,
@@ -9186,17 +9202,31 @@ export function reconcileUniversalIntegrity(incomingState = null) {
   // Limpeza de instruções automáticas obsoletas:
   // Se a solicitação não for manual e não houver reserva ativa com check-in nessa data/quarto, limpa preferências
   for (const c of (db.cleaningRequests || [])) {
-    if (!c || c.isInstructionOnly || c.source === "manual_instruction" || c.source === "manual") continue;
+    if (!c) continue;
+    // Garante coerência dos campos derivados quando twinBeds foi definido manualmente
+    if (c.manualTwinBeds && typeof c.twinBeds === "boolean") {
+      const expectedPref = c.twinBeds ? "two_single" : "queen";
+      if (c.twoSingleBeds !== c.twinBeds || c.bedPreference !== expectedPref) {
+        c.twoSingleBeds = c.twinBeds;
+        c.bedPreference = expectedPref;
+        changed = true;
+      }
+    }
+    if (c.isInstructionOnly || c.source === "manual_instruction" || c.source === "manual") continue;
     const fNum = String(c.flatNumber || (db.flats.find(f => f.id === c.flatId)?.number || ""));
     const activeArrivingRes = (db.reservations || []).find(r =>
-      r.status !== "cancelada" && r.status !== "cancelled" && r.status !== "cancelado" &&
-      r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show" &&
+      r &&
+      !isNonConfirmedInstructionStatus(r.status) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== c.requestDate &&
       String(r.flatNumber || (db.flats.find(f => f.id === r.flatId)?.number || "")) === fNum &&
-      r.checkinDate === c.requestDate
+      String(r.checkinDate || "").slice(0, 10) === c.requestDate
     );
     if (!activeArrivingRes) {
-      if (!c.manualTwinBeds && c.twinBeds) {
+      if (!c.manualTwinBeds && (c.twinBeds || c.twoSingleBeds || c.bedPreference === "two_single")) {
         c.twinBeds = false;
+        c.twoSingleBeds = false;
+        c.bedPreference = "queen";
         changed = true;
       }
       if (!c.manualExtraMattress && c.extraMattress) {
@@ -9218,8 +9248,11 @@ export function reconcileUniversalIntegrity(incomingState = null) {
         c.arrivingGuest = null;
         changed = true;
       }
-      c.autoReservationCode = null;
-      c.autoReservationId = null;
+      if (c.autoReservationCode || c.autoReservationId) {
+        c.autoReservationCode = null;
+        c.autoReservationId = null;
+        changed = true;
+      }
     }
   }
 
@@ -16273,7 +16306,11 @@ function reconcileZombieCancelledB2bReservations(targetDb = db) {
         c.source !== "manual"
     );
     if (cleanReq && (cleanReq.autoReservationId === r.id || cleanReq.autoReservationCode === r.code)) {
-      if (!cleanReq.manualTwinBeds) cleanReq.twinBeds = false;
+      if (!cleanReq.manualTwinBeds) {
+        cleanReq.twinBeds = false;
+        cleanReq.twoSingleBeds = false;
+        cleanReq.bedPreference = "queen";
+      }
       if (!cleanReq.manualExtraMattress) cleanReq.extraMattress = false;
       if (!cleanReq.manualAdminNote) {
         cleanReq.adminNote = null;
@@ -32342,14 +32379,17 @@ app.patch("/api/cleaning/requests/:requestId/admin-instructions", (req, res) => 
   const item = findOrUpsertCleaningRequest(reqId, flatNumber, flatId, requestDate);
   if (!item) return res.status(404).json({ error: "Apartamento ou solicitação de limpeza não encontrada." });
 
-  item.isManualInstruction = true;
   if (typeof twinBeds === "boolean") {
     item.twinBeds = twinBeds;
+    item.twoSingleBeds = twinBeds;
+    item.bedPreference = twinBeds ? "two_single" : "queen";
     item.manualTwinBeds = true;
+    item.isManualInstruction = true;
   }
   if (typeof extraMattress === "boolean") {
     item.extraMattress = extraMattress;
     item.manualExtraMattress = true;
+    item.isManualInstruction = true;
   }
   if (typeof isPaidCleaning === "boolean") {
     item.isPaidCleaning = isBreakfastDishesRequest(item) ? false : isPaidCleaning;
@@ -32361,6 +32401,7 @@ app.patch("/api/cleaning/requests/:requestId/admin-instructions", (req, res) => 
       item.pendingObservation = item.adminNote;
     }
     item.manualAdminNote = true;
+    item.isManualInstruction = true;
 
     // Se a observação veio carregada de um card pendente de dia anterior, sincroniza também nos registros anteriores não limpos do mesmo flat
     for (const priorReq of (db.cleaningRequests || [])) {
@@ -32391,19 +32432,24 @@ app.patch("/api/cleaning/requests/:requestId/admin-instructions", (req, res) => 
     invalidateRequestsForDateCache();
   }
 
-  // Sincroniza apenas camas/colchão na reserva correspondente (NUNCA sobrescreve specialRequests/notes da reserva com observação descartável do card)
+  // Sincroniza apenas camas/colchão na reserva que ENTRA na data (NUNCA na reserva que está saindo / checkout)
   const relatedRes = (db.reservations || []).find(r =>
+    r &&
+    !isNonConfirmedInstructionStatus(r.status) &&
+    !r.isRoomMoveHistoricalSegment &&
+    r.roomMoveCutDate !== targetDate &&
     (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber)) &&
-    r.status !== "cancelada" && r.status !== "cancelado" &&
-    (r.checkinDate === targetDate || (r.checkinDate <= targetDate && r.checkoutDate >= targetDate))
+    String(r.checkinDate || "").slice(0, 10) === targetDate
   );
   if (relatedRes && (typeof twinBeds === "boolean" || typeof extraMattress === "boolean")) {
     if (typeof twinBeds === "boolean") {
       relatedRes.twinBeds = twinBeds;
-      if (!twinBeds && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin")) {
+      relatedRes.twoSingleBeds = twinBeds;
+      relatedRes.bedPreference = twinBeds ? "two_single" : "queen";
+      if (!twinBeds && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin" || relatedRes.bedType === "solteiro_duplo" || relatedRes.bedType === "two_single")) {
         relatedRes.bedType = "1 Casal";
-      } else if (twinBeds && (!relatedRes.bedType || relatedRes.bedType === "1 Casal")) {
-        relatedRes.bedType = "2 Solteiro";
+      } else if (twinBeds && (!relatedRes.bedType || relatedRes.bedType === "1 Casal" || relatedRes.bedType === "casal" || relatedRes.bedType === "queen")) {
+        relatedRes.bedType = "solteiro_duplo";
       }
     }
     if (typeof extraMattress === "boolean") {
@@ -32510,6 +32556,8 @@ app.post("/api/cleaning/requests/manual", (req, res) => {
     existing.status = markAsClean ? "clean" : "dirty";
     existing.isVacant = markAsClean ? true : !flat.isOccupied;
     existing.twinBeds = resolvedTwinBeds;
+    existing.twoSingleBeds = resolvedTwinBeds;
+    existing.bedPreference = resolvedTwinBeds ? "two_single" : "queen";
     existing.manualTwinBeds = true;
     existing.manualExtraMattress = true;
     existing.manualAdminNote = Boolean(noteText);
@@ -32577,6 +32625,8 @@ app.post("/api/cleaning/requests/manual", (req, res) => {
     isPriority: markAsClean ? false : Boolean(isPriority),
     isExtended: false,
     twinBeds: resolvedTwinBeds,
+    twoSingleBeds: resolvedTwinBeds,
+    bedPreference: resolvedTwinBeds ? "two_single" : "queen",
     manualTwinBeds: true,
     manualExtraMattress: true,
     manualAdminNote: true,
@@ -32648,7 +32698,7 @@ function isAutoGeneratedReservationInstructionCard(c) {
 
 function doesReservationNeedPrepInstruction(r) {
   if (!r || isNonConfirmedInstructionStatus(r.status)) return false;
-  const isTwin = Boolean(r.twinBeds || r.bedType === "2 Solteiro" || r.bedType === "twin");
+  const isTwin = isReservationTwoSingleBeds(r);
   const isMattress = Boolean(r.extraMattress);
   const hasCleanSpecial = Boolean(sanitizeCardNote(r.specialRequests || ""));
   return isTwin || isMattress || hasCleanSpecial;
@@ -32743,7 +32793,7 @@ export function syncCleaningCardsForConfirmedReservation(db, r, options = {}) {
   const fNum = String(r.flatNumber || (db.flats || []).find(f => f && Number(f.id) === Number(r.flatId))?.number || "").trim();
   const flatObj = (db.flats || []).find(f => f && ((r.flatId && Number(f.id) === Number(r.flatId)) || (fNum && String(f.number) === fNum))) || null;
   const targetFlatId = r.flatId || flatObj?.id || null;
-  const isTwin = Boolean(r.twinBeds || r.bedType === "2 Solteiro" || r.bedType === "twin");
+  const isTwin = isReservationTwoSingleBeds(r);
   const isMattress = Boolean(r.extraMattress);
 
   const cleanSpecial = sanitizeCardNote(r.specialRequests || "") || "";
@@ -32787,7 +32837,11 @@ export function syncCleaningCardsForConfirmedReservation(db, r, options = {}) {
     if (normalCleaningOnCheckin) {
       normalCleaningOnCheckin.autoReservationCode = r.code;
       normalCleaningOnCheckin.autoReservationId = r.id;
-      if (!normalCleaningOnCheckin.manualTwinBeds) normalCleaningOnCheckin.twinBeds = isTwin;
+      if (!normalCleaningOnCheckin.manualTwinBeds) {
+        normalCleaningOnCheckin.twinBeds = isTwin;
+        normalCleaningOnCheckin.twoSingleBeds = isTwin;
+        normalCleaningOnCheckin.bedPreference = isTwin ? "two_single" : "queen";
+      }
       if (!normalCleaningOnCheckin.manualExtraMattress) normalCleaningOnCheckin.extraMattress = isMattress;
       if (!normalCleaningOnCheckin.manualAdminNote) {
         const expectedNote = cleanSpecial || cleanNotes || (
@@ -32828,6 +32882,8 @@ export function syncCleaningCardsForConfirmedReservation(db, r, options = {}) {
           existingInst.source = "manual_instruction";
           existingInst.isPaidCleaning = false;
           existingInst.twinBeds = isTwin;
+          existingInst.twoSingleBeds = isTwin;
+          existingInst.bedPreference = isTwin ? "two_single" : "queen";
           existingInst.extraMattress = isMattress;
           existingInst.instructionText = cardMaidNote;
           existingInst.adminNote = cardMaidNote;
@@ -32854,6 +32910,8 @@ export function syncCleaningCardsForConfirmedReservation(db, r, options = {}) {
           status: "dirty",
           isVacant: flatObj ? !flatObj.isOccupied : true,
           twinBeds: isTwin,
+          twoSingleBeds: isTwin,
+          bedPreference: isTwin ? "two_single" : "queen",
           extraMattress: isMattress,
           instructionText: cardMaidNote,
           adminNote: cardMaidNote,
@@ -33781,18 +33839,15 @@ function getRequestsForDate(dateStr, isNested = false) {
 
       if (!alreadyCleanedAfter) {
         const arrivingRes = (db.reservations || []).find(r =>
-          r.status !== "cancelada" &&
-          r.status !== "cancelado" &&
-          r.status !== "cancelled" &&
-          r.status !== "expirada" &&
-          r.status !== "pre_reserva" &&
-          r.status !== "pendente" &&
-          r.status !== "no_show" &&
+          r &&
+          !isNonConfirmedInstructionStatus(r.status) &&
+          !r.isRoomMoveHistoricalSegment &&
+          r.roomMoveCutDate !== resDate &&
           String(r.flatNumber || (db.flats.find(f => f.id === r.flatId)?.number || "")) === fNumber &&
-          r.checkinDate === resDate
+          String(r.checkinDate || "").slice(0, 10) === resDate
         );
 
-        const nextResHasTwin = Boolean(arrivingRes && (arrivingRes.twinBeds || arrivingRes.bedType === "2 Solteiro" || arrivingRes.bedType === "twin"));
+        const nextResHasTwin = Boolean(arrivingRes && isReservationTwoSingleBeds(arrivingRes));
         const nextResHasExtraMattress = Boolean(arrivingRes && arrivingRes.extraMattress);
         let arrivingNote = arrivingRes ? (sanitizeCardNote(arrivingRes.specialRequests || "") || sanitizeCardNote(arrivingRes.notes || "") || null) : null;
         if (!arrivingNote && (nextResHasTwin || nextResHasExtraMattress)) {
@@ -33828,6 +33883,8 @@ function getRequestsForDate(dateStr, isNested = false) {
           isPriority: Boolean(pmsRes.isPriority),
           isExtended: false,
           twinBeds: nextResHasTwin,
+          twoSingleBeds: nextResHasTwin,
+          bedPreference: nextResHasTwin ? "two_single" : "queen",
           extraMattress: nextResHasExtraMattress,
           checkoutReservationId: pmsRes.id || null,
           checkoutReservationCode: pmsRes.code || null,
@@ -33878,15 +33935,12 @@ function getRequestsForDate(dateStr, isNested = false) {
     const flat = db.flats.find(f => String(f.number) === flatNumber) || { id: pmsRes.flatId, number: flatNumber, isOccupied: true };
 
     const arrivingRes = (db.reservations || []).find(r =>
-      r.status !== "cancelada" &&
-      r.status !== "cancelado" &&
-      r.status !== "cancelled" &&
-      r.status !== "expirada" &&
-      r.status !== "pre_reserva" &&
-      r.status !== "pendente" &&
-      r.status !== "no_show" &&
+      r &&
+      !isNonConfirmedInstructionStatus(r.status) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== dateStr &&
       String(r.flatNumber || (db.flats.find(f => f.id === r.flatId)?.number || "")) === flatNumber &&
-      r.checkinDate === dateStr
+      String(r.checkinDate || "").slice(0, 10) === dateStr
     );
 
     const flatNumClean = flatNumber.replace(/\D/g, "");
@@ -33973,12 +34027,12 @@ function getRequestsForDate(dateStr, isNested = false) {
       }
     }
 
-    const isManualTwin = Boolean(existingCleaning?.manualTwinBeds || existingCleaning?.isManualInstruction);
-    const isManualMattress = Boolean(existingCleaning?.manualExtraMattress || existingCleaning?.isManualInstruction);
+    const isManualTwin = Boolean(existingCleaning?.manualTwinBeds || (existingCleaning?.isManualInstruction && isInstructionCleaningCard(existingCleaning)));
+    const isManualMattress = Boolean(existingCleaning?.manualExtraMattress || (existingCleaning?.isManualInstruction && isInstructionCleaningCard(existingCleaning)));
     const isManualNote = Boolean(existingCleaning?.manualAdminNote || existingCleaning?.isManualInstruction);
 
     // Preferências de cama e colchão automáticas seguem ESTRITAMENTE a reserva que chega HOJE (arrivingRes na data do checkout)
-    const arrivingHasTwin = Boolean(arrivingRes && (arrivingRes.twinBeds || arrivingRes.bedType === "2 Solteiro" || arrivingRes.bedType === "twin"));
+    const arrivingHasTwin = Boolean(arrivingRes && isReservationTwoSingleBeds(arrivingRes));
     const arrivingHasMattress = Boolean(arrivingRes && arrivingRes.extraMattress);
 
     const resolvedTwinBeds = isManualTwin
@@ -34085,6 +34139,8 @@ function getRequestsForDate(dateStr, isNested = false) {
       isPriority: resolvedStatus === "clean" ? false : (existingCleaning ? Boolean(existingCleaning.isPriority) : Boolean(pmsRes.isPriority)),
       isExtended: false,
       twinBeds: resolvedTwinBeds,
+      twoSingleBeds: resolvedTwinBeds,
+      bedPreference: resolvedTwinBeds ? "two_single" : "queen",
       extraMattress: resolvedExtraMattress,
       manualTwinBeds: Boolean(existingCleaning?.manualTwinBeds),
       manualExtraMattress: Boolean(existingCleaning?.manualExtraMattress),
@@ -34141,8 +34197,17 @@ function getRequestsForDate(dateStr, isNested = false) {
         existingCleaning.vacantSource = resolvedVacantSource;
         shouldSaveDb = true;
       }
-      if (existingCleaning.twinBeds !== resolvedTwinBeds || existingCleaning.extraMattress !== resolvedExtraMattress || existingCleaning.adminNote !== cleanExistingAdmin || (carriedPriorManualNote && !existingCleaning.manualAdminNote)) {
+      if (
+        existingCleaning.twinBeds !== resolvedTwinBeds ||
+        existingCleaning.twoSingleBeds !== resolvedTwinBeds ||
+        existingCleaning.bedPreference !== (resolvedTwinBeds ? "two_single" : "queen") ||
+        existingCleaning.extraMattress !== resolvedExtraMattress ||
+        existingCleaning.adminNote !== cleanExistingAdmin ||
+        (carriedPriorManualNote && !existingCleaning.manualAdminNote)
+      ) {
         existingCleaning.twinBeds = resolvedTwinBeds;
+        existingCleaning.twoSingleBeds = resolvedTwinBeds;
+        existingCleaning.bedPreference = resolvedTwinBeds ? "two_single" : "queen";
         existingCleaning.extraMattress = resolvedExtraMattress;
         existingCleaning.adminNote = cleanExistingAdmin;
         existingCleaning.pendingObservation = cleanExistingAdmin;
@@ -34346,17 +34411,20 @@ function getRequestsForDate(dateStr, isNested = false) {
     for (const prevReq of previousUncleaned) {
       const fNumber = String(prevReq.flatNumber || "");
       if (!existingFlatNumbersForDate.has(fNumber)) {
-        const isManualTwin = Boolean(prevReq.manualTwinBeds || prevReq.isManualInstruction);
-        const isManualMattress = Boolean(prevReq.manualExtraMattress || prevReq.isManualInstruction);
+        const isManualTwin = Boolean(prevReq.manualTwinBeds || (prevReq.isManualInstruction && isInstructionCleaningCard(prevReq)));
+        const isManualMattress = Boolean(prevReq.manualExtraMattress || (prevReq.isManualInstruction && isInstructionCleaningCard(prevReq)));
         const isManualNote = Boolean(prevReq.manualAdminNote || prevReq.isManualInstruction);
 
         const arrivingToday = (db.reservations || []).find(res =>
-          res.status !== "cancelada" && res.status !== "cancelled" &&
+          res &&
+          !isNonConfirmedInstructionStatus(res.status) &&
+          !res.isRoomMoveHistoricalSegment &&
+          res.roomMoveCutDate !== dateStr &&
           String(res.flatNumber || (db.flats.find(f => f.id === res.flatId)?.number || "")) === fNumber &&
-          res.checkinDate === dateStr
+          String(res.checkinDate || "").slice(0, 10) === dateStr
         );
 
-        const resolvedTwin = isManualTwin ? Boolean(prevReq.twinBeds) : Boolean(arrivingToday && (arrivingToday.twinBeds || arrivingToday.bedType === "2 Solteiro" || arrivingToday.bedType === "twin"));
+        const resolvedTwin = isManualTwin ? Boolean(prevReq.twinBeds) : Boolean(arrivingToday && isReservationTwoSingleBeds(arrivingToday));
         const resolvedMattress = isManualMattress ? Boolean(prevReq.extraMattress) : Boolean(arrivingToday && arrivingToday.extraMattress);
         const validArrNote = arrivingToday
           ? (sanitizeCardNote(arrivingToday.specialRequests || "") || sanitizeCardNote(arrivingToday.notes || "") || null)
@@ -34424,7 +34492,11 @@ function getRequestsForDate(dateStr, isNested = false) {
           isVacantExplicitlySet: carriedIsVacantExplicit,
           vacantSource: carriedVacantSource,
           twinBeds: resolvedTwin,
+          twoSingleBeds: resolvedTwin,
+          bedPreference: resolvedTwin ? "two_single" : "queen",
           extraMattress: resolvedMattress,
+          autoReservationId: arrivingToday ? arrivingToday.id : (isManualTwin ? prevReq.autoReservationId : null),
+          autoReservationCode: arrivingToday ? arrivingToday.code : (isManualTwin ? prevReq.autoReservationCode : null),
           adminNote: sanitizeCardNote(resolvedNote),
           pendingObservation: sanitizeCardNote(resolvedNote),
           arrivingGuest: arrivingToday ? (arrivingToday.guestName || arrivingToday.title) : null,
@@ -34508,15 +34580,12 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const flat = resolveCanonicalFlat(req_.flatId, req_.flatNumber) || { id: req_.flatId, number: req_.flatNumber || String(req_.flatId), isOccupied: true };
     const assignedUser = db.users.find(u => u.id === req_.assignedUserId);
     const checkinResToday = (db.reservations || []).find(r =>
+      r &&
       (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
-      r.checkinDate === dateStr &&
-      r.status !== "cancelada" &&
-      r.status !== "cancelado" &&
-      r.status !== "cancelled" &&
-      r.status !== "expirada" &&
-      r.status !== "pre_reserva" &&
-      r.status !== "pendente" &&
-      r.status !== "no_show"
+      String(r.checkinDate || "").slice(0, 10) === dateStr &&
+      !isNonConfirmedInstructionStatus(r.status) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== dateStr
     );
     const hasCheckinToday = Boolean(checkinResToday) || (!req_.isPendingFromPreviousDay && Boolean(req_.arrivingGuest));
     const resolvedArrivingGuest = checkinResToday
@@ -34597,42 +34666,28 @@ app.get("/api/reservations/checkouts", (req, res) => {
     const isOccupied = (isStayover || isBreakfastDishes) ? true : !isVacant;
 
     // Check for arriving reservation setup preferences or admin custom instructions
-    const isManualTwin = Boolean(req_.manualTwinBeds || req_.isManualInstruction);
-    const isManualMattress = Boolean(req_.manualExtraMattress || req_.isManualInstruction);
+    const isInst = Boolean(req_.isInstructionOnly || req_.source === "manual_instruction" || req_.type === "instruction" || req_.type === "bed_adjustment_only" || req_.isBedAdjustmentOnly);
+    const isManualTwin = Boolean(req_.manualTwinBeds || (req_.isManualInstruction && isInst));
+    const isManualMattress = Boolean(req_.manualExtraMattress || (req_.isManualInstruction && isInst));
     const isManualNote = Boolean(req_.manualAdminNote || req_.isManualInstruction);
 
-    // Instruções automáticas seguem ESTRITAMENTE a reserva de check-in de HOJE (dateStr) ou reserva atual/vinculada
+    // Instruções automáticas de 2 camas seguem ESTRITAMENTE a reserva confirmada com CHECK-IN HOJE (dateStr) neste flat
     const arrivingTodayRes = checkinResToday || (db.reservations || []).find(r =>
-      (r.flatId === flat.id || String(r.flatNumber) === String(flat.number)) &&
-      r.checkinDate === dateStr &&
-      r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" &&
-      r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show"
+      r &&
+      (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
+      String(r.checkinDate || "").slice(0, 10) === dateStr &&
+      !isNonConfirmedInstructionStatus(r.status) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== dateStr
     );
-    const linkedOrStayingResForBed = arrivingTodayRes ||
-      ((req_.autoReservationId || req_.reservationId)
-        ? (db.reservations || []).find(r =>
-            r &&
-            (r.id === req_.autoReservationId || r.id === req_.reservationId) &&
-            r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" && r.status !== "expirada"
-          )
-        : null) ||
-      (isStayover
-        ? (db.reservations || []).find(r =>
-            (r.flatId === flat.id || String(r.flatNumber) === String(flat.number)) &&
-            r.checkinDate <= dateStr && r.checkoutDate > dateStr &&
-            r.status !== "cancelada" && r.status !== "cancelado" && r.status !== "cancelled" &&
-            r.status !== "expirada" && r.status !== "pre_reserva" && r.status !== "pendente" && r.status !== "no_show"
-          )
-        : null);
 
-    const hasTwinBeds = isManualTwin
-      ? Boolean(req_.twoSingleBeds || req_.twinBeds || req_.bedPreference === "two_single")
-      : Boolean(
-          req_.twoSingleBeds ||
-          req_.bedPreference === "two_single" ||
-          (arrivingTodayRes && isReservationTwoSingleBeds(arrivingTodayRes)) ||
-          (linkedOrStayingResForBed && isReservationTwoSingleBeds(linkedOrStayingResForBed))
-        );
+    const hasTwinBeds = (isBreakfastDishes || (isStayover && !isManualTwin))
+      ? false
+      : isManualTwin
+        ? (typeof req_.twinBeds === "boolean"
+            ? req_.twinBeds
+            : Boolean(req_.twoSingleBeds || req_.bedPreference === "two_single"))
+        : Boolean(arrivingTodayRes && isReservationTwoSingleBeds(arrivingTodayRes));
 
     const hasExtraMattress = isManualMattress
       ? Boolean(req_.extraMattress)
@@ -34681,17 +34736,42 @@ app.get("/api/reservations/checkouts", (req, res) => {
     }
 
     const cleanPendingObs = sanitizeCardNote(req_.pendingObservation);
-    const isInst = Boolean(req_.isInstructionOnly || req_.source === "manual_instruction" || req_.type === "instruction" || req_.type === "bed_adjustment_only" || req_.isBedAdjustmentOnly);
     const isServiceCleaning = Boolean(req_.source === "service_order" || req_.cleaningType === "service_order" || req_.type === "service_cleaning");
     const isPaid = isBreakfastDishes ? false : (typeof req_.isPaidCleaning === "boolean" ? req_.isPaidCleaning : ((isInst || isServiceCleaning) ? false : true));
+
+    let resolvedTwoSingleBeds = false;
+    if (isBreakfastDishes) {
+      resolvedTwoSingleBeds = false;
+    } else if (isInst) {
+      if (isManualTwin) {
+        resolvedTwoSingleBeds = typeof req_.twinBeds === "boolean"
+          ? req_.twinBeds
+          : Boolean(req_.twoSingleBeds || req_.bedPreference === "two_single");
+      } else {
+        const autoInstRes = (req_.autoReservationId != null || req_.autoReservationCode)
+          ? (db.reservations || []).find(r =>
+              r &&
+              !isNonConfirmedInstructionStatus(r.status) &&
+              !r.isRoomMoveHistoricalSegment &&
+              r.roomMoveCutDate !== dateStr &&
+              (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
+              String(r.checkinDate || "").slice(0, 10) === dateStr &&
+              (
+                (req_.autoReservationId != null && Number(r.id) === Number(req_.autoReservationId)) ||
+                (req_.autoReservationCode && String(r.code) === String(req_.autoReservationCode))
+              )
+            )
+          : arrivingTodayRes;
+        resolvedTwoSingleBeds = Boolean(autoInstRes && isReservationTwoSingleBeds(autoInstRes));
+      }
+    } else {
+      resolvedTwoSingleBeds = hasTwinBeds;
+    }
+
     const instAutoParts = [];
-    if (req_.twinBeds) instAutoParts.push("Separar as camas, colocar como 2 solteiras");
+    if (resolvedTwoSingleBeds) instAutoParts.push("Separar as camas, colocar como 2 solteiras");
     if (req_.extraMattress) instAutoParts.push("Colocar 1 colchão extra");
     const instText = sanitizeCardNote(req_.instructionText) || sanitizeCardNote(req_.notes) || sanitizeCardNote(req_.adminNote) || cleanPendingObs || (instAutoParts.length > 0 ? instAutoParts.join(" • ") : null);
-
-    const resolvedTwoSingleBeds = isBreakfastDishes
-      ? false
-      : Boolean(isInst ? (req_.twoSingleBeds || req_.twinBeds || req_.bedPreference === "two_single") : hasTwinBeds);
 
     const setupInfo = isInst ? {
       twinBeds: resolvedTwoSingleBeds,
@@ -35013,8 +35093,9 @@ app.get("/api/reservations/checkins", (req, res) => {
   const dateStr = req.query.date || getTodayStr();
   const list = (db.reservations || [])
     .filter(r =>
+      r &&
       (r.checkinDate === dateStr || r.checkinDate?.substring(0, 10) === dateStr) &&
-      r.status !== "cancelada" &&
+      !isNonConfirmedInstructionStatus(r.status) &&
       !r.isRoomMoveHistoricalSegment &&
       r.roomMoveCutDate !== dateStr
     )
@@ -35223,20 +35304,24 @@ app.get("/api/dashboard/summary", (req, res) => {
   const twoSingleBedsFlats = [];
   for (const r of requestsForDate) {
     if (isBreakfastDishesRequest(r)) continue;
+    const isStayoverReq = Boolean(r.source === "stayover" || r.cleaningType === "stayover");
+    const isInstReq = isInstructionCleaningCard(r);
+    const isManualTwinReq = Boolean(r.manualTwinBeds || (r.isManualInstruction && isInstReq));
     const flatObj = resolveCanonicalFlat(r.flatId, r.flatNumber);
     const fNum = String(flatObj?.number || r.flatNumber || r.flatId || "");
     const arrRes = (db.reservations || []).find(resItem =>
       resItem &&
       (resItem.flatId === flatObj?.id || String(resItem.flatNumber || "") === fNum) &&
-      resItem.checkinDate === dateStr &&
-      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(resItem.status || "").toLowerCase())
+      String(resItem.checkinDate || "").slice(0, 10) === dateStr &&
+      !isNonConfirmedInstructionStatus(resItem.status) &&
+      !resItem.isRoomMoveHistoricalSegment &&
+      resItem.roomMoveCutDate !== dateStr
     );
-    const isTwoSingle = Boolean(
-      r.twoSingleBeds ||
-      r.twinBeds ||
-      r.bedPreference === "two_single" ||
-      (arrRes && isReservationTwoSingleBeds(arrRes))
-    );
+    const isTwoSingle = (isStayoverReq && !isManualTwinReq)
+      ? false
+      : isManualTwinReq
+        ? (typeof r.twinBeds === "boolean" ? r.twinBeds : Boolean(r.twoSingleBeds || r.bedPreference === "two_single"))
+        : Boolean(arrRes && isReservationTwoSingleBeds(arrRes));
     if (isTwoSingle && fNum && !twoSingleBedsFlats.includes(fNum)) {
       twoSingleBedsFlats.push(fNum);
     }
@@ -35267,34 +35352,26 @@ function buildHousekeepingTasksPayload(dateStr) {
       id: req_.flatId,
       number: req_.flatNumber || String(req_.flatId)
     };
+    const isStayoverReq = Boolean(req_.source === "stayover" || req_.cleaningType === "stayover");
+    const isInstReq = isInstructionCleaningCard(req_);
+    const isManualTwinReq = Boolean(req_.manualTwinBeds || (req_.isManualInstruction && isInstReq));
     const arrivingRes = (db.reservations || []).find((r) =>
       r &&
       (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
-      r.checkinDate === dateStr &&
-      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+      String(r.checkinDate || "").slice(0, 10) === dateStr &&
+      !isNonConfirmedInstructionStatus(r.status) &&
+      !r.isRoomMoveHistoricalSegment &&
+      r.roomMoveCutDate !== dateStr
     );
-    const stayingRes = (db.reservations || []).find((r) =>
-      r &&
-      (r.flatId === flat.id || String(r.flatNumber || "") === String(flat.number)) &&
-      r.checkinDate <= dateStr &&
-      r.checkoutDate > dateStr &&
-      !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
-    );
-    const linkedRes = arrivingRes ||
-      ((req_.autoReservationId || req_.reservationId)
-        ? (db.reservations || []).find((r) => r && (r.id === req_.autoReservationId || r.id === req_.reservationId))
-        : null) ||
-      stayingRes;
+    const linkedRes = arrivingRes || null;
     const isBreakfastDishes = isBreakfastDishesRequest(req_);
-    const twoSingleBeds = isBreakfastDishes
+    const twoSingleBeds = (isBreakfastDishes || (isStayoverReq && !isManualTwinReq))
       ? false
-      : Boolean(
-          req_.twoSingleBeds ||
-          req_.twinBeds ||
-          req_.bedPreference === "two_single" ||
-          (arrivingRes && isReservationTwoSingleBeds(arrivingRes)) ||
-          (linkedRes && isReservationTwoSingleBeds(linkedRes))
-        );
+      : isManualTwinReq
+        ? (typeof req_.twinBeds === "boolean"
+            ? req_.twinBeds
+            : Boolean(req_.twoSingleBeds || req_.bedPreference === "two_single"))
+        : Boolean(arrivingRes && isReservationTwoSingleBeds(arrivingRes));
     return {
       id: req_.id,
       flatId: flat.id,
@@ -35574,18 +35651,21 @@ app.patch("/api/cleaning/assignments/:requestId/twin-beds", (req, res) => {
   item.isManualInstruction = true;
   item.updatedAt = new Date().toISOString();
 
-  // Sincroniza também com a reserva correspondente no flat
+  // Sincroniza também apenas com a reserva que ENTRA na data (NUNCA na reserva que está saindo / checkout)
   const targetDate = requestDate || item.requestDate || getTodayStr();
   const relatedRes = (db.reservations || []).find(r =>
+    r &&
+    !isNonConfirmedInstructionStatus(r.status) &&
+    !r.isRoomMoveHistoricalSegment &&
+    r.roomMoveCutDate !== targetDate &&
     (Number(r.flatId) === Number(item.flatId) || String(r.flatNumber) === String(item.flatNumber)) &&
-    r.status !== "cancelada" && r.status !== "cancelado" &&
-    (r.checkinDate === targetDate || (r.checkinDate <= targetDate && r.checkoutDate >= targetDate))
+    String(r.checkinDate || "").slice(0, 10) === targetDate
   );
   if (relatedRes) {
     relatedRes.twinBeds = nextTwin;
     relatedRes.twoSingleBeds = nextTwin;
     relatedRes.bedPreference = nextTwin ? "two_single" : "queen";
-    if (!nextTwin && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin" || relatedRes.bedType === "solteiro_duplo")) {
+    if (!nextTwin && (relatedRes.bedType === "2 Solteiro" || relatedRes.bedType === "twin" || relatedRes.bedType === "solteiro_duplo" || relatedRes.bedType === "two_single")) {
       relatedRes.bedType = "1 Casal";
     } else if (nextTwin && (!relatedRes.bedType || relatedRes.bedType === "1 Casal" || relatedRes.bedType === "casal" || relatedRes.bedType === "queen")) {
       relatedRes.bedType = "solteiro_duplo";
@@ -35593,6 +35673,9 @@ app.patch("/api/cleaning/assignments/:requestId/twin-beds", (req, res) => {
     relatedRes.updatedAt = new Date().toISOString();
   }
 
+  if (typeof invalidateRequestsForDateCache === "function") {
+    invalidateRequestsForDateCache();
+  }
   saveDatabase();
   res.json(item);
 });
@@ -37927,29 +38010,28 @@ app.get("/api/periodic-tasks/pending", (req, res) => {
       const arrivingResToday = (db.reservations || []).find((r) =>
         r &&
         (Number(r.flatId) === Number(flat.id) || String(r.flatNumber || "") === String(flat.number)) &&
-        r.checkinDate === todayStr &&
-        !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
-      );
-      const stayingResToday = (db.reservations || []).find((r) =>
-        r &&
-        (Number(r.flatId) === Number(flat.id) || String(r.flatNumber || "") === String(flat.number)) &&
-        r.checkinDate <= todayStr &&
-        r.checkoutDate > todayStr &&
-        !["cancelada", "cancelado", "cancelled", "expirada", "pre_reserva", "pendente", "no_show"].includes(String(r.status || "").toLowerCase())
+        String(r.checkinDate || "").slice(0, 10) === todayStr &&
+        !isNonConfirmedInstructionStatus(r.status) &&
+        !r.isRoomMoveHistoricalSegment &&
+        r.roomMoveCutDate !== todayStr
       );
       const cleanReqToday = (db.cleaningRequests || []).find((c) =>
         c &&
         !c.isDeleted &&
+        c.status !== "deleted" &&
+        !isBreakfastDishesRequest(c) &&
         (Number(c.flatId) === Number(flat.id) || String(c.flatNumber || "") === String(flat.number)) &&
         c.requestDate === todayStr
       );
-      const twoSingleBeds = Boolean(
-        cleanReqToday?.twoSingleBeds ||
-        cleanReqToday?.twinBeds ||
-        cleanReqToday?.bedPreference === "two_single" ||
-        (arrivingResToday && isReservationTwoSingleBeds(arrivingResToday)) ||
-        (stayingResToday && isReservationTwoSingleBeds(stayingResToday))
+      const isManualTwinToday = Boolean(
+        cleanReqToday && (
+          cleanReqToday.manualTwinBeds ||
+          (cleanReqToday.isManualInstruction && isInstructionCleaningCard(cleanReqToday))
+        )
       );
+      const twoSingleBeds = isManualTwinToday
+        ? Boolean(cleanReqToday.twinBeds)
+        : Boolean(arrivingResToday && isReservationTwoSingleBeds(arrivingResToday));
       result.push({
         ...status,
         twoSingleBeds,
@@ -56065,7 +56147,11 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
             c.source !== "manual_instruction" &&
             c.source !== "manual"
           ) {
-            if (!c.manualTwinBeds) c.twinBeds = false;
+            if (!c.manualTwinBeds) {
+              c.twinBeds = false;
+              c.twoSingleBeds = false;
+              c.bedPreference = "queen";
+            }
             if (!c.manualExtraMattress) c.extraMattress = false;
             if (!c.manualAdminNote) {
               c.adminNote = null;
@@ -62514,7 +62600,11 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       c.source !== "manual"
     );
     if (oldCleanReq) {
-      if (!oldCleanReq.manualTwinBeds) oldCleanReq.twinBeds = false;
+      if (!oldCleanReq.manualTwinBeds) {
+        oldCleanReq.twinBeds = false;
+        oldCleanReq.twoSingleBeds = false;
+        oldCleanReq.bedPreference = "queen";
+      }
       if (!oldCleanReq.manualExtraMattress) oldCleanReq.extraMattress = false;
       if (!oldCleanReq.manualAdminNote) {
         oldCleanReq.adminNote = null;
@@ -74665,7 +74755,11 @@ app.delete("/api/pms/reservations/:id", async (req, res) => {
     c.source !== "manual"
   );
   if (cleanReq) {
-    if (!cleanReq.manualTwinBeds) cleanReq.twinBeds = false;
+    if (!cleanReq.manualTwinBeds) {
+      cleanReq.twinBeds = false;
+      cleanReq.twoSingleBeds = false;
+      cleanReq.bedPreference = "queen";
+    }
     if (!cleanReq.manualExtraMattress) cleanReq.extraMattress = false;
     if (!cleanReq.manualAdminNote) {
       cleanReq.adminNote = null;

@@ -642,7 +642,7 @@ export function FlatCard({
   // REGRA: estado inicial do modal vem do request (dia-específico).
   // Não usa setupInfo para twin beds / colchão — instrução deve ser atrelada à data.
   const [twinBedsSetting, setTwinBedsSetting] = useState<boolean>(
-    Boolean(request?.twinBeds)
+    Boolean(!isBreakfastDishes && (request?.twinBeds || request?.twoSingleBeds))
   )
   const [extraMattressSetting, setExtraMattressSetting] = useState<boolean>(
     Boolean(request?.extraMattress)
@@ -673,7 +673,7 @@ export function FlatCard({
   const lastSyncedServerNoteRef = useRef<string>(serverCardNote)
 
   useEffect(() => {
-    const twin = Boolean(request?.twinBeds)
+    const twin = Boolean(!isBreakfastDishes && (request?.twinBeds || request?.twoSingleBeds))
     const mattress = Boolean(request?.extraMattress)
 
     setTwinBedsSetting(twin)
@@ -683,24 +683,27 @@ export function FlatCard({
       setAdminNoteText(serverCardNote)
       lastSyncedServerNoteRef.current = serverCardNote
     }
-  }, [request?.twinBeds, request?.extraMattress, serverCardNote, isInlineNoteFocused])
+  }, [isBreakfastDishes, request?.twinBeds, request?.twoSingleBeds, request?.extraMattress, serverCardNote, isInlineNoteFocused])
 
   const saveCardObservation = async (noteToSave: string, closeModal = false) => {
     setIsSavingInstructions(true)
     try {
       const cleanNote = noteToSave.trim()
       const activeReqId = request?.id || flat?.cleaningRequest?.id || 0
+      const payload: Record<string, any> = {
+        flatId: flat.flatId || flat.id,
+        flatNumber: flat.flatNumber || flat.number,
+        requestDate: date,
+        adminNote: cleanNote ? cleanNote : null,
+      }
+      if (closeModal) {
+        payload.twinBeds = twinBedsSetting
+        payload.extraMattress = extraMattressSetting
+      }
       const res = await fetch(`/api/cleaning/requests/${activeReqId}/admin-instructions`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          flatId: flat.flatId || flat.id,
-          flatNumber: flat.flatNumber || flat.number,
-          requestDate: date,
-          twinBeds: twinBedsSetting,
-          extraMattress: extraMattressSetting,
-          adminNote: cleanNote ? cleanNote : null,
-        })
+        body: JSON.stringify(payload)
       })
       if (!res.ok) {
         throw new Error("Erro ao salvar instruções no servidor.")
@@ -811,7 +814,7 @@ export function FlatCard({
   // REGRA: isTwinBeds só vem do request (atrelado ao dia específico).
   // Não usa flat.setupInfo.twinBeds como fallback — setupInfo é informação de setup da próxima
   // reserva e não deve acionar o indicador de instrução de camas para a camareira.
-  const isTwinBeds = Boolean(request?.twinBeds)
+  const isTwinBeds = Boolean(!isBreakfastDishes && (request?.twinBeds || request?.twoSingleBeds))
   const hasExtraMattress = Boolean(request?.extraMattress)
   const maidNoteText = serverCardNote
   const pendingPeriodicTasks = flat?.pendingPeriodicTasks || []
@@ -2233,7 +2236,17 @@ export function FlatCard({
                   )}
                 </div>
 
-                <div className="bg-background/95 p-3 rounded-lg border border-purple-200 dark:border-purple-800/60 text-[12px] text-foreground leading-relaxed shadow-2xs">
+                <div className="bg-background/95 p-3 rounded-lg border border-purple-200 dark:border-purple-800/60 text-[12px] text-foreground leading-relaxed shadow-2xs space-y-2">
+                  {isTwinBeds && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <Badge
+                        data-testid={`badge-two-single-beds-${flat.flatNumber || flat.flatId}`}
+                        className="bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-[10px] px-2 py-0.5 shadow-2xs flex items-center gap-1 rounded-lg"
+                      >
+                        <span>🛏️ Montar 2 Camas de Solteiro</span>
+                      </Badge>
+                    </div>
+                  )}
                   <span className="font-bold text-purple-950 dark:text-purple-300 block text-[11px] mb-1">
                     🛠️ O que fazer no quarto:
                   </span>
@@ -2290,7 +2303,10 @@ export function FlatCard({
                 {(isTwinBeds || hasExtraMattress || flat?.setupInfo?.prefersHighFloor) && (
                   <div className="flex flex-wrap gap-1.5">
                     {isTwinBeds && (
-                      <Badge className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] px-2 py-0.5 shadow-2xs flex items-center gap-1 rounded-lg">
+                      <Badge
+                        data-testid={`badge-two-single-beds-${flat.flatNumber || flat.flatId}`}
+                        className="bg-[#091E26] hover:bg-[#0F3D4C] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-[10px] px-2 py-0.5 shadow-2xs flex items-center gap-1 rounded-lg"
+                      >
                         <span>🛏️ Montar 2 Camas de Solteiro</span>
                       </Badge>
                     )}
@@ -3766,7 +3782,7 @@ export function FlatCard({
             <form onSubmit={handleSaveInstructions}>
               <DialogHeader>
                 <DialogTitle className="flex items-center gap-2 text-base font-black text-foreground">
-                  <BedDouble className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                  <BedDouble className="w-5 h-5 text-[#0F3D4C] dark:text-[#E5C98B]" />
                   Instruções para a Camareira • Flat {flat.flatNumber}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-muted-foreground">
@@ -3778,7 +3794,7 @@ export function FlatCard({
                 {/* Opção 2 Camas de Solteiro */}
                 <div className={`p-3.5 rounded-xl border transition-all ${
                   twinBedsSetting
-                    ? "bg-indigo-50/80 dark:bg-indigo-950/30 border-indigo-300 dark:border-indigo-800"
+                    ? "bg-[#0F3D4C]/[0.06] dark:bg-[#091E26] border-[#C5A059]/60"
                     : "bg-muted/40 border-border/80"
                 }`}>
                   <div className="flex items-start gap-2.5">
@@ -3786,11 +3802,11 @@ export function FlatCard({
                       id={`twinBeds-${flat.flatId}`}
                       checked={twinBedsSetting}
                       onCheckedChange={(checked) => setTwinBedsSetting(Boolean(checked))}
-                      className="mt-0.5 data-[state=checked]:bg-indigo-600 data-[state=checked]:border-indigo-600"
+                      className="mt-0.5 data-[state=checked]:bg-[#0F3D4C] data-[state=checked]:border-[#0F3D4C]"
                     />
                     <div className="space-y-0.5">
                       <Label htmlFor={`twinBeds-${flat.flatId}`} className="font-bold text-xs text-foreground cursor-pointer flex items-center gap-1.5">
-                        <BedDouble className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <BedDouble className="w-4 h-4 text-[#0F3D4C] dark:text-[#E5C98B]" />
                         Montar 2 Camas de Solteiro (Separadas)
                       </Label>
                       <p className="text-[11px] text-muted-foreground leading-relaxed">
@@ -3851,7 +3867,7 @@ export function FlatCard({
                 <Button 
                   type="submit" 
                   disabled={isSavingInstructions} 
-                  className="bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-xl h-9 gap-1.5 shadow-sm"
+                  className="bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 text-xs font-bold rounded-xl h-9 gap-1.5 shadow-sm"
                 >
                   {isSavingInstructions ? "Salvando..." : "Salvar Instruções"}
                 </Button>

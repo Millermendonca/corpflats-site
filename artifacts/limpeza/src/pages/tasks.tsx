@@ -338,14 +338,7 @@ function hasTwoSingleBedsTask(item: any): boolean {
   if (!item) return false
   return Boolean(
     item.twoSingleBeds === true ||
-    item.twinBeds === true ||
-    item.bedPreference === "two_single" ||
-    item.reservation?.twoSingleBeds === true ||
-    item.reservation?.bedPreference === "two_single" ||
-    item.nextReservation?.twoSingleBeds === true ||
-    item.nextReservation?.bedPreference === "two_single" ||
-    item.activeReservation?.twoSingleBeds === true ||
-    item.activeReservation?.bedPreference === "two_single"
+    item.twinBeds === true
   )
 }
 

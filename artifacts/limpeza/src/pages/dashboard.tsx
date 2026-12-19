@@ -34,23 +34,13 @@ import {
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
-function hasTwoSingleBedsCleaning(flat: any, req: any, chk: any): boolean {
+function hasTwoSingleBedsCleaning(flat: any, req: any): boolean {
+  if (flat?.isBreakfastDishesOnly || req?.isBreakfastDishesOnly) return false
   return Boolean(
-    flat?.twoSingleBeds === true ||
-    flat?.bedPreference === "two_single" ||
-    req?.twoSingleBeds === true ||
     req?.twinBeds === true ||
-    req?.bedPreference === "two_single" ||
-    flat?.reservation?.twoSingleBeds === true ||
-    flat?.reservation?.bedPreference === "two_single" ||
-    flat?.nextReservation?.twoSingleBeds === true ||
-    flat?.nextReservation?.bedPreference === "two_single" ||
-    flat?.activeReservation?.twoSingleBeds === true ||
-    flat?.activeReservation?.bedPreference === "two_single" ||
-    chk?.twoSingleBeds === true ||
-    chk?.bedPreference === "two_single" ||
-    chk?.reservation?.twoSingleBeds === true ||
-    chk?.reservation?.bedPreference === "two_single"
+    req?.twoSingleBeds === true ||
+    flat?.twinBeds === true ||
+    flat?.twoSingleBeds === true
   )
 }
 
@@ -647,8 +637,7 @@ export default function Dashboard() {
               {(() => {
                 const twinFlatsToday = filteredFlats.filter((flat: any) => {
                   const req = flat.cleaningRequest
-                  const chk = checkins?.find((c: any) => c.flatId === flat.flatId)
-                  return hasTwoSingleBedsCleaning(flat, req, chk)
+                  return hasTwoSingleBedsCleaning(flat, req)
                 })
                 if (twinFlatsToday.length === 0) return null
                 return (
@@ -722,40 +711,22 @@ export default function Dashboard() {
               const req = flat.cleaningRequest
               const chk = checkins?.find((c: any) => c.flatId === flat.flatId)
               const cardId = req?.id || flat.flatId || flat.id
-              const isTwoSingle = hasTwoSingleBedsCleaning(flat, req, chk)
               
               return (
-                <div
+                <FlatCard 
                   key={`flat-card-${flat.flatId || flat.flatNumber}-${req?.id || flat.checkoutDate || 'item'}`}
-                  className="flex flex-col gap-1.5"
-                >
-                  {isTwoSingle && (
-                    <div
-                      data-testid={`badge-two-single-beds-${flat.flatNumber || flat.flatId}`}
-                      className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/60 font-bold text-xs shadow-sm"
-                    >
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        <span>🛏️ 2 Camas de Solteiro</span>
-                      </span>
-                      <span className="text-[10px] font-semibold text-[#F8FAFC] bg-[#0F3D4C] border border-[#C5A059]/40 px-2 py-0.5 rounded-md shrink-0">
-                        Separar camas
-                      </span>
-                    </div>
-                  )}
-                  <FlatCard 
-                    flat={flat}
-                    request={req ? { ...req, twoSingleBeds: isTwoSingle || req.twoSingleBeds } : req}
-                    checkin={chk}
-                    date={selectedDateStr}
-                    isSelected={cardId ? selectedRequestIds.includes(cardId) : false}
-                    onToggleSelect={toggleSelect}
-                    selectable={!isAdmin}
-                    onSelectDate={setDate}
-                    userRole={user?.role}
-                    currentUserId={user?.id}
-                    currentUsername={user?.username}
-                  />
-                </div>
+                  flat={flat}
+                  request={req}
+                  checkin={chk}
+                  date={selectedDateStr}
+                  isSelected={cardId ? selectedRequestIds.includes(cardId) : false}
+                  onToggleSelect={toggleSelect}
+                  selectable={!isAdmin}
+                  onSelectDate={setDate}
+                  userRole={user?.role}
+                  currentUserId={user?.id}
+                  currentUsername={user?.username}
+                />
               )
             })}
           </div>
