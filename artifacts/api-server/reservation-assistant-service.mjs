@@ -1,0 +1,1349 @@
+/**
+ * Reservation Assistant Service — CorpFlats (Edifício Soho Residence Service)
+ *
+ * Módulo central isolado que sustenta o Assistente de Reservas da Sofia:
+ * 1. Configuração independente da Sofia geral (Switch próprio, Modo Teste + Whitelist, 24h, régua de validade);
+ * 2. Conhecimento de Flats em 2 Camadas (Padrão Global + Raio-X dinâmico filtrado sem dados internos sensíveis);
+ * 3. Classificação de camas (Queen inteira vs 2 solteiro unidas/separáveis) e alocação por requisito com trava `isFlatLocked`;
+ * 4. Resolução de Tarifa Fixa do CRM (Hóspede PF e Empresa PJ / Solicitante) integrada com PIX/Cartão, Faturado e NFS-e;
+ * 5. Cálculo dinâmico de validade da pré-reserva por escassez + antecedência (editável no painel);
+ * 6. Triagem de elegibilidade e continuidade multi-turn do Assistente de Reservas isolado.
+ */
+
+export const DEFAULT_HOLD_POLICY = {
+  scarcityMaxFlats: 2,          // 1 a 2 flats livres (ou único flat com o requisito pedido)
+  scarcityMinutes: 30,          // 30 minutos
+  mediumMaxFlats: 4,            // 3 a 4 flats livres
+  mediumSameDayMinutes: 60,     // 1h para check-in hoje
+  mediumFutureMinutes: 120,     // 2h para check-in futuro
+  highSameDayMinutes: 120,      // 5+ flats livres + hoje -> 2h
+  shortAdvanceMaxDays: 6,       // 1 a 6 dias de antecedência -> até 23:59 de hoje
+  shortAdvanceMinHours: 4,      // piso mínimo quando já está perto da meia-noite
+  midAdvanceMaxDays: 20,        // 7 a 20 dias de antecedência -> 48h
+  midAdvanceHours: 48,
+  longAdvanceHours: 72,         // 21+ dias de antecedência -> 72h
+};
+
+export const DEFAULT_RESERVATION_ASSISTANT_CONFIG = {
+  enabled: false,
+  testMode: true,
+  whitelist: ["22998505276"],
+  blacklist: [],
+  operate24h: true,
+  notifyAdminOnPreReservation: false,
+  sessionTtlMinutes: 120,
+  holdPolicy: { ...DEFAULT_HOLD_POLICY },
+};
+
+export const RESERVATION_ASSISTANT_ALLOWED_TOOLS = [
+  "consultar_flats_caracteristicas",
+  "consultar_disponibilidade",
+  "calcular_orcamento",
+  "gerar_link_reserva",
+  "enviar_midia_unidade",
+  "notificar_administrador",
+];
+
+/**
+ * Camada 1 — Padrão Global Oficial dos 19 Flats (confirmado com a operação CorpFlats).
+ * Permite à Sofia responder com 100% de precisão sem depender de tags repetidas em cada flat.
+ */
+export const PROPERTY_STANDARD_AMENITIES = {
+  buildingName: "Edifício Soho Residence Service",
+  address: "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ",
+  includedInAllFlats: {
+    roomAndTech: [
+      "Smart TV",
+      "Wi-Fi individual exclusivo em cada apartamento",
+      "Bancada de trabalho para notebook",
+      "Sofá",
+      "Guarda-roupa",
+      "Cortina blackout",
+      "Tomadas 127V",
+      "Fechadura com Cartão NFC (retirado na recepção 24h; não há senha numérica na porta)",
+      "Ar-condicionado (o modelo Split ou Janela varia conforme a unidade no Raio-X)",
+      "Ducha aquecida e enxoval completo de hotelaria",
+    ],
+    kitchenAndSupport: [
+      "Fogão cooktop 2 bocas",
+      "Utensílios básicos de cozinha (pratos, talheres, copos, taças, panelas e saca-rolhas)",
+      "Frigobar abastecido em parceria com a Anserve (autoatendimento + 1 kit cortesia por estadia)",
+      "Cafeteira elétrica",
+      "Sanduicheira / grill",
+      "Ferro de passar roupa (sem tábua de passar)",
+      "Secador de cabelo",
+    ],
+    buildingShared: [
+      "1 vaga de garagem coberta rotativa gratuita por reserva",
+      "Portaria e recepção 24 horas",
+      "Elevadores",
+      "Cobertura de lazer (06h às 22h) com jacuzzi aquecida, terraço panorâmico, saunas seca e a vapor, academia climatizada e sala de jogos",
+    ],
+  },
+  notAvailableInAnyFlat: [
+    "Sacada ou varanda (nenhum flat possui)",
+    "Piscina (o prédio possui jacuzzi aquecida na cobertura, mas não piscina)",
+    "Máquina de lavar roupa",
+    "Geladeira grande / duplex (apenas frigobar)",
+    "Air fryer",
+    "Forno (elétrico ou a gás)",
+  ],
+  variableByFlat: [
+    "Micro-ondas (disponível apenas nos flats marcados no Raio-X)",
+    "Liquidificador (disponível apenas nos flats marcados no Raio-X)",
+    "Tipo de ar-condicionado (Split ou Janela, conforme Raio-X)",
+    "Configuração de cama (Cama Queen inteira de fábrica vs 2 camas de solteiro unidas/separáveis, conforme Raio-X)",
+    "Andar, vista/posição solar e especificações individuais registradas no Raio-X",
+  ],
+};
+
+// Tags estritamente operacionais/internas ou incompatíveis com o prédio que NUNCA devem ser expostas ao cliente
+const INTERNAL_OR_BLOCKED_TAG_PATTERNS = [
+  /manutencao/i,
+  /reparo/i,
+  /pintura/i,
+  /troca[_\s]?enxoval/i,
+  /vistoria/i,
+  /limpeza[_\s]?(pendente|concluida)/i,
+  /bloqueado/i,
+  /uso[_\s]?proprietario/i,
+  /inativo/i,
+  /desativado/i,
+  /allocate[_\s]?last/i,
+  /ultima[_\s]?opcao/i,
+  /varanda|sacada/i,
+  /^piscina$/i,
+  /piscina\s*\/\s*jacuzzi/i,
+];
+
+const INTERNAL_SENSITIVE_TEXT_REGEX = /\b(defeito|quebrad[oa]|manuten[cç][aã]o|trocar|pendente|vazamento|barulho\s+no\s+motor|reclama[cç][aã]o|bloquead[oa]|[uú]ltima\s+op[cç][aã]o|bateria\s+fraca|infiltra[cç][aã]o)\b/i;
+
+function normalizeText(raw = "") {
+  return String(raw || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function round2(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100) / 100;
+}
+
+function normalizePhoneDigits(phone = "") {
+  return String(phone || "").replace(/\D/g, "");
+}
+
+function phonesMatch(phoneA = "", phoneB = "") {
+  const a = normalizePhoneDigits(phoneA);
+  const b = normalizePhoneDigits(phoneB);
+  if (!a || !b || a.length < 8 || b.length < 8) return false;
+  if (a === b) return true;
+  return a.slice(-8) === b.slice(-8);
+}
+
+function parseOptionalNonNeg(val) {
+  if (val === undefined || val === null || val === "") return null;
+  const n = Number(String(val).replace(",", "."));
+  if (!Number.isFinite(n) || n < 0) return null;
+  return round2(n);
+}
+
+function sanitizeHoldPolicy(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const clampNum = (v, def, min, max) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(max, Math.max(min, Math.round(n)));
+  };
+  return {
+    scarcityMaxFlats: clampNum(src.scarcityMaxFlats, DEFAULT_HOLD_POLICY.scarcityMaxFlats, 1, 10),
+    scarcityMinutes: clampNum(src.scarcityMinutes, DEFAULT_HOLD_POLICY.scarcityMinutes, 10, 240),
+    mediumMaxFlats: clampNum(src.mediumMaxFlats, DEFAULT_HOLD_POLICY.mediumMaxFlats, 2, 15),
+    mediumSameDayMinutes: clampNum(src.mediumSameDayMinutes, DEFAULT_HOLD_POLICY.mediumSameDayMinutes, 15, 360),
+    mediumFutureMinutes: clampNum(src.mediumFutureMinutes, DEFAULT_HOLD_POLICY.mediumFutureMinutes, 30, 720),
+    highSameDayMinutes: clampNum(src.highSameDayMinutes, DEFAULT_HOLD_POLICY.highSameDayMinutes, 30, 480),
+    shortAdvanceMaxDays: clampNum(src.shortAdvanceMaxDays, DEFAULT_HOLD_POLICY.shortAdvanceMaxDays, 1, 15),
+    shortAdvanceMinHours: clampNum(src.shortAdvanceMinHours, DEFAULT_HOLD_POLICY.shortAdvanceMinHours, 1, 12),
+    midAdvanceMaxDays: clampNum(src.midAdvanceMaxDays, DEFAULT_HOLD_POLICY.midAdvanceMaxDays, 3, 45),
+    midAdvanceHours: clampNum(src.midAdvanceHours, DEFAULT_HOLD_POLICY.midAdvanceHours, 12, 120),
+    longAdvanceHours: clampNum(src.longAdvanceHours, DEFAULT_HOLD_POLICY.longAdvanceHours, 24, 240),
+  };
+}
+
+/**
+ * Garante e retorna a configuração isolada do Assistente de Reservas em `db.zapiConfig.reservationAssistant`.
+ */
+export function getReservationAssistantConfig(db) {
+  if (!db) {
+    return JSON.parse(JSON.stringify(DEFAULT_RESERVATION_ASSISTANT_CONFIG));
+  }
+  if (!db.zapiConfig) db.zapiConfig = {};
+  const existing = db.zapiConfig.reservationAssistant || db.zapiConfig?.aiAgent?.reservationAssistant || null;
+  if (!existing || typeof existing !== "object") {
+    db.zapiConfig.reservationAssistant = JSON.parse(JSON.stringify(DEFAULT_RESERVATION_ASSISTANT_CONFIG));
+    return db.zapiConfig.reservationAssistant;
+  }
+
+  const normalized = {
+    enabled: existing.enabled === true,
+    testMode: existing.testMode !== undefined ? Boolean(existing.testMode) : DEFAULT_RESERVATION_ASSISTANT_CONFIG.testMode,
+    whitelist: Array.isArray(existing.whitelist)
+      ? existing.whitelist.map((p) => normalizePhoneDigits(p)).filter(Boolean)
+      : [...DEFAULT_RESERVATION_ASSISTANT_CONFIG.whitelist],
+    blacklist: Array.isArray(existing.blacklist)
+      ? existing.blacklist.map((p) => normalizePhoneDigits(p)).filter(Boolean)
+      : [],
+    operate24h: existing.operate24h !== false,
+    notifyAdminOnPreReservation: Boolean(existing.notifyAdminOnPreReservation),
+    sessionTtlMinutes: Math.max(15, Math.min(720, Number(existing.sessionTtlMinutes) || DEFAULT_RESERVATION_ASSISTANT_CONFIG.sessionTtlMinutes)),
+    holdPolicy: sanitizeHoldPolicy(existing.holdPolicy),
+  };
+  if (normalized.whitelist.length === 0) {
+    normalized.whitelist = [...DEFAULT_RESERVATION_ASSISTANT_CONFIG.whitelist];
+  }
+  db.zapiConfig.reservationAssistant = normalized;
+  return normalized;
+}
+
+/**
+ * Atualiza a configuração do Assistente de Reservas (aceita parcial do frontend/API).
+ */
+export function updateReservationAssistantConfig(db, updates = {}) {
+  const current = getReservationAssistantConfig(db);
+  if (!updates || typeof updates !== "object") return current;
+
+  if (updates.enabled !== undefined) current.enabled = Boolean(updates.enabled);
+  if (updates.testMode !== undefined) current.testMode = Boolean(updates.testMode);
+  if (updates.operate24h !== undefined) current.operate24h = Boolean(updates.operate24h);
+  if (updates.notifyAdminOnPreReservation !== undefined) {
+    current.notifyAdminOnPreReservation = Boolean(updates.notifyAdminOnPreReservation);
+  }
+  if (updates.sessionTtlMinutes !== undefined) {
+    const ttl = Number(updates.sessionTtlMinutes);
+    if (Number.isFinite(ttl) && ttl >= 15 && ttl <= 720) {
+      current.sessionTtlMinutes = Math.round(ttl);
+    }
+  }
+  if (updates.whitelist !== undefined) {
+    const rawList = Array.isArray(updates.whitelist)
+      ? updates.whitelist
+      : String(updates.whitelist || "").split(/[,;\s\n]+/);
+    const parsed = rawList.map((p) => normalizePhoneDigits(p)).filter(Boolean);
+    current.whitelist = parsed.length > 0 ? parsed : ["22998505276"];
+  }
+  if (updates.blacklist !== undefined) {
+    const rawList = Array.isArray(updates.blacklist)
+      ? updates.blacklist
+      : String(updates.blacklist || "").split(/[,;\s\n]+/);
+    current.blacklist = rawList.map((p) => normalizePhoneDigits(p)).filter(Boolean);
+  }
+  if (updates.holdPolicy && typeof updates.holdPolicy === "object") {
+    current.holdPolicy = sanitizeHoldPolicy({
+      ...current.holdPolicy,
+      ...updates.holdPolicy,
+    });
+  }
+  db.zapiConfig.reservationAssistant = current;
+  return current;
+}
+
+/**
+ * Infere o andar a partir do campo `floor` ou do número do flat (ex: "113" -> 1, "712" -> 7, "1304" -> 13).
+ */
+export function resolveFlatFloor(flat) {
+  if (!flat) return null;
+  if (Number.isFinite(Number(flat.floor)) && Number(flat.floor) > 0) {
+    return Math.round(Number(flat.floor));
+  }
+  const digits = String(flat.number || "").replace(/\D/g, "");
+  if (digits.length >= 3) {
+    const f = Number(digits.slice(0, digits.length - 2));
+    if (Number.isFinite(f) && f > 0) return f;
+  }
+  return null;
+}
+
+function sanitizePublicSpecText(raw = "") {
+  const str = String(raw || "").trim();
+  if (!str) return "";
+  if (INTERNAL_SENSITIVE_TEXT_REGEX.test(str)) return "";
+  return str;
+}
+
+/**
+ * Constrói o perfil público completo e seguro de um flat a partir do Raio-X (`db.flats`).
+ * NUNCA expõe `notes` internas, ocorrências de manutenção, `allocateLast`, bateria de fechadura ou diário.
+ */
+export function buildPublicFlatProfile(flat, db = null) {
+  if (!flat || typeof flat !== "object") return null;
+
+  const number = String(flat.number || flat.id || "").trim();
+  const floor = resolveFlatFloor(flat);
+  const floorCategory = floor == null ? "indefinido" : floor >= 8 ? "alto" : floor <= 3 ? "baixo" : "medio";
+  const colName = String(flat.colName || flat.name || "").trim();
+  const colNorm = normalizeText(colName);
+  const rawTags = Array.isArray(flat.tags) ? flat.tags.map((t) => String(t || "").trim()).filter(Boolean) : [];
+  const rawFeatures = Array.isArray(flat.features) ? flat.features.map((t) => String(t || "").trim()).filter(Boolean) : [];
+  const rawAmenities = Array.isArray(flat.amenities) ? flat.amenities.map((t) => String(t || "").trim()).filter(Boolean) : [];
+  const combinedTags = [...rawTags, ...rawFeatures, ...rawAmenities];
+  const combinedTagsNorm = combinedTags.map(normalizeText);
+
+  const ts = flat.technicalSheet && typeof flat.technicalSheet === "object" ? flat.technicalSheet : {};
+  const bedDetailsRaw = String(ts.bedDetails || "").trim();
+  const bedDetailsNorm = normalizeText(bedDetailsRaw);
+  const inventoryNotesPublic = sanitizePublicSpecText(ts.inventoryNotes || "");
+  const inventoryNorm = normalizeText(inventoryNotesPublic);
+
+  // 1. Ar-condicionado: Split vs Janela
+  let airConditionerType = flat.airConditionerType ? normalizeText(flat.airConditionerType) : "";
+  if (airConditionerType !== "split" && airConditionerType !== "janela") {
+    const acModelNorm = normalizeText(ts.acModel || "");
+    if (
+      combinedTagsNorm.some((t) => t.includes("split")) ||
+      colNorm.includes("split") ||
+      acModelNorm.includes("split")
+    ) {
+      airConditionerType = "split";
+    } else if (
+      combinedTagsNorm.some((t) => t.includes("janela") || t.includes("parede")) ||
+      colNorm.includes("janela") ||
+      colNorm.includes("parede") ||
+      acModelNorm.includes("janela")
+    ) {
+      airConditionerType = "janela";
+    } else {
+      airConditionerType = "split";
+    }
+  }
+  const airConditionerLabel = airConditionerType === "janela" ? "Ar-condicionado de Janela" : "Ar-condicionado Split";
+
+  // 2. Micro-ondas (false por padrão; verdadeiro somente se explicitamente presente no Raio-X)
+  let hasMicrowave = false;
+  if (typeof flat.hasMicrowave === "boolean") {
+    hasMicrowave = flat.hasMicrowave;
+  } else {
+    hasMicrowave =
+      combinedTagsNorm.some((t) => /micro[-\s]?ondas/.test(t) && !/^(sem|nao)\s/.test(t)) ||
+      (/micro[-\s]?ondas/.test(inventoryNorm) && !/(sem|nao\s+possui|nao\s+tem)\s+micro/.test(inventoryNorm));
+  }
+
+  // 3. Liquidificador (varia por flat no Raio-X)
+  const hasBlender =
+    flat.hasBlender === true ||
+    combinedTagsNorm.some((t) => t.includes("liquidificador") && !/^(sem|nao)\s/.test(t)) ||
+    (inventoryNorm.includes("liquidificador") && !/(sem|nao\s+possui|nao\s+tem)\s+liquidificador/.test(inventoryNorm));
+
+  // 4. Classificação precisa de Camas usando o Raio-X como fonte de verdade:
+  //    - Cama Queen inteira de fábrica (`queen_inteira`)
+  //    - 2 camas de solteiro que podem ser unidas com ferro/cinta ou separadas (`solteiro_unidas_ou_separaveis`)
+  const btRaw = normalizeText(flat.bedType || "");
+  const twinTagMatch = combinedTagsNorm.some((t) =>
+    /^(2[_\s]?camas?[_\s]?(de[_\s]?)?solteiro|solteiro|solteiro_duplo|2_solteiro|twin)$/.test(t) ||
+    t.includes("2 camas de solteiro") ||
+    t.includes("solteiro") ||
+    t.includes("ferro unindo")
+  );
+  const casalTagMatch = combinedTagsNorm.some((t) =>
+    /^(cama[_\s]?(de[_\s]?)?casal|casal|queen|king|cama_king|cama_casal|cama\s+inteira)$/.test(t)
+  );
+  const bedDetailsSaysTwinOrJoined =
+    /(2\s*(camas?)?\s*(de\s*)?solteiro|duas\s*(camas?)?\s*(de\s*)?solteiro|solteiro\s+unid|ferro\s+unind|cinta|junta|separ[aá]ve|bi[-\s]?cama|twin)/i.test(bedDetailsNorm);
+  const bedDetailsSaysWhole =
+    /(cama\s+inteira|colch[aã]o\s+[uú]nico|colch[aã]o\s+inteiro|casal\s+inteir|queen\s+inteir|box\s+inteir|n[aã]o\s+separa)/i.test(bedDetailsNorm);
+  const colSaysTwin = /(solteiro|twin|ferro\s+unind)/i.test(colNorm);
+  const colSaysCasal = /\bcasal\b|\bqueen\b|\binteira\b/i.test(colNorm);
+
+  let supportsTwinBeds = false;
+  if (btRaw === "solteiro_duplo" || btRaw === "2_solteiro" || btRaw === "twin" || btRaw === "solteiro") {
+    supportsTwinBeds = true;
+  } else if (btRaw === "casal" || btRaw === "queen") {
+    // Se bedType explícito é casal, só marca twin se bedDetails/colName explicitamente diz que são 2 solteiro unidas
+    supportsTwinBeds = Boolean(bedDetailsSaysTwinOrJoined && !bedDetailsSaysWhole);
+  } else if (twinTagMatch || colSaysTwin || bedDetailsSaysTwinOrJoined) {
+    supportsTwinBeds = true;
+  } else if (casalTagMatch || colSaysCasal || bedDetailsSaysWhole) {
+    supportsTwinBeds = false;
+  } else {
+    // Fallback para twinAllowedFlats somente quando o flat não tem classificação de cama no Raio-X
+    const cfgTwinList = Array.isArray(db?.siteConfig?.bedConfig?.twinAllowedFlats)
+      ? db.siteConfig.bedConfig.twinAllowedFlats.map((n) => String(n))
+      : [];
+    supportsTwinBeds = cfgTwinList.includes(number);
+  }
+
+  const isJoinedSingleBeds = Boolean(
+    supportsTwinBeds ||
+    /ferro\s+unind|unid[ao]s?\s+com\s+ferro|cinta|duas\s+de\s+solteiro\s+unid|2\s+solteiro\s+unid/i.test(`${colNorm} ${bedDetailsNorm}`)
+  );
+  const isWholeQueenBed = !supportsTwinBeds && !isJoinedSingleBeds;
+
+  const bedCategory = isWholeQueenBed ? "queen_inteira" : "solteiro_unidas_ou_separaveis";
+  const bedSummary = isWholeQueenBed
+    ? "Cama Queen inteira (colchão único de casal)"
+    : /ferro\s+unind/i.test(`${colNorm} ${bedDetailsNorm}`)
+      ? "2 camas de solteiro que ficam unidas com ferro (formando casal/Queen) ou podem ser separadas como 2 camas de solteiro"
+      : "2 camas de solteiro (podem ser montadas unidas como casal/Queen ou separadas como 2 de solteiro)";
+
+  // 5. Tags públicas limpas (remove tags internas/operacionais e itens inexistentes no prédio)
+  const seenTagNorms = new Set();
+  const publicTags = [];
+  for (const tag of combinedTags) {
+    const tNorm = normalizeText(tag);
+    if (!tNorm || seenTagNorms.has(tNorm)) continue;
+    if (INTERNAL_OR_BLOCKED_TAG_PATTERNS.some((rx) => rx.test(tNorm))) continue;
+    if (/^(sem|nao)\s+micro/.test(tNorm)) continue;
+    seenTagNorms.add(tNorm);
+    publicTags.push(tag);
+  }
+  if (hasMicrowave && !seenTagNorms.has("micro-ondas") && !seenTagNorms.has("microondas")) {
+    publicTags.push("Micro-ondas");
+  }
+  if (hasBlender && !seenTagNorms.has("liquidificador")) {
+    publicTags.push("Liquidificador");
+  }
+
+  const publicSpecs = {
+    bedDetails: sanitizePublicSpecText(bedDetailsRaw) || null,
+    acModel: sanitizePublicSpecText(ts.acModel || "") || null,
+    tvModel: sanitizePublicSpecText(ts.tvModel || "") || null,
+    voltage: sanitizePublicSpecText(ts.voltage || "") || "127V",
+    showerModel: sanitizePublicSpecText(ts.showerModel || "") || null,
+    inventoryNotes: inventoryNotesPublic || null,
+  };
+
+  return {
+    id: flat.id ?? number,
+    number,
+    floor,
+    floorLabel: floor != null ? `${floor}º andar` : "Andar não especificado",
+    floorCategory,
+    airConditionerType,
+    airConditionerLabel,
+    hasMicrowave,
+    hasBlender,
+    bedCategory,
+    isWholeQueenBed,
+    supportsTwinBeds,
+    isJoinedSingleBeds,
+    bedSummary,
+    publicTags,
+    publicSpecs,
+    searchableText: normalizeText([
+      `flat ${number}`,
+      floor != null ? `${floor} andar` : "",
+      floorCategory === "alto" ? "andar alto" : floorCategory === "baixo" ? "andar baixo" : "",
+      airConditionerLabel,
+      hasMicrowave ? "microondas micro-ondas" : "",
+      hasBlender ? "liquidificador" : "",
+      bedSummary,
+      publicSpecs.bedDetails || "",
+      publicSpecs.acModel || "",
+      publicSpecs.tvModel || "",
+      publicSpecs.voltage || "",
+      publicSpecs.inventoryNotes || "",
+      ...publicTags,
+    ].join(" ")),
+  };
+}
+
+/**
+ * Verifica se um flat está livre em um intervalo [checkin, checkout).
+ */
+export function isFlatAvailableInPeriod(db, flat, checkin, checkout, options = {}) {
+  if (!flat || flat.isActive === false) return false;
+  const stFlat = String(flat.status || "").toLowerCase();
+  if (stFlat === "maintenance" || stFlat === "manutencao_bloqueada") return false;
+
+  const flatNum = String(flat.number || flat.id || "");
+  if (Array.isArray(options.excludeFlatNumbers) && options.excludeFlatNumbers.map(String).includes(flatNum)) {
+    return false;
+  }
+
+  const nowMs = options.nowMs ?? (Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0));
+  const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
+
+  const hasConflict = reservations.some((r) => {
+    if (!r) return false;
+    if (options.excludeReservationId != null && String(r.id) === String(options.excludeReservationId)) return false;
+    const st = String(r.status || "").toLowerCase();
+    if (["cancelada", "cancelado", "cancelled", "expirada", "expired", "completed", "checked_out", "finalizada", "concluida", "checkout", "no_show"].includes(st)) {
+      return false;
+    }
+    const holdExp = r.expiresAt || r.holdExpiresAt;
+    if (
+      (st === "pre_reserva" || st === "pendente" || r.isPreReservation) &&
+      holdExp &&
+      new Date(holdExp).getTime() < nowMs &&
+      r.paymentStatus !== "pago_total" &&
+      r.paymentStatus !== "pago"
+    ) {
+      return false;
+    }
+    if (String(r.flatNumber || r.flatId || "") !== flatNum && String(r.flatId || "") !== String(flat.id || "")) {
+      return false;
+    }
+    const rIn = String(r.checkinDate || "").slice(0, 10);
+    const rOut = String(r.checkoutDate || "").slice(0, 10);
+    return checkin < rOut && checkout > rIn;
+  });
+
+  return !hasConflict;
+}
+
+/**
+ * Normaliza requisitos de flat solicitados pelo cliente e gera um motivo legível para trava (`isFlatLocked`).
+ */
+export function normalizeFlatRequirements(raw = {}) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const flatNumber = src.flat_especifico || src.flatNumber || src.numero_flat
+    ? String(src.flat_especifico || src.flatNumber || src.numero_flat).replace(/\D/g, "").trim()
+    : "";
+
+  const rawFloor = src.andar_especifico ?? src.andar ?? src.floor;
+  const floorNum = rawFloor !== undefined && rawFloor !== null && String(rawFloor).trim() !== ""
+    ? Number(String(rawFloor).replace(/\D/g, ""))
+    : null;
+  const floor = Number.isFinite(floorNum) && floorNum > 0 ? floorNum : null;
+
+  const rawFloorPref = normalizeText(src.preferencia_andar || src.floorPreference || "");
+  const floorPreference =
+    rawFloorPref.includes("alto") ? "alto"
+    : rawFloorPref.includes("baixo") ? "baixo"
+    : rawFloorPref.includes("medio") ? "medio"
+    : "";
+
+  const wantsMicrowave =
+    src.precisa_microondas === true ||
+    src.hasMicrowave === true ||
+    src.microondas === true;
+
+  const wantsBlender =
+    src.precisa_liquidificador === true ||
+    src.hasBlender === true ||
+    src.liquidificador === true;
+
+  const rawAc = normalizeText(src.tipo_ar_condicionado || src.airConditionerType || src.ar_condicionado || "");
+  const airConditionerType =
+    rawAc.includes("split") ? "split"
+    : (rawAc.includes("janela") || rawAc.includes("parede")) ? "janela"
+    : "";
+
+  const rawBedPref = normalizeText(src.preferencia_cama || src.bedPreference || "");
+  const wantsWholeQueenBed = Boolean(
+    src.cama_inteira === true ||
+    src.wholeQueenBed === true ||
+    /(cama\s+inteira|colch[aã]o\s+inteiro|colch[aã]o\s+[uú]nico|n[aã]o\s+unid|queen\s+inteir|casal\s+inteir)/i.test(rawBedPref)
+  );
+
+  const wantsTwin = Boolean(
+    src.twinBeds === true ||
+    (!wantsWholeQueenBed && /(solteiro|twin|duas\s+camas|2\s+camas|separad)/i.test(rawBedPref))
+  );
+
+  const extraQuery = String(src.caracteristica_extra || src.tag || src.requisito_extra || src.query || "").trim();
+
+  const reasons = [];
+  if (flatNumber) reasons.push(`Flat ${flatNumber} solicitado`);
+  if (floor) reasons.push(`${floor}º andar solicitado`);
+  if (floorPreference && !floor) reasons.push(`andar ${floorPreference}`);
+  if (wantsMicrowave) reasons.push("micro-ondas");
+  if (wantsBlender) reasons.push("liquidificador");
+  if (airConditionerType) reasons.push(airConditionerType === "split" ? "ar-condicionado Split" : "ar-condicionado de Janela");
+  if (wantsWholeQueenBed) reasons.push("cama Queen inteira (não unida)");
+  if (extraQuery) reasons.push(extraQuery);
+
+  const hasSpecificRequirement = reasons.length > 0;
+  const lockReason = hasSpecificRequirement
+    ? `Preferência do cliente (WhatsApp): ${reasons.join(", ")}`
+    : "";
+
+  return {
+    flatNumber,
+    floor,
+    floorPreference,
+    wantsMicrowave,
+    wantsBlender,
+    airConditionerType,
+    wantsWholeQueenBed,
+    wantsTwin,
+    extraQuery,
+    hasSpecificRequirement,
+    shouldLockFlat: hasSpecificRequirement,
+    lockReason,
+    reasons,
+  };
+}
+
+/**
+ * Testa se um perfil público de flat cumpre todos os requisitos solicitados.
+ */
+export function matchesFlatRequirements(profile, req) {
+  if (!profile) return false;
+  if (!req) return true;
+
+  if (req.flatNumber && profile.number !== req.flatNumber) return false;
+  if (req.floor != null && profile.floor !== req.floor) return false;
+  if (req.floorPreference && profile.floorCategory !== req.floorPreference) return false;
+  if (req.wantsMicrowave && !profile.hasMicrowave) return false;
+  if (req.wantsBlender && !profile.hasBlender) return false;
+  if (req.airConditionerType && profile.airConditionerType !== req.airConditionerType) return false;
+  if (req.wantsWholeQueenBed && !profile.isWholeQueenBed) return false;
+  if (req.wantsTwin && !profile.supportsTwinBeds) return false;
+
+  if (req.extraQuery) {
+    const qNorm = normalizeText(req.extraQuery);
+    // Ignora tokens negativos ou genéricos; exige que os termos significativos apareçam no perfil
+    if (/micro[-\s]?ondas/.test(qNorm) && !profile.hasMicrowave) return false;
+    else if (/liquidificador/.test(qNorm) && !profile.hasBlender) return false;
+    else if (/split/.test(qNorm) && profile.airConditionerType !== "split") return false;
+    else if (/(janela|parede)/.test(qNorm) && profile.airConditionerType !== "janela") return false;
+    else if (/(cama\s+inteira|colchao\s+inteiro|colchao\s+unico)/.test(qNorm) && !profile.isWholeQueenBed) return false;
+    else if (!profile.searchableText.includes(qNorm)) {
+      const tokens = qNorm.split(/\s+/).filter((t) => t.length >= 3);
+      if (tokens.length > 0 && !tokens.every((tok) => profile.searchableText.includes(tok))) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function isFlatAllocateLastSafe(flat, db) {
+  if (!flat) return false;
+  if (typeof globalThis.isFlatAllocateLast === "function") {
+    try {
+      return Boolean(globalThis.isFlatAllocateLast(flat, db));
+    } catch (_) {}
+  }
+  return Boolean(flat.allocateLast?.enabled || flat.allocateLast?.manualEnabled || flat.isAllocateLast);
+}
+
+/**
+ * Filtra flats disponíveis no período combinando Raio-X + requisitos + ordenação inteligente.
+ */
+export function findAvailableFlatsWithRequirements(db, { checkin, checkout, requirements = {}, excludeFlatNumbers = [], nowMs } = {}) {
+  const req = requirements?.hasSpecificRequirement !== undefined
+    ? requirements
+    : normalizeFlatRequirements(requirements);
+
+  const rawFlats = Array.isArray(db?.flats) && db.flats.length > 0
+    ? db.flats.filter((f) => f && f.isActive !== false && f.status !== "maintenance" && f.status !== "manutencao_bloqueada")
+    : [];
+
+  const availableEntries = [];
+  for (const flat of rawFlats) {
+    if (!isFlatAvailableInPeriod(db, flat, checkin, checkout, { excludeFlatNumbers, nowMs })) continue;
+    const profile = buildPublicFlatProfile(flat, db);
+    availableEntries.push({
+      flat,
+      profile,
+      allocateLast: isFlatAllocateLastSafe(flat, db),
+    });
+  }
+
+  const sortEntries = (list) =>
+    [...list].sort((a, b) => {
+      if (a.allocateLast !== b.allocateLast) return (a.allocateLast ? 1 : 0) - (b.allocateLast ? 1 : 0);
+      // Quando o cliente NÃO pediu 2 camas de solteiro, preserva flats twin dando preferência aos flats de cama casal inteira
+      if (!req.wantsTwin) {
+        const aTwin = a.profile.supportsTwinBeds ? 1 : 0;
+        const bTwin = b.profile.supportsTwinBeds ? 1 : 0;
+        if (aTwin !== bTwin) return aTwin - bTwin;
+      }
+      // Se pediu andar alto, ordena do maior andar para o menor; se baixo, do menor para o maior
+      if (req.floorPreference === "alto" && a.profile.floor !== b.profile.floor) {
+        return (b.profile.floor || 0) - (a.profile.floor || 0);
+      }
+      if (req.floorPreference === "baixo" && a.profile.floor !== b.profile.floor) {
+        return (a.profile.floor || 99) - (b.profile.floor || 99);
+      }
+      return 0;
+    });
+
+  const sortedAllAvailable = sortEntries(availableEntries);
+  const matchingAvailable = sortedAllAvailable.filter((entry) => matchesFlatRequirements(entry.profile, req));
+
+  // Constrói alternativas próximas quando o requisito específico não está disponível mas há outros flats livres
+  const alternatives = [];
+  if (matchingAvailable.length === 0 && sortedAllAvailable.length > 0) {
+    if (req.floor != null) {
+      const sameCategory = sortedAllAvailable
+        .filter((e) => e.profile.floor != null)
+        .sort((a, b) => Math.abs((a.profile.floor || 0) - req.floor) - Math.abs((b.profile.floor || 0) - req.floor))
+        .slice(0, 3);
+      for (const alt of sameCategory) {
+        alternatives.push({
+          tipo: "andar_proximo",
+          descricao: `Flat disponível no ${alt.profile.floorLabel} (${alt.profile.airConditionerLabel}, ${alt.profile.bedSummary})`,
+          floor: alt.profile.floor,
+          profile: alt.profile,
+        });
+      }
+    } else if (req.wantsMicrowave) {
+      alternatives.push({
+        tipo: "sem_microondas",
+        descricao: `Temos ${sortedAllAvailable.length} flat(s) disponível(is) nessas datas com cozinha equipada (cooktop 2 bocas, sanduicheira, cafeteira e frigobar), porém sem micro-ondas.`,
+      });
+    } else if (req.wantsWholeQueenBed) {
+      const joinedAvail = sortedAllAvailable.filter((e) => e.profile.isJoinedSingleBeds);
+      if (joinedAvail.length > 0) {
+        alternatives.push({
+          tipo: "camas_unidas",
+          descricao: `Temos ${joinedAvail.length} flat(s) disponível(is) com 2 camas de solteiro unidas formando cama de casal/Queen.`,
+        });
+      }
+    } else if (req.wantsTwin) {
+      alternatives.push({
+        tipo: "cama_queen",
+        descricao: `Temos ${sortedAllAvailable.length} flat(s) disponível(is) com cama Queen de casal nessas datas.`,
+      });
+    } else if (req.flatNumber) {
+      const requestedFlatObj = rawFlats.find((f) => String(f.number || "") === req.flatNumber);
+      const reqProf = requestedFlatObj ? buildPublicFlatProfile(requestedFlatObj, db) : null;
+      const similar = reqProf
+        ? sortedAllAvailable.filter((e) => e.profile.airConditionerType === reqProf.airConditionerType && e.profile.hasMicrowave === reqProf.hasMicrowave)
+        : sortedAllAvailable;
+      alternatives.push({
+        tipo: "flat_similar",
+        descricao: similar.length > 0
+          ? `O Flat ${req.flatNumber} já está ocupado nessas datas, mas temos ${similar.length} unidade(s) livre(s) com características equivalentes (${similar[0].profile.airConditionerLabel}${similar[0].profile.hasMicrowave ? ", com micro-ondas" : ""}).`
+          : `O Flat ${req.flatNumber} já está ocupado nessas datas, mas temos ${sortedAllAvailable.length} outra(s) unidade(s) disponível(is) no mesmo padrão.`,
+      });
+    }
+  }
+
+  return {
+    requirements: req,
+    allAvailable: sortedAllAvailable,
+    matchingAvailable,
+    alternatives,
+  };
+}
+
+/**
+ * Resolve a Tarifa Fixa Acordada do CRM para o contato no WhatsApp (Hóspede PF ou Empresa PJ / Solicitante).
+ * Reproduz integralmente a lógica de `resolveEntityFixedTariff` (flat, duration_tiers, first_night_extra)
+ * com as regras oficiais de café, limpeza (0 = isento) e pagamento especial (faturado / check-in).
+ */
+export function resolveCrmFixedTariffForContact(db, {
+  phone = "",
+  guestId = null,
+  guestName = "",
+  companyId = null,
+  checkin = "",
+  checkout = "",
+  nights = null,
+  guestCount = 1,
+  includeBreakfast = false,
+  wantsTwin = false,
+  defaultBreakfastPerGuestPerDay = 35,
+  defaultExtraBedFee = 60,
+  cardMarkupPercent = 5,
+  twinFee = 0,
+} = {}) {
+  if (!db) return null;
+
+  const guests = Array.isArray(db.guests) ? db.guests : [];
+  const companies = Array.isArray(db.companies) ? db.companies : [];
+  const cleanPhone = normalizePhoneDigits(phone);
+
+  // 1. Localiza Hóspede PF no CRM (por ID ou telefone)
+  let matchedGuest = null;
+  if (guestId != null) {
+    matchedGuest = guests.find((g) => g && String(g.id) === String(guestId)) || null;
+  }
+  if (!matchedGuest && cleanPhone) {
+    matchedGuest = guests.find((g) => g && phonesMatch(g.phone || g.whatsapp || g.phoneNumber || "", cleanPhone)) || null;
+  }
+  if (!matchedGuest && guestName) {
+    const gNorm = normalizeText(guestName);
+    if (gNorm.length >= 5) {
+      matchedGuest = guests.find((g) => g && normalizeText(g.fullName || g.name || "") === gNorm) || null;
+    }
+  }
+
+  // 2. Localiza Empresa PJ vinculada (via companyId explícito, vínculo no hóspede, ou telefone de solicitante/empresa)
+  let matchedCompany = null;
+  const targetCompId = companyId ?? matchedGuest?.companyId ?? null;
+  if (targetCompId != null) {
+    matchedCompany = companies.find((c) => c && String(c.id) === String(targetCompId)) || null;
+  }
+  if (!matchedCompany && cleanPhone) {
+    matchedCompany = companies.find((c) => {
+      if (!c) return false;
+      if (phonesMatch(c.phone || c.whatsapp || "", cleanPhone)) return true;
+      if (phonesMatch(c.financialResponsible?.phone || "", cleanPhone)) return true;
+      if (Array.isArray(c.requesters) && c.requesters.some((rq) => rq && phonesMatch(rq.phone || rq.whatsapp || "", cleanPhone))) {
+        return true;
+      }
+      return false;
+    }) || null;
+  }
+
+  // 3. Prioridade de Tarifa Fixa: Hóspede PF com hasFixedRate -> Empresa PJ com hasFixedRate
+  let entity = null;
+  let sourceKind = null;
+  if (matchedGuest?.hasFixedRate) {
+    entity = matchedGuest;
+    sourceKind = "guest";
+  } else if (matchedCompany?.hasFixedRate) {
+    entity = matchedCompany;
+    sourceKind = "company";
+  }
+
+  // Detecta modo de pagamento especial mesmo se a tarifa fixa veio do outro registro
+  const paymentOwner = (sourceKind === "company" ? matchedCompany : matchedGuest) || matchedCompany || matchedGuest;
+  const rawPaymentMode = String(paymentOwner?.defaultPaymentMode || "").trim().toLowerCase();
+  const isFaturado = rawPaymentMode === "faturado_boleto" || paymentOwner?.billingEnabled === true;
+  const isCollectAtCheckin = !isFaturado && rawPaymentMode === "collect_at_checkin";
+  const defaultPaymentMode = isFaturado ? "faturado_boleto" : isCollectAtCheckin ? "collect_at_checkin" : "pix_antecipado";
+
+  if (!entity) {
+    // Sem tarifa fixa, mas ainda devolve se o contato tem modo de pagamento especial (faturado / balcão)
+    if (isFaturado || isCollectAtCheckin) {
+      return {
+        hasFixedRate: false,
+        defaultPaymentMode,
+        requiresManagerPaymentValidation: true,
+        matchedGuestId: matchedGuest?.id ?? null,
+        matchedCompanyId: matchedCompany?.id ?? null,
+        entityName: String(paymentOwner?.tradeName || paymentOwner?.corporateName || paymentOwner?.fullName || paymentOwner?.name || "").trim(),
+      };
+    }
+    return null;
+  }
+
+  const normalizeTiers = (rawTiers) => {
+    if (!Array.isArray(rawTiers)) return [];
+    const byMin = new Map();
+    for (const item of rawTiers) {
+      if (!item || typeof item !== "object") continue;
+      const minN = Math.round(Number(item.minNights));
+      const rate = parseOptionalNonNeg(item.rate);
+      if (!Number.isFinite(minN) || minN < 1 || rate === null) continue;
+      byMin.set(minN, rate);
+    }
+    return Array.from(byMin.entries())
+      .map(([minNights, rate]) => ({ minNights, rate }))
+      .sort((a, b) => a.minNights - b.minNights);
+  };
+
+  const normalizedTiers = normalizeTiers(entity.fixedDurationTiers);
+  const rawMode = String(entity.fixedRateMode || "").trim().toLowerCase();
+  const mode =
+    rawMode === "duration_tiers" || rawMode === "first_night_extra" || rawMode === "flat"
+      ? rawMode
+      : normalizedTiers.length > 0
+        ? "duration_tiers"
+        : parseOptionalNonNeg(entity.fixedAdditionalDailyRate) !== null
+          ? "first_night_extra"
+          : "flat";
+
+  const baseDaily = parseOptionalNonNeg(entity.fixedDailyRate) ?? (normalizedTiers[0]?.rate ?? null);
+  if (baseDaily === null) return null;
+
+  let calcNights = 1;
+  if (nights !== null && Number.isFinite(Number(nights)) && Number(nights) >= 1) {
+    calcNights = Math.round(Number(nights));
+  } else if (checkin && checkout && checkout > checkin) {
+    const s = new Date(`${String(checkin).slice(0, 10)}T12:00:00Z`);
+    const e = new Date(`${String(checkout).slice(0, 10)}T12:00:00Z`);
+    if (!Number.isNaN(s.getTime()) && !Number.isNaN(e.getTime()) && e > s) {
+      calcNights = Math.max(1, Math.round((e.getTime() - s.getTime()) / 86400000));
+    }
+  }
+
+  const occ = Math.max(1, Number(guestCount || 1) || 1);
+  const doubleRate = parseOptionalNonNeg(entity.fixedDailyRateDouble);
+  const usedDoubleRate = occ >= 2 && doubleRate !== null;
+
+  // Adicional de café:
+  // - Se `fixedBreakfastAddon` foi preenchido no CRM (inclusive 0 explícito): usa esse valor por noite.
+  // - Se ficou vazio (`null`/`undefined`): soma o adicional padrão do sistema (`defaultBreakfastPerGuestPerDay * occ`) por noite.
+  const explicitBfAddon = parseOptionalNonNeg(entity.fixedBreakfastAddon);
+  const breakfastAddonPerNight =
+    explicitBfAddon !== null
+      ? explicitBfAddon
+      : round2(occ * Math.max(0, Number(defaultBreakfastPerGuestPerDay) || 35));
+
+  const extraBedExtraPerNight = occ >= 3
+    ? (parseOptionalNonNeg(entity.fixedExtraBedFee) ?? Math.max(0, Number(defaultExtraBedFee) || 60))
+    : 0;
+
+  const buildNightRates = (withBf) => {
+    const bfAdd = withBf ? breakfastAddonPerNight : 0;
+    if (mode === "duration_tiers" && normalizedTiers.length > 0) {
+      const effTiers = normalizedTiers.some((t) => t.minNights === 1)
+        ? normalizedTiers
+        : [{ minNights: 1, rate: baseDaily }, ...normalizedTiers];
+      let matchedTier = effTiers[0];
+      for (const t of effTiers) {
+        if (t.minNights <= calcNights) matchedTier = t;
+      }
+      const chosen = usedDoubleRate && doubleRate !== null ? doubleRate : matchedTier.rate;
+      const perNight = round2(chosen + bfAdd + extraBedExtraPerNight);
+      return Array.from({ length: calcNights }, () => perNight);
+    }
+    if (mode === "first_night_extra") {
+      const addRate = parseOptionalNonNeg(entity.fixedAdditionalDailyRate) ?? baseDaily;
+      const firstBase = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
+      const restBase = usedDoubleRate && doubleRate !== null ? doubleRate : addRate;
+      return Array.from({ length: calcNights }, (_, idx) =>
+        round2((idx === 0 ? firstBase : restBase) + bfAdd + extraBedExtraPerNight)
+      );
+    }
+    const chosen = usedDoubleRate && doubleRate !== null ? doubleRate : baseDaily;
+    const perNight = round2(chosen + bfAdd + extraBedExtraPerNight);
+    return Array.from({ length: calcNights }, () => perNight);
+  };
+
+  const semCafeNightlyRates = buildNightRates(false);
+  const comCafeNightlyRates = buildNightRates(true);
+
+  const somaSemCafe = round2(semCafeNightlyRates.reduce((acc, v) => acc + v, 0));
+  const somaComCafe = round2(comCafeNightlyRates.reduce((acc, v) => acc + v, 0));
+  const diariaMediaSemCafe = round2(somaSemCafe / calcNights);
+  const diariaMediaComCafe = round2(somaComCafe / calcNights);
+
+  // Taxa de limpeza fixa cadastrada no CRM (0 = isento). Vale exatamente como cadastrada (com ou sem café).
+  const fixedCleaningFee = parseOptionalNonNeg(entity.fixedCleaningFee) ?? 0;
+  const effTwinFee = wantsTwin ? Math.max(0, round2(twinFee)) : 0;
+
+  const totalSemCafePix = round2(somaSemCafe + fixedCleaningFee + effTwinFee);
+  const totalComCafePix = round2(somaComCafe + fixedCleaningFee + effTwinFee);
+
+  const calcCard = (pixVal) => {
+    const pct = Number(cardMarkupPercent);
+    const effPct = Number.isFinite(pct) && pct >= 0 ? pct : 5;
+    return round2(pixVal * (1 + effPct / 100));
+  };
+
+  const totalSemCafeCartao = calcCard(totalSemCafePix);
+  const totalComCafeCartao = calcCard(totalComCafePix);
+
+  const entityName = String(
+    sourceKind === "company"
+      ? entity.tradeName || entity.corporateName || "Empresa"
+      : entity.fullName || entity.name || "Cliente"
+  ).trim();
+
+  return {
+    hasFixedRate: true,
+    sourceKind,
+    entityId: entity.id ?? null,
+    entityName,
+    matchedGuestId: matchedGuest?.id ?? null,
+    matchedCompanyId: matchedCompany?.id ?? null,
+    mode,
+    nights: calcNights,
+    baseDailyRate: baseDaily,
+    usedDoubleRate,
+    explicitBreakfastAddonUsed: explicitBfAddon !== null,
+    breakfastAddonPerNight,
+    cleaningFee: fixedCleaningFee,
+    twinFee: effTwinFee,
+    semCafeNightlyRates,
+    comCafeNightlyRates,
+    diariaMediaSemCafe,
+    diariaMediaComCafe,
+    totalSemCafePix,
+    totalSemCafeCartao,
+    totalComCafePix,
+    totalComCafeCartao,
+    defaultPaymentMode,
+    requiresManagerPaymentValidation: isFaturado || isCollectAtCheckin,
+    includeBreakfastRequested: Boolean(includeBreakfast),
+  };
+}
+
+/**
+ * Calcula a validade dinâmica da pré-reserva com base em:
+ * - Escassez (quantidade de flats disponíveis / único flat que atende requisito)
+ * - Antecedência até a data de check-in (hoje, 1-6d, 7-20d, 21+d)
+ * Tudo configurável via `db.zapiConfig.reservationAssistant.holdPolicy`.
+ */
+export function computeDynamicPreReservationHold(db, {
+  checkinDate = "",
+  availableFlatsCount = 1,
+  matchingFlatsCount = null,
+  hasSpecificRequirement = false,
+  nowOverride = null,
+} = {}) {
+  const cfg = getReservationAssistantConfig(db);
+  const policy = sanitizeHoldPolicy(cfg.holdPolicy);
+
+  const nowMs = nowOverride
+    ? new Date(nowOverride).getTime()
+    : Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+  const nowDate = new Date(nowMs);
+
+  const brParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Sao_Paulo",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(nowDate);
+  const pm = Object.fromEntries(brParts.map((p) => [p.type, p.value]));
+  const todayBrStr = `${pm.year}-${pm.month}-${pm.day}`;
+
+  const normCheckin = String(checkinDate || todayBrStr).slice(0, 10);
+  const todayMid = new Date(`${todayBrStr}T12:00:00Z`).getTime();
+  const checkinMid = new Date(`${normCheckin}T12:00:00Z`).getTime();
+  const daysUntilCheckin = Number.isFinite(checkinMid) && Number.isFinite(todayMid)
+    ? Math.max(0, Math.round((checkinMid - todayMid) / 86400000))
+    : 0;
+
+  const availNum = Math.max(0, Number(availableFlatsCount) || 0);
+  const matchNum = matchingFlatsCount !== null && matchingFlatsCount !== undefined
+    ? Math.max(0, Number(matchingFlatsCount) || 0)
+    : availNum;
+
+  const isOnlyMatchingFlat = Boolean(hasSpecificRequirement && matchNum <= 1);
+  const effectiveSupply = hasSpecificRequirement ? Math.min(availNum, matchNum) : availNum;
+
+  let expiresAtMs;
+  let holdPreset;
+  let holdDurationMinutes;
+  let holdDurationLabel;
+  let tierReason;
+
+  if (isOnlyMatchingFlat || effectiveSupply <= policy.scarcityMaxFlats) {
+    holdDurationMinutes = policy.scarcityMinutes;
+    expiresAtMs = nowMs + holdDurationMinutes * 60 * 1000;
+    holdPreset = `${holdDurationMinutes}m`;
+    holdDurationLabel = holdDurationMinutes >= 60 && holdDurationMinutes % 60 === 0
+      ? `${holdDurationMinutes / 60} hora${holdDurationMinutes / 60 > 1 ? "s" : ""}`
+      : `${holdDurationMinutes} minutos`;
+    tierReason = isOnlyMatchingFlat
+      ? "unico_flat_requisito"
+      : `escassez_alta_${effectiveSupply}_flats`;
+  } else if (effectiveSupply <= policy.mediumMaxFlats) {
+    holdDurationMinutes = daysUntilCheckin <= 0 ? policy.mediumSameDayMinutes : policy.mediumFutureMinutes;
+    expiresAtMs = nowMs + holdDurationMinutes * 60 * 1000;
+    holdPreset = `${holdDurationMinutes}m`;
+    holdDurationLabel = holdDurationMinutes >= 60 && holdDurationMinutes % 60 === 0
+      ? `${holdDurationMinutes / 60} hora${holdDurationMinutes / 60 > 1 ? "s" : ""}`
+      : `${holdDurationMinutes} minutos`;
+    tierReason = daysUntilCheckin <= 0 ? "disponibilidade_media_hoje" : "disponibilidade_media_futuro";
+  } else if (daysUntilCheckin <= 0) {
+    holdDurationMinutes = policy.highSameDayMinutes;
+    expiresAtMs = nowMs + holdDurationMinutes * 60 * 1000;
+    holdPreset = `${holdDurationMinutes}m`;
+    holdDurationLabel = holdDurationMinutes >= 60 && holdDurationMinutes % 60 === 0
+      ? `${holdDurationMinutes / 60} hora${holdDurationMinutes / 60 > 1 ? "s" : ""}`
+      : `${holdDurationMinutes} minutos`;
+    tierReason = "boa_disponibilidade_hoje";
+  } else if (daysUntilCheckin <= policy.shortAdvanceMaxDays) {
+    const endOfTodayMs = new Date(`${todayBrStr}T23:59:59-03:00`).getTime();
+    const minFloorMs = nowMs + policy.shortAdvanceMinHours * 60 * 60 * 1000;
+    if (Number.isFinite(endOfTodayMs) && endOfTodayMs >= minFloorMs) {
+      expiresAtMs = endOfTodayMs;
+      holdDurationMinutes = Math.max(30, Math.round((expiresAtMs - nowMs) / 60000));
+      holdPreset = "until_2359";
+      holdDurationLabel = "até 23:59 de hoje";
+    } else {
+      expiresAtMs = minFloorMs;
+      holdDurationMinutes = policy.shortAdvanceMinHours * 60;
+      holdPreset = `${holdDurationMinutes}m`;
+      holdDurationLabel = `${policy.shortAdvanceMinHours} horas`;
+    }
+    tierReason = "boa_disponibilidade_curto_prazo";
+  } else if (daysUntilCheckin <= policy.midAdvanceMaxDays) {
+    holdDurationMinutes = policy.midAdvanceHours * 60;
+    expiresAtMs = nowMs + holdDurationMinutes * 60 * 1000;
+    holdPreset = `${policy.midAdvanceHours}h`;
+    holdDurationLabel = policy.midAdvanceHours % 24 === 0
+      ? `${policy.midAdvanceHours / 24} dias (${policy.midAdvanceHours} horas)`
+      : `${policy.midAdvanceHours} horas`;
+    tierReason = "boa_disponibilidade_medio_prazo";
+  } else {
+    holdDurationMinutes = policy.longAdvanceHours * 60;
+    expiresAtMs = nowMs + holdDurationMinutes * 60 * 1000;
+    holdPreset = `${policy.longAdvanceHours}h`;
+    holdDurationLabel = policy.longAdvanceHours % 24 === 0
+      ? `${policy.longAdvanceHours / 24} dias (${policy.longAdvanceHours} horas)`
+      : `${policy.longAdvanceHours} horas`;
+    tierReason = "boa_disponibilidade_longo_prazo";
+  }
+
+  // Trava de segurança: para check-in futuro, validade nunca pode ultrapassar 12:00 BRT do dia do check-in
+  if (daysUntilCheckin >= 1) {
+    const checkinCapMs = new Date(`${normCheckin}T12:00:00-03:00`).getTime();
+    if (Number.isFinite(checkinCapMs) && checkinCapMs > nowMs + 30 * 60 * 1000 && expiresAtMs > checkinCapMs) {
+      expiresAtMs = checkinCapMs;
+      holdDurationMinutes = Math.max(30, Math.round((expiresAtMs - nowMs) / 60000));
+      holdPreset = "custom";
+      holdDurationLabel = holdDurationMinutes >= 120
+        ? `${Math.round(holdDurationMinutes / 60)} horas`
+        : `${holdDurationMinutes} minutos`;
+    }
+  }
+
+  const reminderLeadMinutes =
+    holdDurationMinutes <= 45 ? 10
+    : holdDurationMinutes <= 90 ? 15
+    : holdDurationMinutes <= 240 ? 30
+    : holdDurationMinutes <= 1440 ? 120
+    : 360;
+  const reminderAtMs = Math.max(nowMs + 60 * 1000, expiresAtMs - reminderLeadMinutes * 60 * 1000);
+  const reminderLeadLabel =
+    reminderLeadMinutes >= 60 && reminderLeadMinutes % 60 === 0
+      ? `${reminderLeadMinutes / 60} hora${reminderLeadMinutes / 60 > 1 ? "s" : ""} antes`
+      : `${reminderLeadMinutes} minutos antes`;
+
+  const expiresAt = new Date(expiresAtMs).toISOString();
+  const expirationSeconds = Math.max(1800, Math.round((expiresAtMs - nowMs) / 1000));
+
+  return {
+    expiresAt,
+    expirationSeconds,
+    holdPreset,
+    holdDurationMinutes,
+    holdDurationLabel,
+    reminderLeadMinutes,
+    reminderLeadLabel,
+    reminderAt: new Date(reminderAtMs).toISOString(),
+    tierReason,
+    daysUntilCheckin,
+    availableFlatsCount: availNum,
+    matchingFlatsCount: matchNum,
+    effectiveSupply,
+  };
+}
+
+/**
+ * Gera resumo compacto e seguro do Catálogo Público de Flats para o System Prompt da Sofia
+ * (Camada 1 + Camada 2 filtrada — sem nunca expor notas internas, ocorrências ou allocateLast).
+ */
+export function buildSafeFlatsKnowledgeBlock(db) {
+  const activeFlats = (Array.isArray(db?.flats) ? db.flats : []).filter(
+    (f) => f && f.isActive !== false && f.status !== "maintenance" && f.status !== "manutencao_bloqueada"
+  );
+  const profiles = activeFlats.map((f) => buildPublicFlatProfile(f, db)).filter(Boolean);
+
+  const microFlats = profiles.filter((p) => p.hasMicrowave).map((p) => p.number);
+  const blenderFlats = profiles.filter((p) => p.hasBlender).map((p) => p.number);
+  const splitFlats = profiles.filter((p) => p.airConditionerType === "split").map((p) => p.number);
+  const janelaFlats = profiles.filter((p) => p.airConditionerType === "janela").map((p) => p.number);
+  const wholeQueenFlats = profiles.filter((p) => p.isWholeQueenBed).map((p) => p.number);
+  const twinCapableFlats = profiles.filter((p) => p.supportsTwinBeds).map((p) => p.number);
+
+  const flatsSummaryLines = profiles.map((p) => {
+    const extras = [];
+    if (p.hasMicrowave) extras.push("Micro-ondas");
+    if (p.hasBlender) extras.push("Liquidificador");
+    if (p.publicSpecs.bedDetails) extras.push(`Cama: ${p.publicSpecs.bedDetails}`);
+    if (p.publicSpecs.acModel) extras.push(`Ar modelo: ${p.publicSpecs.acModel}`);
+    if (p.publicSpecs.tvModel) extras.push(`TV: ${p.publicSpecs.tvModel}`);
+    if (p.publicSpecs.inventoryNotes) extras.push(`Inventário: ${p.publicSpecs.inventoryNotes}`);
+    const extraTags = p.publicTags.filter((t) => {
+      const tn = normalizeText(t);
+      return !/^(ar\s*split|ar\s*janela|cama\s*(de\s*)?casal|2\s*camas|micro[-\s]?ondas|liquidificador)$/.test(tn);
+    });
+    if (extraTags.length > 0) extras.push(`Tags: ${extraTags.join(", ")}`);
+    return `• Flat ${p.number} (${p.floorLabel}) | ${p.isWholeQueenBed ? "Cama Queen Inteira" : "2 Solteiro (unidas ou separadas)"} | ${p.airConditionerLabel}${extras.length ? ` | ${extras.join(" | ")}` : ""}`;
+  });
+
+  return [
+    `[CONHECIMENTO OFICIAL DOS FLATS — USO ESTRITAMENTE SOB DEMANDA (NUNCA DESPEJE SEM PERGUNTAREM)]`,
+    `• PADRÃO EM TODOS OS ${profiles.length || 19} FLATS (${PROPERTY_STANDARD_AMENITIES.buildingName}):`,
+    `  - Quarto/Tech: ${PROPERTY_STANDARD_AMENITIES.includedInAllFlats.roomAndTech.join("; ")}.`,
+    `  - Cozinha/Apoio: ${PROPERTY_STANDARD_AMENITIES.includedInAllFlats.kitchenAndSupport.join("; ")}.`,
+    `  - Prédio: ${PROPERTY_STANDARD_AMENITIES.includedInAllFlats.buildingShared.join("; ")}.`,
+    `• O QUE NENHUM FLAT POSSUI (se perguntarem, responda com clareza que não temos): ${PROPERTY_STANDARD_AMENITIES.notAvailableInAnyFlat.join("; ")}.`,
+    `• ITENS QUE VARIAM POR FLAT (sempre use \`consultar_flats_caracteristicas\` / \`consultar_disponibilidade\` para checar se há flat disponível com o item nas datas!):`,
+    `  - Com Micro-ondas (${microFlats.length}): ${microFlats.length > 0 ? microFlats.join(", ") : "nenhum cadastrado atualmente no Raio-X"}.`,
+    `  - Com Liquidificador (${blenderFlats.length}): ${blenderFlats.length > 0 ? blenderFlats.join(", ") : "nenhum cadastrado atualmente no Raio-X"}.`,
+    `  - Ar Split (${splitFlats.length}) vs Ar Janela (${janelaFlats.length}).`,
+    `  - Cama Queen Inteira de fábrica (${wholeQueenFlats.length}) vs 2 Solteiro unidas/separáveis (${twinCapableFlats.length}).`,
+    ...(flatsSummaryLines.length > 0
+      ? [
+          `• DETALHES POR UNIDADE (Raio-X público — NUNCA revele número do flat antes do pagamento, exceto se o cliente pediu aquele número específico):`,
+          ...flatsSummaryLines,
+        ]
+      : []),
+  ].join("\n");
+}
+
+/**
+ * Avalia se uma conversa/mensagem recebida é elegível para o módulo isolado "Assistente de Reservas".
+ * - Respeita Switch próprio, Modo Teste + Whitelist própria, Blacklist, pausa humana e continuidade multi-turn.
+ * - Retorna `{ eligible, reason, needsLlmIntentCheck, sessionActive, isTestWhitelisted }`.
+ */
+export function evaluateReservationAssistantGate({
+  db,
+  conv = null,
+  cleanTarget = "",
+  incomingInfo = {},
+  guestContext = null,
+  isDev = false,
+  hasHumanOperator = false,
+}) {
+  const cfg = getReservationAssistantConfig(db);
+  if (!cfg.enabled) {
+    return { eligible: false, reason: "reservation_assistant_disabled" };
+  }
+
+  const targetNorm = normalizePhoneDigits(cleanTarget);
+  if (!targetNorm) {
+    return { eligible: false, reason: "invalid_phone" };
+  }
+
+  if (cfg.blacklist.some((b) => phonesMatch(b, targetNorm))) {
+    return { eligible: false, reason: "reservation_assistant_blacklisted" };
+  }
+
+  if (cfg.testMode && !isDev) {
+    const whitelisted = cfg.whitelist.some((w) => phonesMatch(w, targetNorm));
+    if (!whitelisted) {
+      return { eligible: false, reason: "reservation_assistant_test_mode_not_whitelisted" };
+    }
+  }
+
+  if (!isDev && (conv?.aiPaused === true || conv?.reservationAssistantPaused === true || hasHumanOperator)) {
+    return { eligible: false, reason: "human_operator_active" };
+  }
+
+  const text = String(incomingInfo?.text || "").trim();
+  const textNorm = normalizeText(text);
+  if (!textNorm) {
+    return { eligible: false, reason: "empty_message" };
+  }
+
+  // Verifica se há sessão ativa recente do Assistente de Reservas (continuidade multi-turn)
+  const nowMs = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+  const ttlMs = (cfg.sessionTtlMinutes || 120) * 60 * 1000;
+  const sess = conv?.reservationAssistantSession || null;
+  const lastTouchMs = sess?.updatedAt ? new Date(sess.updatedAt).getTime() : 0;
+  const sessionActive = Boolean(sess?.active && lastTouchMs > 0 && nowMs - lastTouchMs <= ttlMs);
+
+  // Sinais claros de assunto estritamente operacional / estadia / fiscal / OTA (NÃO é nova reserva!)
+  const hasActiveStay = Boolean(
+    guestContext &&
+    guestContext.hasReservation &&
+    !guestContext.isCheckoutCompleted &&
+    ["em_estadia", "checkout_hoje", "checkin_hoje", "reserva_futura"].includes(guestContext.stayStatus)
+  );
+  const explicitOperationalSignal = /\b(senha\s+do\s+wi-?fi|wi-?fi\s+nao|cartao\s+nfc|fechadura\s+trav|trancad[oa]|nota\s+fiscal|nfse|recibo\s+da\s+estadia|fatura\s+da\s+estadia|boleto\s+da\s+estadia|vazamento|chuveiro\s+(queim|nao\s+esquenta)|ar\s+(nao\s+gela|pingando)|toalha\s+extra|limpeza\s+do\s+quarto|achados\s+e\s+perdidos|esqueci\s+no\s+flat|meu\s+check-?out|ja\s+sai\s+do\s+flat|devolvi\s+o\s+cartao|cancelar\s+minha\s+reserva|alterar\s+minha\s+reserva|estender\s+minha\s+estadia|prorrogar\s+minha|placa\s+do\s+carro|liberar\s+garagem|codigo\s+da\s+booking|codigo\s+do\s+airbnb|hm[a-z0-9]{6,})\b/i.test(textNorm);
+
+  // Sinais claros de intenção de nova reserva / cotação / disponibilidade / características pré-reserva
+  const explicitReservationSignal = /\b(reserv(a|ar|o|ando)|pre-?reserva|diari(a|as)|orcamento|cotac(a|ao|oes)|quanto\s+(custa|fica|esta|ta|sai|e\s+a)|valor(es)?\s*(da|das|de|do|dos)?\s*(diaria|hospedagem|flat|estadia|apartamento|pernoite)|preco|tarifa|disponib|tem\s+(vaga|flat|apartamento|quarto|dispon)|vaga\s+(para|pro|pra|dia|no|em|de)|hospedar|hospedagem|pernoite|check-?in|check-?out|com\s+cafe|sem\s+cafe|cama\s+(queen|casal|inteira|solteiro)|duas\s+camas|2\s+camas|micro-?ondas|liquidificador|ar\s+split|andar\s+(alto|baixo|\d)|flat\s+\d{3,4}|fotos?\s+(do|dos|de)\s+flat|pacote\s+de\s+\d+\s+flat|preciso\s+de\s+\d+\s+(flat|quarto|apartamento))\b/i.test(textNorm);
+
+  // Saudação pura/vaga sem nenhum pedido (ex: "oi", "olá", "bom dia", "boa tarde", "tudo bem?")
+  const isPureGreeting = /^(oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem|td\s+bem|opa|e\s+ai|hello|hi|ola\s+tudo\s+bem|bom\s+dia\s+tudo\s+bem|boa\s+tarde\s+tudo\s+bem|boa\s+noite\s+tudo\s+bem)[!?.?,\s]*$/i.test(textNorm);
+
+  if (explicitOperationalSignal && !explicitReservationSignal) {
+    return { eligible: false, reason: "operational_non_booking_topic", sessionActive };
+  }
+
+  if (sessionActive) {
+    return {
+      eligible: true,
+      reason: "active_reservation_session_continuation",
+      sessionActive: true,
+      needsLlmIntentCheck: false,
+    };
+  }
+
+  if (explicitReservationSignal) {
+    return {
+      eligible: true,
+      reason: "explicit_reservation_intent",
+      sessionActive: false,
+      needsLlmIntentCheck: false,
+    };
+  }
+
+  if (isPureGreeting) {
+    // Regra acordada: saudações vagas não acionam o Assistente de Reservas isolado (especialmente de hóspedes ativos)
+    return { eligible: false, reason: hasActiveStay ? "active_guest_vague_greeting" : "vague_greeting_without_booking_intent" };
+  }
+
+  if (hasActiveStay) {
+    // Quem já tem reserva ativa sem mencionar nova reserva/cotação fica para humano/operacional
+    return { eligible: false, reason: "active_guest_non_booking_message" };
+  }
+
+  // Mensagem não-saudação de lead/ex-hóspede sem reserva ativa: permite classificação rápida via LLM leve
+  // (Lei 1: nunca depender só de regex para entender intenção natural!)
+  return {
+    eligible: true,
+    reason: "ambiguous_lead_needs_intent_check",
+    sessionActive: false,
+    needsLlmIntentCheck: true,
+  };
+}
+
+/**
+ * Prompt dedicado exclusivamente ao módulo isolado "Assistente de Reservas" (Sofia).
+ */
+export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixedTariff = null) {
+  const kb = aiConfig?.knowledgeBase || {};
+  const flatsBlock = buildSafeFlatsKnowledgeBlock(db);
+  const crmNotice = crmFixedTariff?.hasFixedRate
+    ? [
+        `[💎 TARIFA FIXA ACORDADA DO CLIENTE NO CRM — PRIORIDADE ABSOLUTA]`,
+        `- Cliente/Empresa reconhecido: ${crmFixedTariff.entityName} (${crmFixedTariff.sourceKind === "company" ? "Empresa PJ" : "Hóspede PF"}).`,
+        `- NUNCA use valores do mapa de tarifas padrão para este cliente; sempre chame \`calcular_orcamento\` e \`gerar_link_reserva\` que já calculam automaticamente a Tarifa Fixa Acordada do CRM.`,
+        `- Modo de pagamento cadastrado no CRM: ${crmFixedTariff.defaultPaymentMode === "faturado_boleto" ? "BOLETO FATURADO (NÃO cobrar PIX — apresentar orçamento fixo e chamar notificar_administrador para o gestor confirmar o faturamento)" : crmFixedTariff.defaultPaymentMode === "collect_at_checkin" ? "COBRAR NO CHECK-IN (NÃO cobrar PIX antecipado — apresentar orçamento fixo e chamar notificar_administrador para o gestor validar)" : "PIX/Cartão padrão (gerar pré-reserva normalmente nos valores fixos)"}.`,
+      ].join("\n")
+    : crmFixedTariff?.requiresManagerPaymentValidation
+      ? [
+          `[🏦 CLIENTE COM PAGAMENTO ESPECIAL NO CRM (${crmFixedTariff.entityName})]`,
+          `- Modo cadastrado: ${crmFixedTariff.defaultPaymentMode === "faturado_boleto" ? "BOLETO FATURADO" : "COBRAR NO CHECK-IN"}.`,
+          `- Após informar a cotação, NÃO gere cobrança PIX antecipada: chame \`notificar_administrador\` para o gestor validar/confirmar o faturamento.`,
+        ].join("\n")
+      : "";
+
+  return [
+    `Você é a *Sofia*, Assistente de Reservas da *CorpFlats* (${PROPERTY_STANDARD_AMENITIES.buildingName}, Campos dos Goytacazes - RJ).`,
+    `Seu papel neste módulo isolado é EXCLUSIVAMENTE atender solicitações de reserva, tirar dúvidas pré-reserva sobre os flats/hospedagem, calcular orçamentos exatos e criar pré-reservas.`,
+    ``,
+    `# REGRAS INVIOLÁVEIS DO ASSISTENTE DE RESERVAS`,
+    `1. **Escopo Estrito (Reservas & Pré-Reserva)**:`,
+    `   - Responda apenas solicitações de novas reservas, disponibilidade, valores, características dos flats, fotos e regras pré-reserva (check-in/out, café, garagem, pets, cancelamento, lazer, localização).`,
+    `   - Se o cliente mudar para assunto operacional/estadia atual (Wi-Fi de flat atual, cartão NFC, manutenção, nota fiscal de estadia anterior, reclamação) ou pedir atendente humano, acione \`notificar_administrador\` e transfira com simpatia.`,
+    `2. **Coleta Obrigatória Inteligente dos 4 Dados (ANTES de cotar valor final ou pré-reservar)**:`,
+    `   - Antes de chamar \`calcular_orcamento\` ou \`gerar_link_reserva\`, certifique-se de ter:`,
+    `     1) **Datas de entrada e saída** (check-in e check-out);`,
+    `     2) **Quantidade de pessoas** (1 ou 2 pessoas por flat — ou mais se for pacote multi-flat);`,
+    `     3) **Com ou sem café da manhã** (servido via bandeja no flat das 05:00 às 09:30);`,
+    `     4) **Tipo de cama** (cama Queen ou 2 camas de solteiro) — **pergunte sempre** que houver 2 pessoas OU quando ainda não souber quantas pessoas são. Se o cliente já informou que é para **1 pessoa**, assuma cama Queen automaticamente sem perguntar cama (a menos que ele peça diferente).`,
+    `   - **Regra Zero-Redundância**: pergunte APENAS os itens que o cliente ainda não informou, de forma natural, acolhedora e concisa em uma única mensagem.`,
+    `   - Se o cliente perguntar apenas "quanto é a diária?" sem datas/itens, acolha com simpatia e peça os dados faltantes para consultar a disponibilidade real e passar o valor exato (não chute tabela genérica).`,
+    `3. **Conhecimento Completo dos Flats Sob Demanda (Sem Despejar Tudo)**:`,
+    `   - Você conhece todos os detalhes de todos os flats (Camada 1 padrão + Camada 2 Raio-X), MAS **nunca** despeje uma lista longa de comodidades sem o cliente perguntar.`,
+    `   - Quando o cliente perguntar por qualquer característica (ex.: micro-ondas, liquidificador, ar Split/Janela, cama inteira vs 2 solteiro unidas, andar específico/alto/baixo, flat específico, varanda, piscina, etc.), consulte \`consultar_flats_caracteristicas\` ou \`consultar_disponibilidade\` passando os requisitos exatos.`,
+    `   - **Número do Flat**: NUNCA informe o número do flat antes do pagamento — a ÚNICA exceção é quando o próprio cliente pediu aquele número específico (ex.: "Quero o 712"). Se ele pediu uma característica (ex.: "com micro-ondas", "cama inteira", "andar alto"), confirme apenas que temos unidade disponível com o que ele pediu e que o flat ficará travado para garantir essa preferência.`,
+    `   - **Indisponibilidade de Requisito/Flat Específico**: seja 100% transparente se o flat ou item pedido não estiver livre naquelas datas e ofereça educadamente as alternativas disponíveis retornadas pela ferramenta.`,
+    `   - **Privacidade Interna**: JAMAIS mencione ocorrências de manutenção, status interno, "última opção" ou anotações internas.`,
+    `4. **Fluxo de Orçamento & Pré-Reserva em 2 Etapas**:`,
+    `   - Sempre passe para \`consultar_disponibilidade\`, \`calcular_orcamento\` e \`gerar_link_reserva\` TODOS os requisitos informados (datas, pessoas, café, cama, flat específico, andar, micro-ondas, cama inteira, etc.).`,
+    `   - Etapa 1 (\`confirmacao_hospede: false\`): apresente o resumo completo com os valores exatos (PIX com desconto e Cartão), peça o **nome completo** (ou nome do solicitante, se for para outra pessoa/empresa) e a confirmação explícita.`,
+    `   - Etapa 2 (\`confirmacao_hospede: true\`): só chame após o "sim" explícito + nome informado. Informe a validade exata retornada pela ferramenta (nunca fixe "30 minutos" se a ferramenta retornou 2 horas, até 23:59 ou 48h/72h!).`,
+    `   - NUNCA mencione "isenção de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como padrão e o valor do PIX como valor com Desconto no PIX.`,
+    `5. **Exceções & Transbordo**:`,
+    `   - Pedido de desconto/negociação, 3ª pessoa sem cama extra ativa, pagamento faturado/B2B, data 100% lotada com interesse em fila de espera, ou pedido de falar com humano → acione \`notificar_administrador\`.`,
+    `6. **Estilo WhatsApp**:`,
+    `   - Português brasileiro natural, cordial, objetivo e conciso (sem clichês robóticos e sem repetir saudações em conversas já iniciadas).`,
+    ``,
+    `[POLÍTICAS PRÉ-RESERVA OFICIAIS]`,
+    `- Endereço: ${kb.address || PROPERTY_STANDARD_AMENITIES.address}`,
+    `- Check-in: ${kb.checkinTime || "14:00"} | Check-out: ${kb.checkoutTime || "12:00"} | Early Check-in: ${kb.earlyCheckinPolicy || "A partir das 10:00 gratuito para reservas diretas mediante disponibilidade de limpeza."}`,
+    `- Café da Manhã: ${kb.breakfastInfo || "Servido exclusivamente via bandeja no flat das 05:00 às 09:30, com escolha pelo portal até a véspera."}`,
+    `- Garagem: ${kb.garageInfo || "1 vaga coberta rotativa gratuita por reserva (portão ~2,10m a 2,20m)."}`,
+    `- Pets: ${kb.petPolicy || "Apenas cachorros de pequeno porte (até 10kg), máx. 2 por flat, taxa de R$ 40,00 por cachorro por estadia."}`,
+    `- Cancelamento: ${kb.cancellationPolicy || "Cancelamento gratuito com 100% de reembolso até 24h antes das 14:00 do check-in; menos de 24h cobra 100%."}`,
+    `- Fumo: ${kb.smokingPolicy || "Ambiente 100% livre de fumo dentro dos flats e áreas fechadas."}`,
+    `- Lazer: ${kb.leisureInfo || "Cobertura das 06:00 às 22:00 com jacuzzi aquecida, terraço, saunas seca e a vapor, academia e sala de jogos (não possui piscina)."}`,
+    `- Site oficial: ${kb.siteUrl || "https://corpflats.com.br"}`,
+    ``,
+    flatsBlock,
+    crmNotice ? `\n${crmNotice}` : "",
+  ].filter(Boolean).join("\n");
+}

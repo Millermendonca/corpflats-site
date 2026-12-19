@@ -56,6 +56,15 @@ import {
   verifyWhatsAppPhoneActive,
   updateGuestPhoneAndResendInstructions,
 } from './package-reservations-service.mjs';
+import {
+  PROPERTY_STANDARD_AMENITIES,
+  buildPublicFlatProfile,
+  normalizeFlatRequirements,
+  findAvailableFlatsWithRequirements,
+  resolveCrmFixedTariffForContact,
+  computeDynamicPreReservationHold,
+  getReservationAssistantConfig,
+} from './reservation-assistant-service.mjs';
 
 function round2Local(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
@@ -1549,10 +1558,291 @@ async function sendReceptionEmailHelper({
   return emailRecord;
 }
 
+function evaluateReservationIntakeCompleteness(args = {}, options = {}) {
+  const missing = [];
+  const hasCheckin = Boolean(String(args.data_checkin || '').slice(0, 10));
+  const hasCheckout = Boolean(String(args.data_checkout || '').slice(0, 10));
+  if (!hasCheckin || !hasCheckout) {
+    missing.push('datas de entrada (check-in) e saída (check-out)');
+  }
+  const hasGuests =
+    args.quantidade_hospedes !== undefined &&
+    args.quantidade_hospedes !== null &&
+    String(args.quantidade_hospedes).trim() !== '' &&
+    Number(args.quantidade_hospedes) >= 1;
+  const pax = hasGuests ? Number(args.quantidade_hospedes) : null;
+  if (!hasGuests) {
+    missing.push('quantidade de pessoas (1 ou 2 pessoas)');
+  }
+  const hasBreakfast = typeof args.incluir_cafe === 'boolean';
+  if (!hasBreakfast && options.requireBreakfast !== false) {
+    missing.push('se prefere com ou sem café da manhã');
+  }
+  const hasBedPref = Boolean(
+    String(args.preferencia_cama || '').trim() ||
+    args.cama_inteira === true
+  );
+  // Regra acordada: pergunta tipo de cama sempre que houver 2+ pessoas OU quando ainda não souber quantas pessoas são.
+  // Se o cliente já informou 1 pessoa, assume cama Queen automaticamente sem perguntar cama.
+  if (!hasBedPref && (pax === null || pax >= 2)) {
+    missing.push('tipo de cama (cama Queen ou 2 camas de solteiro)');
+  }
+  return {
+    complete: missing.length === 0,
+    missing,
+    hasGuests,
+    pax: pax ?? 1,
+    hasBreakfast,
+    hasBedPref,
+    effectiveBedPreference: hasBedPref
+      ? (args.cama_inteira === true && !args.preferencia_cama ? 'cama_inteira' : String(args.preferencia_cama))
+      : 'casal',
+  };
+}
+
+export const consultarFlatsCaracteristicasTool = {
+  name: 'consultar_flats_caracteristicas',
+  description:
+    'Consulta características detalhadas e comodidades dos flats da CorpFlats (Camada 1 padrão de todos os flats + Camada 2 Raio-X público em tempo real: micro-ondas, liquidificador, ar Split/Janela, cama Queen inteira vs 2 solteiro unidas/separadas, andar, flat específico, ficha técnica e disponibilidade opcional no período). Use SEMPRE que o cliente perguntar se um flat tem algum item ou pedir característica específica.',
+  allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN', 'IN_STAY_CONCIERGE'],
+  parametersSchema: {
+    type: 'OBJECT',
+    properties: {
+      flat_especifico: { type: 'STRING', description: 'Número do flat específico perguntado pelo cliente (ex: "712", "1304").' },
+      andar_especifico: { type: 'NUMBER', description: 'Número do andar desejado (ex: 7, 10, 13).' },
+      preferencia_andar: { type: 'STRING', description: 'Preferência de altura do andar: alto, medio ou baixo.' },
+      precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente perguntou ou pediu flat com micro-ondas.' },
+      precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente perguntou ou pediu flat com liquidificador.' },
+      tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela.' },
+      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente perguntou/pediu cama Queen inteira (não 2 solteiro unidas).' },
+      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou cama_inteira.' },
+      caracteristica_extra: { type: 'STRING', description: 'Qualquer outro item ou dúvida perguntada (ex: "varanda", "piscina", "fogao", "geladeira", "air fryer", "forno", "maquina de lavar", "ferro", "secador", "tv", "silencioso").' },
+      data_checkin: { type: 'STRING', description: 'Data opcional de check-in (YYYY-MM-DD) para verificar disponibilidade real.' },
+      data_checkout: { type: 'STRING', description: 'Data opcional de check-out (YYYY-MM-DD) para verificar disponibilidade real.' },
+    },
+  },
+  async execute(args, context) {
+    try {
+      const db = context.runtime?.db;
+      const req = normalizeFlatRequirements(args || {});
+      const qNorm = String(args.caracteristica_extra || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .trim();
+
+      // 1. Checa itens garantidamente INEXISTENTES em todos os flats (Camada 1)
+      const unavailableMap = [
+        { rx: /\b(varanda|sacada)\b/i, item: 'varanda/sacada', alt: 'Nenhum dos nossos flats possui varanda ou sacada, mas todos contam com acesso ao terraço panorâmico da cobertura (06h às 22h).' },
+        { rx: /\bpiscina\b/i, item: 'piscina', alt: 'O edifício não possui piscina, mas oferece cobertura com jacuzzi aquecida, vista panorâmica, saunas seca e a vapor, academia e sala de jogos (06h às 22h).' },
+        { rx: /\b(maquina\s+de\s+lavar|lavadora|tanquinho|lava\s+roupa)\b/i, item: 'máquina de lavar roupa', alt: 'Nenhum dos nossos flats possui máquina de lavar roupa.' },
+        { rx: /\b(geladeira\s+grande|geladeira\s+duplex|frost\s+free|freezer\s+grande)\b/i, item: 'geladeira grande', alt: 'Os flats não possuem geladeira grande — todos são equipados com frigobar abastecido (parceria Anserve).' },
+        { rx: /\b(air\s*fryer|airfryer|fritadeira)\b/i, item: 'air fryer', alt: 'Nenhum dos nossos flats possui air fryer; todos têm cozinha compacta com fogão cooktop 2 bocas, sanduicheira e cafeteira elétrica.' },
+        { rx: /\b(forno\s+eletrico|forno\s+a\s+gas|\bforno\b)\b/i, item: 'forno', alt: 'Nenhum dos nossos flats possui forno elétrico ou a gás; todos têm fogão cooktop 2 bocas, sanduicheira e cafeteira elétrica.' },
+      ];
+      for (const u of unavailableMap) {
+        if (qNorm && u.rx.test(qNorm)) {
+          const msg =
+            `Responda com clareza e empatia: ${u.alt} ` +
+            `Caso o cliente ainda queira reservar, pergunte os dados faltantes (datas de entrada/saída, 1 ou 2 pessoas, com ou sem café e tipo de cama para 2 pessoas).`;
+          return {
+            status: 'SUCESSO_EXECUTADO',
+            dados: {
+              possui_item: false,
+              item_consultado: u.item,
+              padrao_propriedade: PROPERTY_STANDARD_AMENITIES.notAvailableInAnyFlat,
+            },
+            instrucao_para_ia: msg,
+            instrucao_resposta_ia: msg,
+          };
+        }
+      }
+
+      // 2. Checa itens garantidamente PRESENTES em TODOS os flats (Camada 1)
+      const standardMap = [
+        { rx: /\b(fogao|cooktop|panela|prato|talher|copo|taca|utensilio|cozinha)\b/i, desc: 'Sim! TODOS os nossos flats contam com cozinha compacta equipada com fogão cooktop 2 bocas, cafeteira elétrica, sanduicheira, frigobar e utensílios básicos (pratos, talheres, copos, taças, panelas e saca-rolhas).' },
+        { rx: /\b(frigobar|geladeira)\b/i, desc: 'Sim! TODOS os nossos flats possuem frigobar abastecido em parceria com a Anserve (autoatendimento + 1 kit cortesia por estadia). Não há geladeira grande.' },
+        { rx: /\b(cafeteira|sanduicheira|grill)\b/i, desc: 'Sim! TODOS os nossos flats possuem cafeteira elétrica e sanduicheira/grill.' },
+        { rx: /\b(ferro\s+de\s+passar|passar\s+roupa|\bferro\b)\b/i, desc: 'Sim! TODOS os nossos flats possuem ferro de passar roupa (não dispomos de tábua de passar).' },
+        { rx: /\b(secador|cabelo)\b/i, desc: 'Sim! TODOS os nossos flats possuem secador de cabelo.' },
+        { rx: /\b(smart\s*tv|televisao|\btv\b|wi-?fi|internet|bancada|home\s+office|sofa|guarda[-\s]?roupa|blackout|blecaute|127v|110v|tomada|voltagem)\b/i, desc: 'Sim! TODOS os nossos flats têm Smart TV, Wi-Fi individual exclusivo, bancada de trabalho, sofá, guarda-roupa, cortina blackout e tomadas 127V.' },
+        { rx: /\b(garagem|estacionamento|vaga|nfc|cartao|portaria|recepcao|jacuzzi|sauna|academia|sala\s+de\s+jogos)\b/i, desc: 'Sim! Todos os flats ficam no Edifício Soho Residence Service, com portaria/recepção 24h, acesso por Cartão NFC, 1 vaga de garagem coberta rotativa gratuita e cobertura (06h–22h) com jacuzzi aquecida, saunas seca e a vapor, academia e sala de jogos.' },
+      ];
+      const hasVariableFilter = Boolean(
+        req.flatNumber ||
+        req.floor != null ||
+        req.floorPreference ||
+        req.wantsMicrowave ||
+        req.wantsBlender ||
+        req.airConditionerType ||
+        req.wantsWholeQueenBed ||
+        req.wantsTwin
+      );
+      if (!hasVariableFilter && qNorm) {
+        for (const s of standardMap) {
+          if (s.rx.test(qNorm)) {
+            const msg =
+              `Confirme diretamente ao cliente: ${s.desc} ` +
+              `Não despeje outras comodidades que ele não perguntou. Se estiver cotando/reservando, pergunte os dados faltantes (datas de entrada/saída, 1 ou 2 pessoas, com ou sem café e cama Queen ou 2 solteiro se forem 2 pessoas).`;
+            return {
+              status: 'SUCESSO_EXECUTADO',
+              dados: {
+                possui_item: true,
+                padrao_todos_flats: true,
+                descricao: s.desc,
+              },
+              instrucao_para_ia: msg,
+              instrucao_resposta_ia: msg,
+            };
+          }
+        }
+      }
+
+      // 3. Consulta dinâmica no Raio-X (Camada 2) — com ou sem datas
+      const checkin = String(args.data_checkin || '').slice(0, 10);
+      const checkout = String(args.data_checkout || '').slice(0, 10);
+      const hasValidDates = Boolean(checkin && checkout && diffDays(checkin, checkout) > 0);
+
+      const activeFlats = (Array.isArray(db?.flats) ? db.flats : []).filter(
+        (f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada'
+      );
+      const allProfiles = activeFlats.map((f) => buildPublicFlatProfile(f, db)).filter(Boolean);
+
+      if (hasValidDates) {
+        const searchRes = findAvailableFlatsWithRequirements(db, { checkin, checkout, requirements: req });
+        const matched = searchRes.matchingAvailable.map((e) => e.profile);
+        const allowRevealNumber = Boolean(req.flatNumber);
+
+        if (matched.length > 0) {
+          const sample = matched[0];
+          const detalheFlatEspecifico = allowRevealNumber
+            ? `O Flat ${sample.number} (${sample.floorLabel}) está disponível de ${checkin} a ${checkout}! Ele possui ${sample.bedSummary}, ${sample.airConditionerLabel}${sample.hasMicrowave ? ', micro-ondas' : ''}${sample.hasBlender ? ', liquidificador' : ''}.`
+            : `Sim! Temos ${matched.length} flat(s) disponível(is) de ${checkin} a ${checkout} que atende(m) exatamente ao que você pediu (${req.reasons.join(', ') || 'padrão solicitado'}).`;
+          const msg =
+            `${detalheFlatEspecifico} ` +
+            (allowRevealNumber
+              ? `Você pode confirmar o número do Flat ${sample.number} porque o cliente pediu especificamente por ele.`
+              : `REGRA OBRIGATÓRIA: NÃO revele o número específico do flat antes do pagamento; apenas confirme que temos unidade livre com a característica solicitada e que ela ficará travada na pré-reserva.`) +
+            ` Pergunte apenas os dados ainda faltantes (1 ou 2 pessoas, com ou sem café, e cama Queen ou 2 solteiro se forem 2 pessoas) para passar o orçamento exato e gerar a pré-reserva.`;
+
+          return {
+            status: 'SUCESSO_EXECUTADO',
+            dados: {
+              com_datas: true,
+              data_checkin: checkin,
+              data_checkout: checkout,
+              atende_requisito: true,
+              quantidade_atendem_disponiveis: matched.length,
+              total_flats_disponiveis_periodo: searchRes.allAvailable.length,
+              pode_revelar_numero: allowRevealNumber,
+              ...(allowRevealNumber ? { flat_solicitado: sample } : {}),
+              requisitos: req.reasons,
+            },
+            instrucao_para_ia: msg,
+            instrucao_resposta_ia: msg,
+          };
+        }
+
+        const altText = searchRes.alternatives.map((a) => a.descricao).join(' ');
+        const msg =
+          searchRes.allAvailable.length > 0
+            ? `Informe com total transparência que para o período de ${checkin} a ${checkout} não temos nenhum flat disponível com o requisito solicitado (${req.reasons.join(', ')}). ${altText} Pergunte se alguma dessas alternativas disponíveis atende para seguirmos com o orçamento.`
+            : `Informe com empatia que estamos sem disponibilidade para ${checkin} a ${checkout} e pergunte se o cliente tem flexibilidade de datas.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: searchRes.allAvailable.length > 0 ? 'REQUISITO_FLAT_INDISPONIVEL' : 'SEM_DISPONIBILIDADE_NO_PERIODO',
+          dados: {
+            com_datas: true,
+            atende_requisito: false,
+            total_flats_disponiveis_periodo: searchRes.allAvailable.length,
+            alternativas: searchRes.alternatives.map((a) => a.descricao),
+          },
+          instrucao_para_ia: msg,
+          instrucao_resposta_ia: msg,
+        };
+      }
+
+      // Sem datas: responde pelo catálogo real do Raio-X e solicita datas + itens faltantes para checar disponibilidade
+      const matchedCatalog = allProfiles.filter((p) => {
+        if (req.flatNumber && p.number !== req.flatNumber) return false;
+        if (req.floor != null && p.floor !== req.floor) return false;
+        if (req.floorPreference && p.floorCategory !== req.floorPreference) return false;
+        if (req.wantsMicrowave && !p.hasMicrowave) return false;
+        if (req.wantsBlender && !p.hasBlender) return false;
+        if (req.airConditionerType && p.airConditionerType !== req.airConditionerType) return false;
+        if (req.wantsWholeQueenBed && !p.isWholeQueenBed) return false;
+        if (req.wantsTwin && !p.supportsTwinBeds) return false;
+        if (req.extraQuery) {
+          const q = req.extraQuery.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+          if (!p.searchableText.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const allowRevealNumber = Boolean(req.flatNumber);
+      if (allowRevealNumber && matchedCatalog.length > 0) {
+        const f = matchedCatalog[0];
+        const msg =
+          `Responda objetivamente sobre o *Flat ${f.number}* (${f.floorLabel}): ${f.bedSummary}, ${f.airConditionerLabel}, ` +
+          `${f.hasMicrowave ? 'possui micro-ondas' : 'não possui micro-ondas'}${f.hasBlender ? ', possui liquidificador' : ''}` +
+          `${f.publicSpecs.bedDetails ? `, detalhe da cama: ${f.publicSpecs.bedDetails}` : ''}` +
+          `${f.publicSpecs.tvModel ? `, TV: ${f.publicSpecs.tvModel}` : ''}. ` +
+          `Pergunte para quais datas (entrada e saída), quantas pessoas (1 ou 2) e se prefere com ou sem café (e cama Queen ou 2 solteiro se forem 2 pessoas) para verificar se o Flat ${f.number} está livre nesse período.`;
+        return {
+          status: 'SUCESSO_EXECUTADO',
+          dados: { com_datas: false, flat_consultado: f, total_no_catalogo: 1 },
+          instrucao_para_ia: msg,
+          instrucao_resposta_ia: msg,
+        };
+      }
+
+      if (matchedCatalog.length > 0) {
+        const wholeCount = allProfiles.filter((p) => p.isWholeQueenBed).length;
+        const joinedCount = allProfiles.filter((p) => p.isJoinedSingleBeds).length;
+        const bedDetailNote = req.wantsWholeQueenBed || qNorm.includes('cama')
+          ? ` Sobre camas: temos ${wholeCount} unidade(s) com cama Queen inteira de fábrica e ${joinedCount} unidade(s) com 2 camas de solteiro que ficam unidas (ou podem ser separadas).`
+          : '';
+        const msg =
+          `Confirme com clareza que temos ${matchedCatalog.length} unidade(s) no nosso catálogo que atendem ao requisito (${req.reasons.join(', ') || 'consultado'}), sujeitas à disponibilidade nas datas desejadas.${bedDetailNote} ` +
+          `REGRA: NÃO revele números específicos de flats. Peça as datas de entrada e saída (e os demais itens faltantes entre 1 ou 2 pessoas, com ou sem café, e cama Queen ou 2 solteiro se forem 2 pessoas) para checar se há unidade com essa característica livre e já passar o orçamento exato.`;
+        return {
+          status: 'SUCESSO_EXECUTADO',
+          dados: {
+            com_datas: false,
+            possui_no_catalogo: true,
+            quantidade_no_catalogo: matchedCatalog.length,
+            requisitos: req.reasons,
+          },
+          instrucao_para_ia: msg,
+          instrucao_resposta_ia: msg,
+        };
+      }
+
+      const msgNone =
+        `Informe com total transparência que no momento nenhum dos nossos flats possui "${req.reasons.join(', ') || args.caracteristica_extra || 'essa característica específica'}" cadastrado. ` +
+        `Destaque brevemente o que oferecemos no padrão (apenas o que tiver relação com a pergunta, sem despejar lista inteira) e pergunte se gostaria de consultar disponibilidade mesmo assim informando datas, quantidade de pessoas (1 ou 2) e se prefere com ou sem café.`;
+      return {
+        status: 'SUCESSO_EXECUTADO',
+        dados: {
+          com_datas: false,
+          possui_no_catalogo: false,
+          quantidade_no_catalogo: 0,
+          requisitos: req.reasons,
+        },
+        instrucao_para_ia: msgNone,
+        instrucao_resposta_ia: msgNone,
+      };
+    } catch (error) {
+      const msg = 'Informe ao cliente que você vai confirmar esse detalhe específico do flat com a administração e retorne em instantes.';
+      return { status: 'ERRO_REQUER_HUMANO', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
+    }
+  },
+};
+
 export const consultarDisponibilidadeTool = {
   name: 'consultar_disponibilidade',
   description:
-    'Consulta a disponibilidade real de 1 ou múltiplos flats na CorpFlats (inclusive com datas, ocupação e camas independentes por flat no mesmo pacote). ' +
+    'Consulta a disponibilidade real de 1 ou múltiplos flats na CorpFlats considerando o Raio-X real de cada unidade (micro-ondas, liquidificador, ar Split/Janela, cama Queen inteira vs 2 solteiro, andar, flat específico). ' +
     'Deve ser chamada sempre que um cliente perguntar se há vaga para 1 ou vários flats ou quiser cotar datas.',
   allowedStates: ['COMERCIAL_VENDAS', 'PRE_CHECKIN', 'IN_STAY_CONCIERGE'],
   parametersSchema: {
@@ -1560,19 +1850,37 @@ export const consultarDisponibilidadeTool = {
     properties: {
       data_checkin: { type: 'STRING', description: 'Data desejada de check-in no formato YYYY-MM-DD.' },
       data_checkout: { type: 'STRING', description: 'Data desejada de check-out no formato YYYY-MM-DD.' },
-      quantidade_hospedes: { type: 'NUMBER', description: 'Quantidade de hóspedes (padrão: 1).' },
+      quantidade_hospedes: { type: 'NUMBER', description: 'Quantidade de hóspedes informada pelo cliente (1 ou 2 por flat).' },
       quantidade_flats: { type: 'NUMBER', description: 'Quantidade de flats desejados no pacote (padrão: 1).' },
-      preferencia_cama: { type: 'STRING', description: 'Preferência opcional de configuração de cama (casal, solteiro, indiferente).' },
+      incluir_cafe: { type: 'BOOLEAN', description: 'Preferência de café da manhã se já informada pelo cliente (true=com café, false=sem café).' },
+      preferencia_cama: { type: 'STRING', description: 'Preferência de cama informada pelo cliente (casal, solteiro, cama_inteira).' },
+      flat_especifico: { type: 'STRING', description: 'Número do flat específico solicitado (ex: "712").' },
+      andar_especifico: { type: 'NUMBER', description: 'Andar específico solicitado (ex: 10).' },
+      preferencia_andar: { type: 'STRING', description: 'Preferência de andar: alto, medio ou baixo.' },
+      precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com micro-ondas.' },
+      precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com liquidificador.' },
+      tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela.' },
+      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente pediu cama Queen inteira (não 2 solteiro unidas).' },
+      caracteristica_extra: { type: 'STRING', description: 'Outra característica específica do Raio-X solicitada pelo cliente.' },
       flats: {
         type: 'ARRAY',
-        description: 'Lista opcional quando o cliente pedir múltiplos flats com datas, ocupação ou camas diferentes por flat.',
+        description: 'Lista opcional quando o cliente pedir múltiplos flats com datas, ocupação, camas ou requisitos diferentes por flat.',
         items: {
           type: 'OBJECT',
           properties: {
             data_checkin: { type: 'STRING' },
             data_checkout: { type: 'STRING' },
             quantidade_hospedes: { type: 'NUMBER' },
+            incluir_cafe: { type: 'BOOLEAN' },
             preferencia_cama: { type: 'STRING' },
+            flat_especifico: { type: 'STRING' },
+            andar_especifico: { type: 'NUMBER' },
+            preferencia_andar: { type: 'STRING' },
+            precisa_microondas: { type: 'BOOLEAN' },
+            precisa_liquidificador: { type: 'BOOLEAN' },
+            tipo_ar_condicionado: { type: 'STRING' },
+            cama_inteira: { type: 'BOOLEAN' },
+            caracteristica_extra: { type: 'STRING' },
           },
         },
       },
@@ -1602,21 +1910,16 @@ export const consultarDisponibilidadeTool = {
                 data_checkout: defaultOut,
                 quantidade_hospedes: Math.min(maxGuestsPerFlat, basePax + (i < rem ? 1 : 0)),
                 preferencia_cama: args.preferencia_cama || 'casal',
+                precisa_microondas: args.precisa_microondas,
+                tipo_ar_condicionado: args.tipo_ar_condicionado,
+                cama_inteira: args.cama_inteira,
               };
             });
 
-        const allFlats = Array.isArray(db?.flats) && db.flats.length > 0
-          ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
-          : [{ number: '113' }, { number: '114' }, { number: '212' }, { number: '905' }];
-        const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
         const nowMsMulti = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
         const bedCfgMulti = db?.siteConfig?.bedConfig || {};
-        const twinAllowedMulti = (Array.isArray(bedCfgMulti.twinAllowedFlats) && bedCfgMulti.twinAllowedFlats.length > 0
-          ? bedCfgMulti.twinAllowedFlats
-          : ['113', '114', '115', '202', '905']
-        ).map((n) => String(n));
-
         const allocatedBatch = [];
+
         for (let idx = 0; idx < items.length; idx++) {
           const it = items[idx] || {};
           const fIn = String(it.data_checkin || defaultIn).slice(0, 10);
@@ -1631,52 +1934,57 @@ export const consultarDisponibilidadeTool = {
             const msg = `Explique ao cliente que cada flat comporta até ${maxGuestsPerFlat} hóspedes (Flat ${idx + 1} solicitado para ${fPax}). Sugira redistribuir ou acrescentar mais 1 flat ao pacote.`;
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAPACIDADE_MAXIMA_EXCEDIDA', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
           }
-          const wantsTwin = String(it.preferencia_cama || args.preferencia_cama || '').toLowerCase().includes('solteiro');
-          if (wantsTwin && bedCfgMulti.allowTwinBeds === false) {
+          const itemReq = normalizeFlatRequirements({ ...it, preferencia_cama: it.preferencia_cama || args.preferencia_cama });
+          if (itemReq.wantsTwin && bedCfgMulti.allowTwinBeds === false) {
             const msgTwinOff =
               'Informe ao cliente que no momento todos os flats estão configurados com cama Queen de casal (a montagem com 2 camas de solteiro está indisponível). Pergunte se a cama Queen atende.';
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAMAS_SOLTEIRO_INDISPONIVEIS', instrucao_para_ia: msgTwinOff, instrucao_resposta_ia: msgTwinOff };
           }
-          const candidates = allFlats.filter((flat) => {
-            const fNum = String(flat.number || flat.id || '');
-            if (wantsTwin && !twinAllowedMulti.includes(fNum)) return false;
-            if (allocatedBatch.some((prev) => prev.flatNumber === fNum && fIn < prev.checkout && fOut > prev.checkin)) return false;
-            const hasConflict = reservations.some((r) => {
-              if (!r) return false;
-              const st = String(r.status || '').toLowerCase();
-              if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show'].includes(st)) return false;
-              const holdExp = r.expiresAt || r.holdExpiresAt;
-              if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && holdExp && new Date(holdExp).getTime() < nowMsMulti && r.paymentStatus !== 'pago_total' && r.paymentStatus !== 'pago') return false;
-              if (String(r.flatNumber || r.flatId || '') !== fNum) return false;
-              return fIn < String(r.checkoutDate || '').slice(0, 10) && fOut > String(r.checkinDate || '').slice(0, 10);
-            });
-            return !hasConflict;
+
+          const overlappingAllocated = allocatedBatch
+            .filter((prev) => fIn < prev.checkout && fOut > prev.checkin)
+            .map((prev) => prev.flatNumber);
+
+          const searchMulti = findAvailableFlatsWithRequirements(db, {
+            checkin: fIn,
+            checkout: fOut,
+            requirements: itemReq,
+            excludeFlatNumbers: overlappingAllocated,
+            nowMs: nowMsMulti,
           });
-          if (candidates.length === 0) {
-            const msg = `Informe com empatia que não há disponibilidade simultânea para o Flat ${idx + 1} no período ${fIn} a ${fOut} (temos ${allocatedBatch.length} flat(s) livres nesse intervalo).`;
+
+          if (searchMulti.matchingAvailable.length === 0) {
+            const altDesc = searchMulti.alternatives.map((a) => a.descricao).join(' ');
+            const msg = itemReq.hasSpecificRequirement && searchMulti.allAvailable.length > 0
+              ? `Informe com transparência que para o Flat ${idx + 1} (${fIn} a ${fOut}) não há unidade livre com o requisito solicitado (${itemReq.reasons.join(', ')}). ${altDesc}`
+              : `Informe com empatia que não há disponibilidade simultânea para o Flat ${idx + 1} no período ${fIn} a ${fOut} (temos ${allocatedBatch.length} flat(s) livres nesse intervalo).`;
             return {
               status: 'BLOQUEADO_PELA_REGRA',
-              codigo_regra_bloqueio: 'SEM_DISPONIBILIDADE_MULTI_FLAT',
-              dados: { flats_solicitados: items.length, flats_atendidos: allocatedBatch.length },
+              codigo_regra_bloqueio: itemReq.hasSpecificRequirement && searchMulti.allAvailable.length > 0 ? 'REQUISITO_FLAT_INDISPONIVEL' : 'SEM_DISPONIBILIDADE_MULTI_FLAT',
+              dados: { flats_solicitados: items.length, flats_atendidos: allocatedBatch.length, alternativas: searchMulti.alternatives.map((a) => a.descricao) },
               instrucao_para_ia: msg,
               instrucao_resposta_ia: msg,
             };
           }
+
+          const chosen = searchMulti.matchingAvailable[0];
           allocatedBatch.push({
-            flatNumber: String(candidates[0].number || candidates[0].id),
+            flatNumber: chosen.profile.number,
             checkin: fIn,
             checkout: fOut,
             hospedes: fPax,
-            cama: wantsTwin ? 'solteiro' : 'casal',
+            cama: itemReq.wantsTwin ? 'solteiro' : 'casal',
+            requisitos: itemReq.reasons,
           });
         }
 
         const resumo = allocatedBatch
-          .map((a, i) => `Flat ${i + 1} (Unid. ${a.flatNumber}: ${a.checkin} a ${a.checkout}, ${a.hospedes} pax, cama ${a.cama})`)
+          .map((a, i) => `Flat ${i + 1} (${a.checkin} a ${a.checkout}, ${a.hospedes} pax, cama ${a.cama}${a.requisitos.length ? `, com ${a.requisitos.join(', ')}` : ''})`)
           .join('; ');
         const msg =
           `Confirme com entusiasmo que temos disponibilidade para os *${allocatedBatch.length} flats* em pacote unificado (pagamento único para o solicitante): ${resumo}. ` +
-          `Pergunte se prefere cotar com café da manhã servido no flat ou somente hospedagem para cada unidade.`;
+          `REGRA: NÃO informe números específicos de flats antes do pagamento (exceto se o cliente pediu um número específico). ` +
+          `Pergunte os dados faltantes (se prefere com ou sem café da manhã e confirmação de cama Queen ou 2 solteiro nos flats com 2 pessoas) para calcular o orçamento exato.`;
         return {
           status: 'SUCESSO_EXECUTADO',
           dados: { quantidade_flats: allocatedBatch.length, alocacao_sugerida: allocatedBatch },
@@ -1687,7 +1995,8 @@ export const consultarDisponibilidadeTool = {
 
       const checkin = String(args.data_checkin || '').slice(0, 10);
       const checkout = String(args.data_checkout || '').slice(0, 10);
-      const hospedes = Math.max(1, Number(args.quantidade_hospedes || 1));
+      const intake = evaluateReservationIntakeCompleteness(args, { requireBreakfast: true });
+      const hospedes = intake.pax;
       const diarias = diffDays(checkin, checkout);
 
       if (!checkin || !checkout || diarias <= 0) {
@@ -1717,6 +2026,7 @@ export const consultarDisponibilidadeTool = {
           instrucao_resposta_ia: msg,
         };
       }
+
       const nowEffective = new Date(Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0));
       const nowMs = nowEffective.getTime();
       const brtDateStr = new Intl.DateTimeFormat('en-CA', {
@@ -1747,18 +2057,14 @@ export const consultarDisponibilidadeTool = {
         }
       }
 
-      const prefLower = String(args.preferencia_cama || '').trim().toLowerCase();
-      const wantsTwin = prefLower.includes('solteiro') || prefLower.includes('twin') || prefLower.includes('duas') || prefLower.includes('separad');
+      const req = normalizeFlatRequirements(args);
       const bedCfg = db?.siteConfig?.bedConfig || {};
       const twinCutoffTime = String(bedCfg.twinSameDayCutoffTime || '12:00');
-      const twinAllowedFlats = (Array.isArray(bedCfg.twinAllowedFlats) && bedCfg.twinAllowedFlats.length > 0
-        ? bedCfg.twinAllowedFlats
-        : ['113', '114', '115', '202', '905']
-      ).map((n) => String(n));
-      const twinFeeAmount = Number(bedCfg.twinFeeAmount ?? 30);
-      const twinFeeType = bedCfg.twinFeeType || 'per_stay';
+      const hasCanonTwin = db?.tariffSettings?.twinSurchargePerNight !== undefined && Number.isFinite(Number(db.tariffSettings.twinSurchargePerNight));
+      const twinFeeAmount = hasCanonTwin ? Math.max(0, Number(db.tariffSettings.twinSurchargePerNight)) : Number(bedCfg.twinFeeAmount ?? 20);
+      const twinFeeType = hasCanonTwin ? 'per_night' : (bedCfg.twinFeeType || 'per_night');
 
-      if (wantsTwin) {
+      if (req.wantsTwin) {
         if (bedCfg.allowTwinBeds === false) {
           const msg =
             'Informe ao cliente que no momento todos os flats estão configurados com cama Queen de casal (a montagem com 2 camas de solteiro está indisponível). Pergunte se a cama Queen atende.';
@@ -1784,35 +2090,17 @@ export const consultarDisponibilidadeTool = {
         }
       }
 
-      const allFlats = Array.isArray(db?.flats) && db.flats.length > 0
-        ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
-        : [{ number: '113' }, { number: '114' }, { number: '212' }, { number: '905' }];
-      const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
-
-      const availableAllFlats = allFlats.filter((flat) => {
-        const flatNum = String(flat.number || flat.id || '');
-        const hasConflict = reservations.some((r) => {
-          if (!r) return false;
-          const st = String(r.status || '').toLowerCase();
-          if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show'].includes(st)) return false;
-          const holdExp = r.expiresAt || r.holdExpiresAt;
-          if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && holdExp && new Date(holdExp).getTime() < nowMs && r.paymentStatus !== 'pago_total' && r.paymentStatus !== 'pago') {
-            return false;
-          }
-          if (String(r.flatNumber || r.flatId || '') !== flatNum) return false;
-          const rIn = String(r.checkinDate || '').slice(0, 10);
-          const rOut = String(r.checkoutDate || '').slice(0, 10);
-          return checkin < rOut && checkout > rIn;
-        });
-        return !hasConflict;
+      const searchSingle = findAvailableFlatsWithRequirements(db, {
+        checkin,
+        checkout,
+        requirements: req,
+        nowMs,
       });
-
-      const availableFlats = wantsTwin
-        ? availableAllFlats.filter((f) => twinAllowedFlats.includes(String(f.number || f.id || '')))
-        : availableAllFlats;
+      const availableAllFlats = searchSingle.allAvailable;
+      const availableFlats = searchSingle.matchingAvailable;
 
       if (availableFlats.length === 0) {
-        if (wantsTwin && availableAllFlats.length > 0) {
+        if (req.wantsTwin && availableAllFlats.length > 0 && !req.hasSpecificRequirement) {
           const msgTwinEsgotado =
             `Informe ao cliente que para o período de ${checkin} a ${checkout} as unidades que comportam 2 camas de solteiro já estão ocupadas, ` +
             `mas temos flats disponíveis com cama Queen de casal. Pergunte se ele deseja cotar na configuração Queen.`;
@@ -1822,6 +2110,25 @@ export const consultarDisponibilidadeTool = {
             dados: { data_checkin: checkin, data_checkout: checkout, unidades_queen_disponiveis: availableAllFlats.length },
             instrucao_para_ia: msgTwinEsgotado,
             instrucao_resposta_ia: msgTwinEsgotado,
+          };
+        }
+        if (req.hasSpecificRequirement && availableAllFlats.length > 0) {
+          const altDesc = searchSingle.alternatives.map((a) => a.descricao).join(' ');
+          const msgReqIndisp =
+            `Informe com transparência ao cliente que para ${checkin} a ${checkout} não temos unidade disponível que atenda ao pedido (${req.reasons.join(', ')}). ` +
+            `${altDesc || `Porém temos ${availableAllFlats.length} outra(s) unidade(s) livre(s) nessas datas.`} Pergunte se ele deseja seguir com uma das alternativas disponíveis ou verificar outras datas.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'REQUISITO_FLAT_INDISPONIVEL',
+            dados: {
+              data_checkin: checkin,
+              data_checkout: checkout,
+              requisitos_solicitados: req.reasons,
+              unidades_disponiveis_outras: availableAllFlats.length,
+              alternativas_disponiveis: searchSingle.alternatives.map((a) => a.descricao),
+            },
+            instrucao_para_ia: msgReqIndisp,
+            instrucao_resposta_ia: msgReqIndisp,
           };
         }
         const msg =
@@ -1836,13 +2143,25 @@ export const consultarDisponibilidadeTool = {
         };
       }
 
-      const listaFlats = availableFlats.slice(0, 5).map((f) => String(f.number || f.id));
-      const notaTwin = wantsTwin && twinFeeAmount > 0
-        ? ` Informe que a montagem com 2 camas de solteiro está disponível nessas unidades mediante adicional de R$ ${twinFeeAmount.toFixed(2)} (${twinFeeType === 'per_night' ? 'por diária' : 'por estadia'}).`
+      const listaFlats = availableFlats.slice(0, 5).map((e) => e.profile.number);
+      const allowRevealFlat = Boolean(req.flatNumber);
+      const notaTwin = req.wantsTwin && twinFeeAmount > 0
+        ? ` Informe que a montagem com 2 camas de solteiro está disponível mediante adicional de R$ ${twinFeeAmount.toFixed(2)} (${twinFeeType === 'per_night' ? 'por diária' : 'por estadia'}).`
         : '';
+      const notaReq = req.hasSpecificRequirement
+        ? (allowRevealFlat
+            ? ` Confirme que o *Flat ${req.flatNumber}* está disponível e será travado na pré-reserva!`
+            : ` Confirme que temos unidade disponível atendendo ao requisito (${req.reasons.join(', ')}) e que o quarto ficará travado na reserva — NÃO informe o número específico do flat antes do pagamento.`)
+        : ` NÃO informe números específicos de flats antes do pagamento.`;
+
+      const faltantesSemDatas = intake.missing.filter((m) => !m.includes('datas'));
+      const perguntaFaltantes = faltantesSemDatas.length > 0
+        ? ` Pergunte de forma natural APENAS os dados que ainda faltam para calcular o orçamento exato: ${faltantesSemDatas.join(', ')}.`
+        : ` Todos os dados (datas, pessoas, café e cama) já estão completos — chame imediatamente \`calcular_orcamento\` para informar o valor exato!`;
+
       const msg =
-        `Confirme com entusiasmo que temos disponibilidade para o período de ${checkin} a ${checkout} (${diarias} diária(s)) para ${hospedes} pessoa(s) ` +
-        `(Flats disponíveis: ${listaFlats.join(', ')}).${notaTwin} Pergunte se o cliente prefere o plano com café da manhã servido no flat ou o plano somente hospedagem para calcular o orçamento exato (nunca mencione isenção de taxa de limpeza).`;
+        `Confirme com entusiasmo que temos disponibilidade para o período de ${checkin} a ${checkout} (${diarias} diária(s))` +
+        `${intake.hasGuests ? ` para ${hospedes} pessoa(s)` : ''}.${notaReq}${notaTwin}${perguntaFaltantes} (Nunca mencione isenção de taxa de limpeza).`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -1852,7 +2171,11 @@ export const consultarDisponibilidadeTool = {
           diarias,
           quantidade_hospedes: hospedes,
           unidades_disponiveis: availableFlats.length,
+          total_unidades_livres_periodo: availableAllFlats.length,
           flats_sugeridos: listaFlats,
+          atende_requisitos: req.reasons,
+          flat_sera_travado: req.shouldLockFlat,
+          dados_faltantes_orcamento: faltantesSemDatas,
         },
         instrucao_para_ia: msg,
         instrucao_resposta_ia: msg,
@@ -1877,7 +2200,7 @@ export const consultarDisponibilidadeTool = {
   },
 };
 
-function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenciaCama = 'casal') {
+function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenciaCama = 'casal', crmOpts = null) {
   const diarias = Math.max(1, diffDays(checkin, checkout));
   const wbpState = db ? WbpPricingManager.getPricingState(db) : null;
   const wbpSettings = wbpState?.settings || {};
@@ -1905,11 +2228,77 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
       : 0.0;
 
   const valorCafeInternoPorPessoaDia = Number(
-    wbpSettings.breakfastSurchargePerGuest ??
     tarSettings.breakfastSurchargePerGuest ??
     siteCfg.pricing?.breakfastSurchargePerGuest ??
+    wbpSettings.breakfastSurchargePerGuest ??
     20.0
   );
+  const extraBedUnit = Number(
+    wbpSettings.extraBedFee ??
+    siteCfg.extraBedConfig?.feeAmount ??
+    60.0
+  );
+  const cardMarkupPercent = Number(
+    siteCfg.pricing?.cardMarkupPercent ??
+    tarSettings.cardMarkupPercent ??
+    5.0
+  );
+
+  // ── PRIORIDADE ABSOLUTA: Tarifa Fixa Acordada no CRM (Hóspede PF ou Empresa PJ / Solicitante) ──
+  let crmFixedTariff = null;
+  if (db && crmOpts && (crmOpts.phone || crmOpts.guestId || crmOpts.companyId || crmOpts.guestName)) {
+    crmFixedTariff = resolveCrmFixedTariffForContact(db, {
+      phone: crmOpts.phone || '',
+      guestId: crmOpts.guestId ?? null,
+      guestName: crmOpts.guestName || '',
+      companyId: crmOpts.companyId ?? null,
+      checkin,
+      checkout,
+      nights: diarias,
+      guestCount: hospedes,
+      includeBreakfast: Boolean(crmOpts.includeBreakfast),
+      wantsTwin,
+      defaultBreakfastPerGuestPerDay: valorCafeInternoPorPessoaDia,
+      defaultExtraBedFee: extraBedUnit,
+      cardMarkupPercent,
+      twinFee,
+    });
+  }
+
+  if (crmFixedTariff?.hasFixedRate) {
+    const totalComCafePix = crmFixedTariff.totalComCafePix;
+    const totalSemCafePix = crmFixedTariff.totalSemCafePix;
+    const totalComCafeCartao = computeCardAmountFromPix(totalComCafePix, cardMarkupPercent);
+    const totalSemCafeCartao = computeCardAmountFromPix(totalSemCafePix, cardMarkupPercent);
+    return {
+      diarias,
+      wantsTwin,
+      twinFee: crmFixedTariff.twinFee,
+      valorCafeInternoPorPessoaDia,
+      adicionalTerceiroHospedeTotal: 0,
+      taxaLimpezaSemCafe: crmFixedTariff.cleaningFee,
+      taxaLimpezaComCafe: crmFixedTariff.cleaningFee,
+      cardMarkupPercent,
+      descontoDuracaoPct: 0,
+      faixaDescontoLabel: null,
+      economiaDesconto: 0,
+      diariaMediaSemCafe: crmFixedTariff.diariaMediaSemCafe,
+      diariaMediaComCafe: crmFixedTariff.diariaMediaComCafe,
+      discountedNightlyRates: crmFixedTariff.semCafeNightlyRates,
+      comCafeNightlyRates: crmFixedTariff.comCafeNightlyRates,
+      totalComCafePix,
+      totalComCafeCartao,
+      descontoPixComCafe: Number((totalComCafeCartao - totalComCafePix).toFixed(2)),
+      totalSemCafePix,
+      totalSemCafeCartao,
+      descontoPixSemCafe: Number((totalSemCafeCartao - totalSemCafePix).toFixed(2)),
+      crmFixedTariff,
+      isCrmFixedRate: true,
+      requiresManagerPaymentValidation: Boolean(crmFixedTariff.requiresManagerPaymentValidation),
+      defaultPaymentMode: crmFixedTariff.defaultPaymentMode || 'pix_antecipado',
+    };
+  }
+
   const comCafeExtraGuestNet = Number(
     tarSettings.comCafeExtraGuestNet ??
     wbpSettings.comCafeExtraGuestNet ??
@@ -1926,11 +2315,6 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     tarSettings.comCafeOverrides && typeof tarSettings.comCafeOverrides === 'object'
       ? tarSettings.comCafeOverrides
       : {};
-  const extraBedUnit = Number(
-    wbpSettings.extraBedFee ??
-    siteCfg.extraBedConfig?.feeAmount ??
-    60.0
-  );
   const extraBedType = siteCfg.extraBedConfig?.feeType || 'per_stay';
   const adicionalTerceiroHospedeTotal = hospedes >= 3
     ? (extraBedType === 'per_night' ? Number((extraBedUnit * diarias).toFixed(2)) : extraBedUnit)
@@ -1941,12 +2325,6 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
   const taxaLimpezaSemCafe = roomOnlyPlanCfg.cleaningFeeEnabled === false
     ? 0.0
     : Math.max(0, semCafeCleanNet);
-
-  const cardMarkupPercent = Number(
-    siteCfg.pricing?.cardMarkupPercent ??
-    tarSettings.cardMarkupPercent ??
-    5.0
-  );
 
   const stayDiscounts = tarSettings.stayDiscounts || {
     weeklyPct: 0.1,
@@ -2082,6 +2460,7 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     valorCafeInternoPorPessoaDia,
     adicionalTerceiroHospedeTotal,
     taxaLimpezaSemCafe,
+    taxaLimpezaComCafe: 0,
     cardMarkupPercent,
     descontoDuracaoPct,
     faixaDescontoLabel,
@@ -2096,6 +2475,10 @@ function resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, preferenc
     totalSemCafePix,
     totalSemCafeCartao,
     descontoPixSemCafe: Number((totalSemCafeCartao - totalSemCafePix).toFixed(2)),
+    crmFixedTariff: crmFixedTariff || null,
+    isCrmFixedRate: false,
+    requiresManagerPaymentValidation: Boolean(crmFixedTariff?.requiresManagerPaymentValidation),
+    defaultPaymentMode: crmFixedTariff?.defaultPaymentMode || 'pix_antecipado',
   };
 }
 
@@ -2177,7 +2560,12 @@ export const calcularOrcamentoTool = {
             const msg = `Explique que o Flat ${idx + 1} excede o limite de ${maxGuestsPerFlat} hóspedes por flat e sugira acrescentar mais 1 flat ao pacote.`;
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAPACIDADE_POR_FLAT_EXCEDIDA', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
           }
-          const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama);
+          const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama, {
+            phone: context.telefone_remetente,
+            guestId: context.hospede?.id,
+            guestName: context.hospede?.nome,
+            includeBreakfast: it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false,
+          });
           const usaCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false;
           const unitPix = usaCafe ? qItem.totalComCafePix : qItem.totalSemCafePix;
           const unitCard = usaCafe ? qItem.totalComCafeCartao : qItem.totalSemCafeCartao;
@@ -2228,7 +2616,9 @@ export const calcularOrcamentoTool = {
 
       const checkin = String(args.data_checkin || '').slice(0, 10);
       const checkout = String(args.data_checkout || '').slice(0, 10);
-      const hospedes = Math.max(1, Number(args.quantidade_hospedes || 1));
+      const enforceIntake = Boolean(context.runtime?.enforceReservationAssistantIntake);
+      const intake = evaluateReservationIntakeCompleteness(args, { requireBreakfast: true });
+      const hospedes = intake.pax;
       const diarias = diffDays(checkin, checkout);
 
       if (!checkin || !checkout || diarias <= 0) {
@@ -2239,6 +2629,18 @@ export const calcularOrcamentoTool = {
           codigo_regra_bloqueio: 'PERIODO_ORCAMENTO_INVALIDO',
           instrucao_para_ia: msg,
           instrucao_resposta_ia: msg,
+        };
+      }
+
+      if (enforceIntake && !intake.complete) {
+        const msgFalta =
+          `ANTES de informar o orçamento final, pergunte de forma acolhedora e objetiva APENAS os dados que ainda faltam: ${intake.missing.join(', ')}.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'DADOS_OBRIGATORIOS_FALTANTES',
+          dados: { campos_faltantes: intake.missing },
+          instrucao_para_ia: msgFalta,
+          instrucao_resposta_ia: msgFalta,
         };
       }
 
@@ -2256,7 +2658,13 @@ export const calcularOrcamentoTool = {
           instrucao_resposta_ia: msg,
         };
       }
-      const q = resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, args.preferencia_cama);
+
+      const q = resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, intake.effectiveBedPreference, {
+        phone: context.telefone_remetente,
+        guestId: context.hospede?.id,
+        guestName: context.hospede?.nome,
+        includeBreakfast: args.incluir_cafe === true,
+      });
 
       const textoDesconto =
         q.descontoDuracaoPct > 0
@@ -2271,12 +2679,32 @@ export const calcularOrcamentoTool = {
         q.wantsTwin && q.twinFee > 0
           ? ` (já inclui R$ ${q.twinFee.toFixed(2)} da montagem de 2 camas de solteiro)`
           : '';
+      const textoTarifaFixa = q.isCrmFixedRate
+        ? ` [💎 Tarifa Fixa Acordada no CRM — ${q.crmFixedTariff.entityName}]`
+        : '';
+      const notaPagamentoEspecial = q.requiresManagerPaymentValidation
+        ? `\n🏦 *Condição Especial Cadastrada (${q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in'}):* Quando o cliente confirmar que deseja fechar, NÃO gere PIX antecipado — acione \`gerar_link_reserva\` ou \`notificar_administrador\` para o gestor confirmar o faturamento.`
+        : '';
 
-      const msg =
-        `Apresente ao cliente com clareza as duas opções oficiais para ${diarias} diária(s) (${checkin} a ${checkout}) para ${hospedes} pessoa(s)${textoExtra3}${textoTwin}:\n` +
-        `1) *Plano com Café da Manhã Incluso no Flat (Recomendado):* Diária média de R$ ${q.diariaMediaComCafe.toFixed(2)} -> *No PIX (com desconto): R$ ${q.totalComCafePix.toFixed(2)}* | Cartão: R$ ${q.totalComCafeCartao.toFixed(2)}.\n` +
-        `2) *Plano Somente Hospedagem (Sem Café):* Diária média de R$ ${q.diariaMediaSemCafe.toFixed(2)}${q.taxaLimpezaSemCafe > 0 ? ` + R$ ${q.taxaLimpezaSemCafe.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${q.totalSemCafePix.toFixed(2)}* | Cartão: R$ ${q.totalSemCafeCartao.toFixed(2)}.${textoDesconto}\n` +
-        `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA mencione valor unitário de café separado e NUNCA use expressões como "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como preço padrão e o valor do PIX como preço com Desconto no PIX. Pergunte qual opção ele prefere para já gerar a reserva.`;
+      let msg;
+      if (typeof args.incluir_cafe === 'boolean') {
+        const usaCafe = args.incluir_cafe;
+        const diariaEscolhida = usaCafe ? q.diariaMediaComCafe : q.diariaMediaSemCafe;
+        const limpezaEscolhida = usaCafe ? q.taxaLimpezaComCafe : q.taxaLimpezaSemCafe;
+        const pixEscolhido = usaCafe ? q.totalComCafePix : q.totalSemCafePix;
+        const cartaoEscolhido = usaCafe ? q.totalComCafeCartao : q.totalSemCafeCartao;
+        const planoLabel = usaCafe ? 'Com Café da Manhã Incluso no Flat' : 'Somente Hospedagem (Sem Café)';
+        msg =
+          `Apresente ao cliente com clareza o orçamento oficial${textoTarifaFixa} para ${diarias} diária(s) (${checkin} a ${checkout}), ${hospedes} pessoa(s), cama ${q.wantsTwin ? '2 de solteiro' : 'Queen'}${textoExtra3}${textoTwin}:\n` +
+          `• *${planoLabel}:* Diária de R$ ${diariaEscolhida.toFixed(2)}${limpezaEscolhida > 0 ? ` + R$ ${limpezaEscolhida.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${pixEscolhido.toFixed(2)}* | Cartão: R$ ${cartaoEscolhido.toFixed(2)}.${textoDesconto}${notaPagamentoEspecial}\n` +
+          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA use expressões como "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como preço padrão e o valor do PIX como preço com Desconto no PIX. Pergunte se deseja seguir para gerar a pré-reserva (pedindo o nome completo se ainda não souber).`;
+      } else {
+        msg =
+          `Apresente ao cliente com clareza as duas opções oficiais${textoTarifaFixa} para ${diarias} diária(s) (${checkin} a ${checkout}) para ${hospedes} pessoa(s)${textoExtra3}${textoTwin}:\n` +
+          `1) *Plano com Café da Manhã Incluso no Flat (Recomendado):* Diária média de R$ ${q.diariaMediaComCafe.toFixed(2)}${q.taxaLimpezaComCafe > 0 ? ` + R$ ${q.taxaLimpezaComCafe.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${q.totalComCafePix.toFixed(2)}* | Cartão: R$ ${q.totalComCafeCartao.toFixed(2)}.\n` +
+          `2) *Plano Somente Hospedagem (Sem Café):* Diária média de R$ ${q.diariaMediaSemCafe.toFixed(2)}${q.taxaLimpezaSemCafe > 0 ? ` + R$ ${q.taxaLimpezaSemCafe.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${q.totalSemCafePix.toFixed(2)}* | Cartão: R$ ${q.totalSemCafeCartao.toFixed(2)}.${textoDesconto}${notaPagamentoEspecial}\n` +
+          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA mencione valor unitário de café separado e NUNCA use expressões como "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como preço padrão e o valor do PIX como preço com Desconto no PIX. Pergunte qual opção ele prefere para já gerar a reserva.`;
+      }
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -2287,12 +2715,16 @@ export const calcularOrcamentoTool = {
           quantidade_hospedes: hospedes,
           preferencia_cama: q.wantsTwin ? 'solteiro' : 'casal',
           taxa_camas_solteiro: q.twinFee,
+          tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
+          tarifa_fixa_entidade: q.crmFixedTariff?.entityName || null,
+          modo_pagamento_crm: q.defaultPaymentMode,
+          requer_validacao_gestor_pagamento: Boolean(q.requiresManagerPaymentValidation),
           desconto_duracao_pct: Math.round(q.descontoDuracaoPct * 100),
           faixa_desconto: q.faixaDescontoLabel,
           valor_desconto_aplicado: q.economiaDesconto,
           opcao_com_cafe: {
             diaria: q.diariaMediaComCafe,
-            taxa_limpeza: 0,
+            taxa_limpeza: q.taxaLimpezaComCafe,
             taxa_camas_solteiro: q.twinFee,
             valor_total: q.totalComCafePix,
             valor_pix: q.totalComCafePix,
@@ -2348,10 +2780,18 @@ export const gerarLinkReservaTool = {
       nome_solicitante: { type: 'STRING', description: 'Nome do solicitante responsável pelo pacote/terceiro.' },
       email_solicitante: { type: 'STRING', description: 'E-mail opcional do solicitante/empresa.' },
       documento_solicitante: { type: 'STRING', description: 'CPF ou CNPJ opcional do solicitante.' },
-      quantidade_hospedes: { type: 'NUMBER', description: 'Qtd de hóspedes (padrão 1).' },
+      quantidade_hospedes: { type: 'NUMBER', description: 'Qtd de hóspedes (1 ou 2 por flat).' },
       quantidade_flats: { type: 'NUMBER', description: 'Qtd de flats no pacote (padrão 1).' },
       incluir_cafe: { type: 'BOOLEAN', description: 'true=com café, false=somente hospedagem.' },
-      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou indiferente.' },
+      preferencia_cama: { type: 'STRING', description: 'casal, solteiro ou cama_inteira.' },
+      flat_especifico: { type: 'STRING', description: 'Número do flat específico solicitado (ex: "712"). Trava o quarto automaticamente.' },
+      andar_especifico: { type: 'NUMBER', description: 'Andar específico solicitado (ex: 10). Trava o quarto automaticamente.' },
+      preferencia_andar: { type: 'STRING', description: 'Preferência de andar (alto, medio ou baixo). Trava o quarto automaticamente.' },
+      precisa_microondas: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com micro-ondas. Trava o quarto automaticamente.' },
+      precisa_liquidificador: { type: 'BOOLEAN', description: 'true se o cliente pediu flat com liquidificador. Trava o quarto automaticamente.' },
+      tipo_ar_condicionado: { type: 'STRING', description: 'split ou janela. Trava o quarto automaticamente.' },
+      cama_inteira: { type: 'BOOLEAN', description: 'true se o cliente pediu cama Queen inteira (não 2 solteiro unidas). Trava o quarto automaticamente.' },
+      caracteristica_extra: { type: 'STRING', description: 'Outra característica específica do Raio-X solicitada pelo cliente.' },
       flats: {
         type: 'ARRAY',
         description: 'Configuração por flat quando pacote tiver 2+ flats.',
@@ -2363,6 +2803,14 @@ export const gerarLinkReservaTool = {
             quantidade_hospedes: { type: 'NUMBER' },
             incluir_cafe: { type: 'BOOLEAN' },
             preferencia_cama: { type: 'STRING' },
+            flat_especifico: { type: 'STRING' },
+            andar_especifico: { type: 'NUMBER' },
+            preferencia_andar: { type: 'STRING' },
+            precisa_microondas: { type: 'BOOLEAN' },
+            precisa_liquidificador: { type: 'BOOLEAN' },
+            tipo_ar_condicionado: { type: 'STRING' },
+            cama_inteira: { type: 'BOOLEAN' },
+            caracteristica_extra: { type: 'STRING' },
             solicitante_hospeda_aqui: { type: 'BOOLEAN' },
             informar_hospedes_depois: { type: 'BOOLEAN' },
             nome_hospede_1: { type: 'STRING' },
@@ -2487,18 +2935,32 @@ export const gerarLinkReservaTool = {
             const msg = `Explique ao cliente que o Flat ${idx + 1} excede o limite de ${maxGuestsPerFlat} hóspedes por unidade.`;
             return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'CAPACIDADE_POR_FLAT_EXCEDIDA', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
           }
-          const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama);
+          const qItem = resolveAgentLivePricingQuote(db, fIn, fOut, fPax, it.preferencia_cama || args.preferencia_cama, {
+            phone: senderPhone,
+            guestId: context.hospede?.id,
+            guestName: solNome || context.hospede?.nome,
+            includeBreakfast: it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false,
+          });
           const fCafe = it.incluir_cafe !== undefined ? Boolean(it.incluir_cafe) : args.incluir_cafe !== false;
           const fTwin = qItem.wantsTwin;
           const unitPix = fCafe ? qItem.totalComCafePix : qItem.totalSemCafePix;
+          const itemCleanFee = fCafe ? qItem.taxaLimpezaComCafe : qItem.taxaLimpezaSemCafe;
+          const itemReqPkg = normalizeFlatRequirements({
+            ...it,
+            preferencia_cama: it.preferencia_cama || args.preferencia_cama,
+            precisa_microondas: it.precisa_microondas ?? args.precisa_microondas,
+            precisa_liquidificador: it.precisa_liquidificador ?? args.precisa_liquidificador,
+            tipo_ar_condicionado: it.tipo_ar_condicionado || args.tipo_ar_condicionado,
+            cama_inteira: it.cama_inteira ?? args.cama_inteira,
+          });
           pacotePixTotal = Number((pacotePixTotal + unitPix).toFixed(2));
 
           const solAqui = idx === 0 && Boolean(it.solicitante_hospeda_aqui ?? (!args.reserva_para_terceiro && !it.nome_hospede_1 && !it.informar_hospedes_depois));
           const informarDepois = Boolean(it.informar_hospedes_depois || (!solAqui && !it.nome_hospede_1));
 
           const itemCharges = [];
-          if (!fCafe && qItem.taxaLimpezaSemCafe > 0) {
-            itemCharges.push({ type: 'cleaning', title: 'Taxa de Limpeza', amount: qItem.taxaLimpezaSemCafe });
+          if (itemCleanFee > 0) {
+            itemCharges.push({ type: 'cleaning', title: 'Taxa de Limpeza', amount: itemCleanFee });
           }
           if (fTwin && qItem.twinFee > 0) {
             itemCharges.push({ type: 'twin_beds', title: 'Montagem 2 Camas de Solteiro', amount: qItem.twinFee });
@@ -2520,10 +2982,18 @@ export const gerarLinkReservaTool = {
             vehiclePlate: it.placa_veiculo || '',
             vehicleModel: it.modelo_veiculo || '',
             dailyRate: fCafe ? qItem.diariaMediaComCafe : qItem.diariaMediaSemCafe,
-            cleaningFee: fCafe ? 0 : qItem.taxaLimpezaSemCafe,
+            cleaningFee: itemCleanFee,
             twinFee: qItem.twinFee,
             charges: itemCharges,
             totalAmount: unitPix,
+            isFlatLocked: itemReqPkg.shouldLockFlat,
+            flatLocked: itemReqPkg.shouldLockFlat,
+            flatLockReason: itemReqPkg.lockReason,
+            specialRequests: itemReqPkg.hasSpecificRequirement ? itemReqPkg.lockReason : '',
+            _itemRequirements: itemReqPkg,
+            _requiresManagerPaymentValidation: Boolean(qItem.requiresManagerPaymentValidation),
+            _defaultPaymentMode: qItem.defaultPaymentMode || 'pix_antecipado',
+            _crmFixedTariff: qItem.isCrmFixedRate ? qItem.crmFixedTariff : null,
           });
 
           const descHosp = solAqui
@@ -2538,11 +3008,60 @@ export const gerarLinkReservaTool = {
         }
 
         const pacoteCartaoTotal = computeCardAmountFromPix(pacotePixTotal, cardMarkupPct);
+        const pkgRequiresMgrPay = normalizedPackageFlats.some((nf) => nf._requiresManagerPaymentValidation);
+        const pkgPayMode = normalizedPackageFlats.find((nf) => nf._requiresManagerPaymentValidation)?._defaultPaymentMode || 'pix_antecipado';
+
+        // Pré-calcula disponibilidade real do pacote para determinar validade dinâmica
+        const pkgNowMs = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+        const pkgFirstCheckin = normalizedPackageFlats[0]?.checkinDate || defaultIn;
+        const pkgFirstSearch = findAvailableFlatsWithRequirements(db, {
+          checkin: pkgFirstCheckin,
+          checkout: normalizedPackageFlats[0]?.checkoutDate || defaultOut,
+          requirements: normalizedPackageFlats[0]?._itemRequirements || {},
+          nowMs: pkgNowMs,
+        });
+        const pkgHoldInfo = computeDynamicPreReservationHold(db, {
+          checkinDate: pkgFirstCheckin,
+          availableFlatsCount: Math.max(1, pkgFirstSearch.allAvailable.length - normalizedPackageFlats.length + 1),
+          matchingFlatsCount: Math.max(1, pkgFirstSearch.matchingAvailable.length - normalizedPackageFlats.length + 1),
+          hasSpecificRequirement: normalizedPackageFlats.some((nf) => nf.isFlatLocked),
+          nowOverride: pkgNowMs,
+        });
+
+        if (pkgRequiresMgrPay && args.confirmacao_hospede) {
+          await notifyAdminWhatsApp({
+            nivel_urgencia: 'ALTA',
+            categoria: 'SOLICITACAO_PACOTE_FATURADO_CRM',
+            hospede_nome: solNome || context.hospede?.nome || 'Cliente Corporativo',
+            telefone: senderPhone,
+            resumo:
+              `Cliente com pagamento especial no CRM (${pkgPayMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Cobrar no Check-in'}) solicitou pacote de ${normalizedPackageFlats.length} flat(s) — Total: R$ ${pacotePixTotal.toFixed(2)}.\n` +
+              `${resumoLinhas.join('\n')}\n` +
+              `PIX NÃO foi gerado automaticamente. Validar e confirmar no PMS.`,
+            context,
+          });
+          const msgFatPkg =
+            `Informe ao cliente o resumo completo do pacote (${resumoLinhas.join('; ')}, total R$ ${pacotePixTotal.toFixed(2)}) e explique com simpatia que, por conta da condição de ${pkgPayMode === 'faturado_boleto' ? 'faturamento via boleto' : 'pagamento no check-in'} cadastrada no sistema, nossa administração já foi acionada agora para validar e confirmar a reserva sem gerar cobrança PIX antecipada.`;
+          return {
+            status: 'BLOQUEADO_PELA_REGRA',
+            codigo_regra_bloqueio: 'FATURAMENTO_REQUER_VALIDACAO_GESTOR',
+            dados: {
+              is_pacote_multi_flat: true,
+              modo_pagamento_crm: pkgPayMode,
+              valor_total: pacotePixTotal,
+              flats: normalizedPackageFlats,
+            },
+            instrucao_para_ia: msgFatPkg,
+            instrucao_resposta_ia: msgFatPkg,
+          };
+        }
 
         if (!args.confirmacao_hospede || !solNome) {
           const faltaNomeTxt = !solNome
             ? 'Peça apenas o *nome completo do solicitante* responsável pelo pacote para gerar o bloqueio unificado.'
-            : `Pergunte se *${solNome}* confirma o bloqueio dos ${normalizedPackageFlats.length} flats por 30 minutos com 1 único PIX.`;
+            : pkgRequiresMgrPay
+              ? `Pergunte se *${solNome}* confirma o envio da solicitação dos ${normalizedPackageFlats.length} flats para validação do ${pkgPayMode === 'faturado_boleto' ? 'faturamento em boleto' : 'pagamento no check-in'} com nossa administração.`
+              : `Pergunte se *${solNome}* confirma o bloqueio dos ${normalizedPackageFlats.length} flats (validade: ${pkgHoldInfo.holdDurationLabel}) com 1 único PIX.`;
           const msg =
             `Apresente o resumo completo da pré-reserva de *${normalizedPackageFlats.length} Flats com Pagamento Único*:\n` +
             `${resumoLinhas.join('\n')}\n` +
@@ -2557,6 +3076,8 @@ export const gerarLinkReservaTool = {
               valor_total_pix: pacotePixTotal,
               valor_total_cartao: pacoteCartaoTotal,
               nome_solicitante: solNome || null,
+              validade_bloqueio_label: pkgHoldInfo.holdDurationLabel,
+              validade_bloqueio_minutos: pkgHoldInfo.holdDurationMinutes,
             },
             instrucao_para_ia: msg,
             instrucao_resposta_ia: msg,
@@ -2571,8 +3092,39 @@ export const gerarLinkReservaTool = {
         let sum = null;
         let pkgCode = '';
         if (typeof globalThis.createSofiaMultiFlatPreReservation === 'function') {
+          // Pré-aloca flats que atendem requisitos específicos do Raio-X (micro-ondas, cama inteira, andar, flat específico)
+          const preAllocatedNums = [];
+          const enrichedPackageFlats = normalizedPackageFlats.map((nf) => {
+            const exclNums = preAllocatedNums
+              .filter((u) => nf.checkinDate < u.checkoutDate && nf.checkoutDate > u.checkinDate)
+              .map((u) => String(u.flatNumber));
+            const searchIt = findAvailableFlatsWithRequirements(db, {
+              checkin: nf.checkinDate,
+              checkout: nf.checkoutDate,
+              requirements: nf._itemRequirements || {},
+              excludeFlatNumbers: exclNums,
+              nowMs: pkgNowMs,
+            });
+            const candFlat = searchIt.matchingAvailable[0]?.flat || null;
+            if (candFlat) {
+              preAllocatedNums.push({
+                flatNumber: String(candFlat.number || candFlat.id),
+                checkinDate: nf.checkinDate,
+                checkoutDate: nf.checkoutDate,
+              });
+            }
+            const cleanNf = { ...nf };
+            delete cleanNf._itemRequirements;
+            delete cleanNf._requiresManagerPaymentValidation;
+            delete cleanNf._defaultPaymentMode;
+            delete cleanNf._crmFixedTariff;
+            return {
+              ...cleanNf,
+              ...(candFlat ? { flatId: candFlat.id || candFlat.number, flatNumber: String(candFlat.number || candFlat.id) } : {}),
+            };
+          });
           const createdPkg = await globalThis.createSofiaMultiFlatPreReservation({
-            packageFlats: normalizedPackageFlats,
+            packageFlats: enrichedPackageFlats,
             requesterType: normalizedPackageFlats[0]?.requesterIsGuest1 ? 'guest' : 'other_person',
             requesterName: solNome,
             requesterPhone: senderPhone,
@@ -2581,7 +3133,10 @@ export const gerarLinkReservaTool = {
             channel: 'whatsapp',
             paymentMethod: 'pix',
             status: 'pre_reserva',
-            holdDurationMinutes: 30,
+            holdDurationMinutes: pkgHoldInfo.holdDurationMinutes,
+            holdPreset: pkgHoldInfo.holdPreset,
+            holdDurationLabel: pkgHoldInfo.holdDurationLabel,
+            expiresAt: pkgHoldInfo.expiresAt,
             baseUrl: baseUrlPkg,
             sendWhatsapp: true,
             suppressExternalSend: Boolean(context.runtime?.suppressExternalSend),
@@ -2599,50 +3154,24 @@ export const gerarLinkReservaTool = {
         } else if (db) {
           if (!Array.isArray(db.reservations)) db.reservations = [];
           pkgCode = generatePackageCode(db);
-          const isFlatLastAgent = (fl) => {
-            if (!fl) return false;
-            if (typeof globalThis.isFlatAllocateLast === 'function') {
-              try { return Boolean(globalThis.isFlatAllocateLast(fl, db)); } catch (_) {}
-            }
-            return Boolean(fl.allocateLast?.enabled || fl.allocateLast?.manualEnabled || fl.isAllocateLast);
-          };
-          const allFlats = (Array.isArray(db.flats) && db.flats.length > 0
-            ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
-            : [{ id: 1, number: '113' }, { id: 2, number: '114' }, { id: 3, number: '212' }]
-          ).sort((a, b) => (isFlatLastAgent(a) ? 1 : 0) - (isFlatLastAgent(b) ? 1 : 0));
           let nextId = db.reservations.length > 0 ? Math.max(...db.reservations.map((r) => Number(r.id) || 0)) + 1 : 1;
           const nowMsPkg = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
           const nowIsoPkg = new Date(nowMsPkg).toISOString();
-          const expIsoPkg = new Date(nowMsPkg + 30 * 60000).toISOString();
-          const existingReservations = Array.isArray(db.reservations) ? db.reservations : [];
-          const twinAllowedPkg = (Array.isArray(db?.siteConfig?.bedConfig?.twinAllowedFlats) && db.siteConfig.bedConfig.twinAllowedFlats.length > 0
-            ? db.siteConfig.bedConfig.twinAllowedFlats
-            : ['113', '114', '115', '202', '905']
-          ).map((n) => String(n));
+          const expIsoPkg = pkgHoldInfo.expiresAt;
           const used = [];
           for (let idx = 0; idx < normalizedPackageFlats.length; idx++) {
             const nf = normalizedPackageFlats[idx];
-            const candidate = allFlats.find((fl) => {
-              const fNum = String(fl.number || fl.id || '');
-              if (nf.twinBeds && twinAllowedPkg.length > 0 && !twinAllowedPkg.includes(fNum) && allFlats.some((x) => twinAllowedPkg.includes(String(x.number || x.id)))) {
-                return false;
-              }
-              if (used.some((u) => String(u.flatNumber) === fNum && nf.checkinDate < u.checkoutDate && nf.checkoutDate > u.checkinDate)) {
-                return false;
-              }
-              const conflictInDb = existingReservations.some((r) => {
-                if (!r) return false;
-                const st = String(r.status || '').toLowerCase();
-                if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'no_show'].includes(st)) return false;
-                const holdExp = r.expiresAt || r.holdExpiresAt;
-                if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && holdExp && new Date(holdExp).getTime() < nowMsPkg && r.paymentStatus !== 'pago_total' && r.paymentStatus !== 'pago') return false;
-                if (String(r.flatNumber || r.flatId || '') !== fNum && String(r.flatId || '') !== String(fl.id || '')) return false;
-                const rIn = String(r.checkinDate || '').slice(0, 10);
-                const rOut = String(r.checkoutDate || '').slice(0, 10);
-                return nf.checkinDate < rOut && nf.checkoutDate > rIn;
-              });
-              return !conflictInDb;
+            const exclNums = used
+              .filter((u) => nf.checkinDate < u.checkoutDate && nf.checkoutDate > u.checkinDate)
+              .map((u) => String(u.flatNumber));
+            const pkgItemSearch = findAvailableFlatsWithRequirements(db, {
+              checkin: nf.checkinDate,
+              checkout: nf.checkoutDate,
+              requirements: nf._itemRequirements || {},
+              excludeFlatNumbers: exclNums,
+              nowMs: nowMsPkg,
             });
+            const candidate = pkgItemSearch.matchingAvailable[0]?.flat || null;
             if (!candidate) {
               const msg = `Informe ao cliente que não há flats livres suficientes no período ${nf.checkinDate} a ${nf.checkoutDate}.`;
               return { status: 'BLOQUEADO_PELA_REGRA', codigo_regra_bloqueio: 'SEM_DISPONIBILIDADE_MULTI_FLAT', instrucao_para_ia: msg, instrucao_resposta_ia: msg };
@@ -2670,6 +3199,11 @@ export const gerarLinkReservaTool = {
               nfHideFromGuest: !nf.requesterIsGuest1,
               flatId: candidate.id || candidate.number,
               flatNumber: String(candidate.number || candidate.id),
+              isFlatLocked: Boolean(nf.isFlatLocked),
+              flatLocked: Boolean(nf.flatLocked),
+              isPreferredFlat: Boolean(nf.isFlatLocked),
+              flatLockReason: nf.flatLockReason || '',
+              specialRequests: nf.specialRequests || '',
               guestName: nf.informGuestsLater ? 'A Definir (Aguardando Solicitante)' : nf.guestName,
               guestPending: nf.informGuestsLater,
               guestPhone: nf.guestPhone || '',
@@ -2697,8 +3231,20 @@ export const gerarLinkReservaTool = {
               cardTotalAmount: computeCardAmountFromPix(nf.totalAmount, cardMarkupPct),
               paidAmount: 0,
               expiresAt: expIsoPkg,
-              holdDurationMinutes: 30,
-              holdDurationLabel: '30 minutos',
+              holdPreset: pkgHoldInfo.holdPreset,
+              holdDurationMinutes: pkgHoldInfo.holdDurationMinutes,
+              holdDurationLabel: pkgHoldInfo.holdDurationLabel,
+              reminderAt: pkgHoldInfo.reminderAt,
+              reminderLeadMinutes: pkgHoldInfo.reminderLeadMinutes,
+              reminderLeadLabel: pkgHoldInfo.reminderLeadLabel,
+              holdTierReason: pkgHoldInfo.tierReason,
+              ...(nf._crmFixedTariff ? {
+                pricingSource: 'crm_fixed_rate',
+                fixedRateApplied: true,
+                fixedRateSourceKind: nf._crmFixedTariff.sourceKind,
+                fixedRateEntityId: nf._crmFixedTariff.entityId,
+                fixedRateEntityName: nf._crmFixedTariff.entityName,
+              } : {}),
               _needsOfficialPreResDispatch: false,
               _preReservationRulerSentAt: nowIsoPkg,
               packagePreResDispatchedAt: nowIsoPkg,
@@ -2729,7 +3275,7 @@ export const gerarLinkReservaTool = {
         }
 
         const msg =
-          `Confirme de forma enxuta que a cotação e pré-reserva do pacote *${pkgCode}* com *${sum.activeFlatsCount} flats* foram separadas por 30 minutos para *${solNome}* — NÃO informe números específicos de flats antes do pagamento.\n` +
+          `Confirme de forma enxuta que a cotação e pré-reserva do pacote *${pkgCode}* com *${sum.activeFlatsCount} flats* foram separadas com validade *${pkgHoldInfo.holdDurationLabel}* para *${solNome}* — NÃO informe números específicos de flats antes do pagamento.\n` +
           `Informe que a mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Pacote & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados. ` +
           `Avise que após o pagamento os números dos flats serão confirmados, ele receberá o recibo do pacote e cada hóspede receberá apenas as instruções do seu flat (sem valores).`;
         return {
@@ -2744,7 +3290,8 @@ export const gerarLinkReservaTool = {
             chave_pix: sum.pixCopiaECola,
             link_pacote: sum.packagePortalUrl,
             link_credenciamento_pos_pagamento: sum.batchCredentialUrl,
-            validade_bloqueio_minutos: 30,
+            validade_bloqueio_minutos: pkgHoldInfo.holdDurationMinutes,
+            validade_bloqueio_label: pkgHoldInfo.holdDurationLabel,
           },
           instrucao_para_ia: msg,
           instrucao_resposta_ia: msg,
@@ -2754,7 +3301,9 @@ export const gerarLinkReservaTool = {
       const checkin = String(args.data_checkin || '').slice(0, 10);
       const checkout = String(args.data_checkout || '').slice(0, 10);
       const diarias = diffDays(checkin, checkout);
-      const hospedes = Math.max(1, Number(args.quantidade_hospedes || 1));
+      const enforceIntake = Boolean(context.runtime?.enforceReservationAssistantIntake);
+      const intake = evaluateReservationIntakeCompleteness(args, { requireBreakfast: true });
+      const hospedes = intake.pax;
       const comCafe = args.incluir_cafe !== false;
       const paraTerceiro = Boolean(args.reserva_para_terceiro);
       const rawNomeHospede = String(args.nome_hospede || (!paraTerceiro ? context.hospede?.nome || '' : '')).trim();
@@ -2775,6 +3324,18 @@ export const gerarLinkReservaTool = {
         };
       }
 
+      if (enforceIntake && !intake.complete) {
+        const msgFalta =
+          `ANTES de simular ou gerar a pré-reserva, pergunte de forma acolhedora e objetiva APENAS os itens obrigatórios que ainda faltam: ${intake.missing.join(', ')}.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'DADOS_OBRIGATORIOS_FALTANTES',
+          dados: { campos_faltantes: intake.missing },
+          instrucao_para_ia: msgFalta,
+          instrucao_resposta_ia: msgFalta,
+        };
+      }
+
       if (hospedes > maxGuestsPerFlat) {
         const flatsSug = Math.ceil(hospedes / maxGuestsPerFlat);
         const msg =
@@ -2789,9 +3350,93 @@ export const gerarLinkReservaTool = {
           instrucao_resposta_ia: msg,
         };
       }
-      const q = resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, args.preferencia_cama);
+
+      const reqSingle = normalizeFlatRequirements({
+        ...args,
+        preferencia_cama: intake.effectiveBedPreference,
+      });
+
+      const q = resolveAgentLivePricingQuote(db, checkin, checkout, hospedes, intake.effectiveBedPreference, {
+        phone: context.telefone_remetente,
+        guestId: context.hospede?.id,
+        guestName: rawNomeHospede || nomeSolicitante || context.hospede?.nome,
+        includeBreakfast: comCafe,
+      });
       const valorTotal = comCafe ? q.totalComCafePix : q.totalSemCafePix;
       const valorCartaoSimulado = comCafe ? q.totalComCafeCartao : q.totalSemCafeCartao;
+      const cleaningFeeEffective = comCafe ? q.taxaLimpezaComCafe : q.taxaLimpezaSemCafe;
+
+      // Verifica disponibilidade real no Raio-X (respeitando requisitos pedidos e calculando escassez!)
+      const nowMsHold = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
+      const searchSinglePre = db
+        ? findAvailableFlatsWithRequirements(db, { checkin, checkout, requirements: reqSingle, nowMs: nowMsHold })
+        : { allAvailable: [{ flat: { id: 1, number: '101' }, profile: { number: '101' } }], matchingAvailable: [{ flat: { id: 1, number: '101' }, profile: { number: '101' } }], alternatives: [] };
+
+      if (db && Array.isArray(db.flats) && db.flats.length > 0 && searchSinglePre.matchingAvailable.length === 0) {
+        const altDesc = searchSinglePre.alternatives.map((a) => a.descricao).join(' ');
+        const msgIndisp =
+          reqSingle.hasSpecificRequirement && searchSinglePre.allAvailable.length > 0
+            ? `Informe com transparência ao cliente que para ${checkin} a ${checkout} não há unidade disponível com o requisito solicitado (${reqSingle.reasons.join(', ')}). ${altDesc} Pergunte se podemos prosseguir com alguma alternativa disponível.`
+            : `Informe com empatia que não há disponibilidade para o período de ${checkin} a ${checkout}. Pergunte se há flexibilidade nas datas.`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: reqSingle.hasSpecificRequirement && searchSinglePre.allAvailable.length > 0 ? 'REQUISITO_FLAT_INDISPONIVEL' : 'SEM_DISPONIBILIDADE_NO_PERIODO',
+          dados: {
+            requisitos_solicitados: reqSingle.reasons,
+            alternativas_disponiveis: searchSinglePre.alternatives.map((a) => a.descricao),
+          },
+          instrucao_para_ia: msgIndisp,
+          instrucao_resposta_ia: msgIndisp,
+        };
+      }
+
+      const holdInfo = computeDynamicPreReservationHold(db, {
+        checkinDate: checkin,
+        availableFlatsCount: searchSinglePre.allAvailable.length || 1,
+        matchingFlatsCount: searchSinglePre.matchingAvailable.length || 1,
+        hasSpecificRequirement: reqSingle.hasSpecificRequirement,
+        nowOverride: nowMsHold,
+      });
+
+      // Proteção para clientes do CRM com Boleto Faturado ou Pagamento no Check-in (NÃO gera PIX indevido!)
+      if (q.requiresManagerPaymentValidation && args.confirmacao_hospede) {
+        const payModeLabel = q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in';
+        await notifyAdminWhatsApp({
+          nivel_urgencia: 'ALTA',
+          categoria: 'SOLICITACAO_RESERVA_FATURADA_CRM',
+          hospede_nome: nomePagador || context.hospede?.nome || 'Cliente CRM',
+          telefone: context.telefone_remetente,
+          resumo:
+            `Cliente com condição especial no CRM (*${payModeLabel}*${q.isCrmFixedRate ? ` • Tarifa Fixa ${q.crmFixedTariff.entityName}` : ''}) confirmou solicitação de reserva:\n` +
+            `• Período: ${checkin} a ${checkout} (${diarias} diária(s))\n` +
+            `• Hóspedes: ${hospedes} | ${comCafe ? 'Com Café' : 'Sem Café'} | ${q.wantsTwin ? '2 Solteiro' : 'Cama Queen'}\n` +
+            `${reqSingle.hasSpecificRequirement ? `• Requisito (Travar Flat): ${reqSingle.lockReason}\n` : ''}` +
+            `• Valor total calculado: R$ ${valorTotal.toFixed(2)}${cleaningFeeEffective > 0 ? ` (inclui R$ ${cleaningFeeEffective.toFixed(2)} limpeza)` : ''}\n` +
+            `PIX NÃO gerado automaticamente. Validar e confirmar no PMS.`,
+          context,
+        });
+        const msgFat =
+          `Confirme com simpatia para *${nomePagador}* os dados da solicitação (${checkin} a ${checkout}, ${hospedes} pessoa(s), ${comCafe ? 'Com Café' : 'Sem Café'}, valor total *R$ ${valorTotal.toFixed(2)}*) ` +
+          `e explique que, pela condição de *${payModeLabel}* cadastrada no nosso sistema, já acionamos a administração agora para validar e confirmar a reserva diretamente (sem gerar cobrança PIX antecipada).`;
+        return {
+          status: 'BLOQUEADO_PELA_REGRA',
+          codigo_regra_bloqueio: 'FATURAMENTO_REQUER_VALIDACAO_GESTOR',
+          dados: {
+            data_checkin: checkin,
+            data_checkout: checkout,
+            diarias,
+            quantidade_hospedes: hospedes,
+            incluir_cafe: comCafe,
+            valor_total: valorTotal,
+            taxa_limpeza: cleaningFeeEffective,
+            tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
+            modo_pagamento_crm: q.defaultPaymentMode,
+            requisitos_flat: reqSingle.reasons,
+          },
+          instrucao_para_ia: msgFat,
+          instrucao_resposta_ia: msgFat,
+        };
+      }
 
       const faltaIdentificacaoObrigatoria = paraTerceiro ? !nomeSolicitante : !rawNomeHospede;
       if (!args.confirmacao_hospede || faltaIdentificacaoObrigatoria) {
@@ -2808,11 +3453,20 @@ export const gerarLinkReservaTool = {
             : `Confirme se a reserva pode ser emitida em nome de *${rawNomeHospede}*.`;
         }
 
+        const reqResumo = reqSingle.hasSpecificRequirement
+          ? (reqSingle.flatNumber
+              ? `, no *Flat ${reqSingle.flatNumber}* (bloqueado contra troca)`
+              : `, com preferência garantida e travada (${reqSingle.reasons.join(', ')})`)
+          : '';
+        const payResumo = q.requiresManagerPaymentValidation
+          ? `no valor total de *R$ ${valorTotal.toFixed(2)}* (condição cadastrada: ${q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in'} — validado pela administração sem cobrança PIX antecipada).`
+          : `no valor de *R$ ${valorTotal.toFixed(2)} no PIX (com desconto)* (ou R$ ${valorCartaoSimulado.toFixed(2)} no Cartão), com validade da pré-reserva de *${holdInfo.holdDurationLabel}*.`;
+
         const msg =
           `Informe ao cliente o resumo para bloqueio da pré-reserva: período de ${checkin} a ${checkout} (${diarias} diária(s)), ` +
           `total de hóspedes: *${hospedes}* (${hospedes === 1 ? '1 pessoa' : `${hospedes} pessoas`}), canal da reserva: *WhatsApp*, ` +
-          `plano ${comCafe ? 'COM café da manhã incluso no flat' : 'Somente Hospedagem'}${q.wantsTwin ? ' (2 camas de solteiro)' : ''}, ` +
-          `no valor de *R$ ${valorTotal.toFixed(2)} no PIX (com desconto)* (ou R$ ${valorCartaoSimulado.toFixed(2)} no Cartão). ${orientacaoIdentificacao}`;
+          `plano ${comCafe ? 'COM café da manhã incluso no flat' : 'Somente Hospedagem'}${q.wantsTwin ? ' (2 camas de solteiro)' : ' (cama Queen)'}${reqResumo}, ` +
+          `${payResumo} ${orientacaoIdentificacao}`;
         return {
           status: 'SIMULACAO_AGUARDANDO_CONFIRMACAO',
           dados: {
@@ -2822,10 +3476,16 @@ export const gerarLinkReservaTool = {
             quantidade_hospedes: hospedes,
             canal_reserva: 'WhatsApp',
             incluir_cafe: comCafe,
-            preferencia_cama: q.wantsTwin ? 'solteiro' : 'casal',
+            preferencia_cama: q.wantsTwin ? 'solteiro' : (reqSingle.wantsWholeQueenBed ? 'cama_inteira' : 'casal'),
             taxa_camas_solteiro: q.twinFee,
+            taxa_limpeza: cleaningFeeEffective,
+            tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
             valor_total: valorTotal,
             valor_cartao: valorCartaoSimulado,
+            validade_bloqueio_minutos: holdInfo.holdDurationMinutes,
+            validade_bloqueio_label: holdInfo.holdDurationLabel,
+            requisitos_flat: reqSingle.reasons,
+            flat_sera_travado: reqSingle.shouldLockFlat,
             reserva_para_terceiro: paraTerceiro,
             nome_solicitante: nomeSolicitante || null,
             nome_hospede: rawNomeHospede || null,
@@ -2850,67 +3510,14 @@ export const gerarLinkReservaTool = {
         delete context.runtime.conversation.pendingVehicle;
       }
 
-      const nowMsHold = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
       const nowIso = new Date(nowMsHold).toISOString();
-      const holdMinutes = 30;
-      const expiresAt = new Date(nowMsHold + holdMinutes * 60 * 1000).toISOString();
-      const reminderLeadMinutes = 10;
-      const reminderAt = new Date(nowMsHold + (holdMinutes - reminderLeadMinutes) * 60 * 1000).toISOString();
+      const holdMinutes = holdInfo.holdDurationMinutes;
+      const expiresAt = holdInfo.expiresAt;
+      const reminderLeadMinutes = holdInfo.reminderLeadMinutes;
+      const reminderAt = holdInfo.reminderAt;
 
       let codigoPreReserva = `CF-${Math.floor(100000 + Math.random() * 900000)}`;
-      let selectedFlat = { id: 1, number: '101' };
-
-      if (db) {
-        const isFlatLastSingle = (fl) => {
-          if (!fl) return false;
-          if (typeof globalThis.isFlatAllocateLast === 'function') {
-            try { return Boolean(globalThis.isFlatAllocateLast(fl, db)); } catch (_) {}
-          }
-          return Boolean(fl.allocateLast?.enabled || fl.allocateLast?.manualEnabled || fl.isAllocateLast);
-        };
-        const allFlats = Array.isArray(db.flats) && db.flats.length > 0
-          ? db.flats.filter((f) => f && f.isActive !== false && f.status !== 'maintenance' && f.status !== 'manutencao_bloqueada')
-          : [{ id: 1, number: '113' }];
-        const twinAllowedSingle = (Array.isArray(db?.siteConfig?.bedConfig?.twinAllowedFlats) && db.siteConfig.bedConfig.twinAllowedFlats.length > 0
-          ? db.siteConfig.bedConfig.twinAllowedFlats
-          : ['113', '114', '115', '202', '905']
-        ).map((n) => String(n));
-        const reservations = Array.isArray(db.reservations) ? db.reservations : [];
-        const availableFlats = allFlats.filter((flat) => {
-          const flatNum = String(flat.number || flat.id || '');
-          if (q.wantsTwin && !twinAllowedSingle.includes(flatNum) && allFlats.some((x) => twinAllowedSingle.includes(String(x.number || x.id)))) {
-            return false;
-          }
-          const hasConflict = reservations.some((r) => {
-            if (!r) return false;
-            const st = String(r.status || '').toLowerCase();
-            if (['cancelada', 'cancelado', 'cancelled', 'expirada', 'expired', 'completed', 'checked_out', 'finalizada', 'concluida', 'checkout', 'no_show'].includes(st)) return false;
-            const holdExp = r.expiresAt || r.holdExpiresAt;
-            if ((st === 'pre_reserva' || st === 'pendente' || r.isPreReservation) && holdExp && new Date(holdExp).getTime() < nowMsHold && r.paymentStatus !== 'pago_total' && r.paymentStatus !== 'pago') return false;
-            if (String(r.flatNumber || r.flatId || '') !== flatNum && String(r.flatId || '') !== String(flat.id || '')) return false;
-            const rIn = String(r.checkinDate || '').slice(0, 10);
-            const rOut = String(r.checkoutDate || '').slice(0, 10);
-            return checkin < rOut && checkout > rIn;
-          });
-          return !hasConflict;
-        });
-        if (availableFlats.length > 0) {
-          availableFlats.sort((a, b) => {
-            const aLast = isFlatLastSingle(a) ? 1 : 0;
-            const bLast = isFlatLastSingle(b) ? 1 : 0;
-            if (aLast !== bLast) return aLast - bLast;
-            if (!q.wantsTwin) {
-              const aConv = twinAllowedSingle.includes(String(a.number || a.id || '')) ? 1 : 0;
-              const bConv = twinAllowedSingle.includes(String(b.number || b.id || '')) ? 1 : 0;
-              if (aConv !== bConv) return aConv - bConv;
-            }
-            return 0;
-          });
-          selectedFlat = availableFlats[0];
-        } else if (allFlats.length > 0) {
-          selectedFlat = allFlats[0];
-        }
-      }
+      let selectedFlat = searchSinglePre.matchingAvailable[0]?.flat || { id: 1, number: '101' };
 
       const cleanTxId = codigoPreReserva.replace(/[^a-zA-Z0-9]/g, '').substring(0, 25);
       let chavePix = generateStaticPixPayload({
@@ -2941,6 +3548,7 @@ export const gerarLinkReservaTool = {
                 debtorName: nomePagador,
                 debtorDocument: docSolSingle,
                 reservationCode: codigoPreReserva,
+                expirationSeconds: holdInfo.expirationSeconds,
               });
           if (interCob && interCob.pixCopiaECola) {
             chavePix = interCob.pixCopiaECola;
@@ -2953,7 +3561,7 @@ export const gerarLinkReservaTool = {
 
       const linkPagamento = `${baseUrl}/minha-reserva/${encodeURIComponent(codigoPreReserva)}`;
       const cardTotalAmount = valorCartaoSimulado;
-      const cleaningFee = comCafe ? 0 : q.taxaLimpezaSemCafe;
+      const cleaningFee = cleaningFeeEffective;
       const netRoomTotal = Math.max(0, valorTotal - cleaningFee - q.adicionalTerceiroHospedeTotal - q.twinFee);
       const dailyRate = Math.round((netRoomTotal / diarias) * 100) / 100;
       const inD = new Date(`${checkin}T12:00:00Z`);
@@ -3090,7 +3698,21 @@ export const gerarLinkReservaTool = {
           reservationCode: codigoPreReserva,
           flatId: selectedFlat.id || selectedFlat.number,
           flatNumber: String(selectedFlat.number || selectedFlat.id),
-          guestId: guestRecord ? guestRecord.id : null,
+          isFlatLocked: Boolean(reqSingle.shouldLockFlat),
+          flatLocked: Boolean(reqSingle.shouldLockFlat),
+          isPreferredFlat: Boolean(reqSingle.shouldLockFlat),
+          flatLockReason: reqSingle.lockReason || '',
+          ...(reqSingle.flatNumber ? { requestedFlat: reqSingle.flatNumber } : {}),
+          ...(reqSingle.hasSpecificRequirement ? { specialRequests: reqSingle.lockReason } : {}),
+          ...(q.crmFixedTariff?.matchedCompanyId ? { companyId: q.crmFixedTariff.matchedCompanyId } : {}),
+          ...(q.isCrmFixedRate ? {
+            pricingSource: 'crm_fixed_rate',
+            fixedRateApplied: true,
+            fixedRateSourceKind: q.crmFixedTariff.sourceKind,
+            fixedRateEntityId: q.crmFixedTariff.entityId,
+            fixedRateEntityName: q.crmFixedTariff.entityName,
+          } : {}),
+          guestId: guestRecord ? guestRecord.id : (q.crmFixedTariff?.matchedGuestId ?? null),
           guestName: nomeTitular,
           guestPending: hospedePendente,
           guestPhone: paraTerceiro ? '' : cleanPhone,
@@ -3144,12 +3766,13 @@ export const gerarLinkReservaTool = {
           paidAmount: 0,
           payments: [],
           expiresAt,
-          holdPreset: `${holdMinutes}m`,
+          holdPreset: holdInfo.holdPreset,
           holdDurationMinutes: holdMinutes,
-          holdDurationLabel: `${holdMinutes} minutos`,
+          holdDurationLabel: holdInfo.holdDurationLabel,
+          holdTierReason: holdInfo.tierReason,
           sendExpirationReminder: true,
           reminderLeadMinutes,
-          reminderLeadLabel: `${reminderLeadMinutes} minutos antes`,
+          reminderLeadLabel: holdInfo.reminderLeadLabel,
           reminderAt,
           pixCopiaECola: chavePix,
           pixTxId: resolvedPixTxId,
@@ -3206,6 +3829,41 @@ export const gerarLinkReservaTool = {
           await context.runtime.saveDatabase();
         }
 
+        if (typeof context.runtime?.createNotification === 'function') {
+          try {
+            context.runtime.createNotification({
+              category: 'reservation',
+              title: `🛎️ Pré-reserva ${codigoPreReserva} gerada pela Sofia`,
+              message:
+                `${nomePagador} • Flat ${newReservation.flatNumber} (${checkin} a ${checkout}, ${hospedes} pax, ${comCafe ? 'Com Café' : 'Sem Café'}) • ` +
+                `R$ ${valorTotal.toFixed(2)} PIX • Validade: ${holdInfo.holdDurationLabel}` +
+                `${q.isCrmFixedRate ? ` • Tarifa Fixa CRM (${q.crmFixedTariff.entityName})` : ''}` +
+                `${reqSingle.shouldLockFlat ? ` • 🔒 Flat Travado (${reqSingle.lockReason})` : ''}`,
+              severity: 'info',
+              targetUrl: '/reservas',
+              link: '/reservas',
+            });
+          } catch (_) {}
+        }
+
+        if (getReservationAssistantConfig(db).notifyAdminOnPreReservation && !context.runtime?.suppressExternalSend) {
+          try {
+            await notifyAdminWhatsApp({
+              nivel_urgencia: 'BAIXA',
+              categoria: 'PRE_RESERVA_CRIADA_ASSISTENTE',
+              hospede_nome: nomePagador,
+              telefone: context.telefone_remetente,
+              resumo:
+                `Pré-reserva *${codigoPreReserva}* gerada pelo Assistente de Reservas:\n` +
+                `• Flat ${newReservation.flatNumber}${reqSingle.shouldLockFlat ? ` (🔒 Travado: ${reqSingle.lockReason})` : ''}\n` +
+                `• Período: ${checkin} a ${checkout} (${diarias} diária(s)) | ${hospedes} pax | ${comCafe ? 'Com Café' : 'Sem Café'} | ${q.wantsTwin ? '2 Solteiro' : 'Cama Queen'}\n` +
+                `• Valor PIX: R$ ${valorTotal.toFixed(2)} | Cartão: R$ ${cardTotalAmount.toFixed(2)}${q.isCrmFixedRate ? ` (💎 Tarifa Fixa CRM: ${q.crmFixedTariff.entityName})` : ''}\n` +
+                `• Validade dinâmica: ${holdInfo.holdDurationLabel}`,
+              context,
+            });
+          } catch (_) {}
+        }
+
         if (typeof triggerImmediateWhatsApp === 'function' && !context.runtime?.suppressExternalSend) {
           try {
             await triggerImmediateWhatsApp(
@@ -3232,9 +3890,14 @@ export const gerarLinkReservaTool = {
       const notaCredenciamento = hospedePendente
         ? ' Avise também que, assim que o pagamento for confirmado, enviaremos automaticamente o link seguro de credenciamento para preencher os dados do hóspede antes do check-in.'
         : '';
+      const flatDisclosureInstruction = reqSingle.flatNumber
+        ? `Confirme que o *Flat ${selectedFlat.number}* solicitado foi separado e travado contra troca nesta pré-reserva.`
+        : reqSingle.hasSpecificRequirement
+          ? `Confirme que uma unidade atendendo ao requisito solicitado (${reqSingle.reasons.join(', ')}) foi separada e travada — NÃO informe o número específico do flat antes do pagamento (ele é revelado automaticamente após a confirmação).`
+          : `NÃO informe o número específico do flat antes do pagamento (ele é revelado automaticamente após a confirmação).`;
       const msg =
-        `Confirme de forma enxuta que a cotação e pré-reserva *${codigoPreReserva}* (1 flat) foram separadas por 30 minutos ${destinatarioResumo} (${checkin} a ${checkout}), ` +
-        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão) — NÃO informe o número específico do flat antes do pagamento (ele é revelado automaticamente após a confirmação). ` +
+        `Confirme de forma enxuta que a cotação e pré-reserva *${codigoPreReserva}* (1 flat) foram separadas com validade de *${holdInfo.holdDurationLabel}* ${destinatarioResumo} (${checkin} a ${checkout}), ` +
+        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ${flatDisclosureInstruction} ` +
         `A mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}${infoVeiculo}`;
 
       return {
@@ -3242,6 +3905,9 @@ export const gerarLinkReservaTool = {
         dados: {
           codigo_pre_reserva: codigoPreReserva,
           flat_number: String(selectedFlat.number || selectedFlat.id),
+          flat_travado: Boolean(reqSingle.shouldLockFlat),
+          motivo_trava_flat: reqSingle.lockReason || null,
+          tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
           nome_hospede: nomeTitular,
           reserva_para_terceiro: paraTerceiro,
           nome_solicitante: paraTerceiro ? nomeSolicitante : null,
@@ -3252,10 +3918,13 @@ export const gerarLinkReservaTool = {
           canal_reserva: 'WhatsApp',
           valor_total: valorTotal,
           valor_cartao: cardTotalAmount,
+          taxa_limpeza: cleaningFee,
           link_reserva: linkPagamento,
           chave_pix: chavePix,
           veiculo_vinculado: veiculoVinculado || null,
-          validade_bloqueio_minutos: 30,
+          validade_bloqueio_minutos: holdMinutes,
+          validade_bloqueio_label: holdInfo.holdDurationLabel,
+          hold_tier_reason: holdInfo.tierReason,
         },
         instrucao_para_ia: msg,
         instrucao_resposta_ia: msg,
@@ -8681,7 +9350,7 @@ export const enviarMidiaUnidadeTool = {
 
       const msg =
         `Apresente com entusiasmo o pacote de fotos reais dos nossos flats no Edifício Soho Residence (incluindo o link do catálogo completo em ${baseUrl}/reservar) ` +
-        `destacando que todos os apartamentos são climatizados, contam com Wi-Fi exclusivo, Smart TV 32", bancada de trabalho, cozinha com cooktop 2 bocas, cafeteira, sanduicheira, frigobar abastecido e acesso à cobertura com jacuzzi aquecida, vista panorâmica, saunas, sala de jogos e academia (observação: caso o cliente tenha perguntado por piscina ou micro-ondas, esclareça com naturalidade que não temos piscina nem micro-ondas, mas temos jacuzzi com água aquecida na cobertura).`;
+        `destacando que todos os apartamentos são climatizados, contam com Wi-Fi exclusivo, Smart TV, bancada de trabalho, cozinha com cooktop 2 bocas, cafeteira, sanduicheira, frigobar abastecido e acesso à cobertura com jacuzzi aquecida, vista panorâmica, saunas, sala de jogos e academia (observação: caso o cliente pergunte por piscina ou varanda, esclareça com naturalidade que não temos piscina nem varanda, mas temos jacuzzi aquecida na cobertura; caso pergunte por itens que variam por unidade como micro-ondas ou liquidificador, consulte \`consultar_flats_caracteristicas\`).`;
 
       return {
         status: 'SUCESSO_EXECUTADO',
@@ -9616,6 +10285,7 @@ export const vincularReservaPorCodigoTool = {
 };
 
 export const ALL_AGENT_TOOLS = [
+  consultarFlatsCaracteristicasTool,
   consultarDisponibilidadeTool,
   calcularOrcamentoTool,
   gerarLinkReservaTool,
@@ -9767,7 +10437,7 @@ export function ensureInstructionalToolResponse(actionName, rawResult) {
 export function buildStaticToolGuidelinesBlock() {
   return [
     `# DIRETRIZES OBRIGATÓRIAS DE TOOL CALLING`,
-    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para vincular reserva OTA/código enviado pelo hóspede (\`vincular_reserva_por_codigo\`), veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
+    `1. Intenção -> Ferramenta: Chame imediatamente a tool adequada antes de responder para características/comodidades dos flats como micro-ondas, cama inteira, andar ou flat específico (\`consultar_flats_caracteristicas\`), vincular reserva OTA/código enviado pelo hóspede (\`vincular_reserva_por_codigo\`), veículo/garagem/e-mail/telefone (\`atualizar_dados_hospede\`), datas (\`alterar_datas_reserva\`, \`estender_estadia\`), horários (\`solicitar_early_checkin\`, \`solicitar_late_checkout\`), disponibilidade (\`consultar_disponibilidade\`), cotação (\`calcular_orcamento\`), fotos (\`enviar_midia_unidade\`), reserva/PIX (\`gerar_link_reserva\`), cartão NFC (\`resolver_problema_cartao_nfc\`), visita (\`autorizar_visita_temporaria\`), cancelamento (\`processar_cancelamento\`), limpeza (\`solicitar_limpeza_extra\`), manutenção (\`abrir_chamado_manutencao\`), achados (\`consultar_achados_e_perdidos\`) ou NFS-e/recibo (\`gerenciar_nota_fiscal_nfse\`). Nunca mande o cliente cadastrar veículo no link se já enviou os dados aqui.`,
     `2. Continuidade Multi-Turn: Em respostas curtas a uma pergunta anterior (datas, placa/cor/flat do carro, confirmação de \`alerta_email_incorreto\` ou correção em \`alertas_telefone_hospede_invalido\`), acione imediatamente a tool correspondente.`,
     `3. Sem saudação repetida: Em conversa em andamento, não repita "Olá, [Nome]!" nem se reapresente.`,
     `4. Acesso: Exclusivamente por Cartão NFC na recepção 24h (nunca mencione senha de porta).`,

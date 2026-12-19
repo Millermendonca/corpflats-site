@@ -401,33 +401,43 @@ interface BotActionMeta {
 
 const BOT_ACTIONS_METADATA: BotActionMeta[] = [
   {
+    key: "consultar_flats_caracteristicas",
+    title: "Consultar Raio-X e Características dos Flats",
+    endpoint: "Tool: consultar_flats_caracteristicas",
+    method: "GET",
+    description: "Consulta sob demanda o padrão global dos flats e o Raio-X público (micro-ondas, liquidificador, ar Split/Janela, cama inteira vs 2 unidas, andar e flat específico) sem expor dados internos.",
+    iconName: "Building",
+    badgeText: "Raio-X Sob Demanda",
+    colorClass: "emerald"
+  },
+  {
     key: "consultar_disponibilidade",
     title: "Consultar Disponibilidade de Flats",
     endpoint: "Tool: consultar_disponibilidade",
     method: "GET",
-    description: "Consulta flats livres no período informado (check-in/check-out), capacidade e particularidades de cada unidade no PMS.",
+    description: "Consulta flats livres no período informado (check-in/check-out), capacidade e requisitos do Raio-X de cada unidade no PMS.",
     iconName: "Calendar",
     badgeText: "Comercial / Estadia",
     colorClass: "blue"
   },
   {
     key: "calcular_orcamento",
-    title: "Calcular Orçamento & Descontos (7d/15d/30d)",
+    title: "Calcular Orçamento, Tarifa Fixa CRM & Descontos",
     endpoint: "Tool: calcular_orcamento",
     method: "POST",
-    description: "Calcula diárias com café e sem café, aplicando descontos automáticos de duração (7+ dias: 10%, 15+ dias: 15%, 30+ dias: 25%).",
+    description: "Calcula diárias com e sem café (priorizando Tarifa Fixa Acordada do CRM PF/PJ quando existir, ou descontos 7d/15d/30d do mapa).",
     iconName: "Sliders",
-    badgeText: "Tariff Engine",
+    badgeText: "Tariff + CRM",
     colorClass: "emerald"
   },
   {
     key: "gerar_link_reserva",
-    title: "Criar Pré-Reserva 30min + PIX (2 Etapas)",
+    title: "Criar Pré-Reserva Dinâmica + Trava de Flat + PIX",
     endpoint: "Tool: gerar_link_reserva",
     method: "POST",
-    description: "Bloqueia o flat por 30 minutos no calendário após confirmação do plano pelo hóspede e fornece a chave PIX CNPJ.",
+    description: "Bloqueia o flat com validade dinâmica por ocupação/antecedência, trava o quarto automaticamente em pedidos específicos e gera PIX Inter/Cartão (ou aciona gestor para clientes faturados).",
     iconName: "QrCode",
-    badgeText: "Hold PMS + PIX",
+    badgeText: "Hold Dinâmico + PIX",
     colorClass: "purple"
   },
   {
@@ -962,10 +972,38 @@ export default function WhatsappAutomation() {
   const [aiTestAllowedPhones, setAiTestAllowedPhones] = useState("22998505276")
   const [loadingAiConfig, setLoadingAiConfig] = useState(false)
   const [savingAiConfig, setSavingAiConfig] = useState(false)
-  const [simMessage, setSimMessage] = useState("Olá, qual a senha do wifi?")
+  const [simMessage, setSimMessage] = useState("Quero reservar para 2 pessoas com café")
   const [simPhone, setSimPhone] = useState("22998505276")
+  const [simMode, setSimMode] = useState<"reservation_assistant" | "general">("reservation_assistant")
   const [simulatingAi, setSimulatingAi] = useState(false)
   const [simResult, setSimResult] = useState<any>(null)
+
+  // ─── Módulo Isolado: Assistente de Reservas (Independente da Sofia Geral) ──
+  const [reservationAssistantCfg, setReservationAssistantCfg] = useState<any>({
+    enabled: false,
+    testMode: true,
+    whitelist: ["22998505276"],
+    blacklist: [],
+    operate24h: true,
+    notifyAdminOnPreReservation: false,
+    sessionTtlMinutes: 120,
+    holdPolicy: {
+      scarcityMaxFlats: 2,
+      scarcityMinutes: 30,
+      mediumMaxFlats: 4,
+      mediumSameDayMinutes: 60,
+      mediumFutureMinutes: 120,
+      highSameDayMinutes: 120,
+      shortAdvanceMaxDays: 6,
+      shortAdvanceMinHours: 4,
+      midAdvanceMaxDays: 20,
+      midAdvanceHours: 48,
+      longAdvanceHours: 72
+    }
+  })
+  const [resAssistantWhitelistInput, setResAssistantWhitelistInput] = useState("22998505276")
+  const [savingResAssistant, setSavingResAssistant] = useState(false)
+  const [showResAssistantHoldEditor, setShowResAssistantHoldEditor] = useState(false)
 
   // ─── Central dos 7 Canais Independentes Z-API ────────────────────────────
   const [zapiChannels, setZapiChannels] = useState<Record<string, any>>({
@@ -1416,6 +1454,20 @@ export default function WhatsappAutomation() {
               listaNegraCliches: Array.isArray(tb.listaNegraCliches) ? tb.listaNegraCliches : prev.listaNegraCliches
             }))
           }
+          if (data.reservationAssistant || data.aiConfig?.reservationAssistant) {
+            const ra = data.reservationAssistant || data.aiConfig.reservationAssistant
+            setReservationAssistantCfg((prev: any) => ({
+              ...prev,
+              ...ra,
+              holdPolicy: {
+                ...(prev.holdPolicy || {}),
+                ...(ra.holdPolicy || {})
+              }
+            }))
+            if (Array.isArray(ra.whitelist)) {
+              setResAssistantWhitelistInput(ra.whitelist.join(", "))
+            }
+          }
         }
         setGeminiStatus({
           configured: Boolean(data.geminiConfigured),
@@ -1643,6 +1695,44 @@ export default function WhatsappAutomation() {
     }
   }
 
+  const handleSaveReservationAssistant = async () => {
+    try {
+      setSavingResAssistant(true)
+      const parsedWhitelist = resAssistantWhitelistInput
+        .split(/[,;\s\n]+/)
+        .map(s => s.replace(/\D/g, ""))
+        .filter(Boolean)
+      const payload = {
+        ...reservationAssistantCfg,
+        whitelist: parsedWhitelist.length > 0 ? parsedWhitelist : ["22998505276"]
+      }
+      const res = await fetch("/api/whatsapp/reservation-assistant/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      })
+      const data = await res.json()
+      if (res.ok && data.success) {
+        if (data.reservationAssistant) {
+          setReservationAssistantCfg(data.reservationAssistant)
+          setResAssistantWhitelistInput((data.reservationAssistant.whitelist || ["22998505276"]).join(", "))
+        }
+        toast({
+          title: payload.enabled ? "Assistente de Reservas Salvo e Ativo!" : "Assistente de Reservas Salvo (Pausado)",
+          description: payload.testMode
+            ? `Operando em Modo Teste independente (Whitelist: ${(payload.whitelist || []).join(", ")}).`
+            : "Operando em Produção independente da Sofia geral (24h)."
+        })
+      } else {
+        toast({ title: "Erro ao salvar Assistente de Reservas", description: data.error || "Falha na requisição", variant: "destructive" })
+      }
+    } catch (err: any) {
+      toast({ title: "Erro ao salvar", description: err.message, variant: "destructive" })
+    } finally {
+      setSavingResAssistant(false)
+    }
+  }
+
   const handleSimulateAi = async () => {
     if (!simMessage.trim()) return
     try {
@@ -1651,7 +1741,7 @@ export default function WhatsappAutomation() {
       const res = await fetch("/api/whatsapp/ai-simulate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: simMessage, phone: simPhone })
+        body: JSON.stringify({ message: simMessage, phone: simPhone, mode: simMode })
       })
       const data = await res.json()
       if (data.success) {
@@ -2711,7 +2801,7 @@ export default function WhatsappAutomation() {
         const sufCard = nightsPrev > 1 ? ` _(média de ${avgCard}/diária)_` : ""
         return `• PIX (-5%): *${fmtPixP}*${sufPix}\n• Cartão de Crédito: *${fmtCardP}*${sufCard}`
       })(),
-      "{{aviso_validade_pre_reserva}}": `\n⏰ *Prazo da pré-reserva:* válida até *hoje às 16:00 (2 horas)*. Após esse prazo, a disponibilidade é liberada automaticamente.`,
+      "{{aviso_validade_pre_reserva}}": `\n⏰ *Prazo:* válida até *hoje às 16:00 (2 horas)* (após, a disponibilidade é liberada).`,
       "{{validade_pre_reserva}}": "hoje às 16:00 (2 horas)",
       "{{tempo_restante_pre_reserva}}": "30 minutos",
       "{{cabecalho_confirmacao_pagamento}}": `Seu pagamento de *${fmtPaid || fmtTotal}* (*PIX*) foi confirmado e sua reserva na *CorpFlats* está garantida!`,
@@ -2727,7 +2817,7 @@ export default function WhatsappAutomation() {
       "{{chave_pix}}": "47.964.813/0001-65",
       "{{titular_pix}}": "CorpFlats Hospedagem",
       "{{instrucao_saldo}}": pendingAmount > 0 ? `ℹ️ *Aviso de Pagamento:* Resta o saldo de ${fmtPending} a acertar no check-in.` : "",
-      "{{instrucao_pagamento}}": `Para confirmar sua reserva, use os botões abaixo:`,
+      "{{instrucao_pagamento}}": `Para confirmar, use os botões abaixo:`,
       "{{canal_reserva}}": formatReservationChannelLabel(targetRes),
       "{{nome_hotel}}": "CorpFlats - Soho Residence",
       "{{endereco_hotel}}": "Rua Conselheiro Otaviano, 209 - Centro, Campos dos Goytacazes - RJ",
@@ -4367,6 +4457,242 @@ export default function WhatsappAutomation() {
         {aiSubTab === "behavior" && (
           <div className="space-y-6 animate-in fade-in-50 duration-200">
             <div className="space-y-6">
+              {/* CARD DEDICADO: MÓDULO ISOLADO — ASSISTENTE DE RESERVAS (IDENTIDADE VISUAL CORPFLATS) */}
+              <Card className="border border-[#C5A059]/45 shadow-md rounded-2xl overflow-hidden bg-card">
+                <CardHeader className="bg-gradient-to-br from-[#091E26] via-[#0F3D4C] to-[#091E26] text-white border-b border-[#C5A059]/35 pb-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="shrink-0 mt-0.5">
+                        <CorpFlatsIcon className="w-9 h-9" />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#E5C98B] bg-[#C5A059]/15 border border-[#C5A059]/35 px-2 py-0.5 rounded-full">
+                            Módulo Isolado • 24h
+                          </span>
+                          <Badge
+                            variant="outline"
+                            className={
+                              reservationAssistantCfg.enabled
+                                ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40 text-[10px]"
+                                : "bg-white/10 text-slate-200 border-white/20 text-[10px]"
+                            }
+                          >
+                            {reservationAssistantCfg.enabled
+                              ? reservationAssistantCfg.testMode
+                                ? "Ativo • Modo Teste"
+                                : "Ativo • Produção"
+                              : "Desativado"}
+                          </Badge>
+                        </div>
+                        <CardTitle className="text-base font-extrabold tracking-tight text-white">
+                          Assistente de Reservas (Sofia Reservas)
+                        </CardTitle>
+                        <CardDescription className="text-xs text-slate-200/85 leading-relaxed">
+                          Opera 100% independente da Sofia geral — atende solicitações de reserva, coleta os 4 itens obrigatórios, consulta o Raio-X dos flats sob demanda (travando o quarto em pedidos específicos), aplica Tarifa Fixa do CRM e cria pré-reservas com validade dinâmica.
+                        </CardDescription>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 bg-[#091E26]/80 px-3.5 py-2 rounded-xl border border-[#C5A059]/45 shrink-0 self-start sm:self-center">
+                      <Label
+                        htmlFor="res-assistant-toggle"
+                        className="text-xs font-extrabold text-[#E5C98B] cursor-pointer whitespace-nowrap"
+                      >
+                        {reservationAssistantCfg.enabled ? "LIGADO" : "DESLIGADO"}
+                      </Label>
+                      <Switch
+                        id="res-assistant-toggle"
+                        checked={Boolean(reservationAssistantCfg.enabled)}
+                        onCheckedChange={checked =>
+                          setReservationAssistantCfg((prev: any) => ({ ...prev, enabled: checked }))
+                        }
+                      />
+                    </div>
+                  </div>
+                </CardHeader>
+
+                <CardContent className="p-4 sm:p-5 space-y-4">
+                  {/* Controles Independentes: Modo Teste, Whitelist, 24h e Alerta Gestor */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="p-3.5 rounded-xl border border-[#C5A059]/30 bg-[#0F3D4C]/[0.03] dark:bg-[#091E26]/60 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor="res-assistant-testmode" className="text-xs font-bold text-[#091E26] dark:text-[#E5C98B] cursor-pointer">
+                            Modo Teste Próprio (Whitelist Independente)
+                          </Label>
+                          <p className="text-[11px] text-muted-foreground">
+                            Quando ligado, o Assistente de Reservas responde apenas aos números abaixo, sem depender da Sofia geral.
+                          </p>
+                        </div>
+                        <Switch
+                          id="res-assistant-testmode"
+                          checked={Boolean(reservationAssistantCfg.testMode)}
+                          onCheckedChange={checked =>
+                            setReservationAssistantCfg((prev: any) => ({ ...prev, testMode: checked }))
+                          }
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-[11px] font-semibold text-muted-foreground">
+                          Telefones Autorizados no Modo Teste (separados por vírgula)
+                        </Label>
+                        <Input
+                          value={resAssistantWhitelistInput}
+                          onChange={e => setResAssistantWhitelistInput(e.target.value)}
+                          placeholder="Ex: 22998505276"
+                          className="h-9 text-xs font-mono rounded-xl"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-3.5 rounded-xl border border-border bg-muted/20 space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <Label htmlFor="res-assistant-24h" className="text-xs font-bold text-foreground cursor-pointer">
+                            Operação 24h (Prioridade sobre Triagem Noturna)
+                          </Label>
+                          <p className="text-[11px] text-muted-foreground">
+                            Responde pedidos de reserva mesmo de madrugada, antes da triagem determinística offline.
+                          </p>
+                        </div>
+                        <Switch
+                          id="res-assistant-24h"
+                          checked={reservationAssistantCfg.operate24h !== false}
+                          onCheckedChange={checked =>
+                            setReservationAssistantCfg((prev: any) => ({ ...prev, operate24h: checked }))
+                          }
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-2 border-t border-border/60">
+                        <div>
+                          <Label htmlFor="res-assistant-admin-alert" className="text-xs font-bold text-foreground cursor-pointer">
+                            Alertar WhatsApp do Gestor ao gerar Pré-Reserva
+                          </Label>
+                          <p className="text-[11px] text-muted-foreground">
+                            Opcional (a notificação no painel administrativo fica sempre ativa).
+                          </p>
+                        </div>
+                        <Switch
+                          id="res-assistant-admin-alert"
+                          checked={Boolean(reservationAssistantCfg.notifyAdminOnPreReservation)}
+                          onCheckedChange={checked =>
+                            setReservationAssistantCfg((prev: any) => ({ ...prev, notifyAdminOnPreReservation: checked }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Régua Dinâmica de Validade da Pré-Reserva (Editável) */}
+                  <div className="rounded-xl border border-[#C5A059]/35 bg-[#F8FAFC] dark:bg-[#091E26]/50 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Clock className="w-4 h-4 text-[#C5A059]" />
+                        <div>
+                          <span className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B] block">
+                            Régua Dinâmica de Validade da Pré-Reserva (Ocupação + Antecedência)
+                          </span>
+                          <span className="text-[11px] text-muted-foreground block">
+                            1–{reservationAssistantCfg.holdPolicy?.scarcityMaxFlats ?? 2} flats: <strong>{reservationAssistantCfg.holdPolicy?.scarcityMinutes ?? 30} min</strong> • 3–{reservationAssistantCfg.holdPolicy?.mediumMaxFlats ?? 4} flats: <strong>{reservationAssistantCfg.holdPolicy?.mediumSameDayMinutes ?? 60}m/{reservationAssistantCfg.holdPolicy?.mediumFutureMinutes ?? 120}m</strong> • 5+ hoje: <strong>{reservationAssistantCfg.holdPolicy?.highSameDayMinutes ?? 120}m</strong> • 1–{reservationAssistantCfg.holdPolicy?.shortAdvanceMaxDays ?? 6}d: <strong>23:59</strong> • 7–{reservationAssistantCfg.holdPolicy?.midAdvanceMaxDays ?? 20}d: <strong>{reservationAssistantCfg.holdPolicy?.midAdvanceHours ?? 48}h</strong> • 21+d: <strong>{reservationAssistantCfg.holdPolicy?.longAdvanceHours ?? 72}h</strong>
+                          </span>
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShowResAssistantHoldEditor(v => !v)}
+                        className="h-8 text-[11px] rounded-xl border-[#C5A059]/45 text-[#0F3D4C] dark:text-[#E5C98B] gap-1"
+                      >
+                        {showResAssistantHoldEditor ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        {showResAssistantHoldEditor ? "Ocultar Faixas" : "Editar Faixas"}
+                      </Button>
+                    </div>
+
+                    {showResAssistantHoldEditor && (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5 pt-2.5 border-t border-[#C5A059]/25">
+                        {[
+                          { key: "scarcityMaxFlats", label: "Escassez (até N flats)" },
+                          { key: "scarcityMinutes", label: "Prazo Escassez (min)" },
+                          { key: "mediumMaxFlats", label: "Disp. Média (até N flats)" },
+                          { key: "mediumSameDayMinutes", label: "Média Hoje (min)" },
+                          { key: "mediumFutureMinutes", label: "Média Futuro (min)" },
+                          { key: "highSameDayMinutes", label: "5+ Flats Hoje (min)" },
+                          { key: "shortAdvanceMaxDays", label: "Curto Prazo 23:59 (até N dias)" },
+                          { key: "shortAdvanceMinHours", label: "Piso 23:59 (mín. horas)" },
+                          { key: "midAdvanceMaxDays", label: "Médio Prazo (até N dias)" },
+                          { key: "midAdvanceHours", label: "Prazo Médio (horas)" },
+                          { key: "longAdvanceHours", label: "Longo Prazo 21+d (horas)" }
+                        ].map(item => (
+                          <div key={item.key} className="space-y-1">
+                            <Label className="text-[10px] font-semibold text-muted-foreground">{item.label}</Label>
+                            <Input
+                              type="number"
+                              min={1}
+                              value={reservationAssistantCfg.holdPolicy?.[item.key] ?? ""}
+                              onChange={e =>
+                                setReservationAssistantCfg((prev: any) => ({
+                                  ...prev,
+                                  holdPolicy: {
+                                    ...(prev.holdPolicy || {}),
+                                    [item.key]: Number(e.target.value)
+                                  }
+                                }))
+                              }
+                              className="h-8 text-xs font-mono rounded-xl bg-background"
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Resumo das Regras Ativas + Botão Salvar */}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap gap-1.5 text-[10px]">
+                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
+                        ✓ 4 Perguntas Obrigatórias
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
+                        ✓ Raio-X Sob Demanda + Trava de Flat
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
+                        ✓ Tarifa Fixa CRM (PF/PJ)
+                      </span>
+                      <span className="px-2 py-1 rounded-lg bg-[#0F3D4C]/10 text-[#0F3D4C] dark:bg-[#C5A059]/15 dark:text-[#E5C98B] font-semibold">
+                        ✓ Proteção Faturado / Balcão
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setSimMode("reservation_assistant")
+                          setSimMessage("Quero reservar de 20 a 22 para 2 pessoas, algum flat tem micro-ondas?")
+                          setAiSubTab("simulator")
+                        }}
+                        className="h-9 text-xs font-bold rounded-xl border-[#C5A059]/50 text-[#0F3D4C] dark:text-[#E5C98B]"
+                      >
+                        <Play className="w-3.5 h-3.5 mr-1.5" />
+                        Testar no Simulador
+                      </Button>
+                      <Button
+                        type="button"
+                        onClick={handleSaveReservationAssistant}
+                        disabled={savingResAssistant}
+                        className="h-9 px-4 text-xs font-bold rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 gap-1.5"
+                      >
+                        {savingResAssistant ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                        Salvar Assistente de Reservas
+                      </Button>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+
               <Card className="border shadow-xs">
                 <CardHeader className="pb-3">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -4834,19 +5160,65 @@ export default function WhatsappAutomation() {
                 </CardDescription>
               </CardHeader>
               <CardContent className="p-5 space-y-4">
+                {/* Seletor de Modo do Simulador: Assistente de Reservas Isolado vs Sofia Geral */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/70 border border-[#C5A059]/35">
+                  <div>
+                    <span className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B] block">
+                      Modo de Simulação
+                    </span>
+                    <span className="text-[11px] text-muted-foreground block">
+                      Escolha se deseja simular o módulo isolado de Reservas ou a Sofia completa.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSimMode("reservation_assistant")}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        simMode === "reservation_assistant"
+                          ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                          : "bg-background text-foreground border-border hover:border-[#C5A059]/60"
+                      }`}
+                    >
+                      Assistente de Reservas (Isolado)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSimMode("general")}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${
+                        simMode === "general"
+                          ? "bg-[#091E26] text-[#E5C98B] border-[#C5A059]"
+                          : "bg-background text-foreground border-border hover:border-[#C5A059]/60"
+                      }`}
+                    >
+                      Sofia Geral
+                    </button>
+                  </div>
+                </div>
+
                 {/* Botões Rápidos de Perguntas Típicas */}
                 <div className="space-y-1.5">
                   <Label className="text-[11px] font-semibold text-slate-500">Perguntas Rápidas de Teste:</Label>
                   <div className="flex flex-wrap gap-1.5">
-                    {[
-                      "Qual a senha do wifi?",
-                      "Meu quarto já está pronto?",
-                      "Quero falar com uma pessoa",
-                      "Tem café da manhã?",
-                      "Qual o horário de check-out?",
-                      "Qual o endereço?",
-                      "Tem vaga de garagem?"
-                    ].map((q, idx) => (
+                    {(simMode === "reservation_assistant"
+                      ? [
+                          "Quanto tá a diária?",
+                          "Tem algum flat com micro-ondas disponível semana que vem?",
+                          "A cama de casal é inteira ou 2 de solteiro unidas?",
+                          "Quero reservar de 20 a 22 para 2 pessoas com café, cama queen",
+                          "Tem vaga no flat 712 com ar split?",
+                          "Vocês têm varanda ou piscina?"
+                        ]
+                      : [
+                          "Qual a senha do wifi?",
+                          "Meu quarto já está pronto?",
+                          "Quero falar com uma pessoa",
+                          "Tem café da manhã?",
+                          "Qual o horário de check-out?",
+                          "Qual o endereço?",
+                          "Tem vaga de garagem?"
+                        ]
+                    ).map((q, idx) => (
                       <button
                         key={idx}
                         type="button"
@@ -4884,19 +5256,19 @@ export default function WhatsappAutomation() {
                   type="button"
                   onClick={handleSimulateAi}
                   disabled={simulatingAi || !simMessage.trim()}
-                  className="w-full h-10 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs gap-2"
+                  className="w-full h-10 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 font-bold text-xs gap-2"
                 >
                   {simulatingAi ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                  Testar Resposta da IA
+                  {simMode === "reservation_assistant" ? "Testar Assistente de Reservas (Isolado)" : "Testar Resposta da Sofia Geral"}
                 </Button>
 
                 {/* Exibição do Resultado da Simulação */}
                 {simResult && (
                   <div className="space-y-3 pt-3 border-t mt-3">
                     <div className="flex items-center justify-between text-xs font-bold">
-                      <span className="flex items-center gap-1.5 text-blue-700 dark:text-blue-300">
+                      <span className="flex items-center gap-1.5 text-[#0F3D4C] dark:text-[#E5C98B]">
                         <Bot className="w-3.5 h-3.5" />
-                        Resposta Gerada pela Sofia:
+                        {simMode === "reservation_assistant" ? "Resposta do Assistente de Reservas:" : "Resposta Gerada pela Sofia:"}
                       </span>
                       <div className="flex items-center gap-1.5">
                         {simResult.shouldHandover && (
@@ -4904,8 +5276,12 @@ export default function WhatsappAutomation() {
                             🚨 Transbordo Detectado
                           </Badge>
                         )}
-                        <Badge variant="outline" className="text-[10px] py-0">
-                          {simResult.source === "gemini" ? `Gemini (${simResult.modelUsed})` : "Heurístico Local"}
+                        <Badge variant="outline" className="text-[10px] py-0 border-[#C5A059]/45">
+                          {simResult.source === "reservation_assistant_gemini"
+                            ? `Reservas • Gemini (${simResult.modelUsed})`
+                            : simResult.source === "gemini"
+                              ? `Gemini (${simResult.modelUsed})`
+                              : simResult.modelUsed || "Heurístico Local"}
                         </Badge>
                       </div>
                     </div>

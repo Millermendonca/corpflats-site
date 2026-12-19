@@ -4302,22 +4302,22 @@ export default function CrmGuests() {
                 <Switch checked={formAutoInvoice} onCheckedChange={setFormAutoInvoice} />
               </div>
 
-              {/* Tarifa Fixa Acordada (Hóspede PF — Ignora Mapa de Tarifas) */}
-              <div className="p-3 bg-amber-500/5 border border-amber-500/30 rounded-2xl space-y-2.5">
+              {/* Tarifa Fixa Acordada (Hóspede PF — Ignora Mapa de Tarifas no PMS e na Sofia) */}
+              <div className="p-3.5 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/75 border border-[#C5A059]/45 rounded-2xl space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div>
-                    <span className="text-xs font-bold text-amber-800 dark:text-amber-300 block">
-                      💎 Tarifa Fixa Acordada (Ignora Mapa de Tarifas)
+                    <span className="text-xs font-extrabold text-[#091E26] dark:text-[#E5C98B] block">
+                      💎 Tarifa Fixa Acordada (PMS + Assistente de Reservas Sofia)
                     </span>
                     <span className="text-[10px] text-muted-foreground block">
-                      Quando ativa, ao selecionar este cliente em reservas diretas já preenche diária e limpeza fixas automaticamente
+                      Ignora o Mapa de Tarifas tanto no PMS quanto nas cotações/pré-reservas da Sofia pelo WhatsApp (diária e limpeza integradas a Pagamentos e NFS-e).
                     </span>
                   </div>
                   <Switch checked={formHasFixedRate} onCheckedChange={setFormHasFixedRate} />
                 </div>
 
                 {formHasFixedRate && (
-                  <div className="pt-2 border-t border-amber-500/20 space-y-2">
+                  <div className="pt-2 border-t border-[#C5A059]/25 space-y-2">
                     <div className="grid grid-cols-2 gap-2">
                       <div className="space-y-1">
                         <Label className="text-[11px] font-bold">Diária Fixa (R$) *</Label>
@@ -4328,7 +4328,7 @@ export default function CrmGuests() {
                           value={formFixedDailyRate}
                           onChange={e => setFormFixedDailyRate(e.target.value)}
                           placeholder="Ex: 200"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                       <div className="space-y-1">
@@ -4339,8 +4339,8 @@ export default function CrmGuests() {
                           step="0.01"
                           value={formFixedCleaningFee}
                           onChange={e => setFormFixedCleaningFee(e.target.value)}
-                          placeholder="Ex: 20 (0 = isento)"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          placeholder="Vazio ou 0 = isento (não cobra)"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                     </div>
@@ -4354,7 +4354,7 @@ export default function CrmGuests() {
                           value={formFixedDailyRateDouble}
                           onChange={e => setFormFixedDailyRateDouble(e.target.value)}
                           placeholder="Vazio = mesmo valor"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                       <div className="space-y-1">
@@ -4365,8 +4365,8 @@ export default function CrmGuests() {
                           step="0.01"
                           value={formFixedBreakfastAddon}
                           onChange={e => setFormFixedBreakfastAddon(e.target.value)}
-                          placeholder="Vazio = sem acréscimo"
-                          className="h-8 text-xs rounded-xl font-mono"
+                          placeholder="Vazio = padrão sistema (0 = incluso)"
+                          className="h-8 text-xs rounded-xl font-mono bg-background"
                         />
                       </div>
                     </div>
@@ -4981,10 +4981,10 @@ export default function CrmGuests() {
                 <div className="flex items-center justify-between gap-2">
                   <div>
                     <div className="font-extrabold text-[#091E26] dark:text-[#E5C98B] text-xs">
-                      💎 Tarifa Corporativa Acordada (Ignora Mapa de Tarifas)
+                      💎 Tarifa Corporativa Acordada (PMS + Assistente de Reservas Sofia)
                     </div>
                     <span className="text-[10px] text-muted-foreground block">
-                      Configure valor fixo único, faixas por duração (ex: Goal Prime — 1 diária R$ 200 / 2+ diárias R$ 190) ou 1ª diária + demais. Na reserva, você ainda pode ajustar de R$ 10 em R$ 10 ou editar dia a dia.
+                      Ignora o Mapa de Tarifas no PMS e nas cotações da Sofia pelo WhatsApp (inclui solicitantes cadastrados na empresa). Configure valor fixo único, faixas por duração ou 1ª diária + demais; deixe limpeza vazia ou 0 para isentar.
                     </span>
                   </div>
                   <Switch checked={compHasFixedRate} onCheckedChange={setCompHasFixedRate} />

@@ -17,6 +17,10 @@ import { fileURLToPath } from "url";
 import { getSmtpConfig, createTransporter, sendEmailAsync, renderWhatsAppMirrorEmail, renderOtaRelayPlainTextEmail, isOtaRelayEmailAddress, parseEmailList, formatEmailList, getPrimaryEmail } from "./mail-service.mjs";
 import { getKnownGoogleReviewAuthors } from "./google-places-reviews-service.mjs";
 import {
+  getReservationAssistantConfig,
+  updateReservationAssistantConfig
+} from "./reservation-assistant-service.mjs";
+import {
   normalizeGeminiModel,
   isLegacyOrRestrictedGeminiModel,
   GEMINI_FLASH_MODEL,
@@ -25,6 +29,7 @@ import {
 import {
   getWhatsAppAiConfig,
   generateAiWhatsAppResponse,
+  generateIsolatedReservationAssistantResponse,
   processAiInboundMessage,
   reprocessRetroactiveVehicleForReservation,
   reprocessPendingEmailCorrectionsFromWhatsAppHistory,
@@ -969,19 +974,24 @@ Use os botões abaixo para acessar seu *Portal do Solicitante*:`,
     fixedTime: "",
     message: `Olá, *{{primeiro_nome_destinatario}}*! 👋
 
-Preparamos a cotação para a sua hospedagem na *{{nome_hotel}}* e já deixamos uma *pré-reserva* separada para você — basta concluir o pagamento para confirmar.
+Preparamos sua cotação na *{{nome_hotel}}* com uma *pré-reserva* separada — basta pagar para confirmar.
 
-📋 *Resumo da Cotação • {{numero_reserva}}*
-• *Entrada:* {{data_checkin}} (a partir das {{horario_checkin}})
-• *Saída:* {{data_checkout}} (até às {{horario_checkout}}) • {{num_diarias}} {{rotulo_diarias}}
-• *Acomodação:* {{qtd_flats}}
-• *Hóspedes:* {{qtd_pessoas}}
+📋 *Cotação • {{numero_reserva}}*
+• *Entrada:* {{data_checkin}} ({{horario_checkin}})
+• *Saída:* {{data_checkout}} ({{horario_checkout}}) • {{num_diarias}} {{rotulo_diarias}}
+• *Acomodação:* {{qtd_flats}} • {{qtd_pessoas}}
 • *Cama:* {{tipo_cama_cotacao}}
 • *Café da manhã:* {{status_cafe}}
 
 💰 *Valores*
 {{bloco_valores_cotacao}}
 {{aviso_validade_pre_reserva}}
+
+📌 *Regras Básicas*
+• Cancelamento grátis até 24h antes (14h); após, sem reembolso
+• 100% não fumante (incl. vapes) • Silêncio após 22h
+• Check-in Online obrigatório antes de retirar a chave (24h)
+• Sem pernoite de visitantes • 1 vaga rotativa grátis • Pets: cães até 10kg (R$ 40)
 
 {{instrucao_pagamento}}{{nota_cama_queen}}`,
     footer: "CorpFlats • Hospedagem Contemporânea",
@@ -3775,6 +3785,56 @@ export function evaluateZapiChannelPolicy(configOrOptions, maybeOptions = {}) {
       reasonCode: "invalid_phone",
       targetPhone: "",
       effectivePhone: ""
+    };
+  }
+
+  // 0. Canal Isolado: Assistente de Reservas (100% independente da Sofia geral `ai_agent` e da Régua `guest_schedule`)
+  if (
+    String(channelId || "").trim() === "reservation_assistant" ||
+    String(triggerEvent || "").trim() === "reservation_assistant_isolated"
+  ) {
+    const resAssistCfg = getReservationAssistantConfig(db || { zapiConfig: config });
+    if (!resAssistCfg.enabled) {
+      return {
+        allowed: false,
+        reason: "Assistente de Reservas isolado está desativado.",
+        reasonCode: "channel_paused",
+        blockedByChannelPause: true,
+        channelId: "reservation_assistant",
+        targetPhone: cleanPhone,
+        effectivePhone: cleanPhone
+      };
+    }
+    const isBlacklistedRa = (resAssistCfg.blacklist || []).some((b) => matchClientPhone(b, cleanPhone));
+    if (isBlacklistedRa) {
+      return {
+        allowed: false,
+        reason: "Número na Blacklist do Assistente de Reservas.",
+        reasonCode: "blacklisted",
+        channelId: "reservation_assistant",
+        targetPhone: cleanPhone,
+        effectivePhone: cleanPhone
+      };
+    }
+    if (resAssistCfg.testMode && !bypassTestMode && !isDeveloperPhone(cleanPhone, db)) {
+      const isWhitelistedRa = (resAssistCfg.whitelist || []).some((w) => matchClientPhone(w, cleanPhone));
+      if (!isWhitelistedRa) {
+        return {
+          allowed: false,
+          reason: "Modo Teste do Assistente de Reservas ativo: número fora da Whitelist.",
+          reasonCode: "test_mode_blocked",
+          channelId: "reservation_assistant",
+          targetPhone: cleanPhone,
+          effectivePhone: cleanPhone
+        };
+      }
+    }
+    return {
+      allowed: true,
+      channelId: "reservation_assistant",
+      targetPhone: cleanPhone,
+      effectivePhone: cleanPhone,
+      redirected: false
     };
   }
 
@@ -6783,7 +6843,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       if (activeExtHold && resStatus !== "pre_reserva" && resStatus !== "pendente") {
         avisoValidadePreReserva = `\n⏰ *Validade da diária extra:* até *${validadePreReserva}* (se expirar, a reserva original permanece confirmada).`;
       } else {
-        avisoValidadePreReserva = `\n⏰ *Prazo da pré-reserva:* válida até *${validadePreReserva}*. Após esse prazo, a disponibilidade é liberada automaticamente.`;
+        avisoValidadePreReserva = `\n⏰ *Prazo:* válida até *${validadePreReserva}* (após, a disponibilidade é liberada).`;
       }
     }
   }
@@ -6908,7 +6968,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   } else if (isFaturadoBoletoRes) {
     instrucaoPagamento = "Modalidade Faturado (Boleto Corporativo) — cobrança programada conforme prazo combinado.";
   } else if (paidAmount === 0) {
-    instrucaoPagamento = `Para confirmar sua reserva, use os botões abaixo:${inlineValidityFallback}`;
+    instrucaoPagamento = `Para confirmar, use os botões abaixo:${inlineValidityFallback}`;
   } else if (paidAmount > 0 && pendingAmount > 0) {
     instrucaoPagamento = `Pagamento parcial de *${formatCurrency(paidAmount)}* recebido. Para quitar o saldo e confirmar sua reserva, use os botões abaixo:${inlineValidityFallback}`;
   } else {
@@ -7538,6 +7598,10 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   }
   if (reservation._isPreReservationUpdate) {
     rendered = rendered
+      .replace(
+        /Preparamos sua cota[çc][aã]o na \*\{\{nome_hotel\}\}\* com uma \*pr[ée]-reserva\* separada — basta pagar para confirmar\./gi,
+        "Atualizamos sua cotação e *pré-reserva* na *{{nome_hotel}}* — basta pagar para confirmar."
+      )
       .replace(
         /Preparamos a cota[çc][aã]o para a sua hospedagem na \*\{\{nome_hotel\}\}\* e j[áa] deixamos uma \*pr[ée]-reserva\* separada para voc[êe] — basta concluir o pagamento para confirmar\./gi,
         "Atualizamos a cotação e a sua *pré-reserva* na *{{nome_hotel}}* — basta concluir o pagamento para confirmar."
@@ -14198,7 +14262,7 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
   const needsConcisePaymentButtonsOnlyMigration = !db.zapiConfig.concisePaymentButtonsOnlyMigration20261207;
   const needsUxOverhaulMigration = !db.zapiConfig.whatsappUxOverhaulMigration20261207;
   const needsGuestCountAndBedMigration = !db.zapiConfig.reservationGuestBedMigration20261218;
-  const needsPreResQuoteMigration = !db.zapiConfig.preResQuoteApproachMigration20261218;
+  const needsPreResQuoteMigration = !db.zapiConfig.preResQuoteApproachMigration20261219;
 
   if (needsPreCheckinNoCallMigration && Array.isArray(db.whatsappTemplates)) {
     const defPreComp = DEFAULT_WHATSAPP_TEMPLATES.find(t => t.id === "tpl_pre_checkin_completed");
@@ -14486,6 +14550,7 @@ export function ensureCorpFlatsBootMigrations(db, saveDatabase = null) {
     db.zapiConfig.whatsappUxOverhaulMigration20261207 = true;
     db.zapiConfig.reservationGuestBedMigration20261218 = true;
     db.zapiConfig.preResQuoteApproachMigration20261218 = true;
+    db.zapiConfig.preResQuoteApproachMigration20261219 = true;
     changed = true;
     if (typeof saveDatabase === "function") {
       saveDatabase();
@@ -18385,6 +18450,7 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     const db = getDb();
     ensureDbDefaults();
     const aiConfig = getWhatsAppAiConfig(db);
+    const reservationAssistant = getReservationAssistantConfig(db);
     const geminiKey = process.env.GEMINI_API_KEY || db.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
     const aiCh = db.zapiConfig?.channels?.ai_agent;
     const rawModel = aiConfig.preferredModel || db.whatsappAiSettings?.preferredModel || db.whatsappAiSettings?.geminiModel || GEMINI_REASONING_MODEL;
@@ -18393,17 +18459,40 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       success: true,
       aiConfig: {
         ...aiConfig,
+        reservationAssistant,
         preferredModel: resolvedModel,
         trainingBlocks: db.whatsappAiSettings?.trainingBlocks || null,
         testModeOnly: aiCh ? Boolean(aiCh.testMode) : (aiConfig.testModeOnly ?? true),
         testAllowedPhones: aiCh && Array.isArray(aiCh.whitelist) ? aiCh.whitelist.join(", ") : (aiConfig.testAllowedPhones || "22998505276")
       },
+      reservationAssistant,
       trainingBlocks: db.whatsappAiSettings?.trainingBlocks || null,
       geminiConfigured: Boolean(geminiKey),
       geminiModel: resolvedModel,
       preferredModel: resolvedModel,
       testModeOnly: aiCh ? Boolean(aiCh.testMode) : (aiConfig.testModeOnly ?? true),
       testAllowedPhones: aiCh && Array.isArray(aiCh.whitelist) ? aiCh.whitelist.join(", ") : (aiConfig.testAllowedPhones || "22998505276")
+    });
+  });
+
+  // 1.5. Endpoints dedicados do Módulo Isolado: Assistente de Reservas
+  app.get("/api/whatsapp/reservation-assistant/config", (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    res.json({
+      success: true,
+      reservationAssistant: getReservationAssistantConfig(db)
+    });
+  });
+
+  app.post("/api/whatsapp/reservation-assistant/config", (req, res) => {
+    const db = getDb();
+    ensureDbDefaults();
+    const updated = updateReservationAssistantConfig(db, req.body || {});
+    saveDatabase("reservation_assistant_config_updated");
+    res.json({
+      success: true,
+      reservationAssistant: updated
     });
   });
 
@@ -18452,6 +18541,9 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     if (updates.knowledgeBase && typeof updates.knowledgeBase === "object") {
       current.knowledgeBase = { ...current.knowledgeBase, ...updates.knowledgeBase };
     }
+    if (updates.reservationAssistant && typeof updates.reservationAssistant === "object") {
+      updateReservationAssistantConfig(db, updates.reservationAssistant);
+    }
 
     // Atualiza EXCLUSIVAMENTE o canal ai_agent, sem sobrescrever o testModeOnly da Régua (guest_schedule)
     if (updates.testModeOnly !== undefined) {
@@ -18478,31 +18570,47 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
     }
 
     saveDatabase();
-    res.json({ success: true, aiConfig: current });
+    res.json({
+      success: true,
+      aiConfig: current,
+      reservationAssistant: getReservationAssistantConfig(db)
+    });
   });
 
-  // 3. Simular resposta do Agente de IA (para testes no painel)
+  // 3. Simular resposta do Agente de IA (para testes no painel — suporta Sofia Geral e Assistente de Reservas Isolado)
   app.post("/api/whatsapp/ai-simulate", async (req, res) => {
     const db = getDb();
     ensureDbDefaults();
-    const { message, phone = "22998505276", history, quotedText = "", referenceMessageId = "" } = req.body;
+    const { message, phone = "22998505276", history, quotedText = "", referenceMessageId = "", mode = "general" } = req.body;
     if (!message || typeof message !== "string") {
       return res.status(400).json({ error: "Mensagem obrigatória para simulação." });
     }
 
     try {
-      const result = await generateAiWhatsAppResponse({
-        db,
-        phone,
-        messageText: message,
-        history: Array.isArray(history) ? history : [],
-        quotedText,
-        referenceMessageId,
-        isCopilot: true,
-        saveDatabase,
-        sendZapiMessage,
-        createNotification
-      });
+      const result = mode === "reservation_assistant"
+        ? await generateIsolatedReservationAssistantResponse({
+            db,
+            phone,
+            messageText: message,
+            history: Array.isArray(history) ? history : [],
+            quotedText,
+            isCopilot: true,
+            saveDatabase,
+            sendZapiMessage,
+            createNotification
+          })
+        : await generateAiWhatsAppResponse({
+            db,
+            phone,
+            messageText: message,
+            history: Array.isArray(history) ? history : [],
+            quotedText,
+            referenceMessageId,
+            isCopilot: true,
+            saveDatabase,
+            sendZapiMessage,
+            createNotification
+          });
       res.json({
         success: true,
         replyText: result.replyText,

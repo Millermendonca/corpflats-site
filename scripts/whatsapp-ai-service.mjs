@@ -32,6 +32,23 @@ import {
   GEMINI_REASONING_FALLBACK_CHAIN,
   GEMINI_INTERACTIONS_PROTOCOL
 } from "./gemini-interactions-client.mjs";
+import {
+  DEFAULT_RESERVATION_ASSISTANT_CONFIG,
+  RESERVATION_ASSISTANT_ALLOWED_TOOLS,
+  getReservationAssistantConfig,
+  updateReservationAssistantConfig,
+  buildSafeFlatsKnowledgeBlock,
+  resolveCrmFixedTariffForContact,
+  evaluateReservationAssistantGate,
+  buildReservationAssistantSystemPrompt
+} from "./reservation-assistant-service.mjs";
+
+export {
+  DEFAULT_RESERVATION_ASSISTANT_CONFIG,
+  RESERVATION_ASSISTANT_ALLOWED_TOOLS,
+  getReservationAssistantConfig,
+  updateReservationAssistantConfig
+};
 
 function buildOfficialNfseDraftForReservation(db, options = {}) {
   const isResObject =
@@ -410,7 +427,7 @@ RACIOCÍNIO E DIRETRIZES DE CONVERSAÇÃO:
     garageInfo: "Garagem rotativa gratuita no condomínio Soho (1 vaga coberta por flat, qualquer vaga livre). Para liberar sua entrada na portaria 24h, basta enviar aqui pelo WhatsApp a Placa, Modelo e Cor do veículo (que já cadastramos na hora) ou informar no Pré-Check-in Digital. Comporta veículos normais, SUVs e caminhonetes (altura do portão ~2,10m a 2,20m).",
     petPolicy: "Aceitamos exclusivamente cachorros de pequeno porte (até 10kg), no limite máximo de 2 cães por apartamento, mediante taxa de R$ 40,00 por cachorro por estadia.",
     smokingPolicy: "Ambiente 100% livre de fumo! É estritamente proibido fumar dentro dos apartamentos e nas áreas fechadas do edifício.",
-    amenities: "Flats climatizados com ar-condicionado, Smart TV 32\", Wi-Fi veloz individual em cada flat, tomadas 127V, bancada de trabalho, ferro de passar roupa (sem tábua), secador de cabelo, frigobar abastecido em parceria com a Anserve (autoatendimento via PIX/Cartão e 1 kit cortesia com Nespresso e doces por estadia), cozinha compacta com cooktop 2 bocas, cafeteira elétrica, sanduicheira, pratos, talheres, copos, taças e saca-rolhas (não dispomos de micro-ondas), enxoval completo de hotelaria e ducha aquecida.",
+    amenities: "Flats climatizados com ar-condicionado (Split ou Janela conforme unidade no Raio-X), Smart TV, Wi-Fi individual em cada flat, tomadas 127V, bancada de trabalho, sofá, guarda-roupa, cortina blackout, ferro de passar roupa (sem tábua), secador de cabelo, frigobar abastecido em parceria com a Anserve (autoatendimento via PIX/Cartão e 1 kit cortesia por estadia), cozinha compacta com cooktop 2 bocas, cafeteira elétrica, sanduicheira, pratos, talheres, copos, taças, panelas e saca-rolhas (micro-ondas e liquidificador disponíveis em unidades selecionadas conforme Raio-X; nenhum flat possui varanda, forno, air fryer, geladeira grande ou máquina de lavar), enxoval completo de hotelaria e ducha aquecida.",
     minibarInfo: "Os flats do Soho Residence contam com frigobar abastecido em parceria com a Anserve. O hóspede tem 1 kit de cortesia por estadia (cápsulas Nespresso e doces) e pode consumir bebidas geladas (cervejas, refrigerantes, águas) e snacks com autoatendimento e pagamento via PIX ou Cartão pelo link exclusivo da reserva.",
     leisureInfo: "Cobertura com jacuzzi aquecida, terraço com vista panorâmica, saunas seca e a vapor, academia climatizada e sala de jogos funcionando diariamente das 06:00 às 22:00, exclusivo para hóspedes cadastrados (o edifício não possui piscina; não é permitida a entrada de visitantes na cobertura e é proibido vidro na área molhada).",
     cancellationPolicy: "Cancelamento gratuito com 100% de reembolso até 24 horas antes das 14:00 do dia do check-in. Faltando menos de 24 horas para o check-in, é cobrado 100% do valor da reserva.",
@@ -1203,6 +1220,7 @@ export function getBotActionsSettings(db) {
         solicitar_late_checkout: s.allowedActions?.solicitar_late_checkout !== false,
         alterar_datas_reserva: s.allowedActions?.alterar_datas_reserva !== false,
         notificar_administrador: s.allowedActions?.notificar_administrador !== false,
+        consultar_flats_caracteristicas: s.allowedActions?.consultar_flats_caracteristicas !== false,
         consultar_disponibilidade: s.allowedActions?.consultar_disponibilidade !== false,
         calcular_orcamento: s.allowedActions?.calcular_orcamento !== false,
         gerar_link_reserva: s.allowedActions?.gerar_link_reserva !== false,
@@ -1245,6 +1263,7 @@ export function getBotActionsSettings(db) {
       solicitar_late_checkout: true,
       alterar_datas_reserva: true,
       notificar_administrador: true,
+      consultar_flats_caracteristicas: true,
       consultar_disponibilidade: true,
       calcular_orcamento: true,
       gerar_link_reserva: true,
@@ -4817,11 +4836,13 @@ export async function executeBotAction(db, actionName, args = {}) {
 
   // Ferramentas semânticas do registro oficial `src/agent/tools/` (Lei 3 e Lei 4)
   if (isRegisteredAgentTool(actionName)) {
+    const isIsolatedResAssistant = Boolean(args?._reservationAssistantMode);
     const bypassGlobalApiActions = Boolean(
-      args?._allowBypassGlobalApiActions &&
-      (actionName === "atualizar_dados_hospede" || actionName === "vincular_reserva_por_codigo")
+      (args?._allowBypassGlobalApiActions &&
+        (actionName === "atualizar_dados_hospede" || actionName === "vincular_reserva_por_codigo")) ||
+      (isIsolatedResAssistant && RESERVATION_ASSISTANT_ALLOWED_TOOLS.includes(actionName))
     );
-    if ((!settings.apiActionsEnabled && !bypassGlobalApiActions) || settings.allowedActions?.[actionName] === false) {
+    if ((!settings.apiActionsEnabled && !bypassGlobalApiActions) || (!isIsolatedResAssistant && settings.allowedActions?.[actionName] === false)) {
       const msgDisabled = settings.handoverMessage || "Esta ação do sistema está pausada ou requer atendimento humano.";
       return {
         status: "BLOQUEADO_PELA_REGRA",
@@ -4847,6 +4868,9 @@ export async function executeBotAction(db, actionName, args = {}) {
         createNotification: args.createNotification,
         conversation: args.conversation,
         selectFairShareFlat,
+        isReservationAssistantMode: isIsolatedResAssistant,
+        enforceReservationAssistantIntake: Boolean(args?.enforceReservationAssistantIntake || isIsolatedResAssistant),
+        suppressExternalSend: Boolean(args?.suppressExternalSend),
         triggerGarageEmailNotification: args.triggerGarageEmailNotification || globalThis.triggerGarageEmailNotification
       }
     });
@@ -4859,6 +4883,9 @@ export async function executeBotAction(db, actionName, args = {}) {
         createNotification: args.createNotification || sessionCtx.runtime?.createNotification,
         conversation: args.conversation || sessionCtx.runtime?.conversation,
         selectFairShareFlat: sessionCtx.runtime?.selectFairShareFlat || selectFairShareFlat,
+        isReservationAssistantMode: Boolean(isIsolatedResAssistant || sessionCtx.runtime?.isReservationAssistantMode),
+        enforceReservationAssistantIntake: Boolean(args?.enforceReservationAssistantIntake || isIsolatedResAssistant || sessionCtx.runtime?.enforceReservationAssistantIntake),
+        suppressExternalSend: Boolean(args?.suppressExternalSend || sessionCtx.runtime?.suppressExternalSend),
         triggerGarageEmailNotification: args.triggerGarageEmailNotification || sessionCtx.runtime?.triggerGarageEmailNotification || globalThis.triggerGarageEmailNotification
       };
       Object.defineProperty(sessionCtx, "runtime", {
@@ -5890,13 +5917,9 @@ export function buildDynamicSystemInstruction(aiConfig, dbOrContext, contextOrDb
   }
 
   let flatsCatalogSection = "";
-  const activeFlats = (db?.flats || []).filter(f => f.isActive !== false);
+  const activeFlats = (db?.flats || []).filter(f => f && f.isActive !== false);
   if (activeFlats.length > 0) {
-    const flatsDesc = activeFlats.map(f => {
-      const info = getFlatAmenitiesInfo(f);
-      return `• Flat ${f.number}: Cama: ${info.bedLabel} | Ar: ${info.airConditionerLabel} | Micro-ondas: ${info.hasMicrowave ? "Sim" : "Não"}${info.tags.length ? ` | Tags: [${info.tags.join(", ")}]` : ""}${f.notes ? ` | Obs: ${f.notes}` : ""}`;
-    }).join("\n");
-    flatsCatalogSection = `\n[CATÁLOGO DE FLATS, TAGS E PARTICULARIDADES DOS QUARTOS (CORPFLATS)]\n${flatsDesc}\n- Sofia tem conhecimento pleno das particularidades de cada flat (ar split vs janela, micro-ondas, cama de casal vs solteiro) para responder com precisão ao hóspede ou filtrar flats ideais.\n`;
+    flatsCatalogSection = `\n${buildSafeFlatsKnowledgeBlock(db)}\n`;
   }
 
   return { toneSection, guidelinesSection, flatsCatalogSection };
@@ -9426,7 +9449,8 @@ export async function callGeminiAi({
   thinkingLevel = null,
   maxOutputTokensOverride = null,
   telemetryModule = "sofia_whatsapp",
-  allowBypassGlobalApiActionsForTools = []
+  allowBypassGlobalApiActionsForTools = [],
+  toolRuntimeFlags = null
 }) {
   if (!apiKey) return { ok: false, error: "Sem chave Gemini" };
 
@@ -9618,7 +9642,8 @@ export async function callGeminiAi({
               createNotification,
               conversation,
               guestContext,
-              ...(allowBypassGlobal ? { _allowBypassGlobalApiActions: true } : {})
+              ...(allowBypassGlobal ? { _allowBypassGlobalApiActions: true } : {}),
+              ...(toolRuntimeFlags && typeof toolRuntimeFlags === "object" ? toolRuntimeFlags : {})
             });
           } catch (actErr) {
             actionResult = {
@@ -18263,6 +18288,425 @@ export async function tryOfflineDeterministicAutoTriage({
   };
 }
 
+/**
+ * Classificação ultraleve (Gemini Flash-Lite) para mensagens ambíguas de leads quando o Assistente de Reservas
+ * isolado está ativo e a Sofia geral está desativada (Lei 1: não depender somente de regex).
+ */
+async function classifyAmbiguousReservationIntentWithLlm({ messageText, history = [], apiKey, aiClientMock = null }) {
+  if (typeof aiClientMock?.classifyReservationIntent === "function") {
+    try {
+      const res = await aiClientMock.classifyReservationIntent({ messageText, history });
+      return Boolean(res?.isReservationIntent ?? res);
+    } catch (_) {
+      return false;
+    }
+  }
+  if (!apiKey) return false;
+  try {
+    const recentMsgs = (Array.isArray(history) ? history : [])
+      .slice(-4)
+      .map((m) => `${m.fromMe ? "Hotel" : "Contato"}: ${String(m.text || "").slice(0, 140)}`)
+      .join("\n");
+    const prompt = [
+      `Classifique se a mensagem abaixo demonstra interesse em fazer uma reserva, consultar disponibilidade, saber preço/diárias, ou tirar dúvida pré-reserva sobre hospedagem/flats.`,
+      `Responda EXCLUSIVAMENTE em JSON válido: {"isReservationIntent": true|false, "reason": "curto"}`,
+      recentMsgs ? `Histórico recente:\n${recentMsgs}` : "",
+      `Mensagem atual: "${String(messageText || "").slice(0, 400)}"`
+    ].filter(Boolean).join("\n");
+    const res = await createGeminiInteraction({
+      apiKey,
+      model: GEMINI_LITE_MODEL,
+      input: [{ type: "user_input", content: [{ type: "text", text: prompt }] }],
+      thinkingLevel: "minimal",
+      maxOutputTokens: 80,
+      timeoutMs: 8000,
+      telemetryModule: "sofia_reservation_intent_gate"
+    });
+    if (!res?.ok || !res.text) return false;
+    const match = String(res.text).match(/\{[\s\S]*\}/);
+    if (!match) return /"isReservationIntent"\s*:\s*true/i.test(res.text);
+    const parsed = JSON.parse(match[0]);
+    return Boolean(parsed?.isReservationIntent);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Gera uma resposta usando EXCLUSIVAMENTE o módulo isolado "Assistente de Reservas" (Sofia Reservas),
+ * com prompt dedicado, acesso seguro ao Raio-X dos flats, Tarifa Fixa do CRM, validade dinâmica
+ * e conjunto estrito das 6 ferramentas de reserva.
+ */
+export async function generateIsolatedReservationAssistantResponse({
+  db,
+  phone,
+  messageText,
+  quotedText = "",
+  history = [],
+  isCopilot = false,
+  saveDatabase = null,
+  sendZapiMessage = null,
+  createNotification = null,
+  conv: passedConv = null,
+  mediaInfo = null,
+  aiClientMock = null
+}) {
+  const aiConfig = getWhatsAppAiConfig(db);
+  const conv = passedConv || (db?.whatsappConversations || []).find((c) => {
+    const p = cleanWhatsAppPhone(c.phone);
+    const target = cleanWhatsAppPhone(phone);
+    return p && target && (p.endsWith(target.slice(-8)) || target.endsWith(p.slice(-8)));
+  });
+  const effectiveHistory = (history && Array.isArray(history) && history.length > 0)
+    ? history
+    : (conv?.messages || []);
+
+  const guestContext = buildGuestContext({ db, phone, history: effectiveHistory });
+  guestContext.history = effectiveHistory;
+  if (guestContext?.contextoSessao) {
+    const mergedRuntime = {
+      ...(guestContext.contextoSessao.runtime || {}),
+      db,
+      saveDatabase,
+      sendZapiMessage,
+      createNotification,
+      conversation: conv,
+      selectFairShareFlat,
+      isReservationAssistantMode: true,
+      enforceReservationAssistantIntake: true,
+      suppressExternalSend: Boolean(isCopilot),
+      triggerGarageEmailNotification: globalThis.triggerGarageEmailNotification
+    };
+    Object.defineProperty(guestContext.contextoSessao, "runtime", {
+      value: mergedRuntime,
+      enumerable: false,
+      writable: true,
+      configurable: true
+    });
+  }
+
+  // 1. Verifica pedido de atendente humano
+  const handoverCheck = detectHandoverIntent(messageText, aiConfig.handoverKeywords);
+  if (handoverCheck.shouldHandover) {
+    const handoverReply = `Com certeza! Já estou transferindo seu atendimento para a nossa equipe humana da recepção 🛎️. Um momento, por favor, logo alguém dará continuidade por aqui! 🙏`;
+    return {
+      ok: true,
+      shouldHandover: true,
+      matchedKeyword: handoverCheck.matchedKeyword,
+      replyText: handoverReply,
+      guestContext,
+      source: "reservation_assistant_handover",
+      modelUsed: "deterministic_handover"
+    };
+  }
+
+  // 2. Verifica Tarifa Fixa / Condição de Pagamento no CRM para injetar no prompt isolado
+  const crmFixedTariff = resolveCrmFixedTariffForContact(db, {
+    phone,
+    guestId: guestContext?.guestId ?? guestContext?.contextoSessao?.hospede?.id ?? null,
+    guestName: guestContext?.guestName || guestContext?.contextoSessao?.hospede?.nome || ""
+  });
+
+  // 3. Restringe ferramentas exclusivamente às 6 tools do Assistente de Reservas
+  const stateDecls = getGeminiFunctionDeclarationsForState("COMERCIAL_VENDAS")
+    .filter((d) => RESERVATION_ASSISTANT_ALLOWED_TOOLS.includes(d.name));
+  const tools = stateDecls.length > 0 ? [{ functionDeclarations: stateDecls }] : [];
+
+  const systemPrompt = [
+    buildReservationAssistantSystemPrompt(db, aiConfig, crmFixedTariff),
+    buildStaticToolGuidelinesBlock(),
+    buildDynamicSessionStateBlock(guestContext.contextoSessao)
+  ].filter(Boolean).join("\n\n");
+
+  const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
+  const mediaContentBlocks = mediaInfo
+    ? await resolveInboundMediaForGemini(mediaInfo, { imageResolution: "medium", documentResolution: "low" })
+    : [];
+
+  const toolRuntimeFlags = {
+    _reservationAssistantMode: true,
+    _allowBypassGlobalApiActions: true,
+    enforceReservationAssistantIntake: true,
+    suppressExternalSend: Boolean(isCopilot)
+  };
+
+  if (apiKey || aiClientMock?.callGeminiAi) {
+    try {
+      const invokeGemini = typeof aiClientMock?.callGeminiAi === "function"
+        ? aiClientMock.callGeminiAi
+        : callGeminiAi;
+      const geminiRes = await invokeGemini({
+        apiKey,
+        systemInstruction: systemPrompt,
+        prompt: messageText,
+        quotedText,
+        history: effectiveHistory,
+        db,
+        tools,
+        requesterRole: "guest",
+        requesterPhone: phone,
+        saveDatabase,
+        sendZapiMessage,
+        createNotification,
+        conversation: conv,
+        guestContext,
+        mediaContentBlocks,
+        role: "reasoning",
+        thinkingLevel: "low",
+        telemetryModule: "sofia_reservation_assistant",
+        allowBypassGlobalApiActionsForTools: RESERVATION_ASSISTANT_ALLOWED_TOOLS,
+        toolRuntimeFlags
+      });
+
+      if (geminiRes?.ok && geminiRes.functionCall && !geminiRes.functionResult) {
+        geminiRes.functionResult = await executeBotAction(db, geminiRes.functionCall.name, {
+          ...(geminiRes.functionCall.args || {}),
+          requesterRole: "guest",
+          requesterPhone: phone,
+          saveDatabase,
+          sendZapiMessage,
+          createNotification,
+          conversation: conv,
+          guestContext,
+          ...toolRuntimeFlags
+        });
+      }
+
+      if (geminiRes?.ok && geminiRes.text) {
+        return {
+          ok: true,
+          replyText: geminiRes.text,
+          guestContext,
+          crmFixedTariff,
+          shouldHandover: Boolean(geminiRes.functionCall?.name === "notificar_administrador"),
+          source: "reservation_assistant_gemini",
+          modelUsed: geminiRes.model || aiConfig.preferredModel || GEMINI_REASONING_MODEL,
+          functionCall: geminiRes.functionCall || null,
+          functionResult: geminiRes.functionResult || null,
+          geminiDiagnostics: geminiRes.geminiDiagnostics || null
+        };
+      }
+    } catch (err) {
+      console.warn("[Reservation Assistant Isolated] Falha na chamada Gemini:", err?.message || err);
+    }
+  }
+
+  // Contingência acolhedora determinística (se a API Gemini oscilar, coleta exatamente os 4 dados obrigatórios)
+  const fallbackReply =
+    `Olá! Sou a Sofia, assistente de reservas da CorpFlats (Edifício Soho Residence) 🏨✨\n\n` +
+    `Para eu consultar a disponibilidade real e te passar o valor exato, pode me informar por favor:\n` +
+    `• Datas de entrada (check-in) e saída (check-out)\n` +
+    `• Para quantas pessoas (1 ou 2 pessoas)\n` +
+    `• Com ou sem café da manhã\n` +
+    `• Se forem 2 pessoas, preferência por cama Queen ou 2 camas de solteiro`;
+
+  return {
+    ok: true,
+    replyText: fallbackReply,
+    guestContext,
+    crmFixedTariff,
+    shouldHandover: false,
+    source: "reservation_assistant_fallback",
+    modelUsed: "deterministic_intake_fallback",
+    functionCall: null,
+    functionResult: null
+  };
+}
+
+/**
+ * Executa o fluxo completo do módulo isolado "Assistente de Reservas" no webhook de WhatsApp,
+ * funcionando de forma 100% independente da Sofia geral (com switch, Modo Teste e Whitelist próprios).
+ */
+export async function tryProcessIsolatedReservationAssistant({
+  db,
+  conv = null,
+  cleanTarget,
+  incomingInfo,
+  isDev = false,
+  saveDatabase = null,
+  createNotification = null,
+  sendZapiMessage = null,
+  appendMessageFn = null,
+  aiClientMock = null
+}) {
+  const cfg = getReservationAssistantConfig(db);
+  if (!cfg.enabled) {
+    return { handled: false, reason: "reservation_assistant_disabled" };
+  }
+
+  const hasHumanOperator = Boolean(
+    !isDev &&
+    conv &&
+    conv.aiPaused !== false &&
+    hasHumanOperatorMessagesInConversation(conv, db)
+  );
+  const effectiveHistory = Array.isArray(conv?.messages) ? conv.messages : [];
+  const guestContext = buildGuestContext({ db, phone: cleanTarget, history: effectiveHistory });
+
+  const gate = evaluateReservationAssistantGate({
+    db,
+    conv,
+    cleanTarget,
+    incomingInfo,
+    guestContext,
+    isDev,
+    hasHumanOperator
+  });
+  if (!gate.eligible) {
+    // Se estava em sessão ativa e mudou para assunto estritamente operacional, encerra a sessão de reserva
+    if (gate.reason === "operational_non_booking_topic" && conv?.reservationAssistantSession?.active) {
+      conv.reservationAssistantSession.active = false;
+      conv.reservationAssistantSession.closedReason = "switched_to_operational_topic";
+      conv.reservationAssistantSession.updatedAt = new Date().toISOString();
+    }
+    return { handled: false, reason: gate.reason };
+  }
+
+  if (gate.needsLlmIntentCheck) {
+    const apiKey = process.env.GEMINI_API_KEY || db?.settings?.geminiApiKey || process.env.GOOGLE_AI_API_KEY;
+    const isBookingIntent = await classifyAmbiguousReservationIntentWithLlm({
+      messageText: incomingInfo.text,
+      history: effectiveHistory,
+      apiKey,
+      aiClientMock
+    });
+    if (!isBookingIntent) {
+      return { handled: false, reason: "llm_classified_non_booking" };
+    }
+  }
+
+  if (!conv && Array.isArray(db?.whatsappConversations)) {
+    conv = {
+      id: `conv_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      phone: cleanTarget,
+      name: incomingInfo.senderName || "Lead",
+      messages: [],
+      unreadCount: 0,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    db.whatsappConversations.push(conv);
+  }
+
+  const aiResult = await generateIsolatedReservationAssistantResponse({
+    db,
+    phone: cleanTarget,
+    messageText: incomingInfo.text,
+    quotedText: incomingInfo.quotedText || "",
+    history: effectiveHistory,
+    isCopilot: false,
+    saveDatabase,
+    sendZapiMessage,
+    createNotification,
+    conv,
+    mediaInfo: incomingInfo,
+    aiClientMock
+  });
+
+  if (!aiResult?.ok || !aiResult.replyText) {
+    return { handled: false, reason: "reservation_assistant_no_reply" };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (conv) {
+    if (aiResult.shouldHandover && !isDev) {
+      conv.reservationAssistantPaused = true;
+      conv.reservationAssistantSession = {
+        ...(conv.reservationAssistantSession || {}),
+        active: false,
+        closedReason: "handover_to_human",
+        updatedAt: nowIso
+      };
+    } else {
+      conv.reservationAssistantSession = {
+        active: true,
+        startedAt: conv.reservationAssistantSession?.startedAt || nowIso,
+        updatedAt: nowIso,
+        lastToolCalled: aiResult.functionCall?.name || conv.reservationAssistantSession?.lastToolCalled || null
+      };
+    }
+  }
+
+  // Suprime balão duplicado se `gerar_link_reserva` já disparou a régua oficial `pre_reservation_created` nos últimos 30s
+  const preResRulerAlreadySent = Boolean(
+    aiResult.functionCall?.name === "gerar_link_reserva" &&
+    aiResult.functionResult?.status === "SUCESSO_EXECUTADO" &&
+    (db?.whatsappHistory || []).some((h) => {
+      if (!h || h.triggerEvent !== "pre_reservation_created" || h.status !== "sent" || !h.sentAt) return false;
+      if (Date.now() - new Date(h.sentAt).getTime() >= 30000) return false;
+      const hDigits = String(h.guestPhone || h.phone || "").replace(/\D/g, "");
+      const sDigits = String(cleanTarget || "").replace(/\D/g, "");
+      return Boolean(hDigits && sDigits && hDigits.slice(-8) === sDigits.slice(-8));
+    })
+  );
+
+  if (!preResRulerAlreadySent) {
+    const aiConfig = getWhatsAppAiConfig(db);
+    const delaySec = typeof aiConfig.responseDelaySeconds === "number" ? aiConfig.responseDelaySeconds : 2;
+    const isTestEnv = process.env.NODE_ENV === "test" || delaySec === 0 || Boolean(aiClientMock);
+    const rawParagraphs = String(aiResult.replyText || "")
+      .split(/\n\s*\n/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    const balloons = rawParagraphs.length <= 3
+      ? (rawParagraphs.length > 0 ? rawParagraphs : [String(aiResult.replyText || "").trim()])
+      : [rawParagraphs[0], rawParagraphs[1], rawParagraphs.slice(2).join("\n\n")];
+
+    let lastSentId = "";
+    for (let i = 0; i < balloons.length; i++) {
+      const txt = balloons[i];
+      if (!txt) continue;
+      if (!isTestEnv && i > 0) {
+        await new Promise((r) => setTimeout(r, 700));
+      }
+      if (typeof sendZapiMessage === "function") {
+        const sendRes = await sendZapiMessage(db.zapiConfig, {
+          phone: cleanTarget,
+          message: txt,
+          channelId: "reservation_assistant",
+          recipientRole: "guest",
+          triggerEvent: "reservation_assistant_isolated",
+          bypassTestMode: isDev,
+          db
+        });
+        const sentId = sendRes?.data?.messageId || sendRes?.data?.zaapId || sendRes?.messageId || "";
+        if (sentId) lastSentId = String(sentId);
+      }
+    }
+
+    if (typeof appendMessageFn === "function") {
+      appendMessageFn(db, {
+        phone: cleanTarget,
+        senderName: `${aiConfig.agentName || "Sofia"} • Reservas`,
+        fromMe: true,
+        isBot: true,
+        isAi: true,
+        triggerEvent: "reservation_assistant_isolated",
+        text: aiResult.replyText,
+        type: "text",
+        status: "delivered",
+        timestamp: nowIso,
+        ...(lastSentId ? { messageId: lastSentId, zapiMessageId: lastSentId } : {})
+      });
+    }
+  }
+
+  if (typeof saveDatabase === "function") saveDatabase();
+
+  return {
+    handled: true,
+    processed: true,
+    mode: "reservation_assistant_isolated",
+    handover: Boolean(aiResult.shouldHandover),
+    replyText: aiResult.replyText,
+    source: aiResult.source,
+    modelUsed: aiResult.modelUsed,
+    functionCall: aiResult.functionCall || null,
+    functionResult: aiResult.functionResult || null,
+    preReservationRulerDispatched: preResRulerAlreadySent
+  };
+}
+
 export async function processAiInboundMessage({
   db,
   incomingInfo,
@@ -18501,6 +18945,30 @@ export async function processAiInboundMessage({
       }
     }
 
+    // Módulo Isolado: Assistente de Reservas (funciona 24h de forma 100% independente da Sofia geral,
+    // com Switch, Modo Teste e Whitelist próprios — tem prioridade sobre a triagem noturna determinística)
+    if (!incomingInfo.fromMe && !incomingInfo.isGroup) {
+      try {
+        const resAssistRes = await tryProcessIsolatedReservationAssistant({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          isDev,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock
+        });
+        if (resAssistRes?.handled) {
+          return resAssistRes;
+        }
+      } catch (err) {
+        console.warn("[Reservation Assistant Isolated] Erro ao processar mensagem com Sofia geral desativada:", err?.message || err);
+      }
+    }
+
     // #INS-111: Triagem determinística fora do expediente (0 tokens Gemini, cooldown 24h)
     // Garante acolhimento de leads noturnos (com link de reserva direta + instrução de identificação OTA)
     // e envio de link de Pré-Check-in Digital para hóspedes confirmados pendentes quando a Sofia está desativada.
@@ -18579,6 +19047,22 @@ export async function processAiInboundMessage({
       });
       if (testModeVehRes?.handled) {
         return testModeVehRes;
+      }
+
+      const testModeResAssist = await tryProcessIsolatedReservationAssistant({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        isDev: false,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock
+      });
+      if (testModeResAssist?.handled) {
+        return testModeResAssist;
       }
 
       let activePreResTestEval = null;
