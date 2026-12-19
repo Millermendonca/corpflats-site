@@ -11,7 +11,7 @@ import { PdfPreview } from "@/components/pdf-preview"
 import { 
   Building2, User, Phone, Mail, Camera, Upload, FileText, CheckCircle2, 
   MapPin, ShieldCheck, ArrowRight, ArrowLeft, PenTool, AlertCircle, AlertTriangle, Zap, Car,
-  Printer, Edit3, Share2, Eye, ZoomIn, Download, ExternalLink, MessageCircle, Clock, Calendar, Check, Ban, Lock, Award, KeyRound, Search, RefreshCw, Copy
+  Printer, Edit3, Share2, Eye, ZoomIn, Download, ExternalLink, MessageCircle, Clock, Calendar, Check, Ban, Lock, Award, KeyRound, Search, RefreshCw, Copy, Globe
 } from "lucide-react"
 import { getCurrentSession, saveSessionLocally } from "@/lib/auth-client"
 import { compressImage } from "@/lib/image-compression"
@@ -20,7 +20,7 @@ import { CorpFlatsIcon, CorpFlatsWordmark } from "@/components/brand-logo"
 import { PortalHeroPicture } from "@/components/portal-hero-picture"
 import { ConvertToRequesterBanner, ConvertToRequesterModal } from "@/components/convert-to-requester-modal"
 import { getRequesterDeviceToken, shouldBypassRequesterAutoRedirect } from "@/lib/requester-portal-memory"
-import { formatSmartPhone, formatCpfOrPassport, formatPhoneForWhatsAppCheck, isPlausibleCpfOrPassport } from "@/lib/phone-mask"
+import { formatSmartPhone, formatCpfOrPassport, formatPassport, formatPhoneForWhatsAppCheck, isPlausibleCpfOrPassport, isValidPassportNumber } from "@/lib/phone-mask"
 import {
   inspectSlotDuplicates,
   normalizeGuestDocumentForDuplicateCheck,
@@ -28,6 +28,35 @@ import {
   type GuestSlotCandidate,
 } from "@/lib/duplicate-guest-guard"
 import { useStableCallback } from "@/lib/render-freeze"
+
+const COMMON_COUNTRIES = [
+  "Reino Unido",
+  "Estados Unidos",
+  "Portugal",
+  "Argentina",
+  "Chile",
+  "Uruguai",
+  "Colômbia",
+  "Espanha",
+  "França",
+  "Itália",
+  "Alemanha",
+  "Países Baixos (Holanda)",
+  "Noruega",
+  "Canadá",
+  "México",
+  "Peru",
+  "Paraguai",
+  "Suíça",
+  "Bélgica",
+  "Irlanda",
+  "Japão",
+  "China",
+  "Índia",
+  "Austrália",
+  "África do Sul",
+  "Brasil"
+]
 
 const toDisplayDate = (val?: string | null): string => {
   if (!val) return ""
@@ -316,6 +345,9 @@ export default function GuestPreCheckin() {
   const [fullName, setFullName] = useState("")
   const [phone, setPhone] = useState("")
   const [email, setEmail] = useState("")
+  const [docType, setDocType] = useState<"CPF" | "Passaporte">("CPF")
+  const [country, setCountry] = useState("Brasil")
+  const isPassportDoc = docType === "Passaporte"
   const [document, setDocument] = useState("")
   const [birthDate, setBirthDate] = useState("")
   const [birthDateInput, setBirthDateInput] = useState("")
@@ -331,6 +363,86 @@ export default function GuestPreCheckin() {
   const numberInputRef = useRef<HTMLInputElement>(null)
   const [city, setCity] = useState("")
   const [state, setState] = useState("RJ")
+  const [stepError, setStepError] = useState<{ step: 1 | 2 | 3; message: string; field?: string } | null>(null)
+  const [checkingStep1, setCheckingStep1] = useState(false)
+
+  // Refs para rolagem suave e roteamento acessível de foco em caso de pendência/erro
+  const step1FullNameRef = useRef<HTMLInputElement>(null)
+  const step1DocRef = useRef<HTMLInputElement>(null)
+  const step1CountryRef = useRef<HTMLInputElement>(null)
+  const step1BirthRef = useRef<HTMLInputElement>(null)
+  const step1PhoneRef = useRef<HTMLInputElement>(null)
+  const step1EmailRef = useRef<HTMLInputElement>(null)
+  const step1StreetRef = useRef<HTMLInputElement>(null)
+  const step1OriginCityRef = useRef<HTMLInputElement>(null)
+  const step1DestCityRef = useRef<HTMLInputElement>(null)
+  const step1PlateRef = useRef<HTMLInputElement>(null)
+  const step1TravelSectionRef = useRef<HTMLDivElement>(null)
+  const step1MinorSectionRef = useRef<HTMLDivElement>(null)
+  const step2UploadSectionRef = useRef<HTMLDivElement>(null)
+  const step3SessionSectionRef = useRef<HTMLDivElement>(null)
+  const step3OtpSectionRef = useRef<HTMLDivElement>(null)
+  const step3OtpInputRef = useRef<HTMLInputElement>(null)
+  const step3SignatureSectionRef = useRef<HTMLDivElement>(null)
+  const step3LegalSectionRef = useRef<HTMLDivElement>(null)
+  const step3LegalCheckboxRef = useRef<HTMLInputElement>(null)
+  const stepErrorBannerRef = useRef<HTMLDivElement>(null)
+  const tokenRequestInFlightRef = useRef<Promise<string | null> | null>(null)
+
+  const reportStepError = (
+    targetStep: 1 | 2 | 3,
+    message: string,
+    targetEl?: HTMLElement | null,
+    field?: string
+  ) => {
+    setStepError({ step: targetStep, message, field })
+    if (typeof window === "undefined") return
+    window.requestAnimationFrame(() => {
+      const el = targetEl || stepErrorBannerRef.current
+      if (!el) return
+      try {
+        el.scrollIntoView({ behavior: "smooth", block: "center" })
+      } catch {}
+      try {
+        if (typeof (el as HTMLElement).focus === "function") {
+          ;(el as HTMLElement).focus({ preventScroll: true })
+        }
+      } catch {}
+    })
+  }
+
+  const clearStepError = (field?: string) => {
+    setStepError((prev) => {
+      if (!prev) return null
+      if (!field || !prev.field || prev.field === field) return null
+      return prev
+    })
+  }
+
+  const handleSelectDocType = (nextType: "CPF" | "Passaporte") => {
+    setDocType(nextType)
+    clearStepError("document")
+    clearStepError("country")
+    if (nextType === "Passaporte") {
+      setDocument((prev) => formatPassport(prev))
+      setCountry((prev) => (prev === "Brasil" ? "" : prev))
+      setOriginCountry((prev) => (prev === "Brasil" ? "" : prev))
+      if (state === "RJ" && !cep.trim() && !city.trim()) {
+        setState("")
+      }
+      if (originState === "RJ" && !originCity.trim()) {
+        setOriginState("")
+      }
+    } else {
+      setDocument((prev) => formatCpfOrPassport(prev))
+      setCountry("Brasil")
+      setOriginCountry("Brasil")
+      setDestinationCountry("Brasil")
+      if (!state) setState("RJ")
+      if (!originState) setOriginState("RJ")
+      if (!destinationState) setDestinationState("RJ")
+    }
+  }
   const [transportMethod, setTransportMethod] = useState("")
   // Qualquer opção de carro ou moto (inclui os valores legados "carro" / "moto") habilita o cadastro completo do veículo
   const isMotoTransport = ["moto", "Moto", "Moto própria", "Moto alugada"].includes(transportMethod)
@@ -366,6 +478,9 @@ export default function GuestPreCheckin() {
     calculatedAge?: number | null
     extractedName?: string
     extractedCpf?: string
+    extractedDocumentNumber?: string
+    documentNumberMatches?: boolean | null
+    extractedCountry?: string
     extractedCity?: string
     extractedState?: string
     extractedBirthDate?: string
@@ -1143,6 +1258,9 @@ export default function GuestPreCheckin() {
     fullName,
     phone,
     email,
+    docType,
+    nationality: country,
+    country,
     document,
     birthDate,
     birthDateInput,
@@ -1160,8 +1278,10 @@ export default function GuestPreCheckin() {
     estimatedArrivalTime,
     originCity,
     originState,
+    originCountry,
     destinationCity,
     destinationState,
+    destinationCountry,
     vehiclePlate,
     vehicleModel,
     vehicleBrand,
@@ -1287,10 +1407,33 @@ export default function GuestPreCheckin() {
       rawBirth = "1990-10-09"
     }
 
+    const rawSavedDocType = String(
+      currentG?.docType || (isTitular ? (res.guestDocType || guest.docType || "") : "")
+    ).trim()
+    const rawSavedCountry = String(
+      currentG?.country || currentG?.nationality || (isTitular ? (res.guestCountry || res.guestNationality || guest.country || guest.nationality || "") : "")
+    ).trim()
+    const cleanGPhoneDigits = String(gPhone || "").replace(/\D/g, "")
+    const isForeignPhoneHint = Boolean(
+      String(gPhone || "").trim().startsWith("+") && !cleanGPhoneDigits.startsWith("55")
+    )
+    const rawGDocTrim = String(gDoc || "").trim()
+    const rawGDocDigits = rawGDocTrim.replace(/\D/g, "")
+    const detectedPassportFromServer = Boolean(
+      rawSavedDocType.toLowerCase() === "passaporte" ||
+      rawSavedDocType.toLowerCase() === "passport" ||
+      (rawSavedCountry && !["brasil", "brazil", "br"].includes(rawSavedCountry.toLowerCase())) ||
+      /[A-Za-z]/.test(rawGDocTrim) ||
+      (rawGDocDigits.length >= 6 && rawGDocDigits.length <= 10 && !/^(\d)\1+$/.test(rawGDocDigits)) ||
+      (!rawGDocTrim && isForeignPhoneHint)
+    )
+
+    let nextDocType: "CPF" | "Passaporte" = detectedPassportFromServer ? "Passaporte" : "CPF"
+    let nextCountry = rawSavedCountry || (detectedPassportFromServer ? "" : "Brasil")
     let nextFullName = gName
     let nextPhone = formatSmartPhone(gPhone)
     let nextEmail = gEmail
-    let nextDocument = formatCpfOrPassport(gDoc)
+    let nextDocument = detectedPassportFromServer ? formatPassport(gDoc) : formatCpfOrPassport(gDoc)
     let nextBirthDate = toIsoDate(rawBirth)
     let nextBirthDateInput = toDisplayDate(rawBirth)
     let nextGender = currentG?.gender || (isTitular ? (guest.gender || res.gender || "masculino") : "masculino")
@@ -1300,7 +1443,7 @@ export default function GuestPreCheckin() {
     let nextComplement = currentG?.complement || (isTitular ? (guest.complement || res.guestComplement || "") : "") || ""
     let nextNeighborhood = currentG?.neighborhood || (isTitular ? (guest.neighborhood || res.guestNeighborhood || "") : "") || currentG?.bairro || ""
     let nextCity = currentG?.city || (isTitular ? (guest.city || res.guestCity || "") : "")
-    let nextState = currentG?.state || (isTitular ? (guest.state || res.guestState || "RJ") : "RJ")
+    let nextState = currentG?.state ?? (isTitular ? (guest.state ?? res.guestState ?? (detectedPassportFromServer ? "" : "RJ")) : (detectedPassportFromServer ? "" : "RJ"))
     let nextCep = currentG?.cep || (isTitular ? (guest.cep || res.guestCep || "") : "")
 
     // Dados da Viagem MTur (isolamento estrito: acompanhante não herda dados de estadia do titular automaticamente)
@@ -1308,9 +1451,11 @@ export default function GuestPreCheckin() {
     let nextTransportMethod = currentG?.transportMethod || (isTitular ? (guest.transportMethod || res.transportMethod || "") : "") || ""
     let nextEstimatedArrivalTime = currentG?.estimatedArrivalTime || (isTitular ? (res.estimatedArrivalTime || "") : "") || ""
     let nextOriginCity = currentG?.originCity || (isTitular ? (guest.originCity || res.originCity || "") : "") || ""
-    let nextOriginState = currentG?.originState || (isTitular ? (guest.originState || res.originState || "RJ") : "RJ") || "RJ"
+    let nextOriginState = currentG?.originState ?? (isTitular ? (guest.originState ?? res.originState ?? (detectedPassportFromServer ? "" : "RJ")) : (detectedPassportFromServer ? "" : "RJ"))
+    let nextOriginCountry = currentG?.originCountry || (isTitular ? (guest.originCountry || res.originCountry || (detectedPassportFromServer ? nextCountry : "Brasil")) : (detectedPassportFromServer ? nextCountry : "Brasil"))
     let nextDestinationCity = currentG?.destinationCity || (isTitular ? (guest.destinationCity || res.destinationCity || "") : "") || ""
-    let nextDestinationState = currentG?.destinationState || (isTitular ? (guest.destinationState || res.destinationState || "RJ") : "RJ") || "RJ"
+    let nextDestinationState = currentG?.destinationState ?? (isTitular ? (guest.destinationState ?? res.destinationState ?? (detectedPassportFromServer ? "" : "RJ")) : (detectedPassportFromServer ? "" : "RJ"))
+    let nextDestinationCountry = currentG?.destinationCountry || (isTitular ? (guest.destinationCountry || res.destinationCountry || "Brasil") : "Brasil")
 
     let nextMinorKinship = currentG?.minorKinship || "filho"
     let nextMinorAuthDocPhoto: string | null = currentG?.minorAuthDocUrl || null
@@ -1418,6 +1563,11 @@ export default function GuestPreCheckin() {
 
     // 1. Reconciliação Server-First: aplica campos do rascunho persistido no servidor (cross-device / pós-reload)
     if (serverDraft) {
+      if (hasDraftKey(serverDraft, "docType")) {
+        nextDocType = String(serverDraft.docType).toLowerCase() === "passaporte" ? "Passaporte" : "CPF"
+      }
+      if (hasDraftKey(serverDraft, "country")) nextCountry = String(serverDraft.country ?? "")
+      else if (hasDraftKey(serverDraft, "nationality")) nextCountry = String(serverDraft.nationality ?? "")
       if (hasDraftKey(serverDraft, "fullName")) nextFullName = String(serverDraft.fullName ?? "")
       if (hasDraftKey(serverDraft, "phone")) nextPhone = String(serverDraft.phone ?? "")
       if (hasDraftKey(serverDraft, "email")) nextEmail = String(serverDraft.email ?? "")
@@ -1435,15 +1585,17 @@ export default function GuestPreCheckin() {
       if (hasDraftKey(serverDraft, "complement")) nextComplement = String(serverDraft.complement ?? "")
       if (hasDraftKey(serverDraft, "neighborhood")) nextNeighborhood = String(serverDraft.neighborhood ?? "")
       if (hasDraftKey(serverDraft, "city")) nextCity = String(serverDraft.city ?? "")
-      if (hasDraftKey(serverDraft, "state") && serverDraft.state) nextState = String(serverDraft.state)
+      if (hasDraftKey(serverDraft, "state")) nextState = String(serverDraft.state ?? "")
       if (hasDraftKey(serverDraft, "address")) nextAddress = String(serverDraft.address ?? "")
       if (hasDraftKey(serverDraft, "travelReason")) nextTravelReason = String(serverDraft.travelReason ?? "")
       if (hasDraftKey(serverDraft, "transportMethod")) nextTransportMethod = String(serverDraft.transportMethod ?? "")
       if (hasDraftKey(serverDraft, "estimatedArrivalTime")) nextEstimatedArrivalTime = String(serverDraft.estimatedArrivalTime ?? "")
       if (hasDraftKey(serverDraft, "originCity")) nextOriginCity = String(serverDraft.originCity ?? "")
       if (hasDraftKey(serverDraft, "originState")) nextOriginState = String(serverDraft.originState ?? "")
+      if (hasDraftKey(serverDraft, "originCountry")) nextOriginCountry = String(serverDraft.originCountry ?? "")
       if (hasDraftKey(serverDraft, "destinationCity")) nextDestinationCity = String(serverDraft.destinationCity ?? "")
       if (hasDraftKey(serverDraft, "destinationState")) nextDestinationState = String(serverDraft.destinationState ?? "")
+      if (hasDraftKey(serverDraft, "destinationCountry")) nextDestinationCountry = String(serverDraft.destinationCountry ?? "")
       if (hasDraftKey(serverDraft, "vehiclePlate")) nextVehiclePlate = String(serverDraft.vehiclePlate ?? "")
       if (hasDraftKey(serverDraft, "vehicleModel")) nextVehicleModel = String(serverDraft.vehicleModel ?? "")
       if (hasDraftKey(serverDraft, "vehicleBrand")) nextVehicleBrand = String(serverDraft.vehicleBrand ?? "")
@@ -1556,6 +1708,11 @@ export default function GuestPreCheckin() {
           if (shouldApplyLocalText && validTextDraft) {
             hasNewerLocalEdits = true
             const draft = validTextDraft
+            if (hasDraftKey(draft, "docType")) {
+              nextDocType = String(draft.docType).toLowerCase() === "passaporte" ? "Passaporte" : "CPF"
+            }
+            if (hasDraftKey(draft, "country")) nextCountry = String(draft.country ?? "")
+            else if (hasDraftKey(draft, "nationality")) nextCountry = String(draft.nationality ?? "")
             if (hasDraftKey(draft, "fullName")) nextFullName = String(draft.fullName ?? "")
             if (hasDraftKey(draft, "phone")) nextPhone = String(draft.phone ?? "")
             if (hasDraftKey(draft, "email")) nextEmail = String(draft.email ?? "")
@@ -1573,15 +1730,17 @@ export default function GuestPreCheckin() {
             if (hasDraftKey(draft, "complement")) nextComplement = String(draft.complement ?? "")
             if (hasDraftKey(draft, "neighborhood")) nextNeighborhood = String(draft.neighborhood ?? "")
             if (hasDraftKey(draft, "city")) nextCity = String(draft.city ?? "")
-            if (draft.state) nextState = draft.state
+            if (hasDraftKey(draft, "state")) nextState = String(draft.state ?? "")
             if (hasDraftKey(draft, "address")) nextAddress = String(draft.address ?? "")
             if (hasDraftKey(draft, "travelReason")) nextTravelReason = String(draft.travelReason ?? "")
             if (hasDraftKey(draft, "transportMethod")) nextTransportMethod = String(draft.transportMethod ?? "")
             if (hasDraftKey(draft, "estimatedArrivalTime")) nextEstimatedArrivalTime = String(draft.estimatedArrivalTime ?? "")
             if (hasDraftKey(draft, "originCity")) nextOriginCity = String(draft.originCity ?? "")
             if (hasDraftKey(draft, "originState")) nextOriginState = String(draft.originState ?? "")
+            if (hasDraftKey(draft, "originCountry")) nextOriginCountry = String(draft.originCountry ?? "")
             if (hasDraftKey(draft, "destinationCity")) nextDestinationCity = String(draft.destinationCity ?? "")
             if (hasDraftKey(draft, "destinationState")) nextDestinationState = String(draft.destinationState ?? "")
+            if (hasDraftKey(draft, "destinationCountry")) nextDestinationCountry = String(draft.destinationCountry ?? "")
             if (hasDraftKey(draft, "vehiclePlate")) nextVehiclePlate = String(draft.vehiclePlate ?? "")
             if (hasDraftKey(draft, "vehicleModel")) nextVehicleModel = String(draft.vehicleModel ?? "")
             if (hasDraftKey(draft, "vehicleBrand")) nextVehicleBrand = String(draft.vehicleBrand ?? "")
@@ -1621,6 +1780,9 @@ export default function GuestPreCheckin() {
                   fullName: nextFullName,
                   phone: nextPhone,
                   email: nextEmail,
+                  docType: nextDocType,
+                  nationality: nextCountry,
+                  country: nextCountry,
                   document: nextDocument,
                   birthDate: nextBirthDate,
                   birthDateInput: nextBirthDateInput,
@@ -1638,8 +1800,10 @@ export default function GuestPreCheckin() {
                   estimatedArrivalTime: nextEstimatedArrivalTime,
                   originCity: nextOriginCity,
                   originState: nextOriginState,
+                  originCountry: nextOriginCountry,
                   destinationCity: nextDestinationCity,
                   destinationState: nextDestinationState,
+                  destinationCountry: nextDestinationCountry,
                   vehiclePlate: nextVehiclePlate,
                   vehicleModel: nextVehicleModel,
                   vehicleBrand: nextVehicleBrand,
@@ -1699,6 +1863,8 @@ export default function GuestPreCheckin() {
       }
     }
 
+    setDocType(nextDocType)
+    setCountry(nextCountry)
     setFullName(nextFullName)
     setPhone(nextPhone)
     setEmail(nextEmail)
@@ -1719,8 +1885,12 @@ export default function GuestPreCheckin() {
     setEstimatedArrivalTime(nextEstimatedArrivalTime)
     setOriginCity(nextOriginCity)
     setOriginState(nextOriginState)
+    setOriginCountry(nextOriginCountry)
     setDestinationCity(nextDestinationCity)
     setDestinationState(nextDestinationState)
+    setDestinationCountry(nextDestinationCountry)
+    setStepError(null)
+    hasDrawnStrokeRef.current = Boolean(nextSigData)
     setMinorKinship(nextMinorKinship)
     setMinorAuthDocPhoto(nextMinorAuthDocPhoto)
     setOptInMarketing(nextOptInMarketing)
@@ -1922,6 +2092,7 @@ export default function GuestPreCheckin() {
     const payloadHash = JSON.stringify(payload)
     const discreteKey = JSON.stringify({
       step,
+      docType,
       gender,
       minorKinship,
       travelReason,
@@ -2017,10 +2188,10 @@ export default function GuestPreCheckin() {
     }, 350)
   }, [
     loading, isCompleted, isEditing, isReadOnlyDocument, preCheckinBlockedByServer, reservation, code, selectedGuestIndex, step,
-    fullName, phone, email, document, birthDate, birthDateInput, gender,
+    docType, country, fullName, phone, email, document, birthDate, birthDateInput, gender,
     cep, street, streetNumber, complement, neighborhood, city, state, address,
-    travelReason, transportMethod, estimatedArrivalTime, originCity, originState,
-    destinationCity, destinationState, vehiclePlate, vehicleModel, vehicleBrand, vehicleColor,
+    travelReason, transportMethod, estimatedArrivalTime, originCity, originState, originCountry,
+    destinationCity, destinationState, destinationCountry, vehiclePlate, vehicleModel, vehicleBrand, vehicleColor,
     minorKinship, optInMarketing, acceptedHouseRules, acceptedContract, legalDeclarationAccepted, aiDocResult,
     preCheckinDuplicateCheck.hasConflict,
     buildCurrentDraftPayload, flushPendingTextDraft, sendAutosaveToServer
@@ -2174,7 +2345,7 @@ export default function GuestPreCheckin() {
     }
   }, [tokenExpiresAt, handleSignatureTokenExpire])
 
-  // Função para garantir ou renovar o token temporário de 2 horas
+  // Função para garantir ou renovar o token temporário de 2 horas (com trava anti-corrida)
   const ensureOrRefreshToken = async (forceNew = false) => {
     const activeCode = code || reservation?.code
     if (!activeCode) return null
@@ -2186,39 +2357,53 @@ export default function GuestPreCheckin() {
       }
     }
 
-    setIsRefreshingToken(true)
-    try {
-      const res = await fetch(`/api/pms/pre-checkin/${activeCode}/signature-token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          guestIndex: selectedGuestIndex,
-          phone,
-          email
-        })
-      })
-      if (res.ok) {
-        const data = await res.json()
-        if (data.token) {
-          setSignatureToken(data.token)
-          setTokenExpiresAt(data.expiresAt)
-          setTokenInfo({ valid: true })
-          setIsTokenClockExpired(false)
+    if (!forceNew && tokenRequestInFlightRef.current) {
+      return tokenRequestInFlightRef.current
+    }
 
-          if (typeof window !== "undefined") {
-            const currentUrl = new URL(window.location.href)
-            currentUrl.searchParams.set("token", data.token)
-            window.history.replaceState(null, "", currentUrl.toString())
+    setIsRefreshingToken(true)
+    let reqPromise: Promise<string | null> | null = null
+    reqPromise = (async () => {
+      try {
+        const res = await fetch(`/api/pms/pre-checkin/${activeCode}/signature-token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            guestIndex: selectedGuestIndex,
+            phone,
+            email
+          })
+        })
+        if (res.ok) {
+          const data = await res.json()
+          if (data.token) {
+            setSignatureToken(data.token)
+            setTokenExpiresAt(data.expiresAt)
+            setTokenInfo({ valid: true })
+            setIsTokenClockExpired(false)
+            clearStepError("session")
+
+            if (typeof window !== "undefined") {
+              const currentUrl = new URL(window.location.href)
+              currentUrl.searchParams.set("token", data.token)
+              window.history.replaceState(null, "", currentUrl.toString())
+            }
+            return data.token
           }
-          return data.token
+        }
+      } catch (err) {
+        console.warn("Erro ao gerar/renovar token de assinatura:", err)
+      } finally {
+        setIsRefreshingToken(false)
+        if (tokenRequestInFlightRef.current === reqPromise) {
+          tokenRequestInFlightRef.current = null
         }
       }
-    } catch (err) {
-      console.warn("Erro ao gerar/renovar token de assinatura:", err)
-    } finally {
-      setIsRefreshingToken(false)
-    }
-    return null
+      return null
+    })()
+
+    tokenRequestInFlightRef.current = reqPromise
+    return reqPromise
   }
 
   // Ao entrar no Passo 3, se não houver token ativo ou se expirado, assegura novo token de 2h
@@ -2247,49 +2432,98 @@ export default function GuestPreCheckin() {
   const whatsappNumber = siteConfig?.branding?.whatsapp || settings?.adminWhatsApp || "5522997124021"
   const whatsappUrl = `https://wa.me/${whatsappNumber.replace(/[^0-9]/g, "")}?text=${encodeURIComponent(`Olá! Gostaria de ajuda com o pré-check-in digital${reservation?.code ? ` da reserva ${reservation.code}` : ''}.`)}`
 
-  // Signature canvas handlers
+  // Signature canvas handlers (Pointer Events com setPointerCapture e escala exata CSS -> canvas)
   const isDrawingRef = useRef(false)
-  const startDrawing = (e: any) => {
-    setIsDrawing(true)
-    isDrawingRef.current = true
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext("2d")
-    if (!ctx) return
+  const hasDrawnStrokeRef = useRef(false)
+  const activePointerIdRef = useRef<number | null>(null)
+
+  const getCanvasPoint = (canvas: HTMLCanvasElement, e: React.PointerEvent<HTMLCanvasElement>) => {
     const rect = canvas.getBoundingClientRect()
-    const x = (e.clientX || e.touches?.[0]?.clientX) - rect.left
-    const y = (e.clientY || e.touches?.[0]?.clientY) - rect.top
-    ctx.beginPath()
-    ctx.moveTo(x, y)
+    const scaleX = rect.width > 0 ? canvas.width / rect.width : 1
+    const scaleY = rect.height > 0 ? canvas.height / rect.height : 1
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY
+    }
   }
 
-  const draw = (e: any) => {
-    if (!isDrawing && !isDrawingRef.current) return
+  const commitCanvasSignature = () => {
     const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext("2d")
-    if (!ctx) return
-    const rect = canvas.getBoundingClientRect()
-    const x = (e.clientX || e.touches?.[0]?.clientX) - rect.left
-    const y = (e.clientY || e.touches?.[0]?.clientY) - rect.top
-    ctx.lineWidth = 2.5
-    ctx.lineCap = "round"
-    ctx.strokeStyle = "#091E26"
-    ctx.lineTo(x, y)
-    ctx.stroke()
-  }
-
-  const stopDrawing = () => {
-    setIsDrawing(false)
-    isDrawingRef.current = false
-    if (canvasRef.current) {
-      const dataUrl = canvasRef.current.toDataURL("image/png")
+    if (!canvas || !hasDrawnStrokeRef.current) return
+    try {
+      const dataUrl = canvas.toDataURL("image/png")
       setSignatureData(dataUrl)
+      clearStepError("signature")
       const activeCode = String(reservation?.code || code || "").trim()
       if (activeCode && !isCompleted && isEditing && !isReadOnlyDocument && !isPreReservationRecordBlocked(reservation)) {
         void sendAutosaveToServer(activeCode, selectedGuestIndex, { signatureDraftBase64: dataUrl })
       }
+    } catch {}
+  }
+
+  const startDrawing = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isTokenSessionExpired) return
+    if (e.pointerType === "mouse" && e.button !== 0) return
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+    try {
+      e.preventDefault()
+    } catch {}
+    try {
+      canvas.setPointerCapture(e.pointerId)
+    } catch {}
+    activePointerIdRef.current = e.pointerId
+    setIsDrawing(true)
+    isDrawingRef.current = true
+    hasDrawnStrokeRef.current = true
+    const { x, y } = getCanvasPoint(canvas, e)
+    ctx.lineWidth = 4
+    ctx.lineCap = "round"
+    ctx.lineJoin = "round"
+    ctx.strokeStyle = "#091E26"
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    // Registra um traço mínimo imediato para toques rápidos / pontos na assinatura
+    ctx.lineTo(x + 0.5, y + 0.5)
+    ctx.stroke()
+  }
+
+  const draw = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDrawingRef.current) return
+    if (activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext("2d")
+    if (!ctx) return
+    try {
+      e.preventDefault()
+    } catch {}
+    const { x, y } = getCanvasPoint(canvas, e)
+    ctx.lineWidth = 4
+    ctx.lineCap = "round"
+    ctx.lineJoin = "round"
+    ctx.strokeStyle = "#091E26"
+    ctx.lineTo(x, y)
+    ctx.stroke()
+    hasDrawnStrokeRef.current = true
+  }
+
+  const stopDrawing = (e?: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDrawingRef.current) return
+    if (e && activePointerIdRef.current !== null && e.pointerId !== activePointerIdRef.current) return
+    if (e && canvasRef.current) {
+      try {
+        if (canvasRef.current.hasPointerCapture(e.pointerId)) {
+          canvasRef.current.releasePointerCapture(e.pointerId)
+        }
+      } catch {}
     }
+    activePointerIdRef.current = null
+    setIsDrawing(false)
+    isDrawingRef.current = false
+    commitCanvasSignature()
   }
 
   const clearCanvas = () => {
@@ -2298,6 +2532,7 @@ export default function GuestPreCheckin() {
     const ctx = canvas.getContext("2d")
     if (ctx) {
       ctx.clearRect(0, 0, canvas.width, canvas.height)
+      hasDrawnStrokeRef.current = false
       setSignatureData(null)
       const activeCode = String(reservation?.code || code || "").trim()
       if (activeCode && !isCompleted && isEditing && !isReadOnlyDocument && !isPreReservationRecordBlocked(reservation)) {
@@ -2312,6 +2547,9 @@ export default function GuestPreCheckin() {
     const canvas = canvasRef.current
     if (!canvas) return
     const img = new Image()
+    if (signatureData.startsWith("http://") || signatureData.startsWith("https://")) {
+      img.crossOrigin = "anonymous"
+    }
     img.onload = () => {
       if (isDrawingRef.current || !canvasRef.current) return
       const c = canvasRef.current
@@ -2319,6 +2557,7 @@ export default function GuestPreCheckin() {
       if (!ctx) return
       ctx.clearRect(0, 0, c.width, c.height)
       ctx.drawImage(img, 0, 0, c.width, c.height)
+      hasDrawnStrokeRef.current = true
     }
     img.src = signatureData
   }, [step, signatureData])
@@ -2350,6 +2589,9 @@ export default function GuestPreCheckin() {
           fileName: fileNameStr,
           providedName: fullName,
           providedCpf: document,
+          docType,
+          nationality: country,
+          country,
           reservationName: expectedResName,
           reservationCpf: expectedResCpf,
           reservationCode: code || reservation?.code || "",
@@ -2480,9 +2722,16 @@ export default function GuestPreCheckin() {
 
     // Limite estrito de 5 MB
     if (file.size > 5 * 1024 * 1024) {
-      alert("O arquivo selecionado possui " + (file.size / (1024 * 1024)).toFixed(1) + " MB e excede o limite máximo permitido de 5 MB. Por favor, envie um arquivo de até 5 MB.")
+      const targetStepNum: 1 | 2 = type === "auth" ? 1 : 2
+      reportStepError(
+        targetStepNum,
+        "O arquivo selecionado possui " + (file.size / (1024 * 1024)).toFixed(1) + " MB e excede o limite máximo permitido de 5 MB. Por favor, envie um arquivo de até 5 MB.",
+        type === "auth" ? step1MinorSectionRef.current : step2UploadSectionRef.current,
+        type === "auth" ? "minorAuth" : "docPhoto"
+      )
       return
     }
+    clearStepError(type === "auth" ? "minorAuth" : "docPhoto")
 
     if (type === "doc") {
       docUploadGenRef.current += 1
@@ -2549,20 +2798,70 @@ export default function GuestPreCheckin() {
 
   const handleSubmit = async () => {
     if (submittingRef.current) return
+    setStepError(null)
     if (preCheckinDuplicateCheck.firstConflict) {
-      alert(preCheckinDuplicateCheck.firstConflict.message)
       setStep(1)
+      reportStepError(1, preCheckinDuplicateCheck.firstConflict.message, step1FullNameRef.current, "duplicate")
       return
     }
     if (preCheckinDocAiDuplicateConflict) {
-      alert(preCheckinDocAiDuplicateConflict)
       setStep(2)
+      reportStepError(2, preCheckinDocAiDuplicateConflict, step2UploadSectionRef.current, "docPhoto")
       return
     }
-    if (!isGovTriagemMode && whatsappOtpInput.trim().length !== 6) {
-      alert("Por favor, clique em 'Enviar Código no WhatsApp' e informe o código de 6 dígitos recebido para confirmar a assinatura.")
+
+    // Extrai assinatura diretamente do canvas caso o hóspede tenha desenhado traço sem disparar pointerup
+    let effectiveSignatureData = signatureData
+    if (!effectiveSignatureData && hasDrawnStrokeRef.current && canvasRef.current) {
+      try {
+        const extracted = canvasRef.current.toDataURL("image/png")
+        if (extracted) {
+          effectiveSignatureData = extracted
+          setSignatureData(extracted)
+        }
+      } catch {}
+    }
+
+    if (!isGovTriagemMode) {
+      if (isTokenSessionExpired) {
+        reportStepError(
+          3,
+          "Sua sessão de assinatura de 2 horas expirou. Clique em 'Renovar Sessão / Gerar Mais 2 Horas' acima para continuar.",
+          step3SessionSectionRef.current,
+          "session"
+        )
+        return
+      }
+      if (whatsappOtpInput.trim().length !== 6) {
+        reportStepError(
+          3,
+          "Falta confirmar o Código de Segurança no WhatsApp (6 dígitos). Clique em 'Enviar Código no WhatsApp' e informe o código recebido.",
+          step3OtpInputRef.current || step3OtpSectionRef.current,
+          "otp"
+        )
+        return
+      }
+      if (!effectiveSignatureData) {
+        reportStepError(
+          3,
+          "Falta sua assinatura eletrônica. Desenhe sua assinatura com o dedo ou mouse no quadro abaixo do código de segurança.",
+          step3SignatureSectionRef.current,
+          "signature"
+        )
+        return
+      }
+    }
+
+    if (!legalDeclarationAccepted) {
+      reportStepError(
+        3,
+        "Marque a caixa 'Declaração Obrigatória de Veracidade e LGPD' para confirmar e gerar sua ficha.",
+        step3LegalCheckboxRef.current || step3LegalSectionRef.current,
+        "legal"
+      )
       return
     }
+
     submittingRef.current = true
     setLoading(true)
     const abortController = new AbortController()
@@ -2573,7 +2872,13 @@ export default function GuestPreCheckin() {
       const cleanPlateAlnum = cleanPlateRaw.replace(/[^A-Z0-9]/g, "")
       const isValidPlateFormat = /^[A-Z]{3}\d{4}$/.test(cleanPlateAlnum) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(cleanPlateAlnum)
       if (isCarTransport && cleanPlateRaw && !isValidPlateFormat) {
-        alert("Placa do veículo inválida. Informe uma placa brasileira válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).")
+        setStep(1)
+        reportStepError(
+          1,
+          "Placa do veículo inválida. Informe uma placa brasileira válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).",
+          step1PlateRef.current,
+          "vehiclePlate"
+        )
         submittingRef.current = false
         setLoading(false)
         clearTimeout(timeoutId)
@@ -2589,6 +2894,11 @@ export default function GuestPreCheckin() {
       const isReSignatureNeeded = currentGuestItem?.needsReSignature !== undefined
         ? Boolean(currentGuestItem.needsReSignature)
         : (!hasPerGuestReSigSubmit && Number(selectedGuestIndex) === 1 && Boolean(reservation?.needsReSignature) && !currentGuestItem?.hasCompletedCheckin)
+
+      const resolvedCountrySubmit = isPassportDoc ? (country.trim() || "Exterior") : "Brasil"
+      const resolvedOriginCountrySubmit = isPassportDoc
+        ? (originCountry.trim() || resolvedCountrySubmit)
+        : (originCountry.trim() || "Brasil")
 
       const res = await fetch("/api/pms/pre-checkin", {
         method: "POST",
@@ -2606,6 +2916,9 @@ export default function GuestPreCheckin() {
           fullName,
           phone,
           email,
+          docType,
+          nationality: resolvedCountrySubmit,
+          country: resolvedCountrySubmit,
           document,
           birthDate,
           gender,
@@ -2616,14 +2929,14 @@ export default function GuestPreCheckin() {
           complement,
           neighborhood,
           city,
-          state,
+          state: isPassportDoc ? state : (state || "RJ"),
           transportMethod: transportMethod || "Carro próprio",
           travelReason: travelReason || "Lazer / Férias",
           originCity: originCity || "Não informada",
-          originState: originState || "RJ",
-          originCountry: originCountry || "Brasil",
+          originState: isPassportDoc ? originState : (originState || "RJ"),
+          originCountry: resolvedOriginCountrySubmit,
           destinationCity: destinationCity || "Campos dos Goytacazes",
-          destinationState: destinationState || "RJ",
+          destinationState: isPassportDoc ? destinationState : (destinationState || "RJ"),
           destinationCountry: destinationCountry || "Brasil",
           optInMarketing,
           legalDeclarationAccepted,
@@ -2632,7 +2945,7 @@ export default function GuestPreCheckin() {
           clientLocalTime: new Date().toISOString(),
           selfieBase64: selfiePhoto,
           docPhotoBase64: docPhoto,
-          signatureBase64: signatureData,
+          signatureBase64: effectiveSignatureData,
           legalTermsAccepted: legalDeclarationAccepted || acceptedHouseRules,
           isMinor: calculatedAge !== null && calculatedAge < 18,
           minorAge: calculatedAge,
@@ -2800,14 +3113,36 @@ export default function GuestPreCheckin() {
           }, 1500)
         }
       } else {
-        alert(resData?.error || "Erro ao registrar check-in. Por favor, tente novamente.")
+        const serverErrMsg = resData?.error || "Erro ao registrar check-in. Por favor, tente novamente."
+        if (resData?.otpAlreadyConsumed || /c[oó]digo|otp|whatsapp/i.test(serverErrMsg)) {
+          setOtpVerified(false)
+          setOtpError(serverErrMsg)
+          setOtpSuccessMessage(null)
+          reportStepError(3, serverErrMsg, step3OtpSectionRef.current, "otp")
+        } else if (/2 horas|expirou|revogado/i.test(serverErrMsg)) {
+          setIsTokenClockExpired(true)
+          setTokenInfo({ valid: false, message: serverErrMsg })
+          reportStepError(3, serverErrMsg, step3SessionSectionRef.current, "session")
+        } else {
+          reportStepError(3, serverErrMsg, stepErrorBannerRef.current, "submit")
+        }
       }
     } catch (err: any) {
       console.error("[Check-in Digital Error]", err)
       if (err.name === "AbortError") {
-        alert("O envio demorou mais que o esperado devido à conexão. Por favor, clique novamente em Concluir Check-in.")
+        reportStepError(
+          3,
+          "O envio demorou mais que o esperado devido à conexão. Por favor, toque novamente em 'Confirmar Check-in e Gerar Ficha'.",
+          stepErrorBannerRef.current,
+          "submit"
+        )
       } else {
-        alert(err.message || "Erro de conexão ao registrar check-in. Por favor, verifique sua internet e tente novamente.")
+        reportStepError(
+          3,
+          err.message || "Erro de conexão ao registrar check-in. Por favor, verifique sua internet e tente novamente.",
+          stepErrorBannerRef.current,
+          "submit"
+        )
       }
     } finally {
       clearTimeout(timeoutId)
@@ -4339,16 +4674,21 @@ export default function GuestPreCheckin() {
                 )}
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold text-[#091E26]">Nome Completo *</Label>
+                  <Label htmlFor="precheckin-fullname" className="text-xs font-bold text-[#091E26]">Nome Completo *</Label>
                   <Input 
+                    id="precheckin-fullname"
+                    ref={step1FullNameRef}
                     autoComplete="name"
                     value={fullName} 
-                    onChange={e => setFullName(e.target.value)} 
-                    aria-invalid={preCheckinDuplicateCheck.byField.name ? "true" : undefined}
+                    onChange={e => {
+                      setFullName(e.target.value)
+                      clearStepError("fullName")
+                    }} 
+                    aria-invalid={preCheckinDuplicateCheck.byField.name || (stepError?.step === 1 && stepError.field === "fullName") ? "true" : "false"}
                     required 
                     placeholder="Seu nome completo como no documento" 
-                    className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 ${
-                      preCheckinDuplicateCheck.byField.name
+                    className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 ${
+                      preCheckinDuplicateCheck.byField.name || (stepError?.step === 1 && stepError.field === "fullName")
                         ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
                         : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                     }`} 
@@ -4360,21 +4700,123 @@ export default function GuestPreCheckin() {
                   )}
                 </div>
 
+                {/* Seletor explícito de Nacionalidade / Documento: Brasileiro (CPF) vs Estrangeiro (Passaporte) */}
+                <fieldset className="space-y-1.5">
+                  <legend className="text-xs font-bold text-[#091E26] mb-1.5">Tipo de Documento / Nacionalidade *</legend>
+                  <div className="grid grid-cols-2 gap-2 p-1 bg-[#F4EFE7] border border-[#E7E0D5] rounded-2xl">
+                    <label
+                      className={`cursor-pointer min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold transition-all select-none ${
+                        !isPassportDoc
+                          ? "bg-[#091E26] text-[#E5C98B] shadow-sm ring-1 ring-[#C5A059]/60"
+                          : "text-[#0F3D4C] hover:bg-white/70"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="precheckin-doc-type"
+                        value="CPF"
+                        checked={!isPassportDoc}
+                        onChange={() => handleSelectDocType("CPF")}
+                        className="sr-only"
+                      />
+                      <span aria-hidden="true">🇧🇷</span>
+                      <span>Brasileiro (CPF)</span>
+                    </label>
+                    <label
+                      className={`cursor-pointer min-h-[44px] px-3 py-2 rounded-xl flex items-center justify-center gap-2 text-xs font-extrabold transition-all select-none ${
+                        isPassportDoc
+                          ? "bg-[#091E26] text-[#E5C98B] shadow-sm ring-1 ring-[#C5A059]/60"
+                          : "text-[#0F3D4C] hover:bg-white/70"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="precheckin-doc-type"
+                        value="Passaporte"
+                        checked={isPassportDoc}
+                        onChange={() => handleSelectDocType("Passaporte")}
+                        className="sr-only"
+                      />
+                      <Globe className={`w-3.5 h-3.5 shrink-0 ${isPassportDoc ? "text-[#C5A059]" : "text-[#0F3D4C]"}`} aria-hidden="true" />
+                      <span>Estrangeiro (Passaporte)</span>
+                    </label>
+                  </div>
+                </fieldset>
+
+                <datalist id="precheckin-countries-list">
+                  {COMMON_COUNTRIES.map((cName) => (
+                    <option key={cName} value={cName} />
+                  ))}
+                </datalist>
+
+                {isPassportDoc && (
+                  <div className="space-y-1.5 animate-in fade-in">
+                    <Label htmlFor="precheckin-country" className="text-xs font-bold text-[#091E26]">País / Nacionalidade *</Label>
+                    <Input
+                      id="precheckin-country"
+                      ref={step1CountryRef}
+                      list="precheckin-countries-list"
+                      autoComplete="country-name"
+                      value={country}
+                      onChange={e => {
+                        const val = e.target.value
+                        setCountry(val)
+                        if (!originCountry || originCountry === country || originCountry === "Brasil") {
+                          setOriginCountry(val)
+                        }
+                        clearStepError("country")
+                      }}
+                      aria-invalid={stepError?.step === 1 && stepError.field === "country" ? "true" : "false"}
+                      required
+                      placeholder="Ex: Reino Unido, Estados Unidos, Portugal, Argentina..."
+                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 ${
+                        stepError?.step === 1 && stepError.field === "country"
+                          ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                          : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                      }`}
+                    />
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-bold text-[#091E26]">CPF ou Passaporte *</Label>
+                    <Label htmlFor="precheckin-document" className="text-xs font-bold text-[#091E26]">
+                      {isPassportDoc ? "Número do Passaporte *" : "CPF *"}
+                    </Label>
                     <Input 
+                      id="precheckin-document"
+                      ref={step1DocRef}
                       value={document} 
-                      onChange={e => setDocument(formatCpfOrPassport(e.target.value))} 
-                      aria-invalid={preCheckinDuplicateCheck.byField.document ? "true" : undefined}
+                      onChange={e => {
+                        const rawVal = e.target.value
+                        if (!isPassportDoc && /[a-zA-Z]/.test(rawVal)) {
+                          setDocType("Passaporte")
+                          setCountry((prev) => (prev === "Brasil" ? "" : prev))
+                          setDocument(formatPassport(rawVal))
+                        } else {
+                          setDocument(isPassportDoc ? formatPassport(rawVal) : formatCpfOrPassport(rawVal))
+                        }
+                        clearStepError("document")
+                      }} 
+                      inputMode={isPassportDoc ? "text" : "numeric"}
+                      autoCorrect="off"
+                      autoCapitalize={isPassportDoc ? "characters" : "none"}
+                      spellCheck={false}
+                      aria-invalid={preCheckinDuplicateCheck.byField.document || (stepError?.step === 1 && stepError.field === "document") ? "true" : "false"}
+                      aria-describedby="precheckin-doc-help"
                       required 
-                      placeholder="000.000.000-00 ou Passaporte" 
-                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-mono font-medium rounded-xl h-11 ${
-                        preCheckinDuplicateCheck.byField.document
+                      placeholder={isPassportDoc ? "Ex: 532849102 ou AB123456" : "000.000.000-00"} 
+                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-mono font-medium rounded-xl h-11 ${
+                        preCheckinDuplicateCheck.byField.document || (stepError?.step === 1 && stepError.field === "document")
                           ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
                           : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                       }`} 
                     />
+                    <span id="precheckin-doc-help" className="text-[10.5px] text-[#5B6673] block leading-tight">
+                      {isPassportDoc
+                        ? "Aceita passaporte numérico (6–15 dígitos) ou alfanumérico, sem pontuação."
+                        : "Informe os 11 dígitos do seu CPF."}
+                    </span>
                     {preCheckinDuplicateCheck.byField.document && (
                       <p className="text-[11px] font-semibold text-rose-600">
                         {preCheckinDuplicateCheck.byField.document.message}
@@ -4383,20 +4825,30 @@ export default function GuestPreCheckin() {
                   </div>
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-1">
-                      <Label className="text-xs font-bold text-[#091E26]">Data de Nascimento *</Label>
+                      <Label htmlFor="precheckin-birthdate" className="text-xs font-bold text-[#091E26]">Data de Nascimento *</Label>
                       <span className="text-[10px] text-[#5B6673] font-medium">Digite ou use o calendário</span>
                     </div>
                     <div className="relative flex items-center">
                       <Input 
+                        id="precheckin-birthdate"
+                        ref={step1BirthRef}
                         type="text" 
                         inputMode="numeric"
                         autoComplete="bday"
                         placeholder="DD/MM/AAAA"
                         value={birthDateInput} 
-                        onChange={handleBirthDateInputChange} 
+                        onChange={e => {
+                          handleBirthDateInputChange(e)
+                          clearStepError("birthDate")
+                        }} 
+                        aria-invalid={stepError?.step === 1 && stepError.field === "birthDate" ? "true" : "false"}
                         maxLength={10}
                         required 
-                        className="bg-[#FAF7F2]/60 focus:bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-semibold rounded-xl h-11 pr-11 focus-visible:ring-[#0F3D4C] font-mono" 
+                        className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-semibold rounded-xl h-11 pr-11 font-mono ${
+                          stepError?.step === 1 && stepError.field === "birthDate"
+                            ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                            : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                        }`} 
                       />
                       <div className="absolute right-1 top-1 bottom-1 flex items-center">
                         <button
@@ -4433,7 +4885,7 @@ export default function GuestPreCheckin() {
 
                 {/* Bloco Obrigatório do Estatuto da Criança e do Adolescente (ECA - Art. 82) */}
                 {isMinorGuest && (
-                  <div className="p-4 bg-rose-50/90 border border-rose-200 rounded-2xl space-y-3">
+                  <div ref={step1MinorSectionRef} tabIndex={-1} className="p-4 bg-rose-50/90 border border-rose-200 rounded-2xl space-y-3">
                     <div className="flex items-start gap-2.5">
                       <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                       <div>
@@ -4530,21 +4982,31 @@ export default function GuestPreCheckin() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label className="text-xs font-bold text-[#091E26]">WhatsApp / Celular</Label>
+                    <Label htmlFor="precheckin-phone" className="text-xs font-bold text-[#091E26]">WhatsApp / Celular *</Label>
                     <Input 
+                      id="precheckin-phone"
+                      ref={step1PhoneRef}
                       type="tel"
                       inputMode="tel"
                       autoComplete="tel"
                       value={phone} 
-                      onChange={e => setPhone(formatSmartPhone(e.target.value))} 
-                      aria-invalid={preCheckinDuplicateCheck.byField.phone ? "true" : undefined}
-                      placeholder="(22) 99999-9999" 
-                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 ${
-                        preCheckinDuplicateCheck.byField.phone
+                      onChange={e => {
+                        setPhone(formatSmartPhone(e.target.value))
+                        clearStepError("phone")
+                      }} 
+                      aria-invalid={preCheckinDuplicateCheck.byField.phone || (stepError?.step === 1 && stepError.field === "phone") ? "true" : "false"}
+                      placeholder={isPassportDoc ? "+44 7700 900123" : "(22) 99999-9999"} 
+                      className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 ${
+                        preCheckinDuplicateCheck.byField.phone || (stepError?.step === 1 && stepError.field === "phone")
                           ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
                           : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
                       }`} 
                     />
+                    {isPassportDoc && !preCheckinDuplicateCheck.byField.phone && (
+                      <span className="text-[10.5px] text-[#5B6673] block leading-tight">
+                        Inclua o código do país com + (ex.: +44, +1, +351) de um número com WhatsApp ativo.
+                      </span>
+                    )}
                     {preCheckinDuplicateCheck.byField.phone && (
                       <p className="text-[11px] font-semibold text-rose-600">
                         {preCheckinDuplicateCheck.byField.phone.message}
@@ -4567,14 +5029,27 @@ export default function GuestPreCheckin() {
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label className="text-xs font-bold text-[#091E26]">E-mail</Label>
+                  <Label htmlFor="precheckin-email" className="text-xs font-bold text-[#091E26]">E-mail *</Label>
                   <Input 
+                    id="precheckin-email"
+                    ref={step1EmailRef}
                     type="email"
                     autoComplete="email"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={email} 
-                    onChange={e => setEmail(e.target.value)} 
+                    onChange={e => {
+                      setEmail(e.target.value)
+                      clearStepError("email")
+                    }} 
+                    aria-invalid={stepError?.step === 1 && stepError.field === "email" ? "true" : "false"}
                     placeholder="seuemail@exemplo.com" 
-                    className="bg-[#FAF7F2]/60 focus:bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                    className={`bg-[#FAF7F2]/60 focus:bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 ${
+                      stepError?.step === 1 && stepError.field === "email"
+                        ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                        : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                    }`} 
                   />
                 </div>
 
@@ -4603,49 +5078,75 @@ export default function GuestPreCheckin() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-[#091E26]">CEP</Label>
+                      <Label htmlFor="precheckin-cep" className="text-xs font-bold text-[#091E26]">
+                        {isPassportDoc ? "Código Postal (opcional)" : "CEP"}
+                      </Label>
                       <Input 
+                        id="precheckin-cep"
                         autoComplete="postal-code"
                         value={cep} 
                         onChange={e => {
-                          const v = formatCep(e.target.value)
-                          setCep(v)
-                          handleLookupPreCheckinCep(v)
+                          if (isPassportDoc) {
+                            setCep(e.target.value.toUpperCase().slice(0, 15))
+                          } else {
+                            const v = formatCep(e.target.value)
+                            setCep(v)
+                            handleLookupPreCheckinCep(v)
+                          }
                         }} 
-                        onBlur={e => handleLookupPreCheckinCep(e.target.value)}
-                        placeholder="00000-000" 
-                        maxLength={9}
-                        inputMode="numeric"
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-mono rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                        onBlur={e => {
+                          if (!isPassportDoc) handleLookupPreCheckinCep(e.target.value)
+                        }}
+                        placeholder={isPassportDoc ? "Ex: HR1 2AA" : "00000-000"} 
+                        maxLength={isPassportDoc ? 15 : 9}
+                        inputMode={isPassportDoc ? "text" : "numeric"}
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-mono rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-3">
-                      <Label className="text-xs font-bold text-[#091E26]">Rua / Logradouro *</Label>
+                      <Label htmlFor="precheckin-street" className="text-xs font-bold text-[#091E26]">Rua / Logradouro *</Label>
                       <Input 
+                        id="precheckin-street"
+                        ref={step1StreetRef}
                         autoComplete="street-address"
                         value={street} 
                         onChange={e => {
                           setStreet(e.target.value)
                           syncAddress(e.target.value, streetNumber, complement, neighborhood)
+                          clearStepError("street")
                         }} 
-                        placeholder="Ex: Av. Pelinca" 
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                        aria-invalid={stepError?.step === 1 && stepError.field === "street" ? "true" : "false"}
+                        placeholder={isPassportDoc ? "Ex: 14 High Street" : "Ex: Av. Pelinca"} 
+                        className={`bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 ${
+                          stepError?.step === 1 && stepError.field === "street"
+                            ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                            : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                        }`} 
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-[#091E26]">Número *</Label>
+                      <Label htmlFor="precheckin-street-number" className="text-xs font-bold text-[#091E26]">
+                        {isPassportDoc ? "Número (se separado)" : "Número *"}
+                      </Label>
                       <Input 
+                        id="precheckin-street-number"
                         ref={numberInputRef}
                         value={streetNumber} 
                         onChange={e => {
                           setStreetNumber(e.target.value)
                           syncAddress(street, e.target.value, complement, neighborhood)
+                          clearStepError("streetNumber")
                         }} 
+                        aria-invalid={stepError?.step === 1 && stepError.field === "streetNumber" ? "true" : "false"}
                         placeholder="Ex: 100 ou S/N" 
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-bold rounded-xl h-11 focus-visible:ring-[#0F3D4C] font-mono" 
+                        className={`bg-white text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-bold rounded-xl h-11 font-mono ${
+                          stepError?.step === 1 && stepError.field === "streetNumber"
+                            ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                            : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                        }`} 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
@@ -4657,7 +5158,7 @@ export default function GuestPreCheckin() {
                           syncAddress(street, streetNumber, e.target.value, neighborhood)
                         }} 
                         placeholder="Ex: Apto 402, Bl. B" 
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
@@ -4668,17 +5169,19 @@ export default function GuestPreCheckin() {
                           setNeighborhood(e.target.value)
                           syncAddress(street, streetNumber, complement, e.target.value)
                         }} 
-                        placeholder="Ex: Centro" 
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                        placeholder={isPassportDoc ? "Opcional" : "Ex: Centro"} 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                     <div className="space-y-1.5 sm:col-span-1">
-                      <Label className="text-xs font-bold text-[#091E26]">Cidade / Estado</Label>
+                      <Label className="text-xs font-bold text-[#091E26]">
+                        {isPassportDoc ? "Cidade / Região" : "Cidade / Estado"}
+                      </Label>
                       <Input 
                         value={city} 
                         onChange={e => setCity(e.target.value)} 
-                        placeholder="Ex: Campos / RJ" 
-                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-xs sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
+                        placeholder={isPassportDoc ? "Ex: Hereford / London" : "Ex: Campos / RJ"} 
+                        className="bg-white border-[#E7E0D5] text-[#091E26] placeholder:text-[#5B6673]/65 text-base sm:text-sm font-medium rounded-xl h-11 focus-visible:ring-[#0F3D4C]" 
                       />
                     </div>
                   </div>
@@ -4686,7 +5189,7 @@ export default function GuestPreCheckin() {
                 )}
 
                 {/* ── Seção Obrigatória MTur / Transporte & Chegada ── */}
-                <div className="p-4 sm:p-5 bg-gradient-to-br from-[#FAF7F2] via-white to-[#F4EFE7]/85 border border-[#C5A059]/45 rounded-2xl space-y-3.5 shadow-2xs">
+                <div ref={step1TravelSectionRef} tabIndex={-1} className="p-4 sm:p-5 bg-gradient-to-br from-[#FAF7F2] via-white to-[#F4EFE7]/85 border border-[#C5A059]/45 rounded-2xl space-y-3.5 shadow-2xs">
                   <div className="flex items-center justify-between flex-wrap gap-2">
                     <span className="text-xs font-extrabold text-[#091E26] flex items-center gap-2">
                       <MapPin className="w-4 h-4 text-[#0F3D4C] shrink-0" aria-hidden="true" />
@@ -4772,39 +5275,81 @@ export default function GuestPreCheckin() {
                   {!isGovTriagemMode && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-[#091E26]">Última Procedência (De onde você veio?) *</Label>
+                      <Label htmlFor="precheckin-origin-city" className="text-xs font-bold text-[#091E26]">Última Procedência (De onde você veio?) *</Label>
                       <div className="grid grid-cols-3 gap-1.5">
                         <Input
+                          id="precheckin-origin-city"
+                          ref={step1OriginCityRef}
                           value={originCity}
-                          onChange={e => setOriginCity(e.target.value)}
-                          placeholder="Cidade (ex: Rio de Janeiro)"
-                          className="col-span-2 bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10"
+                          onChange={e => {
+                            setOriginCity(e.target.value)
+                            clearStepError("origin")
+                          }}
+                          aria-invalid={stepError?.step === 1 && stepError.field === "origin" ? "true" : "false"}
+                          placeholder={isPassportDoc ? "Cidade (ex: London / Rio)" : "Cidade (ex: Rio de Janeiro)"}
+                          className={`col-span-2 bg-white text-[#091E26] text-base sm:text-sm rounded-xl h-11 ${
+                            stepError?.step === 1 && stepError.field === "origin"
+                              ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                              : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                          }`}
                         />
-                        <Input
-                          value={originState}
-                          onChange={e => setOriginState(e.target.value.toUpperCase())}
-                          placeholder="UF"
-                          maxLength={2}
-                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
-                        />
+                        {isPassportDoc ? (
+                          <Input
+                            list="precheckin-countries-list"
+                            value={originCountry}
+                            onChange={e => {
+                              setOriginCountry(e.target.value)
+                              clearStepError("origin")
+                            }}
+                            placeholder="País"
+                            aria-label="País de procedência"
+                            className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs font-semibold rounded-xl h-11 px-2"
+                          />
+                        ) : (
+                          <Input
+                            value={originState}
+                            onChange={e => {
+                              setOriginState(e.target.value.toUpperCase())
+                              clearStepError("origin")
+                            }}
+                            placeholder="UF"
+                            aria-label="Estado (UF) de procedência"
+                            maxLength={2}
+                            className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-base sm:text-sm font-bold uppercase rounded-xl h-11 text-center"
+                          />
+                        )}
                       </div>
                     </div>
 
                     <div className="space-y-1">
-                      <Label className="text-xs font-bold text-[#091E26]">Próximo Destino (Para onde você vai?) *</Label>
+                      <Label htmlFor="precheckin-dest-city" className="text-xs font-bold text-[#091E26]">Próximo Destino (Para onde você vai?) *</Label>
                       <div className="grid grid-cols-3 gap-1.5">
                         <Input
+                          id="precheckin-dest-city"
+                          ref={step1DestCityRef}
                           value={destinationCity}
-                          onChange={e => setDestinationCity(e.target.value)}
+                          onChange={e => {
+                            setDestinationCity(e.target.value)
+                            clearStepError("destination")
+                          }}
+                          aria-invalid={stepError?.step === 1 && stepError.field === "destination" ? "true" : "false"}
                           placeholder="Cidade (ex: Campos dos Goytacazes)"
-                          className="col-span-2 bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm rounded-xl h-10"
+                          className={`col-span-2 bg-white text-[#091E26] text-base sm:text-sm rounded-xl h-11 ${
+                            stepError?.step === 1 && stepError.field === "destination"
+                              ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                              : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                          }`}
                         />
                         <Input
                           value={destinationState}
-                          onChange={e => setDestinationState(e.target.value.toUpperCase())}
-                          placeholder="UF"
+                          onChange={e => {
+                            setDestinationState(e.target.value.toUpperCase())
+                            clearStepError("destination")
+                          }}
+                          placeholder={isPassportDoc ? "UF (opc.)" : "UF"}
+                          aria-label="Estado (UF) de destino"
                           maxLength={2}
-                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-bold uppercase rounded-xl h-10 text-center"
+                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-base sm:text-sm font-bold uppercase rounded-xl h-11 text-center"
                         />
                       </div>
                     </div>
@@ -4837,13 +5382,23 @@ export default function GuestPreCheckin() {
 
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1">
-                        <Label className="text-[11px] text-[#091E26] font-bold">Placa do Veículo *</Label>
+                        <Label htmlFor="precheckin-plate" className="text-[11px] text-[#091E26] font-bold">Placa do Veículo *</Label>
                         <Input 
+                          id="precheckin-plate"
+                          ref={step1PlateRef}
                           value={vehiclePlate} 
                           maxLength={8}
-                          onChange={e => setVehiclePlate(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 8))} 
+                          onChange={e => {
+                            setVehiclePlate(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 8))
+                            clearStepError("vehiclePlate")
+                          }} 
+                          aria-invalid={stepError?.step === 1 && stepError.field === "vehiclePlate" ? "true" : "false"}
                           placeholder="ABC1D23" 
-                          className="bg-white border-[#E7E0D5] text-[#091E26] focus-visible:ring-[#0F3D4C] text-xs sm:text-sm font-mono font-bold uppercase rounded-xl h-10" 
+                          className={`bg-white text-[#091E26] text-base sm:text-sm font-mono font-bold uppercase rounded-xl h-11 ${
+                            stepError?.step === 1 && stepError.field === "vehiclePlate"
+                              ? "border-rose-500 ring-2 ring-rose-500/25 focus-visible:ring-rose-500"
+                              : "border-[#E7E0D5] focus-visible:ring-[#0F3D4C]"
+                          }`} 
                         />
                         {vehiclePlate.trim().length > 0 && !(/^[A-Z]{3}\d{4}$/.test(vehiclePlate.replace(/[^A-Z0-9]/g, "")) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(vehiclePlate.replace(/[^A-Z0-9]/g, ""))) && (
                           <p className="text-[10px] text-amber-700 font-medium leading-tight">
@@ -4889,89 +5444,159 @@ export default function GuestPreCheckin() {
                   </div>
                 )}
 
+                {stepError?.step === 1 && (
+                  <div
+                    ref={stepErrorBannerRef}
+                    role="alert"
+                    aria-live="assertive"
+                    tabIndex={-1}
+                    className="p-3.5 bg-rose-50 border-2 border-rose-300 rounded-2xl flex items-start gap-2.5 text-xs text-rose-950 shadow-2xs animate-in fade-in"
+                  >
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                    <span className="font-semibold leading-relaxed">{stepError.message}</span>
+                  </div>
+                )}
+
                 <Button 
+                  type="button"
+                  disabled={checkingStep1}
                   onClick={async () => {
+                    setStepError(null)
                     if (preCheckinDuplicateCheck.firstConflict) {
-                      alert(preCheckinDuplicateCheck.firstConflict.message)
+                      reportStepError(1, preCheckinDuplicateCheck.firstConflict.message, step1FullNameRef.current, "duplicate")
                       return
                     }
-                    if (!fullName.trim() || !document.trim() || !phone.trim() || !email.trim()) {
-                      alert("Por favor, preencha todos os campos obrigatórios: Nome Completo, CPF ou Passaporte, Telefone e E-mail.")
+                    if (!fullName.trim()) {
+                      reportStepError(1, "Por favor, informe seu Nome Completo exatamente como consta no documento.", step1FullNameRef.current, "fullName")
+                      return
+                    }
+                    if (isPassportDoc && !country.trim()) {
+                      reportStepError(1, "Por favor, informe seu País / Nacionalidade.", step1CountryRef.current, "country")
+                      return
+                    }
+                    if (!document.trim()) {
+                      reportStepError(
+                        1,
+                        isPassportDoc
+                          ? "Por favor, informe o número do seu Passaporte."
+                          : "Por favor, informe o número do seu CPF.",
+                        step1DocRef.current,
+                        "document"
+                      )
                       return
                     }
                     const rawDocTrim = document.trim()
                     const hasDocLetters = /[a-zA-Z]/.test(rawDocTrim)
                     const cleanDocDigits = rawDocTrim.replace(/\D/g, "")
-                    const isForeignPassport = hasDocLetters || (originCountry !== "Brasil" && cleanDocDigits.length >= 6 && cleanDocDigits.length <= 9)
+                    const isForeignPassport = isPassportDoc || hasDocLetters
                     if (isForeignPassport) {
-                      if (!isPlausibleCpfOrPassport(rawDocTrim)) {
-                        alert("O número do Passaporte informado é inválido (mínimo de 5 caracteres).")
+                      if (!isValidPassportNumber(rawDocTrim)) {
+                        reportStepError(
+                          1,
+                          "O número do Passaporte informado é inválido. Informe de 6 a 15 dígitos ou código alfanumérico com mínimo de 5 caracteres.",
+                          step1DocRef.current,
+                          "document"
+                        )
                         return
                       }
                     } else if (!isValidBrazilianCpf(cleanDocDigits)) {
-                      alert("O CPF informado é inválido. Por favor, verifique os 11 dígitos do seu CPF (ou informe o número do seu Passaporte se for estrangeiro).")
+                      reportStepError(
+                        1,
+                        "O CPF informado é inválido. Verifique os 11 dígitos ou selecione 'Estrangeiro (Passaporte)' acima.",
+                        step1DocRef.current,
+                        "document"
+                      )
+                      return
+                    }
+                    if (!birthDate) {
+                      reportStepError(1, "Por favor, informe uma data de nascimento válida (DD/MM/AAAA) ou selecione no calendário.", step1BirthRef.current, "birthDate")
+                      return
+                    }
+                    if (!phone.trim()) {
+                      reportStepError(1, "Por favor, informe seu telefone / WhatsApp.", step1PhoneRef.current, "phone")
                       return
                     }
                     const queryPhone = formatPhoneForWhatsAppCheck(phone)
                     if (!queryPhone) {
-                      alert("Por favor, informe um telefone / WhatsApp válido com DDD (ou DDI internacional com +).")
+                      reportStepError(1, "Por favor, informe um telefone / WhatsApp válido com DDD (ou DDI internacional com +, ex.: +44...).", step1PhoneRef.current, "phone")
                       return
                     }
+                    if (!email.trim() || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
+                      reportStepError(1, "Por favor, informe um endereço de e-mail válido.", step1EmailRef.current, "email")
+                      return
+                    }
+                    setCheckingStep1(true)
                     try {
                       const waRes = await fetch(`/api/whatsapp/phone-exists/${encodeURIComponent(queryPhone)}`)
                       const waData = await waRes.json()
                       if (waData && waData.checked && waData.exists === false) {
-                        alert("O telefone informado não possui conta ativa no WhatsApp. Por favor, informe um número que tenha WhatsApp para receber o voucher e a confirmação da recepção 24h.")
+                        reportStepError(
+                          1,
+                          "O telefone informado não possui conta ativa no WhatsApp. Por favor, informe um número com WhatsApp ativo (para números estrangeiros, inclua o código do país com +, ex.: +44...) para receber o código de verificação e a liberação da recepção 24h.",
+                          step1PhoneRef.current,
+                          "phone"
+                        )
                         return
                       }
-                    } catch {}
+                    } catch {} finally {
+                      setCheckingStep1(false)
+                    }
                     if (!isGovTriagemMode && (!address.trim() && !street.trim())) {
-                      alert("Por favor, preencha seu Endereço Residencial.")
+                      reportStepError(1, "Por favor, preencha seu Endereço Residencial.", step1StreetRef.current, "street")
                       return
                     }
-                    if (!isGovTriagemMode && !streetNumber.trim() && !address.includes(",")) {
-                      alert("Por favor, informe o Número do endereço residencial (ou S/N se não houver).")
-                      numberInputRef.current?.focus()
-                      return
-                    }
-                    if (!birthDate) {
-                      alert("Por favor, informe uma data de nascimento válida (DD/MM/AAAA) ou selecione no calendário.")
+                    if (!isGovTriagemMode && !streetNumber.trim() && !address.includes(",") && !(isPassportDoc && /\d/.test(street))) {
+                      reportStepError(1, "Por favor, informe o Número do endereço residencial (ou S/N se não houver).", numberInputRef.current, "streetNumber")
                       return
                     }
                     if (!isGovTriagemMode && !travelReason) {
-                      alert("Por favor, selecione o Motivo da Viagem (exigência legal do Ministério do Turismo).")
+                      reportStepError(1, "Por favor, selecione o Motivo da Viagem (exigência legal do Ministério do Turismo).", step1TravelSectionRef.current, "travelReason")
                       return
                     }
                     if (!transportMethod) {
-                      alert("Por favor, selecione o Meio de Transporte utilizado.")
+                      reportStepError(1, "Por favor, selecione o Meio de Transporte utilizado.", step1TravelSectionRef.current, "transportMethod")
                       return
                     }
                     if (isCarTransport && !vehiclePlate.trim()) {
-                      alert("Por favor, informe a Placa do Veículo para liberarmos sua entrada na garagem.")
+                      reportStepError(1, "Por favor, informe a Placa do Veículo para liberarmos sua entrada na garagem.", step1PlateRef.current, "vehiclePlate")
                       return
                     }
                     if (isCarTransport) {
                       const cleanStep1Plate = vehiclePlate.replace(/[^A-Z0-9]/g, "").toUpperCase()
                       if (!(/^[A-Z]{3}\d{4}$/.test(cleanStep1Plate) || /^[A-Z]{3}\d[A-Z]\d{2}$/.test(cleanStep1Plate))) {
-                        alert("Placa do veículo inválida. Informe uma placa válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).")
+                        reportStepError(1, "Placa do veículo inválida. Informe uma placa válida no padrão antigo (ex.: ABC-1234) ou Mercosul (ex.: ABC1D23).", step1PlateRef.current, "vehiclePlate")
                         return
                       }
                     }
-                    if (!isGovTriagemMode && (!originCity.trim() || !originState.trim())) {
-                      alert("Por favor, informe a Última Procedência (Cidade e UF de onde veio).")
+                    if (!isGovTriagemMode && (!originCity.trim() || (!isPassportDoc && !originState.trim()))) {
+                      reportStepError(
+                        1,
+                        isPassportDoc
+                          ? "Por favor, informe a Cidade de Última Procedência (de onde você veio)."
+                          : "Por favor, informe a Última Procedência (Cidade e UF de onde veio).",
+                        step1OriginCityRef.current,
+                        "origin"
+                      )
                       return
                     }
-                    if (!isGovTriagemMode && (!destinationCity.trim() || !destinationState.trim())) {
-                      alert("Por favor, informe o Próximo Destino (Cidade e UF para onde irá).")
+                    if (!isGovTriagemMode && (!destinationCity.trim() || (!isPassportDoc && !destinationState.trim()))) {
+                      reportStepError(
+                        1,
+                        isPassportDoc
+                          ? "Por favor, informe a Cidade do Próximo Destino."
+                          : "Por favor, informe o Próximo Destino (Cidade e UF para onde irá).",
+                        step1DestCityRef.current,
+                        "destination"
+                      )
                       return
                     }
                     if (isMinorGuest) {
                       if (!minorKinship) {
-                        alert("Por favor, selecione o grau de parentesco do menor acompanhado.")
+                        reportStepError(1, "Por favor, selecione o grau de parentesco do menor acompanhado.", step1MinorSectionRef.current, "minorKinship")
                         return
                       }
                       if (minorKinship !== "filho" && !minorAuthDocPhoto) {
-                        alert("Atenção: Para hóspede menor de idade desacompanhado dos pais, é obrigatório anexar a autorização com firma reconhecida em cartório (Art. 82 do ECA).")
+                        reportStepError(1, "Atenção: Para hóspede menor de idade desacompanhado dos pais, é obrigatório anexar a autorização com firma reconhecida em cartório (Art. 82 do ECA).", step1MinorSectionRef.current, "minorAuth")
                         return
                       }
                     }
@@ -4982,7 +5607,7 @@ export default function GuestPreCheckin() {
                         Array.isArray(prev)
                           ? prev.map((g: any, idx: number) =>
                               Number(g?.index || idx + 1) === Number(selectedGuestIndex)
-                                ? { ...g, name: cleanStep1Name, cpf: cleanStep1Doc || g.cpf }
+                                ? { ...g, name: cleanStep1Name, cpf: cleanStep1Doc || g.cpf, docType }
                                 : g
                             )
                           : prev
@@ -4996,7 +5621,8 @@ export default function GuestPreCheckin() {
                           return {
                             ...prev,
                             guestName: keepComposite ? prevResN : cleanStep1Name,
-                            guestDocument: cleanStep1Doc || prev.guestDocument
+                            guestDocument: cleanStep1Doc || prev.guestDocument,
+                            guestDocType: docType
                           }
                         })
                       }
@@ -5014,12 +5640,22 @@ export default function GuestPreCheckin() {
                       setAiDocResult(null)
                       lastInspectedDocGenRef.current = -1
                     }
+                    setStepError(null)
                     setStep(2)
                   }}
                   className="w-full bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl mt-4 gap-2 shadow-md"
                 >
-                  <span>Avançar para Documento Pessoal (RG / CNH)</span>
-                  <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                  {checkingStep1 ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin text-[#E5C98B] shrink-0" aria-hidden="true" />
+                      <span>Verificando WhatsApp...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{isPassportDoc ? "Avançar para Foto do Passaporte / Documento" : "Avançar para Documento Pessoal (RG / CNH / Passaporte)"}</span>
+                      <ArrowRight className="w-4 h-4 text-[#E5C98B] shrink-0" aria-hidden="true" />
+                    </>
+                  )}
                 </Button>
               </div>
             </div>
@@ -5031,7 +5667,7 @@ export default function GuestPreCheckin() {
               <div className="border-b border-[#EFEAE2] pb-3 flex items-center justify-between gap-2 flex-wrap">
                 <h3 className="font-extrabold text-base sm:text-lg text-[#091E26] flex items-center gap-2">
                   <FileText className="w-5 h-5 text-[#C5A059] shrink-0" aria-hidden="true" />
-                  <span>2. Documento Pessoal de Identidade ou CNH</span>
+                  <span>2. Documento Pessoal (RG, CNH, Passaporte ou RNE)</span>
                 </h3>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {renderAutosaveStatusBadge()}
@@ -5054,16 +5690,16 @@ export default function GuestPreCheckin() {
                   </div>
                   <div className="space-y-0.5 text-left">
                     <div className="font-extrabold text-xs sm:text-sm text-[#091E26]">
-                      Envie seu documento pessoal: RG, CNH ou Passaporte
+                      Envie seu documento pessoal: RG, CNH, Passaporte, RNE ou CNH Estrangeira
                     </div>
                     <p className="text-xs text-[#5B6673] leading-relaxed">
-                      Tire uma foto agora pela câmera ou anexe uma foto/PDF do celular (como CNH Digital). <strong className="text-[#091E26]">Não envie documento do veículo (CRLV).</strong>
+                      Tire uma foto agora pela câmera ou anexe uma foto/PDF do celular (como CNH Digital, Passaporte ou ID internacional). <strong className="text-[#091E26]">Não envie documento do veículo (CRLV).</strong>
                     </p>
                   </div>
                 </div>
               )}
 
-              <div className="border-2 border-dashed border-[#E7E0D5] hover:border-[#C5A059] rounded-2xl p-4 sm:p-8 text-center bg-[#FAF7F2]/60 relative overflow-hidden transition-colors">
+              <div ref={step2UploadSectionRef} tabIndex={-1} className="border-2 border-dashed border-[#E7E0D5] hover:border-[#C5A059] rounded-2xl p-4 sm:p-8 text-center bg-[#FAF7F2]/60 relative overflow-hidden transition-colors">
                 {docPhoto ? (
                   <div className="space-y-3">
                     {isSavedDocFromProfile && (
@@ -5270,17 +5906,19 @@ export default function GuestPreCheckin() {
                                   </div>
                                 </div>
 
-                                {/* 2. CPF */}
+                                {/* 2. CPF / Passaporte */}
                                 <div className={`p-2 rounded-lg border ${
-                                  aiDocResult.cpfMatches === false || aiDocResult.reservationCpfMatches === false
+                                  aiDocResult.cpfMatches === false || aiDocResult.reservationCpfMatches === false || aiDocResult.documentNumberMatches === false
                                     ? "bg-rose-50/70 border-rose-200 text-rose-900"
                                     : "bg-emerald-50/60 border-emerald-200 text-emerald-900"
                                 }`}>
-                                  <div className="text-[10px] uppercase font-bold opacity-75">Conferência de CPF</div>
+                                  <div className="text-[10px] uppercase font-bold opacity-75">
+                                    {isPassportDoc ? "Conferência de Passaporte / Doc" : "Conferência de CPF"}
+                                  </div>
                                   <div className="font-bold text-[11px] mt-0.5">
-                                    {aiDocResult.cpfMatches === false || aiDocResult.reservationCpfMatches === false
-                                      ? `❌ Divergente (${aiDocResult.extractedCpf || "CPF diferente"})`
-                                      : `✓ ${aiDocResult.extractedCpf || document || "Compatível"}`}
+                                    {aiDocResult.cpfMatches === false || aiDocResult.reservationCpfMatches === false || aiDocResult.documentNumberMatches === false
+                                      ? `❌ Divergente (${aiDocResult.extractedDocumentNumber || aiDocResult.extractedCpf || "Documento diferente"})`
+                                      : `✓ ${aiDocResult.extractedDocumentNumber || aiDocResult.extractedCpf || document || "Compatível"}`}
                                   </div>
                                 </div>
 
@@ -5368,7 +6006,7 @@ export default function GuestPreCheckin() {
                           📁 Anexar Foto ou PDF
                         </span>
                         <span className="text-[11px] text-[#5B6673]">
-                          RG / CNH da galeria ou PDF digital
+                          RG, CNH, Passaporte ou PDF digital
                         </span>
                         <input
                           type="file"
@@ -5388,7 +6026,7 @@ export default function GuestPreCheckin() {
                           📷 Tirar Foto com a Câmera
                         </span>
                         <span className="text-[11px] text-[#5B6673]">
-                          Fotografar seu RG ou CNH agora
+                          Fotografar RG, CNH ou Passaporte agora
                         </span>
                         <input
                           type="file"
@@ -5404,39 +6042,75 @@ export default function GuestPreCheckin() {
                 )}
               </div>
 
+              {stepError?.step === 2 && (
+                <div
+                  ref={stepErrorBannerRef}
+                  role="alert"
+                  aria-live="assertive"
+                  tabIndex={-1}
+                  className="p-3.5 bg-rose-50 border-2 border-rose-300 rounded-2xl flex items-start gap-2.5 text-xs text-rose-950 shadow-2xs animate-in fade-in"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span className="font-semibold leading-relaxed whitespace-pre-line">{stepError.message}</span>
+                </div>
+              )}
+
               <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-2">
                 <Button 
                   type="button"
                   variant="outline" 
-                  onClick={() => setStep(1)} 
+                  onClick={() => {
+                    setStepError(null)
+                    setStep(1)
+                  }} 
                   className="border-[#E7E0D5] text-[#0F3D4C] font-bold text-xs h-11 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] w-full sm:w-auto"
                 >
                   <ArrowLeft className="w-4 h-4 mr-1 text-[#C5A059] shrink-0" /> Voltar
                 </Button>
                 <Button 
-                  onClick={async () => {
+                  type="button"
+                  onClick={() => {
+                    setStepError(null)
                     if (!docPhoto) {
-                      alert("Por favor, anexe a foto ou PDF do seu documento pessoal de identificação (RG, CNH ou Passaporte) para continuar.")
+                      reportStepError(
+                        2,
+                        "Por favor, anexe a foto ou PDF do seu documento pessoal de identificação (RG, CNH, Passaporte, RNE ou CNH Estrangeira) para continuar.",
+                        step2UploadSectionRef.current,
+                        "docPhoto"
+                      )
                       return
                     }
                     if (aiInspectingDoc) {
-                      alert("Aguarde alguns instantes enquanto o robô pericial conclui a conferência do seu documento.")
+                      reportStepError(
+                        2,
+                        "Aguarde alguns instantes enquanto o robô pericial conclui a conferência do seu documento.",
+                        step2UploadSectionRef.current,
+                        "docPhoto"
+                      )
                       return
                     }
                     if (preCheckinDocAiDuplicateConflict) {
-                      alert(`⚠️ Documento Duplicado:\n\n${preCheckinDocAiDuplicateConflict}`)
+                      reportStepError(2, `Documento Duplicado: ${preCheckinDocAiDuplicateConflict}`, step2UploadSectionRef.current, "docPhoto")
                       return
                     }
                     if (aiDocResult?.isOfficialDocument === false) {
-                      alert(
+                      reportStepError(
+                        2,
                         aiDocResult.invalidDocumentReason ||
-                        aiDocResult.mismatchReasons?.[0] ||
-                        "O arquivo enviado não foi reconhecido como documento pessoal de identificação (RG, CNH ou Passaporte). Por favor, insira um documento seu."
+                          aiDocResult.mismatchReasons?.[0] ||
+                          "O arquivo enviado não foi reconhecido como documento pessoal de identificação (RG, CNH, Passaporte, RNE ou CNH Estrangeira). Por favor, insira um documento seu.",
+                        step2UploadSectionRef.current,
+                        "docPhoto"
                       )
                       return
                     }
                     if (aiDocResult?.isLegible === false) {
-                      alert(aiDocResult.legibilityReason || "O documento anexado está ilegível. Por favor, envie outra foto mais nítida ou o PDF original.")
+                      reportStepError(
+                        2,
+                        aiDocResult.legibilityReason || "O documento anexado está ilegível. Por favor, envie outra foto mais nítida ou o PDF original.",
+                        step2UploadSectionRef.current,
+                        "docPhoto"
+                      )
                       return
                     }
                     if (
@@ -5444,19 +6118,25 @@ export default function GuestPreCheckin() {
                       aiDocResult?.nameMatches === false ||
                       aiDocResult?.reservationNameMatches === false ||
                       aiDocResult?.cpfMatches === false ||
-                      aiDocResult?.reservationCpfMatches === false
+                      aiDocResult?.reservationCpfMatches === false ||
+                      aiDocResult?.documentNumberMatches === false
                     ) {
                       const reasons = Array.isArray(aiDocResult?.mismatchReasons) && aiDocResult.mismatchReasons.length > 0
                         ? aiDocResult.mismatchReasons.join("\n• ")
-                        : "O nome ou CPF constante no documento não corresponde ao titular desta reserva."
-                      alert(`⚠️ Bloqueio Pericial de Titularidade:\n\n• ${reasons}\n\nO documento anexado deve pertencer à mesma pessoa titular da ficha. Anexe o documento correto ou volte ao Passo 1 para corrigir seus dados.`)
+                        : "O nome ou documento constante na foto não corresponde ao titular desta reserva."
+                      reportStepError(
+                        2,
+                        `Bloqueio Pericial de Titularidade:\n• ${reasons}\nO documento anexado deve pertencer à mesma pessoa titular da ficha. Clique em "Trocar Documento" ou volte ao Passo 1 para corrigir seus dados.`,
+                        step2UploadSectionRef.current,
+                        "docPhoto"
+                      )
                       return
                     }
+                    setStepError(null)
                     setStep(3)
-                    await ensureOrRefreshToken()
                   }} 
                   disabled={isRefreshingToken || aiInspectingDoc}
-                  className="w-full sm:w-auto sm:flex-1 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-11 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md"
+                  className="w-full sm:w-auto sm:flex-1 bg-gradient-to-r from-[#091E26] via-[#0F3D4C] to-[#091E26] hover:brightness-110 text-white border border-[#C5A059]/55 font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md"
                 >
                   <span>
                     {isRefreshingToken
@@ -5498,6 +6178,7 @@ export default function GuestPreCheckin() {
               ) : (
                 <>
               {/* CARD DE SESSÃO SEGURA & VALIDADE DE 2 HORAS */}
+              <div ref={step3SessionSectionRef} tabIndex={-1}>
               {isTokenSessionExpired ? (
                 <div className="p-4 sm:p-5 bg-rose-50 border-2 border-rose-300 rounded-2xl space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -5571,57 +6252,18 @@ export default function GuestPreCheckin() {
                   </div>
                 </div>
               )}
-
-              <p className="text-xs sm:text-sm text-[#5B6673] leading-relaxed">
-                Assine com o dedo ou mouse na área abaixo confirmando a exatidão dos seus dados:
-              </p>
-
-              {/* CANVAS DE ASSINATURA */}
-              <div className="bg-white rounded-2xl p-2 border-2 border-[#E7E0D5] focus-within:border-[#C5A059] overflow-hidden relative touch-none shadow-inner">
-                {isTokenSessionExpired && (
-                  <div className="absolute inset-0 bg-[#091E26]/75 backdrop-blur-2xs z-10 flex flex-col items-center justify-center text-center p-4 space-y-2">
-                    <Clock className="w-6 h-6 text-[#E5C98B]" />
-                    <span className="text-xs font-bold text-white max-w-xs">
-                      Sessão de assinatura de 2 horas expirada.
-                    </span>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => ensureOrRefreshToken(true)}
-                      disabled={isRefreshingToken}
-                      className="bg-[#C5A059] text-[#091E26] hover:bg-[#b58e45] text-xs font-extrabold rounded-xl h-8 px-3"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingToken ? 'animate-spin' : ''}`} />
-                      <span>Renovar Sessão (+2h)</span>
-                    </Button>
-                  </div>
-                )}
-
-                <canvas 
-                  ref={canvasRef}
-                  width={340}
-                  height={150}
-                  onMouseDown={startDrawing}
-                  onMouseMove={draw}
-                  onMouseUp={stopDrawing}
-                  onTouchStart={startDrawing}
-                  onTouchMove={draw}
-                  onTouchEnd={stopDrawing}
-                  style={{ touchAction: "none" }}
-                  className="w-full h-36 cursor-crosshair bg-white touch-none"
-                />
-                <button
-                  type="button"
-                  onClick={clearCanvas}
-                  disabled={isTokenSessionExpired}
-                  className="absolute bottom-2 right-2 text-[10px] bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-[#E7E0D5] text-[#0F3D4C] font-bold px-2.5 py-1 rounded-lg transition-colors disabled:opacity-30"
-                >
-                  Limpar Assinatura
-                </button>
               </div>
 
-              {/* 📱 Autenticação de Posse via WhatsApp (2FA) */}
-              <div className="p-4 sm:p-5 bg-gradient-to-r from-emerald-50/85 via-[#FAF7F2] to-emerald-50/50 border border-emerald-300/80 rounded-2xl space-y-3.5 shadow-2xs">
+              {/* 1º PASSO DA ETAPA 3: Autenticação de Posse via WhatsApp (2FA) */}
+              <div
+                ref={step3OtpSectionRef}
+                tabIndex={-1}
+                className={`p-4 sm:p-5 bg-gradient-to-r from-emerald-50/85 via-[#FAF7F2] to-emerald-50/50 border rounded-2xl space-y-3.5 shadow-2xs transition-colors ${
+                  stepError?.step === 3 && stepError.field === "otp"
+                    ? "border-rose-400 ring-2 ring-rose-500/20"
+                    : "border-emerald-300/80"
+                }`}
+              >
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <div className="flex items-center gap-2.5">
                     <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs shrink-0">
@@ -5629,7 +6271,7 @@ export default function GuestPreCheckin() {
                     </div>
                     <div>
                       <span className="font-extrabold text-xs sm:text-sm text-[#091E26] block leading-tight">
-                        Código de Segurança no WhatsApp (2FA)
+                        1º Código de Segurança no WhatsApp (2FA)
                       </span>
                       <span className="text-[11px] text-[#5B6673] block mt-0.5">
                         {otpSent
@@ -5640,7 +6282,10 @@ export default function GuestPreCheckin() {
                         {" "}
                         <button
                           type="button"
-                          onClick={() => setStep(1)}
+                          onClick={() => {
+                            setStepError(null)
+                            setStep(1)
+                          }}
                           className="underline font-semibold text-emerald-800 hover:text-emerald-950 ml-1"
                         >
                           (alterar celular)
@@ -5665,27 +6310,27 @@ export default function GuestPreCheckin() {
                     </Badge>
                   ) : (
                     <Badge className="bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5] text-[10px] font-bold py-0.5 px-2 rounded-full">
-                      Validação Pendente
+                      Passo 1 • Pendente
                     </Badge>
                   )}
                 </div>
 
                 <p className="text-xs text-[#5B6673] leading-relaxed">
                   {otpSent
-                    ? "Para conferir validade jurídica à sua assinatura (Lei 14.063/2020), enviamos um código de 6 dígitos. Toque em 'Preencher na Tela' no seu WhatsApp (ou responda a mensagem com o código) para preenchimento automático, ou digite abaixo:"
-                    : "Para conferir validade jurídica à sua assinatura (Lei 14.063/2020), clique em 'Enviar Código no WhatsApp' abaixo (ou digite o código caso já tenha recebido nos últimos 10 minutos):"}
+                    ? "Primeiro confirme o código de 6 dígitos enviado (toque em 'Preencher na Tela' no WhatsApp ou digite abaixo). Em seguida, basta assinar no quadro logo abaixo:"
+                    : "Primeiro clique em 'Enviar Código no WhatsApp' abaixo (ou digite o código caso já tenha recebido nos últimos 10 minutos). Assim você volta do WhatsApp antes de assinar:"}
                 </p>
 
                 {/* Mensagens de Sucesso ou Erro do OTP */}
                 {otpSuccessMessage && (
-                  <div className="text-xs font-semibold text-emerald-800 bg-emerald-100/90 border border-emerald-300 rounded-xl p-2.5 flex items-center gap-2">
+                  <div role="status" aria-live="polite" className="text-xs font-semibold text-emerald-800 bg-emerald-100/90 border border-emerald-300 rounded-xl p-2.5 flex items-center gap-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                     <span>{otpSuccessMessage}</span>
                   </div>
                 )}
 
                 {otpError && (
-                  <div className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-2.5 flex items-center gap-2">
+                  <div id="precheckin-otp-error" role="alert" className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl p-2.5 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
                     <span>{otpError}</span>
                   </div>
@@ -5695,9 +6340,13 @@ export default function GuestPreCheckin() {
                 <div className="flex flex-col sm:flex-row items-center gap-3">
                   <div className="relative w-full sm:w-60">
                     <Input
+                      ref={step3OtpInputRef}
                       type="text"
                       inputMode="numeric"
                       autoComplete="one-time-code"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      enterKeyHint="done"
                       maxLength={6}
                       value={whatsappOtpInput}
                       onChange={e => {
@@ -5705,9 +6354,17 @@ export default function GuestPreCheckin() {
                         setWhatsappOtpInput(val)
                         if (val.length < 6) setOtpVerified(false)
                         setOtpError(null)
+                        clearStepError("otp")
                       }}
+                      aria-label="Código de segurança de 6 dígitos"
+                      aria-invalid={otpError || (stepError?.step === 3 && stepError.field === "otp") ? "true" : "false"}
+                      aria-describedby={otpError ? "precheckin-otp-error" : undefined}
                       placeholder="000000"
-                      className="text-center font-mono text-xl sm:text-2xl tracking-[0.4em] font-black h-12 bg-white border-2 border-emerald-300 focus:border-emerald-600 focus:ring-emerald-500 rounded-xl shadow-inner text-[#091E26]"
+                      className={`text-center font-mono text-xl sm:text-2xl tracking-[0.4em] font-black h-12 bg-white border-2 rounded-xl shadow-inner text-[#091E26] ${
+                        otpError || (stepError?.step === 3 && stepError.field === "otp")
+                          ? "border-rose-400 focus:border-rose-600 focus:ring-rose-500"
+                          : "border-emerald-300 focus:border-emerald-600 focus:ring-emerald-500"
+                      }`}
                     />
                     {whatsappOtpInput.length === 6 && (
                       <CheckCircle2 className="w-5 h-5 text-emerald-600 absolute right-3 top-3.5" />
@@ -5726,6 +6383,7 @@ export default function GuestPreCheckin() {
                           if (digits) {
                             setWhatsappOtpInput(digits)
                             setOtpError(null)
+                            clearStepError("otp")
                           } else {
                             setOtpError("Nenhum código numérico encontrado na área de transferência.")
                           }
@@ -5758,6 +6416,92 @@ export default function GuestPreCheckin() {
                     className="text-[#0F3D4C] hover:text-[#091E26] font-bold hover:underline"
                   >
                     Receber código por E-mail →
+                  </button>
+                </div>
+              </div>
+
+              {/* 2º PASSO DA ETAPA 3: CANVAS DE ASSINATURA ELETRÔNICA */}
+              <div
+                ref={step3SignatureSectionRef}
+                tabIndex={-1}
+                className="space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-extrabold text-xs sm:text-sm text-[#091E26] flex items-center gap-1.5">
+                      <PenTool className="w-4 h-4 text-[#C5A059] shrink-0" aria-hidden="true" />
+                      <span>2º Assinatura Eletrônica na Tela *</span>
+                    </span>
+                    <p className="text-xs text-[#5B6673] leading-relaxed mt-0.5">
+                      Assine com o dedo ou mouse na área abaixo confirmando a exatidão dos seus dados:
+                    </p>
+                  </div>
+                  {signatureData ? (
+                    <Badge className="bg-emerald-600 text-white border-emerald-600 text-[10px] font-bold py-0.5 px-2.5 rounded-full flex items-center gap-1 shadow-2xs">
+                      <CheckCircle2 className="w-3 h-3 text-white" />
+                      ✓ Assinatura Registrada
+                    </Badge>
+                  ) : (
+                    <Badge className="bg-[#FAF7F2] text-[#5B6673] border border-[#E7E0D5] text-[10px] font-bold py-0.5 px-2 rounded-full">
+                      Passo 2 • Pendente
+                    </Badge>
+                  )}
+                </div>
+
+                <div className={`bg-white rounded-2xl p-2 border-2 overflow-hidden relative touch-none shadow-inner transition-colors ${
+                  stepError?.step === 3 && stepError.field === "signature"
+                    ? "border-rose-400 ring-2 ring-rose-500/20"
+                    : signatureData
+                    ? "border-emerald-300 focus-within:border-[#C5A059]"
+                    : "border-[#E7E0D5] focus-within:border-[#C5A059]"
+                }`}>
+                  {isTokenSessionExpired && (
+                    <div className="absolute inset-0 bg-[#091E26]/75 backdrop-blur-2xs z-10 flex flex-col items-center justify-center text-center p-4 space-y-2">
+                      <Clock className="w-6 h-6 text-[#E5C98B]" />
+                      <span className="text-xs font-bold text-white max-w-xs">
+                        Sessão de assinatura de 2 horas expirada.
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => ensureOrRefreshToken(true)}
+                        disabled={isRefreshingToken}
+                        className="bg-[#C5A059] text-[#091E26] hover:bg-[#b58e45] text-xs font-extrabold rounded-xl h-8 px-3"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingToken ? 'animate-spin' : ''}`} />
+                        <span>Renovar Sessão (+2h)</span>
+                      </Button>
+                    </div>
+                  )}
+
+                  {!signatureData && !isDrawing && !isTokenSessionExpired && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <span className="text-xs font-semibold text-[#5B6673]/55 select-none">
+                        ✍️ Desenhe sua assinatura aqui
+                      </span>
+                    </div>
+                  )}
+
+                  <canvas 
+                    ref={canvasRef}
+                    width={680}
+                    height={260}
+                    onPointerDown={startDrawing}
+                    onPointerMove={draw}
+                    onPointerUp={stopDrawing}
+                    onPointerCancel={stopDrawing}
+                    onLostPointerCapture={stopDrawing}
+                    style={{ touchAction: "none" }}
+                    aria-label="Área para assinatura eletrônica com dedo ou mouse"
+                    className="w-full h-40 cursor-crosshair bg-white touch-none select-none block"
+                  />
+                  <button
+                    type="button"
+                    onClick={clearCanvas}
+                    disabled={isTokenSessionExpired}
+                    className="absolute bottom-2 right-2 min-h-[34px] text-[11px] bg-[#FAF7F2] hover:bg-[#F4EFE7] border border-[#E7E0D5] text-[#0F3D4C] font-bold px-3 py-1 rounded-lg transition-colors disabled:opacity-30"
+                  >
+                    Limpar Assinatura
                   </button>
                 </div>
               </div>
@@ -5797,26 +6541,41 @@ export default function GuestPreCheckin() {
                 </button>
               </div>
 
-              {/* 📜 Checkboxes Regulatórios e LGPD */}
-              <div className="space-y-2.5 p-4 bg-[#FAF7F2] rounded-2xl border border-[#E7E0D5]">
+              {/* 📜 3º PASSO DA ETAPA 3: Checkboxes Regulatórios e LGPD */}
+              <div
+                ref={step3LegalSectionRef}
+                tabIndex={-1}
+                className={`space-y-2.5 p-4 bg-[#FAF7F2] rounded-2xl border transition-colors ${
+                  stepError?.step === 3 && stepError.field === "legal"
+                    ? "border-rose-400 ring-2 ring-rose-500/20"
+                    : "border-[#E7E0D5]"
+                }`}
+              >
                 {/* Checkbox 1: Obrigatório */}
                 <label className={`flex items-start gap-3 p-3.5 rounded-xl border transition-all cursor-pointer select-none ${
-                  legalDeclarationAccepted ? "bg-emerald-50/85 border-emerald-300 text-emerald-950 ring-2 ring-emerald-500/20" : "bg-white border-[#E7E0D5] hover:border-[#C5A059]/70"
+                  legalDeclarationAccepted
+                    ? "bg-emerald-50/85 border-emerald-300 text-emerald-950 ring-2 ring-emerald-500/20"
+                    : stepError?.step === 3 && stepError.field === "legal"
+                    ? "bg-rose-50/60 border-rose-300"
+                    : "bg-white border-[#E7E0D5] hover:border-[#C5A059]/70"
                 }`}>
                   <input 
+                    ref={step3LegalCheckboxRef}
                     type="checkbox" 
                     checked={legalDeclarationAccepted} 
                     onChange={e => {
                       setLegalDeclarationAccepted(e.target.checked)
                       setAcceptedHouseRules(e.target.checked)
                       setAcceptedContract(e.target.checked)
+                      if (e.target.checked) clearStepError("legal")
                     }}
+                    aria-invalid={stepError?.step === 3 && stepError.field === "legal" ? "true" : "false"}
                     required
-                    className="w-4 h-4 rounded border-[#C5A059] accent-emerald-600 text-emerald-600 focus:ring-emerald-500 mt-0.5 shrink-0"
+                    className="w-5 h-5 rounded border-[#C5A059] accent-emerald-600 text-emerald-600 focus:ring-emerald-500 mt-0.5 shrink-0"
                   />
                   <div className="text-xs text-[#1E293B] leading-relaxed">
                     <span className="font-extrabold text-[#091E26] block mb-0.5">
-                      Declaração Obrigatória de Veracidade e LGPD *
+                      {isGovTriagemMode ? "Declaração Obrigatória de Veracidade e LGPD *" : "3º Declaração Obrigatória de Veracidade e LGPD *"}
                     </span>
                     <p className="text-[#1E293B] font-medium">
                       Declaro que as informações prestadas são verdadeiras e estou ciente dos termos de hospedagem e política de privacidade/LGPD.
@@ -5861,22 +6620,96 @@ export default function GuestPreCheckin() {
                 </label>
               </div>
 
+              {/* Checklist discreto de itens da Etapa 3 (clicável para rolar até qualquer pendência) */}
+              {(() => {
+                const otpDone = whatsappOtpInput.trim().length === 6 && !otpError
+                const sigDone = Boolean(signatureData)
+                const legalDone = Boolean(legalDeclarationAccepted)
+                const items = isGovTriagemMode
+                  ? [{ key: "legal", label: "Declaração LGPD", done: legalDone, ref: step3LegalSectionRef }]
+                  : [
+                      { key: "otp", label: "1. Código WhatsApp", done: otpDone, ref: step3OtpSectionRef },
+                      { key: "sig", label: "2. Assinatura na tela", done: sigDone, ref: step3SignatureSectionRef },
+                      { key: "legal", label: "3. Declaração LGPD", done: legalDone, ref: step3LegalSectionRef }
+                    ]
+                const hasAnyPending = items.some((it) => !it.done) || (!isGovTriagemMode && isTokenSessionExpired)
+                if (!hasAnyPending) return null
+                return (
+                  <div className="p-3 bg-[#FAF7F2] border border-[#E7E0D5] rounded-2xl space-y-2">
+                    <span className="text-[11px] font-bold text-[#0F3D4C] block">
+                      Itens necessários para finalizar (toque em um item pendente para ir até ele):
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {!isGovTriagemMode && isTokenSessionExpired && (
+                        <button
+                          type="button"
+                          onClick={() => step3SessionSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-800 border border-rose-300 hover:bg-rose-100 transition-colors"
+                        >
+                          <Clock className="w-3 h-3 shrink-0" />
+                          <span>Renovar sessão (2h)</span>
+                        </button>
+                      )}
+                      {items.map((it) => (
+                        <button
+                          key={it.key}
+                          type="button"
+                          onClick={() => it.ref.current?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-colors ${
+                            it.done
+                              ? "bg-emerald-50 text-emerald-800 border-emerald-200"
+                              : "bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100"
+                          }`}
+                        >
+                          {it.done ? (
+                            <Check className="w-3 h-3 text-emerald-600 shrink-0" />
+                          ) : (
+                            <AlertCircle className="w-3 h-3 text-amber-600 shrink-0" />
+                          )}
+                          <span>{it.label}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })()}
+
+              {stepError?.step === 3 && (
+                <div
+                  ref={stepErrorBannerRef}
+                  role="alert"
+                  aria-live="assertive"
+                  tabIndex={-1}
+                  className="p-3.5 bg-rose-50 border-2 border-rose-300 rounded-2xl flex items-start gap-2.5 text-xs text-rose-950 shadow-2xs animate-in fade-in"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span className="font-semibold leading-relaxed whitespace-pre-line">{stepError.message}</span>
+                </div>
+              )}
+
               <div className="flex flex-col-reverse sm:flex-row gap-2.5 pt-2">
                 <Button 
                   type="button"
                   variant="outline" 
-                  onClick={() => setStep(2)} 
+                  onClick={() => {
+                    setStepError(null)
+                    setStep(2)
+                  }} 
                   className="border-[#E7E0D5] text-[#0F3D4C] font-bold text-xs h-11 sm:h-12 rounded-xl bg-[#FAF7F2] hover:bg-[#F4EFE7] hover:border-[#C5A059] w-full sm:w-auto"
                 >
                   <ArrowLeft className="w-4 h-4 mr-1 text-[#C5A059] shrink-0" /> Voltar
                 </Button>
                 <Button 
                   type="button"
-                  disabled={loading || !legalDeclarationAccepted || (!isGovTriagemMode && (!signatureData || isTokenSessionExpired || whatsappOtpInput.trim().length !== 6))}
+                  disabled={loading}
                   onClick={handleSubmit} 
-                  className="w-full sm:w-auto sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md shadow-emerald-600/20 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="w-full sm:w-auto sm:flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs sm:text-sm h-auto min-h-12 py-2.5 px-4 whitespace-normal leading-tight text-center rounded-xl gap-2 shadow-md shadow-emerald-600/20 disabled:opacity-60 disabled:cursor-wait"
                 >
-                  <ShieldCheck className="w-4 h-4 shrink-0" />
+                  {loading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin shrink-0" aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  )}
                   <span>
                     {loading 
                       ? (isGovTriagemMode ? "Salvando Portaria e Abrindo Gov.br..." : "Gerando Ficha e Auditoria...")

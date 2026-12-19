@@ -784,27 +784,89 @@ export function sanitizeCardDiscountLabelsInText(text, cardPricing) {
 }
 
 // ── Utilitário Canônico de Fuso Horário de Brasília (America/Sao_Paulo) ────────
+// Formatadores singleton (evita recriar ~40.000 instâncias de Intl.DateTimeFormat por varredura de régua)
+const BRASILIA_PARTS_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false
+});
+const BRASILIA_DATE_ISO_FORMATTER = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Sao_Paulo",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit"
+});
+const BRASILIA_DAY_MONTH_FORMATTER = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: "America/Sao_Paulo",
+  day: "2-digit",
+  month: "2-digit"
+});
+const BRASILIA_FULL_DATE_FORMATTER = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: "America/Sao_Paulo",
+  day: "2-digit",
+  month: "2-digit",
+  year: "numeric"
+});
+const BRASILIA_TIME_FORMATTER = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: "America/Sao_Paulo",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+const BRASILIA_DAY_MONTH_TIME_FORMATTER = new Intl.DateTimeFormat("pt-BR", {
+  timeZone: "America/Sao_Paulo",
+  day: "2-digit",
+  month: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false
+});
+
+// Brasil aboliu permanentemente o horário de verão em 2019 (Decreto 9.772/2019): America/Sao_Paulo = UTC-3 fixo.
+const BRASILIA_POST_DST_EPOCH_MS = 1551398400000; // 2019-03-01T00:00:00.000Z
+const BRASILIA_FIXED_OFFSET_MS = 3 * 60 * 60 * 1000;
+
 export function getBrasiliaDateParts(d = new Date()) {
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Sao_Paulo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false
-  });
-  const parts = formatter.formatToParts(d);
-  const map = {};
-  for (const p of parts) {
-    map[p.type] = p.value;
+  const dateObj = d instanceof Date ? d : new Date(d);
+  const ms = dateObj.getTime();
+  if (Number.isFinite(ms) && ms >= BRASILIA_POST_DST_EPOCH_MS) {
+    const br = new Date(ms - BRASILIA_FIXED_OFFSET_MS);
+    const y = br.getUTCFullYear();
+    const mo = br.getUTCMonth() + 1;
+    const da = br.getUTCDate();
+    const h = br.getUTCHours();
+    const mi = br.getUTCMinutes();
+    const moStr = mo < 10 ? `0${mo}` : `${mo}`;
+    const daStr = da < 10 ? `0${da}` : `${da}`;
+    const hStr = h < 10 ? `0${h}` : `${h}`;
+    const miStr = mi < 10 ? `0${mi}` : `${mi}`;
+    return {
+      todayStr: `${y}-${moStr}-${daStr}`,
+      hour: h,
+      minute: mi,
+      timeStr: `${hStr}:${miStr}`
+    };
+  }
+  const parts = BRASILIA_PARTS_FORMATTER.formatToParts(dateObj);
+  let year = "", month = "", day = "", hour = "", minute = "";
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (p.type === "year") year = p.value;
+    else if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "hour") hour = p.value;
+    else if (p.type === "minute") minute = p.value;
   }
   return {
-    todayStr: `${map.year}-${map.month}-${map.day}`,
-    hour: parseInt(map.hour, 10),
-    minute: parseInt(map.minute, 10),
-    timeStr: `${map.hour}:${map.minute}`
+    todayStr: `${year}-${month}-${day}`,
+    hour: parseInt(hour, 10),
+    minute: parseInt(minute, 10),
+    timeStr: `${hour}:${minute}`
   };
 }
 
@@ -4123,9 +4185,11 @@ function formatDateBr(isoDate) {
   return isoDate;
 }
 
+const BRL_CURRENCY_FORMATTER = new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" });
+
 function formatCurrency(amount) {
   const n = Number(amount) || 0;
-  return n.toLocaleString("pt-BR", { style: "currency", currency: "BRL" }).replace(/\u00A0/g, " ");
+  return BRL_CURRENCY_FORMATTER.format(n).replace(/\u00A0/g, " ");
 }
 
 // ── Formatação de Alterações da Reserva para o WhatsApp (De ➔ Para) ─────────
@@ -4638,6 +4702,137 @@ function resolveRequesterSnapshotNoRecurse(reservation = {}, db = {}) {
   };
 }
 
+function buildStayGuardIndex(db) {
+  const reservations = Array.isArray(db?.reservations) ? db.reservations : [];
+  const activeReservations = [];
+  const byId = new Map();
+  const byCode = new Map();
+  const byPkgKey = new Map();
+  const byPkgUpper = new Map();
+  const byAgencyId = new Map();
+  const byAgencyCnpj = new Map();
+  const byCompanyId = new Map();
+  const byPhoneLast8 = new Map();
+  const byEmail = new Map();
+  const byFlatNumClean = new Map();
+  const snapCache = new WeakMap();
+
+  const pushMap = (map, key, val) => {
+    if (!key) return;
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    arr.push(val);
+  };
+
+  for (let i = 0; i < reservations.length; i++) {
+    const r = reservations[i];
+    if (!r || typeof r !== "object") continue;
+
+    if (r.id !== undefined && r.id !== null) {
+      const idStr = String(r.id).trim();
+      if (idStr && !byId.has(idStr)) byId.set(idStr, r);
+    }
+    const rCode = String(r.code || r.reservationCode || "").trim().toUpperCase();
+    if (rCode && !byCode.has(rCode)) byCode.set(rCode, r);
+
+    const rPkgUpper = String(r.packageCode || r.packageId || "").trim().toUpperCase();
+    if (rPkgUpper) pushMap(byPkgUpper, rPkgUpper, r);
+
+    const flatClean = String(r.flatNumber || "").replace(/\D/g, "");
+    if (flatClean) pushMap(byFlatNumClean, flatClean, r);
+
+    if (isInactiveReservationForStayGuard(r)) continue;
+    activeReservations.push(r);
+
+    const pkgKey = getPackageGroupKeyForStayGuard(r);
+    if (pkgKey) pushMap(byPkgKey, pkgKey, r);
+
+    if (r.agencyId) pushMap(byAgencyId, String(r.agencyId), r);
+    if (r.agencyCnpj) {
+      const cnpj = String(r.agencyCnpj).replace(/\D/g, "");
+      if (cnpj) pushMap(byAgencyCnpj, cnpj, r);
+    }
+    if (r.companyId) pushMap(byCompanyId, String(r.companyId), r);
+
+    const seenP8 = new Set();
+    const addPhoneKey = (rawP) => {
+      if (!rawP) return;
+      const clean = cleanWhatsAppPhone(rawP);
+      if (clean && clean.length >= 8) {
+        const last8 = clean.slice(-8);
+        if (!seenP8.has(last8)) {
+          seenP8.add(last8);
+          pushMap(byPhoneLast8, last8, r);
+        }
+      }
+    };
+    const seenEm = new Set();
+    const addEmailKey = (rawE) => {
+      const em = normalizeEmailAddress(rawE);
+      if (em && !seenEm.has(em)) {
+        seenEm.add(em);
+        pushMap(byEmail, em, r);
+      }
+    };
+
+    addPhoneKey(r.guestPhone);
+    addEmailKey(r.guestEmail);
+    if (Array.isArray(r.guests)) {
+      for (let j = 0; j < r.guests.length; j++) {
+        const g = r.guests[j];
+        if (!g) continue;
+        addPhoneKey(g.phone);
+        addEmailKey(g.email);
+      }
+    }
+  }
+
+  // Pré-ordena grupos de pacote uma única vez
+  for (const siblings of byPkgKey.values()) {
+    if (siblings.length > 1) {
+      siblings.sort((a, b) => {
+        const idxDiff = (Number(a.packageIndex) || 9999) - (Number(b.packageIndex) || 9999);
+        if (idxDiff !== 0) return idxDiff;
+        const ca = String(a.createdAt || "");
+        const cb = String(b.createdAt || "");
+        if (ca !== cb) return ca.localeCompare(cb);
+        return String(a.id || "").localeCompare(String(b.id || ""));
+      });
+    }
+  }
+
+  return {
+    activeReservations,
+    byId,
+    byCode,
+    byPkgKey,
+    byPkgUpper,
+    byAgencyId,
+    byAgencyCnpj,
+    byCompanyId,
+    byPhoneLast8,
+    byEmail,
+    byFlatNumClean,
+    snapCache
+  };
+}
+
+function getRequesterSnapshotCached(reservation, db) {
+  const idx = db?._stayGuardIndex;
+  if (idx && reservation && typeof reservation === "object") {
+    let cached = idx.snapCache.get(reservation);
+    if (!cached) {
+      cached = resolveRequesterSnapshotNoRecurse(reservation, db);
+      idx.snapCache.set(reservation, cached);
+    }
+    return cached;
+  }
+  return resolveRequesterSnapshotNoRecurse(reservation, db);
+}
+
 /**
  * Avalia se um contato (WhatsApp / E-mail) de uma reserva pode receber mensagens operacionais
  * de estadia e pós-estadia (boas-vindas, instruções de check-in, quarto pronto, café da manhã,
@@ -4677,29 +4872,34 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
     };
   }
 
-  const allActiveReservations = Array.isArray(db?.reservations)
-    ? db.reservations.filter(r => r && !isInactiveReservationForStayGuard(r))
-    : [];
+  const sgIndex = db?._stayGuardIndex || null;
+  const allActiveReservations = sgIndex
+    ? sgIndex.activeReservations
+    : (Array.isArray(db?.reservations)
+        ? db.reservations.filter(r => r && !isInactiveReservationForStayGuard(r))
+        : []);
 
   const pkgKey = getPackageGroupKeyForStayGuard(reservation);
   const packageSiblings = pkgKey
-    ? allActiveReservations
-        .filter(r => getPackageGroupKeyForStayGuard(r) === pkgKey)
-        .sort((a, b) => {
-          const idxDiff = (Number(a.packageIndex) || 9999) - (Number(b.packageIndex) || 9999);
-          if (idxDiff !== 0) return idxDiff;
-          const ca = String(a.createdAt || "");
-          const cb = String(b.createdAt || "");
-          if (ca !== cb) return ca.localeCompare(cb);
-          return String(a.id || "").localeCompare(String(b.id || ""));
-        })
+    ? (sgIndex
+        ? (sgIndex.byPkgKey.get(pkgKey) || [])
+        : allActiveReservations
+            .filter(r => getPackageGroupKeyForStayGuard(r) === pkgKey)
+            .sort((a, b) => {
+              const idxDiff = (Number(a.packageIndex) || 9999) - (Number(b.packageIndex) || 9999);
+              if (idxDiff !== 0) return idxDiff;
+              const ca = String(a.createdAt || "");
+              const cb = String(b.createdAt || "");
+              if (ca !== cb) return ca.localeCompare(cb);
+              return String(a.id || "").localeCompare(String(b.id || ""));
+            }))
     : [];
 
   const isFirstPackageFlat = packageSiblings.length > 0
     ? String(packageSiblings[0].id || packageSiblings[0].code) === String(reservation.id || reservation.code)
     : (!reservation.packageIndex || Number(reservation.packageIndex) <= 1);
 
-  const snap = resolveRequesterSnapshotNoRecurse(reservation, db);
+  const snap = getRequesterSnapshotCached(reservation, db);
   const reqCtx = options.requesterContext || null;
   const requesterType = snap.requesterType;
   const knownRequesterPhones = new Set(snap.explicitPhones);
@@ -4713,18 +4913,43 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
   }
 
   // Coleta telefones/e-mails explícitos do solicitante nos demais flats do mesmo pacote
-  // ou da mesma agência/empresa B2B
-  for (const other of allActiveReservations) {
-    if (String(other.id || other.code) === String(reservation.id || reservation.code)) continue;
-    const samePkg = Boolean(pkgKey && getPackageGroupKeyForStayGuard(other) === pkgKey);
-    const sameAgency = Boolean(
-      (reservation.agencyId && other.agencyId && String(reservation.agencyId) === String(other.agencyId)) ||
-      (reservation.agencyCnpj && other.agencyCnpj && String(reservation.agencyCnpj).replace(/\D/g, "") === String(other.agencyCnpj).replace(/\D/g, ""))
-    );
-    const sameCompany = Boolean(reservation.companyId && other.companyId && String(reservation.companyId) === String(other.companyId));
-    if (!samePkg && !sameAgency && !sameCompany) continue;
+  // ou da mesma agência/empresa B2B (O(1) via índice quando disponível)
+  const selfResKey = String(reservation.id || reservation.code);
+  const relatedPeers = sgIndex
+    ? (() => {
+        const set = new Set();
+        if (pkgKey) {
+          for (const x of (sgIndex.byPkgKey.get(pkgKey) || [])) set.add(x);
+        }
+        if (reservation.agencyId) {
+          for (const x of (sgIndex.byAgencyId.get(String(reservation.agencyId)) || [])) set.add(x);
+        }
+        if (reservation.agencyCnpj) {
+          const cnpj = String(reservation.agencyCnpj).replace(/\D/g, "");
+          if (cnpj) {
+            for (const x of (sgIndex.byAgencyCnpj.get(cnpj) || [])) set.add(x);
+          }
+        }
+        if (reservation.companyId) {
+          for (const x of (sgIndex.byCompanyId.get(String(reservation.companyId)) || [])) set.add(x);
+        }
+        return set;
+      })()
+    : allActiveReservations;
 
-    const otherSnap = resolveRequesterSnapshotNoRecurse(other, db);
+  for (const other of relatedPeers) {
+    if (String(other.id || other.code) === selfResKey) continue;
+    const samePkg = Boolean(pkgKey && getPackageGroupKeyForStayGuard(other) === pkgKey);
+    if (!sgIndex) {
+      const sameAgency = Boolean(
+        (reservation.agencyId && other.agencyId && String(reservation.agencyId) === String(other.agencyId)) ||
+        (reservation.agencyCnpj && other.agencyCnpj && String(reservation.agencyCnpj).replace(/\D/g, "") === String(other.agencyCnpj).replace(/\D/g, ""))
+      );
+      const sameCompany = Boolean(reservation.companyId && other.companyId && String(reservation.companyId) === String(other.companyId));
+      if (!samePkg && !sameAgency && !sameCompany) continue;
+    }
+
+    const otherSnap = getRequesterSnapshotCached(other, db);
     if (samePkg || otherSnap.requesterType !== "guest" || otherSnap.isB2bChannel) {
       for (const p of otherSnap.explicitPhones) knownRequesterPhones.add(p);
       for (const em of otherSnap.explicitEmails) knownRequesterEmails.add(em);
@@ -4802,8 +5027,20 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
       }
     };
 
-    const overlappingPeers = allActiveReservations.filter(other => {
-      if (String(other.id || other.code) === String(reservation.id || reservation.code)) return true;
+    const candidatePool = sgIndex
+      ? (() => {
+          if (kind === "phone") {
+            const cleanCand = cleanWhatsAppPhone(candidateVal);
+            const list = cleanCand && cleanCand.length >= 8 ? (sgIndex.byPhoneLast8.get(cleanCand.slice(-8)) || []) : [];
+            return list.includes(reservation) ? list : [reservation, ...list];
+          }
+          const list = sgIndex.byEmail.get(candidateVal) || [];
+          return list.includes(reservation) ? list : [reservation, ...list];
+        })()
+      : allActiveReservations;
+
+    const overlappingPeers = candidatePool.filter(other => {
+      if (String(other.id || other.code) === selfResKey) return true;
       if (!doReservationDatesOverlapForStayGuard(reservation, other)) return false;
       return matchesContactOnRes(other);
     });
@@ -6150,8 +6387,22 @@ export function resolveOrEnsureRequesterPortalToken(reservation = {}, db = {}, e
   const resIdStr = reservation?.id !== undefined && reservation?.id !== null ? String(reservation.id) : "";
   const resCodeUpper = String(reservation?.code || reservation?.reservationCode || "").trim().toUpperCase();
 
+  const directTok = String(reservation?.requesterPortalToken || "").trim();
+  const sgIndexTok = db?._stayGuardIndex || null;
+  if (!rawPkg && directTok.length >= 8) {
+    return directTok;
+  }
+
   const dbTargets = [];
-  if (Array.isArray(db?.reservations)) {
+  if (sgIndexTok) {
+    if (rawPkg) {
+      for (const item of (sgIndexTok.byPkgUpper.get(rawPkg) || [])) dbTargets.push(item);
+    }
+    const byIdMatch = resIdStr ? sgIndexTok.byId.get(resIdStr) : null;
+    if (byIdMatch && !dbTargets.includes(byIdMatch)) dbTargets.push(byIdMatch);
+    const byCodeMatch = (resCodeUpper && !isPkgLocator(resCodeUpper)) ? sgIndexTok.byCode.get(resCodeUpper) : null;
+    if (byCodeMatch && !dbTargets.includes(byCodeMatch)) dbTargets.push(byCodeMatch);
+  } else if (Array.isArray(db?.reservations)) {
     for (const item of db.reservations) {
       if (!item || typeof item !== "object") continue;
       const itemPkg = String(item.packageCode || item.packageId || "").trim().toUpperCase();
@@ -6167,7 +6418,6 @@ export function resolveOrEnsureRequesterPortalToken(reservation = {}, db = {}, e
     }
   }
 
-  const directTok = String(reservation?.requesterPortalToken || "").trim();
   const inheritedTok = dbTargets
     .map((x) => (typeof x?.requesterPortalToken === "string" ? x.requesterPortalToken.trim() : ""))
     .find((t) => t.length >= 8) || "";
@@ -6519,35 +6769,11 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       } else {
         tempoRestantePreReserva = `${remMins} minutos`;
       }
-      const nowBrStr = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "America/Sao_Paulo",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit"
-      }).format(effectiveNowForHold);
-      const expBrDateStr = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "America/Sao_Paulo",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit"
-      }).format(expDate);
-      const expDayMonth = new Intl.DateTimeFormat("pt-BR", {
-        timeZone: "America/Sao_Paulo",
-        day: "2-digit",
-        month: "2-digit"
-      }).format(expDate);
-      const expFullDate = new Intl.DateTimeFormat("pt-BR", {
-        timeZone: "America/Sao_Paulo",
-        day: "2-digit",
-        month: "2-digit",
-        year: "numeric"
-      }).format(expDate);
-      const expTime = new Intl.DateTimeFormat("pt-BR", {
-        timeZone: "America/Sao_Paulo",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false
-      }).format(expDate);
+      const nowBrStr = BRASILIA_DATE_ISO_FORMATTER.format(effectiveNowForHold);
+      const expBrDateStr = BRASILIA_DATE_ISO_FORMATTER.format(expDate);
+      const expDayMonth = BRASILIA_DAY_MONTH_FORMATTER.format(expDate);
+      const expFullDate = BRASILIA_FULL_DATE_FORMATTER.format(expDate);
+      const expTime = BRASILIA_TIME_FORMATTER.format(expDate);
 
       const datePart = expBrDateStr === nowBrStr ? `hoje (${expDayMonth}) às ${expTime}` : `${expFullDate} às ${expTime}`;
       const holdSuffix = effectiveHoldLabel && !effectiveHoldLabel.toLowerCase().includes("23:59")
@@ -13304,13 +13530,7 @@ export function findReservationByPhone(db, phone) {
   if (matched.length === 1) return matched[0];
 
   const now = new Date();
-  const brasiliaFormatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "America/Sao_Paulo",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  });
-  const todayStr = brasiliaFormatter.format(now);
+  const todayStr = BRASILIA_DATE_ISO_FORMATTER.format(now);
 
   // TIER 1: Estadia Ativa Hoje (check-in <= hoje <= checkout, e status não cancelada)
   const activeToday = matched.filter(r => 
@@ -20471,6 +20691,7 @@ export function sanitizeRequesterStayQueues(db, saveDatabase = null) {
   }
 
   const nowIso = new Date().toISOString();
+  const sgIdxSan = db?._stayGuardIndex || null;
   const findResvForItem = (item) => {
     if (!item || !Array.isArray(db.reservations)) return null;
     const itemCode = String(item.reservationCode || "").trim().toUpperCase();
@@ -20478,6 +20699,12 @@ export function sanitizeRequesterStayQueues(db, saveDatabase = null) {
       ? String(item.reservationId).trim()
       : "";
     const itemIdUpper = itemIdStr.toUpperCase();
+    if (sgIdxSan) {
+      if (itemCode && sgIdxSan.byCode.has(itemCode)) return sgIdxSan.byCode.get(itemCode);
+      if (itemIdStr && sgIdxSan.byId.has(itemIdStr)) return sgIdxSan.byId.get(itemIdStr);
+      if (itemIdUpper && sgIdxSan.byCode.has(itemIdUpper)) return sgIdxSan.byCode.get(itemIdUpper);
+      return null;
+    }
     return db.reservations.find(r => {
       if (!r) return false;
       const rCode = String(r.code || r.reservationCode || "").trim().toUpperCase();
@@ -21334,6 +21561,12 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
   const db = typeof dbOrGetter === "function" ? dbOrGetter() : dbOrGetter;
   if (!db || !db.whatsappTemplates || !db.reservations) return;
 
+  const createdLocalStayGuardIndex = !db._stayGuardIndex;
+  if (createdLocalStayGuardIndex) {
+    db._stayGuardIndex = buildStayGuardIndex(db);
+  }
+  try {
+
   const now = options?.nowOverride instanceof Date 
     ? options.nowOverride 
     : (options?.nowOverride 
@@ -21918,6 +22151,11 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
 
   if (hasChanges && typeof saveDatabase === "function") {
     saveDatabase();
+  }
+  } finally {
+    if (createdLocalStayGuardIndex) {
+      delete db._stayGuardIndex;
+    }
   }
 }
 
@@ -25760,7 +25998,10 @@ export function isFlatStillBeingCleanedOnCheckinDay(db, resv, todayStr) {
   // 3. Verifica se houve check-out hoje neste flat (turnover no mesmo dia) cujo card não foi excluído nem concluído
   const exactTodayDeleted = flatAllCleanings.some(c => c.requestDate === todayStr && (c.isDeleted || c.status === "deleted"));
   if (!exactTodayDeleted) {
-    const hasCheckoutToday = (db.reservations || []).some(r => {
+    const cleanFlatResvPool = (db._stayGuardIndex && flatNumClean)
+      ? (db._stayGuardIndex.byFlatNumClean.get(flatNumClean) || [])
+      : (db.reservations || []);
+    const hasCheckoutToday = cleanFlatResvPool.some(r => {
       if (!r || r.id === resv.id || (resv.code && r.code === resv.code)) return false;
       const st = String(r.status || "").toLowerCase();
       if (st === "cancelada" || st === "cancelled" || st === "no_show" || st === "pre_reserva" || st === "pendente" || st === "expirada") {
@@ -25863,7 +26104,10 @@ export function isFlatMinibarInspectedTodayOnCheckinDay(db, resv, todayStr) {
   );
 
   // Verifica se há outro hóspede com saída HOJE neste mesmo flat (dobradinha / turnover)
-  const departingTodayList = (Array.isArray(db.reservations) ? db.reservations : []).filter(other => {
+  const flatResvPool = (db._stayGuardIndex && flatNumClean)
+    ? (db._stayGuardIndex.byFlatNumClean.get(flatNumClean) || [])
+    : (Array.isArray(db.reservations) ? db.reservations : []);
+  const departingTodayList = flatResvPool.filter(other => {
     if (!other) return false;
     if (resv.id !== undefined && resv.id !== null && other.id === resv.id) return false;
     if (resv.code && other.code && String(other.code).trim().toUpperCase() === String(resv.code).trim().toUpperCase()) return false;
@@ -29201,14 +29445,7 @@ export function resolveSundayUpsellDuration(durationOption = "until_checkout", t
 
   let formattedExpiry = "";
   try {
-    formattedExpiry = new Intl.DateTimeFormat("pt-BR", {
-      timeZone: "America/Sao_Paulo",
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false
-    }).format(expiresAtDate);
+    formattedExpiry = BRASILIA_DAY_MONTH_TIME_FORMATTER.format(expiresAtDate);
   } catch (_) {
     formattedExpiry = expiresAt.slice(11, 16);
   }

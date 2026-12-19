@@ -18057,6 +18057,32 @@ function normalizeDoc(doc) {
   return strippedLabel.replace(/\D/g, "");
 }
 
+function isValidPassportDoc(raw) {
+  const clean = normalizeDoc(raw);
+  if (!clean) return false;
+  if (/[A-Z]/.test(clean)) {
+    return clean.length >= 5 && clean.length <= 20;
+  }
+  // Suporta passaportes puramente numéricos (ex.: Reino Unido / EUA de 9 dígitos, ou 6 a 15 dígitos)
+  return /^\d{6,15}$/.test(clean) && !/^(\d)\1+$/.test(clean);
+}
+
+function isExplicitPassportContext({ docType, documentType, nationality, country, originCountry } = {}) {
+  const dt = String(docType || documentType || "").trim().toLowerCase();
+  if (dt === "passaporte" || dt === "passport" || dt === "rne" || dt === "crnm" || dt === "dni" || dt === "estrangeiro" || dt === "foreign") {
+    return true;
+  }
+  const nat = String(nationality || "").trim().toLowerCase();
+  if (nat && nat !== "brasil" && nat !== "brazil" && nat !== "brasileiro" && nat !== "brasileira" && nat !== "br") {
+    return true;
+  }
+  const ctry = String(country || originCountry || "").trim().toLowerCase();
+  if (ctry && ctry !== "brasil" && ctry !== "brazil" && ctry !== "br") {
+    return true;
+  }
+  return false;
+}
+
 function normalizePhone(phone) {
   if (!phone) return "";
   let digits = String(phone).replace(/\D/g, "");
@@ -22176,6 +22202,9 @@ const PRECHECKIN_DOC_INSPECTION_SCHEMA = {
     nameMatches: { type: "boolean" },
     extractedCpf: { type: "string" },
     cpfMatches: { type: "boolean" },
+    extractedDocumentNumber: { type: "string" },
+    documentNumberMatches: { type: "boolean" },
+    extractedCountry: { type: "string" },
     extractedBirthDate: { type: "string" },
     birthDateMatches: { type: "boolean" },
     calculatedAge: { type: "integer" },
@@ -22203,6 +22232,12 @@ export async function inspectDocumentWithAI({
   fileName = "", 
   providedName = "", 
   providedCpf = "",
+  docType = "",
+  documentType = "",
+  nationality = "",
+  country = "",
+  providedCountry = "",
+  providedNationality = "",
   reservationName = "",
   reservationCpf = "",
   guestIndex = 1,
@@ -22235,14 +22270,27 @@ export async function inspectDocumentWithAI({
   let effectiveFile = fileBase64 || documentFile || fileUrl || "";
   const effectiveName = providedName || declaredName;
   const effectiveCpf = providedCpf || declaredCpf;
+  const rawProvidedDocStr = String(effectiveCpf || "").trim();
+  const providedDocNorm = normalizeDoc(rawProvidedDocStr);
+  const effectiveCountry = String(providedCountry || country || providedNationality || nationality || "").trim();
+  const cleanProvidedCpf = rawProvidedDocStr.replace(/\D/g, "");
+  const isForeignPassportMode = Boolean(
+    isExplicitPassportContext({
+      docType,
+      documentType,
+      nationality: providedNationality || nationality,
+      country: effectiveCountry
+    }) ||
+    /[A-Za-z]/.test(rawProvidedDocStr) ||
+    (/^\d{6,10}$/.test(cleanProvidedCpf) && !/^(\d)\1+$/.test(cleanProvidedCpf))
+  );
   const effectiveCity = String(providedCity || declaredCity || city || "").trim();
   const effectiveAddress = String(providedAddress || declaredAddress || address || "").trim();
   const effectiveBirthDate = String(providedBirthDate || declaredBirthDate || birthDate || "").trim();
   const effectiveOrigin = String(providedOriginCity || declaredOriginCity || originCity || "").trim();
-  const effectiveState = String(providedState || state || providedOriginState || declaredOriginState || originState || "RJ").trim();
+  const effectiveState = String(providedState || state || providedOriginState || declaredOriginState || originState || (isForeignPassportMode ? "" : "RJ")).trim();
   const effectiveCep = String(providedCep || cep || "").trim();
 
-  const cleanProvidedCpf = String(effectiveCpf || "").replace(/\D/g, "");
   const cleanProvidedName = String(effectiveName || "").trim();
   const rawResName = String(reservationName || "").trim();
   const cleanReservationName = /^h[oó]spede(\s*\d+)?$/i.test(rawResName) ? "" : rawResName;
@@ -22270,7 +22318,7 @@ export async function inspectDocumentWithAI({
     return age >= 0 ? age : null;
   };
 
-  // Helper consolidado para avaliação determinística de titularidade, CPF, nascimento e autenticidade
+  // Helper consolidado para avaliação determinística de titularidade, CPF/Passaporte, nascimento e autenticidade
   const buildIdentityVerdict = ({
     isOfficialDoc,
     isLegibleDoc,
@@ -22278,31 +22326,68 @@ export async function inspectDocumentWithAI({
     invalidDocReasonStr,
     extName,
     extCpf,
+    extDocNumber = "",
     extBirthDate,
+    detectedDocTypeStr = "",
     aiNameMatches,
     aiCpfMatches,
+    aiDocNumberMatches,
     aiBirthDateMatches
   }) => {
     const cleanExtName = String(extName || "").trim();
     const cleanExtCpf = String(extCpf || "").replace(/\D/g, "");
+    const cleanExtDocNumber = normalizeDoc(extDocNumber || "");
     const cleanExtBirth = String(extBirthDate || "").trim();
-    const hasExtractedCpf = cleanExtCpf.length > 0;
+    const hasExtractedCpf = cleanExtCpf.length === 11;
+    const isForeignUploadedDoc = Boolean(
+      isForeignPassportMode ||
+      /\b(passaporte|passport|rne|crnm|dni|driving\s*licen[cs]e|driver'?s?\s*licen[cs]e|habilita[cç][aã]o\s*estrangeira|foreign|estrangeiro|national\s*id|identity\s*card)\b/i.test(String(detectedDocTypeStr || ""))
+    );
+    const isUploadedPassport = /\b(passaporte|passport)\b/i.test(String(detectedDocTypeStr || ""));
 
-    const providedCpfMatchDet = (cleanProvidedCpf && hasExtractedCpf)
-      ? (cleanExtCpf.length === 11 && compareCpfDigits(cleanExtCpf, cleanProvidedCpf))
-      : true;
-    const reservationCpfMatchDet = (cleanReservationCpf && (hasExtractedCpf || cleanProvidedCpf))
-      ? compareCpfDigits(hasExtractedCpf ? cleanExtCpf : cleanProvidedCpf, cleanReservationCpf)
-      : true;
-    const formVsResCpfMatch = (cleanProvidedCpf && cleanReservationCpf)
-      ? compareCpfDigits(cleanProvidedCpf, cleanReservationCpf)
-      : true;
+    // Para documentos estrangeiros/passaporte sem CPF brasileiro, nunca reprovar por ausência de CPF
+    const providedCpfMatchDet = (isForeignUploadedDoc && !hasExtractedCpf)
+      ? true
+      : ((cleanProvidedCpf && hasExtractedCpf)
+          ? compareCpfDigits(cleanExtCpf, cleanProvidedCpf)
+          : true);
+    const reservationCpfMatchDet = (isForeignUploadedDoc && !hasExtractedCpf)
+      ? true
+      : ((cleanReservationCpf && cleanReservationCpf.length === 11 && (hasExtractedCpf || cleanProvidedCpf.length === 11))
+          ? compareCpfDigits(hasExtractedCpf ? cleanExtCpf : cleanProvidedCpf, cleanReservationCpf)
+          : true);
+    const formVsResCpfMatch = (isForeignUploadedDoc && !hasExtractedCpf)
+      ? true
+      : ((cleanProvidedCpf.length === 11 && cleanReservationCpf.length === 11)
+          ? compareCpfDigits(cleanProvidedCpf, cleanReservationCpf)
+          : true);
     const finalReservationCpfMatches = Boolean(reservationCpfMatchDet && formVsResCpfMatch);
     const finalCpfMatches = Boolean(
       providedCpfMatchDet &&
       finalReservationCpfMatches &&
-      (!hasExtractedCpf || aiCpfMatches !== false || (cleanExtCpf.length === 11 && providedCpfMatchDet))
+      (!hasExtractedCpf || aiCpfMatches !== false || providedCpfMatchDet)
     );
+
+    // Comparação tolerante para número de passaporte quando o hóspede informou passaporte E enviou foto do próprio passaporte
+    let passportNumberMatches = true;
+    let exactForeignDocMatch = false;
+    if (isForeignUploadedDoc && providedDocNorm && cleanExtDocNumber) {
+      if (cleanExtDocNumber === providedDocNorm || cleanExtDocNumber.includes(providedDocNorm) || providedDocNorm.includes(cleanExtDocNumber)) {
+        exactForeignDocMatch = true;
+      } else if (cleanExtDocNumber.length === providedDocNorm.length && providedDocNorm.length >= 6) {
+        let diffChars = 0;
+        for (let ci = 0; ci < providedDocNorm.length; ci++) {
+          if (cleanExtDocNumber[ci] !== providedDocNorm[ci]) diffChars++;
+        }
+        if (diffChars <= 1) {
+          exactForeignDocMatch = true;
+        } else if (isUploadedPassport && aiDocNumberMatches === false) {
+          passportNumberMatches = false;
+        }
+      } else if (isUploadedPassport && aiDocNumberMatches === false) {
+        passportNumberMatches = false;
+      }
+    }
 
     const birthDateMatchDet = (effectiveBirthDate && cleanExtBirth)
       ? compareBirthDates(cleanExtBirth, effectiveBirthDate)
@@ -22313,14 +22398,12 @@ export async function inspectDocumentWithAI({
     );
 
     const cpfConfirmed100 = Boolean(
-      cleanExtCpf.length === 11 &&
-      finalCpfMatches &&
-      (cleanProvidedCpf.length === 11 || cleanReservationCpf.length === 11)
+      (cleanExtCpf.length === 11 && finalCpfMatches && (cleanProvidedCpf.length === 11 || cleanReservationCpf.length === 11)) ||
+      exactForeignDocMatch
     );
     const cpfMatchesReservation = Boolean(
-      cleanExtCpf.length === 11 &&
-      cleanReservationCpf.length === 11 &&
-      compareCpfDigits(cleanExtCpf, cleanReservationCpf)
+      (cleanExtCpf.length === 11 && cleanReservationCpf.length === 11 && compareCpfDigits(cleanExtCpf, cleanReservationCpf)) ||
+      exactForeignDocMatch
     );
     const nameCompareOpts = {
       cpfMatches: cpfConfirmed100,
@@ -22348,7 +22431,7 @@ export async function inspectDocumentWithAI({
     if (!isOfficialDoc) {
       mismatchReasons.push(
         invalidDocReasonStr ||
-          "O arquivo enviado não foi reconhecido como um documento pessoal de identificação (RG, CNH, CIN ou Passaporte). Por favor, insira um documento pessoal seu."
+          "O arquivo enviado não foi reconhecido como um documento pessoal de identificação (RG, CNH, CIN, Passaporte, RNE/CRNM ou CNH Estrangeira). Por favor, insira um documento pessoal seu."
       );
     } else if (!isLegibleDoc) {
       mismatchReasons.push(legibilityReasonStr || "O documento anexado está ilegível, cortado ou muito escuro. Por favor, envie uma foto nítida ou o PDF original.");
@@ -22362,7 +22445,11 @@ export async function inspectDocumentWithAI({
           `Divergência de Nome: O nome extraído do documento (${cleanExtName || "Não identificado"}) não confere com o nome informado no check-in (${cleanProvidedName}).`
         );
       }
-      if (!finalReservationCpfMatches && cleanReservationCpf) {
+      if (!passportNumberMatches && isUploadedPassport) {
+        mismatchReasons.push(
+          `Divergência no Passaporte: O número lido no passaporte (${cleanExtDocNumber}) difere do informado no cadastro (${providedDocNorm}).`
+        );
+      } else if (!finalReservationCpfMatches && cleanReservationCpf) {
         mismatchReasons.push(
           `Divergência de CPF na Reserva: O CPF do documento (${cleanExtCpf || cleanProvidedCpf || "Não identificado"}) não confere com o CPF da reserva (${cleanReservationCpf}).`
         );
@@ -22384,6 +22471,7 @@ export async function inspectDocumentWithAI({
       finalNameMatches &&
       finalReservationNameMatches &&
       finalCpfMatches &&
+      passportNumberMatches &&
       finalBirthDateMatches
     );
 
@@ -22398,6 +22486,7 @@ export async function inspectDocumentWithAI({
     return {
       cleanExtName,
       cleanExtCpf,
+      cleanExtDocNumber,
       cleanExtBirth,
       canonicalGuestName,
       nameAutoCorrected,
@@ -22406,6 +22495,7 @@ export async function inspectDocumentWithAI({
       nameMatches: finalNameMatches,
       reservationCpfMatches: finalReservationCpfMatches,
       cpfMatches: finalCpfMatches,
+      documentNumberMatches: passportNumberMatches,
       birthDateMatches: finalBirthDateMatches,
       identityMatches,
       mismatchReasons
@@ -22782,8 +22872,9 @@ export async function inspectDocumentWithAI({
           crypto.createHash("sha256").update(rawBase64).digest("hex"),
           cleanProvidedName.toLowerCase(),
           cleanReservationName.toLowerCase(),
-          cleanProvidedCpf,
+          providedDocNorm,
           cleanReservationCpf,
+          isForeignPassportMode ? "foreign" : "br",
           effectiveBirthDate,
           effectiveCity.toLowerCase()
         ])
@@ -22825,10 +22916,10 @@ export async function inspectDocumentWithAI({
           invalidDocReason = detectedWrongDocReason;
         } else if (parsed.invalidDocumentReason && String(parsed.invalidDocumentReason).trim()) {
           invalidDocReason = String(parsed.invalidDocumentReason).trim();
-        } else if (rawDetectedType && !/^(rg|cnh|cin|passaporte|ctps|dni|identidade|desconhecido)$/i.test(rawDetectedType)) {
-          invalidDocReason = `${rawDetectedType} não é aceito como documento de identificação. Por favor, insira um documento pessoal seu (RG, CNH ou Passaporte).`;
+        } else if (rawDetectedType && !/^(rg|cnh|cin|passaporte|passport|rne|crnm|ctps|dni|identidade|driving\s*licen[cs]e|driver'?s?\s*licen[cs]e|habilita[cç][aã]o\s*estrangeira|national\s*id|desconhecido)$/i.test(rawDetectedType)) {
+          invalidDocReason = `${rawDetectedType} não é aceito como documento de identificação. Por favor, insira um documento pessoal seu (RG, CNH, Passaporte, RNE ou CNH Estrangeira).`;
         } else {
-          invalidDocReason = "O arquivo anexado não foi reconhecido como um documento pessoal de identificação (RG, CNH ou Passaporte). Por favor, insira um documento pessoal seu.";
+          invalidDocReason = "O arquivo anexado não foi reconhecido como um documento pessoal de identificação (RG, CNH, Passaporte, RNE ou CNH Estrangeira). Por favor, insira um documento pessoal seu.";
         }
       }
 
@@ -22874,9 +22965,12 @@ export async function inspectDocumentWithAI({
         invalidDocReasonStr: invalidDocReason,
         extName: resolvedExtName,
         extCpf: resolvedExtCpf,
+        extDocNumber: parsed.extractedDocumentNumber || "",
         extBirthDate: extBirth,
+        detectedDocTypeStr: rawDetectedType,
         aiNameMatches: parsed.nameMatches,
         aiCpfMatches: parsed.cpfMatches,
+        aiDocNumberMatches: parsed.documentNumberMatches,
         aiBirthDateMatches: parsed.birthDateMatches
       });
 
@@ -22904,6 +22998,9 @@ export async function inspectDocumentWithAI({
         extractedCpf: verdict.cleanExtCpf,
         cpfMatches: verdict.cpfMatches,
         reservationCpfMatches: verdict.reservationCpfMatches,
+        extractedDocumentNumber: verdict.cleanExtDocNumber || "",
+        documentNumberMatches: verdict.documentNumberMatches,
+        extractedCountry: parsed.extractedCountry || effectiveCountry || "",
         extractedBirthDate: verdict.cleanExtBirth,
         birthDateMatches: verdict.birthDateMatches,
         calculatedAge: aiCalculatedAge,
@@ -22933,25 +23030,27 @@ export async function inspectDocumentWithAI({
     };
 
     try {
-      const prompt = `Você é um perito em verificação e autenticação de documentos pessoais oficiais de identificação (RG, CNH, CIN, Passaporte, CTPS, DNI, etc.) para o sistema da CorpFlats.
+      const prompt = `Você é um perito em verificação e autenticação de documentos pessoais oficiais de identificação (RG, CNH, CIN, Passaporte nacional ou estrangeiro, RNE/CRNM, CTPS, DNI/ID nacional estrangeiro e Carteira de Habilitação Estrangeira como UK Driving Licence / US Driver's License) para o sistema da CorpFlats.
 Analise com rigor o documento fornecido (${mimeType}) e compare com os dados informados pelo hóspede e pela reserva:
 - Nome completo informado no formulário: "${cleanProvidedName || 'Não informado'}"
 - Nome registrado na reserva (titular/hóspede esperado): "${cleanReservationName || cleanProvidedName || 'Não informado'}"
-- CPF informado no formulário: "${cleanProvidedCpf || 'Não informado'}"
-- CPF registrado na reserva: "${cleanReservationCpf || cleanProvidedCpf || 'Não informado'}"
+- Tipo de documento declarado: "${isForeignPassportMode ? 'Estrangeiro / Passaporte' : 'CPF (Brasileiro)'}"${effectiveCountry ? `\n- País / Nacionalidade informada: "${effectiveCountry}"` : ''}
+- ${isForeignPassportMode ? 'Passaporte / Documento informado no formulário' : 'CPF informado no formulário'}: "${rawProvidedDocStr || 'Não informado'}"
+- Documento registrado na reserva: "${reservationCpf || rawProvidedDocStr || 'Não informado'}"
 - Data de nascimento informada: "${effectiveBirthDate || 'Não informada'}"
 - Cidade / Endereço informado: "${effectiveCity || effectiveOrigin || effectiveAddress || 'Não informado'}"
 - Origem / Procedência informada: "${effectiveOrigin || 'Não informada'}"
 
 Diretrizes Estritas de Análise:
-1. 'isOfficialDocument', 'detectedDocumentType' e 'invalidDocumentReason': Confirme se o arquivo é documento PESSOAL oficial com foto (RG, CNH, CIN, Passaporte, CTPS, OAB/CRM, DNI). Documento de veículo (CRLV/CRV com placa/chassi/Renavam), comprovante PIX/residência, passagem ou selfie sem documento NÃO são aceitos -> isOfficialDocument=false, preencha detectedDocumentType e invalidDocumentReason pedindo RG, CNH ou Passaporte.
-2. 'isLegible': false se embaçada, escura, cortada ou com reflexo impedindo leitura de nome/CPF (explique educadamente em legibilityReason).
-3. 'extractedName': Extraia EXATAMENTE o nome completo impresso no documento (nunca copie o informado se for outra pessoa).
-4. 'nameMatches': Compare extractedName com o nome informado e da reserva, tolerando acentos, nomes do meio abreviados/omitidos, ordem invertida, Jr/Filho/Dr, mudança de sobrenome de casada/solteira (se prenome + CPF/nascimento batem), homóglifo I/l (Iago/lago), ortografia (Elisangela/Elizangela), 1 letra de typo quando sobrenomes/CPF batem, ou nomes compostos com "/", "&", "+" ou "e". Se for outra pessoa, false.
-5. 'extractedCpf': Apenas os 11 dígitos impressos do CPF ("" se ausente; NUNCA coloque número de RG). 'cpfMatches': true se coincidir ou se documento não exibir CPF.
-6. 'extractedBirthDate' (DD/MM/AAAA ou AAAA-MM-DD), 'birthDateMatches', 'calculatedAge' (ref 2026), 'isMinor' (<18).
-7. 'extractedCity', 'extractedState', 'isCamposResident' (true somente para município Campos dos Goytacazes/RJ, nunca por sobrenome "Campos").
-8. 'summary': Síntese clara em 1 frase. Responda ESTRITAMENTE em JSON válido.`;
+1. 'isOfficialDocument', 'detectedDocumentType' e 'invalidDocumentReason': Confirme se o arquivo é documento PESSOAL oficial com foto. São ACEITOS: RG, CNH, CIN, Passaporte (brasileiro ou estrangeiro), RNE/CRNM, CTPS, OAB/CRM, DNI/ID nacional estrangeiro e Carteira de Habilitação Estrangeira (ex.: UK Driving Licence, US Driver's License). Documento de veículo (CRLV/CRV com placa/chassi/Renavam), comprovante PIX/residência, passagem ou selfie sem documento NÃO são aceitos -> isOfficialDocument=false, preencha detectedDocumentType e invalidDocumentReason pedindo RG, CNH, Passaporte, RNE ou CNH Estrangeira.
+2. 'isLegible': false se embaçada, escura, cortada ou com reflexo impedindo leitura de nome/dados (explique educadamente em legibilityReason).
+3. 'extractedName': Extraia EXATAMENTE o nome completo impresso no documento (nunca copie o informado se for outra pessoa; em documentos estrangeiros junte Given Names + Surname na ordem natural).
+4. 'nameMatches': Compare extractedName com o nome informado e da reserva, tolerando títulos (Mr/Ms/Mrs/Dr), acentos, nomes do meio abreviados/omitidos, ordem invertida (Sobrenome, Nome), Jr/Filho, mudança de sobrenome de casada/solteira (se prenome + documento/nascimento batem), homóglifo I/l (Iago/lago), ortografia (Elisangela/Elizangela), 1 letra de typo quando sobrenomes/documento batem, ou nomes compostos com "/", "&", "+" ou "e". Se for outra pessoa, false.
+5. 'extractedCpf': Apenas os 11 dígitos impressos de CPF brasileiro ("" se ausente ou se for documento estrangeiro; NUNCA coloque número de RG, passaporte ou CNH estrangeira em extractedCpf). 'cpfMatches': true se coincidir OU se o documento for estrangeiro/não exibir CPF brasileiro.
+6. 'extractedDocumentNumber' e 'documentNumberMatches': Em passaportes ou documentos estrangeiros, extraia o número do documento/passaporte ("" se ausente). Marque 'documentNumberMatches': true se coincidir com o informado OU se o hóspede informou passaporte mas enviou outro documento estrangeiro oficial com foto válido (ex.: UK Driving Licence) com nome e data de nascimento compatíveis.
+7. 'extractedBirthDate' (DD/MM/AAAA ou AAAA-MM-DD), 'birthDateMatches', 'calculatedAge' (ref 2026), 'isMinor' (<18).
+8. 'extractedCity', 'extractedState' (deixe "" se estrangeiro), 'extractedCountry', 'isCamposResident' (true somente para município Campos dos Goytacazes/RJ, nunca por sobrenome "Campos").
+9. 'summary': Síntese clara em 1 frase. Responda ESTRITAMENTE em JSON válido.`;
 
       const parts = [
         { text: prompt },
@@ -23079,7 +23178,10 @@ Diretrizes Estritas de Análise:
     calculatedAge: initialCalculatedAge,
     isMinor: initialIsMinor,
     extractedCity: isCamposFromInput ? "Campos dos Goytacazes" : (streamExtractedCity || effectiveCity),
-    extractedState: "RJ",
+    extractedState: isCamposFromInput ? "RJ" : (isForeignPassportMode ? "" : (effectiveState || "")),
+    extractedCountry: effectiveCountry || (isForeignPassportMode ? "" : "Brasil"),
+    extractedDocumentNumber: isForeignPassportMode ? providedDocNorm : "",
+    documentNumberMatches: true,
     isCamposResident: isCamposFromInput,
     identityMatches: fallbackVerdict.identityMatches,
     mismatchReasons: fallbackVerdict.mismatchReasons,
@@ -23115,8 +23217,14 @@ function normalizeGuestDocForDupGuard(raw) {
     return alnum.length >= 5 ? `PASS:${alnum}` : "";
   }
   const digits = trimmed.replace(/\D/g, "");
-  if (digits.length !== 11 || /^(\d)\1{10}$/.test(digits)) return "";
-  return `CPF:${digits}`;
+  if (digits.length === 11) {
+    if (/^(\d)\1{10}$/.test(digits)) return "";
+    return `CPF:${digits}`;
+  }
+  if (digits.length >= 6 && digits.length <= 15 && !/^(\d)\1+$/.test(digits)) {
+    return `PASS:${digits}`;
+  }
+  return "";
 }
 
 function guestPhonesMatchForDupGuard(phoneA, phoneB) {
@@ -23306,6 +23414,12 @@ app.post("/api/ai/inspect-document", async (req, res) => {
       fileName, 
       providedName, 
       providedCpf,
+      docType,
+      documentType,
+      nationality,
+      country,
+      providedCountry,
+      providedNationality,
       reservationName,
       reservationCpf,
       reservationCode,
@@ -23351,8 +23465,18 @@ app.post("/api/ai/inspect-document", async (req, res) => {
       const rawProvDoc = String(providedCpf || declaredCpf || "").trim();
       const cleanProvDigits = rawProvDoc.replace(/\D/g, "");
       const provDocHasLetters = /[A-Za-z]/.test(rawProvDoc);
+      const isProvPassportMode = Boolean(
+        provDocHasLetters ||
+        isExplicitPassportContext({
+          docType,
+          documentType,
+          nationality: providedNationality || nationality,
+          country: providedCountry || country
+        }) ||
+        (/^\d{6,10}$/.test(cleanProvDigits) && !/^(\d)\1+$/.test(cleanProvDigits))
+      );
       const isProvDocValid = Boolean(
-        (provDocHasLetters && rawProvDoc.replace(/[^A-Za-z0-9]/g, "").length >= 5) ||
+        (isProvPassportMode && isValidPassportDoc(rawProvDoc)) ||
         (!provDocHasLetters && cleanProvDigits.length === 11 && isValidBrazilianCpf(cleanProvDigits))
       );
       const provWordCount = cleanProvName.split(/\s+/).filter(Boolean).length;
@@ -23408,6 +23532,12 @@ app.post("/api/ai/inspect-document", async (req, res) => {
       fileName, 
       providedName, 
       providedCpf,
+      docType,
+      documentType,
+      nationality,
+      country,
+      providedCountry,
+      providedNationality,
       reservationName: effectiveReservationName,
       reservationCpf: effectiveReservationCpf,
       guestIndex,
@@ -23446,7 +23576,7 @@ app.post("/api/ai/inspect-document", async (req, res) => {
           x => (checkId && Number(x.id) === checkId) || (checkCode && x.code === checkCode)
         );
         if (resForDupDoc) {
-          const extDocNorm = normalizeGuestDocForDupGuard(result.extractedCpf);
+          const extDocNorm = normalizeGuestDocForDupGuard(result.extractedCpf || result.extractedDocumentNumber);
           const extNameRaw = String(result.canonicalGuestName || result.extractedName || "").trim();
           const extNameNorm = normalizeGuestNameForDupGuard(extNameRaw);
           if (extDocNorm || extNameNorm || extNameRaw) {
@@ -85348,6 +85478,9 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         guestCode: guest?.guestCode || (guest?.id ? `HOSP-${String(guest.id).padStart(5, "0")}` : null),
         name: r.guestName || guest?.fullName || guest?.name || "Hóspede 1",
         cpf: r.guestDocument || guest?.document || "",
+        docType: guest?.docType || r.guestDocType || "",
+        nationality: guest?.nationality || r.guestNationality || "",
+        country: guest?.country || r.guestCountry || "",
         phone: r.guestPhone || guest?.phone || "",
         email: r.guestEmail || guest?.email || "",
         birthDate: guest?.birthDate || "",
@@ -85358,7 +85491,7 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         complement: guest?.complement || "",
         neighborhood: guest?.neighborhood || "",
         city: guest?.city || "",
-        state: guest?.state || "RJ",
+        state: guest?.state ?? (isExplicitPassportContext({ docType: guest?.docType || r.guestDocType, nationality: guest?.nationality || r.guestNationality, country: guest?.country || r.guestCountry }) ? "" : "RJ"),
         cep: guest?.cep || "",
         docPhotoUrl: savedDocPhotoUrl || guest?.docPhotoUrl || r.docPhotoUrl || null,
         selfieUrl: savedSelfieUrl || guest?.photoUrl || r.selfieUrl || null,
@@ -85371,9 +85504,11 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         riskAttentionReason: guest?.riskAttentionReason || r.riskAttentionReason || "",
         isCamposResident: Boolean(guest?.isCamposResident || r.isCamposResident),
         originCity: guest?.originCity || r.originCity || "",
-        originState: guest?.originState || r.originState || "RJ",
+        originState: guest?.originState ?? r.originState ?? (isExplicitPassportContext({ docType: guest?.docType || r.guestDocType, country: guest?.country || r.guestCountry, originCountry: guest?.originCountry || r.originCountry }) ? "" : "RJ"),
+        originCountry: guest?.originCountry || r.originCountry || "",
         destinationCity: guest?.destinationCity || r.destinationCity || "",
-        destinationState: guest?.destinationState || r.destinationState || "RJ",
+        destinationState: guest?.destinationState ?? r.destinationState ?? (isExplicitPassportContext({ docType: guest?.docType || r.guestDocType, country: guest?.country || r.guestCountry }) ? "" : "RJ"),
+        destinationCountry: guest?.destinationCountry || r.destinationCountry || "",
         transportMethod: guest?.transportMethod || r.transportMethod || "",
         travelReason: guest?.travelReason || r.travelReason || "",
         estimatedArrivalTime: r.estimatedArrivalTime || "",
@@ -85472,15 +85607,25 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
         if (!r.guests[0].neighborhood) r.guests[0].neighborhood = guest.neighborhood || "";
         if (!r.guests[0].cep) r.guests[0].cep = guest.cep || "";
         if (!r.guests[0].city) r.guests[0].city = guest.city || "";
-        if (!r.guests[0].state) r.guests[0].state = guest.state || "RJ";
+        if (!r.guests[0].docType && (guest.docType || r.guestDocType)) r.guests[0].docType = guest.docType || r.guestDocType;
+        if (!r.guests[0].nationality && (guest.nationality || r.guestNationality)) r.guests[0].nationality = guest.nationality || r.guestNationality;
+        if (!r.guests[0].country && (guest.country || r.guestCountry)) r.guests[0].country = guest.country || r.guestCountry;
+        const slot1IsForeign = isExplicitPassportContext({
+          docType: r.guests[0].docType || guest.docType,
+          nationality: r.guests[0].nationality || guest.nationality,
+          country: r.guests[0].country || guest.country
+        });
+        if (!r.guests[0].state && !slot1IsForeign) r.guests[0].state = guest.state || "RJ";
         if (guest.isMinor !== undefined && r.guests[0].isMinor === undefined) r.guests[0].isMinor = Boolean(guest.isMinor);
         if (guest.minorAge && !r.guests[0].minorAge) r.guests[0].minorAge = guest.minorAge;
         if (guest.minorKinship && !r.guests[0].minorKinship) r.guests[0].minorKinship = guest.minorKinship;
         if (guest.minorAuthDocUrl && !r.guests[0].minorAuthDocUrl && !r.guests[0].preCheckinDraft?.minorAuthDocCleared) r.guests[0].minorAuthDocUrl = guest.minorAuthDocUrl;
         if (guest.originCity && !r.guests[0].originCity) r.guests[0].originCity = guest.originCity;
         if (guest.originState && !r.guests[0].originState) r.guests[0].originState = guest.originState;
+        if (guest.originCountry && !r.guests[0].originCountry) r.guests[0].originCountry = guest.originCountry;
         if (guest.destinationCity && !r.guests[0].destinationCity) r.guests[0].destinationCity = guest.destinationCity;
         if (guest.destinationState && !r.guests[0].destinationState) r.guests[0].destinationState = guest.destinationState;
+        if (guest.destinationCountry && !r.guests[0].destinationCountry) r.guests[0].destinationCountry = guest.destinationCountry;
         if (guest.transportMethod && !r.guests[0].transportMethod) r.guests[0].transportMethod = guest.transportMethod;
         if (guest.travelReason && !r.guests[0].travelReason) r.guests[0].travelReason = guest.travelReason;
         if (guest.aiVerification && !r.guests[0].aiVerification) r.guests[0].aiVerification = guest.aiVerification;
@@ -85520,6 +85665,11 @@ app.get("/api/pms/pre-checkin/:code", async (req, res) => {
           if (!compSlot.cep && compGuest.cep) compSlot.cep = compGuest.cep;
           if (!compSlot.city && compGuest.city) compSlot.city = compGuest.city;
           if (!compSlot.state && compGuest.state) compSlot.state = compGuest.state;
+          if (!compSlot.docType && compGuest.docType) compSlot.docType = compGuest.docType;
+          if (!compSlot.nationality && compGuest.nationality) compSlot.nationality = compGuest.nationality;
+          if (!compSlot.country && compGuest.country) compSlot.country = compGuest.country;
+          if (!compSlot.originCountry && compGuest.originCountry) compSlot.originCountry = compGuest.originCountry;
+          if (!compSlot.destinationCountry && compGuest.destinationCountry) compSlot.destinationCountry = compGuest.destinationCountry;
           if (!compSlot.travelReason && compGuest.travelReason) compSlot.travelReason = compGuest.travelReason;
           if (!compSlot.transportMethod && compGuest.transportMethod) compSlot.transportMethod = compGuest.transportMethod;
           if (!compSlot.originCity && compGuest.originCity) compSlot.originCity = compGuest.originCity;
@@ -86038,12 +86188,32 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
     const docTrimmed = rawDocument.trim();
     const cleanDocDigits = docTrimmed.replace(/\D/g, "");
     const docHasLetters = /[A-Za-z]/.test(docTrimmed);
-    const passportAlnum = docTrimmed.replace(/[^A-Za-z0-9]/g, "");
+    const effectiveDocTypeInput = hasOwn(body, "docType")
+      ? String(body.docType ?? "").trim()
+      : (hasOwn(body, "documentType") ? String(body.documentType ?? "").trim() : String(draft.docType ?? targetGuest.docType ?? "").trim());
+    const effectiveNationalityInput = hasOwn(body, "nationality")
+      ? String(body.nationality ?? "").trim()
+      : String(draft.nationality ?? targetGuest.nationality ?? "").trim();
+    const effectiveCountryInput = hasOwn(body, "country")
+      ? String(body.country ?? "").trim()
+      : String(draft.country ?? targetGuest.country ?? "").trim();
+    const effectiveOriginCountryInput = hasOwn(body, "originCountry")
+      ? String(body.originCountry ?? "").trim()
+      : String(draft.originCountry ?? targetGuest.originCountry ?? "").trim();
+    const isPassportMode = Boolean(
+      docHasLetters ||
+      isExplicitPassportContext({
+        docType: effectiveDocTypeInput,
+        nationality: effectiveNationalityInput,
+        country: effectiveCountryInput,
+        originCountry: effectiveOriginCountryInput
+      })
+    );
     const isValidDoc = Boolean(
       docTrimmed &&
       (
-        (!docHasLetters && cleanDocDigits.length === 11 && isValidBrazilianCpf(cleanDocDigits)) ||
-        (docHasLetters && passportAlnum.length >= 5)
+        (isPassportMode && isValidPassportDoc(docTrimmed)) ||
+        (!isPassportMode && !docHasLetters && cleanDocDigits.length === 11 && isValidBrazilianCpf(cleanDocDigits))
       )
     );
     const validDocClean = isValidDoc ? normalizeDoc(docTrimmed) : "";
@@ -86149,7 +86319,11 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
         const resDocNorm = validDocClean || normalizeDoc(r.guestDocument || targetGuest.cpf || "");
         const resDocValid = Boolean(
           resDocNorm &&
-          ((/[A-Z]/.test(resDocNorm) && resDocNorm.length >= 5) || (!/[A-Z]/.test(resDocNorm) && resDocNorm.length === 11 && isValidBrazilianCpf(resDocNorm)))
+          (
+            (isPassportMode && isValidPassportDoc(resDocNorm)) ||
+            (/[A-Z]/.test(resDocNorm) && resDocNorm.length >= 5) ||
+            (!/[A-Z]/.test(resDocNorm) && resDocNorm.length === 11 && isValidBrazilianCpf(resDocNorm))
+          )
         );
         const resEmailCand = isValidEmail ? cleanEmail : String(r.guestEmail || targetGuest.email || "").trim().toLowerCase();
         const resEmailValid = Boolean(resEmailCand && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(resEmailCand));
@@ -86196,9 +86370,11 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           fullName: effectiveName || "Hóspede",
           phone: isValidPhone ? trimmedPhone : (r.guestPhone || ""),
           email: isValidEmail ? cleanEmail : String(r.guestEmail || "").trim().toLowerCase(),
-          docType: docHasLetters ? "Passaporte" : "CPF",
+          docType: isPassportMode ? "Passaporte" : "CPF",
           document: isValidDoc ? docTrimmed : (r.guestDocument || ""),
           documentNumber: isValidDoc ? docTrimmed : (r.guestDocument || ""),
+          ...(effectiveNationalityInput ? { nationality: effectiveNationalityInput } : {}),
+          ...(effectiveCountryInput ? { country: effectiveCountryInput } : {}),
           createdFromPreCheckinAutosave: true,
           createdAt: now
         };
@@ -86259,9 +86435,11 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           fullName: trimmedName,
           phone: isValidPhone ? trimmedPhone : "",
           email: isValidEmail ? cleanEmail : "",
-          docType: docHasLetters ? "Passaporte" : "CPF",
+          docType: isPassportMode ? "Passaporte" : "CPF",
           document: isValidDoc ? docTrimmed : "",
           documentNumber: isValidDoc ? docTrimmed : "",
+          ...(effectiveNationalityInput ? { nationality: effectiveNationalityInput } : {}),
+          ...(effectiveCountryInput ? { country: effectiveCountryInput } : {}),
           createdFromPreCheckinAutosave: true,
           createdAt: now
         };
@@ -86292,7 +86470,7 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       if (targetGuest.cpf && !guest.document && !guest.documentNumber) {
         guest.document = targetGuest.cpf;
         guest.documentNumber = targetGuest.cpf;
-        guest.docType = /[A-Za-z]/.test(targetGuest.cpf) ? "Passaporte" : "CPF";
+        guest.docType = (isPassportMode || targetGuest.docType === "Passaporte" || /[A-Za-z]/.test(targetGuest.cpf)) ? "Passaporte" : "CPF";
       }
       if (targetGuest.phone && !guest.phone) guest.phone = targetGuest.phone;
       if (targetGuest.email && !guest.email) guest.email = targetGuest.email;
@@ -86362,11 +86540,37 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       }
     }
 
+    if (hasOwn(body, "docType") || hasOwn(body, "documentType")) {
+      const normalizedDt = effectiveDocTypeInput.toLowerCase() === "passaporte" || effectiveDocTypeInput.toLowerCase() === "passport"
+        ? "Passaporte"
+        : "CPF";
+      draft.docType = normalizedDt;
+      targetGuest.docType = normalizedDt;
+      if (guest) guest.docType = normalizedDt;
+      if (account) account.docType = normalizedDt;
+      if (isTitular) r.guestDocType = normalizedDt;
+    }
+
+    if (hasOwn(body, "nationality")) {
+      draft.nationality = effectiveNationalityInput;
+      targetGuest.nationality = effectiveNationalityInput;
+      if (guest && effectiveNationalityInput) guest.nationality = effectiveNationalityInput;
+      if (isTitular && effectiveNationalityInput) r.guestNationality = effectiveNationalityInput;
+    }
+
+    if (hasOwn(body, "country")) {
+      draft.country = effectiveCountryInput;
+      targetGuest.country = effectiveCountryInput;
+      if (guest && effectiveCountryInput) guest.country = effectiveCountryInput;
+      if (isTitular && effectiveCountryInput) r.guestCountry = effectiveCountryInput;
+    }
+
     if (hasDocField) {
       draft.document = rawDocument;
       if (isValidDoc) {
-        const docTypeStr = docHasLetters ? "Passaporte" : "CPF";
+        const docTypeStr = isPassportMode ? "Passaporte" : "CPF";
         targetGuest.cpf = docTrimmed;
+        targetGuest.docType = docTypeStr;
         if (guest) {
           guest.docType = docTypeStr;
           guest.document = docTrimmed;
@@ -86376,7 +86580,10 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           account.docType = docTypeStr;
           account.document = validDocClean || docTrimmed;
         }
-        if (isTitular) r.guestDocument = docTrimmed;
+        if (isTitular) {
+          r.guestDocument = docTrimmed;
+          r.guestDocType = docTypeStr;
+        }
       }
     }
 
@@ -86553,6 +86760,13 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           if (account) account.state = stateVal;
           if (isTitular) r.guestState = stateVal;
         }
+      } else if (isPassportMode) {
+        targetGuest.state = "";
+        if (guest) {
+          guest.state = "";
+          guest.uf = "";
+        }
+        if (isTitular) r.guestState = "";
       }
     }
 
@@ -86600,7 +86814,19 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           if (guest) guest.originState = os;
           if (isTitular) r.originState = os;
         }
+      } else if (isPassportMode) {
+        targetGuest.originState = "";
+        if (guest) guest.originState = "";
+        if (isTitular) r.originState = "";
       }
+    }
+
+    if (hasOwn(body, "originCountry")) {
+      const ocry = String(body.originCountry ?? "").trim();
+      draft.originCountry = ocry;
+      targetGuest.originCountry = ocry;
+      if (guest && ocry) guest.originCountry = ocry;
+      if (isTitular && ocry) r.originCountry = ocry;
     }
 
     if (hasOwn(body, "destinationCity")) {
@@ -86620,7 +86846,19 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
           if (guest) guest.destinationState = ds;
           if (isTitular) r.destinationState = ds;
         }
+      } else if (isPassportMode) {
+        targetGuest.destinationState = "";
+        if (guest) guest.destinationState = "";
+        if (isTitular) r.destinationState = "";
       }
+    }
+
+    if (hasOwn(body, "destinationCountry")) {
+      const dcry = String(body.destinationCountry ?? "").trim();
+      draft.destinationCountry = dcry;
+      targetGuest.destinationCountry = dcry;
+      if (guest && dcry) guest.destinationCountry = dcry;
+      if (isTitular && dcry) r.destinationCountry = dcry;
     }
 
     if (hasOwn(body, "minorKinship")) {
@@ -86835,11 +87073,14 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
 
     // Ao avançar do Passo 1 (Dados) para o Passo 2 (Documento), dispara a régua inicial para hóspede/acompanhante recém-cadastrado (sem valores para acompanhantes)
     const shouldTriggerStep1Ruler = Boolean(Number(body.step) >= 2 || body.step1Completed === true);
-    if (shouldTriggerStep1Ruler && !isPreReservationBlocked(r)) {
-      const autosaveOrigin = resolvePublicBaseUrl(req);
+    const autosaveOrigin = shouldTriggerStep1Ruler ? resolvePublicBaseUrl(req) : "";
+    const dispatchAutosaveRuler = () => {
       triggerPreCheckinGuestRulerCatchUp(r, guestIndex, autosaveOrigin).catch(err => {
         console.warn(`[Pre-Checkin Autosave Ruler] Erro ao disparar régua para ${r.code} (Hóspede ${guestIndex}):`, err?.message || err);
       });
+    };
+    if (shouldTriggerStep1Ruler && !isPreReservationBlocked(r) && process.env.NODE_ENV === "test") {
+      dispatchAutosaveRuler();
     }
 
     res.json({
@@ -86856,6 +87097,10 @@ app.post("/api/pms/pre-checkin/:code/autosave", async (req, res) => {
       garageNotified,
       garageNotifyDeferred
     });
+
+    if (shouldTriggerStep1Ruler && !isPreReservationBlocked(r) && process.env.NODE_ENV !== "test") {
+      setImmediate(dispatchAutosaveRuler);
+    }
   } catch (err) {
     console.error("[POST /api/pms/pre-checkin/:code/autosave] Erro:", err);
     res.status(500).json({ error: err?.message || "Erro ao salvar progresso do check-in." });
@@ -87383,6 +87628,9 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     phone,
     email,
     document,
+    docType,
+    documentType,
+    nationality,
     birthDate,
     gender,
     address,
@@ -87396,8 +87644,10 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     country = "Brasil",
     originCity,
     originState,
+    originCountry,
     destinationCity,
     destinationState,
+    destinationCountry,
     transportMethod = "carro",
     travelReason = "lazer",
     selfieBase64,
@@ -87672,18 +87922,40 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     cep: cep || req.body.cep || guest?.cep
   });
 
+  const resolvedIsPassportSubmit = Boolean(
+    /[A-Za-z]/.test(String(document || "")) ||
+    isExplicitPassportContext({
+      docType: docType || documentType,
+      nationality,
+      country,
+      originCountry
+    }) ||
+    (/^\d{6,10}$/.test(String(document || "").replace(/\D/g, "")) && !/^(\d)\1+$/.test(String(document || "").replace(/\D/g, "")))
+  );
+  const resolvedSubmitDocType = resolvedIsPassportSubmit ? "Passaporte" : "CPF";
+  const resolvedSubmitNationality = String(nationality || (resolvedIsPassportSubmit ? country : "Brasil") || "Brasil").trim();
+  const resolvedSubmitCountry = String(country || (resolvedIsPassportSubmit ? nationality : "Brasil") || "Brasil").trim();
+
+  // Resolve URLs /api/media/blob/... vindas de rascunho restaurado antes de salvar no storage ou gerar o PDF da FNRH
+  const [resolvedSelfieInput, resolvedDocPhotoInput, resolvedSignatureInput, resolvedMinorAuthInput] = await Promise.all([
+    resolveMediaDataUrl(selfieBase64),
+    resolveMediaDataUrl(docPhotoBase64),
+    resolveMediaDataUrl(signatureBase64),
+    resolveMediaDataUrl(minorAuthDocBase64)
+  ]);
+
   // Salva imagens no Storage Seguro (Cloudflare R2 ou disco) em paralelo
   const nowTs = Date.now();
   const [selfieUrl, docPhotoUrl, signatureUrl, minorAuthDocUrl] = await Promise.all([
-    selfieBase64 ? uploadImageToStorage(selfieBase64, `selfie_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.photoUrl),
-    docPhotoBase64 ? uploadImageToStorage(docPhotoBase64, `doc_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.docPhotoUrl),
-    signatureBase64 ? uploadImageToStorage(signatureBase64, `sig_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.signatureUrl),
-    minorAuthDocBase64 ? uploadImageToStorage(minorAuthDocBase64, `minor_auth_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.minorAuthDocUrl || null)
+    resolvedSelfieInput ? uploadImageToStorage(resolvedSelfieInput, `selfie_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.photoUrl),
+    resolvedDocPhotoInput ? uploadImageToStorage(resolvedDocPhotoInput, `doc_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.docPhotoUrl),
+    resolvedSignatureInput ? uploadImageToStorage(resolvedSignatureInput, `sig_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.signatureUrl),
+    resolvedMinorAuthInput ? uploadImageToStorage(resolvedMinorAuthInput, `minor_auth_g${guest.id}_${nowTs}`, db) : Promise.resolve(guest.minorAuthDocUrl || null)
   ]);
 
   // Executa Inspeção Pericial de Documento Oficial com IA (se já inspecionado na tela, reaproveita resultado sem gastar nova chamada Gemini)
   let aiDocInspection = req.body.aiDocResult || null;
-  const docToInspect = docPhotoBase64 || guest.docPhotoUrl;
+  const docToInspect = resolvedDocPhotoInput || guest.docPhotoUrl;
   if (!aiDocInspection && docToInspect) {
     const docCtrl = new AbortController();
     const docTimer = setTimeout(() => docCtrl.abort(new Error("Timeout AI doc")), 8000);
@@ -87693,6 +87965,9 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
         fileName: `doc_pre_checkin_g${guest.id}`,
         providedName: validName,
         providedCpf: cleanDoc,
+        docType: resolvedSubmitDocType,
+        nationality: resolvedSubmitNationality,
+        country: resolvedSubmitCountry,
         reservationName: Number(guestIndex) === 1 ? ([r.guestName, validName].filter(Boolean).join(" / ")) : "",
         reservationCpf: Number(guestIndex) === 1 ? (cleanDoc || r.guestDocument || "") : "",
         guestIndex: Number(guestIndex) || 1,
@@ -87719,10 +87994,10 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
 
   // Selfie não é mais solicitada no pré-check-in: deriva aiVerification direto da inspeção documental (0 chamadas extras ao Gemini)
   const hasNewSelfiePair =
-    typeof selfieBase64 === "string" &&
-    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(selfieBase64) &&
-    typeof docPhotoBase64 === "string" &&
-    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(docPhotoBase64);
+    typeof resolvedSelfieInput === "string" &&
+    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(resolvedSelfieInput) &&
+    typeof resolvedDocPhotoInput === "string" &&
+    /^data:image\/[a-zA-Z0-9+]+;base64,/.test(resolvedDocPhotoInput);
 
   let aiVerification = {
     status: aiDocInspection?.status === "ai_evaluated" ? "ai_doc_reused" : "heuristic_ok",
@@ -87787,7 +88062,9 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   if (document) {
     guest.document = document;
     guest.documentNumber = document;
+    guest.docType = resolvedSubmitDocType;
   }
+  if (resolvedSubmitNationality) guest.nationality = resolvedSubmitNationality;
   if (normalizedBirthDate) guest.birthDate = normalizedBirthDate;
   if (gender) guest.gender = gender;
   if (address) guest.address = address;
@@ -87812,12 +88089,14 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   }
   if (cep || req.body.cep) guest.cep = cleanCep(cep || req.body.cep);
   if (city) guest.city = city;
-  if (state) guest.state = state;
-  if (country) guest.country = country;
+  if (state !== undefined) guest.state = state;
+  if (resolvedSubmitCountry) guest.country = resolvedSubmitCountry;
   if (originCity || req.body.originCity) guest.originCity = originCity || req.body.originCity;
-  if (originState || req.body.originState) guest.originState = originState || req.body.originState;
+  if (originState !== undefined) guest.originState = originState;
+  if (originCountry) guest.originCountry = originCountry;
   if (destinationCity || req.body.destinationCity) guest.destinationCity = destinationCity || req.body.destinationCity;
-  if (destinationState || req.body.destinationState) guest.destinationState = destinationState || req.body.destinationState;
+  if (destinationState !== undefined) guest.destinationState = destinationState;
+  if (destinationCountry) guest.destinationCountry = destinationCountry;
   if (req.body.transportMethod || transportMethod) guest.transportMethod = req.body.transportMethod || transportMethod;
   if (req.body.travelReason || travelReason) guest.travelReason = req.body.travelReason || travelReason;
   if (selfieUrl) guest.photoUrl = selfieUrl;
@@ -87919,6 +88198,9 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   targetGuest.guestCode = guest.guestCode;
   targetGuest.name = validName;
   targetGuest.cpf = document || targetGuest.cpf;
+  targetGuest.docType = resolvedSubmitDocType;
+  targetGuest.nationality = resolvedSubmitNationality;
+  targetGuest.country = resolvedSubmitCountry;
   targetGuest.phone = phone || targetGuest.phone;
   targetGuest.email = cleanEmail || targetGuest.email;
   targetGuest.birthDate = birthDate || targetGuest.birthDate || "";
@@ -87930,11 +88212,13 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   targetGuest.neighborhood = neighborhood || req.body.neighborhood || targetGuest.neighborhood || "";
   targetGuest.cep = cep || req.body.cep || targetGuest.cep || "";
   targetGuest.city = city || targetGuest.city || "";
-  targetGuest.state = state || targetGuest.state || "RJ";
+  targetGuest.state = state !== undefined ? state : (targetGuest.state ?? (resolvedIsPassportSubmit ? "" : "RJ"));
   targetGuest.originCity = originCity || req.body.originCity || targetGuest.originCity || "";
-  targetGuest.originState = originState || req.body.originState || targetGuest.originState || "RJ";
+  targetGuest.originState = originState !== undefined ? originState : (targetGuest.originState ?? (resolvedIsPassportSubmit ? "" : "RJ"));
+  targetGuest.originCountry = originCountry || req.body.originCountry || targetGuest.originCountry || (resolvedIsPassportSubmit ? resolvedSubmitCountry : "Brasil");
   targetGuest.destinationCity = destinationCity || req.body.destinationCity || targetGuest.destinationCity || "";
-  targetGuest.destinationState = destinationState || req.body.destinationState || targetGuest.destinationState || "RJ";
+  targetGuest.destinationState = destinationState !== undefined ? destinationState : (targetGuest.destinationState ?? (resolvedIsPassportSubmit ? "" : "RJ"));
+  targetGuest.destinationCountry = destinationCountry || req.body.destinationCountry || targetGuest.destinationCountry || "Brasil";
   targetGuest.travelReason = req.body.travelReason || travelReason || targetGuest.travelReason || "";
   targetGuest.transportMethod = req.body.transportMethod || transportMethod || targetGuest.transportMethod || "";
   if (validSubmitVehiclePlate) {
@@ -87999,16 +88283,21 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     r.guestPhone = phone || r.guestPhone;
     r.guestEmail = cleanEmail || r.guestEmail;
     r.guestDocument = document || r.guestDocument;
+    r.guestDocType = resolvedSubmitDocType;
+    if (resolvedSubmitNationality) r.guestNationality = resolvedSubmitNationality;
+    if (resolvedSubmitCountry) r.guestCountry = resolvedSubmitCountry;
     if (address) r.guestAddress = address;
     if (street || req.body.street) r.guestStreet = street || req.body.street;
     if (streetNumber || req.body.streetNumber) r.guestStreetNumber = streetNumber || req.body.streetNumber;
     if (complement || req.body.complement) r.guestComplement = complement || req.body.complement;
     if (neighborhood || req.body.neighborhood) r.guestNeighborhood = neighborhood || req.body.neighborhood;
     if (city) r.guestCity = city;
-    if (state) r.guestState = state;
+    if (state !== undefined) r.guestState = state;
     if (cep || req.body.cep) r.guestCep = cep || req.body.cep;
     if (originCity || req.body.originCity) r.originCity = originCity || req.body.originCity;
-    if (originState || req.body.originState) r.originState = originState || req.body.originState;
+    if (originState !== undefined) r.originState = originState;
+    if (originCountry || req.body.originCountry) r.originCountry = originCountry || req.body.originCountry;
+    if (destinationCountry || req.body.destinationCountry) r.destinationCountry = destinationCountry || req.body.destinationCountry;
     if (req.body.transportMethod || transportMethod) r.transportMethod = req.body.transportMethod || transportMethod;
     if (req.body.travelReason || travelReason) r.travelReason = req.body.travelReason || travelReason;
     if (req.body.estimatedArrivalTime) {
@@ -88150,22 +88439,15 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     targetUrl: "/portaria"
   });
 
-  // Gatilho C: Envio Automático de Liberação à Garagem Soho se houver veículo cadastrado
+  // Cancela timer pendente de garagem do autosave (disparo efetivo roda no bloco pós-check-in para não atrasar a resposta HTTP)
   cancelPendingAutosaveGarageTimer(r.id ?? r.code);
-  if (r.vehicle && r.vehicle.plate && normalizeValidVehiclePlate(r.vehicle.plate)) {
-    try {
-      triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
-        trigger: "pre_checkin_vehicle",
-        source: "Check-in Digital (FNHR)"
-      });
-    } catch (garageErr) {
-      console.warn("[GarageService] Erro ao disparar autorização à garagem no pré-checkin:", garageErr.message);
-    }
-  }
 
   // ── Geração do PDF da Ficha com Trilha Forense, Hash SHA-256 e QR Code ──────
   let fnrhDocument = null;
-  const pdfSignatureInput = signatureBase64 || signatureUrl || r.signatureUrl || guest?.signatureUrl || targetGuest.signatureUrl || null;
+  const rawPdfSigCandidate = resolvedSignatureInput || signatureUrl || r.signatureUrl || guest?.signatureUrl || targetGuest.signatureUrl || null;
+  const pdfSignatureInput = (typeof rawPdfSigCandidate === "string" && rawPdfSigCandidate.startsWith("/api/media/blob/"))
+    ? await resolveMediaDataUrl(rawPdfSigCandidate)
+    : rawPdfSigCandidate;
   const persistedSignatureUrl =
     cleanUploadedSignatureUrl && !isSignatureDataUri(cleanUploadedSignatureUrl)
       ? cleanUploadedSignatureUrl
@@ -88182,6 +88464,8 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
       guestData: {
         fullName: validName,
         document: document || targetGuest.cpf,
+        docType: resolvedSubmitDocType,
+        nationality: resolvedSubmitNationality,
         phone: phone || targetGuest.phone,
         email: cleanEmail || targetGuest.email,
         birthDate: normalizedBirthDate || birthDate || targetGuest.birthDate || guest?.birthDate,
@@ -88189,14 +88473,16 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
         cep: cep || req.body.cep || targetGuest.cep || guest?.cep || "",
         address: address || targetGuest.address || guest?.address,
         city: city || targetGuest.city || guest?.city,
-        state: state || targetGuest.state || guest?.state,
-        country: country || targetGuest.country || guest?.country || "Brasil",
+        state: state !== undefined ? state : (targetGuest.state ?? guest?.state ?? ""),
+        country: resolvedSubmitCountry || targetGuest.country || guest?.country || "Brasil",
         travelReason: travelReason || req.body.travelReason || targetGuest.travelReason || "Lazer / Férias",
         transportMethod: transportMethod || req.body.transportMethod || targetGuest.transportMethod || "Carro próprio",
         originCity: req.body.originCity || targetGuest.originCity || "",
-        originState: req.body.originState || targetGuest.originState || "",
+        originState: originState !== undefined ? originState : (req.body.originState ?? targetGuest.originState ?? ""),
+        originCountry: originCountry || req.body.originCountry || targetGuest.originCountry || (resolvedIsPassportSubmit ? resolvedSubmitCountry : "Brasil"),
         destinationCity: req.body.destinationCity || targetGuest.destinationCity || "",
-        destinationState: req.body.destinationState || targetGuest.destinationState || "",
+        destinationState: destinationState !== undefined ? destinationState : (req.body.destinationState ?? targetGuest.destinationState ?? ""),
+        destinationCountry: destinationCountry || req.body.destinationCountry || targetGuest.destinationCountry || "Brasil",
         optInMarketing: resolvedOptInMarketing
       },
       signatureBase64: pdfSignatureInput,
@@ -88313,51 +88599,54 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     console.error("[FNRH PDF] Erro ao compilar ficha e auditoria forense:", pdfErr);
   }
 
-  // Gatilho A & D: Envio Automático de Notificação à Recepção/Portaria e Garagem com FNRH PDF Anexo
-  // Despacha imediatamente se: (1) Check-in for hoje/passado (e este hóspede ainda não teve aviso enviado hoje) OU (2) For uma Re-Assinatura de termo
+  // Gatilhos pós-check-in (validação DNS de e-mail, WhatsApp, régua/agendador, garagem, e-mail da recepção e reconciliação CRM):
+  // Em produção rodam via setImmediate após res.json(responsePayload) para o hóspede receber confirmação + FNRH em ~0,5–1,5s.
+  // Em NODE_ENV === "test", rodam de forma síncrona antes de responder para preservar determinismo nos testes automatizados.
   const brToday = getBrasiliaTodayStr();
   const isCheckinTodayOrPast = isReservationForTodayOrPast(r);
   const guestReceptionNotifyKey = `${Number(guestIndex) || 1}:${brToday}`;
-  const alreadyNotifiedReceptionForGuestToday = Boolean(
-    !wasReSignature && (
-      targetGuest.receptionNotifiedDate === brToday ||
-      (Array.isArray(r.receptionNotifiedGuestKeys) && r.receptionNotifiedGuestKeys.includes(guestReceptionNotifyKey))
-    )
-  );
-  const shouldNotifyReception = Boolean(wasReSignature || (isCheckinTodayOrPast && !alreadyNotifiedReceptionForGuestToday));
-
-  // Validação inteligente do e-mail preenchido no check-in (sem bloquear a conclusão da FNRH)
-  let checkinEmailCheck = null;
   const hadPendingInvalidEmailBefore = Boolean(
     r.guestEmailInvalid || r.emailCorrectionRequest?.status === "awaiting_reply"
   );
-  if (cleanEmail) {
-    try {
-      checkinEmailCheck = await validateGuestEmailAddress(cleanEmail, {
-        checkDns: true,
-        timeoutMs: 1800
-      });
-      if (!checkinEmailCheck.valid) {
-        r.guestEmailInvalid = true;
-      } else if (hadPendingInvalidEmailBefore) {
-        await updateGuestEmailAndResendRecentPending({
-          db,
-          saveDatabase,
-          reservation: r,
-          guestIndex: Number(guestIndex) || 1,
-          newEmail: checkinEmailCheck.normalizedEmail,
-          maxAgeHours: 72,
-          baseUrl: originHeader,
-          skipPreCheckinMirrorSynthesis: true
-        });
-      }
-    } catch (emailValErr) {
-      console.warn("[POST /api/pms/pre-checkin] Aviso ao validar e-mail do hóspede:", emailValErr?.message || emailValErr);
+
+  if (!isCheckinTodayOrPast) {
+    // Reserva com check-in futuro: garante que nenhum carimbo matinal bloqueie a rotina das 07:00 no dia do check-in
+    if (r.morningEmailSentDate && r.morningEmailSentDate >= r.checkinDate) {
+      delete r.morningEmailSentDate;
+      delete r.morningEmailSentAt;
     }
+    console.log(`[MailService ℹ️] Pré-check-in concluído com antecedência para ${r.code}. FNRH gerada e salva. Notificação à recepção agendada para o dia do check-in (${r.checkinDate}) às 07:00.`);
   }
 
-  // Gatilho E: Confirmação e Instruções de Recepção via WhatsApp (em produção roda em background após resposta HTTP para evitar timeout no navegador #INS-086)
-  const runPostPreCheckinWhatsappTasks = async () => {
+  const runPostPreCheckinBackgroundTasks = async () => {
+    // 1. Validação inteligente do e-mail preenchido no check-in (com checagem DNS fora do caminho crítico HTTP)
+    let checkinEmailCheck = null;
+    if (cleanEmail) {
+      try {
+        checkinEmailCheck = await validateGuestEmailAddress(cleanEmail, {
+          checkDns: true,
+          timeoutMs: 1800
+        });
+        if (!checkinEmailCheck.valid) {
+          r.guestEmailInvalid = true;
+        } else if (hadPendingInvalidEmailBefore) {
+          await updateGuestEmailAndResendRecentPending({
+            db,
+            saveDatabase,
+            reservation: r,
+            guestIndex: Number(guestIndex) || 1,
+            newEmail: checkinEmailCheck.normalizedEmail,
+            maxAgeHours: 72,
+            baseUrl: originHeader,
+            skipPreCheckinMirrorSynthesis: true
+          });
+        }
+      } catch (emailValErr) {
+        console.warn("[POST /api/pms/pre-checkin] Aviso ao validar e-mail do hóspede:", emailValErr?.message || emailValErr);
+      }
+    }
+
+    // 2. Gatilho E: Confirmação e Instruções de Recepção via WhatsApp
     if (typeof triggerImmediateWhatsApp === "function") {
       try {
         await triggerImmediateWhatsApp(
@@ -88399,117 +88688,138 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
         console.warn("[POST /api/pms/pre-checkin] Aviso ao solicitar correção de e-mail via WhatsApp:", waEmailErr?.message || waEmailErr);
       }
     }
-  };
 
-  if (process.env.NODE_ENV === "test") {
-    await runPostPreCheckinWhatsappTasks();
-  }
-
-  // Fallback: garante que hóspede/acompanhante cadastrado diretamente no link de check-in receba a régua inicial + agendamento futuro (sem duplicar se o Passo 1->2 já enviou)
-  if (!isPreReservationBlocked(r)) {
-    triggerPreCheckinGuestRulerCatchUp(r, Number(guestIndex) || 1, originHeader).catch(err => {
-      console.warn(`[POST /api/pms/pre-checkin] Erro no fallback da régua para ${r.code} (Hóspede ${guestIndex}):`, err?.message || err);
-    });
-    if (typeof scheduleUpcomingReservationTriggers === "function") {
+    // 3. Gatilho C: Envio Automático de Liberação à Garagem Soho se houver veículo cadastrado
+    if (r.vehicle && r.vehicle.plate && normalizeValidVehiclePlate(r.vehicle.plate)) {
       try {
-        scheduleUpcomingReservationTriggers(db, saveDatabase);
-      } catch (schedErr) {
-        console.warn("[POST /api/pms/pre-checkin] Erro ao agendar gatilhos futuros:", schedErr?.message || schedErr);
-      }
-    }
-  }
-
-  if (shouldNotifyReception) {
-    try {
-      const flat = (db.flats || []).find(f => f.id === r.flatId || String(f.number) === String(r.flatNumber));
-      const receptionEmail = flat?.receptionEmail || db.settings?.receptionEmail || db.settings?.buildingEmail || process.env.RECEPTION_EMAIL || "soho@promenade.com.br";
-      const garageEmail = db.settings?.garageEmail || process.env.GARAGE_EMAIL || "promenadesoho@pfbestacionamentos.com.br";
-      const { subject, bodyHtml, checkinStage } = renderCheckinConfirmedEmail({ reservation: r, flat, settings: db.settings });
-
-      await ensureReservationAttachmentsReady({ reservation: r, guest, db, appOrigin: originHeader });
-      const emailAttachments = resolveReservationAttachments({ reservation: r, guest, db });
-      const safeValidName = validName
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
-        .replace(/[^\w\s-]/gi, "")
-        .trim()
-        .replace(/\s+/g, "_");
-      const currentFnrhFilename = `FNRH_${r.code || r.id}_${safeValidName}.pdf`;
-      if (fnrhDocument?.filePath && fs.existsSync(fnrhDocument.filePath) && !emailAttachments.some(a => a.path === fnrhDocument.filePath || a.filename === currentFnrhFilename)) {
-        emailAttachments.unshift({
-          filename: currentFnrhFilename,
-          path: fnrhDocument.filePath
+        triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
+          trigger: "pre_checkin_vehicle",
+          source: "Check-in Digital (FNHR)"
         });
+      } catch (garageErr) {
+        console.warn("[GarageService] Erro ao disparar autorização à garagem no pré-checkin:", garageErr.message);
       }
+    }
 
-      const emailSubject = wasReSignature
-        ? `[RE-ASSINATURA CHECK-IN] Termo Atualizado - Flat ${r.flatNumber} - ${validName}`
-        : subject;
-
-      sendEmailAsync({
-        db,
-        saveDatabase,
-        reservationId: r.code || r.id,
-        recipient: receptionEmail,
-        cc: (r.vehicle?.plate && garageEmail !== receptionEmail) ? garageEmail : undefined,
-        subject: emailSubject,
-        bodyHtml,
-        type: "email",
-        direction: "outbound",
-        attachments: emailAttachments,
-        metadata: {
-          trigger: wasReSignature ? "re_signature_checkin" : "pre_checkin",
-          checkinStage,
-          isReSignature: wasReSignature,
-          flatNumber: r.flatNumber,
-          guestName: validName,
-          buildingName: flat?.buildingName || db.settings?.buildingName || "Edifício Soho Residence Service",
-          hasPdfAttached: emailAttachments.some(a => a.filename?.includes("FNRH")),
-          hasDocumentAttached: emailAttachments.some(a => a.filename?.includes("Documento")),
-          attachmentsCount: emailAttachments.length,
-          receptionEmail,
-          garageEmail,
-          fnrhSha256Hash: fnrhDocument?.sha256Hash
-        }
-      });
-      r.receptionNotifiedAt = new Date().toISOString();
-      targetGuest.receptionNotifiedAt = r.receptionNotifiedAt;
-      targetGuest.receptionNotifiedDate = brToday;
-      if (!Array.isArray(r.receptionNotifiedGuestKeys)) r.receptionNotifiedGuestKeys = [];
-      if (!r.receptionNotifiedGuestKeys.includes(guestReceptionNotifyKey)) {
-        r.receptionNotifiedGuestKeys.push(guestReceptionNotifyKey);
+    // 4. Fallback da régua inicial + ÚNICO agendamento futuro (ensureSchedule: false evita chamada duplicada do agendador)
+    if (!isPreReservationBlocked(r)) {
+      try {
+        await triggerPreCheckinGuestRulerCatchUp(r, Number(guestIndex) || 1, originHeader, { ensureSchedule: false });
+      } catch (err) {
+        console.warn(`[POST /api/pms/pre-checkin] Erro no fallback da régua para ${r.code} (Hóspede ${guestIndex}):`, err?.message || err);
       }
-      if (isCheckinTodayOrPast) {
-        r.morningEmailSentDate = brToday;
-        r.morningEmailSentAt = new Date().toISOString();
+      if (typeof scheduleUpcomingReservationTriggers === "function") {
         try {
-          logAuditEvent({
-            level: "info",
-            category: "reservation",
-            action: "EMAIL_MORNING_CHECKIN_SENT",
-            source: wasReSignature ? "re_signature_checkin" : "pre_checkin",
-            details: {
-              reservationId: r.id,
-              reservationCode: r.code,
-              flatNumber: r.flatNumber,
-              guestName: validName,
-              morningEmailSentDate: brToday,
-              morningEmailSentAt: r.morningEmailSentAt
-            }
-          });
-        } catch (_) {}
+          scheduleUpcomingReservationTriggers(db, saveDatabase);
+        } catch (schedErr) {
+          console.warn("[POST /api/pms/pre-checkin] Erro ao agendar gatilhos futuros:", schedErr?.message || schedErr);
+        }
       }
-    } catch (mailErr) {
-      console.warn("[MailService] Erro ao disparar aviso de check-in à portaria:", mailErr.message);
     }
-  } else if (!isCheckinTodayOrPast) {
-    // Reserva com check-in futuro: garante que nenhum carimbo matinal bloqueie a rotina das 07:00 no dia do check-in
-    if (r.morningEmailSentDate && r.morningEmailSentDate >= r.checkinDate) {
-      delete r.morningEmailSentDate;
-      delete r.morningEmailSentAt;
+
+    // 5. Gatilho A & D: Envio Automático de Notificação à Recepção/Portaria e Garagem com FNRH PDF Anexo
+    const alreadyNotifiedReceptionForGuestToday = Boolean(
+      !wasReSignature && (
+        targetGuest.receptionNotifiedDate === brToday ||
+        (Array.isArray(r.receptionNotifiedGuestKeys) && r.receptionNotifiedGuestKeys.includes(guestReceptionNotifyKey))
+      )
+    );
+    const shouldNotifyReception = Boolean(wasReSignature || (isCheckinTodayOrPast && !alreadyNotifiedReceptionForGuestToday));
+
+    if (shouldNotifyReception) {
+      try {
+        const flat = (db.flats || []).find(f => f.id === r.flatId || String(f.number) === String(r.flatNumber));
+        const receptionEmail = flat?.receptionEmail || db.settings?.receptionEmail || db.settings?.buildingEmail || process.env.RECEPTION_EMAIL || "soho@promenade.com.br";
+        const garageEmail = db.settings?.garageEmail || process.env.GARAGE_EMAIL || "promenadesoho@pfbestacionamentos.com.br";
+        const { subject, bodyHtml, checkinStage } = renderCheckinConfirmedEmail({ reservation: r, flat, settings: db.settings });
+
+        await ensureReservationAttachmentsReady({ reservation: r, guest, db, appOrigin: originHeader });
+        const emailAttachments = resolveReservationAttachments({ reservation: r, guest, db });
+        const safeValidName = validName
+          .normalize("NFD")
+          .replace(/[\u0300-\u036f]/g, "")
+          .replace(/[^\w\s-]/gi, "")
+          .trim()
+          .replace(/\s+/g, "_");
+        const currentFnrhFilename = `FNRH_${r.code || r.id}_${safeValidName}.pdf`;
+        if (fnrhDocument?.filePath && fs.existsSync(fnrhDocument.filePath) && !emailAttachments.some(a => a.path === fnrhDocument.filePath || a.filename === currentFnrhFilename)) {
+          emailAttachments.unshift({
+            filename: currentFnrhFilename,
+            path: fnrhDocument.filePath
+          });
+        }
+
+        const emailSubject = wasReSignature
+          ? `[RE-ASSINATURA CHECK-IN] Termo Atualizado - Flat ${r.flatNumber} - ${validName}`
+          : subject;
+
+        sendEmailAsync({
+          db,
+          saveDatabase,
+          reservationId: r.code || r.id,
+          recipient: receptionEmail,
+          cc: (r.vehicle?.plate && garageEmail !== receptionEmail) ? garageEmail : undefined,
+          subject: emailSubject,
+          bodyHtml,
+          type: "email",
+          direction: "outbound",
+          attachments: emailAttachments,
+          metadata: {
+            trigger: wasReSignature ? "re_signature_checkin" : "pre_checkin",
+            checkinStage,
+            isReSignature: wasReSignature,
+            flatNumber: r.flatNumber,
+            guestName: validName,
+            buildingName: flat?.buildingName || db.settings?.buildingName || "Edifício Soho Residence Service",
+            hasPdfAttached: emailAttachments.some(a => a.filename?.includes("FNRH")),
+            hasDocumentAttached: emailAttachments.some(a => a.filename?.includes("Documento")),
+            attachmentsCount: emailAttachments.length,
+            receptionEmail,
+            garageEmail,
+            fnrhSha256Hash: fnrhDocument?.sha256Hash
+          }
+        });
+        r.receptionNotifiedAt = new Date().toISOString();
+        targetGuest.receptionNotifiedAt = r.receptionNotifiedAt;
+        targetGuest.receptionNotifiedDate = brToday;
+        if (!Array.isArray(r.receptionNotifiedGuestKeys)) r.receptionNotifiedGuestKeys = [];
+        if (!r.receptionNotifiedGuestKeys.includes(guestReceptionNotifyKey)) {
+          r.receptionNotifiedGuestKeys.push(guestReceptionNotifyKey);
+        }
+        if (isCheckinTodayOrPast) {
+          r.morningEmailSentDate = brToday;
+          r.morningEmailSentAt = new Date().toISOString();
+          try {
+            logAuditEvent({
+              level: "info",
+              category: "reservation",
+              action: "EMAIL_MORNING_CHECKIN_SENT",
+              source: wasReSignature ? "re_signature_checkin" : "pre_checkin",
+              details: {
+                reservationId: r.id,
+                reservationCode: r.code,
+                flatNumber: r.flatNumber,
+                guestName: validName,
+                morningEmailSentDate: brToday,
+                morningEmailSentAt: r.morningEmailSentAt
+              }
+            });
+          } catch (_) {}
+        }
+      } catch (mailErr) {
+        console.warn("[MailService] Erro ao disparar aviso de check-in à portaria:", mailErr.message);
+      }
     }
-    console.log(`[MailService ℹ️] Pré-check-in concluído com antecedência para ${r.code}. FNRH gerada e salva. Notificação à recepção agendada para o dia do check-in (${r.checkinDate}) às 07:00.`);
-  }
+
+    // 6. Reconciliação de duplicidades no CRM e persistência das flags pós-check-in
+    try {
+      reconcileAndMergeGuests(db, true);
+      invalidateGuestCache();
+      saveDatabase("post_precheckin_bg");
+    } catch (bgSaveErr) {
+      console.warn("[POST /api/pms/pre-checkin] Erro na reconciliação CRM pós-check-in:", bgSaveErr?.message || bgSaveErr);
+    }
+  };
 
   if (db.settings?.checkinProvider === "gov_fnrh" && !r.serproPrecheckinUrl && !r.link_precheckin) {
     try {
@@ -88524,9 +88834,12 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
     } catch (_) {}
   }
 
-  reconcileAndMergeGuests(db, true);
   invalidateGuestCache();
-  saveDatabase();
+  saveDatabase("precheckin_completed");
+
+  if (process.env.NODE_ENV === "test") {
+    await runPostPreCheckinBackgroundTasks();
+  }
 
   const responsePayload = {
     success: true,
@@ -88551,8 +88864,10 @@ app.post("/api/pms/pre-checkin", async (req, res) => {
   res.json(responsePayload);
 
   if (process.env.NODE_ENV !== "test") {
-    runPostPreCheckinWhatsappTasks().catch(err => {
-      console.warn("[POST /api/pms/pre-checkin] Erro em tarefa assíncrona pós-resposta:", err?.message || err);
+    setImmediate(() => {
+      runPostPreCheckinBackgroundTasks().catch(err => {
+        console.warn("[POST /api/pms/pre-checkin] Erro em tarefa assíncrona pós-resposta:", err?.message || err);
+      });
     });
   }
   } catch (preCheckinErr) {

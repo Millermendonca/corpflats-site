@@ -107,6 +107,24 @@ export function formatPassport(value: string | null | undefined): string {
 }
 
 /**
+ * Validates foreign / international passport numbers:
+ * - Alphanumeric: 5 to 20 characters (letters + digits)
+ * - Purely numeric (e.g., UK/US 9-digit passports): 6 to 15 digits (not all identical)
+ */
+export function isValidPassportNumber(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const clean = String(value)
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "");
+  if (!clean) return false;
+  if (/[A-Z]/.test(clean)) {
+    return clean.length >= 5 && clean.length <= 20;
+  }
+  return /^\d{6,15}$/.test(clean) && !/^(\d)\1+$/.test(clean);
+}
+
+/**
  * Formats purely numeric input (up to 11 digits) as Brazilian CPF `000.000.000-00`,
  * while immediately switching to uppercase alphanumeric Passport (`[A-Z0-9-]`, up to 20 chars)
  * whenever any letter is present — never blocking letters or corrupting saved passports.
@@ -125,19 +143,19 @@ export function formatCpfOrPassport(value: string | null | undefined): string {
 }
 
 /**
- * Accepts either an 11-digit CPF or a foreign Passport (alphanumeric >= 5 chars,
- * or numeric foreign passport 6–9 digits).
+ * Accepts either an 11-digit CPF or a foreign Passport (alphanumeric 5–20 chars,
+ * or purely numeric foreign passport 6–15 digits).
  */
 export function isPlausibleCpfOrPassport(value: string | null | undefined): boolean {
   if (!value) return false;
   const raw = String(value).trim();
   if (!raw) return false;
   if (/[a-zA-Z]/.test(raw)) {
-    return raw.replace(/[^a-zA-Z0-9]/g, "").length >= 5;
+    return isValidPassportNumber(raw);
   }
   const digits = raw.replace(/\D/g, "");
   if (digits.length === 11) {
     return !/^(\d)\1{10}$/.test(digits);
   }
-  return digits.length >= 6 && digits.length <= 9;
+  return digits.length >= 6 && digits.length <= 15 && !/^(\d)\1+$/.test(digits);
 }

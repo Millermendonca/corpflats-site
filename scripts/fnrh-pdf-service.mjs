@@ -97,7 +97,8 @@ export async function generateFnrhPdf({
   const signedAtIso = new Date().toISOString();
   const signedAtBrasilia = formatToBrasiliaDateTime(signedAtIso);
 
-  const cleanCpf = (g.document || g.cpf || reservation.guestDocument || "00000000000").replace(/\D/g, "");
+  const rawDocId = String(g.document || g.cpf || reservation.guestDocument || "00000000000").trim();
+  const cleanCpf = rawDocId.replace(/[^A-Za-z0-9]/g, "").toUpperCase() || "00000000000";
   const reservationId = reservation.id || reservation.code || "res";
   const timestamp = Date.now();
   const fileName = "Ficha_Checkin_" + reservationId + "_" + cleanCpf + "_" + timestamp + ".pdf";
@@ -234,19 +235,24 @@ export async function generateFnrhPdf({
   }
   const guestGender = g.gender ? (g.gender === "feminino" ? "Feminino" : (g.gender === "masculino" ? "Masculino" : (g.gender === "outro" ? "Outro" : g.gender))) : "Não informado";
   const guestCep = g.cep || reservation.guestCep || "";
+  const guestCountry = g.country || reservation.guestCountry || g.nationality || "Brasil";
   const guestAddress = [
     g.address || reservation.guestAddress || "",
     guestCep ? ("CEP: " + guestCep) : "",
     g.city || reservation.guestCity || "",
     g.state || reservation.guestState || "",
-    g.country || "Brasil"
+    guestCountry
   ].filter(Boolean).join(" - ") || "Endereço não informado";
 
   // Linha 1
   doc.fillColor("#64748b").fontSize(7).font("Helvetica").text("Nome Completo:", c1, currentY + 5);
   doc.fillColor("#0f172a").fontSize(9).font("Helvetica-Bold").text(guestFullName, c1, currentY + 14);
 
-  doc.fillColor("#64748b").fontSize(7).font("Helvetica").text("CPF / Passaporte / Doc:", c3, currentY + 5);
+  const isPassportDoc = String(g.docType || reservation.guestDocType || "").toLowerCase() === "passaporte" || /[A-Za-z]/.test(String(guestDoc || ""));
+  const docLabelText = isPassportDoc
+    ? (g.nationality && String(g.nationality).toLowerCase() !== "brasil" ? `Passaporte (${g.nationality}):` : "Passaporte / Doc:")
+    : "CPF / Passaporte / Doc:";
+  doc.fillColor("#64748b").fontSize(7).font("Helvetica").text(docLabelText, c3, currentY + 5);
   doc.fillColor("#0f172a").fontSize(8.5).font("Helvetica-Bold").text(guestDoc, c3, currentY + 14);
 
   doc.fillColor("#64748b").fontSize(7).font("Helvetica").text("Nascimento / Gênero:", c4, currentY + 5);
@@ -274,8 +280,10 @@ export async function generateFnrhPdf({
 
   const travelReasonStr = g.travelReason || "Lazer / Férias";
   const transportMethodStr = g.transportMethod || "Carro próprio";
-  const originStr = [g.originCity || "Não informada", g.originState || "", g.originCountry || "Brasil"].filter(Boolean).join(" / ");
-  const destinationStr = [g.destinationCity || "Não informado", g.destinationState || "", g.destinationCountry || "Brasil"].filter(Boolean).join(" / ");
+  const resolvedOriginCountry = g.originCountry || reservation.originCountry || (g.originState ? "Brasil" : guestCountry);
+  const resolvedDestinationCountry = g.destinationCountry || reservation.destinationCountry || "Brasil";
+  const originStr = [g.originCity || "Não informada", g.originState || "", resolvedOriginCountry].filter(Boolean).join(" / ");
+  const destinationStr = [g.destinationCity || "Não informado", g.destinationState || "", resolvedDestinationCountry].filter(Boolean).join(" / ");
 
   // Linha 1
   doc.fillColor("#64748b").fontSize(7).font("Helvetica").text("Motivo Principal da Viagem:", c1, currentY + 5);
@@ -505,6 +513,9 @@ export async function generateFnrhPdf({
       reservationCode: reservation.code || reservationId,
       guestName: guestFullName,
       guestCpf: cleanCpf,
+      guestDocType: isPassportDoc ? "Passaporte" : "CPF",
+      guestCountry,
+      guestNationality: g.nationality || guestCountry,
       guestPhone,
       guestEmail,
       guestAddress,
@@ -512,10 +523,10 @@ export async function generateFnrhPdf({
       transportMethod: transportMethodStr,
       originCity: g.originCity || "",
       originState: g.originState || "",
-      originCountry: g.originCountry || "Brasil",
+      originCountry: resolvedOriginCountry,
       destinationCity: g.destinationCity || "",
       destinationState: g.destinationState || "",
-      destinationCountry: g.destinationCountry || "Brasil",
+      destinationCountry: resolvedDestinationCountry,
       optInMarketing: isMarketingAccepted,
       signerIp: ip,
       signerUserAgent: ua,
@@ -557,6 +568,8 @@ export async function rebuildFnrhPdfOnTheFly({
     guestData: {
       fullName: targetGuest.fullName || targetGuest.name || reservation.guestName || auditTrail?.guestName || "Hóspede",
       document: targetGuest.document || targetGuest.cpf || reservation.guestDocument || auditTrail?.guestCpf || "",
+      docType: targetGuest.docType || reservation.guestDocType || auditTrail?.guestDocType || "",
+      nationality: targetGuest.nationality || reservation.guestNationality || auditTrail?.guestNationality || "",
       phone: targetGuest.phone || reservation.guestPhone || auditTrail?.guestPhone || "",
       email: targetGuest.email || reservation.guestEmail || auditTrail?.guestEmail || "",
       birthDate: targetGuest.birthDate || auditTrail?.birthDate || "",
@@ -564,14 +577,16 @@ export async function rebuildFnrhPdfOnTheFly({
       cep: targetGuest.cep || reservation.guestCep || "",
       address: targetGuest.address || reservation.guestAddress || auditTrail?.guestAddress || "",
       city: targetGuest.city || reservation.guestCity || auditTrail?.originCity || "",
-      state: targetGuest.state || reservation.guestState || auditTrail?.originState || "RJ",
-      country: targetGuest.country || reservation.guestCountry || "Brasil",
+      state: targetGuest.state ?? reservation.guestState ?? auditTrail?.originState ?? "",
+      country: targetGuest.country || reservation.guestCountry || auditTrail?.guestCountry || "Brasil",
       travelReason: targetGuest.travelReason || auditTrail?.travelReason || "Lazer / Férias",
       transportMethod: targetGuest.transportMethod || auditTrail?.transportMethod || "Carro próprio",
       originCity: targetGuest.originCity || auditTrail?.originCity || "",
       originState: targetGuest.originState || auditTrail?.originState || "",
+      originCountry: targetGuest.originCountry || reservation.originCountry || auditTrail?.originCountry || "",
       destinationCity: targetGuest.destinationCity || auditTrail?.destinationCity || "",
-      destinationState: targetGuest.destinationState || auditTrail?.destinationState || ""
+      destinationState: targetGuest.destinationState || auditTrail?.destinationState || "",
+      destinationCountry: targetGuest.destinationCountry || reservation.destinationCountry || auditTrail?.destinationCountry || ""
     },
     signatureBase64: sig,
     signerIp: auditTrail?.signerIp || "127.0.0.1",

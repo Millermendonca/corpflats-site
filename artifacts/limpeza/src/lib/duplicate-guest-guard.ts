@@ -61,9 +61,14 @@ export function normalizeGuestDocumentForDuplicateCheck(raw?: string | null): st
   }
 
   const digits = trimmed.replace(/\D/g, "")
-  if (digits.length !== 11) return ""
-  if (/^(\d)\1{10}$/.test(digits)) return ""
-  return `CPF:${digits}`
+  if (digits.length === 11) {
+    if (/^(\d)\1{10}$/.test(digits)) return ""
+    return `CPF:${digits}`
+  }
+  if (digits.length >= 6 && digits.length <= 15 && !/^(\d)\1+$/.test(digits)) {
+    return `PASS:${digits}`
+  }
+  return ""
 }
 
 export function guestPhonesMatchForDuplicateCheck(

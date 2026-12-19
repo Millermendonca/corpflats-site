@@ -113,10 +113,15 @@ function parseDataUrlSafe(input) {
 export async function uploadImageToStorage(base64Data, filenamePrefix = "doc", db, folder = "guests") {
   if (!base64Data) return null;
 
-  // Se já for uma URL HTTP/HTTPS ou rota interna de storage, retorna diretamente
+  // Se já for uma URL HTTP/HTTPS ou rota interna de storage/blob, retorna diretamente sem tentar decodificar como base64
   if (
     typeof base64Data === "string" &&
-    (base64Data.startsWith("http://") || base64Data.startsWith("https://") || base64Data.startsWith("/api/storage/files/"))
+    (
+      base64Data.startsWith("http://") ||
+      base64Data.startsWith("https://") ||
+      base64Data.startsWith("/api/storage/files/") ||
+      base64Data.startsWith("/api/media/blob/")
+    )
   ) {
     return base64Data;
   }
