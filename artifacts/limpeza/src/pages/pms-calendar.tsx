@@ -4083,6 +4083,8 @@ export default function PmsCalendar(props?: {
   const [resendingCommId, setResendingCommId] = useState<string | null>(null)
   const [portariaEmail, setPortariaEmail] = useState("soho@promenade.com.br")
   const [copiedLinkKey, setCopiedLinkKey] = useState<string | null>(null)
+  const [flatChangeOldNumber, setFlatChangeOldNumber] = useState("")
+  const [sendingFlatChangeNotice, setSendingFlatChangeNotice] = useState(false)
 
   const fetchAuditLogs = async (resIdOrCode: string | number) => {
     if (!resIdOrCode) return
@@ -4291,6 +4293,55 @@ export default function PmsCalendar(props?: {
       toast({ title: "Erro de conexão", description: err.message, variant: "destructive" })
     } finally {
       setSendingEmail(false)
+    }
+  }
+
+  const handleNotifyFlatChange = async () => {
+    if (!selectedRes) return
+    const cleanOld = flatChangeOldNumber.replace(/^flat\s*/i, "").trim()
+    if (!cleanOld) {
+      toast({
+        title: "Informe o flat anterior",
+        description: "Digite o número do flat antigo (ex.: 1304) para disparar o aviso oficial de troca de flat.",
+        variant: "destructive"
+      })
+      return
+    }
+    setSendingFlatChangeNotice(true)
+    try {
+      const res = await fetch(`/api/pms/reservations/${selectedRes.id}/notify-flat-change`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          oldFlatNumber: cleanOld,
+          notifyGuest: true,
+          notifyReception: true,
+          clearSpuriousPendingExtension: true,
+          syncHousekeeping: true
+        })
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || `Falha ao disparar aviso (HTTP ${res.status}).`)
+      }
+      const waCount = Number(json.guestNotification?.dispatchedCount || 0)
+      const recOk = Boolean(json.receptionEmail?.dispatched)
+      toast({
+        title: `✓ Troca de Flat notificada (Flat ${json.oldFlatNumber} ➔ Flat ${json.newFlatNumber})`,
+        description: `WhatsApp/E-mail ao(s) hóspede(s): ${waCount} envio(s) • Recepção/Garagem: ${recOk ? (json.receptionEmail?.deliveryStatus || "enviado") : (json.receptionEmail?.reason || "não aplicável")}.`
+      })
+      fetchCommunications(selectedRes.code || selectedRes.id)
+      fetchAuditLogs(selectedRes.code || selectedRes.id)
+      fetchData(false)
+    } catch (err: any) {
+      toast({
+        title: "Erro ao notificar troca de flat",
+        description: err?.message || "Não foi possível enviar as notificações.",
+        variant: "destructive"
+      })
+    } finally {
+      setSendingFlatChangeNotice(false)
     }
   }
 
@@ -8516,6 +8567,7 @@ export default function PmsCalendar(props?: {
     setManualRecipient(resItem.guestEmail || pEmail)
     setManualSubject(`[CorpFlats] Flat ${resItem.flatNumber} - ${resItem.guestName}`)
     setManualBody("")
+    setFlatChangeOldNumber(String(resItem.previousFlatNumber || ""))
     setResCreateMode("advanced")
     setSimplePriceManuallyEdited(false)
     simplePriceManuallyEditedRef.current = false
@@ -24696,6 +24748,51 @@ Ressaltamos gentilmente que esses dados não podem ser informados apenas na hora
                           </div>
                         </div>
                       </div>
+
+                      {/* 2b. Disparo Oficial de Notificação de Troca de Flat (Hóspede + Recepção/Garagem) */}
+                      {selectedRes && (
+                        <div className="rounded-2xl border border-[#C5A059]/40 bg-[#0F3D4C]/[0.04] dark:bg-[#091E26]/70 p-3.5 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <span className="text-xs font-bold text-[#0F3D4C] dark:text-[#E5C98B] flex items-center gap-1.5">
+                                <RefreshCw className="w-3.5 h-3.5 text-[#C5A059]" />
+                                <span>Disparar Aviso Oficial de Troca de Flat</span>
+                              </span>
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                                Envia a notificação oficial de transferência (Flat anterior ➔ <strong>Flat {selectedRes.flatNumber}</strong>) para o(s) hóspede(s) no WhatsApp/E-mail e o alerta de troca de apartamento para a Recepção/Garagem.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2">
+                            <div className="flex-1 space-y-1">
+                              <Label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                                Número do Flat Anterior
+                              </Label>
+                              <Input
+                                type="text"
+                                value={flatChangeOldNumber}
+                                onChange={(e) => setFlatChangeOldNumber(e.target.value)}
+                                placeholder="Ex.: 1304"
+                                className="text-xs h-9 rounded-xl font-semibold border-[#C5A059]/40 bg-white dark:bg-[#091E26]"
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={sendingFlatChangeNotice || !flatChangeOldNumber.trim()}
+                              onClick={handleNotifyFlatChange}
+                              className="h-9 text-xs font-bold gap-1.5 rounded-xl bg-[#0F3D4C] hover:bg-[#091E26] text-white border border-[#C5A059]/40 shadow-xs px-4"
+                            >
+                              {sendingFlatChangeNotice ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Send className="w-3.5 h-3.5 text-[#E5C98B]" />
+                              )}
+                              <span>{sendingFlatChangeNotice ? "Disparando..." : "Enviar Troca de Flat (Hóspede + Recepção)"}</span>
+                            </Button>
+                          </div>
+                        </div>
+                      )}
 
                       {/* 3. Linha do Tempo (Histórico de E-mails Enviados) */}
                       <div className="space-y-2.5">
