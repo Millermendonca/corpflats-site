@@ -646,6 +646,30 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
   const [formHasCustomInstructions, setFormHasCustomInstructions] = useState(false);
   const [formFlatCustomInstructions, setFormFlatCustomInstructions] = useState<Record<number, string>>({});
 
+  const editingOrder = useMemo(
+    () => (editingOrderId ? orders.find((o) => o.id === editingOrderId) || null : null),
+    [editingOrderId, orders]
+  );
+
+  const editingOrderFlatById = useMemo(() => {
+    const map = new Map<number, ServiceFlat>();
+    for (const f of editingOrder?.flats || []) {
+      map.set(Number(f.flatId), f);
+    }
+    return map;
+  }, [editingOrder]);
+
+  const removedExistingFlats = useMemo(() => {
+    if (!editingOrder) return [] as ServiceFlat[];
+    const selectedSet = new Set(formSelectedFlatIds.map(Number));
+    return (editingOrder.flats || []).filter((f) => !selectedSet.has(Number(f.flatId)));
+  }, [editingOrder, formSelectedFlatIds]);
+
+  const removedActiveOrDoneFlats = useMemo(
+    () => removedExistingFlats.filter((f) => f.status === "in_progress" || f.status === "done"),
+    [removedExistingFlats]
+  );
+
   const handleToggleAllowedStatus = (statusId: OperationalScenarioId) => {
     setFormAllowedStatuses((prev) =>
       prev.includes(statusId) ? prev.filter((id) => id !== statusId) : [...prev, statusId]
@@ -837,14 +861,14 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
       setFormRecipients(DEFAULT_NOTIFICATION_RECIPIENTS);
     }
 
-    const selectedIds = (order.flats || []).map((f) => f.flatId);
+    const selectedIds = (order.flats || []).map((f) => Number(f.flatId));
     setFormSelectedFlatIds(selectedIds);
 
     const customMap: Record<number, string> = {};
     let hasCustom = false;
     for (const f of order.flats || []) {
       if (f.instructions && f.instructions !== order.defaultInstructions) {
-        customMap[f.flatId] = f.instructions;
+        customMap[Number(f.flatId)] = f.instructions;
         hasCustom = true;
       }
     }
@@ -1054,16 +1078,28 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
       return res.json();
     },
     onSuccess: (saved) => {
+      const targetId = saved?.id || editingOrderId || "";
+      if (saved && saved.id) {
+        queryClient.setQueryData<ServiceOrder[]>(["service-orders"], (prev) => {
+          if (!Array.isArray(prev)) return prev;
+          const idx = prev.findIndex((o) => o.id === saved.id);
+          if (idx === -1) return [saved, ...prev];
+          const next = [...prev];
+          next[idx] = { ...prev[idx], ...saved };
+          return next;
+        });
+      }
       queryClient.invalidateQueries({ queryKey: ["service-orders"] });
       queryClient.invalidateQueries({ queryKey: ["/api/flats/xray"] });
-      if (editingOrderId) {
-        queryClient.invalidateQueries({ queryKey: ["service-order-progress", editingOrderId] });
+      if (targetId) {
+        queryClient.invalidateQueries({ queryKey: ["service-order-progress", targetId] });
       }
+      const savedFlatsCount = Array.isArray(saved?.flats) ? saved.flats.length : formSelectedFlatIds.length;
       toast({
         title: editingOrderId ? "Ordem atualizada com sucesso!" : "Ordem de serviço criada!",
-        description: `Serviço "${saved.title || formTitle}" registrado com ${formSelectedFlatIds.length} flats.`,
+        description: `Serviço "${saved.title || formTitle}" registrado com ${savedFlatsCount} flat${savedFlatsCount !== 1 ? "s" : ""}.`,
       });
-      setSelectedTrackingOrderId(saved.id || editingOrderId || "");
+      setSelectedTrackingOrderId(targetId);
       setActiveTab("list");
     },
     onError: (err: any) => {
@@ -3128,40 +3164,99 @@ export default function ServiceOrders({ embedded = false }: { embedded?: boolean
                         </span>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 lg:grid-cols-10 gap-2.5">
-                        {activeFlats.map((flat: any) => {
-                          const isSelected = formSelectedFlatIds.includes(flat.id);
-                          return (
-                            <div
-                              key={flat.id}
-                              onClick={() => {
-                                setFormSelectedFlatIds((prev) =>
-                                  prev.includes(flat.id)
-                                    ? prev.filter((id) => id !== flat.id)
-                                    : [...prev, flat.id]
-                                );
-                              }}
-                              className={`cursor-pointer select-none p-3 rounded-xl border text-center transition-all flex items-center justify-between gap-2 ${
-                                isSelected
-                                  ? "border-primary bg-primary/10 shadow-xs font-semibold text-primary"
-                                  : "border-border/60 hover:bg-muted/40 text-muted-foreground"
-                              }`}
-                            >
-                              <span className="text-base font-bold text-foreground">
-                                {flat.number}
-                              </span>
+                      <div className="space-y-2.5">
+                        <div className="grid grid-cols-3 sm:grid-cols-5 md:grid-cols-7 lg:grid-cols-10 gap-2.5">
+                          {activeFlats.map((flat: any) => {
+                            const flatNumericId = Number(flat.id);
+                            const isSelected = formSelectedFlatIds.includes(flatNumericId);
+                            const existingFlat = editingOrderFlatById.get(flatNumericId);
+                            const existingStatus = existingFlat?.status;
+                            return (
                               <div
-                                className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                key={flat.id}
+                                onClick={() => {
+                                  setFormSelectedFlatIds((prev) =>
+                                    prev.includes(flatNumericId)
+                                      ? prev.filter((id) => id !== flatNumericId)
+                                      : [...prev, flatNumericId]
+                                  );
+                                }}
+                                title={
+                                  existingStatus === "done"
+                                    ? `Flat ${flat.number} — já concluído nesta campanha`
+                                    : existingStatus === "in_progress"
+                                    ? `Flat ${flat.number} — em andamento nesta campanha`
+                                    : `Flat ${flat.number}`
+                                }
+                                className={`cursor-pointer select-none p-3 rounded-xl border text-center transition-all flex items-center justify-between gap-2 ${
                                   isSelected
-                                    ? "bg-primary border-primary text-primary-foreground"
-                                    : "border-muted-foreground/40 bg-background"
+                                    ? "border-primary bg-primary/10 shadow-xs font-semibold text-primary"
+                                    : "border-border/60 hover:bg-muted/40 text-muted-foreground"
                                 }`}
                               >
-                                {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span className="text-base font-bold text-foreground">
+                                    {flat.number}
+                                  </span>
+                                  {existingStatus === "done" && (
+                                    <span
+                                      className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+                                      aria-label="Concluído"
+                                    />
+                                  )}
+                                  {existingStatus === "in_progress" && (
+                                    <span
+                                      className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"
+                                      aria-label="Em andamento"
+                                    />
+                                  )}
+                                </div>
+                                <div
+                                  className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+                                    isSelected
+                                      ? "bg-primary border-primary text-primary-foreground"
+                                      : "border-muted-foreground/40 bg-background"
+                                  }`}
+                                >
+                                  {isSelected && <Check className="w-3 h-3 stroke-[3]" />}
+                                </div>
                               </div>
+                            );
+                          })}
+                        </div>
+
+                        {editingOrder && removedExistingFlats.length > 0 && (
+                          <div
+                            className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2.5 ${
+                              removedActiveOrDoneFlats.length > 0
+                                ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                                : "border-[#C5A059]/40 bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/60 text-foreground"
+                            }`}
+                          >
+                            <AlertTriangle
+                              className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                removedActiveOrDoneFlats.length > 0 ? "text-amber-600 dark:text-amber-400" : "text-[#C5A059]"
+                              }`}
+                            />
+                            <div className="space-y-0.5">
+                              <p className="font-semibold">
+                                {removedExistingFlats.length} flat{removedExistingFlats.length !== 1 ? "s" : ""} será
+                                {removedExistingFlats.length !== 1 ? "ão" : ""} removido
+                                {removedExistingFlats.length !== 1 ? "s" : ""} desta campanha ao salvar:{" "}
+                                <span className="font-bold">
+                                  {removedExistingFlats.map((f) => f.flatNumber).join(", ")}
+                                </span>
+                                .
+                              </p>
+                              {removedActiveOrDoneFlats.length > 0 && (
+                                <p className="opacity-90">
+                                  Atenção: {removedActiveOrDoneFlats.map((f) => `Flat ${f.flatNumber}`).join(", ")} já{" "}
+                                  {removedActiveOrDoneFlats.length === 1 ? "está em andamento ou concluído" : "estão em andamento ou concluídos"} neste ciclo.
+                                </p>
+                              )}
                             </div>
-                          );
-                        })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

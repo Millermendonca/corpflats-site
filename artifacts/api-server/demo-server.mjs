@@ -8172,9 +8172,64 @@ export function reconcileUniversalIntegrity(incomingState = null) {
           const existing = db.serviceOrders[existingIdx];
           const incDate = incOrder.updatedAt || incOrder.createdAt || "";
           const curDate = existing.updatedAt || existing.createdAt || "";
-          const mergedFlats = Array.isArray(existing.flats) ? existing.flats.map(f => ({ ...f })) : [];
+
+          // Mescla tombstones de flats removidos explicitamente pelo Admin para que o merge
+          // não-destrutivo nunca ressuscite apartamentos excluídos da ordem/campanha.
+          const curRemovedMap = (existing.removedFlats && typeof existing.removedFlats === "object" && !Array.isArray(existing.removedFlats))
+            ? existing.removedFlats
+            : {};
+          const incRemovedMap = (incOrder.removedFlats && typeof incOrder.removedFlats === "object" && !Array.isArray(incOrder.removedFlats))
+            ? incOrder.removedFlats
+            : {};
+          const mergedRemovedFlats = {};
+          for (const k of new Set([...Object.keys(curRemovedMap), ...Object.keys(incRemovedMap)])) {
+            const curRemTs = String(curRemovedMap[k] || "");
+            const incRemTs = String(incRemovedMap[k] || "");
+            const winRemTs = curRemTs >= incRemTs ? curRemTs : incRemTs;
+            if (winRemTs) mergedRemovedFlats[k] = winRemTs;
+          }
+          const isFlatReaddedAfterRemoval = (flatObj, sourceOrder, remAt) => {
+            if (!remAt) return true;
+            const fKey = String(flatObj.flatId);
+            const srcMap = (sourceOrder?.removedFlats && typeof sourceOrder.removedFlats === "object" && !Array.isArray(sourceOrder.removedFlats))
+              ? sourceOrder.removedFlats
+              : {};
+            const srcTombstone = String(srcMap[fKey] || "");
+            if (srcTombstone && srcTombstone >= remAt) return false;
+            const flatAddedAt = String(flatObj.addedAt || "");
+            if (flatAddedAt && flatAddedAt > remAt) return true;
+            const srcFlatsUpdatedAt = String(sourceOrder?.flatsUpdatedAt || "");
+            if (!srcTombstone && srcFlatsUpdatedAt && srcFlatsUpdatedAt > remAt) return true;
+            return false;
+          };
+
+          const rawExistingFlats = Array.isArray(existing.flats) ? existing.flats : [];
+          const mergedFlats = [];
+          for (const curF of rawExistingFlats) {
+            const fKey = String(curF.flatId);
+            const remAt = mergedRemovedFlats[fKey] || "";
+            if (remAt && !isFlatReaddedAfterRemoval(curF, existing, remAt)) {
+              changed = true;
+              continue;
+            }
+            if (remAt && isFlatReaddedAfterRemoval(curF, existing, remAt)) {
+              delete mergedRemovedFlats[fKey];
+              changed = true;
+            }
+            mergedFlats.push({ ...curF });
+          }
+
           if (Array.isArray(incOrder.flats)) {
             for (const incF of incOrder.flats) {
+              const fKey = String(incF.flatId);
+              const remAt = mergedRemovedFlats[fKey] || "";
+              if (remAt && !isFlatReaddedAfterRemoval(incF, incOrder, remAt)) {
+                continue;
+              }
+              if (remAt && isFlatReaddedAfterRemoval(incF, incOrder, remAt)) {
+                delete mergedRemovedFlats[fKey];
+                changed = true;
+              }
               const eIdx = mergedFlats.findIndex(
                 ef => Number(ef.flatId) === Number(incF.flatId) || String(ef.flatNumber) === String(incF.flatNumber)
               );
@@ -8351,20 +8406,47 @@ export function reconcileUniversalIntegrity(incomingState = null) {
               .sort((a, b) => (Number(b.cycleNumber) || 0) - (Number(a.cycleNumber) || 0))
               .slice(0, 50);
           }
+          const curFlatsUpd = String(existing.flatsUpdatedAt || "");
+          const incFlatsUpd = String(incOrder.flatsUpdatedAt || "");
+          const mergedFlatsUpdatedAt = (curFlatsUpd >= incFlatsUpd ? curFlatsUpd : incFlatsUpd) || undefined;
+          const hasMergedRemoved = Object.keys(mergedRemovedFlats).length > 0;
+          const flatsCountChangedByMerge = mergedFlats.length !== rawExistingFlats.length;
+
           if (incDate > curDate) {
             db.serviceOrders[existingIdx] = {
               ...existing,
               ...incOrder,
               flats: mergedFlats,
-              cycleHistory: mergedCycleHistory
+              cycleHistory: mergedCycleHistory,
+              ...(hasMergedRemoved
+                ? { removedFlats: mergedRemovedFlats }
+                : (existing.removedFlats || incOrder.removedFlats ? { removedFlats: {} } : {})),
+              ...(mergedFlatsUpdatedAt ? { flatsUpdatedAt: mergedFlatsUpdatedAt } : {})
             };
             changed = true;
           } else {
             existing.flats = mergedFlats;
+            if (hasMergedRemoved || existing.removedFlats || incOrder.removedFlats) {
+              if (JSON.stringify(existing.removedFlats || {}) !== JSON.stringify(mergedRemovedFlats)) {
+                existing.removedFlats = mergedRemovedFlats;
+                changed = true;
+              }
+            }
+            if (mergedFlatsUpdatedAt && existing.flatsUpdatedAt !== mergedFlatsUpdatedAt) {
+              existing.flatsUpdatedAt = mergedFlatsUpdatedAt;
+              changed = true;
+            }
             if (mergedCycleHistory.length > existingHistory.length) {
               existing.cycleHistory = mergedCycleHistory;
               changed = true;
             }
+          }
+          if (flatsCountChangedByMerge) {
+            try {
+              if (typeof syncServiceOrderRoomBlocks === "function") {
+                syncServiceOrderRoomBlocks(db.serviceOrders[existingIdx], false, db);
+              }
+            } catch (_) {}
           }
         }
       });
@@ -12648,32 +12730,67 @@ export async function reconcileFromAuditLogs(db, pgPool) {
       if (rawAction === "updated") {
         const snapOrder = d.order || meta.order;
         const curOrdTs = order.updatedAt || order.createdAt || "";
+        const snapFlatsUpd = String(snapOrder?.flatsUpdatedAt || "");
+        const curFlatsUpd = String(order.flatsUpdatedAt || "");
         if (snapOrder && (!curOrdTs || tsStr >= curOrdTs)) {
           const scalarKeys = [
             "title", "serviceTypeId", "serviceTypeName", "status", "cleanFlatMode",
             "allowedRoomStatuses", "allowSimultaneousCleaning", "maxSimultaneousFlats",
             "maxFlatsPerDay", "requirePhotos", "estimatedDurationHours", "instructionFormat",
-            "notificationRecipients", "blockFlats", "interdictFlats", "blockStartDate",
-            "blockEndDate", "workerName", "workerCpf", "workerPhone",
+            "defaultInstructions", "notificationRecipients", "blockFlats", "interdictFlats",
+            "blockStartDate", "blockEndDate", "workerName", "workerCpf", "workerPhone",
             "companyManagerName", "companyManagerPhone", "recurrence",
-            "currentCycleNumber", "cycleStartedAt", "cycleHistory"
+            "currentCycleNumber", "cycleStartedAt", "cycleHistory",
+            "removedFlats", "flatsUpdatedAt"
           ];
           for (const k of scalarKeys) {
             if (snapOrder[k] !== undefined) order[k] = snapOrder[k];
           }
           if (Array.isArray(snapOrder.flats) && Array.isArray(order.flats)) {
+            const nextFlats = [];
             for (const sf of snapOrder.flats) {
               const ef = order.flats.find(
                 f => Number(f.flatId) === Number(sf.flatId) || String(f.flatNumber) === String(sf.flatNumber)
               );
               if (!ef) {
-                order.flats.push({ ...sf });
-              } else if (sf.instructions !== undefined) {
-                ef.instructions = sf.instructions;
+                nextFlats.push({ ...sf });
+              } else {
+                if (sf.instructions !== undefined) ef.instructions = sf.instructions;
+                nextFlats.push(ef);
+              }
+            }
+            order.flats = nextFlats;
+          }
+          order.updatedAt = snapOrder.updatedAt || tsStr;
+          affectedServiceOrders.add(order);
+          changed = true;
+        } else if (snapOrder && snapFlatsUpd && (!curFlatsUpd || snapFlatsUpd > curFlatsUpd)) {
+          if (snapOrder.removedFlats && typeof snapOrder.removedFlats === "object" && !Array.isArray(snapOrder.removedFlats)) {
+            if (!order.removedFlats || typeof order.removedFlats !== "object" || Array.isArray(order.removedFlats)) {
+              order.removedFlats = {};
+            }
+            for (const [fKey, remTs] of Object.entries(snapOrder.removedFlats)) {
+              if (!order.removedFlats[fKey] || String(remTs) > String(order.removedFlats[fKey])) {
+                order.removedFlats[fKey] = remTs;
               }
             }
           }
-          order.updatedAt = snapOrder.updatedAt || tsStr;
+          if (Array.isArray(snapOrder.flats) && Array.isArray(order.flats)) {
+            const nextFlats = [];
+            for (const sf of snapOrder.flats) {
+              const ef = order.flats.find(
+                f => Number(f.flatId) === Number(sf.flatId) || String(f.flatNumber) === String(sf.flatNumber)
+              );
+              if (!ef) {
+                nextFlats.push({ ...sf });
+              } else {
+                if (sf.instructions !== undefined) ef.instructions = sf.instructions;
+                nextFlats.push(ef);
+              }
+            }
+            order.flats = nextFlats;
+          }
+          order.flatsUpdatedAt = snapFlatsUpd;
           affectedServiceOrders.add(order);
           changed = true;
         }
@@ -38825,20 +38942,53 @@ app.patch("/api/service-orders/:id", (req, res) => {
   if (body.blockStartDate !== undefined) order.blockStartDate = body.blockStartDate;
   if (body.blockEndDate !== undefined) order.blockEndDate = body.blockEndDate;
 
+  const patchNowIso = new Date().toISOString();
+  let removedFlatEntries = [];
   if (Array.isArray(body.flats)) {
+    if (body.flats.length === 0) {
+      return res.status(400).json({ success: false, error: "Selecione pelo menos 1 apartamento para a ordem de serviço." });
+    }
+    if (!Array.isArray(order.flats)) order.flats = [];
+    if (!order.removedFlats || typeof order.removedFlats !== "object" || Array.isArray(order.removedFlats)) {
+      order.removedFlats = {};
+    }
+
+    const nextFlats = [];
+    const seenFlatIds = new Set();
+
     for (const f of body.flats) {
-      const fId = Number(f.flatId || f.id);
-      const existingFlat = (order.flats || []).find(ef => Number(ef.flatId) === fId || String(ef.flatNumber) === String(f.flatNumber || f.number));
+      const isObj = typeof f === "object" && f !== null;
+      const rawFlatId = isObj ? Number(f.flatId ?? f.id) : Number(f);
+      const rawFlatNumber = isObj ? (f.flatNumber ?? f.number) : undefined;
+      const foundFlat = (db.flats || []).find(
+        fl => (Number.isFinite(rawFlatId) && Number(fl.id) === rawFlatId) ||
+              (rawFlatNumber !== undefined && rawFlatNumber !== null && String(fl.number) === String(rawFlatNumber))
+      );
+      const resolvedFlatId = foundFlat ? Number(foundFlat.id) : rawFlatId;
+      if (!Number.isFinite(resolvedFlatId)) continue;
+      if (seenFlatIds.has(resolvedFlatId)) continue;
+      seenFlatIds.add(resolvedFlatId);
+
+      const resolvedFlatNumber = foundFlat ? String(foundFlat.number) : String(rawFlatNumber ?? resolvedFlatId);
+      const existingFlat = order.flats.find(
+        ef => Number(ef.flatId) === resolvedFlatId || String(ef.flatNumber) === resolvedFlatNumber
+      );
+
+      delete order.removedFlats[String(resolvedFlatId)];
+
       if (existingFlat) {
-        if (f.instructions !== undefined) existingFlat.instructions = String(f.instructions).trim();
-        if (f.status !== undefined && ["pending", "in_progress", "done"].includes(f.status)) existingFlat.status = f.status;
+        if (isObj && f.instructions !== undefined) existingFlat.instructions = String(f.instructions).trim();
+        if (isObj && f.status !== undefined && ["pending", "in_progress", "done"].includes(f.status)) existingFlat.status = f.status;
+        nextFlats.push(existingFlat);
       } else {
-        const foundFlat = (db.flats || []).find(fl => fl.id === fId || String(fl.number) === String(f.flatNumber || f.number));
-        order.flats.push({
-          flatId: foundFlat ? foundFlat.id : fId,
-          flatNumber: foundFlat ? foundFlat.number : String(f.flatNumber || f.number || fId),
-          instructions: String(f.instructions || "").trim(),
-          status: "pending",
+        nextFlats.push({
+          flatId: resolvedFlatId,
+          flatNumber: resolvedFlatNumber,
+          instructions: isObj && f.instructions !== undefined
+            ? String(f.instructions).trim()
+            : String(order.defaultInstructions || "").trim(),
+          status: (isObj && f.status !== undefined && ["pending", "in_progress", "done"].includes(f.status)) ? f.status : "pending",
+          addedAt: patchNowIso,
           startedAt: null,
           finishedAt: null,
           workerName: null,
@@ -38853,6 +39003,24 @@ app.patch("/api/service-orders/:id", (req, res) => {
         });
       }
     }
+
+    if (nextFlats.length === 0) {
+      return res.status(400).json({ success: false, error: "Nenhum apartamento válido informado para a ordem de serviço." });
+    }
+
+    const keptIds = new Set(nextFlats.map(f => Number(f.flatId)));
+    const keptNumbers = new Set(nextFlats.map(f => String(f.flatNumber)));
+    removedFlatEntries = order.flats.filter(
+      ef => !keptIds.has(Number(ef.flatId)) && !keptNumbers.has(String(ef.flatNumber))
+    );
+    for (const rem of removedFlatEntries) {
+      if (rem?.flatId !== undefined && rem?.flatId !== null) {
+        order.removedFlats[String(rem.flatId)] = patchNowIso;
+      }
+    }
+
+    order.flats = nextFlats;
+    order.flatsUpdatedAt = patchNowIso;
   }
 
   // Suporte para apagar ou atualizar o prestador / ajudantes / veículo pelo Admin
@@ -38954,7 +39122,7 @@ app.patch("/api/service-orders/:id", (req, res) => {
     }
   }
 
-  order.updatedAt = new Date().toISOString();
+  order.updatedAt = patchNowIso;
   syncServiceOrderRoomBlocks(order);
   saveDatabase("update_service_order");
 
@@ -38980,7 +39148,13 @@ app.patch("/api/service-orders/:id", (req, res) => {
       orderId: order.id,
       token: order.token,
       action: "updated",
-      order,
+      removedFlatIds: removedFlatEntries.map(f => Number(f.flatId)),
+      removedFlatNumbers: removedFlatEntries.map(f => String(f.flatNumber)),
+      order: {
+        ...order,
+        flats: (order.flats || []).map(f => ({ ...f })),
+        removedFlats: order.removedFlats ? { ...order.removedFlats } : {}
+      },
       worker: updatedWorker
     }
   });
