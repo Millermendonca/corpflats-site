@@ -6894,12 +6894,63 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   let blocoDetalhamentoExtensao = "";
 
   if (pendingAmount > 0.01) {
+    const addedRatesArrPreview = Array.isArray(pendingExtActive?.addedDailyRates) ? pendingExtActive.addedDailyRates : [];
+    const computedAddedRatesPreview = pendingExtActive?.addedRatesTotal !== undefined
+      ? Number(pendingExtActive.addedRatesTotal) || 0
+      : Math.round(addedRatesArrPreview.reduce((acc, d) => acc + (Number(d?.rate ?? d?.amount) || 0), 0) * 100) / 100;
+    const addedChargesArrPreview = Array.isArray(pendingExtActive?.addedCharges)
+      ? pendingExtActive.addedCharges
+      : (() => {
+          const oldCh = Array.isArray(pendingExtActive?.oldCharges) ? pendingExtActive.oldCharges : [];
+          const curCh = Array.isArray(reservation?.charges) ? reservation.charges : [];
+          if (curCh.length === 0) return [];
+          const oldIds = new Map(oldCh.map((c, idx) => [String(c?.id || `old_${idx}`), Number(c?.amount) || 0]));
+          const resList = [];
+          curCh.forEach((c, idx) => {
+            if (!c) return;
+            const k = String(c.id || `cur_${idx}`);
+            const amt = Number(c.amount) || 0;
+            if (oldIds.has(k)) {
+              const diffAmt = Math.round((amt - (oldIds.get(k) || 0)) * 100) / 100;
+              if (Math.abs(diffAmt) > 0.01) {
+                resList.push({ type: c.type || "other", title: c.title || (c.type === "cleaning" ? "Taxa de Limpeza" : "Taxa Adicional"), amount: diffAmt });
+              }
+            } else if (Math.abs(amt) > 0.01) {
+              resList.push({ type: c.type || "other", title: c.title || (c.type === "cleaning" ? "Taxa de Limpeza" : "Taxa Adicional"), amount: amt });
+            }
+          });
+          return resList;
+        })();
+    const hasExtraNightsInPending = Boolean(
+      Number(pendingExtActive?.extraNights || 0) > 0 ||
+      (Array.isArray(pendingExtActive?.addedDates) && pendingExtActive.addedDates.length > 0) ||
+      computedAddedRatesPreview > 0.01 ||
+      (dataCheckoutOriginal && checkoutBr && dataCheckoutOriginal !== checkoutBr)
+    );
+    const isChargeOnlyPending = Boolean(
+      !activeExtHold &&
+      !hasExtraNightsInPending &&
+      (pendingExtActive?.extensionHoldMode === "charge_only" || addedChargesArrPreview.length > 0)
+    );
+    const positiveAddedCharges = addedChargesArrPreview.filter(c => c && Number(c.amount || 0) > 0.01);
+    const isPetFeeOnlyPending = Boolean(
+      isChargeOnlyPending &&
+      positiveAddedCharges.length > 0 &&
+      positiveAddedCharges.every(c => String(c.type || "").toLowerCase() === "pet" || /\bpet\b/i.test(String(c.title || c.label || "")))
+    );
+
     if (activeExtHold) {
       iconeCabecalhoExtensao = "⏳✨";
       const origStayNote = dataCheckinOriginal && dataCheckoutOriginal && dataCheckoutOriginal !== checkoutBr
         ? `\n\n✅ Sua estadia atual (*${dataCheckinOriginal} até ${dataCheckoutOriginal}*${!hideFinancialForGuest && paidAmount > 0 ? ` • *${formatCurrency(paidAmount)}* já quitado` : ""}) permanece 100% confirmada. O período adicional abaixo está em *Pré-Reserva* e *será confirmado automaticamente assim que o pagamento for concluído*:`
         : `\n\n⏳ O período adicional está em *Pré-Reserva* e *será confirmado automaticamente assim que o pagamento do saldo abaixo for concluído*:`;
       introducaoExtensao = `Registramos a *Pré-Reserva de Extensão da sua Estadia* no *${hotelName}* (*Flat ${flatNumber}*)!${origStayNote}`;
+    } else if (isPetFeeOnlyPending) {
+      iconeCabecalhoExtensao = "🐾✨";
+      introducaoExtensao = `Registramos a *Taxa Pet* na sua reserva no *${hotelName}* (*Flat ${flatNumber}*)! Para concluir a liberação do seu pet na portaria, basta realizar o pagamento pendente abaixo:`;
+    } else if (isChargeOnlyPending) {
+      iconeCabecalhoExtensao = "✨";
+      introducaoExtensao = `Registramos um *adicional* na sua reserva no *${hotelName}* (*Flat ${flatNumber}*), aguardando a quitação do saldo abaixo:`;
     } else {
       iconeCabecalhoExtensao = "🔄✨";
       introducaoExtensao = `Registramos a extensão/alteração da sua estadia no *${hotelName}* (*Flat ${flatNumber}*), aguardando a quitação do saldo abaixo para confirmação:`;
@@ -6911,49 +6962,26 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
       if (extStartBr) {
         extLines.push(`• Período Adicional: *${extStartBr} até ${checkoutBr}* (*+${extNightsCount} ${extNightsCount === 1 ? "diária" : "diárias"}*)`);
       }
-      const addedRatesArr = Array.isArray(pendingExtActive.addedDailyRates) ? pendingExtActive.addedDailyRates : [];
-      const computedAddedRatesTotal = pendingExtActive.addedRatesTotal !== undefined
-        ? Number(pendingExtActive.addedRatesTotal) || 0
-        : Math.round(addedRatesArr.reduce((acc, d) => acc + (Number(d?.rate ?? d?.amount) || 0), 0) * 100) / 100;
-      const addedChargesArr = Array.isArray(pendingExtActive.addedCharges)
-        ? pendingExtActive.addedCharges
-        : (() => {
-            const oldCh = Array.isArray(pendingExtActive.oldCharges) ? pendingExtActive.oldCharges : [];
-            const curCh = Array.isArray(reservation.charges) ? reservation.charges : [];
-            if (curCh.length === 0) return [];
-            const oldIds = new Map(oldCh.map((c, idx) => [String(c?.id || `old_${idx}`), Number(c?.amount) || 0]));
-            const resList = [];
-            curCh.forEach((c, idx) => {
-              if (!c) return;
-              const k = String(c.id || `cur_${idx}`);
-              const amt = Number(c.amount) || 0;
-              if (oldIds.has(k)) {
-                const diffAmt = Math.round((amt - (oldIds.get(k) || 0)) * 100) / 100;
-                if (Math.abs(diffAmt) > 0.01) {
-                  resList.push({ title: c.title || (c.type === "cleaning" ? "Taxa de Limpeza" : "Taxa Adicional"), amount: diffAmt });
-                }
-              } else if (Math.abs(amt) > 0.01) {
-                resList.push({ title: c.title || (c.type === "cleaning" ? "Taxa de Limpeza" : "Taxa Adicional"), amount: amt });
-              }
-            });
-            return resList;
-          })();
-      if (computedAddedRatesTotal > 0.01) {
-        extLines.push(`• Diárias Adicionais (${extNightsCount}x): *${formatCurrency(computedAddedRatesTotal)}*`);
+      if (computedAddedRatesPreview > 0.01) {
+        extLines.push(`• Diárias Adicionais (${extNightsCount}x): *${formatCurrency(computedAddedRatesPreview)}*`);
       }
-      for (const ac of addedChargesArr) {
+      for (const ac of addedChargesArrPreview) {
         const acAmt = Number(ac?.amount) || 0;
         if (Math.abs(acAmt) <= 0.01) continue;
-        const acTitle = ac.title || ac.label || (ac.type === "cleaning" ? "Taxa de Limpeza" : "Taxa Adicional");
+        const acTitle = ac.title || ac.label || (ac.type === "cleaning" ? "Taxa de Limpeza" : (ac.type === "pet" ? "Taxa Pet" : "Taxa Adicional"));
         extLines.push(`• ${acTitle}${acAmt > 0 && /limpeza/i.test(acTitle) && Number(pendingExtActive.oldCleaningFee) > 0 ? " Adicional" : ""}: *${acAmt < 0 ? `-${formatCurrency(Math.abs(acAmt))}` : formatCurrency(acAmt)}*`);
       }
-      if (addedChargesArr.length === 0 && Number(pendingExtActive.addedCleaningFee) > 0.01) {
+      if (addedChargesArrPreview.length === 0 && Number(pendingExtActive.addedCleaningFee) > 0.01) {
         const cleanFeeDelta = Number(pendingExtActive.addedCleaningFee);
         extLines.push(`• Taxa de Limpeza${Number(pendingExtActive.oldCleaningFee) > 0 ? " Adicional" : ""}: *${formatCurrency(cleanFeeDelta)}*`);
       }
-      extLines.push(`• *Total da Extensão (no PIX): ${formatCurrency(pendingAmount)}*`);
+      const totalLabel = isChargeOnlyPending ? "Total Pendente (no PIX)" : "Total da Extensão (no PIX)";
+      const headerLabel = isPetFeeOnlyPending
+        ? "🧾 *Detalhamento da Cobrança:*"
+        : (isChargeOnlyPending ? "🧾 *Detalhamento do Adicional:*" : "🧾 *Composição do Valor da Extensão:*");
+      extLines.push(`• *${totalLabel}: ${formatCurrency(pendingAmount)}*`);
       if (extLines.length > 1) {
-        blocoDetalhamentoExtensao = `🧾 *Composição do Valor da Extensão:*\n${extLines.join("\n")}\n\n`;
+        blocoDetalhamentoExtensao = `${headerLabel}\n${extLines.join("\n")}\n\n`;
       }
     }
   } else {
@@ -17088,6 +17116,42 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
   }
 
   const processedInboundWebhookMsgIds = new Map();
+  const processedInboundWebhookFingerprints = new Map();
+  const WEBHOOK_MSG_ID_TTL_MS = 10 * 60 * 1000;
+  const WEBHOOK_FINGERPRINT_TTL_MS = 10 * 1000;
+
+  function checkAndMarkInboundWebhookDuplicate({ messageId = "", phone = "", text = "", fromMe = false } = {}) {
+    const nowMs = Date.now();
+    const explicitId = String(messageId || "").trim();
+    if (explicitId) {
+      const prevTs = processedInboundWebhookMsgIds.get(explicitId);
+      if (prevTs && (nowMs - prevTs) < WEBHOOK_MSG_ID_TTL_MS) {
+        return { isDuplicate: true, reason: "duplicate_message_id", messageId: explicitId };
+      }
+      processedInboundWebhookMsgIds.set(explicitId, nowMs);
+      if (processedInboundWebhookMsgIds.size > 600) {
+        for (const [k, ts] of processedInboundWebhookMsgIds.entries()) {
+          if (nowMs - ts > WEBHOOK_MSG_ID_TTL_MS) processedInboundWebhookMsgIds.delete(k);
+        }
+      }
+    }
+    const cleanP = String(phone || "").replace(/\D/g, "").slice(-11);
+    const normTxt = String(text || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (!fromMe && cleanP.length >= 8 && normTxt) {
+      const fpKey = `${cleanP}|${normTxt.slice(0, 220)}`;
+      const prevFpTs = processedInboundWebhookFingerprints.get(fpKey);
+      if (prevFpTs && (nowMs - prevFpTs) < WEBHOOK_FINGERPRINT_TTL_MS) {
+        return { isDuplicate: true, reason: "duplicate_content_window", messageId: explicitId || fpKey };
+      }
+      processedInboundWebhookFingerprints.set(fpKey, nowMs);
+      if (processedInboundWebhookFingerprints.size > 400) {
+        for (const [k, ts] of processedInboundWebhookFingerprints.entries()) {
+          if (nowMs - ts > WEBHOOK_FINGERPRINT_TTL_MS) processedInboundWebhookFingerprints.delete(k);
+        }
+      }
+    }
+    return { isDuplicate: false };
+  }
 
   // 17. Webhook Z-API: Mensagem Recebida (/api/whatsapp/webhook/received)
   app.post("/api/whatsapp/webhook/received", async (req, res) => {
@@ -17149,24 +17213,26 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       }
     }
 
-    // Deduplicação de callbacks duplicados da Z-API para o mesmo messageId em janela curta (60s)
-    const explicitMsgId = String(req.body?.messageId || req.body?.id || "").trim();
-    if (explicitMsgId) {
-      const nowMs = Date.now();
-      const prevTs = processedInboundWebhookMsgIds.get(explicitMsgId);
-      if (prevTs && (nowMs - prevTs) < 60000) {
-        return res.status(200).json({ success: true, duplicateWebhookIgnored: true, messageId: explicitMsgId });
-      }
-      processedInboundWebhookMsgIds.set(explicitMsgId, nowMs);
-      if (processedInboundWebhookMsgIds.size > 300) {
-        for (const [k, ts] of processedInboundWebhookMsgIds.entries()) {
-          if (nowMs - ts > 60000) processedInboundWebhookMsgIds.delete(k);
-        }
-      }
+    // Deduplicação unificada de callbacks duplicados da Z-API (messageId 10min + fingerprint telefone+texto 10s)
+    // Protege contra entregas simultâneas/retries entre /webhook/received e /webhook.
+    const explicitMsgId = String(req.body?.messageId || req.body?.zaapId || req.body?.id || incomingInfo.messageId || "").trim();
+    const cleanTarget = resolveWhatsAppTargetPhone(req.body, incomingInfo, db);
+    const dupCheckRec = checkAndMarkInboundWebhookDuplicate({
+      messageId: explicitMsgId,
+      phone: cleanTarget || incomingInfo.phone || req.body?.phone || "",
+      text: incomingInfo.text || incomingInfo.caption || "",
+      fromMe: Boolean(incomingInfo.fromMe)
+    });
+    if (dupCheckRec.isDuplicate) {
+      return res.status(200).json({
+        success: true,
+        duplicateWebhookIgnored: true,
+        reason: dupCheckRec.reason,
+        messageId: dupCheckRec.messageId
+      });
     }
 
     // 1. Grava no Chat WhatsApp Web (resolvendo @lid quando aplicável)
-    const cleanTarget = resolveWhatsAppTargetPhone(req.body, incomingInfo, db);
 
     const isFromApi = Boolean(req.body?.fromApi === true || rawStatusUpperRec === "SENT");
     const isBot = isFromApi ||
@@ -17670,6 +17736,21 @@ export function initWhatsAppEngine(app, dbOrGetter, saveDatabase, createNotifica
       const incomingInfo = extractIncomingMessageInfo(req.body);
       if (incomingInfo && (incomingInfo.text || incomingInfo.mediaUrl || incomingInfo.type !== "text")) {
         const cleanTarget = resolveWhatsAppTargetPhone(req.body, incomingInfo, db);
+        const explicitMsgIdGen = String(req.body?.messageId || req.body?.zaapId || req.body?.id || incomingInfo.messageId || "").trim();
+        const dupCheckGen = checkAndMarkInboundWebhookDuplicate({
+          messageId: explicitMsgIdGen,
+          phone: cleanTarget || incomingInfo.phone || req.body?.phone || "",
+          text: incomingInfo.text || incomingInfo.caption || "",
+          fromMe: Boolean(incomingInfo.fromMe)
+        });
+        if (dupCheckGen.isDuplicate) {
+          return res.status(200).json({
+            success: true,
+            duplicateWebhookIgnored: true,
+            reason: dupCheckGen.reason,
+            messageId: dupCheckGen.messageId
+          });
+        }
         const rawStatusEarlyUpper = String(req.body?.status || "").toUpperCase().trim();
         const isRealDeliveryEarly = ["RECEIVED", "DELIVERED", "READ", "READ_BY_ME", "PLAYED"].includes(rawStatusEarlyUpper);
         const isFromApiEarly = Boolean(req.body?.fromApi === true || rawStatusEarlyUpper === "SENT");

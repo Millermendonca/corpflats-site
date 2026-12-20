@@ -15949,6 +15949,17 @@ const FALSE_GARAGE_DISPATCH_WHEN_NO_RES_RE =
 const RESERVATION_NEGATION_OR_CONDITIONAL_RE =
   /\b(?:n[aã]o\s+(?:localizei|encontrei|consta|h[aá]|tem|possui|est[aá]|foi)|nenhuma\s+reserva|sem\s+reserva|ainda\s+n[aã]o|assim\s+que|quando\s+(?:a\s+)?(?:sua\s+)?reserva|se\s+a\s+reserva|check-?out\s+(?:j[aá]\s+)?conclu[ií]d[oa]|j[aá]\s+(?:foi\s+)?encerrad[ao])\b/i;
 
+const GUEST_COUNT_OR_RES_EDIT_CLAIM_RE =
+  /(?:\b(?:j[aá]\s+)?(?:corrigi|atualizei|alterei|ajustei|modifiquei|mudei|coloquei|passei|deixei|atualizado|corrigido|alterado|ajustado)[^\n.!?]{0,65}\b(?:(?:2|dois|duas|3|tr[eê]s)\s*(?:h[oó]sped\w*|pesso\w*|adulto\w*)|quantidade\s+de\s+(?:h[oó]sped\w*|pesso\w*)|n[uú]mero\s+de\s+(?:h[oó]sped\w*|pesso\w*)|(?:sua|a)\s+reserva(?:\s+d[oa]\s+(?:airbnb|booking))?)\b|\b(?:sua\s+)?reserva(?:\s+d[oa]\s+(?:airbnb|booking))?\s+(?:j[aá]\s+)?(?:foi|est[aá])\s+(?:corrigid[ao]|atualizad[ao]|alterad[ao]|ajustad[ao])\s+(?:para\s+)?(?:2|dois|duas|3|tr[eê]s)\s*(?:h[oó]sped\w*|pesso\w*|adulto\w*)\b)/i;
+
+const GUEST_COUNT_EDIT_NEGATION_RE =
+  /\b(?:n[aã]o\s+(?:consigo|posso|tenho\s+acesso|foi\s+poss[ií]vel|alterei|corrigi|atualizei)|equipe\s+(?:vai|ir[aá]|precisa|far[aá])|repass(?:ei|ando)\s+para\s+a\s+equipe|encaminh(?:ei|ando)\s+para\s+a\s+equipe|n[aã]o\s+alterei)\b/i;
+
+export function claimsGuestCountOrReservationEditWithoutTool(text = "") {
+  const clauses = String(text || "").split(/[\n.!?]+/).map(s => s.trim()).filter(Boolean);
+  return clauses.some(c => GUEST_COUNT_OR_RES_EDIT_CLAIM_RE.test(c) && !GUEST_COUNT_EDIT_NEGATION_RE.test(c));
+}
+
 export function claimsVehicleRegistrationWithoutTool(text = "") {
   const clauses = String(text || "").split(/[\n.!?]+/).map(s => s.trim()).filter(Boolean);
   return clauses.some(c => VEHICLE_REGISTRATION_CLAIM_RE.test(c) && !VEHICLE_POLICY_OR_NEGATION_EXCLUSION_RE.test(c));
@@ -15983,6 +15994,12 @@ export function enforceVehicleAndReservationTruthfulnessGuard({
   const calledVehicleToolSuccessfully = Boolean(
     functionCall?.name === "atualizar_dados_hospede" &&
     functionResult?.status === "SUCESSO_EXECUTADO"
+  );
+  const calledGuestCountUpdateSuccessfully = Boolean(
+    functionCall?.name === "atualizar_dados_hospede" &&
+    functionResult?.status === "SUCESSO_EXECUTADO" &&
+    Array.isArray(functionResult?.dados?.campos_atualizados) &&
+    functionResult.dados.campos_atualizados.some((f) => /hosped|guestcount|adult/i.test(String(f || "")))
   );
   const calledBookingToolSuccessfully = Boolean(
     ["gerar_link_reserva", "commitReservation", "createPreReservation"].includes(functionCall?.name) &&
@@ -16037,7 +16054,33 @@ export function enforceVehicleAndReservationTruthfulnessGuard({
     return {
       replyText: `Olá${guestFirstName}! Ainda não consegui concluir o cadastro do veículo no sistema automaticamente.${noResNote} 🚗 Pode me confirmar a *placa completa* (7 caracteres, ex: ABC1D23), modelo e cor do carro para eu registrar corretamente agora? Se preferir, nossa equipe da recepção também pode finalizar por aqui!`,
       corrected: true,
-      reason: "hallucinated_vehicle_registration_without_tool"
+      reason: "hallucinated_vehicle_registration_without_tool",
+      notifyAdmin: true
+    };
+  }
+
+  // Guarda 4: LLM afirmou que corrigiu/alterou quantidade de hóspedes ou dados de reserva existente SEM tool real!
+  if (!calledGuestCountUpdateSuccessfully && claimsGuestCountOrReservationEditWithoutTool(txt)) {
+    const guestFirstName = guestContext?.guestName ? `, ${String(guestContext.guestName).split(" ")[0].trim()}` : "";
+    let vehiclePart = calledVehicleToolSuccessfully ? buildFallbackVehicleConfirmationFromToolResult(functionResult) : "";
+    if (!vehiclePart && calledVehicleToolSuccessfully) {
+      const savedPlate = String(
+        functionResult?.dados?.veiculo?.placa ||
+        functionResult?.dados?.placa ||
+        functionCall?.args?.placa_veiculo ||
+        ""
+      ).toUpperCase().trim();
+      if (savedPlate) {
+        vehiclePart = `Recebemos os dados do seu veículo (placa *${savedPlate}*) e já registramos no sistema! 🚗✅`;
+      }
+    }
+    const honestEditNote =
+      `Sobre a correção da quantidade de hóspedes na sua reserva, não consigo alterar esse campo automaticamente por aqui — mas já avisei nossa equipe de atendimento agora mesmo para ajustar no sistema e confirmar com você! 🙏`;
+    return {
+      replyText: vehiclePart ? `${vehiclePart}\n\n${honestEditNote}` : `Olá${guestFirstName}! ${honestEditNote}`,
+      corrected: true,
+      reason: "hallucinated_guest_count_or_reservation_edit",
+      notifyAdmin: true
     };
   }
 
@@ -16080,7 +16123,9 @@ export function extractExplicitVehiclePlateFromText(text = "") {
     const c5 = String(m[4] || "").toUpperCase();
     const d67 = String(m[5] || "");
     const isMercosul = /[A-Z]/.test(c5);
-    if (NON_PLATE_3LETTER_PREFIXES.has(letters) && (!isMercosul || /^\s+$/.test(sep))) {
+    // Só descarta prefixos comuns de 3 letras (ex: "mar 2026", "por 1200", "dia 1500") quando há espaço separador;
+    // placas reais compactas ou com hífen (ex: "MAR-1234", "SER1234", "QUI-9012") são sempre aceitas!
+    if (NON_PLATE_3LETTER_PREFIXES.has(letters) && /\s/.test(sep)) {
       continue;
     }
     // Evita falso positivo em anos (ex: "em 2026" ou "ate 2027") quando separado por espaço no padrão antigo
@@ -16881,6 +16926,7 @@ async function tryAutoRegisterVehicleInPausedConversation({
       `Sua ÚNICA tarefa é detectar se a mensagem/mídia atual informa, complementa ou troca dados de VEÍCULO (placa, marca, modelo, cor, 2º carro ou flat alvo do veículo no pacote).`,
       `- Se SIM (mesmo só placa, só modelo/cor, foto de carro/placa/CRLV, áudio com dados do veículo ou resposta indicando o flat do pacote): chame IMEDIATAMENTE \`atualizar_dados_hospede\` e responda em 1 parágrafo curto e cordial seguindo \`instrucao_para_ia\` (sem abrir outros assuntos).`,
       `- Se já existir um veículo na reserva, ainda assim chame \`atualizar_dados_hospede\` se o cliente estiver atualizando, complementando ou trocando os dados.`,
+      `- PROIBIDO AFIRMAR ALTERAÇÃO DE HÓSPEDES/RESERVA: Você NÃO possui ferramenta para alterar quantidade de hóspedes (ex.: de 1 para 2 pessoas), datas ou detalhes de reserva Airbnb/Booking. Se o hóspede pedir correção de quantidade de hóspedes junto com a placa, cadastre o veículo via tool e informe com total honestidade que repassou o ajuste da quantidade de hóspedes para a equipe confirmar no sistema (JAMAIS diga que já corrigiu).`,
       `- VERACIDADE OBRIGATÓRIA: Se \`possui_reserva_ativa_ou_futura\` for \`false\` ou \`reserva_atual\` for \`null\`, NUNCA confirme existência de reserva nem diga que a autorização já foi enviada à garagem — informe exatamente o que \`instrucao_para_ia\` retornar (pré-captura no cadastro/WhatsApp).`,
       `- Se NÃO for veículo (saudação, pagamento, RG/CNH sem carro, dúvida geral): NÃO chame ferramentas e responda exatamente \`NO_VEHICLE_ACTION\`.`,
       ...(forcedResObj ? [`# RESERVA ALVO EXATA: ${cleanForceCode} (Flat ${forcedResObj.flatNumber || ""}) — sempre passe codigo_reserva_alvo="${cleanForceCode}".`] : []),
@@ -17010,9 +17056,30 @@ async function tryAutoRegisterVehicleInPausedConversation({
       replyText,
       guestContext,
       functionCall: fnCallObj,
-      functionResult: fnResult
+      functionResult: fnResult,
+      messageText: effectiveMsgText
     });
     replyText = truthGuardPaused.replyText;
+
+    const guestAskedGuestCountCorrection = /\b(?:corrig\w*|alter\w*|mud\w*|ajust\w*|constando|est[aá]\s+(?:como\s+)?1|s[aã]o\s+(?:2|dois|duas|3|tr[eê]s)|para\s+(?:2|dois|duas|3|tr[eê]s))\b[\s\S]{0,45}\b(?:h[oó]sped\w*|pesso\w*|adulto\w*|reserva|airbnb|booking)\b|\b(?:h[oó]sped\w*|pesso\w*|adulto\w*)\b[\s\S]{0,35}\b(?:errad\w*|corrig\w*|constando|1\s+(?:pessoa|h[oó]spede)|2\s+(?:pessoas|h[oó]spedes))\b/i.test(effectiveMsgText);
+    if (truthGuardPaused.notifyAdmin || guestAskedGuestCountCorrection) {
+      try {
+        await notifyAdminWhatsApp({
+          db,
+          sendZapiMessage,
+          createNotification,
+          categoria: "AJUSTE_RESERVA_SOLICITADO",
+          prioridade: "ALTA",
+          resumo: `Hóspede (${guestContext?.guestName || cleanTarget}) informou veículo e também solicitou ajuste de quantidade de hóspedes/reserva na mensagem: "${String(effectiveMsgText || "").slice(0, 260)}"`,
+          telefoneHospede: cleanTarget,
+          nomeHospede: guestContext?.guestName || incomingInfo?.senderName || "Hóspede",
+          codigoReserva: fnResult?.dados?.codigo_reserva || guestContext?.reservation?.code || conv?.reservationCode || ""
+        });
+      } catch (_) {}
+      if (!truthGuardPaused.corrected && guestAskedGuestCountCorrection && !/equipe|ajust|corrig/i.test(replyText)) {
+        replyText = `${replyText}\n\nSobre a correção da quantidade de hóspedes na reserva, já encaminhei agora mesmo para nossa equipe conferir e ajustar no sistema para você! 🙏`;
+      }
+    }
 
     if (!allowAutonomousReply) {
       if (conv) {
@@ -18314,8 +18381,9 @@ async function classifyAmbiguousReservationIntentWithLlm({ messageText, history 
       .map((m) => `${m.fromMe ? "Hotel" : "Contato"}: ${String(m.text || "").slice(0, 140)}`)
       .join("\n");
     const prompt = [
-      `Classifique se a mensagem abaixo demonstra interesse em fazer uma NOVA reserva, consultar disponibilidade de novas datas, saber preço/diárias de hospedagem, ou tirar dúvida pré-reserva sobre flats.`,
-      `IMPORTANTE — Responda FALSE (isReservationIntent: false) para QUALQUER assunto de estadia atual ou operacional: late check-out, early check-in, horário de saída/entrada de quem já tem reserva, estender/alterar/cancelar reserva já existente, Wi-Fi, garagem/placa, pré-check-in, nota fiscal, manutenção, café de amanhã, avaliação/NPS ou dúvidas operacionais.`,
+      `Classifique se a mensagem abaixo demonstra interesse EXCLUSIVO em fazer uma NOVA reserva, consultar disponibilidade de novas datas ou saber preço/diárias de uma nova hospedagem.`,
+      `IMPORTANTE — Responda FALSE (isReservationIntent: false) para QUALQUER mensagem sobre reserva já existente (Airbnb, Booking, direta), dúvida de quem já reservou, envio de placa/carro/garagem, pedido para corrigir quantidade de hóspedes (ex: "é para 2 pessoas", "tá constando 1"), taxa pet/levar cachorro em reserva existente, horário de chegada, late check-out, early check-in, estender/alterar/cancelar reserva já existente, Wi-Fi, portaria/chaves, pré-check-in, nota fiscal, manutenção, café de amanhã, avaliação/NPS ou agradecimentos/saudações.`,
+      `Na dúvida, responda FALSE.`,
       `Responda EXCLUSIVAMENTE em JSON válido: {"isReservationIntent": true|false, "reason": "curto"}`,
       recentMsgs ? `Histórico recente:\n${recentMsgs}` : "",
       `Mensagem atual: "${String(messageText || "").slice(0, 400)}"`
@@ -18505,12 +18573,39 @@ export async function generateIsolatedReservationAssistantResponse({
       }
 
       if (geminiRes?.ok && geminiRes.text) {
-        return {
-          ok: true,
+        const resAssistTruthGuard = enforceVehicleAndReservationTruthfulnessGuard({
           replyText: geminiRes.text,
           guestContext,
+          functionCall: geminiRes.functionCall || null,
+          functionResult: geminiRes.functionResult || null,
+          messageText
+        });
+        if (resAssistTruthGuard.corrected && resAssistTruthGuard.notifyAdmin && !isCopilot) {
+          try {
+            await notifyAdminWhatsApp({
+              db,
+              sendZapiMessage,
+              createNotification,
+              categoria: "BLOQUEIO_ALUCINACAO_ASSISTENTE_RESERVAS",
+              prioridade: "ALTA",
+              resumo: `Guarda anti-alucinação (${resAssistTruthGuard.reason}) acionada no Assistente de Reservas para ${phone}. Mensagem do cliente: "${String(messageText || "").slice(0, 260)}"`,
+              telefoneHospede: phone,
+              nomeHospede: guestContext?.guestName || conv?.name || "Hóspede",
+              codigoReserva: guestContext?.reservation?.code || conv?.reservationCode || ""
+            });
+          } catch (_) {}
+        }
+        return {
+          ok: true,
+          replyText: resAssistTruthGuard.replyText,
+          truthGuardCorrected: Boolean(resAssistTruthGuard.corrected),
+          truthGuardReason: resAssistTruthGuard.reason || null,
+          guestContext,
           crmFixedTariff,
-          shouldHandover: Boolean(geminiRes.functionCall?.name === "notificar_administrador"),
+          shouldHandover: Boolean(
+            geminiRes.functionCall?.name === "notificar_administrador" ||
+            resAssistTruthGuard.notifyAdmin
+          ),
           source: "reservation_assistant_gemini",
           modelUsed: geminiRes.model || aiConfig.preferredModel || GEMINI_REASONING_MODEL,
           functionCall: geminiRes.functionCall || null,
@@ -18585,10 +18680,13 @@ export async function tryProcessIsolatedReservationAssistant({
     hasHumanOperator
   });
   if (!gate.eligible) {
-    // Se estava em sessão ativa e mudou para assunto estritamente operacional, encerra a sessão de reserva
-    if (gate.reason === "operational_non_booking_topic" && conv?.reservationAssistantSession?.active) {
+    // Se estava em sessão ativa e mudou para assunto operacional ou hóspede com reserva ativa/futura, encerra a sessão de reserva
+    if (
+      (gate.shouldClearSession || gate.reason === "operational_non_booking_topic" || gate.reason === "active_guest_non_booking_message") &&
+      conv?.reservationAssistantSession?.active
+    ) {
       conv.reservationAssistantSession.active = false;
-      conv.reservationAssistantSession.closedReason = "switched_to_operational_topic";
+      conv.reservationAssistantSession.closedReason = gate.reason;
       conv.reservationAssistantSession.updatedAt = new Date().toISOString();
     }
     return { handled: false, reason: gate.reason };
@@ -18672,41 +18770,69 @@ export async function tryProcessIsolatedReservationAssistant({
     })
   );
 
-  if (!preResRulerAlreadySent) {
+  // Proteção anti-redundância (90s): impede envio de respostas iguais/quase idênticas em sequência
+  // quando o cliente manda várias mensagens curtas ou a Z-API reenvia eventos próximos.
+  const normalizeDedupText = (s) =>
+    String(s || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  const isNearDuplicateReply = (a, b) => {
+    const na = normalizeDedupText(a);
+    const nb = normalizeDedupText(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    const tokA = new Set(na.split(" ").filter((t) => t.length >= 3));
+    const tokB = new Set(nb.split(" ").filter((t) => t.length >= 3));
+    if (tokA.size === 0 || tokB.size === 0) return false;
+    let inter = 0;
+    for (const t of tokA) if (tokB.has(t)) inter++;
+    const overlap = inter / Math.max(tokA.size, tokB.size);
+    return overlap >= 0.85;
+  };
+  const nowMsDedup = Date.now();
+  const recentOutboundMsgs = (Array.isArray(conv?.messages) ? conv.messages : [])
+    .filter((m) => m && m.fromMe && (m.isBot || m.isAi || m.triggerEvent === "reservation_assistant_isolated"))
+    .slice(-5);
+  const lastGuestMsgBeforeNow = (Array.isArray(conv?.messages) ? conv.messages : [])
+    .filter((m) => m && !m.fromMe && m.text)
+    .slice(-2)
+    .find((m) => normalizeDedupText(m.text) !== normalizeDedupText(incomingInfo?.text || "")) || null;
+  const currentProvidesConcreteBookingDetails = Boolean(
+    /\b(?:\d{1,2}\/\d{1,2}|\d{1,2}\s*(?:a|ate)\s*\d{1,2}|(1|2|um|uma|dois|duas)\s*(?:pessoa|hospede)|com\s+cafe|sem\s+cafe|cama\s+(?:queen|casal|solteiro)|duas\s+camas|2\s+camas)\b/i.test(
+      normalizeDedupText(incomingInfo?.text || "")
+    ) &&
+    (!lastGuestMsgBeforeNow || normalizeDedupText(lastGuestMsgBeforeNow.text) !== normalizeDedupText(incomingInfo?.text || ""))
+  );
+  const redundantRecentReply = !currentProvidesConcreteBookingDetails && recentOutboundMsgs.some((m) => {
+    const ts = new Date(m.timestamp || m.createdAt || 0).getTime();
+    if (!ts || Number.isNaN(ts) || nowMsDedup - ts > 90000) return false;
+    return isNearDuplicateReply(m.text, aiResult.replyText);
+  });
+
+  if (!preResRulerAlreadySent && !redundantRecentReply) {
     const aiConfig = getWhatsAppAiConfig(db);
-    const delaySec = typeof aiConfig.responseDelaySeconds === "number" ? aiConfig.responseDelaySeconds : 2;
-    const isTestEnv = process.env.NODE_ENV === "test" || delaySec === 0 || Boolean(aiClientMock);
-    const rawParagraphs = String(aiResult.replyText || "")
-      .split(/\n\s*\n/)
-      .map((p) => p.trim())
-      .filter(Boolean);
-    const balloons = rawParagraphs.length <= 3
-      ? (rawParagraphs.length > 0 ? rawParagraphs : [String(aiResult.replyText || "").trim()])
-      : [rawParagraphs[0], rawParagraphs[1], rawParagraphs.slice(2).join("\n\n")];
+    const singleReplyText = String(aiResult.replyText || "").trim();
 
     let lastSentId = "";
-    for (let i = 0; i < balloons.length; i++) {
-      const txt = balloons[i];
-      if (!txt) continue;
-      if (!isTestEnv && i > 0) {
-        await new Promise((r) => setTimeout(r, 700));
-      }
-      if (typeof sendZapiMessage === "function") {
-        const sendRes = await sendZapiMessage(db.zapiConfig, {
-          phone: cleanTarget,
-          message: txt,
-          channelId: "reservation_assistant",
-          recipientRole: "guest",
-          triggerEvent: "reservation_assistant_isolated",
-          bypassTestMode: isDev,
-          db
-        });
-        const sentId = sendRes?.data?.messageId || sendRes?.data?.zaapId || sendRes?.messageId || "";
-        if (sentId) lastSentId = String(sentId);
-      }
+    if (singleReplyText && typeof sendZapiMessage === "function") {
+      const sendRes = await sendZapiMessage(db.zapiConfig, {
+        phone: cleanTarget,
+        message: singleReplyText,
+        channelId: "reservation_assistant",
+        recipientRole: "guest",
+        triggerEvent: "reservation_assistant_isolated",
+        bypassTestMode: isDev,
+        db
+      });
+      const sentId = sendRes?.data?.messageId || sendRes?.data?.zaapId || sendRes?.messageId || "";
+      if (sentId) lastSentId = String(sentId);
     }
 
-    if (typeof appendMessageFn === "function") {
+    if (singleReplyText && typeof appendMessageFn === "function") {
       appendMessageFn(db, {
         phone: cleanTarget,
         senderName: `${aiConfig.agentName || "Sofia"} • Reservas`,
@@ -18714,13 +18840,15 @@ export async function tryProcessIsolatedReservationAssistant({
         isBot: true,
         isAi: true,
         triggerEvent: "reservation_assistant_isolated",
-        text: aiResult.replyText,
+        text: singleReplyText,
         type: "text",
         status: "delivered",
         timestamp: nowIso,
         ...(lastSentId ? { messageId: lastSentId, zapiMessageId: lastSentId } : {})
       });
     }
+  } else if (redundantRecentReply) {
+    console.log(`[Reservation Assistant Isolated] Resposta redundante/repetida suprimida (<90s) para ${cleanTarget}.`);
   }
 
   if (typeof saveDatabase === "function") saveDatabase();
@@ -18735,7 +18863,8 @@ export async function tryProcessIsolatedReservationAssistant({
     modelUsed: aiResult.modelUsed,
     functionCall: aiResult.functionCall || null,
     functionResult: aiResult.functionResult || null,
-    preReservationRulerDispatched: preResRulerAlreadySent
+    preReservationRulerDispatched: preResRulerAlreadySent,
+    suppressedDuplicate: redundantRecentReply
   };
 }
 
@@ -18972,11 +19101,72 @@ async function _processAiInboundMessageImpl({
     }
   }
 
-  // 2.08. PRIORIDADE ABSOLUTA — Módulo Isolado: Assistente de Reservas (Sofia Reservas)
-  // Roda ANTES da Sofia Geral (mesmo quando Sofia Geral está ligada, em Modo Teste, Copiloto, Fora de Expediente ou Desligada),
-  // garantindo que pedidos de reserva e testes do gestor sempre usem o novo Assistente de Reservas
-  // (4 itens obrigatórios, Raio-X sob demanda, trava de flat, Tarifa Fixa CRM e validade dinâmica),
-  // enquanto assuntos operacionais (late check-out, Wi-Fi, manutenção, etc.) passam livremente adiante!
+  // 2.06. PRIORIDADE OPERACIONAL ANTES DO ASSISTENTE DE RESERVAS:
+  // Vínculo automático por código de reserva explícito (Airbnb/Booking/PMS) e Captura de Veículo/Placa
+  // rodam ANTES do Assistente de Reservas para que hóspedes existentes enviando código ou placa
+  // JAMAIS sejam capturados pelo Assistente de Reservas!
+  const isGeneralSofiaDisabledHere = Boolean(aiConfig.enabled === false || aiChannel?.enabled === false);
+  const operatorActiveEarly = Boolean(
+    conv?.aiPaused === true ||
+    (conv && hasHumanOperatorMessagesInConversation(conv, db))
+  );
+  const guestScheduleActiveEarly = Boolean(
+    db?.zapiConfig?.enabled !== false &&
+    db?.zapiConfig?.channels?.guest_schedule?.enabled !== false &&
+    isolatedModules.otaAutoLink !== false
+  );
+  let ranEarlyOtaAndVehicleMicroModules = false;
+  if (!isPendingCorrectionReply && !incomingInfo.fromMe && !incomingInfo.isGroup && (isGeneralSofiaDisabledHere || isSofiaRestrictedForContact)) {
+    ranEarlyOtaAndVehicleMicroModules = true;
+    if (isolatedModules.otaAutoLink !== false) {
+      const earlyOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: !operatorActiveEarly && guestScheduleActiveEarly,
+        allowLlmWhenPaused: false,
+        requireExplicitDbCode: true
+      });
+      if (earlyOtaRes?.handled) {
+        return earlyOtaRes;
+      }
+    }
+
+    const isPureNewBookingWithoutPlate = Boolean(
+      !hasExplicitVehiclePlate(incomingInfo.text) &&
+      /\b(?:nova\s+reserva|outra\s+reserva|quero\s+reservar|gostaria\s+de\s+reservar|fazer\s+(?:uma\s+)?reserva|quanto\s+(?:custa|fica)|valor\s+da\s+di[aá]ria|disponibilidade)\b/i.test(String(incomingInfo.text || ""))
+    );
+    if (isolatedModules.vehicleCapture !== false && !isPureNewBookingWithoutPlate) {
+      const earlyVehRes = await tryAutoRegisterVehicleInPausedConversation({
+        db,
+        conv,
+        cleanTarget,
+        incomingInfo,
+        aiConfig,
+        saveDatabase,
+        createNotification,
+        sendZapiMessage,
+        appendMessageFn,
+        aiClientMock,
+        allowAutonomousReply: !operatorActiveEarly || isGeneralSofiaDisabledHere
+      });
+      if (earlyVehRes?.handled) {
+        return earlyVehRes;
+      }
+    }
+  }
+
+  // 2.08. Módulo Isolado: Assistente de Reservas (Sofia Reservas)
+  // Roda exclusivamente para solicitações de NOVA reserva / cotação / disponibilidade,
+  // enquanto assuntos operacionais (placa, reserva Airbnb/Booking já feita, correção de hóspedes,
+  // late check-out, early check-in, Wi-Fi, manutenção, etc.) passam livremente adiante!
   let reservationAssistantGateReason = null;
   if (!isPendingCorrectionReply && !incomingInfo.fromMe && !incomingInfo.isGroup && getReservationAssistantConfig(db).enabled) {
     try {
@@ -19005,52 +19195,45 @@ async function _processAiInboundMessageImpl({
   // NÃO processa mensagens comuns com IA (0 tokens Gemini), mas mantém ativos os micro-módulos isolados ligados
   // (Vínculo OTA, Captura de Veículo/Garagem, Coleta CPF/CNPJ Pós-Checkout e Triagem Noturna Offline).
   if ((aiConfig.enabled === false || aiChannel?.enabled === false) && !isPendingCorrectionReply) {
-    const operatorActiveWhenDisabled = Boolean(
-      conv?.aiPaused === true ||
-      (conv && hasHumanOperatorMessagesInConversation(conv, db))
-    );
-    const guestScheduleActiveForCodeLink = Boolean(
-      db?.zapiConfig?.enabled !== false &&
-      db?.zapiConfig?.channels?.guest_schedule?.enabled !== false &&
-      isolatedModules.otaAutoLink !== false
-    );
-    if (isolatedModules.otaAutoLink !== false) {
-      const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: !operatorActiveWhenDisabled && guestScheduleActiveForCodeLink,
-        allowLlmWhenPaused: false,
-        requireExplicitDbCode: true
-      });
-      if (disabledOtaRes?.handled) {
-        return disabledOtaRes;
+    if (!ranEarlyOtaAndVehicleMicroModules) {
+      if (isolatedModules.otaAutoLink !== false) {
+        const disabledOtaRes = await tryAutoLinkOtaReservationInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: !operatorActiveEarly && guestScheduleActiveEarly,
+          allowLlmWhenPaused: false,
+          requireExplicitDbCode: true
+        });
+        if (disabledOtaRes?.handled) {
+          return disabledOtaRes;
+        }
       }
-    }
 
-    if (isolatedModules.vehicleCapture !== false) {
-      const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
-        db,
-        conv,
-        cleanTarget,
-        incomingInfo,
-        aiConfig,
-        saveDatabase,
-        createNotification,
-        sendZapiMessage,
-        appendMessageFn,
-        aiClientMock,
-        allowAutonomousReply: true
-      });
-      if (disabledVehRes?.handled) {
-        return disabledVehRes;
+      if (isolatedModules.vehicleCapture !== false) {
+        const disabledVehRes = await tryAutoRegisterVehicleInPausedConversation({
+          db,
+          conv,
+          cleanTarget,
+          incomingInfo,
+          aiConfig,
+          saveDatabase,
+          createNotification,
+          sendZapiMessage,
+          appendMessageFn,
+          aiClientMock,
+          allowAutonomousReply: true
+        });
+        if (disabledVehRes?.handled) {
+          return disabledVehRes;
+        }
       }
     }
 

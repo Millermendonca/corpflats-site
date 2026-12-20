@@ -1526,42 +1526,74 @@ export function evaluateReservationAssistantGate({
   // Sinais inequívocos de NOVA reserva (usados para desambiguar hóspedes já hospedados ou pedidos compostos)
   const explicitNewReservationPhrase = /\b(nova\s+reserva|outra\s+reserva|fazer\s+(uma\s+)?(nova\s+)?reserva|quero\s+reservar|gostaria\s+de\s+reservar|preciso\s+reservar|reservar\s+(um|outro|mais\s+um)\s+(flat|apartamento|quarto)|cotac(a|ao)\s+para\s+outra\s+data)\b/i;
 
-  // Sinais estritamente operacionais / estadia atual / late check-out / early check-in / alteração / fiscal / OTA
+  // Sinais estritamente operacionais / estadia atual / veículo / placa / OTA / correção de hóspedes / pet / check-in / fiscal
   // REGRA CRÍTICA: avaliado ANTES de explicitReservationSignal e ANTES de sessionActive para que dúvidas de
-  // late check-out, early check-in, extensão ou estadia em andamento JAMAIS sejam interpretadas como nova reserva!
-  const strictlyOperationalSignal = /\b(late\s*check-?out|check-?out\s*tardio|saida\s*(tardia|mais\s+tarde|estendida|prolongada|apos|depois)|sair\s+(mais\s+tarde|depois\s+d[ao]s?\s*\d|apos\s+as?\s*\d|as\s+1[3-9]|as\s+2[0-3])|ficar\s+ate\s*(as?\s*\d|mais\s+tarde|depois)|early\s*check-?in|check-?in\s*antecipad[oa]|entrada\s*antecipada|entrar\s+(mais\s+cedo|antes\s+d[ao]s?\s*\d)|(estender|prorrogar|prolongar|esticar)\s+(a\s+|minha\s+|mais\s+)?(estadia|reserva|diaria|permanencia|um\s+dia|uma\s+diaria)|(alterar|mudar|remarcar|cancelar)\s+(a\s+|minha\s+)?reserva|pre-?check-?in|ficha\s+de\s+hospede|fnrh|assinatura\s+digital|codigo\s+otp|senha\s+do\s+wi-?fi|wi-?fi\s+nao|cartao\s+nfc|fechadura|trancad[oa]|nota\s+fiscal|nfse|recibo\s+da|fatura\s+da|boleto\s+da|comprovante|ja\s+paguei|fiz\s+o\s+pix|paguei\s+o\s+pix|vazamento|chuveiro\s+(queim|nao\s+esquenta)|ar[\s-]*(?:condicionado)?\s*(?:nao\s+gela|pingando|quebrad|defeito)|toalha\s+extra|limpeza\s+do\s+quarto|camareira|achados\s+e\s+perdidos|esqueci\s+no\s+flat|meu\s+check-?out|ja\s+sai(\s+do\s+flat)?|devolvi\s+o\s+cartao|placa\s+do\s+carro|liberar\s+garagem|codigo\s+da\s+booking|codigo\s+do\s+airbnb|hm[a-z0-9]{6,}|pedido\s+de\s+cafe|bandeja\s+de\s+cafe|frigobar|anserve|estou\s+hospedad[oa]|estou\s+no\s+flat)\b/i.test(textNorm);
+  // late check-out, early check-in, veículo/placa, reserva já feita no Airbnb/Booking, correção de hóspedes ou estadia
+  // em andamento JAMAIS sejam interpretadas como nova reserva!
+  const NON_PLATE_3LETTER_WORDS = new Set([
+    "RES", "PKG", "CPF", "CEP", "PIX", "NFS", "BRL", "USD", "EUR",
+    "TEL", "CEL", "OBS", "EXT", "DOC", "REF", "COD", "APT", "FLT",
+    "POR", "COM", "ANO", "DIA", "ATE", "QUE", "UMA", "NAO", "SIM",
+    "TEM", "SAO", "VAI", "VOU", "PRA", "PRO", "MAS", "SEU", "MEU",
+    "NOS", "DOS", "DAS", "UNS", "NUM", "MES", "VER", "SER", "TER",
+    "DAR", "FOI", "ERA", "SUL", "RUA", "VIA", "AVN", "HOR", "MIN",
+    "SEG", "QUA", "QUI", "SEX", "SAB", "DOM", "JAN", "FEV", "MAR",
+    "ABR", "MAI", "JUN", "JUL", "AGO", "SET", "OUT", "NOV", "DEZ",
+  ]);
+  let explicitPlateInText = false;
+  for (const pm of text.matchAll(/(?:^|[^a-zA-Z0-9])([a-zA-Z]{3})([\s./-]*)(\d)[\s-]*([a-zA-Z0-9])[\s-]*(\d{2})(?=$|[^a-zA-Z0-9])/g)) {
+    const pLetters = String(pm[1] || "").toUpperCase();
+    const pSep = String(pm[2] || "");
+    const pD1 = String(pm[3] || "");
+    const pC5 = String(pm[4] || "").toUpperCase();
+    const pD67 = String(pm[5] || "");
+    const pIsMercosul = /[A-Z]/.test(pC5);
+    if (NON_PLATE_3LETTER_WORDS.has(pLetters) && /\s/.test(pSep)) continue;
+    if (!pIsMercosul && /\s/.test(pSep) && /^20[23]\d$/.test(`${pD1}${pC5}${pD67}`)) continue;
+    explicitPlateInText = true;
+    break;
+  }
+  const strictlyOperationalSignal = Boolean(
+    explicitPlateInText ||
+    /\b(late\s*check-?out|check-?out\s*tardio|saida\s*(tardia|mais\s+tarde|estendida|prolongada|apos|depois)|sair\s+(mais\s+tarde|depois\s+d[ao]s?\s*\d|apos\s+as?\s*\d|as\s+1[3-9]|as\s+2[0-3])|ficar\s+ate\s*(as?\s*\d|mais\s+tarde|depois)|early\s*check-?in|check-?in\s*antecipad[oa]|entrada\s*antecipada|entrar\s+(mais\s+cedo|antes\s+d[ao]s?\s*\d)|(estender|prorrogar|prolongar|esticar)\s+(a\s+|minha\s+|mais\s+)?(estadia|reserva|diaria|permanencia|um\s+dia|uma\s+diaria)|(alterar|mudar|remarcar|cancelar|corrigir|ajustar|atualizar)\s+(a\s+|minha\s+|nossa\s+)?(reserva|estadia|hospedagem|cadastro)|(minha|nossa)\s+reserva|tenho\s+(uma\s+)?reserva|fiz\s+(uma\s+)?reserva|reservei\s+(no|pelo|na|pela|com|para)|reserva\s+(ja|esta|ta|constando|consta|confirmada|paga|do\s+airbnb|da\s+booking|no\s+airbnb|na\s+booking)|constando\s+(como\s+)?\d|esta\s+(como\s+)?(1|um|uma)\s+(pessoa|hospede|adulto)|(sao|somos|e\s+para|seremos|serao)\s+(2|dois|duas|3|tres)\s+(pessoas|hospedes|adultos)|segundo\s+hospede|2[oº°]?\s*hospede|acompanhante|pre-?check-?in|ficha\s+de\s+hospede|fnrh|assinatura\s+digital|codigo\s+otp|senha\s+do\s+wi-?fi|wi-?fi\s+nao|cartao\s+nfc|cartao\s+de\s+acesso|fechadura|trancad[oa]|portaria|chave|elevador|nota\s+fiscal|nfse|recibo\s+da|fatura\s+da|boleto\s+da|comprovante|ja\s+paguei|fiz\s+o\s+pix|paguei\s+o\s+pix|vazamento|chuveiro\s+(queim|nao\s+esquenta)|ar[\s-]*(?:condicionado)?\s*(?:nao\s+gela|pingando|quebrad|defeito)|toalha\s+extra|limpeza\s+do\s+quarto|camareira|achados\s+e\s+perdidos|esqueci\s+no\s+flat|meu\s+check-?out|ja\s+sai(\s+do\s+flat)?|devolvi\s+o\s+cartao|placa|veiculo|carro|automovel|moto|estacionamento|garagem|vaga\s+de\s+garagem|liberar\s+garagem|airbnb|booking|decolar|expedia|agoda|trip\.com|codigo\s+da\s+booking|codigo\s+do\s+airbnb|hm[a-z0-9]{6,}|pedido\s+de\s+cafe|bandeja\s+de\s+cafe|frigobar|anserve|estou\s+hospedad[oa]|estou\s+no\s+flat|taxa\s*pet|cachorr|caezinh|vou\s+chegar|estou\s+chegando|chego\s+as?\s*\d|horario\s+de\s+chegada|entro\s+amanha|entrar\s+amanha)\b/i.test(textNorm) ||
+    /\b(corrigir|alterar|mudar|atualizar|acrescentar|incluir|cadastrar)\b[\s\S]{0,40}\b(hospede|pessoa|adulto|placa|veiculo|carro|pet|cachorro|acompanhante|reserva|cadastro|nome|cpf|telefone)\b/i.test(textNorm)
+  );
 
   // Pergunta isolada sobre horário de check-out/saída (sem menção de querer reservar) também é operacional
   const isolatedCheckoutTimingQuestion = /\b(horario|hora|possibilidade|tem\s+como|posso|consigo|da\s+pra|daria\s+para)\b[\s\S]{0,40}\b(check-?out|saida)\b/i.test(textNorm) && !explicitNewReservationPhrase.test(textNorm);
 
   if ((strictlyOperationalSignal || isolatedCheckoutTimingQuestion) && !explicitNewReservationPhrase.test(textNorm)) {
-    return { eligible: false, reason: "operational_non_booking_topic", sessionActive };
+    return { eligible: false, reason: "operational_non_booking_topic", sessionActive, shouldClearSession: sessionActive };
   }
 
-  const hasActiveStay = Boolean(
-    guestContext &&
-    guestContext.hasReservation &&
-    !guestContext.isCheckoutCompleted &&
-    ["em_estadia", "checkout_hoje", "checkin_hoje", "reserva_futura"].includes(guestContext.stayStatus)
-  );
+  // Verifica reserva ativa/futura tanto pelo guestContext quanto por conv.reservationCode (inclusive OTA recém-vinculada)
+  const linkedConvRes = conv?.reservationCode && Array.isArray(db?.reservations)
+    ? db.reservations.find((r) => {
+        if (!r || String(r.code || "").trim().toUpperCase() !== String(conv.reservationCode || "").trim().toUpperCase()) return false;
+        const st = String(r.status || "").toLowerCase();
+        if (["cancelada", "cancelled", "expirada", "no_show", "completed", "checked_out", "finalizada", "concluida"].includes(st)) return false;
+        if (r.checkoutDone || r.earlyCheckout) return false;
+        return true;
+      })
+    : null;
 
-  // Sinais claros de intenção de nova reserva / cotação / disponibilidade / características pré-reserva
-  // (Removido bare `check-in|check-out` para jamais confundir late check-out / early check-in com nova reserva!)
-  const explicitReservationSignal = /\b(reserv(a|ar|o|ando)|pre-?reserva|diari(a|as)|orcamento|cotac(a|ao|oes)|quanto\s+(custa|fica|esta|ta|sai|e\s+a)|valor(es)?\s*(da|das|de|do|dos)?\s*(diaria|hospedagem|flat|estadia|apartamento|pernoite)|preco|tarifa|disponib|tem\s+(vaga|flat|apartamento|quarto|dispon)|vaga\s+(para|pro|pra|dia|no|em|de)|hospedar|hospedagem|pernoite|(?:check-?in|entrada)\s+(?:dia|em|no\s+dia|para\s+o?\s*dia|\d{1,2}\/\d{1,2})|com\s+cafe|sem\s+cafe|cama\s+(queen|casal|inteira|solteiro)|duas\s+camas|2\s+camas|micro-?ondas|liquidificador|ar\s+split|andar\s+(alto|baixo|\d)|flat\s+\d{3,4}|fotos?\s+(do|dos|de)\s+flat|pacote\s+de\s+\d+\s+flat|preciso\s+de\s+\d+\s+(flat|quarto|apartamento))\b/i.test(textNorm);
+  const hasActiveStay = Boolean(
+    (guestContext &&
+      guestContext.hasReservation &&
+      !guestContext.isCheckoutCompleted &&
+      ["em_estadia", "checkout_hoje", "checkin_hoje", "reserva_futura"].includes(guestContext.stayStatus)) ||
+    Boolean(linkedConvRes)
+  );
 
   // Saudação pura/vaga sem nenhum pedido (ex: "oi", "olá", "bom dia", "boa tarde", "tudo bem?")
   const isPureGreeting = /^(oi+|ol[aá]+|bom\s+dia|boa\s+tarde|boa\s+noite|tudo\s+bem|td\s+bem|opa|e\s+ai|hello|hi|ola\s+tudo\s+bem|bom\s+dia\s+tudo\s+bem|boa\s+tarde\s+tudo\s+bem|boa\s+noite\s+tudo\s+bem)[!?.?,\s]*$/i.test(textNorm);
 
-  if (sessionActive) {
-    return {
-      eligible: true,
-      reason: "active_reservation_session_continuation",
-      sessionActive: true,
-      needsLlmIntentCheck: false,
-    };
-  }
+  // Agradecimentos/confirmações triviais que jamais devem gerar enxurrada de respostas repetitivas
+  const trivialAckUnit = "(?:ok+|okay|blz|beleza|obrigad[oa]s?|muito\\s+obrigad[oa]s?|valeu|vlw|perfeito|certo|combinado|show|top|ta\\s+bom|tudo\\s+bem|entendi|entendido|joia|claro|pode\\s+deixar|otimo|agradeco|pela\\s+atencao)";
+  const isTrivialThanksOrAck = new RegExp(`^${trivialAckUnit}(?:[\\s,!?.]+${trivialAckUnit}){0,2}[!?.?,\\s]*$`, "i").test(textNorm);
 
-  // Para hóspedes reais já com reserva ativa/futura, só aciona se houver pedido EXPLÍCITO de nova/outra reserva
+  // Para hóspedes reais já com reserva ativa/futura, avalia ANTES de sessionActive:
+  // só aciona se houver pedido EXPLÍCITO de nova/outra reserva (jamais hijacks sobre a reserva já existente!)
   if (hasActiveStay && !isDev) {
     if (explicitNewReservationPhrase.test(textNorm)) {
       return {
@@ -1571,7 +1603,36 @@ export function evaluateReservationAssistantGate({
         needsLlmIntentCheck: false,
       };
     }
-    return { eligible: false, reason: isPureGreeting ? "active_guest_vague_greeting" : "active_guest_non_booking_message" };
+    return {
+      eligible: false,
+      reason: isPureGreeting ? "active_guest_vague_greeting" : "active_guest_non_booking_message",
+      sessionActive,
+      shouldClearSession: sessionActive,
+    };
+  }
+
+  // Sinais claros de intenção de NOVA reserva / cotação / disponibilidade / características pré-reserva
+  // (Removidos bare `reserv(a|ar|o|ando)` e bare `flat \d{3,4}` para jamais capturar mensagens sobre reserva já feita!)
+  const explicitReservationSignal = Boolean(
+    explicitNewReservationPhrase.test(textNorm) ||
+    /\b(pre-?reserva|diari(a|as)|orcamento|cotac(a|ao|oes)|cotar|quanto\s+(custa|fica|esta|ta|sai|e\s+a)|valor(es)?\s*(da|das|de|do|dos)?\s*(diaria|hospedagem|flat|estadia|apartamento|pernoite)|preco|tarifa|disponib|tem\s+(vaga|flat|apartamento|quarto|dispon)|vaga\s+(para|pro|pra|dia|no|em|de)|hospedar|hospedagem|pernoite|(?:check-?in|entrada)\s+(?:dia|em|no\s+dia|para\s+o?\s*dia|\d{1,2}\/\d{1,2})|com\s+cafe|sem\s+cafe|cama\s+(queen|casal|inteira|solteiro)|duas\s+camas|2\s+camas|micro-?ondas|liquidificador|ar\s+split|andar\s+(alto|baixo|\d)|fotos?\s+(do|dos|de)\s+flat|pacote\s+de\s+\d+\s+flat|preciso\s+de\s+(um|\d+)\s+(flat|quarto|apartamento))\b/i.test(textNorm)
+  );
+
+  if (isTrivialThanksOrAck) {
+    return {
+      eligible: false,
+      reason: "trivial_acknowledgement",
+      sessionActive,
+    };
+  }
+
+  if (sessionActive) {
+    return {
+      eligible: true,
+      reason: "active_reservation_session_continuation",
+      sessionActive: true,
+      needsLlmIntentCheck: false,
+    };
   }
 
   if (explicitReservationSignal) {

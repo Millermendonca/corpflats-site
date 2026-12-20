@@ -847,6 +847,41 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
       }
       resItem.updatedAt = nowIso;
       resItem.otaChatPhoneCapturedAt = nowIso;
+      if (!resItem.vehicle?.plate && typeof globalThis.consumePendingVehicleForPhone === "function") {
+        try {
+          const pendingVehChat = globalThis.consumePendingVehicleForPhone(db, extracted.normalized, {
+            guestId: resItem.guestId || null,
+            guestName: resItem.guestName || ""
+          });
+          if (pendingVehChat?.plate) {
+            resItem.vehicle = { ...pendingVehChat, updatedAt: nowIso };
+            resItem.vehiclePlate = pendingVehChat.plate;
+            resItem.vehicleBrand = pendingVehChat.brand || "";
+            resItem.vehicleModel = pendingVehChat.model || "";
+            resItem.vehicleColor = pendingVehChat.color || "";
+            if (Array.isArray(resItem.guests) && resItem.guests[0]) {
+              resItem.guests[0].vehicle = { ...resItem.vehicle };
+            }
+            if (typeof globalThis.triggerGarageEmailNotification === "function") {
+              globalThis.triggerGarageEmailNotification(db, saveDbFn, resItem, resItem.vehicle, {
+                trigger: "ota_chat_phone_pending_vehicle",
+                source: `Chat OTA ${chLabel} (Veículo Pré-Capturado WhatsApp)`
+              });
+            }
+          }
+        } catch (_) {}
+      }
+      if (!handledViaOfficialUpdater && !registeredWithoutWhatsApp && resItem.pendingPetFeeDispatchNeeded) {
+        try {
+          await ensurePixAndDispatchPendingPetFeeForReservation(db, resItem, {
+            baseUrl: resolvedBaseUrl,
+            saveDatabase: saveDbFn,
+            triggerImmediateWhatsApp: triggerImmediateFn
+          });
+        } catch (petErr) {
+          console.warn(`[Channex Chat Phone] Aviso ao disparar Taxa Pet pendente (${resItem.code}):`, petErr?.message || petErr);
+        }
+      }
       resItem.otaChatPhoneConfirmedPhone = extracted.normalized;
       if (!Array.isArray(resItem.auditLogs)) resItem.auditLogs = [];
       resItem.auditLogs.unshift({
@@ -983,6 +1018,41 @@ export async function processIncomingOtaChatMessage(rawPayload, deps = {}) {
       }
 
       resItem.otaChatPhoneCapturedAt = nowIso;
+      if (!resItem.vehicle?.plate && typeof globalThis.consumePendingVehicleForPhone === "function") {
+        try {
+          const pendingVehChat = globalThis.consumePendingVehicleForPhone(db, extracted.normalized, {
+            guestId: resItem.guestId || null,
+            guestName: resItem.guestName || ""
+          });
+          if (pendingVehChat?.plate) {
+            resItem.vehicle = { ...pendingVehChat, updatedAt: nowIso };
+            resItem.vehiclePlate = pendingVehChat.plate;
+            resItem.vehicleBrand = pendingVehChat.brand || "";
+            resItem.vehicleModel = pendingVehChat.model || "";
+            resItem.vehicleColor = pendingVehChat.color || "";
+            if (Array.isArray(resItem.guests) && resItem.guests[0]) {
+              resItem.guests[0].vehicle = { ...resItem.vehicle };
+            }
+            if (typeof globalThis.triggerGarageEmailNotification === "function") {
+              globalThis.triggerGarageEmailNotification(db, saveDbFn, resItem, resItem.vehicle, {
+                trigger: "ota_chat_phone_pending_vehicle",
+                source: `Chat OTA ${chLabel} (Veículo Pré-Capturado WhatsApp)`
+              });
+            }
+          }
+        } catch (_) {}
+      }
+      if (!handledViaOfficialUpdater && !registeredWithoutWhatsApp && resItem.pendingPetFeeDispatchNeeded) {
+        try {
+          await ensurePixAndDispatchPendingPetFeeForReservation(db, resItem, {
+            baseUrl: resolvedBaseUrl,
+            saveDatabase: saveDbFn,
+            triggerImmediateWhatsApp: triggerImmediateFn
+          });
+        } catch (petErr) {
+          console.warn(`[Channex Chat Phone] Aviso ao disparar Taxa Pet pendente (${resItem.code}):`, petErr?.message || petErr);
+        }
+      }
       if (!registeredWithoutWhatsApp) {
         resItem.otaChatPhoneConfirmedPhone = extracted.normalized;
       }
@@ -1625,6 +1695,399 @@ export function isChannexPayload(rawPayload) {
  * @param {object} [db]
  * @returns {object}
  */
+/**
+ * Resolve de forma abrangente ocupação (adultos, crianças, bebês, total de hóspedes) e pets
+ * a partir de um quarto/revisão do Channex (incluindo `occupancy`, `raw_message` do Airbnb,
+ * `notes` técnicas antes da limpeza e lista `guests` do quarto).
+ */
+export function resolveChannexOccupancyAndPets(room = {}, attrs = {}, roomGuests = [], otaCharges = []) {
+  const safeInt = (val) => {
+    if (val === undefined || val === null || val === "") return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+  };
+
+  let rawMsg = attrs?.raw_message ?? room?.raw_message ?? null;
+  if (typeof rawMsg === "string" && rawMsg.trim().startsWith("{")) {
+    try {
+      rawMsg = JSON.parse(rawMsg);
+    } catch (_) {
+      rawMsg = null;
+    }
+  }
+  const rawRes = (rawMsg && typeof rawMsg === "object")
+    ? (rawMsg.reservation || rawMsg.booking || rawMsg)
+    : {};
+  const rawGuestDetails = (rawRes && typeof rawRes === "object" && rawRes.guest_details && typeof rawRes.guest_details === "object")
+    ? rawRes.guest_details
+    : ((rawMsg && typeof rawMsg === "object" && rawMsg.guest_details && typeof rawMsg.guest_details === "object") ? rawMsg.guest_details : {});
+
+  const roomOcc = room?.occupancy && typeof room.occupancy === "object" ? room.occupancy : {};
+  const attrsOcc = attrs?.occupancy && typeof attrs.occupancy === "object" ? attrs.occupancy : {};
+  const rawOcc = (rawRes?.occupancy && typeof rawRes.occupancy === "object")
+    ? rawRes.occupancy
+    : ((rawMsg?.occupancy && typeof rawMsg.occupancy === "object") ? rawMsg.occupancy : {});
+
+  const combinedNotes = [attrs?.notes, room?.notes, attrs?.special_requests, room?.special_requests]
+    .filter((s) => typeof s === "string" && s.trim())
+    .join("\n");
+
+  const matchNoteInt = (rx) => {
+    const m = combinedNotes.match(rx);
+    return m ? safeInt(m[1]) : null;
+  };
+
+  const notesAdults = matchNoteInt(/(?:number\s+of\s+adults|adults|adultos)\s*[:=]\s*(\d+)/i);
+  const notesChildren = matchNoteInt(/(?:number\s+of\s+children|children|crian[cç]as?)\s*[:=]\s*(\d+)/i);
+  const notesInfants = matchNoteInt(/(?:number\s+of\s+infants|infants|beb[eê]s?)\s*[:=]\s*(\d+)/i);
+  const notesTotalGuests = matchNoteInt(/(?:number\s+of\s+guests|total\s+guests|guests|h[oó]spedes)\s*[:=]\s*(\d+)/i);
+  const notesPets = matchNoteInt(/(?:number\s+of\s+pets|pets|animais(?:\s+de\s+estima[cç][aã]o)?|cachorros?)\s*[:=]\s*(\d+)/i);
+  const notesPetFeeVal = (() => {
+    const m = combinedNotes.match(/pet\s*fee\s*[:=]\s*(?:r\$\s*|\$\s*)?(\d+(?:[.,]\d+)?)/i);
+    if (!m) return 0;
+    const n = Number(String(m[1]).replace(",", "."));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  })();
+
+  const occAdults = safeInt(roomOcc.adults) ?? safeInt(attrsOcc.adults);
+  const occChildren = safeInt(roomOcc.children) ?? safeInt(attrsOcc.children);
+  const occInfants = safeInt(roomOcc.infants) ?? safeInt(attrsOcc.infants);
+  const occPets = safeInt(roomOcc.pets) ?? safeInt(attrsOcc.pets);
+
+  const rawAdults =
+    safeInt(rawGuestDetails.number_of_adults) ??
+    safeInt(rawRes.number_of_adults) ??
+    safeInt(rawRes.adults) ??
+    safeInt(rawOcc.adults) ??
+    safeInt(rawMsg?.adults);
+  const rawChildren =
+    safeInt(rawGuestDetails.number_of_children) ??
+    safeInt(rawRes.number_of_children) ??
+    safeInt(rawRes.children) ??
+    safeInt(rawOcc.children) ??
+    safeInt(rawMsg?.children);
+  const rawInfants =
+    safeInt(rawGuestDetails.number_of_infants) ??
+    safeInt(rawRes.number_of_infants) ??
+    safeInt(rawRes.infants) ??
+    safeInt(rawOcc.infants) ??
+    safeInt(rawMsg?.infants);
+  const rawPets =
+    safeInt(rawGuestDetails.number_of_pets) ??
+    safeInt(rawRes.number_of_pets) ??
+    safeInt(rawRes.pets) ??
+    safeInt(rawOcc.pets) ??
+    safeInt(rawMsg?.number_of_pets) ??
+    safeInt(rawMsg?.pets);
+  const rawTotalGuests =
+    safeInt(rawRes.guests) ??
+    safeInt(rawRes.number_of_guests) ??
+    safeInt(rawMsg?.number_of_guests) ??
+    (typeof rawMsg?.guests === "number" ? safeInt(rawMsg.guests) : null);
+
+  const namedRoomGuestsCount = Array.isArray(roomGuests)
+    ? new Set(
+        roomGuests
+          .map((g) => String(g?.fullName || `${g?.firstName || ""} ${g?.lastName || ""}`).trim().toLowerCase())
+          .filter(Boolean)
+      ).size
+    : 0;
+
+  const hasAnyExplicitOccupancy =
+    occAdults !== null || rawAdults !== null || notesAdults !== null ||
+    occChildren !== null || rawChildren !== null || notesChildren !== null ||
+    occInfants !== null || rawInfants !== null || notesInfants !== null ||
+    rawTotalGuests !== null || notesTotalGuests !== null || namedRoomGuestsCount > 0;
+
+  let adults = hasAnyExplicitOccupancy
+    ? Math.max(occAdults ?? 0, rawAdults ?? 0, notesAdults ?? 0)
+    : 2;
+  const children = Math.max(occChildren ?? 0, rawChildren ?? 0, notesChildren ?? 0);
+  const infants = Math.max(occInfants ?? 0, rawInfants ?? 0, notesInfants ?? 0);
+
+  const explicitTotalCandidates = [
+    rawTotalGuests ?? 0,
+    notesTotalGuests ?? 0,
+    namedRoomGuestsCount
+  ];
+  const maxExplicitTotal = Math.max(0, ...explicitTotalCandidates);
+  const currentSum = adults + children + infants;
+  if (maxExplicitTotal > currentSum) {
+    adults += (maxExplicitTotal - currentSum);
+  }
+  if (adults <= 0 && children + infants <= 0) {
+    adults = 1;
+  }
+  const guestCount = Math.max(1, adults + children + infants);
+
+  const chargeList = Array.isArray(otaCharges) ? otaCharges : [];
+  const petCharges = chargeList.filter((c) => c && /pet|animal|cachorr|dog/i.test(`${c.name || ""} ${c.type || ""}`));
+  const otaPetFeeInclusive = Number(
+    petCharges.filter((c) => c.isInclusive).reduce((sum, c) => sum + (Number(c.amount) || 0), 0).toFixed(2)
+  );
+  const otaPetFeeExclusive = Number(
+    petCharges.filter((c) => !c.isInclusive).reduce((sum, c) => sum + (Number(c.amount) || 0), 0).toFixed(2)
+  );
+
+  let petCount = Math.max(occPets ?? 0, rawPets ?? 0, notesPets ?? 0);
+  const notesHasPetMention = /\b(?:bringing\s+(?:a\s+)?pet|with\s+(?:a\s+)?pet|trazendo\s+(?:um\s+)?pet|levando\s+(?:um\s+)?pet|com\s+pet)\b/i.test(combinedNotes);
+  if (petCount === 0 && (otaPetFeeInclusive > 0 || otaPetFeeExclusive > 0 || notesPetFeeVal > 0 || notesHasPetMention)) {
+    petCount = 1;
+  }
+
+  return {
+    adults,
+    children,
+    infants,
+    guestCount,
+    hasPet: petCount > 0,
+    petCount,
+    otaPetFeeInclusive,
+    otaPetFeeExclusive
+  };
+}
+
+export function resolveCanonicalPetFeeForStay(db, petCount = 1, nights = 1) {
+  const cleanCount = Math.max(1, Number(petCount) || 1);
+  const cleanNights = Math.max(1, Number(nights) || 1);
+  const unitFee = Number(
+    db?.tariffSettings?.petFeeNet ??
+    db?.tariffSettings?.petFee ??
+    db?.siteConfig?.petPolicy?.feeAmount ??
+    40
+  );
+  const safeUnit = Number.isFinite(unitFee) && unitFee > 0 ? unitFee : 40;
+  const feeType = String(db?.siteConfig?.petPolicy?.feeType || "per_stay").toLowerCase().trim();
+  const total = feeType === "per_night" ? safeUnit * cleanNights * cleanCount : safeUnit * cleanCount;
+  return Number(total.toFixed(2));
+}
+
+export function applyAutoPendingPetFeeToReservation(db, reservation, {
+  petCount = 1,
+  nights = 1,
+  otaPetFeeInclusive = 0,
+  source = "ota_pet_auto"
+} = {}) {
+  if (!reservation) return { applied: false, amount: 0 };
+  const cleanCount = Math.max(1, Number(petCount) || 1);
+  const nowIso = new Date().toISOString();
+  reservation.hasPet = true;
+  reservation.petCount = cleanCount;
+
+  // Marca tag "Pet" no hóspede do CRM se vinculado
+  if (Array.isArray(db?.guests)) {
+    const crmG = db.guests.find(
+      (g) => g && ((reservation.guestId != null && String(g.id) === String(reservation.guestId)) || (reservation.guestPhone && g.phone && String(g.phone).replace(/\D/g, "").slice(-8) === String(reservation.guestPhone).replace(/\D/g, "").slice(-8)))
+    );
+    if (crmG) {
+      crmG.hasPet = true;
+      if (!Array.isArray(crmG.tags)) crmG.tags = [];
+      if (!crmG.tags.includes("Pet")) crmG.tags.push("Pet");
+    }
+  }
+
+  // Se a própria OTA já incluiu/cobrou a Taxa Pet no valor pago, registra apenas informativo sem cobrar em duplicidade
+  if (Number(otaPetFeeInclusive) > 0.01) {
+    reservation.petFee = Number(Number(otaPetFeeInclusive).toFixed(2));
+    reservation.petFeeCollectedByOta = true;
+    return { applied: false, alreadyIncludedInOta: true, amount: reservation.petFee };
+  }
+
+  if (!Array.isArray(reservation.charges)) reservation.charges = [];
+  const existingPetCharge = reservation.charges.find(
+    (c) => c && (String(c.type || "").toLowerCase() === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))
+  );
+  if (existingPetCharge && Number(existingPetCharge.amount) > 0.01) {
+    reservation.petFee = Number(Number(existingPetCharge.amount).toFixed(2));
+    return { applied: false, alreadyExists: true, amount: reservation.petFee };
+  }
+
+  const petFeeAmt = resolveCanonicalPetFeeForStay(db, cleanCount, nights);
+  const chargeTitle = cleanCount > 1 ? `Taxa Pet (${cleanCount} cães)` : "Taxa Pet";
+  const petChargeObj = {
+    id: `charge_pet_${reservation.id || Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    type: "pet",
+    title: chargeTitle,
+    amount: petFeeAmt,
+    notes: "Cobrança automática — reserva com Pet"
+  };
+  const oldChargesSnapshot = reservation.charges.map((c) => ({ ...c }));
+  const oldTotalBefore = Number(reservation.totalAmount || 0);
+  const oldPaidBefore = Number(reservation.paidAmount || 0);
+  const oldPayStatusBefore = reservation.paymentStatus || (oldPaidBefore >= oldTotalBefore - 0.01 && oldTotalBefore > 0 ? "pago_total" : "pendente");
+
+  reservation.charges.push(petChargeObj);
+  reservation.petFee = petFeeAmt;
+  reservation.totalAmount = Number((oldTotalBefore + petFeeAmt).toFixed(2));
+  reservation.totalPrice = reservation.totalAmount;
+  // Preserva estritamente o valor já pago na OTA, deixando a Taxa Pet como PENDENTE!
+  reservation.paidAmount = oldPaidBefore;
+  reservation.amountPaid = oldPaidBefore;
+  const pendingAfter = Math.max(0, Number((reservation.totalAmount - oldPaidBefore).toFixed(2)));
+  reservation.paymentStatus = oldPaidBefore > 0.01 ? "sinal_pago" : "pendente";
+  if (oldPaidBefore > 0.01 && (!Array.isArray(reservation.payments) || reservation.payments.length === 0)) {
+    const chLower = String(reservation.channel || "").toLowerCase();
+    const otaMeth = chLower.includes("booking") ? "booking" : (chLower.includes("airbnb") ? "airbnb" : (reservation.paymentMethod || "pix"));
+    reservation.payments = [{
+      id: `pay_${Date.now()}_ota_base`,
+      amount: oldPaidBefore,
+      method: otaMeth,
+      date: nowIso,
+      notes: otaMeth === "booking" ? "Crédito original Booking.com" : (otaMeth === "airbnb" ? "Crédito original Airbnb" : "Pagamento inicial")
+    }];
+  }
+
+  reservation.pendingStayExtension = {
+    txid: reservation.pixTxId || null,
+    pixCopiaECola: reservation.pixCopiaECola || "",
+    amount: pendingAfter,
+    extraNights: 0,
+    addedDates: [],
+    addedDailyRates: [],
+    addedRatesTotal: 0,
+    addedCharges: [{ id: petChargeObj.id, type: "pet", title: chargeTitle, amount: petFeeAmt }],
+    addedChargesTotal: petFeeAmt,
+    addedCleaningFee: 0,
+    oldFlatId: reservation.flatId,
+    oldFlatNumber: reservation.flatNumber,
+    oldCheckinDate: reservation.checkinDate,
+    oldCheckoutDate: reservation.checkoutDate,
+    newCheckinDate: reservation.checkinDate,
+    newCheckoutDate: reservation.checkoutDate,
+    oldDailyRates: Array.isArray(reservation.dailyRates) ? reservation.dailyRates.map((d) => ({ ...d })) : [],
+    oldCharges: oldChargesSnapshot,
+    oldCleaningFee: Number(reservation.cleaningFee || 0),
+    oldTotalAmount: oldTotalBefore,
+    newTotalAmount: reservation.totalAmount,
+    oldPaidAmount: oldPaidBefore,
+    oldPaymentStatus: oldPayStatusBefore,
+    oldChannel: reservation.channel || "",
+    alreadyAppliedToReservation: true,
+    isPreReservationHold: false,
+    extensionHoldMode: "charge_only",
+    expiresAt: null,
+    changes: [{ field: "charges", label: chargeTitle, oldValue: "Sem Taxa Pet", newValue: `R$ ${petFeeAmt.toFixed(2).replace(".", ",")}` }],
+    requestedAt: nowIso,
+    updatedAt: nowIso,
+    status: "pending_payment",
+    source
+  };
+  reservation.pendingPetFeeDispatchNeeded = true;
+
+  if (!Array.isArray(reservation.auditLogs)) reservation.auditLogs = [];
+  reservation.auditLogs.unshift({
+    id: `log_pet_auto_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: nowIso,
+    action: "AUTO_PET_FEE_ADDED",
+    details: `${chargeTitle} (R$ ${petFeeAmt.toFixed(2)}) adicionada automaticamente como pendente (${source}).`
+  });
+
+  return { applied: true, amount: petFeeAmt, pendingAmount: pendingAfter, charge: petChargeObj };
+}
+
+export async function ensurePixAndDispatchPendingPetFeeForReservation(db, reservation, opts = {}) {
+  if (!reservation) return { dispatched: false, reason: "no_reservation" };
+  const totalAmt = Number(reservation.totalAmount || 0);
+  const paidAmt = Number(reservation.paidAmount || 0);
+  const pendingAmt = Math.max(0, Number((totalAmt - paidAmt).toFixed(2)));
+  if (pendingAmt <= 0.01) {
+    reservation.pendingPetFeeDispatchNeeded = false;
+    return { dispatched: false, reason: "no_pending_balance" };
+  }
+  const phoneStr = String(reservation.guestPhone || reservation.whatsappPhone || "").trim();
+  const emailStr = String(reservation.guestEmail || "").trim();
+  if (!phoneStr && !emailStr) {
+    reservation.pendingPetFeeDispatchNeeded = true;
+    return { dispatched: false, reason: "no_guest_contact" };
+  }
+
+  const createPixFn =
+    typeof opts.createInterPixCob === "function"
+      ? opts.createInterPixCob
+      : (typeof globalThis.createInterPixCob === "function" ? globalThis.createInterPixCob : null);
+  const staticPixFn =
+    typeof opts.generateStaticPixPayload === "function"
+      ? opts.generateStaticPixPayload
+      : (typeof globalThis.generateStaticPixPayload === "function" ? globalThis.generateStaticPixPayload : null);
+  const triggerFn =
+    typeof opts.triggerImmediateWhatsApp === "function"
+      ? opts.triggerImmediateWhatsApp
+      : (typeof globalThis.triggerImmediateWhatsApp === "function" ? globalThis.triggerImmediateWhatsApp : null);
+  const saveDbFn =
+    typeof opts.saveDatabase === "function"
+      ? opts.saveDatabase
+      : (typeof globalThis.saveDatabase === "function" ? globalThis.saveDatabase : null);
+
+  // Garante PIX válido para o valor exato da Taxa Pet pendente
+  const needsFreshPix = !reservation.pixCopiaECola || Math.abs(Number(reservation.pixChargedAmount || 0) - pendingAmt) > 0.01;
+  if (needsFreshPix) {
+    let generated = false;
+    if (createPixFn) {
+      try {
+        const pixRes = await createPixFn({
+          amount: pendingAmt,
+          description: `Taxa Pet Reserva CorpFlats ${reservation.code}`,
+          debtorName: reservation.guestName || "Hóspede CorpFlats",
+          debtorDocument: reservation.guestDocument || reservation.document || "",
+          reservationCode: reservation.code
+        });
+        if (pixRes?.pixCopiaECola) {
+          reservation.pixTxId = pixRes.txid || reservation.pixTxId;
+          reservation.pixCopiaECola = pixRes.pixCopiaECola;
+          reservation.pixChargedAmount = pendingAmt;
+          generated = true;
+        }
+      } catch (_) {}
+    }
+    if (!generated && staticPixFn) {
+      const cleanTxId = `PET${String(reservation.code || reservation.id || Date.now()).replace(/[^A-Za-z0-9]/g, "").slice(-16)}${String(Math.round(pendingAmt * 100)).slice(-4)}`.slice(0, 25);
+      reservation.pixTxId = cleanTxId;
+      reservation.pixCopiaECola = staticPixFn({
+        pixKey: db?.settings?.interConfig?.pixKey || "47964813000165",
+        amount: pendingAmt,
+        merchantName: "CORPFLATS LTDA",
+        merchantCity: "CAMPOS DOS GOYTACAZES",
+        txid: cleanTxId
+      });
+      reservation.pixChargedAmount = pendingAmt;
+    }
+    if (reservation.pendingStayExtension) {
+      reservation.pendingStayExtension.txid = reservation.pixTxId || null;
+      reservation.pendingStayExtension.pixCopiaECola = reservation.pixCopiaECola || "";
+      reservation.pendingStayExtension.amount = pendingAmt;
+    }
+  }
+
+  const baseUrl = String(
+    opts.baseUrl ||
+    db?.settings?.baseUrl ||
+    "https://corpflats.com.br"
+  ).replace(/\/+$/, "");
+
+  reservation.pendingPetFeeDispatchNeeded = false;
+  reservation.pendingPetFeeDispatchedAt = new Date().toISOString();
+  if (typeof saveDbFn === "function") {
+    try { saveDbFn(); } catch (_) {}
+  }
+
+  if (triggerFn) {
+    await Promise.resolve(
+      triggerFn(
+        db,
+        saveDbFn,
+        "additional_daily_pending",
+        {
+          ...reservation,
+          _changesContext: reservation.pendingStayExtension?.changes || []
+        },
+        baseUrl
+      )
+    );
+    return { dispatched: true, amount: pendingAmt, pixCopiaECola: reservation.pixCopiaECola || "" };
+  }
+  return { dispatched: false, reason: "no_trigger_fn", amount: pendingAmt, pixCopiaECola: reservation.pixCopiaECola || "" };
+}
+
 export function normalizeChannexBookingRevision(rawPayload, db = null) {
   if (!rawPayload || typeof rawPayload !== "object") {
     throw new Error("Payload Channex inválido ou ausente.");
@@ -1990,13 +2453,22 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       : Number((totalPrice * defaultCommPct).toFixed(2));
   const netAmount = Number((totalPrice - commissionAmount).toFixed(2));
 
-  // Total adults & children across rooms (or primary room)
+  // Total adults, children, infants & pets across rooms (resolved with full Channex + Airbnb raw_message + notes fallback)
+  const topLevelOccAndPets = resolveChannexOccupancyAndPets(primaryRoom, attrs, [], bookingLevelCharges);
   const totalAdults =
-    rooms.reduce((sum, r) => sum + Number(r.occupancy?.adults || 0), 0) ||
-    Number(primaryRoom.occupancy?.adults || attrs.occupancy?.adults || 2);
+    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).adults, 0) ||
+    topLevelOccAndPets.adults;
   const totalChildren =
-    rooms.reduce((sum, r) => sum + Number(r.occupancy?.children || 0), 0) ||
-    Number(primaryRoom.occupancy?.children || attrs.occupancy?.children || 0);
+    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).children, 0) ||
+    topLevelOccAndPets.children;
+  const totalInfants =
+    rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).infants, 0) ||
+    topLevelOccAndPets.infants;
+  const totalPetsCount =
+    Math.max(
+      rooms.reduce((sum, r) => sum + resolveChannexOccupancyAndPets(r, rooms.length === 1 ? attrs : {}, Array.isArray(r.guests) ? r.guests : [], []).petCount, 0),
+      topLevelOccAndPets.petCount
+    );
 
   if (rawPan && rawPan.length >= 12 && !rawPan.includes("*") && !rawPan.includes("•")) {
     try {
@@ -2107,6 +2579,13 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       String(r.guest_name || r.guestName || "").trim() ||
       "";
 
+    const rOccAndPets = resolveChannexOccupancyAndPets(
+      r,
+      rooms.length === 1 ? attrs : { raw_message: attrs.raw_message, notes: r.notes || "" },
+      roomGuests,
+      [...rCharges, ...bookingLevelCharges]
+    );
+
     return {
       index: idx,
       roomTypeId: r.room_type_id ?? null,
@@ -2124,8 +2603,14 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
       checkoutDate: rCheckout,
       nights: rNights,
       amount: rAmount,
-      adults: Number(r.occupancy?.adults || 2),
-      children: Number(r.occupancy?.children || 0),
+      adults: rOccAndPets.adults,
+      children: rOccAndPets.children,
+      infants: rOccAndPets.infants,
+      guestCount: rOccAndPets.guestCount,
+      hasPet: rOccAndPets.hasPet,
+      petCount: rOccAndPets.petCount,
+      otaPetFeeInclusive: rOccAndPets.otaPetFeeInclusive,
+      otaPetFeeExclusive: rOccAndPets.otaPetFeeExclusive,
       days: r.days || {},
       cleaningFee: rCleaningFee,
       cleaningFeeExclusive: rCleaningFeeExclusive,
@@ -2201,6 +2686,12 @@ export function normalizeChannexBookingRevision(rawPayload, db = null) {
     nights,
     adults: totalAdults,
     children: totalChildren,
+    infants: totalInfants,
+    guestCount: Math.max(1, totalAdults + totalChildren + totalInfants),
+    hasPet: totalPetsCount > 0 || Boolean(primaryNormalizedRoom?.hasPet),
+    petCount: Math.max(totalPetsCount, Number(primaryNormalizedRoom?.petCount || 0)),
+    otaPetFeeInclusive: primaryNormalizedRoom ? Number(primaryNormalizedRoom.otaPetFeeInclusive || 0) : topLevelOccAndPets.otaPetFeeInclusive,
+    otaPetFeeExclusive: primaryNormalizedRoom ? Number(primaryNormalizedRoom.otaPetFeeExclusive || 0) : topLevelOccAndPets.otaPetFeeExclusive,
     ratePlanId,
     parentRatePlanId: primaryParentRatePlanId || null,
     includeBreakfast,
@@ -3530,7 +4021,25 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
     if (normalized.parentRatePlanId) existing.parentRatePlanId = normalized.parentRatePlanId;
     existing.adults = Number(normalized.adults || 1);
     existing.children = Number(normalized.children || 0);
-    existing.guestCount = existing.adults + existing.children;
+    existing.infants = Number(normalized.infants || 0);
+    existing.guestCount = Math.max(1, existing.adults + existing.children + existing.infants);
+    existing.guestsCount = existing.guestCount;
+    existing.numGuests = existing.guestCount;
+    if (normalized.hasPet && Number(normalized.petCount || 0) > 0 && !existing.hasPet) {
+      const petModRes = applyAutoPendingPetFeeToReservation(db, existing, {
+        petCount: Number(normalized.petCount || 1),
+        nights: activeNightsCount,
+        otaPetFeeInclusive: Number(normalized.otaPetFeeInclusive || 0),
+        source: "ota_modification_pet_auto"
+      });
+      if (petModRes.applied && (existing.guestPhone || existing.guestEmail)) {
+        Promise.resolve(
+          ensurePixAndDispatchPendingPetFeeForReservation(db, existing, {
+            baseUrl: options?.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br"
+          })
+        ).catch(() => {});
+      }
+    }
     if (normalized.channexRevisionId) {
       existing.channexRevisionId = normalized.channexRevisionId;
     }
@@ -3652,7 +4161,25 @@ export function handleOtaModification({ db, normalized, alertsManager = null, op
     if (normalized.parentRatePlanId) existing.parentRatePlanId = normalized.parentRatePlanId;
     existing.adults = Number(normalized.adults || 1);
     existing.children = Number(normalized.children || 0);
-    existing.guestCount = existing.adults + existing.children;
+    existing.infants = Number(normalized.infants || 0);
+    existing.guestCount = Math.max(1, existing.adults + existing.children + existing.infants);
+    existing.guestsCount = existing.guestCount;
+    existing.numGuests = existing.guestCount;
+    if (normalized.hasPet && Number(normalized.petCount || 0) > 0 && !existing.hasPet) {
+      const petModRes = applyAutoPendingPetFeeToReservation(db, existing, {
+        petCount: Number(normalized.petCount || 1),
+        nights: activeNightsCount,
+        otaPetFeeInclusive: Number(normalized.otaPetFeeInclusive || 0),
+        source: "ota_modification_pet_auto"
+      });
+      if (petModRes.applied && (existing.guestPhone || existing.guestEmail)) {
+        Promise.resolve(
+          ensurePixAndDispatchPendingPetFeeForReservation(db, existing, {
+            baseUrl: options?.baseUrl || db?.settings?.baseUrl || "https://corpflats.com.br"
+          })
+        ).catch(() => {});
+      }
+    }
     if (normalized.channexRevisionId) {
       existing.channexRevisionId = normalized.channexRevisionId;
     }
@@ -4483,6 +5010,11 @@ export async function processIncomingOTA(rawPayload, options = {}) {
     const roomOtaCode = roomSpec.otaReservationCode || normalized.otaReservationCode || null;
     const rAdultsCount = Math.max(1, Number(roomSpec.adults || 1));
     const rChildrenCount = Math.max(0, Number(roomSpec.children || 0));
+    const rInfantsCount = Math.max(0, Number(roomSpec.infants || 0));
+    const rTotalGuestsCount = Math.max(1, Number(roomSpec.guestCount || (rAdultsCount + rChildrenCount + rInfantsCount)));
+    const rPetCount = Math.max(0, Number(roomSpec.petCount ?? (i === 0 ? normalized.petCount : 0) ?? 0));
+    const rHasPet = Boolean(roomSpec.hasPet || rPetCount > 0 || (i === 0 && normalized.hasPet));
+    const rOtaPetFeeInclusive = Number(roomSpec.otaPetFeeInclusive ?? (i === 0 ? normalized.otaPetFeeInclusive : 0) ?? 0);
 
     // Em reservas multi-flat OTA, só pré-preenche nome do hóspede se a OTA trouxe um nome distinto por quarto;
     // caso contrário, marca como pendente de identificação pelo Solicitante via Portal do Pacote (/solicitante/PKG-...).
@@ -4590,9 +5122,14 @@ export async function processIncomingOTA(rawPayload, options = {}) {
       autoEmitInvoice: matchedCrmGuest?.autoEmitInvoice ? true : undefined,
       checkinDate: roomSpec.checkinDate,
       checkoutDate: roomSpec.checkoutDate,
-      guestCount: rAdultsCount + rChildrenCount,
+      guestCount: rTotalGuestsCount,
+      guestsCount: rTotalGuestsCount,
+      numGuests: rTotalGuestsCount,
       adults: rAdultsCount,
       children: rChildrenCount,
+      infants: rInfantsCount,
+      hasPet: rHasPet,
+      petCount: rHasPet ? Math.max(1, rPetCount) : 0,
       totalAmount: rTotal,
       dailyRate: roomSpec.nights > 0 ? Number((rTotal / roomSpec.nights).toFixed(2)) : rTotal,
       dailyRates: rDailyRates,
@@ -4678,6 +5215,15 @@ export async function processIncomingOTA(rawPayload, options = {}) {
           }
         }
       } catch (_) {}
+    }
+
+    if (rHasPet) {
+      applyAutoPendingPetFeeToReservation(db, newReservation, {
+        petCount: Math.max(1, rPetCount),
+        nights: roomSpec.nights || normalized.nights || 1,
+        otaPetFeeInclusive: rOtaPetFeeInclusive,
+        source: "ota_booking_pet_auto"
+      });
     }
 
     db.reservations.push(newReservation);
@@ -4934,6 +5480,22 @@ export async function processIncomingOTA(rawPayload, options = {}) {
             err?.message || err
           );
         });
+        if (createdRes.pendingPetFeeDispatchNeeded) {
+          Promise.resolve(
+            ensurePixAndDispatchPendingPetFeeForReservation(db, createdRes, {
+              baseUrl: resolvedBaseUrlInbox,
+              saveDatabase: saveDbFn,
+              triggerImmediateWhatsApp: triggerImmediateFn,
+              createInterPixCob: options?.createInterPixCob,
+              generateStaticPixPayload: options?.generateStaticPixPayload
+            })
+          ).catch((err) => {
+            console.warn(
+              `[WBP Inbox] Aviso ao disparar cobrança automática Taxa Pet (${createdRes?.code || createdRes?.id}):`,
+              err?.message || err
+            );
+          });
+        }
       }
     }
 

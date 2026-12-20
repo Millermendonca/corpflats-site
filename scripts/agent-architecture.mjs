@@ -5052,6 +5052,20 @@ export const atualizarDadosHospedeTool = {
           }
         }
 
+        // Fallback adicional: se a conversa já tem reservationCode vinculado (ex.: OTA recém-vinculada antes de salvar telefone na reserva), resolve diretamente!
+        if (!vehicleTargetRes && hasVehicleInputs && convObj?.reservationCode && Array.isArray(db.reservations)) {
+          const convCodeNorm = normTextSimple(convObj.reservationCode);
+          if (convCodeNorm) {
+            const convLinkedRes = db.reservations.find((r) => {
+              if (!isReservationActiveOrFuture(r, todayIsoVeh, nowMsVeh)) return false;
+              return normTextSimple(r.code || r.reservationCode || '') === convCodeNorm;
+            });
+            if (convLinkedRes) {
+              vehicleTargetRes = convLinkedRes;
+            }
+          }
+        }
+
         if (vehicleTargetRes && senderDigitsForVeh && Array.isArray(vehicleTargetRes.guests)) {
           const compIdx = vehicleTargetRes.guests.findIndex((g) => phonesMatch(g?.phone || g?.whatsapp, senderDigitsForVeh));
           if (compIdx >= 0 && !(Number(args.indice_hospede_alvo) > 0)) {

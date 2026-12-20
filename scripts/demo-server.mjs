@@ -25653,6 +25653,7 @@ globalThis.__corpflatsAppendMessageToConversation = (opts = {}) =>
   appendMessageToConversation(db, opts);
 globalThis.__corpflatsCheckZapiPhoneExists = (phone, zapiCfg = null) =>
   checkZapiPhoneExists(phone, zapiCfg || db?.zapiConfig);
+globalThis.generateStaticPixPayload = generateStaticPixPayload;
 globalThis.updateGuestPhoneAndResendInstructions = (params = {}) =>
   updateGuestPhoneAndResendInstructions(db, params, {
     checkZapiPhoneExists,
@@ -25667,6 +25668,10 @@ globalThis.updateGuestPhoneAndResendInstructions = (params = {}) =>
     wrapEmailTemplate,
     addReservationAuditLog,
     dispatchCatchUpGuestRulerMessages,
+    consumePendingVehicleForPhone,
+    triggerImmediateWhatsApp,
+    createInterPixCob,
+    generateStaticPixPayload,
     scheduleUpcomingReservationTriggers: (d) => scheduleUpcomingReservationTriggers(d, saveDatabase),
     saveDatabase,
     baseUrl: "https://corpflats.com.br"
@@ -53705,6 +53710,28 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
         amount: Number(item.twinFee)
       });
     }
+    const itemHasPetFlag = Boolean(item.hasPet || Number(item.petCount) > 0 || Number(item.petFee) > 0 || itemCharges.some((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+    const itemPetCountResolved = itemHasPetFlag ? Math.max(1, Number(item.petCount) || 1) : 0;
+    if (itemHasPetFlag && !itemCharges.some((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))) {
+      const unitPetFeePkg = Number(db.tariffSettings?.petFeeNet ?? db.tariffSettings?.petFee ?? db.siteConfig?.petPolicy?.feeAmount ?? 40) || 40;
+      const petFeeTypePkg = String(db.siteConfig?.petPolicy?.feeType || "per_stay").toLowerCase();
+      const autoPetAmtPkg = Number(item.petFee) > 0
+        ? Number(item.petFee)
+        : Number(((petFeeTypePkg === "per_night" ? unitPetFeePkg * nightsCount : unitPetFeePkg) * itemPetCountResolved).toFixed(2));
+      itemCharges.push({
+        id: `charge_pet_${idx}_${Date.now()}`,
+        type: "pet",
+        title: itemPetCountResolved > 1 ? `Taxa Pet (${itemPetCountResolved} cães)` : "Taxa Pet",
+        amount: autoPetAmtPkg,
+        notes: "Cobrança automática — reserva com Pet"
+      });
+    }
+    const itemPetFeeSum = Number(
+      itemCharges
+        .filter((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))
+        .reduce((s, c) => s + (Number(c.amount) || 0), 0)
+        .toFixed(2)
+    );
     let chargesSum = itemCharges.reduce((s, c) => s + (Number(c.amount) || 0), 0);
 
     let itemDailyRates = [];
@@ -53781,6 +53808,9 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       includeBreakfast: includeBf,
       twinBeds: wantTwin,
       extraMattress: Boolean(rawExtraMattress || occ >= 3),
+      hasPet: itemHasPetFlag,
+      petCount: itemPetCountResolved,
+      petFee: itemPetFeeSum,
       charges: itemCharges,
       dailyRates: itemDailyRates,
       dailyRate: nightsCount > 0 ? Math.round((ratesSum / nightsCount) * 100) / 100 : ratesSum,
@@ -54649,6 +54679,9 @@ async function createMultiFlatPackageFromPayload(payload = {}, ctx = {}) {
       dailyRates: draft.dailyRates,
       charges: draft.charges,
       cleaningFee: draft.charges.filter((c) => c.type === "cleaning").reduce((s, c) => s + (Number(c.amount) || 0), 0),
+      hasPet: Boolean(draft.hasPet || draft.charges.some((c) => c.type === "pet")),
+      petCount: draft.hasPet ? Math.max(1, Number(draft.petCount) || 1) : 0,
+      petFee: Number(draft.charges.filter((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))).reduce((s, c) => s + (Number(c.amount) || 0), 0).toFixed(2)),
       totalAmount: unitTotal,
       cardTotalAmount: computeCardAmountFromPix(unitTotal),
       paidAmount: unitPaid,
@@ -55539,6 +55572,28 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
         amount: Number(c.amount) || 0,
         ...(c.notes ? { notes: String(c.notes) } : {})
       }));
+    const itemHasPetFlag = Boolean(item.hasPet || Number(item.petCount) > 0 || Number(item.petFee) > 0 || itemCharges.some((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+    const itemPetCountResolved = itemHasPetFlag ? Math.max(1, Number(item.petCount) || 1) : 0;
+    if (itemHasPetFlag && !itemCharges.some((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))) {
+      const unitPetFeePkgUpd = Number(db.tariffSettings?.petFeeNet ?? db.tariffSettings?.petFee ?? db.siteConfig?.petPolicy?.feeAmount ?? 40) || 40;
+      const petFeeTypePkgUpd = String(db.siteConfig?.petPolicy?.feeType || "per_stay").toLowerCase();
+      const autoPetAmtPkgUpd = Number(item.petFee) > 0
+        ? Number(item.petFee)
+        : Number(((petFeeTypePkgUpd === "per_night" ? unitPetFeePkgUpd * nightsCount : unitPetFeePkgUpd) * itemPetCountResolved).toFixed(2));
+      itemCharges.push({
+        id: `charge_pet_${idx}_${Date.now()}`,
+        type: "pet",
+        title: itemPetCountResolved > 1 ? `Taxa Pet (${itemPetCountResolved} cães)` : "Taxa Pet",
+        amount: autoPetAmtPkgUpd,
+        notes: "Cobrança automática — reserva com Pet"
+      });
+    }
+    const itemPetFeeSum = Number(
+      itemCharges
+        .filter((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))
+        .reduce((s, c) => s + (Number(c.amount) || 0), 0)
+        .toFixed(2)
+    );
     const chargesSum = itemCharges.reduce((s, c) => s + (Number(c.amount) || 0), 0);
 
     let itemDailyRates = [];
@@ -55577,6 +55632,9 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       includeBreakfast: includeBf,
       twinBeds: wantTwin,
       extraMattress: Boolean(rawExtraMattress || occ >= 3),
+      hasPet: itemHasPetFlag,
+      petCount: itemPetCountResolved,
+      petFee: itemPetFeeSum,
       charges: itemCharges,
       dailyRates: itemDailyRates,
       dailyRate: nightsCount > 0 ? Math.round((ratesSum / nightsCount) * 100) / 100 : ratesSum,
@@ -56283,6 +56341,9 @@ async function updateMultiFlatPackageFromPayload(packageIdOrCode, payload = {}, 
       dailyRates: draft.dailyRates,
       charges: draft.charges,
       cleaningFee: draft.charges.filter((c) => c.type === "cleaning").reduce((s, c) => s + (Number(c.amount) || 0), 0),
+      hasPet: Boolean(draft.hasPet || draft.charges.some((c) => c.type === "pet")),
+      petCount: draft.hasPet ? Math.max(1, Number(draft.petCount) || 1) : 0,
+      petFee: Number(draft.charges.filter((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))).reduce((s, c) => s + (Number(c.amount) || 0), 0).toFixed(2)),
       totalAmount: unitTotal,
       totalPrice: unitTotal,
       cardTotalAmount: computeCardAmountFromPix(unitTotal),
@@ -57990,6 +58051,36 @@ app.post("/api/pms/reservations", async (req, res) => {
       amount: Number(req.body.cleaningFee)
     });
   }
+  const hasPetOnCreate = Boolean(
+    req.body.hasPet ||
+    Number(req.body.petCount) > 0 ||
+    Number(req.body.petFee) > 0 ||
+    normalizedCharges.some(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))))
+  );
+  const petCountOnCreate = hasPetOnCreate ? Math.max(1, Number(req.body.petCount) || 1) : 0;
+  if (hasPetOnCreate && !normalizedCharges.some(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))))) {
+    const createNightsForPet = (checkinDate && checkoutDate)
+      ? Math.max(1, Math.round((new Date(checkoutDate + "T12:00:00Z").getTime() - new Date(checkinDate + "T12:00:00Z").getTime()) / 86400000))
+      : 1;
+    const unitPetFeeCreate = Number(db.tariffSettings?.petFeeNet ?? db.tariffSettings?.petFee ?? db.siteConfig?.petPolicy?.feeAmount ?? 40) || 40;
+    const petFeeTypeCreate = String(db.siteConfig?.petPolicy?.feeType || "per_stay").toLowerCase();
+    const resolvedAutoPetFee = Number(req.body.petFee) > 0
+      ? Number(req.body.petFee)
+      : Number(((petFeeTypeCreate === "per_night" ? unitPetFeeCreate * createNightsForPet : unitPetFeeCreate) * petCountOnCreate).toFixed(2));
+    normalizedCharges.push({
+      id: `charge_pet_${Date.now()}`,
+      type: "pet",
+      title: petCountOnCreate > 1 ? `Taxa Pet (${petCountOnCreate} cães)` : "Taxa Pet",
+      amount: resolvedAutoPetFee,
+      notes: "Cobrança automática — reserva com Pet"
+    });
+  }
+  const petFeeOnCreate = Number(
+    normalizedCharges
+      .filter(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))))
+      .reduce((sum, c) => sum + (Number(c.amount) || 0), 0)
+      .toFixed(2)
+  );
   const chargesSumOnCreate = normalizedCharges.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
   const cleaningFeeOnCreate = normalizedCharges
     .filter(c => c.type === "cleaning")
@@ -58836,6 +58927,9 @@ app.post("/api/pms/reservations", async (req, res) => {
     dailyRates: normalizedDailyRates,
     charges: normalizedCharges,
     cleaningFee: cleaningFeeOnCreate,
+    hasPet: hasPetOnCreate,
+    petCount: petCountOnCreate,
+    petFee: petFeeOnCreate,
     totalAmount: finalTotalAmount,
     ...(() => {
       const createCardTmp = { totalAmount: finalTotalAmount, paidAmount: resolvedPaidAmount };
@@ -59020,8 +59114,27 @@ app.post("/api/pms/reservations", async (req, res) => {
 
   const baseUrl = `${req.protocol}://${req.get("host")}`.replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
   const initialPendingAmt = Math.max(0, Math.round(((Number(newReservation.totalAmount) || 0) - (Number(newReservation.paidAmount) || 0)) * 100) / 100);
+  const hasPendingPetFeeOnCreate = Boolean(
+    hasPetOnCreate &&
+    petFeeOnCreate > 0.01 &&
+    resolvedStatus !== "pre_reserva" &&
+    initialPendingAmt > 0.01 &&
+    !isB2b &&
+    !newReservation.isFaturadoBoleto &&
+    !isFaturadoBoletoMethod(newReservation.paymentMethod)
+  );
 
-  if (!isOta && !isB2b && !newReservation.isFaturadoBoleto && !isFaturadoBoletoMethod(newReservation.paymentMethod) && !newReservation.pixCopiaECola && initialPendingAmt > 0) {
+  // Sincroniza flag/tag Pet no CRM do hóspede se vinculado
+  if (hasPetOnCreate && Array.isArray(db.guests) && newReservation.guestId) {
+    const crmPetG = db.guests.find(g => g && Number(g.id) === Number(newReservation.guestId));
+    if (crmPetG) {
+      crmPetG.hasPet = true;
+      if (!Array.isArray(crmPetG.tags)) crmPetG.tags = [];
+      if (!crmPetG.tags.includes("Pet")) crmPetG.tags.push("Pet");
+    }
+  }
+
+  if ((!isOta || hasPendingPetFeeOnCreate) && !isB2b && !newReservation.isFaturadoBoleto && !isFaturadoBoletoMethod(newReservation.paymentMethod) && !newReservation.pixCopiaECola && initialPendingAmt > 0) {
     const recipsForPix = getReservationRecipients(newReservation, db);
     const pixDebtorName = isGuestPending
       ? (recipsForPix.requester?.name || newReservation.companyName || "Solicitante CorpFlats")
@@ -59030,7 +59143,7 @@ app.post("/api/pms/reservations", async (req, res) => {
     try {
       const pixResult = await createInterPixCob({
         amount: initialPendingAmt,
-        description: `Reserva CorpFlats ${newReservation.code}`,
+        description: hasPendingPetFeeOnCreate ? `Taxa Pet Reserva CorpFlats ${newReservation.code}` : `Reserva CorpFlats ${newReservation.code}`,
         debtorName: pixDebtorName,
         debtorDocument: pixDebtorDoc,
         reservationCode: newReservation.code
@@ -59053,6 +59166,58 @@ app.post("/api/pms/reservations", async (req, res) => {
       newReservation.pixChargedAmount = initialPendingAmt;
     }
     saveDatabase();
+  }
+
+  if (hasPendingPetFeeOnCreate) {
+    const petChargesCreated = (newReservation.charges || []).filter(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+    const nowPetIso = new Date().toISOString();
+    newReservation.pendingStayExtension = {
+      txid: newReservation.pixTxId || null,
+      pixCopiaECola: newReservation.pixCopiaECola || "",
+      amount: initialPendingAmt,
+      extraNights: 0,
+      addedDates: [],
+      addedDailyRates: [],
+      addedRatesTotal: 0,
+      addedCharges: petChargesCreated.map(c => ({ id: c.id, type: "pet", title: c.title || "Taxa Pet", amount: Number(c.amount) || 0 })),
+      addedChargesTotal: petFeeOnCreate,
+      addedCleaningFee: 0,
+      oldFlatId: newReservation.flatId,
+      oldFlatNumber: newReservation.flatNumber,
+      oldCheckinDate: newReservation.checkinDate,
+      oldCheckoutDate: newReservation.checkoutDate,
+      newCheckinDate: newReservation.checkinDate,
+      newCheckoutDate: newReservation.checkoutDate,
+      oldTotalAmount: Math.max(0, Number(((Number(newReservation.totalAmount) || 0) - petFeeOnCreate).toFixed(2))),
+      newTotalAmount: Number(newReservation.totalAmount) || 0,
+      oldPaidAmount: Number(newReservation.paidAmount) || 0,
+      oldPaymentStatus: Number(newReservation.paidAmount) > 0 ? "pago_total" : "pendente",
+      oldChannel: newReservation.channel || "",
+      alreadyAppliedToReservation: true,
+      isPreReservationHold: false,
+      extensionHoldMode: "charge_only",
+      expiresAt: null,
+      changes: [{ field: "charges", label: petChargesCreated[0]?.title || "Taxa Pet", oldValue: "Sem Taxa Pet", newValue: `R$ ${petFeeOnCreate.toFixed(2).replace(".", ",")}` }],
+      requestedAt: nowPetIso,
+      updatedAt: nowPetIso,
+      status: "pending_payment",
+      source: "pms_create_pet_auto"
+    };
+    const hasContactForPetNow = Boolean(String(newReservation.guestPhone || "").trim() || String(newReservation.guestEmail || "").trim());
+    if (hasContactForPetNow) {
+      newReservation.pendingPetFeeDispatchNeeded = false;
+      newReservation.pendingPetFeeDispatchedAt = nowPetIso;
+      saveDatabase();
+      triggerImmediateWhatsApp(db, saveDatabase, "additional_daily_pending", {
+        ...newReservation,
+        _changesContext: newReservation.pendingStayExtension.changes
+      }, baseUrl).catch(err => {
+        console.warn("[WhatsApp Trigger] Erro ao disparar cobrança automática de Taxa Pet na criação:", err?.message || err);
+      });
+    } else {
+      newReservation.pendingPetFeeDispatchNeeded = true;
+      saveDatabase();
+    }
   }
 
   if (resolvedStatus === "pre_reserva") {
@@ -61612,6 +61777,46 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     .reduce((acc, c) => acc + (Number(c.amount) || 0), 0);
   r.cleaningFee = Math.round(syncedCleaningChargesSum * 100) / 100;
 
+  // Normalização automática de PET / Taxa Pet na edição (selecionou PET -> acrescenta Taxa Pet canônica como pendente!)
+  const hasPetChargeAlreadyOnPut = r.charges.some(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+  if (req.body.hasPet === true) {
+    const reqPetCountPut = Math.max(1, Number(req.body.petCount ?? r.petCount ?? 1) || 1);
+    const putNightsForPet = (r.checkinDate && r.checkoutDate)
+      ? Math.max(1, Math.round((new Date(r.checkoutDate + "T12:00:00Z").getTime() - new Date(r.checkinDate + "T12:00:00Z").getTime()) / 86400000))
+      : 1;
+    const unitPetFeePut = Number(db.tariffSettings?.petFeeNet ?? db.tariffSettings?.petFee ?? db.siteConfig?.petPolicy?.feeAmount ?? 40) || 40;
+    const petFeeTypePut = String(db.siteConfig?.petPolicy?.feeType || "per_stay").toLowerCase();
+    const canonicalPetFeePut = Number(req.body.petFee) > 0
+      ? Number(req.body.petFee)
+      : Number(((petFeeTypePut === "per_night" ? unitPetFeePut * putNightsForPet : unitPetFeePut) * reqPetCountPut).toFixed(2));
+    if (!hasPetChargeAlreadyOnPut) {
+      r.charges.push({
+        id: `charge_pet_${r.id || Date.now()}`,
+        type: "pet",
+        title: reqPetCountPut > 1 ? `Taxa Pet (${reqPetCountPut} cães)` : "Taxa Pet",
+        amount: canonicalPetFeePut,
+        notes: "Cobrança automática — reserva com Pet"
+      });
+    }
+    r.hasPet = true;
+    r.petCount = reqPetCountPut;
+  } else if (req.body.hasPet === false && !Array.isArray(req.body.charges)) {
+    r.charges = r.charges.filter(c => !(c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))));
+    r.hasPet = false;
+    r.petCount = 0;
+  }
+  const syncedPetChargesSum = r.charges
+    .filter(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))))
+    .reduce((acc, c) => acc + (Number(c.amount) || 0), 0);
+  r.petFee = Math.round(syncedPetChargesSum * 100) / 100;
+  if (r.petFee > 0.01) {
+    r.hasPet = true;
+    r.petCount = Math.max(1, Number(req.body.petCount ?? r.petCount ?? 1) || 1);
+  } else if (req.body.hasPet === false || (Array.isArray(req.body.charges) && req.body.hasPet === undefined && !hasPetChargeAlreadyOnPut)) {
+    r.hasPet = false;
+    r.petCount = 0;
+  }
+
   const extraChargesSum = Array.isArray(r.charges)
     ? r.charges.reduce((acc, c) => acc + (Number(c.amount) || 0), 0)
     : (Number(r.cleaningFee) || 0);
@@ -62026,6 +62231,13 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       ? oldChargesBeforeEdit.reduce((acc, c) => acc + (Number(c?.amount) || 0), 0)
       : oldCleaningFeeBeforeEdit;
     const hasAddedChargesOnOtaPut = extraChargesSum > oldChargesSumOnPut + 0.01;
+    const hasUnpaidNewChargeOnOtaPut = Boolean(
+      hasAddedChargesOnOtaPut &&
+      currentTot > 0 &&
+      totalPaymentsReceived < currentTot - 0.01 &&
+      (explicitPaymentsSumOnPut === null || explicitPaymentsSumOnPut < currentTot - 0.01) &&
+      (req.body.paidAmount === undefined || Number(req.body.paidAmount) < currentTot - 0.01)
+    );
     const explicitPartialPaidAmt = req.body.paidAmount !== undefined && Number(req.body.paidAmount) > 0 && Number(req.body.paidAmount) < currentTot - 0.01 && (hasDirectDailyRateInOta || hasAddedChargesOnOtaPut || explicitExtHoldRequested || explicitPartialStatus || addedOtaRatesSum === 0);
     const explicitPartialPaymentsList = explicitPaymentsSumOnPut !== null && explicitPaymentsSumOnPut > 0 && explicitPaymentsSumOnPut < currentTot - 0.01 && (hasDirectDailyRateInOta || hasAddedChargesOnOtaPut || explicitExtHoldRequested || explicitPartialStatus || (currentTot > oldTotalAmount + 0.01 && addedOtaRatesSum === 0));
     const extendedStayWithoutFullPayment = Boolean(
@@ -62034,7 +62246,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       currentTot > oldPaidAmount + addedOtaRatesSum + 0.01 &&
       ((nightsChangedOnEdit && newNightsCount > oldNightsCount) || hasAddedChargesOnOtaPut || explicitExtHoldRequested) &&
       (hasDirectDailyRateInOta || addedDirectRatesSum > 0 || hasAddedChargesOnOtaPut || explicitExtHoldRequested || (!Array.isArray(req.body.dailyRates) && explicitPartialStatus)) &&
-      req.body.paymentStatus !== "pago_total" &&
+      (hasUnpaidNewChargeOnOtaPut || req.body.paymentStatus !== "pago_total") &&
       (req.body.paidAmount === undefined || Number(req.body.paidAmount) <= oldPaidAmount + addedOtaRatesSum + 0.01) &&
       (explicitPaymentsSumOnPut === null || explicitPaymentsSumOnPut <= oldPaidAmount + addedOtaRatesSum + 0.01)
     );
@@ -62048,9 +62260,9 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     );
 
     hasOtaPartialPendingExtension = Boolean(
-      !isFullyPaidOnPut &&
+      !isFullyPaidByPayments &&
       currentTot > 0 &&
-      ((hasDirectDailyRateInOta && totalPaymentsReceived < currentTot - 0.01) || explicitPartialStatus || explicitPartialPaidAmt || explicitPartialPaymentsList || extendedStayWithoutFullPayment || alreadyHadPartialExtension)
+      (hasUnpaidNewChargeOnOtaPut || (!isFullyPaidOnPut && ((hasDirectDailyRateInOta && totalPaymentsReceived < currentTot - 0.01) || explicitPartialStatus || explicitPartialPaidAmt || explicitPartialPaymentsList || extendedStayWithoutFullPayment || alreadyHadPartialExtension)))
     );
 
     if (hasOtaPartialPendingExtension) {
@@ -62414,6 +62626,11 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     if (req.body.autoEmitInvoice !== undefined) {
       matchedGuest.autoEmitInvoice = r.autoEmitInvoice;
     }
+    if (r.hasPet) {
+      matchedGuest.hasPet = true;
+      if (!Array.isArray(matchedGuest.tags)) matchedGuest.tags = [];
+      if (!matchedGuest.tags.includes("Pet")) matchedGuest.tags.push("Pet");
+    }
   }
 
   if (req.body.guestPhone !== undefined) {
@@ -62430,6 +62647,32 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   }
   if (!r.guestPhone && !r.guestPending && (r.guestName?.toLowerCase().includes("miller") || r.guestDocument?.replace(/\D/g, "") === "12585736792")) {
     r.guestPhone = "22998505276";
+  }
+
+  // Consome veículo pré-capturado via WhatsApp quando o telefone é vinculado/atualizado na edição da reserva!
+  if (r.guestPhone && !r.vehicle?.plate && (!req.body.vehicle || !req.body.vehicle.plate)) {
+    try {
+      const pendingVehPut = consumePendingVehicleForPhone(db, r.guestPhone, {
+        guestId: r.guestId || matchedGuest?.id || null,
+        guestName: r.guestName || ""
+      });
+      if (pendingVehPut?.plate) {
+        r.vehicle = { ...pendingVehPut, updatedAt: new Date().toISOString() };
+        r.vehiclePlate = pendingVehPut.plate;
+        r.vehicleBrand = pendingVehPut.brand || "";
+        r.vehicleModel = pendingVehPut.model || "";
+        r.vehicleColor = pendingVehPut.color || "";
+        if (Array.isArray(r.guests) && r.guests[0]) {
+          r.guests[0].vehicle = { ...r.vehicle };
+        }
+        if (typeof triggerGarageEmailNotification === "function") {
+          triggerGarageEmailNotification(db, saveDatabase, r, r.vehicle, {
+            trigger: "pms_edit_phone_linked_pending_vehicle",
+            source: "PMS Edição (Veículo Pré-Capturado WhatsApp)"
+          });
+        }
+      }
+    } catch (_) {}
   }
 
   if (req.body.guestEmail !== undefined) {
@@ -64055,6 +64298,85 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         }).catch(err => {
           console.warn(`[WhatsApp Catch-Up] Erro ao disparar régua inicial para ${r.code}:`, err.message);
         });
+      }
+
+      // Se a reserva também possui saldo pendente de Taxa Pet/adicional (ex.: Airbnb com Pet que acabou de receber telefone,
+      // ou operador adicionou telefone + Taxa Pet juntos), garante PIX e dispara a cobrança automática!
+      if (
+        pendingAmt > 0.01 &&
+        !isB2bChannel &&
+        !isFaturadoPut &&
+        !isCollectAtCheckinPut &&
+        (r.pendingPetFeeDispatchNeeded || hadPendingIncrease || r.pendingStayExtension?.status === "pending_payment")
+      ) {
+        (async () => {
+          try {
+            if (!r.pixCopiaECola || isPixPayloadStaleForAmount(r, pendingAmt)) {
+              try {
+                const pixPetRes = await createInterPixCob({
+                  amount: pendingAmt,
+                  description: r.hasPet ? `Taxa Pet Reserva CorpFlats ${r.code}` : `Reserva CorpFlats ${r.code}`,
+                  debtorName: r.guestName || "Hóspede CorpFlats",
+                  debtorDocument: r.guestDocument || r.document || "",
+                  reservationCode: r.code
+                });
+                r.pixTxId = pixPetRes.txid;
+                r.pixCopiaECola = pixPetRes.pixCopiaECola;
+                r.pixChargedAmount = pendingAmt;
+              } catch (_) {
+                const cleanTxId = buildReservationStaticPixTxId(r, pendingAmt);
+                r.pixTxId = cleanTxId;
+                r.pixCopiaECola = generateStaticPixPayload({
+                  pixKey: db.settings?.interConfig?.pixKey || DEFAULT_INTER_CONFIG.pixKey || "47964813000165",
+                  amount: pendingAmt,
+                  merchantName: "CORPFLATS LTDA",
+                  merchantCity: "CAMPOS DOS GOYTACAZES",
+                  txid: cleanTxId
+                });
+                r.pixChargedAmount = pendingAmt;
+              }
+            }
+            if (!r.pendingStayExtension || r.pendingStayExtension.status !== "pending_payment") {
+              const petChs = (r.charges || []).filter(c => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+              r.pendingStayExtension = {
+                txid: r.pixTxId || null,
+                pixCopiaECola: r.pixCopiaECola || "",
+                amount: pendingAmt,
+                extraNights: 0,
+                addedDates: [],
+                addedDailyRates: [],
+                addedRatesTotal: 0,
+                addedCharges: petChs.length > 0
+                  ? petChs.map(c => ({ id: c.id, type: "pet", title: c.title || "Taxa Pet", amount: Number(c.amount) || 0 }))
+                  : [{ type: "other", title: "Adicional", amount: pendingAmt }],
+                addedChargesTotal: pendingAmt,
+                oldTotalAmount: oldTotalAmount,
+                newTotalAmount: totalAmt,
+                oldPaidAmount: paidAmt,
+                alreadyAppliedToReservation: true,
+                isPreReservationHold: false,
+                extensionHoldMode: "charge_only",
+                expiresAt: null,
+                status: "pending_payment",
+                updatedAt: new Date().toISOString(),
+                source: "pms_phone_added_pending_charge"
+              };
+            } else {
+              r.pendingStayExtension.txid = r.pixTxId || r.pendingStayExtension.txid;
+              r.pendingStayExtension.pixCopiaECola = r.pixCopiaECola || r.pendingStayExtension.pixCopiaECola;
+              r.pendingStayExtension.amount = pendingAmt;
+            }
+            r.pendingPetFeeDispatchNeeded = false;
+            r.pendingPetFeeDispatchedAt = new Date().toISOString();
+            saveDatabase();
+            await triggerImmediateWhatsApp(db, saveDatabase, "additional_daily_pending", {
+              ...r,
+              _changesContext: r.pendingStayExtension?.changes || []
+            }, editBaseUrl);
+          } catch (petUnlockErr) {
+            console.warn(`[WhatsApp Trigger] Erro ao disparar additional_daily_pending após inclusão de telefone (${r.code}):`, petUnlockErr?.message || petUnlockErr);
+          }
+        })();
       }
 
       // Edição mista (telefone novo + mudança real de estadia/datas/flat/café):

@@ -1787,6 +1787,38 @@ export async function updateGuestPhoneAndResendInstructions(db, params = {}, dep
     }
   }
 
+  // Consome veículo pré-capturado via WhatsApp antes da vinculação do telefone na reserva (ex.: reserva Airbnb sem telefone prévio)
+  if (guestIndex === 1 && !r.vehicle?.plate) {
+    const consumeVehFn =
+      typeof deps.consumePendingVehicleForPhone === "function"
+        ? deps.consumePendingVehicleForPhone
+        : (typeof globalThis.consumePendingVehicleForPhone === "function" ? globalThis.consumePendingVehicleForPhone : null);
+    if (consumeVehFn) {
+      try {
+        const pendingVeh = consumeVehFn(db, normalizedPhone, {
+          guestId: r.guestId || null,
+          guestName: targetGuestName || r.guestName || ""
+        });
+        if (pendingVeh?.plate) {
+          r.vehicle = { ...pendingVeh, updatedAt: nowIso };
+          r.vehiclePlate = pendingVeh.plate;
+          r.vehicleBrand = pendingVeh.brand || "";
+          r.vehicleModel = pendingVeh.model || "";
+          r.vehicleColor = pendingVeh.color || "";
+          if (Array.isArray(r.guests) && r.guests[0]) {
+            r.guests[0].vehicle = { ...r.vehicle };
+          }
+          if (typeof globalThis.triggerGarageEmailNotification === "function") {
+            globalThis.triggerGarageEmailNotification(db, deps.saveDatabase, r, r.vehicle, {
+              trigger: "phone_linked_pending_vehicle",
+              source: "Vinculação de Telefone (Veículo Pré-Capturado WhatsApp)"
+            });
+          }
+        }
+      } catch (_) {}
+    }
+  }
+
   const auditEntry = {
     id: `log_gph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     action: "guest_phone_corrected",
@@ -1824,6 +1856,7 @@ export async function updateGuestPhoneAndResendInstructions(db, params = {}, dep
     stLower === "in_house";
   let whatsappDispatched = false;
   let resendResult = null;
+  let pendingPetFeeDispatched = false;
 
   if (isConfirmedOrActive && !deps.suppressExternalSend) {
     if (r.packageCode || r.packageId || typeof deps.dispatchCatchUpGuestRulerMessages !== "function") {
@@ -1843,6 +1876,82 @@ export async function updateGuestPhoneAndResendInstructions(db, params = {}, dep
       whatsappDispatched = Array.isArray(resendResult?.dispatchedStages) && resendResult.dispatchedStages.length > 0;
     }
 
+    // Se a reserva (ex.: Airbnb com Pet) tinha Taxa Pet pendente aguardando telefone, gera PIX e dispara a cobrança automática agora!
+    const pendingAmtNow = Math.max(0, Number(((Number(r.totalAmount) || 0) - (Number(r.paidAmount) || 0)).toFixed(2)));
+    const hasPendingPetChargeNow = Boolean(
+      guestIndex === 1 &&
+      pendingAmtNow > 0.01 &&
+      (r.pendingPetFeeDispatchNeeded || (r.hasPet && r.pendingStayExtension?.status === "pending_payment" && !r.pendingPetFeeDispatchedAt))
+    );
+    if (hasPendingPetChargeNow) {
+      const createPixFn =
+        typeof deps.createInterPixCob === "function"
+          ? deps.createInterPixCob
+          : (typeof globalThis.createInterPixCob === "function" ? globalThis.createInterPixCob : null);
+      const staticPixFn =
+        typeof deps.generateStaticPixPayload === "function"
+          ? deps.generateStaticPixPayload
+          : (typeof globalThis.generateStaticPixPayload === "function" ? globalThis.generateStaticPixPayload : null);
+      const triggerImmediateFn =
+        typeof deps.triggerImmediateWhatsApp === "function"
+          ? deps.triggerImmediateWhatsApp
+          : (typeof globalThis.triggerImmediateWhatsApp === "function" ? globalThis.triggerImmediateWhatsApp : null);
+      try {
+        if (!r.pixCopiaECola || Math.abs(Number(r.pixChargedAmount || 0) - pendingAmtNow) > 0.01) {
+          let pixOk = false;
+          if (createPixFn) {
+            try {
+              const pixRes = await createPixFn({
+                amount: pendingAmtNow,
+                description: `Taxa Pet Reserva CorpFlats ${r.code}`,
+                debtorName: r.guestName || "Hóspede CorpFlats",
+                debtorDocument: r.guestDocument || r.document || "",
+                reservationCode: r.code
+              });
+              if (pixRes?.pixCopiaECola) {
+                r.pixTxId = pixRes.txid || r.pixTxId;
+                r.pixCopiaECola = pixRes.pixCopiaECola;
+                r.pixChargedAmount = pendingAmtNow;
+                pixOk = true;
+              }
+            } catch (_) {}
+          }
+          if (!pixOk && staticPixFn) {
+            const cleanTxId = `PET${String(r.code || r.id || Date.now()).replace(/[^A-Za-z0-9]/g, "").slice(-16)}${String(Math.round(pendingAmtNow * 100)).slice(-4)}`.slice(0, 25);
+            r.pixTxId = cleanTxId;
+            r.pixCopiaECola = staticPixFn({
+              pixKey: db?.settings?.interConfig?.pixKey || "47964813000165",
+              amount: pendingAmtNow,
+              merchantName: "CORPFLATS LTDA",
+              merchantCity: "CAMPOS DOS GOYTACAZES",
+              txid: cleanTxId
+            });
+            r.pixChargedAmount = pendingAmtNow;
+          }
+          if (r.pendingStayExtension) {
+            r.pendingStayExtension.txid = r.pixTxId || null;
+            r.pendingStayExtension.pixCopiaECola = r.pixCopiaECola || "";
+            r.pendingStayExtension.amount = pendingAmtNow;
+          }
+        }
+        r.pendingPetFeeDispatchNeeded = false;
+        r.pendingPetFeeDispatchedAt = nowIso;
+        if (typeof deps.saveDatabase === "function") deps.saveDatabase("pending_pet_fee_dispatched");
+        if (triggerImmediateFn) {
+          await Promise.resolve(
+            triggerImmediateFn(
+              db,
+              deps.saveDatabase,
+              "additional_daily_pending",
+              { ...r, _changesContext: r.pendingStayExtension?.changes || [] },
+              effectiveBaseUrl
+            )
+          );
+          pendingPetFeeDispatched = true;
+        }
+      } catch (_) {}
+    }
+
     if (typeof deps.scheduleUpcomingReservationTriggers === "function") {
       try {
         deps.scheduleUpcomingReservationTriggers(db, deps.saveDatabase);
@@ -1859,6 +1968,7 @@ export async function updateGuestPhoneAndResendInstructions(db, params = {}, dep
     oldPhone,
     newPhone: normalizedPhone,
     whatsappDispatched,
+    pendingPetFeeDispatched,
     resendResult
   };
 }

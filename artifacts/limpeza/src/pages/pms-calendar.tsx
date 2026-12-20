@@ -967,6 +967,8 @@ export interface FlatReservationFormItem {
   isFlatLocked: boolean;
   flatLockReason: string;
   earlyCheckinAuthorized: boolean;
+  hasPet: boolean;
+  petCount: number;
   forceOverbooking: boolean;
   specialRequests: string;
   receptionNotes: string;
@@ -1126,6 +1128,8 @@ export function createDefaultFlatReservationItem(
     isFlatLocked: overrides.isFlatLocked ?? false,
     flatLockReason: overrides.flatLockReason ?? "",
     earlyCheckinAuthorized: overrides.earlyCheckinAuthorized ?? false,
+    hasPet: overrides.hasPet ?? (Array.isArray(overrides.charges) && overrides.charges.some((c) => c.type === "pet")),
+    petCount: overrides.petCount ?? (overrides.hasPet ? 1 : 0),
     forceOverbooking: overrides.forceOverbooking ?? false,
     specialRequests: overrides.specialRequests ?? "",
     receptionNotes: overrides.receptionNotes ?? "",
@@ -1374,6 +1378,9 @@ interface FlatReservationCardProps {
   onAddChargeForFlat: (uid: string, type: ReservationChargeItem["type"], title: string, amount: number) => void;
   onUpdateChargeForFlat: (uid: string, chargeId: string, field: "title" | "amount" | "type", val: any) => void;
   onRemoveChargeForFlat: (uid: string, chargeId: string) => void;
+  onTogglePetForFlat: (uid: string, enabled: boolean, petCountOverride?: number) => void;
+  canonicalPetFeeAmount: number;
+  canonicalPetFeeType: "per_stay" | "per_night";
 }
 
 const FlatReservationCard = memo(function FlatReservationCard({
@@ -1433,6 +1440,9 @@ const FlatReservationCard = memo(function FlatReservationCard({
   onAddChargeForFlat,
   onUpdateChargeForFlat,
   onRemoveChargeForFlat,
+  onTogglePetForFlat,
+  canonicalPetFeeAmount,
+  canonicalPetFeeType,
 }: FlatReservationCardProps) {
   const docInputRef = useRef<HTMLInputElement>(null);
   const [pdfViewerOpen, setPdfViewerOpen] = useState(false);
@@ -2204,6 +2214,76 @@ const FlatReservationCard = memo(function FlatReservationCard({
           />
         </div>
       </div>
+
+      {/* Reserva com Pet -> Acrescenta Taxa Pet canônica como pendente e dispara cobrança automática ao salvar */}
+      {(() => {
+        const petNights = Math.max(1, flat.dailyRates?.length || 1);
+        const petCountActive = Math.max(1, Number(flat.petCount) || 1);
+        const computedPetFeePreview = Number(
+          (canonicalPetFeeType === "per_night"
+            ? canonicalPetFeeAmount * petNights * petCountActive
+            : canonicalPetFeeAmount * petCountActive
+          ).toFixed(2)
+        );
+        const existingPetChargeSum = flat.charges
+          .filter((c) => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")))
+          .reduce((acc, c) => acc + (Number(c.amount) || 0), 0);
+        const displayPetFee = existingPetChargeSum > 0 ? existingPetChargeSum : computedPetFeePreview;
+        return (
+          <div
+            className={cn(
+              "p-2.5 rounded-xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5",
+              flat.hasPet
+                ? "border-[#C5A059]/60 bg-[#0F3D4C]/[0.05] dark:bg-[#091E26]/70 ring-1 ring-[#C5A059]/25"
+                : "bg-slate-50/80 dark:bg-slate-900/50 border-border/70"
+            )}
+          >
+            <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+              <span className="text-base leading-none shrink-0 mt-0.5 sm:mt-0" aria-hidden="true">🐾</span>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-xs font-bold text-foreground">Reserva com Pet</span>
+                  {flat.hasPet && (
+                    <Badge className="text-[10px] font-bold bg-[#091E26] text-[#E5C98B] border border-[#C5A059]/45 hover:bg-[#091E26]">
+                      Taxa Pet R$ {displayPetFee.toFixed(2).replace(".", ",")} • Pendente
+                    </Badge>
+                  )}
+                </div>
+                <span className="text-[10px] text-muted-foreground block">
+                  {flat.hasPet
+                    ? "Taxa Pet incluída como saldo pendente — cobrança automática via WhatsApp ao salvar."
+                    : `Acrescenta automaticamente Taxa Pet (R$ ${canonicalPetFeeAmount.toFixed(2).replace(".", ",")}/${canonicalPetFeeType === "per_night" ? "noite" : "cão"}) como pendente.`}
+                </span>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+              {flat.hasPet && (
+                <div className="flex items-center gap-1">
+                  {[1, 2].map((cnt) => (
+                    <button
+                      key={cnt}
+                      type="button"
+                      onClick={() => onTogglePetForFlat(flat.uid, true, cnt)}
+                      className={cn(
+                        "px-2 py-1 rounded-lg text-[10.5px] font-bold border transition-colors cursor-pointer",
+                        petCountActive === cnt
+                          ? "bg-[#0F3D4C] text-[#E5C98B] border-[#C5A059]/50"
+                          : "bg-background text-muted-foreground border-border hover:border-[#0F3D4C]/50"
+                      )}
+                    >
+                      {cnt} {cnt === 1 ? "cão" : "cães"}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <Switch
+                checked={Boolean(flat.hasPet)}
+                onCheckedChange={(checked) => onTogglePetForFlat(flat.uid, checked, checked ? Math.max(1, flat.petCount || 1) : 0)}
+              />
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 3C: Quantidade de Hóspedes + Toggles + Blocos CRM (Hóspede 1, 2 e 3) + Documento */}
       <div className="p-3 bg-indigo-50/60 dark:bg-indigo-950/25 border border-indigo-200 dark:border-indigo-800/60 rounded-xl space-y-2.5">
@@ -3088,7 +3168,7 @@ const FlatReservationCard = memo(function FlatReservationCard({
             </span>
             <div className="flex items-center gap-1 flex-wrap">
               <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "cleaning", "Taxa de Limpeza", 50)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">🧹 + Limpeza</Button>
-              <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "pet", "Taxa Pet", 50)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">🐾 + Pet</Button>
+              <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "pet", "Taxa Pet", canonicalPetFeeAmount)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">🐾 + Pet</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "extra_bed", "Cama Extra", 70)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">🛏️ + Cama Extra</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "breakfast", "Café da Manhã Avulso", 35)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">☕ + Café</Button>
               <Button type="button" variant="outline" size="sm" onClick={() => onAddChargeForFlat(flat.uid, "garage", "Garagem Adicional", 30)} className="h-6 px-1.5 text-[10px] font-semibold cursor-pointer">🚗 + Garagem</Button>
@@ -4636,6 +4716,21 @@ export default function PmsCalendar(props?: {
   });
   const [essentialConfigModalOpen, setEssentialConfigModalOpen] = useState(false);
   const [draggedTagId, setDraggedTagId] = useState<string | null>(null);
+  const [canonicalPetFeeAmount, setCanonicalPetFeeAmount] = useState<number>(40);
+  const [canonicalPetFeeType, setCanonicalPetFeeType] = useState<"per_stay" | "per_night">("per_stay");
+
+  // Carrega política/valor oficial da Taxa Pet (canônico de tariffSettings / siteConfig)
+  useEffect(() => {
+    fetch("/api/public/site-config")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const feeVal = Number(d?.petPolicy?.feeAmount ?? d?.siteConfig?.petPolicy?.feeAmount);
+        const feeTp = String(d?.petPolicy?.feeType ?? d?.siteConfig?.petPolicy?.feeType ?? "per_stay").toLowerCase();
+        if (Number.isFinite(feeVal) && feeVal > 0) setCanonicalPetFeeAmount(feeVal);
+        if (feeTp === "per_night" || feeTp === "per_stay") setCanonicalPetFeeType(feeTp);
+      })
+      .catch(() => {});
+  }, []);
 
   // Carrega tags essenciais do servidor se disponíveis
   useEffect(() => {
@@ -8348,6 +8443,8 @@ export default function PmsCalendar(props?: {
           isFlatLocked: Boolean(sib.isFlatLocked || sib.flatLocked),
           flatLockReason: sib.flatLockReason || "",
           earlyCheckinAuthorized: Boolean(sib.earlyCheckinAuthorized),
+          hasPet: Boolean(sib.hasPet || Number(sib.petCount) > 0 || Number(sib.petFee) > 0 || sFlatCharges.some((c: any) => c.type === "pet")),
+          petCount: Number(sib.petCount) > 0 ? Number(sib.petCount) : (Boolean(sib.hasPet || Number(sib.petFee) > 0 || sFlatCharges.some((c: any) => c.type === "pet")) ? 1 : 0),
           forceOverbooking: false,
           specialRequests: sib.specialRequests || "",
           receptionNotes: sib.receptionNotes || "",
@@ -8477,6 +8574,8 @@ export default function PmsCalendar(props?: {
           isFlatLocked: Boolean(resItem.isFlatLocked || resItem.flatLocked),
           flatLockReason: resItem.flatLockReason || "",
           earlyCheckinAuthorized: Boolean(resItem.earlyCheckinAuthorized),
+          hasPet: Boolean(resItem.hasPet || Number(resItem.petCount) > 0 || Number(resItem.petFee) > 0 || loadedCharges.some((c) => c.type === "pet")),
+          petCount: Number(resItem.petCount) > 0 ? Number(resItem.petCount) : (Boolean(resItem.hasPet || Number(resItem.petFee) > 0 || loadedCharges.some((c) => c.type === "pet")) ? 1 : 0),
           forceOverbooking: false,
           specialRequests: resItem.specialRequests || "",
           receptionNotes: resItem.receptionNotes || "",
@@ -10759,16 +10858,27 @@ export default function PmsCalendar(props?: {
         (formPayments.length <= 1 &&
           (formPayments.length === 0 || /^(pagamento integral|pagamento inicial)/i.test(String(formPayments[0]?.notes || "").trim())));
       if (canResetOtaPay) {
+        const pendingOtaPetSum = round2(
+          nextFlats.reduce(
+            (sum, fl) =>
+              sum +
+              (fl.charges || [])
+                .filter((c) => c && (c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))))
+                .reduce((cs, c) => cs + Math.max(0, Number(c.amount) || 0), 0),
+            0
+          )
+        );
+        const otaSettledAmt = Math.max(0, round2(newTot - pendingOtaPetSum));
         setFormPayments([{
           id: formPayments[0]?.id || `pay_${Date.now()}`,
-          amount: newTot,
+          amount: otaSettledAmt,
           method: targetChannel,
-          category: "quitacao",
+          category: pendingOtaPetSum > 0.01 ? "sinal" : "quitacao",
           date: formPayments[0]?.date || format(new Date(), "yyyy-MM-dd'T'HH:mm"),
           notes: `Pagamento integral ${otaLabel}`
         }]);
-        setFormPaidAmount(String(newTot));
-        setFormPaymentStatus("pago_total");
+        setFormPaidAmount(String(otaSettledAmt));
+        setFormPaymentStatus(pendingOtaPetSum > 0.01 && otaSettledAmt < newTot - 0.01 ? "sinal_pago" : "pago_total");
         return newTot;
       }
     }
@@ -11640,7 +11750,15 @@ export default function PmsCalendar(props?: {
       amount: amt,
       notes: "",
     };
-    const nextFlats = formFlats.map(f => (f.uid === uid ? { ...f, charges: [...f.charges, newCharge] } : f));
+    const nextFlats = formFlats.map(f =>
+      f.uid === uid
+        ? {
+            ...f,
+            charges: [...f.charges, newCharge],
+            ...(type === "pet" ? { hasPet: true, petCount: Math.max(1, f.petCount || 1) } : {})
+          }
+        : f
+    );
     if (packagePricingMode !== "sum" && nextFlats.length > 1) {
       const res = applyPackageRateioToFlats(nextFlats, pkgExtraCharges, packagePricingMode, packagePricingInput);
       setFormFlats(res.flats);
@@ -11703,9 +11821,16 @@ export default function PmsCalendar(props?: {
       simplePriceManuallyEditedRef.current = true;
       setSimplePriceManuallyEdited(true);
     }
-    const nextFlats = formFlats.map(f =>
-      f.uid === uid ? { ...f, charges: f.charges.filter(c => c.id !== chargeId) } : f
-    );
+    const nextFlats = formFlats.map(f => {
+      if (f.uid !== uid) return f;
+      const nextCharges = f.charges.filter(c => c.id !== chargeId);
+      const stillHasPet = nextCharges.some(c => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || "")));
+      return {
+        ...f,
+        charges: nextCharges,
+        ...(f.hasPet && !stillHasPet ? { hasPet: false, petCount: 0 } : {})
+      };
+    });
     if (packagePricingMode !== "sum" && nextFlats.length > 1) {
       const res = applyPackageRateioToFlats(nextFlats, pkgExtraCharges, packagePricingMode, packagePricingInput);
       setFormFlats(res.flats);
@@ -11715,6 +11840,65 @@ export default function PmsCalendar(props?: {
       setFormFlats(nextFlats);
       syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel);
     }
+  };
+
+  const handleTogglePetForFlat = (uid: string, enabled: boolean, petCountOverride?: number) => {
+    if (!selectedRes) {
+      simplePriceManuallyEditedRef.current = true;
+      setSimplePriceManuallyEdited(true);
+    }
+    const targetFlat = formFlats.find(f => f.uid === uid);
+    if (!targetFlat) return;
+    const nextCount = enabled ? Math.max(1, Math.min(2, Number(petCountOverride ?? targetFlat.petCount ?? 1) || 1)) : 0;
+    const nightsForPet = Math.max(1, targetFlat.dailyRates?.length || 1);
+    const petFeeValue = enabled
+      ? round2(
+          canonicalPetFeeType === "per_night"
+            ? canonicalPetFeeAmount * nightsForPet * nextCount
+            : canonicalPetFeeAmount * nextCount
+        )
+      : 0;
+    const petTitle = nextCount > 1 ? `Taxa Pet (${nextCount} cães)` : "Taxa Pet";
+
+    const nextFlats = formFlats.map(f => {
+      if (f.uid !== uid) return f;
+      const withoutPet = f.charges.filter(c => !(c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))));
+      const nextCharges = enabled
+        ? [
+            ...withoutPet,
+            {
+              id: `charge_pet_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+              type: "pet" as const,
+              title: petTitle,
+              amount: petFeeValue,
+              notes: "Cobrança automática — reserva com Pet"
+            }
+          ]
+        : withoutPet;
+      return {
+        ...f,
+        hasPet: enabled,
+        petCount: nextCount,
+        charges: nextCharges
+      };
+    });
+
+    if (packagePricingMode !== "sum" && nextFlats.length > 1) {
+      const res = applyPackageRateioToFlats(nextFlats, pkgExtraCharges, packagePricingMode, packagePricingInput);
+      setFormFlats(res.flats);
+      setPkgExtraCharges(res.pkgExtraCharges);
+      syncTotalsAndPayments(res.flats, res.pkgExtraCharges, formChannel);
+    } else {
+      setFormFlats(nextFlats);
+      syncTotalsAndPayments(nextFlats, pkgExtraCharges, formChannel);
+    }
+
+    toast({
+      title: enabled ? "🐾 Taxa Pet Adicionada (Pendente)" : "Taxa Pet Removida",
+      description: enabled
+        ? `${petTitle} (R$ ${petFeeValue.toFixed(2).replace(".", ",")}) incluída como saldo pendente. Ao salvar, a cobrança será enviada automaticamente.`
+        : "Reserva marcada sem Pet e Taxa Pet removida."
+    });
   };
 
   // ── Modo Simplificado de Nova Reserva & Auto-Preenchimento pelo Tarifário / Tarifa Fixa ──
@@ -13937,6 +14121,9 @@ export default function PmsCalendar(props?: {
           dailyRates: cleanRates,
           charges: cleanCharges,
           cleaningFee: cleanCharges.filter(c => c.type === "cleaning").reduce((acc, c) => acc + (Number(c.amount) || 0), 0),
+          hasPet: Boolean(fl.hasPet || cleanCharges.some(c => c.type === "pet")),
+          petCount: (fl.hasPet || cleanCharges.some(c => c.type === "pet")) ? Math.max(1, Number(fl.petCount) || 1) : 0,
+          petFee: round2(cleanCharges.filter(c => c.type === "pet" || /\btaxa\s*pet\b/i.test(String(c.title || ""))).reduce((acc, c) => acc + (Number(c.amount) || 0), 0)),
           totalAmount: flTotal,
           vehicle: fl.vehiclePlate.trim() ? {
             plate: fl.vehiclePlate.trim().toUpperCase(),
@@ -21469,6 +21656,9 @@ export default function PmsCalendar(props?: {
                         onAddChargeForFlat={handleAddChargeForFlat}
                         onUpdateChargeForFlat={handleUpdateChargeForFlat}
                         onRemoveChargeForFlat={handleRemoveChargeForFlat}
+                        onTogglePetForFlat={handleTogglePetForFlat}
+                        canonicalPetFeeAmount={canonicalPetFeeAmount}
+                        canonicalPetFeeType={canonicalPetFeeType}
                       />
                     ));
                   })()}
@@ -23465,7 +23655,7 @@ export default function PmsCalendar(props?: {
                                 type="button"
                                 variant="outline"
                                 size="sm"
-                                onClick={() => handleAddCharge("pet", "Taxa Pet (Pacote)", 50, "package")}
+                                onClick={() => handleAddCharge("pet", "Taxa Pet (Pacote)", canonicalPetFeeAmount, "package")}
                                 className="h-6 px-1.5 text-[10.5px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                               >
                                 🐾 + Pet
