@@ -5233,10 +5233,24 @@ export function evaluateStayContactEligibility(reservation = {}, db = {}, option
   };
 }
 
+const FIRST_NAME_HONORIFIC_RE = /^(mr|mrs|ms|miss|mx|sir|dr|dra|sr|sra|srta|prof|eng)\.?$/i;
+
+function extractPreferredFirstName(rawName, fallback = "Hóspede") {
+  const clean = String(rawName || "").trim();
+  if (!clean || isPendingGuestName(clean)) return fallback;
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return fallback;
+  let idx = 0;
+  while (idx < parts.length - 1 && FIRST_NAME_HONORIFIC_RE.test(parts[idx])) {
+    idx++;
+  }
+  return parts[idx] || parts[0] || fallback;
+}
+
 export function getReservationRecipients(reservation = {}, db = {}) {
   const rawName = (reservation.guestName || reservation.guests?.[0]?.name || "").trim();
   const guestName = rawName || "Hóspede";
-  const guestFirstName = isPendingGuestName(rawName) ? "Hóspede" : (guestName.split(" ")[0] || guestName);
+  const guestFirstName = extractPreferredFirstName(rawName, "Hóspede");
   const rawGuestPhone = reservation.guestPhone || reservation.guests?.[0]?.phone || "";
   const cleanGuestDigits = String(rawGuestPhone).replace(/\D/g, "");
   const guestEmail = normalizeEmailAddress(reservation.guestEmail || reservation.guests?.[0]?.email);
@@ -5532,7 +5546,7 @@ export function getReservationRecipients(reservation = {}, db = {}) {
     }
   }
 
-  const requesterFirstName = requesterName.split(" ")[0] || requesterName;
+  const requesterFirstName = extractPreferredFirstName(requesterName, requesterName || "Hóspede");
   const cleanRequesterDigits = String(requesterPhone).replace(/\D/g, "");
   const hasPackageGroup = Boolean(reservation.packageId || reservation.packageCode);
   const isDifferentFromGuest = Boolean(
@@ -5591,7 +5605,7 @@ export function getReservationRecipients(reservation = {}, db = {}) {
       index,
       type: `guest_${index}`,
       name,
-      firstName: name.split(" ")[0] || name,
+      firstName: extractPreferredFirstName(name, name || "Hóspede"),
       phone,
       cleanDigits: phone.replace(/\D/g, ""),
       email,
@@ -7264,7 +7278,7 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const displayGuestName = isPendingGuestName(guestName) ? "A Definir (Aguardando Credenciamento)" : guestName;
   const toTitleCaseWord = (w) => w ? w.charAt(0).toUpperCase() + w.slice(1).toLowerCase() : "";
   const safeFullName = isPendingGuestName(guestName) ? "Hóspede" : String(guestName || "Hóspede").trim();
-  const rawFirstToken = isPendingGuestName(firstName) ? "Hóspede" : String(firstName || "Hóspede").trim().split(/\s+/)[0];
+  const rawFirstToken = extractPreferredFirstName(firstName, "Hóspede");
   const safeFirstName = rawFirstToken ? toTitleCaseWord(rawFirstToken) : "Hóspede";
   const unitValue = reservation.unitsLabel !== undefined
     ? String(reservation.unitsLabel || "")
@@ -22308,6 +22322,8 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
               existingQueuedItem.guestPhone !== rebuilt.guestPhone ||
               existingQueuedItem.guestEmail !== rebuilt.guestEmail ||
               existingQueuedItem.guestName !== rebuilt.guestName ||
+              String(existingQueuedItem.flatNumber || "") !== String(rebuilt.flatNumber || "") ||
+              Number(existingQueuedItem.flatId || 0) !== Number(rebuilt.flatId || 0) ||
               existingQueuedItem.templateId !== rebuilt.templateId ||
               Boolean(existingQueuedItem.isReturningNpsSurvey) !== Boolean(rebuilt.isReturningNpsSurvey) ||
               JSON.stringify(existingQueuedItem.renderedButtons || []) !== JSON.stringify(rebuilt.renderedButtons || []);
@@ -22321,6 +22337,8 @@ export function scheduleUpcomingReservationTriggers(dbOrGetter, saveDatabase, op
               existingQueuedItem.guestPhone = rebuilt.guestPhone;
               existingQueuedItem.guestEmail = rebuilt.guestEmail;
               existingQueuedItem.recipientName = rebuilt.recipientName;
+              existingQueuedItem.flatId = rebuilt.flatId;
+              existingQueuedItem.flatNumber = rebuilt.flatNumber;
               existingQueuedItem.templateId = rebuilt.templateId;
               if (tpl.triggerEvent === "post_checkout_review") {
                 existingQueuedItem.isReturningNpsSurvey = Boolean(rebuilt.isReturningNpsSurvey);
@@ -24280,7 +24298,11 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
               const phoneChanged = Boolean(target.phone && (!existingQueued.guestPhone || !matchClientPhone(existingQueued.guestPhone, target.phone)));
               const emailChanged = Boolean(target.email && existingQueued.guestEmail !== target.email);
               const scheduleChanged = Boolean(scheduledFor && existingQueued.scheduledFor !== scheduledFor);
-              if (phoneChanged || emailChanged || scheduleChanged) {
+              const flatChanged = Boolean(
+                (resv.flatNumber && String(existingQueued.flatNumber || "") !== String(resv.flatNumber)) ||
+                (resv.flatId != null && Number(existingQueued.flatId || 0) !== Number(resv.flatId))
+              );
+              if (phoneChanged || emailChanged || scheduleChanged || flatChanged) {
                 const refreshed = buildQueueItemForTarget(db, {
                   tpl: tplForEvent,
                   resv,
@@ -24295,6 +24317,8 @@ export async function triggerRoomReadyWhatsApp(dbOrGetter, saveDatabase, flatId,
                 existingQueued.guestPhone = refreshed.guestPhone;
                 existingQueued.guestEmail = refreshed.guestEmail;
                 existingQueued.recipientName = refreshed.recipientName;
+                existingQueued.flatId = refreshed.flatId;
+                existingQueued.flatNumber = refreshed.flatNumber;
                 existingQueued.renderedMessage = refreshed.renderedMessage;
                 existingQueued.renderedButtons = refreshed.renderedButtons;
                 existingQueued.updatedAt = new Date().toISOString();

@@ -16,6 +16,7 @@ import {
   resolveWhatsAppTags,
   renderTemplateButtons
 } from "../artifacts/api-server/zapi-service.mjs";
+import { renderReservationUpdateEmail } from "../artifacts/api-server/mail-service.mjs";
 
 const tplUpdated = DEFAULT_WHATSAPP_TEMPLATES.find((t) => t.id === "tpl_reservation_updated");
 
@@ -122,6 +123,41 @@ describe("1. WhatsApp template tone & links for flat-only move (zapi-service)", 
     assert.equal(reqBtns.some((b) => /check-?in|assinar/i.test(b.label || "")), false);
     assert.equal(reqBtns.some((b) => /pix|pagar/i.test(b.label || "")), false);
     assert.ok(reqBtns.some((b) => b.url && b.url.includes("/solicitante/PKG-664202")));
+  });
+
+  it("1.3 Honorific stripping (Mr Mark Christopher Pitt -> Mark) and vehicle transfer note in reception update email", () => {
+    const res = {
+      id: 9003,
+      code: "CORP-509-1238",
+      guestName: "Mr Mark Christopher Pitt",
+      guestPhone: "+447811123066",
+      flatId: 19,
+      flatNumber: "1004",
+      checkinDate: "2026-12-20",
+      checkoutDate: "2026-12-22",
+      status: "confirmada",
+      paymentStatus: "pendente",
+      totalAmount: 370,
+      paidAmount: 0,
+      vehicle: { plate: "BUT1304", brand: "Jeep", model: "Renegade", color: "Preto" },
+      _isFlatOnlyNotice: true,
+      _changesContext: [{ field: "flatNumber", label: "Apartamento", oldValue: "Flat 1304", newValue: "Flat 1004" }]
+    };
+
+    const guestMsg = resolveWhatsAppTags(tplUpdated.message, res, baseDb, "https://corpflats.com.br", "guest", tplUpdated);
+    assert.match(guestMsg, /Olá, \*Mark\*!/, `Expected greeting 'Olá, *Mark*!' instead of 'Mr', got: ${guestMsg}`);
+    assert.match(guestMsg, /ATENÇÃO:\s*MUDANÇA PARA O FLAT 1004/i);
+    assert.match(guestMsg, /~Flat 1304~\s*(?:➔|→)\s*\*Flat 1004\*/);
+
+    const recEmail = renderReservationUpdateEmail({
+      reservation: res,
+      flat: { id: 19, number: "1004" },
+      changes: res._changesContext,
+      settings: baseDb.settings
+    });
+    assert.match(recEmail.subject, /Flat 1304 alterado para Flat 1004/i);
+    assert.match(recEmail.bodyHtml, /BUT1304/);
+    assert.match(recEmail.bodyHtml, /remanejar autorização para o Flat 1004/i);
   });
 });
 
@@ -511,5 +547,151 @@ describe("2. End-to-End PUT /api/pms/reservations/:id for calendar flat-only dra
     assert.equal(r1.pixTxId, "TXID_ORIGINAL_PKG664202");
     assert.equal(r1.pixCopiaECola, "000201ORIGINAL_PIX_PKG664202");
     assert.equal((dbNow.whatsappHistory || []).length, beforeCount, "Must send ZERO WhatsApp messages when checkbox is unchecked");
+  });
+
+  it("2.5 Confirmed unpaid reservation edited via PMS modal (same value, flat change OR non-financial edit): NEVER triggers additional_daily_pending, never throws 500, sends flat-change notice & cleans spurious pendingStayExtension", async () => {
+    // Seed a confirmed reservation with paymentStatus='pendente' & paidAmount=0 (exact CORP-509-1238 profile)
+    const createResp = await fetch(`${BASE_URL}/api/pms/reservations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        flatId: 5,
+        checkinDate: "2027-02-15",
+        checkoutDate: "2027-02-17",
+        checkinTime: "14:00",
+        checkoutTime: "12:00",
+        guestName: "Mr Mark Christopher Pitt",
+        guestPhone: "5522999220001",
+        guestEmail: "mark@example.test",
+        guestCount: 2,
+        guests: [
+          { index: 1, name: "Mr Mark Christopher Pitt", phone: "5522999220001", email: "mark@example.test" },
+          { index: 2, name: "Lisiane Barreto Coitinho", phone: "5522999220002", email: "lisiane@example.test" }
+        ],
+        status: "confirmada",
+        channel: "site",
+        paymentStatus: "pendente",
+        paymentMethod: "cartao_credito",
+        totalAmount: 370,
+        paidAmount: 0,
+        dailyRates: [
+          { date: "2027-02-15", rate: 140, channel: "site" },
+          { date: "2027-02-16", rate: 180, channel: "site" }
+        ],
+        charges: [{ id: "chg_clean_test", type: "cleaning", title: "Taxa de Limpeza", amount: 50 }],
+        cleaningFee: 50,
+        source: "PMS Calendário (Nova Reserva)"
+      })
+    });
+    assert.ok(createResp.status === 200 || createResp.status === 201, `POST /api/pms/reservations must NOT throw 500 (userAuth bug), got ${createResp.status}`);
+    const created = await createResp.json();
+    assert.ok(created.id, "Created reservation must have id");
+
+    // Aguarda disparos assíncronos da criação (corpflats_intro + reservation_created para ambos os hóspedes) concluírem
+    await waitForHistoryCondition(
+      (d) => (d.whatsappHistory || []).filter((h) => h.reservationId === created.id && h.triggerEvent === "reservation_created").length >= 2,
+      10000
+    );
+    await wait(300);
+
+    // 2.5a) Modal save changing ONLY non-financial field (requesterName) on confirmed unpaid reservation -> ZERO additional_daily_pending, ZERO pendingStayExtension, ZERO reservation_updated
+    const histBeforeModalNoopIds = new Set(
+      (readIsolatedDb().whatsappHistory || []).filter((h) => h.reservationId === created.id).map((h) => h.id)
+    );
+    const modalNoopResp = await fetch(`${BASE_URL}/api/pms/reservations/${created.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        flatId: 5,
+        checkinDate: "2027-02-15",
+        checkoutDate: "2027-02-17",
+        status: "confirmada",
+        channel: "site",
+        paymentStatus: "pendente",
+        paymentMethod: "cartao_credito",
+        totalAmount: 370,
+        paidAmount: 0,
+        payments: [],
+        dailyRates: [
+          { date: "2027-02-15", rate: 140, channel: "site" },
+          { date: "2027-02-16", rate: 180, channel: "site" }
+        ],
+        charges: [{ id: "chg_clean_test", type: "cleaning", title: "Taxa de Limpeza", amount: 50 }],
+        cleaningFee: 50,
+        requesterName: "Mr Mark Christopher Pitt",
+        source: "PMS Calendário (Edição Manual)"
+      })
+    });
+    assert.equal(modalNoopResp.status, 200);
+    await wait(500);
+    const dbAfterNoop = readIsolatedDb();
+    const resAfterNoop = dbAfterNoop.reservations.find((x) => x.id === created.id);
+    assert.equal(resAfterNoop.pendingStayExtension, undefined, "Non-financial modal edit on confirmed unpaid reservation must NOT create pendingStayExtension");
+    const newHistAfterNoop = (dbAfterNoop.whatsappHistory || []).filter(
+      (h) => h.reservationId === created.id && !histBeforeModalNoopIds.has(h.id)
+    );
+    assert.equal(newHistAfterNoop.some((h) => h.triggerEvent === "additional_daily_pending"), false, "Must NEVER send additional_daily_pending when pending amount did not increase");
+    assert.equal(newHistAfterNoop.some((h) => h.triggerEvent === "reservation_updated"), false, "Non-guest-facing edit must NEVER send reservation_updated");
+    assert.equal(newHistAfterNoop.length, 0, `Non-guest-facing edit must not dispatch extra WhatsApp messages. got=${JSON.stringify(newHistAfterNoop)}`);
+
+    // 2.5b) Modal save changing ONLY flat (flat 5 -> flat 6) on confirmed unpaid reservation -> sends flat-change notice (reservation_updated), NEVER additional_daily_pending
+    const modalFlatResp = await fetch(`${BASE_URL}/api/pms/reservations/${created.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        flatId: 6,
+        checkinDate: "2027-02-15",
+        checkoutDate: "2027-02-17",
+        status: "confirmada",
+        channel: "site",
+        paymentStatus: "pendente",
+        paymentMethod: "cartao_credito",
+        totalAmount: 370,
+        paidAmount: 0,
+        payments: [],
+        dailyRates: [
+          { date: "2027-02-15", rate: 140, channel: "site" },
+          { date: "2027-02-16", rate: 180, channel: "site" }
+        ],
+        charges: [{ id: "chg_clean_test", type: "cleaning", title: "Taxa de Limpeza", amount: 50 }],
+        cleaningFee: 50,
+        source: "PMS Calendário (Edição Manual)"
+      })
+    });
+    assert.equal(modalFlatResp.status, 200);
+    const dbAfterFlatModal = await waitForHistoryCondition(
+      (d) => (d.whatsappHistory || []).some((h) => h.reservationId === created.id && h.triggerEvent === "reservation_updated"),
+      5000
+    );
+    const resAfterFlatModal = dbAfterFlatModal.reservations.find((x) => x.id === created.id);
+    assert.equal(String(resAfterFlatModal.flatNumber), flatNumById[6]);
+    assert.equal(resAfterFlatModal.pendingStayExtension, undefined, "Flat-only modal edit must NOT fabricate pendingStayExtension");
+    const histAfterFlatModal = (dbAfterFlatModal.whatsappHistory || []).filter((h) => h.reservationId === created.id);
+    assert.equal(histAfterFlatModal.some((h) => h.triggerEvent === "additional_daily_pending"), false, "Flat-only modal edit must NEVER trigger additional_daily_pending");
+    const updatedWaGuest = histAfterFlatModal.find((h) => h.triggerEvent === "reservation_updated" && h.recipientType === "guest");
+    assert.ok(updatedWaGuest, `Guest must receive flat-change reservation_updated notice. hist=${JSON.stringify(histAfterFlatModal)}`);
+    assert.match(updatedWaGuest.message, /Olá, \*Mark\*!/);
+    assert.match(updatedWaGuest.message, new RegExp(`ATENÇÃO:\\s*MUDANÇA PARA O FLAT ${flatNumById[6]}`, "i"));
+
+    // 2.5c) Admin recovery endpoint POST /api/pms/reservations/:id/notify-flat-change dispatches official notice and logs audit
+    const notifyResp = await fetch(`${BASE_URL}/api/pms/reservations/${created.id}/notify-flat-change`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: adminCookie },
+      body: JSON.stringify({
+        oldFlatNumber: flatNumById[5],
+        notifyGuest: true,
+        notifyReception: true,
+        forceReception: true,
+        clearSpuriousPendingExtension: true,
+        syncHousekeeping: true
+      })
+    });
+    assert.equal(notifyResp.status, 200);
+    const notifyJson = await notifyResp.json();
+    assert.equal(notifyJson.success, true);
+    assert.equal(notifyJson.oldFlatNumber, flatNumById[5]);
+    assert.equal(notifyJson.newFlatNumber, flatNumById[6]);
+    assert.equal(notifyJson.receptionEmail.dispatched, true);
+    assert.match(notifyJson.receptionEmail.subject, new RegExp(`Flat ${flatNumById[5]} alterado para Flat ${flatNumById[6]}`, "i"));
   });
 });

@@ -59210,11 +59210,15 @@ app.post("/api/pms/reservations", async (req, res) => {
   } catch (_) {}
 
   // Alerta ao Gestor se a reserva caiu em um flat marcado como "Por Último"
-  notifyAdminAllocateLastUsed({
-    reservation: newReservation,
-    sourceLabel: newReservation.channel ? `PMS (${newReservation.channel})` : "PMS Recepção",
-    actorName: userAuth?.name || userAuth?.username || null
-  });
+  try {
+    notifyAdminAllocateLastUsed({
+      reservation: newReservation,
+      sourceLabel: newReservation.channel ? `PMS (${newReservation.channel})` : "PMS Recepção",
+      actorName: authUser?.name || authUser?.username || creatorName || null
+    });
+  } catch (allocLastCreateErr) {
+    console.warn("[AllocateLast] Falha ao notificar alocação em flat por último na criação:", allocLastCreateErr?.message || allocLastCreateErr);
+  }
 
   // ── WBP Incremental ARI Sync Trigger ─────────────────────────────────────────
   try {
@@ -60784,7 +60788,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
     "b2bRatePolicy", "b2bCommissionPct", "b2bCommissionAmount", "b2bNetRate", "b2bNetAmount",
     "b2bPaymentType", "b2bCardBrand", "b2bCardMasked", "b2bVcnToken", "b2bConciliationUrl", "voucherUrl", "b2bVoucherUrl", "b2bConciliationStatus", "b2bAuthorizedExpenses",
     "invoiceRecipientType", "nfRecipientType", "invoicingInstructions", "nfseBodyInstructions", "nfDeliveryEmails", "nfHideFromGuest",
-    "isFaturadoBoleto", "isConsumptionFaturado", "boletoTermDays", "boletoCustomDueDate", "boletoConsumptionMode", "boletoPayerType", "boletoCustomPayer",
+    "isFaturadoBoleto", "isConsumptionFaturado", "collectAtCheckin", "paymentCollect", "boletoTermDays", "boletoCustomDueDate", "boletoConsumptionMode", "boletoPayerType", "boletoCustomPayer",
     "consumptionSamePayerAndDue", "consumptionPayerType", "consumptionTermDays", "consumptionCustomDueDate", "consumptionCustomPayer",
     "boletoFinePct", "boletoInterestPct", "boletoAutoWriteOffDays", "autoEmitBoletoOnCheckout", "autoReminderEnabled",
     "financialResponsible", "financialResponsibleName", "financialResponsibleEmail", "financialResponsiblePhone", "financialResponsibleDocument",
@@ -61452,11 +61456,16 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
   // e só solicita re-assinatura se o check-in digital já havia sido concluído anteriormente (e não for pré-reserva bloqueada)
   if (isDatesOrFlatChanged) {
     if (Number(r.flatId) !== Number(oldFlatId) || String(r.flatNumber) !== String(oldFlatNumber)) {
-      notifyAdminAllocateLastUsed({
-        reservation: r,
-        sourceLabel: "Alteração de Flat no PMS",
-        actorName: userAuth?.name || userAuth?.username || null
-      });
+      try {
+        const flatChangeActor = getAuthUser(req);
+        notifyAdminAllocateLastUsed({
+          reservation: r,
+          sourceLabel: "Alteração de Flat no PMS",
+          actorName: flatChangeActor?.name || flatChangeActor?.username || null
+        });
+      } catch (allocLastEditErr) {
+        console.warn("[AllocateLast] Falha ao notificar alteração para flat por último:", allocLastEditErr?.message || allocLastEditErr);
+      }
     }
     const shouldRequireReSig = Boolean(hadCheckinBeforeEdit && !isPreReservationBlocked(r));
     r.needsReSignature = shouldRequireReSig;
@@ -62219,7 +62228,20 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       r.mpChargedAmount = null;
       r.mpExternalReference = null;
     }
-    const isFinancialOrStayUpdated = !isFlatOnlyDragMoveOnPut && Boolean(
+    const isFlatOnlyChangeNoFinancialOnPut = Boolean(
+      !isRestoringExactOriginalDatesOnSameFlat &&
+      (Number(r.flatId) !== Number(oldFlatId) || String(r.flatNumber) !== String(oldFlatNumber)) &&
+      r.checkinDate === oldCheckin &&
+      r.checkoutDate === oldCheckout &&
+      r.status === oldStatus &&
+      Math.abs(updatedTotalAmt - oldTotalAmount) <= 0.01 &&
+      Math.abs(updatedPaidAmt - oldPaidAmount) <= 0.01 &&
+      Math.abs(updatedPendingAmt - oldPendingAmount) <= 0.01 &&
+      !isCardPricingChangedOnPut &&
+      !holdWasUpdatedOnPut
+    );
+    const suppressPixRegenForFlatOnlyMove = Boolean(isFlatOnlyDragMoveOnPut || isFlatOnlyChangeNoFinancialOnPut);
+    const isFinancialOrStayUpdated = !suppressPixRegenForFlatOnlyMove && Boolean(
       Math.abs(updatedPendingAmt - oldPendingAmount) > 0.01 ||
       Math.abs(updatedTotalAmt - oldTotalAmount) > 0.01 ||
       isCardPricingChangedOnPut ||
@@ -62243,7 +62265,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       (updatedPaidAmt > 0 && updatedPendingAmt > 0 && (r.checkoutDate > oldCheckout || (r.previousCheckoutDate && r.checkoutDate > r.previousCheckoutDate)))
     );
 
-    if (!isFlatOnlyDragMoveOnPut && (r.packageId || r.packageCode) && !isIndividualFlatExtensionOnEdit && allowPixGenerationOnEdit && r.paymentStatus !== "pago_total" && r.paymentStatus !== "pago") {
+    if (!suppressPixRegenForFlatOnlyMove && (r.packageId || r.packageCode) && !isIndividualFlatExtensionOnEdit && allowPixGenerationOnEdit && r.paymentStatus !== "pago_total" && r.paymentStatus !== "pago") {
       await syncPackagePixAndPaymentLinks(db, r.packageId || r.packageCode, {
         createInterPixCob,
         generateStaticPixPayload,
@@ -62253,7 +62275,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         forceRegeneratePix: isFinancialOrStayUpdated
       });
     } else if (
-      !isFlatOnlyDragMoveOnPut &&
+      !suppressPixRegenForFlatOnlyMove &&
       allowPixGenerationOnEdit &&
       updatedPendingAmt > 0 &&
       r.paymentStatus !== "pago_total" &&
@@ -63547,13 +63569,55 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
       (baselineOldPaid > 0 || oldWasAlreadyPaid || Boolean(priorActiveExt)) &&
       (addedDirectDailyRatesVsBaseline.length > 0 || !putIsOta || hasOtaPartialPendingExtension)
     );
-    const hadCheckoutExtensionWithPending = Boolean((hadCheckoutExtension || hadCheckinExtension) && !isB2bChannel && !isFaturadoPut && pendingAmt > 0.01);
-    const hadPendingIncrease = !isRestoringExactOriginalDatesOnSameFlat && !isB2bChannel && !isFaturadoPut && pendingAmt > 0.01 && (
-      r.paymentStatus === "pendente" ||
-      r.paymentStatus === "parcial" ||
-      r.paymentStatus === "sinal_pago" ||
-      pendingAmt > oldPendingAmount + 0.01 ||
-      (req.body.totalAmount && Number(req.body.totalAmount) > totalAmt)
+    const isCollectAtCheckinPut = Boolean(
+      r.collectAtCheckin === true ||
+      String(r.paymentCollect || "").toLowerCase().trim() === "property"
+    );
+    const wasUnmarkedPaidOnPut = Boolean(req.body.unmarkPaid === true || req.body.clearGatewayEvidence === true);
+    const hasRealPriorActiveExt = Boolean(
+      priorActiveExt &&
+      (
+        (Array.isArray(priorActiveExt.addedDates) && priorActiveExt.addedDates.length > 0) ||
+        Number(priorActiveExt.extraNights || 0) > 0 ||
+        Number(priorActiveExt.newTotalAmount || 0) > Number(priorActiveExt.oldTotalAmount || 0) + 0.01 ||
+        Number(priorActiveExt.addedRatesTotal || 0) > 0.01 ||
+        Number(priorActiveExt.addedChargesTotal || 0) > 0.01
+      )
+    );
+    const didPendingActuallyIncrease = pendingAmt > oldPendingAmount + 0.01;
+    const didTotalActuallyIncreaseWithPending = totalAmt > oldTotalAmount + 0.01 && pendingAmt > 0.01;
+    const didExplicitExtHoldConfigChange = Boolean(
+      (req.body.extensionHoldMode !== undefined && String(req.body.extensionHoldMode).trim().toLowerCase() !== String(priorActiveExt?.extensionHoldMode || "").trim().toLowerCase()) ||
+      req.body.holdPreset !== undefined ||
+      req.body.holdDurationMinutes !== undefined ||
+      req.body.expiresAt !== undefined ||
+      req.body.reactivateExpiredExtension === true
+    );
+    const isEditingExistingPendingExtHold = Boolean(
+      hasRealPriorActiveExt &&
+      pendingAmt > 0.01 &&
+      (
+        didExplicitExtHoldConfigChange ||
+        didPendingActuallyIncrease ||
+        didTotalActuallyIncreaseWithPending ||
+        hadCheckoutExtension ||
+        hadCheckinExtension
+      )
+    );
+    const hadCheckoutExtensionWithPending = Boolean((hadCheckoutExtension || hadCheckinExtension) && !isB2bChannel && !isFaturadoPut && !isCollectAtCheckinPut && pendingAmt > 0.01);
+    const hadPendingIncrease = Boolean(
+      !isRestoringExactOriginalDatesOnSameFlat &&
+      !isB2bChannel &&
+      !isFaturadoPut &&
+      !isCollectAtCheckinPut &&
+      !wasUnmarkedPaidOnPut &&
+      pendingAmt > 0.01 &&
+      (
+        didPendingActuallyIncrease ||
+        didTotalActuallyIncreaseWithPending ||
+        isEditingExistingPendingExtHold ||
+        (req.body.totalAmount !== undefined && Number(req.body.totalAmount) > oldTotalAmount + 0.01)
+      )
     );
 
     const clearCleaningExtensionHoldMeta = () => {
@@ -63655,7 +63719,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
     // Filtra apenas as alterações voltadas ao hóspede (ex: quarto, datas, valor, hóspedes, café, cama)
     const guestFacingDiffs = filterGuestFacingDiffs(diffs);
-    const hasNonFinChanges = hasNonFinancialChanges(guestFacingDiffs);
+    const hasNonFinChanges = guestFacingDiffs.length > 0 && hasNonFinancialChanges(guestFacingDiffs);
     const totalDeltaOnPut = Math.round((totalAmt - oldTotalAmount) * 100) / 100;
     const paidDeltaOnPut = Math.round((paidAmt - oldPaidAmount) * 100) / 100;
     const hasPositivePaidIncreaseOnPut = paidDeltaOnPut > 0.01 && (totalDeltaOnPut > 0.01 || oldPendingAmount > 0.01);
@@ -63831,7 +63895,7 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
             console.warn("[WhatsApp Trigger] Erro ao disparar aviso curto de troca de flat em pré-reserva:", err.message);
           });
         } else if (r.needsReSignature) {
-          const originHeader = req.headers["origin"] || (req.headers["host"] ? `${req.protocol || "https"}://${req.headers["host"]}` : "https://corpflats.com.br");
+          const originHeader = String(req.headers["origin"] || editBaseUrl || "https://corpflats.com.br").replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
           dispatchReservationReSignatureNotifications(
             { ...r, _isFlatOnlyNotice: true },
             flatOnlyDiffs,
@@ -64344,9 +64408,16 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         });
       }
     } else if (!isPreReservationBlocked(r)) {
+      // Remove eventual pendingStayExtension espúrio herdado de edição anterior sem diárias extras nem acréscimo financeiro
+      if (priorActiveExt && !hasRealPriorActiveExt) {
+        clearCleaningExtensionHoldMeta();
+        delete r.pendingStayExtension;
+        saveDatabase();
+      }
       // Se havia pendingStayExtension ativo e o admin removeu as diárias extras (sem pagamento novo), limpa metadados e preserva FNRH original
       const wasUnpaidExtensionManuallyRemovedOnPut = Boolean(
         priorActiveExt &&
+        hasRealPriorActiveExt &&
         pendingAmt <= 0.01 &&
         paidAmt <= oldPaidAmount + 0.01 &&
         r.checkinDate === (priorActiveExt.oldCheckinDate || r.checkinDate) &&
@@ -64367,8 +64438,8 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         paidAmt > oldPaidAmount + 0.01 &&
         (r.paymentStatus === "pago_total" || r.paymentStatus === "pago") &&
         (
-          priorActiveExt ||
-          r.pendingStayExtension ||
+          hasRealPriorActiveExt ||
+          (r.pendingStayExtension && (Number(r.pendingStayExtension.extraNights || 0) > 0 || (Array.isArray(r.pendingStayExtension.addedDates) && r.pendingStayExtension.addedDates.length > 0) || Number(r.pendingStayExtension.newTotalAmount || 0) > Number(r.pendingStayExtension.oldTotalAmount || 0) + 0.01)) ||
           hadCheckoutExtension ||
           (r.previousCheckoutDate && r.previousCheckoutDate < r.checkoutDate) ||
           (db.whatsappHistory || []).some(h => (h.reservationCode === r.code || h.reservationId === r.id) && h.triggerEvent === "additional_daily_pending")
@@ -64379,6 +64450,16 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         !isDatesOrFlatChanged &&
         guestFacingDiffs.length > 0 &&
         guestFacingDiffs.every(d => d.field === "guestCount" || d.field === "adults" || d.field === "children")
+      );
+      const isFlatOnlyModalChange = Boolean(
+        isDatesOrFlatChanged &&
+        oldCheckin === r.checkinDate &&
+        oldCheckout === r.checkoutDate &&
+        (Number(r.flatId) !== Number(oldFlatId) || String(r.flatNumber) !== String(oldFlatNumber)) &&
+        Math.abs(totalAmt - oldTotalAmount) <= 0.01 &&
+        Math.abs(paidAmt - oldPaidAmount) <= 0.01 &&
+        guestFacingDiffs.length > 0 &&
+        guestFacingDiffs.every(d => d && d.field === "flatNumber")
       );
       if (wasPendingExtensionJustPaidOnPut) {
         clearCleaningExtensionHoldMeta();
@@ -64393,17 +64474,22 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
         });
       } else if (!wasUnpaidExtensionManuallyRemovedOnPut && !isOnlyCompanionRegistrationDiff && hasActionableUpdateForGuest) {
         if (isDatesOrFlatChanged && r.needsReSignature) {
-          const originHeader = req.headers["origin"] || (req.headers["host"] ? `${req.protocol || "https"}://${req.headers["host"]}` : "https://corpflats.com.br");
-          dispatchReservationReSignatureNotifications(r, guestFacingDiffs.length > 0 ? guestFacingDiffs : (changes.length > 0 ? changes : diffs), {
-            origin: originHeader,
-            source: "pms_admin_edit",
-            actor: { name: (getAuthUser(req)?.username || getAuthUser(req)?.name || "Administrador"), role: "admin", type: "user" }
-          });
+          const originHeader = String(req.headers["origin"] || editBaseUrl || "https://corpflats.com.br").replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br");
+          dispatchReservationReSignatureNotifications(
+            isFlatOnlyModalChange ? { ...r, _isFlatOnlyNotice: true } : r,
+            guestFacingDiffs.length > 0 ? guestFacingDiffs : (changes.length > 0 ? changes : diffs),
+            {
+              origin: originHeader,
+              source: "pms_admin_edit",
+              actor: { name: (getAuthUser(req)?.username || getAuthUser(req)?.name || "Administrador"), role: "admin", type: "user" }
+            }
+          );
         } else if (hasActionableUpdateForGuest) {
           console.log(`[WhatsApp Trigger] Disparando aviso de alteração de reserva (${r.code} - ${r.guestName}) com ${guestFacingDiffs.length} itens modificados.`);
           const resvForTrigger = {
             ...r,
             _changesContext: guestFacingDiffs.length > 0 ? guestFacingDiffs : diffs,
+            ...(isFlatOnlyModalChange ? { _isFlatOnlyNotice: true } : {}),
             ...(newlyAddedCompanionIndices.length > 0 ? { _excludeGuestIndices: newlyAddedCompanionIndices } : {})
           };
           triggerImmediateWhatsApp(db, saveDatabase, "reservation_updated", resvForTrigger, editBaseUrl).catch(err => {
@@ -64532,6 +64618,243 @@ app.put("/api/pms/reservations/:id", async (req, res) => {
 
   res.json(responsePayload);
   setImmediate(runDeferredPostUpdateHousekeeping);
+});
+
+// Disparo manual / recuperação administrativa de notificações oficiais de troca de flat (Hóspede(s) + Recepção/Garagem)
+app.post("/api/pms/reservations/:id/notify-flat-change", requireAdminOrDevAuth, async (req, res) => {
+  const param = String(req.params.id || "").trim();
+  const numId = Number(param);
+  const normUpper = param.toUpperCase();
+  const r = (db.reservations || []).find(
+    (x) =>
+      x &&
+      ((Number.isFinite(numId) && String(numId) === param && x.id === numId) ||
+        String(x.code || "").toUpperCase() === normUpper ||
+        String(x.reservationCode || "").toUpperCase() === normUpper)
+  );
+  if (!r) return res.status(404).json({ error: "Reserva não encontrada." });
+
+  const oldFlatClean = String(req.body?.oldFlatNumber || r.previousFlatNumber || "").replace(/^flat\s*/i, "").trim();
+  const currentFlatClean = String(r.flatNumber || (db.flats || []).find(f => Number(f.id) === Number(r.flatId))?.number || "").replace(/^flat\s*/i, "").trim();
+  if (!oldFlatClean || !currentFlatClean || oldFlatClean === currentFlatClean) {
+    return res.status(400).json({
+      error: "Informe oldFlatNumber diferente do flat atual da reserva para disparar a notificação de troca de flat.",
+      oldFlatNumber: oldFlatClean,
+      currentFlatNumber: currentFlatClean
+    });
+  }
+
+  const notifyGuest = req.body?.notifyGuest !== false;
+  const notifyReception = req.body?.notifyReception !== false;
+  const clearSpuriousPendingExtension = Boolean(req.body?.clearSpuriousPendingExtension);
+  const syncHousekeeping = req.body?.syncHousekeeping !== false;
+  const authActor = getAuthUser(req);
+  const actorName = authActor?.username || authActor?.name || "Administrador";
+  const baseUrl = String(
+    req.body?.baseUrl ||
+    req.headers["origin"] ||
+    `${req.protocol || "https"}://${req.get("host") || "corpflats.com.br"}`
+  ).replace(/https?:\/\/corpflats\.onrender\.com/gi, "https://corpflats.com.br").replace(/\/$/, "");
+
+  const flatOnlyDiffs = [{
+    field: "flatNumber",
+    label: "Apartamento",
+    oldValue: `Flat ${oldFlatClean}`,
+    newValue: `Flat ${currentFlatClean}`
+  }];
+
+  let clearedSpuriousExtension = false;
+  if (clearSpuriousPendingExtension && r.pendingStayExtension) {
+    const ext = r.pendingStayExtension;
+    const isSpurious =
+      (!Array.isArray(ext.addedDates) || ext.addedDates.length === 0) &&
+      Number(ext.extraNights || 0) === 0 &&
+      Number(ext.newTotalAmount || 0) <= Number(ext.oldTotalAmount || 0) + 0.01 &&
+      Number(ext.addedRatesTotal || 0) <= 0.01 &&
+      Number(ext.addedChargesTotal || 0) <= 0.01;
+    if (isSpurious) {
+      delete r.pendingStayExtension;
+      clearedSpuriousExtension = true;
+    }
+  }
+
+  r.previousFlatNumber = oldFlatClean;
+
+  if (syncHousekeeping) {
+    try {
+      const oldFlatObj = (db.flats || []).find(f => String(f.number) === oldFlatClean);
+      const oldCleanReq = (db.cleaningRequests || []).find(c =>
+        (String(c.flatNumber) === oldFlatClean || (oldFlatObj && Number(c.flatId) === Number(oldFlatObj.id))) &&
+        c.requestDate === r.checkinDate &&
+        !c.isInstructionOnly &&
+        c.source !== "manual_instruction" &&
+        c.source !== "manual" &&
+        (!c.autoReservationCode || String(c.autoReservationCode) === String(r.code) || Number(c.autoReservationId) === Number(r.id))
+      );
+      if (oldCleanReq) {
+        if (!oldCleanReq.manualTwinBeds) {
+          oldCleanReq.twinBeds = false;
+          oldCleanReq.twoSingleBeds = false;
+          oldCleanReq.bedPreference = "queen";
+        }
+        if (!oldCleanReq.manualExtraMattress) oldCleanReq.extraMattress = false;
+        if (!oldCleanReq.manualAdminNote) {
+          oldCleanReq.adminNote = null;
+          oldCleanReq.pendingObservation = null;
+        }
+        oldCleanReq.arrivingGuest = null;
+        oldCleanReq.autoReservationCode = null;
+        oldCleanReq.autoReservationId = null;
+        oldCleanReq.updatedAt = new Date().toISOString();
+      }
+      if (typeof syncCleaningCardsForConfirmedReservation === "function") {
+        syncCleaningCardsForConfirmedReservation(db, r);
+      }
+      if (typeof syncBreakfastOrdersForRoomMove === "function") {
+        const targetFlatObjForBf = (db.flats || []).find(f => Number(f.id) === Number(r.flatId) || String(f.number) === currentFlatClean) || { id: r.flatId, number: currentFlatClean };
+        syncBreakfastOrdersForRoomMove(db, r, {
+          targetFlat: targetFlatObjForBf,
+          oldFlatNumber: oldFlatClean,
+          cutDate: r.checkinDate,
+          shouldSplit: false
+        });
+      }
+      if (typeof scheduleUpcomingReservationTriggers === "function") {
+        scheduleUpcomingReservationTriggers(db, saveDatabase);
+      }
+    } catch (syncErr) {
+      console.warn("[NotifyFlatChange] Aviso ao sincronizar governança/fila:", syncErr?.message || syncErr);
+    }
+  }
+
+  let receptionEmailResult = { dispatched: false, reason: "skipped" };
+  if (notifyReception) {
+    const canNotifyReception = !isPreReservationBlocked(r) && isReservationForTodayOrPast(r);
+    if (canNotifyReception || req.body?.forceReception === true) {
+      try {
+        const flat = (db.flats || []).find(f => Number(f.id) === Number(r.flatId) || String(f.number) === currentFlatClean);
+        const receptionEmail = flat?.receptionEmail || db.settings?.receptionEmail || db.settings?.buildingEmail || process.env.RECEPTION_EMAIL || "soho@promenade.com.br";
+        const garageEmail = db.settings?.garageEmail || process.env.GARAGE_EMAIL || receptionEmail;
+        const { subject, bodyHtml } = renderReservationUpdateEmail({ reservation: r, flat, changes: flatOnlyDiffs, settings: db.settings, baseUrl });
+        if (isReservationForToday(r)) {
+          const nowIso = new Date().toISOString();
+          r.morningEmailSentDate = getBrasiliaTodayStr();
+          r.morningEmailSentAt = nowIso;
+          r.receptionNotifiedAt = nowIso;
+        }
+        const emailDeliveryPromise = new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ status: "queued_timeout" }), 10000);
+          const logRec = sendEmailAsync({
+            db,
+            saveDatabase,
+            reservationId: r.code || r.id,
+            recipient: receptionEmail,
+            cc: garageEmail !== receptionEmail ? garageEmail : undefined,
+            subject,
+            bodyHtml,
+            type: "email",
+            direction: "outbound",
+            metadata: {
+              trigger: "reservation_update",
+              flatNumber: currentFlatClean,
+              oldFlatNumber: oldFlatClean,
+              guestName: r.guestName,
+              changes: flatOnlyDiffs,
+              source: "admin_notify_flat_change"
+            },
+            onDeliveryResult: (deliveryRes) => {
+              clearTimeout(timer);
+              resolve(deliveryRes || { status: "unknown" });
+            }
+          });
+          if (!logRec) {
+            clearTimeout(timer);
+            resolve({ status: "aborted" });
+          }
+        });
+        const deliveryInfo = await emailDeliveryPromise;
+        receptionEmailResult = {
+          dispatched: deliveryInfo?.status !== "aborted",
+          deliveryStatus: deliveryInfo?.status || "pending",
+          communicationId: deliveryInfo?.communicationId || null,
+          error: deliveryInfo?.error || null,
+          recipient: receptionEmail,
+          cc: garageEmail !== receptionEmail ? garageEmail : null,
+          subject
+        };
+      } catch (mailErr) {
+        receptionEmailResult = { dispatched: false, error: mailErr?.message || String(mailErr) };
+      }
+    } else {
+      receptionEmailResult = { dispatched: false, reason: "future_or_pre_reservation" };
+    }
+  }
+
+  let guestNotificationResult = { dispatched: false, reason: "skipped" };
+  if (notifyGuest) {
+    try {
+      const payloadForGuest = {
+        ...r,
+        _changesContext: flatOnlyDiffs,
+        _isFlatOnlyNotice: true,
+        ...(isPreReservationBlocked(r) ? { _allowPreReservationFlatChangeNotice: true } : {})
+      };
+      const waIdsBefore = new Set((db.whatsappHistory || []).map(h => h?.id).filter(Boolean));
+      const waOut = await triggerImmediateWhatsApp(db, saveDatabase, "reservation_updated", payloadForGuest, baseUrl);
+      const newHistoryEntries = (db.whatsappHistory || []).filter(
+        (h) =>
+          h &&
+          !(h.id && waIdsBefore.has(h.id)) &&
+          (String(h.reservationCode || "").toUpperCase() === String(r.code || "").toUpperCase() || Number(h.reservationId) === Number(r.id))
+      );
+      if (r.needsReSignature && !isPreReservationBlocked(r)) {
+        dispatchReservationReSignatureNotifications(payloadForGuest, flatOnlyDiffs, {
+          origin: baseUrl,
+          source: "admin_notify_flat_change",
+          actor: { id: authActor?.id || null, name: actorName, role: authActor?.role || "admin", type: "user" },
+          auditOnly: true
+        });
+      }
+      guestNotificationResult = {
+        dispatched: true,
+        waResult: waOut || null,
+        dispatchedCount: newHistoryEntries.length,
+        entries: newHistoryEntries.map((h) => ({
+          id: h.id,
+          recipientType: h.recipientType,
+          recipientName: h.recipientName || h.guestName,
+          guestPhone: h.guestPhone,
+          status: h.status,
+          triggerEvent: h.triggerEvent,
+          messagePreview: String(h.message || "").slice(0, 220)
+        }))
+      };
+    } catch (waErr) {
+      guestNotificationResult = { dispatched: false, error: waErr?.message || String(waErr) };
+    }
+  }
+
+  ensureReservationAuditLogs(r);
+  addReservationAuditLog(r, {
+    action: "flat_changed",
+    actor: { id: authActor?.id || null, name: actorName, role: authActor?.role || "admin", type: "user" },
+    source: "PMS Notificação de Troca de Flat",
+    description: `Notificação de transferência de apartamento enviada (Flat ${oldFlatClean} ➔ Flat ${currentFlatClean})`,
+    changes: flatOnlyDiffs
+  });
+  r.updatedAt = new Date().toISOString();
+  saveDatabase("admin_notify_flat_change");
+
+  return res.json({
+    success: true,
+    reservationId: r.id,
+    reservationCode: r.code,
+    oldFlatNumber: oldFlatClean,
+    newFlatNumber: currentFlatClean,
+    clearedSpuriousExtension,
+    receptionEmail: receptionEmailResult,
+    guestNotification: guestNotificationResult
+  });
 });
 
 // ── Portal do Hóspede (Guest Hub & Área do Cliente) ─────────────────────────
