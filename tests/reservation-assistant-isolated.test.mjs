@@ -12,6 +12,8 @@ import {
   computeDynamicPreReservationHold,
   resolveCrmFixedTariffForContact,
   evaluateReservationAssistantGate,
+  isFullPersonName,
+  resolveKnownFullNameForPhone,
 } from "../artifacts/api-server/reservation-assistant-service.mjs";
 
 import {
@@ -26,7 +28,11 @@ import {
   handleManagerPreReservationReply,
 } from "../artifacts/api-server/whatsapp-ai-service.mjs";
 
-import { evaluateZapiChannelPolicy } from "../artifacts/api-server/zapi-service.mjs";
+import {
+  evaluateZapiChannelPolicy,
+  DEFAULT_WHATSAPP_TEMPLATES,
+  resolveWhatsAppTags,
+} from "../artifacts/api-server/zapi-service.mjs";
 import { resolveReservationFiscalValue } from "../artifacts/api-server/chat-service.mjs";
 
 function createTestDb() {
@@ -422,7 +428,8 @@ test("5. Tarifa Fixa do CRM (PF sem limpeza, PF com limpeza + café, PJ tiers, F
   assert.equal(resCarlos.status, "SUCESSO_EXECUTADO");
   assert.equal(resCarlos.dados.tarifa_fixa_crm, true);
   assert.equal(resCarlos.dados.valor_total, 360);
-  assert.equal(resCarlos.dados.taxa_limpeza, 0);
+  assert.equal(resCarlos.dados.media_diaria_pix, 180);
+  assert.equal(resCarlos.dados.taxa_limpeza, undefined);
   assert.equal(resCarlos.dados.valor_cartao, 378);
   const savedCarlos = db.reservations[0];
   assert.equal(savedCarlos.cleaningFee, 0);
@@ -448,7 +455,8 @@ test("5. Tarifa Fixa do CRM (PF sem limpeza, PF com limpeza + café, PJ tiers, F
   );
   assert.equal(resMarina.status, "SUCESSO_EXECUTADO");
   assert.equal(resMarina.dados.valor_total, 600);
-  assert.equal(resMarina.dados.taxa_limpeza, 40);
+  assert.equal(resMarina.dados.media_diaria_pix, 300);
+  assert.equal(resMarina.dados.taxa_limpeza, undefined);
   assert.equal(resMarina.dados.valor_cartao, 630);
   const savedMarina = db.reservations[0];
   assert.equal(savedMarina.cleaningFee, 40);
@@ -739,4 +747,222 @@ test("9. Proibição estrita de perguntar proativamente sobre 'cama Queen inteir
   assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageEnabled, false);
   assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageStart, "21:00");
   assert.equal(db.zapiConfig.aiAgent.offlineAutoTriageEnd, "07:30");
+});
+
+test("10. Valores da cotação e pré-reserva (1 diária e múltiplas): ocultar taxa de limpeza e exibir apenas Total + Média por Diária", async () => {
+  const db = createTestDb();
+  const ctx = makeSessionCtx(db, "5522999990000", true);
+
+  // 1 diária SEM café: diária base R$ 250 + limpeza R$ 70 = R$ 320 PIX (média R$ 320/diária) | R$ 336 Cartão (média R$ 336/diária)
+  const quote1d = await executeRegisteredAgentTool(
+    "calcular_orcamento",
+    {
+      data_checkin: "2027-03-10",
+      data_checkout: "2027-03-11",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+    },
+    ctx
+  );
+  assert.equal(quote1d.status, "SUCESSO_EXECUTADO");
+  assert.equal(quote1d.dados.opcao_sem_cafe.valor_pix, 320);
+  assert.equal(quote1d.dados.opcao_sem_cafe.media_diaria_pix, 320);
+  assert.equal(quote1d.dados.opcao_sem_cafe.valor_cartao, 336);
+  assert.equal(quote1d.dados.opcao_sem_cafe.media_diaria_cartao, 336);
+  assert.equal(quote1d.dados.opcao_sem_cafe.taxa_limpeza, undefined);
+  assert.match(quote1d.instrucao_para_ia, /R\$ 320\.00.*média de R\$ 320\.00\/diária/i);
+  assert.match(quote1d.instrucao_para_ia, /R\$ 336\.00.*média de R\$ 336\.00\/diária/i);
+  assert.equal(/\+\s*R\$\s*70/i.test(quote1d.instrucao_para_ia), false);
+  assert.equal(/Diária de R\$ 250/i.test(quote1d.instrucao_para_ia), false);
+
+  // Etapa 1 (Simulação da pré-reserva de 1 diária)
+  const sim1d = await executeRegisteredAgentTool(
+    "gerar_link_reserva",
+    {
+      data_checkin: "2027-03-10",
+      data_checkout: "2027-03-11",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+      nome_hospede: "Joao Pedro Silva",
+      confirmacao_hospede: false,
+    },
+    ctx
+  );
+  assert.equal(sim1d.status, "SIMULACAO_AGUARDANDO_CONFIRMACAO");
+  assert.equal(sim1d.dados.valor_total, 320);
+  assert.equal(sim1d.dados.media_diaria_pix, 320);
+  assert.equal(sim1d.dados.media_diaria_cartao, 336);
+  assert.equal(sim1d.dados.taxa_limpeza, undefined);
+  assert.match(sim1d.instrucao_para_ia, /média de \*R\$ 320\.00\/diária\*/i);
+
+  // Etapa 2 (Efetivação da pré-reserva de 1 diária) -> mensagem oculta limpeza, mas BD preserva cleaningFee/charges/NFS-e!
+  const exec1d = await executeRegisteredAgentTool(
+    "gerar_link_reserva",
+    {
+      data_checkin: "2027-03-10",
+      data_checkout: "2027-03-11",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+      nome_hospede: "Joao Pedro Silva",
+      confirmacao_hospede: true,
+    },
+    ctx
+  );
+  assert.equal(exec1d.status, "SUCESSO_EXECUTADO");
+  assert.equal(exec1d.dados.valor_total, 320);
+  assert.equal(exec1d.dados.media_diaria_pix, 320);
+  assert.equal(exec1d.dados.taxa_limpeza, undefined);
+  assert.match(exec1d.instrucao_para_ia, /média de \*R\$ 320\.00\/diária\*/i);
+
+  const saved1d = db.reservations[0];
+  assert.equal(saved1d.totalAmount, 320);
+  assert.equal(saved1d.cleaningFee, 70);
+  assert.equal(saved1d.charges.some((c) => c.type === "cleaning" && c.amount === 70), true);
+  assert.equal(resolveReservationFiscalValue(saved1d), 320);
+
+  // Template oficial tpl_pre_reserva para 1 diária: mostra Total + média por diária (R$ 320,00) e ZERO menção à taxa de limpeza!
+  const tplPre = DEFAULT_WHATSAPP_TEMPLATES.find((t) => t.id === "tpl_pre_reserva");
+  const renderedPre = resolveWhatsAppTags(tplPre.message, saved1d, db, "https://corpflats.com.br", "requester", tplPre);
+  assert.match(renderedPre, /PIX \(-5%\): \*R\$\s*320,00\* _\(média de R\$\s*320,00\/diária\)_/i);
+  assert.match(renderedPre, /Cartão de Crédito: \*R\$\s*336,00\* _\(média de R\$\s*336,00\/diária\)_/i);
+  assert.equal(/limpeza/i.test(renderedPre), false);
+});
+
+test("11. Zero-Ask de nome completo: reconhece automaticamente pelo telefone (CRM / histórico / dev) e dispensa pedir nome", async () => {
+  const db = createTestDb();
+  // Simula o cenário exato do gestor (22998505276): pushName de 1 palavra na conversa ("Miller"), mas cadastro completo no CRM/histórico!
+  db.guests.push({
+    id: 500,
+    fullName: "Miller Soares de Souza",
+    name: "Miller Soares de Souza",
+    phone: "(22) 99850-5276",
+  });
+  db.whatsappConversations.push({
+    id: "conv_dev",
+    phone: "5522998505276",
+    name: "Miller",
+    messages: [],
+  });
+
+  assert.equal(isFullPersonName("Miller"), false);
+  assert.equal(isFullPersonName("Miller Soares de Souza"), true);
+  assert.equal(isFullPersonName("Lead Comercial"), false);
+
+  const idDev = resolveKnownFullNameForPhone(db, "5522998505276", ["Miller"]);
+  assert.equal(idDev.hasFullName, true);
+  assert.equal(idDev.fullName, "Miller Soares de Souza");
+  assert.equal(idDev.source, "crm_guest");
+
+  // Mesmo se não estiver em db.guests, mas estiver numa reserva passada (inclusive para telefone dev!), resolve o nome completo!
+  const dbPastOnly = createTestDb();
+  dbPastOnly.reservations.push({
+    id: 901,
+    code: "CF-PAST-901",
+    guestName: "Miller Soares de Souza",
+    guestPhone: "22998505276",
+    checkinDate: "2026-01-10",
+    checkoutDate: "2026-01-12",
+    status: "checked_out",
+  });
+  const idFromPast = resolveKnownFullNameForPhone(dbPastOnly, "5522998505276", ["Miller"]);
+  assert.equal(idFromPast.hasFullName, true);
+  assert.equal(idFromPast.fullName, "Miller Soares de Souza");
+  assert.equal(idFromPast.source, "reservation_history");
+
+  // injectSessionContext não permite que "Miller" (1 palavra) sobrescreva o nome completo do CRM
+  const ctxDev = injectSessionContext({
+    db,
+    phone: "5522998505276",
+    guestContext: { guestName: "Miller" },
+    runtime: {
+      db,
+      isReservationAssistantMode: true,
+      enforceReservationAssistantIntake: true,
+      suppressExternalSend: true,
+    },
+  });
+  assert.equal(ctxDev.hospede?.nome, "Miller Soares de Souza");
+  assert.equal(ctxDev.hospede?.nome_completo_conhecido, true);
+
+  // Prompt do Assistente de Reservas injeta bloco ZERO-ASK proibindo pedir nome completo
+  const promptKnown = buildReservationAssistantSystemPrompt(db, {}, null, idDev);
+  assert.match(promptKnown, /PROIBIDO pedir o nome completo/i);
+  assert.match(promptKnown, /Miller Soares de Souza/);
+
+  // calcular_orcamento avisa para NÃO pedir nome completo
+  const quoteKnown = await executeRegisteredAgentTool(
+    "calcular_orcamento",
+    {
+      data_checkin: "2027-04-05",
+      data_checkout: "2027-04-06",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+    },
+    ctxDev
+  );
+  assert.equal(quoteKnown.status, "SUCESSO_EXECUTADO");
+  assert.equal(quoteKnown.dados.nome_completo_conhecido, "Miller Soares de Souza");
+  assert.match(quoteKnown.instrucao_para_ia, /NÃO peça o nome completo/i);
+
+  // gerar_link_reserva Etapa 1 (mesmo sem passar nome_hospede ou passando apenas "Miller") preenche o nome completo automaticamente!
+  const simKnown = await executeRegisteredAgentTool(
+    "gerar_link_reserva",
+    {
+      data_checkin: "2027-04-05",
+      data_checkout: "2027-04-06",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+      nome_hospede: "Miller",
+      confirmacao_hospede: false,
+    },
+    ctxDev
+  );
+  assert.equal(simKnown.status, "SIMULACAO_AGUARDANDO_CONFIRMACAO");
+  assert.equal(simKnown.dados.nome_hospede, "Miller Soares de Souza");
+  assert.equal(simKnown.dados.nome_conhecido_pelo_telefone, true);
+  assert.match(simKnown.instrucao_para_ia, /NÃO peça o nome completo/i);
+
+  // Etapa 2 (sem passar nome_hospede) efetiva direto no nome completo conhecido!
+  const execKnown = await executeRegisteredAgentTool(
+    "gerar_link_reserva",
+    {
+      data_checkin: "2027-04-05",
+      data_checkout: "2027-04-06",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+      confirmacao_hospede: true,
+    },
+    ctxDev
+  );
+  assert.equal(execKnown.status, "SUCESSO_EXECUTADO");
+  assert.equal(execKnown.dados.nome_hospede, "Miller Soares de Souza");
+  assert.equal(db.reservations[0].guestName, "Miller Soares de Souza");
+
+  // Telefone desconhecido com pushName de apenas 1 palavra ("Lucas") -> DEVE pedir nome completo!
+  const ctxUnknown = injectSessionContext({
+    db,
+    phone: "5522988881111",
+    guestContext: { guestName: "Lucas" },
+    runtime: {
+      db,
+      isReservationAssistantMode: true,
+      enforceReservationAssistantIntake: true,
+      suppressExternalSend: true,
+    },
+  });
+  const simUnknown = await executeRegisteredAgentTool(
+    "gerar_link_reserva",
+    {
+      data_checkin: "2027-04-08",
+      data_checkout: "2027-04-09",
+      quantidade_hospedes: 1,
+      incluir_cafe: false,
+      confirmacao_hospede: false,
+    },
+    ctxUnknown
+  );
+  assert.equal(simUnknown.status, "SIMULACAO_AGUARDANDO_CONFIRMACAO");
+  assert.equal(simUnknown.dados.nome_hospede, null);
+  assert.equal(simUnknown.dados.nome_conhecido_pelo_telefone, false);
+  assert.match(simUnknown.instrucao_para_ia, /nome completo/i);
 });

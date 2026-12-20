@@ -7289,13 +7289,13 @@ export function resolveWhatsAppTags(text, reservation = {}, db = {}, baseUrl = "
   const qtdFlatsLabel = flatsCountForTag === 1 ? "1 flat" : `${flatsCountForTag} flats`;
   const rotuloDiarias = totalNights === 1 ? "diária" : "diárias";
 
-  // Composição enxuta dos valores da cotação (PIX -5% e Cartão de Crédito + média por diária quando > 1 diária)
+  // Composição enxuta dos valores da cotação (PIX -5% e Cartão de Crédito + média por diária sobre o total, sem especificar taxa de limpeza)
   const quotePixAmtForBlock = pendingAmount > 0.01 ? pendingAmount : totalAmount;
   const quoteCardAmtForBlock = pendingAmount > 0.01 ? cardPendingAmount : cardTotalAmount;
   const avgDailyPixAmt = totalNights > 0 ? Math.round((totalAmount / totalNights) * 100) / 100 : totalAmount;
   const avgDailyCardAmt = totalNights > 0 ? Math.round((cardTotalAmount / totalNights) * 100) / 100 : cardTotalAmount;
-  const avgDailyPixSuffix = totalNights > 1 && avgDailyPixAmt > 0 ? ` _(média de ${formatCurrency(avgDailyPixAmt)}/diária)_` : "";
-  const avgDailyCardSuffix = totalNights > 1 && avgDailyCardAmt > 0 ? ` _(média de ${formatCurrency(avgDailyCardAmt)}/diária)_` : "";
+  const avgDailyPixSuffix = totalNights >= 1 && avgDailyPixAmt > 0 ? ` _(média de ${formatCurrency(avgDailyPixAmt)}/diária)_` : "";
+  const avgDailyCardSuffix = totalNights >= 1 && avgDailyCardAmt > 0 ? ` _(média de ${formatCurrency(avgDailyCardAmt)}/diária)_` : "";
   const pixQuoteLabel = tplCardPricing.isStandardMarkup ? "PIX (-5%)" : "PIX";
   const blocoValoresCotacao = hideFinancialForGuest
     ? ""

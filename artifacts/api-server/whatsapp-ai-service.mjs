@@ -43,7 +43,9 @@ import {
   buildSafeFlatsKnowledgeBlock,
   resolveCrmFixedTariffForContact,
   evaluateReservationAssistantGate,
-  buildReservationAssistantSystemPrompt
+  buildReservationAssistantSystemPrompt,
+  isFullPersonName,
+  resolveKnownFullNameForPhone
 } from "./reservation-assistant-service.mjs";
 
 export {
@@ -1037,8 +1039,25 @@ export function buildGuestContext(dbOrOptions, phoneArg, nowArg) {
           ? (matchedReservation?.requesterInfo?.name || matchedReservation?.requesterName || null)
           : null);
 
-  // 3. Monta resumo do hóspede
-  const guestName = companionRealName || resCandidateName || guestRecord?.name || convName || matchedReservation?.guestName || null;
+  // 3. Monta resumo do hóspede (sempre priorizando nome completo já conhecido pelo telefone sobre apelidos de 1 palavra)
+  const knownPhoneIdentity = resolveKnownFullNameForPhone(db, cleanPhone, [
+    companionRealName,
+    resCandidateName,
+    guestRecord?.fullName,
+    guestRecord?.name,
+    convName
+  ]);
+  const guestName =
+    (companionRealName && isFullPersonName(companionRealName) ? companionRealName : null) ||
+    (resCandidateName && isFullPersonName(resCandidateName) ? resCandidateName : null) ||
+    (knownPhoneIdentity.hasFullName ? knownPhoneIdentity.fullName : null) ||
+    companionRealName ||
+    resCandidateName ||
+    guestRecord?.fullName ||
+    guestRecord?.name ||
+    convName ||
+    matchedReservation?.guestName ||
+    null;
 
   let stayStatus = "sem_reserva_ativa";
   let flatNumber = matchedReservation?.flatNumber || null;
@@ -18388,11 +18407,36 @@ export async function generateIsolatedReservationAssistantResponse({
     };
   }
 
-  // 2. Verifica Tarifa Fixa / Condição de Pagamento no CRM para injetar no prompt isolado
+  // 2. Resolve identidade completa conhecida pelo telefone (Zero-Ask de nome) + Tarifa Fixa CRM
+  const knownIdentity = resolveKnownFullNameForPhone(db, phone, [
+    guestContext?.guestName,
+    guestContext?.contextoSessao?.hospede?.nome,
+    conv?.fullName,
+    conv?.name
+  ]);
+  if (knownIdentity.hasFullName) {
+    if (!guestContext.guestName || !isFullPersonName(guestContext.guestName)) {
+      guestContext.guestName = knownIdentity.fullName;
+    }
+    if (guestContext.contextoSessao?.hospede) {
+      if (!isFullPersonName(guestContext.contextoSessao.hospede.nome)) {
+        guestContext.contextoSessao.hospede.nome = knownIdentity.fullName;
+      }
+      guestContext.contextoSessao.hospede.nome_completo_conhecido = true;
+    } else if (guestContext.contextoSessao) {
+      guestContext.contextoSessao.hospede = {
+        id: String(guestContext?.guestId || `usr_${String(phone || "").replace(/\D/g, "").slice(-6) || "guest"}`),
+        nome: knownIdentity.fullName,
+        telefone: phone ? `+${String(phone).replace(/\D/g, "")}` : "",
+        nome_completo_conhecido: true
+      };
+    }
+  }
+
   const crmFixedTariff = resolveCrmFixedTariffForContact(db, {
     phone,
     guestId: guestContext?.guestId ?? guestContext?.contextoSessao?.hospede?.id ?? null,
-    guestName: guestContext?.guestName || guestContext?.contextoSessao?.hospede?.nome || ""
+    guestName: knownIdentity.fullName || guestContext?.guestName || guestContext?.contextoSessao?.hospede?.nome || ""
   });
 
   // 3. Restringe ferramentas exclusivamente às 6 tools do Assistente de Reservas
@@ -18401,7 +18445,7 @@ export async function generateIsolatedReservationAssistantResponse({
   const tools = stateDecls.length > 0 ? [{ functionDeclarations: stateDecls }] : [];
 
   const systemPrompt = [
-    buildReservationAssistantSystemPrompt(db, aiConfig, crmFixedTariff),
+    buildReservationAssistantSystemPrompt(db, aiConfig, crmFixedTariff, knownIdentity),
     buildStaticToolGuidelinesBlock(),
     buildDynamicSessionStateBlock(guestContext.contextoSessao)
   ].filter(Boolean).join("\n\n");

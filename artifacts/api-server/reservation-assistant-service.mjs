@@ -145,6 +145,206 @@ function phonesMatch(phoneA = "", phoneB = "") {
   return a.slice(-8) === b.slice(-8);
 }
 
+function phonesMatchForIdentity(phoneA = "", phoneB = "") {
+  let a = normalizePhoneDigits(phoneA);
+  let b = normalizePhoneDigits(phoneB);
+  if (!a || !b || a.length < 8 || b.length < 8) return false;
+  if (a === b) return true;
+  if (a.startsWith("55") && (a.length === 12 || a.length === 13)) a = a.slice(2);
+  if (b.startsWith("55") && (b.length === 12 || b.length === 13)) b = b.slice(2);
+  if (a === b) return true;
+  if (a.slice(-8) !== b.slice(-8)) return false;
+  if (a.length >= 10 && b.length >= 10) {
+    return a.slice(0, 2) === b.slice(0, 2);
+  }
+  return true;
+}
+
+const GENERIC_NON_PERSON_NAME_REGEX =
+  /^(a definir|informar depois|pendente|hospede(\s*\d+)?|cliente(\s+(crm|corporativo|whatsapp|padrao))?|lead(\s+comercial)?|voce|admin|administrador(\s+corpflats)?|gestor(\s+corpflats)?|proprietario|corpflats(\s+ltda)?|soho(\s+residence)?|recepcao|portaria|desconhecido|solicitante(\s+corpflats)?|usuario|suporte|atendimento|contato)$/i;
+const PLACEHOLDER_FRAGMENT_REGEX =
+  /\b(a definir|informar depois|aguardando solicitante|aguardando credenciamento|sem nome)\b/i;
+const NAME_CONNECTOR_WORDS = new Set(["de", "da", "do", "dos", "das", "e"]);
+
+export function isNonPlaceholderPersonName(rawName = "") {
+  const cleaned = String(rawName || "").replace(/\s+/g, " ").trim();
+  if (!cleaned || cleaned.length < 2) return false;
+  if (/\d/.test(cleaned) || cleaned.includes("@") || /https?:\/\//i.test(cleaned)) return false;
+  const norm = normalizeText(cleaned);
+  if (!norm || GENERIC_NON_PERSON_NAME_REGEX.test(norm) || PLACEHOLDER_FRAGMENT_REGEX.test(norm)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Verifica se o nome informado é um nome completo real (pelo menos 2 palavras substantivas, sem placeholders).
+ */
+export function isFullPersonName(rawName = "") {
+  if (!isNonPlaceholderPersonName(rawName)) return false;
+  const cleaned = String(rawName || "").replace(/\s+/g, " ").trim();
+  const tokens = cleaned
+    .split(" ")
+    .map((t) => t.replace(/^[^a-zA-ZÀ-ÿ]+|[^a-zA-ZÀ-ÿ]+$/g, ""))
+    .filter(Boolean);
+  if (tokens.length < 2) return false;
+  const substantialTokens = tokens.filter((t) => {
+    const normT = normalizeText(t);
+    return t.length >= 2 && !NAME_CONNECTOR_WORDS.has(normT) && /^[a-zA-ZÀ-ÿ'-]+$/.test(t);
+  });
+  return substantialTokens.length >= 2;
+}
+
+/**
+ * Resolve o nome completo já cadastrado no sistema pelo número de telefone do contato
+ * (CRM de hóspedes → Histórico completo de reservas, incluindo passadas/dev → Usuários → Empresas → Conversa → Extras).
+ * Sempre prioriza um nome completo (2+ palavras) sobre apelidos ou primeiro nome isolado do WhatsApp.
+ */
+export function resolveKnownFullNameForPhone(db, phone = "", extraCandidates = []) {
+  const cleanPhone = normalizePhoneDigits(phone);
+  let fallbackSingleName = null;
+  let fallbackSource = null;
+
+  const pickBest = (candidates = [], source = "provided") => {
+    const fullCandidates = [];
+    for (const raw of candidates) {
+      const cleaned = String(raw || "").replace(/\s+/g, " ").trim();
+      if (!cleaned) continue;
+      if (isFullPersonName(cleaned)) {
+        fullCandidates.push(cleaned);
+      } else if (!fallbackSingleName && isNonPlaceholderPersonName(cleaned)) {
+        fallbackSingleName = cleaned;
+        fallbackSource = source;
+      }
+    }
+    if (fullCandidates.length > 0) {
+      fullCandidates.sort((a, b) => b.length - a.length);
+      return { fullName: fullCandidates[0], bestName: fullCandidates[0], hasFullName: true, source };
+    }
+    return null;
+  };
+
+  if (db && cleanPhone.length >= 8) {
+    // 1. CRM de Hóspedes (maior autoridade cadastral)
+    if (Array.isArray(db.guests) && db.guests.length > 0) {
+      const crmNames = [];
+      for (const g of db.guests) {
+        if (!g) continue;
+        const phoneFields = [g.phone, g.whatsapp, g.phoneNumber, g.whatsappPhone];
+        if (phoneFields.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (g.fullName) crmNames.push(g.fullName);
+          if (g.name) crmNames.push(g.name);
+        }
+      }
+      const foundCrm = pickBest(crmNames, "crm_guest");
+      if (foundCrm) return foundCrm;
+    }
+
+    // 2. Histórico completo de reservas (inclusive passadas e para telefone dev — apenas para identificação de nome!)
+    if (Array.isArray(db.reservations) && db.reservations.length > 0) {
+      const sortedRes = [...db.reservations].sort((a, b) => {
+        const tsA = String(a?.createdAt || a?.checkinDate || "");
+        const tsB = String(b?.createdAt || b?.checkinDate || "");
+        return tsB.localeCompare(tsA);
+      });
+      const resNames = [];
+      for (const r of sortedRes) {
+        if (!r) continue;
+        const mainPhones = [r.guestPhone, r.phone, r.guests?.[0]?.phone, r.guests?.[0]?.whatsapp];
+        if (mainPhones.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (r.guests?.[0]?.fullName) resNames.push(r.guests[0].fullName);
+          if (r.guests?.[0]?.name) resNames.push(r.guests[0].name);
+          if (r.guestName) resNames.push(r.guestName);
+        }
+        if (Array.isArray(r.guests)) {
+          for (let i = 1; i < r.guests.length; i++) {
+            const comp = r.guests[i];
+            if (comp && [comp.phone, comp.whatsapp].some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+              if (comp.fullName) resNames.push(comp.fullName);
+              if (comp.name) resNames.push(comp.name);
+            }
+          }
+        }
+        const reqPhones = [r.requesterPhone, r.requesterInfo?.whatsapp, r.requesterInfo?.phone];
+        if (reqPhones.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (r.requesterInfo?.fullName) resNames.push(r.requesterInfo.fullName);
+          if (r.requesterInfo?.name) resNames.push(r.requesterInfo.name);
+          if (r.requesterName) resNames.push(r.requesterName);
+        }
+      }
+      const foundRes = pickBest(resNames, "reservation_history");
+      if (foundRes) return foundRes;
+    }
+
+    // 3. Usuários do sistema com telefone cadastrado (ex.: proprietário/gestor testando pelo próprio WhatsApp)
+    if (Array.isArray(db.users) && db.users.length > 0) {
+      const userNames = [];
+      for (const u of db.users) {
+        if (!u) continue;
+        const uPhones = [u.phone, u.whatsapp, u.cellphone, u.mobile];
+        if (uPhones.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (u.fullName) userNames.push(u.fullName);
+          if (u.name) userNames.push(u.name);
+        }
+      }
+      const foundUser = pickBest(userNames, "user_account");
+      if (foundUser) return foundUser;
+    }
+
+    // 4. Contatos de Empresas B2B no CRM
+    if (Array.isArray(db.companies) && db.companies.length > 0) {
+      const companyNames = [];
+      for (const c of db.companies) {
+        if (!c) continue;
+        const cPhones = [c.contactPhone, c.phone, c.whatsapp];
+        if (cPhones.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (c.contactFullName) companyNames.push(c.contactFullName);
+          if (c.contactName) companyNames.push(c.contactName);
+        }
+        if (Array.isArray(c.requesters)) {
+          for (const req of c.requesters) {
+            if (req && [req.phone, req.whatsapp].some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+              if (req.fullName) companyNames.push(req.fullName);
+              if (req.name) companyNames.push(req.name);
+            }
+          }
+        }
+      }
+      const foundComp = pickBest(companyNames, "company_contact");
+      if (foundComp) return foundComp;
+    }
+
+    // 5. Conversas WhatsApp (somente se já possuir nome completo de verdade, não pushName de 1 palavra)
+    if (Array.isArray(db.whatsappConversations) && db.whatsappConversations.length > 0) {
+      const convNames = [];
+      for (const c of db.whatsappConversations) {
+        if (!c) continue;
+        const cPhones = [c.phone, c.whatsapp, c.id];
+        if (cPhones.some((p) => phonesMatchForIdentity(p, cleanPhone))) {
+          if (c.fullName) convNames.push(c.fullName);
+          if (c.contactName) convNames.push(c.contactName);
+          if (c.name) convNames.push(c.name);
+        }
+      }
+      const foundConv = pickBest(convNames, "conversation");
+      if (foundConv) return foundConv;
+    }
+  }
+
+  // 6. Candidatos extras passados pelo chamador
+  if (Array.isArray(extraCandidates) && extraCandidates.length > 0) {
+    const foundExtra = pickBest(extraCandidates, "provided");
+    if (foundExtra) return foundExtra;
+  }
+
+  return {
+    fullName: null,
+    bestName: fallbackSingleName,
+    hasFullName: false,
+    source: fallbackSource,
+  };
+}
+
 function parseOptionalNonNeg(val) {
   if (val === undefined || val === null || val === "") return null;
   const n = Number(String(val).replace(",", "."));
@@ -1401,9 +1601,21 @@ export function evaluateReservationAssistantGate({
 /**
  * Prompt dedicado exclusivamente ao módulo isolado "Assistente de Reservas" (Sofia).
  */
-export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixedTariff = null) {
+export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixedTariff = null, knownIdentity = null) {
   const kb = aiConfig?.knowledgeBase || {};
   const flatsBlock = buildSafeFlatsKnowledgeBlock(db);
+  const knownFullName = knownIdentity && typeof knownIdentity === "object"
+    ? (knownIdentity.hasFullName ? String(knownIdentity.fullName || "").trim() : "")
+    : (isFullPersonName(knownIdentity) ? String(knownIdentity).trim() : "");
+  const knownIdentityBlock = knownFullName
+    ? [
+        `[🪪 CLIENTE JÁ IDENTIFICADO PELO TELEFONE — REGRA ZERO-ASK DE NOME]`,
+        `- Nome completo já cadastrado no sistema para este WhatsApp: *${knownFullName}*.`,
+        `- **PROIBIDO pedir o nome completo do cliente!** Pelo número de telefone você já conhece o nome completo dele.`,
+        `- Na Etapa 1 da pré-reserva, apenas confirme se podemos emitir a pré-reserva em nome de *${knownFullName}* (só peça outro nome se o próprio cliente avisar que a reserva é para outra pessoa ou empresa).`,
+        `- Ao chamar \`gerar_link_reserva\`, passe automaticamente \`nome_hospede: "${knownFullName}"\` (salvo se o cliente pedir para terceiros).`,
+      ].join("\n")
+    : "";
   const crmNotice = crmFixedTariff?.hasFixedRate
     ? [
         `[💎 TARIFA FIXA ACORDADA DO CLIENTE NO CRM — PRIORIDADE ABSOLUTA]`,
@@ -1418,6 +1630,13 @@ export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixe
           `- Após informar a cotação, NÃO gere cobrança PIX antecipada: chame \`notificar_administrador\` para o gestor validar/confirmar o faturamento.`,
         ].join("\n")
       : "";
+
+  const etapa1Regra = knownFullName
+    ? `   - Etapa 1 (\`confirmacao_hospede: false\`): apresente o resumo completo com **Valor Total e Média por Diária** (PIX com desconto e Cartão), confirme se a pré-reserva será emitida em nome de *${knownFullName}* (**NÃO peça o nome completo** pois ele já é conhecido pelo telefone!) e aguarde a confirmação explícita.`
+    : `   - Etapa 1 (\`confirmacao_hospede: false\`): apresente o resumo completo com **Valor Total e Média por Diária** (PIX com desconto e Cartão), peça o **nome completo** (ou nome do solicitante, se for para outra pessoa/empresa) e a confirmação explícita.`;
+  const etapa2Regra = knownFullName
+    ? `   - Etapa 2 (\`confirmacao_hospede: true\`): só chame após o "sim" explícito (usando automaticamente *${knownFullName}*, salvo se o cliente pediu para outra pessoa/empresa). Informe a validade exata retornada pela ferramenta (nunca fixe "30 minutos" se a ferramenta retornou 2 horas, até 23:59 ou 48h/72h!).`
+    : `   - Etapa 2 (\`confirmacao_hospede: true\`): só chame após o "sim" explícito + nome informado. Informe a validade exata retornada pela ferramenta (nunca fixe "30 minutos" se a ferramenta retornou 2 horas, até 23:59 ou 48h/72h!).`;
 
   return [
     `Você é a *Sofia*, Assistente de Reservas da *CorpFlats* (${PROPERTY_STANDARD_AMENITIES.buildingName}, Campos dos Goytacazes - RJ).`,
@@ -1442,11 +1661,11 @@ export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixe
     `   - **Número do Flat**: NUNCA informe o número do flat antes do pagamento — a ÚNICA exceção é quando o próprio cliente pediu aquele número específico (ex.: "Quero o 712"). Se ele pediu uma característica (ex.: "com micro-ondas", "cama inteira", "andar alto"), confirme apenas que temos unidade disponível com o que ele pediu e que o flat ficará travado para garantir essa preferência.`,
     `   - **Indisponibilidade de Requisito/Flat Específico**: seja 100% transparente se o flat ou item pedido não estiver livre naquelas datas e ofereça educadamente as alternativas disponíveis retornadas pela ferramenta.`,
     `   - **Privacidade Interna**: JAMAIS mencione ocorrências de manutenção, status interno, "última opção" ou anotações internas.`,
-    `4. **Fluxo de Orçamento & Pré-Reserva em 2 Etapas**:`,
+    `4. **Fluxo de Orçamento & Pré-Reserva em 2 Etapas (Apresentação de Valores)**:`,
     `   - Sempre passe para \`consultar_disponibilidade\`, \`calcular_orcamento\` e \`gerar_link_reserva\` TODOS os requisitos informados (datas, pessoas, café, cama, flat específico, andar, micro-ondas, cama inteira, etc.).`,
-    `   - Etapa 1 (\`confirmacao_hospede: false\`): apresente o resumo completo com os valores exatos (PIX com desconto e Cartão), peça o **nome completo** (ou nome do solicitante, se for para outra pessoa/empresa) e a confirmação explícita.`,
-    `   - Etapa 2 (\`confirmacao_hospede: true\`): só chame após o "sim" explícito + nome informado. Informe a validade exata retornada pela ferramenta (nunca fixe "30 minutos" se a ferramenta retornou 2 horas, até 23:59 ou 48h/72h!).`,
-    `   - NUNCA mencione "isenção de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como padrão e o valor do PIX como valor com Desconto no PIX.`,
+    etapa1Regra,
+    etapa2Regra,
+    `   - **PROIBIÇÃO ABSOLUTA SOBRE TAXA DE LIMPEZA NA MENSAGEM**: JAMAIS especifique, separe ou mencione "taxa de limpeza", "taxa única de limpeza", "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão"! Na parte de valores de cotações e pré-reservas, mostre EXCLUSIVAMENTE o **Valor Total** e a **Média por Diária** (calculada sobre o valor total já com tudo incluso — em 1 diária, a média por diária é o próprio valor total!), apresentando o Cartão como preço padrão e o PIX como preço com Desconto no PIX.`,
     `5. **Exceções & Transbordo**:`,
     `   - Pedido de desconto/negociação, 3ª pessoa sem cama extra ativa, pagamento faturado/B2B, data 100% lotada com interesse em fila de espera, ou pedido de falar com humano → acione \`notificar_administrador\`.`,
     `6. **Estilo WhatsApp**:`,
@@ -1464,6 +1683,7 @@ export function buildReservationAssistantSystemPrompt(db, aiConfig = {}, crmFixe
     `- Site oficial: ${kb.siteUrl || "https://corpflats.com.br"}`,
     ``,
     flatsBlock,
+    knownIdentityBlock ? `\n${knownIdentityBlock}` : "",
     crmNotice ? `\n${crmNotice}` : "",
   ].filter(Boolean).join("\n");
 }

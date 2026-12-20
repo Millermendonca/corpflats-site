@@ -64,6 +64,8 @@ import {
   resolveCrmFixedTariffForContact,
   computeDynamicPreReservationHold,
   getReservationAssistantConfig,
+  isFullPersonName,
+  resolveKnownFullNameForPhone,
 } from './reservation-assistant-service.mjs';
 
 function round2Local(n) {
@@ -461,14 +463,29 @@ export function injectSessionContext(params = {}) {
       : '';
   const rawChosenGuestName = String(chosenRes?.guestName || '').trim();
   const isChosenPendingName = isPlaceholderGuestName(rawChosenGuestName);
-  const guestName =
-    companionRealName ||
-    (isSenderRequester && (isChosenPendingName || !phonesMatch(sourceRes?.guestPhone || sourceRes?.phone, cleanPhone))
+  const requesterExplicitName =
+    isSenderRequester && (isChosenPendingName || !phonesMatch(sourceRes?.guestPhone || sourceRes?.phone, cleanPhone))
       ? String(sourceRes?.requesterInfo?.name || sourceRes?.requesterName || '').trim()
-      : '') ||
+      : '';
+  const knownPhoneIdentity = resolveKnownFullNameForPhone(db, cleanPhone, [
+    companionRealName,
+    requesterExplicitName,
+    !isChosenPendingName ? rawChosenGuestName : '',
+    matchedGuest?.fullName,
+    matchedGuest?.name,
+    guestContext?.guestName,
+  ]);
+  const guestName =
+    (companionRealName && isFullPersonName(companionRealName) ? companionRealName : '') ||
+    (requesterExplicitName && isFullPersonName(requesterExplicitName) ? requesterExplicitName : '') ||
+    (!isChosenPendingName && isFullPersonName(rawChosenGuestName) ? rawChosenGuestName : '') ||
+    (knownPhoneIdentity.hasFullName ? knownPhoneIdentity.fullName : '') ||
+    companionRealName ||
+    requesterExplicitName ||
     (!isChosenPendingName ? rawChosenGuestName : '') ||
-    guestContext?.guestName ||
+    matchedGuest?.fullName ||
     matchedGuest?.name ||
+    guestContext?.guestName ||
     undefined;
 
   const dadosHospede = guestName
@@ -476,6 +493,7 @@ export function injectSessionContext(params = {}) {
         id: String(matchedGuest?.id || chosenRes?.guestId || `usr_${cleanPhone.slice(-6) || 'guest'}`),
         nome: String(guestName),
         telefone: cleanPhone ? `+${cleanPhone}` : String(phone || ''),
+        nome_completo_conhecido: Boolean(knownPhoneIdentity.hasFullName || isFullPersonName(guestName)),
       }
     : undefined;
 
@@ -2620,6 +2638,9 @@ export const calcularOrcamentoTool = {
           somaTodosComCafePix = Number((somaTodosComCafePix + qItem.totalComCafePix).toFixed(2));
           somaTodosSemCafePix = Number((somaTodosSemCafePix + qItem.totalSemCafePix).toFixed(2));
 
+          const unitMediaPix = round2Local(unitPix / Math.max(1, fDiarias));
+          const unitMediaCard = round2Local(unitCard / Math.max(1, fDiarias));
+
           detalhamento.push({
             flat_ordem: idx + 1,
             data_checkin: fIn,
@@ -2630,19 +2651,29 @@ export const calcularOrcamentoTool = {
             preferencia_cama: qItem.wantsTwin ? 'solteiro' : 'casal',
             taxa_camas_solteiro: qItem.twinFee,
             valor_pix: unitPix,
+            media_diaria_pix: unitMediaPix,
             valor_cartao: unitCard,
+            media_diaria_cartao: unitMediaCard,
           });
         }
 
         const somaEscolhidaCartao = computeCardAmountFromPix(somaEscolhidaPix, cardMarkupPct);
+        const totalDiariasPacote = detalhamento.reduce((acc, d) => acc + Math.max(1, d.diarias), 0);
+        const mediaConsolidadaPix = round2Local(somaEscolhidaPix / Math.max(1, totalDiariasPacote));
+        const mediaConsolidadaCartao = round2Local(somaEscolhidaCartao / Math.max(1, totalDiariasPacote));
+        const knownIdPkgQuote = resolveKnownFullNameForPhone(db, context.telefone_remetente, [context.hospede?.nome]);
 
         const linhas = detalhamento
-          .map((d) => `• Flat ${d.flat_ordem} (${d.data_checkin} a ${d.data_checkout}, ${d.diarias} diária(s), ${d.quantidade_hospedes} pax, ${d.incluir_cafe ? 'Com Café' : 'Sem Café'}, ${d.preferencia_cama === 'solteiro' ? '2 Solteiros' : 'Casal'}): R$ ${d.valor_pix.toFixed(2)} no PIX`)
+          .map((d) => `• Flat ${d.flat_ordem} (${d.data_checkin} a ${d.data_checkout}, ${d.diarias} diária(s), ${d.quantidade_hospedes} pax, ${d.incluir_cafe ? 'Com Café' : 'Sem Café'}, ${d.preferencia_cama === 'solteiro' ? '2 Solteiros' : 'Casal'}): *R$ ${d.valor_pix.toFixed(2)}* no PIX (média de R$ ${d.media_diaria_pix.toFixed(2)}/diária)`)
           .join('\n');
         const msg =
           `Apresente com clareza o orçamento do *Pacote com ${detalhamento.length} Flats (Pagamento Único)*:\n${linhas}\n` +
-          `💎 *Total Consolidado no PIX (com desconto): R$ ${somaEscolhidaPix.toFixed(2)}* | Cartão: R$ ${somaEscolhidaCartao.toFixed(2)}.\n` +
-          `Destaque que o solicitante paga 1 única vez e pode informar o Hóspede 1 e 2 de cada flat já agora ou depois pelo link único pós-pagamento. Pergunte se podemos gerar a pré-reserva unificada.`;
+          `💎 *Total Consolidado no PIX (com desconto): R$ ${somaEscolhidaPix.toFixed(2)}* (média de R$ ${mediaConsolidadaPix.toFixed(2)}/diária por flat) | *Cartão: R$ ${somaEscolhidaCartao.toFixed(2)}* (média de R$ ${mediaConsolidadaCartao.toFixed(2)}/diária por flat).\n` +
+          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA especifique, discrimine ou mencione "taxa de limpeza" — mostre APENAS o valor total e a média por diária (já com tudo incluso). ` +
+          `Destaque que o solicitante paga 1 única vez e pode informar o Hóspede 1 e 2 de cada flat já agora ou depois pelo link único pós-pagamento. ` +
+          (knownIdPkgQuote.hasFullName
+            ? `O solicitante já está identificado pelo telefone como *${knownIdPkgQuote.fullName}* — NÃO peça o nome completo; apenas pergunte se podemos gerar a pré-reserva unificada em nome de *${knownIdPkgQuote.fullName}*.`
+            : `Pergunte se podemos gerar a pré-reserva unificada (pedindo o nome completo do solicitante).`);
 
         return {
           status: 'SUCESSO_EXECUTADO',
@@ -2650,9 +2681,12 @@ export const calcularOrcamentoTool = {
             quantidade_flats: detalhamento.length,
             flats: detalhamento,
             valor_total_pacote_pix: somaEscolhidaPix,
+            media_diaria_pacote_pix: mediaConsolidadaPix,
             valor_total_pacote_cartao: somaEscolhidaCartao,
+            media_diaria_pacote_cartao: mediaConsolidadaCartao,
             todos_com_cafe_pix: somaTodosComCafePix,
             todos_sem_cafe_pix: somaTodosSemCafePix,
+            nome_completo_conhecido: knownIdPkgQuote.fullName || null,
             moeda: 'BRL',
           },
           instrucao_para_ia: msg,
@@ -2732,24 +2766,33 @@ export const calcularOrcamentoTool = {
         ? `\n🏦 *Condição Especial Cadastrada (${q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in'}):* Quando o cliente confirmar que deseja fechar, NÃO gere PIX antecipado — acione \`gerar_link_reserva\` ou \`notificar_administrador\` para o gestor confirmar o faturamento.`
         : '';
 
+      const mediaDiariaComCafePix = round2Local(q.totalComCafePix / Math.max(1, diarias));
+      const mediaDiariaComCafeCartao = round2Local(q.totalComCafeCartao / Math.max(1, diarias));
+      const mediaDiariaSemCafePix = round2Local(q.totalSemCafePix / Math.max(1, diarias));
+      const mediaDiariaSemCafeCartao = round2Local(q.totalSemCafeCartao / Math.max(1, diarias));
+      const knownIdQuote = resolveKnownFullNameForPhone(db, context.telefone_remetente, [context.hospede?.nome]);
+      const instrucaoNomeProximoPasso = knownIdQuote.hasFullName
+        ? `O cliente já está identificado pelo telefone como *${knownIdQuote.fullName}* — NÃO peça o nome completo! Pergunte apenas se deseja gerar a pré-reserva em nome de *${knownIdQuote.fullName}* (ou se será para outra pessoa/empresa).`
+        : `Pergunte se deseja seguir para gerar a pré-reserva (pedindo o nome completo do titular ou do solicitante, se for para terceiros).`;
+
       let msg;
       if (typeof args.incluir_cafe === 'boolean') {
         const usaCafe = args.incluir_cafe;
-        const diariaEscolhida = usaCafe ? q.diariaMediaComCafe : q.diariaMediaSemCafe;
-        const limpezaEscolhida = usaCafe ? q.taxaLimpezaComCafe : q.taxaLimpezaSemCafe;
         const pixEscolhido = usaCafe ? q.totalComCafePix : q.totalSemCafePix;
         const cartaoEscolhido = usaCafe ? q.totalComCafeCartao : q.totalSemCafeCartao;
+        const mediaPixEscolhida = usaCafe ? mediaDiariaComCafePix : mediaDiariaSemCafePix;
+        const mediaCartaoEscolhida = usaCafe ? mediaDiariaComCafeCartao : mediaDiariaSemCafeCartao;
         const planoLabel = usaCafe ? 'Com Café da Manhã Incluso no Flat' : 'Somente Hospedagem (Sem Café)';
         msg =
           `Apresente ao cliente com clareza o orçamento oficial${textoTarifaFixa} para ${diarias} diária(s) (${checkin} a ${checkout}), ${hospedes} pessoa(s), cama ${q.wantsTwin ? '2 de solteiro' : 'Queen'}${textoExtra3}${textoTwin}:\n` +
-          `• *${planoLabel}:* Diária de R$ ${diariaEscolhida.toFixed(2)}${limpezaEscolhida > 0 ? ` + R$ ${limpezaEscolhida.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${pixEscolhido.toFixed(2)}* | Cartão: R$ ${cartaoEscolhido.toFixed(2)}.${textoDesconto}${notaPagamentoEspecial}\n` +
-          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA use expressões como "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como preço padrão e o valor do PIX como preço com Desconto no PIX. Pergunte se deseja seguir para gerar a pré-reserva (pedindo o nome completo se ainda não souber).`;
+          `• *${planoLabel}:* *No PIX (com desconto): R$ ${pixEscolhido.toFixed(2)}* (média de R$ ${mediaPixEscolhida.toFixed(2)}/diária) | *Cartão: R$ ${cartaoEscolhido.toFixed(2)}* (média de R$ ${mediaCartaoEscolhida.toFixed(2)}/diária).${textoDesconto}${notaPagamentoEspecial}\n` +
+          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA especifique, discrimine ou mencione "taxa de limpeza" (nem "taxa única de limpeza", "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão") — mostre APENAS o Valor Total e a Média por Diária (já com tudo incluso sobre o total), apresentando o Cartão como preço padrão e o PIX como preço com Desconto no PIX. ${instrucaoNomeProximoPasso}`;
       } else {
         msg =
           `Apresente ao cliente com clareza as duas opções oficiais${textoTarifaFixa} para ${diarias} diária(s) (${checkin} a ${checkout}) para ${hospedes} pessoa(s)${textoExtra3}${textoTwin}:\n` +
-          `1) *Plano com Café da Manhã Incluso no Flat (Recomendado):* Diária média de R$ ${q.diariaMediaComCafe.toFixed(2)}${q.taxaLimpezaComCafe > 0 ? ` + R$ ${q.taxaLimpezaComCafe.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${q.totalComCafePix.toFixed(2)}* | Cartão: R$ ${q.totalComCafeCartao.toFixed(2)}.\n` +
-          `2) *Plano Somente Hospedagem (Sem Café):* Diária média de R$ ${q.diariaMediaSemCafe.toFixed(2)}${q.taxaLimpezaSemCafe > 0 ? ` + R$ ${q.taxaLimpezaSemCafe.toFixed(2)} taxa única de limpeza` : ''} -> *No PIX (com desconto): R$ ${q.totalSemCafePix.toFixed(2)}* | Cartão: R$ ${q.totalSemCafeCartao.toFixed(2)}.${textoDesconto}${notaPagamentoEspecial}\n` +
-          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA mencione valor unitário de café separado e NUNCA use expressões como "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão" — apresente o valor do Cartão como preço padrão e o valor do PIX como preço com Desconto no PIX. Pergunte qual opção ele prefere para já gerar a reserva.`;
+          `1) *Plano com Café da Manhã Incluso no Flat (Recomendado):* *No PIX (com desconto): R$ ${q.totalComCafePix.toFixed(2)}* (média de R$ ${mediaDiariaComCafePix.toFixed(2)}/diária) | *Cartão: R$ ${q.totalComCafeCartao.toFixed(2)}* (média de R$ ${mediaDiariaComCafeCartao.toFixed(2)}/diária).\n` +
+          `2) *Plano Somente Hospedagem (Sem Café):* *No PIX (com desconto): R$ ${q.totalSemCafePix.toFixed(2)}* (média de R$ ${mediaDiariaSemCafePix.toFixed(2)}/diária) | *Cartão: R$ ${q.totalSemCafeCartao.toFixed(2)}* (média de R$ ${mediaDiariaSemCafeCartao.toFixed(2)}/diária).${textoDesconto}${notaPagamentoEspecial}\n` +
+          `REGRAS DE APRESENTAÇÃO OBRIGATÓRIAS: NUNCA especifique, discrimine ou mencione "taxa de limpeza" nem valor unitário de café separado (e nunca use "isento de taxa de limpeza", "sem taxa de limpeza" ou "acréscimo no cartão") — mostre APENAS o Valor Total e a Média por Diária (já com tudo incluso sobre o total), apresentando o Cartão como preço padrão e o PIX como preço com Desconto no PIX. Pergunte qual opção ele prefere para já gerar a pré-reserva${knownIdQuote.hasFullName ? ` em nome de *${knownIdQuote.fullName}* (NÃO peça o nome completo, pois já é conhecido pelo telefone)` : ''}.`;
       }
 
       return {
@@ -2768,9 +2811,10 @@ export const calcularOrcamentoTool = {
           desconto_duracao_pct: Math.round(q.descontoDuracaoPct * 100),
           faixa_desconto: q.faixaDescontoLabel,
           valor_desconto_aplicado: q.economiaDesconto,
+          nome_completo_conhecido: knownIdQuote.fullName || null,
           opcao_com_cafe: {
-            diaria: q.diariaMediaComCafe,
-            taxa_limpeza: q.taxaLimpezaComCafe,
+            media_diaria_pix: mediaDiariaComCafePix,
+            media_diaria_cartao: mediaDiariaComCafeCartao,
             taxa_camas_solteiro: q.twinFee,
             valor_total: q.totalComCafePix,
             valor_pix: q.totalComCafePix,
@@ -2778,8 +2822,8 @@ export const calcularOrcamentoTool = {
             desconto_pix: q.descontoPixComCafe,
           },
           opcao_sem_cafe: {
-            diaria: q.diariaMediaSemCafe,
-            taxa_limpeza: q.taxaLimpezaSemCafe,
+            media_diaria_pix: mediaDiariaSemCafePix,
+            media_diaria_cartao: mediaDiariaSemCafeCartao,
             taxa_camas_solteiro: q.twinFee,
             valor_total: q.totalSemCafePix,
             valor_pix: q.totalSemCafePix,
@@ -2938,10 +2982,26 @@ export const gerarLinkReservaTool = {
         ? args.flats.length
         : Math.max(1, Number(args.quantidade_flats || 1));
 
+      const knownIdForBooking = resolveKnownFullNameForPhone(db, context.telefone_remetente, [context.hospede?.nome]);
+      const upgradeWithKnownFullName = (rawArgName) => {
+        const cleaned = String(rawArgName || '').trim();
+        if (!cleaned) return knownIdForBooking.hasFullName ? knownIdForBooking.fullName : '';
+        if (knownIdForBooking.hasFullName && !isFullPersonName(cleaned)) {
+          const argFirst = cleaned.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/\s+/)[0];
+          const knownFirst = knownIdForBooking.fullName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(/\s+/)[0];
+          if (argFirst && knownFirst && argFirst === knownFirst) {
+            return knownIdForBooking.fullName;
+          }
+        }
+        return cleaned;
+      };
+
       if (requestedFlatsCount >= 2) {
         const defaultIn = String(args.data_checkin || '').slice(0, 10);
         const defaultOut = String(args.data_checkout || '').slice(0, 10);
-        const solNome = String(args.nome_solicitante || args.nome_hospede || context.hospede?.nome || '').trim();
+        const explicitSolArg = String(args.nome_solicitante || args.nome_hospede || '').trim();
+        const solNome = upgradeWithKnownFullName(explicitSolArg);
+        const solNomeKnownFromPhone = Boolean(knownIdForBooking.hasFullName && solNome === knownIdForBooking.fullName);
         const solEmail = String(args.email_solicitante || '').trim().toLowerCase();
         const solDoc = String(args.documento_solicitante || '').trim();
         const senderPhone = String(context.telefone_remetente || '').trim();
@@ -3048,12 +3108,16 @@ export const gerarLinkReservaTool = {
               ? 'Hóspedes a informar após pagamento'
               : `${it.nome_hospede_1}${fPax >= 2 ? ` + ${it.nome_hospede_2 || 'Hóspede 2 a informar'}` : ''}`;
 
+          const unitMediaPixPkg = round2Local(unitPix / Math.max(1, fDiarias));
           resumoLinhas.push(
-            `• Flat ${idx + 1}: ${fIn} a ${fOut} (${fDiarias} diária(s)), ${fPax} pax, ${fCafe ? 'Com Café' : 'Sem Café'}, ${fTwin ? '2 Solteiros' : 'Casal'} — ${descHosp} (R$ ${unitPix.toFixed(2)})`
+            `• Flat ${idx + 1}: ${fIn} a ${fOut} (${fDiarias} diária(s)), ${fPax} pax, ${fCafe ? 'Com Café' : 'Sem Café'}, ${fTwin ? '2 Solteiros' : 'Casal'} — ${descHosp} (R$ ${unitPix.toFixed(2)} | média R$ ${unitMediaPixPkg.toFixed(2)}/diária)`
           );
         }
 
         const pacoteCartaoTotal = computeCardAmountFromPix(pacotePixTotal, cardMarkupPct);
+        const totalDiariasPkgSim = normalizedPackageFlats.reduce((acc, nf) => acc + Math.max(1, diffDays(nf.checkinDate, nf.checkoutDate)), 0);
+        const pacoteMediaPix = round2Local(pacotePixTotal / Math.max(1, totalDiariasPkgSim));
+        const pacoteMediaCartao = round2Local(pacoteCartaoTotal / Math.max(1, totalDiariasPkgSim));
         const pkgRequiresMgrPay = normalizedPackageFlats.some((nf) => nf._requiresManagerPaymentValidation);
         const pkgPayMode = normalizedPackageFlats.find((nf) => nf._requiresManagerPaymentValidation)?._defaultPaymentMode || 'pix_antecipado';
 
@@ -3106,22 +3170,38 @@ export const gerarLinkReservaTool = {
           const faltaNomeTxt = !solNome
             ? 'Peça apenas o *nome completo do solicitante* responsável pelo pacote para gerar o bloqueio unificado.'
             : pkgRequiresMgrPay
-              ? `Pergunte se *${solNome}* confirma o envio da solicitação dos ${normalizedPackageFlats.length} flats para validação do ${pkgPayMode === 'faturado_boleto' ? 'faturamento em boleto' : 'pagamento no check-in'} com nossa administração.`
-              : `Pergunte se *${solNome}* confirma o bloqueio dos ${normalizedPackageFlats.length} flats (validade: ${pkgHoldInfo.holdDurationLabel}) com 1 único PIX.`;
+              ? `${solNomeKnownFromPhone ? 'NÃO peça o nome completo (já identificado pelo telefone). ' : ''}Pergunte se *${solNome}* confirma o envio da solicitação dos ${normalizedPackageFlats.length} flats para validação do ${pkgPayMode === 'faturado_boleto' ? 'faturamento em boleto' : 'pagamento no check-in'} com nossa administração.`
+              : `${solNomeKnownFromPhone ? 'NÃO peça o nome completo (já identificado pelo telefone). ' : ''}Pergunte se *${solNome}* confirma o bloqueio dos ${normalizedPackageFlats.length} flats em nome de *${solNome}* (validade: ${pkgHoldInfo.holdDurationLabel}) com 1 único PIX.`;
           const msg =
             `Apresente o resumo completo da pré-reserva de *${normalizedPackageFlats.length} Flats com Pagamento Único*:\n` +
             `${resumoLinhas.join('\n')}\n` +
-            `💎 *Valor Único no PIX (com desconto): R$ ${pacotePixTotal.toFixed(2)}* (ou R$ ${pacoteCartaoTotal.toFixed(2)} no Cartão).\n` +
-            `${faltaNomeTxt}`;
+            `💎 *Valor Total no PIX (com desconto): R$ ${pacotePixTotal.toFixed(2)}* (média de R$ ${pacoteMediaPix.toFixed(2)}/diária por flat) | *Cartão: R$ ${pacoteCartaoTotal.toFixed(2)}* (média de R$ ${pacoteMediaCartao.toFixed(2)}/diária por flat).\n` +
+            `NUNCA especifique ou mencione taxa de limpeza — apresente apenas Valor Total e Média por Diária (já com tudo incluso). ${faltaNomeTxt}`;
+          const sanitizedFlatsForLlm = normalizedPackageFlats.map((nf) => {
+            const nFl = Math.max(1, diffDays(nf.checkinDate, nf.checkoutDate));
+            return {
+              checkinDate: nf.checkinDate,
+              checkoutDate: nf.checkoutDate,
+              guestCount: nf.guestCount,
+              includeBreakfast: nf.includeBreakfast,
+              twinBeds: nf.twinBeds,
+              guestName: nf.guestName,
+              totalAmount: nf.totalAmount,
+              media_diaria_pix: round2Local(nf.totalAmount / nFl),
+            };
+          });
           return {
             status: 'SIMULACAO_AGUARDANDO_CONFIRMACAO',
             dados: {
               is_pacote_multi_flat: true,
               quantidade_flats: normalizedPackageFlats.length,
-              flats: normalizedPackageFlats,
+              flats: sanitizedFlatsForLlm,
               valor_total_pix: pacotePixTotal,
+              media_diaria_pix: pacoteMediaPix,
               valor_total_cartao: pacoteCartaoTotal,
+              media_diaria_cartao: pacoteMediaCartao,
               nome_solicitante: solNome || null,
+              nome_conhecido_pelo_telefone: solNomeKnownFromPhone,
               validade_bloqueio_label: pkgHoldInfo.holdDurationLabel,
               validade_bloqueio_minutos: pkgHoldInfo.holdDurationMinutes,
             },
@@ -3352,8 +3432,17 @@ export const gerarLinkReservaTool = {
       const hospedes = intake.pax;
       const comCafe = args.incluir_cafe !== false;
       const paraTerceiro = Boolean(args.reserva_para_terceiro);
-      const rawNomeHospede = String(args.nome_hospede || (!paraTerceiro ? context.hospede?.nome || '' : '')).trim();
-      const nomeSolicitante = String(args.nome_solicitante || (paraTerceiro ? context.hospede?.nome || '' : '')).trim();
+      const rawNomeHospede = paraTerceiro
+        ? String(args.nome_hospede || '').trim()
+        : upgradeWithKnownFullName(args.nome_hospede);
+      const nomeSolicitante = paraTerceiro
+        ? upgradeWithKnownFullName(args.nome_solicitante)
+        : String(args.nome_solicitante || '').trim();
+      const nomeConhecidoPeloTelefone = Boolean(
+        knownIdForBooking.hasFullName &&
+        ((!paraTerceiro && rawNomeHospede === knownIdForBooking.fullName) ||
+         (paraTerceiro && nomeSolicitante === knownIdForBooking.fullName))
+      );
       const emailSolicitante = String(args.email_solicitante || '').trim().toLowerCase();
       const hospedePendente = paraTerceiro && !rawNomeHospede;
       const nomeTitular = hospedePendente ? 'A Definir (Aguardando Solicitante)' : rawNomeHospede;
@@ -3411,6 +3500,8 @@ export const gerarLinkReservaTool = {
       const valorTotal = comCafe ? q.totalComCafePix : q.totalSemCafePix;
       const valorCartaoSimulado = comCafe ? q.totalComCafeCartao : q.totalSemCafeCartao;
       const cleaningFeeEffective = comCafe ? q.taxaLimpezaComCafe : q.taxaLimpezaSemCafe;
+      const mediaDiariaPix = round2Local(valorTotal / Math.max(1, diarias));
+      const mediaDiariaCartao = round2Local(valorCartaoSimulado / Math.max(1, diarias));
 
       // Verifica disponibilidade real no Raio-X (respeitando requisitos pedidos e calculando escassez!)
       const nowMsHold = Date.now() + Number(globalThis.__simulatedTimeOffsetMs || 0);
@@ -3462,7 +3553,7 @@ export const gerarLinkReservaTool = {
           context,
         });
         const msgFat =
-          `Confirme com simpatia para *${nomePagador}* os dados da solicitação (${checkin} a ${checkout}, ${hospedes} pessoa(s), ${comCafe ? 'Com Café' : 'Sem Café'}, valor total *R$ ${valorTotal.toFixed(2)}*) ` +
+          `Confirme com simpatia para *${nomePagador}* os dados da solicitação (${checkin} a ${checkout}, ${hospedes} pessoa(s), ${comCafe ? 'Com Café' : 'Sem Café'}, valor total *R$ ${valorTotal.toFixed(2)}* — média de *R$ ${mediaDiariaPix.toFixed(2)}/diária*, sem discriminar taxa de limpeza) ` +
           `e explique que, pela condição de *${payModeLabel}* cadastrada no nosso sistema, já acionamos a administração agora para validar e confirmar a reserva diretamente (sem gerar cobrança PIX antecipada).`;
         return {
           status: 'BLOQUEADO_PELA_REGRA',
@@ -3474,7 +3565,7 @@ export const gerarLinkReservaTool = {
             quantidade_hospedes: hospedes,
             incluir_cafe: comCafe,
             valor_total: valorTotal,
-            taxa_limpeza: cleaningFeeEffective,
+            media_diaria_pix: mediaDiariaPix,
             tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
             modo_pagamento_crm: q.defaultPaymentMode,
             requisitos_flat: reqSingle.reasons,
@@ -3491,12 +3582,14 @@ export const gerarLinkReservaTool = {
           orientacaoIdentificacao = !nomeSolicitante
             ? 'Como a reserva é para outra pessoa/empresa, peça apenas o *nome do solicitante (ou empresa)* para vincular à pré-reserva — explique que os dados do hóspede são opcionais agora e poderão ser preenchidos depois pelo link seguro enviado após a confirmação.'
             : rawNomeHospede
-              ? `Confirme se podemos gerar a pré-reserva solicitada por *${nomeSolicitante}* para o hóspede *${rawNomeHospede}*.`
-              : `Confirme se podemos gerar a pré-reserva em nome do solicitante *${nomeSolicitante}* (os dados do hóspede poderão ser preenchidos depois pelo link seguro que enviaremos após a confirmação).`;
+              ? `${nomeConhecidoPeloTelefone ? 'NÃO peça o nome completo do solicitante (já identificado pelo telefone). ' : ''}Confirme se podemos gerar a pré-reserva solicitada por *${nomeSolicitante}* para o hóspede *${rawNomeHospede}*.`
+              : `${nomeConhecidoPeloTelefone ? 'NÃO peça o nome completo do solicitante (já identificado pelo telefone). ' : ''}Confirme se podemos gerar a pré-reserva em nome do solicitante *${nomeSolicitante}* (os dados do hóspede poderão ser preenchidos depois pelo link seguro que enviaremos após a confirmação).`;
         } else {
           orientacaoIdentificacao = !rawNomeHospede
             ? 'Peça também o *nome completo* do titular para vincular à pré-reserva (ou informe que, se estiver reservando para outra pessoa/empresa, basta informar o nome do solicitante e preencher o hóspede depois via link).'
-            : `Confirme se a reserva pode ser emitida em nome de *${rawNomeHospede}*.`;
+            : nomeConhecidoPeloTelefone
+              ? `NÃO peça o nome completo (o cliente já foi identificado pelo telefone como *${rawNomeHospede}*). Apenas confirme se a pré-reserva pode ser emitida em nome de *${rawNomeHospede}* (e avise que, se for para outra pessoa/empresa, basta informar).`
+              : `Confirme se a reserva pode ser emitida em nome de *${rawNomeHospede}*.`;
         }
 
         const reqResumo = reqSingle.hasSpecificRequirement
@@ -3505,14 +3598,14 @@ export const gerarLinkReservaTool = {
               : `, com preferência garantida e travada (${reqSingle.reasons.join(', ')})`)
           : '';
         const payResumo = q.requiresManagerPaymentValidation
-          ? `no valor total de *R$ ${valorTotal.toFixed(2)}* (condição cadastrada: ${q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in'} — validado pela administração sem cobrança PIX antecipada).`
-          : `no valor de *R$ ${valorTotal.toFixed(2)} no PIX (com desconto)* (ou R$ ${valorCartaoSimulado.toFixed(2)} no Cartão), com validade da pré-reserva de *${holdInfo.holdDurationLabel}*.`;
+          ? `no valor total de *R$ ${valorTotal.toFixed(2)}* (média de *R$ ${mediaDiariaPix.toFixed(2)}/diária* — condição cadastrada: ${q.defaultPaymentMode === 'faturado_boleto' ? 'Boleto Faturado' : 'Pagamento no Check-in'}, validado pela administração sem cobrança PIX antecipada).`
+          : `no valor total de *R$ ${valorTotal.toFixed(2)}* no PIX com desconto (média de *R$ ${mediaDiariaPix.toFixed(2)}/diária*) ou *R$ ${valorCartaoSimulado.toFixed(2)}* no Cartão (média de *R$ ${mediaDiariaCartao.toFixed(2)}/diária*), com validade da pré-reserva de *${holdInfo.holdDurationLabel}*.`;
 
         const msg =
           `Informe ao cliente o resumo para bloqueio da pré-reserva: período de ${checkin} a ${checkout} (${diarias} diária(s)), ` +
           `total de hóspedes: *${hospedes}* (${hospedes === 1 ? '1 pessoa' : `${hospedes} pessoas`}), canal da reserva: *WhatsApp*, ` +
           `plano ${comCafe ? 'COM café da manhã incluso no flat' : 'Somente Hospedagem'}${q.wantsTwin ? ' (2 camas de solteiro)' : ' (cama Queen)'}${reqResumo}, ` +
-          `${payResumo} ${orientacaoIdentificacao}`;
+          `${payResumo} REGRAS DE APRESENTAÇÃO: NUNCA especifique, separe ou mencione "taxa de limpeza" — informe APENAS o Valor Total e a Média por Diária (já com tudo incluso sobre o total). ${orientacaoIdentificacao}`;
         return {
           status: 'SIMULACAO_AGUARDANDO_CONFIRMACAO',
           dados: {
@@ -3524,10 +3617,11 @@ export const gerarLinkReservaTool = {
             incluir_cafe: comCafe,
             preferencia_cama: q.wantsTwin ? 'solteiro' : (reqSingle.wantsWholeQueenBed ? 'cama_inteira' : 'casal'),
             taxa_camas_solteiro: q.twinFee,
-            taxa_limpeza: cleaningFeeEffective,
             tarifa_fixa_crm: Boolean(q.isCrmFixedRate),
             valor_total: valorTotal,
+            media_diaria_pix: mediaDiariaPix,
             valor_cartao: valorCartaoSimulado,
+            media_diaria_cartao: mediaDiariaCartao,
             validade_bloqueio_minutos: holdInfo.holdDurationMinutes,
             validade_bloqueio_label: holdInfo.holdDurationLabel,
             requisitos_flat: reqSingle.reasons,
@@ -3535,6 +3629,7 @@ export const gerarLinkReservaTool = {
             reserva_para_terceiro: paraTerceiro,
             nome_solicitante: nomeSolicitante || null,
             nome_hospede: rawNomeHospede || null,
+            nome_conhecido_pelo_telefone: nomeConhecidoPeloTelefone,
           },
           instrucao_para_ia: msg,
           instrucao_resposta_ia: msg,
@@ -3943,7 +4038,7 @@ export const gerarLinkReservaTool = {
           : `NÃO informe o número específico do flat antes do pagamento (ele é revelado automaticamente após a confirmação).`;
       const msg =
         `Confirme de forma enxuta que a cotação e pré-reserva *${codigoPreReserva}* (1 flat) foram separadas com validade de *${holdInfo.holdDurationLabel}* ${destinatarioResumo} (${checkin} a ${checkout}), ` +
-        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, *R$ ${valorTotal.toFixed(2)}* no PIX (ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão). ${flatDisclosureInstruction} ` +
+        `informando *${hospedes} ${hospedes === 1 ? 'hóspede' : 'hóspedes'}*, valor total de *R$ ${valorTotal.toFixed(2)}* no PIX (média de *R$ ${mediaDiariaPix.toFixed(2)}/diária*) ou *R$ ${cardTotalAmount.toFixed(2)}* no Cartão (média de *R$ ${mediaDiariaCartao.toFixed(2)}/diária*) — NUNCA especifique ou mencione taxa de limpeza. ${flatDisclosureInstruction} ` +
         `A mensagem oficial com o resumo completo da cotação e os botões interativos de pagamento (Ver Reserva & Pagar e Copiar Código PIX) já foi enviada — NÃO cole código PIX Copia e Cola nem links no texto; oriente apenas a usar os botões enviados.${notaCredenciamento}${infoVeiculo}`;
 
       return {
@@ -3963,8 +4058,9 @@ export const gerarLinkReservaTool = {
           quantidade_hospedes: hospedes,
           canal_reserva: 'WhatsApp',
           valor_total: valorTotal,
+          media_diaria_pix: mediaDiariaPix,
           valor_cartao: cardTotalAmount,
-          taxa_limpeza: cleaningFee,
+          media_diaria_cartao: mediaDiariaCartao,
           link_reserva: linkPagamento,
           chave_pix: chavePix,
           veiculo_vinculado: veiculoVinculado || null,
